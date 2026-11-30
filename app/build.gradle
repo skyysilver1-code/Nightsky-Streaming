@@ -16,6 +16,8 @@ if (hasReleaseSigning && !releaseSigning.values().every { it }) {
     throw new GradleException('Incomplete release signing: set all four BP_KEYSTORE/BP_KEYSTORE_PASSWORD/BP_KEY_ALIAS/BP_KEY_PASSWORD variables or keystore.properties entries.')
 }
 def brandName = project.property('brandName').toString()
+// Nightsky: APKs are named Nightsky-Streaming-Build<N>-<flavor>-<type>.apk, with N taken from versionName below.
+base { archivesName = "Nightsky-Streaming-Build145" }
 // A build for a store that updates the app itself, such as Google Play: no in-app updater.
 def storeBuild = project.findProperty('githubUpdates') == 'false'
 
@@ -264,7 +266,10 @@ android {
 
     buildTypes {
         debug {
+            // Nightsky: the update is a debug-type build, so with keystore.properties present it is signed with the Nightsky key
+            // (Android Studio: Build Variants > nonRootDebug, then Build APK). -PunsignedUpdate leaves it unsigned.
             if (project.hasProperty("unsignedUpdate")) signingConfig = null
+            else if (hasReleaseSigning) signingConfig = signingConfigs.release
             // -PdebugIdSuffix=.n5 installs a side-by-side debug copy; the default stays ".debug".
             applicationIdSuffix project.findProperty("debugIdSuffix") ?: ".debug"
             // -PdebugNotDebuggable keeps the debug sources (the demo) but runs at a user's speed, for frame-time A/Bs.

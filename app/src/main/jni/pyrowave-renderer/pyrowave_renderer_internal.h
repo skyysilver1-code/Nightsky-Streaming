@@ -317,6 +317,8 @@ private:
     std::atomic<float> edgeSharpness{0.0f};
     std::atomic<float> noiseStrength{0.0f}, debandStrength{0.0f};
 
+public:
+    // Nightsky: called from the JNI entry points in pyrowave_renderer.cpp.
     void setCasStrength(float strength) {
         if (upscaleMode != UPSCALE_SGSR) edgeSharpness.store(
                 strength >= 0.0f && strength <= 1.0f ? strength : 0.0f, std::memory_order_relaxed);
@@ -326,6 +328,7 @@ private:
         noiseStrength.store(std::clamp(noise, 0.0f, 1.0f));
         debandStrength.store(std::clamp(deband, 0.0f, 1.0f));
     }
+private:
     VkPipelineLayout upscaleLayout = VK_NULL_HANDLE;
     VkPipeline upscalePipeline = VK_NULL_HANDLE;
     VkDeviceQueueGlobalPriorityCreateInfoEXT globalPriority = {};
