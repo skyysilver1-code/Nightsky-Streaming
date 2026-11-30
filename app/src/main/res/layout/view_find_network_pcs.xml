@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.limelight.ui.GlassSurface xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/find_network_pcs"
+    android:layout_width="@dimen/glass_capsule"
+    android:layout_height="@dimen/glass_capsule"
+    android:layout_marginStart="8dp"
+    android:focusable="true"
+    android:clickable="true"
+    android:defaultFocusHighlightEnabled="false"
+    android:contentDescription="@string/pc_search_start">
+    <ImageView android:id="@+id/find_network_pcs_icon" android:layout_width="24dp" android:layout_height="24dp" android:layout_gravity="center"
+        android:src="@drawable/ic_find_pcs" app:tint="?attr/colorOnSurface" android:importantForAccessibility="no" />
+</com.limelight.ui.GlassSurface>

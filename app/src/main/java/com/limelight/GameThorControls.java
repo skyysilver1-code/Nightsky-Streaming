@@ -1,0 +1,316 @@
+package com.limelight;
+
+import com.limelight.binding.video.UpscalingPolicy;
+import com.limelight.preferences.ThorCasSettings;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.hardware.display.DisplayManager;
+import android.os.Build;
+import android.preference.PreferenceManager;
+import android.view.Display;
+import android.view.WindowManager;
+import android.widget.Toast;
+import android.app.Activity;
+import android.app.ActivityOptions;
+import android.content.Intent;
+import android.graphics.RectF;
+import com.limelight.ui.ThorFrame;
+import com.limelight.ui.ThorImageImportActivity;
+import com.limelight.ui.ThorScreenPoint;
+import com.limelight.ui.StreamView;
+import android.view.MotionEvent;
+import android.view.View;
+import java.util.function.Consumer;
+
+import com.limelight.binding.input.DesktopControlsConfig;
+import com.limelight.ui.DesktopControlsPanel;
+import com.limelight.ui.NavigationDialogBuilder;
+import com.limelight.ui.ThorControlsPresentation;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/** The stream owns the second-screen window, input permission checks and lifecycle. */
+final class GameThorControls {
+    static final String ENABLED = "thor_controls_enabled";
+    static final String DISPLAY = "thor_controls_display";
+    private final Game game;
+    private ThorControlsPresentation presentation;
+    private boolean hiddenForStreamMenu;
+    private static final int IMAGE_REQUEST=0x5448;
+    private Runnable imageFinished;
+    private boolean imagePipSuppressed;
+    private com.limelight.ui.ThorImageBrowserDialog imageBrowser;
+    private boolean destroyed;
+    private final GameScreenTap screenTap;
+    private Consumer<ThorScreenPoint> pointResult;
+    private boolean pointCancelled;
+
+    GameThorControls(Game game) { this.game = game;screenTap=new GameScreenTap(game); }
+
+    private SharedPreferences prefs() { return PreferenceManager.getDefaultSharedPreferences(game); }
+
+    List<Display> candidates() {
+        List<Display> result = new ArrayList<>();
+        DisplayManager manager = (DisplayManager) game.getSystemService(Context.DISPLAY_SERVICE);
+        int activity = game.getWindowManager().getDefaultDisplay().getDisplayId();
+        int video = game.videoOutput.getVideoDisplay().getDisplayId();
+        for (Display display : manager.getDisplays()) {
+            if (eligible(display.getDisplayId(), activity, video, display.isValid())) result.add(display);
+        }
+        return result;
+    }
+
+    static boolean eligible(int display, int activity, int video, boolean valid) {
+        return valid && display != activity && display != video;
+    }
+
+    static boolean isThor(String manufacturer, String model) {
+        return ((manufacturer == null ? "" : manufacturer) + " " + (model == null ? "" : model))
+                .toLowerCase(Locale.ROOT).contains("thor");
+    }
+
+    boolean isAvailable() { return !videoUsesSecondScreen() && !candidates().isEmpty(); }
+
+    private boolean videoUsesSecondScreen() {
+        return game.dualScreenStarted || DualScreen.isSecond(game.getIntent());
+    }
+    boolean hasControlsWindow() { return presentation != null; }
+
+    boolean isVisible() { return !hiddenForStreamMenu && presentation != null && presentation.isShowing(); }
+
+    private boolean hideForStreamMenuEnabled() {
+        return DesktopControlsConfig.loadDocked(game).hideForStreamMenu;
+    }
+
+    void hideForStreamMenu() {
+        if (!isVisible() || !hideForStreamMenuEnabled()) return;
+        ThorControlsPresentation window = presentation;
+        hiddenForStreamMenu = true;
+        releaseInputs();
+        if (presentation == window) {
+            window.setActive(false);
+            window.hide();
+        }
+    }
+
+    void restoreAfterStreamMenu() {
+        if (!hiddenForStreamMenu || game.streamMenu != null || !game.foreground ||
+                !game.connected || game.isFinishing()) return;
+        hiddenForStreamMenu = false;
+        if (presentation == null) return;
+        try {
+            presentation.show();
+            updateStatus();
+        } catch (WindowManager.InvalidDisplayException | WindowManager.BadTokenException | SecurityException e) {
+            dismiss();
+        }
+    }
+
+    void autoShow() {
+        if (!game.foreground || !game.connected || game.isFinishing() || game.conn == null ||
+                !game.conn.canSendInput() || videoUsesSecondScreen() || imagePipSuppressed || hasControlsWindow() ||
+                !prefs().getBoolean(ENABLED, true) || (game.streamMenu != null && hideForStreamMenuEnabled())) return;
+        // Other devices may opt in from the stream menu; a TV/monitor is never auto-used on them.
+        if (!isThor(Build.MANUFACTURER, Build.MODEL) && !prefs().contains(DISPLAY)) return;
+        List<Display> displays = candidates();
+        if (!displays.isEmpty()) show(preferred(displays));
+    }
+
+    private Display preferred(List<Display> displays) {
+        int remembered = prefs().getInt(DISPLAY, -1);
+        for (Display display : displays) if (display.getDisplayId() == remembered) return display;
+        // AYN Thor's bottom panel is normally display 4; discovery remains the source of truth.
+        for (Display display : displays) if (display.getDisplayId() == 4) return display;
+        return displays.get(0);
+    }
+
+    void toggle() {
+        if (hasControlsWindow()) { closeByUser(); return; }
+        if (!game.foreground || !game.connected || game.conn == null || !game.conn.canSendInput()) return;
+        List<Display> displays = candidates();
+        if (displays.isEmpty()) {
+            Toast.makeText(game, R.string.thor_controls_unavailable, Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (displays.size() > 1 && !prefs().contains(DISPLAY)) {
+            String[] names = new String[displays.size()];
+            for (int i = 0; i < names.length; i++) names[i] = displays.get(i).getName() + " · " + displays.get(i).getDisplayId();
+            game.menuActions.showStreamDialog(new NavigationDialogBuilder(game).setTitle(R.string.thor_controls_display)
+                    .setItems(names, (dialog, which) -> game.getWindow().getDecorView().post(() -> show(displays.get(which))))
+                    .setNegativeButton(android.R.string.cancel, null).create());
+        } else show(preferred(displays));
+    }
+
+    private void show(Display display) {
+        if (videoUsesSecondScreen() || !game.foreground || !game.connected || game.isFinishing() || !display.isValid() ||
+                game.conn == null || !game.conn.canSendInput()) return;
+        dismiss();
+        ThorControlsPresentation window = new ThorControlsPresentation(game, display, new DesktopControlsPanel.Sink() {
+            @Override public void quitStream() { game.menuActions.quitGameFromThor(); }
+            @Override public void sendText(String text) { if(game.touchInput.canSendDesktopInput()&&game.conn!=null)game.conn.sendUtf8Text(text); }
+            @Override public void sendKeys(int[] keys) {
+                if (game.touchInput.canSendDesktopInput()) game.keyboardInput.sendKeyboardShortcut(keys);
+            }
+            @Override public CharSequence padStatsText(){return game.connected&&game.foreground?game.overlays.thorPadStatsText():null;}
+            @Override public void padStatsWanted(boolean wanted){game.thorPadStatsWanted=wanted;if(game.decoderRenderer!=null)game.decoderRenderer.setExtraStatsWanted(wanted);}
+            @Override public com.limelight.ui.ThorStreamStats streamStats(){return game.connected&&game.foreground&&game.decoderRenderer!=null?game.decoderRenderer.getThorStreamStats():com.limelight.ui.ThorStreamStats.UNKNOWN;}
+            @Override public void gamepad(int control,boolean down){if(game.conn!=null&&(!down||game.touchInput.canSendDesktopInput()))game.conn.setThorGamepad(control,down);}
+            @Override public boolean pictureFiltersAvailable() { return game.decoderRenderer!=null && game.decoderRenderer.pictureFiltersAvailable(); }
+            @Override public int pictureFilter(String key) { return game.decoderRenderer==null?0:game.decoderRenderer.pictureFilter(key); }
+            @Override public void setPictureFilter(String key,int value) { if(game.decoderRenderer!=null)game.decoderRenderer.setPictureFilter(key,value); }
+            @Override public void pictureComparison(boolean original) { if(game.decoderRenderer!=null)game.decoderRenderer.setPictureComparison(original); }
+            @Override public boolean casAvailable() { return game.decoderRenderer != null && game.decoderRenderer.isSharpeningSelected(); }
+            @Override public UpscalingPolicy.Mode activeSharpeningMode() {
+                return game.prefConfig == null ? UpscalingPolicy.Mode.OFF : game.prefConfig.upscalingMode;
+            }
+            @Override public UpscalingPolicy.Mode savedSharpeningMode() {
+                Intent stream = game.getIntent();
+                return ThorCasSettings.mode(game, stream.getStringExtra(Game.EXTRA_PC_UUID),
+                        stream.getStringExtra(Game.EXTRA_APP_UUID), stream.getIntExtra(Game.EXTRA_APP_ID, 0));
+            }
+            @Override public void saveSharpeningMode(UpscalingPolicy.Mode mode) {
+                Intent stream = game.getIntent();
+                ThorCasSettings.saveMode(game, stream.getStringExtra(Game.EXTRA_PC_UUID),
+                        stream.getStringExtra(Game.EXTRA_APP_UUID), stream.getIntExtra(Game.EXTRA_APP_ID, 0), mode);
+            }
+            @Override public boolean casEnabled() { return game.decoderRenderer == null || game.decoderRenderer.isCasPreviewEnabled(); }
+            @Override public void setCasEnabled(boolean enabled) { if (game.decoderRenderer != null) game.decoderRenderer.setCasPreviewEnabled(enabled); }
+            @Override public int casIntensity() { return game.decoderRenderer == null ? 50 : game.decoderRenderer.getCasIntensity(); }
+            @Override public void setCasIntensity(int percent) { if (game.decoderRenderer != null) game.decoderRenderer.setCasIntensity(percent); }
+            @Override public int sharpeningIntensity(UpscalingPolicy.Mode mode) {
+                if (game.decoderRenderer != null && mode == activeSharpeningMode()) {
+                    return game.decoderRenderer.getCasIntensity();
+                }
+                Intent stream = game.getIntent();
+                return ThorCasSettings.strength(game, stream.getStringExtra(Game.EXTRA_PC_UUID),
+                        stream.getStringExtra(Game.EXTRA_APP_UUID), stream.getIntExtra(Game.EXTRA_APP_ID, 0), mode);
+            }
+            @Override public void saveSharpeningIntensity(UpscalingPolicy.Mode mode, int percent) {
+                if (game.decoderRenderer != null && mode == activeSharpeningMode()) {
+                    game.decoderRenderer.setCasIntensity(percent);
+                    if (game.prefConfig != null) game.prefConfig.upscalingSharpness = percent;
+                }
+                Intent stream = game.getIntent();
+                ThorCasSettings.save(game, stream.getStringExtra(Game.EXTRA_PC_UUID),
+                        stream.getStringExtra(Game.EXTRA_APP_UUID), stream.getIntExtra(Game.EXTRA_APP_ID, 0),
+                        mode, percent);
+            }
+            @Override public String casStatus() { return game.decoderRenderer == null ? "" : game.decoderRenderer.getCasStatus(); }
+            @Override public void captureRegion(RectF region,int side,Consumer<ThorFrame> result){GameThorCapture.request(game,region,side,result);}
+            @Override public boolean importHotkeyImage(String profile,int slot,String binding,Runnable finished){return openImage(profile,slot,binding,finished);}
+            @Override public void tapScreen(ThorScreenPoint point){screenTap.tap(point);}
+            @Override public void pickScreenPoint(Consumer<ThorScreenPoint> result){pickPoint(result);}
+            @Override public void cancelScreenPointPick(){cancelPointPick();}
+            @Override public void key(int code, boolean down) {
+                if (!down || game.touchInput.canSendDesktopInput()) game.keyboardInput.sendThorKey(code, down);
+            }
+            @Override public void saveControllerMouseSettings(com.limelight.preferences.ControllerMouseConfig config) {
+                game.menuActions.saveControllerMouseSettings(config);
+            }
+            @Override public java.util.List<com.limelight.ui.StreamMenu.Entry> streamActions() {
+                return game.menuActions.bottomStreamActions();
+            }
+            @Override public void streamAction(com.limelight.ui.StreamMenu.Item item) {
+                game.menuActions.runBottomStreamAction(item);
+            }
+            @Override public void move(float dx, float dy) { game.touchInput.sendDesktopMotion(dx, dy); }
+            @Override public void scroll(float v, float h) { game.touchInput.sendDesktopScroll(v, h); }
+            @Override public void mouseButton(int button, boolean down) { game.touchInput.sendDesktopButton(button, down); }
+        }, this::closeByUser);
+        presentation = window;
+        window.setOnDismissListener(dialog -> {
+            window.releaseInputs();
+            if (presentation == window) {
+                presentation = null;
+                hiddenForStreamMenu = false;
+            }
+        });
+        try {
+            window.show();
+            prefs().edit().putBoolean(ENABLED, true).putInt(DISPLAY, display.getDisplayId()).apply();
+            updateStatus();
+        } catch (WindowManager.InvalidDisplayException | WindowManager.BadTokenException | SecurityException e) {
+            dismiss();
+            Toast.makeText(game, R.string.thor_controls_failed, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    void updateStatus() {
+        if (presentation != null) presentation.setActive(game.foreground && game.connected && game.grabbedInput &&
+                game.desktopWindowFocused && game.streamMenu == null && !hiddenForStreamMenu && !imagePipSuppressed &&
+                game.conn != null && game.conn.canSendInput() &&
+                presentation.getDisplay().getState() != Display.STATE_OFF);
+    }
+
+    boolean isPickingImage(){return imagePipSuppressed;}
+    void suspendForImagePicker(){releaseInputs();if(presentation!=null)presentation.setActive(false);}
+    private boolean openImage(String profile,int slot,String binding,Runnable finished){
+        if(destroyed||imagePipSuppressed)return true;
+        releaseInputs();imageFinished=finished;imagePipSuppressed=true;game.suppressPipRefCount++;game.videoOutput.updatePipAutoEnter();
+        // A dialog remains in Game's window: no display/task migration or opaque
+        // DocumentsUI Activity can stop Game or destroy its video SurfaceView.
+        try{
+            imageBrowser=new com.limelight.ui.ThorImageBrowserDialog(game,profile,slot,binding,()->game.requestPermissions(com.limelight.ui.ThorImageBrowserDialog.permissions(),com.limelight.ui.ThorImageBrowserDialog.PERMISSION_REQUEST));
+            imageBrowser.setOnDismissListener(ignored->{boolean saved=imageBrowser!=null&&imageBrowser.saved();imageBrowser=null;onImageResult(IMAGE_REQUEST,saved?Activity.RESULT_OK:Activity.RESULT_CANCELED,null);});
+            imageBrowser.show();
+        }catch(RuntimeException unavailable){if(imageBrowser!=null)imageBrowser.dismiss();imageBrowser=null;imageFinished=null;restoreImagePip();Toast.makeText(game,"Image browser could not be opened",Toast.LENGTH_LONG).show();}
+        return true;
+    }
+    boolean onPhotoPermissionResult(int request){if(request!=com.limelight.ui.ThorImageBrowserDialog.PERMISSION_REQUEST)return false;if(imageBrowser!=null)imageBrowser.permissionResult();return true;}
+    private void restoreImagePip(){if(imagePipSuppressed){imagePipSuppressed=false;game.suppressPipRefCount--;game.videoOutput.updatePipAutoEnter();}}
+    boolean onImageResult(int request,int result,Intent data){
+        if(request!=IMAGE_REQUEST)return false;Runnable finished=imageFinished;imageFinished=null;restoreImagePip();
+        if(finished!=null&&!destroyed&&result==Activity.RESULT_OK)finished.run();updateStatus();return true;
+    }
+    void destroy(){destroyed=true;imageFinished=null;if(imageBrowser!=null){com.limelight.ui.ThorImageBrowserDialog previous=imageBrowser;imageBrowser=null;previous.dismiss();}restoreImagePip();dismiss();}
+
+    void displayChanged(int removed) {
+        if (presentation != null && (presentation.getDisplay().getDisplayId() == removed ||
+                !presentation.getDisplay().isValid())) dismiss();
+        autoShow();
+        updateStatus();
+    }
+
+    void releaseInputs() {
+        screenTap.release();cancelPointPick();
+        if (presentation != null) presentation.releaseInputs();
+        game.keyboardInput.releaseThorKeys();
+    }
+
+    void closeByUser() {
+        prefs().edit().putBoolean(ENABLED, false).apply();
+        dismiss();
+    }
+
+    void dismiss() {
+        if(game.decoderRenderer!=null)game.decoderRenderer.setPictureComparison(false);
+        screenTap.release();cancelPointPick();
+        ThorControlsPresentation previous = presentation;
+        presentation = null;
+        hiddenForStreamMenu = false;
+        if (previous != null) { previous.releaseInputs(); previous.dismiss(); }
+        game.keyboardInput.releaseThorKeys();
+    }
+    private void pickPoint(Consumer<ThorScreenPoint> result){
+        releaseInputs();if(!game.foreground||!game.connected||game.renderView==null&&game.streamView==null){result.accept(null);return;}pointResult=result;pointCancelled=false;Toast.makeText(game,"Tap the target on the top-screen video. This tap selects the target.",Toast.LENGTH_LONG).show();
+    }
+    private void cancelPointPick(){Consumer<ThorScreenPoint> previous=pointResult;pointResult=null;if(previous!=null)previous.accept(null);}
+    boolean handlePointPick(View touched,MotionEvent event){
+        if(pointResult==null)return false;
+        if(!game.foreground||!game.connected){cancelPointPick();return true;}
+        int action=event.getActionMasked();if(action==MotionEvent.ACTION_DOWN)pointCancelled=false;
+        if(event.getPointerCount()>1)pointCancelled=true;
+        if(action==MotionEvent.ACTION_CANCEL){cancelPointPick();return true;}
+        if(action==MotionEvent.ACTION_UP&&!pointCancelled){
+            StreamView video=game.renderView!=null?game.renderView:game.streamView;RectF bounds=video.videoBoundsOnScreen();float aspect=GameScreenTap.sourceAspect(video);
+            if(touched!=null&&touched.getDisplay()!=null&&video.getDisplay()!=null&&touched.getDisplay().getDisplayId()!=video.getDisplay().getDisplayId())return true;
+            if(bounds!=null&&bounds.width()>0&&bounds.height()>0&&bounds.contains(event.getRawX(),event.getRawY())){
+                ThorScreenPoint point=new ThorScreenPoint((event.getRawX()-bounds.left)/bounds.width(),(event.getRawY()-bounds.top)/bounds.height(),aspect);
+                if(point.valid()){Consumer<ThorScreenPoint> result=pointResult;pointResult=null;result.accept(point);}
+            }
+        }return true;
+    }
+}

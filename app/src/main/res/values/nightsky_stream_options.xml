@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="nightsky_apply_preset">Apply preset and reconnect</string>
+    <string name="nightsky_apply_preset_failed">Could not apply the stream preset.</string>
+    <string name="nightsky_steady_pyrowave_bitrate">Steadier PyroWave bitrate recovery</string>
+    <string name="nightsky_steady_pyrowave_bitrate_summary">With automatic bitrate enabled, wait for sustained congestion before reducing bitrate and recover in smaller steps. Reconnect to apply.</string>
+    <string name="nightsky_hotkey_backups">Thor hotkey backups</string>
+    <string name="nightsky_hotkey_backups_summary">Save or restore a profile with its labels, images, and live crops.</string>
+    <string name="nightsky_export_hotkeys">Export a profile</string>
+    <string name="nightsky_import_hotkeys">Import as a new profile</string>
+    <string name="nightsky_hotkey_backup_saved">Hotkey profile exported.</string>
+    <string name="nightsky_hotkey_backup_imported">Imported profile: %1$s</string>
+    <string name="nightsky_hotkey_backup_failed">Could not read or write the hotkey backup. Check the file and the 20-profile limit.</string>
+    <string name="nightsky_hotkey_backup_no_picker">No document picker is available.</string>
+    <string name="nightsky_import_build070">Import Build070 settings</string>
+    <string name="nightsky_import_build070_summary">Restore app settings, stream presets, and controller settings from a Build070 settings ZIP.</string>
+    <string name="nightsky_import_build070_confirm">Settings in the backup will replace matching settings in this app. Your Thor hotkey profiles and PC pairing will stay as they are.</string>
+    <string name="nightsky_import_settings_action">Import settings</string>
+    <string name="nightsky_import_build070_complete">Imported %1$d settings.</string>
+    <string name="nightsky_import_build070_failed">Could not import the settings. Select a valid Build070 settings ZIP and try again.</string>
+</resources>

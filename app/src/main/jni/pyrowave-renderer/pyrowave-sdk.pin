@@ -1,0 +1,9 @@
+# Android SDK used by Nightjar Sharp. Desktop's SDK pin is independent.
+pyrowave_commit=7fe0e2667cd3076b8b2bf04bcb80bc8d691b800b
+granite_commit=53090429539bf3404250d18fe58db971f0907c04
+volk_commit=47cddf7ed97b94118a08aacb548a411188e016cc
+vulkan_headers_commit=6802bb4733b63ed5efd3adb308a6c885ef180ea1
+api_version=1.0.0
+patches=0002-payload-data-444-sizing,0003-decoder-reject-short-block,0004-decoder-synchronize-metadata-reads,0005-decoder-defer-linear-image-transition,0006-android-unversioned-soname
+abis=arm64-v8a,x86_64
+ndk_version=29.0.14206865

@@ -1,0 +1,52 @@
+package com.limelight.ui;
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.widget.Button;
+
+/** Monochrome toolbar art, independent of installed emoji fonts. */
+final class ThorGlyphButton extends Button {
+    private final String kind;
+    private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
+    ThorGlyphButton(Context c,String kind){super(c);this.kind=kind;}
+    @Override protected void onDraw(Canvas c){
+        super.onDraw(c);int save=c.save();float d=getResources().getDisplayMetrics().density;
+        c.translate(getWidth()/2f+getScrollX(),getHeight()/2f+getScrollY());c.scale(d,d);
+        p.setColor(getCurrentTextColor());p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(1.5f);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);
+        if(kind.equals("grid")){for(int y=-1;y<=1;y+=2)for(int x=-1;x<=1;x+=2)c.drawRoundRect(x*5-3,y*5-3,x*5+3,y*5+3,1,1,p);}
+        else if(kind.equals("rows")){c.drawRoundRect(-9,-7,9,7,2,2,p);for(int y=-3;y<=3;y+=6)c.drawLine(-5,y,5,y,p);}
+        else if (kind.equals("fullscreen")) drawFullscreen(c, p);
+        else if(kind.equals("close")){c.drawLine(-6,-6,6,6,p);c.drawLine(-6,6,6,-6,p);}
+        else if(kind.equals("settings")){c.drawCircle(0,0,6,p);c.drawCircle(0,0,2,p);for(int i=0;i<8;i++){double a=i*Math.PI/4;c.drawLine((float)Math.cos(a)*6,(float)Math.sin(a)*6,(float)Math.cos(a)*9,(float)Math.sin(a)*9,p);}}
+        else {c.drawRoundRect(-10,-7,10,7,2,2,p);p.setStrokeWidth(1.2f);for(int y=-3;y<=1;y+=4)for(int x=-6;x<=6;x+=4)c.drawPoint(x,y,p);c.drawLine(-5,4,5,4,p);}
+        c.restoreToCount(save);
+    }
+
+    private static void drawFullscreen(Canvas canvas, Paint paint) {
+        for (int x = -1; x <= 1; x += 2) {
+            for (int y = -1; y <= 1; y += 2) {
+                canvas.drawLine(4 * x, 8 * y, 8 * x, 8 * y, paint);
+                canvas.drawLine(8 * x, 8 * y, 8 * x, 4 * y, paint);
+            }
+        }
+    }
+
+    static final class FullscreenKey extends ThorKeyButton {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        FullscreenKey(Context context) {
+            super(context);
+            paint.setStrokeWidth(1.5f);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        @Override protected void drawLegend(Canvas canvas) {
+            float density = getResources().getDisplayMetrics().density;
+            float scale = Math.min(density, Math.min(getWidth(), getHeight()) / 21f);
+            canvas.translate(getWidth() / 2f + getScrollX(), getHeight() / 2f + getScrollY());
+            canvas.scale(scale, scale);
+            paint.setColor(getCurrentTextColor());
+            drawFullscreen(canvas, paint);
+        }
+    }
+}

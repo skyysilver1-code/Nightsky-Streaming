@@ -1,0 +1,4 @@
+User build-number preference: skip any build number whose decimal digits contain 2, 6 or 8, and skip 13.
+Current build: 145 (versionCode 444, version 7.0.1-nightsky145). Next permitted build: 147.
+This applies to visible build numbers and artifact names. Android versionCode must stay monotonically
+increasing; also pick a versionCode without 2, 6 or 8 (after 444: 445, 447, 449, 450...).

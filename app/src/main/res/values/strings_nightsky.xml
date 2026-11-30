@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="custom_preset_rename">Rename preset</string>
+    <string name="custom_preset_rename_action">Rename</string>
+    <string name="custom_presets">Presets</string>
+    <string name="custom_presets_settings">Custom presets</string>
+    <string name="custom_presets_summary">Save and switch streaming settings without changing bottom-screen controls</string>
+    <string name="custom_preset_save">Save current settings</string>
+    <string name="custom_preset_save_action">Save</string>
+    <string name="custom_preset_manage">Manage presets</string>
+    <string name="custom_preset_name">Preset name</string>
+    <string name="custom_preset_name_required">Enter a name</string>
+    <string name="custom_preset_name_taken">A preset already uses this name</string>
+    <string name="custom_preset_loaded">Loaded %1$s</string>
+    <string name="custom_preset_saved">Saved %1$s</string>
+    <string name="custom_preset_replace">Update with current settings</string>
+    <string name="custom_preset_delete">Delete preset</string>
+    <string name="custom_preset_failed">Could not complete that preset action</string>
+    <string name="custom_preset_custom">%1$s · Custom</string>
+    <string name="custom_preset_selected">%1$s · Selected</string>
+    <string name="thor_battery_colors">Battery status colors</string>
+</resources>

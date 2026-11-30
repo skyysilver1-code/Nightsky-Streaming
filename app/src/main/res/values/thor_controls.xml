@@ -1,0 +1,21 @@
+<resources>
+    <string name="stream_cas_intensity">Sharpening strength (%)</string>
+    <string name="stream_cas_percent">%1$d%%</string>
+    <string name="stream_cas_slider_help">Move the slider to preview and save sharpening. Tap OK to apply a typed value.</string>
+    <string name="stream_cas_unavailable">Choose a sharpening filter in Display &amp; image or bottom-screen Picture settings first.</string>
+    <string name="stream_cas_invalid">Enter a value from 0 to 100.</string>
+    <string name="thor_hold_hide_to_quit">Hold X to quit game</string>
+    <string name="thor_hold_hide_to_quit_summary">A tap hides the controls. Hold the X on the bottom screen to quit the game on the PC.</string>
+    <string name="thor_quit_stream_action">Quit game</string>
+    <string name="thor_extended_keys">Show or hide function and navigation keys</string>
+    <string name="thor_toggle_keyboard">Show or hide keyboard</string>
+    <string name="thor_scroll_strip">Vertical scroll strip</string>
+    <string name="thor_selected_theme">Selected theme: %1$s</string>
+    <string name="thor_double_tap_right_click">Double-tap to right-click</string>
+    <string name="thor_double_tap_right_click_summary">Tap twice in the same spot with one finger. When enabled, single-tap clicks wait briefly for a second tap.</string>
+    <string name="thor_pointer_speed">Pointer speed</string>
+    <string name="thor_scroll_speed">Scroll speed</string>
+    <string name="thor_left_click">Left click</string>
+    <string name="thor_right_click">Right click</string>
+    <string name="thor_cas_preview">AMD CAS — live on/off comparison</string>
+</resources>

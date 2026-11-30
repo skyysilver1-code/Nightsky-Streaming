@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="thor_controls_title" translatable="false">Bottom-screen controls</string>
+    <string name="thor_controls_show" translatable="false">Bottom controls</string>
+    <string name="thor_controls_hide_for_menu" translatable="false">Hide bottom controls while stream menu is open</string>
+    <string name="thor_controls_hide" translatable="false">Hide bottom controls</string>
+    <string name="thor_controls_both" translatable="false">Both</string>
+    <string name="thor_controls_hold_drag" translatable="false">Hold finger, then move to drag</string>
+    <string name="thor_controls_pad_hint" translatable="false">One finger to move · Tap to click\nHold, then move to drag\nTwo fingers to scroll · Two-finger tap to right-click</string>
+    <string name="thor_controls_connected" translatable="false">● Connected · Bottom screen</string>
+    <string name="thor_controls_paused" translatable="false">Controls paused · Return to your stream</string>
+    <string name="thor_controls_help" translatable="false">Tap Shift, Ctrl or Alt before another key. Use the tabs to change layouts.</string>
+    <string name="thor_controls_display" translatable="false">Choose the controls screen</string>
+    <string name="thor_controls_unavailable" translatable="false">No second screen is available for controls.</string>
+    <string name="thor_controls_failed" translatable="false">The controls screen could not open. Reopen it from the stream menu.</string>
+</resources>

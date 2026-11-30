@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.limelight.ui.GlassSurface xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/custom_presets_button"
+    android:layout_width="wrap_content" android:layout_height="@dimen/glass_capsule"
+    android:layout_marginStart="8dp" android:focusable="true" android:clickable="true"
+    android:defaultFocusHighlightEnabled="false" android:contentDescription="@string/custom_presets_settings">
+    <TextView android:layout_width="wrap_content" android:layout_height="match_parent"
+        android:paddingStart="12dp" android:paddingEnd="12dp" android:gravity="center" android:maxLines="1"
+        android:text="@string/custom_presets" android:textColor="?attr/colorOnSurface"
+        android:textAppearance="@style/TextAppearance.Nightjar.Glass.Capsule" />
+</com.limelight.ui.GlassSurface>

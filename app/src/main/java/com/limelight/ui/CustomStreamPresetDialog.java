@@ -1,0 +1,125 @@
+package com.limelight.ui;
+
+import android.app.Activity;
+import android.text.InputFilter;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.Toast;
+
+import androidx.appcompat.app.AlertDialog;
+
+import com.limelight.LimeLog;
+import com.limelight.R;
+import com.limelight.preferences.CustomStreamPresets;
+
+import org.json.JSONException;
+
+import java.io.IOException;
+
+public final class CustomStreamPresetDialog {
+    private CustomStreamPresetDialog() {}
+
+    public static void show(Activity activity) {
+        String[] names = CustomStreamPresets.names(activity).toArray(new String[0]);
+        String[] rows = new String[names.length + 1];
+        rows[0] = activity.getString(R.string.custom_preset_save);
+        CustomStreamPresets.Selection selected = CustomStreamPresets.selection(activity);
+        for (int i = 0; i < names.length; i++) {
+            rows[i + 1] = selected != null && selected.name().equals(names[i])
+                    ? activity.getString(R.string.custom_preset_selected, selected.label(activity, false))
+                    : names[i];
+        }
+        NavigationDialogBuilder chooser = new NavigationDialogBuilder(activity);
+        chooser.setTitle(R.string.custom_presets);
+        chooser.setItems(rows, (dialog, which) -> {
+            if (which == 0) editName(activity, null);
+            else apply(activity, names[which - 1]);
+        });
+        if (names.length != 0) chooser.setNeutralButton(R.string.custom_preset_manage, (dialog, which) -> manage(activity, names));
+        chooser.setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private static void editName(Activity activity, String original) {
+        boolean renaming = original != null;
+        EditText input = new EditText(activity);
+        input.setSingleLine(true);
+        input.setHint(R.string.custom_preset_name);
+        input.setFilters(new InputFilter[] {new InputFilter.LengthFilter(40)});
+        if (renaming) {
+            input.setText(original);
+            input.selectAll();
+        }
+        FrameLayout body = new FrameLayout(activity);
+        int margin = Math.round(24 * activity.getResources().getDisplayMetrics().density);
+        body.setPadding(margin, 0, margin, 0);
+        body.addView(input);
+        AlertDialog dialog = new NavigationDialogBuilder(activity)
+                .setTitle(renaming ? R.string.custom_preset_rename : R.string.custom_preset_save).setView(body)
+                .setPositiveButton(renaming ? R.string.custom_preset_rename_action : R.string.custom_preset_save_action, null)
+                .setNegativeButton(android.R.string.cancel, null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
+            String name = input.getText().toString().trim();
+            if (name.isEmpty()) {
+                input.setError(activity.getString(R.string.custom_preset_name_required));
+            } else if (renaming) {
+                try {
+                    if (CustomStreamPresets.rename(activity, original, name)) {
+                        dialog.dismiss();
+                    } else {
+                        input.setError(activity.getString(R.string.custom_preset_name_taken));
+                    }
+                } catch (IOException e) {
+                    failed(activity, e);
+                }
+            } else if (CustomStreamPresets.names(activity).contains(name)) {
+                input.setError(activity.getString(R.string.custom_preset_name_taken));
+            } else if (save(activity, name)) {
+                dialog.dismiss();
+            }
+        }));
+        dialog.show();
+    }
+
+    private static void apply(Activity activity, String name) {
+        try {
+            CustomStreamPresets.load(activity, name);
+            Toast.makeText(activity, activity.getString(R.string.custom_preset_loaded, name), Toast.LENGTH_SHORT).show();
+            activity.recreate();
+        } catch (IOException | JSONException e) {
+            failed(activity, e);
+        }
+    }
+
+    private static boolean save(Activity activity, String name) {
+        try {
+            CustomStreamPresets.save(activity, name);
+            Toast.makeText(activity, activity.getString(R.string.custom_preset_saved, name), Toast.LENGTH_SHORT).show();
+            return true;
+        } catch (IOException | JSONException e) {
+            failed(activity, e);
+            return false;
+        }
+    }
+
+    private static void manage(Activity activity, String[] names) {
+        new NavigationDialogBuilder(activity).setTitle(R.string.custom_preset_manage)
+                .setItems(names, (dialog, which) -> {
+                    String name = names[which];
+                    String[] actions = {activity.getString(R.string.custom_preset_rename),
+                            activity.getString(R.string.custom_preset_replace), activity.getString(R.string.custom_preset_delete)};
+                    new NavigationDialogBuilder(activity).setTitle(name).setItems(actions, (menu, action) -> {
+                        if (action == 0) editName(activity, name);
+                        else if (action == 1) save(activity, name);
+                        else new NavigationDialogBuilder(activity).setTitle(R.string.custom_preset_delete)
+                                .setMessage(name).setNegativeButton(android.R.string.cancel, null)
+                                .setPositiveButton(R.string.custom_preset_delete,
+                                        (confirm, button) -> CustomStreamPresets.delete(activity, name)).show();
+                    }).setNegativeButton(android.R.string.cancel, null).show();
+                }).setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private static void failed(Activity activity, Exception e) {
+        LimeLog.warning("Custom preset operation failed: " + e.getClass().getSimpleName());
+        Toast.makeText(activity, R.string.custom_preset_failed, Toast.LENGTH_LONG).show();
+    }
+}

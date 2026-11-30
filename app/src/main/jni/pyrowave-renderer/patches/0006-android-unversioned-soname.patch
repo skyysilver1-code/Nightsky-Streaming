@@ -1,0 +1,20 @@
+Keep the shared-library filename compatible with Android APK loading.
+
+Android packages one unversioned .so and the renderer links against that name.
+CMake's normal Unix .so.1 soname would make the Android loader request a file
+that APK packaging does not include. Other platforms retain upstream versioning.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -153,4 +153,10 @@ if (${PROJECT_IS_TOP_LEVEL})
+             SOVERSION ${PYROWAVE_API_VERSION_MAJOR}
+             DLL_NAME_WITH_SOVERSION ON)
+ 
++    if (ANDROID)
++        set_target_properties(pyrowave-shared PROPERTIES
++                VERSION ""
++                SOVERSION "")
++    endif()
++
+     install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/pyrowave.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/pyrowave)
