@@ -15,14 +15,18 @@ on:
       build:
         description: Build number (no 2, 6 or 8, not 13)
         type: string
-        default: '145'
+        default: '150'
       run_tests:
         description: Also run the Rust tests and the Android unit tests (slower)
         type: boolean
         default: false
+      release:
+        description: Also publish the APK as a GitHub release (downloadable from the GitHub mobile app)
+        type: boolean
+        default: true
 
 permissions:
-  contents: read
+  contents: write  # only used to publish the release
 
 concurrency:
   group: nightsky-apk-${{ github.ref }}
@@ -134,3 +138,20 @@ jobs:
           path: out/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish as a release
+        if: inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          set -euo pipefail
+          tag="nightsky-build$BUILD"
+          notes="Nightsky Streaming Build $BUILD (arm64), built from ${GITHUB_SHA::7}."
+          if ls out/*-unsigned.apk >/dev/null 2>&1; then
+            notes="$notes Unsigned: sign it with Sign-Nightsky.ps1 before installing."
+          fi
+          # A rebuild of the same build number replaces that release.
+          gh release delete "$tag" --cleanup-tag --yes -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+          gh release create "$tag" out/*.apk -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Nightsky Streaming Build $BUILD" --notes "$notes"
