@@ -253,9 +253,16 @@ final class MediaCodecVsyncPacer {
         // hostPhaseLock is read once at the stream start: with the host not taking reports, the
         // rest, and the bridge's locks, would only run to be turned down
         if (r.stopping || !r.outputVsyncAvailable || !r.hostPhaseLock) return;
-        if (r.upscaler != null) {
-            r.telemetry.phaseLockOff = "upscaling";
-            return;
+        GlesUpscaler upscaler = r.upscaler;
+        if (upscaler != null) {
+            // Nightsky: CAS and Luma sharpen at the picture's size and keep the host's phase lock; their frame is ready
+            // when the presenter's draw is, not when the decoder returns it. Upscalers still turn it off.
+            if (!upscaler.tracksSharpeningHandoff()) {
+                r.telemetry.phaseLockOff = "upscaling";
+                return;
+            }
+            UpscalingPolicy policy = r.upscalingPolicy;
+            if (policy != null && policy.getReason() == UpscalingPolicy.Reason.NONE) readyNs += upscaler.phaseLeadNs();
         }
         // The scheduler gives each frame the first vsync its plan allows. With the cluster right at
         // the latch, ordinary jitter flips frames between two refreshes, so the host keeps it a

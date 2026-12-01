@@ -22,38 +22,41 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 */
 precision highp float;
-uniform highp samplerExternalOES source;
+// Nightsky: coordinates stay highp; colours are mediump (FP16 on mobile GPUs, twice the ALU rate), ample for an
+// 8-bit picture.
+uniform mediump samplerExternalOES source;
 uniform mat4 textureTransform;
 uniform vec2 sourceTexel;
-uniform float strength;
+uniform mediump float strength;
 in vec2 uv;
 out vec4 color;
-// AMD FidelityFX CAS sharpen-only FP32 adaptation. See NOTICE-CAS.txt.
-// The CAS weights and transfer functions match the PyroWave shader.
-vec3 casLinear(vec3 c) {
-    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92,
-               lessThanEqual(c, vec3(0.04045)));
+// AMD FidelityFX CAS sharpen-only adaptation. See NOTICE-CAS.txt.
+// The CAS weights match the PyroWave shader. The transfer is gamma 2.0 (c * c and sqrt), a common CAS shortcut, in
+// place of the sRGB curve: it saves the 18 pow() calls a pixel the exact curve costs, for a near-identical result.
+mediump vec3 casLinear(mediump vec3 c) {
+    return c * c;
 }
-vec3 casEncoded(vec3 c) {
-    return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92,
-               lessThanEqual(c, vec3(0.0031308)));
+mediump vec3 casEncoded(mediump vec3 c) {
+    return sqrt(c);
 }
-vec3 casSharpen(vec3 center, vec3 north, vec3 west, vec3 east, vec3 south, float amount) {
-    float t = clamp(amount, 0.0, 1.0);
+mediump vec3 casSharpen(mediump vec3 center, mediump vec3 north, mediump vec3 west, mediump vec3 east,
+                        mediump vec3 south, mediump float amount) {
+    mediump float t = clamp(amount, 0.0, 1.0);
     if (t == 0.0) return center;
-    vec3 e = casLinear(center), b = casLinear(north), d = casLinear(west);
-    vec3 f = casLinear(east), h = casLinear(south);
-    vec3 mn = min(min(min(d, e), f), min(b, h));
-    vec3 mx = max(max(max(d, e), f), max(b, h));
-    vec3 amp = sqrt(clamp(min(mn, vec3(1.0) - mx) / max(mx, vec3(1.0e-6)), 0.0, 1.0));
-    float peak = -1.0 / mix(8.0, 5.0, t); // AMD CasSetup sharpness mapping.
-    vec3 weight = amp * peak;
-    vec3 filtered = clamp((b * weight + d * weight + f * weight + h * weight + e) /
-                          (vec3(1.0) + 4.0 * weight), 0.0, 1.0);
+    mediump vec3 e = casLinear(center), b = casLinear(north), d = casLinear(west);
+    mediump vec3 f = casLinear(east), h = casLinear(south);
+    mediump vec3 mn = min(min(min(d, e), f), min(b, h));
+    mediump vec3 mx = max(max(max(d, e), f), max(b, h));
+    // 1.0e-3 rather than a smaller floor: FP16 flushes values under about 6.1e-5 to zero.
+    mediump vec3 amp = sqrt(clamp(min(mn, vec3(1.0) - mx) / max(mx, vec3(1.0e-3)), 0.0, 1.0));
+    mediump float peak = -1.0 / mix(8.0, 5.0, t); // AMD CasSetup sharpness mapping.
+    mediump vec3 weight = amp * peak;
+    mediump vec3 filtered = clamp((b * weight + d * weight + f * weight + h * weight + e) /
+                                  (vec3(1.0) + 4.0 * weight), 0.0, 1.0);
     return clamp(mix(center, casEncoded(filtered), 1.5 * t), 0.0, 1.0); // 50% stronger contribution.
 }
 
-vec3 loadColor(vec2 p) {
+mediump vec3 loadColor(vec2 p) {
     return clamp(texture(source, p).rgb, 0.0, 1.0);
 }
 
@@ -62,7 +65,7 @@ void main() {
     vec2 hi = vec2(1.0) - lo;
     vec2 center = clamp(uv, lo, hi);
     vec2 tc = (textureTransform * vec4(center, 0.0, 1.0)).xy;
-    vec3 rgb = loadColor(tc);
+    mediump vec3 rgb = loadColor(tc);
     if (strength > 0.0) {
         // Clamp each tap in picture space, then offset along the transformed texture axes.
         // This preserves edge sampling, crop, rotation and flip without four more transforms.

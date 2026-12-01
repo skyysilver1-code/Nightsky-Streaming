@@ -84,6 +84,22 @@ public class MediaCodecPhaseReportTest {
             ReflectionHelpers.setField(renderer, "upscaler", unconstructed(GlesUpscaler.class));
             report(renderer, VSYNC_NS + 5_000_000L);
             assertTrue("an upscaled frame is not display-ready", SlackBridge.slacks.isEmpty());
+            // Nightsky: CAS keeps the phase lock, its frame ready once the presenter's draw is (1.5 ms here).
+            GlesUpscaler cas = unconstructed(GlesUpscaler.class);
+            ReflectionHelpers.setField(cas, "mode", UpscalingPolicy.Mode.SHARPEN);
+            ReflectionHelpers.setField(cas, "phaseLeadNs", 1_500_000L);
+            UpscalingPolicy casPolicy = unconstructed(UpscalingPolicy.class);
+            ReflectionHelpers.setField(casPolicy, "reason", UpscalingPolicy.Reason.NONE);
+            UpscalingPolicy previousPolicy = ReflectionHelpers.getField(renderer, "upscalingPolicy");
+            ReflectionHelpers.setField(renderer, "upscaler", cas);
+            ReflectionHelpers.setField(renderer, "upscalingPolicy", casPolicy);
+            report(renderer, VSYNC_NS + 5_000_000L);
+            assertEquals("CAS reports its slack less the presenter's lead",
+                    Collections.singletonList(3_000_000L - 1_500_000L - MediaCodecDecoderRenderer.SCHEDULED_LATCH_ROOM_NS),
+                    SlackBridge.slacks);
+            SlackBridge.slacks.clear();
+            SlackBridge.intervals.clear();
+            ReflectionHelpers.setField(renderer, "upscalingPolicy", previousPolicy);
             ReflectionHelpers.setField(renderer, "upscaler", null);
 
             ReflectionHelpers.setField(renderer, "outputVsyncAvailable", false);

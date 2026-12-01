@@ -29,7 +29,7 @@ import java.nio.ByteOrder;
 import java.util.concurrent.CountDownLatch;
 
 final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailableListener {
-    private final HandlerThread thread = new HandlerThread("Video - Upscaling", Process.THREAD_PRIORITY_DISPLAY);
+    private final HandlerThread thread = new HandlerThread("Video - Upscaling", Process.THREAD_PRIORITY_URGENT_DISPLAY);
     private final Handler handler;
     private final UpscalingPolicy policy;
     private final UpscalingPolicy.Mode mode;
@@ -192,7 +192,7 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
 
     /** Nightsky: CAS and Luma hand each frame over through this presenter and count its handoff. */
     boolean tracksSharpeningHandoff() {
-        return mode.isSharpening();
+        return mode != null && mode.isSharpening();
     }
 
     long releaseSharpenedFrame(long targetNs, long ptsUs, FrameLatencyStats stats) {
@@ -206,6 +206,27 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
     }
 
     void setCasStrength(float value) { casStrength = Math.max(0f, Math.min(1f, value)); }
+
+    // Nightsky: how long CAS and Luma take from the decoder's release to the present being queued, over the last
+    // frames, so the host's phase lock can count a sharpened frame ready when it is (MediaCodecVsyncPacer).
+    static final long PHASE_LEAD_MIN_NS = 2_000_000L, PHASE_LEAD_MAX_NS = 8_000_000L, PHASE_LEAD_MARGIN_NS = 1_000_000L;
+    private final long[] leadSamplesNs = new long[8];
+    private int leadSampleIndex;
+    private volatile long phaseLeadNs = PHASE_LEAD_MIN_NS;
+
+    /** The time to add to a sharpened frame's decode to have it ready on screen: never under 2 ms or over 8 ms. */
+    long phaseLeadNs() {
+        return phaseLeadNs;
+    }
+
+    /** The lead from the slowest of the last samples (release to queued present, ns) plus a margin. */
+    static long phaseLead(long[] samplesNs, long gpuNs) {
+        long slowest = 0;
+        for (long sample : samplesNs) slowest = Math.max(slowest, sample);
+        if (slowest == 0) return PHASE_LEAD_MIN_NS;
+        long lead = slowest + Math.max(0, gpuNs) + PHASE_LEAD_MARGIN_NS;
+        return Math.max(PHASE_LEAD_MIN_NS, Math.min(PHASE_LEAD_MAX_NS, lead));
+    }
 
     /** Whether this presenter draws Frame Warp. */
     boolean drawsFrameWarp() {
@@ -698,6 +719,12 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         if (stats != null && tracksSharpeningHandoff() && frame[3] == ptsUs && ptsUs >= 0) {
             stats.onPresenterHandedOff(ptsUs, System.nanoTime(), presentNs);
             frame[3] = -1;
+        }
+        if (tracksSharpeningHandoff() && frame[0] > 0) {
+            long queuedNs = System.nanoTime();
+            leadSamplesNs[leadSampleIndex] = Math.max(0, queuedNs - frame[0]);
+            leadSampleIndex = (leadSampleIndex + 1) % leadSamplesNs.length;
+            phaseLeadNs = phaseLead(leadSamplesNs, (long) (policy.getAddedMs() * 1_000_000f));
         }
         // Pipeline fence retirement 1 frame deep; fallback timer retires static frames before STALL_LIMIT_NS.
         handler.postDelayed(pollCompletion, IDLE_FENCE_POLL_MS);
