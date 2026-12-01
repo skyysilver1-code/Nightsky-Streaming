@@ -151,7 +151,10 @@ public class GameStreamMenuTest {
     public void finishingASliderDialogReturnsToTheStreamMenu() {
         Game game = streamingGame("rubylight-serverinfo.xml");
         StreamMenu menu = open(game);
-        menu.row(StreamMenu.Item.BITRATE).performClick();
+        // In the Control Center the bitrate row sits on a tab; reveal goes there. A host with rate changes shows
+        // Bitrate & FPS in its place, which returns to the menu the same way.
+        StreamMenu.Item rate = menu.reveal(StreamMenu.Item.BITRATE) != null ? StreamMenu.Item.BITRATE : StreamMenu.Item.RATE_CHANGE;
+        menu.reveal(rate).performClick();
         runMenuAction(game);
         assertTrue(game.streamMenu instanceof androidx.appcompat.app.AlertDialog);
         game.streamMenu.dismiss();
@@ -162,7 +165,7 @@ public class GameStreamMenuTest {
         assertNotSame(menu, reopened);
         assertSame(reopened.sheet(), game.streamMenu);
         assertEquals(menu.page(), reopened.page());
-        assertNotNull(reopened.row(StreamMenu.Item.BITRATE));
+        assertNotNull(reopened.reveal(rate));
         reopened.sheet().dismiss();
         runMenuAction(game);
         assertNull(game.streamMenu);

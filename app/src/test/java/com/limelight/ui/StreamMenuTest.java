@@ -47,7 +47,8 @@ public class StreamMenuTest {
                 options("rubylight-serverinfo.xml", NvApp.Role.STREAM)));
         assertEquals(Arrays.asList(StreamMenu.Section.QUICK, StreamMenu.Section.SESSION, StreamMenu.Section.INPUT,
                 StreamMenu.Section.DISPLAY, StreamMenu.Section.QUALITY, StreamMenu.Section.HOST), new ArrayList<>(menu.keySet()));
-        assertEquals(Arrays.asList(KEYBOARD, PC_KEYBOARD, OVERLAY), menu.get(StreamMenu.Section.QUICK));
+        // Nightsky: the floating keyboard and sharpening sit in Quick.
+        assertEquals(Arrays.asList(KEYBOARD, PC_KEYBOARD, FLOATING_KEYBOARD, CAS, OVERLAY), menu.get(StreamMenu.Section.QUICK));
         assertEquals(Arrays.asList(TOUCH_MODE, ONSCREEN_CONTROLS, KEYBOARD_KEYS, CONTROLLER_SETTINGS), menu.get(StreamMenu.Section.INPUT));
         assertEquals(Arrays.asList(ZOOM, OVERLAY_PAGE), menu.get(StreamMenu.Section.DISPLAY));
         // Resolution and frame rate (automatic quality) are Quality, not "Bitrate".
@@ -459,6 +460,7 @@ public class StreamMenuTest {
             options.controllerMouseAvailable = options.menuButtonAvailable = true;
             options.scalingAvailable = options.zoomEnabled = options.pictureInPicture = options.externalDisplays = true;
             options.picturePositionAvailable = options.flipAvailable = true;
+            options.thorControlsAvailable = options.customPresetsAvailable = true;
             reachable.addAll(items(StreamMenu.mainPage(options)));
             reachable.addAll(items(StreamMenu.overlayPage(options)));
             options.rateChange = true;
@@ -467,6 +469,8 @@ public class StreamMenuTest {
         // The menu adds the Shortcuts card, Return to stream, and the Quick host-update banner itself
         // (see the grid test and HostUpdateUxTest), and asks before Disconnect run from a controller button.
         reachable.addAll(EnumSet.of(SHORTCUTS, CLOSE, StreamMenu.Item.CONFIRM_DISCONNECT, StreamMenu.Item.UPDATE_HOST));
+        // Nightsky: Controller mouse settings and Customize buttons are Android rows the menu adds itself.
+        reachable.addAll(EnumSet.of(CONTROLLER_MOUSE_SETTINGS, MENU_BUTTONS));
         assertEquals(EnumSet.allOf(StreamMenu.Item.class), reachable);
     }
 

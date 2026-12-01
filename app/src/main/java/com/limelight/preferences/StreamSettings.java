@@ -127,8 +127,10 @@ public class StreamSettings extends NightjarActivity {
     /** {@link #RAIL_MORE_KEY}'s name in {@link #moreOpen}; no section has it. */
     static final String RAIL = "rail";
     /** The overview's rows behind {@link #RAIL_MORE_KEY}, in their order: the presets, Profiles and the sections of detail. */
+    /** Nightsky: the user's own stream presets, folded with the built-in presets. */
+    static final String CUSTOM_PRESETS_KEY = "nightsky_custom_presets";
     static final List<String> RAIL_FOLDED = Arrays.asList(
-            "stream_presets", "stream_profiles", "video", "display", "streaming", "advanced", "debug");
+            "stream_presets", CUSTOM_PRESETS_KEY, "stream_profiles", "video", "display", "streaming", "advanced", "debug");
     /** The sections in the overview's order, which the phone's chips follow: the ones that always show, then the folded ones. */
     static final List<String> RAIL_SECTIONS = Arrays.asList(
             "simple", "controller", "input", "audio", "app", "video", "display", "streaming", "advanced", "debug");

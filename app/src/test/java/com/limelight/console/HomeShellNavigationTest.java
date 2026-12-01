@@ -451,7 +451,7 @@ public class HomeShellNavigationTest extends HomeShellCase {
         }
     }
 
-    /** Right along the top of a TV: tabs, PC, View, search, then a wall. The remote has no other way up there. */
+    /** Right along the top of a TV: tabs, PC, Presets, Search for PCs, View, search, then a wall. The remote has no other way up there. */
     @Test
     @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
     public void onATelevisionRightWalksTheWholeTopRow() {
@@ -463,7 +463,7 @@ public class HomeShellNavigationTest extends HomeShellCase {
             home.findViewById(R.id.home_pc).setVisibility(View.VISIBLE);
             layOut(home);
             View at = home.findViewById(R.id.shell_settings);
-            for (int id : new int[] {R.id.home_pc, R.id.console_view, R.id.home_search}) {
+            for (int id : new int[] {R.id.home_pc, R.id.custom_presets_button, R.id.find_network_pcs, R.id.console_view, R.id.home_search}) {
                 View next = at.focusSearch(View.FOCUS_RIGHT);
                 assertEquals(home.findViewById(id), next);
                 at = next;

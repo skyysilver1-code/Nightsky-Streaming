@@ -91,16 +91,11 @@ public abstract class SettingsRootFragment extends PreferenceFragment {
         super.onCreate(savedInstanceState);
         // One order on every screen: a TV opens on Controls in its place, not with Controls moved to the rail's top.
         addPreferencesFromResource(R.xml.preferences_root);
-        // Nightsky: the user's stream presets, from Settings too.
-        Preference custom = new Preference(getActivity());
-        custom.setKey("nightsky_custom_presets");
-        custom.setTitle(R.string.custom_presets_settings);
-        custom.setSummary(R.string.custom_presets_summary);
-        custom.setOnPreferenceClickListener(preference -> {
+        // Nightsky: the user's stream presets, from Settings too, beside the built-in presets.
+        findPreference(StreamSettings.CUSTOM_PRESETS_KEY).setOnPreferenceClickListener(preference -> {
             com.limelight.ui.CustomStreamPresetDialog.show(getActivity());
             return true;
         });
-        getPreferenceScreen().addPreference(custom);
         StreamSettingsChrome.stylePreferences(getPreferenceScreen(), getActivity());
         for (int i = 0; i < getPreferenceScreen().getPreferenceCount(); i++) {
             Preference row = getPreferenceScreen().getPreference(i);

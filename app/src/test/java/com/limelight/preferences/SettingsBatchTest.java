@@ -473,9 +473,10 @@ public class SettingsBatchTest {
             for (CharSequence name : mode.getEntries()) names.add(name.toString());
             java.util.List<String> values = new java.util.ArrayList<>();
             for (CharSequence value : mode.getEntryValues()) values.add(value.toString());
+            // Nightsky: two native-resolution sharpeners, AMD CAS and LumaSharpen.
             assertEquals(java.util.Arrays.asList("Off", "Smooth", "Sharp (FSR)", "Sharp, Snapdragon (SGSR)",
-                    "Sharpen only (native resolution)"), names);
-            assertEquals(java.util.Arrays.asList("off", "bilinear", "fsr1", "sgsr1", "sharpen"), values);
+                    "AMD CAS (native resolution)", "LumaSharpen (native resolution)"), names);
+            assertEquals(java.util.Arrays.asList("off", "bilinear", "fsr1", "sgsr1", "sharpen", "lumasharpen"), values);
         }
     }
 

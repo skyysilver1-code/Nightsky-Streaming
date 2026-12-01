@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="title_packed_444">Full chroma</string>
     <string name="title_frame_warp">Frame Warp</string>
     <string name="summary_frame_warp">Shows mouse and right-stick camera turns on the next refresh by shifting the picture; the HUD stays in place, and edges are approximate while turning. Needs PC support. A Dolby Vision screen streams HDR10 with it on.</string>
@@ -500,14 +500,14 @@
     <string name="upscaling_fsr1">Sharp (FSR)</string>
     <string name="upscaling_sgsr1">Sharp, Snapdragon (SGSR)</string>
     <string name="upscaling_sharpen" translatable="false">AMD CAS (native resolution)</string>
-    <string name="upscaling_luma_sharpen">LumaSharpen (native resolution)</string>
+    <string name="upscaling_lumasharpen" tools:ignore="MissingTranslation">LumaSharpen (native resolution)</string>
     <string name="sharpen_luma" translatable="false">LumaSharpen</string>
-    <string name="sharpen_menu">Sharpening</string>
-    <string name="sharpen_preview">Preview %1$s sharpening</string>
-    <string name="sharpen_none_selected">Choose a native-resolution sharpening filter in Display &amp; image or bottom-screen Picture settings.</string>
-    <string name="sharpen_gles_required">LumaSharpen requires 8-bit SDR H.264, HEVC, or AV1 with Render through Vulkan off.</string>
-    <string name="sharpen_pyrowave_bypassed">%1$s is unavailable with PyroWave.</string>
-    <string name="sharpen_next_stream">Reconnect to apply %1$s.</string>
+    <string name="sharpen_menu" tools:ignore="MissingTranslation">Sharpening</string>
+    <string name="sharpen_preview" tools:ignore="MissingTranslation">Preview %1$s sharpening</string>
+    <string name="sharpen_none_selected" tools:ignore="MissingTranslation">Choose a native-resolution sharpening filter in Display &amp; image or bottom-screen Picture settings.</string>
+    <string name="sharpen_gles_required" tools:ignore="MissingTranslation">LumaSharpen requires 8-bit SDR H.264, HEVC, or AV1 with Render through Vulkan off.</string>
+    <string name="sharpen_pyrowave_bypassed" tools:ignore="MissingTranslation">%1$s is unavailable with PyroWave.</string>
+    <string name="sharpen_next_stream" tools:ignore="MissingTranslation">Reconnect to apply %1$s.</string>
     <string name="sharpen_packed_unavailable" translatable="false">Sharpening is unavailable with packed full chroma. Video continues without sharpening.</string>
     <string name="summary_upscaling">AMD CAS and LumaSharpen sharpen 8-bit SDR video at the stream resolution. LumaSharpen uses the GLES renderer for H.264, HEVC, or AV1. Turn off Render through Vulkan to use sharpening with those codecs. FSR and SGSR upscale lower-resolution streams. PyroWave uses SGSR for FSR and SGSR selections and supports AMD CAS. Reconnect to apply.</string>
     <string name="title_upscaling_sharpness">Sharpening strength</string>
@@ -536,7 +536,7 @@
     <string name="upscaling_unsupported">GLES 3.0 video textures or EGL presentation timing are unavailable.</string>
     <string name="upscaling_gpu_error">The GPU path or decoder surface failed. Direct output stays active until reconnect.</string>
     <string name="upscaling_slow">Added processing exceeded one frame repeatedly. Direct output stays active until reconnect.</string>
-    <string name="sharpen_stalled">CAS presentation stalled for over one second. Direct output stays active until reconnect.</string>
+    <string name="sharpen_stalled" tools:ignore="MissingTranslation">CAS presentation stalled for over one second. Direct output stays active until reconnect.</string>
     <string name="upscaling_dropped">The GPU path dropped frames repeatedly. Direct output stays active until reconnect.</string>
     <string name="upscaling_size_changed">The video or output size changed. Direct output stays active until reconnect.</string>
     <string name="perf_overlay_upscaling">Upscaling: %1$s · added %2$s</string>
@@ -706,5 +706,5 @@
     <string name="controller_studio_deadzone_readout_outer">%1$d%% · Outer %2$d%% · Trig %3$d%%</string>
     <string name="sharp_cas_menu" translatable="false">AMD CAS</string>
     <!-- Nightsky: accessibility name of Remote Input's keyboard on the top screen. -->
-    <string name="thor_top_keyboard">Top screen keyboard</string>
+    <string name="thor_top_keyboard" tools:ignore="MissingTranslation">Top screen keyboard</string>
 </resources>

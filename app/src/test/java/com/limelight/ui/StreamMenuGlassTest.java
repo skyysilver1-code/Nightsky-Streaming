@@ -197,11 +197,13 @@ public class StreamMenuGlassTest {
                         rows++;
                         assertTrue("a finger's reach", row.getMinimumHeight() >= 48 * activity.getResources().getDisplayMetrics().density);
                         if ("rate_change".equals(cards.get(at).id)) {
-                            assertEquals("120 FPS", row.value());
-                            assertTrue(row.getContentDescription().toString().endsWith(", 120 FPS"));
+                            // Nightsky: Bitrate & FPS shows both.
+                            String rate = activity.getString(R.string.stream_rate_settings_summary, BitrateSlider.text(activity, 40000), 120);
+                            assertEquals(rate, row.value());
+                            assertTrue(row.getContentDescription().toString().endsWith(", " + rate));
                         }
                         if ("bitrate".equals(cards.get(at).id)) {
-                            String bitrate = BitrateSlider.text(activity, 80000);
+                            String bitrate = BitrateSlider.text(activity, 40000);
                             assertEquals(bitrate, row.value());
                             assertTrue(row.getContentDescription().toString().endsWith(", " + bitrate));
                         }

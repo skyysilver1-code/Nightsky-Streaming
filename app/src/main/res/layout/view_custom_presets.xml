@@ -2,6 +2,7 @@
 <com.limelight.ui.GlassSurface xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/custom_presets_button"
     android:layout_width="wrap_content" android:layout_height="@dimen/glass_capsule"
+    android:minWidth="@dimen/glass_capsule" android:minHeight="@dimen/glass_capsule"
     android:layout_marginStart="8dp" android:focusable="true" android:clickable="true"
     android:defaultFocusHighlightEnabled="false" android:contentDescription="@string/custom_presets_settings">
     <TextView android:layout_width="wrap_content" android:layout_height="match_parent"

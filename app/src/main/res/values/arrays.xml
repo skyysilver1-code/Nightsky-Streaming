@@ -201,7 +201,7 @@
         <item>@string/upscaling_fsr1</item>
         <item>@string/upscaling_sgsr1</item>
         <item>@string/upscaling_sharpen</item>
-        <item>@string/upscaling_luma_sharpen</item>
+        <item>@string/upscaling_lumasharpen</item>
     </string-array>
     <string-array name="upscaling_values" translatable="false">
         <item>off</item>

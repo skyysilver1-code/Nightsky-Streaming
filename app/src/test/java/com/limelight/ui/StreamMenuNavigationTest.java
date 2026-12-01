@@ -94,7 +94,9 @@ public class StreamMenuNavigationTest {
             state.rateChange = true;
             menu = new StreamMenu(activity, () -> state, item -> { }, null, null);
             menu.show();
-            assertEquals("60 FPS", ((MenuRow) menu.reveal(RATE_CHANGE)).value().toString());
+            // Nightsky: Bitrate & FPS shows both.
+            assertEquals(activity.getString(R.string.stream_rate_settings_summary, BitrateSlider.text(activity, 80000), 60),
+                    ((MenuRow) menu.reveal(RATE_CHANGE)).value().toString());
             menu.sheet().dismiss();
         }
     }

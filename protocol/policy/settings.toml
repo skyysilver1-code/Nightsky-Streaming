@@ -3122,7 +3122,7 @@ advice = "Home by default. Home opens the games to continue, your library across
 
 [[android_setting]]
 key = "import_build070_settings"
-category = "category_app_main"
+category = "category_ui_settings"
 tier = "more"
 kind = "action"
 scope = "global"

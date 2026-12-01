@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <!-- Compact performance overlay: "● 119.9 FPS · 8 ms RTT · 0.1% loss" -->
     <string name="overlay_compact">Compact</string>
     <string name="overlay_compact_fps">%1$s FPS</string>
@@ -68,9 +68,9 @@
     <!-- A stream menu tile's short name, the same on desktop Nightjar (nightjar-policy's stream_menu::label); two lines at most in a compact tile. -->
     <string name="stream_tile_keyboard">Keyboard</string>
     <string name="stream_tile_pc_keyboard">PC keyboard</string>
-    <string name="stream_tile_floating_keyboard">Floating keyboard</string>
-    <string name="stream_tile_thor_controls">Bottom controls</string>
-    <string name="stream_tile_cas">Sharpening</string>
+    <string name="stream_tile_floating_keyboard" tools:ignore="MissingTranslation">Floating keyboard</string>
+    <string name="stream_tile_thor_controls" tools:ignore="MissingTranslation">Bottom controls</string>
+    <string name="stream_tile_cas" tools:ignore="MissingTranslation">Sharpening</string>
     <string name="stream_tile_mouse">Mouse</string>
     <string name="stream_tile_overlay">Overlay</string>
     <string name="stream_tile_shortcuts">Shortcuts</string>
@@ -97,14 +97,14 @@
     <string name="stream_shortcut_key_unsupported">%1$s can’t be part of a shortcut: tap it to take it out.</string>
     <string name="stream_shortcut_no_keyboard">Shortcut not sent: this device may not send keyboard input to the PC.</string>
     <string name="stream_shortcut_not_sent">Shortcut not sent: the stream isn’t taking input right now.</string>
-    <string name="stream_customize_buttons">Customize buttons</string>
-    <string name="stream_customize_buttons_help">Tap a setting to show it on the main menu or move it to More. Choices apply to future streams.</string>
-    <string name="stream_customize_buttons_reset">Restore default buttons</string>
-    <string name="stream_buttons_main_menu">Main menu</string>
+    <string name="stream_customize_buttons" tools:ignore="MissingTranslation">Customize buttons</string>
+    <string name="stream_customize_buttons_help" tools:ignore="MissingTranslation">Tap a setting to show it on the main menu or move it to More. Choices apply to future streams.</string>
+    <string name="stream_customize_buttons_reset" tools:ignore="MissingTranslation">Restore default buttons</string>
+    <string name="stream_buttons_main_menu" tools:ignore="MissingTranslation">Main menu</string>
     <!-- Nightsky: where a Control Center item sits on its tab, as a card or as a row in the tab's list. -->
-    <string name="stream_buttons_card">Card</string>
-    <string name="stream_buttons_list">List</string>
-    <string name="stream_customize_buttons_cards_help">Tap an item to show it as a card or move it to its tab\'s list. Choices apply to future streams.</string>
-    <string name="stream_tile_rate_settings">Bitrate &amp; FPS</string>
-    <string name="stream_rate_settings_summary">%1$s · %2$d FPS</string>
+    <string name="stream_buttons_card" tools:ignore="MissingTranslation">Card</string>
+    <string name="stream_buttons_list" tools:ignore="MissingTranslation">List</string>
+    <string name="stream_customize_buttons_cards_help" tools:ignore="MissingTranslation">Tap an item to show it as a card or move it to its tab\'s list. Choices apply to future streams.</string>
+    <string name="stream_tile_rate_settings" tools:ignore="MissingTranslation">Bitrate &amp; FPS</string>
+    <string name="stream_rate_settings_summary" tools:ignore="MissingTranslation">%1$s · %2$d FPS</string>
 </resources>

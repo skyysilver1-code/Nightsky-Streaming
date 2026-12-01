@@ -55,6 +55,8 @@ public class HostUpdateNoticeTest {
 
     @Test
     public void withoutTheHostsAnswerASelfUpdatingBuildUsesTheGitHubRelease() {
+        // Nightsky builds turn off the GitHub updater (githubUpdates=false).
+        org.junit.Assume.assumeTrue(com.limelight.BuildConfig.GITHUB_UPDATES);
         assertEquals("3.11.8", HostUpdateChecker.availableVersion(context, PC, host("3.10.0")));
     }
 

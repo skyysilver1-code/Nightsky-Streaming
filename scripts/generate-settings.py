@@ -403,6 +403,8 @@ def generate_settings_md_body(cat, root=ROOT):
         if not node.tag.endswith("PresetPreference")
         and node is not profiles
         and node.get(ANDROID + "key") != "more_sections"
+        # Nightsky: the user's own presets row opens a dialog; it is not a section.
+        and node.get(ANDROID + "key") != "nightsky_custom_presets"
     }
     settings_java = (java / "preferences/StreamSettings.java").read_text(encoding="utf-8")
     sections = {}

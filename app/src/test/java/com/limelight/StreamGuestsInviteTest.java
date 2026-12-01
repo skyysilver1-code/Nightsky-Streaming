@@ -21,7 +21,7 @@ public class StreamGuestsInviteTest {
         Context context = RuntimeEnvironment.getApplication();
         String link = "rubylight://invite#v=1&k=" + "01".repeat(32);
         String message = StreamGuests.inviteMessage(context, link);
-        assertTrue(message, message.startsWith("Join my game with Nightjar"));
+        assertTrue(message, message.startsWith("Join my game with Nightsky"));
         assertTrue(message, message.endsWith("\n" + link));
     }
 

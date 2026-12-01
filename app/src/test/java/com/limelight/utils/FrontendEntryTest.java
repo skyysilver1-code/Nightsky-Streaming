@@ -270,7 +270,7 @@ public class FrontendEntryTest {
         assertTrue(systems.contains("<name>butterpollo</name>"));
         assertTrue(systems.contains("<fullname>Nightjar &amp; Co</fullname>"));
         assertTrue(systems.contains("%EMULATOR_BUTTERPOLLO%"));
-        assertTrue(systems.contains("<command label=\"Nightjar\">"));
+        assertTrue(systems.contains("<command label=\"" + com.limelight.BuildConfig.BRAND_NAME + "\">"));
         assertTrue(systems.contains("%DATA%=%ROMPROVIDER%"));
         assertTrue(systems.trim().endsWith("</systemList>"));
 

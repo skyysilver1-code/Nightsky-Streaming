@@ -59,6 +59,8 @@ public class UpdateNoticesTest {
     }
 
     @Test public void hostNoticeUsesEachPcsInstalledVersionAndOnlyIdentifiedRubylightHosts() {
+        // Nightsky builds turn off the GitHub updater (githubUpdates=false).
+        org.junit.Assume.assumeTrue(com.limelight.BuildConfig.GITHUB_UPDATES);
         Context context = RuntimeEnvironment.getApplication();
         context.getSharedPreferences("host_update_state", Context.MODE_PRIVATE).edit()
                 .putString("latest_version", "2.5.11").apply();
@@ -70,6 +72,8 @@ public class UpdateNoticesTest {
     }
 
     @Test public void directLaunchShowsBothCachedUpdatesWithoutAnotherNetworkCheck() throws Exception {
+        // Nightsky builds turn off the GitHub updater (githubUpdates=false).
+        org.junit.Assume.assumeTrue(com.limelight.BuildConfig.GITHUB_UPDATES);
         try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
             long now = System.currentTimeMillis();
             new UpdatePrefs(activity.get()).recordRelease(release("99.0.0", false), now);

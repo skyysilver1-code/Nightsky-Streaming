@@ -71,6 +71,8 @@ public class UiNavigationTest {
     @Test
     @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
     public void computerUpdateNoticeDoesNotOverlapTheNextGridRow() {
+        // Nightsky builds turn off the GitHub updater (githubUpdates=false), so no card carries a host update.
+        org.junit.Assume.assumeTrue(com.limelight.BuildConfig.GITHUB_UPDATES);
         ActivityController<Screen> controller = Robolectric.buildActivity(Screen.class).setup().visible();
         try {
             Screen screen = controller.get();
@@ -525,8 +527,8 @@ public class UiNavigationTest {
             layout(screen);
             grid.requestFocus();
             grid.setSelection(0);
-            // On a phone the + is above the list and the tabs below it.
-            assertSame(screen.findViewById(R.id.manuallyAddPc), grid.focusSearch(View.FOCUS_UP));
+            // On a phone the top row is above the list and the tabs below it; Nightsky's Up goes to Presets.
+            assertSame(screen.findViewById(R.id.custom_presets_button), grid.focusSearch(View.FOCUS_UP));
             View down = grid.focusSearch(View.FOCUS_DOWN);
             assertNotNull("DOWN from the PC list found nothing", down);
             assertSame(screen.findViewById(R.id.shell_bar_items), down.getParent());

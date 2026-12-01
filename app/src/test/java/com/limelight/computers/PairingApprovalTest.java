@@ -572,7 +572,7 @@ public class PairingApprovalTest {
             AlertDialog shown = (AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
             TextView message = shown.findViewById(android.R.id.message);
             assertTrue(message.getText().toString(), message.getText().toString().contains("PC"));
-            assertTrue(message.getText().toString(), message.getText().toString().contains("Nightjar"));
+            assertTrue(message.getText().toString(), message.getText().toString().contains("Nightsky"));
             shown.dismiss();
         }
     }

@@ -924,10 +924,6 @@
 
     <!-- App -->
     <PreferenceCategory android:key="category_app_main">
-        <Preference android:key="import_build070_settings"
-            android:title="@string/nightsky_import_build070"
-            android:summary="@string/nightsky_import_build070_summary"
-            android:persistent="false" />
         <!-- System, Dark or OLED black, stored under theme (ThemeChoice). -->
         <Preference android:key="theme"
             android:title="@string/title_theme" android:persistent="false" />
@@ -953,6 +949,11 @@
         <Preference android:key="more_app" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_ui_settings">
+        <!-- Nightsky: behind App's More row; a one-time import from Nightsky Build 070 and earlier. -->
+        <Preference android:key="import_build070_settings"
+            android:title="@string/nightsky_import_build070"
+            android:summary="@string/nightsky_import_build070_summary"
+            android:persistent="false" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_quick_resume"
             android:title="@string/title_quick_resume"

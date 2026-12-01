@@ -133,7 +133,7 @@ public class TvSettingsFocusTest {
             visited.add(keyAt(list, list.getSelectedItemPosition()));
         }
         // Debug only on request (Show debug settings).
-        assertEquals(Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "stream_profiles", "video", "display",
+        assertEquals(Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "nightsky_custom_presets", "stream_profiles", "video", "display",
                 "streaming", "advanced"), visited);
         for (int i = list.getCount() - 2; i >= 0; i--) {
             press(screen, KeyEvent.KEYCODE_DPAD_UP);
@@ -317,7 +317,7 @@ public class TvSettingsFocusTest {
         assertEquals("the section shown is marked", shown, list.getCheckedItemPosition());
         assertEquals(View.VISIBLE, bar.getVisibility());
 
-        for (String key : new String[] {"stream_presets", "stream_profiles"}) {
+        for (String key : new String[] {"stream_presets", "nightsky_custom_presets", "stream_profiles"}) {
             goToRow(screen, key);
             assertEquals(key + ": the section shown stays marked", shown, list.getCheckedItemPosition());
             assertEquals(key + ": the pill stays", View.VISIBLE, bar.getVisibility());

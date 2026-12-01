@@ -162,7 +162,7 @@ final class HomeFocusManager {
                 () -> host.shelves().isFastTravel() || Motion.reduced(activity));
         rows.setRowFocus(shelves);
         shelves.setAboveHero(from -> ShellBar.nearestInTopRow(activity, from,
-                R.id.home_pc, R.id.find_network_pcs, R.id.console_view, R.id.home_search, R.id.home_search_top));
+                R.id.home_pc, R.id.custom_presets_button, R.id.find_network_pcs, R.id.console_view, R.id.home_search, R.id.home_search_top));
         list.setLayoutManager(rows);
         list.setItemAnimator(null);
         list.setItemViewCacheSize(2);

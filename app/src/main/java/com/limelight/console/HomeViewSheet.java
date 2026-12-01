@@ -44,7 +44,7 @@ final class HomeViewSheet {
         if (form != GlassForm.PHONE) {
             // A TV's layout has one search; the other forms' top row shows its own and hides the foot's.
             View top = activity.findViewById(R.id.home_search_top);
-            ShellBar.linkTopRow(activity, R.id.home_pc, R.id.find_network_pcs, R.id.console_view,
+            ShellBar.linkTopRow(activity, R.id.home_pc, R.id.custom_presets_button, R.id.find_network_pcs, R.id.console_view,
                     top != null && top.getVisibility() == View.VISIBLE ? R.id.home_search_top : R.id.home_search);
             return;
         }
