@@ -141,14 +141,22 @@ jobs:
         run: |
           set -euo pipefail
           tag="nightsky-build$BUILD"
-          notes="Nightsky Streaming Build $BUILD (arm64), built from ${GITHUB_SHA::7}."
-          if ls out/*-unsigned.apk >/dev/null 2>&1; then
-            notes="$notes Unsigned: sign it with Sign-Nightsky.ps1 before installing."
-          fi
+          # The build's description comes from .github/release-notes/build-N.md when there is one.
+          {
+            if [ -f ".github/release-notes/build-$BUILD.md" ]; then
+              cat ".github/release-notes/build-$BUILD.md"
+              printf '\n---\n'
+            fi
+            if ls out/*-unsigned.apk >/dev/null 2>&1; then
+              echo "Unsigned: sign it with Sign-Nightsky.ps1 before installing. Built from ${GITHUB_SHA::7}."
+            else
+              echo "Signed with the Nightsky key (package \`com.butterpollo.client.nightskystreaming\`). Built from ${GITHUB_SHA::7}."
+            fi
+          } > release-notes.md
           # A rebuild of the same build number replaces that release.
           gh release delete "$tag" --cleanup-tag --yes -R "$GITHUB_REPOSITORY" 2>/dev/null || true
           gh release create "$tag" out/*.apk -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Nightsky Streaming Build $BUILD" --notes "$notes"
+            --title "Nightsky Streaming Build $BUILD" --notes-file release-notes.md
 
   # The Android unit tests run on their own runners, beside the APK build, so a test run never holds
   # up or blocks the APK. A private repository's runner has about 7 GB of memory: the suite is split

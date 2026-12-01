@@ -1,0 +1,47 @@
+name: Nightsky release notes
+
+# Rewrites the descriptions of published Nightsky releases from .github/release-notes/build-N.md.
+on:
+  workflow_dispatch:
+    inputs:
+      builds:
+        description: Build numbers to update, separated by spaces (empty updates every release with a notes file)
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/release-notes
+
+      - name: Update release descriptions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILDS: ${{ inputs.builds }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BUILDS" ]; then
+            BUILDS=$(ls .github/release-notes/build-*.md | sed 's/.*build-\([0-9]*\)\.md/\1/' | sort -n | tr '\n' ' ')
+          fi
+          for build in $BUILDS; do
+            file=".github/release-notes/build-$build.md"
+            tag="nightsky-build$build"
+            if [ ! -f "$file" ]; then echo "::warning::No notes file for Build $build"; continue; fi
+            if ! sha=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json targetCommitish -q .targetCommitish 2>/dev/null); then
+              echo "::warning::No release $tag"; continue
+            fi
+            {
+              cat "$file"
+              printf '\n---\n'
+              echo "Signed with the Nightsky key (package \`com.butterpollo.client.nightskystreaming\`). Built from ${sha:0:7}."
+            } > notes.md
+            gh release edit "$tag" -R "$GITHUB_REPOSITORY" --notes-file notes.md
+            echo "Updated $tag"
+          done
