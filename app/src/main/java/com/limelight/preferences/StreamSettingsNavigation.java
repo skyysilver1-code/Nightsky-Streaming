@@ -434,7 +434,7 @@ final class StreamSettingsNavigation {
     }
 
     void showSection(String newSection) {
-        if (!newSection.equals(activity.linkedSection)) {
+        if (!java.util.Objects.equals(newSection, activity.linkedSection)) {
             StreamSettings.navigationState(activity).edit().putString(StreamSettings.LAST_SECTION, newSection).apply();
         }
         activity.section = newSection;
