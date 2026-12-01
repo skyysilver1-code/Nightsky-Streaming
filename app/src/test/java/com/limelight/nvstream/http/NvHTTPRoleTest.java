@@ -229,12 +229,18 @@ public class NvHTTPRoleTest {
     @Test
     public void onlyAStreamSendsTheDisplayChoice() throws Exception {
         List<NvApp> remote = apps("remote-applist");
-        for (NvApp app : new NvApp[] {remote.get(2), remote.get(1)}) {
-            ConnectionContext context = context(app);
-            context.hostDisplay = HostDisplayChoice.PHYSICAL;
-            for (String verb : new String[] {"launch", "resume"}) {
-                assertNull(query(context, verb).queryParameter("hostDisplay"));
-            }
+        // Remote Monitor keeps the host's display settings.
+        ConnectionContext monitor = context(remote.get(2));
+        monitor.hostDisplay = HostDisplayChoice.EXTENDED;
+        for (String verb : new String[] {"launch", "resume"}) {
+            assertNull(query(monitor, verb).queryParameter("hostDisplay"));
+        }
+        // Nightsky: Remote Input always asks for the physical display, whatever the stream's choice,
+        // so the PC makes no virtual display for a session that shows no picture.
+        ConnectionContext input = context(remote.get(1));
+        input.hostDisplay = HostDisplayChoice.EXTENDED;
+        for (String verb : new String[] {"launch", "resume"}) {
+            assertEquals("physical", query(input, verb).queryParameter("hostDisplay"));
         }
         ConnectionContext context = context(remote.get(0));
         context.hostDisplay = HostDisplayChoice.EXTENDED;

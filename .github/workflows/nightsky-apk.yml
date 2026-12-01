@@ -190,7 +190,7 @@ jobs:
             args+=(-PtestShard=${{ matrix.shard }}/3)
           fi
           bash gradlew --no-daemon --max-workers=2 -PunitTestForks=1 \
-            -Dorg.gradle.jvmargs=-Xmx2g "${args[@]}" :app:testNonRootDebugUnitTest
+            -Dorg.gradle.jvmargs=-Xmx2g :app:testNonRootDebugUnitTest "${args[@]}"
 
       - name: Show why tests failed
         if: failure()
