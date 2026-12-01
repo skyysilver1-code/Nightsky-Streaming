@@ -439,6 +439,7 @@ pub(crate) fn connect(
         watch.is_some() && settings.client_roaming,
     );
     config.frame_warp = frame_warp.clone();
+    config.cursor_shape_large = plan.info.capabilities.cursor_shape_large();
     let session = Session::start(
         &host,
         config,

@@ -133,13 +133,18 @@ public final class PcKeyboardEngine {
         }
     }
 
-    /** Tap a modifier: arm it, lock it, or release it. */
+    /**
+     * Tap a modifier: arm it, lock it, or release it.
+     * For Win, a second tap while armed sends a standalone Windows key press and release
+     * (opening the Start menu, issue #209) instead of locking and suppressing Start on release.
+     */
     public void tapModifier(PcModifier modifier) {
-        if (openStartOnWinDisarm && modifier == PcModifier.WIN && sticky.state(modifier) == StickyModifiers.State.ONCE) {
-            sticky.set(modifier, StickyModifiers.State.OFF);
-            if (!isHostDown(modifier)) {
-                setHostDown(modifier, true);
-                setHostDown(modifier, false, true);
+        if (modifier == PcModifier.WIN && sticky.state(PcModifier.WIN) == StickyModifiers.State.ONCE) {
+            sticky.set(PcModifier.WIN, StickyModifiers.State.OFF);
+            if (!isHostDown(PcModifier.WIN)) {
+                byte withWin = (byte) (hostBits() | PcModifier.WIN.bit);
+                output.send(PcModifier.WIN.vk, true, withWin);
+                output.send(PcModifier.WIN.vk, false, hostBits());
             }
             return;
         }

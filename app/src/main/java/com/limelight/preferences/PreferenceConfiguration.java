@@ -157,6 +157,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean clipboardSync;
     public AnalogStickForScrolling analogStickForScrolling;
     public boolean mouseNavButtons;
+    public boolean localMouseCursor;
     /** Offer Input-only over a small stream on PCs whose host has no Input-only mode. */
     public boolean inputOnlyAnyHost;
     public boolean unlockFps;
@@ -197,6 +198,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean gamepadMotionSensors;
     public boolean gamepadTouchpadAsMouse;
     public boolean gamepadMotionSensorsFallbackToDevice;
+    public boolean reportDeviceBattery;
     public boolean codecLowLatency, vendorLowLatency, codecPerformance;
     /** The HEVC low-latency mode is Off; reference-frame invalidation for HEVC goes with it. */
     public boolean disableHevcLowLatency;
@@ -471,7 +473,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
         return PreferenceResolution.nativeResolution(context);
     }
 
-    static String nativeResolution(Display display) {
+    public static String nativeResolution(Display display) {
         return PreferenceResolution.nativeResolution(display);
     }
 
@@ -521,6 +523,10 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
 
     public static Display defaultDisplay(Context context) {
         return PreferenceResolution.defaultDisplay(context);
+    }
+
+    public static Display activeDisplay(Context context) {
+        return PreferenceResolution.activeDisplay(context);
     }
 
     static boolean migrateToNativeDefaults(SharedPreferences prefs, String nativeResolution, float panelMaxHz) {

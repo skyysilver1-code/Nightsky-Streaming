@@ -79,12 +79,15 @@ pub struct PlanesPass {
     surface_fragment: Option<ID3D11PixelShader>,
     /// The shaders and constants of `draw_direct`, made with the first one.
     direct: Option<DirectShaders>,
-    /// SDL's back buffer as a render target, for `draw_direct`.
+    /// Transient back-buffer view helper for `draw_direct` (never caches RTVs across flushes).
     back_buffer: BackBuffer,
     /// The 4:4:4 surface `bind_surface` left, for `draw_direct` and `draw_bound_surface`.
     bound: Option<BoundSurface>,
     /// Ring caches for decoder texture descriptions and slice SRVs.
     surface_cache: SurfaceCache,
+    /// Last decoder generation and `DecodeBridge` id seen by `surface_cache`.
+    surface_generation: u64,
+    surface_bridge_id: Option<u64>,
     /// How often `check_surface` asked a texture (a test counts it).
     #[cfg(test)]
     surface_queries: u32,
@@ -140,7 +143,9 @@ impl PlanesPass {
             Ok(Self { context, context1, queue, deferred: deferred.unwrap(), device, target: [target_view],
                 vertex: vertex.unwrap(), fragment: fragment.unwrap(), constants: [constants], sampler: [sampler],
                 raster: raster.unwrap(), size: (desc.Width, desc.Height), views: Default::default(), owner: None, frame: None,
-                surface: None, surface_fragment: None, direct: None, back_buffer: BackBuffer::default(), bound: None, surface_cache: SurfaceCache::default(), #[cfg(test)] surface_queries: 0,
+                surface: None, surface_fragment: None, direct: None, back_buffer: BackBuffer::default(), bound: None,
+                surface_cache: SurfaceCache::default(), surface_generation: super::pipeline::decoder_generation(),
+                surface_bridge_id: None, #[cfg(test)] surface_queries: 0,
                 mask: Default::default(), mask_view: None })
         }
     }
@@ -198,15 +203,26 @@ impl PlanesPass {
     pub fn release_surface(&mut self) {
         self.bound = None;
         self.surface_cache.clear();
+        self.surface_generation = super::pipeline::decoder_generation();
+        self.surface_bridge_id = None;
     }
 
-    /// Lets go of SDL's back buffer, for a frame the pass does not draw into it (SDL may resize then).
+    fn sync_surface_generation(&mut self, bridge_id: Option<u64>) {
+        let gen_now = super::pipeline::decoder_generation();
+        if self.surface_generation != gen_now || self.surface_bridge_id != bridge_id {
+            self.surface_generation = gen_now;
+            self.surface_bridge_id = bridge_id;
+            self.surface_cache.clear();
+        }
+    }
+
+    /// No-op: back-buffer views are acquired transiently and never cached across flushes.
     pub fn release_back_buffer(&mut self) {
         self.back_buffer.release();
     }
 
-    /// The view of SDL's back buffer to draw into, once SDL's queue has run (the caller flushed
-    /// the renderer); see `BackBuffer`.
+    /// Acquires a transient view of SDL's back buffer after SDL's queue has run (the caller
+    /// flushed the renderer); see `BackBuffer`.
     ///
     /// # Safety
     /// `swap_chain` is the live swap chain of the renderer this pass's device belongs to.
@@ -215,15 +231,11 @@ impl PlanesPass {
         unsafe { self.back_buffer.view(swap_chain, size) }
     }
 
-    /// Call before SDL runs its queue: a view for another swap chain or size goes.
-    pub fn keep_back_buffer_if(&mut self, swap_chain: usize, size: (i32, i32)) {
-        self.back_buffer.keep_if(swap_chain, size);
-    }
-
     /// Draws a 4:4:4 D3D11VA picture (`media::FRAME_D3D11_444`: AYUV, Y410 or Y416) into the
     /// target, converted as a planar picture is: its slice is copied under FFmpeg's device lock
     /// into a texture of the pass, which the surface entry reads.
     pub fn draw_surface(&mut self, frame: &media::Frame, info: &media::FrameInfo, parameters: &[u32; 8]) -> Result<(), String> {
+        self.sync_surface_generation(frame.d3d11_bridge_id());
         frame.wait_d3d11_ready()?;
         let surface = frame.d3d11_surface().ok_or("the picture is not a Direct3D 11 decoder surface")?;
         let raw = surface.texture;
@@ -300,6 +312,7 @@ impl PlanesPass {
     /// frame and draws under its lock): true. Otherwise, or when no view of it can be made, its
     /// slice is copied now into the pass's texture (under the decoder's lock): false.
     pub fn bind_surface(&mut self, frame: &media::Frame, info: &media::FrameInfo, parameters: &[u32; 8], in_place: bool) -> Result<bool, String> {
+        self.sync_surface_generation(frame.d3d11_bridge_id());
         frame.wait_d3d11_ready()?;
         let surface = frame.d3d11_surface().ok_or("the picture is not a Direct3D 11 decoder surface")?;
         let raw = surface.texture;
@@ -418,7 +431,8 @@ impl PlanesPass {
         self.retarget(planes);
         fence_ready_within(planes.decode_fence(), fence_value, deadline)?;
         let views = self.views(planes, set).map_err(|e| format!("cannot read the PyroWave planes: {e}"))?;
-        // SAFETY: The immediate context belongs to this (the presenting) thread.
+        // SAFETY: The immediate context belongs to this (the presenting) thread; `fence_ready_within`
+        // bounded the wait above so an un-signalled fence fails loudly instead of causing a D3D11 TDR.
         unsafe {
             self.queue.Wait(planes.decode_fence(), fence_value).map_err(|e| format!("cannot order the picture after the PyroWave decode: {e}"))?;
         }
@@ -432,8 +446,9 @@ impl PlanesPass {
         let frame = self.frame.as_ref().unwrap();
         for (plane, texture) in frame.textures.iter().enumerate() {
             // SAFETY: The plane pointer and pitch come from the live AVFrame, whose plane holds
-            // the texture's rows; the deferred context copies the data when it records.
-            unsafe { self.deferred.UpdateSubresource(texture, 0, None, info.data[plane].cast_const().cast(), info.linesize[plane] as u32, 0) };
+            // the texture's rows; immediate-context `UpdateSubresource` avoids deferred command-list
+            // double-copying and touches no pipeline state.
+            unsafe { self.context.UpdateSubresource(texture, 0, None, info.data[plane].cast_const().cast(), info.linesize[plane] as u32, 0) };
         }
         let views = frame.views.clone();
         self.record_views(&views, parameters, None).map_err(|e| format!("cannot record the picture's plane pass: {e}"))
@@ -511,7 +526,8 @@ impl PlanesPass {
                 self.retarget(&planes);
                 fence_ready_within(planes.decode_fence(), *fence_value, *deadline)?;
                 let views = self.views(&planes, lease.set()).map_err(|e| format!("cannot read the PyroWave planes: {e}"))?;
-                // SAFETY: The immediate context belongs to this (the presenting) thread.
+                // SAFETY: The immediate context belongs to this (the presenting) thread; `fence_ready_within`
+                // bounded the wait above so an un-signalled fence fails loudly instead of causing a D3D11 TDR.
                 unsafe { self.queue.Wait(planes.decode_fence(), *fence_value) }.map_err(|e| format!("cannot order the picture after the PyroWave decode: {e}"))?;
                 (planes_entry, 1, views, 3, *parameters)
             }
@@ -548,7 +564,10 @@ impl PlanesPass {
             c.PSSetConstantBuffers(0, Some(&[self.constants[0].clone(), Some(buffer.clone())]));
             c.Draw(3, 0);
             let mut commands = None;
-            c.FinishCommandList(false, Some(&mut commands)).map_err(|e| format!("cannot record the direct plane pass: {e}"))?;
+            if let Err(e) = c.FinishCommandList(false, Some(&mut commands)) {
+                c.ClearState();
+                return Err(format!("cannot record the direct plane pass: {e}"));
+            }
             let commands = commands.ok_or("no command list")?;
             lock(&mut || self.context.ExecuteCommandList(&commands, true));
         }
@@ -576,14 +595,9 @@ impl PlanesPass {
         let frame = self.frame.as_ref().unwrap();
         for (plane, texture) in frame.textures.iter().enumerate() {
             // SAFETY: The plane pointer and pitch come from the live AVFrame, whose plane holds
-            // the texture's rows; the deferred context copies the data when it records.
-            unsafe { self.deferred.UpdateSubresource(texture, 0, None, info.data[plane].cast_const().cast(), info.linesize[plane] as u32, 0) };
-        }
-        // SAFETY: The deferred context records the uploads; the immediate one runs them.
-        unsafe {
-            let mut commands = None;
-            self.deferred.FinishCommandList(false, Some(&mut commands)).map_err(|e| format!("cannot record the picture's plane upload: {e}"))?;
-            self.context.ExecuteCommandList(commands.as_ref().ok_or("no command list")?, true);
+            // the texture's rows; immediate-context `UpdateSubresource` avoids deferred command-list
+            // double-copying and touches no pipeline state.
+            unsafe { self.context.UpdateSubresource(texture, 0, None, info.data[plane].cast_const().cast(), info.linesize[plane] as u32, 0) };
         }
         Ok(())
     }

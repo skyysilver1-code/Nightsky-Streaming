@@ -47,7 +47,7 @@ use egui::{
 
 use crate::config::{
     step_zoom, AudioChannels, CardSize, CodecPreference, DecoderPreference, ErrorCorrection, HomeEnumLabel, HomeGroup, HomeLayout, HomeOrder, HostDisplay, Language,
-    MouseMode, Overrides, Profiles, ReduceMotion, Settings, WindowMode, UI_ZOOM_STEPS,
+    MouseMode, Overrides, Profiles, ReduceMotion, Settings, WindowMode, CONTROL_CENTER_SCALE_STEPS, UI_ZOOM_STEPS,
 };
 use crate::console::{self, EndAction, GameState, Playing, Source};
 use crate::hosts::{Apps, Art, Handed, Host, Hosts, PcPowerStep, Reach, SleepStep, UpdateStep};
@@ -122,6 +122,9 @@ pub struct Launcher {
     custom_size: Option<Screen>,
     custom_fps: Option<Screen>,
     pub controller_key: String,
+    /// Drawn on a TV (the webOS app): Settings leaves out what only the desktop app does
+    /// (`settings::tv`).
+    pub tv: bool,
     pub controller_mapping: crate::gamepad_types::Mapping,
     pub controller_test: bool,
     /// The device in the hand: what the button hints name.
@@ -307,6 +310,7 @@ impl Launcher {
             custom_size: None,
             custom_fps: None,
             controller_key: String::new(),
+            tv: false,
             controller_mapping: crate::gamepad_types::Mapping::default(),
             controller_test: false,
             input_source: crate::input_source::InputSource::None,
@@ -498,7 +502,7 @@ impl Launcher {
         let ui = &mut child;
         self.cards.clear();
         // A menu by its card leaves the page as it is (it holds the input itself); a dialog dims it.
-        let menu = matches!(self.dialog, Dialog::HostOptions { .. } | Dialog::PcSheet { .. } | Dialog::GameMenu { .. } | Dialog::HomeView) && self.menu_anchor != Anchor::Center;
+        let menu = matches!(self.dialog, Dialog::HostOptions { .. } | Dialog::PcSheet { .. } | Dialog::GameMenu { .. } | Dialog::HomeView | Dialog::ListView { .. }) && self.menu_anchor != Anchor::Center;
         let blocked = (!matches!(self.dialog, Dialog::None) && !menu) || view.connecting.is_some() || view.waking.is_some();
         // Screens take focus only when nothing covers them.
         let held_focus = self.focus_screen;

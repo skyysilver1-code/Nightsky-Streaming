@@ -22,7 +22,7 @@ use crate::{
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
-    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, Arc, Condvar, Mutex, RwLock,
@@ -145,6 +145,65 @@ struct Inner {
     closed: Option<String>,
 }
 
+/// Lock-free `Option<SocketAddr>` for IPv4 endpoints (all internet-play paths), with an
+/// `RwLock` fallback if an IPv6 endpoint is ever stored.
+struct AtomicAddr {
+    /// `0` = None, bit 63 set = IPv4 `(port << 32) | ip_u32`, `1` = IPv6 stored in `v6`.
+    packed: AtomicU64,
+    v6: RwLock<Option<SocketAddr>>,
+}
+
+impl AtomicAddr {
+    const V6_SENTINEL: u64 = 1;
+    const V4_FLAG: u64 = 1 << 63;
+
+    fn new() -> Self {
+        Self {
+            packed: AtomicU64::new(0),
+            v6: RwLock::new(None),
+        }
+    }
+
+    #[inline]
+    fn load(&self) -> Option<SocketAddr> {
+        let bits = self.packed.load(Ordering::Acquire);
+        if bits == 0 {
+            None
+        } else if bits & Self::V4_FLAG != 0 {
+            let ip = Ipv4Addr::from(bits as u32);
+            let port = ((bits >> 32) & 0xFFFF) as u16;
+            Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+        } else {
+            *self.v6.read().unwrap()
+        }
+    }
+
+    fn store(&self, addr: Option<SocketAddr>) {
+        // Serialize all transitions under `v6.write()` (writes only happen on endpoint
+        // change/roam, never on steady-state packets) so concurrent stores cannot tear
+        // `packed` against `v6`. Keep `*v6` populated on V6 -> V4 so a lock-free `load()`
+        // that just observed `V6_SENTINEL` returns the previous V6 address instead of a
+        // phantom `None`.
+        let mut v6 = self.v6.write().unwrap();
+        match addr {
+            None => {
+                self.packed.store(0, Ordering::Release);
+                *v6 = None;
+            }
+            Some(SocketAddr::V4(v4)) => {
+                let bits = Self::V4_FLAG
+                    | (u64::from(v4.port()) << 32)
+                    | u64::from(u32::from(*v4.ip()));
+                self.packed.store(bits, Ordering::Release);
+            }
+            Some(addr_v6 @ SocketAddr::V6(_)) => {
+                *v6 = Some(addr_v6);
+                self.packed.store(Self::V6_SENTINEL, Ordering::Release);
+            }
+        }
+    }
+}
+
 struct Shared {
     node: Node,
     role: Role,
@@ -154,8 +213,9 @@ struct Shared {
     opener: Mutex<Opener>,
     inner: Mutex<Inner>,
     /// The peer while the path is connected and open, else None: `inner`'s state, kept here so
-    /// media needs no `inner` lock. Written only with `inner` held ([`Tunnel::publish`]).
-    connected: RwLock<Option<SocketAddr>>,
+    /// media needs no `inner` lock or `RwLock` on the IPv4 hot path. Written only with `inner`
+    /// held ([`Tunnel::publish`]).
+    connected: AtomicAddr,
     /// When an authenticated datagram last came in.
     last_heard: AtomicU64,
     /// When the path last carried media or a stream segment, or a connection opened.
@@ -184,7 +244,7 @@ struct Shared {
 
 struct MediaEnd {
     socket: UdpSocket,
-    client: RwLock<Option<SocketAddr>>,
+    client: AtomicAddr,
     /// The host side's registration of this socket as a tunnelled peer.
     _mark: Option<peers::Mark>,
 }
@@ -217,7 +277,7 @@ impl Tunnel {
                     match media_port(ports, channel).filter(|port| *port != 0) {
                         Some(port) => Some(Arc::new(MediaEnd {
                             socket: node::bind_udp(SocketAddr::new(*local, port))?,
-                            client: RwLock::new(None),
+                            client: AtomicAddr::new(),
                             _mark: None,
                         })),
                         None => None,
@@ -229,7 +289,7 @@ impl Tunnel {
                     let mark = peers::register(socket.local_addr()?, device);
                     Some(Arc::new(MediaEnd {
                         socket,
-                        client: RwLock::new(None),
+                        client: AtomicAddr::new(),
                         _mark: Some(mark),
                     }))
                 }
@@ -262,7 +322,7 @@ impl Tunnel {
                 connections: HashMap::new(),
                 closed: None,
             }),
-            connected: RwLock::new(None),
+            connected: AtomicAddr::new(),
             last_heard: AtomicU64::new(now),
             last_used: AtomicU64::new(now),
             node,
@@ -397,8 +457,8 @@ impl Tunnel {
             _ => None,
         };
         // Written only when it changes: the media threads read it for every datagram.
-        if *self.shared.connected.read().unwrap() != peer {
-            *self.shared.connected.write().unwrap() = peer;
+        if self.shared.connected.load() != peer {
+            self.shared.connected.store(peer);
         }
     }
 
@@ -454,13 +514,17 @@ impl Tunnel {
             return;
         };
         let payload = &datagram[payload];
-        self.shared.last_heard.fetch_max(now, Ordering::Relaxed);
-        if matches!(kind, Kind::Media | Kind::Stream) {
+        if self.shared.last_heard.load(Ordering::Relaxed) < now {
+            self.shared.last_heard.fetch_max(now, Ordering::Relaxed);
+        }
+        if matches!(kind, Kind::Media | Kind::Stream)
+            && self.shared.last_used.load(Ordering::Relaxed) < now
+        {
             self.shared.last_used.fetch_max(now, Ordering::Relaxed);
         }
         // Media from the connected peer's address changes nothing in `inner`: it skips the
         // reliable layer's lock entirely.
-        if kind == Kind::Media && *self.shared.connected.read().unwrap() == Some(from) {
+        if kind == Kind::Media && self.shared.connected.load() == Some(from) {
             self.media_in(channel, payload);
             return;
         }

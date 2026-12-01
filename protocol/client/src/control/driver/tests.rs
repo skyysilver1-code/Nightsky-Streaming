@@ -397,6 +397,7 @@ fn a_connect_none_of_whose_datagrams_left_fails_with_the_error() {
         encryption_enabled: super::super::negotiation::encryption::CONTROL_V2,
         control_messages: Vec::new(),
         client_roaming: false,
+        cursor_shape_large: false,
     };
     inject_sends(Some(Err(UNREACHABLE)));
     let result = connect(config, caps, &[0; 16], SessionOptions::default());
@@ -535,13 +536,13 @@ fn a_network_change_during_a_silence_is_not_ended_by_a_straggler() {
 
 #[test]
 fn the_waker_aims_at_the_control_socket() {
-    let target = |waker: &Waker| waker.socket.peer_addr().unwrap();
+    let target = |waker: &Waker| waker.target();
     let waker = Waker::new("127.0.0.1:47000".parse().unwrap()).unwrap();
     assert_eq!(target(&waker), "127.0.0.1:47000".parse().unwrap());
     let waker = Waker::new("0.0.0.0:47000".parse().unwrap()).unwrap();
     assert_eq!(target(&waker), "127.0.0.1:47000".parse().unwrap());
     // A moved control socket.
-    waker.retarget("0.0.0.0:47001".parse().unwrap()).unwrap();
+    waker.retarget("0.0.0.0:47001".parse().unwrap());
     assert_eq!(target(&waker), "127.0.0.1:47001".parse().unwrap());
     let Ok(waker) = Waker::new("[::]:47000".parse().unwrap()) else {
         eprintln!("skipped: no IPv6 loopback");
@@ -561,13 +562,40 @@ fn the_waker_is_bound_to_no_local_address() {
     }
     let waker = Waker::new("127.0.0.1:47000".parse().unwrap()).unwrap();
     let control = UdpSocket::bind("127.0.0.1:0").unwrap();
-    waker.retarget(control.local_addr().unwrap()).unwrap();
+    waker.retarget(control.local_addr().unwrap());
     waker.wake();
     control
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let mut buffer = [0; 8];
     assert_eq!(control.recv(&mut buffer).unwrap(), 1, "a 1-byte wake");
+}
+
+#[test]
+fn waker_retarget_and_wake_do_not_race_across_threads() {
+    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr_a = a.local_addr().unwrap();
+    let addr_b = b.local_addr().unwrap();
+    let waker = Arc::new(Waker::new(addr_a).unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let waker_bg = Arc::clone(&waker);
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            waker_bg.wake();
+        }
+    });
+    for i in 0..200 {
+        waker.retarget(if i % 2 == 0 { addr_b } else { addr_a });
+    }
+    waker.retarget(addr_b);
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    waker.wake();
+    b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!(b.recv(&mut buf).unwrap(), 1);
 }
 
 #[test]
@@ -744,6 +772,7 @@ fn control_connect_stops_promptly_on_interrupt() {
         encryption_enabled: super::super::negotiation::encryption::CONTROL_V2,
         control_messages: Vec::new(),
         client_roaming: false,
+        cursor_shape_large: false,
     };
     let trigger = interrupt.clone();
     std::thread::spawn(move || {

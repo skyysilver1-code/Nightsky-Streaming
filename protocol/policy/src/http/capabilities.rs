@@ -176,6 +176,15 @@ impl HostCapabilities {
     pub fn native_features(&self) -> u32 {
         (u32::from(self.has(Feature::PyroWaveRecords)))
             | (u32::from(self.has(Feature::ControllerIdentity)) << 1)
+            | (u32::from(self.cursor_shape_large()) << 2)
+    }
+
+    /// The host's `CursorShapeVersion` is 2: it accepts a cursor request edge above 96 and may
+    /// send version 2 images that carry the original extent of a shrunk cursor.
+    pub fn cursor_shape_large(&self) -> bool {
+        self.evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.cursor_shape_version >= 2)
     }
 
     pub fn offers_enhancement(&self, bit: u8) -> bool {
@@ -252,6 +261,14 @@ impl HostCapabilities {
     /// DESCRIBE offer may be smaller still.
     pub fn max_video_packet(&self) -> u16 {
         self.evidence.as_ref().map_or(0, |e| e.max_video_packet)
+    }
+
+    /// Whether the host takes a one-byte index for `0x5501` server commands (Rubylight)
+    /// rather than Apollo's four-byte little-endian payload.
+    pub fn one_byte_server_commands(&self) -> bool {
+        self.evidence
+            .as_ref()
+            .is_some_and(|e| e.rust_host_version.is_some())
     }
 
     /// Supported or not known yet: for behavior that does no harm on a host without it.

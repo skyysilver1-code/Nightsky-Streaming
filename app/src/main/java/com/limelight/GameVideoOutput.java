@@ -202,7 +202,7 @@ final class GameVideoOutput {
                 TextView hint = game.findViewById(R.id.inputOnlyStatus);
                 hint.setText(R.string.desktop_touchpad_help); hint.setVisibility(View.VISIBLE);
                 // Device orientation and window changes must not resize the external video.
-                if (game.nativeResolutionStream) {
+                if (game.nativeResolutionStream && !game.prefConfig.followScreen(display)) {
                     Point size = new Point(); display.getRealSize(size);
                     if (size.x > 0 && size.y > 0) { game.prefConfig.width = size.x; game.prefConfig.height = size.y; }
                 }
@@ -229,9 +229,15 @@ final class GameVideoOutput {
     private void updateDisplayRefreshConfig(Display display) {
         game.panelMaxRefreshRate = DisplayFrameRatePolicy.maxRefreshRate(display,
                 game.prefConfig.width, game.prefConfig.height);
+        boolean arrSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && display.hasArrSupport();
+        game.useArr = DisplayFrameRatePolicy.useAdaptiveRefreshRate(
+                Build.VERSION.SDK_INT, game.prefConfig.vrr, arrSupported);
+        game.vrrRefreshRate = DisplayFrameRatePolicy.vrrRefreshRate(game.prefConfig.vrr, game.useArr,
+                game.requestedFrameRate, game.panelMaxRefreshRate,
+                DisplayFrameRatePolicy.maxRefreshRate(display), game.prefConfig.unlockFps);
         if (game.prefConfig.vrr) {
-            game.prefConfig.fps = DisplayFrameRatePolicy.streamFrameRate(game.panelMaxRefreshRate);
-            game.prefConfig.launchRefreshRateX100 = Math.max(100, Math.min(100000, Math.round(game.panelMaxRefreshRate * 100)));
+            game.prefConfig.fps = DisplayFrameRatePolicy.streamFrameRate(game.vrrRefreshRate);
+            game.prefConfig.launchRefreshRateX100 = Math.max(100, Math.min(100000, Math.round(game.vrrRefreshRate * 100)));
         }
         game.fpsFollowsDisplay = DisplayFrameRatePolicy.fpsFollowsDisplay(game.prefConfig.vrr,
                 game.prefConfig.fps, DisplayFrameRatePolicy.maxRefreshRate(display));
@@ -707,6 +713,10 @@ final class GameVideoOutput {
             }
         }
         applyVideoScaling();
+        if (game.trackpadPointer != null) {
+            game.trackpadPointer.setReferenceSize(width, height);
+            game.trackpadPointer.syncCursor();
+        }
         if (game.prefConfig.touchscreenTrackpad && game.conn != null) {
             // Trackpad motion is scaled to the stream size.
             game.touchInput.cancelTouchInput();

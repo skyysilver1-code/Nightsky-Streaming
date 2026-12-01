@@ -13,6 +13,7 @@ import android.view.WindowManager;
 
 import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
+import com.limelight.binding.video.RefreshSwitchDiagnosis;
 import com.limelight.binding.video.RefreshSwitchMonitorTest;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.StreamView;
@@ -270,6 +271,46 @@ public class GameWindowRefreshModeTest {
             ReflectionHelpers.callInstanceMethod(activity.videoOutput, "onDisplayModesChanged");
             assertEquals(0, activity.getWindow().getAttributes().preferredDisplayModeId);
             assertEquals(0f, activity.getWindow().getAttributes().preferredRefreshRate, 0f);
+        } finally {
+            RefreshSwitchMonitorTest.FakePanel.clear();
+            surface.release();
+            texture.release();
+        }
+    }
+
+    @Test
+    @Config(sdk = 35, shadows = {GameFrameRateTest.FrameRateSurface.class, RefreshSwitchMonitorTest.FakePanel.class})
+    public void foldingFrom120HzTo60HzWithVrrLowersVrrRefreshRateAndVote() {
+        Display.Mode inner60 = RefreshSwitchMonitorTest.mode(1, 60f, 120f);
+        Display.Mode inner120 = RefreshSwitchMonitorTest.mode(2, 120f, 60f);
+        RefreshSwitchMonitorTest.FakePanel.set(inner120, inner60, inner120);
+        Game activity = Robolectric.buildActivity(Game.class).get();
+        PreferenceConfiguration prefs = new PreferenceConfiguration();
+        prefs.width = 1920;
+        prefs.height = 1080;
+        prefs.fps = 120;
+        prefs.vrr = true;
+        ReflectionHelpers.setField(activity, "prefConfig", prefs);
+        ReflectionHelpers.setField(activity, "requestedFrameRate", 120);
+        ReflectionHelpers.setField(activity, "panelMaxRefreshRate", 120f);
+        giveStreamView(activity);
+        ReflectionHelpers.callInstanceMethod(activity.videoOutput, "prepareDisplayForRendering");
+        SurfaceTexture texture = new SurfaceTexture(0);
+        Surface surface = new Surface(texture);
+        try {
+            ReflectionHelpers.setField(activity, "videoSurface", surface);
+            ReflectionHelpers.setField(activity, "surfaceCreated", true);
+            GameFrameRateTest.FrameRateSurface vote = Shadow.extract(surface);
+            vote(activity, surface);
+            assertEquals(120f, (float) ReflectionHelpers.getField(activity, "vrrRefreshRate"), 0f);
+            assertEquals(120f, vote.frameRate, 0f);
+
+            // Fold to a 60 Hz-only cover screen: vrrRefreshRate must drop to 60 Hz, not stay pinned at 120 Hz.
+            Display.Mode cover60 = RefreshSwitchMonitorTest.mode(1, 60f);
+            RefreshSwitchMonitorTest.FakePanel.set(cover60, cover60);
+            ReflectionHelpers.callInstanceMethod(activity.videoOutput, "onDisplayModesChanged");
+            assertEquals(60f, (float) ReflectionHelpers.getField(activity, "vrrRefreshRate"), 0f);
+            assertEquals(60f, vote.frameRate, 0f);
         } finally {
             RefreshSwitchMonitorTest.FakePanel.clear();
             surface.release();

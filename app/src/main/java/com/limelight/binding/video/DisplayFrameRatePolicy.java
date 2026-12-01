@@ -99,6 +99,31 @@ public final class DisplayFrameRatePolicy {
     }
 
     /**
+     * The rate a VRR stream asks the PC for and votes on the screen: the panel's top rate for this
+     * stream, never below the rate chosen in Settings and never above the panel's top rate at any
+     * size. The display's mode list may omit rates the TV's video pipeline takes at the stream's
+     * size, so a 60 Hz current mode must not lower a requested 120 Hz (nightjar#231).
+     */
+    public static float vrrTargetHz(float requestedHz, float panelMaxHz, float panelMaxAnySizeHz) {
+        return vrrTargetHz(requestedHz, panelMaxHz, panelMaxAnySizeHz, false);
+    }
+
+    public static float vrrTargetHz(float requestedHz, float panelMaxHz, float panelMaxAnySizeHz, boolean unlockFps) {
+        return NightjarPolicyJni.displayRateCalc(3, requestedHz, panelMaxHz, panelMaxAnySizeHz, unlockFps, null);
+    }
+
+    /** {@link #vrrTargetHz} for a stream: ARR chooses its own rate, so its panel maximum stays. */
+    public static float vrrRefreshRate(boolean vrr, boolean useArr, int requestedFps, float panelMaxHz,
+            float panelMaxAnySizeHz) {
+        return vrrRefreshRate(vrr, useArr, requestedFps, panelMaxHz, panelMaxAnySizeHz, false);
+    }
+
+    public static float vrrRefreshRate(boolean vrr, boolean useArr, int requestedFps, float panelMaxHz,
+            float panelMaxAnySizeHz, boolean unlockFps) {
+        return vrr && !useArr ? vrrTargetHz(requestedFps, panelMaxHz, panelMaxAnySizeHz, unlockFps) : panelMaxHz;
+    }
+
+    /**
      * Under ARR, whether the compositor shows about half the frames the decoder rendered while
      * the display runs at about half the stream rate or less.
      */

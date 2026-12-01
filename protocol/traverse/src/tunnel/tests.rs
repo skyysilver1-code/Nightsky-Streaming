@@ -474,3 +474,133 @@ fn closing_a_device_tunnel_releases_media_ports_promptly_and_reconnect_retries()
         "closing should wake media sockets before the 500 ms recv timeout ({elapsed:?})"
     );
 }
+
+/// Dropping buffered `QueuedData` on `Outgoing::Reset` must happen BEFORE `wake_by(0)` so
+/// `Tunnel::run` immediately observes the decremented `shared.queued` byte count instead of
+/// going back to sleep for up to `LONGEST_SLEEP` (10 s).
+#[test]
+fn bridge_connection_reset_releases_backpressure_before_waking_run_loop() {
+    use std::time::Instant;
+    let node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+    let keys = crate::record::Keys::new([0x33; 32]).path(&[1; 16], &[2; 16]);
+    let tunnel = Tunnel::start(
+        node.clone(),
+        Role::Host,
+        keys,
+        [2; 16],
+        Vec::new(),
+        Bridge::Host {
+            service: "127.0.0.1".parse().unwrap(),
+            source: "127.0.0.1".parse().unwrap(),
+            ports: Ports::default(),
+            device: "backpressure-test".into(),
+        },
+    )
+    .unwrap();
+    // Wait until Tunnel::run has entered its sleep loop.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tunnel.shared.sleeping_until.load(Ordering::SeqCst) == u64::MAX
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+    let (_server, _) = listener.accept().unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    // Queue Reset followed by >= MAX_RECEIVE_QUEUE bytes of buffered data that won't be read.
+    tx.send(Outgoing::Reset).unwrap();
+    let buffered = QueuedData::new(vec![0u8; MAX_RECEIVE_QUEUE], tunnel.shared.queued.clone());
+    tx.send(Outgoing::Data(buffered)).unwrap();
+    assert_eq!(
+        tunnel.shared.queued.load(Ordering::Acquire),
+        MAX_RECEIVE_QUEUE
+    );
+
+    let rounds_before = tunnel.shared.rounds.load(Ordering::Relaxed);
+    let started = Instant::now();
+    tunnel.bridge_connection(1, client, rx, None);
+    // `writes` must already be dropped when `bridge_connection` returns and before `wake_by(0)`.
+    assert_eq!(tunnel.shared.queued.load(Ordering::Acquire), 0);
+
+    let wake_deadline = Instant::now() + Duration::from_millis(500);
+    while tunnel.shared.rounds.load(Ordering::Relaxed) <= rounds_before
+        && Instant::now() < wake_deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        tunnel.shared.rounds.load(Ordering::Relaxed) > rounds_before,
+        "Tunnel::run did not wake promptly after Reset released backpressure ({:?})",
+        started.elapsed()
+    );
+    tunnel.close("test done");
+    node.stop();
+}
+
+#[test]
+fn atomic_addr_concurrent_v6_v4_transitions_never_return_phantom_none() {
+    let addr = Arc::new(AtomicAddr::new());
+    let v4_a: SocketAddr = "203.0.113.10:47998".parse().unwrap();
+    let v4_b: SocketAddr = "198.51.100.20:48000".parse().unwrap();
+    let v6_a: SocketAddr = "[2001:db8::1]:47998".parse().unwrap();
+    let v6_b: SocketAddr = "[2001:db8::2]:48000".parse().unwrap();
+
+    // Seed with a non-None address before launching concurrent readers/writers.
+    addr.store(Some(v6_a));
+    assert_eq!(addr.load(), Some(v6_a));
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let addr = Arc::clone(&addr);
+        let done = Arc::clone(&done);
+        readers.push(thread::spawn(move || {
+            let mut loads = 0usize;
+            while !done.load(Ordering::Acquire) {
+                let got = addr.load();
+                assert!(
+                    matches!(got, Some(a) if a == v4_a || a == v4_b || a == v6_a || a == v6_b),
+                    "concurrent v6<->v4 transitions produced invalid/phantom address: {got:?}"
+                );
+                loads += 1;
+            }
+            loads
+        }));
+    }
+
+    // Two concurrent writers rapidly alternating V6 <-> V4 to stress both phantom-None
+    // reads and concurrent-write tearing.
+    let w1_addr = Arc::clone(&addr);
+    let w1 = thread::spawn(move || {
+        for i in 0..20_000u32 {
+            w1_addr.store(Some(if i % 2 == 0 { v6_a } else { v4_a }));
+        }
+    });
+    let w2_addr = Arc::clone(&addr);
+    let w2 = thread::spawn(move || {
+        for i in 0..20_000u32 {
+            w2_addr.store(Some(if i % 2 == 0 { v4_b } else { v6_b }));
+        }
+    });
+
+    w1.join().unwrap();
+    w2.join().unwrap();
+    done.store(true, Ordering::Release);
+    for reader in readers {
+        let _ = reader.join().unwrap();
+    }
+
+    // Explicit None transition still clears cleanly, and subsequent V6/V4 stores work.
+    addr.store(None);
+    assert_eq!(addr.load(), None);
+    addr.store(Some(v6_b));
+    assert_eq!(addr.load(), Some(v6_b));
+    addr.store(Some(v4_a));
+    assert_eq!(addr.load(), Some(v4_a));
+    addr.store(None);
+    assert_eq!(addr.load(), None);
+}

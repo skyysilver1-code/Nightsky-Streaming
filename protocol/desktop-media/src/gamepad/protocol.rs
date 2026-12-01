@@ -65,6 +65,9 @@ impl Gamepads {
     /// Scans and probes physical SC26 devices outside the `InputQueue` mutex before stream start
     /// or reconnect announcement so `announce_all` performs zero blocking HID I/O under lock.
     pub fn prepare_sc26_announce(&mut self) {
+        if self.sc26_disabled {
+            return;
+        }
         let used: Vec<u8> = self.pads.iter().map(|p| p.index).collect();
         let _ = self.sc26.scan(
             &self.arbitration,
@@ -137,17 +140,26 @@ impl Gamepads {
         if self.sc26_disabled && self.sc26.is_empty() {
             return None;
         }
-        let used: Vec<u8> = self.pads.iter().map(|p| p.index).collect();
+        let mut used_buf = [0u8; MAX_PADS];
+        let used_len = self.pads.len().min(MAX_PADS);
+        for (dst, pad) in used_buf[..used_len].iter_mut().zip(&self.pads) {
+            *dst = pad.index;
+        }
+        let before_scan = self.sc26.count();
         let (scan_removed, scan_removed_indices, scan_cancelled) = self.sc26.scan_ex(
             &self.arbitration,
-            &used,
+            &used_buf[..used_len],
             self.one_player,
             self.controller_limit(),
             false,
         );
         self.sc26.probe_needed();
-        self.assign_slots();
+        if !scan_removed_indices.is_empty() || self.sc26.count() != before_scan {
+            self.assign_slots();
+        }
+        let before_drain = self.sc26.count();
         let mut drained = self.sc26.drain_reports(self.motion);
+        let drain_removed_any = self.sc26.count() != before_drain;
         if !scan_cancelled.is_empty() {
             drained.cancelled_touches.extend(scan_cancelled);
         }
@@ -164,27 +176,29 @@ impl Gamepads {
         }
 
         let needs_announce = send_live && self.sc26.has_unannounced();
-        if scan_removed.is_empty() && !drained.has_host_work(send_live) && !needs_announce {
-            return action;
-        }
-        let mask = self.active_mask();
-        let motion = self.motion;
-        let mut drained = Some(drained);
-        with_queue(&mut |q| {
-            for &slot in &scan_removed {
-                self.send_removed(slot, q);
-            }
-            if needs_announce {
-                self.sc26.announce_new(mask, motion, q);
-            }
-            if let Some(pending) = drained.take() {
-                let poll_removed =
-                    Sc26Manager::flush_drained_mode(pending, mask, motion, send_live, q);
-                for slot in poll_removed {
+        if !scan_removed.is_empty() || drained.has_host_work(send_live) || needs_announce {
+            let mask = self.active_mask();
+            let motion = self.motion;
+            let mut drained = Some(drained);
+            with_queue(&mut |q| {
+                for &slot in &scan_removed {
                     self.send_removed(slot, q);
                 }
-            }
-        });
+                if needs_announce {
+                    self.sc26.announce_new(mask, motion, q);
+                }
+                if let Some(pending) = drained.take() {
+                    let poll_removed =
+                        Sc26Manager::flush_drained_mode(pending, mask, motion, send_live, q);
+                    for slot in poll_removed {
+                        self.send_removed(slot, q);
+                    }
+                }
+            });
+        }
+        if drain_removed_any {
+            self.assign_slots();
+        }
         action
     }
 
@@ -573,13 +587,25 @@ impl Gamepads {
     }
 
     pub fn close_all(&mut self) {
+        self.close_all_with_resume(|| {
+            #[cfg(windows)]
+            crate::stream::direct_motion::end_gamepad_subsystem_suspend();
+        });
+    }
+
+    fn close_all_with_resume(&mut self, resume_suspend: impl FnOnce()) {
         self.forget_opened();
-        self.sc26.close_all();
+        self.sc26.shutdown();
         #[cfg(windows)]
         {
+            if self.sdl_suspended {
+                resume_suspend();
+            }
             self.suspended_pads.clear();
             self.sdl_suspended = false;
         }
+        #[cfg(not(windows))]
+        let _ = resume_suspend;
         for pad in self.pads.drain(..) {
             if let Some(audio) = &pad.audio {
                 audio.reset(pad.handle);
@@ -657,14 +683,18 @@ pub(super) fn send_state(pad: &Pad, mask: u16, queue: &mut InputQueue) {
 pub(super) fn describe(pad: &Pad) -> (u8, u32, u16) {
     // SAFETY: an open gamepad; read-only queries.
     unsafe {
-        let kind = match SDL_GetGamepadType(pad.handle) {
-            SDL_GAMEPAD_TYPE_XBOX360 | SDL_GAMEPAD_TYPE_XBOXONE => CTYPE_XBOX,
-            SDL_GAMEPAD_TYPE_PS3 | SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5 => CTYPE_PS,
-            SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO
-            | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT
-            | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT
-            | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR => CTYPE_NINTENDO,
-            _ => CTYPE_UNKNOWN,
+        let kind = if super::steam_deck_imu::is_steam_deck_pad(pad.usb_id, &pad.name) {
+            rubylight_protocol::steam_controller::LI_CTYPE_STEAM
+        } else {
+            match SDL_GetGamepadType(pad.handle) {
+                SDL_GAMEPAD_TYPE_XBOX360 | SDL_GAMEPAD_TYPE_XBOXONE => CTYPE_XBOX,
+                SDL_GAMEPAD_TYPE_PS3 | SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5 => CTYPE_PS,
+                SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO
+                | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT
+                | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT
+                | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR => CTYPE_NINTENDO,
+                _ => CTYPE_UNKNOWN,
+            }
         };
         let kind = pad.mapping.arrival_type(kind);
         let mut supported = 0u32;
@@ -857,6 +887,7 @@ mod tests {
             let parsed_default_caps: u16 =
                 default_launch.split(':').nth(2).unwrap().parse().unwrap();
             assert_eq!(parsed_default_caps & motion_caps, 0);
+            assert_eq!(kind, rubylight_protocol::steam_controller::LI_CTYPE_STEAM);
             assert_ne!(kind, CTYPE_PS);
 
             // Pinning to PlayStation (or Nintendo) attaches the hidraw IMU and advertises motion
@@ -910,5 +941,138 @@ mod tests {
             SDL_DetachVirtualJoystick(id);
             SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
         }
+    }
+
+    #[test]
+    fn poll_sc26_skips_assign_slots_on_steady_state_frames() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use crate::steam_controller_2026::{HidBackend, HidDevice, HidDeviceInfo, Sc26Manager};
+        use nightjar_policy::sc26_hid::{INPUT_REPORT_ID, INPUT_REPORT_SIZE, sc26_btn};
+
+        #[derive(Default)]
+        struct St {
+            present: bool,
+            fail_read: bool,
+            reports: VecDeque<Vec<u8>>,
+        }
+        struct Dev(Arc<Mutex<St>>);
+        impl HidDevice for Dev {
+            fn read_timeout(&mut self, buf: &mut [u8], _timeout_ms: i32) -> Result<usize, String> {
+                let mut st = self.0.lock().unwrap();
+                if st.fail_read {
+                    return Err("unplugged".into());
+                }
+                let Some(pkt) = st.reports.pop_front() else {
+                    return Ok(0);
+                };
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok(n)
+            }
+            fn write_output(&mut self, report: &[u8]) -> Result<usize, String> {
+                Ok(report.len())
+            }
+            fn send_feature_report(&mut self, report: &[u8]) -> Result<usize, String> {
+                Ok(report.len())
+            }
+            fn get_feature_report(&mut self, _buf: &mut [u8]) -> Result<usize, String> {
+                Ok(0)
+            }
+        }
+        struct Backend(Arc<Mutex<St>>);
+        impl HidBackend for Backend {
+            fn enumerate_sc26(&self) -> Vec<HidDeviceInfo> {
+                if self.0.lock().unwrap().present {
+                    vec![HidDeviceInfo {
+                        path: "sc26-steady-0".into(),
+                        vid: 0x28DE,
+                        pid: 0x1302,
+                        usage_page: 0xFF00,
+                        interface_number: 2,
+                        busid: None,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
+                Ok(Box::new(Dev(Arc::clone(&self.0))))
+            }
+        }
+
+        let st = Arc::new(Mutex::new(St::default()));
+        let mut pads = Gamepads {
+            sc26: Sc26Manager::with_backend(Arc::new(Backend(Arc::clone(&st)))),
+            ..Default::default()
+        };
+
+        // Steady state with 0 SC26 devices must never invoke `assign_slots()`.
+        for _ in 0..10 {
+            let _ = pads.poll_sc26(None, false);
+        }
+        assert_eq!(
+            pads.assign_slots_calls, 0,
+            "steady-state empty polls must not call assign_slots()"
+        );
+
+        // Connecting an SC26 triggers `assign_slots()` once.
+        st.lock().unwrap().present = true;
+        pads.prepare_sc26_announce();
+        let after_connect = pads.assign_slots_calls;
+        assert!(after_connect >= 1);
+
+        // Steady-state frames with an SC26 streaming input reports must not call `assign_slots()`.
+        let mut pkt = vec![0u8; INPUT_REPORT_SIZE];
+        pkt[0] = INPUT_REPORT_ID;
+        pkt[2..6].copy_from_slice(&sc26_btn::A.to_le_bytes());
+        for seq in 1u8..=5 {
+            pkt[1] = seq;
+            st.lock().unwrap().reports.push_back(pkt.clone());
+            let _ = pads.poll_sc26(None, false);
+        }
+        assert_eq!(
+            pads.assign_slots_calls, after_connect,
+            "steady-state streaming polls must not call assign_slots()"
+        );
+
+        // Disconnecting an SC26 during `drain_reports` calls `assign_slots()` once.
+        {
+            let mut guard = st.lock().unwrap();
+            guard.present = false;
+            guard.fail_read = true;
+        }
+        let _ = pads.poll_sc26(None, false);
+        assert_eq!(
+            pads.assign_slots_calls,
+            after_connect + 1,
+            "SC26 disconnect must invoke assign_slots() to promote any waiting pad"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn close_all_resumes_poll_barrier_when_sdl_suspended() {
+        let mut pads = Gamepads::default();
+
+        // When not suspended, `close_all_with_resume` must not call `end_gamepad_subsystem_suspend`.
+        let mut resumed = 0usize;
+        pads.close_all_with_resume(|| resumed += 1);
+        assert_eq!(resumed, 0);
+        assert!(!pads.sdl_suspended);
+
+        // When `sdl_suspended == true`, `close_all_with_resume` must resume `PollBarrier` once and
+        // clear `sdl_suspended`.
+        pads.sdl_suspended = true;
+        pads.close_all_with_resume(|| resumed += 1);
+        assert_eq!(resumed, 1);
+        assert!(!pads.sdl_suspended);
+
+        // Exercise the real `close_all()` path paired with `begin_gamepad_subsystem_suspend()` so
+        // the global `PollBarrier` is cleanly resumed and never stranded suspended.
+        crate::stream::direct_motion::begin_gamepad_subsystem_suspend();
+        pads.sdl_suspended = true;
+        pads.close_all();
+        assert!(!pads.sdl_suspended);
     }
 }

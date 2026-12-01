@@ -1995,3 +1995,8 @@
 ["Stick outer dead zone", "Vùng chết ngoài của cần"]
 ["Reaches full stick deflection before the physical edge. Raise it if a stick falls short of full speed at the rim; it reduces room for fine outer aim, so leave it at 0 otherwise.", "Đạt độ nghiêng tối đa của cần trước khi chạm mép vật lý. Tăng lên nếu cần không đạt tốc độ tối đa ở mép; việc này thu hẹp khoảng ngắm tinh gần mép nên hãy để 0 nếu không cần."]
 ["Mouse & keyboard", "Chuột & bàn phím"]
+["Results saved to {}", "Đã lưu kết quả vào {}"]
+["Could not save the results", "Không thể lưu kết quả"]
+["Control Center size", "Cỡ Trung tâm điều khiển"]
+["Makes the in-stream Control Center smaller or larger without scaling the stream. Auto follows Text and button size.", "Thu nhỏ hoặc phóng to Trung tâm điều khiển trong luồng mà không đổi tỉ lệ hình ảnh. Tự động theo Cỡ chữ và nút."]
+["Auto (follows Text and button size)", "Tự động (theo Cỡ chữ và nút)"]

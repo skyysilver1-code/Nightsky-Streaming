@@ -1995,3 +1995,8 @@
 ["Stick outer dead zone", "Çubuk dış ölü bölgesi"]
 ["Reaches full stick deflection before the physical edge. Raise it if a stick falls short of full speed at the rim; it reduces room for fine outer aim, so leave it at 0 otherwise.", "Fiziksel kenara ulaşmadan tam çubuk hareketine erişir. Çubuk kenarda tam hıza ulaşamıyorsa artırın; dış kısımda hassas nişan alma aralığını daralttığı için gerekmiyorsa 0 olarak bırakın."]
 ["Mouse & keyboard", "Fare ve klavye"]
+["Results saved to {}", "Sonuçlar {} konumuna kaydedildi"]
+["Could not save the results", "Sonuçlar kaydedilemedi"]
+["Control Center size", "Kontrol Merkezi boyutu"]
+["Makes the in-stream Control Center smaller or larger without scaling the stream. Auto follows Text and button size.", "Yayını ölçeklemeden yayın içi Kontrol Merkezi’ni küçültür veya büyütür. Otomatik, Metin ve düğme boyutunu izler."]
+["Auto (follows Text and button size)", "Otomatik (Metin ve düğme boyutunu izler)"]

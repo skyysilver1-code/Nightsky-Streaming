@@ -184,11 +184,16 @@ pub(in crate::ui) fn value_text(key: &str, s: &Settings, display: &Display, styl
         } else {
             format!("{}%", crate::config::nearest_zoom(s.ui_zoom))
         },
+        "control_center_scale" => if s.control_center_scale == 0 {
+            tr("Auto (follows Text and button size)").to_owned()
+        } else {
+            format!("{}%", crate::config::nearest_control_center_scale(s.control_center_scale))
+        },
         "reduce_motion" => reduce_motion_name(s.reduce_motion).to_owned(),
         "theme" => tr(s.theme.label()).to_owned(),
         "home_card_size" => tr(s.home_card_size.label()).to_owned(),
         // The rest are switches.
-        _ => match serde_json::to_value(s).ok().and_then(|v| v.get(key).and_then(serde_json::Value::as_bool)) {
+        _ => match s.bool_field(key) {
             Some(true) => tr("On").to_owned(),
             Some(false) => tr("Off").to_owned(),
             None => String::new(),
@@ -207,7 +212,7 @@ pub(in crate::ui) const MAIN_KEYS: [(&str, &[&str]); SECTION_COUNT] = [
     ("audio", &["list_audio_config", "checkbox_host_audio", "checkbox_enable_mic", "checkbox_mic_button"]),
     ("streaming", &["checkbox_enable_perf_overlay", "performance_overlay_position", "network_tests"]),
     ("app", &["theme", "list_languages", "list_open_on_start", "help", "report_problem", "check_updates_now"]),
-    ("advanced", &["low_latency_decoding", "low_latency_customize", "gpu_driver"]),
+    ("advanced", &["low_latency_decoding", "low_latency_customize", "checkbox_phone_performance_hints", "gpu_driver"]),
     ("debug", &["list_fec_choice", "checkbox_tell_host_wireless", "checkbox_network_priority", "checkbox_unbatched_input"]),
 ];
 
@@ -244,6 +249,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("controller_motion", "checkbox_gamepad_motion_sensors"), ("disable_rumble", "list_rumble_feel"), ("rumble_feel", "list_rumble_feel"),
     ("controller_mouse", "checkbox_mouse_emulation"), ("analog_scrolling", "analog_scrolling"),
     ("mouse_fixed_step", "checkbox_mouse_emulation_fixed_step"), ("gamepad_touchpad_as_mouse", "checkbox_gamepad_touchpad_as_mouse"),
+    ("control_center_scale", "list_control_center_scale"),
     ("guide_hold_ms", "list_guide_menu_hold"), ("back_opens_menu", "back_button"),
     ("stream_menu_buttons", "list_stream_menu_button_y"), ("keyboard_shortcuts", "keyboard_shortcuts_editor"),
     ("mouse_speed", "seekbar_mouse_speed"), ("mouse_nav_buttons", "checkbox_mouse_nav_buttons"), ("stream_hotkeys", "stream_hotkeys"),
@@ -317,6 +323,8 @@ pub(in crate::ui) struct Rows<'a> {
     pub(super) heading: Option<(bool, &'static str)>,
     /// Rows drawn, per section.
     pub(super) found: [usize; SECTION_COUNT],
+    /// On a TV, whose rows for the desktop alone are left out (`super::tv`).
+    pub(super) tv: bool,
     /// Whether the rows that follow are drawn: a setting they depend on or this device can rule
     /// them out (`when`).
     pub(super) shown: bool,
@@ -339,7 +347,7 @@ pub(in crate::ui) struct Rows<'a> {
     /// The keys whose row was drawn: a second row of the same setting (Custom resolution,
     /// Bitrate) gets no Reset of its own.
     pub(super) reset_drawn: Vec<&'static str>,
-    pub(super) defaults: Settings,
+    pub(super) defaults: &'static Settings,
     pub(super) display: Display,
     pub(super) style: crate::glyphs::Style,
     /// The id of each row drawn, in order, with whether it sits behind its section's fold.
@@ -463,10 +471,16 @@ impl Rows<'_> {
         }
     }
 
+    /// Whether row `id` can possibly be shown or counted in this pass. Closed sections while
+    /// browsing and gated-out rows skip value formatting and `ctx.data` checks.
+    pub(super) fn accepts(&self, id: &'static str) -> bool {
+        self.shown && !(self.tv && super::tv::hides(id)) && (self.searching() || self.section == self.open)
+    }
+
     /// Whether the row `id` is drawn; draws the fold and the headings waiting for it. An `idle`
     /// row (`applies`) shows only in search.
     pub(super) fn shows(&mut self, ui: &mut Ui, id: &'static str, label: &str, description: &str, idle: bool) -> bool {
-        if !self.shown || (idle && !self.searching()) {
+        if !self.accepts(id) || (idle && !self.searching()) {
             return false;
         }
         let at = section_index(self.section);
@@ -539,6 +553,7 @@ impl Rows<'_> {
         if let Some(at) = self.fold_at.take() {
             self.fold_row(ui, at);
         }
+        flush_group_run(ui.ctx());
         let Some(fold) = self.fold.take() else { return };
         let name = tr(self.section);
         let words = if fold.open { trf("Fewer {} settings", &[&name]) } else { trf("More {} settings ({})", &[&name, &self.folded]) };

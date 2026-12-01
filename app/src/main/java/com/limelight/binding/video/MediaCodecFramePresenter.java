@@ -27,8 +27,94 @@ final class MediaCodecFramePresenter {
     private String catchUpReason;
     private final FrameLatencyStats.OutputTimes debtTimes = new FrameLatencyStats.OutputTimes();
 
+    // Immutable cached policy snapshots so decoder and Choreographer threads never observe torn state.
+    private static final class PacingPolicyCache {
+        final boolean hostFrameTimes;
+        final int framePacing;
+        final boolean schedulesFrames;
+        final boolean recoversDebt;
+
+        PacingPolicyCache(boolean hostFrameTimes, int framePacing, boolean schedulesFrames, boolean recoversDebt) {
+            this.hostFrameTimes = hostFrameTimes;
+            this.framePacing = framePacing;
+            this.schedulesFrames = schedulesFrames;
+            this.recoversDebt = recoversDebt;
+        }
+    }
+
+    private static final class DropQueuedCache {
+        final int mode;
+        final boolean dropQueued;
+
+        DropQueuedCache(int mode, boolean dropQueued) {
+            this.mode = mode;
+            this.dropQueued = dropQueued;
+        }
+    }
+
+    private volatile PacingPolicyCache pacingPolicyCache;
+    private volatile DropQueuedCache dropQueuedCache;
+
+    // Guarded by synchronized (displayQueue).
+    private boolean displayQueueAppliesCached;
+    private boolean cachedDqSettingOn, cachedDqLatencyOrBalanced, cachedDqScheduled, cachedDqRenderCallbacks, cachedDqVrr;
+    private int cachedDqFpsMilliHz;
+    private long cachedDqRefreshNs;
+    private boolean cachedDqApplies;
+    private boolean displayQueueConfigured;
+    private boolean lastDqConfiguredEnabled;
+    private long lastDqConfiguredRefreshNs;
+
     MediaCodecFramePresenter(MediaCodecDecoderRenderer renderer) {
         this.r = renderer;
+    }
+
+    private static int queueDepth(int framesIn, int framesOut, int base) {
+        return Math.max(0, framesIn - framesOut - base);
+    }
+
+    private PacingPolicyCache pacingPolicy() {
+        boolean hostTimes = r.hostFrameTimes;
+        int pacing = r.prefs.framePacing;
+        PacingPolicyCache cache = pacingPolicyCache;
+        if (cache != null && cache.hostFrameTimes == hostTimes && cache.framePacing == pacing) {
+            return cache;
+        }
+        cache = new PacingPolicyCache(
+                hostTimes,
+                pacing,
+                FramePacingPolicy.schedulesFrames(hostTimes, pacing),
+                FramePacingPolicy.recoversDecoderDebt(hostTimes, pacing));
+        pacingPolicyCache = cache;
+        return cache;
+    }
+
+    private boolean cachedSchedulesFrames() {
+        return pacingPolicy().schedulesFrames;
+    }
+
+    private boolean cachedRecoversDebt() {
+        return pacingPolicy().recoversDebt;
+    }
+
+    private boolean cachedDropQueuedFrames(int mode) {
+        DropQueuedCache cache = dropQueuedCache;
+        if (cache != null && cache.mode == mode) {
+            return cache.dropQueued;
+        }
+        boolean dropQueued = FramePacingPolicy.dropQueuedFrames(mode);
+        dropQueuedCache = new DropQueuedCache(mode, dropQueued);
+        return dropQueued;
+    }
+
+    void resetAccumulators() {
+        PacingCadenceGuard.resetAccumulators(r.debt, r.residency, null);
+        synchronized (displayQueue) {
+            PacingCadenceGuard.resetAccumulators(null, null, displayQueue);
+            displayQueueConfigured = true;
+            lastDqConfiguredEnabled = false;
+            lastDqConfiguredRefreshNs = 0L;
+        }
     }
 
     int handleDecodedOutput(int outIndex, long workStartNs, BufferInfo info, long outputDrainStartNs) {
@@ -43,7 +129,7 @@ final class MediaCodecFramePresenter {
             r.vulkanHelper.handOutputToVulkan(outIndex, ptsUs);
         } else {
             if (cadenceGuard.consumePendingFlush()) {
-                PacingCadenceGuard.resetAccumulators(r.debt, r.residency, displayQueue);
+                resetAccumulators();
             }
             if (r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_BALANCED ||
                     !r.vsyncPacer.balancedPacesOnVsync()) {
@@ -107,14 +193,17 @@ final class MediaCodecFramePresenter {
 
     /** Feeds the residency governor with the output at index and logs the queue it saw. */
     void noteResidency(int index) {
-        long excessNs = r.residency.onOutput(r.frameLatencyStats.getInputToOutputNs(index), r.nowNs());
-        r.residency.track(excessNs, r.vsyncPacer.contentIntervalNs());
-        r.frameLatencyStats.onQueueState(index, DecoderQueuePolicy.depth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase), excessNs);
+        long excessNs = NightjarPolicyJni.residencyOnOutputAndTrack(
+                r.residency.handle(),
+                r.frameLatencyStats.getInputToOutputNs(index),
+                r.nowNs(),
+                r.vsyncPacer.contentIntervalNs());
+        r.frameLatencyStats.onQueueState(index, queueDepth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase), excessNs);
     }
 
     /** Feeds the debt policy with the output at index, logs the queue it saw and an ended recovery. */
     private void noteDebt(int index) {
-        int depth = DecoderQueuePolicy.depth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase);
+        int depth = queueDepth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase);
         long excessNs;
         if (r.debt.watchesDisplay()) {
             // Decoder output thread only: one lock for the three timings.
@@ -137,7 +226,7 @@ final class MediaCodecFramePresenter {
     private boolean wantsCatchUp(int index, int drained, boolean scheduled) {
         if (drained >= FramePacingPolicy.MAX_OUTPUT_DRAIN) return false;
         int effectiveMode = r.hostFrameTimes ? PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS : r.prefs.framePacing;
-        if (FramePacingPolicy.dropQueuedFrames(effectiveMode)) {
+        if (cachedDropQueuedFrames(effectiveMode)) {
             if (effectiveMode == PreferenceConfiguration.FRAME_PACING_BALANCED &&
                     r.vsyncPacer.keepsBurstForRefreshSlot(r.nowNs())) {
                 return false;
@@ -164,10 +253,11 @@ final class MediaCodecFramePresenter {
         // All frames have already been decoded, preserving codec references.
         int drained = 0;
         boolean shown = true;
-        boolean scheduled = FramePacingPolicy.schedulesFrames(r.hostFrameTimes, r.prefs.framePacing);
-        boolean smooth = FramePacingPolicy.recoversDecoderDebt(r.hostFrameTimes, r.prefs.framePacing);
+        boolean exceedsRefresh = r.vsyncPacer.streamExceedsDisplayRefresh();
+        boolean scheduled = cachedSchedulesFrames() && !exceedsRefresh;
+        boolean smooth = cachedRecoversDebt();
         if (cadenceGuard.consumePendingFlush()) {
-            PacingCadenceGuard.resetAccumulators(r.debt, r.residency, displayQueue);
+            resetAccumulators();
         }
         if (cadenceGuard.consumeDisplayWatchUpgrade()) {
             String decoderName = r.activeDecoderName;
@@ -178,7 +268,7 @@ final class MediaCodecFramePresenter {
         if (scheduled) noteResidency(lastIndex);
         else if (smooth) noteDebt(lastIndex);
         while (!r.stopping && r.codecRecoveryType.get() == MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE &&
-                FramePacingPolicy.hasOutputDrainTimeRemaining(
+                r.vsyncPacer.hasOutputDrainTimeRemaining(
                         r.elapsedNs() - outputDrainStartNs,
                         r.streamFrameRateMilliHz) &&
                 wantsCatchUp(lastIndex, drained, scheduled) &&
@@ -200,8 +290,11 @@ final class MediaCodecFramePresenter {
             else if (smooth) noteDebt(lastIndex);
         }
 
-        if (smooth && outIndex != MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !r.stopping &&
-                r.codecRecoveryType.get() == MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE) {
+        boolean canRecoverDebt = smooth && outIndex != MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !r.stopping &&
+                r.codecRecoveryType.get() == MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE;
+        // Capture debt.shouldDrop() at most once per frame instead of re-crossing JNI up to 3 times.
+        int debtShouldDropState = -1;
+        if (canRecoverDebt) {
             long refreshNs;
             boolean adaptive;
             synchronized (r.vsyncMonitor) {
@@ -209,7 +302,7 @@ final class MediaCodecFramePresenter {
                 adaptive = r.prefs.vrr || r.vsyncPacer.adaptiveInUse();
             }
             if (!adaptive) {
-                int depth = DecoderQueuePolicy.depth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase);
+                int depth = queueDepth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase);
                 PacingCadenceGuard.Action guardAction = cadenceGuard.evaluateResidency(
                         r.frameLatencyStats.getInputToOutputNs(lastIndex),
                         r.vsyncPacer.contentIntervalNs(),
@@ -217,43 +310,50 @@ final class MediaCodecFramePresenter {
                         depth,
                         true);
                 if (guardAction == PacingCadenceGuard.Action.FLUSH_STALE_CADENCE) {
-                    PacingCadenceGuard.resetAccumulators(r.debt, r.residency, displayQueue);
-                } else if (guardAction == PacingCadenceGuard.Action.TRIM_ONE_FRAME && drained == 0 && !r.debt.shouldDrop()) {
-                    r.frameLatencyStats.onOutputDropped(lastIndex, "cadence_residency", r.nowNs(), reportsRenderTimes());
-                    r.videoDecoder.releaseOutputBuffer(lastIndex, false);
-                    return outIndex;
+                    resetAccumulators();
+                    debtShouldDropState = 0;
+                } else if (guardAction == PacingCadenceGuard.Action.TRIM_ONE_FRAME && drained == 0) {
+                    boolean drop = r.debt.shouldDrop();
+                    debtShouldDropState = drop ? 1 : 0;
+                    if (!drop) {
+                        r.frameLatencyStats.onOutputDropped(lastIndex, "cadence_residency", r.nowNs(), reportsRenderTimes());
+                        r.videoDecoder.releaseOutputBuffer(lastIndex, false);
+                        return outIndex;
+                    }
                 }
             }
         }
 
-        if (smooth && drained == 0 && outIndex != MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !r.stopping &&
-                r.codecRecoveryType.get() == MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE && r.debt.shouldDrop() &&
-                DecoderQueuePolicy.depth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase) == 0) {
-            r.frameLatencyStats.onOutputDropped(lastIndex, "debt", r.nowNs(), reportsRenderTimes());
-            r.videoDecoder.releaseOutputBuffer(lastIndex, false);
-            r.debt.onDropped();
-            return outIndex;
-        }
-        if (smooth && outIndex != MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !r.stopping &&
-                r.codecRecoveryType.get() == MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE && r.debt.shouldDrop() &&
-                DecoderQueuePolicy.depth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase) >= 1) {
-            int newer = r.videoDecoder.dequeueOutputBuffer(info, DecoderQueuePolicy.Debt.WAIT_US);
-            if (newer >= 0) {
-                long nowNs = r.nowNs();
-                noteDecoderOutput(newer, info.presentationTimeUs, nowNs);
-                r.frameLatencyStats.onOutputDropped(lastIndex, "debt", nowNs, reportsRenderTimes());
-                r.videoDecoder.releaseOutputBuffer(lastIndex, false);
-                r.debt.onDropped();
-                r.numFramesOut++;
-                lastIndex = newer;
-                lastPtsUs = info.presentationTimeUs;
-                outIndex = newer;
-                noteDebt(lastIndex);
-            } else if (newer == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                outIndex = newer;
-            } else {
-                r.debt.onNoNewer();
-                logDebtEvent();
+        if (canRecoverDebt) {
+            boolean debtShouldDrop = debtShouldDropState >= 0 ? debtShouldDropState == 1 : r.debt.shouldDrop();
+            if (debtShouldDrop) {
+                int depth = queueDepth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase);
+                if (drained == 0 && depth == 0) {
+                    r.frameLatencyStats.onOutputDropped(lastIndex, "debt", r.nowNs(), reportsRenderTimes());
+                    r.videoDecoder.releaseOutputBuffer(lastIndex, false);
+                    r.debt.onDropped();
+                    return outIndex;
+                }
+                if (depth >= 1) {
+                    int newer = r.videoDecoder.dequeueOutputBuffer(info, DecoderQueuePolicy.Debt.WAIT_US);
+                    if (newer >= 0) {
+                        long nowNs = r.nowNs();
+                        noteDecoderOutput(newer, info.presentationTimeUs, nowNs);
+                        r.frameLatencyStats.onOutputDropped(lastIndex, "debt", nowNs, reportsRenderTimes());
+                        r.videoDecoder.releaseOutputBuffer(lastIndex, false);
+                        r.debt.onDropped();
+                        r.numFramesOut++;
+                        lastIndex = newer;
+                        lastPtsUs = info.presentationTimeUs;
+                        outIndex = newer;
+                        noteDebt(lastIndex);
+                    } else if (newer == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        outIndex = newer;
+                    } else {
+                        r.debt.onNoNewer();
+                        logDebtEvent();
+                    }
+                }
             }
         }
 
@@ -264,7 +364,12 @@ final class MediaCodecFramePresenter {
             boolean displayQueueDrop = displayQueueDropDue(releaseNs);
             long displayAtNs;
             long handoffAtNs;
-            if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
+            if (exceedsRefresh) {
+                // Stream runs faster than Android's reported display refresh (e.g. 90/120 fps on a TV
+                // reporting 60 Hz UI mode, nightjar#231): release immediately instead of quantizing to 60 Hz.
+                displayAtNs = releaseNs;
+                handoffAtNs = releaseNs;
+            } else if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
                     r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
                 displayAtNs = r.vsyncPacer.smoothDisplayNs(releaseNs);
                 handoffAtNs = displayAtNs;
@@ -304,16 +409,57 @@ final class MediaCodecFramePresenter {
             refreshNs = r.vsyncIntervalNs;
             arr = r.vsyncPacer.adaptiveInUse();
         }
-        boolean watched = DisplayQueueWatch.applies(r.prefs.displayQueueRecovery,
-                r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY ||
-                        r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED,
-                r.hostFrameTimes || FramePacingPolicy.schedulesFrames(r.hostFrameTimes, r.prefs.framePacing),
-                r.session.frameRenderedListenerSet && r.upscaler == null && r.vulkanRenderer == null,
-                r.prefs.vrr || arr, r.streamFrameRateMilliHz, refreshNs);
-        displayQueue.configure(watched, refreshNs);
-        boolean drop = watched && displayQueue.takeDrop(nowNs);
-        String event = displayQueue.takeEvent();
-        if (event != null) LimeLog.info(event);
+        boolean settingOn = r.prefs.displayQueueRecovery;
+        boolean latencyOrBalanced = r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY ||
+                r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED;
+        boolean scheduled = r.hostFrameTimes || cachedSchedulesFrames();
+        boolean renderCallbacks = r.session.frameRenderedListenerSet && r.upscaler == null && r.vulkanRenderer == null;
+        boolean vrr = r.prefs.vrr || arr;
+        int fpsMilliHz = r.streamFrameRateMilliHz;
+        boolean drop;
+        String reconfigEvent = null;
+        String dropEvent = null;
+        synchronized (displayQueue) {
+            boolean watched;
+            if (displayQueueAppliesCached
+                    && settingOn == cachedDqSettingOn
+                    && latencyOrBalanced == cachedDqLatencyOrBalanced
+                    && scheduled == cachedDqScheduled
+                    && renderCallbacks == cachedDqRenderCallbacks
+                    && vrr == cachedDqVrr
+                    && fpsMilliHz == cachedDqFpsMilliHz
+                    && refreshNs == cachedDqRefreshNs) {
+                watched = cachedDqApplies;
+            } else {
+                watched = DisplayQueueWatch.applies(settingOn, latencyOrBalanced, scheduled, renderCallbacks,
+                        vrr, fpsMilliHz, refreshNs);
+                cachedDqSettingOn = settingOn;
+                cachedDqLatencyOrBalanced = latencyOrBalanced;
+                cachedDqScheduled = scheduled;
+                cachedDqRenderCallbacks = renderCallbacks;
+                cachedDqVrr = vrr;
+                cachedDqFpsMilliHz = fpsMilliHz;
+                cachedDqRefreshNs = refreshNs;
+                cachedDqApplies = watched;
+                displayQueueAppliesCached = true;
+            }
+            boolean reconfigured = !displayQueueConfigured
+                    || watched != lastDqConfiguredEnabled
+                    || refreshNs != lastDqConfiguredRefreshNs;
+            if (reconfigured) {
+                displayQueue.configure(watched, refreshNs);
+                displayQueueConfigured = true;
+                lastDqConfiguredEnabled = watched;
+                lastDqConfiguredRefreshNs = refreshNs;
+                reconfigEvent = displayQueue.takeEvent();
+            }
+            drop = watched && displayQueue.takeDrop(nowNs);
+            if (drop) {
+                dropEvent = displayQueue.takeEvent();
+            }
+        }
+        if (reconfigEvent != null) LimeLog.info(reconfigEvent);
+        if (dropEvent != null) LimeLog.info(dropEvent);
         return drop;
     }
 

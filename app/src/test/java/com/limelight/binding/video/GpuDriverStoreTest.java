@@ -67,6 +67,20 @@ public class GpuDriverStoreTest {
     }
 
     @Test
+    public void acceptsEmptyDriverVersionInQualcommMetadata() throws Exception {
+        String qualcommMeta = "{\"schemaVersion\":1,\"name\":\"886.6\",\"description\":\"\",\"author\":\"Qualcomm\","
+                + "\"packageVersion\":\"1\",\"vendor\":\"Qualcomm\",\"driverVersion\":\"\",\"minApi\":29,"
+                + "\"libraryName\":\"vulkan.adr886.so\"}";
+        Map<String, byte[]> files = new LinkedHashMap<>();
+        files.put("meta.json", qualcommMeta.getBytes(StandardCharsets.UTF_8));
+        files.put("vulkan.adr886.so", elf());
+        GpuDriverStore.Driver driver = install(files);
+        assertEquals("886.6", driver.name);
+        assertEquals("Qualcomm", driver.vendor);
+        assertEquals("vulkan.adr886.so", driver.libraryName);
+    }
+
+    @Test
     public void rejectsTraversalAbsoluteAndNestedPathsAndLeavesExistingSelection() throws Exception {
         GpuDriverStore.Driver existing = install(packageFiles());
         GpuDriverStore.select(context, existing);
@@ -420,6 +434,79 @@ public class GpuDriverStoreTest {
         assertEquals("", context.getSharedPreferences("gpu-drivers", Context.MODE_PRIVATE).getString("active", ""));
         assertEquals(driver.id, GpuDriverStore.selected(context).id);
         assertEquals(R.string.gpu_driver_failed_no_gpu, GpuDriverStore.fallbackSummary(context));
+    }
+
+    @Test
+    public void importsDriverZipContainingHidlAtVersionedSharedLibraries() throws Exception {
+        Map<String, byte[]> files = packageFiles();
+        files.put("vk_dor.qti.hardware.display.mapper@2.0.so", elf());
+        files.put("vk_roid.hardware.graphics.common@1.2.so", elf());
+        files.put("libc++_shared.so", elf());
+        GpuDriverStore.Driver driver = install(files);
+        assertTrue(new File(driver.directory, "vk_dor.qti.hardware.display.mapper@2.0.so").isFile());
+        assertTrue(new File(driver.directory, "vk_roid.hardware.graphics.common@1.2.so").isFile());
+        assertTrue(new File(driver.directory, "libc++_shared.so").isFile());
+    }
+
+    @Test
+    public void cachedCustomDriverReadinessSkipsBlockingCommitFsyncsAndClearsOnRemove() throws Exception {
+        GpuDriverStore.Driver driver = install(packageFiles());
+        GpuDriverStore.select(context, driver);
+        java.util.concurrent.atomic.AtomicInteger commitCount = new java.util.concurrent.atomic.AtomicInteger();
+        android.content.SharedPreferences rawPrefs = context.getSharedPreferences("gpu-drivers", Context.MODE_PRIVATE);
+        android.content.SharedPreferences countingPrefs = (android.content.SharedPreferences) java.lang.reflect.Proxy.newProxyInstance(
+                android.content.SharedPreferences.class.getClassLoader(),
+                new Class<?>[] { android.content.SharedPreferences.class },
+                (proxy, method, args) -> {
+                    if ("edit".equals(method.getName())) {
+                        android.content.SharedPreferences.Editor editor = rawPrefs.edit();
+                        return java.lang.reflect.Proxy.newProxyInstance(
+                                android.content.SharedPreferences.Editor.class.getClassLoader(),
+                                new Class<?>[] { android.content.SharedPreferences.Editor.class },
+                                (ep, em, ea) -> {
+                                    if ("commit".equals(em.getName())) {
+                                        commitCount.incrementAndGet();
+                                    }
+                                    Object res = em.invoke(editor, ea);
+                                    return res == editor ? ep : res;
+                                });
+                    }
+                    return method.invoke(rawPrefs, args);
+                });
+        Context countingContext = new ContextWrapper(context) {
+            @Override public android.content.SharedPreferences getSharedPreferences(String name, int mode) {
+                return "gpu-drivers".equals(name) ? countingPrefs : super.getSharedPreferences(name, mode);
+            }
+        };
+
+        // Prime the process-wide readiness cache and confirm repeated calls skip beginUse/endUse commit() fsyncs.
+        String cacheKey = driver.id + ":0";
+        java.util.Map<String, Integer> cache = org.robolectric.util.ReflectionHelpers.getStaticField(
+                PyroWaveDecoderRenderer.class, "CUSTOM_DRIVER_READINESS_CACHE");
+        try {
+            cache.put(cacheKey, 0);
+            assertEquals(0,
+                    (int) org.robolectric.util.ReflectionHelpers.callStaticMethod(
+                            PyroWaveDecoderRenderer.class,
+                            "customDriverReadiness",
+                            org.robolectric.util.ReflectionHelpers.ClassParameter.from(Context.class, countingContext),
+                            org.robolectric.util.ReflectionHelpers.ClassParameter.from(GpuDriverStore.Driver.class, driver),
+                            org.robolectric.util.ReflectionHelpers.ClassParameter.from(boolean.class, false)));
+            assertEquals(0,
+                    (int) org.robolectric.util.ReflectionHelpers.callStaticMethod(
+                            PyroWaveDecoderRenderer.class,
+                            "customDriverReadiness",
+                            org.robolectric.util.ReflectionHelpers.ClassParameter.from(Context.class, countingContext),
+                            org.robolectric.util.ReflectionHelpers.ClassParameter.from(GpuDriverStore.Driver.class, driver),
+                            org.robolectric.util.ReflectionHelpers.ClassParameter.from(boolean.class, false)));
+            assertEquals("cached readiness must not call blocking SharedPreferences.Editor.commit()", 0, commitCount.get());
+
+            // Removing the driver must evict its cached readiness entry.
+            GpuDriverStore.remove(context, driver);
+            assertFalse("removing driver clears readiness cache entry", cache.containsKey(cacheKey));
+        } finally {
+            cache.remove(cacheKey);
+        }
     }
 
     private static byte[] elf() {

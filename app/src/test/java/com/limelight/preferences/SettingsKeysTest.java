@@ -106,6 +106,7 @@ public class SettingsKeysTest {
             com.limelight.ui.AppTheme.HIGH_CONTRAST,
             com.limelight.binding.input.GyroDiagnosticOverlay.PREF_SHOW_DIAGNOSTICS,
             com.limelight.ui.AppTheme.UI_SCALE,
+            com.limelight.ui.AppTheme.CONTROL_CENTER_SCALE,
             com.limelight.ui.AppTheme.UI_MODE,
             com.limelight.ui.Motion.REDUCE_MOTION,
             com.limelight.update.UpdatePrefs.AUTO_CHECK_PREF_STRING,
@@ -219,11 +220,13 @@ public class SettingsKeysTest {
     @Test
     public void accessibilityKeysAreSettingsWithTheirDefaults() throws Exception {
         Map<String, String> keys = keysInXml();
-        for (String key : new String[] {com.limelight.ui.AppTheme.UI_SCALE, com.limelight.ui.AppTheme.UI_MODE, com.limelight.ui.AppTheme.HIGH_CONTRAST,
+        for (String key : new String[] {com.limelight.ui.AppTheme.UI_SCALE, com.limelight.ui.AppTheme.CONTROL_CENTER_SCALE,
+                com.limelight.ui.AppTheme.UI_MODE, com.limelight.ui.AppTheme.HIGH_CONTRAST,
                 com.limelight.ui.Motion.REDUCE_MOTION}) {
             assertTrue("Missing: " + key, keys.containsKey(key));
         }
         assertEquals("list_ui_scale", com.limelight.ui.AppTheme.UI_SCALE);
+        assertEquals("list_control_center_scale", com.limelight.ui.AppTheme.CONTROL_CENTER_SCALE);
         assertEquals("list_ui_mode", com.limelight.ui.AppTheme.UI_MODE);
         assertEquals("checkbox_high_contrast", com.limelight.ui.AppTheme.HIGH_CONTRAST);
         assertEquals("list_reduce_motion", com.limelight.ui.Motion.REDUCE_MOTION);
@@ -306,6 +309,7 @@ public class SettingsKeysTest {
         reads.put("checkbox_gamepad_touchpad_as_mouse", new Read(false, true, c -> c.gamepadTouchpadAsMouse));
         reads.put("checkbox_gamepad_motion_sensors", new Read(true, false, c -> c.gamepadMotionSensors));
         reads.put("checkbox_gamepad_motion_fallback", new Read(false, true, c -> c.gamepadMotionSensorsFallbackToDevice));
+        reads.put("checkbox_report_device_battery", new Read(false, true, c -> c.reportDeviceBattery));
         reads.put("checkbox_vibrate_fallback", new Read(false, true, c -> c.vibrateFallbackToDevice));
         reads.put("seekbar_vibrate_fallback_strength", new Read(100, 150, c -> c.vibrateFallbackToDeviceStrength));
         reads.put("checkbox_usb_driver", new Read(true, false, c -> c.usbDriver));
@@ -336,6 +340,7 @@ public class SettingsKeysTest {
         reads.put("checkbox_trackpad_swap_axis", new Read(false, true, c -> c.trackpadSwapAxis));
         reads.put("checkbox_native_touchpad", new Read(false, true, c -> c.nativeTouchpad));
         reads.put("checkbox_mouse_nav_buttons", new Read(false, true, c -> c.mouseNavButtons));
+        reads.put("checkbox_local_mouse_cursor", new Read(false, true, c -> c.localMouseCursor));
         reads.put("checkbox_absolute_mouse_mode", new Read(false, true, c -> c.absoluteMouseMode));
         reads.put("checkbox_input_only_any_host", new Read(false, true, c -> c.inputOnlyAnyHost));
         reads.put("checkbox_show_onscreen_controls", new Read(false, true, c -> c.onscreenController));
@@ -523,6 +528,18 @@ public class SettingsKeysTest {
         assertEquals(com.limelight.ui.StreamOrientation.PORTRAIT, PreferenceConfiguration.readPreferences(app).streamOrientation);
         prefs().edit().putString("stream_orientation", "upside_down").commit();
         assertEquals(com.limelight.ui.StreamOrientation.AUTO, PreferenceConfiguration.readPreferences(app).streamOrientation);
+    }
+
+    @Test
+    public void pcKeyboardPickerListsFrenchAfterGerman() {
+        Application app = RuntimeEnvironment.getApplication();
+        assertEquals(Arrays.asList("auto", "us", "de", "fr"),
+                Arrays.asList(app.getResources().getStringArray(R.array.pc_keyboard_layout_values)));
+        String[] names = app.getResources().getStringArray(R.array.pc_keyboard_layout_names);
+        assertEquals(4, names.length);
+        assertEquals(app.getString(R.string.pc_keyboard_layout_us), names[1]);
+        assertEquals(app.getString(R.string.pc_keyboard_layout_de), names[2]);
+        assertEquals(app.getString(R.string.pc_keyboard_layout_fr), names[3]);
     }
 
     @Test

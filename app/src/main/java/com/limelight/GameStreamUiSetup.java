@@ -17,6 +17,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.preference.PreferenceManager;
 import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -30,6 +31,7 @@ import com.limelight.binding.input.KeyboardTranslator;
 import com.limelight.binding.input.TouchLayout;
 import com.limelight.binding.input.UnbufferedInputDispatch;
 import com.limelight.binding.input.capture.InputCaptureManager;
+import com.limelight.binding.input.driver.SteamControllerBleManager;
 import com.limelight.binding.input.driver.UsbDriverService;
 import com.limelight.binding.video.CrashAccounting;
 import com.limelight.binding.video.CrashListener;
@@ -146,24 +148,33 @@ final class GameStreamUiSetup {
         game.overlays.showStreamLayers(game.prefConfig, startNetwork == null);
         game.streamRecovery.readRecoveryBudget(SystemClock.elapsedRealtime());
         game.streamRecovery.restoreSessionBitrate();
+        game.requestedFrameRate = game.prefConfig.fps;
+        Display streamDisplay = game.videoOutput.getVideoDisplay();
         game.panelMaxRefreshRate = DisplayFrameRatePolicy.maxRefreshRate(
-                game.videoOutput.getVideoDisplay(), game.prefConfig.width, game.prefConfig.height);
+                streamDisplay, game.prefConfig.width, game.prefConfig.height);
+        boolean arrSupportedAtStart = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+                streamDisplay.hasArrSupport();
+        game.useArr = DisplayFrameRatePolicy.useAdaptiveRefreshRate(
+                Build.VERSION.SDK_INT, game.prefConfig.vrr, arrSupportedAtStart);
+        game.vrrRefreshRate = DisplayFrameRatePolicy.vrrRefreshRate(game.prefConfig.vrr, game.useArr,
+                game.requestedFrameRate, game.panelMaxRefreshRate,
+                DisplayFrameRatePolicy.maxRefreshRate(streamDisplay), game.prefConfig.unlockFps);
         if (game.prefConfig.vrr) {
-            game.prefConfig.fps = DisplayFrameRatePolicy.streamFrameRate(game.panelMaxRefreshRate);
-            game.prefConfig.launchRefreshRateX100 = Math.max(100, Math.min(100000, Math.round(game.panelMaxRefreshRate * 100)));
+            game.prefConfig.fps = DisplayFrameRatePolicy.streamFrameRate(game.vrrRefreshRate);
+            game.prefConfig.launchRefreshRateX100 = Math.max(100, Math.min(100000, Math.round(game.vrrRefreshRate * 100)));
         }
         RedactedLog.addSecret(game.getIntent().getStringExtra(Game.EXTRA_PC_NAME));
         RedactedLog.addSecret(game.getIntent().getStringExtra(Game.EXTRA_HOST));
         LimeLog.info(LaunchSource.describe(game.getIntent()));
         LimeLog.info("Stream request: " + game.prefConfig.width + "x" + game.prefConfig.height + " at "
                 + game.prefConfig.fps + " fps (resolution " + game.prefConfig.resolutionSource()
-                + (game.prefConfig.vrr ? ", VRR at the panel's " + game.panelMaxRefreshRate + " Hz" : "") + ")");
+                + (game.prefConfig.vrr ? ", VRR at the panel's " + game.vrrRefreshRate + " Hz" : "") + ")");
         LimeLog.info("PC's own stream values: "
                 + (game.prefConfig.pcSettings == null ? "none" : game.prefConfig.pcSettings));
         if (game.prefConfig.layers != null) LimeLog.info("Stream settings layers: " + StreamLayers.describe(game.prefConfig.layers));
 
         game.nativeResolutionStream = game.prefConfig.streamFollowsScreen(
-                PreferenceConfiguration.nativeResolution(game), game.videoOutput.foldPanelSizes());
+                PreferenceConfiguration.nativeResolution(streamDisplay), game.videoOutput.foldPanelSizes());
         game.keepsRequestedShape = game.nativeResolutionStream
                 || PreferenceConfiguration.isNativeResolution(game.prefConfig.width, game.prefConfig.height);
         game.fpsFollowsDisplay = DisplayFrameRatePolicy.fpsFollowsDisplay(
@@ -221,6 +232,9 @@ final class GameStreamUiSetup {
         game.performanceOverlayScroll = game.findViewById(R.id.performanceOverlayScroll);
         game.overlays.applyPassiveFrameRateCategory();
         StreamGlass.dressHud(game.performanceOverlayScroll, game.streamMenuHint, game.notificationOverlayView);
+        // AdaptiveLayout disables clipChildren on android.R.id.content while streaming; clipToOutline keeps
+        // the ScrollView's HWUI RenderNode clipped to its rounded GlassPanelDrawable bounds (nightjar#238).
+        game.performanceOverlayScroll.setClipToOutline(true);
         game.performanceOverlayScroll.setOnTouchListener((view, event) ->
                 !game.overlays.isDebugOverlay() && game.touchInput.onOverlayTouch(view, event));
         game.overlayMode = PerformanceOverlay.normalizeMode(PreferenceManager.getDefaultSharedPreferences(game)
@@ -406,7 +420,7 @@ final class GameStreamUiSetup {
             game.messages.note(game.getString(R.string.desktop_pacing_fallback));
         }
         game.streamFps = chosenFrameRate;
-        game.streamPanelHz = game.panelMaxRefreshRate;
+        game.streamPanelHz = game.vrrRefreshRate;
 
         boolean smallStream = game.app.isSmallStreamInputOnly();
         int launchRefreshRateX100 = smallStream ? 0 : game.prefConfig.launchRefreshRateX100;
@@ -536,6 +550,18 @@ final class GameStreamUiSetup {
             game.usbDriverReleased = false;
             game.usbDriverServiceBound = game.bindService(
                     new Intent(game, UsbDriverService.class), game.usbDriverServiceConnection, Service.BIND_AUTO_CREATE);
+            if (game.prefConfig.sendControllers) {
+                game.steamControllerBleManager = new SteamControllerBleManager(
+                        game, game.controllerHandler, game.prefConfig.gamepadMotionSensors);
+                if (SteamControllerBleManager.hasPermission(game)) {
+                    game.steamControllerBleManager.start();
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                        && SteamControllerBleManager.hasConnectedSteamControllerInputDevice()) {
+                    game.requestPermissions(
+                            new String[] {SteamControllerBleManager.requiredPermission()},
+                            Game.REQUEST_BLUETOOTH_CONNECT);
+                }
+            }
         }
         if (mediaStream && !game.decoderRenderer.isAvcSupported()) {
             if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }

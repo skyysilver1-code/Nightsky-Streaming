@@ -2,8 +2,9 @@
 //! localized UI strings (`tr`/`trf`) while keeping all cross-host merge, filter, group, sort,
 //! hidden, and detail rules in `nightjar-policy`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use nightjar_policy::console as policy;
@@ -218,27 +219,107 @@ pub fn last_played(entry: &Entry, sources: &[Source<'_>], recents: &[Recent]) ->
     policy::last_played(entry, &to_policy(sources), recents)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Merged(policy::Merged);
+/// Precomputed lowercase title and game-facts lookup metadata for one [`Entry`], built once when
+/// [`Merged`] is constructed instead of per frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryMeta {
+    pub title_lower: String,
+    pub steam_id: Option<u64>,
+    pub facts_key: String,
+}
+
+impl EntryMeta {
+    pub fn of(entry: &Entry) -> Self {
+        let steam_id = nightjar_policy::game_info::names::steam_id(entry.key.strip_prefix("game:"));
+        let facts_key = nightjar_policy::game_info::names::key(&entry.title, steam_id);
+        Self {
+            title_lower: entry.title.to_lowercase(),
+            steam_id,
+            facts_key,
+        }
+    }
+}
+
+fn next_merged_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn build_copy_index(entries: &[Entry]) -> HashMap<(u64, u32), usize> {
+    let mut index = HashMap::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        for copy in &entry.copies {
+            index.entry((copy.host, copy.app_id)).or_insert(idx);
+        }
+    }
+    index
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Merged {
+    inner: policy::Merged,
+    generation: u64,
+    shown_meta: Vec<EntryMeta>,
+    hidden_meta: Vec<EntryMeta>,
+    shown_by_copy: HashMap<(u64, u32), usize>,
+}
+
+impl PartialEq for Merged {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl Eq for Merged {}
 
 impl Merged {
     pub fn of(sources: &[Source<'_>], hidden: &[Favourite]) -> Self {
         let p = to_policy(sources);
         let all = policy::merge_library(&p);
         let (shown, away) = policy::split_hidden(all.clone(), &p, hidden);
-        Self(policy::Merged::from_parts(all, shown, away))
+        let shown_meta = shown.iter().map(EntryMeta::of).collect();
+        let hidden_meta = away.iter().map(EntryMeta::of).collect();
+        let shown_by_copy = build_copy_index(&shown);
+        Self {
+            inner: policy::Merged::from_parts(all, shown, away),
+            generation: next_merged_generation(),
+            shown_meta,
+            hidden_meta,
+            shown_by_copy,
+        }
+    }
+
+    /// Monotonic generation assigned when this snapshot was built; safe cache key without ABA.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn all(&self) -> &[Entry] {
-        self.0.all()
+        self.inner.all()
     }
 
     pub fn shown(&self) -> &[Entry] {
-        self.0.shown()
+        self.inner.shown()
     }
 
     pub fn hidden(&self) -> &[Entry] {
-        self.0.hidden()
+        self.inner.hidden()
+    }
+
+    /// Precomputed search and facts metadata aligned 1:1 with [`Self::shown`].
+    pub fn shown_meta(&self) -> &[EntryMeta] {
+        &self.shown_meta
+    }
+
+    /// Precomputed search and facts metadata aligned 1:1 with [`Self::hidden`].
+    pub fn hidden_meta(&self) -> &[EntryMeta] {
+        &self.hidden_meta
+    }
+
+    /// O(1) lookup of the first shown entry owning `(host, app_id)`.
+    pub fn shown_entry_for(&self, host: u64, app_id: u32) -> Option<&Entry> {
+        let &idx = self.shown_by_copy.get(&(host, app_id))?;
+        self.inner.shown().get(idx)
     }
 }
 
@@ -368,6 +449,43 @@ impl Sort {
             order: self.order,
         }
     }
+}
+
+/// When and how long one PC says its apps were played, by app id, read from its copies in the
+/// merged library's `entries`.
+fn pc_played<'e>(host: u64, entries: impl IntoIterator<Item = &'e Entry>) -> std::collections::HashMap<u32, (Option<u64>, Option<u64>)> {
+    entries
+        .into_iter()
+        .flat_map(|entry| entry.copies.iter())
+        .filter(|copy| copy.host == host)
+        .map(|copy| (copy.app_id, (copy.last_played, copy.playtime_minutes)))
+        .collect()
+}
+
+/// One PC's apps in the order its own page lists them, under the sort chosen for Home
+/// (`nightjar_policy::library_order::pc_order`, the rule Android's list uses too): as the PC
+/// arranged them by title A to Z, sorted otherwise. An app none of the PC's copies in `entries`
+/// matches says nothing of when or how long it was played.
+pub fn pc_list<'a, 'e>(apps: Vec<&'a nightjar_policy::http::App>, host: u64, entries: impl IntoIterator<Item = &'e Entry>, sort: Sort) -> Vec<&'a nightjar_policy::http::App> {
+    if sort == Sort::default() {
+        return apps;
+    }
+    let played = pc_played(host, entries);
+    let facts: Vec<nightjar_policy::library_order::Facts> = apps
+        .iter()
+        .map(|app| {
+            let (last_played, playtime_minutes) = played.get(&(app.id as u32)).copied().unwrap_or_default();
+            nightjar_policy::library_order::Facts { title: app.name.clone(), last_played, playtime_minutes }
+        })
+        .collect();
+    nightjar_policy::library_order::pc_order(&facts, sort.by.key(), sort.order.direction()).into_iter().map(|at| apps[at]).collect()
+}
+
+/// The sorts a PC's own page offers: Play time only while the PC says how long any of its games
+/// was played, as [`offered_sorts`] does for Home.
+pub fn pc_offered_sorts<'e>(host: u64, entries: impl IntoIterator<Item = &'e Entry>) -> Vec<HomeSort> {
+    let timed = pc_played(host, entries).values().any(|(_, minutes)| minutes.is_some());
+    HomeSort::ALL.into_iter().filter(|sort| *sort != HomeSort::Playtime || timed).collect()
 }
 
 #[derive(Clone, Copy, Default)]

@@ -47,9 +47,9 @@ public final class GpuDriverStore {
             int minApi = integerField(metadata, "minApi");
             if (minApi < 21 || minApi > Build.VERSION.SDK_INT) throw new IOException("Driver requires a different Android version");
             name = field(metadata, "name", 120);
-            field(metadata, "author", 120);
-            field(metadata, "packageVersion", 120);
-            field(metadata, "driverVersion", 120);
+            optionalField(metadata, "author", 120);
+            optionalField(metadata, "packageVersion", 120);
+            optionalField(metadata, "driverVersion", 120);
             vendor = field(metadata, "vendor", 120);
             validateVendor(vendor, PyroWaveDecoderRenderer.hasAdrenoGpu(), PyroWaveDecoderRenderer.hasMaliGpu());
             libraryName = field(metadata, "libraryName", 128);
@@ -99,8 +99,19 @@ public final class GpuDriverStore {
         return (String) value;
     }
 
+    private static String optionalField(JSONObject metadata, String key, int limit) throws IOException {
+        Object value = metadata.opt(key);
+        if (value == null || value == JSONObject.NULL) {
+            return "";
+        }
+        if (!(value instanceof String) || ((String) value).length() > limit) {
+            throw new IOException("Invalid driver metadata: " + key);
+        }
+        return (String) value;
+    }
+
     private static boolean safeName(String name) {
-        return name.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}") && !name.contains("..");
+        return name.matches("[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}") && !name.contains("..");
     }
 
     /** The parts of a ZIP entry name, or null for an absolute, traversing or backslashed path. */
@@ -205,9 +216,34 @@ public final class GpuDriverStore {
     @SuppressLint("ApplySharedPref")
     public static synchronized void select(Context context, Driver driver) {
         VulkanRendererBridge.setAppContext(context);
-        preferences(context).edit().putString("selected", driver == null ? "" : driver.id)
-                .putBoolean("fallback", false).remove("fallbackReason").commit();
+        SharedPreferences.Editor edit = preferences(context).edit()
+                .putString("selected", driver == null ? "" : driver.id)
+                .putBoolean("fallback", false)
+                .remove("fallbackReason");
+        if (driver != null) {
+            edit.remove(videoImportFailedKey(driver.id));
+        }
+        edit.commit();
         VulkanRendererBridge.onCustomDriverChanged();
+    }
+
+    private static String videoImportFailedKey(String driverId) {
+        return "videoImportFailed:" + driverId;
+    }
+
+    /** Whether {@code driver} previously failed to import MediaCodec AHardwareBuffers (#234). */
+    public static synchronized boolean videoImportFailed(Context context, Driver driver) {
+        return driver != null && preferences(context).getBoolean(videoImportFailedKey(driver.id), false);
+    }
+
+    /**
+     * Remembers that {@code driver} could not import decoded MediaCodec frames so future
+     * MediaCodec streams use the system Vulkan driver while PyroWave keeps using {@code driver}.
+     */
+    @SuppressLint("ApplySharedPref")
+    public static synchronized void markVideoImportFailed(Context context, Driver driver) {
+        if (context == null || driver == null) return;
+        preferences(context).edit().putBoolean(videoImportFailedKey(driver.id), true).commit();
     }
 
     public static boolean usedFallback(Context context) {
@@ -274,6 +310,20 @@ public final class GpuDriverStore {
         }
         if (failure != 0) edit.putBoolean("fallback", true).putInt("fallbackReason", failure);
         edit.commit();
+    }
+
+    /**
+     * Synchronizes cached readiness fallback flags asynchronously when the native probe already ran
+     * earlier in this process and cannot crash on re-query (avoids blocking UI-thread commit fsyncs).
+     */
+    static synchronized void syncCachedProbeFallback(Context context, int failure) {
+        SharedPreferences.Editor edit = preferences(context).edit();
+        if (failure == 0) {
+            edit.putBoolean("fallback", false).remove("fallbackReason");
+        } else {
+            edit.putBoolean("fallback", true).putInt("fallbackReason", failure);
+        }
+        edit.apply();
     }
 
     public static Driver importDriver(Context context, InputStream source) throws IOException {
@@ -364,6 +414,7 @@ public final class GpuDriverStore {
     public static synchronized void remove(Context context, Driver driver) throws IOException {
         if (active.containsKey(driver.id)) throw new IOException("Stop the stream before removing its driver");
         if (driver.id.equals(preferences(context).getString("selected", ""))) select(context, null);
+        PyroWaveDecoderRenderer.clearCustomDriverReadinessCache();
         deleteInside(root(context), driver.directory);
     }
 

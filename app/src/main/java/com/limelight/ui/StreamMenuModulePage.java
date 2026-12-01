@@ -183,9 +183,7 @@ final class StreamMenuModulePage {
                     status.add(cell);
                     continue;
                 }
-                // LB and RB switch the 4 top tabs directly, so only Y and X caps appear on cards.
-                String cardKey = "lb".equalsIgnoreCase(cell.hotkey) || "rb".equalsIgnoreCase(cell.hotkey) ? null : cell.hotkey;
-                card = card(entry, name(entry, labels), cell.on, cardKey, capsShown);
+                card = card(entry, name(entry, labels), cell.on, cell.hotkey, capsShown);
                 cellsById.put(cell.id, card);
             }
             grid.addView(card);
@@ -306,9 +304,8 @@ final class StreamMenuModulePage {
             else if (entry.item == Item.OVERLAY_PAGE) value = nativeOffered || facts == null ? overlayValue(o) : facts;
             else if (entry.item == Item.RATE_CHANGE) value = rateValue(bitrate, o.streamFps);
             else if (entry.item == Item.BITRATE) value = bitrate;
-            String rowKey = "lb".equalsIgnoreCase(cell.hotkey) || "rb".equalsIgnoreCase(cell.hotkey) ? null : cell.hotkey;
             MenuRow row = view.addStatusRow(group, name(entry, labels), value,
-                    rowKey == null ? null : rowKey.toUpperCase(Locale.ROOT));
+                    cell.hotkey == null ? null : cell.hotkey.toUpperCase(Locale.ROOT));
             if (entry.item == Item.BITRATE) bitrateRow = row;
             host.put(entry, row);
             cellsById.put(cell.id, row);

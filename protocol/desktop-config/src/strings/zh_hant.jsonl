@@ -1995,3 +1995,8 @@
 ["Stick outer dead zone", "搖桿外圈死區"]
 ["Reaches full stick deflection before the physical edge. Raise it if a stick falls short of full speed at the rim; it reduces room for fine outer aim, so leave it at 0 otherwise.", "在搖桿推到物理邊緣前即達到滿量程輸出。若搖桿推到底仍無法達到全速可調高此項；這會縮小外圈微調瞄準的空間，無此問題請保持為 0。"]
 ["Mouse & keyboard", "滑鼠與鍵盤"]
+["Results saved to {}", "結果已儲存到 {}"]
+["Could not save the results", "無法儲存結果"]
+["Control Center size", "控制中心大小"]
+["Makes the in-stream Control Center smaller or larger without scaling the stream. Auto follows Text and button size.", "在不縮放畫面的情況下縮小或放大串流中的控制中心。自動會跟隨「文字和按鈕大小」。"]
+["Auto (follows Text and button size)", "自動（跟隨文字和按鈕大小）"]

@@ -95,6 +95,7 @@ public class SettingsCatalogGen {
     static final String CLIPBOARD_SYNC_PREF_STRING = "checkbox_clipboard_sync";
     static final String ANALOG_SCROLLING_PREF_STRING = "analog_scrolling";
     static final String MOUSE_NAV_BUTTONS_STRING = "checkbox_mouse_nav_buttons";
+    static final String LOCAL_MOUSE_CURSOR_PREF_STRING = "checkbox_local_mouse_cursor";
     static final String INPUT_ONLY_ANY_HOST_PREF_STRING = "checkbox_input_only_any_host";
     static final String UNLOCK_FPS_STRING = "checkbox_unlock_fps";
     static final String VIBRATE_OSC_PREF_STRING = "checkbox_vibrate_osc";
@@ -139,6 +140,7 @@ public class SettingsCatalogGen {
     static final String GAMEPAD_TOUCHPAD_AS_MOUSE_PREF_STRING = "checkbox_gamepad_touchpad_as_mouse";
     static final String GAMEPAD_MOTION_SENSORS_PREF_STRING = "checkbox_gamepad_motion_sensors";
     static final String GAMEPAD_MOTION_FALLBACK_PREF_STRING = "checkbox_gamepad_motion_fallback";
+    static final String REPORT_DEVICE_BATTERY_PREF_STRING = "checkbox_report_device_battery";
     static final String CODEC_LOW_LATENCY_PREF_STRING = "checkbox_codec_low_latency";
     static final String VENDOR_LOW_LATENCY_PREF_STRING = "checkbox_vendor_low_latency";
     public static final String DISABLE_HEVC_LOW_LATENCY_PREF_STRING = "checkbox_disable_hevc_low_latency";
@@ -213,6 +215,7 @@ public class SettingsCatalogGen {
     static final int DEFAULT_MOUSE_EMULATION_SENSITIVITY = 100;
     static final String DEFAULT_ANALOG_STICK_FOR_SCROLLING = "right";
     static final boolean DEFAULT_MOUSE_NAV_BUTTONS = false;
+    static final boolean DEFAULT_LOCAL_MOUSE_CURSOR = false;
     static final boolean DEFAULT_INPUT_ONLY_ANY_HOST = false;
     static final boolean DEFAULT_UNLOCK_FPS = false;
     static final boolean DEFAULT_VIBRATE_OSC = true;
@@ -234,6 +237,7 @@ public class SettingsCatalogGen {
     static final boolean DEFAULT_GAMEPAD_TOUCHPAD_AS_MOUSE = false;
     static final boolean DEFAULT_GAMEPAD_MOTION_SENSORS = true;
     static final boolean DEFAULT_GAMEPAD_MOTION_FALLBACK = false;
+    static final boolean DEFAULT_REPORT_DEVICE_BATTERY = false;
     public static final int FRAME_PACING_MIN_LATENCY = 0;
     public static final int FRAME_PACING_BALANCED = 1;
     public static final int FRAME_PACING_CAP_FPS = 2;
@@ -260,7 +264,7 @@ public class SettingsCatalogGen {
     static final int[] QUALITY_MIN_SHORT_EDGES = {360, 540, 720, 1080, 1440};
     static final int[] QUALITY_MIN_FPS = {30, 45, 60, 90, 120};
     static final String[] LOW_LATENCY_DECODING_KEYS = {
-            "checkbox_codec_low_latency", "checkbox_vendor_low_latency", "checkbox_phone_performance_hints",
+            "checkbox_codec_low_latency", "checkbox_vendor_low_latency",
     };
     static final String[][] RENAMED_PREFS = {
             {"checkbox_auto_bitrate", "adaptive_bitrate"},

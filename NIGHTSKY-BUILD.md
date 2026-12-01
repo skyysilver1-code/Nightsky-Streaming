@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 155
+# Nightsky Streaming Build 157
 
-Based on Nightjar 7.0.1, tag `v7.0.1`, commit `f873dd9b`. Android package `com.butterpollo.client.nightskystreaming`, version `7.0.1-nightsky155`, version code 1505. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.0.7, tag `v7.0.7`, commit `de374abf`. Android package `com.butterpollo.client.nightskystreaming`, version `7.0.7-nightsky157`, version code 1507. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -10,9 +10,9 @@ Use JDK 21, Android platform 37.0, NDK 29.0.14206865 and Rust with the aarch64-l
 bash gradlew -PabiFilters=arm64-v8a -PdebugNotDebuggable -PunsignedUpdate :app:assembleNonRootDebug -x :app:verifyReleaseSigning
 ```
 
-`gradle.properties` sets `debugIdSuffix=.nightskystreaming`, which gives the package name above. The SDL sources under `protocol/vendor/sdl3-src/SDL` are included in this archive (the git submodule pin is the same in 6.3.1 and 7.0.1).
+`gradle.properties` sets `debugIdSuffix=.nightskystreaming`, which gives the package name above. The SDL sources under `protocol/vendor/sdl3-src/SDL` are included in this archive (the git submodule pin is the same in 6.3.1, 7.0.1 and 7.0.7).
 
-Sign the resulting APK with the original Nightsky keystore using `Sign-Nightsky.ps1 -UnsignedApk <apk> -Build 155`. The script refuses build numbers containing 2, 6 or 8. The expected signing certificate SHA-256 is `162be63796e67ed5a7143d03321b1eab991362773a482e3a0d07b0d51dfd1684`.
+Sign the resulting APK with the original Nightsky keystore using `Sign-Nightsky.ps1 -UnsignedApk <apk> -Build 157`. The script refuses build numbers containing 2, 6 or 8. The expected signing certificate SHA-256 is `162be63796e67ed5a7143d03321b1eab991362773a482e3a0d07b0d51dfd1684`.
 
 ## Building on GitHub
 
@@ -21,6 +21,11 @@ Push this source to a GitHub repository (private is fine) and run **Actions > Ni
 To have it signed there, add two repository secrets (Settings > Secrets and variables > Actions): `NIGHTSKY_KEYSTORE_B64`, the base64 of `Nightsky-Streaming.p12`, and `NIGHTSKY_KEYSTORE_PASSWORD`. The workflow checks the certificate against the SHA-256 above and fails if it differs. Without the secrets the APK is unsigned.
 
 Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does not run them.
+
+## Changes in Build 157
+
+- Based on Nightjar 7.0.7 (from 7.0.1), with every Nightsky change kept. New from Nightjar: smoother frame pacing and faster startup, Local mouse cursor, Control Center size, Report device battery, LB/RB Control Center shortcuts with LT/RT switching tabs, French AZERTY keyboard, Steam Controller (2026) over Bluetooth, and the fixes of 7.0.2 to 7.0.7.
+- Win tapped twice on the on-screen keyboard now opens Start on every keyboard, as Nightjar 7.0.6 does (Nightsky's floating keyboard already did); Win no longer locks.
 
 ## Changes in Build 155
 

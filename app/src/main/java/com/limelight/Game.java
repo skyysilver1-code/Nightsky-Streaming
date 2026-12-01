@@ -3,6 +3,7 @@ package com.limelight;
 import com.limelight.binding.input.ControllerHandler;
 import com.limelight.binding.input.KeyboardTranslator;
 import com.limelight.binding.input.capture.InputCaptureProvider;
+import com.limelight.binding.input.driver.SteamControllerBleManager;
 import com.limelight.binding.input.driver.UsbDriverService;
 import com.limelight.binding.input.evdev.EvdevListener;
 import com.limelight.binding.input.pad.PointerMove;
@@ -235,6 +236,12 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     NvApp app;
     float desiredRefreshRate;
     float panelMaxRefreshRate;
+    // The rate chosen in Settings, before VRR raises it to the screen's top (nightjar#231).
+    int requestedFrameRate;
+    // The rate a stream votes and asks the PC for: the panel's top, or the rate chosen in Settings
+    // when that is higher, so VRR never settles on a stale current mode. Equals panelMaxRefreshRate
+    // with VRR off and under ARR.
+    float vrrRefreshRate;
     // Mid-stream reconfigure (0x5532): a stream at the phone's native resolution, or at the
     // panel's top refresh rate, follows fold, window and panel changes without reconnecting.
     boolean nativeResolutionStream;
@@ -339,6 +346,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     boolean usbDriverServiceBound;
     boolean usbDriverReleased;
     UsbDriverService.UsbDriverBinder usbDriverBinder;
+    SteamControllerBleManager steamControllerBleManager;
+    static final int REQUEST_BLUETOOTH_CONNECT = 0x5C26;
     ServiceConnection usbDriverServiceConnection = streamLoops.usbDriverServiceConnection();
     java.util.concurrent.ScheduledExecutorService nativeMenuThread;
     final Runnable hideSystemUi = streamLoops::runHideSystemUi;
@@ -506,8 +515,6 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         super.onPause();
     }
 
-    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){super.onRequestPermissionsResult(request,permissions,grants);thorControls.onPhotoPermissionResult(request);}
-
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
         if(!thorControls.onImageResult(requestCode,resultCode,data))super.onActivityResult(requestCode,resultCode,data);
     }
@@ -565,6 +572,53 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
 
     static String rateChangeReason(Context context, int reason) {
         return GameStatusText.rateChangeReason(context, reason);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_UNKNOWN
+                && (event.getFlags() & KeyEvent.FLAG_FALLBACK) == 0
+                && com.limelight.binding.input.ControllerButtonMap.isScanCodeSource(
+                        com.limelight.binding.input.ControllerButtonMap.sourceForKey(
+                                event.getKeyCode(), event.getScanCode()))) {
+            int source = event.getSource();
+            InputDevice dev = event.getDevice();
+            boolean controller = (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                    || (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                    || (dev != null && ((dev.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                            || (dev.getSources() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK));
+            if (controller) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && handleKeyDown(event)) return true;
+                if (event.getAction() == KeyEvent.ACTION_UP && handleKeyUp(event)) return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    boolean isSteamControllerLizardEvent(InputDevice device) {
+        return device != null
+                && steamControllerBleManager != null
+                && steamControllerBleManager.hasLiveLink()
+                && ((device.getVendorId() == com.limelight.binding.input.driver.SteamController2026Driver.VALVE_VENDOR_ID
+                        && device.getProductId() == com.limelight.binding.input.driver.SteamController2026Driver.PRODUCT_ID_BLE)
+                    || SteamControllerBleManager.looksLikeSteamControllerName(device.getName()));
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        // Nightsky: the Thor controls' photo picker asks for its own permission.
+        thorControls.onPhotoPermissionResult(requestCode);
+        if (requestCode == REQUEST_BLUETOOTH_CONNECT
+                && grantResults != null
+                && grantResults.length > 0
+                && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+                && steamControllerBleManager != null
+                && !usbDriverReleased
+                && !isFinishing()
+                && !isDestroyed()) {
+            steamControllerBleManager.start();
+        }
     }
 
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) { return handleKeyDown(event) || super.onKeyDown(keyCode, event); }

@@ -31,12 +31,17 @@ pub(super) fn rail_folded(section: &str) -> bool {
     !RAIL_MAIN.contains(&section)
 }
 
+/// Shared default [`Settings`] instance so per-frame settings rendering and diff checks never
+/// rebuild the 140-field struct.
+pub(super) fn default_settings() -> &'static Settings {
+    static DEFAULTS: std::sync::OnceLock<Settings> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(Settings::default)
+}
+
 /// Whether a Debug setting is not at its default: the section then shows without "Show debug
 /// settings", so a changed diagnostic is never out of sight.
 pub(super) fn debug_changed(s: &Settings) -> bool {
-    // The defaults compared field-by-field once: this runs every frame.
-    static DEFAULTS: std::sync::OnceLock<Settings> = std::sync::OnceLock::new();
-    let defaults = DEFAULTS.get_or_init(Settings::default);
+    let defaults = default_settings();
     SECTION_KEYS[section_index(en("Debug"))].iter().flat_map(|keys| keys.iter()).any(|key| s.field_differs(defaults, key))
 }
 
@@ -64,7 +69,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     &[&["controllers", "multi_controller"], &["deadzone"], &["trigger_deadzone"], &["disable_rumble", "rumble_feel"],
         &["stick_outer_deadzone"], &["controller_motion"], &["swap_face_buttons"], &["gamepad_quit_combo"],
         &["controller_mouse"], &["analog_scrolling"], &["mouse_fixed_step"], &["gamepad_touchpad_as_mouse"], &["background_controllers"],
-        &["guide_hold_ms"], &["back_opens_menu", "back_as_guide"], &["stream_menu_buttons"],
+        &["control_center_scale"], &["guide_hold_ms"], &["back_opens_menu", "back_as_guide"], &["stream_menu_buttons"],
         &["controller_audio"], &["usb_forwarding"]],
     // Mouse & keyboard: pointer, touchpad and keyboard rows.
     &[&["mouse_mode"],
@@ -123,6 +128,7 @@ mod choices;
 mod controller_section;
 mod controls_sections;
 mod rows;
+mod tv;
 mod view;
 mod video_sections;
 mod widgets;
@@ -273,7 +279,9 @@ impl Launcher {
         let debug = self.settings_view.section == en("Debug") || self.settings_view.searching()
             || debug_listed(&self.settings, layered.then_some(&self.edit_overrides));
         let sections: Vec<&'static str> = SETTINGS_SECTIONS.into_iter()
-            .filter(|s| !(layered && (*s == "App" || *s == "Recommended")) && (debug || *s != en("Debug"))).collect();
+            .filter(|s| !(layered && (*s == "App" || *s == "Recommended")) && (debug || *s != en("Debug")))
+            .filter(|s| !(self.tv && tv::hides_section(s)))
+            .collect();
         // The main settings keep their own section: a PC's, game's or profile's settings, which share
         // the view and open on Video, would otherwise leave it there with the list unfolded.
         if layered {
@@ -330,6 +338,8 @@ impl Launcher {
         let mut entries: Vec<(&'static str, Id)> = Vec::new();
         let mut side_bottom = page.top();
         let mut profiles = false;
+        // On a narrow window: the chips that stand for the sections.
+        let mut chips: Vec<Id> = Vec::new();
         let rows_rect = if wide {
             let height_id = Id::unique("settings-side-height");
             let height = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(0.0);
@@ -359,11 +369,13 @@ impl Launcher {
                             let more = section_chip(ui, en("More settings"), false);
                             more.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, tr("More settings")));
                             self.focus_item(&more, "rail-more", false);
+                            chips.push(more.id);
                             toggled = more.clicked();
                         }
                         if open {
                             let chip = chip(ui, "Profiles");
                             self.focus_item(&chip, "profiles-link", false);
+                            chips.push(chip.id);
                             profiles = chip.clicked();
                         }
                     }
@@ -374,6 +386,7 @@ impl Launcher {
                         let current = !self.settings_view.searching() && self.settings_view.section == *name;
                         let chip = section_chip(ui, name, current);
                         entries.push((*name, chip.id));
+                        chips.push(chip.id);
                         if chip.clicked() {
                             self.settings_view.open(name);
                         }
@@ -412,6 +425,46 @@ impl Launcher {
                     ui.memory_mut(|m| m.request_focus(entry));
                 }
             self.left_to_sections(ui, rows_rect, &entries);
+            if !wide {
+                self.chips_to_rows(ui, rows_rect, &chips, &entries);
+            }
+        }
+    }
+
+    /// On a narrow window the sections are chips above the rows, and egui's arrow search (a cone of
+    /// 45° either side) finds no row under a chip at the left, nor a chip over a row's control at
+    /// the right: Down stayed on the chip or skipped to a full-width row at the end, and Up went
+    /// past the chips to the search or the chrome. Down from a chip goes to the first row, and Up
+    /// from the rows that passed over the chips goes to the open section's chip.
+    fn chips_to_rows(&mut self, ui: &Ui, rows: Rect, chips: &[Id], entries: &[(&'static str, Id)]) {
+        let focused = ui.memory(|m| m.focused());
+        let rect = |id: Id| ui.ctx().read_response(id).map(|r| r.rect);
+        if let Some((from, down)) = self.settings_view.vertical_from.take() {
+            let open = entries.iter().find(|&&(name, _)| name == self.settings_view.section);
+            // Down from a chip goes on to another chip, or else to the first row: egui stays put or
+            // takes a full-width row further down (a section's "More … settings"), past the rest.
+            if down && focused.is_none_or(|id| id == from || !chips.contains(&id)) {
+                // The first row takes it next frame.
+                self.settings_view.focus_rows = true;
+                ui.ctx().request_repaint();
+            } else if !down
+                && let Some(&(_, entry)) = open
+                && focused.is_none_or(|id| id != from && !chips.contains(&id) && rect(id).is_none_or(|r| !rows.contains(r.center())))
+            {
+                ui.memory_mut(|m| m.request_focus(entry));
+                ui.ctx().request_repaint();
+            }
+        }
+        let pressed = |key: Key| {
+            ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && !modifiers.any())))
+        };
+        let Some(id) = focused else { return };
+        if pressed(Key::ArrowDown) && chips.contains(&id) {
+            self.settings_view.vertical_from = Some((id, true));
+            ui.ctx().request_repaint();
+        } else if pressed(Key::ArrowUp) && rect(id).is_some_and(|r| rows.contains(r.center())) {
+            self.settings_view.vertical_from = Some((id, false));
+            ui.ctx().request_repaint();
         }
     }
 
@@ -568,7 +621,7 @@ impl Launcher {
             toggled: None,
             focus_first,
             reset_drawn: Vec::new(),
-            defaults: Settings::default(),
+            defaults: default_settings(),
             display,
             style,
             drawn: Vec::new(),
@@ -581,6 +634,7 @@ impl Launcher {
             reset_clicked: false,
             custom_reset: None,
             preview: None,
+            tv: self.tv,
         };
         let screen = self.screen;
         // Variable refresh rate needs tearing on Windows: where the swap chain can't, the row is not

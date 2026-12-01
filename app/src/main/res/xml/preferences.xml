@@ -321,6 +321,11 @@
             android:title="@string/title_checkbox_mouse_nav_buttons"
             android:dialogMessage="@string/summary_checkbox_mouse_nav_buttons"
             android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_local_mouse_cursor"
+            android:title="@string/title_checkbox_local_mouse_cursor"
+            android:dialogMessage="@string/summary_checkbox_local_mouse_cursor"
+            android:defaultValue="false" />
         <com.limelight.preferences.SeekBarPreference
             android:key="seekbar_trackpad_speed"
             android:title="@string/title_trackpad_speed"
@@ -671,8 +676,20 @@
             android:title="@string/title_checkbox_gamepad_touchpad_as_mouse"
             android:dialogMessage="@string/summary_checkbox_gamepad_touchpad_as_mouse"
             android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_report_device_battery"
+            android:title="@string/title_checkbox_report_device_battery"
+            android:dialogMessage="@string/summary_checkbox_report_device_battery"
+            android:defaultValue="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_stream_menu" android:title="@string/stream_menu_settings">
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_control_center_scale"
+            android:title="@string/title_control_center_scale"
+            android:dialogMessage="@string/summary_control_center_scale"
+            android:entries="@array/control_center_scale_names"
+            android:entryValues="@array/control_center_scale_values"
+            android:defaultValue="auto" />
         <com.limelight.preferences.MaterialListPreference
             android:key="list_guide_menu_hold"
             android:title="@string/title_list_guide_menu_hold"
@@ -1011,13 +1028,13 @@
 
     <!-- Advanced -->
     <PreferenceCategory android:key="category_advanced_settings">
-        <!-- Sets the decoder, chipset and phone switches below together (StreamSettings). -->
+        <!-- Sets the Android and chipset low-latency decoder switches below together (StreamSettings). -->
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="low_latency_decoding"
             android:title="@string/title_low_latency_decoding"
             android:dialogMessage="@string/summary_low_latency_decoding"
             android:persistent="false" />
-        <!-- Shows and hides the switches below (StreamSettings). -->
+        <!-- Shows and hides the decoder low-latency switches below (StreamSettings). -->
         <Preference android:key="low_latency_customize"
             android:title="@string/title_low_latency_customize" android:persistent="false" />
         <com.limelight.preferences.MaterialSwitchPreference
@@ -1029,11 +1046,6 @@
             android:key="checkbox_vendor_low_latency"
             android:title="@string/title_vendor_low_latency"
             android:dialogMessage="@string/summary_vendor_low_latency"
-            android:defaultValue="true" />
-        <com.limelight.preferences.MaterialSwitchPreference
-            android:key="checkbox_phone_performance_hints"
-            android:title="@string/title_phone_performance_hints"
-            android:dialogMessage="@string/summary_phone_performance_hints"
             android:defaultValue="true" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_codec_performance"
@@ -1049,6 +1061,12 @@
             android:entries="@array/hevc_low_latency_mode_names"
             android:entryValues="@array/hevc_low_latency_mode_values"
             android:defaultValue="auto" />
+        <!-- Independent of low_latency_decoding so low-latency decoder flags can be disabled without losing CPU performance hints (#243). -->
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_phone_performance_hints"
+            android:title="@string/title_phone_performance_hints"
+            android:dialogMessage="@string/summary_phone_performance_hints"
+            android:defaultValue="true" />
         <!-- Shown on arm64 Adreno devices only, like the driver screen itself (GpuDriverStore.isSupported). -->
         <Preference android:key="gpu_driver" android:title="@string/gpu_driver_title" />
     </PreferenceCategory>

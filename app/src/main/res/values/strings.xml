@@ -707,4 +707,8 @@
     <string name="sharp_cas_menu" translatable="false">AMD CAS</string>
     <!-- Nightsky: accessibility name of Remote Input's keyboard on the top screen. -->
     <string name="thor_top_keyboard" tools:ignore="MissingTranslation">Top screen keyboard</string>
+    <string name="title_checkbox_local_mouse_cursor">Local mouse cursor</string>
+    <string name="summary_checkbox_local_mouse_cursor">Draws a physical mouse or touchpad cursor on this device at display refresh rate with no round-trip delay. Games that hide the cursor still receive raw relative movement.</string>
+    <string name="title_checkbox_report_device_battery">Report device battery</string>
+    <string name="summary_checkbox_report_device_battery">Reports this device’s battery level and charging state for controllers without a battery of their own (built-in handheld controls, USB-C grips and on-screen controls), so the PC and Steam can show it.</string>
 </resources>

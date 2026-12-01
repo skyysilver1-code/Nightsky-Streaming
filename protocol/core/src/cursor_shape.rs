@@ -27,13 +27,24 @@ pub const CURSOR_POSITION_FLAG_VISIBLE: u8 = 1 << 0;
 pub const CURSOR_REQUEST_FLAG_WANT_POSITION: u8 = 1 << 0;
 /// Size of every [`CursorShape`]'s header, and of a whole `Hide`, `Default` or `Show`.
 pub const CURSOR_SHAPE_HEADER_BYTES: usize = 8;
-/// Size of an `Image`'s fields between the header and the pixels.
+/// Size of a version 1 `Image`'s fields between the header and the pixels.
 pub const CURSOR_SHAPE_IMAGE_HEADER_BYTES: usize = 12;
-/// Largest width or height.
-pub const MAX_EDGE: u16 = 96;
-/// Largest message: an `Image` of `MAX_EDGE` by `MAX_EDGE` pixels.
+/// Size of a version 2 `Image`'s fields between the header and the pixels: the version 1
+/// fields and the host's full extent before it shrank the image.
+pub const CURSOR_SHAPE_IMAGE_HEADER_BYTES_V2: usize = 16;
+/// Largest width or height an `Image` carries. 127 is the largest square that fits one
+/// encrypted control message: its payload is `24 + 127 * 127 * 4` = 64,540 bytes, under the
+/// stream's 65,511-byte limit, while 128 would need 65,560. A larger Windows pointer is sent
+/// shrunk with [`CursorImage::original_width`] and [`CursorImage::original_height`].
+pub const MAX_EDGE: u16 = 127;
+/// Largest width or height a version 1 client accepts, and what a client sends unless the
+/// host advertises [`SERVERINFO_VERSION`] 2.
+pub const LEGACY_MAX_EDGE: u16 = 96;
+/// Largest full extent an `Image` may name as its original size (the capture's own limit).
+pub const MAX_ORIGINAL_EDGE: u16 = 1024;
+/// Largest message: a version 2 `Image` of `MAX_EDGE` by `MAX_EDGE` pixels.
 pub const MAX_PAYLOAD: usize = CURSOR_SHAPE_HEADER_BYTES
-    + CURSOR_SHAPE_IMAGE_HEADER_BYTES
+    + CURSOR_SHAPE_IMAGE_HEADER_BYTES_V2
     + MAX_EDGE as usize * MAX_EDGE as usize * 4;
 /// Ids each side keeps at least.
 pub const CACHE_ENTRIES: usize = 32;
@@ -44,8 +55,12 @@ pub const MIN_SCALE: u16 = 100;
 pub const MAX_SCALE: u16 = 400;
 /// Serverinfo element: the host sends shapes.
 pub const SERVERINFO_FIELD: &str = "CursorShapeVersion";
+/// The serverinfo value the hosts in this build speak. Version 2 accepts a request edge above
+/// [`LEGACY_MAX_EDGE`] and may send version 2 `Image`s carrying the original extent.
+pub const SERVERINFO_VERSION: u16 = 2;
 
 const VERSION: u8 = 1;
+const VERSION_WITH_ORIGINAL: u8 = 2;
 const REQUEST_VERSION_V2: u8 = 2;
 const HIDE: u8 = 0;
 const DEFAULT: u8 = 1;
@@ -57,7 +72,8 @@ const IMAGE: u8 = 3;
 pub struct CursorShapeRequest {
     /// Send shapes and leave the cursor out of the video; false stops both.
     pub enabled: bool,
-    /// Largest width or height the client takes, 1-96.
+    /// Largest width or height the client takes, 1-127. A version 1 host accepts 1-96 only, so
+    /// a client sends [`LEGACY_MAX_EDGE`] unless the host advertises [`SERVERINFO_VERSION`] 2.
     pub max_edge: u16,
     /// Also stream unreliable host cursor positions (`0x5542`) when the host offers them.
     pub want_position: bool,
@@ -99,7 +115,7 @@ impl CursorShapeRequest {
     }
 
     /// Parses a v1 (4-byte) or v2+ (5+ byte) request; version 0, an `enabled` other than 0 or 1
-    /// and a max edge outside 1-96 reject it.
+    /// and a max edge outside 1-127 reject it.
     pub fn decode(data: &[u8]) -> Option<Self> {
         if data.len() < CURSOR_SHAPE_REQUEST_BYTES || data[0] == 0 || data[1] > 1 {
             return None;
@@ -183,17 +199,34 @@ pub struct CursorImage {
     pub hotspot_y: u16,
     /// The host display's scale in percent, 100-400.
     pub scale: u16,
+    /// The host's full width before it shrank the image to `width`, or 0 when it did not
+    /// shrink. Set only for a client that asked for more than [`LEGACY_MAX_EDGE`].
+    pub original_width: u16,
+    /// The host's full height before it shrank the image to `height`, or 0.
+    pub original_height: u16,
     /// `width * height` RGBA pixels, rows top to bottom.
     pub pixels: Vec<u8>,
 }
 
 impl CursorImage {
+    fn original(&self) -> Option<(u16, u16)> {
+        (self.original_width != 0 || self.original_height != 0)
+            .then_some((self.original_width, self.original_height))
+    }
+
     fn valid(&self) -> bool {
+        let original = self.original();
         (1..=MAX_EDGE).contains(&self.width)
             && (1..=MAX_EDGE).contains(&self.height)
             && self.hotspot_x < self.width
             && self.hotspot_y < self.height
             && (MIN_SCALE..=MAX_SCALE).contains(&self.scale)
+            && original.is_none_or(|(width, height)| {
+                width >= self.width
+                    && height >= self.height
+                    && width <= MAX_ORIGINAL_EDGE
+                    && height <= MAX_ORIGINAL_EDGE
+            })
             && self.pixels.len() == usize::from(self.width) * usize::from(self.height) * 4
     }
 }
@@ -224,46 +257,85 @@ impl CursorShape {
             return None;
         }
         let mut out = Vec::with_capacity(CURSOR_SHAPE_HEADER_BYTES);
-        out.extend_from_slice(&[VERSION, kind, 0, 0]);
+        if let Self::Image { image, .. } = self
+            && !image.valid()
+        {
+            return None;
+        }
+        let original = match self {
+            Self::Image { image, .. } => image.original(),
+            _ => None,
+        };
+        let version = if original.is_some() {
+            VERSION_WITH_ORIGINAL
+        } else {
+            VERSION
+        };
+        out.extend_from_slice(&[version, kind, 0, 0]);
         out.extend_from_slice(&id.to_le_bytes());
         if let Self::Image { image, .. } = self {
-            if !image.valid() {
-                return None;
-            }
             for field in [image.width, image.height, image.hotspot_x, image.hotspot_y] {
                 out.extend_from_slice(&field.to_le_bytes());
             }
             out.extend_from_slice(&[FORMAT_RGBA, 0]);
             out.extend_from_slice(&image.scale.to_le_bytes());
+            if let Some((width, height)) = original {
+                out.extend_from_slice(&width.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
+            }
             out.extend_from_slice(&image.pixels);
         }
         Some(out)
     }
 
-    /// Parses a shape. Version 0, an unknown kind, a non-zero id on `Hide` or `Default`, id 0
+    /// Parses a shape. An unknown version or kind, a non-zero id on `Hide` or `Default`, id 0
     /// on `Show` or `Image`, and an image out of bounds, in another format or of any length
-    /// but 20 + width * height * 4 reject it.
+    /// but its header + width * height * 4 reject it. `Image` version 2 carries the original
+    /// extent the host shrank from; older messages are version 1.
     pub fn decode(data: &[u8]) -> Option<Self> {
-        if data.len() < CURSOR_SHAPE_HEADER_BYTES || data[0] == 0 {
+        if data.len() < CURSOR_SHAPE_HEADER_BYTES
+            || !matches!(data[0], VERSION | VERSION_WITH_ORIGINAL)
+            || data[2] != 0
+            || data[3] != 0
+        {
             return None;
         }
         let u16_at = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
         let id = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        let mut image_header = CURSOR_SHAPE_IMAGE_HEADER_BYTES;
         match data[1] {
-            HIDE if id == 0 => Some(Self::Hide),
-            DEFAULT if id == 0 => Some(Self::Default),
-            SHOW if id != 0 => Some(Self::Show { id }),
+            HIDE if data[0] == VERSION && id == 0 && data.len() == CURSOR_SHAPE_HEADER_BYTES => {
+                Some(Self::Hide)
+            }
+            DEFAULT if data[0] == VERSION && id == 0 && data.len() == CURSOR_SHAPE_HEADER_BYTES => {
+                Some(Self::Default)
+            }
+            SHOW if data[0] == VERSION && id != 0 && data.len() == CURSOR_SHAPE_HEADER_BYTES => {
+                Some(Self::Show { id })
+            }
             IMAGE if id != 0 => {
-                let header = CURSOR_SHAPE_HEADER_BYTES + CURSOR_SHAPE_IMAGE_HEADER_BYTES;
-                if data.len() < header || data[16] != FORMAT_RGBA {
+                let original = data[0] == VERSION_WITH_ORIGINAL;
+                if original {
+                    image_header = CURSOR_SHAPE_IMAGE_HEADER_BYTES_V2;
+                }
+                let header = CURSOR_SHAPE_HEADER_BYTES + image_header;
+                if data.len() < header || data[16] != FORMAT_RGBA || data[17] != 0 {
                     return None;
                 }
+                let scale = u16_at(18);
+                let (original_width, original_height) = if original {
+                    (u16_at(20), u16_at(22))
+                } else {
+                    (0, 0)
+                };
                 let image = CursorImage {
                     width: u16_at(8),
                     height: u16_at(10),
                     hotspot_x: u16_at(12),
                     hotspot_y: u16_at(14),
-                    scale: u16_at(18),
+                    scale,
+                    original_width,
+                    original_height,
                     pixels: data[header..].to_vec(),
                 };
                 image.valid().then_some(Self::Image { id, image })
@@ -284,6 +356,8 @@ mod tests {
             hotspot_x: 1,
             hotspot_y: 2,
             scale: 150,
+            original_width: 0,
+            original_height: 0,
             pixels: (0..24).collect(),
         }
     }
@@ -291,19 +365,23 @@ mod tests {
     #[test]
     fn constants_match_the_document() {
         // docs/protocol/cursor-shape.md, version 1 (the values the client's header held)
-        // plus 0x5542 cursor position sync.
+        // plus 0x5542 cursor position sync and version 2's original extent.
         assert_eq!(CURSOR_SHAPE_REQUEST_MESSAGE_TYPE, 0x5540);
         assert_eq!(CURSOR_SHAPE_MESSAGE_TYPE, 0x5541);
         assert_eq!(CURSOR_POSITION_MESSAGE_TYPE, 0x5542);
         assert_eq!(VERSION, 1);
+        assert_eq!(VERSION_WITH_ORIGINAL, 2);
+        assert_eq!(SERVERINFO_VERSION, 2);
+        assert_eq!(LEGACY_MAX_EDGE, 96);
         assert_eq!(CURSOR_SHAPE_REQUEST_BYTES, 4);
         assert_eq!(CURSOR_SHAPE_REQUEST_V2_BYTES, 5);
         assert_eq!(CURSOR_POSITION_BYTES, 12);
-        assert_eq!(MAX_EDGE, 96);
+        assert_eq!(MAX_EDGE, 127);
         assert_eq!(CURSOR_SHAPE_HEADER_BYTES, 8);
         assert_eq!(CURSOR_SHAPE_IMAGE_HEADER_BYTES, 12);
-        // The largest message the document names.
-        assert_eq!(MAX_PAYLOAD, 36_884);
+        assert_eq!(CURSOR_SHAPE_IMAGE_HEADER_BYTES_V2, 16);
+        // The largest message the document names, under one control message's 65,511 bytes.
+        assert_eq!(MAX_PAYLOAD, 64_540);
     }
 
     #[test]
@@ -335,7 +413,15 @@ mod tests {
         };
         assert_eq!(CursorShapeRequest::decode(&stop.encode()), Some(stop));
         assert_eq!(CursorShapeRequest::decode(&[2, 0, 1, 0, 1]), Some(stop));
-        for data in [[1, 1, 0, 0], [1, 1, 97, 0], [1, 2, 96, 0], [0, 1, 96, 0]] {
+        assert_eq!(
+            CursorShapeRequest::decode(&[1, 1, 127, 0]),
+            Some(CursorShapeRequest {
+                enabled: true,
+                max_edge: 127,
+                want_position: false,
+            })
+        );
+        for data in [[1, 1, 0, 0], [1, 1, 128, 0], [1, 2, 127, 0], [0, 1, 127, 0]] {
             assert_eq!(CursorShapeRequest::decode(&data), None, "{data:?}");
         }
         assert_eq!(CursorShapeRequest::decode(&[1, 1, 96]), None);
@@ -398,15 +484,31 @@ mod tests {
         for shape in [CursorShape::Hide, CursorShape::Default, show, shape] {
             assert_eq!(CursorShape::decode(&shape.encode().unwrap()), Some(shape));
         }
+        // A shrunk image names the host's full extent and uses the version 2 header.
+        let shrunk = CursorShape::Image {
+            id: 9,
+            image: CursorImage {
+                original_width: 4,
+                original_height: 6,
+                ..image()
+            },
+        };
+        let wire = shrunk.encode().unwrap();
+        assert_eq!(wire[..8], [2, 3, 0, 0, 9, 0, 0, 0]);
+        assert_eq!(wire[20..24], [4, 0, 6, 0]);
+        assert_eq!(wire.len(), 24 + 2 * 3 * 4);
+        assert_eq!(CursorShape::decode(&wire), Some(shrunk));
         let largest = CursorShape::Image {
             id: 1,
             image: CursorImage {
-                width: 96,
-                height: 96,
-                hotspot_x: 95,
-                hotspot_y: 95,
+                width: 127,
+                height: 127,
+                hotspot_x: 126,
+                hotspot_y: 126,
                 scale: 400,
-                pixels: alloc::vec![0xFF; 96 * 96 * 4],
+                original_width: 256,
+                original_height: 256,
+                pixels: alloc::vec![0xFF; 127 * 127 * 4],
             },
         };
         assert_eq!(largest.encode().unwrap().len(), MAX_PAYLOAD);
@@ -422,11 +524,23 @@ mod tests {
         };
         for shape in [
             with(|i| i.width = 0),
-            with(|i| i.height = 97),
+            with(|i| i.height = 128),
             with(|i| i.hotspot_x = 2),
             with(|i| i.hotspot_y = 3),
             with(|i| i.scale = 99),
             with(|i| i.scale = 401),
+            with(|i| {
+                i.original_width = 1;
+                i.original_height = 0;
+            }),
+            with(|i| {
+                i.original_width = 1;
+                i.original_height = 3;
+            }),
+            with(|i| {
+                i.original_width = MAX_ORIGINAL_EDGE + 1;
+                i.original_height = 4;
+            }),
             with(|i| {
                 i.pixels.pop();
             }),
@@ -486,5 +600,58 @@ mod tests {
         format[16] = 2;
         assert_eq!(CursorShape::decode(&format), None, "not RGBA");
         assert_eq!(CursorShape::decode(&wire[..19]), None, "header cut short");
+        assert_eq!(
+            CursorShape::decode(&[2, 0, 0, 0, 0, 0, 0, 0]),
+            None,
+            "version 2 only for IMAGE"
+        );
+        // Non-zero reserved header bytes data[2..4] are rejected across all kinds.
+        assert_eq!(
+            CursorShape::decode(&[1, 0, 1, 0, 0, 0, 0, 0]),
+            None,
+            "reserved header byte 2 on HIDE"
+        );
+        assert_eq!(
+            CursorShape::decode(&[1, 1, 0, 1, 0, 0, 0, 0]),
+            None,
+            "reserved header byte 3 on DEFAULT"
+        );
+        let mut reserved_image = wire.clone();
+        reserved_image[2] = 0xFF;
+        assert_eq!(
+            CursorShape::decode(&reserved_image),
+            None,
+            "reserved header byte on IMAGE"
+        );
+        // Trailing bytes on HIDE/DEFAULT/SHOW are rejected.
+        assert_eq!(
+            CursorShape::decode(&[1, 0, 0, 0, 0, 0, 0, 0, 0]),
+            None,
+            "trailing byte on HIDE"
+        );
+        assert_eq!(
+            CursorShape::decode(&[1, 1, 0, 0, 0, 0, 0, 0, 0]),
+            None,
+            "trailing byte on DEFAULT"
+        );
+        assert_eq!(
+            CursorShape::decode(&[1, 2, 0, 0, 5, 0, 0, 0, 0]),
+            None,
+            "trailing byte on SHOW"
+        );
+        // Version 2 IMAGE with original_width == 0 && original_height == 0 (unshrunk) is valid.
+        let mut v2_unshrunk = alloc::vec![2, 3, 0, 0, 7, 0, 0, 0];
+        v2_unshrunk.extend_from_slice(&[2, 0, 3, 0, 1, 0, 2, 0, 1, 0, 150, 0, 0, 0, 0, 0]);
+        v2_unshrunk.extend_from_slice(&image().pixels);
+        assert_eq!(
+            CursorShape::decode(&v2_unshrunk),
+            Some(CursorShape::Image {
+                id: 7,
+                image: image(),
+            })
+        );
+        let mut unknown = wire.clone();
+        unknown[0] = 3;
+        assert_eq!(CursorShape::decode(&unknown), None, "unknown version");
     }
 }

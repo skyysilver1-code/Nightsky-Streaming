@@ -402,6 +402,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     @Override public void reportControllerTouch(int controllerId, byte eventType, byte touchpad, int pointerId, float x, float y, float pressure) { usb.reportControllerTouch(controllerId, eventType, touchpad, pointerId, x, y, pressure); }
     @Override public void reportControllerMotion(int controllerId, byte motionType, float x, float y, float z) { usb.reportControllerMotion(controllerId, motionType, x, y, z); }
     @Override public void reportControllerBattery(int controllerId, byte state, byte percentage) { usb.reportControllerBattery(controllerId, state, percentage); }
+    @Override public void reportSteamAttributes(int controllerId, byte[] packet) { usb.reportSteamAttributes(controllerId, packet); }
     @Override public void deviceStartFailed(int usbDeviceId) { failedUsbDevices.add(usbDeviceId); }
     @Override public synchronized void deviceRemoved(AbstractController controller) { usb.deviceRemoved(controller); }
     @Override public synchronized void deviceAdded(AbstractController controller) { usb.deviceAdded(controller); }
@@ -474,19 +475,21 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
 
     static float applyTriggerDeadzone(float value, float deadzone) { return NightjarInputJni.applyTriggerDeadzone(value, deadzone); }
 
+    private static final ThreadLocal<float[]> STICK_DEADZONE_OUT = ThreadLocal.withInitial(() -> new float[2]);
+
     // Positive radius: inputs inside it are dropped. We're not normalizing here because we let the
     // computer handle the deadzones. Normalizing can make the deadzones larger than they should
     // be after the computer also evaluates the deadzone.
     // Zero or negative radius (anti-deadzone, as in Artemis): the magnitude is remapped from
     // [0.01, 1] to [|radius|, 1], so small movements jump past a controller's or game's own deadzone.
     static void applyStickDeadzone(Vector2d stickVector, float deadzoneRadius) {
-        float[] out = new float[2];
+        float[] out = STICK_DEADZONE_OUT.get();
         NightjarInputJni.applyStickDeadzone(stickVector.getX(), stickVector.getY(), deadzoneRadius, out);
         stickVector.initialize(out[0], out[1]);
     }
 
     static void applyStickDeadzone(Vector2d stickVector, float deadzoneRadius, float outerDeadzone) {
-        float[] out = new float[2];
+        float[] out = STICK_DEADZONE_OUT.get();
         NightjarInputJni.applyStickDeadzoneRange(stickVector.getX(), stickVector.getY(), deadzoneRadius, outerDeadzone, out);
         stickVector.initialize(out[0], out[1]);
     }
@@ -522,7 +525,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         public byte leftTrigger = 0x00, rightTrigger = 0x00;
         public short rightStickX = 0x0000, rightStickY = 0x0000, leftStickX = 0x0000, leftStickY = 0x0000;
         public volatile boolean mouseEmulationActive;
-        boolean quitComboPending, guideTapping;
+        volatile boolean quitComboPending;
+        boolean guideTapping;
         int quitButtons;
         final GuideHold guideHold = new GuideHold();
         final Runnable guideHoldRunnable = () -> {
@@ -652,6 +656,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         SensorManager deviceSensors;
         ControllerMotionBridge.MotionListener gyroListener, accelListener;
         short gyroReportRateHz, accelReportRateHz;
+        boolean destroyed, reportedOwnBattery;
+        int lastReportedBatteryStatus;
+        float lastReportedBatteryCapacity;
+        final Runnable batteryStateUpdateRunnable = new Runnable() {
+            @Override public void run() { lifecycle.runUsbBatteryStateUpdate(UsbDeviceContext.this, this); }
+        };
 
         byte arrivalType() { return inputDeviceArrivalType(device.getType(), deviceSensors != null, buttonMap); }
 
@@ -672,6 +682,10 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
 
         @Override
         public void destroy() {
+            synchronized (this) {
+                destroyed = true;
+            }
+            backgroundThreadHandler.removeCallbacks(batteryStateUpdateRunnable);
             super.destroy();
             motion.unregisterUsbDeviceMotion(this);
             waveformControllers.remove((short) controllerNumber, device);

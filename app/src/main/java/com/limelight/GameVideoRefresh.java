@@ -67,6 +67,9 @@ final class GameVideoRefresh {
         boolean arrSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && display.hasArrSupport();
         game.useArr = DisplayFrameRatePolicy.useAdaptiveRefreshRate(
                 Build.VERSION.SDK_INT, game.prefConfig.vrr, arrSupported);
+        game.vrrRefreshRate = DisplayFrameRatePolicy.vrrRefreshRate(game.prefConfig.vrr, game.useArr,
+                game.requestedFrameRate, game.panelMaxRefreshRate,
+                DisplayFrameRatePolicy.maxRefreshRate(display), game.prefConfig.unlockFps);
         if (game.prefConfig.vrr) {
             DisplayFrameRatePolicy.ArrState arr =
                     DisplayFrameRatePolicy.arrState(Build.VERSION.SDK_INT, true, arrSupported);
@@ -76,7 +79,7 @@ final class GameVideoRefresh {
         if (game.useArr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
             // Leave refresh-rate selection and touch boost to Android's automatic ARR policy.
             DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), 0, 0f, true);
-            displayRefreshRate = game.panelMaxRefreshRate;
+            displayRefreshRate = game.vrrRefreshRate;
         } else {
             Display.Mode currentMode = display.getMode();
             Display.Mode bestMode = currentMode;
@@ -104,6 +107,9 @@ final class GameVideoRefresh {
                     television, game.externalPresentation != null);
             displayRefreshRate = bestMode.getRefreshRate();
         }
+        // VRR asks for the screen's top rate, or the rate chosen in Settings when that is higher,
+        // never the current mode's rate the platform happens to list (nightjar#231).
+        if (game.prefConfig.vrr) displayRefreshRate = game.vrrRefreshRate;
         applyRequestedFrameRate(game.useArr ? View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT : displayRefreshRate);
         if (game.useArr) {
             stopRefreshHeartbeat();
@@ -166,6 +172,11 @@ final class GameVideoRefresh {
         logDisplayRefreshPolicy(output.getVideoDisplay());
     }
 
+    // The rate a VRR stream asks for; the panel maximum until the stream's setup resolved it.
+    private float vrrRate() {
+        return game.vrrRefreshRate > 0 ? game.vrrRefreshRate : game.panelMaxRefreshRate;
+    }
+
     // The vote for the stream before the content rate is known, or when it is not followed.
     private float baseSurfaceFrameRate() {
         float desiredFrameRate;
@@ -176,7 +187,7 @@ final class GameVideoRefresh {
         // select a lower refresh rate that avoids uneven pull-down (ex: 30 Hz for a 60 FPS stream on
         // a display that maxes out at 50 Hz).
         if (game.prefConfig.vrr) {
-            desiredFrameRate = game.panelMaxRefreshRate;
+            desiredFrameRate = vrrRate();
         }
         else if (output.mayReduceRefreshRate() || game.desiredRefreshRate < game.prefConfig.fps) {
             int exactRate = game.decoderRenderer == null ? 0 : game.decoderRenderer.getStreamFrameRateMilliHz();
@@ -245,6 +256,10 @@ final class GameVideoRefresh {
         if (refreshSwitchMonitor == null) {
             refreshSwitchMonitor = new RefreshSwitchMonitor(game);
         }
+        if (game.videoSurface != null && game.videoSurface.isValid() && !game.prefConfig.useTextureView) {
+            // Re-apply the surface frame-rate vote after Vulkan/PyroWave swapchain creation binds the ANativeWindow (nightjar#168).
+            voteSurfaceFrameRate(game.videoSurface);
+        }
         game.bitrateHandler.removeCallbacks(output.pollRefreshSwitch);
         game.bitrateHandler.postDelayed(output.pollRefreshSwitch, 1000);
     }
@@ -282,7 +297,8 @@ final class GameVideoRefresh {
         Float voteHz = game.surfaceCreated && !game.useArr ? game.appSurfaceFrameRateVote : null;
         String text = refreshSwitchMonitor.poll(nowMs, display, voteHz, output.appSurfaceSeamlessOnly);
         if (game.messages.status("refresh", text)) game.overlays.updatePerformanceOverlay();
-        recoverPinnedRefresh(nowMs, display, voteHz, refreshSwitchMonitor.lastSettled());
+        RefreshSwitchDiagnosis.Result settled = refreshSwitchMonitor.lastSettled();
+        recoverPinnedRefresh(nowMs, display, voteHz, settled);
     }
 
     boolean canKeepRefreshHeartbeat() {
@@ -365,7 +381,7 @@ final class GameVideoRefresh {
         }
         if (refreshHeartbeat == null) {
             output.updateCompositorHeartbeat();
-            refreshHeartbeat = new CompositorHeartbeat(holder);
+            refreshHeartbeat = CompositorHeartbeat.forRefreshRecovery(holder);
             refreshHeartbeat.setRequestedFrameRate(voteHz);
             refreshHeartbeat.start();
             output.updateCompositorHeartbeat();
@@ -578,7 +594,7 @@ final class GameVideoRefresh {
         // the maximum, to a seamless multiple of it: even frame timing for a little more wait for the
         // next refresh (about 1.4 ms on average for 90 Hz instead of 120, not measured).
         float vote = game.prefConfig.vrr ?
-                DisplayFrameRatePolicy.vrrContentVote(contentHz, game.panelMaxRefreshRate,
+                DisplayFrameRatePolicy.vrrContentVote(contentHz, vrrRate(),
                         output.mayReduceRefreshRate(),
                         DisplayFrameRatePolicy.seamlessRates(output.getVideoDisplay())) :
                 DisplayFrameRatePolicy.contentVote(contentHz,

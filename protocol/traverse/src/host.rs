@@ -15,7 +15,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
     thread,
@@ -163,6 +163,13 @@ struct Shared {
     devices: Mutex<Vec<DeviceState>>,
     /// Read for every datagram, written when a path starts or ends.
     tunnels: RwLock<Tunnels>,
+    /// Incremented under `tunnels.write()` on every mutation so the single receive thread
+    /// caches active tunnels without locking `tunnels` or cloning `Arc`s on the media hot path.
+    tunnels_version: AtomicU64,
+    /// Snapshot of active tunnels used by the single `Node` receive thread (zero contention on
+    /// steady-state media) and cleared directly on close/prune/stop so no `Arc` cycle can form
+    /// through `Node`'s handler and closed tunnels drop immediately.
+    receive_cache: Mutex<ReceiveCache>,
     status: Mutex<Status>,
     path_errors: Mutex<PathErrors>,
     /// Paths a punch is starting (tag and device session), so repeated punches start one.
@@ -172,6 +179,37 @@ struct Shared {
     /// The records are being published.
     publishing: AtomicBool,
     stop: AtomicBool,
+}
+
+#[derive(Default)]
+struct ReceiveCache {
+    version: Option<u64>,
+    tunnels: Vec<([u8; 8], [u8; 16], Tunnel)>,
+}
+
+impl ReceiveCache {
+    fn refresh(&mut self, shared: &Shared) {
+        let current = shared.tunnels_version.load(Ordering::Acquire);
+        if self.version == Some(current) {
+            return;
+        }
+        let tunnels = shared.tunnels.read().unwrap();
+        let current = shared.tunnels_version.load(Ordering::Acquire);
+        self.tunnels.clear();
+        self.tunnels.extend(
+            tunnels
+                .iter()
+                .map(|(tag, (session, tunnel))| (*tag, *session, tunnel.clone())),
+        );
+        self.version = Some(current);
+    }
+
+    fn find(&self, tag: &[u8; 8]) -> Option<(&[u8; 16], &Tunnel)> {
+        self.tunnels
+            .iter()
+            .find(|(t, _, _)| t == tag)
+            .map(|(_, session, tunnel)| (session, tunnel))
+    }
 }
 
 #[derive(Clone)]
@@ -188,6 +226,8 @@ impl HostService {
             session: crate::crypto::random(),
             devices: Mutex::new(Vec::new()),
             tunnels: RwLock::new(HashMap::new()),
+            tunnels_version: AtomicU64::new(0),
+            receive_cache: Mutex::new(ReceiveCache::default()),
             status: Mutex::new(Status::default()),
             path_errors: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashSet::new()),
@@ -198,7 +238,7 @@ impl HostService {
         let handling = Arc::downgrade(&shared);
         node.set_handler(Box::new(move |datagram, from| {
             if let Some(shared) = handling.upgrade() {
-                HostService { shared }.receive(datagram, from);
+                HostService { shared }.receive_cached(datagram, from);
             }
         }));
         let service = Self { shared };
@@ -258,9 +298,16 @@ impl HostService {
                 }
                 keep
             });
+            if !ended_closed.is_empty() {
+                self.shared.tunnels_version.fetch_add(1, Ordering::Release);
+            }
         }
+        let cleared = !ended_closed.is_empty();
         for (tag, session, epoch) in ended_closed {
             self.mark_ended(tag, session, epoch);
+        }
+        if cleared {
+            self.clear_receive_cache();
         }
     }
 
@@ -315,11 +362,30 @@ impl HostService {
             .insert(peer.tag, entry);
     }
 
+    pub(super) fn clear_receive_cache(&self) {
+        let stale = {
+            let mut cache = self.shared.receive_cache.lock().unwrap();
+            cache.version = None;
+            std::mem::take(&mut cache.tunnels)
+        };
+        drop(stale);
+    }
+
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Release);
-        for (_, (_, tunnel)) in self.shared.tunnels.write().unwrap().drain() {
+        let drained: Vec<_> = {
+            let mut tunnels = self.shared.tunnels.write().unwrap();
+            let drained: Vec<_> = tunnels.drain().collect();
+            if !drained.is_empty() {
+                self.shared.tunnels_version.fetch_add(1, Ordering::Release);
+            }
+            drained
+        };
+        self.clear_receive_cache();
+        for (_, (_, tunnel)) in drained {
             tunnel.close("the host stopped");
         }
+        self.shared.node.clear_handler();
         self.shared.node.stop();
     }
 
@@ -432,8 +498,9 @@ impl HostService {
         };
         tunnel.set_epoch(epoch);
         let mut tunnels = self.shared.tunnels.write().unwrap();
-        // Meanwhile a path for this session, or another device's path, may have started.
-        if self.is_ended(peer.tag, client) {
+        // Meanwhile the host may have stopped, or a path for this session or another device
+        // may have started.
+        if self.stopped() || self.is_ended(peer.tag, client) {
             drop(tunnels);
             tunnel.close("session already ended");
             return None;
@@ -461,8 +528,10 @@ impl HostService {
             return None;
         }
         let old = tunnels.insert(peer.tag, (client, tunnel.clone()));
+        self.shared.tunnels_version.fetch_add(1, Ordering::Release);
         drop(tunnels);
         if let Some((old_session, old)) = old {
+            self.clear_receive_cache();
             self.mark_ended(peer.tag, old_session, old.epoch());
             old.close("the device connected again");
         }
@@ -470,7 +539,39 @@ impl HostService {
         Some(tunnel)
     }
 
+    /// Hot-path datagram dispatch using the receive thread's versioned tunnel snapshot so
+    /// media packets avoid locking `tunnels` or cloning `Arc<Tunnel>` on every packet.
+    fn receive_cached(&self, datagram: &mut [u8], from: SocketAddr) {
+        let Some(tag) = wire::tag(datagram) else {
+            return;
+        };
+        let punch_session = wire::punch_session(datagram);
+        let mut replacing: Option<u64> = None;
+        {
+            let mut cache = self.shared.receive_cache.lock().unwrap();
+            cache.refresh(&self.shared);
+            if let Some((session, tunnel)) = cache.find(&tag) {
+                if !tunnel.is_closed() && punch_session.is_none_or(|punched| punched == *session) {
+                    tunnel.receive(datagram, from);
+                    return;
+                }
+                if tunnel.is_closed() && punch_session == Some(*session) {
+                    let session = *session;
+                    let epoch = tunnel.epoch();
+                    drop(cache);
+                    self.mark_ended(tag, session, epoch);
+                    return;
+                }
+                if !tunnel.is_closed() && matches!(tunnel.state(), State::Connected(_)) {
+                    replacing = Some(tunnel.epoch());
+                }
+            }
+        }
+        self.receive_punch(tag, punch_session, replacing, datagram, from);
+    }
+
     /// Takes a datagram for a path; an open path decrypts it in place.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn receive(&self, datagram: &mut [u8], from: SocketAddr) {
         let Some(tag) = wire::tag(datagram) else {
             return;
@@ -504,6 +605,17 @@ impl HostService {
                 replacing = Some(tunnel.epoch());
             }
         }
+        self.receive_punch(tag, punch_session, replacing, datagram, from);
+    }
+
+    fn receive_punch(
+        &self,
+        tag: [u8; 8],
+        punch_session: Option<[u8; 16]>,
+        replacing: Option<u64>,
+        datagram: &mut [u8],
+        from: SocketAddr,
+    ) {
         let Some(client) = punch_session else { return };
         if self.is_ended(tag, client) {
             return;
