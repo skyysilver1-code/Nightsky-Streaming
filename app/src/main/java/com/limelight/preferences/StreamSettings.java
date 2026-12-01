@@ -168,6 +168,10 @@ public class StreamSettings extends NightjarActivity {
 
     private static final String NAVIGATION_STATE_PREFS = "SettingsScreenState";
     static final String LAST_SECTION = "last_section";
+    /** The section a link opened, which is never remembered as the one to come back to. */
+    String linkedSection;
+    /** Set once the first section pane has brought back its remembered scroll. */
+    boolean scrollRestored;
 
     static SharedPreferences navigationState(Context context) {
         return context.getSharedPreferences(NAVIGATION_STATE_PREFS, Context.MODE_PRIVATE);
@@ -468,6 +472,8 @@ public class StreamSettings extends NightjarActivity {
             else if (named != null && normalizeSection(named) == null) LimeLog.warning("Settings link to an unknown section: " + named);
             // A deep link names the setting to land on; it only makes sense inside a section.
             if (section != null) searchResultKey = focusKey;
+            // A link opens its section for this visit only: it is not the user's choice to come back to.
+            if (named != null || focusKey != null) linkedSection = section;
             if (LOW_LATENCY_CUSTOMIZED.contains(focusKey)) customizeOpen = true;
             if (SettingRules.WHEN_ROWS.contains(focusKey)) revealed.add(focusKey);
             nav.unfoldFor(keySection, focusKey);
@@ -521,7 +527,7 @@ public class StreamSettings extends NightjarActivity {
     @Override
     protected void onPause() {
         String picked = nav.savedSection();
-        if (searchQuery.isEmpty() && picked != null) navigationState(this).edit().putString(LAST_SECTION, picked).apply();
+        if (searchQuery.isEmpty() && picked != null && !picked.equals(linkedSection)) navigationState(this).edit().putString(LAST_SECTION, picked).apply();
         super.onPause();
     }
 

@@ -434,7 +434,9 @@ final class StreamSettingsNavigation {
     }
 
     void showSection(String newSection) {
-        StreamSettings.navigationState(activity).edit().putString(StreamSettings.LAST_SECTION, newSection).apply();
+        if (!newSection.equals(activity.linkedSection)) {
+            StreamSettings.navigationState(activity).edit().putString(StreamSettings.LAST_SECTION, newSection).apply();
+        }
         activity.section = newSection;
         sectionDefaulted = false;
         if (activity.twoPane && !activity.searchQuery.isEmpty()) {

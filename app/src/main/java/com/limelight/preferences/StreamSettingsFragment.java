@@ -365,9 +365,11 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         if (getView() != null) {
             getView().requestApplyInsets();
             StreamSettings activity = (StreamSettings) getActivity();
-            if (restoreScrollOnResume && activity.searchResultKey == null) {
+            // Only the section settings open on comes back where it was left; picking a section shows its top.
+            if (restoreScrollOnResume && activity.searchResultKey == null && !activity.scrollRestored) {
                 StreamSettings.restoreScroll(activity, scrollPage, getView());
             }
+            if (restoreScrollOnResume) activity.scrollRestored = true;
             restoreScrollOnResume = false;
             if (activity.searchResultKey != null) {
                 String key = activity.searchResultKey;

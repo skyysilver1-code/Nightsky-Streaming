@@ -260,7 +260,7 @@ public class SettingsStructureTest {
             StreamSettings.SettingsFragment results = search(screen, "language");
             assertEquals(screen.getString(R.string.settings_section_app), resultGroup(results, "list_languages").toString());
             // Sharpness is always in the list (a PC's upscaler may use it); search finds it and says why it does nothing here.
-            StreamSettings.SettingsFragment unused = search(screen, "sharpness");
+            StreamSettings.SettingsFragment unused = search(screen, "sharpening");
             assertNotNull(resultGroup(unused, "upscaling_sharpness"));
             String sharpnessSummary = String.valueOf(unused.getPreferenceScreen().findPreference("search_result_upscaling_sharpness").getSummary());
             assertTrue(sharpnessSummary, sharpnessSummary
@@ -268,7 +268,7 @@ public class SettingsStructureTest {
             ((SearchView) screen.findViewById(R.id.settings_search)).setQuery("", false);
             settle(screen);
             prefs().edit().putString("upscaling_mode", "fsr1").commit();
-            results = search(screen, "sharpness");
+            results = search(screen, "sharpening");
             assertEquals(screen.getString(R.string.settings_section_display) + " · " + screen.getString(R.string.settings_category_image),
                     resultGroup(results, "upscaling_sharpness").toString());
             // Words from the explanation behind a switch's info button still find it.
