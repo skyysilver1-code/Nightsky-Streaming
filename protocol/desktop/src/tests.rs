@@ -23,6 +23,18 @@ fn hdr_enabled_at_startup_still_prepares_hdr10_for_the_first_stream() {
     }
 }
 
+/// A PC, game or profile that turns the compute queue on asks for it before the renderer, as HDR does.
+#[test]
+fn any_layer_turning_on_the_compute_queue_asks_for_it() {
+    let settings = crate::config::Settings::default();
+    let none: Vec<crate::config::Overrides> = vec![crate::config::Overrides::default()];
+    assert!(!super::any_async_compute_asked(&settings, &none));
+    let own: crate::config::Overrides = serde_json::from_str("{\"pyrowave_async_compute\": true}").unwrap();
+    assert!(super::any_async_compute_asked(&settings, &[own]));
+    let global = crate::config::Settings { pyrowave_async_compute: true, ..Default::default() };
+    assert!(super::any_async_compute_asked(&global, &none));
+}
+
 /// A launcher at rest presents nothing, but what the window itself lost has to come back.
 #[test]
 fn the_window_changing_asks_for_a_frame_and_a_worker_or_the_pointer_does_not() {
@@ -274,16 +286,16 @@ fn the_color_probe_runs_once_per_decoder() {
 
 #[test]
 fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
-    shortcuts::isolate_thread_hotkeys_for_test();
     assert_eq!(start_toast(None, None, false), "Ctrl+Alt+Shift+Tab opens controls, Ctrl+Alt+Shift+Q disconnects, Ctrl+Alt+Shift+Z releases input");
     // It names the key the layout has there: the key labelled Y on QWERTZ.
-    crate::shortcuts_runtime::use_layout(&[(sdl3_sys::everything::SDL_SCANCODE_Z, sdl3_sys::everything::SDLK_Y)]);
+    shortcuts::use_layout(&[(sdl3_sys::everything::SDL_SCANCODE_Z, sdl3_sys::everything::SDLK_Y)]);
     assert_eq!(start_toast(None, None, false), "Ctrl+Alt+Shift+Tab opens controls, Ctrl+Alt+Shift+Q disconnects, Ctrl+Alt+Shift+Y releases input");
-    crate::shortcuts_runtime::use_layout(&[]);
+    shortcuts::use_layout(&[]);
     // The hint follows the hotkeys as bound.
     shortcuts::record_hotkey("quit", &["CTRL".into(), "F9".into()]).unwrap();
     shortcuts::turn_off_hotkey("capture").unwrap();
     assert_eq!(start_toast(None, None, false), "Ctrl+Alt+Shift+Tab opens controls, Ctrl+F9 disconnects");
+    shortcuts::set_hotkeys(Default::default());
     assert_eq!(start_toast(None, Some("Streaming in YUV 4:4:4."), false), "Streaming in YUV 4:4:4.");
     assert_eq!(start_toast(Some("Wi-Fi name unavailable."), Some("Streaming in YUV 4:4:4."), false), "Wi-Fi name unavailable.\nStreaming in YUV 4:4:4.");
     assert_eq!(start_toast(Some("Wi-Fi name unavailable."), None, false), "Wi-Fi name unavailable.");
@@ -297,7 +309,7 @@ fn under_gamescope_the_launcher_window_opens_borderless_fullscreen() {
     let windowed = start_flags(handheld::start_window(WindowMode::Windowed, false));
     assert_eq!(windowed.0, (SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN).0);
     // The Window setting opens the launcher as it opens its streams' window, on a desktop.
-    for mode in [WindowMode::Fullscreen, WindowMode::Borderless, WindowMode::Space] {
+    for mode in [WindowMode::Fullscreen, WindowMode::Borderless] {
         let desktop = start_flags(handheld::start_window(mode, false));
         assert!(desktop.0 & SDL_WINDOW_FULLSCREEN.0 != 0, "{mode:?}");
         assert_eq!(desktop.0 & SDL_WINDOW_BORDERLESS.0, 0, "SDL's fullscreen has no border");
@@ -305,9 +317,8 @@ fn under_gamescope_the_launcher_window_opens_borderless_fullscreen() {
     assert_eq!(stream_window_mode(WindowMode::Fullscreen, true, false), WindowMode::Borderless, "no exclusive mode under gamescope");
     assert_eq!(stream_window_mode(WindowMode::Fullscreen, false, false), WindowMode::Fullscreen);
     assert_eq!(stream_window_mode(WindowMode::Windowed, true, false), WindowMode::Windowed);
-    assert_eq!(stream_window_mode(WindowMode::Space, true, false), WindowMode::Space);
     // Straight to the display the window keeps the display's mode whatever the setting.
-    for mode in [WindowMode::Fullscreen, WindowMode::Windowed, WindowMode::Borderless, WindowMode::Space] {
+    for mode in [WindowMode::Fullscreen, WindowMode::Windowed, WindowMode::Borderless] {
         assert_eq!(stream_window_mode(mode, false, true), WindowMode::Borderless);
     }
 }
@@ -340,7 +351,7 @@ fn the_pointer_follows_real_controller_and_mouse_input_only() {
 
 #[test]
 fn under_gamescope_a_stream_starts_with_start_back_and_the_hdr_note() {
-    assert_eq!(start_toast(None, None, true), "Start+Back opens the Control Center");
+    assert_eq!(start_toast(None, None, true), "Start+Back opens the stream menu");
     assert_eq!(start_toast(None, Some(HDR_OFF_NOTE), true), HDR_OFF_NOTE, "a note replaces the hint");
     assert_eq!(shortcuts::stream_controls_mask(), 1 << SDL_GAMEPAD_BUTTON_START.0 | 1 << SDL_GAMEPAD_BUTTON_BACK.0,
         "the hint's chord is the one the stream opens its menu with");
@@ -371,8 +382,8 @@ fn a_launch_waits_for_an_app_list_being_read_again_instead_of_dropping() {
         monitor_resume: false,
     };
     assert!(matches!(launch_app(&Apps::Loading, 5), LaunchApp::Wait), "a reload in flight keeps the launch");
-    assert!(matches!(launch_app(&Apps::Loaded(std::sync::Arc::new(vec![app.clone()])), 5), LaunchApp::Ready(a) if a.id == 5));
-    assert!(matches!(launch_app(&Apps::Loaded(std::sync::Arc::new(vec![app])), 6), LaunchApp::Missing));
+    assert!(matches!(launch_app(&Apps::Loaded(vec![app.clone()]), 5), LaunchApp::Ready(a) if a.id == 5));
+    assert!(matches!(launch_app(&Apps::Loaded(vec![app]), 6), LaunchApp::Missing));
     assert!(matches!(launch_app(&Apps::NotLoaded, 5), LaunchApp::Gone));
     // A reload that ends in an error is shown, not dropped.
     assert!(matches!(launch_app(&Apps::Failed("x".into()), 5), LaunchApp::Failed(why) if why == "x"));
@@ -588,7 +599,7 @@ fn the_topmost_layer_holding_controllers_is_named() {
     let off = config::Settings { controllers: false, ..Default::default() };
     let on = config::Settings::default();
     let both = &["controllers", "multi_controller"];
-    let profile = config::Profile::new(1, "Travel", layer(&off, both));
+    let profile = config::Profile { id: 1, name: "Travel".into(), settings: layer(&off, both) };
     let pc = layer(&off, both);
     let game = layer(&on, both);
     let unrelated = layer(&on, &["fps"]);
@@ -645,7 +656,7 @@ fn controllers_off_with_one_connected_says_where_it_was_turned_off() {
     let mut kind = ControllersOffNotice::default();
     assert_eq!(kind.take(&off, &ControllersFrom::StreamKind, 1), None);
     assert_eq!(kind.take(&off, &ControllersFrom::StreamKind, 2), None, "a microphone-only stream or second screen never says it");
-    crate::strings::with_lang(crate::strings::Lang::De, || {
+    crate::strings::tests::with_lang(crate::strings::Lang::De, || {
         assert_eq!(controllers_notice(&off, &ControllersFrom::Profile("Reise".into()), 1).as_deref(),
             Some("„Controller“ ist im Profil Reise auf Aus gestellt, daher erreicht kein Controller den PC."));
     });
@@ -653,37 +664,14 @@ fn controllers_off_with_one_connected_says_where_it_was_turned_off() {
 
 #[test]
 fn macos_fullscreen_leaves_spaces_for_the_notch() {
-    assert_eq!(crate::sdl::fullscreen_spaces_hint(true, false), Some(c"0"), "SDL's own fullscreen covers the notch area");
-    assert_eq!(crate::sdl::fullscreen_spaces_hint(true, true), None, "Own Space keeps SDL's Spaces");
-    assert_eq!(crate::sdl::fullscreen_spaces_hint(false, false), None, "Windows and Linux keep SDL's defaults");
-    assert_eq!(crate::sdl::fullscreen_spaces_hint(false, true), None, "the setting is the Mac's alone");
-    assert_eq!(crate::config::Settings::default().window_mode, crate::config::WindowMode::Borderless, "covering the notch stays the default");
-}
-
-#[test]
-fn macos_relaunch_detects_app_bundle_and_bounds_wait() {
-    use std::path::Path;
-    assert_eq!(
-        startup::app_bundle_for(Path::new("/Applications/Nightjar.app/Contents/MacOS/nightjar")).as_deref(),
-        Some(Path::new("/Applications/Nightjar.app")),
-    );
-    assert_eq!(
-        startup::app_bundle_for(Path::new("/Users/dev/work.app/client/target/debug/nightjar")),
-        None,
-        "an unrelated ancestor ending in .app is not a bundle",
-    );
-    assert_eq!(startup::app_bundle_for(Path::new("/usr/local/bin/nightjar")), None);
-
-    let bundle = startup::relaunch_script(true);
-    let binary = startup::relaunch_script(false);
-    assert!(bundle.contains("/usr/bin/open -n \"$2\"") && bundle.contains("150"), "{bundle}");
-    assert!(binary.contains("exec \"$2\"") && !binary.contains("/usr/bin/open") && binary.contains("150"), "{binary}");
+    assert_eq!(crate::sdl::fullscreen_spaces_hint(true), Some(c"0"), "SDL's own fullscreen covers the notch area");
+    assert_eq!(crate::sdl::fullscreen_spaces_hint(false), None, "Windows and Linux keep SDL's defaults");
 }
 
 /// A device still in use is not a renderer failure: only the stream that asked is refused, and the
 /// GPU renderer stays on offer for the next one.
-#[test]
 #[cfg(unix)]
+#[test]
 fn a_busy_switch_does_not_mark_the_gpu_renderer_failed() {
     use super::Rebuild;
     let mut state = super::RendererState::for_launcher(crate::config::Renderer::Auto, false, None);
@@ -692,150 +680,4 @@ fn a_busy_switch_does_not_mark_the_gpu_renderer_failed() {
     assert!(state.gpu_failed.is_none(), "busy is no failure");
     assert_eq!(state.rebuild_refused(&Rebuild::Failed("no vulkan".into())), "no vulkan");
     assert_eq!(state.gpu_failed.as_deref(), Some("no vulkan"), "a renderer that could not be made is remembered");
-}
-
-#[test]
-fn every_bound_key_has_a_handler() {
-    use crate::shortcuts::{keys_in, Action, Button, Press, Scope, KEYS, PAD};
-    fn strip(source: &str) -> &str {
-        let end = source.find("\n#[cfg(test)]").unwrap_or(source.len());
-        &source[..end]
-    }
-    let input = strip(include_str!("../../desktop-media/src/stream/input.rs"));
-    let main = strip(include_str!("main.rs")).to_owned()
-        + strip(include_str!("app/launcher.rs"))
-        + strip(include_str!("app/session.rs"))
-        + strip(include_str!("app/overlay.rs"))
-        + strip(include_str!("app/control_center.rs"))
-        + strip(include_str!("app/control_center/pages.rs"));
-    let help = strip(include_str!("../../desktop-ui/src/ui/help.rs"));
-    for binding in KEYS.iter().cloned().chain(keys_in(Scope::Stream)) {
-        let name = format!("Action::{:?}", binding.action);
-        let handled = match binding.scope {
-            Scope::Stream => input.contains(&name) || main.contains(&name),
-            Scope::Anywhere => main.contains("Scope::Stream") && main.matches(&name).count() >= 2,
-            Scope::Launcher => match binding.action {
-                Action::Fullscreen => main.contains(&name),
-                Action::Help => help.contains(&name),
-                Action::Move
-                | Action::Select
-                | Action::Back
-                | Action::Options
-                | Action::AddPc
-                | Action::Unstar
-                | Action::ZoomIn
-                | Action::ZoomOut
-                | Action::ZoomReset => true,
-                _ => false,
-            },
-        };
-        assert!(handled, "{:?} in {:?} has no handler", binding.action, binding.scope);
-    }
-    for binding in PAD {
-        let name = format!("Action::{:?}", binding.action);
-        let handled = match (binding.scope, binding.press) {
-            (Scope::Launcher, Press::Any(_)) => binding.action == Action::Move || main.contains(&name),
-            (Scope::Stream, Press::Together(_)) => {
-                include_str!("../../desktop-media/src/gamepad.rs").contains("stream_controls_mask()")
-            }
-            (Scope::Stream, Press::QuitCombo) => {
-                include_str!("../../desktop-media/src/gamepad.rs").contains("quit_mask(self.quit_combo)")
-            }
-            (Scope::Stream, Press::Hold(Button::Start)) => {
-                include_str!("../../desktop-media/src/controller_mouse.rs").contains("750")
-            }
-            _ => false,
-        };
-        assert!(handled, "{:?} {:?} has no handler", binding.action, binding.press);
-    }
-}
-
-#[test]
-fn the_pages_that_show_the_link_speed_are_the_ones_read_often() {
-    use crate::network::Pace;
-    use crate::ui::Screen;
-    assert_eq!(Screen::Profiles.network_pace(), Pace::Live);
-    assert_eq!(Screen::HostSettings(1).network_pace(), Pace::Live);
-    for screen in [
-        Screen::Home,
-        Screen::AllGames,
-        Screen::Game { host: 1, app: 2 },
-        Screen::Hosts,
-        Screen::Apps(1),
-        Screen::Settings,
-    ] {
-        assert_eq!(screen.network_pace(), Pace::Idle, "{screen:?}");
-    }
-}
-
-#[test]
-fn desktop_host_store_roundtrips_android_slots_and_unknown_extra_fields() {
-    use nightjar_core::hosts::{EndpointSlot, HostEntry, HostStore};
-    let (_, dir) = temp_store("bidirectional-hosts");
-    let store = HostStore::open(&dir);
-
-    let mut android = HostEntry::default();
-    android.shared.unique_id = "pc-bi".into();
-    android.shared.name = "Rig".into();
-    android.shared.address = "192.168.1.50".into();
-    android.shared.http_port = 47989;
-    android.shared.manual = true;
-    android.local_endpoint = EndpointSlot::new("192.168.1.50", 47989);
-    android.remote_endpoint = EndpointSlot::new("203.0.113.50", 48989);
-    android.manual_endpoint = EndpointSlot::new("rig.example", 47989);
-    android.ipv6_endpoint = EndpointSlot::new("2001:db8::50", 47989);
-    android.pinned_endpoint = EndpointSlot::new("192.168.1.50", 47989);
-    android.extra.insert("future_android_key".into(), serde_json::json!({"v": 2}));
-    assert!(store.upsert(android.clone()).unwrap());
-
-    let mut desktop_records =
-        store.load_records::<config::HostRecord, _>(config::keep_readable_settings_value);
-    assert_eq!(desktop_records.len(), 1);
-    desktop_records[0].https_port = 47984;
-    desktop_records[0].other_addresses = vec!["10.0.0.50".into()];
-    desktop_records[0].own_wake_macs = vec!["aa:bb:cc:dd:ee:01".into()];
-    desktop_records[0].internet_play = Some("secret".into());
-    store.save_records(&desktop_records).unwrap();
-
-    let after_desktop = store.get_by_uuid("pc-bi").unwrap();
-    assert_eq!(after_desktop.local_endpoint, android.local_endpoint);
-    assert_eq!(after_desktop.remote_endpoint, android.remote_endpoint);
-    assert_eq!(after_desktop.manual_endpoint, android.manual_endpoint);
-    assert_eq!(after_desktop.ipv6_endpoint, android.ipv6_endpoint);
-    assert_eq!(after_desktop.pinned_endpoint, android.pinned_endpoint);
-    assert_eq!(after_desktop.extra.get("future_android_key"), Some(&serde_json::json!({"v": 2})));
-    assert_eq!(after_desktop.shared.https_port, 47984);
-    assert_eq!(after_desktop.shared.other_addresses, vec!["10.0.0.50"]);
-    assert_eq!(after_desktop.shared.own_wake_macs, vec!["aa:bb:cc:dd:ee:01"]);
-    assert_eq!(after_desktop.shared.internet_play.as_deref(), Some("secret"));
-    std::fs::remove_dir_all(dir).ok();
-}
-
-#[test]
-fn startup_hooks_propagate_internet_play_setting_to_core() {
-    crate::startup::register_hooks();
-    let (store, dir) = temp_store("internet-play-hook");
-
-    let mut settings = store.settings();
-    assert!(settings.internet_play, "Play over the internet defaults to on");
-    assert!(
-        nightjar_core::internet::enabled(),
-        "loading settings must propagate Play over the internet to nightjar_core"
-    );
-
-    settings.internet_play = false;
-    store.save_settings(&settings).unwrap();
-    assert!(
-        !nightjar_core::internet::enabled(),
-        "turning Play over the internet off must update nightjar_core"
-    );
-
-    settings.internet_play = true;
-    store.save_settings(&settings).unwrap();
-    assert!(
-        nightjar_core::internet::enabled(),
-        "turning Play over the internet back on must update nightjar_core"
-    );
-
-    std::fs::remove_dir_all(dir).ok();
 }

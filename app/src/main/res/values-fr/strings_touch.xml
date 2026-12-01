@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="stream_touch_off_help">Le tactile est désactivé. Balayez vers l’arrière ou appuyez sur Retour pour ouvrir le Centre de contrôle.</string>
+    <string name="stream_touch_off_help">Le tactile est désactivé. Balayez vers l’arrière ou appuyez sur Retour pour ouvrir le menu du stream.</string>
     <string name="title_local_cursor_speed">Vitesse du curseur local</string>
     <string name="title_trackpad_acceleration">Accélération du pavé tactile</string>
     <string name="summary_trackpad_acceleration">Un mouvement lent du doigt vise avec précision et les balayages rapides vont plus loin. Laisse-la activée sauf si tu préfères que le pointeur suive ton doigt au plus près ; les modes « Pavé tactile » et « Curseur local » l’appliquent à partir du prochain stream.</string>
+    <string name="title_trackpad_acceleration_curve">Intensité de l’accélération</string>
     <string-array name="trackpad_acceleration_curve_names">
         <item>@string/settings_choice_off</item>
         <item>Douce</item>
@@ -12,6 +13,7 @@
     </string-array>
     <string name="title_trackpad_momentum">Glisser après un mouvement rapide</string>
     <string name="summary_trackpad_momentum">Après un geste vif, le pointeur continue sur sa lancée puis ralentit ; toucher l’écran l’arrête aussitôt. Modes tactiles « Pavé tactile » et « Curseur local ».</string>
+    <string name="title_trackpad_momentum_glide">Distance de glisse</string>
     <string-array name="trackpad_momentum_glide_names">
         <item>@string/settings_choice_off</item>
         <item>Courte</item>
@@ -44,6 +46,4 @@
     <string name="title_finger_tap_on_cancel">Appuis annulés par le système</string>
     <string name="summary_finger_tap_on_cancel">Les appuis à trois et quatre doigts que le système annule, comme sur certains téléphones Oppo et ColorOS, lancent quand même leur action si les doigts se sont posés ensemble et sont restés immobiles ; sous Android 13 et plus récent, seules les annulations que le système marque comme siennes comptent, et sous Android 12 et plus ancien, toute annulation dans cet intervalle. Activez-le seulement si les appuis à trois ou quatre doigts ne font rien quand les doigts sont rapprochés.</string>
     <string name="summary_multi_touch_finger_taps">En mode « Multitouch », les appuis à trois et quatre doigts lancent leurs actions et n’atteignent plus le PC comme appuis tactiles. Laissez-le désactivé si quelque chose sur le PC utilise ces appuis.</string>
-    <string name="title_pinch_to_zoom">Pincer pour zoomer</string>
-    <string name="summary_pinch_to_zoom">Pincez avec deux doigts sur le flux pour zoomer et déplacer l’image à tout moment lorsque le mode tactile est activé. Laissez cette option désactivée pour réserver les gestes à deux doigts au défilement du pavé tactile, ou activez temporairement Zoom dans le Centre de contrôle.</string>
 </resources>

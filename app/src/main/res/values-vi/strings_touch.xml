@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="stream_touch_off_help">Cảm ứng đang tắt. Vuốt quay lại hoặc nhấn Quay lại để mở Trung tâm điều khiển.</string>
+    <string name="stream_touch_off_help">Cảm ứng đang tắt. Vuốt quay lại hoặc nhấn Quay lại để mở menu stream.</string>
     <string name="title_local_cursor_speed">Tốc độ con trỏ cục bộ</string>
     <string name="title_trackpad_acceleration">Gia tốc bàn di chuột</string>
     <string name="summary_trackpad_acceleration">Di ngón tay chậm để ngắm chính xác, vuốt nhanh đưa con trỏ đi xa hơn. Hãy để bật trừ khi bạn muốn con trỏ bám sát ngón tay theo tỉ lệ 1:1; chế độ “Bàn di chuột” và “Con trỏ cục bộ” áp dụng từ stream kế tiếp.</string>
+    <string name="title_trackpad_acceleration_curve">Mức gia tốc</string>
     <string-array name="trackpad_acceleration_curve_names">
         <item>@string/settings_choice_off</item>
         <item>Nhẹ</item>
@@ -12,6 +13,7 @@
     </string-array>
     <string name="title_trackpad_momentum">Trượt tiếp sau khi vuốt nhanh</string>
     <string name="summary_trackpad_momentum">Sau một cú vuốt nhanh, con trỏ tiếp tục di chuyển rồi chậm dần; chạm vào màn hình sẽ dừng nó ngay. Dùng cho chế độ cảm ứng “Bàn di chuột” và “Con trỏ cục bộ”.</string>
+    <string name="title_trackpad_momentum_glide">Quãng trượt</string>
     <string-array name="trackpad_momentum_glide_names">
         <item>@string/settings_choice_off</item>
         <item>Ngắn</item>
@@ -44,6 +46,4 @@
     <string name="title_finger_tap_on_cancel">Chạm bị hệ thống hủy</string>
     <string name="summary_finger_tap_on_cancel">Chạm bằng ba hoặc bốn ngón mà hệ thống hủy, như trên một số điện thoại Oppo và ColorOS, vẫn chạy thao tác của nó nếu các ngón chạm xuống cùng lúc và đứng yên; từ Android 13 chỉ tính các lần hủy mà hệ thống đánh dấu là của chính nó, còn Android 12 trở xuống thì mọi lần hủy trong khoảng đó đều tính. Chỉ bật khi chạm bằng ba hoặc bốn ngón không làm gì khi các ngón ở gần nhau.</string>
     <string name="summary_multi_touch_finger_taps">Ở chế độ “Cảm ứng đa điểm”, chạm ba và bốn ngón thực hiện thao tác của chúng và không còn đến PC dưới dạng chạm. Nên để tắt nếu thứ gì đó trên PC dùng các lần chạm này.</string>
-    <string name="title_pinch_to_zoom">Chụm để thu phóng</string>
-    <string name="summary_pinch_to_zoom">Chụm hai ngón tay trên luồng phát để thu phóng và di chuyển khung hình bất kỳ lúc nào khi chế độ cảm ứng đang bật. Tắt tùy chọn này để giữ thao tác hai ngón chỉ dùng cho cuộn bàn di chuột, hoặc bật Thu phóng tạm thời từ Trung tâm điều khiển.</string>
 </resources>

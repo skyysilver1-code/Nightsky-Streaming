@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+<resources>
     <string name="custom_preset_rename">Rename preset</string>
     <string name="custom_preset_rename_action">Rename</string>
     <string name="custom_presets">Presets</string>

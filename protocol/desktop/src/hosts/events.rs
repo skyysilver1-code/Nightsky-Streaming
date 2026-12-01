@@ -102,7 +102,6 @@ impl Hosts {
                     if request != self.pairing_generation {
                         continue;
                     }
-                    let id = self.canonical_id(id);
                     self.pairing = None;
                     if let (Ok(pem), Some(host)) = (&result, self.get_mut(id)) {
                         host.record.server_certificate = Some(pem.clone());
@@ -125,7 +124,7 @@ impl Hosts {
                                 } else if host.native_api() {
                                     save = host.set_classic_apps(None);
                                 }
-                                Apps::Loaded(Arc::new(apps))
+                                Apps::Loaded(apps)
                             }
                             Err(e) => Apps::Failed(e),
                         };
@@ -138,7 +137,7 @@ impl Hosts {
                     if let Some(host) = self.get_mut(id).filter(|h| h.art_versions.get(&app) == Some(&version)) {
                         // As a cover that was never asked for: the pages ask when the PC is up.
                         if matches!(host.art.get(&app), Some(Art::Loading)) {
-                            Arc::make_mut(&mut host.art).remove(&app);
+                            host.art.remove(&app);
                         }
                     }
                 }
@@ -146,8 +145,8 @@ impl Hosts {
                     if let Some(host) = self.get_mut(id).filter(|h| h.art_versions.get(&app) == Some(&version)) {
                         // The title for now, and the cover asked for again once the wait is over.
                         if matches!(host.art.get(&app), Some(Art::Loading)) {
-                            Arc::make_mut(&mut host.art).insert(app, Art::Missing);
-                            Arc::make_mut(&mut host.art_retry).insert(app, Instant::now() + ART_RETRY_INTERVAL);
+                            host.art.insert(app, Art::Missing);
+                            host.art_retry.insert(app, Instant::now() + ART_RETRY_INTERVAL);
                         }
                     }
                 }
@@ -163,65 +162,49 @@ impl Hosts {
                             continue;
                         }
                     // Still the cover it was loaded again for: one given up or replaced since is not.
-                    if !matches!(host.art.get(&app), Some(Art::Ready(_))) {
-                        continue;
-                    }
-                    let amb_id = host.ambient.get(&app).map(egui::TextureHandle::id);
-                    let Some(Art::Ready(texture)) = Arc::make_mut(&mut host.art).get_mut(&app) else {
-                        unreachable!()
-                    };
-                    let old_art_id = texture.id();
-                    let sharp = ctx.load_texture(format!("art-{id}-{app}"), image, egui::TextureOptions::LINEAR);
-                    crate::ambient::rebind_art(ctx, old_art_id, sharp.id(), amb_id);
-                    *texture = sharp;
+                    let Some(Art::Ready(texture)) = host.art.get_mut(&app) else { continue };
+                    *texture = ctx.load_texture(format!("art-{id}-{app}"), image, egui::TextureOptions::LINEAR);
                     match sized {
                         Some(sized) => {
-                            Arc::make_mut(&mut host.art_sized).insert(app, sized);
+                            host.art_sized.insert(app, sized);
                         }
                         None => {
-                            Arc::make_mut(&mut host.art_sized).remove(&app);
+                            host.art_sized.remove(&app);
                         }
                     }
                     self.art_used.insert(texture.id(), frame);
                     self.art_landed = true;
                 }
                 Event::GameInfo(record) => self.game_info_landed(*record),
-                Event::Art { id, app, version, image, ambient, prepared, sized } => {
+                Event::Art { id, app, version, image, ambient, sized } => {
                     let frame = self.art_frame;
                     let mut landed = None;
                     // No cover never replaces one of the same version that landed first (a
                     // SteamGridDB cover for a gap the PC left).
                     let keeps = |h: &Host| image.is_none() && matches!(h.art.get(&app), Some(Art::Ready(_)));
                     if let Some(host) = self.get_mut(id).filter(|h| h.art_versions.get(&app) == Some(&version) && !keeps(h)) {
-                        let amb_id = match ambient {
+                        match ambient {
                             Some(ambient) => {
-                                Arc::make_mut(&mut host.ambient_glow).insert(app, crate::ambient::glow_of(&ambient));
-                                let handle = ctx.load_texture(format!("ambient-{id}-{app}"), ambient, egui::TextureOptions::LINEAR);
-                                let tex_id = handle.id();
-                                Arc::make_mut(&mut host.ambient).insert(app, handle);
-                                Some(tex_id)
+                                host.ambient_glow.insert(app, crate::ambient::glow_of(&ambient));
+                                host.ambient.insert(app, ctx.load_texture(format!("ambient-{id}-{app}"), ambient, egui::TextureOptions::LINEAR));
                             }
                             None => {
-                                Arc::make_mut(&mut host.ambient_glow).remove(&app);
-                                Arc::make_mut(&mut host.ambient).remove(&app);
-                                None
+                                host.ambient_glow.remove(&app);
+                                host.ambient.remove(&app);
                             }
-                        };
+                        }
                         let art = match image {
                             Some(image) => {
                                 let texture = ctx.load_texture(format!("art-{id}-{app}"), image, egui::TextureOptions::LINEAR);
-                                if let Some(prepared) = prepared {
-                                    crate::ambient::register_prepared(ctx, Some(texture.id()), amb_id, prepared);
-                                }
                                 landed = Some(texture.id());
                                 Art::Ready(texture)
                             }
                             None => Art::Missing,
                         };
-                        Arc::make_mut(&mut host.art).insert(app, art);
-                        Arc::make_mut(&mut host.art_sized).remove(&app);
+                        host.art.insert(app, art);
+                        host.art_sized.remove(&app);
                         if let Some(sized) = sized.filter(|_| landed.is_some()) {
-                            Arc::make_mut(&mut host.art_sized).insert(app, sized);
+                            host.art_sized.insert(app, sized);
                         }
                     }
                     // It was asked for because it is on screen: not the first to go for room.
@@ -233,8 +216,6 @@ impl Hosts {
                 Event::Native { id, epoch, seq, result } => {
                     let mut reload_apps = false;
                     let mut save = false;
-                    let mut wake_relay_sync = None;
-                    let mut sync_hub = false;
                     // A read that started before an unpair says nothing about the PC now.
                     if let Some(host) = self.get_mut(id).filter(|h| h.native_epoch == epoch && h.record.server_certificate.is_some()) {
                         host.native.loading = false;
@@ -248,13 +229,8 @@ impl Hosts {
                                     host.native.update = read.update;
                                     if let Some(info) = host.info.as_mut() {
                                         merge_native(info, Some(&capabilities));
-                                        sync_hub = info.capabilities.has(Feature::HubSync);
                                     }
                                     host.native.capabilities = Some(capabilities);
-                                    host.refresh_native_hub_view();
-                                }
-                                if let Some(sync) = read.wake_relay {
-                                    wake_relay_sync = Some((host.record.unique_id.clone(), sync));
                                 }
                                 if let Some((macs, broadcasts)) = read.wake
                                     && (host.record.wake_macs != macs || host.record.wake_broadcasts != broadcasts) {
@@ -262,18 +238,18 @@ impl Hosts {
                                         host.record.wake_broadcasts = broadcasts;
                                         changed = true;
                                     }
-                                if let Some(NativeLibrary { library, last_played, playtime_minutes, collections, extra: _ }) = read.library {
+                                if let Some(NativeLibrary { library, last_played, playtime_minutes, collections }) = read.library {
                                     // The classic list a launch goes through follows the library.
                                     reload_apps = !host.native.library_live
                                         || host.native.library.as_ref().is_none_or(|old| old.revision != library.revision);
-                                    save = host.native.library.as_deref() != Some(&library)
-                                        || host.native.last_played.as_ref() != &last_played
-                                        || host.native.playtime_minutes.as_ref() != &playtime_minutes
-                                        || host.native.collections.as_ref() != &collections;
-                                    host.native.library = Some(Arc::new(library));
-                                    host.native.last_played = Arc::new(last_played);
-                                    host.native.playtime_minutes = Arc::new(playtime_minutes);
-                                    host.native.collections = Arc::new(collections);
+                                    save = host.native.library.as_ref() != Some(&library)
+                                        || host.native.last_played != last_played
+                                        || host.native.playtime_minutes != playtime_minutes
+                                        || host.native.collections != collections;
+                                    host.native.library = Some(library);
+                                    host.native.last_played = last_played;
+                                    host.native.playtime_minutes = playtime_minutes;
+                                    host.native.collections = collections;
                                     host.native.library_live = true;
                                 }
                                 match read.session {
@@ -292,17 +268,11 @@ impl Hosts {
                             }
                         }
                     }
-                    if let Some((uid, sync)) = wake_relay_sync {
-                        self.wake_relay_keys.apply(&uid, sync);
-                    }
                     if save && !self.library_saves.contains(&id) {
                         self.library_saves.push(id);
                     }
                     if reload_apps {
                         self.load_apps(id);
-                    }
-                    if sync_hub {
-                        self.sync_hub(id);
                     }
                 }
                 Event::Session { id, action, result } => {
@@ -324,16 +294,6 @@ impl Hosts {
                 Event::Wake { id, run, result } => {
                     self.poll_one(id);
                     out.push(Event::Wake { id, run, result });
-                }
-                event @ Event::WakeProgress { .. } => out.push(event),
-                Event::WakeRelayDone { id, run, name, outcome, relays } => {
-                    if self.wake_cancel.as_ref().is_some_and(|(hid, r, _)| *hid == id && *r == run) {
-                        self.wake_cancel = None;
-                    }
-                    if outcome != super::wake_relay::Outcome::Cancelled {
-                        self.poll_one(id);
-                    }
-                    out.push(Event::WakeRelayDone { id, run, name, outcome, relays });
                 }
                 event @ Event::Sleep { .. } => out.push(event),
                 event @ Event::PcPower { .. } => out.push(event),
@@ -365,55 +325,6 @@ impl Hosts {
                     self.refresh_after_exit(id);
                     self.load_apps(id);
                     out.push(Event::Action { id, result });
-                }
-                Event::HubSync { id, epoch, seq, engine, cover_etags, updated_covers } => {
-                    let mut resync = false;
-                    let mut conflict_out = None;
-                    if let Some(host) = self.get_mut(id).filter(|h| h.native_epoch == epoch) {
-                        host.hub_inflight = false;
-                        resync = std::mem::take(&mut host.hub_resync_pending);
-                        if host.hub_seq == seq && host.record.server_certificate.is_some() {
-                            let conflict_appeared = host.hub_engine.conflict.is_none() && engine.conflict.is_some();
-                            host.hub_engine = *engine;
-                            host.hub_cover_etags = cover_etags;
-                            host.refresh_native_hub_view();
-                            if !updated_covers.is_empty() {
-                                let art = Arc::make_mut(&mut host.art);
-                                let versions = Arc::make_mut(&mut host.art_versions);
-                                let ambient = Arc::make_mut(&mut host.ambient);
-                                let glow = Arc::make_mut(&mut host.ambient_glow);
-                                let sized = Arc::make_mut(&mut host.art_sized);
-                                let retry = Arc::make_mut(&mut host.art_retry);
-                                for app in &updated_covers {
-                                    let app = *app as i32;
-                                    art.remove(&app);
-                                    versions.remove(&app);
-                                    ambient.remove(&app);
-                                    glow.remove(&app);
-                                    sized.remove(&app);
-                                    retry.remove(&app);
-                                }
-                            }
-                            if conflict_appeared {
-                                conflict_out = Some(Event::HubSync {
-                                    id,
-                                    epoch,
-                                    seq,
-                                    engine: Box::new(host.hub_engine.clone()),
-                                    cover_etags: Default::default(),
-                                    updated_covers,
-                                });
-                            }
-                        } else if host.record.server_certificate.is_some() {
-                            resync = true;
-                        }
-                    }
-                    if let Some(ev) = conflict_out {
-                        out.push(ev);
-                    }
-                    if resync {
-                        self.sync_hub(id);
-                    }
                 }
                 Event::Unpaired { id, result } => {
                     // The PC may be gone by now (removed right after): nothing to tell then.
@@ -456,6 +367,9 @@ impl Hosts {
         }
     }
 
+    /// Asks a paired Sunshine-family PC once whether it has Foundation Sunshine's bandwidth test,
+    /// so Test speed is offered only where it runs. A request that did not get through is asked
+    /// again after the next poll.
     /// Reads the PC's internet play reply while it is reached on its own network and offers
     /// it, at most every `INTERNET_READ_INTERVAL`: the device keeps it for when it is away.
     fn follow_internet_play(&mut self, id: u64) {
@@ -531,21 +445,10 @@ impl Hosts {
                     self.drop_link_claiming_known_pc(id);
                     return true;
                 }
-            let colliding_certs = |a: &Host, b: &Host| {
-                matches!(
-                    (&a.record.server_certificate, &b.record.server_certificate),
-                    (Some(ca), Some(cb)) if ca != cb
-                )
-            };
             if let Some(other) = self
                 .list
                 .iter()
-                .position(|h| {
-                    h.id != id
-                        && !h.record.unique_id.is_empty()
-                        && h.record.unique_id == info.unique_id
-                        && !colliding_certs(h, &self.list[index])
-                })
+                .position(|h| h.id != id && !h.record.unique_id.is_empty() && h.record.unique_id == info.unique_id)
             {
                 let (keep, drop) = if self.list[other].record.server_certificate.is_some()
                     || !self.list[index].record.server_certificate.is_some()
@@ -557,9 +460,6 @@ impl Hosts {
                 let dropped = self.list[drop].record.clone();
                 let keep_id = self.list[keep].id;
                 let kept = &mut self.list[keep].record;
-                if kept.server_certificate.is_none() {
-                    kept.server_certificate = dropped.server_certificate;
-                }
                 // The PC keeps the port it is listed under. It answered on the dropped one's too,
                 // so a sighting there is that PC from now on, also after Nightjar restarts.
                 let own = http_port(kept.http_port);
@@ -594,26 +494,10 @@ impl Hosts {
                         kept.other_addresses.push(a);
                     }
                 }
-                if kept.local_endpoint.is_none() { kept.local_endpoint = dropped.local_endpoint; }
-                if kept.manual_endpoint.is_none() { kept.manual_endpoint = dropped.manual_endpoint; }
-                if kept.ipv6_endpoint.is_none() { kept.ipv6_endpoint = dropped.ipv6_endpoint; }
                 if kept.remote_address.is_none() {
                     kept.remote_address = dropped.remote_address;
-                    if kept.remote_endpoint.is_none() { kept.remote_endpoint = dropped.remote_endpoint; }
-                }
-                if kept.pinned_endpoint.is_none() && kept.pinned_address.is_some() {
-                    kept.pinned_endpoint = dropped.pinned_endpoint;
                 }
                 let gone = self.list.remove(drop).id;
-                self.record_merge(gone, keep_id);
-                if let Some((pair_id, _)) = &mut self.pairing
-                    && *pair_id == gone
-                {
-                    *pair_id = keep_id;
-                }
-                if let Some(claim) = self.link_claims.remove(&gone) {
-                    self.link_claims.entry(keep_id).or_insert(claim);
-                }
                 self.drop_workers(gone);
                 changed = true;
                 let index = self.list.iter().position(|h| h.id == keep_id).unwrap_or(0);
@@ -630,8 +514,6 @@ impl Hosts {
     }
 
     fn store_info(&mut self, index: usize, address: String, path: InfoPath, result: Result<Box<ServerInfo>, String>) -> bool {
-        let mut forget_uid: Option<String> = None;
-        let mut clear_hub_id: Option<String> = None;
         let host = &mut self.list[index];
         let mut changed = false;
         match result {
@@ -662,14 +544,11 @@ impl Hosts {
                 if host.record.unique_id != info.unique_id {
                     // Another PC answers at this address: what the old one said and allowed is not its.
                     if !host.record.unique_id.is_empty() {
-                        forget_uid = Some(host.record.unique_id.clone());
-                        clear_hub_id = Some(host.record.unique_id.clone());
                         host.record.notices.clear();
                         host.record.other_http_ports.clear();
                         host.record.full_chroma = Default::default();
                     }
                     host.native = Native::default();
-                    host.reset_hub_state();
                     host.set_classic_apps(None);
                     host.native_epoch += 1;
                     host.foundation_probe = None;
@@ -690,35 +569,20 @@ impl Hosts {
                 // The PC's own ExternalIP replaces a STUN answer (Moonlight V+ PC's NvComputer).
                 if let Some(external) = info.external_ip.as_deref().and_then(public_ipv4)
                     && host.record.remote_address.as_deref() != Some(external.as_str()) {
-                        let port = http_port(host.record.http_port);
-                        host.record.set_remote_endpoint(external, port);
+                        host.record.remote_address = Some(external);
                         changed = true;
                     }
                 // The host forgot this client: drop the pin so the user can pair again. Only the
                 // pinned host's own word counts (its HTTPS answer, or its refusal of this client).
-                if host.record.server_certificate.is_some()
-                    && nightjar_policy::hosts::should_clear_cert_on_unpair(
-                        info.paired,
-                        path == InfoPath::Plain,
-                        path != InfoPath::CertificateMismatch,
-                    )
-                {
-                    if !host.record.unique_id.is_empty() {
-                        if forget_uid.is_none() {
-                            forget_uid = Some(host.record.unique_id.clone());
-                        }
-                        clear_hub_id = Some(host.record.unique_id.clone());
-                    }
+                if !info.paired && host.record.server_certificate.is_some() && path != InfoPath::Plain {
                     host.record.server_certificate = None;
                     host.apps = Apps::NotLoaded;
                     // Its grants (folders, files, USB, co-op) went with the pairing; a read in flight is dropped.
                     host.native = Native::default();
-                    host.reset_hub_state();
                     host.set_classic_apps(None);
                     host.native_epoch += 1;
                     changed = true;
                 }
-                host.record.sync_slots_from_shared();
                 crate::logfile::add_secrets(&host.record);
                 // Serverinfo alone says nothing of the native features: keep the last native read's.
                 let mut info = *info;
@@ -731,14 +595,6 @@ impl Hosts {
             }
         }
         host.sync_classic();
-        if let Some(uid) = forget_uid
-            && !self.list.iter().any(|h| h.paired() && h.record.unique_id == uid)
-        {
-            self.wake_relay_keys.forget(&uid);
-        }
-        if let (Some(dir), Some(uid)) = (&self.store_dir, clear_hub_id) {
-            super::hub_cache::clear_host_cache(dir, &uid);
-        }
         changed
     }
 
@@ -768,10 +624,7 @@ impl Hosts {
             let record = &mut host.record;
             if record.pinned_address.is_none() && record.remote_address.as_ref() == Some(&record.address)
                 && let Some(at) = record.other_addresses.iter().position(|a| texts.contains(a)) {
-                    let promoted = record.other_addresses.remove(at);
-                    let port = http_port(record.http_port);
-                    record.set_primary_endpoint(&promoted, port);
-                    record.address = promoted;
+                    record.address = record.other_addresses.remove(at);
                     return true;
                 }
             return false;
@@ -801,9 +654,7 @@ impl Hosts {
         if host.record.remote_address.as_deref() == Some(address.as_str()) {
             return false;
         }
-        let port = http_port(host.record.http_port);
-        host.record.set_remote_endpoint(address, port);
-        host.record.sync_slots_from_shared();
+        host.record.remote_address = Some(address);
         crate::logfile::add_secrets(&host.record);
         true
     }
@@ -822,7 +673,5 @@ fn move_to(record: &mut HostRecord, address: &str) -> bool {
     if !record.other_addresses.contains(&old) && record.remote_address.as_ref() != Some(&old) {
         record.other_addresses.push(old);
     }
-    let port = http_port(record.http_port);
-    record.set_primary_endpoint(address, port);
     true
 }

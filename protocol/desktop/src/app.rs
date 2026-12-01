@@ -7,14 +7,12 @@
 use super::*;
 
 mod command;
-mod control_center;
 mod launch;
 mod launch_probe;
 mod launcher;
 mod overlay;
 mod renderer;
 mod session;
-mod win_renderer;
 
 pub(crate) use launch::*;
 pub(crate) use launch_probe::*;
@@ -60,37 +58,11 @@ impl App {
         self.save_hosts_and_place();
     }
 
-    pub(crate) fn sync_wake_relay(&mut self) {
-        if let Some(leave) = self.wake_relay_worker.take_leave_finished() {
-            self.launcher.settings.wake_relay = false;
-            self.launcher.edit_settings.wake_relay = false;
-            if let Err(e) = self.store.save_settings(&self.launcher.settings) {
-                eprintln!("nightjar: saving settings failed: {e}");
-            }
-            match leave {
-                Ok(()) => self.launcher.toast(tr("Left all PCs")),
-                Err(e) => self.launcher.notify(tr("Could not leave every PC"), e),
-            }
-        }
-        let enabled = self.launcher.settings.wake_relay
-            && !cfg!(feature = "demo-library")
-            && !second_screen::this_process();
-        self.wake_relay_worker.sync(
-            enabled,
-            self.streaming.is_some(),
-            self.hosts.identity().cloned(),
-        );
-        self.launcher.wake_relay = self.wake_relay_worker.status();
-    }
-
     pub(crate) fn shutdown(&mut self) {
-        self.hosts.cancel_wake();
-        self.wake_relay_worker.stop_and_join();
         self.save_edits();
         self.network_test = None;
         // Its decoders may run on the renderer's device, which goes with the process.
-        self.latency_bench.finish();
-        self.launcher.latency_bench = self.latency_bench.state();
+        self.launcher.latency_bench.finish();
         // Its input closes now; the process going closes it too.
         if let Some(companion) = self.second_screen.take() {
             companion.end();
@@ -114,8 +86,7 @@ impl App {
         self.pads.close_all();
         self.gui.destroy();
         let teardowns_pending = self.teardowns_busy();
-        let quits_pending = self.hosts.has_pending_quits();
-        if self.attempts.is_busy() || self.probe.is_some() || !self.ending_probes.is_empty() || teardowns_pending || quits_pending {
+        if self.attempts.is_busy() || self.probe.is_some() || !self.ending_probes.is_empty() || teardowns_pending {
             // Ending a launch or its decoder checks can take seconds: the window goes now rather
             // than sitting frozen meanwhile.
             // SAFETY: the window run() created, still alive.
@@ -155,15 +126,11 @@ impl App {
                 unsafe {
                     crate::sdl::destroy_renderer(renderer);
                     SDL_DestroyWindow(window);
-                    // A controller's Bluetooth audio, dropped with the pads above, may still be
-                    // inside a write on its own HID handle.
-                    nightjar_desktop_media::dualsense_bt_audio::settle(deadline.saturating_duration_since(Instant::now()));
                     SDL_Quit();
                 }
             }
         });
         for stop in abr_stops { stop.wait(); }
-        self.hosts.wait_quits(deadline.saturating_duration_since(Instant::now()));
     }
 
     /// Drops the saved library of a PC that is unpaired or removed.
@@ -174,8 +141,7 @@ impl App {
     }
 
     pub(crate) fn save_hosts(&mut self) {
-        if let Err(e) = self.host_store.save_records(&self.hosts.records()) {
-            eprintln!("nightjar: saving hosts failed: {e}");
+        if save_hosts(&self.store, &self.hosts).is_err() {
             self.save_failed();
         }
     }
@@ -294,9 +260,7 @@ impl App {
 
 /// Saves the PC list, logging a failure (the caller tells the player once: [`App::save_failed`]).
 pub(crate) fn save_hosts(store: &config::Store, hosts: &Hosts) -> std::io::Result<()> {
-    let saved = nightjar_core::hosts::HostStore::open(store.dir())
-        .with_read_only(store.is_read_only())
-        .save_records(&hosts.records());
+    let saved = store.save_hosts(&hosts.records());
     if let Err(e) = &saved {
         eprintln!("nightjar: saving hosts failed: {e}");
     }
@@ -333,435 +297,9 @@ pub(crate) fn remove_host(
     id: u64,
 ) -> std::io::Result<()> {
     if let Some(unique_id) = hosts.get(id).map(|h| h.record.unique_id.clone()).filter(|id| !id.is_empty()) {
-        crate::hosts::hub_cache::clear_host_cache(store.dir(), &unique_id);
         (*recents, *favourites) = store.forget_host(&unique_id, recents, favourites);
         *open_game = store.open_play().game;
     }
     hosts.remove(id);
     save_hosts(store, hosts)
 }
-
-/// Minimum analog stick magnitude on `LEFTX`/`LEFTY` that breaks an idle launcher out of
-/// `wait_launcher_events` when no navigation stick is held (navigation engages above 24000 and
-/// releases below 12000; 16000 filters stick drift and trigger rest noise, #179).
-pub(crate) const LAUNCHER_AXIS_WAKE_THRESHOLD: u16 = 16000;
-
-/// Whether `event` is a real stream-waking event rather than background joystick poll completion,
-/// raw duplicate joystick traffic, passive sensor noise, or sub-delta stick drift (`pad_active`:
-/// whether `PadActivity` classified a gamepad axis/sensor event as active, #179).
-pub(crate) fn stream_event_wakes_wait(
-    kind: SDL_EventType,
-    pad_event_active: bool,
-    motion_forwarded: bool,
-) -> bool {
-    match kind {
-        SDL_EVENT_GAMEPAD_UPDATE_COMPLETE
-        | SDL_EVENT_GAMEPAD_REMAPPED
-        | SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED
-        | SDL_EVENT_JOYSTICK_AXIS_MOTION
-        | SDL_EVENT_JOYSTICK_BALL_MOTION
-        | SDL_EVENT_JOYSTICK_HAT_MOTION
-        | SDL_EVENT_JOYSTICK_BUTTON_DOWN
-        | SDL_EVENT_JOYSTICK_BUTTON_UP
-        | SDL_EVENT_JOYSTICK_ADDED
-        | SDL_EVENT_JOYSTICK_REMOVED
-        | SDL_EVENT_JOYSTICK_UPDATE_COMPLETE
-        | SDL_EVENT_SENSOR_UPDATE => false,
-        SDL_EVENT_GAMEPAD_SENSOR_UPDATE => motion_forwarded && pad_event_active,
-        SDL_EVENT_GAMEPAD_AXIS_MOTION => pad_event_active,
-        _ => true,
-    }
-}
-
-/// Whether a launcher event should break out of [`App::wait_launcher_events`] and redraw a frame
-/// immediately. Passive controller sensor ticks, raw joystick/update-complete events ignored by
-/// the launcher, and sub-threshold stick noise stay inside the wait loop when Controller Test is
-/// not open (Nightjar #179).
-pub(crate) fn launcher_event_wakes_frame(
-    event: &SDL_Event,
-    controller_test: bool,
-    stick_held: bool,
-) -> bool {
-    if controller_test {
-        return true;
-    }
-    // SAFETY: union members read according to SDL event type.
-    unsafe {
-        match SDL_EventType(event.r#type) {
-            SDL_EVENT_GAMEPAD_SENSOR_UPDATE
-            | SDL_EVENT_SENSOR_UPDATE
-            | SDL_EVENT_GAMEPAD_UPDATE_COMPLETE
-            | SDL_EVENT_GAMEPAD_REMAPPED
-            | SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED
-            | SDL_EVENT_JOYSTICK_AXIS_MOTION
-            | SDL_EVENT_JOYSTICK_BALL_MOTION
-            | SDL_EVENT_JOYSTICK_HAT_MOTION
-            | SDL_EVENT_JOYSTICK_BUTTON_DOWN
-            | SDL_EVENT_JOYSTICK_BUTTON_UP
-            | SDL_EVENT_JOYSTICK_ADDED
-            | SDL_EVENT_JOYSTICK_REMOVED
-            | SDL_EVENT_JOYSTICK_BATTERY_UPDATED
-            | SDL_EVENT_JOYSTICK_UPDATE_COMPLETE => false,
-            SDL_EVENT_GAMEPAD_AXIS_MOTION => {
-                let nav_axis = matches!(
-                    SDL_GamepadAxis(i32::from(event.gaxis.axis)),
-                    SDL_GAMEPAD_AXIS_LEFTX | SDL_GAMEPAD_AXIS_LEFTY
-                );
-                nav_axis
-                    && (stick_held
-                        || event.gaxis.value.unsigned_abs() > LAUNCHER_AXIS_WAKE_THRESHOLD)
-            }
-            _ => true,
-        }
-    }
-}
-
-/// Rounds a positive wait up to whole milliseconds so a sub-millisecond remainder never truncates
-/// to `0` and turns `SDL_WaitEventTimeout` into a non-blocking busy-spin (Nightjar #179).
-pub(crate) fn ceil_ms(duration: Duration) -> i32 {
-    duration.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
-}
-
-/// Next `SDL_WaitEventTimeout` slice inside [`App::wait_launcher_events`].
-pub(crate) fn launcher_wait_slice_ms(remaining: Duration, pad_wait: Duration) -> i32 {
-    ceil_ms(remaining.min(pad_wait))
-}
-
-/// Adaptive polling cadence for `SDL_UpdateJoysticks()` with `SDL_HINT_AUTO_UPDATE_JOYSTICKS=0`.
-///
-/// SDL3's automatic joystick update forces `SDL_WaitEventTimeout` to wake every 1 ms whenever
-/// any controller is open (always true on Steam Deck and Windows handhelds), even in an idle
-/// launcher or while streaming with keyboard and mouse. Polling explicitly keeps active gameplay
-/// responsive while cutting idle wakeups dramatically.
-#[derive(Debug, Default)]
-pub(crate) struct PadPoll {
-    last_poll: Option<Instant>,
-    last_activity: Option<Instant>,
-    /// Last monotonic µs timestamp observed from `DirectMotion::last_pad_activity_us()`.
-    last_direct_us: u64,
-}
-
-impl PadPoll {
-    /// Hotplug check when no controllers are open (or controllers are disabled for a stream).
-    pub(crate) const ENUM_INTERVAL: Duration = Duration::from_secs(2);
-    /// Launcher UI cadence when a controller is connected and the window is visible.
-    pub(crate) const LAUNCHER_INTERVAL: Duration = Duration::from_millis(16);
-    /// Launcher cadence while minimized or hidden.
-    pub(crate) const LAUNCHER_HIDDEN_INTERVAL: Duration = Duration::from_millis(250);
-    /// Stream cadence while a controller was used recently: 1000 Hz, as SDL's own poll.
-    pub(crate) const STREAM_ACTIVE_INTERVAL: Duration = Duration::from_millis(1);
-    /// Stream cadence while open controllers have been idle (mouse/keyboard play, cutscenes): the
-    /// first input after a pause waits at most this long.
-    pub(crate) const STREAM_IDLE_INTERVAL: Duration = Duration::from_millis(4);
-    /// How long after the last controller input the stream stays on `STREAM_ACTIVE_INTERVAL`.
-    pub(crate) const ACTIVE_HOLD: Duration = Duration::from_secs(1);
-
-    /// Target polling interval for the current state.
-    pub(crate) fn interval(&self, now: Instant, pads_open: bool, streaming: bool, sends_to_stream: bool, window_seen: bool) -> Duration {
-        if !pads_open {
-            return Self::ENUM_INTERVAL;
-        }
-        if !streaming {
-            return if window_seen { Self::LAUNCHER_INTERVAL } else { Self::LAUNCHER_HIDDEN_INTERVAL };
-        }
-        if !sends_to_stream {
-            return Self::ENUM_INTERVAL;
-        }
-        if self.last_activity.is_some_and(|at| now.saturating_duration_since(at) < Self::ACTIVE_HOLD) {
-            Self::STREAM_ACTIVE_INTERVAL
-        } else {
-            Self::STREAM_IDLE_INTERVAL
-        }
-    }
-
-    /// How long until the next `SDL_UpdateJoysticks()` call is due (`Duration::ZERO` when due now).
-    pub(crate) fn next_in(&self, now: Instant, pads_open: bool, streaming: bool, sends_to_stream: bool, window_seen: bool) -> Duration {
-        let Some(last) = self.last_poll else {
-            return Duration::ZERO;
-        };
-        let interval = self.interval(now, pads_open, streaming, sends_to_stream, window_seen);
-        interval.saturating_sub(now.saturating_duration_since(last))
-    }
-
-    /// Marks that `SDL_UpdateJoysticks()` just ran.
-    pub(crate) fn polled(&mut self, now: Instant) {
-        self.last_poll = Some(now);
-    }
-
-    /// Records controller input (or a controller connect) so streaming uses the active cadence.
-    pub(crate) fn note_activity(&mut self, now: Instant) {
-        self.last_activity = Some(now);
-    }
-
-    /// Syncs controller events handled directly by `DirectMotion`'s event filter during present
-    /// (those events are consumed by the filter and never reach the main loop).
-    pub(crate) fn sync_direct(&mut self, direct_pad_us: u64, now: Instant) {
-        if direct_pad_us != 0 && direct_pad_us != self.last_direct_us {
-            self.last_direct_us = direct_pad_us;
-            self.note_activity(now);
-        }
-    }
-}
-
-/// How `stream_frame` waits out a short duration: `SDL_WaitEventTimeout` above 1.5 ms,
-/// `SDL_DelayNS` (kernel high-resolution timer, no CPU busy-spin) for normal sub-1.5 ms tails,
-/// and `SDL_DelayPrecise` only for Beam Race slices (`precise`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StreamSleep {
-    /// Wait for SDL events up to this many milliseconds.
-    EventTimeoutMs(i32),
-    /// Kernel timer sleep for this many nanoseconds (clamped >= 1 us so Windows' waitable timer
-    /// never rounds a positive sub-microsecond wait to zero).
-    DelayNs(u64),
-    /// High-precision spin-sleep for this many nanoseconds (Beam Race only).
-    DelayPreciseNs(u64),
-}
-
-pub(crate) fn stream_sleep(duration: Duration, precise: bool, pad_wait: Option<Duration>) -> StreamSleep {
-    if duration > Duration::from_micros(1500) {
-        let frame_ms = (duration.as_micros() / 1000).saturating_sub(1).max(1).min(i32::MAX as u128) as i32;
-        let ms = match pad_wait {
-            Some(pad) => frame_ms.min(ceil_ms(pad).max(1)),
-            None => frame_ms,
-        };
-        StreamSleep::EventTimeoutMs(ms)
-    } else if precise {
-        StreamSleep::DelayPreciseNs(duration.as_nanos() as u64)
-    } else {
-        StreamSleep::DelayNs((duration.as_nanos() as u64).max(1_000))
-    }
-}
-
-pub(super) fn controllers_allowed_for(
-    s: &Streaming,
-    window: *mut SDL_Window,
-    background_controllers: bool,
-) -> bool {
-    // SAFETY: the window lives as long as the app.
-    let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
-    s.sends_controllers() && !s.mic_only() && (focused || background_controllers)
-}
-
-impl App {
-    /// Updates `pad_activity` and bumps `pad_poll` when `event` is real controller input or hotplug;
-    /// returns whether `event` was active controller motion/buttons.
-    pub(super) fn note_gamepad_activity(&mut self, event: &SDL_Event) -> bool {
-        // SAFETY: union members read by SDL event type.
-        let kind = SDL_EventType(unsafe { event.r#type });
-        if kind == SDL_EVENT_GAMEPAD_REMOVED {
-            self.pad_activity.remove_pad(unsafe { event.gdevice.which.0 });
-            return false;
-        }
-        let active = kind == SDL_EVENT_GAMEPAD_ADDED || self.pad_activity.is_active(event);
-        if active {
-            self.pad_poll.note_activity(Instant::now());
-        }
-        active
-    }
-
-    pub(super) fn stream_controllers_allowed(&self) -> bool {
-        let Some((s, _)) = self.streaming.as_ref() else {
-            return false;
-        };
-        controllers_allowed_for(s, self.window, self.launcher.settings.background_controllers)
-    }
-
-    fn poll_stream_event(&mut self, event: &SDL_Event) -> bool {
-        let kind = SDL_EventType(unsafe { event.r#type });
-        let pad_allowed = self.stream_controllers_allowed();
-        let pad_event_active = pad_allowed
-            && matches!(
-                kind,
-                SDL_EVENT_GAMEPAD_AXIS_MOTION | SDL_EVENT_GAMEPAD_SENSOR_UPDATE
-            )
-            && self.pad_activity.is_active(event);
-        if pad_event_active {
-            self.pad_poll.note_activity(Instant::now());
-        }
-        let motion_forwarded = pad_allowed && self.pads.motion;
-        self.dispatch_stream_event(event);
-        let woke = if !pad_allowed
-            && matches!(
-                kind,
-                SDL_EVENT_GAMEPAD_BUTTON_DOWN
-                    | SDL_EVENT_GAMEPAD_BUTTON_UP
-                    | SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN
-                    | SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION
-                    | SDL_EVENT_GAMEPAD_TOUCHPAD_UP
-                    | SDL_EVENT_GAMEPAD_AXIS_MOTION
-                    | SDL_EVENT_GAMEPAD_SENSOR_UPDATE
-            ) {
-            false
-        } else {
-            stream_event_wakes_wait(kind, pad_event_active, motion_forwarded)
-        };
-        woke
-            || !self.running
-            || self.screenshot_requested
-            || self
-                .streaming
-                .as_ref()
-                .is_none_or(|(s, _)| s.exit.is_some() || s.needs_redraw || s.guide_menu_pending())
-    }
-
-    fn poll_launcher_event(&mut self, event: &SDL_Event) -> bool {
-        let controller_test =
-            self.launcher.screen == Screen::Controllers && self.launcher.controller_test;
-        let woke = launcher_event_wakes_frame(event, controller_test, self.stick_nav.any_held());
-        self.latency_input(event);
-        self.handle_launcher_event(event);
-        woke
-    }
-
-    /// Polls launcher events with adaptive joystick cadence instead of SDL's 1000 Hz wakeup.
-    /// Loops internally across 16 ms joystick poll slices until either a waking event arrives or
-    /// `timeout` elapses, avoiding redundant launcher redraws while a controller sits idle (#179).
-    pub(super) fn wait_launcher_events(&mut self, timeout: i32, seen: bool) {
-        let deadline = if timeout > 0 {
-            Some(Instant::now() + Duration::from_millis(timeout as u64))
-        } else {
-            None
-        };
-        loop {
-            let now = Instant::now();
-            let pads_open = !self.pads.pads.is_empty();
-            if self.pad_poll.next_in(now, pads_open, false, false, seen).is_zero() {
-                // SAFETY: SDL joystick update on the main thread.
-                unsafe { SDL_UpdateJoysticks() };
-                self.pad_poll.polled(now);
-            }
-            // SAFETY: event polling on the main thread.
-            let mut event: SDL_Event = unsafe { std::mem::zeroed() };
-            let mut woke = false;
-            while unsafe { SDL_PollEvent(&mut event) } {
-                woke |= self.poll_launcher_event(&event);
-            }
-            if woke || !self.running {
-                return;
-            }
-            let Some(deadline) = deadline else {
-                return;
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return;
-            }
-            let pad_wait =
-                self.pad_poll.next_in(Instant::now(), !self.pads.pads.is_empty(), false, false, seen);
-            if pad_wait.is_zero() {
-                continue;
-            }
-            let slice = launcher_wait_slice_ms(remaining, pad_wait).max(1);
-            // SAFETY: event polling on the main thread.
-            if unsafe { SDL_WaitEventTimeout(&mut event, slice) } {
-                woke |= self.poll_launcher_event(&event);
-                while unsafe { SDL_PollEvent(&mut event) } {
-                    woke |= self.poll_launcher_event(&event);
-                }
-                if woke || !self.running {
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Waits for stream events or the next present time, using `SDL_DelayNS` for sub-1.5 ms tails
-    /// (and `SDL_DelayPrecise` only for Beam Race) with adaptive joystick polling.
-    pub(super) fn wait_stream_events(
-        &mut self,
-        wait: stream::Wait,
-        menu_frame: Duration,
-        menu_visible: bool,
-        pad_active: bool,
-        direct_pad_us: u64,
-    ) {
-        let now = Instant::now();
-        self.pad_poll.sync_direct(direct_pad_us, now);
-        // SAFETY: event calls on the main thread.
-        unsafe {
-            let mut event: SDL_Event = std::mem::zeroed();
-            let pads_open = !self.pads.pads.is_empty();
-            if self.pad_poll.next_in(now, pads_open, true, pad_active, true).is_zero() {
-                SDL_UpdateJoysticks();
-                self.pad_poll.polled(now);
-            }
-            let mut woke = false;
-            while SDL_PollEvent(&mut event) {
-                woke |= self.poll_stream_event(&event);
-            }
-            if woke {
-                return;
-            }
-            match wait {
-                stream::Wait::Now => {}
-                stream::Wait::For(duration) | stream::Wait::Precise(duration) => {
-                    let precise = matches!(wait, stream::Wait::Precise(_));
-                    // A held direction in the stream menu wakes the loop for its next step.
-                    let duration = self.nav_repeat.next(now).map_or(duration, |next| duration.min(next + Duration::from_millis(1)));
-                    // An animating menu wakes it for egui's next frame, at most once per refresh.
-                    let duration = match self.gui.repaint_in(menu_frame) {
-                        Some(wait) if menu_visible => duration.min(wait),
-                        _ => duration,
-                    };
-                    let deadline = Instant::now() + duration;
-                    loop {
-                        let now = Instant::now();
-                        let remaining = deadline.saturating_duration_since(now);
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        let pads_open = !self.pads.pads.is_empty();
-                        if self.pad_poll.next_in(now, pads_open, true, pad_active, true).is_zero() {
-                            SDL_UpdateJoysticks();
-                            self.pad_poll.polled(now);
-                            while SDL_PollEvent(&mut event) {
-                                woke |= self.poll_stream_event(&event);
-                            }
-                            if woke {
-                                return;
-                            }
-                            continue;
-                        }
-                        let pad_wait = (pads_open && pad_active)
-                            .then(|| self.pad_poll.next_in(now, pads_open, true, pad_active, true));
-                        match stream_sleep(remaining, precise, pad_wait) {
-                            StreamSleep::EventTimeoutMs(ms) => {
-                                if SDL_WaitEventTimeout(&mut event, ms) {
-                                    woke |= self.poll_stream_event(&event);
-                                    while SDL_PollEvent(&mut event) {
-                                        woke |= self.poll_stream_event(&event);
-                                    }
-                                    if woke {
-                                        return;
-                                    }
-                                }
-                            }
-                            StreamSleep::DelayNs(ns) => {
-                                SDL_DelayNS(ns);
-                                break;
-                            }
-                            StreamSleep::DelayPreciseNs(ns) => {
-                                SDL_DelayPrecise(ns);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let after = Instant::now();
-            if self.pad_poll.next_in(after, !self.pads.pads.is_empty(), true, pad_active, true).is_zero() {
-                SDL_UpdateJoysticks();
-                self.pad_poll.polled(after);
-            }
-            while SDL_PollEvent(&mut event) {
-                let _ = self.poll_stream_event(&event);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) use win_renderer::windows_needs_linear;
-
-#[cfg(test)]
-mod tests;

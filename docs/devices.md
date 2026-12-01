@@ -37,7 +37,7 @@ The text is JSON with these parts:
 | `inputDispatchAgeMs` | Age of touch, mouse and controller events when the app receives them. `null` if you gave no input during the test. |
 | `timerWakeupDelayMs` | How late a 100 ms timer wakes up. High values point to aggressive power saving. |
 
-Each latency metric has `samples`, `mean`, `p95` and `p99` in milliseconds (`p95` is the value the slowest 5% exceed). The latency test measures this device only, without the network, the host or the panel's own delay. For a full stream, use **Measure input latency** and **Why did my stream stutter?** in the Control Center (see [video and latency](video-and-latency.md#lower-bitrate-when-the-network-is-busy) and [stream health](stream-health.md)).
+Each latency metric has `samples`, `mean`, `p95` and `p99` in milliseconds (`p95` is the value the slowest 5% exceed). The latency test measures this device only, without the network, the host or the panel's own delay. For a full stream, use **Measure input latency** and **Why did my stream stutter?** in the stream menu (see [video and latency](video-and-latency.md#lower-bitrate-when-the-network-is-busy) and [stream health](stream-health.md)).
 
 ## What is left out
 
@@ -99,7 +99,7 @@ If HEVC video stutters or freezes, set **Settings → Advanced → Low-latency d
 
 | Value | Effect |
 | --- | --- |
-| **Auto** (default) | Uses the flags on every HEVC decoder except the newer Amlogic decoders (`c2.amlogic`) outside Fire TV, which configure normally and then show about one frame per second. Also disables HEVC reference-frame invalidation there and notifies once on stream start. Older `omx.amlogic` decoders and every Fire TV keep the flags. |
+| **Auto** (default) | Uses the flags on every HEVC decoder except the newer Amlogic decoders (`c2.amlogic`) outside Fire TV, which configure normally and then show about one frame per second. Older `omx.amlogic` decoders and every Fire TV keep the flags. |
 | **On** | Uses the flags on every HEVC decoder, for firmware that has fixed the problem. |
 | **Off** | Omits Android's and the vendors' optional low-latency flags for HEVC, in streams and in the decoder benchmark, and disables HEVC reference-frame invalidation. |
 

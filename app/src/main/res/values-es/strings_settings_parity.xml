@@ -37,6 +37,8 @@
     <string name="hint_mouse_speed">La velocidad a la que un ratón físico mueve el puntero del PC. Los modos táctiles tienen sus propios ajustes de velocidad.</string>
     <string name="hint_trackpad_speed">Cuánto mueve el puntero un deslizamiento en los modos táctiles Trackpad y en el panel táctil en pantalla, y cuánto gira la cámara en el modo Cámara de ese panel. Más alto es más rápido pero apunta con menos precisión; conviene cambiarlo si el puntero o la cámara van demasiado lentos o rápidos.</string>
     <string name="hint_local_cursor_speed">Velocidad del puntero en el modo táctil Cursor local. Con el valor predeterminado, el puntero se mueve lo mismo que tu dedo.</string>
+    <string name="hint_trackpad_acceleration_curve">Cuánto más lejos llegan los deslizamientos rápidos.</string>
+    <string name="hint_trackpad_momentum_glide">Cuánto se desliza el puntero.</string>
     <string name="hint_pc_keyboard_size">Cuánta altura de la pantalla ocupa el teclado de PC en pantalla. Más grande da teclas mayores; más pequeño deja ver más de la transmisión.</string>
     <string name="hint_pc_keyboard_opacity">Lo transparente que es el teclado de PC en pantalla. Un valor más bajo deja ver más de la transmisión que hay detrás.</string>
     <string name="hint_vibrate_osc">Vibra cuando pulsas los controles en pantalla, si la respuesta táctil del sistema está activada, y con la vibración de un juego cuando ningún mando físico la recibe.</string>
@@ -45,6 +47,4 @@
     <string name="hint_overlay_position">La esquina en la que se muestra la superposición de rendimiento.</string>
     <string name="summary_reset_all">Devuelve todos los ajustes a su valor predeterminado; se conservan los PC, juegos, perfiles e idioma.</string>
     <string name="stream_controllers_off">Mandos está desactivado en Ajustes, así que ningún mando llega al PC.</string>
-    <string name="title_compact_overlay_device_info">Mostrar batería y reloj en la superposición compacta</string>
-    <string name="summary_compact_overlay_device_info">Añade el porcentaje de batería y la hora local de este dispositivo a la superposición de rendimiento compacta.</string>
 </resources>

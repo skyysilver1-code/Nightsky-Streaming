@@ -1,8 +1,6 @@
 package com.limelight.binding.video;
 
 import android.annotation.SuppressLint;
-import android.app.ActivityManager;
-import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
@@ -37,7 +35,7 @@ public final class GpuDriverStore {
     private static final Map<String, Integer> active = new HashMap<>();
 
     public static final class Driver {
-        public final String id, name, vendor, description, libraryName;
+        public final String id, name, description, libraryName;
         public final File directory;
 
         private Driver(File directory, JSONObject metadata) throws JSONException, IOException {
@@ -50,8 +48,8 @@ public final class GpuDriverStore {
             field(metadata, "author", 120);
             field(metadata, "packageVersion", 120);
             field(metadata, "driverVersion", 120);
-            vendor = field(metadata, "vendor", 120);
-            validateVendor(vendor, PyroWaveDecoderRenderer.hasAdrenoGpu(), PyroWaveDecoderRenderer.hasMaliGpu());
+            String vendor = field(metadata, "vendor", 120);
+            if (!vendor.equals("Mesa") && !vendor.equals("Qualcomm")) throw new IOException("Driver is not for Adreno");
             libraryName = field(metadata, "libraryName", 128);
             if (!safeName(libraryName) || !libraryName.endsWith(".so")) throw new IOException("Invalid driver library name");
             description = metadata.optString("description", "");
@@ -61,26 +59,10 @@ public final class GpuDriverStore {
 
     private GpuDriverStore() { }
 
-    static void validateVendor(String vendor, boolean hasAdreno, boolean hasMali) throws IOException {
-        boolean mesa = vendor.equals("Mesa");
-        boolean adrenoVendor = vendor.equals("Qualcomm");
-        boolean maliVendor = vendor.equals("ARM") || vendor.equals("Arm")
-                || vendor.equals("Mali") || vendor.equals("MediaTek") || vendor.equals("PanVK");
-        if (!mesa && !adrenoVendor && !maliVendor) {
-            throw new IOException("Driver is not for Adreno or Mali");
-        }
-        if (adrenoVendor && hasMali && !hasAdreno) {
-            throw new IOException("Driver is for Adreno, not Mali");
-        }
-        if (maliVendor && hasAdreno && !hasMali) {
-            throw new IOException("Driver is for Mali, not Adreno");
-        }
-    }
-
     public static boolean isSupported() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && Process.is64Bit() &&
                 Build.SUPPORTED_ABIS.length != 0 && "arm64-v8a".equals(Build.SUPPORTED_ABIS[0]) &&
-                (PyroWaveDecoderRenderer.hasAdrenoGpu() || PyroWaveDecoderRenderer.hasMaliGpu());
+                PyroWaveDecoderRenderer.hasAdrenoGpu();
     }
 
     private static SharedPreferences preferences(Context context) {
@@ -178,23 +160,18 @@ public final class GpuDriverStore {
 
     @SuppressLint("ApplySharedPref")
     public static synchronized Driver selected(Context context) {
-        VulkanRendererBridge.setAppContext(context);
         SharedPreferences prefs = preferences(context);
         String selected = prefs.getString("selected", "");
         String interrupted = prefs.getString("active", "");
         if (!interrupted.isEmpty() && !active.containsKey(interrupted)) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !wasCrashExit(context)) {
-                prefs.edit().remove("active").commit();
-            } else {
-                // A crash names no reason: the notice says only that the custom driver failed.
-                SharedPreferences.Editor edit = prefs.edit().remove("active").putBoolean("fallback", true)
-                        .remove("fallbackReason");
-                if (selected.equals(interrupted)) {
-                    edit.remove("selected");
-                    selected = "";
-                }
-                edit.commit();
+            // A crash names no reason: the notice says only that the custom driver failed.
+            SharedPreferences.Editor edit = prefs.edit().remove("active").putBoolean("fallback", true)
+                    .remove("fallbackReason");
+            if (selected.equals(interrupted)) {
+                edit.remove("selected");
+                selected = "";
             }
+            edit.commit();
         }
         if (selected.isEmpty()) return null;
         for (Driver driver : list(context)) if (driver.id.equals(selected)) return driver;
@@ -204,39 +181,12 @@ public final class GpuDriverStore {
 
     @SuppressLint("ApplySharedPref")
     public static synchronized void select(Context context, Driver driver) {
-        VulkanRendererBridge.setAppContext(context);
         preferences(context).edit().putString("selected", driver == null ? "" : driver.id)
                 .putBoolean("fallback", false).remove("fallbackReason").commit();
-        VulkanRendererBridge.onCustomDriverChanged();
     }
 
     public static boolean usedFallback(Context context) {
         return preferences(context).getBoolean("fallback", false);
-    }
-
-    private static boolean wasCrashExit(Context context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            return true;
-        }
-        try {
-            ActivityManager am = context.getSystemService(ActivityManager.class);
-            if (am == null) {
-                return true;
-            }
-            List<ApplicationExitInfo> reasons = am.getHistoricalProcessExitReasons(context.getPackageName(), 0, 1);
-            if (reasons == null || reasons.isEmpty()) {
-                return true;
-            }
-            int reason = reasons.get(0).getReason();
-            return reason == ApplicationExitInfo.REASON_CRASH
-                    || reason == ApplicationExitInfo.REASON_CRASH_NATIVE
-                    || reason == ApplicationExitInfo.REASON_ANR
-                    || reason == ApplicationExitInfo.REASON_SIGNALED
-                    || reason == ApplicationExitInfo.REASON_INITIALIZATION_FAILURE
-                    || reason == ApplicationExitInfo.REASON_UNKNOWN;
-        } catch (RuntimeException ignored) {
-            return true;
-        }
     }
 
     /** The notice for the last custom-driver failure, which names its reason when one is known. */
@@ -244,17 +194,10 @@ public final class GpuDriverStore {
         return PyroWaveDecoderRenderer.customDriverFailureSummary(preferences(context).getInt("fallbackReason", 0));
     }
 
-    static synchronized boolean beginUse(Context context, Driver driver) {
-        return beginUse(context, driver, true);
-    }
-
     @SuppressLint("ApplySharedPref")
-    static synchronized boolean beginUse(Context context, Driver driver, boolean clearFallback) {
-        SharedPreferences.Editor edit = preferences(context).edit().putString("active", driver.id);
-        if (clearFallback) {
-            edit.putBoolean("fallback", false).remove("fallbackReason");
-        }
-        if (!edit.commit()) {
+    static synchronized boolean beginUse(Context context, Driver driver) {
+        if (!preferences(context).edit().putString("active", driver.id).putBoolean("fallback", false)
+                .remove("fallbackReason").commit()) {
             return false;
         }
         active.put(driver.id, active.getOrDefault(driver.id, 0) + 1);

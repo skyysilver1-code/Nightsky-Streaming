@@ -8,6 +8,7 @@ pub mod ptype {
     pub const REQUEST_IDR_FRAME: u16 = 0x0302;
     pub const START_B: u16 = 0x0307;
     pub const INVALIDATE_REF_FRAMES: u16 = 0x0301;
+    pub const LOSS_STATS: u16 = 0x0201;
     pub const PERIODIC_PING: u16 = 0x0200;
     pub const INPUT_DATA: u16 = 0x0206;
     pub const RUMBLE: u16 = 0x010b;
@@ -37,8 +38,6 @@ pub mod ptype {
     pub const CONTROLLER_SPEAKER: u16 = 0x5533;
     pub const CONTROLLER_MICROPHONE: u16 = 0x5534;
     pub const CONTROLLER_AUDIO_CONTROL: u16 = 0x5535;
-    /// Nonary's PlayStation controller speaker PCM (host to client), for a bound controller.
-    pub const PS_SPEAKER_PCM: u16 = rubylight_protocol::ps_speaker_pcm::PS_SPEAKER_PCM_MESSAGE_TYPE;
     pub const PHASE_LOCK_REPORT: u16 = rubylight_protocol::phase_lock::REPORT_MESSAGE_TYPE;
     pub const DISPLAY_CAPS: u16 = rubylight_protocol::control::DISPLAY_CAPS_MESSAGE_TYPE;
     pub const RECONFIGURE: u16 = rubylight_protocol::control::RECONFIGURE_MESSAGE_TYPE;
@@ -56,29 +55,16 @@ pub mod ptype {
     pub const RATE_CHANGE: u16 = rubylight_protocol::rate_change::RATE_CHANGE_MESSAGE_TYPE;
     /// Moonlight V+'s clipboard sync (both ways), offered to a launch that asked.
     pub const CLIPBOARD_SYNC: u16 = rubylight_protocol::clipboard_sync::CLIPBOARD_SYNC_MESSAGE_TYPE;
-    pub const CURSOR_SHAPE_REQUEST: u16 =
-        rubylight_protocol::cursor_shape::CURSOR_SHAPE_REQUEST_MESSAGE_TYPE;
-    pub const CURSOR_SHAPE: u16 = rubylight_protocol::cursor_shape::CURSOR_SHAPE_MESSAGE_TYPE;
-    pub const CURSOR_POSITION: u16 = rubylight_protocol::cursor_shape::CURSOR_POSITION_MESSAGE_TYPE;
+    pub const CURSOR_SHAPE_REQUEST: u16 = 0x5540;
+    pub const CURSOR_SHAPE: u16 = 0x5541;
     /// Rubylight's Frame Warp: the client's request, then the host's model, tags and mask.
     pub const FRAME_WARP_REQUEST: u16 =
         rubylight_protocol::frame_warp::FRAME_WARP_REQUEST_MESSAGE_TYPE;
     pub const FRAME_WARP_MODEL: u16 = rubylight_protocol::frame_warp::FRAME_WARP_MODEL_MESSAGE_TYPE;
     pub const FRAME_WARP_TAGS: u16 = rubylight_protocol::frame_warp::FRAME_WARP_TAGS_MESSAGE_TYPE;
     pub const FRAME_WARP_MASK: u16 = rubylight_protocol::frame_warp::FRAME_WARP_MASK_MESSAGE_TYPE;
-    pub const FRAME_WARP_V2_META: u16 =
-        rubylight_protocol::frame_warp_v2::FRAME_WARP_V2_META_MESSAGE_TYPE;
     /// Rubylight's USB forwarding (both ways).
     pub const USB: u16 = rubylight_protocol::usb::USB_MESSAGE_TYPE;
-    /// Rubylight's Quick Suspend: the client's request, the host's state (both ways).
-    pub const QUICK_SUSPEND: u16 = rubylight_protocol::quick_suspend::QUICK_SUSPEND_MESSAGE_TYPE;
-    /// Rubylight's Stream DVR (both ways): clip and recording requests, the host's state.
-    pub const STREAM_DVR: u16 = rubylight_protocol::stream_dvr::DVR_STATE_MESSAGE_TYPE;
-    /// Rubylight's launch curtain: the host's state of a game's start (host to client).
-    pub const LAUNCH_CURTAIN: u16 =
-        rubylight_protocol::launch_curtain::LAUNCH_CURTAIN_STATE_MESSAGE_TYPE;
-    /// Rubylight's Couch Party Audio routing & spatial mix (both ways).
-    pub const PARTY_AUDIO: u16 = rubylight_protocol::party_audio::PARTY_AUDIO_CONTROL_MESSAGE_TYPE;
 }
 
 /// ENet channels of the control stream (`CTRL_CHANNEL_*`).
@@ -157,22 +143,13 @@ impl Sealer {
     /// The datagram for one message: envelope header, tag, then the encrypted V2 header and
     /// payload. `None` when the payload does not fit the envelope.
     pub fn seal(&mut self, message_type: u16, payload: &[u8]) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        self.seal_into(message_type, payload, &mut out)
-            .then_some(out)
-    }
-
-    /// Seals one message into `out` (replacing its contents), returning `false` without
-    /// advancing the sequence number when `payload` does not fit the envelope.
-    pub fn seal_into(&mut self, message_type: u16, payload: &[u8], out: &mut Vec<u8>) -> bool {
         if payload.len() > MAX_PAYLOAD {
-            return false;
+            return None;
         }
         let sequence = self.next_sequence;
         let iv = control_iv(sequence, self.v2, Origin::Client);
         let body = INNER_HEADER_BYTES + payload.len();
-        out.clear();
-        out.reserve(ENCRYPTED_HEADER_BYTES + TAG_BYTES + body);
+        let mut out = Vec::with_capacity(ENCRYPTED_HEADER_BYTES + TAG_BYTES + body);
         out.extend_from_slice(&ENCRYPTED_HEADER_TYPE.to_le_bytes());
         out.extend_from_slice(&((4 + TAG_BYTES + body) as u16).to_le_bytes());
         out.extend_from_slice(&sequence.to_le_bytes());
@@ -181,13 +158,13 @@ impl Sealer {
         out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
         out.extend_from_slice(payload);
         let start = ENCRYPTED_HEADER_BYTES + TAG_BYTES;
-        let Ok(tag) = self.gcm.seal_in_place(iv.as_slice(), &mut out[start..]) else {
-            out.clear();
-            return false;
-        };
+        let tag = self
+            .gcm
+            .seal_in_place(iv.as_slice(), &mut out[start..])
+            .ok()?;
         out[ENCRYPTED_HEADER_BYTES..start].copy_from_slice(&tag);
         self.next_sequence = sequence.wrapping_add(1);
-        true
+        Some(out)
     }
 }
 

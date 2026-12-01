@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Controller and keyboard options -->
+    <string name="title_checkbox_disable_rumble">Titreşimi kapat</string>
+    <string name="summary_checkbox_disable_rumble">Oyunun istediği her titreşimi durdurur: titreşim, tetik titreşimi ve dokunsal geri bildirim. Hiç titreşim istemiyorsanız açın; yoksa kapalı bırakın.</string>
     <string name="title_checkbox_mouse_emulation_fixed_step">Hassas kumanda faresi</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">Kumandayla fare modunda X basılı tutulurken imleç sabit piksel adımlarıyla hareket eder; küçük hedefler içindir. Y, adımı 1 pikselden 128 piksele kadar ikiye katlar.</string>
     <string name="stream_mouse_step">Fare adımı: %1$d px</string>
     <string name="title_checkbox_capture_system_keys">Sistem tuşlarını gönder</string>
     <string name="title_checkbox_back_as_meta">Klavyedeki Geri tuşu Windows tuşu gönderir</string>
-    <string name="summary_checkbox_back_as_meta">Fiziksel klavyenin Geri tuşu bilgisayara Geri veya Esc yerine Windows tuşunu gönderir. Android’in Geri hareketi ve Kontrol Merkezi kısayolu Kontrol Merkezini yine açar.</string>
+    <string name="summary_checkbox_back_as_meta">Fiziksel klavyenin Geri tuşu bilgisayara Geri veya Esc yerine Windows tuşunu gönderir. Android’in Geri hareketi ve yayın menüsü kısayolu yayın menüsünü yine açar.</string>
     <string name="title_checkbox_right_alt_as_meta">Sağ Alt Windows tuşu olarak</string>
     <string name="summary_checkbox_right_alt_as_meta">Sağ Alt, Mac’in Command olarak kullandığı Windows tuşunu gönderir. AltGr ile karakter yazıyorsanız kapalı bırakın: açıkken Sağ Alt artık AltGr olarak çalışmaz.</string>
     <string name="title_checkbox_keyboard_follows_text_fields">Klavye metin alanlarını takip eder</string>
@@ -54,6 +56,4 @@
     <string name="title_usb_switch_pro">USB Switch Pro sürücüsü</string>
     <string name="summary_usb_switch_pro">Nightsky kablolu bir Switch Pro Controller’ı kendisi okur; böylece jiroskop, titreşim, Home ve Capture çalışır. Android yayın sırasında USB erişimi ister; Bluetooth ve Joy-Con, Android’in girişinde kalır.</string>
     <string name="usb_switch_pro_denied">USB erişimi yok; Switch Pro Controller Android girişini kullanmaya devam ediyor.\nTekrar denemek için kabloyu yeniden takın.</string>
-    <string name="title_seekbar_mouse_emulation_sensitivity">Oyun kolu fare hassasiyeti</string>
-    <string name="summary_seekbar_mouse_emulation_sensitivity">Oyun kolu fare modunda analog çubukların imleci ne kadar hızlı hareket ettireceğini ayarlar. Düşük değerler hassas nişan almayı kolaylaştırır.</string>
 </resources>

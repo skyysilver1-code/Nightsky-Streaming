@@ -55,7 +55,7 @@ public final class PcKeyboardView extends View {
         keyModifier = color(context, R.color.nj_color_surface);
         keyPressed = color(context, R.color.nj_color_surface_bright);
         armed = androidx.core.graphics.ColorUtils.compositeColors(
-                com.google.android.material.color.MaterialColors.getColor(glass, R.attr.glassSelectedFill, 0x47F5B041), key);
+                com.google.android.material.color.MaterialColors.getColor(glass, R.attr.glassSelectedFill, 0x47F2A93B), key);
         labelArmed = com.google.android.material.color.MaterialColors.getColor(glass, R.attr.glassOnSelected, 0xFFFFD79A);
         locked = color(context, highContrast ? R.color.nj_hc_color_moon : R.color.nj_color_moon);
         labelLocked = color(context, highContrast ? R.color.nj_hc_color_on_moon : R.color.nj_color_on_moon);
@@ -116,7 +116,6 @@ public final class PcKeyboardView extends View {
 
     @Override
     protected void onDetachedFromWindow() {
-        controller.releaseTouches();
         removeCallbacks(ticker);
         ticking = false;
         super.onDetachedFromWindow();
@@ -258,8 +257,7 @@ public final class PcKeyboardView extends View {
                 int index = event.getActionIndex();
                 PcKey key = keyAt(event.getX(index), event.getY(index));
                 if (key != null) {
-                    int pointerId = event.getPointerId(index);
-                    controller.touchDown(key, pointerId, event.getEventTime());
+                    controller.touchDown(key, event.getPointerId(index), event.getEventTime());
                     if (haptics) Haptics.perform(this, Haptics.Kind.KEY);
                     if (floatingSounds != null) floatingSounds.play(true, 70);
                     changed();
@@ -267,14 +265,12 @@ public final class PcKeyboardView extends View {
                 return true;
             }
             case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_POINTER_UP: {
-                int pointerId = event.getPointerId(event.getActionIndex());
-                controller.touchUp(pointerId);
+            case MotionEvent.ACTION_POINTER_UP:
+                controller.touchUp(event.getPointerId(event.getActionIndex()));
                 changed();
                 return true;
-            }
             case MotionEvent.ACTION_CANCEL:
-                controller.releaseTouches();
+                for (int i = 0; i < event.getPointerCount(); i++) controller.touchUp(event.getPointerId(i));
                 changed();
                 return true;
             default:

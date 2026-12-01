@@ -437,12 +437,7 @@ public class MediaCodecPhaseReportTest {
         }
 
         @Implementation public void releaseOutputBuffer(int index, boolean render) {
-            if (render) {
-                releasedAtNs = System.nanoTime();
-                dueNs = 0L;
-            } else {
-                dropped++;
-            }
+            dropped++;
         }
 
         @Implementation public void releaseOutputBuffer(int index, long timestampNs) {

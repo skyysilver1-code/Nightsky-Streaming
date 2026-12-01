@@ -71,8 +71,6 @@ public class UiNavigationTest {
     @Test
     @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
     public void computerUpdateNoticeDoesNotOverlapTheNextGridRow() {
-        // Nightsky builds turn off the GitHub updater (githubUpdates=false), so no card carries a host update.
-        org.junit.Assume.assumeTrue(com.limelight.BuildConfig.GITHUB_UPDATES);
         ActivityController<Screen> controller = Robolectric.buildActivity(Screen.class).setup().visible();
         try {
             Screen screen = controller.get();
@@ -426,18 +424,6 @@ public class UiNavigationTest {
             assertTrue(list.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F1)));
             assertTrue(list.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_F1)));
             assertEquals(2, helpCount.get());
-            // TV remote INFO and controller X/Y also open the row's explanation (#140).
-            for (int keyCode : new int[] {KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y}) {
-                assertTrue(list.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, keyCode)));
-                assertTrue(list.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, keyCode)));
-            }
-            assertEquals(5, helpCount.get());
-            assertEquals(1, toggles.get());
-            // Without an explanation, Y is still swallowed so Android does not turn it into Space (#81).
-            row.setTag(R.id.preference_help, null);
-            assertTrue(list.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_Y)));
-            assertTrue(list.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BUTTON_Y)));
-            assertEquals(1, toggles.get());
         } finally {
             controller.pause().stop().destroy();
         }
@@ -527,8 +513,8 @@ public class UiNavigationTest {
             layout(screen);
             grid.requestFocus();
             grid.setSelection(0);
-            // On a phone the top row is above the list and the tabs below it; Nightsky's Up goes to Presets.
-            assertSame(screen.findViewById(R.id.custom_presets_button), grid.focusSearch(View.FOCUS_UP));
+            // On a phone the + is above the list and the tabs below it.
+            assertSame(screen.findViewById(R.id.manuallyAddPc), grid.focusSearch(View.FOCUS_UP));
             View down = grid.focusSearch(View.FOCUS_DOWN);
             assertNotNull("DOWN from the PC list found nothing", down);
             assertSame(screen.findViewById(R.id.shell_bar_items), down.getParent());

@@ -68,10 +68,7 @@ pub(crate) use crate::render_device::renderer_gone;
 /// Whether any layer (the global settings, a PC, a game or a profile) asks for YUV 4:4:4.
 #[cfg(windows)]
 pub(crate) fn any_yuv444_asked(store: &config::Store, settings: &config::Settings) -> bool {
-    let hosts: Vec<config::HostRecord> = nightjar_core::hosts::HostStore::open(store.dir())
-        .with_read_only(store.is_read_only())
-        .load_records(config::keep_readable_settings_value);
-    let profiles = store.profiles();
+    let (hosts, profiles) = (store.hosts(), store.profiles());
     settings.prefer_yuv444
         || hosts.iter().flat_map(|host| host.settings.iter().chain(host.app_settings.values()))
             .chain(profiles.entries.iter().map(|profile| &profile.settings))
@@ -80,7 +77,7 @@ pub(crate) fn any_yuv444_asked(store: &config::Store, settings: &config::Setting
 
 /// Ends Nightjar, loudly, when it has no renderer to draw with: `why` goes to the log and a
 /// message box.
-pub(super) fn no_renderer(why: &str) -> ! {
+fn no_renderer(why: &str) -> ! {
     let why = format!("Nightjar has no renderer any more: {why}");
     eprintln!("nightjar: {why}");
     message_box(SDL_MESSAGEBOX_ERROR, &why);
@@ -168,8 +165,15 @@ pub(crate) fn any_hdr_asked<'a>(settings: &config::Settings, overrides: impl Int
     settings.hdr || overrides.into_iter().any(|own| own.apply(settings).hdr)
 }
 
+/// Whether any layer (the global settings, a PC, a game or a profile) turns on PyroWave's compute
+/// queue: on Linux the renderer's shared device gets the queue only when it is made.
+pub(crate) fn any_async_compute_asked<'a>(settings: &config::Settings, overrides: impl IntoIterator<Item = &'a config::Overrides>) -> bool {
+    settings.pyrowave_async_compute || overrides.into_iter().any(|own| own.apply(settings).pyrowave_async_compute)
+}
+
 /// What a start says when a session that has ended is still using the graphics card: a renderer
 /// switch cannot be made while its decoder and audio threads run.
+#[cfg(unix)]
 pub(crate) fn teardown_switch_text() -> &'static str {
     tr("A start that has ended is still using the graphics card, so it cannot be switched yet. The change is kept and applied when that start stops; if it does not stop, restart Nightjar.")
 }
@@ -188,7 +192,11 @@ impl App {
     /// The gui's textures back on the window's renderer, off a stream's overlay plane renderer
     /// (`kms_scanout`) before that renderer goes.
     pub(crate) fn gui_back_from_overlay(&mut self) {
-        overlay_back_to_main(&mut self.gui_overlay, &mut self.gui, &mut self.hosts, &mut self.launcher);
+        if !self.gui_overlay.is_null() {
+            self.gui.release_renderer();
+            self.gui.renderer_changed();
+            self.gui_overlay = std::ptr::null_mut();
+        }
     }
 
     /// Before a stream's checks on Linux: switches to the GPU renderer when the stream needs it
@@ -200,7 +208,6 @@ impl App {
         #[cfg(target_os = "linux")]
         stream::wl_scanout::set_brightness(stream::wl_scanout::Brightness::of_setting(settings.hdr_desktop_brightness));
         self.apply_renderer_choice();
-        self.back_to_planes(settings);
         let gpu = sdl::renderer_name(self.renderer) == "gpu";
         let state = self.renderer_state.clone();
         // A GPU renderer that failed this run: the checks that refuse the stream say why.
@@ -223,7 +230,7 @@ impl App {
             (!gpu && !state.vulkan_video && vulkan_video && state.choice == config::Renderer::Auto && gpu_for_vulkan_video(vulkan_video, vulkan_choice))
                 .then_some("Vulkan video")
         });
-        let display_hdr = settings.hdr && handheld::hdr_display(handheld::gamescope(), sdl::display_hdr_for(self.window));
+        let display_hdr = settings.hdr && handheld::hdr_display(handheld::gamescope(), sdl::any_display_hdr());
         // A stream that still stops on the old device: wait for it before a switch this stream
         // needs, and refuse the start when it does not end in time instead of skipping the switch
         // silently. A switch the stream does not need waits for nothing.
@@ -244,34 +251,6 @@ impl App {
         }
     }
 
-    /// Straight to the display at Automatic, a stream that video planes can show goes back from
-    /// the GPU renderer an earlier stream needed to OpenGL, the renderer the launcher starts on
-    /// there (`handheld::back_to_planes`). A stream that would ask for the GPU renderer again on
-    /// OpenGL (Vulkan video, as `switch_for_stream` asks) stays on it, and so does a stream while
-    /// the device is still in use, as before.
-    #[cfg(target_os = "linux")]
-    fn back_to_planes(&mut self, settings: &config::Settings) {
-        let kms_auto_planes = kms::active() && kms::renderer_for(self.renderer_state.choice, settings.video_planes) == Some(false);
-        if !kms_auto_planes || sdl::renderer_name(self.renderer) != "gpu" {
-            return;
-        }
-        let busy = self.streaming.is_some() || self.attempts.is_busy() || self.probe.is_some() || !self.ending_probes.is_empty()
-            || self.pending_replace.is_some() || self.teardowns_busy();
-        let needs_vulkan_video = || {
-            let vulkan_choice = vulkan_video::Choice::from_environment();
-            let vulkan_video = vulkan_video_possible(settings.decoder != DecoderPreference::Software, vulkan_choice, vaapi_map_switched_on());
-            gpu_for_vulkan_video(vulkan_video, vulkan_choice)
-        };
-        let on_planes = stream::kms_scanout::planned(settings, "opengl").is_ok() && !needs_vulkan_video();
-        if !handheld::back_to_planes(kms_auto_planes, true, on_planes, busy) {
-            return;
-        }
-        // OpenGL has no Vulkan video: a later stream that needs it asks for the GPU renderer again.
-        if let Err(error) = self.rebuild_renderer(false, false, false, false, "video planes") {
-            eprintln!("nightjar: kms: staying on the GPU renderer for this stream: {}", error.text());
-        }
-    }
-
     #[cfg(target_os = "macos")]
     pub(crate) fn switch_for_stream(&mut self, settings: &config::Settings) {
         if self.streaming.is_some() || self.attempts.is_busy() || self.probe.is_some() || !self.ending_probes.is_empty()
@@ -281,8 +260,7 @@ impl App {
         }
         let shaders = settings.codec.is_pyrowave() || settings.experimental_packed_444
             || settings.prefer_yuv444 || settings.upscaling.is_shader() || settings.upscaling == config::Upscaling::Ai
-            || (settings.decoder == DecoderPreference::Software && (settings.hdr || settings.sdr_10bit))
-            || (settings.hdr && stream::hlg_requested());
+            || (settings.decoder == DecoderPreference::Software && (settings.hdr || settings.sdr_10bit));
         let wanted = (sdl::renderer_name(self.renderer) == "gpu") != shaders
             || sdl::swapchain_takes_hdr(self.renderer) != settings.hdr;
         if wanted {
@@ -323,47 +301,14 @@ impl App {
             return;
         }
         self.graphics_card_blocked = None;
-        // Persist the new card choice first: if saving fails, restart would re-launch on the old
-        // card while leaving Nightjar unexpectedly closed.
-        if let Err(e) = self.store.save_settings(&self.launcher.settings) {
-            eprintln!("nightjar: saving settings failed: {e}");
-            self.graphics_card = choice;
-            self.save_failed();
-            return;
-        }
         self.graphics_card = choice;
         if gpu_adapters::choose_now(choice, any_yuv444_asked(&self.store, &self.launcher.settings), self.store.dir()) {
+            // The new start reads the choice back, whatever order this frame's commands run in.
+            if let Err(e) = self.store.save_settings(&self.launcher.settings) {
+                eprintln!("nightjar: saving settings failed: {e}");
+                self.save_failed();
+            }
             self.running = false;
-        }
-    }
-
-    /// Back in the launcher straight to the display (KMS), the GPU renderer made for an HDR stream
-    /// is made again for SDR (`handheld::sdr_after_hdr_stream`), so the display leaves HDR as it
-    /// does after a stream on OpenGL's video planes. At Automatic with video planes it goes back to
-    /// OpenGL, the renderer the launcher starts on there, as `back_to_planes` would before the next
-    /// stream. The next HDR stream switches again (`switch_for_stream`). A device still in use asks
-    /// again after a pause.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn leave_hdr_after_stream(&mut self) {
-        // A renderer the KMS guard kept at SDR (`handheld::kms_gpu_hdr`) has no HDR to leave.
-        let hdr_swapchain = self.renderer_state.made_for_hdr && kms::active() && sdl::swapchain_takes_hdr(self.renderer);
-        if !hdr_swapchain || self.hdr_leave_retry.is_some_and(|at| Instant::now() < at) {
-            return;
-        }
-        let busy = self.streaming.is_some() || self.pending_replace.is_some() || self.attempts.is_connecting() || self.attempts.is_busy()
-            || self.probe.is_some() || !self.ending_probes.is_empty() || self.teardowns_busy();
-        if !handheld::sdr_after_hdr_stream(true, true, hdr_swapchain, busy) {
-            self.hdr_leave_retry = Some(Instant::now() + Duration::from_secs(1));
-            return;
-        }
-        self.hdr_leave_retry = None;
-        let gpu = kms::renderer_for(self.renderer_state.choice, self.launcher.settings.video_planes) != Some(false);
-        let vulkan_video = gpu && self.renderer_state.vulkan_video;
-        match self.rebuild_renderer(gpu, false, false, vulkan_video, "the launcher in SDR") {
-            Ok(()) => {}
-            Err(Rebuild::Busy(_)) => self.hdr_leave_retry = Some(Instant::now() + Duration::from_secs(1)),
-            // A renderer of the old kind was made in its place, not for HDR: nothing to ask again.
-            Err(error @ Rebuild::Failed(_)) => eprintln!("nightjar: the SDR renderer after an HDR stream could not be made: {}", error.text()),
         }
     }
 
@@ -452,8 +397,7 @@ impl App {
         // Waits for a settings probe still on the old device, and forgets what it found.
         stream::pyrowave_mode::settings_probe_reset();
         // And for the latency benchmark's decoders, which may decode on the old device.
-        self.latency_bench.finish();
-        self.launcher.latency_bench = self.latency_bench.state();
+        self.launcher.latency_bench.finish();
         self.gui.release_renderer();
         // SAFETY: the renderer run() made, its textures freed, with no stream or launch using it.
         unsafe { crate::sdl::destroy_renderer(self.renderer) };
@@ -505,11 +449,13 @@ impl App {
         unsafe { SDL_SetRenderVSync(made, 1) };
         self.renderer = made;
         self.gui.renderer_changed();
-        reset_launcher_textures(&mut self.hosts, &mut self.launcher, &self.gui.ctx);
-        self.launcher.gpu_device = renderer_gpu_device(made).map(|d| d.0 as usize);
+        self.hosts.renderer_changed();
+        #[cfg(feature = "demo-library")]
+        ui::demo::covers(&mut self.hosts, &self.gui.ctx);
+        self.launcher.renderer_changed(&self.gui.ctx);
+        self.launcher.gpu_device = renderer_gpu_device(made);
         self.color_probed = None;
         self.base_probed = None;
-        self.base_probe_retried = None;
         self.packed_probed = None;
         self.window_changed = true;
         let to = sdl::renderer_name(made);
@@ -665,8 +611,7 @@ impl App {
         }
         // Waits for a settings probe and the latency benchmark, which may decode on the old device.
         stream::pyrowave_mode::settings_probe_reset();
-        self.latency_bench.finish();
-        self.launcher.latency_bench = self.latency_bench.state();
+        self.launcher.latency_bench.finish();
         self.gui.release_renderer();
         let old = self.renderer;
         let kind = sdl::renderer_name(old);
@@ -701,15 +646,17 @@ impl App {
         }
         self.renderer = made;
         self.gui.renderer_changed();
-        reset_launcher_textures(&mut self.hosts, &mut self.launcher, &self.gui.ctx);
-        self.launcher.gpu_device = renderer_gpu_device(made).map(|d| d.0 as usize);
+        self.hosts.renderer_changed();
+        #[cfg(feature = "demo-library")]
+        ui::demo::covers(&mut self.hosts, &self.gui.ctx);
+        self.launcher.renderer_changed(&self.gui.ctx);
+        self.launcher.gpu_device = renderer_gpu_device(made);
         self.launcher.tearing_supported =
             media::swapchain_allows_tearing(sdl::renderer_pointer(made, SDL_PROP_RENDERER_D3D11_SWAPCHAIN_POINTER));
         let device = sdl::renderer_pointer(made, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
         // What the probes found was found on the old device, or its loss.
         self.color_probed = None;
         self.base_probed = None;
-        self.base_probe_retried = None;
         self.packed_probed = None;
         self.window_changed = true;
         let gpu = gpu_adapters::renderer_gpu(device).unwrap_or_else(|| "an unknown GPU".to_owned());
@@ -728,14 +675,14 @@ impl App {
     /// How long a remake waits for the old devices to flush what their users let go of: the flush
     /// takes a decoder's lock, which a start stuck in a driver call may hold.
     #[cfg(windows)]
-    pub(super) const FLUSH_WAIT: Duration = Duration::from_secs(2);
+    const FLUSH_WAIT: Duration = Duration::from_secs(2);
 
     /// Flushes `devices` on a thread of their own, waited for at most `wait`: the remake then goes
     /// on even when a stuck decoder holds the device's lock, instead of freezing the window before
     /// it. What a device still holds when the wait ends stays on the window; the remake's tries
     /// say what they made of it.
     #[cfg(windows)]
-    pub(super) fn flush_released(devices: Vec<media::DeviceRef>, wait: Duration) {
+    fn flush_released(devices: Vec<media::DeviceRef>, wait: Duration) {
         if devices.is_empty() {
             return;
         }
@@ -759,7 +706,7 @@ impl App {
     /// connecting or ending, a decoder check running or let go of, and one waiting to replace a
     /// game.
     #[cfg(windows)]
-    pub(super) fn launch_devices(&self) -> impl Iterator<Item = &media::DeviceRef> {
+    fn launch_devices(&self) -> impl Iterator<Item = &media::DeviceRef> {
         let connecting = self.attempts.devices();
         let probes = self.probe.iter().chain(self.ending_probes.iter()).map(LaunchProbe::device);
         connecting.chain(self.pending_replace.iter().map(|plan| &plan.device)).chain(probes)

@@ -88,13 +88,13 @@ final class SettingRules {
                 String lower = AutoBitrateChoice.read(prefs);
                 boolean quality = !"off".equals(prefs.getString("adaptive_quality_mode", "off"));
                 boolean boost = prefs.getBoolean(PreferenceConfiguration.GPU_MAX_CLOCKS_PREF_STRING, false) && pyroWaveChosen(prefs);
-                if (quality || boost || AutoBitrateChoice.SOONER.equals(lower)) return null;
+                if (quality || boost) return null;
+                // The frame-loss controller follows no heat; it replaces the busy one where the PC takes rate
+                // changes (GameAdaptation.startStreamBitrate), and elsewhere the busy one runs instead.
+                if (AutoBitrateChoice.SOONER.equals(lower)) return context.getString(R.string.tag_thermal_frames_lost);
                 return context.getString(R.string.tag_unused_without_any, context.getString(R.string.title_lower_bitrate),
                         context.getString(R.string.title_adaptive_quality_setting), context.getString(R.string.title_gpu_max_clocks));
             }
-            case HdrFormatChoice.PREF_KEY:
-                return prefs.getBoolean("checkbox_enable_hdr", false) ? null :
-                        context.getString(R.string.tag_unused_without, context.getString(R.string.title_enable_hdr));
             case "adaptive_quality_mode":
                 // GameAdaptation.supportsAdaptiveQuality: PyroWave streams have no automatic quality.
                 return pyroWaveChosen(prefs) && !"off".equals(prefs.getString(key, "off")) ?
@@ -208,13 +208,14 @@ final class SettingRules {
     }
 
     /**
-     * The Vulkan renderer (explicit Vulkan or Frame Warp) scales the picture itself and replaces
-     * the upscaler, so upscaling rows do nothing while either path is active on Android 10+.
+     * The Vulkan renderer scales the picture itself and replaces the upscaler, so the choice does
+     * nothing while it is on. It does not apply on Android 9 and older, where the setting is ignored.
      */
     static boolean upscalingApplies(SharedPreferences prefs) {
-        // Nightsky: PyroWave has its own Vulkan renderer, which runs CAS and Luma sharpening itself and ignores the
-        // MediaCodec Vulkan toggle.
-        return "forcepyrowave".equals(prefs.getString("video_format", "auto")) || vulkanPathTitle(prefs) == 0;
+        // PyroWave has its own Vulkan renderer and ignores the MediaCodec Vulkan toggle.
+        return "forcepyrowave".equals(prefs.getString("video_format", "auto")) ||
+                !prefs.getBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false) ||
+                android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q;
     }
 
     /** Off and Smooth have no sharpening strength to adjust. */
@@ -309,11 +310,11 @@ final class SettingRules {
         return null;
     }
 
-    /** Video position moves a picture that leaves room: Fit, Safe fit or 1:1 pixels. */
+    /** Video position moves a picture that leaves room: Fit or 1:1 pixels. */
     static boolean videoAlignmentApplies(SharedPreferences prefs) {
         int mode = com.limelight.ui.VideoScaling.resolve(prefs.getString(com.limelight.ui.VideoScaling.PREF, null),
                 prefs.getBoolean(com.limelight.ui.VideoScaling.STRETCH_PREF, false));
-        return !com.limelight.ui.VideoScaling.coversArea(mode);
+        return mode == com.limelight.ui.VideoScaling.FIT || mode == com.limelight.ui.VideoScaling.NATIVE;
     }
 
     /** The PC renders at a scale of the stream only on its virtual display: a Display arrangement that asks for one. */
@@ -348,7 +349,7 @@ final class SettingRules {
 
     /** Rows hidden while Controllers is Off (Controls › Controllers and the stream menu's controller rows). */
     static final String[] CONTROLLER_ROWS = {"checkbox_flip_face_buttons", "list_gamepad_quit_combo", "seekbar_deadzone",
-            "seekbar_stick_outer_deadzone", "seekbar_trigger_deadzone", "checkbox_gamepad_motion_sensors", "gyro_mapping_profiles", "list_rumble_feel", "checkbox_mouse_emulation",
+            "seekbar_trigger_deadzone", "checkbox_gamepad_motion_sensors", "gyro_mapping_profiles", "list_rumble_feel", "checkbox_mouse_emulation",
             "checkbox_gamepad_touchpad_as_mouse", "list_guide_menu_hold", "back_button",
             "list_stream_menu_button_y", "list_stream_menu_button_x", "list_stream_menu_button_lb", "list_stream_menu_button_rb"};
     /** Rows hidden while the on-screen controls are not shown. */
@@ -381,7 +382,6 @@ final class SettingRules {
     static final String MOMENTUM_GLIDE = "list_trackpad_momentum_glide";
     static final String FINGER_TAPS = "checkbox_multi_touch_finger_taps";
     static final String FINGER_TAP_ON_CANCEL = "checkbox_finger_tap_on_cancel";
-    static final String PINCH_TO_ZOOM = PreferenceConfiguration.PINCH_TO_ZOOM_PREF_STRING;
     static final String TRACKPAD_SENSITIVITY_X = "seekbar_trackpad_sensitivity_x";
     static final String TRACKPAD_SENSITIVITY_Y = "seekbar_trackpad_sensitivity_y";
     static final String TRACKPAD_SWAP_AXIS = "checkbox_trackpad_swap_axis";
@@ -390,8 +390,10 @@ final class SettingRules {
     static final String MOUSE_NAV_BUTTONS = "checkbox_mouse_nav_buttons";
     static final String BACK_AS_META = "checkbox_back_as_meta";
     static final String COVERING_DECODER_SIZE = "checkbox_covering_decoder_size";
+    static final String CHIPSET_TUNING = "checkbox_experimental_chipset_tuning";
     static final String TV_DISPLAY_COMPATIBILITY = PreferenceConfiguration.TV_DISPLAY_COMPATIBILITY_PREF_STRING;
     static final String IGDB_SECRET = "game_info_igdb_client_secret";
+    static final String PYROWAVE_PREACQUIRE = "checkbox_pyrowave_preacquire";
     static final String OVERLAY_POSITION = "performance_overlay_position";
     static final String VIBRATE_STRENGTH = "seekbar_vibrate_fallback_strength";
     static final String SCREEN2_RESOLUTION = "list_resolution_screen2";
@@ -408,17 +410,17 @@ final class SettingRules {
     static final java.util.List<String> WHEN_ROWS = java.util.Arrays.asList(
             VIBRATE_STRENGTH, MOUSE_SPEED, MOUSE_NAV_BUTTONS,
             TRACKPAD_SPEED, LOCAL_CURSOR_SPEED, ACCELERATION_CURVE,
-            MOMENTUM_GLIDE, TRACKPAD_AREA, FINGER_TAPS, FINGER_TAP_ON_CANCEL, PINCH_TO_ZOOM, TRACKPAD_SENSITIVITY_X, TRACKPAD_SENSITIVITY_Y, TRACKPAD_SWAP_AXIS, NATIVE_TOUCHPAD,
-            BACK_AS_META, OVERLAY_POSITION, SCREEN2_RESOLUTION, COVERING_DECODER_SIZE, TV_DISPLAY_COMPATIBILITY, IGDB_SECRET);
+            MOMENTUM_GLIDE, TRACKPAD_AREA, FINGER_TAPS, FINGER_TAP_ON_CANCEL, TRACKPAD_SENSITIVITY_X, TRACKPAD_SENSITIVITY_Y, TRACKPAD_SWAP_AXIS, NATIVE_TOUCHPAD,
+            BACK_AS_META, OVERLAY_POSITION, SCREEN2_RESOLUTION, COVERING_DECODER_SIZE, CHIPSET_TUNING, TV_DISPLAY_COMPATIBILITY, IGDB_SECRET);
 
     /**
      * Rows always shown, because the stream menu or a PC's, game's or profile's settings can make them act: Automatic
-     * quality's minimums (the stream menu's choice for a PC or one stream) and the sharpness (their upscaler). While
-     * the main settings leave them nothing to do they say why (whenReason).
+     * quality's minimums (the stream menu's choice for a PC or one stream), the sharpness (their upscaler) and PyroWave's
+     * early screen image (their codec). While the main settings leave them nothing to do they say why (whenReason).
      */
     static final java.util.List<String> NOTE_ROWS = java.util.Arrays.asList(
             ADAPTIVE_QUALITY_MIN_RESOLUTION, ADAPTIVE_QUALITY_MIN_FPS, PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING,
-            PreferenceConfiguration.COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING);
+            PYROWAVE_PREACQUIRE);
 
     /** The IGDB client ID, kept apart from the settings (GameInfo.keyPrefs). */
     private static boolean igdbClientIdSet(Context context) {
@@ -451,7 +453,6 @@ final class SettingRules {
             case TRACKPAD_AREA:
             case FINGER_TAPS:
             case FINGER_TAP_ON_CANCEL:
-            case PINCH_TO_ZOOM:
                 // Not by the stored touch mode: an external display makes the screen a trackpad whatever it is
                 // (GameVideoOutput), the stream menu shows the on-screen controller (whose modern style has a pointer
                 // touchpad) without saving it, and the second screen picks its touch mode for its own stream. Only a
@@ -465,7 +466,6 @@ final class SettingRules {
             case BACK_AS_META:
                 return devices.keyboard();
             case OVERLAY_POSITION:
-            case PreferenceConfiguration.COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING:
                 // The second screen's stream menu shows its overlay without saving it (DualScreen.saveSettings).
                 return overlayOn(prefs) || prefs.getBoolean("checkbox_dual_screen", false);
             case SCREEN2_RESOLUTION:
@@ -474,12 +474,15 @@ final class SettingRules {
                 // GameVideoOutput.coveringStreamSize: a foldable's panels, or the turned size with Rotate with device.
                 return devices.folds() || com.limelight.ui.StreamOrientation.fromValue(
                         prefs.getString(com.limelight.ui.StreamOrientation.PREF, null)) == com.limelight.ui.StreamOrientation.ROTATE;
+            case CHIPSET_TUNING:
+                return devices.tunedChip();
             case TV_DISPLAY_COMPATIBILITY:
-                // For TV firmware, and listed elsewhere with Show debug settings to try it; the stream still draws
-                // the dot from a stored value on any device.
-                return devices.television() || prefs.getBoolean(SHOW_DEBUG, false);
+                // For TV firmware; the stream still draws the dot from a stored value on any device.
+                return devices.television();
             case IGDB_SECRET:
                 return igdbClientIdSet(context);
+            case PYROWAVE_PREACQUIRE:
+                return pyroWaveChosen(prefs);
             default:
                 return true;
         }
@@ -513,7 +516,6 @@ final class SettingRules {
             case TRACKPAD_AREA:
             case FINGER_TAPS:
             case FINGER_TAP_ON_CANCEL:
-            case PINCH_TO_ZOOM:
                 return context.getString(R.string.tag_unused_no_touchscreen);
             case TRACKPAD_SENSITIVITY_X:
             case TRACKPAD_SENSITIVITY_Y:
@@ -523,16 +525,19 @@ final class SettingRules {
             case BACK_AS_META:
                 return context.getString(R.string.tag_unused_no_keyboard);
             case OVERLAY_POSITION:
-            case PreferenceConfiguration.COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING:
                 return context.getString(R.string.tag_unused_without, context.getString(R.string.title_performance_overlay));
             case SCREEN2_RESOLUTION:
                 return context.getString(R.string.tag_unused_without, context.getString(R.string.title_checkbox_dual_screen));
             case COVERING_DECODER_SIZE:
                 return context.getString(R.string.tag_unused_no_fold);
+            case CHIPSET_TUNING:
+                return context.getString(R.string.tag_unused_chip);
             case TV_DISPLAY_COMPATIBILITY:
                 return context.getString(R.string.tag_tv_only);
             case IGDB_SECRET:
                 return context.getString(R.string.tag_unused_without, context.getString(R.string.game_info_igdb_id_title));
+            case PYROWAVE_PREACQUIRE:
+                return context.getString(R.string.tag_unused_without, PYROWAVE);
             default:
                 return null;
         }

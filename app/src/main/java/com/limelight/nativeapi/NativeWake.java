@@ -1,6 +1,8 @@
 package com.limelight.nativeapi;
 
-import com.limelight.nvstream.jni.Json;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -41,23 +43,23 @@ public final class NativeWake {
         this.targets = Collections.unmodifiableList(targets);
     }
 
-    static NativeWake parse(Json.Obj json) {
+    static NativeWake parse(JSONObject json) throws JSONException {
         List<Target> targets = new ArrayList<>();
-        Json.Arr array = json.getArray("targets");
+        JSONArray array = json.getJSONArray("targets");
         for (int i = 0; i < array.length(); i++) {
             // A target this client cannot read is one it does not send to.
-            Json.Obj target = array.optObject(i);
-            if (target == null || !(target.raw("mac") instanceof String)) continue;
+            JSONObject target = array.optJSONObject(i);
+            if (target == null || !(target.opt("mac") instanceof String)) continue;
             List<String> broadcasts = new ArrayList<>();
-            Json.Arr addresses = target.optArray("broadcasts");
+            JSONArray addresses = target.optJSONArray("broadcasts");
             for (int j = 0; addresses != null && j < addresses.length(); j++) {
-                Object address = addresses.raw(j);
+                Object address = addresses.opt(j);
                 if (address instanceof String) broadcasts.add((String) address);
             }
             targets.add(new Target(target.getString("mac"), target.optString("kind", null),
                     target.optBoolean("connected"), target.optBoolean("route"), broadcasts));
         }
-        return new NativeWake(json.optInt("revision", 0), json.isNull("primary") ? null : json.optString("primary", null),
+        return new NativeWake(json.optInt("revision"), json.isNull("primary") ? null : json.optString("primary", null),
                 targets);
     }
 }

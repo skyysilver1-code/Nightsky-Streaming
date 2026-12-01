@@ -65,20 +65,16 @@ public class ControllerHandlerTest {
         ControllerHandler handler = new ControllerHandler(activity, connection, null, new PreferenceConfiguration());
         ControllerHandler.InputDeviceContext context = ReflectionHelpers.getField(handler, "defaultContext");
         try {
-            // 7.0.1's tick scales each report by the time since the last one; the test clock drives it.
-            handler.gamepad.setNanoClockForTest(() -> android.os.SystemClock.uptimeMillis() * 1_000_000L);
             context.leftStickX = 32766;
             context.toggleMouseEmulation();
             org.robolectric.shadows.ShadowLooper looper = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper());
             looper.idleFor(java.time.Duration.ofMillis(48));
-            // One report per 10 ms: four in 48 ms, at the same speed per second as the original 8 ms reports.
-            assertEquals(4, moves.size());
-            int sum = moves.stream().mapToInt(Short::intValue).sum();
-            assertTrue("moved " + sum, sum >= 49 && sum <= 53);
+            assertEquals(6, moves.size());
+            assertEquals(61, moves.stream().mapToInt(Short::intValue).sum());
 
             handler.setInputEnabled(false);
             looper.idleFor(java.time.Duration.ofMillis(48));
-            assertEquals(4, moves.size());
+            assertEquals(6, moves.size());
         } finally {
             handler.destroy();
         }
@@ -100,7 +96,6 @@ public class ControllerHandlerTest {
         ControllerHandler handler = new ControllerHandler(activity, connection, null, new PreferenceConfiguration());
         ControllerHandler.InputDeviceContext context = ReflectionHelpers.getField(handler, "defaultContext");
         try {
-            handler.gamepad.setNanoClockForTest(() -> android.os.SystemClock.uptimeMillis() * 1_000_000L);
             context.assignedControllerNumber = true;
             context.leftStickX = 6553; // 20% deflection
             context.rightStickX = context.rightStickY = 23170;

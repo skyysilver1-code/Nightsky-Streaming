@@ -62,23 +62,17 @@ pub fn tunnel(host_id: &str, info: &InternetPlay) -> Result<ClientTunnel, String
     let secret = info.secret.ok_or_else(|| {
         "connect once on the PC's network with Play over the internet on".to_owned()
     })?;
-    let expired = {
-        let mut tunnels = TUNNELS.lock().unwrap();
-        if let Some(entry) = tunnels.get(host_id) {
-            if entry.tunnel.is_active() {
-                return Ok(entry.tunnel.clone());
-            }
-            let cooldown_since = entry.tunnel.ended_at().unwrap_or(entry.started);
-            if cooldown_since.elapsed() < RETRY_AFTER {
-                return Err(match entry.tunnel.status() {
-                    Status::Failed(reason) => reason,
-                    _ => "stopped".into(),
-                });
-            }
+    let mut tunnels = TUNNELS.lock().unwrap();
+    if let Some(entry) = tunnels.get(host_id) {
+        if entry.tunnel.is_active() {
+            return Ok(entry.tunnel.clone());
         }
-        tunnels.remove(host_id)
-    };
-    if let Some(entry) = expired {
+        if entry.started.elapsed() < RETRY_AFTER {
+            return Err(match entry.tunnel.status() {
+                Status::Failed(reason) => reason,
+                _ => "stopped".into(),
+            });
+        }
         entry.tunnel.stop();
     }
     let tunnel = ClientTunnel::start(ClientConfig {
@@ -94,15 +88,6 @@ pub fn tunnel(host_id: &str, info: &InternetPlay) -> Result<ClientTunnel, String
             .map(|node| (*node).to_owned())
             .collect(),
     });
-    let mut tunnels = TUNNELS.lock().unwrap();
-    if let Some(entry) = tunnels.get(host_id)
-        && entry.tunnel.is_active()
-    {
-        let existing = entry.tunnel.clone();
-        drop(tunnels);
-        tunnel.stop();
-        return Ok(existing);
-    }
     tunnels.insert(
         host_id.to_owned(),
         Entry {
@@ -125,20 +110,8 @@ pub fn active(host_id: &str) -> bool {
 
 /// Waits up to `wait` for `tunnel` to come through: the loopback address that reaches the host.
 pub fn wait(tunnel: &ClientTunnel, wait: Duration) -> Result<IpAddr, String> {
-    wait_while(tunnel, wait, || false)
-}
-
-/// Waits up to `wait` for `tunnel` to come through, aborting promptly when `cancelled()` returns `true`.
-pub fn wait_while(
-    tunnel: &ClientTunnel,
-    wait: Duration,
-    mut cancelled: impl FnMut() -> bool,
-) -> Result<IpAddr, String> {
     let deadline = Instant::now() + wait;
     loop {
-        if cancelled() {
-            return Err("cancelled".into());
-        }
         match tunnel.status() {
             Status::Connected { address, .. } => return Ok(address),
             Status::Failed(reason) => return Err(reason),
@@ -148,7 +121,7 @@ pub fn wait_while(
         if Instant::now() >= deadline {
             return Err("the PC did not answer in time".into());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -175,16 +148,14 @@ pub fn is_tunnel(address: IpAddr) -> bool {
 
 /// Ends `host_id`'s tunnel.
 pub fn stop(host_id: &str) {
-    let removed = TUNNELS.lock().unwrap().remove(host_id);
-    if let Some(entry) = removed {
+    if let Some(entry) = TUNNELS.lock().unwrap().remove(host_id) {
         entry.tunnel.stop();
     }
 }
 
 /// Ends every tunnel (the app closes, or the user turned Play over the internet off).
 pub fn stop_all() {
-    let removed: Vec<Entry> = TUNNELS.lock().unwrap().drain().map(|(_, e)| e).collect();
-    for entry in removed {
+    for (_, entry) in TUNNELS.lock().unwrap().drain() {
         entry.tunnel.stop();
     }
 }
@@ -291,24 +262,11 @@ pub fn unreachable(reply: &InternetPlay, tried: Tried, punched: Option<String>) 
 /// The punched path to `host_id` as one blocking step: the tunnel, then its loopback address,
 /// or the words for every path when it does not come through.
 pub fn punch(host_id: &str, reply: &InternetPlay, tried: Tried) -> Result<SocketAddr, String> {
-    punch_cancellable(host_id, reply, tried, || false)
-}
-
-/// Cancellable variant of [`punch`] that aborts waiting promptly when `cancelled()` returns `true`.
-pub fn punch_cancellable(
-    host_id: &str,
-    reply: &InternetPlay,
-    tried: Tried,
-    mut cancelled: impl FnMut() -> bool,
-) -> Result<SocketAddr, String> {
-    if cancelled() {
-        return Err("cancelled".into());
-    }
     if !enabled() || !reply.enabled || reply.secret.is_none() {
         return Err(unreachable(reply, tried, None));
     }
     tunnel(host_id, reply)
-        .and_then(|tunnel| wait_while(&tunnel, PUNCH_WAIT, &mut cancelled))
+        .and_then(|tunnel| wait(&tunnel, PUNCH_WAIT))
         .map(|ip| SocketAddr::new(ip, reply.ports.http))
         .map_err(|reason| unreachable(reply, tried, Some(reason)))
 }

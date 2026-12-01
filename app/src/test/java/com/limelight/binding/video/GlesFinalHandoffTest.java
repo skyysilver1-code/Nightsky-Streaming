@@ -69,7 +69,7 @@ public class GlesFinalHandoffTest {
             ReflectionHelpers.setField(g,"surfaceWidth",640);ReflectionHelpers.setField(g,"surfaceHeight",480);
             ReflectionHelpers.setField(g,"viewport",new int[]{0,0,640,480});
             ReflectionHelpers.setField(g,"mode",UpscalingPolicy.Mode.SHARPEN);
-            ReflectionHelpers.setField(g,"policy",new UpscalingPolicy(60));ReflectionHelpers.setField(g,"casUniform",-1);ReflectionHelpers.setField(g,"handler",new android.os.Handler(android.os.Looper.getMainLooper()));
+            ReflectionHelpers.setField(g,"policy",new UpscalingPolicy(60));ReflectionHelpers.setField(g,"casUniform",-1);
             timestamp=g.releaseSharpenedFrame(0,pts,stats);
             ReflectionHelpers.callInstanceMethod(g,"drawFrame");
             assertEquals(success?1:0,stats.summarize()[2][0],0);
@@ -88,13 +88,13 @@ public class GlesFinalHandoffTest {
         ReflectionHelpers.setField(g,"size",new int[2]);ReflectionHelpers.setField(g,"transform",new float[16]);
         ReflectionHelpers.setField(g,"surfaceWidth",640);ReflectionHelpers.setField(g,"surfaceHeight",480);
         ReflectionHelpers.setField(g,"viewport",new int[]{0,0,640,480});ReflectionHelpers.setField(g,"mode",mode);
-        ReflectionHelpers.setField(g,"policy",new UpscalingPolicy(120));ReflectionHelpers.setField(g,"casUniform",-1);ReflectionHelpers.setField(g,"handler",new android.os.Handler(android.os.Looper.getMainLooper()));
+        ReflectionHelpers.setField(g,"policy",new UpscalingPolicy(120));ReflectionHelpers.setField(g,"casUniform",-1);
         drawing=g;swapSucceeds=true;simulatedPresentationNs=0;waitStatus=GLES30.GL_ALREADY_SIGNALED;return g;
     }
     @Test public void casKeepsRunningThroughRepeatedSlowFinalSwaps() throws Exception {
         GlesUpscaler g=loadPresenter(UpscalingPolicy.Mode.SHARPEN);simulatedPresentationNs=40_000_000;
         for(int i=0;i<600;i++){
-            timestamp=g.releaseFrame(0,i);ReflectionHelpers.callInstanceMethod(g,"drawFrame");ReflectionHelpers.callInstanceMethod(g,"awaitFence");g.checkHealth();
+            timestamp=g.releaseFrame(0,i);ReflectionHelpers.callInstanceMethod(g,"drawFrame");g.checkHealth();
         }
         UpscalingPolicy p=ReflectionHelpers.getField(g,"policy");assertEquals(UpscalingPolicy.Reason.NONE,p.getReason());assertTrue(p.getAddedMs()>=40);
     }
@@ -102,7 +102,7 @@ public class GlesFinalHandoffTest {
         GlesUpscaler g=loadPresenter(UpscalingPolicy.Mode.SGSR1);simulatedPresentationNs=40_000_000;
         UpscalingPolicy p=ReflectionHelpers.getField(g,"policy");
         for(int i=0;i<600&&p.getReason()==UpscalingPolicy.Reason.NONE;i++){
-            timestamp=g.releaseFrame(0,i);ReflectionHelpers.callInstanceMethod(g,"drawFrame");ReflectionHelpers.callInstanceMethod(g,"awaitFence");
+            timestamp=g.releaseFrame(0,i);ReflectionHelpers.callInstanceMethod(g,"drawFrame");
         }
         assertEquals(UpscalingPolicy.Reason.SLOW,p.getReason());
     }
@@ -118,7 +118,7 @@ public class GlesFinalHandoffTest {
     }
     @Test public void casFenceErrorsStillFallBack() throws Exception {
         GlesUpscaler g=loadPresenter(UpscalingPolicy.Mode.SHARPEN);waitStatus=GLES30.GL_WAIT_FAILED;
-        timestamp=g.releaseFrame(0,1);ReflectionHelpers.callInstanceMethod(g,"drawFrame");ReflectionHelpers.callInstanceMethod(g,"awaitFence");
+        timestamp=g.releaseFrame(0,1);ReflectionHelpers.callInstanceMethod(g,"drawFrame");
         assertEquals(UpscalingPolicy.Reason.GPU_ERROR,ReflectionHelpers.<UpscalingPolicy>getField(g,"policy").getReason());
     }
 

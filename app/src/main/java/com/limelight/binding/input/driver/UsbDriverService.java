@@ -20,36 +20,26 @@ import androidx.core.content.ContextCompat;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
-import com.limelight.binding.usb.UsbForwarding;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.io.File;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CopyOnWriteArraySet;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class UsbDriverService extends Service implements UsbDriverListener {
 
     private static final String ACTION_USB_PERMISSION =
             "com.limelight.USB_PERMISSION";
-    private static final CopyOnWriteArraySet<UsbDriverService> activeServices = new CopyOnWriteArraySet<>();
 
     private UsbManager usbManager;
     private PreferenceConfiguration prefConfig;
-    private volatile boolean started;
+    private boolean started;
 
     private final UsbEventReceiver receiver = new UsbEventReceiver();
     private final UsbDriverBinder binder = new UsbDriverBinder();
 
     private final CopyOnWriteArrayList<AbstractController> controllers = new CopyOnWriteArrayList<>();
-    private final CopyOnWriteArraySet<AbstractController> readyControllers = new CopyOnWriteArraySet<>();
-    private final Set<Integer> claimedControllerIds = ConcurrentHashMap.newKeySet();
-    private final ReentrantReadWriteLock reportLock = new ReentrantReadWriteLock();
-    private final Set<String> forwardedDevices = Collections.synchronizedSet(new HashSet<>());
 
     private volatile UsbDriverListener listener;
     private UsbDriverStateListener stateListener;
@@ -60,105 +50,59 @@ public class UsbDriverService extends Service implements UsbDriverListener {
     @Override
     public void reportControllerState(int controllerId, int buttonFlags, float leftStickX, float leftStickY,
                                       float rightStickX, float rightStickY, float leftTrigger, float rightTrigger) {
-        reportLock.readLock().lock();
-        try {
+        handler.post(() -> {
             UsbDriverListener current = listener;
-            if (started && current != null && claimedControllerIds.contains(controllerId)) {
+            if (started && current != null && isClaimed(controllerId)) {
                 current.reportControllerState(controllerId, buttonFlags, leftStickX, leftStickY, rightStickX, rightStickY, leftTrigger, rightTrigger);
             }
-        } finally {
-            reportLock.readLock().unlock();
-        }
+        });
     }
 
     @Override
     public void reportControllerTouch(int controllerId, byte eventType, int pointerId, float x, float y, float pressure) {
-        reportLock.readLock().lock();
-        try {
+        handler.post(() -> {
             UsbDriverListener current = listener;
-            if (started && current != null && claimedControllerIds.contains(controllerId)) {
+            if (started && current != null && isClaimed(controllerId)) {
                 current.reportControllerTouch(controllerId, eventType, pointerId, x, y, pressure);
             }
-        } finally {
-            reportLock.readLock().unlock();
-        }
-    }
-
-    @Override
-    public void reportControllerTouch(int controllerId, byte eventType, byte touchpad, int pointerId, float x, float y, float pressure) {
-        reportLock.readLock().lock();
-        try {
-            UsbDriverListener current = listener;
-            if (started && current != null && claimedControllerIds.contains(controllerId)) {
-                current.reportControllerTouch(controllerId, eventType, touchpad, pointerId, x, y, pressure);
-            }
-        } finally {
-            reportLock.readLock().unlock();
-        }
+        });
     }
 
     @Override
     public void reportControllerMotion(int controllerId, byte motionType, float x, float y, float z) {
-        reportLock.readLock().lock();
-        try {
+        handler.post(() -> {
             UsbDriverListener current = listener;
-            if (started && current != null && claimedControllerIds.contains(controllerId)) {
+            if (started && current != null && isClaimed(controllerId)) {
                 current.reportControllerMotion(controllerId, motionType, x, y, z);
             }
-        } finally {
-            reportLock.readLock().unlock();
-        }
+        });
     }
 
     @Override
     public void reportControllerBattery(int controllerId, byte state, byte percentage) {
-        reportLock.readLock().lock();
-        try {
+        handler.post(() -> {
             UsbDriverListener current = listener;
-            if (started && current != null && claimedControllerIds.contains(controllerId)) {
+            if (started && current != null && isClaimed(controllerId)) {
                 current.reportControllerBattery(controllerId, state, percentage);
             }
-        } finally {
-            reportLock.readLock().unlock();
-        }
+        });
     }
 
-    private void claimController(AbstractController controller) {
-        reportLock.writeLock().lock();
-        try {
-            controllers.add(controller);
-            claimedControllerIds.add(controller.getControllerId());
-        } finally {
-            reportLock.writeLock().unlock();
+    // A controller leaves this list on the main thread as soon as it is told to stop, while its
+    // input thread may still be finishing a read. Reports it posted meanwhile are dropped.
+    private boolean isClaimed(int controllerId) {
+        for (AbstractController controller : controllers) {
+            if (controller.getControllerId() == controllerId) {
+                return true;
+            }
         }
-    }
-
-    // A controller leaves the claimed set under reportLock's write lock as soon as it is detached,
-    // released, or stopped, so no reader thread can deliver input after unclaim returns.
-    private void unclaimController(AbstractController controller) {
-        reportLock.writeLock().lock();
-        try {
-            controllers.remove(controller);
-            readyControllers.remove(controller);
-            claimedControllerIds.remove(controller.getControllerId());
-        } finally {
-            reportLock.writeLock().unlock();
-        }
-    }
-
-    private void setListenerLocked(UsbDriverListener next) {
-        reportLock.writeLock().lock();
-        try {
-            listener = next;
-        } finally {
-            reportLock.writeLock().unlock();
-        }
+        return false;
     }
 
     @Override
     public void deviceRemoved(AbstractController controller) {
-        // Remove the controller from our list (if not removed already)
-        unclaimController(controller);
+        // Remove the the controller from our list (if not removed already)
+        controllers.remove(controller);
 
         // Call through to the client's listener
         LimeLog.info("USB controller detached");
@@ -176,11 +120,8 @@ public class UsbDriverService extends Service implements UsbDriverListener {
         LimeLog.info("USB controller attached");
         handler.post(() -> {
             UsbDriverListener current = listener;
-            if (started && controllers.contains(controller)) {
-                readyControllers.add(controller);
-                if (current != null) {
-                    current.deviceAdded(controller);
-                }
+            if (started && controllers.contains(controller) && current != null) {
+                current.deviceAdded(controller);
             }
         });
     }
@@ -213,14 +154,13 @@ public class UsbDriverService extends Service implements UsbDriverListener {
                 }, 1000);
             }
             else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
-                forwardedDevices.remove(deviceKey(device));
                 if (pendingPermissions.remove(device.getDeviceId()) && stateListener != null) {
                     stateListener.onUsbPermissionPromptCompleted();
                 }
                 for (AbstractController controller : controllers) {
                     if (isControllerForDevice(controller, device)) {
                         // Input stops now; the pad's USB worker finishes releasing it.
-                        unclaimController(controller);
+                        controllers.remove(controller);
                         controller.stop();
                     }
                 }
@@ -254,11 +194,11 @@ public class UsbDriverService extends Service implements UsbDriverListener {
 
     public class UsbDriverBinder extends Binder {
         public void setListener(UsbDriverListener listener) {
-            setListenerLocked(listener);
+            UsbDriverService.this.listener = listener;
 
-            // Report only controllers that finished starting and called deviceAdded().
+            // Report all controllerMap that already exist
             if (listener != null) {
-                for (AbstractController controller : readyControllers) {
+                for (AbstractController controller : controllers) {
                     listener.deviceAdded(controller);
                 }
             }
@@ -275,95 +215,10 @@ public class UsbDriverService extends Service implements UsbDriverListener {
         public void stop() {
             UsbDriverService.this.stop();
         }
-
-        public void releaseDevice(UsbDevice device) {
-            UsbDriverService.this.releaseDevice(device);
-        }
-    }
-
-    /** Stops and releases {@code device} on any active in-process {@link UsbDriverService} for USB forwarding. */
-    public static void releaseActiveDevice(UsbDevice device) {
-        if (device == null) return;
-        for (UsbDriverService service : activeServices) {
-            service.releaseDevice(device);
-        }
-    }
-
-    /** Waits boundedly off the main thread for any queued USB controller close/interface release on {@code device}. */
-    public static boolean awaitDeviceRelease(UsbDevice device, long timeoutMs) {
-        if (device == null) return true;
-        return AbstractController.awaitUsbWorker(device.getDeviceName(), timeoutMs);
-    }
-
-    /** Clears forwarding holds for {@code device} and rechecks it if it is still attached. */
-    public static void onForwardingEnded(UsbDevice device) {
-        if (device == null) return;
-        String key = deviceKey(device);
-        for (UsbDriverService service : activeServices) {
-            if (service.forwardedDevices.remove(key)) {
-                service.recheckDeviceAfterForwarding(device);
-            }
-        }
-    }
-
-    /** Clears all active forwarding holds across active services and rechecks attached USB devices. */
-    public static void clearForwardingHolds() {
-        for (UsbDriverService service : activeServices) {
-            boolean cleared;
-            synchronized (service.forwardedDevices) {
-                cleared = !service.forwardedDevices.isEmpty();
-                service.forwardedDevices.clear();
-            }
-            if (cleared) {
-                service.recheckAttachedDevices();
-            }
-        }
-    }
-
-    private static String deviceKey(UsbDevice device) {
-        if (device == null) return "";
-        String name = device.getDeviceName();
-        return name != null ? "path:" + name : "id:" + device.getDeviceId();
-    }
-
-    /** Releases a claimed controller and holds it unclaimed while USB forwarding owns it. */
-    public void releaseDevice(UsbDevice device) {
-        if (device == null) return;
-        forwardedDevices.add(deviceKey(device));
-        if (pendingPermissions.remove(device.getDeviceId()) && stateListener != null) {
-            stateListener.onUsbPermissionPromptCompleted();
-        }
-        for (AbstractController controller : controllers) {
-            if (isControllerForDevice(controller, device)) {
-                unclaimController(controller);
-                controller.stop();
-            }
-        }
-    }
-
-    private void recheckDeviceAfterForwarding(UsbDevice device) {
-        handler.post(() -> {
-            if (!started || device == null || usbManager == null) return;
-            UsbDevice attached = device.getDeviceName() != null
-                    ? usbManager.getDeviceList().get(device.getDeviceName())
-                    : null;
-            handleUsbDeviceState(attached != null ? attached : device);
-        });
-    }
-
-    private void recheckAttachedDevices() {
-        handler.post(() -> {
-            if (!started || usbManager == null) return;
-            for (UsbDevice dev : usbManager.getDeviceList().values()) {
-                handleUsbDeviceState(dev);
-            }
-        });
     }
 
     private static boolean isControllerForDevice(AbstractController controller, UsbDevice device) {
-        return (controller instanceof SteamController2026Driver &&
-                ((SteamController2026Driver)controller).getUsbDeviceId() == device.getDeviceId()) ||
-                (controller instanceof DualSenseController &&
+        return (controller instanceof DualSenseController &&
                 ((DualSenseController)controller).getUsbDeviceId() == device.getDeviceId()) ||
                 (controller instanceof SwitchProController &&
                 ((SwitchProController)controller).getUsbDeviceId() == device.getDeviceId()) ||
@@ -373,8 +228,6 @@ public class UsbDriverService extends Service implements UsbDriverListener {
 
     private void handleUsbDeviceState(UsbDevice device) {
         if (!started || device == null || pendingPermissions.contains(device.getDeviceId()) ||
-                forwardedDevices.contains(deviceKey(device)) ||
-                UsbForwarding.isForwardingDevice(device) ||
                 !usbManager.getDeviceList().containsKey(device.getDeviceName())) {
             return;
         }
@@ -385,7 +238,7 @@ public class UsbDriverService extends Service implements UsbDriverListener {
         }
 
         // Are we able to operate it?
-        if (shouldClaimDevice(this, device, prefConfig)) {
+        if (shouldClaimDevice(device, prefConfig)) {
             // Do we have permission yet?
             if (!usbManager.hasPermission(device)) {
                 // Let's ask for permission
@@ -443,10 +296,7 @@ public class UsbDriverService extends Service implements UsbDriverListener {
 
             AbstractController controller;
 
-            if (SteamController2026Driver.canClaimDevice(device)) {
-                controller = new SteamController2026Driver(device, connection, nextDeviceId++, this);
-            }
-            else if (DualSenseController.canClaimDevice(device)) {
+            if (DualSenseController.canClaimDevice(device)) {
                 controller = new DualSenseController(device, connection, nextDeviceId++, this,
                         PreferenceConfiguration.readPreferences(this).usbDualSenseHaptics ? usbManager : null);
             }
@@ -469,10 +319,10 @@ public class UsbDriverService extends Service implements UsbDriverListener {
 
             // Claim it at once so a detach or stop during its start finds it. Starting does USB
             // transfers that take seconds on a failing pad; the controller's stop() closes the connection.
-            claimController(controller);
+            controllers.add(controller);
             int usbDeviceId = device.getDeviceId();
             controller.startOnUsbWorker(() -> {
-                unclaimController(controller);
+                controllers.remove(controller);
                 reportStartFailed(usbDeviceId);
             });
         }
@@ -551,15 +401,7 @@ public class UsbDriverService extends Service implements UsbDriverListener {
         return true;
     }
 
-    public static boolean shouldClaimDevice(Context context, UsbDevice device, PreferenceConfiguration config) {
-        return !UsbForwarding.isForwardingDevice(device) && shouldClaimDevice(device, config);
-    }
-
     public static boolean shouldClaimDevice(UsbDevice device, PreferenceConfiguration config) {
-        // Physical Steam Controller (2026) USB (28de:1302) and wireless puck (28de:1304) are plug-and-play.
-        if (SteamController2026Driver.canClaimDevice(device)) {
-            return true;
-        }
         // Android's InputDevice API cannot apply DualSense adaptive trigger effects.
         if (DualSenseController.canClaimDevice(device)) {
             return config.usbDualSense;
@@ -576,16 +418,11 @@ public class UsbDriverService extends Service implements UsbDriverListener {
     }
 
     private void start() {
-        reportLock.writeLock().lock();
-        try {
-            if (started || usbManager == null) {
-                return;
-            }
-            started = true;
-        } finally {
-            reportLock.writeLock().unlock();
+        if (started || usbManager == null || (!prefConfig.usbDriver && !prefConfig.usbDualSense && !prefConfig.usbSwitchPro)) {
+            return;
         }
-        activeServices.add(this);
+
+        started = true;
 
         // Register for USB attach broadcasts and permission completions
         IntentFilter filter = new IntentFilter();
@@ -596,7 +433,7 @@ public class UsbDriverService extends Service implements UsbDriverListener {
 
         // Enumerate existing devices
         for (UsbDevice dev : usbManager.getDeviceList().values()) {
-            if (shouldClaimDevice(this, dev, prefConfig)) {
+            if (shouldClaimDevice(dev, prefConfig)) {
                 // Start the process of claiming this device
                 handleUsbDeviceState(dev);
             }
@@ -604,18 +441,11 @@ public class UsbDriverService extends Service implements UsbDriverListener {
     }
 
     private void stop() {
-        activeServices.remove(this);
-        forwardedDevices.clear();
-        reportLock.writeLock().lock();
-        try {
-            if (!started) {
-                return;
-            }
-            started = false;
-            claimedControllerIds.clear();
-        } finally {
-            reportLock.writeLock().unlock();
+        if (!started) {
+            return;
         }
+
+        started = false;
         handler.removeCallbacksAndMessages(null);
 
         // Stop the attachment receiver
@@ -632,7 +462,6 @@ public class UsbDriverService extends Service implements UsbDriverListener {
             controller.stop();
         }
         controllers.clear();
-        readyControllers.clear();
     }
 
     @Override
@@ -647,7 +476,7 @@ public class UsbDriverService extends Service implements UsbDriverListener {
         stop();
 
         // Remove listeners
-        setListenerLocked(null);
+        listener = null;
         stateListener = null;
         handler.removeCallbacksAndMessages(null);
         super.onDestroy();
@@ -655,7 +484,7 @@ public class UsbDriverService extends Service implements UsbDriverListener {
 
     @Override
     public boolean onUnbind(Intent intent) {
-        setListenerLocked(null);
+        listener = null;
         stateListener = null;
         stop();
         return false;

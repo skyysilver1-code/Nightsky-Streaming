@@ -27,7 +27,6 @@ import org.robolectric.shadows.ShadowDialog;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(RobolectricTestRunner.class)
@@ -102,120 +101,6 @@ public class HostStreamSettingsTest {
             HostStreamProfile saved = AppStreamSettings.load(app, "nvidia-pc", "game-uuid", 7);
             assertEquals(Boolean.FALSE, saved.rtxHdr);
             assertEquals(Boolean.TRUE, saved.rtxVideo);
-        } finally {
-            controller.pause().stop().destroy();
-        }
-    }
-
-    @Test
-    public void liveCapabilityUpdateRebuildsGatedDisplayAndEnhancementRows() {
-        HostCapabilityCache.save(app, "upgraded-pc", TestHosts.fixture("sunshine-serverinfo.xml"));
-        Intent intent = new Intent(app, HostStreamSettings.class)
-                .putExtra("host_uuid", "upgraded-pc")
-                .putExtra("host_name", "Desk");
-        ActivityController<HostStreamSettings> controller = Robolectric.buildActivity(HostStreamSettings.class, intent).setup();
-        try {
-            HostStreamSettings screen = controller.get();
-            HostStreamSettings.SettingsFragment fragment = (HostStreamSettings.SettingsFragment)
-                    screen.getFragmentManager().findFragmentById(R.id.host_profile_settings);
-            assertNull(fragment.findPreference("rtx_hdr"));
-            assertNull(fragment.findPreference("host_display"));
-
-            com.limelight.nvstream.http.ComputerDetails updated = new com.limelight.nvstream.http.ComputerDetails();
-            updated.uuid = "upgraded-pc";
-            updated.name = "Desk";
-            updated.state = com.limelight.nvstream.http.ComputerDetails.State.ONLINE;
-            updated.activeAddress = new com.limelight.nvstream.http.ComputerDetails.AddressTuple("10.0.0.5", 47989);
-            updated.caps = TestHosts.caps(TestHosts.serverInfo("rubylight-serverinfo.xml")
-                    .replace("</root>", "<NvidiaEnhancements>3</NvidiaEnhancements><DisplayScaleVersion>1</DisplayScaleVersion></root>"));
-            screen.showComputer(updated);
-
-            assertNotNull("rtx_hdr rebuilt after live capability upgrade", fragment.findPreference("rtx_hdr"));
-            assertNotNull("rtx_video rebuilt after live capability upgrade", fragment.findPreference("rtx_video"));
-            assertNotNull("host_display rebuilt after live capability upgrade", fragment.findPreference("host_display"));
-            assertNotNull("dpi rebuilt after live capability upgrade", fragment.findPreference("dpi"));
-        } finally {
-            HostCapabilityCache.forget(app, "upgraded-pc");
-            controller.pause().stop().destroy();
-        }
-    }
-
-    @Test
-    public void capabilityRebuildPreservesListScrollPositionAndFocusedPreference() {
-        HostCapabilityCache.save(app, "scroll-pc", TestHosts.fixture("sunshine-serverinfo.xml"));
-        Intent intent = new Intent(app, HostStreamSettings.class)
-                .putExtra("host_uuid", "scroll-pc")
-                .putExtra("host_name", "Desk");
-        ActivityController<HostStreamSettings> controller = Robolectric.buildActivity(HostStreamSettings.class, intent).setup();
-        try {
-            HostStreamSettings screen = controller.get();
-            HostStreamSettings.SettingsFragment fragment = (HostStreamSettings.SettingsFragment)
-                    screen.getFragmentManager().findFragmentById(R.id.host_profile_settings);
-            android.widget.ListView listView = fragment.getView().findViewById(android.R.id.list);
-            listView.measure(android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
-                    android.view.View.MeasureSpec.makeMeasureSpec(600, android.view.View.MeasureSpec.EXACTLY));
-            listView.layout(0, 0, 1080, 600);
-            int targetPos = Math.max(1, listView.getCount() - 2);
-            listView.setSelectionFromTop(targetPos, -12);
-            listView.requestFocus();
-            Shadows.shadowOf(Looper.getMainLooper()).idle();
-            int firstBefore = listView.getFirstVisiblePosition();
-            assertTrue("scrolled past row 0 before rebuild", firstBefore > 0);
-
-            com.limelight.nvstream.http.ComputerDetails updated = new com.limelight.nvstream.http.ComputerDetails();
-            updated.uuid = "scroll-pc";
-            updated.name = "Desk";
-            updated.state = com.limelight.nvstream.http.ComputerDetails.State.ONLINE;
-            updated.activeAddress = new com.limelight.nvstream.http.ComputerDetails.AddressTuple("10.0.0.5", 47989);
-            updated.caps = TestHosts.caps(TestHosts.serverInfo("rubylight-serverinfo.xml")
-                    .replace("</root>", "<NvidiaEnhancements>3</NvidiaEnhancements><DisplayScaleVersion>1</DisplayScaleVersion></root>"));
-            screen.showComputer(updated);
-            Shadows.shadowOf(Looper.getMainLooper()).idle();
-
-            android.widget.ListView rebuiltList = fragment.getView().findViewById(android.R.id.list);
-            assertTrue("scroll position kept near prior row across capability rebuild: was " + firstBefore
-                    + ", now " + rebuiltList.getFirstVisiblePosition(),
-                    rebuiltList.getFirstVisiblePosition() >= firstBefore - 1);
-            assertTrue("list focus kept after rebuild", rebuiltList.hasFocus());
-        } finally {
-            HostCapabilityCache.forget(app, "scroll-pc");
-            controller.pause().stop().destroy();
-        }
-    }
-
-    @Test
-    public void gameSettingsOfferPlayAudioOnPcAndSavePerGameOverride() {
-        Intent intent = HostStreamSettings.intentForGame(app, "mirror-pc", "Living Room", "mirror-uuid", 42, "Desktop (Mirror)");
-        ActivityController<HostStreamSettings> controller = Robolectric.buildActivity(HostStreamSettings.class, intent).setup();
-        try {
-            HostStreamSettings screen = controller.get();
-            HostStreamSettings.SettingsFragment fragment = (HostStreamSettings.SettingsFragment)
-                    screen.getFragmentManager().findFragmentById(R.id.host_profile_settings);
-            Preference hostAudio = fragment.findPreference("host_audio");
-            assertNotNull("per-game stream settings must offer Play audio on the PC too", hostAudio);
-
-            String expectedDefault = app.getString(R.string.layers_value_from,
-                    app.getString(R.string.host_profile_off), app.getString(R.string.layers_from_main));
-            assertTrue(summary(hostAudio), summary(hostAudio).startsWith(expectedDefault + "\n"));
-
-            click(hostAudio);
-            AlertDialog dialog = (AlertDialog) ShadowDialog.getLatestDialog();
-            assertEquals(app.getString(R.string.layers_not_set_value, app.getString(R.string.host_profile_off)),
-                    dialog.getListView().getAdapter().getItem(0).toString());
-            dialog.getListView().performItemClick(null, 1, 1);
-            Shadows.shadowOf(Looper.getMainLooper()).idle();
-            assertTrue(summary(hostAudio), summary(hostAudio).startsWith(app.getString(R.string.host_profile_on) + "\n"));
-
-            screen.findViewById(R.id.host_profile_save).performClick();
-            HostStreamProfile saved = AppStreamSettings.load(app, "mirror-pc", "mirror-uuid", 42);
-            assertEquals(Boolean.TRUE, saved.playHostAudio);
-
-            PreferenceConfiguration resolved = PreferenceConfiguration.readPreferences(
-                    app, "mirror-pc", HostCapabilities.UNKNOWN, "mirror-uuid", 42, StreamLayers.Network.OTHER);
-            assertTrue("resolved per-game config enables playHostAudio", resolved.playHostAudio);
-            PreferenceConfiguration otherGame = PreferenceConfiguration.readPreferences(
-                    app, "mirror-pc", HostCapabilities.UNKNOWN, "other-uuid", 99, StreamLayers.Network.OTHER);
-            assertEquals("other games keep global default", false, otherGame.playHostAudio);
         } finally {
             controller.pause().stop().destroy();
         }

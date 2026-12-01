@@ -11,10 +11,10 @@
     <string name="crash_report_not_now">Agora não</string>
     <string name="stream_restore_help">Transmissão interrompida.\nAbra a lista de apps do seu PC para retomar.</string>
     <string name="stream_presets">Predefinições</string>
-    <string name="stream_presets_help">Nativo transmite na resolução e taxa de atualização desta tela com todas as configurações de latência ativadas.\nTV suave usa a mesma resolução e taxa, com o ritmo de quadros mais suave.\nWi-Fi / Fora de casa transmite a dois terços dessa resolução a 60 fps, para uma rede mais fraca.\nEconomia de bateria mantém essa resolução a 30 fps.\nOs perfis de PC continuam tendo prioridade.</string>
+    <string name="stream_presets_help">Nativo transmite na resolução e taxa de atualização desta tela com todas as configurações de latência ativadas.\nEconomia de bateria mantém essa resolução a 30 fps.\nOs perfis de PC continuam tendo prioridade.</string>
     <string name="summary_frame_pacing">“Menor latência” mostra cada quadro na hora; “Equilibrado” e “Vídeo mais fluido” esperam a atualização da tela, para um movimento mais uniforme com mais atraso, manter cada quadro acrescenta mais, e “Ritmo do PC” mostra cada quadro quando o jogo o desenhou, alguns milissegundos depois. Onde o PC sincroniza os quadros com a sua tela, o “Equilibrado” mostra um quadro por atualização com uma imagem uniforme quando o stream tem a mesma taxa da tela, por cerca de uma atualização a mais de atraso que o “Menor latência” (25 contra 17 ms a 120 Hz); escolha-o quando o movimento engasgar na taxa da tela, e “Menor latência” para o menor atraso.</string>
     <string name="summary_language">O idioma dos menus do Nightsky.</string>
-    <string name="overlay_mode_help">Desativado oculta a sobreposição. Compacta mostra uma linha: FPS renderizados, tempo de ida e volta da rede (RTT) e perda de quadros, atrás de um ponto que fica âmbar ou vermelho quando a transmissão tem dificuldades. Estatísticas mostra medições da transmissão em tempo real. Depuração adiciona percentis de tempo e diagnósticos do decodificador; role para ver todos os detalhes. Você também pode alterá-la na Central de controle.</string>
+    <string name="overlay_mode_help">Desativado oculta a sobreposição. Compacta mostra uma linha: FPS renderizados, tempo de ida e volta da rede (RTT) e perda de quadros, atrás de um ponto que fica âmbar ou vermelho quando a transmissão tem dificuldades. Estatísticas mostra medições da transmissão em tempo real. Depuração adiciona percentis de tempo e diagnósticos do decodificador; role para ver todos os detalhes. Você também pode alterá-la no menu da transmissão.</string>
     <string name="overlay_statistics">Estatísticas</string>
     <string name="overlay_debug">Depuração</string>
     <string name="overlay_copy">Copiar estatísticas</string>
@@ -58,6 +58,7 @@
     <string name="discovery_add">Adicionar um PC manualmente</string>
     <string name="discovery_help">Ajuda com pareamento</string>
     <string name="wol_help_title">Configurar Wake-on-LAN</string>
+    <string name="summary_wol_help">Saiba como despertar um PC em suspensão pelo app.</string>
     <string name="wol_help_text">Desperta um PC em suspensão a partir deste dispositivo. O PC precisa do Wake-on-LAN ativado e de uma conexão de rede cabeada, e este dispositivo precisa ter se conectado a ele uma vez enquanto estava ligado.</string>
     <string name="connection_test_cant_connect">Não é possível conectar a este PC</string>
     <string name="connection_test_cant_connect_step">Verifique se o PC está ligado e nesta rede e tente novamente.</string>

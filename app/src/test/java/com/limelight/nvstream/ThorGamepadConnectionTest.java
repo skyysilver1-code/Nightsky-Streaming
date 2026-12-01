@@ -15,17 +15,13 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk=29,application=Application.class,shadows={ThorGamepadConnectionTest.Bridge.class,ThorGamepadConnectionTest.Forwarders.class},instrumentedPackages="com.limelight.nvstream.jni")
+@Config(sdk=29,application=Application.class,shadows=ThorGamepadConnectionTest.Bridge.class,instrumentedPackages="com.limelight.nvstream.jni")
 public class ThorGamepadConnectionTest {
     @Implements(MoonBridge.class) public static class Bridge {
         static List<Integer> buttons=new ArrayList<>();static List<String> events=new ArrayList<>();static int arrivals;
         @Implementation protected static void __staticInitializer__(){}
-    }
-    // 7.0.1 declares the input sends on MoonBridge's parent, which MoonBridge inherits.
-    @Implements(com.limelight.nvstream.jni.MoonBridgeForwarders.class) public static class Forwarders {
-        @Implementation protected static void __staticInitializer__(){}
-        @Implementation protected static void sendMultiControllerInput(short slot,short mask,int flags,byte lt,byte rt,short lx,short ly,short rx,short ry){Bridge.buttons.add(flags);Bridge.events.add("input");}
-        @Implementation protected static int sendControllerArrivalEvent(byte slot,short mask,byte type,int buttons,short caps){Bridge.arrivals++;Bridge.events.add("arrival");return 0;}
+        @Implementation protected static void sendMultiControllerInput(short slot,short mask,int flags,byte lt,byte rt,short lx,short ly,short rx,short ry){buttons.add(flags);events.add("input");}
+        @Implementation protected static int sendControllerArrivalEvent(byte slot,short mask,byte type,int buttons,short caps){arrivals++;events.add("arrival");return 0;}
     }
     static class Connection extends NvConnection {
         boolean allowed=true;

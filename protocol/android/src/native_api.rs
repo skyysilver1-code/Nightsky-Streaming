@@ -3,8 +3,7 @@
 //! write_radeon, restore_radeon, wake, audio, write_audio}`) for the console screens and the
 //! stream menu, and Sleep PC (`power_capabilities`, `sleep`), Restart and Shut down PC
 //! (`pc_power`, `power_pc`), the host's update (`host_update`, `install_host_update`), the file
-//! transfer permissions (`files.capabilities`), Nucleus Co-op (`coop`, `coop.join`), and Stream
-//! Doctor 2.0 (`stream_doctor`, `stream_doctor.apply`).
+//! transfer permissions (`files.capabilities`), and Nucleus Co-op (`coop`, `coop.join`).
 //! Calls block on HTTPS, so Java runs them on worker threads, never on the UI thread.
 //!
 //! One entry point, `request`, takes the operation, the host endpoint and an optional JSON
@@ -12,11 +11,11 @@
 //! `{"error": {...}}`. Java decodes both, so no exception crosses the JNI boundary and the
 //! error keeps its API code, HTTP status and setting.
 
-use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{JNI_FALSE, jboolean, jint, jstring};
+use jni::sys::{jboolean, jint, jstring, JNI_FALSE};
+use jni::JNIEnv;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nightjar_core::http::native_api::audio::{Audio, AudioWrite};
@@ -24,10 +23,10 @@ use nightjar_core::http::native_api::radeon::{Radeon, SettingsWrite};
 use nightjar_core::http::native_api::session::{ActionId, CouchMenu, CouchMenuRequest, Session};
 use nightjar_core::http::native_api::wake::Wake;
 use nightjar_core::http::{
-    AddedGame, ClientIdentity, Coop, CoopJoined, Error, GuestAction, HostClient, HostUpdate,
-    InviteCreate, InviteCreated, NativeCapabilities, NativeLibrary, PairingApprove,
-    PairingApproved, PairingRequests, PcPower, PcPowerOffer, PowerError, PowerReply, Refusal,
-    SessionGuests, StreamMove, update_arrived, valid_pairing_pin,
+    update_arrived, valid_pairing_pin, ClientIdentity, Coop, CoopJoined, Error, GuestAction,
+    HostClient, HostUpdate, InviteCreate, InviteCreated, NativeCapabilities, NativeLibrary,
+    PairingApprove, PairingApproved, PairingRequests, PcPower, PcPowerOffer, PowerError,
+    PowerReply, Refusal, SessionGuests, StreamMove,
 };
 use nightjar_core::http::{Neural, NeuralWrite};
 
@@ -47,8 +46,6 @@ pub struct Endpoint {
 pub trait Host {
     fn capabilities_with_files(&self) -> Result<NativeCapabilities, Error>;
     fn library(&self) -> Result<NativeLibrary, Error>;
-    fn library_with_unadded(&self, include_unadded: bool) -> Result<NativeLibrary, Error>;
-    fn add_to_library(&self, game_id: &str) -> Result<Option<AddedGame>, Error>;
     fn session(&self) -> Result<Session, Error>;
     fn session_action(&self, action: ActionId) -> Result<Session, Error>;
     fn stream_move(&self) -> Result<StreamMove, Error>;
@@ -84,12 +81,6 @@ impl Host for HostClient {
     }
     fn library(&self) -> Result<NativeLibrary, Error> {
         HostClient::library(self)
-    }
-    fn library_with_unadded(&self, include_unadded: bool) -> Result<NativeLibrary, Error> {
-        HostClient::library_with_unadded(self, include_unadded)
-    }
-    fn add_to_library(&self, game_id: &str) -> Result<Option<AddedGame>, Error> {
-        HostClient::add_to_library(self, game_id)
     }
     fn session(&self) -> Result<Session, Error> {
         HostClient::session(self)
@@ -176,7 +167,7 @@ impl Host for HostClient {
 
 /// Set in the process of a device's second screen (Dual screen mode): every client this module
 /// builds marks its requests as that stream's.
-pub(crate) static SECOND_SCREEN: AtomicBool = AtomicBool::new(false);
+static SECOND_SCREEN: AtomicBool = AtomicBool::new(false);
 
 pub fn client(endpoint: &Endpoint) -> Result<HostClient, Error> {
     let identity = ClientIdentity::from_der(
@@ -198,7 +189,7 @@ pub fn client(endpoint: &Endpoint) -> Result<HostClient, Error> {
     })
 }
 
-pub(crate) fn ok<T: Serialize>(result: Result<T, Error>) -> String {
+fn ok<T: Serialize>(result: Result<T, Error>) -> String {
     match result.and_then(|value| {
         serde_json::to_value(value).map_err(|e| Error::Malformed(format!("native API reply: {e}")))
     }) {
@@ -231,7 +222,6 @@ pub fn error_envelope(error: &Error) -> String {
         body["code"] = serde_json::to_value(api.code).unwrap_or(Value::Null);
         body["setting"] = json!(api.setting);
         body["retry_after_ms"] = json!(api.retry_after_ms);
-        crate::http::put_explanation(&mut body, api);
     }
     json!({ "error": body }).to_string()
 }
@@ -254,29 +244,6 @@ fn capabilities_with_files(result: Result<NativeCapabilities, Error>) -> String 
         permissions.insert("pairing_approve".into(), json!(files.pairing_approve));
         Ok(value)
     }))
-}
-
-/// Serializes an [`AddedGame`] as the flat native library game JSON object Java expects.
-pub(crate) fn added_game_json(added: &AddedGame) -> Value {
-    let mut val = serde_json::to_value(&added.game).unwrap_or(Value::Null);
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("added".into(), json!(added.extra.added));
-        if let Some(launchable) = added.extra.launchable {
-            obj.insert("launchable".into(), json!(launchable));
-        }
-        if let Some(art) = obj.get_mut("artwork").and_then(Value::as_object_mut) {
-            if let Some(hero) = &added.extra.hero {
-                art.insert("hero".into(), json!(hero));
-            }
-            if let Some(logo) = &added.extra.logo {
-                art.insert("logo".into(), json!(logo));
-            }
-            if let Some(landscape) = &added.extra.landscape {
-                art.insert("landscape".into(), json!(landscape));
-            }
-        }
-    }
-    val
 }
 
 /// The update with what the shared rules make of it, so Java decides as desktop does: `offered`
@@ -368,20 +335,7 @@ pub fn execute(host: &dyn Host, op: &str, argument: &str) -> String {
         "capabilities" | "files.capabilities" => {
             capabilities_with_files(host.capabilities_with_files())
         }
-        "library" => ok(host.library_with_unadded(argument.trim() == "include=unadded")),
-        "library_add" => {
-            let game_id = serde_json::from_str::<Value>(argument)
-                .ok()
-                .and_then(|v| v.get("game_id").and_then(Value::as_str).map(str::to_owned));
-            let Some(game_id) = game_id.filter(|s| !s.trim().is_empty()) else {
-                return argument_error("library_add: missing game_id".to_owned());
-            };
-            match host.add_to_library(&game_id) {
-                Ok(Some(added)) => ok(Ok(added_game_json(&added))),
-                Ok(None) => ok::<Value>(Ok(Value::Null)),
-                Err(e) => ok::<Value>(Err(e)),
-            }
-        }
+        "library" => ok(host.library()),
         "session" => ok(host.session()),
         "session_move" => ok(host.stream_move()),
         "session_continue_here" => ok(host.continue_here()),
@@ -462,15 +416,7 @@ pub fn execute(host: &dyn Host, op: &str, argument: &str) -> String {
 /// Builds the client and runs the operation.
 pub fn request(endpoint: &Endpoint, op: &str, argument: &str) -> String {
     match client(endpoint) {
-        // This device's away wake keys (`crate::wake_relay`); the app keeps them out of logs.
-        Ok(client) if op == crate::wake_relay::KEYS_OP => ok(client.wake_relay()),
-        // Show PC screen on the launch curtain (`LaunchCurtainController`).
-        Ok(client) if op == "session.curtain.dismiss" => ok(client.dismiss_launch_curtain()),
-        Ok(client) => quick_suspend::execute(&client, op)
-            .or_else(|| stream_doctor::execute(&client, op, argument))
-            .or_else(|| party_audio::execute(&client, op, argument))
-            .or_else(|| crate::hub_sync::execute(&client, op, argument))
-            .unwrap_or_else(|| execute(&client, op, argument)),
+        Ok(client) => execute(&client, op, argument),
         Err(error) => error_envelope(&error),
     }
 }
@@ -513,7 +459,7 @@ pub(crate) fn endpoint(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_nativeApiSetSecondScreen(
+pub extern "system" fn Java_com_limelight_nvstream_jni_NativeApiBridge_setSecondScreen(
     _: JNIEnv,
     _: JClass,
     second_screen: jboolean,
@@ -523,7 +469,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_nativeApiSetS
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_nativeApiRequest(
+pub extern "system" fn Java_com_limelight_nvstream_jni_NativeApiBridge_request(
     mut env: JNIEnv,
     _: JClass,
     op: JString,
@@ -561,10 +507,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_nativeApiRequ
         Err(_) => std::ptr::null_mut(),
     }
 }
-
-mod party_audio;
-mod quick_suspend;
-mod stream_doctor;
 
 #[cfg(test)]
 mod tests;

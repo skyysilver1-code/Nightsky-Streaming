@@ -28,11 +28,9 @@ public class TrackpadContext implements TouchContext {
     private double distanceMoved;
     private int pointerCount;
     private boolean clickedMiddle = false;
-    private boolean gestureNonTap = false;
     private int maxPointerCountInGesture;
     private boolean isClickPending;
     private byte pendingClickButton = MouseButtonPacket.BUTTON_LEFT;
-    private byte activeDragButton = MouseButtonPacket.BUTTON_LEFT;
     private boolean isDblClickPending;
     private boolean isFlicking;
     private double velocityX = 0.0;
@@ -229,7 +227,7 @@ public class TrackpadContext implements TouchContext {
             if (Math.sqrt(velocityX * velocityX + velocityY * velocityY) * MOMENTUM_FRAME_INTERVAL_MS < 0.5) {
                 isFlicking = false;
                 if (confirmedDrag) {
-                    conn.sendMouseButtonUp(activeDragButton);
+                    conn.sendMouseButtonUp(getMouseButtonIndex());
                     confirmedDrag = false;
                 }
             }
@@ -299,6 +297,7 @@ public class TrackpadContext implements TouchContext {
         if (pointerCount == 2) {
             return MouseButtonPacket.BUTTON_RIGHT;
         } else if (pointerCount == 3) {
+            clickedMiddle = true;
             return MouseButtonPacket.BUTTON_MIDDLE;
         } else {
             return MouseButtonPacket.BUTTON_LEFT;
@@ -316,7 +315,7 @@ public class TrackpadContext implements TouchContext {
             isFlicking = false;
             handler.removeCallbacksAndMessages(null);
             if (confirmedDrag) {
-                conn.sendMouseButtonUp(activeDragButton);
+                conn.sendMouseButtonUp(getMouseButtonIndex());
                 confirmedDrag = false;
             }
         }
@@ -330,13 +329,12 @@ public class TrackpadContext implements TouchContext {
             // A completely new gesture has started.
             // Cancel any pending scroll->move transition.
             clickedMiddle = false;
-            gestureNonTap = false;
             handler.removeCallbacks(scrollTransitionRunnable);
             isScrollTransitioning = false;
             maxPointerCountInGesture = pointerCount;
             originalTouchTime = eventTime;
             if (confirmedDrag) {
-                conn.sendMouseButtonUp(activeDragButton);
+                conn.sendMouseButtonUp(getMouseButtonIndex());
             }
             cancelled = confirmedMove = confirmedScroll = confirmedDrag = isDblClickPending = false;
             distanceMoved = 0;
@@ -351,19 +349,9 @@ public class TrackpadContext implements TouchContext {
                 isClickPending = false;
                 isDblClickPending = true;
                 confirmedDrag = true;
-                activeDragButton = pendingClickButton;
             }
         } else {
-            long elapsed = eventTime - originalTouchTime;
-            boolean tapEligible = !gestureNonTap
-                    && !confirmedMove
-                    && !confirmedScroll
-                    && !confirmedDrag
-                    && !isDblClickPending
-                    && !isClickPending
-                    && elapsed >= 0
-                    && elapsed <= TAP_TIME_THRESHOLD;
-            if (pointerCount == 2 && maxPointerCountInGesture == 3 && !clickedMiddle && tapEligible) {
+            if (pointerCount == 2 && !confirmedMove) {
                 conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_MIDDLE);
                 conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_MIDDLE);
                 isClickPending = false;
@@ -371,7 +359,7 @@ public class TrackpadContext implements TouchContext {
                 confirmedDrag = false;
                 clickedMiddle = true;
             // Second finger released, should trigger right click immediately
-            } else if (pointerCount == 1 && maxPointerCountInGesture == 2 && !clickedMiddle && tapEligible) {
+            } else if (pointerCount == 1 && !confirmedMove && !clickedMiddle) {
                 conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
                 conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
                 isClickPending = false;
@@ -409,13 +397,12 @@ public class TrackpadContext implements TouchContext {
 
         if (isDblClickPending) {
             handler.removeCallbacksAndMessages(null);
-            conn.sendMouseButtonUp(activeDragButton);
-            conn.sendMouseButtonDown(activeDragButton);
-            conn.sendMouseButtonUp(activeDragButton);
+            conn.sendMouseButtonUp(buttonIndex);
+            conn.sendMouseButtonDown(buttonIndex);
+            conn.sendMouseButtonUp(buttonIndex);
             isClickPending = false;
             isDblClickPending = false;
             confirmedDrag = false;
-            gestureNonTap = true;
         }
         else if (confirmedDrag) {
             handler.removeCallbacksAndMessages(null);
@@ -425,15 +412,11 @@ public class TrackpadContext implements TouchContext {
                 isFlicking = true;
                 handler.post(momentumRunnable);
             } else {
-                conn.sendMouseButtonUp(activeDragButton);
+                conn.sendMouseButtonUp(buttonIndex);
                 confirmedDrag = false;
             }
-            gestureNonTap = true;
         }
         else if (isTap(eventTime)) {
-            if (buttonIndex == MouseButtonPacket.BUTTON_MIDDLE) {
-                clickedMiddle = true;
-            }
             conn.sendMouseButtonDown(buttonIndex);
             isClickPending = true;
             pendingClickButton = buttonIndex;
@@ -597,7 +580,7 @@ public class TrackpadContext implements TouchContext {
 
         if (confirmedDrag) {
             handler.removeCallbacks(clickReleaseRunnable);
-            conn.sendMouseButtonUp(activeDragButton);
+            conn.sendMouseButtonUp(getMouseButtonIndex());
             confirmedDrag = false;
         }
         isDblClickPending = false;
@@ -623,13 +606,12 @@ public class TrackpadContext implements TouchContext {
         }
 
         if (pointerCount < this.pointerCount && confirmedDrag && !isFlicking) {
-            conn.sendMouseButtonUp(activeDragButton);
+            conn.sendMouseButtonUp(getMouseButtonIndex());
             confirmedDrag = false;
             confirmedMove = false;
             confirmedScroll = false;
             isClickPending = false;
             isDblClickPending = false;
-            gestureNonTap = true;
         }
 
         this.pointerCount = pointerCount;

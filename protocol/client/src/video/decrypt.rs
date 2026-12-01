@@ -1,19 +1,20 @@
 //! `SS_ENC_VIDEO`: each datagram is a 32-byte `ENC_VIDEO_HEADER` (12-byte IV, frame number,
 //! 16-byte tag) followed by the AES-128-GCM encrypted RTP packet, without associated data.
 
-use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, Tag, UnboundKey};
+use aes_gcm::aead::generic_array::GenericArray;
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::Aes128Gcm;
 
 use super::ENC_VIDEO_HEADER_SIZE;
 
 pub(super) struct Decryptor {
-    cipher: LessSafeKey,
+    cipher: Aes128Gcm,
 }
 
 impl Decryptor {
     pub(super) fn new(key: &[u8; 16]) -> Self {
-        let unbound = UnboundKey::new(&AES_128_GCM, key).expect("16-byte AES-128 key");
         Self {
-            cipher: LessSafeKey::new(unbound),
+            cipher: Aes128Gcm::new(GenericArray::from_slice(key)),
         }
     }
 
@@ -23,15 +24,12 @@ impl Decryptor {
         let ciphertext = &datagram[ENC_VIDEO_HEADER_SIZE..];
         let plain = out.get_mut(..ciphertext.len())?;
         plain.copy_from_slice(ciphertext);
-        let iv: [u8; 12] = datagram[..12].try_into().ok()?;
-        let tag: [u8; 16] = datagram[16..32].try_into().ok()?;
         self.cipher
-            .open_in_place_separate_tag(
-                Nonce::assume_unique_for_key(iv),
-                Aad::empty(),
-                Tag::from(tag),
+            .decrypt_in_place_detached(
+                GenericArray::from_slice(&datagram[..12]),
+                &[],
                 plain,
-                0..,
+                GenericArray::from_slice(&datagram[16..32]),
             )
             .ok()?;
         Some(ciphertext.len())

@@ -158,16 +158,11 @@ public class MediaCodecDrainBudgetTest {
         }
 
         @Implementation public void releaseOutputBuffer(int index, boolean render) {
-            assertTrue((render ? "Presentation" : "Discard") + " must own its buffer", result.owned.remove(index));
-            if (render) {
-                if (result.firstRenderedFrame < 0) result.firstRenderedFrame = index;
-                result.rendered.add(SystemClock.elapsedRealtimeNanos());
-                result.drainRun = 0;
-            } else {
-                result.dropped++;
-                result.lastDroppedFrame = index;
-                result.maximumDrainRun = Math.max(result.maximumDrainRun, ++result.drainRun);
-            }
+            assertFalse(render);
+            assertTrue("Discard must own its buffer", result.owned.remove(index));
+            result.dropped++;
+            result.lastDroppedFrame = index;
+            result.maximumDrainRun = Math.max(result.maximumDrainRun, ++result.drainRun);
             advance(releaseCostNs);
         }
 

@@ -53,30 +53,24 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
     private SurfaceTexture texture;
     private Surface inputSurface;
     private int sourceTexture, intermediateTexture, framebuffer;
-    private int upscaleProgram, rcasProgram, transformUniform, nativeResolutionUniform = -1;
-    // Nightsky: CAS / Luma sharpening strength, changed live from the stream menu.
+    private int upscaleProgram, rcasProgram, transformUniform;
     private int casUniform = -1;
     private volatile float casStrength;
     private int surfaceWidth, surfaceHeight;
-    private long lastSurfaceQueryNs;
-    private volatile boolean surfaceSizeDirty;
     private int[] viewport;
     private long fence;
-    // workStartNs is when the decoder released the frame (for the stall check); gpuStartNs is when
-    // it was latched, so the sample is the reconstruction and not the wait in front of it.
+    // CAS's watchdog starts after latching an input, not at decoder release. Decoder/texture queue
+    // age cannot establish that the CAS presenter is stuck. Other filters retain their old policy.
+    // gpuStartNs times latch-to-fence wall latency for diagnostics, not isolated shader execution.
     private volatile long workStartNs;
-    private long gpuStartNs, submitDurationNs;
+    private long gpuStartNs;
     private int pendingDrops;
     private boolean frameAvailable;
     // glGetError synchronises with the driver, so release builds check it on every 120th draw only.
     private static final int ERROR_CHECK_INTERVAL = 120;
     private static final long FENCE_WAIT_NS = 4_000_000L;
-    private static final long IDLE_FENCE_POLL_MS = 250L;
-    private static final long SURFACE_QUERY_INTERVAL_NS = 250_000_000L;
-    private static final int[] COLOR_ATTACHMENT0 = {GLES30.GL_COLOR_ATTACHMENT0};
     private int drawnFrames;
     private volatile boolean closed;
-    private volatile boolean paused;
     private volatile String failureDetail;
     // Frame Warp (docs/frame-warp.md): the picture drawn without upscaling, shifted by warp.frag. The fields below
     // are the GL thread's.
@@ -87,12 +81,10 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
     private byte[] maskCells = new byte[0];
     private ByteBuffer maskUpload;
     private int warpUniform, lensUniform, maskTexture;
-    private final GlesFrameWarpV2 warpV2 = new GlesFrameWarpV2();
     private int maskGeneration = -1;
-    // The decoder time of the picture on screen (-1 before one), and the shift & homography cross terms it was last drawn with.
+    // The decoder time of the picture on screen (-1 before one), and the shift it was last drawn with, picture px.
     private long shownPtsUs = -1;
     private float drawnShiftX, drawnShiftY;
-    private float drawnCrossH01, drawnCrossH10;
     // Whether that draw's shift was active (the host's model locked, or fading out after it unlocked), and the input
     // count it reflected (MoonBridge.frameWarpInputState(), read before the shift): frame_warp_mask.h's FrameWarpDrawn.
     private boolean drawnActive;
@@ -107,10 +99,8 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
     private long refreshFollowsNs;
     private final long[] refreshGapsNs = new long[4];
     private int refreshGapIndex;
-    // A redraw between pictures moves the shift by at least this much, picture px, or moves the
-    // off-diagonal homography cross terms (h01, h10) by at least REDRAW_CROSS.
+    // A redraw between pictures moves the shift by at least this much, picture px.
     static final float REDRAW_SHIFT_PX = 0.25f;
-    static final float REDRAW_CROSS = 1e-4f;
 
     GlesUpscaler(Context context, Surface output, UpscalingPolicy.Mode mode, int width, int height,
                  boolean stretch, int sharpness, UpscalingPolicy policy) {
@@ -176,23 +166,17 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         pictureCrop = crop.clone();
     }
 
-    /** Marks the window size dirty so the next frame queries EGL surface dimensions immediately. */
-    void notifySurfaceResized() {
-        surfaceSizeDirty = true;
+    boolean tracksSharpeningHandoff() {
+        return mode.isSharpening();
     }
 
     long releaseFrame(long targetNs) {
         return frames.release(System.nanoTime(), targetNs);
     }
 
-    /** As releaseFrame(long), with the decoder's presentation time of the frame for Frame Warp. */
+    /** Uses the decoder's frame timestamp to find the corresponding Frame Warp input. */
     long releaseFrame(long targetNs, long ptsUs) {
         return frames.release(System.nanoTime(), targetNs, ptsUs);
-    }
-
-    /** Nightsky: CAS and Luma hand each frame over through this presenter and count its handoff. */
-    boolean tracksSharpeningHandoff() {
-        return mode.isSharpening();
     }
 
     long releaseSharpenedFrame(long targetNs, long ptsUs, FrameLatencyStats stats) {
@@ -204,8 +188,6 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         FrameLatencyStats stats = frameStats;
         if (stats != null && ptsUs >= 0) stats.onFrameReplaced(ptsUs);
     }
-
-    void setCasStrength(float value) { casStrength = Math.max(0f, Math.min(1f, value)); }
 
     /** Whether this presenter draws Frame Warp. */
     boolean drawsFrameWarp() {
@@ -265,7 +247,6 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         if (packing != null) require(extensions.contains("GL_EXT_YUV_target"), "raw YUV sampling");
         require(EGL14.eglSwapInterval(display, 0), "EGL swap interval");
         querySurfaceSize();
-        lastSurfaceQueryNs = System.nanoTime();
         surfaceWidth = size[0];
         surfaceHeight = size[1];
         viewport = UpscalingPolicy.viewport(packing == null ? width : packing.width,
@@ -292,8 +273,6 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
             GLES30.glUniform1i(GLES30.glGetUniformLocation(upscaleProgram, "packingVersion"), packing.version);
             GLES30.glUniform4i(GLES30.glGetUniformLocation(upscaleProgram, "picture"),
                     packing.width, packing.height, packing.paddedWidth, packing.paddedHeight);
-            nativeResolutionUniform = GLES30.glGetUniformLocation(upscaleProgram, "nativeResolution");
-            updateNativeResolution();
             updateHdr();
         }
         if (mode == UpscalingPolicy.Mode.FSR1) {
@@ -357,7 +336,6 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         GLES30.glUniform3f(warpUniform, 0f, 0f, 0f);
         // A flat picture's lens terms
         GLES30.glUniform4f(lensUniform, 0f, 0f, 1f, 1f);
-        warpV2.locate(upscaleProgram);
         GLES30.glGenTextures(1, size, 0);
         maskTexture = size[0];
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
@@ -410,8 +388,6 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         if (code >= 0 && code != maskGeneration) refreshMask();
         drawnShiftX = active ? warpOut[2] : 0f;
         drawnShiftY = active ? warpOut[3] : 0f;
-        drawnCrossH01 = GlesFrameWarpV2.value(active, warpOut, 2);
-        drawnCrossH10 = GlesFrameWarpV2.value(active, warpOut, 3);
         drawnActive = active;
         drawnInputSeq = inputSeq;
         GLES30.glUniform3f(warpUniform, active ? warpOut[0] : 0f, active ? warpOut[1] : 0f,
@@ -419,7 +395,6 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         // As the PC gave them, y down: warp.frag turns the picture in those coordinates
         GLES30.glUniform4f(lensUniform, active ? warpOut[4] : 0f, active ? warpOut[5] : 0f,
                 active ? warpOut[6] : 1f, active ? warpOut[7] : 1f);
-        warpV2.apply(active, warpOut);
         // Redraws between pictures follow a locked model only: one refresh is looked at after each such draw
         if (active) postRefresh();
     }
@@ -435,27 +410,15 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         return Math.hypot(x - drawnX, y - drawnY) >= REDRAW_SHIFT_PX;
     }
 
-    /** Whether a shift or its off-diagonal homography cross terms (h01, h10) moved enough to draw again. */
-    static boolean needsRedraw(float drawnX, float drawnY, float drawnH01, float drawnH10,
-                               float x, float y, float h01, float h10) {
-        return needsRedraw(drawnX, drawnY, x, y)
-                || Math.hypot(h01 - drawnH01, h10 - drawnH10) >= REDRAW_CROSS;
-    }
-
     /**
      * Whether the shift of the picture on screen may have moved since it was drawn with {@code drawnX, drawnY}
      * (picture px, {@code active} its code was) and input count {@code drawnSeq}, given {@code inputState} now
-     * (MoonBridge.frameWarpInputState()): only with a locked model, and then while the shift or cross terms on screen
-     * are not zero, input was sent since, or the stick is deflected. As frame_warp_mask.h's FrameWarpDrawn::mayMove().
+     * (MoonBridge.frameWarpInputState()): only with a locked model, and then while the shift on screen is not zero, input
+     * was sent since, or the stick is deflected. As frame_warp_mask.h's FrameWarpDrawn::mayMove().
      */
     static boolean mayMove(boolean active, float drawnX, float drawnY, int drawnSeq, long inputState) {
-        return mayMove(active, drawnX, drawnY, 0f, 0f, drawnSeq, inputState);
-    }
-
-    static boolean mayMove(boolean active, float drawnX, float drawnY, float drawnH01, float drawnH10,
-                           int drawnSeq, long inputState) {
         if (!active) return false;
-        if (drawnX != 0f || drawnY != 0f || drawnH01 != 0f || drawnH10 != 0f) return true;
+        if (drawnX != 0f || drawnY != 0f) return true;
         return (int) inputState != drawnSeq || (inputState & MoonBridge.FRAME_WARP_STICK_DEFLECTED) != 0;
     }
 
@@ -477,28 +440,24 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
      */
     private void onRefresh(long frameTimeNanos) {
         refreshPosted = false;
-        if (closed || paused || policy.getReason() != UpscalingPolicy.Reason.NONE) return;
+        if (closed || policy.getReason() != UpscalingPolicy.Reason.NONE) return;
         if (refreshFollowsNs != 0) {
             refreshGapsNs[refreshGapIndex] = frameTimeNanos - refreshFollowsNs;
             refreshGapIndex = (refreshGapIndex + 1) % refreshGapsNs.length;
         }
         refreshFollowsNs = 0;
-        if (shownPtsUs < 0 || !mayMove(drawnActive, drawnShiftX, drawnShiftY, drawnCrossH01, drawnCrossH10,
-                drawnInputSeq, MoonBridge.frameWarpInputState())) return;
+        if (shownPtsUs < 0 || !mayMove(drawnActive, drawnShiftX, drawnShiftY, drawnInputSeq,
+                MoonBridge.frameWarpInputState())) return;
         postRefresh();
         refreshFollowsNs = frameTimeNanos;
-        // A redraw stamped now would queue behind a picture asked for a later refresh.
-        // Retire a completed pipelined fence without blocking before deciding whether to skip.
-        if (fence != 0) pollFenceNonBlocking();
+        // A redraw stamped now would queue behind a picture asked for a later refresh
         if (fence != 0 || frameAvailable || frameTimeNanos < lastTargetNs + refreshPeriodNs() / 2 ||
                 frames.oldestReleaseNs() != 0) return;
         try {
             // Peeked, so a refresh that draws nothing is not counted; the redraw takes its own shift (applyWarp)
             int code = MoonBridge.frameWarpPeekForPts(shownPtsUs, warpOut);
             boolean active = code != MoonBridge.FRAME_WARP_INACTIVE;
-            if (!needsRedraw(drawnShiftX, drawnShiftY, drawnCrossH01, drawnCrossH10,
-                    active ? warpOut[2] : 0f, active ? warpOut[3] : 0f,
-                    GlesFrameWarpV2.value(active, warpOut, 2), GlesFrameWarpV2.value(active, warpOut, 3))) return;
+            if (!needsRedraw(drawnShiftX, drawnShiftY, active ? warpOut[2] : 0f, active ? warpOut[3] : 0f)) return;
             long nowNs = System.nanoTime();
             workStartNs = nowNs;
             gpuStartNs = nowNs;
@@ -615,23 +574,15 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         require(EGL14.eglQuerySurface(display, window, EGL14.EGL_HEIGHT, size, 1), "EGL height");
     }
 
-    private void updateNativeResolution() {
-        if (packing != null && nativeResolutionUniform >= 0) {
-            GLES30.glUseProgram(upscaleProgram);
-            GLES30.glUniform1i(nativeResolutionUniform,
-                    viewport[2] == packing.width && viewport[3] == packing.height ? 1 : 0);
-        }
-    }
-
     @Override
     public void onFrameAvailable(SurfaceTexture surfaceTexture) {
-        if (closed || paused || policy.getReason() != UpscalingPolicy.Reason.NONE) return;
+        if (closed || policy.getReason() != UpscalingPolicy.Reason.NONE) return;
         frameAvailable = true;
         try {
             handler.removeCallbacks(pollCompletion);
-            // Retire the previous frame's pipelined fence before latching the new frame.
+            // A frame behind a pending draw waits for it here (one slice; a longer wait goes on in the posted poll).
             awaitFence();
-            if (paused || fence != 0 || !frameAvailable || policy.getReason() != UpscalingPolicy.Reason.NONE) return;
+            if (fence != 0 || !frameAvailable || policy.getReason() != UpscalingPolicy.Reason.NONE) return;
             drawFrame();
         } catch (RuntimeException e) {
             LimeLog.warning("Upscaling frame failed: " + e);
@@ -639,31 +590,27 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         }
     }
 
+    void setCasStrength(float value) { casStrength = Math.max(0f, Math.min(1f, value)); }
+
     private void drawFrame() {
-        if (closed || paused) return;
         try {
             frameAvailable = false;
             texture.updateTexImage();
             if (!frames.consume(texture.getTimestamp(), frame)) return;
+            if (!tracksSharpeningHandoff()) workStartNs = frame[0];
             gpuStartNs = System.nanoTime();
-            // Nightsky: CAS's watchdog starts at the latch: the decoder's queue age says nothing about this presenter.
-            workStartNs = tracksSharpeningHandoff() ? gpuStartNs : frame[0];
+            if (tracksSharpeningHandoff()) workStartNs = gpuStartNs;
             pendingDrops = (int) frame[2];
-            if (surfaceSizeDirty || gpuStartNs - lastSurfaceQueryNs >= SURFACE_QUERY_INTERVAL_NS) {
-                surfaceSizeDirty = false;
-                lastSurfaceQueryNs = gpuStartNs;
-                querySurfaceSize();
-                if (size[0] != surfaceWidth || size[1] != surfaceHeight) {
-                    if (packing == null && !frameWarp) {
-                        policy.fail(UpscalingPolicy.Reason.SIZE_CHANGED);
-                        return;
-                    }
-                    surfaceWidth = size[0];
-                    surfaceHeight = size[1];
-                    viewport = UpscalingPolicy.viewport(packing != null ? packing.width : pictureWidth,
-                            packing != null ? packing.height : pictureHeight, surfaceWidth, surfaceHeight, stretch);
-                    updateNativeResolution();
+            querySurfaceSize();
+            if (size[0] != surfaceWidth || size[1] != surfaceHeight) {
+                if (packing == null && !frameWarp) {
+                    policy.fail(UpscalingPolicy.Reason.SIZE_CHANGED);
+                    return;
                 }
+                surfaceWidth = size[0];
+                surfaceHeight = size[1];
+                viewport = UpscalingPolicy.viewport(packing != null ? packing.width : pictureWidth,
+                        packing != null ? packing.height : pictureHeight, surfaceWidth, surfaceHeight, stretch);
             }
             texture.getTransformMatrix(transform);
             // A picture without padding samples SurfaceTexture's transform untouched.
@@ -693,14 +640,13 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         require(EGLExt.eglPresentationTimeANDROID(display, window, presentNs), "EGL presentation time");
         if (frameWarp) lastTargetNs = presentNs > 0 ? presentNs : System.nanoTime();
         require(EGL14.eglSwapBuffers(display, window), "EGL swap");
-        submitDurationNs = System.nanoTime() - gpuStartNs;
+        GLES30.glFlush();
         FrameLatencyStats stats = frameStats;
         if (stats != null && tracksSharpeningHandoff() && frame[3] == ptsUs && ptsUs >= 0) {
             stats.onPresenterHandedOff(ptsUs, System.nanoTime(), presentNs);
             frame[3] = -1;
         }
-        // Pipeline fence retirement 1 frame deep; fallback timer retires static frames before STALL_LIMIT_NS.
-        handler.postDelayed(pollCompletion, IDLE_FENCE_POLL_MS);
+        awaitFence();
     }
 
     /** The single-pass (or FSR's two-pass) draw of the latched picture into the window. */
@@ -713,7 +659,6 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         if (frameWarp) applyWarp(ptsUs);
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, framebuffer);
         if (mode == UpscalingPolicy.Mode.FSR1) {
-            GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, COLOR_ATTACHMENT0, 0);
             GLES30.glViewport(0, 0, viewport[2], viewport[3]);
             GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3);
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
@@ -726,27 +671,16 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         if (checkErrors) require(GLES30.glGetError() == GLES30.GL_NO_ERROR, "Upscaling draw");
     }
 
-    private void pollFenceNonBlocking() {
-        if (closed || paused || fence == 0 || policy.getReason() != UpscalingPolicy.Reason.NONE) return;
-        int status = GLES30.glClientWaitSync(fence, 0, 0);
-        if (status == GLES30.GL_ALREADY_SIGNALED || status == GLES30.GL_CONDITION_SATISFIED) {
-            handler.removeCallbacks(pollCompletion);
-            GLES30.glDeleteSync(fence);
-            fence = 0;
-            workStartNs = 0;
-            recordFrame(submitDurationNs);
-        }
-    }
-
-    // Nightsky: CAS keeps the timing as a diagnostic without the other filters' frame-budget fallback.
-    private void recordFrame(long elapsedNs) {
-        if (mode == UpscalingPolicy.Mode.SHARPEN) policy.recordCasPresentation(elapsedNs);
-        else policy.recordFrame(elapsedNs, pendingDrops);
-    }
-
-    /** Retires the pending draw's fence in FENCE_WAIT_NS slices so a lost fence cannot hang this thread. */
+    /**
+     * Completes the pending draw once its fence signals. This thread has nothing else to do while a draw is on the GPU
+     * (a frame behind it cannot be latched, and Frame Warp's refresh redraw skips while a fence is pending), so it
+     * waits for the fence here: one wakeup per frame instead of one per millisecond. The wait is cut into slices of
+     * {@link #FENCE_WAIT_NS}, so a lost fence cannot hang the thread: after a slice that ends without the signal the
+     * stall check runs and the wait goes on from a posted message, behind whatever else is queued (close(), a
+     * Frame Warp or HDR update).
+     */
     private void awaitFence() {
-        if (closed || paused || fence == 0 || policy.getReason() != UpscalingPolicy.Reason.NONE) return;
+        if (closed || fence == 0 || policy.getReason() != UpscalingPolicy.Reason.NONE) return;
         long waitStartNs = System.nanoTime();
         checkFence(GLES30.glClientWaitSync(fence, GLES30.GL_SYNC_FLUSH_COMMANDS_BIT, FENCE_WAIT_NS),
                 System.nanoTime() - waitStartNs);
@@ -764,17 +698,21 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
             GLES30.glDeleteSync(fence);
             fence = 0;
             workStartNs = 0;
-            // Record submit time when GPU already finished during the inter-frame gap, or full
-            // wall time when we actually waited on an overloaded GPU.
-            long gpuNs = status == GLES30.GL_ALREADY_SIGNALED ? submitDurationNs : (System.nanoTime() - gpuStartNs);
-            recordFrame(gpuNs);
-            if (!closed && !paused && frameAvailable && policy.getReason() == UpscalingPolicy.Reason.NONE) drawFrame();
+            // From the latch to the fence: the draw, swap blocking and the wait for the fence,
+            // but not the wait for the render thread before the latch. A conservative estimate of
+            // presentation latency, not isolated shader time or scanout. CAS keeps this diagnostic
+            // without applying the other filters' frame-budget fallback.
+            long elapsedNs = System.nanoTime() - gpuStartNs;
+            if (mode == UpscalingPolicy.Mode.SHARPEN) policy.recordCasPresentation(elapsedNs);
+            else policy.recordFrame(elapsedNs, pendingDrops);
+            // Latch the newest waiting texture only after the previous draw has completed.
+            if (frameAvailable && policy.getReason() == UpscalingPolicy.Reason.NONE) drawFrame();
         } else if (status == GLES30.GL_WAIT_FAILED) {
             if (failureDetail == null) failureDetail = "GPU fence wait failed";
             policy.fail(UpscalingPolicy.Reason.GPU_ERROR);
         } else {
             policy.checkStall(elapsed);
-            if (!closed && !paused && policy.getReason() == UpscalingPolicy.Reason.NONE) {
+            if (policy.getReason() == UpscalingPolicy.Reason.NONE) {
                 handler.postDelayed(pollCompletion, repostDelayMs(waitedNs));
             }
         }
@@ -783,7 +721,6 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
     void setHdrMode(boolean enabled, byte[] metadata) {
         byte[] copy = metadata == null ? null : metadata.clone();
         handler.post(() -> {
-            if (closed || paused) return;
             try {
                 hdr = enabled;
                 hdrMetadata = copy;
@@ -823,20 +760,8 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         }
     }
 
-    /** Stops further GL presentation without blocking on the EGL thread (safe from the UI thread). */
-    void pausePresentation() {
-        paused = true;
-        if (handler == null) return;
-        handler.removeCallbacks(pollCompletion);
-        handler.post(() -> {
-            if (choreographer != null) choreographer.removeFrameCallback(warpRefresh);
-            refreshPosted = false;
-        });
-    }
-
     @Override
     public void close() {
-        paused = true;
         closed = true;
         handler.post(() -> {
             handler.removeCallbacksAndMessages(null);

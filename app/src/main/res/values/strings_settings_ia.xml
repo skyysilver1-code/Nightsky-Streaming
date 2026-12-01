@@ -21,6 +21,7 @@
 
     <!-- Short lines under a row -->
     <string name="settings_needs_host_support">Needs PC support</string>
+    <string name="settings_pc_display_mode_value">Set for each PC in its menu</string>
     <string name="settings_help_summary">Setup, pairing and common fixes.</string>
     <string name="settings_latency_benchmark_summary">Tests this device’s decode and display timing without a PC.</string>
     <string name="settings_low_latency_partial">Partly off</string>
@@ -30,7 +31,7 @@
     <string name="title_low_latency_decoding">Low-latency decoding</string>
     <string name="summary_low_latency_decoding">Uses the low-latency modes of Android and the decoder, for less delay. Leave it on; turn it off only to test a decoding problem.</string>
 
-    <string name="settings_touch_mode_help">Trackpad: drag to move the cursor, tap to click.\nTrackpad (touchpad gestures): like Trackpad, with a physical touchpad’s gestures. Tap to click, tap and touch again to drag, two fingers to scroll, flick for momentum.\nDirect mouse: the cursor goes where you tap.\nMulti-touch: touches reach the PC as touch input. Without PC support this works like Direct mouse.\nLocal cursor: a pointer drawn on this device follows your finger at once; tap to click where it points.\nTouch off: the screen ignores touch while you play with a controller. Swipe back or press Back for the Control Center.</string>
+    <string name="settings_touch_mode_help">Trackpad: drag to move the cursor, tap to click.\nTrackpad (touchpad gestures): like Trackpad, with a physical touchpad’s gestures. Tap to click, tap and touch again to drag, two fingers to scroll, flick for momentum.\nDirect mouse: the cursor goes where you tap.\nMulti-touch: touches reach the PC as touch input. Without PC support this works like Direct mouse.\nLocal cursor: a pointer drawn on this device follows your finger at once; tap to click where it points.\nTouch off: the screen ignores touch while you play with a controller. Swipe back or press Back for the stream menu.</string>
 
     <!-- Resolution and frame rate choices that come from this device's screen -->
     <string name="resolution_screen">Screen size (%1$s)</string>
@@ -38,5 +39,4 @@
     <string name="resolution_screen_portrait">Screen size, portrait (%1$s)</string>
     <string name="resolution_screen_cutout_portrait">Screen size, portrait, avoiding the camera cutout (%1$s)</string>
     <string name="fps_screen">Screen refresh rate (%1$d FPS)</string>
-    <string name="resolution_screen_percent">%1$s of screen size (%2$s)</string>
 </resources>

@@ -113,36 +113,6 @@ public class TrackpadContextTest {
     }
 
     @Test
-    public void multiFingerDragReleasesOriginalButtonEvenWhenPointerCountChanges() {
-        Recorder connection = new Recorder();
-        TrackpadContext context = new TrackpadContext(connection, 1, false, 100, 100, 100, null);
-        // Two-finger tap starts pending right-button click (button 3).
-        context.setPointerCount(2);
-        context.touchDownEvent(500, 500, 1000, true);
-        context.touchUpEvent(500, 500, 1050);
-        assertEquals(Collections.singletonList("down 3"), connection.buttons);
-
-        // Second tap within CLICK_RELEASE_DELAY starts drag with activeDragButton = button 3.
-        context.setPointerCount(1);
-        context.touchDownEvent(500, 500, 1100, true);
-        context.touchMoveEvent(560, 500, 1120);
-        // Pointer count is now 1 (not 2); lifting or cancelling must still release button 3, never button 1.
-        context.touchUpEvent(560, 500, 1200);
-        assertEquals(Arrays.asList("down 3", "up 3"), connection.buttons);
-
-        // Same when cancelled after pointerCount drops to 0.
-        connection.buttons.clear();
-        context.setPointerCount(2);
-        context.touchDownEvent(500, 500, 2000, true);
-        context.touchUpEvent(500, 500, 2050);
-        context.touchDownEvent(500, 500, 2100, true);
-        context.touchMoveEvent(560, 500, 2120);
-        context.setPointerCount(0);
-        context.cancelTouch();
-        assertEquals(Arrays.asList("down 3", "up 3"), connection.buttons);
-    }
-
-    @Test
     public void aNegativeSensitivityFlipsThatAxisOnly() {
         int[] normal = drag(false, 100, 100, 100);
         int[] flipped = drag(false, -100, 100, 100);
@@ -315,44 +285,6 @@ public class TrackpadContextTest {
         // Scroll speed doubles it, and the screen's density (units per millimetre) does not change it.
         assertTrue(Math.abs(touchscreenScrollTotal(6, 20, 100, 10f) - 2 * 120 * 5) <= 6);
         assertTrue(Math.abs(touchscreenScrollTotal(6, 20, 50, 30f) - atDefault) <= 6);
-    }
-
-    @Test
-    public void twoFingerHoldAndThreeFingerHoldDoNotMiscountRightOrMiddleClicks() {
-        Recorder connection = new Recorder();
-        TrackpadContext first = new TrackpadContext(connection, 0, false, 100, 100, 100, null);
-        // Two-finger stationary hold (> TAP_TIME_THRESHOLD) lifting primary first must not click right.
-        first.setPointerCount(1);
-        first.touchDownEvent(500, 500, 1000, true);
-        first.setPointerCount(2);
-        first.touchUpEvent(500, 500, 1400);
-        first.setPointerCount(1);
-        first.touchDownEvent(530, 500, 1400, false);
-        assertTrue(connection.buttons.isEmpty());
-
-        // Three-finger quick tap lifting primary first clicks middle once, then lifting second must not click right.
-        connection.buttons.clear();
-        first.setPointerCount(1);
-        first.touchDownEvent(500, 500, 2000, true);
-        first.setPointerCount(3);
-        first.touchUpEvent(500, 500, 2060);
-        first.setPointerCount(2);
-        first.touchDownEvent(530, 500, 2060, false);
-        first.touchUpEvent(530, 500, 2090);
-        first.setPointerCount(1);
-        first.touchDownEvent(560, 500, 2090, false);
-        assertEquals(Arrays.asList("down 2", "up 2"), connection.buttons);
-
-        // Two-finger quick tap lifting primary first fires one right click without duplicates.
-        connection.buttons.clear();
-        first.setPointerCount(1);
-        first.touchDownEvent(500, 500, 3000, true);
-        first.setPointerCount(2);
-        first.touchUpEvent(500, 500, 3060);
-        first.setPointerCount(1);
-        first.touchDownEvent(530, 500, 3060, false);
-        first.touchUpEvent(530, 500, 3100);
-        assertEquals(Arrays.asList("down 3", "up 3"), connection.buttons);
     }
 
     /** Drags one finger 40 units right and returns what the host received, summed. */

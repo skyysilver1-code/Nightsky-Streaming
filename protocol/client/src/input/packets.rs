@@ -24,8 +24,6 @@ pub mod magic {
     pub const CONTROLLER_TOUCH: u32 = 0x5500_0005;
     pub const CONTROLLER_MOTION: u32 = 0x5500_0006;
     pub const CONTROLLER_BATTERY: u32 = 0x5500_0007;
-    /// Physical Steam Controller (2026) firmware attributes (`rubylight_protocol::steam_controller`).
-    pub const STEAM_ATTRIBUTES: u32 = rubylight_protocol::steam_controller::STEAM_ATTRIBUTES_MAGIC;
     /// Foundation Sunshine's laptop touchpad packets (Moonlight V+'s moonlight-common-c).
     pub const TOUCHPAD: u32 = 0x5500_0009;
     pub const TOUCHPAD_FRAME: u32 = 0x5500_000A;
@@ -101,7 +99,49 @@ pub mod mouse_button {
     pub const X2: u8 = 0x05;
 }
 
-pub use nightjar_policy::gamepad_constants::{button, capability};
+/// Controller button flags (`*_FLAG`); the upper 16 bits are Sunshine extensions.
+pub mod button {
+    pub const UP: u32 = 0x0001;
+    pub const DOWN: u32 = 0x0002;
+    pub const LEFT: u32 = 0x0004;
+    pub const RIGHT: u32 = 0x0008;
+    pub const PLAY: u32 = 0x0010;
+    pub const BACK: u32 = 0x0020;
+    pub const LS_CLK: u32 = 0x0040;
+    pub const RS_CLK: u32 = 0x0080;
+    pub const LB: u32 = 0x0100;
+    pub const RB: u32 = 0x0200;
+    pub const SPECIAL: u32 = 0x0400;
+    pub const A: u32 = 0x1000;
+    pub const B: u32 = 0x2000;
+    pub const X: u32 = 0x4000;
+    pub const Y: u32 = 0x8000;
+    pub const PADDLE1: u32 = 0x01_0000;
+    pub const PADDLE2: u32 = 0x02_0000;
+    pub const PADDLE3: u32 = 0x04_0000;
+    pub const PADDLE4: u32 = 0x08_0000;
+    pub const TOUCHPAD: u32 = 0x10_0000;
+    pub const MISC: u32 = 0x20_0000;
+    /// The Switch 2 Pro Controller's C button. Only a host with
+    /// `ControllerIdentityVersion` knows it, so its caller drops its own C
+    /// press from other hosts (the desktop does); the flag is also a Steam
+    /// Controller's left grip touch, which those hosts still get.
+    pub const C: u32 = rubylight_protocol::controller_identity::BUTTON_C;
+}
+
+/// Controller capabilities (`LI_CCAP_*`) of an arrival event.
+pub mod capability {
+    pub const ANALOG_TRIGGERS: u16 = 0x01;
+    pub const RUMBLE: u16 = 0x02;
+    pub const TRIGGER_RUMBLE: u16 = 0x04;
+    pub const TOUCHPAD: u16 = 0x08;
+    pub const ACCEL: u16 = 0x10;
+    pub const GYRO: u16 = 0x20;
+    pub const BATTERY_STATE: u16 = 0x40;
+    pub const RGB_LED: u16 = 0x80;
+    pub const DUAL_TOUCHPAD: u16 = 0x100;
+    pub const HAPTICS_PCM: u16 = crate::control::haptics::CAPABILITY;
+}
 
 /// Most controllers (bits in the active gamepad mask).
 pub const MAX_CONTROLLERS: u8 = 16;
@@ -161,15 +201,6 @@ pub enum InputEvent {
         vendor: u16,
         product: u16,
     },
-    /// Nonary's 20-byte speaker binding (`rubylight_protocol::ps_speaker_pcm::Binding`), sent
-    /// just before a PlayStation controller's arrival on a stream with speaker PCM.
-    SpeakerBinding {
-        number: u8,
-        owner: u64,
-    },
-    /// Physical Steam Controller (2026) firmware attributes (`0x5500_0008`), sent before its
-    /// `LI_CTYPE_STEAM` arrival so the host's virtual Steam Controller matches hardware.
-    SteamAttributes(rubylight_protocol::steam_controller::SteamAttributes),
     Touch {
         event: u8,
         pointer_id: u32,
@@ -258,8 +289,6 @@ impl InputEvent {
             Self::Controller { .. } => magic::MULTI_CONTROLLER,
             Self::ControllerArrival { .. } => magic::CONTROLLER_ARRIVAL,
             Self::ControllerIdentity { .. } => magic::CONTROLLER_IDENTITY,
-            Self::SpeakerBinding { .. } => rubylight_protocol::ps_speaker_pcm::BINDING_MAGIC,
-            Self::SteamAttributes(_) => magic::STEAM_ATTRIBUTES,
             Self::Touch { .. } => magic::TOUCH,
             Self::Pen {
                 roll: rubylight_protocol::pen::ROLL_UNKNOWN,
@@ -277,23 +306,14 @@ impl InputEvent {
     /// The packet as the host parses it. `sunshine` carries the upper controller button
     /// flags, which GFE does not take.
     pub fn encode(&self, sunshine: bool) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64);
-        self.encode_into(sunshine, &mut out);
-        out
-    }
-
-    /// Encodes the packet into `out` (replacing its contents), avoiding a per-event allocation
-    /// for callers that reuse a buffer.
-    pub fn encode_into(&self, sunshine: bool, out: &mut Vec<u8>) {
-        out.clear();
-        out.reserve(64);
+        let mut out = Vec::with_capacity(40);
         out.extend_from_slice(&[0; 4]);
         out.extend_from_slice(&self.magic().to_le_bytes());
         let le16 = |out: &mut Vec<u8>, v: u16| out.extend_from_slice(&v.to_le_bytes());
         let be16 = |out: &mut Vec<u8>, v: i16| out.extend_from_slice(&v.to_be_bytes());
         let float = |out: &mut Vec<u8>, v: f32| out.extend_from_slice(&v.to_le_bytes());
         match *self {
-            Self::EnableHaptics => le16(out, 1),
+            Self::EnableHaptics => le16(&mut out, 1),
             Self::Keyboard {
                 key_code,
                 modifiers,
@@ -301,14 +321,14 @@ impl InputEvent {
                 ..
             } => {
                 out.push(flags);
-                le16(out, key_code);
+                le16(&mut out, key_code);
                 out.push(modifiers);
-                le16(out, 0);
+                le16(&mut out, 0);
             }
             Self::Text(ref text) => out.extend_from_slice(text),
             Self::MouseMove { dx, dy } => {
-                be16(out, dx);
-                be16(out, dy);
+                be16(&mut out, dx);
+                be16(&mut out, dy);
             }
             Self::MousePosition {
                 x,
@@ -316,19 +336,19 @@ impl InputEvent {
                 width,
                 height,
             } => {
-                be16(out, x);
-                be16(out, y);
-                be16(out, 0);
-                be16(out, width);
-                be16(out, height);
+                be16(&mut out, x);
+                be16(&mut out, y);
+                be16(&mut out, 0);
+                be16(&mut out, width);
+                be16(&mut out, height);
             }
             Self::MouseButton { button, .. } => out.push(button),
             Self::Scroll { amount } => {
-                be16(out, amount);
-                be16(out, amount);
-                be16(out, 0);
+                be16(&mut out, amount);
+                be16(&mut out, amount);
+                be16(&mut out, 0);
             }
-            Self::HScroll { amount } => be16(out, amount),
+            Self::HScroll { amount } => be16(&mut out, amount),
             Self::Controller {
                 number,
                 active_mask,
@@ -338,19 +358,19 @@ impl InputEvent {
                 left_stick,
                 right_stick,
             } => {
-                le16(out, 0x001A);
-                le16(out, number);
-                le16(out, active_mask);
-                le16(out, 0x0014);
-                le16(out, buttons as u16);
+                le16(&mut out, 0x001A);
+                le16(&mut out, number);
+                le16(&mut out, active_mask);
+                le16(&mut out, 0x0014);
+                le16(&mut out, buttons as u16);
                 out.push(left_trigger);
                 out.push(right_trigger);
                 for axis in [left_stick.0, left_stick.1, right_stick.0, right_stick.1] {
-                    le16(out, axis as u16);
+                    le16(&mut out, axis as u16);
                 }
-                le16(out, 0x009C);
-                le16(out, if sunshine { (buttons >> 16) as u16 } else { 0 });
-                le16(out, 0x0055);
+                le16(&mut out, 0x009C);
+                le16(&mut out, if sunshine { (buttons >> 16) as u16 } else { 0 });
+                le16(&mut out, 0x0055);
             }
             Self::ControllerArrival {
                 number,
@@ -360,7 +380,7 @@ impl InputEvent {
             } => {
                 out.push(number);
                 out.push(kind);
-                le16(out, capabilities);
+                le16(&mut out, capabilities);
                 out.extend_from_slice(&supported_buttons.to_le_bytes());
             }
             Self::ControllerIdentity {
@@ -370,20 +390,9 @@ impl InputEvent {
             } => {
                 // `ControllerIdentity::encode`: controller, reserved, vendor, product, reserved.
                 out.extend_from_slice(&[number, 0]);
-                le16(out, vendor);
-                le16(out, product);
+                le16(&mut out, vendor);
+                le16(&mut out, product);
                 out.extend_from_slice(&[0, 0]);
-            }
-            // `Binding::encode`: slot, version 1, owner.
-            Self::SpeakerBinding { number, owner } => {
-                le16(out, u16::from(number));
-                le16(out, rubylight_protocol::ps_speaker_pcm::BINDING_VERSION);
-                out.extend_from_slice(&owner.to_le_bytes());
-            }
-            Self::SteamAttributes(attributes) => {
-                out.clear();
-                out.extend_from_slice(&attributes.encode());
-                return;
             }
             Self::Touch {
                 event,
@@ -397,10 +406,10 @@ impl InputEvent {
             } => {
                 out.push(event);
                 out.push(0);
-                le16(out, rotation);
+                le16(&mut out, rotation);
                 out.extend_from_slice(&pointer_id.to_le_bytes());
                 for v in [x, y, pressure_or_distance, contact_major, contact_minor] {
-                    float(out, v);
+                    float(&mut out, v);
                 }
             }
             Self::Pen {
@@ -418,15 +427,15 @@ impl InputEvent {
             } => {
                 out.extend_from_slice(&[event, tool, buttons, 0]);
                 for v in [x, y, pressure_or_distance] {
-                    float(out, v);
+                    float(&mut out, v);
                 }
-                le16(out, rotation);
+                le16(&mut out, rotation);
                 out.extend_from_slice(&[tilt, 0]);
-                float(out, contact_major);
-                float(out, contact_minor);
+                float(&mut out, contact_major);
+                float(&mut out, contact_minor);
                 if roll != rubylight_protocol::pen::ROLL_UNKNOWN {
-                    le16(out, roll);
-                    le16(out, 0);
+                    le16(&mut out, roll);
+                    le16(&mut out, 0);
                 }
             }
             Self::ControllerTouch {
@@ -441,7 +450,7 @@ impl InputEvent {
                 out.extend_from_slice(&[number, event, 0, touchpad]);
                 out.extend_from_slice(&pointer_id.to_le_bytes());
                 for v in [x, y, pressure] {
-                    float(out, v);
+                    float(&mut out, v);
                 }
             }
             Self::ControllerMotion {
@@ -453,7 +462,7 @@ impl InputEvent {
             } => {
                 out.extend_from_slice(&[number, motion_type, 0, 0]);
                 for v in [x, y, z] {
-                    float(out, v);
+                    float(&mut out, v);
                 }
             }
             Self::ControllerBattery {
@@ -477,12 +486,12 @@ impl InputEvent {
                 contact_minor,
             } => {
                 out.extend_from_slice(&[event, buttons]);
-                le16(out, rotation);
+                le16(&mut out, rotation);
                 out.extend_from_slice(&pointer_id.to_le_bytes());
-                le16(out, width_mm);
-                le16(out, height_mm);
+                le16(&mut out, width_mm);
+                le16(&mut out, height_mm);
                 for v in [x, y, pressure, contact_major, contact_minor] {
-                    float(out, v);
+                    float(&mut out, v);
                 }
             }
             Self::TouchpadFrame {
@@ -494,21 +503,22 @@ impl InputEvent {
                 contacts,
             } => {
                 out.extend_from_slice(&[count, buttons]);
-                le16(out, rotation);
-                le16(out, width_mm);
-                le16(out, height_mm);
+                le16(&mut out, rotation);
+                le16(&mut out, width_mm);
+                le16(&mut out, height_mm);
                 for (i, c) in contacts.iter().enumerate() {
                     let c = if i < usize::from(count) { *c } else { TouchpadContact::default() };
                     out.extend_from_slice(&[c.event, 0]);
-                    le16(out, unit_u16(c.pressure));
+                    le16(&mut out, unit_u16(c.pressure));
                     out.extend_from_slice(&c.pointer_id.to_le_bytes());
-                    le16(out, unit_u16(c.x));
-                    le16(out, unit_u16(c.y));
+                    le16(&mut out, unit_u16(c.x));
+                    le16(&mut out, unit_u16(c.y));
                 }
             }
         }
         let size = (out.len() - 4) as u32;
         out[..4].copy_from_slice(&size.to_be_bytes());
+        out
     }
 
     /// The ENet channel the C sends it on.
@@ -531,13 +541,9 @@ impl InputEvent {
             }
             Self::ControllerArrival { number, .. }
             | Self::ControllerIdentity { number, .. }
-            | Self::SpeakerBinding { number, .. }
             | Self::ControllerTouch { number, .. }
             | Self::ControllerBattery { number, .. } => {
                 channel::GAMEPAD_BASE + number % MAX_CONTROLLERS
-            }
-            Self::SteamAttributes(attributes) => {
-                channel::GAMEPAD_BASE + attributes.controller % MAX_CONTROLLERS
             }
             Self::ControllerMotion { number, .. } => {
                 channel::SENSOR_BASE + number % MAX_CONTROLLERS

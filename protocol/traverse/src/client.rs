@@ -167,7 +167,6 @@ struct Shared {
     status: Mutex<Status>,
     tunnel: Mutex<Option<Tunnel>>,
     node: Mutex<Option<Node>>,
-    ended_at: Mutex<Option<Instant>>,
     stop: AtomicBool,
 }
 
@@ -183,7 +182,6 @@ impl ClientTunnel {
             status: Mutex::new(Status::LookingUp),
             tunnel: Mutex::new(None),
             node: Mutex::new(None),
-            ended_at: Mutex::new(None),
             stop: AtomicBool::new(false),
         });
         let tunnel = Self { shared };
@@ -229,34 +227,19 @@ impl ClientTunnel {
 
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Release);
-        {
-            let mut ended = self.shared.ended_at.lock().unwrap();
-            ended.get_or_insert_with(Instant::now);
-        }
         if let Some(tunnel) = self.shared.tunnel.lock().unwrap().take() {
             tunnel.close("the device disconnected");
         }
         if let Some(node) = self.shared.node.lock().unwrap().take() {
-            node.set_handler(Box::new(|_, _| {}));
             node.stop();
         }
         self.set(Status::Stopped);
     }
 
-    pub fn ended_at(&self) -> Option<Instant> {
-        *self.shared.ended_at.lock().unwrap()
-    }
-
     fn set(&self, status: Status) {
-        let is_terminal = matches!(status, Status::Failed(_) | Status::Stopped);
         let mut current = self.shared.status.lock().unwrap();
         if *current != Status::Stopped {
             *current = status;
-        }
-        drop(current);
-        if is_terminal {
-            let mut ended = self.shared.ended_at.lock().unwrap();
-            ended.get_or_insert_with(Instant::now);
         }
     }
 
@@ -276,9 +259,7 @@ impl ClientTunnel {
         // open this device's NAT towards the PC early. The PC's record, when it names another
         // session, replaces it.
         let known = match config.known.as_ref().and_then(Target::known) {
-            Some(target) => {
-                Some(self.open_path_retrying(&node, &keys, client_session, local, target)?)
-            }
+            Some(target) => Some(self.open_path(&node, &keys, client_session, local, target)?),
             None => None,
         };
 
@@ -324,7 +305,7 @@ impl ClientTunnel {
                             .to_owned()
                     });
                 };
-                self.open_path_retrying(
+                self.open_path(
                     &node,
                     &keys,
                     client_session,
@@ -335,7 +316,6 @@ impl ClientTunnel {
         };
         let mut publication = self.publish(&node, &keys, &path, client_session, nat, &own, 0);
 
-        let mut closed_reason = None;
         while !self.stopped() {
             match path.tunnel.state() {
                 State::Connected(peer) => {
@@ -347,10 +327,7 @@ impl ClientTunnel {
                     path.tunnel.wait_closed();
                     return Ok(());
                 }
-                State::Closed(reason) => {
-                    closed_reason = Some(reason);
-                    break;
-                }
+                State::Closed(_) => break,
                 State::Punching => {}
             }
             let found = match lookup.as_ref().map(mpsc::Receiver::try_recv) {
@@ -386,46 +363,20 @@ impl ClientTunnel {
             return Ok(());
         }
         path.tunnel.close("no path");
-        Err(match closed_reason.as_deref() {
-            Some(reason) if reason != "no punch got through" => reason.to_owned(),
-            _ if nat == Nat::Symmetric && path.target.nat == Nat::Symmetric => {
+        Err(
+            if nat == Nat::Symmetric && path.target.nat == Nat::Symmetric {
                 "both networks give each destination another port (symmetric NAT), so no direct path opens; forward the ports on the PC's router, or use IPv6".to_owned()
-            }
-            _ if publication.confirmed == Some(0) => {
+            } else if publication.confirmed == Some(0) {
                 "this device's record could not be stored in the DHT, so the PC could not answer"
                     .to_owned()
-            }
-            _ => {
+            } else {
                 "the PC did not answer: it may be off or asleep, or its network blocks the path"
                     .to_owned()
-            }
-        })
-    }
-
-    /// Starts punching `target`, retrying briefly on `AddrInUse` while a previous tunnel's
-    /// local TCP/UDP sockets finish closing.
-    fn open_path_retrying(
-        &self,
-        node: &Node,
-        keys: &Keys,
-        client_session: [u8; 16],
-        local: IpAddr,
-        target: Target,
-    ) -> Result<Path, String> {
-        let deadline = Instant::now() + Duration::from_millis(REPLACE_WAIT);
-        loop {
-            match self.open_path(node, keys, client_session, local, target.clone()) {
-                Err((true, _)) if Instant::now() < deadline && !self.stopped() => {
-                    thread::sleep(Duration::from_millis(25))
-                }
-                Err((_, message)) => return Err(message),
-                Ok(path) => return Ok(path),
-            }
-        }
+            },
+        )
     }
 
     /// Starts punching `target` and makes it the path the node's datagrams go to.
-    /// Returns `(addr_in_use, message)` on error so callers can retry transient socket teardown.
     fn open_path(
         &self,
         node: &Node,
@@ -433,9 +384,9 @@ impl ClientTunnel {
         client_session: [u8; 16],
         local: IpAddr,
         target: Target,
-    ) -> Result<Path, (bool, String)> {
+    ) -> Result<Path, String> {
         if target.ports.http == 0 || target.ports.https == 0 {
-            return Err((false, "the PC did not say which ports it uses".to_owned()));
+            return Err("the PC did not say which ports it uses".to_owned());
         }
         let tunnel = Tunnel::start(
             node.clone(),
@@ -449,10 +400,7 @@ impl ClientTunnel {
             },
         )
         .map_err(|error| {
-            (
-                error.kind() == std::io::ErrorKind::AddrInUse,
-                format!("the PC's ports could not be opened on this device ({local}): {error}"),
-            )
+            format!("the PC's ports could not be opened on this device ({local}): {error}")
         })?;
         let receiving = tunnel.clone();
         node.set_handler(Box::new(move |datagram, from| {
@@ -481,7 +429,15 @@ impl ClientTunnel {
         node.set_handler(Box::new(|_, _| {}));
         self.shared.tunnel.lock().unwrap().take();
         drop(old);
-        self.open_path_retrying(node, keys, client_session, local, target)
+        let deadline = Instant::now() + Duration::from_millis(REPLACE_WAIT);
+        loop {
+            match self.open_path(node, keys, client_session, local, target.clone()) {
+                Err(_) if Instant::now() < deadline && !self.stopped() => {
+                    thread::sleep(Duration::from_millis(100))
+                }
+                opened => return opened,
+            }
+        }
     }
 
     /// Stores this device's record for `path` on a thread of its own, so punching goes on

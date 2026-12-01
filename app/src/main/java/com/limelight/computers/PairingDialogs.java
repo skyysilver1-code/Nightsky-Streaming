@@ -18,7 +18,6 @@ import androidx.appcompat.app.AlertDialog;
 
 import com.google.android.material.button.MaterialButton;
 import com.limelight.R;
-import com.limelight.nativeapi.HostErrorText;
 import com.limelight.nativeapi.NativeApiException;
 import com.limelight.nativeapi.NativePairing;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -46,20 +45,13 @@ final class PairingDialogs {
     private final Executor worker;
     private final Executor main;
     private final Runnable changed;
-    private final java.util.function.Consumer<AlertDialog> onShow;
 
     PairingDialogs(Activity activity, Errors errors, Executor worker, Executor main, Runnable changed) {
-        this(activity, errors, worker, main, changed, dialog -> {});
-    }
-
-    PairingDialogs(Activity activity, Errors errors, Executor worker, Executor main, Runnable changed,
-                   java.util.function.Consumer<AlertDialog> onShow) {
         this.activity = activity;
         this.errors = errors;
         this.worker = worker;
         this.main = main;
         this.changed = changed;
-        this.onShow = onShow;
     }
 
     private boolean gone() {
@@ -84,7 +76,7 @@ final class PairingDialogs {
                     }
                 });
             } catch (NativeApiException e) {
-                main.execute(() -> errors.show(activity.getString(R.string.host_menu_pair_another), HostErrorText.of(activity.getResources(), e)));
+                main.execute(() -> errors.show(activity.getString(R.string.host_menu_pair_another), e.getMessage()));
             }
         });
     }
@@ -93,11 +85,10 @@ final class PairingDialogs {
         if (gone()) {
             return;
         }
-        AlertDialog dialog = new NavigationDialogBuilder(activity).setTitle(R.string.host_menu_pair_another)
+        new NavigationDialogBuilder(activity).setTitle(R.string.host_menu_pair_another)
                 .setMessage(activity.getString(R.string.pairing_none_waiting, host.displayName()))
                 .setPositiveButton(android.R.string.ok, null)
                 .show();
-        onShow.accept(dialog);
     }
 
     /** More than one device waits. The address stands beside the name, which is the device's to choose. */
@@ -111,11 +102,10 @@ final class PairingDialogs {
             rows[i] = activity.getString(R.string.pairing_request_row, waiting.get(i).shownName(), request.address,
                     waiting.get(i).host.displayName());
         }
-        AlertDialog dialog = new NavigationDialogBuilder(activity).setTitle(R.string.host_menu_pair_another)
-                .setItems(rows, (d, which) -> showPin(waiting.get(which), clients.of(waiting.get(which))))
+        new NavigationDialogBuilder(activity).setTitle(R.string.host_menu_pair_another)
+                .setItems(rows, (dialog, which) -> showPin(waiting.get(which), clients.of(waiting.get(which))))
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
-        onShow.accept(dialog);
     }
 
     private static final int PIN_WIDE_DP = 640;
@@ -185,7 +175,6 @@ final class PairingDialogs {
             pad.getChildAt(0).requestFocus();
         });
         dialog.show();
-        onShow.accept(dialog);
         // Beside the pad's width in landscape, the slots and who asks need their own, or the four slots stand as slits.
         if (activity.getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE) {
             android.content.res.Resources res = activity.getResources();
@@ -287,7 +276,7 @@ final class PairingDialogs {
             main.execute(() -> {
                 finish(dialog);
                 if (failed != null) {
-                    errors.show(activity.getString(R.string.pairing_wants_to_pair, name), HostErrorText.of(activity.getResources(), failed));
+                    errors.show(activity.getString(R.string.pairing_wants_to_pair, name), failed.getMessage());
                 } else {
                     Toast.makeText(activity.getApplicationContext(),
                             activity.getString(R.string.pairing_approved, approved), Toast.LENGTH_LONG).show();
@@ -311,7 +300,7 @@ final class PairingDialogs {
                 finish(dialog);
                 if (failed != null) {
                     errors.show(activity.getString(R.string.pairing_wants_to_pair, waiting.shownName()),
-                            HostErrorText.of(activity.getResources(), failed));
+                            failed.getMessage());
                 }
                 changed.run();
             });

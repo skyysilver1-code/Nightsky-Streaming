@@ -4,11 +4,12 @@
 use std::time::Instant;
 
 use rubylight_protocol::control::{
-    ClockSyncReply, HOST_TIMING_EXTRA_BYTES, HOST_TIMING_HEADER_BYTES, HOST_TIMING_MAX_RECORDS,
-    HOST_TIMING_RECORD_BYTES, HostTiming, HostTimingExtra, LINK_NOTICE_BYTES, LinkNotice,
+    ClockSyncReply, HostTiming, HostTimingExtra, LinkNotice, HOST_TIMING_EXTRA_BYTES,
+    HOST_TIMING_HEADER_BYTES, HOST_TIMING_MAX_RECORDS, HOST_TIMING_RECORD_BYTES,
+    LINK_NOTICE_BYTES,
 };
-use rubylight_protocol::pipeline_rates::{PIPELINE_RATES_REPORT_BYTES, PipelineRatesReport};
-use rubylight_protocol::rate_change::{RATE_CHANGE_RESULT_BYTES, RateChangeResult};
+use rubylight_protocol::pipeline_rates::{PipelineRatesReport, PIPELINE_RATES_REPORT_BYTES};
+use rubylight_protocol::rate_change::{RateChangeResult, RATE_CHANGE_RESULT_BYTES};
 use rubylight_protocol::steam_controller::{SteamError, SteamHaptic, SteamSettings};
 use rubylight_protocol::usb::UsbMessage;
 
@@ -219,8 +220,7 @@ pub enum ControlEvent {
     },
     /// Actuator PCM for a controller (0x5601).
     ControllerHaptics(Pcm),
-    /// USB controller speaker PCM (0x5533), or a bound PlayStation controller's speaker PCM
-    /// (0x5602) in the same blocks.
+    /// USB controller speaker PCM (0x5533).
     ControllerSpeaker(Pcm),
     /// USB controller audio status from the host (0x5535), 8 to 972 bytes as sent.
     ControllerAudioControl(Vec<u8>),
@@ -248,8 +248,6 @@ pub enum ControlEvent {
     CursorShape(CursorShape),
     /// A cursor shape message that broke a rule of the format.
     CursorShapeRejected(&'static str),
-    /// The host OS cursor's normalized position and visibility (0x5542), while requested.
-    CursorPosition(rubylight_protocol::cursor_shape::CursorPosition),
     /// The host's Frame Warp model changed (0x5544), while Frame Warp is requested. Tags and
     /// HUD masks go straight to [`crate::frame_warp::FrameWarp`] and are not events.
     FrameWarpModel(rubylight_protocol::frame_warp::Model),
@@ -272,21 +270,6 @@ pub enum ControlEvent {
     ClipboardSync(rubylight_protocol::clipboard_sync::Frame),
     /// A 0x5508 payload of this many bytes that is not a v1 frame.
     ClipboardSyncRejected(usize),
-    /// The host's Quick Suspend state (0x554B): the answer to a
-    /// [`ClientMessage::QuickSuspend`](super::messages::ClientMessage) with its request id, or a
-    /// change with id 0 (another device or the PC paused or resumed the game). Never coalesced.
-    QuickSuspend(rubylight_protocol::quick_suspend::HostState),
-    /// The host's Stream DVR state (0x554A): its answer to a
-    /// [`ClientMessage::StreamDvr`](super::messages::ClientMessage) (the request's id), or a
-    /// change or refresh it sends on its own (id 0).
-    StreamDvrState(rubylight_protocol::stream_dvr::HostState),
-    /// How a clip or a recording ended (0x554A), with the request's id.
-    StreamDvrClip(rubylight_protocol::stream_dvr::ClipResult),
-    /// The host's launch curtain state (0x5548) for a launch that asked, for
-    /// `nightjar_policy::launch_curtain`. Never coalesced.
-    LaunchCurtain(rubylight_protocol::launch_curtain::CurtainState),
-    /// The host's Couch Party Audio authoritative state sync (0x554C).
-    PartyAudio(rubylight_protocol::party_audio::PartyAudioState),
     ConnectionStatus(ConnectionStatus),
     /// Client roaming started, moved the stream, gave up, or was not needed.
     Roam(RoamEvent),
@@ -305,7 +288,6 @@ impl ControlEvent {
             Self::RumbleTriggers { controller, .. } => Some((1, *controller)),
             Self::SetControllerLed { controller, .. } => Some((2, *controller)),
             Self::HdrMode { .. } => Some((3, 0)),
-            Self::CursorPosition(_) => Some((4, 0)),
             _ => None,
         }
     }
@@ -493,36 +475,6 @@ pub(crate) fn pipeline_rates(p: &[u8]) -> Option<ControlEvent> {
     PipelineRatesReport::decode(p).map(ControlEvent::PipelineRates)
 }
 
-/// A Quick Suspend state: 20 bytes, and a newer host may append fields. Anything over 256 bytes,
-/// a client's request or a frame of another version is not one.
-pub(crate) fn quick_suspend(p: &[u8]) -> Option<ControlEvent> {
-    use rubylight_protocol::quick_suspend::Message;
-    if p.len() > 256 {
-        return None;
-    }
-    match Message::decode(p)? {
-        Message::State(state) => Some(ControlEvent::QuickSuspend(state)),
-        Message::Request(_) => None,
-    }
-}
-
-/// A launch curtain state: its header and texts, and a newer host may append fields; one that
-/// breaks the format's rules is dropped.
-pub(crate) fn launch_curtain(p: &[u8]) -> Option<ControlEvent> {
-    if p.len() > 1024 {
-        return None;
-    }
-    rubylight_protocol::launch_curtain::CurtainState::decode(p).map(ControlEvent::LaunchCurtain)
-}
-
-/// A Couch Party Audio state sync (0x554C); client commands or malformed frames are dropped.
-pub(crate) fn party_audio(p: &[u8]) -> Option<ControlEvent> {
-    if p.len() > 256 {
-        return None;
-    }
-    rubylight_protocol::party_audio::PartyAudioState::decode(p).map(ControlEvent::PartyAudio)
-}
-
 /// A rate change result: 20 bytes, and a newer host may append fields. Anything over 256
 /// bytes, or with a status this version does not know, is not a result.
 pub(crate) fn rate_change(p: &[u8]) -> Option<ControlEvent> {
@@ -530,27 +482,6 @@ pub(crate) fn rate_change(p: &[u8]) -> Option<ControlEvent> {
         return None;
     }
     RateChangeResult::decode(p).map(ControlEvent::RateChange)
-}
-
-/// A Stream DVR state or clip result; a request (the client's own kind) or a frame that breaks
-/// the format is dropped.
-pub(crate) fn stream_dvr(p: &[u8]) -> Option<ControlEvent> {
-    use rubylight_protocol::stream_dvr::{HEADER_BYTES, KIND_STATE, Message, State, VERSION};
-    // A state a newer host added reads as unsupported, so the menu greys out rather than lies.
-    let message = Message::decode(p).or_else(|| {
-        let state = *p.get(HEADER_BYTES)?;
-        if p[0] != VERSION || p[1] != KIND_STATE || State::from_u8(state).is_some() {
-            return None;
-        }
-        let mut patched = p.to_vec();
-        patched[HEADER_BYTES] = State::Unsupported as u8;
-        Message::decode(&patched)
-    })?;
-    match message {
-        Message::State(state) => Some(ControlEvent::StreamDvrState(state)),
-        Message::Clip(clip) => Some(ControlEvent::StreamDvrClip(clip)),
-        Message::Request(_) => None,
-    }
 }
 
 pub(crate) fn cursor_shape(p: &[u8]) -> ControlEvent {
@@ -561,13 +492,6 @@ pub(crate) fn cursor_shape(p: &[u8]) -> ControlEvent {
         Ok(shape) => ControlEvent::CursorShape(shape),
         Err(reason) => ControlEvent::CursorShapeRejected(reason),
     }
-}
-
-pub(crate) fn cursor_position(p: &[u8]) -> Option<ControlEvent> {
-    if p.len() > 64 {
-        return None;
-    }
-    rubylight_protocol::cursor_shape::CursorPosition::decode(p).map(ControlEvent::CursorPosition)
 }
 
 pub(crate) fn steam_haptic(p: &[u8]) -> ControlEvent {

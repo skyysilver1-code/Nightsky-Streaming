@@ -169,7 +169,7 @@ unsafe fn canceller<'a>(handle: jlong) -> Option<&'a Canceller> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoCreate(
+pub extern "system" fn Java_com_limelight_binding_audio_EchoCanceller_nativeCreate(
     _: JNIEnv,
     _: JClass,
 ) -> jlong {
@@ -177,7 +177,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoCreate(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoReference(
+pub extern "system" fn Java_com_limelight_binding_audio_EchoCanceller_nativeReference(
     env: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -206,7 +206,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoReference
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoProcess(
+pub extern "system" fn Java_com_limelight_binding_audio_EchoCanceller_nativeProcess(
     env: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -234,7 +234,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoProcess(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoRestart(
+pub extern "system" fn Java_com_limelight_binding_audio_EchoCanceller_nativeRestart(
     _: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -247,7 +247,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoRestart(
 
 /// `{ERLE in tenths of a dB, delay in ms}`, -1 for what AEC3 has not estimated yet.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoStats(
+pub extern "system" fn Java_com_limelight_binding_audio_EchoCanceller_nativeStats(
     env: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -273,7 +273,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoStats(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoDestroy(
+pub extern "system" fn Java_com_limelight_binding_audio_EchoCanceller_nativeDestroy(
     _: JNIEnv,
     _: JClass,
     handle: jlong,

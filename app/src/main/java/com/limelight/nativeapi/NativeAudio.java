@@ -1,6 +1,8 @@
 package com.limelight.nativeapi;
 
-import com.limelight.nvstream.jni.Json;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -55,12 +57,12 @@ public final class NativeAudio {
         return null;
     }
 
-    static NativeAudio parse(Json.Obj json) {
+    static NativeAudio parse(JSONObject json) throws JSONException {
         List<Setting> settings = new ArrayList<>();
-        Json.Arr array = json.getArray("settings");
+        JSONArray array = json.getJSONArray("settings");
         for (int i = 0; i < array.length(); i++) {
-            Json.Obj setting = array.getObject(i);
-            Object value = setting.raw("value");
+            JSONObject setting = array.getJSONObject(i);
+            Object value = setting.opt("value");
             settings.add(new Setting(setting.getString("id"), "configurable".equals(setting.optString("state")),
                     value instanceof Boolean ? (Boolean) value : null,
                     setting.isNull("reason") ? null : setting.optString("reason", null),
@@ -70,8 +72,8 @@ public final class NativeAudio {
     }
 
     /** POST /audio/settings turning one switch on or off. */
-    static String writeJson(String id, boolean on) {
-        Json.Obj change = Json.obj().put("id", id).put("value", on);
-        return Json.obj().put("changes", Json.arr().add(change)).toString();
+    static String writeJson(String id, boolean on) throws JSONException {
+        JSONObject change = new JSONObject().put("id", id).put("value", on);
+        return new JSONObject().put("changes", new JSONArray().put(change)).toString();
     }
 }

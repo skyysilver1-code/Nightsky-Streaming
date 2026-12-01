@@ -29,10 +29,8 @@ New to Nightjar? Read the [quick start](quick-start.md): install a host, add the
 | I want to | Read |
 | --- | --- |
 | Find my way around Home, a game's page and the PC's options | [Home and the session menu](console.md) |
-| Use the Control Center during a stream, or leave a game | [The Control Center](controls.md#the-control-center) · [Leaving a game](controls.md#leaving-a-game) |
+| Use the menu during a stream, or leave a game | [The stream menu](controls.md#the-stream-menu) · [Leaving a game](controls.md#leaving-a-game) |
 | Wake or put the PC to sleep | [Wake a sleeping PC](pairing.md#wake-a-sleeping-pc) · [The PC's power](console.md#the-pcs-power-and-host-updates) |
-| Pause the game on the PC, or save a clip of the last moments | [Quick Suspend](console.md#quick-suspend) · [Instant Replay](console.md#instant-replay) |
-| Keep the PC's desktop hidden while a game starts | [The launch curtain](console.md#the-launch-curtain) |
 | Start games from Beacon, ES-DE, Daijisho, Pegasus or the TV's home screen | [Launcher integrations](FRONTENDS.md) |
 | Share the clipboard, files, folders or USB devices with the PC | [Clipboard, files, folders and USB devices](sharing.md) |
 | Change how a setting, a profile or one game behaves | [Settings reference](settings.md) |
@@ -44,7 +42,6 @@ New to Nightjar? Read the [quick start](quick-start.md): install a host, add the
 | --- | --- |
 | Play away from home | [Play away from home](remote-setup.md) |
 | Reach a PC without a VPN | [Without a VPN](remote-setup.md#without-a-vpn) |
-| Wake a sleeping PC from away | [Wake the PC from away](remote-setup.md#wake-the-pc-from-away) · [Run a wake relay](../protocol/desktop/README.md#away-wake-relay) |
 | Keep my stream when the network changes | [Recovering a connection](recovery-and-quality.md#recovering-a-connection) |
 
 ## Play together
@@ -60,7 +57,6 @@ New to Nightjar? Read the [quick start](quick-start.md): install a host, add the
 | I want to | Read |
 | --- | --- |
 | Choose a codec, HDR, a refresh rate or an upscaler | [Video and latency](video-and-latency.md) |
-| Keep the picture clear of a camera cutout or curved edges | [Video size](video-and-latency.md#video-size) · [Picture position](video-and-latency.md#picture-position) |
 | Keep a VRR screen on the game's rhythm | [Real VRR](real-vrr.md) |
 | See camera turns on the next refresh with a Rubylight PC | [Frame Warp](video-and-latency.md#frame-warp) |
 | Let Nightjar pick resolution, frame rate and bitrate | [Recovery and automatic quality](recovery-and-quality.md) |
@@ -70,7 +66,7 @@ New to Nightjar? Read the [quick start](quick-start.md): install a host, add the
 
 | I want to | Read |
 | --- | --- |
-| Set up a controller, gyro, touch, mouse, keyboard or pen | [Controls](controls.md) · [The controller editor](controls.md#the-controller-editor) |
+| Set up a controller, gyro, touch, mouse, keyboard or pen | [Controls](controls.md) |
 | Use the menus with a controller or a remote | [Gamepad navigation](gamepad-navigation.md) · [Menu navigation](controls.md#menu-navigation) |
 | Use on-screen controls on a phone or tablet | [On-screen controls](controls.md#on-screen-controls) |
 | Get DualSense haptics and controller audio over USB | [USB DualSense audio and haptics](dualsense-haptics.md) |
@@ -82,7 +78,7 @@ New to Nightjar? Read the [quick start](quick-start.md): install a host, add the
 | Page | Contents |
 | --- | --- |
 | [Troubleshooting](TROUBLESHOOTING.md) | Symptoms, causes and fixes, and how to share a problem report |
-| [Stream health](stream-health.md) | Reading the Stream Doctor (**Why did my stream stutter?**): the cause, one-tap fixes with undo and upscaler advice |
+| [Stream health](stream-health.md) | Reading **Why did my stream stutter?** and its reversible bitrate trial |
 | [FAQ](faq.md) | Short answers to common questions |
 
 ## Reference
@@ -119,7 +115,6 @@ Design notes, measurements and audits for contributors. They describe internals 
 | [Measurements](measurements.md) | The figures behind Real VRR, frame pacing and PyroWave decoding, with their conditions |
 | [MetalFX on macOS](macos-metalfx.md) | The macOS spatial upscaler and its verification |
 | [Refresh rate switching](expected-refresh-switch.md), [HDR on Android displays](expected-hdr10.md) | How the Android app requests refresh rates and HDR, and reports refusals |
-| [HDR on the GPU renderer straight to the display](kms-gpu-hdr.md) | Linux without a desktop session: HDR on video planes, the GPU renderer's HDR through Mesa's `VK_KHR_display`, and the Mesa crash that keeps it off |
 | [Client roaming](protocol/client-roaming.md), [host cursor shapes](protocol/cursor-shape.md), [Frame Warp](protocol/frame-warp.md) | Protocol extensions proposed for Moonlight-compatible hosts |
 | [Android audit, October 2026](android-audit-2026-10.md) | Audit findings and their resolution |
 | [Rename history](RENAME.md) | The renames to Nightjar, and the identifiers that keep their old names |
@@ -133,13 +128,13 @@ Apollo extension behavior draws on [Artemis Android](https://github.com/ClassicO
 
 The per-controller gyroscope mapping (axes, inversion, sensitivity and the Flydigi Apex 4 and Vader 4 Pro preset) and the in-stream motion readings are ported from [jvanderv42's Nightjar fork](https://github.com/jvanderv42/nightjar) at commit d0e14cf25 (GPL-3.0); the desktop client's gyroscope axes and sensitivity follow the same design.
 
-The desktop Settings screen predicts the display mode Windows' Fullscreen takes by SDL 3's own rule (`SDL_GetClosestFullscreenDisplayMode`, SDL 3.4.20, [libsdl-org/SDL](https://github.com/libsdl-org/SDL), zlib license, Copyright (C) 1997-2026 Sam Lantinga), in `protocol/desktop/src/app/session.rs`.
+The desktop Settings screen predicts the display mode Windows' Fullscreen takes by SDL 3's own rule (`SDL_GetClosestFullscreenDisplayMode`, SDL 3.4.20, [libsdl-org/SDL](https://github.com/libsdl-org/SDL), zlib license, Copyright (C) 1997-2026 Sam Lantinga), in `protocol/desktop/src/ui/settings.rs`.
 
 The [DualSense waveform extension](dualsense-haptics.md) uses the GPL-3.0-or-later protocol definition from [Nonary/moonlight-common-c](https://github.com/Nonary/moonlight-common-c) and interoperates with Nonary's Vibepollo hosts. DualSense HID report handling is adapted from SDL and retains its original notice in the source.
 
 The optional Vulkan renderer for MediaCodec streams (`app/src/main/jni/vulkan`) is adapted from [MoreOrLessSoftware/moonlight-android](https://github.com/MoreOrLessSoftware/moonlight-android) at commit [3e6665e](https://github.com/MoreOrLessSoftware/moonlight-android/tree/3e6665e7d192ac5e7f639f8f8172cda04701924e) (GPL-3.0).
 
-The desktop client ports the keyboard table, controller mapping, special key combinations, FFmpeg decoder setup, D3D11VA surface handling and default bitrate curve from [moonlight-qt](https://github.com/moonlight-stream/moonlight-qt) by Cameron Gutman and contributors (GPL-3.0). Its VRR pacing, tearing presentation and D3D11VA rendering were checked against Nonary's (Chase Payne) moonlight-qt fork (GPL-3.0). Nightjar's controller button hints (`protocol/policy/src/input_glyphs.rs`, `protocol/desktop-ui/src/glyphs.rs`) and the desktop client's Windows D3D11 draw pass, AI enhancement, touchpad input, Linux USB forwarding, crash dumps and update check are ported from [Moonlight V+ PC](https://github.com/qiin2333/moonlight-qt) by qiin2333 and contributors (GPL-3.0). Both clients build on [moonlight-common-c](https://github.com/moonlight-stream/moonlight-common-c) (GPL-3.0). The [desktop credits](../protocol/desktop/README.md#credits) list the details and the Figtree font license (SIL OFL 1.1).
+The desktop client ports the keyboard table, controller mapping, special key combinations, FFmpeg decoder setup, D3D11VA surface handling and default bitrate curve from [moonlight-qt](https://github.com/moonlight-stream/moonlight-qt) by Cameron Gutman and contributors (GPL-3.0). Its VRR pacing, tearing presentation and D3D11VA rendering were checked against Nonary's (Chase Payne) moonlight-qt fork (GPL-3.0). Its Windows D3D11 draw pass, AI enhancement, touchpad input, Linux USB forwarding, crash dumps and update check are ported from [Moonlight V+ PC](https://github.com/qiin2333/moonlight-qt) by qiin2333 (GPL-3.0). Both clients build on [moonlight-common-c](https://github.com/moonlight-stream/moonlight-common-c) (GPL-3.0). The [desktop credits](../protocol/desktop/README.md#credits) list the details and the Figtree font license (SIL OFL 1.1).
 
 Artwork is provided by [SteamGridDB](https://www.steamgriddb.com) and game facts (genres, themes, time to beat) by [IGDB.com](https://www.igdb.com), both with the player's own keys and neither bundled; their images and data stay under their services' terms. IGDB's API is free for non-commercial use under the Twitch Developer Services Agreement. Nightjar's client for both is its own, written from their public API documentation.
 

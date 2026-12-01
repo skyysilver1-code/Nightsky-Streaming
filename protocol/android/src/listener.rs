@@ -2,10 +2,9 @@
 //! to MoonBridge's `bridgeCl*` callbacks with the arguments `callbacks.c` passes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use nightjar_core::control::clipboard_sync::{ClipboardItem, Received, Refused};
-use nightjar_core::control::{ConnectionStatus, ControlEvent, haptics};
+use nightjar_core::control::{haptics, ConnectionStatus, ControlEvent};
 use nightjar_core::roaming::RoamEvent;
 use nightjar_core::session::{Listener, Stage};
 use rubylight_protocol::control::{HostTiming, HostTimingExtra, LinkNotice, LinkState};
@@ -14,71 +13,21 @@ use rubylight_protocol::steam_controller::SteamSettings;
 use rubylight_protocol::text_input::{InputType, NoticeKind, TextInputNotice};
 
 use crate::bridge::{self, Bridge};
-use crate::extras::{self, cursor_shape_message, hdr_metadata_bytes};
+use crate::extras::{cursor_shape_message, hdr_metadata_bytes};
 use crate::{engine, platform};
 
-struct TerminationGate {
-    published: bool,
-    held: Option<i32>,
-}
-
-impl TerminationGate {
-    const fn new() -> Self {
-        Self {
-            published: false,
-            held: None,
-        }
-    }
-
-    fn on_terminated(&mut self, error: i32) -> Option<i32> {
-        if !self.published {
-            self.held.get_or_insert(error);
-            None
-        } else {
-            Some(error)
-        }
-    }
-
-    fn publish(&mut self) -> Option<i32> {
-        self.published = true;
-        self.held.take()
-    }
-}
-
 pub struct Events {
-    bridge: Arc<Bridge>,
-    session_id: u64,
+    bridge: &'static Bridge,
     /// `connection_started` arrived; forwarded once the session is stored, so Java can use
     /// it from the callback as the former C engine did.
     pub started: AtomicBool,
-    /// Holds any `connection_terminated` that fires before `ENGINE.session` is published and
-    /// `connection_started` has posted, and gates late callbacks against `session_id`.
-    termination: Mutex<TerminationGate>,
 }
 
 impl Events {
-    pub fn new(bridge: Arc<Bridge>, session_id: u64) -> Self {
+    pub fn new(bridge: &'static Bridge) -> Self {
         Self {
             bridge,
-            session_id,
             started: AtomicBool::new(false),
-            termination: Mutex::new(TerminationGate::new()),
-        }
-    }
-
-    /// Marks the session published in `ENGINE` and flushes any termination held during start.
-    pub fn publish_and_flush_termination(&self) {
-        let held = self
-            .termination
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .publish();
-        if let Some(error) = held
-            && engine::is_current_session(self.session_id)
-        {
-            platform::info(&format!("Connection terminated: {error}"));
-            self.bridge
-                .post(self.bridge.m.connection_terminated, &[bridge::int(error)]);
         }
     }
 
@@ -88,7 +37,7 @@ impl Events {
         lead: Option<jni::sys::jvalue>,
         bytes: &[u8],
     ) {
-        let b = &self.bridge;
+        let b = self.bridge;
         b.with_env(|env| {
             let array = env.byte_array_from_slice(bytes)?;
             let mut args = Vec::with_capacity(2);
@@ -221,8 +170,6 @@ impl Listener for Events {
 
     fn host_control_messages(&self, messages: &[u16]) {
         engine::announce_host_messages(messages);
-        // Without 0x5548 the curtain the launch asked for lifts now.
-        crate::launch_curtain::offered(&self.bridge, messages);
     }
 
     fn host_packed444_modes(&self, modes: u8) {
@@ -238,24 +185,13 @@ impl Listener for Events {
     }
 
     fn connection_terminated(&self, error: i32) {
-        let Some(error) = self
-            .termination
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_terminated(error)
-        else {
-            return;
-        };
-        if !engine::is_current_session(self.session_id) {
-            return;
-        }
         platform::info(&format!("Connection terminated: {error}"));
         self.bridge
             .post(self.bridge.m.connection_terminated, &[bridge::int(error)]);
     }
 
     fn control_event(&self, event: ControlEvent) {
-        let b = &self.bridge;
+        let b = self.bridge;
         let m = &b.m;
         match event {
             ControlEvent::Rumble {
@@ -403,15 +339,6 @@ impl Listener for Events {
             ControlEvent::CursorShape(shape) => {
                 self.bytes_callback(m.cursor_shape, None, &cursor_shape_message(&shape));
             }
-            ControlEvent::CursorPosition(pos) => b.post(
-                m.cursor_position,
-                &[
-                    jni::objects::JValue::Bool(u8::from(pos.visible)).as_jni(),
-                    bridge::int(i32::from(pos.x_norm)),
-                    bridge::int(i32::from(pos.y_norm)),
-                    bridge::int(pos.seq as i32),
-                ],
-            ),
             ControlEvent::CursorShapeRejected(reason) => {
                 platform::warn(&format!("Dropping a cursor shape message: {reason}"));
             }
@@ -509,31 +436,6 @@ impl Listener for Events {
                     "Clipboard sync: dropped a {bytes}-byte message that is not a clipboard frame"
                 ));
                 b.post(m.clipboard_sync_refused, &[bridge::int(2)]);
-            }
-            ControlEvent::QuickSuspend(state) => {
-                let (ints, since_ms) = extras::quick_suspend_args(&state);
-                let mut args: Vec<_> = ints.into_iter().map(bridge::int).collect();
-                args.push(bridge::long(since_ms));
-                b.post(m.quick_suspend, &args);
-            }
-            ControlEvent::StreamDvrState(state) => {
-                let (ints, longs) = extras::dvr_state_args(&state);
-                let mut args: Vec<_> = ints.into_iter().map(bridge::int).collect();
-                args.extend(longs.into_iter().map(bridge::long));
-                b.post(m.dvr_state, &args);
-            }
-            ControlEvent::StreamDvrClip(clip) => {
-                let (ints, bytes) = extras::dvr_clip_args(&clip);
-                let mut args: Vec<_> = ints.into_iter().map(bridge::int).collect();
-                args.push(bridge::long(bytes));
-                b.post(m.dvr_clip, &args);
-            }
-            // The curtain's rules run here (launch_curtain.rs); Java reads the result.
-            ControlEvent::LaunchCurtain(state) => crate::launch_curtain::heard(b, state),
-            ControlEvent::PartyAudio(state) => {
-                if let Some(bytes) = state.encode() {
-                    self.bytes_callback(m.party_audio, None, &bytes);
-                }
             }
             // The session reports terminations through connection_terminated.
             ControlEvent::Terminated { .. } => {}
@@ -732,20 +634,5 @@ mod tests {
             mixed,
             "the middle record is read without an extension, as Java reads it"
         );
-    }
-
-    #[test]
-    fn termination_gate_holds_early_error_until_publish_and_rejects_inactive_sessions() {
-        let mut gate = TerminationGate::new();
-        assert_eq!(gate.on_terminated(-100), None);
-        // Subsequent errors before publish do not overwrite the first held error.
-        assert_eq!(gate.on_terminated(-200), None);
-        assert_eq!(gate.publish(), Some(-100));
-        // Publishing a second time returns nothing; errors after publish pass through directly.
-        assert_eq!(gate.publish(), None);
-        assert_eq!(gate.on_terminated(-300), Some(-300));
-        // Without a published session in ENGINE, no session id is current (id 0 is never current).
-        assert!(!engine::is_current_session(0));
-        assert!(!engine::is_current_session(42));
     }
 }

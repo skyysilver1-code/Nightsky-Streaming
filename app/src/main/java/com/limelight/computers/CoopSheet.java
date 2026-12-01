@@ -7,7 +7,6 @@ import androidx.annotation.VisibleForTesting;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
-import com.limelight.nativeapi.HostErrorText;
 import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nativeapi.NativeApiException;
 import com.limelight.nativeapi.NativeCoop;
@@ -243,11 +242,11 @@ final class CoopSheet {
         }
     }
 
-    /** The host's own words (with its title, next step and technical detail when sent), or the status. */
+    /** The host's own words, or the status when it sent none. */
     static String problemMessage(Context context, NativeApiException error) {
         String message = error.getMessage();
         if (message != null && !message.isEmpty()) {
-            return HostErrorText.of(context.getResources(), error);
+            return message;
         }
         return context.getString(R.string.coop_problem_no_message, error.getHttpStatus());
     }

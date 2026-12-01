@@ -380,7 +380,7 @@ fn owned_file(_fd: jint) -> Option<File> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferCreate(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_create(
     _: JNIEnv,
     _: JClass,
 ) -> jlong {
@@ -388,7 +388,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferC
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferDestroy(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_destroy(
     _: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -397,7 +397,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferD
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferQueueUpload(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_queueUpload(
     mut env: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -414,7 +414,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferQ
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferQueueDownload(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_queueDownload(
     mut env: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -433,7 +433,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferQ
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferCancel(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_cancel(
     _: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -443,7 +443,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferC
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferCancelAll(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_cancelAll(
     _: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -452,7 +452,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferC
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferRetry(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_retry(
     _: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -462,7 +462,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferR
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferClearFinished(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_clearFinished(
     _: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -471,7 +471,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferC
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferSnapshot(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_snapshot(
     mut env: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -481,7 +481,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferS
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferStartNext(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_startNext(
     mut env: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -492,7 +492,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferS
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferList(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_list(
     mut env: JNIEnv,
     _: JClass,
     address: JString,
@@ -519,7 +519,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferL
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_fileTransferRun(
+pub extern "system" fn Java_com_limelight_nvstream_jni_FileTransferBridge_run(
     mut env: JNIEnv,
     _: JClass,
     handle: jlong,

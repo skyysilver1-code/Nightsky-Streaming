@@ -559,7 +559,7 @@ impl crate::App {
             pin_screen: self.launcher.pin.as_ref().is_some_and(crate::pin_ui::PinLock::app_locked),
             no_dialog: matches!(dialog, Dialog::None),
             countdown: matches!(dialog, Dialog::OpenPlay { .. }),
-            message: matches!(dialog, Dialog::Message { .. } | Dialog::WakeFailed { .. } | Dialog::ConnectFailed { .. }),
+            message: matches!(dialog, Dialog::Message { .. } | Dialog::ConnectFailed { .. }),
             identity: self.hosts.identity().is_some(),
             host: host.map(|h| HostSeen {
                 reach: h.reach,
@@ -651,7 +651,7 @@ impl crate::App {
                 let mut commands = Vec::new();
                 let dialog = match self.hosts.get(host) {
                     Some(h) => match &h.apps {
-                        Apps::Loaded(apps) => apps.iter().find(|a| a.id == app).and_then(|a| self.launcher.start_app(&h.ui_view(), a, &mut commands)),
+                        Apps::Loaded(apps) => apps.iter().find(|a| a.id == app).and_then(|a| self.launcher.start_app(h, a, &mut commands)),
                         _ => None,
                     },
                     None => None,

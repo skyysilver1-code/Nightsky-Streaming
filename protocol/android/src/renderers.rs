@@ -4,7 +4,7 @@
 //! in one buffer, and Opus is decoded here so Java receives PCM. Passthrough PCM goes on as
 //! shorts the same way; AC3 and E-AC3 frames go to `bridgeArPlayEncoded` as bytes.
 
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use jni::objects::{GlobalRef, JShortArray};
 
@@ -15,7 +15,7 @@ use nightjar_core::session::{
 use nightjar_core::video::{BufferType, Frame, FrameBuffer};
 use rubylight_protocol::pyrowave::PACKET_FRAME_END;
 
-use crate::bridge::{self, Bridge, byte_array};
+use crate::bridge::{self, byte_array, Bridge};
 use crate::extras::audio_configuration_to_int;
 use crate::{opus, platform};
 
@@ -23,34 +23,28 @@ const DR_OK: i32 = 0;
 const BUFFER_TYPE_PICDATA: i32 = 0;
 
 pub struct Video {
-    bridge: Arc<Bridge>,
+    bridge: &'static Bridge,
     buffer: Option<GlobalRef>,
     capacity: usize,
     /// PyroWave records frames reach the renderer as their packets arrive (early record push).
     early: bool,
-    /// Picture data goes to Java in place, as a direct buffer or raw pointer ([`direct_hand_off`]).
+    /// Picture data goes to Java in place, as a direct buffer ([`direct_hand_off`]).
     direct: bool,
-    /// The negotiated stream is PyroWave, which reads raw native pointers directly in C++.
-    pyrowave: bool,
     /// The "Video data straight to the decoder" setting, for [`direct_hand_off`].
     codec_direct: bool,
     chunks: ChunkBatch,
-    /// A frame went to the decoder: the launch curtain has heard of the first picture.
-    pictured: bool,
 }
 
 impl Video {
-    pub fn new(bridge: Arc<Bridge>, early: bool, codec_direct: bool) -> Self {
+    pub fn new(bridge: &'static Bridge, early: bool, codec_direct: bool) -> Self {
         Self {
             bridge,
             buffer: None,
             capacity: 0,
             early,
             direct: false,
-            pyrowave: false,
             codec_direct,
             chunks: ChunkBatch::default(),
-            pictured: false,
         }
     }
 
@@ -64,7 +58,7 @@ impl Video {
             self.flush_chunks_in_place();
             return;
         }
-        let b = Arc::clone(&self.bridge);
+        let b = self.bridge;
         let needed = self.chunks.bytes.len();
         let (chunks, buffer, capacity) = (&self.chunks, &mut self.buffer, &mut self.capacity);
         b.with_env(|env| {
@@ -91,21 +85,14 @@ impl Video {
     /// own memory (`debug.nightjar.pyro_direct`, as for frames): Java's renderer reads it during
     /// the call, and `self.chunks` is not touched until the call returns, so the bytes stay put.
     fn flush_chunks_in_place(&mut self) {
-        let b = Arc::clone(&self.bridge);
-        let (bytes, first, pyrowave) = (&self.chunks.bytes, self.chunks.first, self.pyrowave);
+        let b = self.bridge;
+        let (bytes, first) = (&self.chunks.bytes, self.chunks.first);
         let length = bytes.len();
         b.with_env(|env| {
-            // SAFETY: Native PyroWave reads `bytes` synchronously during this call only;
-            // `self.chunks` is neither moved nor cleared until after the call returns.
-            if pyrowave {
-                let args = [
-                    bridge::long(bytes.as_ptr() as usize as i64),
-                    bridge::int(length as i32),
-                    jni::objects::JValue::Bool(first.into()).as_jni(),
-                ];
-                b.void(env, b.m.dr_chunks_raw, &args);
-                return Ok(());
-            }
+            // SAFETY: Java only reads the buffer, and only until the call returns (the contract
+            // of bridgeDrSubmitChunksDirect); `bytes` is borrowed from `self.chunks`, which is
+            // neither moved nor cleared until after the call, and the local reference goes with
+            // with_env's frame.
             let direct = unsafe { env.new_direct_byte_buffer(bytes.as_ptr().cast_mut(), length)? };
             let args = [
                 bridge::object(&direct),
@@ -124,9 +111,7 @@ impl Video {
 /// ~1 MB Java array, and garbage of the old one, a few times rather than at every new largest
 /// frame. Java reads only the length each call passes.
 fn grown_capacity(needed: usize, capacity: usize) -> usize {
-    needed
-        .max(capacity.saturating_add(capacity / 2))
-        .min(i32::MAX as usize)
+    needed.max(capacity.saturating_add(capacity / 2)).min(i32::MAX as usize)
 }
 
 /// Early chunks collected before one call into Java: about two dozen packets, so a frame of
@@ -219,17 +204,6 @@ fn decode_status(status: Option<i32>) -> DecodeStatus {
     }
 }
 
-/// Records the first picture accepted by the decoder (`Some(DR_OK)`), returning true once so the
-/// launch curtain is only notified after a frame actually reached the decoder.
-fn mark_first_picture(pictured: &mut bool, status: Option<i32>) -> bool {
-    if !*pictured && status == Some(DR_OK) {
-        *pictured = true;
-        true
-    } else {
-        false
-    }
-}
-
 /// CLOCK_MONOTONIC nanoseconds of a time on the session's microsecond clock.
 fn monotonic_ns_of(session_us: u64) -> i64 {
     let age_us = session::now_us().saturating_sub(session_us) as i64;
@@ -238,7 +212,7 @@ fn monotonic_ns_of(session_us: u64) -> i64 {
 
 impl VideoDecoder for Video {
     fn setup(&mut self, setup: &VideoSetup) -> Result<(), i32> {
-        let b = Arc::clone(&self.bridge);
+        let b = self.bridge;
         let args = [
             bridge::int(setup.format as i32),
             bridge::int(setup.width),
@@ -269,7 +243,6 @@ impl VideoDecoder for Video {
             Some(Ok(buffer)) => {
                 self.buffer = Some(buffer);
                 self.capacity = 32768;
-                self.pyrowave = setup.format & VIDEO_FORMAT_MASK_PYROWAVE != 0;
                 self.direct = direct_hand_off(
                     setup.format,
                     &platform::system_property(c"debug.nightjar.pyro_direct"),
@@ -298,7 +271,7 @@ impl VideoDecoder for Video {
     fn submit(&mut self, frame: &Frame) -> DecodeStatus {
         // Chunks still collected go first: the frame's end packet, which sends a batch, was lost.
         self.flush_chunks();
-        let b = Arc::clone(&self.bridge);
+        let b = self.bridge;
         let receive_ns = monotonic_ns_of(frame.receive_time_us);
         // Picture data in one piece goes to Java in place, as a direct buffer over the frame
         // that is only valid during the call; split picture data takes the array as before.
@@ -352,23 +325,6 @@ impl VideoDecoder for Video {
                 return Ok(submit(env, offset, BUFFER_TYPE_PICDATA));
             };
             let bytes = &frame.data()[picture];
-            // SAFETY: Native PyroWave reads `bytes` synchronously during this call only;
-            // `frame` outlives the call, skipping NewDirectByteBuffer JNI upcalls.
-            if self.pyrowave {
-                let args = [
-                    bridge::long(bytes.as_ptr() as usize as i64),
-                    bridge::int(bytes.len() as i32),
-                    bridge::int(BUFFER_TYPE_PICDATA),
-                    bridge::int(frame.number as i32),
-                    bridge::int(frame.frame_type as i32),
-                    jni::objects::JValue::Char(frame.host_processing_latency).as_jni(),
-                    bridge::long(frame.receive_time_us as i64),
-                    bridge::long(frame.enqueue_time_us as i64),
-                    bridge::long(receive_ns),
-                    bridge::long(frame.presentation_time_us as i64),
-                ];
-                return Ok(b.int(env, b.m.dr_submit_raw, &args));
-            }
             // SAFETY: Java only reads the buffer, and only until the call returns (the
             // contract of bridgeDrSubmitDirectDecodeUnit); `frame` outlives the call, and the
             // local reference goes with with_env's frame.
@@ -388,10 +344,6 @@ impl VideoDecoder for Video {
             ];
             Ok(b.int(env, b.m.dr_submit_direct, &args))
         });
-        if mark_first_picture(&mut self.pictured, status) {
-            // After the frame went, so the curtain's word costs it no time.
-            crate::launch_curtain::picture(&b);
-        }
         decode_status(status)
     }
 
@@ -461,7 +413,7 @@ pub unsafe extern "C" fn conceal(pcm: *mut i16, frames: i32) -> i32 {
 }
 
 pub struct Audio {
-    bridge: Arc<Bridge>,
+    bridge: &'static Bridge,
     mode: AudioMode,
     /// The passthrough codecs this stream asked for, to say so when the stream plays Opus.
     passthrough: u8,
@@ -469,14 +421,12 @@ pub struct Audio {
     channels: usize,
     samples_per_frame: usize,
     array: Option<GlobalRef>,
-    /// Stereo PCM tries the direct AAudio pointer path until Java reports a non-AAudio output.
-    try_direct_audio: bool,
     /// An AC3 or E-AC3 frame over [`MAX_ENCODED_FRAME`] was dropped and logged.
     oversized_logged: bool,
 }
 
 impl Audio {
-    pub fn new(bridge: Arc<Bridge>, passthrough: u8) -> Self {
+    pub fn new(bridge: &'static Bridge, passthrough: u8) -> Self {
         Self {
             bridge,
             mode: AudioMode::Opus,
@@ -485,7 +435,6 @@ impl Audio {
             channels: 0,
             samples_per_frame: 0,
             array: None,
-            try_direct_audio: false,
             oversized_logged: false,
         }
     }
@@ -529,7 +478,7 @@ pub fn pcm_s16le(packet: Option<&[u8]>, pcm: &mut [i16]) -> usize {
 impl AudioRenderer for Audio {
     fn init(&mut self, setup: &AudioSetup) -> Result<(), i32> {
         use rubylight_protocol::audio_ext::{CODEC_AC3, CODEC_EAC3, CODEC_OPUS, CODEC_PCM};
-        let b = Arc::clone(&self.bridge);
+        let b = self.bridge;
         *shared_decoder() = None;
         let configuration = bridge::int(audio_configuration_to_int(setup.configuration));
         self.mode = match setup.codec {
@@ -615,7 +564,6 @@ impl AudioRenderer for Audio {
             return Err(-1);
         }
         self.array = array;
-        self.try_direct_audio = self.channels == 2;
         Ok(())
     }
 
@@ -627,7 +575,7 @@ impl AudioRenderer for Audio {
         let Some(array) = self.array.as_ref() else {
             return;
         };
-        let b = Arc::clone(&self.bridge);
+        let b = self.bridge;
         let samples = match self.mode {
             AudioMode::Encoded => {
                 // A lost frame writes nothing: the sink hears a gap, never a broken frame.
@@ -663,36 +611,13 @@ impl AudioRenderer for Audio {
             }
         };
         let pcm = &self.pcm[..samples];
-        let pending_ms = crate::engine::pending_audio_ms() as i32;
-        let try_direct = &mut self.try_direct_audio;
         b.with_env(|env| {
-            if *try_direct && crate::engine::microphone_state() != crate::engine::MIC_STATE_READY {
-                let status = b.int(
-                    env,
-                    b.m.ar_play_direct,
-                    &[
-                        bridge::long(pcm.as_ptr() as usize as i64),
-                        bridge::int(samples as i32),
-                        bridge::int(pending_ms),
-                    ],
-                );
-                if status == Some(1) {
-                    return Ok(());
-                }
-                if status == Some(-1) {
-                    *try_direct = false;
-                }
-            }
             let shorts = <&JShortArray>::from(array.as_obj());
             env.set_short_array_region(shorts, 0, pcm)?;
             b.void(
                 env,
-                b.m.ar_play_pending,
-                &[
-                    bridge::object(array.as_obj()),
-                    bridge::int(samples as i32),
-                    bridge::int(pending_ms),
-                ],
+                b.m.ar_play,
+                &[bridge::object(array.as_obj()), bridge::int(samples as i32)],
             );
             Ok(())
         });
@@ -705,7 +630,6 @@ impl AudioRenderer for Audio {
     fn cleanup(&mut self) {
         *shared_decoder() = None;
         self.array = None;
-        self.try_direct_audio = false;
         self.bridge.post(self.bridge.m.ar_cleanup, &[]);
     }
 }

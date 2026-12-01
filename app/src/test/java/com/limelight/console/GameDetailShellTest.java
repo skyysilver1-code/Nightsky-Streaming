@@ -63,9 +63,7 @@ public class GameDetailShellTest {
         gl.writePreferences();
         File directory = new File(context.getFilesDir(), "console-library");
         assertTrue(directory.isDirectory() || directory.mkdirs());
-        java.nio.file.Files.write(new File(directory, "tower.json").toPath(),
-                "{\"fetched_ms\":1,\"library\":{\"revision\":\"r1\",\"games\":[{\"install_id\":\"i1\",\"app_id\":1,\"title\":\"Portal\"}]}}"
-                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertTrue(new File(directory, "tower.json").createNewFile());
     }
 
     @After
@@ -83,33 +81,25 @@ public class GameDetailShellTest {
     }
 
     @Test
-    public void phoneDetailShowsCleanTopBackPillInsteadOfShellBarAndStudioCardGroupsRows() {
+    public void theBarListsHomeAsTheCurrentDestination() {
         ActivityController<Detail> controller = detail();
         try {
             Detail page = controller.get();
-            assertNull("no top [Home | PCs | Settings] bar on Game Detail", page.findViewById(R.id.shell_bar));
-            View back = page.findViewById(R.id.detail_back);
-            assertEquals(View.VISIBLE, back.getVisibility());
-            float density = page.getResources().getDisplayMetrics().density;
-            assertTrue("touch target >= 48dp", back.getMinimumHeight() >= Math.round(48 * density));
-            assertTrue("touch target >= 48dp", back.getMinimumWidth() >= Math.round(48 * density));
-            View studioCard = page.findViewById(R.id.detail_studio_card);
-            assertSame(studioCard, page.findViewById(R.id.detail_profile).getParent());
-            assertSame(studioCard, page.findViewById(R.id.detail_quit_on_leave).getParent());
-            assertSame(studioCard, page.findViewById(R.id.detail_controller).getParent());
+            assertEquals(View.VISIBLE, page.findViewById(R.id.shell_home).getVisibility());
+            assertTrue(page.findViewById(R.id.shell_home).isSelected());
+            assertFalse(page.findViewById(R.id.shell_pcs).isSelected());
+            assertFalse(page.findViewById(R.id.shell_settings).isSelected());
         } finally {
             controller.pause().stop().destroy();
         }
     }
 
     @Test
-    public void backPillClosesThePageInsteadOfStackingAnotherHome() {
+    public void homeInTheBarClosesThePageInsteadOfStackingAnotherHome() {
         ActivityController<Detail> controller = detail();
         try {
             Detail page = controller.get();
-            View back = page.findViewById(R.id.detail_back);
-            back.performClick();
-            assertEquals(android.view.HapticFeedbackConstants.VIRTUAL_KEY, shadowOf(back).lastHapticFeedbackPerformed());
+            page.findViewById(R.id.shell_home).performClick();
             assertTrue(page.isFinishing());
             assertNull("Home is already underneath", shadowOf(page).getNextStartedActivity());
         } finally {
@@ -118,66 +108,66 @@ public class GameDetailShellTest {
     }
 
     @Test
-    public void runningOrSuspendedGameOmitsRedundantInstalledChipAndCapsPillsAtTwo() throws Exception {
-        ConsoleRig rig = new ConsoleRig(temporary.newFolder());
+    public void settingsFromThePageIsTheSettingsTheBarOpensAnywhere() {
         ActivityController<Detail> controller = detail();
         try {
-            rig.transport.reply("tower", "library", NativeApiFixtures.ok(NativeApiFixtures.library("t1",
-                    "{\"install_id\":\"t-portal\",\"app_id\":11,\"title\":\"Portal\",\"installed\":true,\"running\":true,"
-                            + "\"hdr_supported\":true,\"store\":{\"source\":\"steam\",\"id\":\"400\"}}")));
-            rig.transport.reply("tower", "session", NativeApiFixtures.ok(NativeApiFixtures.session(
-                    "active", "you", "{\"id\":11,\"title\":\"Portal\"}", "[\"close_game\"]")));
-            ConsoleSnapshot snapshot = rig.repository.refresh(
-                    Collections.singletonList(NativeApiFixtures.nativeHost("tower", "Tower", true)));
-            GameDetailModel running = GameDetailModel.of(snapshot, "tower", 11, "Portal", "Tower", true, true, true);
-            Detail page = loaded(controller);
-            ComputerDetails host = tower();
-            host.runningGameId = 11;
-            page.render(running, host);
-            assertEquals(View.VISIBLE, page.findViewById(R.id.detail_status).getVisibility());
-            assertEquals("Installed omitted when Running", View.GONE, page.findViewById(R.id.detail_installed).getVisibility());
-            android.view.ViewGroup chips = page.findViewById(R.id.detail_chips);
-            int visible = 0;
-            for (int i = 0; i < chips.getChildCount(); i++) {
-                if (chips.getChildAt(i).getVisibility() == View.VISIBLE) visible++;
-            }
-            assertTrue("status pills capped at <= 2: " + visible, visible <= 2);
-            android.widget.Button end = page.findViewById(R.id.detail_end);
-            assertEquals(page.getString(R.string.applist_menu_quit), end.getText().toString());
+            Detail page = controller.get();
+            View tab = page.findViewById(R.id.shell_settings);
+            tab.performClick();
+            assertEquals("a tab answers the tap (nightjar#44)", android.view.HapticFeedbackConstants.VIRTUAL_KEY,
+                    shadowOf(tab).lastHapticFeedbackPerformed());
+            Intent settings = shadowOf(page).getNextStartedActivity();
+            assertEquals(StreamSettings.class.getName(), settings.getComponent().getClassName());
+            assertTrue(settings.getBooleanExtra(com.limelight.ui.ShellBar.EXTRA_FROM_SHELL, false));
         } finally {
-            rig.close();
             controller.pause().stop().destroy();
         }
     }
 
-    /** The game's page opens the controller editor: Settings at its Controller section. */
     @Test
-    public void theControllerRowOpensTheControllerEditor() {
+    public void pcsFromThePageGoesBackToHomeWhenHomeIsTheRoot() {
         ActivityController<Detail> controller = detail();
+        ActivityController<PcViewLifecycleTest.Library> pcs = null;
         try {
             Detail page = controller.get();
-            View row = page.findViewById(R.id.detail_controller);
-            assertEquals(View.VISIBLE, row.getVisibility());
-            assertTrue(row.isFocusable());
-            row.performClick();
-            Intent settings = shadowOf(page).getNextStartedActivity();
-            assertEquals(StreamSettings.class.getName(), settings.getComponent().getClassName());
-            assertEquals(StreamSettings.CONTROLLER_SECTION, settings.getStringExtra(StreamSettings.EXTRA_SECTION));
+            View tab = page.findViewById(R.id.shell_pcs);
+            tab.performClick();
+            assertEquals(android.view.HapticFeedbackConstants.VIRTUAL_KEY, shadowOf(tab).lastHapticFeedbackPerformed());
+            Intent opened = shadowOf(page).getNextStartedActivity();
+            assertEquals(com.limelight.PcView.class.getName(), opened.getComponent().getClassName());
+            assertFalse("the page stays underneath", page.isFinishing());
+
+            // Same extras, the test subclass in place of PcView; Back from it is the Back of PcView.
+            Intent forTest = new Intent(opened).setClass(context, PcViewLifecycleTest.Library.class);
+            pcs = Robolectric.buildActivity(PcViewLifecycleTest.Library.class, forTest).setup().visible();
+            PcViewLifecycleTest.Library list = pcs.get();
+            list.getOnBackPressedDispatcher().onBackPressed();
+            Intent home = shadowOf(list).getNextStartedActivity();
+            assertEquals(ConsoleHomeActivity.class.getName(), home.getComponent().getClassName());
+            assertEquals(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                    home.getFlags() & (Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            assertTrue(list.isFinishing());
         } finally {
+            if (pcs != null) pcs.pause().stop().destroy();
             controller.pause().stop().destroy();
         }
     }
 
     @Test
     @Config(qualifiers = "television")
-    public void onTelevisionFullPageHasNoNavBarAndDpadWalksPlayThenTheStar() {
+    public void onTelevisionTheDpadWalksTheBarThenPlayThenTheStar() {
         ActivityController<Detail> controller = detail();
         try {
             Detail page = controller.get();
-            assertNull("TV Game Detail has no nav bar (design/README.md)", page.findViewById(R.id.shell_bar));
-            assertNull(page.findViewById(R.id.detail_back));
             View play = page.findViewById(R.id.detail_play);
             play.setEnabled(true);
+            View home = page.findViewById(R.id.shell_home);
+            View pcs = page.findViewById(R.id.shell_pcs);
+            View settings = page.findViewById(R.id.shell_settings);
+            assertSame(pcs, HomeShellTest.focusAfter(page, home, View.FOCUS_RIGHT));
+            assertSame(settings, HomeShellTest.focusAfter(page, pcs, View.FOCUS_RIGHT));
+            View below = HomeShellTest.focusAfter(page, home, View.FOCUS_DOWN);
+            assertSame("down from the bar reaches Play first", play, below);
             assertSame("then the star, beside Play in the TV action row", page.findViewById(R.id.detail_favourite),
                     HomeShellTest.focusAfter(page, play, View.FOCUS_RIGHT));
             assertSame("and back", play, HomeShellTest.focusAfter(page, page.findViewById(R.id.detail_favourite), View.FOCUS_LEFT));

@@ -222,9 +222,8 @@ public class AdvancedOptionsTest {
                 PreferenceScreen other = open(screen, section).getPreferenceScreen();
                 for (String key : ADVANCED_CONTROLS) assertNull(section + ": " + key, other.findPreference(key));
             }
-            // TextureView sits in Compatibility behind More Advanced settings, so its result names both.
-            assertEquals(screen.getString(R.string.settings_section_advanced) + " · "
-                            + screen.getString(R.string.settings_category_compatibility),
+            // A main row sits in its section's untitled first group, so its result names only the section.
+            assertEquals(screen.getString(R.string.settings_section_advanced),
                     resultGroup(search(screen, "compatibility"), "checkbox_texture_view").toString());
         }
     }
@@ -238,9 +237,9 @@ public class AdvancedOptionsTest {
     private static final List<String> DEBUG_CONTROLS = new ArrayList<>(DEBUG_MAIN);
     static {
         DEBUG_CONTROLS.addAll(Arrays.asList("checkbox_submit_hint",
-                "checkbox_codec_direct", "checkbox_receive_decode_priority",
+                "checkbox_pyrowave_preacquire", "checkbox_codec_direct", "checkbox_receive_decode_priority",
                 // Diagnostics, last, as on desktop.
-                "checkbox_show_gyro_diagnostics", "checkbox_enable_post_stream_toast",
+                "checkbox_link_probe", "checkbox_show_gyro_diagnostics", "checkbox_enable_post_stream_toast",
                 "latency_benchmark", "export_latency_csv"));
     }
 
@@ -258,7 +257,8 @@ public class AdvancedOptionsTest {
             assertEquals("Decoding and diagnostics", root(screen).findPreference("advanced").getSummary().toString());
             PreferenceScreen debugRows = open(screen, "debug").getPreferenceScreen();
             assertEquals(DEBUG_MAIN, SettingsStructureTest.keys((PreferenceGroup) debugRows.findPreference("category_debug")));
-            assertNull(debugRows.findPreference("category_debug_pyrowave"));
+            assertEquals(Arrays.asList("checkbox_pyrowave_preacquire"),
+                    SettingsStructureTest.keys((PreferenceGroup) debugRows.findPreference("category_debug_pyrowave")));
             assertEquals(Arrays.asList("checkbox_submit_hint", "checkbox_codec_direct", "checkbox_receive_decode_priority"),
                     SettingsStructureTest.keys((PreferenceGroup) debugRows.findPreference("category_debug_decoder")));
             assertEquals(DEBUG_MAIN, StreamSettings.mainKeys(screen, "debug"));
@@ -390,9 +390,8 @@ public class AdvancedOptionsTest {
             for (String section : new String[] {"video", "display", "input", "audio", "streaming", "app"}) {
                 assertNull(section, open(screen, section).getPreferenceScreen().findPreference(GPU_BOOST));
             }
-            // Folded under Compatibility behind More Advanced settings: its result names both.
-            assertEquals(screen.getString(R.string.settings_section_advanced) + " · "
-                            + screen.getString(R.string.settings_category_compatibility),
+            // A main row of Advanced: its result names only the section.
+            assertEquals(screen.getString(R.string.settings_section_advanced),
                     resultGroup(search(screen, "Boost GPU"), GPU_BOOST).toString());
         }
     }

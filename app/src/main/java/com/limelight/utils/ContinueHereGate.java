@@ -8,6 +8,7 @@ import android.widget.Toast;
 import androidx.annotation.VisibleForTesting;
 import androidx.appcompat.app.AlertDialog;
 
+import com.limelight.ContinueHerePolicy;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.PlatformBinding;
@@ -89,8 +90,7 @@ public final class ContinueHereGate {
     /** Whether {@code move} asks about starting {@code app}. */
     @VisibleForTesting
     static boolean asks(boolean offered, boolean plainStart, StreamMove move, NvApp app) {
-        return move.playingOn != null && com.limelight.nvstream.jni.NightjarPolicyJni.continueHereAsksOnSelect(
-                offered, plainStart,
+        return move.playingOn != null && ContinueHerePolicy.asksOnSelect(offered, plainStart,
                 reachesTheRunningGame(app.getControl()) || app.matchesRunningApp(move.playingAppId, move.playingAppUuid));
     }
 
@@ -113,21 +113,13 @@ public final class ContinueHereGate {
             return false;
         }
         NativeApiClient client = new NativeApiClient(new JniNativeApiTransport(), endpoint);
-        Context appContext = parent.getApplicationContext();
         new Thread(() -> {
             StreamMove read = readWithin(client::streamMove, SELECT_READ_WAIT_MS);
             parent.runOnUiThread(() -> {
-                if (parent.isFinishing() && !parent.isChangingConfigurations()) {
-                    return;
-                }
-                boolean ask = read != null && asks(true, true, read, app);
                 if (parent.isFinishing() || parent.isDestroyed()) {
-                    // Activity was destroyed by configuration change before answer arrived: still start cleanly
-                    // with application context instead of silently dropping the user's launch.
-                    start.accept(appContext);
                     return;
                 }
-                if (ask) {
+                if (read != null && asks(true, true, read, app)) {
                     prompt(parent, computer, client, read, start).show();
                 } else {
                     start.accept(parent);

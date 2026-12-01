@@ -5,8 +5,7 @@ import static org.junit.Assert.assertTrue;
 
 import android.app.Application;
 
-import com.limelight.nvstream.jni.Json;
-
+import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -17,12 +16,12 @@ import org.robolectric.annotation.Config;
 @Config(sdk = 29, application = Application.class)
 public class NativeSessionMicrophoneTest {
     @Test
-    public void thePcsSessionSaysWhenTheMicrophoneIsBusy() {
+    public void thePcsSessionSaysWhenTheMicrophoneIsBusy() throws Exception {
         String session = "{\"revision\":1,\"state\":\"streaming\",\"owner\":\"you\",\"app\":null,"
                 + "\"game_running\":false,\"actions\":[]";
         assertTrue(NativeSession.parse(
-                Json.parseObject(session + ",\"microphone_busy\":true}")).microphoneBusy);
+                new JSONObject(session + ",\"microphone_busy\":true}")).microphoneBusy);
         // Absent from older hosts and whenever it plays.
-        assertFalse(NativeSession.parse(Json.parseObject(session + "}")).microphoneBusy);
+        assertFalse(NativeSession.parse(new JSONObject(session + "}")).microphoneBusy);
     }
 }

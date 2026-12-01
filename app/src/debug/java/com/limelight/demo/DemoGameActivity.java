@@ -193,27 +193,12 @@ public final class DemoGameActivity extends Activity implements SurfaceHolder.Ca
         controls.refreshLayout();
         if (showControls) controls.show(); else controls.hide();
         if (getIntent().getBooleanExtra("edit", false)) container.post(controls::startEditing);
-        float density = getResources().getDisplayMetrics().density;
         label = new TextView(this);
         label.setText(R.string.demo_sample);
-        label.setTextColor(androidx.core.content.ContextCompat.getColor(this, R.color.nj_surface_hud_label));
+        label.setTextColor(0xffbcc8ce);
         label.setTextSize(11);
-        label.setSingleLine(true);
-        int padH = Math.round(10 * density);
-        int padV = Math.round(5 * density);
-        label.setPadding(padH, padV, padH, padV);
-        android.graphics.drawable.GradientDrawable hudPill = new android.graphics.drawable.GradientDrawable();
-        hudPill.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
-        hudPill.setCornerRadius(999 * density);
-        hudPill.setColor(androidx.core.content.ContextCompat.getColor(this, R.color.nj_surface_hud_fill));
-        hudPill.setStroke(Math.max(1, Math.round(density)),
-                androidx.core.content.ContextCompat.getColor(this, R.color.nj_surface_hud_rim));
-        label.setBackground(hudPill);
-        label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, -2,
-                showControls ? (Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL) : (Gravity.TOP | Gravity.END));
-        int margin = Math.round(12 * density);
-        params.setMargins(margin, margin, margin, margin);
+        label.setPadding(8, 8, 8, 12);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         container.addView(label, params);
         sample();
         DemoMetrics.update(this, this, 0);

@@ -72,7 +72,7 @@ final class ThorControlsLayout extends LinearLayout {
     private ScrollView keyboard;
     private LinearLayout fullscreenShortcuts;
     private ThorPerformanceView performance;
-    private ThorPadStatsView padStats;
+    private ThorTrackpadStatistics statistics;
     private View hotkeyGrid;
     private final Map<Object,Integer> actionGamepad=new HashMap<>();
     private ThorBindings bindings;
@@ -88,34 +88,14 @@ final class ThorControlsLayout extends LinearLayout {
 
     private int scrollSpeed;
 
-    /** Nightsky: only the keyboard, for showing on another screen (Remote Input's top screen). */
-    private final boolean keyboardOnly;
-
     ThorControlsLayout(Context context, DesktopControlsConfig config, DesktopControlsPanel.Sink sink,
                        Consumer<DesktopControlsConfig> save, Runnable close) {
-        this(context, config, sink, save, close, false);
-    }
-
-    /**
-     * Nightsky: the bottom screen's keyboard by itself, with its own modifier and Fn state, sending through
-     * {@code sink}. Nothing it does is saved.
-     */
-    public static LinearLayout keyboardOnly(Context context, DesktopControlsPanel.Sink sink) {
-        ThorControlsLayout layout = new ThorControlsLayout(context, DesktopControlsConfig.loadDocked(context), sink,
-                ignored -> { }, () -> { }, true);
-        layout.setConnectionActive(true);
-        return layout;
-    }
-
-    private ThorControlsLayout(Context context, DesktopControlsConfig config, DesktopControlsPanel.Sink sink,
-                       Consumer<DesktopControlsConfig> save, Runnable close, boolean keyboardOnly) {
         super(context);palette();
-        this.keyboardOnly = keyboardOnly;
         this.config = config.copy(); this.sink = sink; this.save = save; this.close = close;
         haptics = new ThorHaptics(context);
         sounds = new ThorSounds(context);
         liveIcons = new ThorLiveIcons(sink);
-        keyboardVisible = keyboardOnly || !"trackpad".equals(config.mode);
+        keyboardVisible = !"trackpad".equals(config.mode);
         extended = prefs().getBoolean("thor_controls_extended_keys", false);
         scrollSpeed = prefs().getInt("thor_controls_scroll_speed", 100);
         setOrientation(VERTICAL); setBackground(ThorTheme.backdrop(getContext())); setMotionEventSplittingEnabled(true);
@@ -160,10 +140,11 @@ final class ThorControlsLayout extends LinearLayout {
         releaseInputs(); removeAllViews(); mouseButtons.clear(); modifierButtons.clear(); characterButtons.clear(); keyboardRows.clear();
         settingsVisible = false; settingsReturn=null; settingsExit=this::buildControls; keyboard = null;
         fullscreenShortcuts = null;
+        statistics = new ThorTrackpadStatistics(getContext(), sink::overlayStatistics, sink::trackpadStatisticsActive);
+        statistics.setVisibility(showTrackpadStatistics() ? VISIBLE : GONE);
         performance = new ThorPerformanceView(getContext(), sink::streamStats);
         performance.setVisibility(bindings.performance ? VISIBLE : GONE);
-        padStats = bindings.padStats && !keyboardOnly ? new ThorPadStatsView(getContext(), sink::padStatsText) : null;
-        if (!fullscreen && !keyboardOnly) addToolbar();
+        if (!fullscreen) addToolbar();
 
         LinearLayout padRow = row(); padRow.setPadding(dp(CONTROLS_GUTTER_DP),0,dp(CONTROLS_GUTTER_DP),dp(6));
         pad = new DesktopTrackpad(getContext(),config,new DesktopTrackpad.Sink(){
@@ -179,10 +160,11 @@ final class ThorControlsLayout extends LinearLayout {
         if (fullscreen) strip.width = dp(34);
         if(bindings.scrollLeft)padRow.addView(scrollStrip,strip);
         LayoutParams padSize=new LayoutParams(0,-1,1);if(hotkeysShown())padSize.setMargins(dp(6),0,0,0);
-        View padHolder = fullscreen ? fullscreenPad() : padWithStats();
-        padRow.addView(padHolder, padSize);
+        View padSurface = fullscreen ? fullscreenPad() : statisticsPad();
+        padSurface.setVisibility(!fullscreen && keyboardVisible ? GONE : VISIBLE);
+        padRow.addView(padSurface, padSize);
         if(!bindings.scrollLeft)padRow.addView(scrollStrip,strip);
-        if (!fullscreen && !keyboardOnly) addView(padRow, new LayoutParams(-1, 0, 1));
+        if (!fullscreen) addView(padRow, new LayoutParams(-1, 0, 1));
 
         keyboard = new ScrollView(getContext());
         keyboard.setFillViewport(true);
@@ -212,15 +194,13 @@ final class ThorControlsLayout extends LinearLayout {
                 if (glass) key.setTypeface(legend);
             }
         }
-        if (keyboardOnly) {
-            addView(keyboard, new LayoutParams(-1, 0, 1));
-        } else if (fullscreen) {
+        if (fullscreen) {
             addView(keyboard, new LayoutParams(-1, 0, 3));
             addView(padRow, new LayoutParams(-1, 0, 2));
-        } else if(keyboardVisible){padHolder.setVisibility(GONE);scrollStrip.setVisibility(GONE);padRow.addView(keyboard,new LayoutParams(0,-1,1));}
+        } else if(keyboardVisible){pad.setVisibility(GONE);scrollStrip.setVisibility(GONE);padRow.addView(keyboard,new LayoutParams(0,-1,1));}
         else addView(keyboard,new LayoutParams(-1,0));
 
-        if (!fullscreen && !keyboardOnly) addNormalBottomControls();
+        if (!fullscreen) addNormalBottomControls();
         refreshModifiers();
         setConnectionActive(active);
         requestLayout();
@@ -237,8 +217,6 @@ final class ThorControlsLayout extends LinearLayout {
         Button fn = button("Fn",getContext().getString(R.string.thor_extended_keys),()->{
             feedback();
             extended = !extended; prefs().edit().putBoolean("thor_controls_extended_keys",extended).apply();
-            // Nightsky: with Remote Input's keyboard on the top screen, Fn changes that keyboard instead.
-            if (sink.keyboardOnOtherScreen()) { sink.otherScreenKeyboardChanged(); return; }
             keyboardVisible = true; persist(); buildControls();
         }); fn.setTextColor(TEXT); fn.setTextSize(12); top.addView(fn,topButtonSize(top));
         Button bottom=button(new ThorGlyphButton(getContext(),"rows"),"","Show or hide extra bottom buttons",()->{bindings.bottomVisible=!bindings.bottomVisible;bindings.save(getContext());buildControls();});bottom.setTextSize(18);bottom.setTextColor(TEXT);top.addView(bottom,topButtonSize(top));
@@ -285,29 +263,30 @@ final class ThorControlsLayout extends LinearLayout {
         return statusRow;
     }
 
-    /** Nightsky: the trackpad, with the stream stats over its top left corner when they are turned on. */
-    private View padWithStats() {
-        if (padStats == null) return pad;
+    private boolean showTrackpadStatistics() {
+        return bindings.trackpadStatistics && !keyboardVisible && !fullscreen;
+    }
+
+    private View statisticsPad() {
         FrameLayout surface = new FrameLayout(getContext());
-        surface.setMotionEventSplittingEnabled(true);
         surface.addView(pad, new FrameLayout.LayoutParams(-1, -1));
-        FrameLayout.LayoutParams size = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-        size.setMargins(dp(10), dp(8), dp(10), dp(8));
-        surface.addView(padStats, size);
+        addTrackpadStatistics(surface, false);
         return surface;
+    }
+
+    private void addTrackpadStatistics(FrameLayout surface, boolean full) {
+        FrameLayout.LayoutParams size = new FrameLayout.LayoutParams(-1, -1);
+        size.setMargins(dp(full && !fullscreenShortcutsVisible ? 54 : 12),
+                dp(full ? 30 : 12), dp(12), dp(12));
+        surface.addView(statistics, size);
+        statistics.active(active && showTrackpadStatistics());
     }
 
     private View fullscreenPad() {
         FrameLayout surface = new FrameLayout(getContext());
         surface.setMotionEventSplittingEnabled(true);
         surface.addView(pad, new FrameLayout.LayoutParams(-1, -1));
-        if (padStats != null) {
-            // Right of the mouse buttons (and of the shortcuts while they are open), and under the battery and
-            // clock row, so none of them is covered.
-            FrameLayout.LayoutParams size = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-            size.setMargins(dp(fullscreenShortcutsVisible ? 216 : 62), dp(34), dp(8), dp(6));
-            surface.addView(padStats, size);
-        }
+        addTrackpadStatistics(surface, true);
 
         LinearLayout overlay = row();
         overlay.setGravity(Gravity.TOP | Gravity.LEFT);
@@ -529,11 +508,6 @@ final class ThorControlsLayout extends LinearLayout {
     private void toggleKeyboard(){
         if (fullscreen) {
             toggleFullscreen();
-            return;
-        }
-        // Nightsky: in Remote Input the keyboard can open on the top screen; this screen stays as it is.
-        if (!keyboardVisible && sink.keyboardOnOtherScreen()) {
-            sink.toggleOtherScreenKeyboard();
             return;
         }
         keyboardVisible=!keyboardVisible;persist();buildControls();
@@ -766,9 +740,7 @@ final class ThorControlsLayout extends LinearLayout {
         for(int b=1;b<6;b++){boolean held=buttonHeld[b]||padHeld[b];buttonHeld[b]=padHeld[b]=false;if(held)sink.mouseButton(b,false);}
         for(Button v:mouseButtons)v.setPressed(false);modifiers.clear();refreshModifiers();
     }
-    void setConnectionActive(boolean value){active=value;if(performance!=null)performance.active(value&&bindings.performance);updatePadStats();updateLiveIcons();}
-    /** Nightsky: the trackpad stats run only while connected, shown, and not covered by the keyboard. */
-    private void updatePadStats(){if(keyboardOnly)return;boolean on=active&&padStats!=null&&!settingsVisible&&(fullscreen||!keyboardVisible);if(padStats!=null)padStats.active(on);sink.padStatsWanted(on);}
+    void setConnectionActive(boolean value){active=value;if(statistics!=null)statistics.active(value&&showTrackpadStatistics());if(performance!=null)performance.active(value&&bindings.performance);updateLiveIcons();}
     private void updateLiveIcons(){if(active&&isAttachedToWindow()&&isShown()&&!settingsVisible&&hotkeysShown()&&getWindowVisibility()==VISIBLE)liveIcons.start();else liveIcons.stop();}
 
     private static final UpscalingPolicy.Mode[] SHARPENING_CHOICES = {UpscalingPolicy.Mode.OFF,
@@ -809,7 +781,7 @@ final class ThorControlsLayout extends LinearLayout {
 
     void showSettings(){
         if(settingsVisible)return;
-        showSettings(config.copy(),new int[]{scrollSpeed,bindings.hapticIntensity,bindings.soundVolume,bindings.twoFingerSpeed,ThorTheme.mode(getContext()),ThorTexturedSurface.style(getContext()),prefs().contains(ThorTexturedSurface.PREF)?1:0},new boolean[]{bindings.scrollLeft,bindings.clock24,bindings.haptics,bindings.sounds,bindings.scrollMomentum,bindings.performance,ThorTheme.dark(getContext()),bindings.batteryNumber,bindings.holdModifiers,bindings.hotkeyLabels,bindings.extraAtTop,bindings.holdHideToQuit,bindings.batteryColors,bindings.padStats,bindings.remoteKeyboardTop},new SharpeningDraft());
+        showSettings(config.copy(),new int[]{scrollSpeed,bindings.hapticIntensity,bindings.soundVolume,bindings.twoFingerSpeed,ThorTheme.mode(getContext()),ThorTexturedSurface.style(getContext()),prefs().contains(ThorTexturedSurface.PREF)?1:0},new boolean[]{bindings.scrollLeft,bindings.clock24,bindings.haptics,bindings.sounds,bindings.scrollMomentum,bindings.performance,ThorTheme.dark(getContext()),bindings.batteryNumber,bindings.holdModifiers,bindings.hotkeyLabels,bindings.extraAtTop,bindings.holdHideToQuit,bindings.batteryColors,bindings.trackpadStatistics},new SharpeningDraft());
     }
     private void showSettings(DesktopControlsConfig draft,int[] speed,boolean[] options,SharpeningDraft sharpening){
         sink.pictureComparison(false);
@@ -838,8 +810,6 @@ final class ThorControlsLayout extends LinearLayout {
         LinearLayout display = settingsCard(appearance, "Status bar");
         checkLabel(display, "Show FPS and latency", options[5], v -> options[5] = v);
         settingsHelp(display, "Show stream FPS and estimated latency at the top of the bottom screen.");
-        checkLabel(display, "Show stream stats on the trackpad", options[13], v -> options[13] = v);
-        settingsHelp(display, "The stats from the main screen's overlay, inside the trackpad, including in fullscreen. They hide while the keyboard covers the trackpad.");
         checkLabel(display, "Show battery percentage", options[7], v -> options[7] = v);
         check(display, R.string.thor_battery_colors, options[12], v -> options[12] = v);
         settingsHelp(display, "Green while charging, orange at 11–20%, and red at 10% or below.");
@@ -855,9 +825,6 @@ final class ThorControlsLayout extends LinearLayout {
             settingsHelp(picture, "Noise reduction and debanding are available with 8-bit SDR PyroWave and SGSR off.");
         }
 
-        LinearLayout remoteKeyboard = settingsCard(settingsSections.get("Keyboard"), "Remote Input");
-        checkLabel(remoteKeyboard, "Show the keyboard on the top screen", options[14], v -> options[14] = v);
-        settingsHelp(remoteKeyboard, "In Remote Input, the keyboard button opens the keyboard on the black top screen and this screen keeps the trackpad. Tap it again to close it.");
         LinearLayout keyboardSettings = settingsCard(settingsSections.get("Keyboard"), "Modifier keys");
         checkLabel(keyboardSettings, "Hold modifier keys", options[8], v -> options[8] = v);
         settingsHelp(keyboardSettings, "Hold Shift, Ctrl, Alt, or Win while pressing another key. Turn this off to tap a modifier before the next key.");
@@ -865,6 +832,9 @@ final class ThorControlsLayout extends LinearLayout {
         settingsHelp(keyboardSettings, "Double-tap Shift to turn Caps Lock on. Tap Shift once to turn it off.");
 
         LinearLayout trackpadSettings = settingsSections.get("Trackpad");
+        LinearLayout streamStatistics = settingsCard(trackpadSettings, "Stream statistics");
+        checkLabel(streamStatistics, "Show statistics in trackpad", options[13], v -> options[13] = v);
+        settingsHelp(streamStatistics, "Display detailed stream statistics inside the trackpad. Pointer gestures remain available. Updates once per second.");
         LinearLayout pointer = settingsCard(trackpadSettings, "Pointer and touch");
         slider(pointer, getContext().getString(R.string.thor_pointer_speed), draft.pointerSpeedPercent, 25, 400,
                 v -> draft.pointerSpeedPercent = v);
@@ -931,7 +901,7 @@ final class ThorControlsLayout extends LinearLayout {
         Button apply=button(getContext().getString(R.string.desktop_controls_apply),"Apply",()->{
             sink.pictureComparison(false);
             sharpening.save();
-            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.padStats=options[13];bindings.remoteKeyboardTop=options[14];ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
+            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.trackpadStatistics=options[13];ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
         });
         ThorStyle.primaryAction(apply);
         actions.addView(apply,weighted(1,-1));
@@ -1043,7 +1013,7 @@ final class ThorControlsLayout extends LinearLayout {
         size.bottomMargin = dp(6);
         group.addView(link, size);
     }
-    private void beginPage(){releaseInputs();settingsVisible=true;if(padStats!=null){padStats.active(false);sink.padStatsWanted(false);}fullscreenShortcuts=null;keyboard=null;removeAllViews();}
+    private void beginPage(){releaseInputs();settingsVisible=true;fullscreenShortcuts=null;keyboard=null;removeAllViews();}
     private static final String[] CATEGORIES={"Appearance","Keyboard","Trackpad","Hotkeys","Buttons","Feedback"};
     private LinearLayout page(String title,Runnable back){
         beginPage();setBackground(ThorTheme.backdrop(getContext()));
@@ -1458,7 +1428,7 @@ final class ThorControlsLayout extends LinearLayout {
             if(changed)super.onMeasure(widthSpec,heightSpec);
         }
     }
-    @Override protected void onDetachedFromWindow(){releaseInputs();if(!keyboardOnly)sink.padStatsWanted(false);super.onDetachedFromWindow();}
+    @Override protected void onDetachedFromWindow(){releaseInputs();super.onDetachedFromWindow();}
     @Override protected void onAttachedToWindow(){super.onAttachedToWindow();updateLiveIcons();}
     @Override protected void onWindowVisibilityChanged(int visibility){super.onWindowVisibilityChanged(visibility);if(liveIcons!=null){if(visibility==VISIBLE)updateLiveIcons();else liveIcons.stop();}}
 

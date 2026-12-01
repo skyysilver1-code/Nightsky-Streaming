@@ -78,8 +78,6 @@ public class PyroWaveCustomDriverFailureTest {
             for (String notice : NOTICES) {
                 assertTrue(file + " " + notice, text.contains("<string name=\"gpu_driver_failed_" + notice + "\">"));
             }
-            assertTrue(file + " mentions Mali", text.contains("Mali"));
-            assertTrue(file + " mentions Adreno", text.contains("Adreno"));
         }
     }
 

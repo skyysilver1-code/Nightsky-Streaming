@@ -49,6 +49,32 @@ public class ThorControlsPanelTest {
         @Override public void mouseButton(int b, boolean down) { buttons.add(b + ":" + down); }
     }
 
+    @Test public void statisticsHideForKeyboardAndReturnAfterClosingIt() {
+        try (ActivityController<UiNavigationTest.Screen> controller =
+                     Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()) {
+            Context context = new ContextThemeWrapper(controller.get(), R.style.Theme_Nightjar_ThorControls);
+            ThorBindings bindings = ThorBindings.load(context);
+            bindings.trackpadStatistics = true;
+            bindings.save(context);
+            DesktopControlsConfig config = new DesktopControlsConfig();
+            config.mode = "trackpad";
+            ThorControlsLayout layout = new ThorControlsLayout(context, config, new Sink(),
+                    ignored -> {}, () -> {});
+            controller.get().setContentView(layout);
+            assertTrue(find(layout, ThorTrackpadStatistics.class).isShown());
+            described(layout, "Show or hide keyboard").performClick();
+            assertFalse(find(layout, ThorTrackpadStatistics.class).isShown());
+            assertTrue(described(layout, "PC keyboard").isShown());
+            described(layout, "Show or hide keyboard").performClick();
+            assertTrue(find(layout, ThorTrackpadStatistics.class).isShown());
+            assertTrue(ThorBindings.load(context).trackpadStatistics);
+            described(layout, "Enter fullscreen").performClick();
+            assertFalse(find(layout, ThorTrackpadStatistics.class).isShown());
+            described(layout, "Exit fullscreen").performClick();
+            assertTrue(find(layout, ThorTrackpadStatistics.class).isShown());
+        }
+    }
+
     @Test public void fullscreenShowsKeyboardAbovePadAndLimitsShortcutsToSixAcrossThemes() {
         try (ActivityController<UiNavigationTest.Screen> controller =
                      Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()) {

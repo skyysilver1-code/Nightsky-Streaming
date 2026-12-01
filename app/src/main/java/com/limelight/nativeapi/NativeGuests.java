@@ -1,7 +1,8 @@
 package com.limelight.nativeapi;
 
-import com.limelight.nvstream.jni.Json;
-import com.limelight.nvstream.jni.NightjarConsoleJni;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -71,27 +72,27 @@ public final class NativeGuests {
         this.waiting = Collections.unmodifiableList(waiting);
     }
 
-    static NativeGuests parse(Json.Obj json) {
+    static NativeGuests parse(JSONObject json) throws JSONException {
         List<Guest> guests = new ArrayList<>();
-        Json.Arr list = json.optArray("guests");
+        JSONArray list = json.optJSONArray("guests");
         for (int i = 0; list != null && i < list.length(); i++) {
-            Json.Obj guest = list.getObject(i);
+            JSONObject guest = list.getJSONObject(i);
             guests.add(new Guest(guest.getInt("id"), guest.getString("name"), guest.getString("permission"),
                     guest.optBoolean("streaming")));
         }
         List<Request> waiting = new ArrayList<>();
-        Json.Arr requests = json.optArray("waiting");
+        JSONArray requests = json.optJSONArray("waiting");
         for (int i = 0; requests != null && i < requests.length(); i++) {
-            Json.Obj request = requests.getObject(i);
+            JSONObject request = requests.getJSONObject(i);
             waiting.add(new Request(request.getInt("id"), request.getString("name"), request.optLong("seconds_left")));
         }
         return new NativeGuests(json.optBoolean("manage"), optId(json, "you"),
                 json.isNull("owner") ? null : json.optString("owner", null),
-                json.optString("default_permission", CONTROLLER), json.optInt("max_guests", 0), json.optLong("version"),
+                json.optString("default_permission", CONTROLLER), json.optInt("max_guests"), json.optLong("version"),
                 optId(json, "keyboard_mouse"), guests, waiting);
     }
 
-    private static int optId(Json.Obj json, String key) {
+    private static int optId(JSONObject json, String key) {
         return json.has(key) && !json.isNull(key) ? json.optInt(key, -1) : -1;
     }
 
@@ -105,8 +106,21 @@ public final class NativeGuests {
      * device's guest place: Nightjar then doesn't reconnect.
      */
     public static boolean ended(String reason) {
-        return reason != null && NightjarConsoleJni.guestsEnded(reason);
+        if (reason == null) return false;
+        String trimmed = reason.trim();
+        for (String ending : ENDINGS) {
+            if (trimmed.startsWith(ending)) return true;
+        }
+        return false;
     }
+
+    /** The host's words for the endings of a guest's place, as {@code nightjar_core::http::session_guests}. */
+    static final String[] ENDINGS = {
+            "The player removed you from the game",
+            "The player does not let you join this game",
+            "Your time as a guest in this game ended",
+            "The game you joined ended",
+    };
 
     /** An invite just made: the link to send (a secret) and when it ends, in Unix seconds. */
     public static final class Invite {

@@ -19,12 +19,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::frame_warp_v2::{DEFAULT_ROW, FrameWarpV2Meta, GyroAxes, RequestV2, V2, YawSource};
 pub use rubylight_protocol::frame_warp::{
-    FRAME_WARP_MASK_MESSAGE_TYPE, FRAME_WARP_MODEL_MESSAGE_TYPE, FRAME_WARP_REQUEST_MESSAGE_TYPE,
-    FRAME_WARP_TAGS_MESSAGE_TYPE, FrameWarpRequest, Mask, Model, Tag, Tags,
+    FrameWarpRequest, Mask, Model, Tag, Tags, FRAME_WARP_MASK_MESSAGE_TYPE,
+    FRAME_WARP_MODEL_MESSAGE_TYPE, FRAME_WARP_REQUEST_MESSAGE_TYPE, FRAME_WARP_TAGS_MESSAGE_TYPE,
+    SERVERINFO_FIELD,
 };
-use rubylight_protocol::frame_warp::{HELD_NONE, stick_curve};
+use rubylight_protocol::frame_warp::{stick_curve, HELD_NONE};
 
 /// Input idle this long has reached the picture: the next tag rebases the sums.
 pub const REBASE_IDLE: Duration = Duration::from_millis(600);
@@ -45,101 +45,76 @@ const STICK_SAMPLES: usize = 4096;
 /// A difference past this many mouse counts is a lost count, not input in flight.
 const MOUSE_SANITY: i64 = 200_000;
 /// How far past the picture's edge, in fractions of the picture, the edge fill reaches its
-/// darkest ([`crate::frame_warp_v2::edge_v2`]).
+/// darkest ([`edge`]).
 pub const EDGE_RAMP: f32 = 0.08;
+/// How much darker the edge fill gets at most ([`edge`]).
+pub const EDGE_DARKEN: f32 = 0.35;
 
-/// Maximum forward prediction lead toward display scanout (caps any bogus refresh-rate input).
-pub const MAX_SCANOUT_LEAD: Duration = Duration::from_millis(12);
+/// One axis of [`edge`]: where the shifted picture coordinate `v` (0 to 1 across the picture)
+/// samples, and how bright that axis alone would draw it.
+pub fn edge_axis(v: f32) -> (f32, f32) {
+    let fade = 1.0 - EDGE_DARKEN * ((-v).max(v - 1.0) / EDGE_RAMP).clamp(0.0, 1.0);
+    (v.abs().min(2.0 - v).clamp(0.0, 1.0), fade)
+}
+
+/// The edge fill: where a shifted picture point `p` (fractions of the picture, 0 to 1 inside it)
+/// samples the picture and how bright it is drawn. Inside the picture, `p` at full brightness.
+/// Past an edge the picture is mirrored at that edge (`-p` below 0, `2 - p` above 1, then held
+/// inside), so a turn uncovers a reflection rather than streaks of the edge's pixels, darkened by
+/// [`EDGE_DARKEN`] times how far past the edge it is (the farther axis) over [`EDGE_RAMP`], at most
+/// that. Every presenter's shader draws the same (`frame_warp.hlsl` on the desktop).
+pub fn edge(p: [f32; 2]) -> ([f32; 2], f32) {
+    let (x, fade_x) = edge_axis(p[0]);
+    let (y, fade_y) = edge_axis(p[1]);
+    ([x, y], fade_x.min(fade_y))
+}
+
 /// The lens terms of a picture that moves alike everywhere: [`source`] then only shifts.
 pub const FLAT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 /// The least [`source`] divides by: a point this close to level with the turned camera would
 /// sample far outside the picture, and past it from behind the camera.
 pub const MIN_DEPTH: f32 = 0.25;
 
-/// Exact 3x3 rotational homography `K * R_z(roll) * R_x(pitch) * R_y(-yaw) * K^-1` normalized by
-/// its bottom-right entry, for a camera turn that moves the picture's centre by `pixels` under
-/// focal length `focal` and in-plane roll `roll_rad`.
-///
-/// Returns `(center_shift_px, lens, cross)` where:
-/// - `lens = [k.x, k.y, h00, h11]`
-/// - `cross = [h01, h10]` (exact yaw-pitch cross coupling and roll; `[0.0, 0.0]` when flat or
-///   turning about a single axis with zero roll).
-pub fn lens_homography(
-    pixels: [f32; 2],
-    roll_rad: f32,
-    focal: f32,
-    size: (u16, u16),
-) -> ([f32; 2], [f32; 4], [f32; 2]) {
-    if !(focal.is_finite() && focal > 0.0) {
-        return (pixels, FLAT, [0.0, 0.0]);
-    }
-    let size = [f32::from(size.0.max(1)), f32::from(size.1.max(1))];
-    let ax = (pixels[0] / focal).clamp(-1.4, 1.4);
-    let ay = (pixels[1] / focal).clamp(-1.4, 1.4);
-    let az = if roll_rad.is_finite() {
-        roll_rad.clamp(-0.25, 0.25)
-    } else {
-        0.0
-    };
-    let (sx, cx) = ax.sin_cos();
-    let (sy, cy) = ay.sin_cos();
-    let (sz, cz) = az.sin_cos();
-    let d0 = (cy * cx).max(1e-4);
-    let a = size[0] / focal;
-    let b = size[1] / focal;
-    let kx = (cy * sx / d0) * a;
-    let ky = (sy / d0) * b;
-    let h00 = (cz * cx + sz * sy * sx) / d0;
-    let h11 = (cz * cy) / d0;
-    let h01 = (-sz * cy / d0) * (b / a);
-    let h10 = ((sz * cx - cz * sy * sx) / d0) * (a / b);
-    let shift_x = ((cz * sx - sz * sy * cx) / d0) * focal;
-    let shift_y = ((sz * sx + cz * sy * cx) / d0) * focal;
-    ([shift_x, shift_y], [kx, ky, h00, h11], [h01, h10])
-}
-
 /// What a turn that moves the centre of a picture of `size` pixels by `pixels` does to the
 /// rest of it, drawn through a lens of `focal` picture pixels (`Model::focal`): how far the
-/// centre moves on the screen, in pixels, and the diagonal/perspective lens terms `[k.x, k.y,
-/// n.x, n.y]`.
+/// centre moves on the screen, in pixels (`focal * tan(pixels / focal)`: the game turns by an
+/// angle), and the lens terms [`source`] takes with that shift as fractions of the picture,
+/// `[k.x, k.y, n.x, n.y]`. With `t = tan(pixels / focal)` per axis, `k = t * size / focal`
+/// and `n = (sqrt(1 + t.y²), sqrt(1 + t.x²))`.
 pub fn lens_terms(pixels: [f32; 2], focal: f32, size: (u16, u16)) -> ([f32; 2], [f32; 4]) {
-    let (shift, lens, _) = lens_homography(pixels, 0.0, focal, size);
-    (shift, lens)
+    if !(focal.is_finite() && focal > 0.0) {
+        return (pixels, FLAT);
+    }
+    let size = [f32::from(size.0.max(1)), f32::from(size.1.max(1))];
+    // The host keeps the shift well inside a quarter turn; the bound keeps the tangent finite.
+    let t = pixels.map(|p| (p / focal).clamp(-1.4, 1.4).tan());
+    (
+        [t[0] * focal, t[1] * focal],
+        [t[0] * size[0] / focal, t[1] * size[1] / focal, (1.0 + t[1] * t[1]).sqrt(), (1.0 + t[0] * t[0]).sqrt()],
+    )
 }
 
 /// The horizontal field of view of `model`'s lens in degrees, for logs; `None` for a picture that
 /// moves alike everywhere.
 pub fn field_of_view(model: &Model) -> Option<f32> {
-    model.lens().map(|focal| {
-        2.0 * (f32::from(model.picture_width) * 0.5 / focal)
-            .atan()
-            .to_degrees()
-    })
+    model.lens().map(|focal| 2.0 * (f32::from(model.picture_width) * 0.5 / focal).atan().to_degrees())
 }
 
 /// Where the output point `p` samples the picture (fractions of the picture, 0 to 1 inside it;
-/// the edge fill, [`crate::frame_warp_v2::edge_v2`], comes after): through `lens` and `cross`
-/// ([`lens_homography`], or [`FLAT`] / `[0, 0]`) under the centre's shift `shift`.
+/// the edge fill, [`edge`], comes after): through `lens` ([`lens_terms`], or [`FLAT`]) under
+/// the centre's shift `shift`, as a camera turning shows it. From the picture's centre,
 ///
 /// ```text
-/// num = [q.x * lens.z + q.y * cross.x, q.x * cross.y + q.y * lens.w] - shift
-/// source = 0.5 + num / max(1 + dot(q, lens.xy), MIN_DEPTH)
+/// source = (q * lens.zw - shift) / max(1 + dot(q, lens.xy), MIN_DEPTH)
 /// ```
 ///
-/// Every renderer's shader draws the same (`frame_warp.hlsl`, `video_warp.frag`, `warp.frag`,
-/// `frame_warp.glsl`).
-pub fn source_homography(p: [f32; 2], shift: [f32; 2], lens: [f32; 4], cross: [f32; 2]) -> [f32; 2] {
+/// which is `p - shift` for a flat picture and exact for a turn about one axis; a turn about both
+/// is off by the product of the two tangents (under a pixel at the corners for a shift of 3% of
+/// the picture). Every renderer's shader draws the same (`frame_warp.hlsl` on the desktop).
+pub fn source(p: [f32; 2], shift: [f32; 2], lens: [f32; 4]) -> [f32; 2] {
     let q = [p[0] - 0.5, p[1] - 0.5];
     let depth = (1.0 + q[0] * lens[0] + q[1] * lens[1]).max(MIN_DEPTH);
-    [
-        0.5 + (q[0] * lens[2] + q[1] * cross[0] - shift[0]) / depth,
-        0.5 + (q[0] * cross[1] + q[1] * lens[3] - shift[1]) / depth,
-    ]
-}
-
-/// [`source_homography`] with zero off-diagonal cross terms.
-pub fn source(p: [f32; 2], shift: [f32; 2], lens: [f32; 4]) -> [f32; 2] {
-    source_homography(p, shift, lens, [0.0, 0.0])
+    [0.5 + (q[0] * lens[2] - shift[0]) / depth, 0.5 + (q[1] * lens[3] - shift[1]) / depth]
 }
 
 /// The output point that samples the picture at `at` ([`source`] undone), or `None` where no
@@ -172,22 +147,11 @@ pub struct Warp {
     pub active: bool,
     /// The HUD mask to keep unshifted, by generation; `None` for none.
     pub mask_generation: Option<u16>,
-    /// The shader row ([`crate::frame_warp_v2::V2::row`]): the edge fill's strength, the HUD
-    /// probe's reach in mask cells, the confidence and the meta's flags; [`DEFAULT_ROW`] without a
-    /// shift.
-    pub v2: [f32; 4],
 }
 
 impl Default for Warp {
     fn default() -> Self {
-        Self {
-            pixels: [0.0; 2],
-            uv: [0.0; 2],
-            lens: FLAT,
-            active: false,
-            mask_generation: None,
-            v2: DEFAULT_ROW,
-        }
+        Self { pixels: [0.0; 2], uv: [0.0; 2], lens: FLAT, active: false, mask_generation: None }
     }
 }
 
@@ -206,8 +170,6 @@ pub struct Status {
     pub untagged: u64,
     /// Cells set in the HUD mask.
     pub mask_cells: usize,
-    /// The confidence envelope, the host's latest meta and the gyro packets counted.
-    pub v2: crate::frame_warp_v2::Status,
 }
 
 /// Frame Warp for one stream (see the module documentation).
@@ -226,8 +188,6 @@ pub struct FrameWarp {
     stick: AtomicU32,
     /// The stick dead zone of the host's latest model (`f32` bits; 0 before one).
     stick_deadzone: AtomicU32,
-    /// Configured stream frame rate in Hz (`f32` bits; 0 when unknown), preserved across resets.
-    fps: AtomicU32,
 }
 
 impl FrameWarp {
@@ -245,38 +205,25 @@ impl FrameWarp {
             input_seq: AtomicU32::new(0),
             stick: AtomicU32::new(0),
             stick_deadzone: AtomicU32::new(0.0f32.to_bits()),
-            fps: AtomicU32::new(0),
         })
-    }
-
-    /// Configures the stream's nominal frame rate in Hz for single-tag extrapolation.
-    pub fn set_fps(&self, fps: f32) {
-        if fps.is_finite() && fps > 0.0 {
-            self.fps.store(fps.to_bits(), Ordering::Release);
-            self.predictor().set_fps(fps);
-        }
     }
 
     /// The request that starts (or stops) this stream's Frame Warp on the host. The host
     /// counts input from the request that starts it, so starting restarts the counts here too;
     /// a repeated start keeps them. Every renderer here turns the picture through a lens, so the
-    /// request asks for the game's, and the tracked pad's gyro turns the camera too (the host
-    /// finds its yaw axis).
-    pub fn request(&self, enabled: bool) -> RequestV2 {
+    /// request asks for the game's.
+    pub fn request(&self, enabled: bool) -> FrameWarpRequest {
         if self.started.swap(enabled, Ordering::AcqRel) != enabled && enabled {
-            let mut predictor = Predictor::new(self.controller);
-            let fps = f32::from_bits(self.fps.load(Ordering::Acquire));
-            if fps.is_finite() && fps > 0.0 {
-                predictor.set_fps(fps);
-            }
-            *self.predictor() = predictor;
+            *self.predictor() = Predictor::new(self.controller);
             *self.mask.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            self.stick_deadzone
-                .store(0.0f32.to_bits(), Ordering::Release);
+            self.stick_deadzone.store(0.0f32.to_bits(), Ordering::Release);
         }
-        let request = pad_request(self.controller, self.mask_max_width, enabled);
-        self.predictor().set_request(request);
-        request
+        FrameWarpRequest {
+            enabled,
+            controller: self.controller,
+            mask_max_width: self.mask_max_width,
+            lens: true,
+        }
     }
 
     fn us(&self, at: Instant) -> u64 {
@@ -331,27 +278,12 @@ impl FrameWarp {
 
     pub fn on_model(&self, model: Model) {
         self.predictor().on_model(model);
-        self.stick_deadzone
-            .store(model.stick_deadzone.to_bits(), Ordering::Release);
+        self.stick_deadzone.store(model.stick_deadzone.to_bits(), Ordering::Release);
     }
 
     pub fn on_tags(&self, tags: &Tags) {
         let now = self.us(Instant::now());
         self.predictor().on_tags(tags, now);
-    }
-
-    /// A motion packet as it goes on the wire (x, y, z as sent): the gyro.
-    pub fn note_motion(&self, number: u8, kind: u8, xyz: [f32; 3]) {
-        let now = self.us(Instant::now());
-        if self.predictor().note_motion(number, kind, xyz, now) {
-            self.input_seq.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    /// A frame's meta from the host (0x5549).
-    pub fn on_meta(&self, meta: FrameWarpV2Meta) {
-        let now = self.us(Instant::now());
-        self.predictor().on_meta(meta, now);
     }
 
     pub fn on_mask(&self, mask: Mask) {
@@ -360,19 +292,12 @@ impl FrameWarp {
         let mask = (!mask.is_clear()).then(|| Arc::new(mask));
         let present = mask.is_some();
         *self.mask.lock().unwrap_or_else(|e| e.into_inner()) = mask;
-        self.predictor()
-            .on_mask(present.then_some(generation), cells);
+        self.predictor().on_mask(present.then_some(generation), cells);
     }
 
     /// The shift for picture `frame` (the video frame number) drawn now.
     pub fn warp(&self, frame: u32) -> Warp {
         self.warp_at(frame, Instant::now())
-    }
-
-    /// The shift for picture `frame` predicted forward by `lead` (clamped to [`MAX_SCANOUT_LEAD`])
-    /// toward the target display scanout instant.
-    pub fn warp_with_lead(&self, frame: u32, lead: Duration) -> Warp {
-        self.warp_at(frame, Instant::now() + lead.min(MAX_SCANOUT_LEAD))
     }
 
     /// The shift for picture `frame` drawn at `at`.
@@ -385,11 +310,6 @@ impl FrameWarp {
     /// statistics: for a presenter deciding whether to draw the same picture again.
     pub fn peek(&self, frame: u32) -> Warp {
         self.peek_at(frame, Instant::now())
-    }
-
-    /// [`FrameWarp::peek`] predicted forward by `lead` (clamped to [`MAX_SCANOUT_LEAD`]).
-    pub fn peek_with_lead(&self, frame: u32, lead: Duration) -> Warp {
-        self.peek_at(frame, Instant::now() + lead.min(MAX_SCANOUT_LEAD))
     }
 
     /// [`FrameWarp::peek`] at `at`.
@@ -421,23 +341,6 @@ impl std::fmt::Debug for FrameWarp {
     }
 }
 
-/// The request a stream tracking `controller` sends: the lens, and the pad's gyro too.
-fn pad_request(controller: Option<u8>, mask_max_width: u16, enabled: bool) -> RequestV2 {
-    RequestV2 {
-        gyro: controller.is_some(),
-        axes: GyroAxes {
-            yaw: YawSource::Auto,
-            ..GyroAxes::default()
-        },
-        ..RequestV2::new(FrameWarpRequest {
-            enabled,
-            controller,
-            mask_max_width,
-            lens: true,
-        })
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct StickSample {
     at_us: u64,
@@ -456,13 +359,6 @@ pub struct Predictor {
     weight_at_us: Option<u64>,
     tags: [Option<Tag>; TAG_SLOTS],
     newest: Option<u32>,
-    /// Configured stream frame period in seconds (`1.0 / fps`), when known.
-    configured_frame_period_s: Option<f32>,
-    /// Frame period in seconds estimated from consecutive tag arrival intervals when `set_fps`
-    /// has not been called.
-    observed_frame_period_s: Option<f32>,
-    /// Latest `(frame, now_us)` observed in `on_tags`, for estimating the tag interval.
-    last_tag_at: Option<(u32, u64)>,
     mouse: (i32, i32),
     mouse_offset: (i32, i32),
     last_mouse_us: Option<u64>,
@@ -473,7 +369,6 @@ pub struct Predictor {
     stick: VecDeque<StickSample>,
     mask_generation: Option<u16>,
     mask_cells: usize,
-    v2: V2,
     last: [f32; 2],
     peaks: VecDeque<(u64, f32)>,
     warped: u64,
@@ -495,9 +390,6 @@ impl Predictor {
             weight_at_us: None,
             tags: [None; TAG_SLOTS],
             newest: None,
-            configured_frame_period_s: None,
-            observed_frame_period_s: None,
-            last_tag_at: None,
             mouse: (0, 0),
             mouse_offset: (0, 0),
             last_mouse_us: None,
@@ -513,7 +405,6 @@ impl Predictor {
             warped: 0,
             extrapolated: 0,
             untagged: 0,
-            v2: V2::new(pad_request(controller, 0, false)),
         }
     }
 
@@ -533,10 +424,7 @@ impl Predictor {
         self.controller_seq = self.controller_seq.wrapping_add(1);
         self.last_controller_us = Some(now_us);
         // Sample times never go back, so the shift finds its window from the newest end.
-        let at_us = self
-            .stick
-            .back()
-            .map_or(now_us, |last| now_us.max(last.at_us));
+        let at_us = self.stick.back().map_or(now_us, |last| now_us.max(last.at_us));
         self.stick.push_back(StickSample {
             at_us,
             seq: self.controller_seq,
@@ -558,36 +446,9 @@ impl Predictor {
         self.model = Some(model);
     }
 
-    /// The request that went out: a different one (another gyro pad) starts the gyro afresh.
-    pub fn set_request(&mut self, request: RequestV2) {
-        if *self.v2.request() != request {
-            self.v2 = V2::new(request);
-        }
-    }
-
-    pub fn note_motion(&mut self, number: u8, kind: u8, xyz: [f32; 3], now_us: u64) -> bool {
-        self.v2.note_motion(number, kind, xyz, now_us)
-    }
-
-    pub fn on_meta(&mut self, meta: FrameWarpV2Meta, now_us: u64) {
-        self.v2.on_meta(meta, now_us);
-    }
-
     pub fn on_mask(&mut self, generation: Option<u16>, cells: usize) {
         self.mask_generation = generation;
         self.mask_cells = cells;
-    }
-
-    pub fn set_fps(&mut self, fps: f32) {
-        if fps.is_finite() && fps > 0.0 {
-            self.configured_frame_period_s = Some(1.0 / fps.clamp(1.0, 1000.0));
-        }
-    }
-
-    fn frame_period_s(&self) -> f32 {
-        self.configured_frame_period_s
-            .or(self.observed_frame_period_s)
-            .unwrap_or(1.0 / 60.0)
     }
 
     pub fn on_tags(&mut self, tags: &Tags, now_us: u64) {
@@ -602,20 +463,6 @@ impl Predictor {
         if self.newest.is_some_and(|n| !after(tag.frame, n)) {
             return;
         }
-        if let Some((prev_frame, prev_us)) = self.last_tag_at {
-            let frame_diff = tag.frame.wrapping_sub(prev_frame);
-            if (1..=60).contains(&frame_diff) && now_us > prev_us {
-                let per_frame_us = (now_us - prev_us) / u64::from(frame_diff);
-                if (2_000..=100_000).contains(&per_frame_us) {
-                    let sample = per_frame_us as f32 / 1_000_000.0;
-                    self.observed_frame_period_s = Some(match self.observed_frame_period_s {
-                        Some(prev) => prev * 0.75 + sample * 0.25,
-                        None => sample,
-                    });
-                }
-            }
-        }
-        self.last_tag_at = Some((tag.frame, now_us));
         self.newest = Some(tag.frame);
         let idle = |last: Option<u64>| {
             last.is_none_or(|at| now_us.saturating_sub(at) >= REBASE_IDLE.as_micros() as u64)
@@ -644,26 +491,7 @@ impl Predictor {
         };
         let a = previous(frame, MAX_EXTRAPOLATION)?;
         let Some(b) = previous(a.frame, MAX_EXTRAPOLATION) else {
-            // Only one prior tag exists: estimate the mouse counts reflected between `a.frame`
-            // and `frame` from the host's measured camera angular velocity (`omega_mrad_s`) when
-            // available so a single dropped tag doesn't stall or jump.
-            let mut extrapolated = Tag { frame, ..a };
-            if let Some(model) = self.model.filter(|m| m.mouse_locked) {
-                let focal = model.lens().unwrap_or(f32::from(model.picture_width) * 0.5);
-                if let Some(rate_px_s) = self.v2.omega_px_per_sec(frame, focal) {
-                    let ahead = frame.wrapping_sub(a.frame) as f32;
-                    let dt = ahead * self.frame_period_s();
-                    if model.mouse_gain[0].abs() > 1e-3 {
-                        let dx = (rate_px_s[0] * dt / model.mouse_gain[0]).round() as i32;
-                        extrapolated.mouse_x = a.mouse_x.wrapping_add(dx);
-                    }
-                    if model.mouse_gain[1].abs() > 1e-3 {
-                        let dy = (rate_px_s[1] * dt / model.mouse_gain[1]).round() as i32;
-                        extrapolated.mouse_y = a.mouse_y.wrapping_add(dy);
-                    }
-                }
-            }
-            return Some((extrapolated, true));
+            return Some((Tag { frame, ..a }, true));
         };
         let ahead = frame.wrapping_sub(a.frame) as i64;
         let span = a.frame.wrapping_sub(b.frame) as i64;
@@ -707,18 +535,10 @@ impl Predictor {
         .clamp(earliest, now_us);
         // What came before the newest sample at or before `start` was no longer held by then:
         // the sum starts there, from the newest end, and adds up in the same order as ever.
-        let first = self
-            .stick
-            .iter()
-            .rposition(|s| s.at_us <= start)
-            .unwrap_or(0);
+        let first = self.stick.iter().rposition(|s| s.at_us <= start).unwrap_or(0);
         let mut sum = [0.0f32; 2];
         for (i, sample) in self.stick.iter().enumerate().skip(first) {
-            let end = self
-                .stick
-                .get(i + 1)
-                .map_or(now_us, |next| next.at_us)
-                .min(now_us);
+            let end = self.stick.get(i + 1).map_or(now_us, |next| next.at_us).min(now_us);
             let from = sample.at_us.max(start);
             if end <= from {
                 continue;
@@ -747,7 +567,7 @@ impl Predictor {
     fn update_weight(&mut self, locked: bool, now_us: u64) {
         let target = if locked { 1.0 } else { 0.0 };
         let elapsed = self.weight_at_us.map_or(0, |at| now_us.saturating_sub(at));
-        self.weight_at_us = Some(now_us.max(self.weight_at_us.unwrap_or(0)));
+        self.weight_at_us = Some(now_us);
         let step = elapsed as f32 / FADE.as_micros() as f32;
         self.weight = if self.weight < target {
             (self.weight + step).min(target)
@@ -761,16 +581,14 @@ impl Predictor {
         self.shift(frame, now_us, true)
     }
 
-    /// The shift a picture would get now, for deciding whether to draw it again: still advances
-    /// the fade weight to `now_us`, while excluded from the drawn statistics.
+    /// The shift a picture would get now, for deciding whether to draw it again: not
+    /// counted, so the statistics show only what was drawn.
     pub fn peek(&mut self, frame: u32, now_us: u64) -> Warp {
         self.shift(frame, now_us, false)
     }
 
     fn shift(&mut self, frame: u32, now_us: u64, drawn: bool) -> Warp {
-        // The gyro alone locks a stream too: a player who aims by it may not touch the mouse.
-        let gyro = self.v2.gyro_locked() && self.model.is_some();
-        let locked = gyro || self.model.is_some_and(|m| m.locked());
+        let locked = self.model.is_some_and(|m| m.locked());
         self.update_weight(locked, now_us);
         let model = if locked { self.model } else { self.fading };
         let Some(model) = model.filter(|_| self.weight > 0.0) else {
@@ -813,34 +631,19 @@ impl Predictor {
             shift[0] += model.stick_gain[0] * seconds[0];
             shift[1] += model.stick_gain[1] * seconds[1];
         }
-        let turn = self.v2.gyro_shift(frame, now_us);
-        shift = [shift[0] + turn[0], shift[1] + turn[1]];
-        let confidence = self.v2.confidence(now_us);
-        let pitch_confidence = self.v2.pitch_confidence(now_us);
-        let scale = [
-            self.weight * confidence,
-            self.weight * confidence * pitch_confidence,
-        ];
-        for ((value, limit), factor) in shift.iter_mut().zip(model.max_offset).zip(scale) {
-            *value = value.clamp(-limit, limit) * factor;
+        for (value, limit) in shift.iter_mut().zip(model.max_offset) {
+            *value = value.clamp(-limit, limit) * self.weight;
         }
-        // Under a lens the picture turns in 3D via exact 2-DOF rotational homography
-        // `R_x(pitch) * R_y(-yaw)` (zero in-plane roll until host roll calibration exists).
-        let (shift, lens, cross) = match model.lens() {
-            Some(focal) => lens_homography(
-                shift,
-                0.0,
-                focal,
-                (model.picture_width, model.picture_height),
-            ),
-            None => (shift, FLAT, [0.0, 0.0]),
+        // Under a lens the picture turns rather than slides, and its centre moves by the tangent.
+        let (shift, lens) = match model.lens() {
+            Some(focal) => lens_terms(shift, focal, (model.picture_width, model.picture_height)),
+            None => (shift, FLAT),
         };
-        let row = self.v2.row_with_cross(frame, cross);
         if drawn {
             self.warped += 1;
             self.record(shift, now_us);
         }
-        let active = shift.iter().any(|s| s.abs() >= 0.01) || cross.iter().any(|c| c.abs() >= 1e-4);
+        let active = shift.iter().any(|s| s.abs() >= 0.01);
         Warp {
             pixels: shift,
             uv: [
@@ -850,7 +653,6 @@ impl Predictor {
             lens: if active { lens } else { FLAT },
             active,
             mask_generation: self.mask_generation.filter(|_| active),
-            v2: if active { row } else { DEFAULT_ROW },
         }
     }
 
@@ -887,7 +689,6 @@ impl Predictor {
             extrapolated: self.extrapolated,
             untagged: self.untagged,
             mask_cells: self.mask_cells,
-            v2: self.v2.status(),
         }
     }
 }

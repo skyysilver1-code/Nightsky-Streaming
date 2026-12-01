@@ -1,7 +1,7 @@
 package com.limelight.nativeapi;
 
-import com.limelight.nvstream.jni.Json;
-import com.limelight.nvstream.jni.NightjarConsoleJni;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.util.List;
 
@@ -20,11 +20,11 @@ public final class NativeApiClient {
 
     public NativeCapabilities capabilities() throws NativeApiException {
         try {
-            Json.Obj json = call("capabilities", "");
+            JSONObject json = call("capabilities", "");
             NativeCapabilities capabilities = NativeCapabilities.parse(json);
             KnownCapabilities.record(host.hostUuid, json.toString());
             return capabilities;
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("capabilities", e);
         }
     }
@@ -58,45 +58,32 @@ public final class NativeApiClient {
         }
     }
 
-    public Json.Obj library() throws NativeApiException {
+    public NativeLibrary library() throws NativeApiException {
         return library(false);
     }
 
     /**
-     * The raw library JSON; with {@code includeUnadded} also the games the host found in its stores
-     * but has not added. Ask for those only when the host advertises
-     * {@link NativeCapabilities#LIBRARY_UNADDED}.
+     * The library; with {@code includeUnadded} also the games the host found in its stores but has not added. Ask for
+     * those only when the host advertises {@link NativeCapabilities#LIBRARY_UNADDED}.
      */
-    public Json.Obj library(boolean includeUnadded) throws NativeApiException {
+    public NativeLibrary library(boolean includeUnadded) throws NativeApiException {
         try {
-            Json.Obj json = call("library", includeUnadded ? "include=unadded" : "");
-            json.getArray("games");
-            return json;
-        } catch (Json.SyntaxException e) {
+            return NativeLibrary.parse(call("library", includeUnadded ? "include=unadded" : ""));
+        } catch (JSONException e) {
             throw malformed("library", e);
         }
     }
 
     /**
-     * Adds a game the host found but has not added, and returns the entry the host added (parsed by
-     * Rust), or null when the reply does not list it as added. Only for a host that advertises
-     * {@link NativeCapabilities#LIBRARY_ADD}.
+     * Adds a game the host found but has not added, and returns the entry the host added (see
+     * {@link NativeLibrary#parseAdded}), or null when the reply does not list it as added. Only for a host that
+     * advertises {@link NativeCapabilities#LIBRARY_ADD}.
      */
-    public ConsoleSnapshot.AddedGame addToLibrary(String gameId) throws NativeApiException {
+    public NativeLibrary.Game addToLibrary(String gameId) throws NativeApiException {
         try {
-            Json.Obj reply = call("library_add", Json.obj().put("game_id", gameId).toString());
-            String parsedJson = NightjarConsoleJni.parseAdded(reply.toString(), gameId);
-            if (parsedJson == null || parsedJson.isEmpty()) {
-                return null;
-            }
-            Json.Obj env = Json.parseObject(parsedJson);
-            Json.Obj err = env.optObject("error");
-            if (err != null) {
-                throw malformed("library_add", new Json.SyntaxException(err.optString("message", "invalid")));
-            }
-            Json.Obj added = env.optObject("ok");
-            return added == null ? null : ConsoleSnapshot.AddedGame.fromJson(added);
-        } catch (Json.SyntaxException e) {
+            return NativeLibrary.parseAdded(call("library_add", new JSONObject().put("game_id", gameId).toString()),
+                    gameId);
+        } catch (JSONException e) {
             throw malformed("library_add", e);
         }
     }
@@ -107,11 +94,7 @@ public final class NativeApiClient {
 
     /** Who plays the running game and where this device's stream went. Only when the host lists session.continue_here. */
     public StreamMove streamMove() throws NativeApiException {
-        try {
-            return StreamMove.parse(call("session_move", ""));
-        } catch (Json.SyntaxException e) {
-            throw malformed("session move", e);
-        }
+        return StreamMove.parse(call("session_move", ""));
     }
 
     /** Ends the other devices' streams of the running game, which keeps running; the normal resume follows. */
@@ -134,27 +117,17 @@ public final class NativeApiClient {
      */
     public boolean openCouchMenu() throws NativeApiException {
         try {
-            return call("couch_menu", Json.obj().put("open", true).toString()).getBoolean("open");
-        } catch (Json.SyntaxException e) {
+            return call("couch_menu", new JSONObject().put("open", true).toString()).getBoolean("open");
+        } catch (JSONException e) {
             throw malformed("couch menu", e);
         }
-    }
-
-    /**
-     * This device's keys for waking the PC from away (GET /wake/relay): the bundle's JSON, or null when the PC hands
-     * this device none. Only for a host with {@code HostCapabilities.Feature.AWAY_WAKE_RELAY}. It holds secrets: it
-     * never goes into a log.
-     */
-    public String wakeRelayBundle() throws NativeApiException {
-        Json.Obj bundle = call("wake_relay", "").optObject("bundle");
-        return bundle == null ? null : bundle.toString();
     }
 
     /** The PC's wake targets. Only for a host that advertises {@link NativeCapabilities#WAKE}. */
     public NativeWake wake() throws NativeApiException {
         try {
             return NativeWake.parse(call("wake", ""));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("wake", e);
         }
     }
@@ -166,7 +139,7 @@ public final class NativeApiClient {
     public NativeAudio audio() throws NativeApiException {
         try {
             return NativeAudio.parse(call("audio", ""));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("audio", e);
         }
     }
@@ -176,89 +149,13 @@ public final class NativeApiClient {
         String body;
         try {
             body = NativeAudio.writeJson(id, on);
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw new NativeApiException(NativeApiException.Kind.INVALID_ARGUMENT, "Audio write: " + e.getMessage());
         }
         try {
             return NativeAudio.parse(call("audio_write", body));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("audio", e);
-        }
-    }
-
-    /** Couch Party Audio snapshot for this stream (GET /audio/party). Gate on {@code Feature.PARTY_AUDIO}. */
-    public NativePartyAudio.State partyAudio() throws NativeApiException {
-        try {
-            return NativePartyAudio.parse(call("audio.party", ""));
-        } catch (Json.SyntaxException e) {
-            throw malformed("party audio", e);
-        }
-    }
-
-    /** Updates own mix, a per-guest slot override, or owner PC speaker output (POST /audio/party). */
-    public NativePartyAudio.State writePartyAudio(NativePartyAudio.Write write) throws NativeApiException {
-        String body;
-        try {
-            body = write.toJson();
-        } catch (Json.SyntaxException e) {
-            throw new NativeApiException(NativeApiException.Kind.INVALID_ARGUMENT, "Party audio write: " + e.getMessage());
-        }
-        try {
-            return NativePartyAudio.parse(call("audio.party.write", body));
-        } catch (Json.SyntaxException e) {
-            throw malformed("party audio", e);
-        }
-    }
-
-    /** Quick Suspend's state for this device's game. Only for a host that advertises {@link NativeCapabilities#QUICK_SUSPEND}. */
-    public NativeQuickSuspend quickSuspend() throws NativeApiException {
-        return quickSuspend("quick_suspend");
-    }
-
-    /** Pauses the game on the PC; a refusal is the {@code refused} state with the host's reason, not an exception. */
-    public NativeQuickSuspend suspendGame() throws NativeApiException {
-        return quickSuspend("quick_suspend.suspend");
-    }
-
-    /** Resumes the paused game. */
-    public NativeQuickSuspend resumeGame() throws NativeApiException {
-        return quickSuspend("quick_suspend.resume");
-    }
-
-    /**
-     * Show PC screen (POST /session/curtain/dismiss): the host lifts the launch curtain of this device's launch and
-     * stops following its start. Needs Launch and the session; the curtain here lifted already.
-     */
-    public void dismissCurtain() throws NativeApiException {
-        call("session.curtain.dismiss", "");
-    }
-
-    private NativeQuickSuspend quickSuspend(String op) throws NativeApiException {
-        try {
-            return NativeQuickSuspend.parse(call(op, ""));
-        } catch (Json.SyntaxException e) {
-            throw malformed("quick suspend", e);
-        }
-    }
-
-    /** Stream Doctor 2.0's look at this device's stream. Only for a host that lists {@code stream.doctor_v2}. */
-    public NativeStreamDoctor streamDoctor() throws NativeApiException {
-        return streamDoctor("stream_doctor", "");
-    }
-
-    /**
-     * Applies the host's bitrate step-down to this stream, or undoes the trial {@code trialId}. A refusal (a guest, the
-     * floor, a bitrate changed since the trial) is a {@link NativeApiException} with the host's plain words.
-     */
-    public NativeStreamDoctor streamDoctorApply(boolean undo, String trialId) throws NativeApiException {
-        return streamDoctor("stream_doctor.apply", NativeStreamDoctor.applyJson(undo, trialId));
-    }
-
-    private NativeStreamDoctor streamDoctor(String op, String argument) throws NativeApiException {
-        try {
-            return NativeStreamDoctor.parse(call(op, argument));
-        } catch (Json.SyntaxException e) {
-            throw malformed("stream doctor", e);
         }
     }
 
@@ -266,7 +163,7 @@ public final class NativeApiClient {
     public NativeNeural neural(String app) throws NativeApiException {
         try {
             return NativeNeural.parse(call("neural", app));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("Neural Rendering", e);
         }
     }
@@ -276,12 +173,12 @@ public final class NativeApiClient {
         String body;
         try {
             body = NativeNeural.writeJson(app, on, acceptNotice);
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw new NativeApiException(NativeApiException.Kind.INVALID_ARGUMENT, "Neural write: " + e.getMessage());
         }
         try {
             return NativeNeural.parse(call("neural.write", body));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("Neural Rendering", e);
         }
     }
@@ -294,7 +191,7 @@ public final class NativeApiClient {
     public NativeRadeon writeRadeon(int gpu, List<NativeRadeon.Change> changes) throws NativeApiException {
         try {
             return parseRadeon(call("radeon_write", NativeRadeon.writeJson(gpu, changes)));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw new NativeApiException(NativeApiException.Kind.INVALID_ARGUMENT, "Radeon write: " + e.getMessage());
         }
     }
@@ -327,7 +224,7 @@ public final class NativeApiClient {
     public NativePcPower.Offer pcPower() throws NativeApiException {
         try {
             return NativePcPower.parseOffer(call("pc_power", ""));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("power", e);
         }
     }
@@ -354,7 +251,7 @@ public final class NativeApiClient {
             NativePcPower.Update update = NativePcPower.parseUpdate(call("update", target));
             KnownUpdates.record(host.hostUuid, update);
             return update;
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("update", e);
         }
     }
@@ -368,7 +265,7 @@ public final class NativeApiClient {
             NativePcPower.Update update = NativePcPower.parseUpdate(call("update.install", ""));
             KnownUpdates.installing(host.hostUuid, update);
             return update;
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("update", e);
         }
     }
@@ -380,7 +277,7 @@ public final class NativeApiClient {
     public NativeCoop coop() throws NativeApiException {
         try {
             return NativeCoop.parse(call("coop", ""));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("co-op", e);
         }
     }
@@ -392,7 +289,7 @@ public final class NativeApiClient {
     public NativeCoop.Joined joinCoop(int session) throws NativeApiException {
         try {
             return NativeCoop.Joined.parse(call("coop.join", Integer.toUnsignedString(session)));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("co-op join", e);
         }
     }
@@ -411,7 +308,7 @@ public final class NativeApiClient {
         public final int tokenLifetimeSeconds;
         public final boolean accepted;
 
-        PowerReply(Json.Obj json) {
+        PowerReply(JSONObject json) throws JSONException {
             status = json.getInt("status");
             message = json.getString("message");
             sleepSupported = json.getBoolean("sleep_supported");
@@ -421,25 +318,13 @@ public final class NativeApiClient {
             tokenLifetimeSeconds = json.getInt("token_lifetime_seconds");
             accepted = json.getBoolean("accepted");
         }
-
-        public static PowerReply unavailable(boolean sleepSupported, boolean sleepAllowed) {
-            return new PowerReply(Json.obj()
-                    .put("status", 200)
-                    .put("message", "")
-                    .put("sleep_supported", sleepSupported)
-                    .put("sleep_allowed", sleepAllowed)
-                    .put("sleep_available", false)
-                    .put("token", (String) null)
-                    .put("token_lifetime_seconds", 0)
-                    .put("accepted", false));
-        }
     }
 
     /** The devices waiting to pair (GET /pairing/requests). Only with feature pairing.approve and Host control. */
     public List<NativePairing.Request> pairingRequests() throws NativeApiException {
         try {
             return NativePairing.parseRequests(call("pairing.requests", ""));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("pairing requests", e);
         }
     }
@@ -450,9 +335,11 @@ public final class NativeApiClient {
      */
     public String approvePairing(String id, String pin) throws NativeApiException {
         try {
-            Json.Obj request = Json.obj().put("id", id).put("pin", pin);
+            JSONObject request = new JSONObject();
+            request.put("id", id);
+            request.put("pin", pin);
             return call("pairing.approve", request.toString()).getString("name");
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("pairing approval", e);
         }
     }
@@ -461,7 +348,7 @@ public final class NativeApiClient {
     public NativeGuests guests() throws NativeApiException {
         try {
             return NativeGuests.parse(call("guests", ""));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("guests", e);
         }
     }
@@ -473,12 +360,12 @@ public final class NativeApiClient {
      */
     public NativeGuests guestAction(String action, int id, String permission) throws NativeApiException {
         try {
-            Json.Obj request = Json.obj()
-                    .put("action", action)
-                    .put("id", id < 0 ? null : id);
+            JSONObject request = new JSONObject();
+            request.put("action", action);
+            request.put("id", id < 0 ? JSONObject.NULL : id);
             if (permission != null) request.put("permission", permission);
             return NativeGuests.parse(call("guests.action", request.toString()));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("guests", e);
         }
     }
@@ -489,9 +376,9 @@ public final class NativeApiClient {
      */
     public NativeGuests.Invite createInvite() throws NativeApiException {
         try {
-            Json.Obj made = call("guests.invite", "");
+            JSONObject made = call("guests.invite", "");
             return new NativeGuests.Invite(made.getString("link"), made.getLong("expires"));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("invite", e);
         }
     }
@@ -500,101 +387,61 @@ public final class NativeApiClient {
     public List<NativePairing.Request> denyPairing(String id) throws NativeApiException {
         try {
             return NativePairing.parseRequests(call("pairing.deny", id));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("pairing requests", e);
         }
     }
 
-    /** Raw JSON envelope request used by Rust host-flow loops (`SleepFlow`, `PcPowerFlow`, `HostUpdateFlow`). */
-    public String requestRaw(String op, String argument) {
-        String envelope;
-        try {
-            envelope = transport.request(host, op, argument);
-        } catch (NativeApiException e) {
-            Json.Obj err = Json.obj()
-                    .put("kind", e.getKind().name().toLowerCase(java.util.Locale.ROOT))
-                    .put("message", e.getMessage() == null ? "Native API error" : e.getMessage())
-                    .put("http_status", e.getHttpStatus())
-                    .put("retry_after_ms", e.getRetryAfterMs());
-            if (e.getCode() != null) err.put("code", e.getCode());
-            if (e.getSetting() != null) err.put("setting", e.getSetting());
-            if (e.getTitle() != null) err.put("title", e.getTitle());
-            if (e.getNextStep() != null) err.put("next_step", e.getNextStep());
-            if (e.getTechnicalDetail() != null) err.put("technical_detail", e.getTechnicalDetail());
-            return Json.obj().put("error", err).toString();
-        }
-        if ("update".equals(op)) {
-            try {
-                KnownUpdates.record(host.hostUuid, NativePcPower.parseUpdate(decode(envelope)));
-            } catch (NativeApiException | Json.SyntaxException ignored) {
-            }
-        } else if ("update.install".equals(op)) {
-            try {
-                KnownUpdates.installing(host.hostUuid, NativePcPower.parseUpdate(decode(envelope)));
-            } catch (NativeApiException | Json.SyntaxException ignored) {
-            }
-        }
-        return envelope;
-    }
-
-    /** Invokes an additive Native API op returning its unwrapped {@code ok} JSON object. */
-    public Json.Obj callJson(String op, String argument) throws NativeApiException {
-        return call(op, argument);
-    }
-
-    private Json.Obj call(String op, String argument) throws NativeApiException {
+    private JSONObject call(String op, String argument) throws NativeApiException {
         return decode(transport.request(host, op, argument));
     }
 
-    private static NativeSession parseSession(Json.Obj json) throws NativeApiException {
+    private static NativeSession parseSession(JSONObject json) throws NativeApiException {
         try {
             return NativeSession.parse(json);
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("session", e);
         }
     }
 
-    private static NativeRadeon parseRadeon(Json.Obj json) throws NativeApiException {
+    private static NativeRadeon parseRadeon(JSONObject json) throws NativeApiException {
         try {
             return NativeRadeon.parse(json);
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("radeon", e);
         }
     }
 
-    private static PowerReply parsePower(Json.Obj json) throws NativeApiException {
+    private static PowerReply parsePower(JSONObject json) throws NativeApiException {
         try {
             return new PowerReply(json);
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             throw malformed("power action", e);
         }
     }
 
-    private static NativeApiException malformed(String what, Json.SyntaxException e) {
+    private static NativeApiException malformed(String what, JSONException e) {
         return new NativeApiException(NativeApiException.Kind.MALFORMED, "The host's " + what + " reply: " + e.getMessage());
     }
 
     /** Unwraps {"ok": ...} or throws the {"error": ...} as an exception. */
-    static Json.Obj decode(String envelope) throws NativeApiException {
+    static JSONObject decode(String envelope) throws NativeApiException {
         try {
-            Json.Obj json = Json.parseObject(envelope);
-            Json.Obj ok = json.optObject("ok");
+            JSONObject json = new JSONObject(envelope);
+            JSONObject ok = json.optJSONObject("ok");
             if (ok != null) {
                 return ok;
             }
-            Json.Obj error = json.optObject("error");
+            JSONObject error = json.optJSONObject("error");
             if (error == null) {
                 throw new NativeApiException(NativeApiException.Kind.MALFORMED, "Unrecognized native API reply");
             }
             throw new NativeApiException(NativeApiException.Kind.of(error.optString("kind")),
-                    error.optString("message", "Native API error"), error.optInt("http_status", 0),
+                    error.optString("message", "Native API error"), error.optInt("http_status"),
                     error.isNull("code") ? null : error.optString("code", null),
                     error.isNull("setting") ? null : error.optString("setting", null),
-                    error.optLong("retry_after_ms"),
-                    error.isNull("title") ? null : error.optString("title", null),
-                    error.isNull("next_step") ? null : error.optString("next_step", null),
-                    error.isNull("technical_detail") ? null : error.optString("technical_detail", null));
-        } catch (Json.SyntaxException e) {
+                    error.optLong("retry_after_ms"));
+        } catch (JSONException e) {
             throw malformed("envelope", e);
         }
     }

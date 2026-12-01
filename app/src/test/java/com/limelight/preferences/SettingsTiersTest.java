@@ -32,7 +32,7 @@ import static com.limelight.preferences.SettingsStructureTest.shown;
 import static org.junit.Assert.*;
 import static org.robolectric.Shadows.shadowOf;
 
-/** Each section opens on its main rows (settings_tiers.xml); its More row unfolds the rest in place. */
+/** Sharp shows every applicable row directly; older tier metadata and links remain compatible. */
 @RunWith(org.robolectric.RobolectricTestRunner.class)
 @Config(sdk = 28, qualifiers = "en", application = Application.class,
         shadows = com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
@@ -150,54 +150,16 @@ public class SettingsTiersTest {
     }
 
     @Test
-    public void eachSectionOpensOnItsMainRowsAndItsMoreRowShowsEveryOtherInPlace() throws Exception {
-        shadowOf(context().getPackageManager()).setSystemFeature(PackageManager.FEATURE_TOUCHSCREEN, true);
-        Map<String, List<String>> sections = sectionKeys(new LinkedHashMap<>());
-        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
-            StreamSettings screen = controller.get();
-            for (String section : StreamSettings.SECTIONS.keySet()) {
-                String moreKey = StreamSettings.MORE_PREFIX + section;
-                StreamSettings.SettingsFragment fragment = openFolded(screen, section);
-                List<String> folded = visible(fragment);
-                Preference more = fragment.findPreference(moreKey);
-                if (sections.get(section).stream().noneMatch(key -> !key.equals(moreKey) &&
-                        StreamSettings.foldsInSection(context(), section, key))) {
-                    // Debug: every row is main, so nothing folds and the More row stays hidden.
-                    assertFalse(section + " has no More row to open", folded.contains(moreKey));
-                    List<String> rows = new ArrayList<>(sections.get(section));
-                    rows.remove(moreKey);
-                    assertTrue(section + " shows only its rows", rows.containsAll(folded));
-                    continue;
-                }
-                assertEquals(section + " ends on its More row", moreKey, folded.get(folded.size() - 1));
-                assertTrue("a D-pad reaches the More row", more.isSelectable() && more.isEnabled());
-                String closedTitle = String.valueOf(more.getTitle());
-                for (String key : folded) {
-                    assertFalse(key + " folds in " + section, StreamSettings.foldsInSection(context(), section, key));
-                }
-
-                click(more);
-                settle(screen);
-                List<String> open = visible(fragment);
-                // Nothing is lost: every row of the section is main or behind the More row (or behind Customize, or
-                // does not apply on this device or with these values).
-                List<String> unfolded = new ArrayList<>(open);
-                unfolded.removeAll(folded);
-                assertFalse(section + " unfolds rows", unfolded.isEmpty());
-                for (String key : unfolded) {
-                    assertTrue(key + " was folded in " + section, StreamSettings.foldsInSection(context(), section, key));
-                }
-                String title = screen.getString(StreamSettings.sectionTitle(section));
-                assertEquals(screen.getString(R.string.settings_more_count, title, unfolded.size()), closedTitle);
-                assertEquals(screen.getString(R.string.settings_fewer, title), String.valueOf(more.getTitle()));
-                // In place: the rows keep the order of preferences.xml.
-                List<String> order = new ArrayList<>(sections.get(section));
-                order.retainAll(open);
-                assertEquals(section + " keeps its order", order, open);
-
-                click(more);
-                settle(screen);
-                assertEquals(section + " folds again", folded, visible(fragment));
+    public void eachSectionShowsAllApplicableRowsInXmlOrder() throws Exception {
+        shadowOf(context().getPackageManager()).setSystemFeature(PackageManager.FEATURE_TOUCHSCREEN,true);
+        Map<String,List<String>> sections=sectionKeys(new LinkedHashMap<>());
+        try(var controller=Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen=controller.get();
+            for(String section:StreamSettings.SECTIONS.keySet()) {
+                List<String> actual=visible(openFolded(screen,section));
+                assertFalse(actual.contains(StreamSettings.MORE_PREFIX+section));
+                List<String> expected=new ArrayList<>(sections.get(section));expected.retainAll(actual);
+                assertEquals("all applicable rows keep XML order",expected,actual);
             }
         }
     }
@@ -257,19 +219,13 @@ public class SettingsTiersTest {
     }
 
     @Test
-    public void theMoreRowCountsTheRowsItHolds() {
-        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
-            StreamSettings screen = controller.get();
-            StreamSettings.SettingsFragment fragment = openFolded(screen, "audio");
-            Preference more = fragment.findPreference("more_audio");
-            String closed = String.valueOf(more.getTitle());
-            int before = visible(fragment).size();
-            click(more);
-            settle(screen);
-            int shownRows = visible(fragment).size() - before;
-            assertEquals(screen.getString(R.string.settings_more_count, screen.getString(R.string.settings_section_audio),
-                    shownRows), closed);
-            assertEquals("More Audio settings (" + shownRows + ")", closed);
+    public void oldMoreStateDoesNotChangeVisibleRows() {
+        try(var controller=Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen=controller.get();
+            List<String> before=visible(openFolded(screen,"audio"));
+            screen.moreOpen.add("audio");screen.showSection("audio");settle(screen);
+            assertFalse(before.contains("more_audio"));
+            assertEquals(before,visible((StreamSettings.SettingsFragment)shown(screen)));
         }
     }
 
@@ -279,7 +235,7 @@ public class SettingsTiersTest {
             StreamSettings screen = controller.get();
             String key = "list_network_grace";
             assertTrue(StreamSettings.foldsInSection(screen, "streaming", key));
-            assertFalse(visible(openFolded(screen, "streaming")).contains(key));
+            assertTrue(visible(openFolded(screen, "streaming")).contains(key));
 
             StreamSettings.SettingsFragment results = search(screen, "Wait through network dropouts");
             Preference result = results.getPreferenceScreen().findPreference("search_result_" + key);
@@ -289,33 +245,28 @@ public class SettingsTiersTest {
             settle(screen);
             StreamSettings.SettingsFragment section = (StreamSettings.SettingsFragment) shown(screen);
             assertTrue("the result's row shows", visible(section).contains(key));
-            assertEquals(screen.getString(R.string.settings_fewer, screen.getString(R.string.settings_section_streaming)),
-                    String.valueOf(section.findPreference("more_streaming").getTitle()));
+            assertFalse(visible(section).contains("more_streaming"));
         }
     }
 
     @Test
     public void aLinkToAFoldedRowOpensItsSectionUnfolded() {
-        android.content.Intent link = StreamSettings.intent(context(), null, "checkbox_enable_post_stream_toast");
+        android.content.Intent link = StreamSettings.intent(context(), null, "checkbox_link_probe");
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class, link).setup()) {
             StreamSettings screen = controller.get();
             settle(screen);
             StreamSettings.SettingsFragment section = (StreamSettings.SettingsFragment) shown(screen);
-            assertTrue(visible(section).contains("checkbox_enable_post_stream_toast"));
+            assertTrue(visible(section).contains("checkbox_link_probe"));
             assertTrue(screen.moreOpen.contains("debug"));
         }
     }
 
     @Test
-    public void theFoldSurvivesARecreate() {
-        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
-            StreamSettings screen = controller.get();
-            StreamSettings.SettingsFragment fragment = openFolded(screen, "audio");
-            click(fragment.findPreference("more_audio"));
-            controller.recreate();
-            StreamSettings again = controller.get();
-            settle(again);
-            assertTrue(again.moreOpen.contains("audio"));
+    public void allRowsRemainVisibleAfterRecreate() {
+        try(var controller=Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen=controller.get();List<String> before=visible(openFolded(screen,"audio"));
+            controller.recreate();StreamSettings again=controller.get();settle(again);
+            assertEquals(before,visible(openFolded(again,"audio")));
         }
     }
 
@@ -325,7 +276,7 @@ public class SettingsTiersTest {
             StreamSettings screen = controller.get();
             // One switch tells the PC about the network; checkbox_tell_host_link_speed folded into this row.
             assertEquals("debug", StreamSettings.sectionOfKey(screen, "checkbox_tell_host_wireless"));
-            for (String key : new String[] {"checkbox_show_gyro_diagnostics",
+            for (String key : new String[] {"checkbox_link_probe", "checkbox_show_gyro_diagnostics",
                     "checkbox_enable_post_stream_toast", "latency_benchmark", "export_latency_csv"}) {
                 assertEquals(key, "debug", StreamSettings.sectionOfKey(screen, key));
             }
@@ -334,8 +285,8 @@ public class SettingsTiersTest {
             settle(screen);
             PreferenceGroup diagnostics = (PreferenceGroup) ((StreamSettings.SettingsFragment) shown(screen))
                     .getPreferenceScreen().findPreference("category_debug_diagnostics");
-            assertEquals("checkbox_show_gyro_diagnostics", SettingsStructureTest.keys(diagnostics).get(0));
-            assertNull(diagnostics.findPreference("checkbox_link_probe"));
+            assertEquals("checkbox_link_probe", SettingsStructureTest.keys(diagnostics).get(0));
+            assertEquals("Test the link before starting", String.valueOf(diagnostics.findPreference("checkbox_link_probe").getTitle()));
             assertEquals("USB Switch Pro driver", screen.getString(R.string.title_usb_switch_pro));
         }
     }
@@ -345,7 +296,7 @@ public class SettingsTiersTest {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();
             String line = "The PC decides";
-            StreamSettings.SettingsFragment video = SettingsStructureTest.open(screen, "video");
+            StreamSettings.SettingsFragment video = openFolded(screen, "video");
             android.preference.ListPreference lower =
                     (android.preference.ListPreference) video.findPreference(AutoBitrateChoice.SETTINGS_KEY);
             assertEquals(line, String.valueOf(lower.getEntry()));
@@ -387,7 +338,7 @@ public class SettingsTiersTest {
     public void germanLabelsSayNoExperimentell() {
         Context german = context().createConfigurationContext(configuration("de"));
         assertEquals("Switch Pro per USB", german.getString(R.string.title_usb_switch_pro));
-        for (int id : new int[] {R.string.title_client_roaming, R.string.title_usb_forwarding,
+        for (int id : new int[] {R.string.title_link_probe, R.string.title_client_roaming, R.string.title_usb_forwarding,
                 R.string.files_menu, R.string.settings_category_experimental}) {
             assertFalse(german.getString(id), german.getString(id).contains("xperiment"));
         }

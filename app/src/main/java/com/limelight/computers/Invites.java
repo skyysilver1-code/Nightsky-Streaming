@@ -10,8 +10,6 @@ import com.limelight.binding.PlatformBinding;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.InviteLink;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
-import com.limelight.nvstream.jni.NightjarHostsJni;
-import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import org.json.JSONException;
@@ -44,12 +42,12 @@ public final class Invites {
     /** The words for an engine error, in the app's language where it is one of the known ones. */
     public static String errorText(Context context, String english) {
         if (english == null) return context.getString(R.string.invite_failed_title);
-        switch (NightjarPolicyJni.classifyInviteError(english)) {
-            case 0: return context.getString(R.string.invite_not_a_link);
-            case 1: return context.getString(R.string.invite_expired);
-            case 2: return context.getString(R.string.invite_refused);
-            case 3: return context.getString(R.string.invite_internet_off);
-            case 4: return context.getString(R.string.invite_known_pc);
+        switch (english) {
+            case NOT_AN_INVITE: return context.getString(R.string.invite_not_a_link);
+            case EXPIRED: return context.getString(R.string.invite_expired);
+            case REFUSED: return context.getString(R.string.invite_refused);
+            case INTERNET_OFF: return context.getString(R.string.invite_internet_off);
+            case KNOWN_PC: return context.getString(R.string.invite_known_pc);
             default: return english;
         }
     }
@@ -75,7 +73,7 @@ public final class Invites {
         ComputerDetails.AddressTuple answered =
                 new ComputerDetails.AddressTuple(redeemed.getString("address"), redeemed.getInt("port"));
         // A punched path's local end lasts only as long as its tunnel: polls find it again from the kept reply.
-        if (!NightjarPolicyJni.isTunnelAddress(answered.address)) details.manualAddress = answered;
+        if (!InternetPlay.isTunnelAddress(answered.address)) details.manualAddress = answered;
         details.activeAddress = answered;
         details.httpsPort = redeemed.optInt("httpsPort");
         details.serverCert = certificate(redeemed.getString("certificate"));
@@ -110,25 +108,13 @@ public final class Invites {
             throw new InternetPlay.Unreachable(KNOWN_PC);
         }
         LimelightCryptoProvider crypto = PlatformBinding.getCryptoProvider(context);
-        if (crypto == null || crypto.getClientCertificate() == null || crypto.getClientPrivateKey() == null) {
-            throw new InternetPlay.Unreachable("Client identity certificate or private key is missing");
-        }
         // The engine refuses with its words when this device's "Play over the internet" is off.
         InternetPlay.setEnabled(PreferenceManager.getDefaultSharedPreferences(context)
                 .getBoolean(PreferenceConfiguration.INTERNET_PLAY_PREF_STRING, true));
         try {
-            String raw = NightjarHostsJni.hostFlowRedeemInvite(
-                    link,
-                    binder.getUniqueId(),
+            JSONObject redeemed = InternetPlay.redeem(link, binder.getUniqueId(),
                     pem("CERTIFICATE", crypto.getClientCertificate().getEncoded()),
-                    pem("PRIVATE KEY", crypto.getClientPrivateKey().getEncoded()),
-                    Build.MODEL,
-                    System.currentTimeMillis() / 1000);
-            JSONObject envelope = new JSONObject(raw);
-            if (envelope.has("error")) {
-                throw new InternetPlay.Unreachable(envelope.optString("error"));
-            }
-            JSONObject redeemed = envelope.getJSONObject("ok");
+                    pem("PRIVATE KEY", crypto.getClientPrivateKey().getEncoded()), Build.MODEL);
             ComputerDetails details = details(redeemed);
             if (!binder.addInvitedComputer(details, redeemed.getString("reply"))) {
                 throw new InternetPlay.Unreachable(KNOWN_PC);

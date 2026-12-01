@@ -1,5 +1,4 @@
 use super::*;
-use crate::control::ClockSyncReply;
 use alloc::vec::Vec;
 
 /// Deterministic noise in `0..range`.
@@ -340,7 +339,7 @@ fn clock_offset_from_jittery_exchanges() {
     let mut noise = Lcg(6);
     let true_offset = 5_000_000_000i64;
     for i in 0..40 {
-        let client_send = 10_000_000_000 + i * 250_000;
+        let client_send = 1_000_000 + i * 250_000;
         let up = 300 + noise.next(4_000);
         let down = 300 + noise.next(4_000);
         let host_receive = client_send + up - true_offset;
@@ -353,7 +352,7 @@ fn clock_offset_from_jittery_exchanges() {
         };
         offset.add(&reply, (host_send + true_offset + down) as u64).unwrap();
     }
-    let estimate = offset.offset_at(10_010_000_000).unwrap();
+    let estimate = offset.offset_at(11_000_000).unwrap();
     assert!((estimate - true_offset).abs() <= offset.rtt_us().unwrap() / 2 + 1);
     assert!((estimate - true_offset).abs() < 1_000, "{}", estimate - true_offset);
     // A reply received before it was sent is nonsense.
@@ -517,80 +516,6 @@ fn a_stall_raises_the_delay_no_further_than_the_ceiling_and_is_forgotten_in_half
 }
 
 #[test]
-fn an_isolated_late_keyframe_does_not_spike_adaptive_delay_while_jitter_adapts() {
-    let mut clock = adaptive();
-    let mut noise = Lcg(17);
-    let mut host = 0;
-
-    // Settle on steady 120 fps P-frames with <= 0.3 ms arrival jitter.
-    for _ in 0..300 {
-        host += 8_333;
-        clock.schedule(rtp(host), (host + BASE_US + noise.next(300)) as u64);
-    }
-    let baseline = clock.delay_us().unwrap();
-
-    // Periodic isolated IDR keyframes (+5 ms and +8 ms late, >= 32 frames apart) are shown
-    // immediately when ready without jerking `delay_us` up for the P-frames that follow.
-    for (gap, spike_us) in [(60, 5_000), (60, 8_000), (35, 5_500)] {
-        for _ in 0..gap {
-            host += 8_333;
-            clock.schedule(rtp(host), (host + BASE_US + noise.next(300)) as u64);
-        }
-        let before = clock.delay_us().unwrap();
-        host += 8_333;
-        let idr = clock.schedule(rtp(host), (host + BASE_US + spike_us) as u64);
-        assert!(idr.late, "the late keyframe itself is marked late");
-        assert_eq!(idr.hold_us, 0, "the late keyframe is presented as soon as it is ready");
-        let on_idr = clock.delay_us().unwrap();
-        assert!(
-            (on_idr - before).abs() <= 50,
-            "1 late keyframe ({spike_us} us) spiked adaptive delay: {before} -> {on_idr}"
-        );
-        host += 8_333;
-        let next_p = clock.schedule(rtp(host), (host + BASE_US + 150) as u64);
-        assert!(
-            next_p.hold_us <= 1_000,
-            "P-frame after isolated keyframe held {} us",
-            next_p.hold_us
-        );
-    }
-
-    // Genuine link jitter (>= 2 late frames within the 32-frame window, consecutive or spaced)
-    // raises `delay_us` immediately on the second late frame and decays back over RELEASE_TAU_US.
-    for _ in 0..40 {
-        host += 8_333;
-        clock.schedule(rtp(host), (host + BASE_US + noise.next(300)) as u64);
-    }
-    host += 8_333;
-    clock.schedule(rtp(host), (host + BASE_US + 5_000) as u64);
-    assert!(
-        (clock.delay_us().unwrap() - baseline).abs() <= 100,
-        "first late frame stays outlier-filtered"
-    );
-    // A few normal frames in between, then a second +5 ms late frame inside the 32-frame window.
-    for _ in 0..3 {
-        host += 8_333;
-        clock.schedule(rtp(host), (host + BASE_US + 150) as u64);
-    }
-    host += 8_333;
-    clock.schedule(rtp(host), (host + BASE_US + 5_000) as u64);
-    let adapted = clock.delay_us().unwrap();
-    assert!(
-        adapted >= BASE_US + 4_800,
-        "second late frame in window adapts immediately: {}",
-        adapted - BASE_US
-    );
-    assert!(adapted <= BASE_US + 300 + ADAPTIVE_SPREAD_US + 500);
-
-    // Once the link calms down, the burst hold decays back to baseline.
-    for _ in 0..80 {
-        host += 8_333;
-        clock.schedule(rtp(host), (host + BASE_US + noise.next(300)) as u64);
-    }
-    assert!((clock.delay_us().unwrap() - baseline).abs() <= 100);
-}
-
-#[test]
 fn the_knee_covers_a_spread_and_leaves_a_tail() {
     let sorted = |mut values: Vec<i64>| {
         values.sort_unstable();
@@ -646,102 +571,4 @@ fn a_spacing_floor_that_is_not_an_interval_spaces_nothing() {
     let first = clock.schedule(rtp(0), 1_000_000);
     let second = clock.schedule(rtp(1_111), 1_000_500);
     assert!(second.present_us >= first.present_us, "a negative floor spaces nothing and never goes back in time");
-}
-
-#[test]
-fn clock_offset_rejects_overflowing_wire_timestamps_without_panicking() {
-    let mut off = ClockOffset::default();
-    // Large valid u64 <= i64::MAX that would overflow (t1 - t2) + (t4 - t3) in i64.
-    let huge = 0x7fff_ffff_ffff_f000u64;
-    let reply = ClockSyncReply {
-        sequence: 1,
-        client_us: 1_000,
-        host_receive_us: huge,
-        host_send_us: huge,
-    };
-    let rtt = off.add(&reply, 2_000);
-    assert_eq!(rtt, Some(1_000));
-    let expected = 1_500i64 - huge as i64;
-    assert_eq!(off.offset_at(2_000), Some(expected));
-
-    // Extreme timestamps whose RTT or offset overflows i64 are rejected cleanly without panicking.
-    let bad_rtt = ClockSyncReply {
-        sequence: 2,
-        client_us: 1_000,
-        host_receive_us: 0,
-        host_send_us: 0x8000_0000_0000_0000,
-    };
-    assert_eq!(off.add(&bad_rtt, 2_000), None);
-    let bad_offset = ClockSyncReply {
-        sequence: 3,
-        client_us: i64::MAX as u64,
-        host_receive_us: i64::MIN as u64,
-        host_send_us: i64::MIN as u64,
-    };
-    assert_eq!(off.add(&bad_offset, i64::MAX as u64), None);
-
-    // Wire timestamps > i64::MAX must be rejected rather than wrapping negative via `as i64`.
-    let wrapped_negative = ClockSyncReply {
-        sequence: 4,
-        client_us: 1_000,
-        host_receive_us: u64::MAX - 10,
-        host_send_us: u64::MAX - 10,
-    };
-    assert_eq!(off.add(&wrapped_negative, 2_000), None);
-    let huge_client_recv = ClockSyncReply {
-        sequence: 5,
-        client_us: 1_000,
-        host_receive_us: 1_000,
-        host_send_us: 1_000,
-    };
-    assert_eq!(off.add(&huge_client_recv, u64::MAX - 10), None);
-
-    // Jump from huge negative offset to huge positive offset does not overflow abs().
-    let jump = ClockSyncReply {
-        sequence: 6,
-        client_us: huge,
-        host_receive_us: 1_000,
-        host_send_us: 1_000,
-    };
-    assert_eq!(off.add(&jump, huge + 500), Some(500));
-    assert_eq!(off.offset_at(huge as i64 + 500), Some(huge as i64 + 250 - 1_000));
-}
-
-#[test]
-fn set_min_interval_us_updates_frame_spacing_floor() {
-    // Start on a 60 Hz panel (16_667 us), move to a 240 Hz panel (4_167 us), and move back.
-    let mut clock = PresentClock::new(Settings {
-        min_interval_us: 16_667,
-        ..Settings::default()
-    });
-    // Warm up past 250 ms at 30 fps (33_333 us apart) so the clock is settled with no backlog.
-    let mut host_us = 0u64;
-    for _ in 0..20 {
-        host_us += 33_333;
-        clock.schedule((host_us * 9 / 100) as u32, 1_000_000 + host_us);
-    }
-
-    // Two closely spaced frames (1_000 us apart) are spaced by the 60 Hz floor (16_667 us).
-    host_us += 33_333;
-    let p1 = clock.schedule((host_us * 9 / 100) as u32, 1_000_000 + host_us);
-    host_us += 1_000;
-    let p2 = clock.schedule((host_us * 9 / 100) as u32, 1_000_000 + host_us);
-    assert_eq!(p2.present_us - p1.present_us, 16_667, "60 Hz floor spaces close frames by 16_667 us");
-
-    // Move to a 240 Hz display: the spacing floor drops immediately to 4_167 us.
-    clock.set_min_interval_us(4_167);
-    assert_eq!(clock.settings.min_interval_us, 4_167);
-    host_us += 33_333;
-    let p3 = clock.schedule((host_us * 9 / 100) as u32, 1_000_000 + host_us);
-    host_us += 1_000;
-    let p4 = clock.schedule((host_us * 9 / 100) as u32, 1_000_000 + host_us);
-    assert_eq!(p4.present_us - p3.present_us, 4_167, "240 Hz floor spaces close frames by 4_167 us");
-
-    // Move back to 60 Hz: the spacing floor rises immediately back to 16_667 us.
-    clock.set_min_interval_us(16_667);
-    host_us += 33_333;
-    let p5 = clock.schedule((host_us * 9 / 100) as u32, 1_000_000 + host_us);
-    host_us += 1_000;
-    let p6 = clock.schedule((host_us * 9 / 100) as u32, 1_000_000 + host_us);
-    assert_eq!(p6.present_us - p5.present_us, 16_667, "restored 60 Hz floor spaces by 16_667 us");
 }

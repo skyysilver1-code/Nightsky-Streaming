@@ -10,13 +10,13 @@ import com.limelight.LimeLog;
 import java.util.concurrent.atomic.AtomicLong;
 
 final class DecoderPerformanceHints implements AutoCloseable {
-    /** debug.nightjar.submit_adpf: the submit thread joins the renderer's session; overrides the Debug setting (on by default). */
+    /** debug.nightjar.submit_adpf: the submit thread joins the renderer's session; overrides the Debug setting (off by default). */
     static final String SUBMIT_SWITCH = "submit_adpf";
     /** debug.nightjar.adpf_cpu_time: the renderer reports thread CPU time, not wall time (on by default). */
     static final String CPU_TIME_SWITCH = "adpf_cpu_time";
 
     private PerformanceHintManager manager;
-    private volatile PerformanceHintManager.Session session;
+    private PerformanceHintManager.Session session;
     private long targetDurationNs;
     private int ownThreadId;
     private int submitThreadId;
@@ -25,16 +25,12 @@ final class DecoderPerformanceHints implements AutoCloseable {
     private long submitThreadsRetryNs;
 
     DecoderPerformanceHints(Context context, boolean enabled, int frameRate) {
-        if (enabled && frameRate > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             manager = context.getSystemService(PerformanceHintManager.class);
             if (manager != null) {
                 targetDurationNs = 1000000000L / frameRate;
                 ownThreadId = Process.myTid();
-                try {
-                    session = manager.createHintSession(new int[] { ownThreadId }, targetDurationNs);
-                } catch (RuntimeException e) {
-                    LimeLog.warning("Performance hint session creation failed: " + e);
-                }
+                session = manager.createHintSession(new int[] { ownThreadId }, targetDurationNs);
             }
         }
     }
@@ -88,11 +84,7 @@ final class DecoderPerformanceHints implements AutoCloseable {
             if (replacement == null) {
                 LimeLog.warning("Performance hint session could not add submit threads " + first + ", " + second);
             } else {
-                try {
-                    session.close();
-                } catch (RuntimeException e) {
-                    LimeLog.warning("Performance hint session close failed: " + e);
-                }
+                session.close();
                 session = replacement;
             }
         }
@@ -107,36 +99,21 @@ final class DecoderPerformanceHints implements AutoCloseable {
         return java.util.Arrays.copyOf(out, n);
     }
 
-    /** True while an ADPF hint session is open; callers skip threadCpuTimeNanos() when false. */
-    boolean isActive() {
-        return session != null;
-    }
-
     void reportWorkDuration(long durationNs, int frameRate) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && session != null) {
-            try {
-                if (frameRate > 0) {
-                    long frameIntervalNs = 1000000000L / frameRate;
-                    if (frameIntervalNs != targetDurationNs) {
-                        session.updateTargetWorkDuration(frameIntervalNs);
-                        targetDurationNs = frameIntervalNs;
-                    }
-                }
-                session.reportActualWorkDuration(Math.max(1, durationNs));
-            } catch (RuntimeException e) {
-                LimeLog.warning("Performance hint work duration report failed: " + e);
+            long frameIntervalNs = 1000000000L / frameRate;
+            if (frameIntervalNs != targetDurationNs) {
+                session.updateTargetWorkDuration(frameIntervalNs);
+                targetDurationNs = frameIntervalNs;
             }
+            session.reportActualWorkDuration(Math.max(1, durationNs));
         }
     }
 
     @Override
     public void close() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && session != null) {
-            try {
-                session.close();
-            } catch (RuntimeException e) {
-                LimeLog.warning("Performance hint session close failed: " + e);
-            }
+            session.close();
             session = null;
         }
     }

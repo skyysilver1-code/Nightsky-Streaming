@@ -49,12 +49,10 @@ public class UnusedSettingTagsTest {
     public void thermalProtectionNamesTheThreeItActsThrough() {
         assertEquals("Not used without Lower bitrate, Automatic quality or Boost GPU performance for PyroWave",
                 reason(PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING));
-        // Lower it sooner acts on heat (both over 0x553C rate changes and over the busy-network controller);
-        // Never: keep my bitrate leaves Thermal protection unused without Automatic quality or PyroWave boost.
+        // Lower it sooner: its controller follows no heat on a PC that takes rate changes.
         prefs.edit().putString(AutoBitrateChoice.SETTINGS_KEY, AutoBitrateChoice.SOONER).commit();
-        assertNull(reason(PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING));
-        prefs.edit().putString(AutoBitrateChoice.SETTINGS_KEY, AutoBitrateChoice.KEEP).commit();
-        assertNotNull(reason(PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING));
+        assertEquals("Not used with Lower it sooner on a PC that takes bitrate changes",
+                reason(PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING));
         prefs.edit().clear().putString("adaptive_quality_mode", "motion").commit();
         assertNull(reason(PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING));
         // The boost acts only on PyroWave.
@@ -185,14 +183,6 @@ public class UnusedSettingTagsTest {
         prefs.edit().putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, true).commit();
         assertTrue(reason(key).startsWith("Not used with "));
         assertNotEquals("Not used with Frame Warp", reason(key));
-    }
-
-    @Test
-    @Config(sdk = 29)
-    public void upscalingIsUnusedWithFrameWarpAsWellAsVulkan() {
-        assertTrue(SettingRules.upscalingApplies(prefs));
-        prefs.edit().putBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, true).commit();
-        assertFalse(SettingRules.upscalingApplies(prefs));
     }
 
     @Test

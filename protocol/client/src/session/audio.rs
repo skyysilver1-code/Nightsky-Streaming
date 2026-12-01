@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -51,8 +51,6 @@ impl QueueState {
 pub struct PacketQueue {
     state: Mutex<QueueState>,
     ready: Condvar,
-    /// Mirror of `state.items.len()`, updated under `state` so [`Self::len`] is lock-free.
-    len: AtomicUsize,
     pub overflows: AtomicU64,
 }
 
@@ -64,17 +62,12 @@ impl PacketQueue {
         if state.shutdown {
             return false;
         }
-        let empty = state.items.is_empty();
         if state.items.len() >= AUDIO_QUEUE_BOUND {
             state.items.clear();
             self.overflows.fetch_add(1, Ordering::Relaxed);
         }
         state.items.push_back(item);
-        self.len.store(state.items.len(), Ordering::Relaxed);
-        drop(state);
-        if empty {
-            self.ready.notify_one();
-        }
+        self.ready.notify_one();
         true
     }
 
@@ -86,7 +79,6 @@ impl PacketQueue {
         if state.shutdown {
             return false;
         }
-        let empty = state.items.is_empty();
         if state.items.len() >= AUDIO_QUEUE_BOUND {
             while let Some(flushed) = state.items.pop_front() {
                 if let Some(buffer) = flushed {
@@ -102,11 +94,7 @@ impl PacketQueue {
             buffer
         });
         state.items.push_back(item);
-        self.len.store(state.items.len(), Ordering::Relaxed);
-        drop(state);
-        if empty {
-            self.ready.notify_one();
-        }
+        self.ready.notify_one();
         true
     }
 
@@ -126,7 +114,6 @@ impl PacketQueue {
                 return None;
             }
             if let Some(item) = state.items.pop_front() {
-                self.len.store(state.items.len(), Ordering::Relaxed);
                 return Some(item);
             }
             state = self.ready.wait(state).unwrap_or_else(|p| p.into_inner());
@@ -134,7 +121,7 @@ impl PacketQueue {
     }
 
     pub fn len(&self) -> usize {
-        self.len.load(Ordering::Relaxed)
+        lock(&self.state).items.len()
     }
 
     fn shutdown(&self) {
@@ -260,7 +247,7 @@ impl ArrivalJitter {
         }
         self.last_us = now_us;
         let late = now_us as i64 - due as i64;
-        let second = now_us.saturating_sub(self.start_us) / 1_000_000;
+        let second = (now_us - self.start_us) / 1_000_000;
         if second != self.second_at {
             self.end_second(second);
             self.second_at = second;
@@ -315,8 +302,6 @@ impl ArrivalJitter {
     }
 }
 
-pub(super) type RendererCleanupGuard = super::shared::CleanupGuard<Box<dyn AudioRenderer>>;
-
 pub struct AudioStream {
     shared: Arc<AudioShared>,
     stop: Arc<AtomicBool>,
@@ -335,16 +320,10 @@ impl AudioStream {
         session: Arc<Shared>,
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let (mut direct_guard, mut queued_guard) = if direct_submit {
-            (
-                RendererCleanupGuard::new(renderer),
-                RendererCleanupGuard::empty(),
-            )
+        let (direct, queued) = if direct_submit {
+            (Some(renderer), None)
         } else {
-            (
-                RendererCleanupGuard::empty(),
-                RendererCleanupGuard::new(renderer),
-            )
+            (None, Some(renderer))
         };
         let socket = socket.try_clone()?;
         let mut stream = Self {
@@ -355,43 +334,38 @@ impl AudioStream {
         };
         let receive_shared = shared.clone();
         let decode_session = session.clone();
-        stream.receive = Some(
-            std::thread::Builder::new()
-                .name("AudioRecv".into())
-                .spawn(move || {
-                    let direct = direct_guard.take();
-                    session.prioritize_thread();
-                    receive_thread(
-                        socket,
-                        next_socket,
-                        receiver,
-                        direct,
-                        receive_shared,
-                        session,
-                        stop,
-                    )
-                })?,
-        );
-        if queued_guard.is_armed() {
-            stream.decode = Some(
-                std::thread::Builder::new()
-                    .name("AudioDec".into())
-                    .spawn(move || {
-                        let mut renderer = queued_guard.take().expect("queued renderer armed");
-                        decode_session.prioritize_thread();
-                        let mut played = None;
-                        while let Some(item) = shared.queue.wait_returning(played.take()) {
-                            renderer.play(item.as_deref());
-                            played = item;
-                        }
-                        renderer
-                    })?,
-            );
+        stream.receive = Some(std::thread::Builder::new().name("AudioRecv".into()).spawn(
+            move || {
+                session.prioritize_thread();
+                receive_thread(
+                    socket,
+                    next_socket,
+                    receiver,
+                    direct,
+                    receive_shared,
+                    session,
+                    stop,
+                )
+            },
+        )?);
+        if let Some(mut renderer) = queued {
+            stream.decode = Some(std::thread::Builder::new().name("AudioDec".into()).spawn(
+                move || {
+                    decode_session.prioritize_thread();
+                    let mut played = None;
+                    while let Some(item) = shared.queue.wait_returning(played.take()) {
+                        renderer.play(item.as_deref());
+                        played = item;
+                    }
+                    renderer
+                },
+            )?);
         }
         Ok(stream)
     }
 
-    fn shutdown_inner(&mut self) -> Option<Box<dyn AudioRenderer>> {
+    /// Stops and joins the threads and returns the renderer for `stop` and `cleanup`.
+    pub fn stop(mut self) -> Option<Box<dyn AudioRenderer>> {
         self.stop.store(true, Ordering::Release);
         self.shared.queue.shutdown();
         let mut renderer = self.receive.take().and_then(|t| t.join().ok()).flatten();
@@ -399,20 +373,6 @@ impl AudioStream {
             renderer = thread.join().ok().or(renderer);
         }
         renderer
-    }
-
-    /// Stops and joins the threads and returns the renderer for `stop` and `cleanup`.
-    pub fn stop(mut self) -> Option<Box<dyn AudioRenderer>> {
-        self.shutdown_inner()
-    }
-}
-
-impl Drop for AudioStream {
-    fn drop(&mut self) {
-        if let Some(mut renderer) = self.shutdown_inner() {
-            renderer.stop();
-            renderer.cleanup();
-        }
     }
 }
 
@@ -425,8 +385,7 @@ fn receive_thread(
     session: Arc<Shared>,
     stop: Arc<AtomicBool>,
 ) -> Option<Box<dyn AudioRenderer>> {
-    // MAX_PACKET_SIZE, or more while AC3 or E-AC3 frames come unchunked.
-    let mut batch = net::BatchReceiver::new(&socket, receiver.max_packet_size(), false);
+    let mut buffer = vec![0u8; 65536];
     let mut received = false;
     let mut jitter: Option<ArrivalJitter> = None;
     let mut trace = PacketTrace::from_env(Stream::Audio);
@@ -434,8 +393,9 @@ fn receive_thread(
         if let Some(trace) = trace.as_mut() {
             trace.waiting();
         }
-        let count = match batch.receive(&socket) {
-            Ok(0) => {
+        let length = match net::receive(&socket, &mut buffer) {
+            Ok(Some(length)) => length,
+            Ok(None) => {
                 if let Some(next) = next_socket.take() {
                     session.log("Audio moved to the roam's new socket");
                     socket = next;
@@ -443,7 +403,6 @@ fn receive_thread(
                 receiver.receive_timeout();
                 continue;
             }
-            Ok(count) => count,
             Err(e) => {
                 // The old socket's address went away with the network, maybe ahead of the
                 // rebind: wait a while for the roam's new socket, then fail.
@@ -462,38 +421,35 @@ fn receive_thread(
                 break;
             }
         };
-        session.received((0..count).map(|i| batch.length(i)).sum());
-        let now = now_us();
-        for i in 0..count {
-            let datagram = batch.datagram(i);
-            if !received && datagram.len() >= 12 {
-                received = true;
-                session.log("Received first audio packet");
-            }
-            if let Some(trace) = trace.as_mut() {
-                trace.push(now, datagram);
-            }
-            receiver.receive(datagram, now, &mut |output| {
-                shared.packets.fetch_add(1, Ordering::Relaxed);
-                let lost = matches!(output, AudioOutput::Lost);
-                let jitter = jitter.get_or_insert_with(|| {
-                    ArrivalJitter::new(shared.packet_ms.load(Ordering::Relaxed))
-                });
-                if let Some(line) = jitter.packet(now, lost) {
-                    session.log(&line);
-                }
-                let item = match output {
-                    AudioOutput::Packet(packet) => Some(packet),
-                    AudioOutput::Lost => None,
-                };
-                match direct.as_mut() {
-                    Some(renderer) => renderer.play(item),
-                    None => {
-                        shared.queue.offer_copy(item);
-                    }
-                }
-            });
+        session.received(length);
+        if !received && length >= 12 {
+            received = true;
+            session.log("Received first audio packet");
         }
+        let now = now_us();
+        if let Some(trace) = trace.as_mut() {
+            trace.push(now, &buffer[..length]);
+        }
+        receiver.receive(&buffer[..length], now, &mut |output| {
+            shared.packets.fetch_add(1, Ordering::Relaxed);
+            let lost = matches!(output, AudioOutput::Lost);
+            let jitter = jitter.get_or_insert_with(|| {
+                ArrivalJitter::new(shared.packet_ms.load(Ordering::Relaxed))
+            });
+            if let Some(line) = jitter.packet(now, lost) {
+                session.log(&line);
+            }
+            let item = match output {
+                AudioOutput::Packet(packet) => Some(packet),
+                AudioOutput::Lost => None,
+            };
+            match direct.as_mut() {
+                Some(renderer) => renderer.play(item),
+                None => {
+                    shared.queue.offer_copy(item);
+                }
+            }
+        });
         *lock(&shared.stats) = receiver.stats();
     }
     if let Some(trace) = trace {

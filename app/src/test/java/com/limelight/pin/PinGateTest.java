@@ -3,7 +3,6 @@ package com.limelight.pin;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Activity;
@@ -14,7 +13,6 @@ import android.provider.Settings;
 
 import com.limelight.HelpTopicsActivity;
 
-import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -48,19 +46,14 @@ public class PinGateTest {
         app = RuntimeEnvironment.getApplication();
         Settings.Global.putInt(app.getContentResolver(), "boot_count", 5);
         PinGate.resetForTests();
-        PinStore.clearForTests(app);
+        app.getSharedPreferences(PinStore.FILE, Context.MODE_PRIVATE).edit().clear().commit();
         store = new PinStore(app);
     }
 
-    @After
-    public void tearDown() {
-        PinGate.resetForTests();
-        PinStore.clearForTests(app);
-    }
-
-    /** A PIN is set without paying for the full calibration: only a valid record matters to the gate. */
+    /** A PIN is set without paying for the key derivation: only the presence of a record matters to the gate. */
     private void lock(PinStore.Mode mode) {
-        store.setPinForTests("1234".getBytes(java.nio.charset.StandardCharsets.US_ASCII), 1);
+        app.getSharedPreferences(PinStore.FILE, Context.MODE_PRIVATE).edit()
+                .putString(PinStore.HASH, "v1$1$x$y").putInt(PinStore.LENGTH, 4).commit();
         store.setMode(mode);
     }
 
@@ -356,20 +349,5 @@ public class PinGateTest {
         assertFalse(PinGate.needsPinForStream(app, OTHER));
         PinGate.resetForTests();
         assertTrue("only that process", PinGate.needsPinForApp(app));
-    }
-
-    @Test
-    public void reusesSingleCachedPinStoreAcrossChecksAndLifecycle() {
-        lock(PinStore.Mode.APP);
-        PinGate.install(app);
-        PinStore cached = PinGate.store(app);
-        long handle = cached.handle();
-        assertTrue(PinGate.needsPinForApp(app));
-        assertTrue(PinGate.needsPinForStream(app, PC));
-        assertTrue(PinGate.streamLocked(app, PC));
-        ActivityController<HelpTopicsActivity> screen = open().resume();
-        screen.pause().stop().destroy();
-        assertSame("PinGate must reuse one application-scoped PinStore", cached, PinGate.store(app));
-        assertEquals("cached PinStore handle must stay unchanged", handle, PinGate.store(app).handle());
     }
 }

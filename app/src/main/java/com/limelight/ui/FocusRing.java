@@ -28,9 +28,8 @@ final class FocusRing {
         this.view = view;
         Context context = view.getContext();
         boolean highContrast = AppTheme.isHighContrast(context);
-        boolean dayOnMoon = onMoon && AppTheme.look(context) == AppTheme.Look.DAY;
         ringWidth = context.getResources().getDimension(highContrast ? R.dimen.nj_hc_focus_ring_width : R.dimen.glass_ring_width);
-        gapWidth = context.getResources().getDimension(R.dimen.glass_ring_gap) * (dayOnMoon ? 0.5f : 1f);
+        gapWidth = context.getResources().getDimension(R.dimen.glass_ring_gap);
         haloBlur = highContrast ? 0f : context.getResources().getDimension(R.dimen.glass_halo_blur);
         ring.setStyle(Paint.Style.STROKE);
         ring.setStrokeWidth(ringWidth);
@@ -40,11 +39,6 @@ final class FocusRing {
         gap.setColor(MaterialColors.getColor(context, R.attr.glassGap, 0));
         halo.setColor(MaterialColors.getColor(context, R.attr.glassHalo, 0));
         invalidator = view::invalidate;
-    }
-
-    /** How far the ring's outer side lies outside the shape it is drawn around. */
-    float outset() {
-        return gapWidth + ringWidth;
     }
 
     /** Under the view's content. */

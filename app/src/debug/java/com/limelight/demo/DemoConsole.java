@@ -4,15 +4,18 @@ import android.content.Context;
 
 import com.limelight.nativeapi.CachedAppListSource;
 import com.limelight.nativeapi.ConsoleRepository;
+import com.limelight.nativeapi.FavouritesStore;
+import com.limelight.nativeapi.FileLibraryCache;
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nativeapi.NativeApiException;
 import com.limelight.nativeapi.NativeApiTransport;
-
-import com.limelight.nvstream.jni.Json;
-import com.limelight.nvstream.jni.NightjarConsoleJni;
+import com.limelight.nativeapi.PreferencesFavouritesStore;
+import com.limelight.nativeapi.PreferencesRecentsStore;
+import com.limelight.nativeapi.RecentsStore;
 
 import java.io.File;
+import java.util.concurrent.Executors;
 
 /**
  * The native API of the demo hosts, answered from fixtures so Home and the game detail run without a host:
@@ -43,21 +46,23 @@ final class DemoConsole {
     }
 
     static ConsoleRepository repository(Context context) {
-        ConsoleRepository repo = new ConsoleRepository(context.getFilesDir(), new Transport(),
-                computer -> new HostEndpoint(computer.uuid, DemoComputerManagerService.SETTINGS_ADDRESS, 47989, 47984,
-                        "", "nightjar-demo", new byte[0], new byte[0]),
-                new CachedAppListSource(context.getCacheDir()), System::currentTimeMillis, null);
+        PreferencesRecentsStore recents = new PreferencesRecentsStore(context);
         // Racing Game is the running one; these were played lately, the newest recorded last.
         long now = System.currentTimeMillis();
         for (int app : PLAYED) {
-            ConsoleRepository.recordLaunch(context, DemoFixtures.PC_UUID, app, titleOf(app), "",
-                    now - daysAgo(app) * DAY_MS);
+            recents.record(new RecentsStore.Recent(DemoFixtures.PC_UUID, "Living-room PC", app, titleOf(app), now - daysAgo(app) * DAY_MS));
         }
-        DemoAsleep.recordRecent(context);
+        DemoAsleep.recordRecent(recents);
+        PreferencesFavouritesStore favourites = new PreferencesFavouritesStore(context);
         for (int app : starred) {
-            repo.setFavourite(DemoFixtures.PC_UUID, "Living-room PC", app, titleOf(app), true);
+            favourites.set(new FavouritesStore.Favourite(DemoFixtures.PC_UUID, "Living-room PC", app,
+                    titleOf(app)), true);
         }
-        return repo;
+        return new ConsoleRepository(new Transport(),
+                computer -> new HostEndpoint(computer.uuid, DemoComputerManagerService.SETTINGS_ADDRESS, 47989, 47984,
+                        "", "nightjar-demo", new byte[0], new byte[0]),
+                new FileLibraryCache(new File(context.getFilesDir(), "console-library")), recents, favourites,
+                new CachedAppListSource(context.getCacheDir()), Executors.newCachedThreadPool(), System::currentTimeMillis);
     }
 
     /** The native API client the demo stream menu's Radeon panel reads and writes through. */
@@ -204,7 +209,7 @@ final class DemoConsole {
     }
 
     private static String capabilities() {
-        return "{\"ok\":{\"api_version\":1,\"host\":{\"name\":\"Living-room PC\",\"version\":\"6.4.5\",\"unique_id\":\"U\"},"
+        return "{\"ok\":{\"api_version\":1,\"host\":{\"name\":\"Living-room PC\",\"version\":\"3.0.0\",\"unique_id\":\"U\"},"
                 + "\"features\":[\"library\",\"session.close_game\",\"library.unadded\""
                 + (hostAdds ? ",\"library.add\"" : "") + "],\"permissions\":{\"list\":true,\"view\":true,"
                 + "\"launch\":true,\"host_control\":" + hostControl + "}}}";

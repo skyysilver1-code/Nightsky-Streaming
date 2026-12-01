@@ -1,7 +1,6 @@
 package com.limelight.binding.audio;
 
 import android.annotation.SuppressLint;
-import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
@@ -85,8 +84,8 @@ public class MicrophoneCapture {
         synchronized (lock) {
             running = true;
         }
-        // Automatic echo cancellation and the microphone choice depend on the route.
-        if (route != null) {
+        // Only automatic echo cancellation depends on the route.
+        if (route != null && processing.echo == MicProcessing.Echo.AUTO) {
             route.watch(() -> routeChanged = true);
         }
         thread = new Thread(this::run, "Microphone");
@@ -162,14 +161,6 @@ public class MicrophoneCapture {
         }
     }
 
-    void awaitZeroReadBackoff(int backoffMs) throws InterruptedException {
-        synchronized (lock) {
-            if (running && !muted) {
-                lock.wait(backoffMs);
-            }
-        }
-    }
-
     private boolean shouldSend() {
         synchronized (lock) {
             return running && !muted;
@@ -191,18 +182,6 @@ public class MicrophoneCapture {
 
     private boolean privateOutput() {
         return route != null && route.privateOutput();
-    }
-
-    /**
-     * Records from the microphone the route picks (the built-in one under classic Bluetooth
-     * headphones, so they stay in stereo), or from Android's choice when it picks none.
-     */
-    private void preferInput(AudioRecord record) {
-        if (route == null) return;
-        AudioDeviceInfo device = route.preferredInput();
-        if (record.setPreferredDevice(device) && device != null) {
-            LimeLog.info("Microphone: recording from the built-in microphone so Bluetooth headphones stay in stereo");
-        }
     }
 
     /** The effects that should be on but are not: missing from the device, or failed to attach. */
@@ -304,7 +283,6 @@ public class MicrophoneCapture {
                 fail("could not open the microphone");
                 return null;
             }
-            preferInput(record);
             List<MicProcessing.Effect> failed = effects.attach(record.getAudioSessionId(), plan);
             if (plan.ownEchoCanceller) canceller = EchoCanceller.open();
             List<MicProcessing.Effect> missing = notOn(plan, failed, canceller != null);
@@ -321,11 +299,9 @@ public class MicrophoneCapture {
                 }
             }
 
-            int zeroReadBackoffMs = 2;
             while (awaitUnmuted(record)) {
                 if (routeChanged) {
                     routeChanged = false;
-                    preferInput(record);
                     boolean now = privateOutput();
                     if (processing.wantsEchoCancellation(now) != processing.wantsEchoCancellation(privateOutput)) {
                         return now;
@@ -344,17 +320,10 @@ public class MicrophoneCapture {
                     fail("read failed: " + read);
                     return null;
                 }
-                // A partial frame comes only from a stop or mute; drop it and back off if silent 0.
+                // A partial frame comes only from a stop or mute; drop it.
                 if (read < FRAME_SAMPLES || !shouldSend()) {
-                    if (read == 0) {
-                        awaitZeroReadBackoff(zeroReadBackoffMs);
-                        zeroReadBackoffMs = Math.min(10, zeroReadBackoffMs * 2 + 1);
-                    } else {
-                        zeroReadBackoffMs = 2;
-                    }
                     continue;
                 }
-                zeroReadBackoffMs = 2;
                 // Before the gain: the canceller models the echo the microphone itself picked up.
                 if (canceller != null && !canceller.process(frame, FRAME_SAMPLES)) {
                     fail("the echo canceller refused a frame");

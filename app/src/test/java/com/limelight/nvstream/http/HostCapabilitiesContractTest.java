@@ -95,13 +95,6 @@ public class HostCapabilitiesContractTest {
             case PC_SHUTDOWN: return "pc_shutdown";
             case HOST_UPDATE: return "host_update";
             case PAIRING_APPROVE: return "pairing_approve";
-            case QUICK_SUSPEND: return "quick_suspend";
-            case STREAM_DVR: return "stream_dvr";
-            case AWAY_WAKE_RELAY: return "away_wake_relay";
-            case STREAM_DOCTOR_V2: return "stream_doctor_v2";
-            case LAUNCH_CURTAIN: return "launch_curtain";
-            case HUB_SYNC: return "hub_sync";
-            case PARTY_AUDIO: return "party_audio";
             default: return null;
         }
     }

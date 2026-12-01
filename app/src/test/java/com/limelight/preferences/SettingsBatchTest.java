@@ -256,71 +256,6 @@ public class SettingsBatchTest {
         }
     }
 
-    @Test
-    public void frameRatePickerShowsHelpButtonAndOpensHelpDialog() {
-        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
-            FpsPreference fps = (FpsPreference) section(controller, "video").findPreference("list_fps");
-            if (fps.getDialogMessage() == null) {
-                fps.setDialogMessage(RuntimeEnvironment.getApplication().getString(com.limelight.R.string.summary_fps_list));
-            }
-            fps.showDialog(null);
-            org.robolectric.shadows.ShadowLooper.idleMainLooper();
-            androidx.appcompat.app.AlertDialog picker =
-                    (androidx.appcompat.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
-            android.widget.Button positive = picker.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE);
-            android.view.ViewGroup bar = (android.view.ViewGroup) positive.getParent();
-            android.widget.Button helpButton = null;
-            String helpText = RuntimeEnvironment.getApplication().getString(com.limelight.R.string.help);
-            for (int i = 0; i < bar.getChildCount(); i++) {
-                android.view.View child = bar.getChildAt(i);
-                if (child instanceof android.widget.Button && helpText.contentEquals(((android.widget.Button) child).getText())) {
-                    helpButton = (android.widget.Button) child;
-                    break;
-                }
-            }
-            assertNotNull("FpsPreference dialog button bar must expose Help button", helpButton);
-            assertTrue(helpButton.performClick());
-            org.robolectric.shadows.ShadowLooper.idleMainLooper();
-            androidx.appcompat.app.AlertDialog helpDialog =
-                    (androidx.appcompat.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
-            assertNotSame(picker, helpDialog);
-            assertTrue(helpDialog.isShowing());
-        }
-    }
-
-    @Test
-    public void customFrameRateDialogValidatesPersistsAndRestoresEntryOnReopen() {
-        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
-            FpsPreference fps = (FpsPreference) section(controller, "video").findPreference("list_fps");
-            fps.showDialog(null);
-            androidx.appcompat.app.AlertDialog picker =
-                    (androidx.appcompat.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
-            picker.getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEUTRAL).performClick();
-            org.robolectric.shadows.ShadowLooper.idleMainLooper();
-
-            androidx.appcompat.app.AlertDialog editor =
-                    (androidx.appcompat.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
-            android.widget.EditText input = editor.findViewById(android.R.id.edit);
-            input.setText("5");
-            editor.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick();
-            assertTrue("below 10 FPS stays open", editor.isShowing());
-            input.setText("501");
-            editor.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick();
-            assertTrue("above 500 FPS stays open", editor.isShowing());
-
-            input.setText("75");
-            editor.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick();
-            assertFalse(editor.isShowing());
-            assertEquals("75", prefs().getString(PreferenceConfiguration.FPS_PREF_STRING, null));
-            assertEquals(75, PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).fps);
-        }
-        try (ActivityController<StreamSettings> reopened = Robolectric.buildActivity(StreamSettings.class).setup()) {
-            FpsPreference fps = (FpsPreference) section(reopened, "video").findPreference("list_fps");
-            assertEquals("75", fps.getValue());
-            assertTrue("saved custom FPS entry restored on reopen", fps.findIndexOfValue("75") >= 0);
-        }
-    }
-
     private static java.util.List<String> rates(ActivityController<StreamSettings> controller) {
         android.preference.ListPreference fps =
                 (android.preference.ListPreference) section(controller, "video").findPreference("list_fps");
@@ -473,10 +408,9 @@ public class SettingsBatchTest {
             for (CharSequence name : mode.getEntries()) names.add(name.toString());
             java.util.List<String> values = new java.util.ArrayList<>();
             for (CharSequence value : mode.getEntryValues()) values.add(value.toString());
-            // Nightsky: two native-resolution sharpeners, AMD CAS and LumaSharpen.
             assertEquals(java.util.Arrays.asList("Off", "Smooth", "Sharp (FSR)", "Sharp, Snapdragon (SGSR)",
-                    "AMD CAS (native resolution)", "LumaSharpen (native resolution)"), names);
-            assertEquals(java.util.Arrays.asList("off", "bilinear", "fsr1", "sgsr1", "sharpen", "lumasharpen"), values);
+                    "Sharpen only (native resolution)"), names);
+            assertEquals(java.util.Arrays.asList("off", "bilinear", "fsr1", "sgsr1", "sharpen"), values);
         }
     }
 
@@ -486,7 +420,7 @@ public class SettingsBatchTest {
             PreferenceScreen display = section(controller, "display");
             PreferenceScreen advanced = section(controller, "advanced");
             assertNull(display.findPreference("checkbox_vulkan_render"));
-            assertEquals("category_advanced_compatibility", groupOf(advanced, "checkbox_vulkan_render").getKey());
+            assertEquals("category_advanced_settings", groupOf(advanced, "checkbox_vulkan_render").getKey());
             PreferenceScreen debug = section(controller, "debug");
             assertNull(debug.findPreference("checkbox_full_range"));
             assertNull(advanced.findPreference("checkbox_full_range"));

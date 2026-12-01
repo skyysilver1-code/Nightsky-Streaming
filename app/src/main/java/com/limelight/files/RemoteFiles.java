@@ -1,6 +1,8 @@
 package com.limelight.files;
 
-import com.limelight.nvstream.jni.Json;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -45,21 +47,21 @@ public final class RemoteFiles {
     /** {"ok": list} or {"error": {problem, message}}; anything else reads as a failure of the host's reply. */
     public static RemoteFiles parse(String reply) {
         try {
-            Json.Obj json = Json.parseObject(reply);
-            Json.Obj ok = json.optObject("ok");
+            JSONObject json = new JSONObject(reply);
+            JSONObject ok = json.optJSONObject("ok");
             if (ok == null) {
-                Json.Obj error = json.getObject("error");
+                JSONObject error = json.getJSONObject("error");
                 return failed(error.getString("problem"), error.optString("message", null));
             }
-            Json.Arr list = ok.getArray("files");
+            JSONArray list = ok.getJSONArray("files");
             List<Entry> files = new ArrayList<>(list.length());
             for (int i = 0; i < list.length(); i++) {
-                Json.Obj file = list.getObject(i);
+                JSONObject file = list.getJSONObject(i);
                 files.add(new Entry(file.getString("name"), file.getLong("size"), file.getLong("modified_unix_ms")));
             }
             return new RemoteFiles(ok.getString("folder"), ok.getLong("free_bytes"), ok.getLong("max_file_bytes"),
                     Collections.unmodifiableList(files), null, null);
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             return failed(FileProblems.HOST, "Unreadable file list: " + e.getMessage());
         }
     }

@@ -19,7 +19,6 @@
 #include "../frame_warp_mask.h"
 #include "../window-dataspace/window_dataspace.h"
 #include "decoder_fence.h"
-#include "fixed_rings.h"
 #include "frame_pacer.h"
 #include "hdr10plus_window.h"
 #include "ndk_api.h"
@@ -46,10 +45,6 @@ struct RendererConfig {
     std::string codec;           // h264, hevc or av1, for pacer traces
     std::string decoderName;     // The MediaCodec decoder, for pacer traces
     std::string traceDirectory;  // Where pacer traces go when enabled (see PacerTrace)
-    // Optional custom Vulkan driver from GpuDriverStore (empty = system libvulkan.so)
-    std::string customDriverHooksDir;
-    std::string customDriverDir;
-    std::string customDriverName;
     // Frame Warp's table (frame_warp_api.h) when the stream draws it, else null
     const FrameWarpApi* frameWarp = nullptr;
 };
@@ -100,10 +95,8 @@ using FramePtr = std::shared_ptr<VideoFrame>;
 // FramePacer choosing the frame for each one.
 class VulkanRenderer {
 public:
-    // Whether this device (or the optional custom Vulkan driver) can run the renderer at all
-    static bool probe(const std::string& customHooksDir = {},
-                      const std::string& customDriverDir = {},
-                      const std::string& customDriverName = {});
+    // Whether this device can run the renderer at all
+    static bool probe();
     // The last probe() found VK_EXT_swapchain_colorspace, which the native HDR colour spaces need:
     // only then is HLG asked for on this renderer (VulkanRendererBridge.drawsHlg)
     static bool probedHdrColorSpaces();
@@ -295,8 +288,7 @@ private:
     static void onImageAvailableThunk(void* context, AImageReader* reader);
     void onImageAvailable();
     // Queues a decoded frame for the pacer, from the thread that decoded it
-    // Returns true when onImageAvailable() should presentNewest() directly after draining the reader.
-    bool enqueueFrame(FramePtr frame);
+    void enqueueFrame(FramePtr frame);
     void wake(uint32_t flags);
     bool canParkVsync();
 
@@ -344,9 +336,6 @@ private:
     // After a failed submit: the slot's fence and semaphore are left in a state nothing will
     // signal or wait on, so they're replaced
     void recreateSlotSync(int slot);
-    // Replaces only decodeDone_[slot] when an imported temporary sync-FD payload was never
-    // consumed by a vkQueueSubmit (e.g. acquireImage timed out or swapchain rebuild returned false).
-    void resetDecodeSemaphore(int slot);
     bool syncFdImportable(VkPhysicalDevice device) const;
     // The wait for the frame's decoder before its draw: on the GPU through decodeDone_[slot]
     // (true in gpuWait), or here. False when the decoder never finished the frame.
@@ -412,11 +401,10 @@ private:
     int64_t currentVsyncNs_ = 0;
     int64_t currentPeriodNs_ = 0;
     struct PendingPresent {
-        int64_t vsyncNs;     // Hardware-aligned vsync used for desiredPresentTime and PresentScheduler
+        int64_t vsyncNs;
         int delayVsyncs;
         bool ahead;
-        int64_t slackNs;     // How long before its Choreographer vsync a frame presented ahead was committed
-        int64_t rawVsyncNs = 0;  // Choreographer frameTimeNanos / showVsyncNs, for tracking hardware phase
+        int64_t slackNs;  // How long before its vsync a frame presented ahead was presented
         bool replaced = false;  // Another frame was presented for the same vsync
         int64_t originNs = 0;   // For the capture to present statistic, if it's counted at this present
         bool originSynced = false;
@@ -429,7 +417,7 @@ private:
     // vsync they're due at. Rendering then happens while the frame would otherwise wait for its
     // vsync, so it's done well before the compositor needs it, and a shorter present delay holds.
     bool presentAhead_ = false;
-    FixedOrderedRing<uint64_t, PendingPresent, 512> pendingPresents_;  // Ordered: reports come in present order
+    std::map<uint64_t, PendingPresent> pendingPresents_;  // Ordered: reports come in present order
     std::vector<VkPastPresentationTimingGOOGLE> pastTimings_;  // collectPresentTimings()' reused buffer
 
     // The last frame presented ahead, so a frame replacing it at the same vsync is known
@@ -495,8 +483,6 @@ private:
     int64_t keepAliveNs_ = 0;
     int64_t lastNewFrameNs_ = 0;
     int64_t lastPresentNs_ = 0;
-    int64_t lastSuboptimalCheckNs_ = 0;
-    static constexpr int64_t kSuboptimalCheckIntervalNs = 250'000'000;
     static constexpr int64_t kKeepAliveAfterNs = 50'000'000;
     // Presents still unreported this long after the last one are left to the next report
     static constexpr int64_t kParkAfterPresentNs = 100'000'000;
@@ -641,7 +627,7 @@ private:
 
     // Shared between the image reader callback and the render thread
     std::mutex mutex_;
-    std::atomic<bool> closing_ {false};
+    bool closing_ = false;
     FramePacer pacer_;
     PacerTrace trace_;
     std::deque<FramePtr> pending_;
@@ -657,7 +643,6 @@ private:
     bool hdrEnabled_ = false;
     bool hdrChanged_ = false;
     HdrMetadata hdrMetadata_;
-    std::atomic<float> contentPeakNits_ {1000.0f};
     std::string outputDescription_;
     // The output, format, colour space, image count, present mode and delay cap of the swapchain
     std::string swapchainDescription_;
@@ -700,7 +685,7 @@ private:
     void noteDecoded(VideoFrame& frame);
     void countLatency(LatencySpan& span, int64_t latencyNs, bool synced);
     std::mutex latencyMutex_;
-    FixedOrderedRing<int64_t, FrameOrigin, 64> origins_;
+    std::map<int64_t, FrameOrigin> origins_;
     CaptureLatency captureLatency_;
 
     // Whether trace_ is recording, read without mutex_. Writes are still made under it.

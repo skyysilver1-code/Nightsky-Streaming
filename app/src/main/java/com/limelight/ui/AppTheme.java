@@ -4,10 +4,13 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
+import android.graphics.drawable.Drawable;
 import android.preference.PreferenceManager;
 
 import androidx.appcompat.app.AppCompatDelegate;
 
+import com.google.android.material.color.MaterialColors;
+import com.google.android.material.shape.MaterialShapeDrawable;
 import com.limelight.R;
 
 /** App appearance is independent of stream profiles and the system's day/night setting. */
@@ -155,8 +158,7 @@ public final class AppTheme {
 
     /**
      * {@link #scaled(Context)}, and with {@code compactOnTelevision} a screen that lays out as a TV is
-     * {@link #TV_COMPACT_PERCENT} of the interface size on top (Settings' screens). A TV that reports another canvas than
-     * 960x540 dp is normalised to it first ({@link ViewportScaler#factor}).
+     * {@link #TV_COMPACT_PERCENT} of the interface size on top (Settings' screens).
      */
     public static Context scaled(Context context, boolean compactOnTelevision) {
         int percent = uiScalePercent(context);
@@ -165,12 +167,9 @@ public final class AppTheme {
         int type = UI_MODE_TV.equals(mode) ? Configuration.UI_MODE_TYPE_TELEVISION :
                 UI_MODE_HANDHELD.equals(mode) ? Configuration.UI_MODE_TYPE_NORMAL : own;
         boolean retype = type != own;
-        // viewport_scale (ViewportScaler): a TV is normalised to the 960x540 dp canvas, then the user's size and the
-        // compaction; a phone or handheld takes the user's size alone.
-        float factor = ViewportScaler.factor(context.getResources().getConfiguration(),
-                own == Configuration.UI_MODE_TYPE_TELEVISION, type == Configuration.UI_MODE_TYPE_TELEVISION,
-                percent, compactOnTelevision);
-        if (Math.abs(factor - 1f) < 0.001f && !retype) return context;
+        float factor = percent / 100f;
+        if (compactOnTelevision && type == Configuration.UI_MODE_TYPE_TELEVISION) factor *= TV_COMPACT_PERCENT / 100f;
+        if (factor == 1f && !retype) return context;
         Configuration config = new Configuration(context.getResources().getConfiguration());
         if (retype) config.uiMode = (config.uiMode & ~Configuration.UI_MODE_TYPE_MASK) | type;
         if (factor != 1f) {
@@ -202,7 +201,7 @@ public final class AppTheme {
 
     /**
      * The night palette whatever the system says; OLED black is a darker variant of it. A TV always has it: its screens
-     * draw on the dark TV canvas (tv_canvas), where the day palette's dark text could not be read,
+     * draw on the dark TV canvas (tv_canvas, tv_settings_canvas), where the day palette's dark text could not be read,
      * and a TV whose system theme is light (a Shield) would otherwise get exactly that. The Light choice says the same
      * on a TV, where the day palette is not safe to draw, as System does there.
      */
@@ -232,27 +231,13 @@ public final class AppTheme {
      * Whether the bundled Figtree (Latin-1) has the language's letters. Elsewhere the whole interface keeps the system
      * face, so a word never mixes two fonts. Same list as the desktop client's.
      */
-    public static boolean figtreeCovers(java.util.Locale locale) {
+    static boolean figtreeCovers(java.util.Locale locale) {
         if (locale == null) return true;
         switch (locale.getLanguage()) {
             case "pl": case "tr": case "vi": case "ru": case "uk": case "ja": case "ko": case "zh":
                 return false;
             default:
                 return true;
-        }
-    }
-
-    /** Returns the bundled Figtree typeface when covered by the current locale, or {@code fallback} otherwise. */
-    public static android.graphics.Typeface uiTypeface(Context context, boolean strong, android.graphics.Typeface fallback) {
-        if (context == null || "robolectric".equals(android.os.Build.FINGERPRINT)) return fallback;
-        java.util.Locale locale = context.getResources().getConfiguration().getLocales().get(0);
-        if (!figtreeCovers(locale)) return fallback;
-        try {
-            android.graphics.Typeface face = androidx.core.content.res.ResourcesCompat.getFont(
-                    context, strong ? R.font.figtree_600 : R.font.figtree);
-            return face != null ? face : fallback;
-        } catch (android.content.res.Resources.NotFoundException e) {
-            return fallback;
         }
     }
 
@@ -310,5 +295,16 @@ public final class AppTheme {
      */
     static int televisionTheme(Context context) {
         return isOledBlack(context) ? R.style.OledBlackTheme : R.style.DarkTheme;
+    }
+
+    /**
+     * On black, a dialog or sheet has no edge against the screen behind it. Give its surface a thin
+     * outline instead of lifting it to grey.
+     */
+    public static void outlineOnBlack(Context context, Drawable background) {
+        if (!(background instanceof MaterialShapeDrawable) || !isOledBlack(context)) return;
+        float width = context.getResources().getDisplayMetrics().density;
+        ((MaterialShapeDrawable) background).setStroke(width, MaterialColors.getColor(context,
+                com.google.android.material.R.attr.colorOutlineVariant, 0));
     }
 }

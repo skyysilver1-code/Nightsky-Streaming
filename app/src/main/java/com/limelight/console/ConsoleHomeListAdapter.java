@@ -337,16 +337,6 @@ final class ConsoleHomeListAdapter extends RecyclerView.Adapter<RecyclerView.Vie
     }
 
     @Override
-    public void onViewRecycled(@NonNull RecyclerView.ViewHolder holder) {
-        if (holder instanceof CardHolder) {
-            ((CardHolder) holder).markMore(false);
-        } else if (holder instanceof ShelfAdapter.CardHolder) {
-            ((ShelfAdapter.CardHolder) holder).clearMark();
-        }
-        super.onViewRecycled(holder);
-    }
-
-    @Override
     public long getItemId(int position) {
         String key = rows.get(position).key;
         Long id = ids.get(key);
@@ -473,8 +463,6 @@ final class ConsoleHomeListAdapter extends RecyclerView.Adapter<RecyclerView.Vie
             ArtFit.reset(image);
             if (card.appId == 0) {
                 // A game not added has no app id, so no cover the host can send: its title on the cover's surface.
-                image.setTag(null);
-                com.limelight.grid.assets.CachedAppAssetLoader.clearBoundView(image);
                 image.setImageDrawable(null);
                 imageText.setText(card.title);
                 imageText.setVisibility(View.VISIBLE);
@@ -608,13 +596,8 @@ final class ConsoleHomeListAdapter extends RecyclerView.Adapter<RecyclerView.Vie
         }
 
         private void markMore(boolean marked) {
-            if (moreMarked == marked) {
-                if (more != null) more.setHovered(marked);
-                return;
-            }
             moreMarked = marked;
-            if (more != null) more.setHovered(marked);
-            if (listener != null) listener.onHostMoreMark(this, marked ? () -> markMore(false) : null);
+            more.setHovered(marked);
         }
 
         /**

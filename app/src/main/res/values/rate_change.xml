@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources xmlns:tools="http://schemas.android.com/tools">
-    <string name="stream_bitrate_slider_applies_automatically" tools:ignore="MissingTranslation">The slider applies bitrate automatically when you stop moving it.</string>
+<resources>
+    <string name="stream_bitrate_slider_applies_automatically">The slider applies bitrate automatically when you stop moving it.</string>
     <string name="stream_rate_change">Change bitrate / frame rate</string>
     <string name="stream_rate_change_help">The PC changes the running stream. A value left as it is stays.</string>
     <string name="stream_rate_change_fps">Frame rate (fps)</string>

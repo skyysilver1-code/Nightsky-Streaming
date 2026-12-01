@@ -1,9 +1,9 @@
 package com.limelight.binding.video;
 
 import android.media.MediaFormat;
+import android.view.Display;
 
-import com.limelight.nvstream.jni.NightjarPolicyJni;
-import com.limelight.preferences.HdrFormatChoice;
+import com.limelight.nvstream.jni.MoonBridge;
 
 /**
  * The HDR format beyond stock HDR10 that this client asks a Rubylight 3.0 host for
@@ -62,7 +62,11 @@ public final class HdrFormatPolicy {
 
         /** The answer of WindowDataspace.Probe.call. */
         public static HlgWindow of(int call) {
-            return values()[NightjarPolicyJni.hdrFormatHlgWindowOf(call)];
+            switch (call) {
+                case WindowDataspace.CALL_PUBLIC: return PUBLIC;
+                case WindowDataspace.CALL_PERFORM: return PERFORM;
+                default: return REFUSED;
+            }
         }
     }
 
@@ -92,19 +96,12 @@ public final class HdrFormatPolicy {
      * PyroWave Main10 streams. Rubylight 3.0 rc hosts refuse HLG there.
      */
     public static final int PYROWAVE_HLG = 0x80;
-    /**
-     * Offer flag (rubylight_protocol::hdr::DV_81_FULL_RANGE): the host sends {@link #DV_81} full
-     * range. Beside DV_81 it also marks, to and from the engine, a stream asked for that way.
-     */
-    public static final int DV_81_FULL_RANGE = 0x40;
-    public static final int OFFER_FLAGS = PYROWAVE_HLG | DV_81_FULL_RANGE;
+    public static final int OFFER_FLAGS = PYROWAVE_HLG;
 
     public static final String MIME_DOLBY_VISION = "video/dolby-vision";
 
-    /** The host's HdrFormats as the "HDR format" choice may ask from them. */
-    public static int masked(int hostFormats, HdrFormatChoice choice) {
-        return NightjarPolicyJni.hdrFormatMask(hostFormats, choice == null ? 0 : choice.ordinal());
-    }
+    /** The order Dolby Vision formats are asked for in: AV1 first, as the handshake takes it. */
+    private static final int[] DOLBY_VISION_ORDER = {DV_101, DV_81, DV_84};
 
     /**
      * @param hostFormats  the host's HdrFormats bits and offer flags (serverinfo), 0 when it lists none
@@ -118,9 +115,21 @@ public final class HdrFormatPolicy {
      */
     public static int pick(int hostFormats, int[] displayTypes, int dolbyVisionDecoders, int videoFormats,
                            DrawnSurface surface) {
-        int surf = surface == null ? DrawnSurface.NONE.ordinal() : surface.ordinal();
-        return NightjarPolicyJni.hdrFormatPick(
-                hostFormats, HdrPolicy.displayTypesMask(displayTypes), dolbyVisionDecoders, videoFormats, surf);
+        if (surface == DrawnSurface.PQ_ONLY) return 0;
+        if (surface == DrawnSurface.NONE && has(displayTypes, Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION)) {
+            for (int format : DOLBY_VISION_ORDER) {
+                if ((hostFormats & dolbyVisionDecoders & format) != 0 && (videoFormats & carriers(format)) != 0) {
+                    return format;
+                }
+            }
+        }
+        int format = 0;
+        if ((hostFormats & HLG) != 0 && !HdrPolicy.hasHdr10(displayTypes) &&
+                has(displayTypes, Display.HdrCapabilities.HDR_TYPE_HLG)) {
+            format = HLG;
+        }
+        // A drawn surface takes nothing beyond PQ and HLG, whatever formats come later.
+        return surface == DrawnSurface.NONE ? format : format & (PQ | HLG);
     }
 
     /**
@@ -130,8 +139,11 @@ public final class HdrFormatPolicy {
      */
     public static DrawnLimit vulkanLimit(int hostFormats, int[] displayTypes, int dolbyVisionDecoders,
                                          int videoFormats) {
-        return DrawnLimit.values()[NightjarPolicyJni.hdrFormatVulkanLimit(
-                hostFormats, HdrPolicy.displayTypesMask(displayTypes), dolbyVisionDecoders, videoFormats)];
+        if (hostFormats == 0) return DrawnLimit.NONE;
+        if (dolbyVision(pick(hostFormats, displayTypes, dolbyVisionDecoders, videoFormats, DrawnSurface.NONE))) {
+            return DrawnLimit.DOLBY_VISION;
+        }
+        return DrawnLimit.NONE;
     }
 
     /**
@@ -139,9 +151,7 @@ public final class HdrFormatPolicy {
      * first: the renderer draws HLG (surface PQ_HLG) and the screen shows HDR only as HLG.
      */
     public static boolean vulkanNeedsHlgProbe(int hostFormats, int[] displayTypes, DrawnSurface surface) {
-        int surf = surface == null ? DrawnSurface.NONE.ordinal() : surface.ordinal();
-        return NightjarPolicyJni.hdrFormatNeedsHlgProbe(
-                false, hostFormats, HdrPolicy.displayTypesMask(displayTypes), surf);
+        return surface == DrawnSurface.PQ_HLG && pick(hostFormats, displayTypes, 0, 0, surface) == HLG;
     }
 
     /**
@@ -150,10 +160,7 @@ public final class HdrFormatPolicy {
      * through ANativeWindow::perform, so the probe answers for both of the renderer's HDR paths.
      */
     public static DrawnSurface vulkanSurface(DrawnSurface surface, HlgWindow window) {
-        int surf = surface == null ? DrawnSurface.NONE.ordinal() : surface.ordinal();
-        int win = window == null ? HlgWindow.REFUSED.ordinal() : window.ordinal();
-        return DrawnSurface.values()[NightjarPolicyJni.hdrFormatSurface(
-                NightjarPolicyJni.SURFACE_OP_VULKAN, 0, surf, win)];
+        return surface == DrawnSurface.PQ_HLG && !window.accepted() ? DrawnSurface.PQ_ONLY : surface;
     }
 
     /**
@@ -163,21 +170,19 @@ public final class HdrFormatPolicy {
      * @param transfer the stream's MediaFormat colour transfer (transfer())
      */
     public static boolean passesHdr10Plus(int[] displayTypes, int transfer) {
-        return NightjarPolicyJni.hdrFormatPassesHdr10Plus(
-                HdrPolicy.displayTypesMask(displayTypes), HdrPolicy.transferCode(transfer));
+        return transfer == MediaFormat.COLOR_TRANSFER_ST2084 &&
+                has(displayTypes, Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS);
     }
 
     /** What PyroWave draws on: PQ and HLG from a host that offers HLG on PyroWave, else PQ only. */
     public static DrawnSurface pyroWaveSurface(int hostFormats) {
-        return DrawnSurface.values()[NightjarPolicyJni.hdrFormatSurface(
-                NightjarPolicyJni.SURFACE_OP_PYROWAVE, hostFormats, 0, HlgWindow.REFUSED.ordinal())];
+        return (hostFormats & PYROWAVE_HLG) != 0 && (hostFormats & HLG) != 0 ? DrawnSurface.PQ_HLG :
+                DrawnSurface.PQ_ONLY;
     }
 
     /** What PyroWave draws on this display's window: pyroWaveSurface, PQ only where it refused HLG. */
     public static DrawnSurface pyroWaveSurface(int hostFormats, HlgWindow window) {
-        int win = window == null ? HlgWindow.REFUSED.ordinal() : window.ordinal();
-        return DrawnSurface.values()[NightjarPolicyJni.hdrFormatSurface(
-                NightjarPolicyJni.SURFACE_OP_PYROWAVE_WINDOW, hostFormats, 0, win)];
+        return window.accepted() ? pyroWaveSurface(hostFormats) : DrawnSurface.PQ_ONLY;
     }
 
     /**
@@ -185,15 +190,12 @@ public final class HdrFormatPolicy {
      * the host offers HLG on PyroWave and the screen shows HDR only as HLG.
      */
     public static boolean pyroWaveNeedsHlgProbe(int hostFormats, int[] displayTypes) {
-        return NightjarPolicyJni.hdrFormatNeedsHlgProbe(
-                true, hostFormats, HdrPolicy.displayTypesMask(displayTypes), 0);
+        return pick(hostFormats, displayTypes, 0, 0, pyroWaveSurface(hostFormats)) == HLG;
     }
 
     /** That screen gets HDR10 on PyroWave because its window refused the HLG dataspace. */
     public static boolean pyroWaveHlgRefusedByDisplay(int hostFormats, int[] displayTypes, HlgWindow window) {
-        int win = window == null ? HlgWindow.REFUSED.ordinal() : window.ordinal();
-        return NightjarPolicyJni.hdrFormatPyroWaveHlgRefusedByDisplay(
-                hostFormats, HdrPolicy.displayTypesMask(displayTypes), win);
+        return window == HlgWindow.REFUSED && pyroWaveNeedsHlgProbe(hostFormats, displayTypes);
     }
 
     /**
@@ -205,8 +207,7 @@ public final class HdrFormatPolicy {
      */
     public static boolean pyroWaveHlgLost(int announcedFormat, HlgWindow window, boolean windowKeptHlg,
             boolean framesStopped) {
-        return NightjarPolicyJni.hdrFormatPyroWaveHlgLost(
-                announcedFormat, window == null ? -1 : window.ordinal(), windowKeptHlg, framesStopped);
+        return announcedFormat == HLG && window != null && window.accepted() && (!windowKeptHlg || framesStopped);
     }
 
     /**
@@ -217,8 +218,17 @@ public final class HdrFormatPolicy {
      */
     public static DrawnLimit pyroWaveLimit(int hostFormats, int[] displayTypes, int dolbyVisionDecoders,
                                            int format) {
-        return DrawnLimit.values()[NightjarPolicyJni.hdrFormatPyroWaveLimit(
-                hostFormats, HdrPolicy.displayTypesMask(displayTypes), dolbyVisionDecoders, format)];
+        if (hostFormats == 0) return DrawnLimit.NONE;
+        // Either codec could carry it instead of PyroWave, whatever this stream negotiates.
+        int carriers = MoonBridge.VIDEO_FORMAT_H265_MAIN10 | MoonBridge.VIDEO_FORMAT_AV1_MAIN10;
+        if (dolbyVision(pick(hostFormats, displayTypes, dolbyVisionDecoders, carriers, DrawnSurface.NONE))) {
+            return DrawnLimit.DOLBY_VISION;
+        }
+        if (transfer(format) == MediaFormat.COLOR_TRANSFER_ST2084 &&
+                has(displayTypes, Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS)) {
+            return DrawnLimit.HDR10_PLUS;
+        }
+        return DrawnLimit.NONE;
     }
 
     /**
@@ -226,18 +236,18 @@ public final class HdrFormatPolicy {
      * on PyroWave: updating the host would give it HLG.
      */
     public static boolean pyroWaveHlgNeedsHostUpdate(int hostFormats, int[] displayTypes) {
-        return NightjarPolicyJni.hdrFormatPyroWaveHlgNeedsHostUpdate(
-                hostFormats, HdrPolicy.displayTypesMask(displayTypes));
+        return (hostFormats & PYROWAVE_HLG) == 0 && !HdrPolicy.hasHdr10(displayTypes) &&
+                hlgInstead(hostFormats, displayTypes);
     }
 
     /** The screen can show an HLG stream from this host, which then stands in for HDR10. */
     public static boolean hlgInstead(int hostFormats, int[] displayTypes) {
-        return NightjarPolicyJni.hdrFormatHlgInstead(hostFormats, HdrPolicy.displayTypesMask(displayTypes));
+        return (hostFormats & HLG) != 0 && has(displayTypes, Display.HdrCapabilities.HDR_TYPE_HLG);
     }
 
     /** The format goes through a video/dolby-vision decoder. */
     public static boolean dolbyVision(int format) {
-        return NightjarPolicyJni.hdrFormatDolbyVision(format);
+        return (format & DOLBY_VISION) != 0;
     }
 
     /**
@@ -245,7 +255,8 @@ public final class HdrFormatPolicy {
      * profile 8 (8.1 and 8.4) is HEVC Main10 with RPUs, profile 10 (10.1) AV1 Main10.
      */
     public static int carriers(int format) {
-        return NightjarPolicyJni.hdrFormatCarriers(format);
+        if ((format & DOLBY_VISION_AV1) != 0) return MoonBridge.VIDEO_FORMAT_AV1_MAIN10;
+        return (format & DOLBY_VISION_HEVC) != 0 ? MoonBridge.VIDEO_FORMAT_H265_MAIN10 : 0;
     }
 
     /**
@@ -257,18 +268,28 @@ public final class HdrFormatPolicy {
      * user chose stays.
      */
     public static int videoFormats(int format, int videoFormats, boolean automaticCodec) {
-        return NightjarPolicyJni.hdrFormatVideoFormats(format, videoFormats, automaticCodec);
+        int carriers = carriers(format);
+        if (!automaticCodec || carriers == 0 || (videoFormats & carriers) == 0) {
+            return videoFormats;
+        }
+        for (int codec : new int[] {MoonBridge.VIDEO_FORMAT_MASK_AV1, MoonBridge.VIDEO_FORMAT_MASK_H265}) {
+            if ((videoFormats & codec & carriers) == 0) {
+                videoFormats &= ~codec;
+            }
+        }
+        return videoFormats;
     }
 
     /** "AV1", "HEVC" or "AV1 and HEVC" for the codecs that have formats in {@code formats}, for logs. */
     public static String codecNames(int formats) {
-        return NightjarPolicyJni.hdrFormatText(NightjarPolicyJni.TEXT_OP_CODEC_NAMES, formats, false, false);
+        boolean av1 = (formats & MoonBridge.VIDEO_FORMAT_MASK_AV1) != 0;
+        boolean hevc = (formats & MoonBridge.VIDEO_FORMAT_MASK_H265) != 0;
+        return av1 && hevc ? "AV1 and HEVC" : av1 ? "AV1" : hevc ? "HEVC" : "nothing";
     }
 
     /** The MediaFormat colour transfer of an HDR stream in this format: HLG for HLG and 8.4, else PQ. */
     public static int transfer(int format) {
-        return NightjarPolicyJni.hdrFormatTransferIsHlg(format) ?
-                MediaFormat.COLOR_TRANSFER_HLG : MediaFormat.COLOR_TRANSFER_ST2084;
+        return (format & (HLG | DV_84)) != 0 ? MediaFormat.COLOR_TRANSFER_HLG : MediaFormat.COLOR_TRANSFER_ST2084;
     }
 
     /**
@@ -282,18 +303,27 @@ public final class HdrFormatPolicy {
 
     /** As above; hdr10Plus: the stream's HDR10+ metadata reaches the screen through the Vulkan renderer. */
     public static String overlayWord(int format, boolean dolbyVisionDecoding, boolean hdr10Plus) {
-        return NightjarPolicyJni.hdrFormatText(
-                NightjarPolicyJni.TEXT_OP_OVERLAY_WORD, format, dolbyVisionDecoding, hdr10Plus);
+        if (hdr10Plus && !dolbyVision(format) && transfer(format) == MediaFormat.COLOR_TRANSFER_ST2084) return "HDR10+";
+        if (dolbyVision(format)) {
+            return dolbyVisionDecoding ? name(format) : baseLayerName(format) + " (Dolby Vision decoder failed)";
+        }
+        return format == HLG ? "HLG" : "HDR";
     }
 
     /** What a decoder without Dolby Vision shows of the format: HLG for HLG and 8.4, else HDR10. */
     public static String baseLayerName(int format) {
-        return NightjarPolicyJni.hdrFormatText(NightjarPolicyJni.TEXT_OP_BASE_LAYER_NAME, format, false, false);
+        return transfer(format) == MediaFormat.COLOR_TRANSFER_HLG ? "HLG" : "HDR10";
     }
 
     /** A log name for the format, "HDR10" for stock. */
     public static String name(int format) {
-        return NightjarPolicyJni.hdrFormatText(NightjarPolicyJni.TEXT_OP_NAME, format, false, false);
+        switch (format) {
+            case HLG: return "HLG";
+            case DV_81: return "Dolby Vision 8.1";
+            case DV_84: return "Dolby Vision 8.4";
+            case DV_101: return "Dolby Vision 10.1";
+            default: return "HDR10";
+        }
     }
 
     static boolean has(int[] types, int type) {

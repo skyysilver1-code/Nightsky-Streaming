@@ -79,8 +79,9 @@ public class SimpleProfilePreference extends MaterialListPreference {
     /** The choice the current settings are, so the row shows the profile they equal; the stored one while Custom. */
     private String shownChoice() {
         if (noPreferences()) return readStored();
-        String choice = SimpleProfile.rowChoice(getContext(), getKey());
-        return choice != null ? choice : readStored();
+        String[] chosen = SimpleProfile.chosen(getContext());
+        int index = SimpleProfile.SMOOTHNESS.equals(getKey()) ? 0 : SimpleProfile.PICTURE.equals(getKey()) ? 1 : 2;
+        return chosen != null ? chosen[index] : readStored();
     }
 
     private String readStored() {

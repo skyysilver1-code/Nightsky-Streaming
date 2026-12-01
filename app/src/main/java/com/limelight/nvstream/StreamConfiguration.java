@@ -37,7 +37,6 @@ public class StreamConfiguration {
     private HostDisplayChoice hostDisplay;
     // The video FEC to ask a PC that lets the client choose; null sends nothing.
     private FecChoice fecChoice;
-    private boolean hdrStaticOnly;
     private boolean rateChange;
     private HdrBrightness displayLuminance;
     private int bitrate;
@@ -48,10 +47,9 @@ public class StreamConfiguration {
     // This client's cap on the bitrate (the mobile data limit), 0 for none; PyroWave's start stays under it.
     private int bitrateLimitKbps;
     private boolean sops;
+    private boolean enableAdaptiveResolution;
     private boolean playLocalAudio;
     private int maxPacketSize;
-    private int resumePacketSize;
-    private long resumePacketNetwork;
     private int remote;
     private MoonBridge.AudioConfiguration audioConfiguration;
     private int supportedVideoFormats;
@@ -65,7 +63,6 @@ public class StreamConfiguration {
     // PyroWave is the chosen codec, whose 4:4:4 is its own.
     private boolean pyroWaveChosen;
     private int attachedGamepadMask;
-    private int playStationGamepadMask;
     private int colorRange;
     private int colorSpace;
     private boolean persistGamepadsAfterDisconnect;
@@ -85,17 +82,6 @@ public class StreamConfiguration {
         /** Recovery must never launch, replace or terminate an application. */
         public StreamConfiguration.Builder setResumeOnly(boolean resumeOnly) {
             config.resumeOnly = resumeOnly;
-            return this;
-        }
-
-        /**
-         * The packet size the session negotiated and the network it did so on (Network.getNetworkHandle). A
-         * resume-only start on that network keeps it (0 asks for normal packets); on another network, or with
-         * a negative size (the default), it probes jumbo as a launch does.
-         */
-        public StreamConfiguration.Builder setResumePacketSize(int resumePacketSize, long network) {
-            config.resumePacketSize = resumePacketSize;
-            config.resumePacketNetwork = network;
             return this;
         }
 
@@ -166,12 +152,6 @@ public class StreamConfiguration {
             return this;
         }
 
-        /** "HDR10 only": asks a PC that can for a stream without HDR10+ and HDR Vivid. */
-        public StreamConfiguration.Builder setHdrStaticOnly(boolean staticOnly) {
-            config.hdrStaticOnly = staticOnly;
-            return this;
-        }
-
         public StreamConfiguration.Builder setFecChoice(FecChoice choice) {
             config.fecChoice = choice;
             return this;
@@ -194,6 +174,11 @@ public class StreamConfiguration {
             return this;
         }
         
+        public StreamConfiguration.Builder enableAdaptiveResolution(boolean enable) {
+            config.enableAdaptiveResolution = enable;
+            return this;
+        }
+        
         public StreamConfiguration.Builder enableLocalAudioPlayback(boolean enable) {
             config.playLocalAudio = enable;
             return this;
@@ -209,9 +194,13 @@ public class StreamConfiguration {
             return this;
         }
 
-        // The PlayStation controllers' slots (psmap); the launch masks them by the gamepad mask.
-        public StreamConfiguration.Builder setPlayStationGamepadMask(int playStationGamepadMask) {
-            config.playStationGamepadMask = playStationGamepadMask;
+        public StreamConfiguration.Builder setAttachedGamepadMaskByCount(int gamepadCount) {
+            config.attachedGamepadMask = 0;
+            for (int i = 0; i < 4; i++) {
+                if (gamepadCount > i) {
+                    config.attachedGamepadMask |= 1 << i;
+                }
+            }
             return this;
         }
 
@@ -309,9 +298,9 @@ public class StreamConfiguration {
         this.launchRefreshRate = 60;
         this.bitrate = 10000;
         this.maxPacketSize = 1024;
-        this.resumePacketSize = -1;
         this.remote = STREAM_CFG_AUTO;
         this.sops = true;
+        this.enableAdaptiveResolution = false;
         this.audioConfiguration = new MoonBridge.AudioConfiguration(2, 0x3);
         this.supportedVideoFormats = MoonBridge.VIDEO_FORMAT_H264;
         this.attachedGamepadMask = 0;
@@ -353,10 +342,6 @@ public class StreamConfiguration {
         return bitrateLimitKbps;
     }
 
-    public boolean getHdrStaticOnly() {
-        return hdrStaticOnly;
-    }
-
     public FecChoice getFecChoice() {
         return fecChoice;
     }
@@ -377,14 +362,6 @@ public class StreamConfiguration {
         return app;
     }
 
-    public int getResumePacketSize() {
-        return resumePacketSize;
-    }
-
-    public long getResumePacketNetwork() {
-        return resumePacketNetwork;
-    }
-
     public boolean isNeverReplace() {
         return neverReplace;
     }
@@ -403,6 +380,10 @@ public class StreamConfiguration {
     
     public boolean getSops() {
         return sops;
+    }
+    
+    public boolean getAdaptiveResolutionEnabled() {
+        return enableAdaptiveResolution;
     }
     
     public boolean getPlayLocalAudio() {
@@ -451,10 +432,6 @@ public class StreamConfiguration {
 
     public int getAttachedGamepadMask() {
         return attachedGamepadMask;
-    }
-
-    public int getPlayStationGamepadMask() {
-        return playStationGamepadMask;
     }
 
     public boolean getPersistGamepadsAfterDisconnect() {

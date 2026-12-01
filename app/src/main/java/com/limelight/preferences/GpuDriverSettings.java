@@ -25,7 +25,6 @@ import com.google.android.material.radiobutton.MaterialRadioButton;
 import com.limelight.R;
 import com.limelight.binding.video.GpuDriverStore;
 import com.limelight.binding.video.PyroWaveDecoderRenderer;
-import com.limelight.binding.video.VulkanRendererBridge;
 import com.limelight.utils.UiHelper;
 
 import java.io.IOException;
@@ -50,7 +49,6 @@ public class GpuDriverSettings extends NightjarActivity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        VulkanRendererBridge.setAppContext(this);
         UiHelper.setLocale(this);
         setContentView(R.layout.activity_gpu_driver_settings);
         MaterialToolbar toolbar = TopAppBar.configure(this, R.id.gpu_driver_toolbar, getString(R.string.gpu_driver_title), 0);
@@ -219,14 +217,13 @@ public class GpuDriverSettings extends NightjarActivity {
         final MutableLiveData<Boolean> busy = new MutableLiveData<>(false);
         final MutableLiveData<String> message = new MutableLiveData<>();
         private final ExecutorService executor = Executors.newSingleThreadExecutor();
-        private final java.util.concurrent.atomic.AtomicInteger pending = new java.util.concurrent.atomic.AtomicInteger();
 
         public DriverWork(Application application) {
             super(application);
         }
 
         void run(Callable<String> operation) {
-            pending.incrementAndGet();
+            if (Boolean.TRUE.equals(busy.getValue())) return;
             busy.setValue(true);
             executor.execute(() -> {
                 try {
@@ -234,9 +231,7 @@ public class GpuDriverSettings extends NightjarActivity {
                 } catch (Exception e) {
                     message.postValue(getApplication().getString(R.string.gpu_driver_error, e.getMessage()));
                 } finally {
-                    if (pending.decrementAndGet() == 0) {
-                        busy.postValue(false);
-                    }
+                    busy.postValue(false);
                 }
             });
         }

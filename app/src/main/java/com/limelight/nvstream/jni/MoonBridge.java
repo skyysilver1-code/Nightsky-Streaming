@@ -1,9 +1,8 @@
 package com.limelight.nvstream.jni;
 
 import com.limelight.LimeLog;
-import com.limelight.binding.audio.AndroidAudioRenderer;
-import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.PackedFallback;
+import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nvstream.NvConnectionListener;
 import com.limelight.nvstream.RateChangeResult;
 import com.limelight.nvstream.av.audio.AudioRenderer;
@@ -13,8 +12,131 @@ import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import java.nio.ByteBuffer;
 import java.util.function.BooleanSupplier;
 
-public class MoonBridge extends MoonBridgeForwarders {
+public class MoonBridge {
     /* See documentation in Limelight.h for information about these functions and constants */
+
+    public static final AudioConfiguration AUDIO_CONFIGURATION_STEREO = new AudioConfiguration(2, 0x3);
+    public static final AudioConfiguration AUDIO_CONFIGURATION_51_SURROUND = new AudioConfiguration(6, 0x3F);
+    public static final AudioConfiguration AUDIO_CONFIGURATION_71_SURROUND = new AudioConfiguration(8, 0x63F);
+    // Moonlight V+'s 7.1.4 (AUDIO_CONFIGURATION_714_SURROUND), which Foundation Sunshine and Rubylight hosts stream.
+    public static final AudioConfiguration AUDIO_CONFIGURATION_714_SURROUND = new AudioConfiguration(12, 0xF63F);
+
+    public static final int VIDEO_FORMAT_H264 = 0x0001;
+    public static final int VIDEO_FORMAT_H264_HIGH8_444 = 0x0004;
+    public static final int VIDEO_FORMAT_H265 = 0x0100;
+    public static final int VIDEO_FORMAT_H265_MAIN10 = 0x0200;
+    public static final int VIDEO_FORMAT_H265_REXT8_444 = 0x0400;
+    public static final int VIDEO_FORMAT_H265_REXT10_444 = 0x0800;
+    public static final int VIDEO_FORMAT_AV1_MAIN8 = 0x1000;
+    public static final int VIDEO_FORMAT_AV1_MAIN10 = 0x2000;
+    public static final int VIDEO_FORMAT_AV1_HIGH8_444 = 0x4000;
+    public static final int VIDEO_FORMAT_AV1_HIGH10_444 = 0x8000;
+    public static final int VIDEO_FORMAT_PYROWAVE = 0x010000;
+    public static final int VIDEO_FORMAT_PYROWAVE_444 = 0x020000;
+    public static final int VIDEO_FORMAT_PYROWAVE_MAIN10 = 0x040000;
+    public static final int VIDEO_FORMAT_PYROWAVE_MAIN10_444 = 0x080000;
+
+    public static final int VIDEO_FORMAT_MASK_H264 = 0x000F;
+    public static final int VIDEO_FORMAT_MASK_H265 = 0x0F00;
+    public static final int VIDEO_FORMAT_MASK_AV1 = 0xF000;
+    public static final int VIDEO_FORMAT_MASK_PYROWAVE = 0x0F0000;
+    public static final int VIDEO_FORMAT_MASK_10BIT = 0x0CAA00;
+    public static final int VIDEO_FORMAT_MASK_YUV444 = 0x0ACC04;
+
+    public static final int BUFFER_TYPE_PICDATA = 0;
+    public static final int BUFFER_TYPE_SPS = 1;
+    public static final int BUFFER_TYPE_PPS = 2;
+    public static final int BUFFER_TYPE_VPS = 3;
+
+    public static final int FRAME_TYPE_PFRAME = 0;
+    public static final int FRAME_TYPE_IDR = 1;
+
+    public static final int COLORSPACE_REC_601 = 0;
+    public static final int COLORSPACE_REC_709 = 1;
+    public static final int COLORSPACE_REC_2020 = 2;
+
+    public static final int COLOR_RANGE_LIMITED = 0;
+    public static final int COLOR_RANGE_FULL = 1;
+
+    public static final int CAPABILITY_DIRECT_SUBMIT = 1;
+    public static final int CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC = 2;
+    public static final int CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC = 4;
+    public static final int CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1 = 0x40;
+
+    public static final int DR_OK = 0;
+    public static final int DR_NEED_IDR = -1;
+
+    public static final int CONN_STATUS_OKAY = 0;
+    public static final int CONN_STATUS_POOR = 1;
+
+    public static final int ML_ERROR_GRACEFUL_TERMINATION = 0;
+    public static final int ML_ERROR_NO_VIDEO_TRAFFIC = -100;
+    public static final int ML_ERROR_NO_VIDEO_FRAME = -101;
+    public static final int ML_ERROR_UNEXPECTED_EARLY_TERMINATION = -102;
+    public static final int ML_ERROR_PROTECTED_CONTENT = -103;
+    public static final int ML_ERROR_FRAME_CONVERSION = -104;
+    // This device's own code, never sent by a PC: the optional Vulkan renderer failed mid-stream
+    public static final int CLIENT_ERROR_VULKAN_RENDERER = -105;
+    // The engine's start code (nightjar-core error::PACKED_444_REFUSED), never sent by a PC:
+    // experimental full chroma cannot be streamed with this PC (no packed mode both sides offer,
+    // or the PC refused it), so the stream may reconnect without it
+    public static final int CLIENT_ERROR_PACKED_444_REFUSED = -106;
+    // This device's own code, never sent by a PC: the video decoder failed and recovering it did not help
+    public static final int CLIENT_ERROR_DECODER = -107;
+    // This device's own code, never sent by a PC: the PC said goodbye and closed its server: it shuts down or its host stopped (HostLossWatch)
+    public static final int CLIENT_ERROR_HOST_GONE = -108;
+    // This device's own code, never sent by a PC: the streaming engine cannot start this stream (a PC older than
+    // GFE 3.22, a PC that reports no codec, or libnightjar_core.so did not load); StreamEngine says which
+    public static final int CLIENT_ERROR_ENGINE_UNAVAILABLE = -109;
+
+    public static final int ML_PORT_INDEX_TCP_47984 = 0;
+    public static final int ML_PORT_INDEX_TCP_47989 = 1;
+    public static final int ML_PORT_INDEX_TCP_48010 = 2;
+    public static final int ML_PORT_INDEX_UDP_47998 = 8;
+    public static final int ML_PORT_INDEX_UDP_47999 = 9;
+    public static final int ML_PORT_INDEX_UDP_48000 = 10;
+    public static final int ML_PORT_INDEX_UDP_48010 = 11;
+
+    public static final int ML_PORT_FLAG_ALL = 0xFFFFFFFF;
+    public static final int ML_PORT_FLAG_TCP_47984 = 0x0001;
+    public static final int ML_PORT_FLAG_TCP_47989 = 0x0002;
+    public static final int ML_PORT_FLAG_TCP_48010 = 0x0004;
+    public static final int ML_PORT_FLAG_UDP_47998 = 0x0100;
+    public static final int ML_PORT_FLAG_UDP_47999 = 0x0200;
+    public static final int ML_PORT_FLAG_UDP_48000 = 0x0400;
+    public static final int ML_PORT_FLAG_UDP_48010 = 0x0800;
+
+    public static final int ML_TEST_RESULT_INCONCLUSIVE = 0xFFFFFFFF;
+
+    public static final byte SS_KBE_FLAG_NON_NORMALIZED = 0x01;
+
+    public static final int LI_ERR_UNSUPPORTED = -5501;
+
+    public static final byte LI_TOUCH_EVENT_HOVER       = 0x00;
+    public static final byte LI_TOUCH_EVENT_DOWN        = 0x01;
+    public static final byte LI_TOUCH_EVENT_UP          = 0x02;
+    public static final byte LI_TOUCH_EVENT_MOVE        = 0x03;
+    public static final byte LI_TOUCH_EVENT_CANCEL      = 0x04;
+    public static final byte LI_TOUCH_EVENT_BUTTON_ONLY = 0x05;
+    public static final byte LI_TOUCH_EVENT_HOVER_LEAVE = 0x06;
+    public static final byte LI_TOUCH_EVENT_CANCEL_ALL  = 0x07;
+
+    public static final byte LI_TOOL_TYPE_UNKNOWN = 0x00;
+    public static final byte LI_TOOL_TYPE_PEN = 0x01;
+    public static final byte LI_TOOL_TYPE_ERASER = 0x02;
+
+    public static final byte LI_PEN_BUTTON_PRIMARY = 0x01;
+    public static final byte LI_PEN_BUTTON_SECONDARY = 0x02;
+    public static final byte LI_PEN_BUTTON_TERTIARY = 0x04;
+
+    public static final byte LI_TILT_UNKNOWN = (byte)0xFF;
+    public static final short LI_ROT_UNKNOWN = (short)0xFFFF;
+
+    public static final byte LI_CTYPE_UNKNOWN  = 0x00;
+    public static final byte LI_CTYPE_XBOX     = 0x01;
+    public static final byte LI_CTYPE_PS       = 0x02;
+    public static final byte LI_CTYPE_NINTENDO = 0x03;
+    public static final byte LI_CTYPE_STEAM    = 0x04;
 
     public static final short LI_CCAP_ANALOG_TRIGGERS = 0x01;
     public static final short LI_CCAP_RUMBLE          = 0x02;
@@ -27,14 +149,22 @@ public class MoonBridge extends MoonBridgeForwarders {
     public static final short LI_CCAP_DUAL_TOUCHPAD   = 0x100;
     public static final short LI_CCAP_HAPTICS_PCM     = (short)0x8000;
 
-    private static volatile AudioRenderer audioRenderer;
+    public static final byte LI_MOTION_TYPE_ACCEL = 0x01;
+    public static final byte LI_MOTION_TYPE_GYRO  = 0x02;
+
+    public static final byte LI_BATTERY_STATE_UNKNOWN      = 0x00;
+    public static final byte LI_BATTERY_STATE_NOT_PRESENT  = 0x01;
+    public static final byte LI_BATTERY_STATE_DISCHARGING  = 0x02;
+    public static final byte LI_BATTERY_STATE_CHARGING     = 0x03;
+    public static final byte LI_BATTERY_STATE_NOT_CHARGING = 0x04; // Connected to power but not charging
+    public static final byte LI_BATTERY_STATE_FULL         = 0x05;
+
+    public static final byte LI_BATTERY_PERCENTAGE_UNKNOWN = (byte)0xFF;
+
+    private static AudioRenderer audioRenderer;
     private static volatile VideoDecoderRenderer videoRenderer;
-    private static volatile NvConnectionListener connectionListener;
-    private static volatile BooleanSupplier connectionCancelled;
-    // Whether the listener was told that this start failed or that its connection ended.
-    private static volatile boolean startFailureReported;
-    private static volatile boolean packed444Requested;
-    private static volatile int networkGracePeriodMs;
+    private static NvConnectionListener connectionListener;
+    private static BooleanSupplier connectionCancelled;
 
     static {
         // The slim native library: AAudio output, USB audio for the DualSense and the controller tables.
@@ -44,15 +174,69 @@ public class MoonBridge extends MoonBridgeForwarders {
         // RustBridge.load() waits the other way round. The forwarders load it on first use.
     }
 
+    public static int CAPABILITY_SLICES_PER_FRAME(byte slices) {
+        return slices << 24;
+    }
+
+    public static class AudioConfiguration {
+        public final int channelCount;
+        public final int channelMask;
+
+        public AudioConfiguration(int channelCount, int channelMask) {
+            this.channelCount = channelCount;
+            this.channelMask = channelMask;
+        }
+
+        // Creates an AudioConfiguration from the integer value returned by moonlight-common-c
+        // See CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION() and CHANNEL_MASK_FROM_AUDIO_CONFIGURATION()
+        // in Limelight.h
+        private AudioConfiguration(int audioConfiguration) {
+            // Check the magic byte before decoding to make sure we got something that's actually
+            // a MAKE_AUDIO_CONFIGURATION()-based value and not something else like an older version
+            // hardcoded AUDIO_CONFIGURATION value from an earlier version of moonlight-common-c.
+            if ((audioConfiguration & 0xFF) != 0xCA) {
+                throw new IllegalArgumentException("Audio configuration has invalid magic byte!");
+            }
+
+            this.channelCount = (audioConfiguration >> 8) & 0xFF;
+            this.channelMask = (audioConfiguration >> 16) & 0xFFFF;
+        }
+
+        // See SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION() in Limelight.h
+        public int getSurroundAudioInfo() {
+            return channelMask << 16 | channelCount;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (obj instanceof AudioConfiguration) {
+                AudioConfiguration that = (AudioConfiguration)obj;
+                return this.toInt() == that.toInt();
+            }
+
+            return false;
+        }
+
+        @Override
+        public int hashCode() {
+            return toInt();
+        }
+
+        // Returns the integer value expected by moonlight-common-c
+        // See MAKE_AUDIO_CONFIGURATION() in Limelight.h
+        public int toInt() {
+            return ((channelMask) << 16) | (channelCount << 8) | 0xCA;
+        }
+    }
+
     public static int bridgeDrSetup(int videoFormat, int width, int height, int redrawRate) {
-        VideoDecoderRenderer renderer = videoRenderer;
-        if (renderer != null) {
+        if (videoRenderer != null) {
             // This stream's DESCRIBE has the PC's packed modes now: they name why 10-bit was not picked.
             int packedModes = getHostPacked444Modes();
-            if (packedModes > 0) renderer.setHostPacked444Modes(packedModes);
+            if (packedModes > 0) videoRenderer.setHostPacked444Modes(packedModes);
             // And the ANNOUNCE is out: the renderer decodes the HDR format it actually asked for.
-            renderer.setAnnouncedHdrFormat(getAnnouncedHdrFormat());
-            return renderer.setup(videoFormat, width, height, redrawRate);
+            videoRenderer.setAnnouncedHdrFormat(getAnnouncedHdrFormat());
+            return videoRenderer.setup(videoFormat, width, height, redrawRate);
         }
         else {
             return -1;
@@ -60,46 +244,41 @@ public class MoonBridge extends MoonBridgeForwarders {
     }
 
     public static int bridgeDrSetupPacking(int version, int width, int height, int colorSpace, int colorRange) {
-        VideoDecoderRenderer renderer = videoRenderer;
-        return renderer == null ? -1 : renderer.setChromaPacking(version, width, height, colorSpace, colorRange);
+        return videoRenderer == null ? -1 : videoRenderer.setChromaPacking(version, width, height, colorSpace, colorRange);
     }
 
     public static void bridgeClDisplayMessage(String message) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.displayMessage(message);
+        if (connectionListener != null) connectionListener.displayMessage(message);
     }
 
     public static void bridgeDrStart() {
-        VideoDecoderRenderer renderer = videoRenderer;
-        if (renderer != null) renderer.start();
+        if (videoRenderer != null) {
+            videoRenderer.start();
+        }
     }
 
     public static void bridgeDrStop() {
-        VideoDecoderRenderer renderer = videoRenderer;
-        if (renderer != null) renderer.stop();
+        if (videoRenderer != null) {
+            videoRenderer.stop();
+        }
     }
 
     public static void bridgeDrCleanup() {
-        VideoDecoderRenderer renderer = videoRenderer;
-        if (renderer != null) renderer.cleanup();
+        if (videoRenderer != null) {
+            videoRenderer.cleanup();
+        }
     }
 
     public static void bridgeDrSubmitChunks(byte[] data, int length, boolean first) {
-        VideoDecoderRenderer renderer = videoRenderer;
-        if (renderer != null) renderer.submitChunks(data, length, first);
+        if (videoRenderer != null) {
+            videoRenderer.submitChunks(data, length, first);
+        }
     }
 
     // The engine's chunk batch in place; see VideoDecoderRenderer.submitChunksDirect.
     public static void bridgeDrSubmitChunksDirect(ByteBuffer data, int length, boolean first) {
-        VideoDecoderRenderer renderer = videoRenderer;
-        if (renderer != null) renderer.submitChunksDirect(data, length, first);
-    }
-
-    // Raw native pointer fast path for PyroWave chunks (avoids NewDirectByteBuffer upcalls).
-    public static void drSubmitChunksRaw(long dataPtr, int length, boolean first) {
-        VideoDecoderRenderer renderer = videoRenderer;
-        if (renderer instanceof MediaCodecDecoderRenderer) {
-            ((MediaCodecDecoderRenderer) renderer).submitChunksRaw(dataPtr, length, first);
+        if (videoRenderer != null) {
+            videoRenderer.submitChunksDirect(data, length, first);
         }
     }
 
@@ -107,10 +286,14 @@ public class MoonBridge extends MoonBridgeForwarders {
                                                int frameNumber, int frameType, char frameHostProcessingLatency,
                                                long receiveTimeUs, long enqueueTimeUs, long receiveTimeNs,
                                                long presentationTimeUs) {
-        VideoDecoderRenderer renderer = videoRenderer;
-        return renderer == null ? DR_OK : renderer.submitDecodeUnit(decodeUnitData, decodeUnitLength,
-                decodeUnitType, frameNumber, frameType, frameHostProcessingLatency, receiveTimeUs, enqueueTimeUs,
-                receiveTimeNs, presentationTimeUs);
+        if (videoRenderer != null) {
+            return videoRenderer.submitDecodeUnit(decodeUnitData, decodeUnitLength,
+                    decodeUnitType, frameNumber, frameType, frameHostProcessingLatency, receiveTimeUs, enqueueTimeUs, receiveTimeNs,
+                    presentationTimeUs);
+        }
+        else {
+            return DR_OK;
+        }
     }
 
     // The engine's picture data in place; see VideoDecoderRenderer.submitDirectDecodeUnit.
@@ -118,94 +301,83 @@ public class MoonBridge extends MoonBridgeForwarders {
                                                      int frameNumber, int frameType, char frameHostProcessingLatency,
                                                      long receiveTimeUs, long enqueueTimeUs, long receiveTimeNs,
                                                      long presentationTimeUs) {
-        VideoDecoderRenderer renderer = videoRenderer;
-        return renderer == null ? DR_OK : renderer.submitDirectDecodeUnit(decodeUnitData, decodeUnitLength,
-                decodeUnitType, frameNumber, frameType, frameHostProcessingLatency, receiveTimeUs, enqueueTimeUs,
-                receiveTimeNs, presentationTimeUs);
-    }
-
-    // Raw native pointer fast path for PyroWave pictures (avoids NewDirectByteBuffer upcalls).
-    public static int drSubmitRawDecodeUnit(long dataPtr, int decodeUnitLength, int decodeUnitType,
-                                            int frameNumber, int frameType, char frameHostProcessingLatency,
-                                            long receiveTimeUs, long enqueueTimeUs, long receiveTimeNs,
-                                            long presentationTimeUs) {
-        VideoDecoderRenderer renderer = videoRenderer;
-        if (renderer instanceof MediaCodecDecoderRenderer) {
-            return ((MediaCodecDecoderRenderer) renderer).submitRawDecodeUnit(dataPtr, decodeUnitLength,
-                    decodeUnitType, frameNumber, frameType, frameHostProcessingLatency, receiveTimeUs, enqueueTimeUs,
-                    receiveTimeNs, presentationTimeUs);
+        if (videoRenderer != null) {
+            return videoRenderer.submitDirectDecodeUnit(decodeUnitData, decodeUnitLength,
+                    decodeUnitType, frameNumber, frameType, frameHostProcessingLatency, receiveTimeUs, enqueueTimeUs, receiveTimeNs,
+                    presentationTimeUs);
         }
-        return DR_OK;
+        else {
+            return DR_OK;
+        }
     }
 
     public static int bridgeArInit(int audioConfiguration, int sampleRate, int samplesPerFrame) {
-        AudioRenderer renderer = audioRenderer;
-        return renderer == null ? -1 : renderer.setup(new AudioConfiguration(audioConfiguration), sampleRate, samplesPerFrame);
+        if (audioRenderer != null) {
+            return audioRenderer.setup(new AudioConfiguration(audioConfiguration), sampleRate, samplesPerFrame);
+        }
+        else {
+            return -1;
+        }
     }
 
     public static void bridgeArStart() {
-        AudioRenderer renderer = audioRenderer;
-        if (renderer != null) renderer.start();
+        if (audioRenderer != null) {
+            audioRenderer.start();
+        }
     }
 
     public static void bridgeArStop() {
-        AudioRenderer renderer = audioRenderer;
-        if (renderer != null) renderer.stop();
+        if (audioRenderer != null) {
+            audioRenderer.stop();
+        }
     }
 
     public static void bridgeArCleanup() {
-        AudioRenderer renderer = audioRenderer;
-        if (renderer != null) renderer.cleanup();
-    }
-
-    // Direct native-memory stereo AAudio fast path (zero short[] copy, zero getPendingAudioDuration JNI).
-    public static int arPlaySampleDirect(long pcmPtr, int length, int pendingMs) {
-        AudioRenderer renderer = audioRenderer;
-        if (renderer instanceof AndroidAudioRenderer) {
-            return ((AndroidAudioRenderer) renderer).playDecodedAudioDirect(pcmPtr, length, pendingMs);
+        if (audioRenderer != null) {
+            audioRenderer.cleanup();
         }
-        return -1;
     }
 
-    // Fallback short[] path with pending audio duration forwarded from Rust (zero getPendingAudioDuration JNI).
-    public static void arPlaySamplePending(short[] pcmData, int length, int pendingMs) {
-        AudioRenderer renderer = audioRenderer;
-        if (renderer instanceof AndroidAudioRenderer) {
-            ((AndroidAudioRenderer) renderer).playDecodedAudio(pcmData, length, pendingMs);
-        } else if (renderer != null) {
-            renderer.playDecodedAudio(pcmData, length);
+    public static void bridgeArPlaySample(short[] pcmData, int length) {
+        if (audioRenderer != null) {
+            audioRenderer.playDecodedAudio(pcmData, length);
         }
     }
 
     public static int bridgeArInitEncoded(int audioConfiguration, int codec) {
-        AudioRenderer renderer = audioRenderer;
-        return renderer == null ? -1 : renderer.setupEncoded(new AudioConfiguration(audioConfiguration), codec);
+        if (audioRenderer != null) {
+            return audioRenderer.setupEncoded(new AudioConfiguration(audioConfiguration), codec);
+        }
+        else {
+            return -1;
+        }
     }
 
     public static void bridgeArPlayEncoded(byte[] frame, int length) {
-        AudioRenderer renderer = audioRenderer;
-        if (renderer != null) renderer.playEncodedAudio(frame, length);
+        if (audioRenderer != null) {
+            audioRenderer.playEncodedAudio(frame, length);
+        }
     }
 
     public static void bridgeClStageStarting(int stage) {
         // LiStartConnection resets its interrupt flag before this first callback.
-        BooleanSupplier cancelled = connectionCancelled;
-        if (cancelled != null && cancelled.getAsBoolean()) {
+        if (connectionCancelled != null && connectionCancelled.getAsBoolean()) {
             interruptConnection();
             return;
         }
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.stageStarting(getStageName(stage));
+        if (connectionListener != null) {
+            connectionListener.stageStarting(getStageName(stage));
         }
     }
 
     public static void bridgeClStageComplete(int stage) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.stageComplete(getStageName(stage));
+        if (connectionListener != null) {
+            connectionListener.stageComplete(getStageName(stage));
         }
     }
+
+    // Whether the listener was told that this start failed or that its connection ended.
+    private static volatile boolean startFailureReported;
 
     /**
      * Whether the listener heard, since {@link #setupBridge}, that the start failed or the
@@ -215,116 +387,104 @@ public class MoonBridge extends MoonBridgeForwarders {
         return startFailureReported;
     }
 
-    public static void markStartFailureReported(NvConnectionListener listener) {
-        if (listener != null && listener == connectionListener) {
-            startFailureReported = true;
-        }
-    }
-
     public static void bridgeClStageFailed(int stage, int errorCode) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
+        if (connectionListener != null) {
             startFailureReported = true;
-            listener.stageFailed(getStageName(stage), getPortFlagsFromStage(stage), errorCode);
+            connectionListener.stageFailed(getStageName(stage), getPortFlagsFromStage(stage), errorCode);
         }
     }
 
     public static void bridgeClConnectionStarted() {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.connectionStarted();
+        if (connectionListener != null) {
+            connectionListener.connectionStarted();
         }
     }
 
     public static void bridgeClConnectionTerminated(int errorCode) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
+        if (connectionListener != null) {
             startFailureReported = true;
-            listener.connectionTerminated(errorCode);
+            connectionListener.connectionTerminated(errorCode);
         }
     }
 
     public static void bridgeClRumble(short controllerNumber, short lowFreqMotor, short highFreqMotor) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.rumble(controllerNumber, lowFreqMotor, highFreqMotor);
+        if (connectionListener != null) {
+            connectionListener.rumble(controllerNumber, lowFreqMotor, highFreqMotor);
         }
     }
 
     public static void bridgeClConnectionStatusUpdate(int connectionStatus) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.connectionStatusUpdate(connectionStatus);
+        if (connectionListener != null) {
+            connectionListener.connectionStatusUpdate(connectionStatus);
         }
     }
 
     public static void bridgeClSetHdrMode(boolean enabled, byte[] hdrMetadata) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.setHdrMode(enabled, hdrMetadata);
+        if (connectionListener != null) {
+            connectionListener.setHdrMode(enabled, hdrMetadata);
         }
     }
 
     public static void bridgeClRumbleTriggers(short controllerNumber, short leftTrigger, short rightTrigger) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.rumbleTriggers(controllerNumber, leftTrigger, rightTrigger);
+        if (connectionListener != null) {
+            connectionListener.rumbleTriggers(controllerNumber, leftTrigger, rightTrigger);
         }
     }
 
     public static void bridgeClSetMotionEventState(short controllerNumber, byte eventType, short sampleRateHz) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.setMotionEventState(controllerNumber, eventType, sampleRateHz);
+        if (connectionListener != null) {
+            connectionListener.setMotionEventState(controllerNumber, eventType, sampleRateHz);
         }
     }
 
     public static void bridgeClSetControllerLED(short controllerNumber, byte r, byte g, byte b) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.setControllerLED(controllerNumber, r, g, b);
+        if (connectionListener != null) {
+            connectionListener.setControllerLED(controllerNumber, r, g, b);
         }
     }
 
     public static void bridgeClSetAdaptiveTriggers(short controllerNumber, byte eventFlags, byte typeLeft,
                                                    byte typeRight, byte[] left, byte[] right) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.setAdaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
+        if (connectionListener != null) {
+            connectionListener.setAdaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
         }
     }
 
     public static void bridgeClControllerHaptics(short controllerNumber, int sequence, byte[] pcm) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.controllerHaptics(controllerNumber, sequence, pcm);
+        if (connectionListener != null) {
+            connectionListener.controllerHaptics(controllerNumber, sequence, pcm);
         }
     }
 
-    // Steam Controller (2026) haptic report (0x5504) and settings write (0x5505) routed to the
-    // physical SteamController2026Driver when a controller advertises LI_CCAP_STEAM_HAPTIC / SETTINGS.
+    // Steam Controller (2026) haptic report (0x5504) and settings write (0x5505). A host sends them only for a controller that advertised LI_CCAP_STEAM_HAPTIC or
+    // LI_CCAP_STEAM_SETTINGS, which Nightjar never does yet.
     public static void bridgeClSteamHaptic(short controllerNumber, byte[] report) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.steamHaptic(controllerNumber, report);
+        if (connectionListener != null) connectionListener.steamHaptic(controllerNumber, report);
     }
 
     public static void bridgeClSteamSettings(short controllerNumber, byte command, byte[] triples) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.steamSettings(controllerNumber, command, triples);
+        if (connectionListener != null) connectionListener.steamSettings(controllerNumber, command, triples);
     }
 
     // Host cursor shape message (0x5541, docs/protocol/cursor-shape.md), on the control stream's
     // receive thread; only between an accepted sendCursorShapeRequest(true) and the next false.
     public static void bridgeClCursorShape(byte[] message) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.cursorShape(message);
+        if (connectionListener != null) connectionListener.cursorShape(message);
     }
 
-    // Host cursor position sync (0x5542), on the control stream's receive thread when the host
-    // announced 0x5542 and sendCursorShapeRequest(true) opted in with a v2 request.
-    public static void bridgeClCursorPosition(boolean visible, int xNorm, int yNorm, int seq) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.cursorPosition(visible, xNorm, yNorm, seq);
+    // USB forwarding (0x553A, docs/control-messages.md): what usbAttach returns instead of a request id.
+    public static final int USB_NO_STREAM = -1;
+    public static final int USB_BUSY = -2;
+    public static final int USB_UNSUPPORTED = -3;
+    public static final int USB_DEVICE_FAILED = -4;
+    public static final int USB_INVALID = -5;
+    public static final int USB_HOST_FAILED = -6;
+
+    private static volatile Runnable usbListener;
+
+    /** Runs on any thread whenever usbList() may have changed; null stops. */
+    public static void setUsbListener(Runnable listener) {
+        usbListener = listener;
     }
 
     public static void bridgeClUsbChanged() {
@@ -332,85 +492,67 @@ public class MoonBridge extends MoonBridgeForwarders {
         if (listener != null) listener.run();
     }
 
-    public static native long openUsbMicrophone(int fd, int endpoint, int interval);
-    public static native int readUsbMicrophone(long handle, byte[] samples);
-
-    public static void bridgeClLinkNotice(int state, int ceilingKbps, int currentKbps) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.linkNotice(state, ceilingKbps, currentKbps);
+    /**
+     * Asks the host to attach the device open on fd (a UsbDeviceConnection's, which the caller
+     * may close afterwards) at its usbfs path: a request id, or USB_*.
+     */
+    public static int usbAttach(int fd, String path, String name, HostEndpoint host) {
+        if (host == null) return USB_HOST_FAILED;
+        if (!RustBridge.isAvailable()) return USB_NO_STREAM;
+        return RustBridge.usbAttach(fd, path, name, host.address, host.httpPort, host.httpsPort,
+                host.serverCertificatePem, host.uniqueId, host.clientCertificateDer,
+                host.clientPrivateKeyPkcs8);
     }
 
+    /** Detaches an attachment of this stream; false when it is not attached. */
+    public static boolean usbDetach(int requestId) {
+        return RustBridge.isAvailable() && RustBridge.usbDetach(requestId);
+    }
+
+    /** This stream's attachments as JSON (src/usb.rs's list_json), "[]" without any. */
+    public static String usbList() {
+        // The USB screen asks with no stream too: without the engine there is nothing attached.
+        if (!RustBridge.isAvailable()) return "[]";
+        String list = RustBridge.usbList();
+        if (list == null) {
+            LimeLog.severe("USB: the attachment list did not reach Java");
+            return "[]";
+        }
+        return list;
+    }
+
+    public static boolean sendControllerAudio(int kind, byte[] payload) {
+        return RustBridge.sendControllerAudio(kind, payload);
+    }
+    public static native long openUsbMicrophone(int fd, int endpoint, int interval);
+    public static native int readUsbMicrophone(long handle, byte[] samples);
+    public static void bridgeClLinkNotice(int state, int ceilingKbps, int currentKbps) {
+        if (connectionListener != null) connectionListener.linkNotice(state, ceilingKbps, currentKbps);
+    }
     public static void bridgeClRateChange(int serial, int bitrateKbps, int fpsMillihz, int bitrateStatus,
                                           int bitrateReason, int fpsStatus, int fpsReason) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.rateChange(new RateChangeResult(serial, bitrateKbps, fpsMillihz, bitrateStatus,
+        if (connectionListener != null) {
+            connectionListener.rateChange(new RateChangeResult(serial, bitrateKbps, fpsMillihz, bitrateStatus,
                     bitrateReason, fpsStatus, fpsReason));
         }
     }
-
-    public static void bridgeClDvrState(int requestId, int state, int reason, int bufferedSecs,
-                                        int capacitySecs, int recordingSecs, long quotaUsedBytes,
-                                        long quotaLimitBytes) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.dvrState(requestId, state, reason, bufferedSecs, capacitySecs, recordingSecs,
-                    quotaUsedBytes, quotaLimitBytes);
-        }
-    }
-
-    public static void bridgeClDvrClip(int requestId, int outcome, int reason, int durationSecs,
-                                       long fileBytes) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.dvrClip(requestId, outcome, reason, durationSecs, fileBytes);
-    }
-
-    public static void bridgeClQuickSuspend(int requestId, int state, int reason, int suspendedCount,
-                                            long suspendedSinceUnixMs) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.quickSuspend(requestId, state, reason, suspendedCount, suspendedSinceUnixMs);
-        }
-    }
-
     public static void bridgeClTextInput(int kind, int inputType, int flags, int element) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.textInput(kind, inputType, flags, element);
+        if (connectionListener != null) connectionListener.textInput(kind, inputType, flags, element);
     }
-
     public static void bridgeClClipboardSync(String text) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.clipboardSync(text);
+        if (connectionListener != null) connectionListener.clipboardSync(text);
     }
-
     public static void bridgeClClipboardSyncRefused(int reason) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.clipboardSyncRefused(reason);
+        if (connectionListener != null) connectionListener.clipboardSyncRefused(reason);
     }
-
-    // The launch curtain changed: CurtainBridge.state() says how.
-    public static void bridgeClLaunchCurtain() {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.launchCurtainChanged();
-    }
-
-    // Couch Party Audio state sync (0x554C, Opcode::StateSync) on the control receive thread.
-    public static void bridgeClPartyAudio(byte[] payload) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.partyAudio(payload);
-    }
-
     public static void bridgeClHostTiming(byte[] payload) {
         VideoDecoderRenderer renderer = videoRenderer;
         HostTimingReport report = HostTimingReport.parse(payload);
         if (renderer != null && report != null) renderer.onHostTiming(report);
     }
-
     public static void bridgeClControllerAudio(int kind, byte[] payload) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) listener.controllerAudio(kind, payload);
+        if (connectionListener != null) connectionListener.controllerAudio(kind, payload);
     }
-
     public static native long openUsbHaptics(int fd, int endpoint, int interval);
     public static native boolean writeUsbHaptics(long handle, byte[] samples);
     public static native void closeUsbHaptics(long handle);
@@ -432,9 +574,229 @@ public class MoonBridge extends MoonBridgeForwarders {
         MoonBridge.connectionCancelled = null;
     }
 
+    // The streaming engine is nightjar-core (RustBridge); every streaming call below goes to it.
+    private static volatile boolean packed444Requested;
+    private static volatile int hdrFormatRequested;
+    private static volatile int networkGracePeriodMs;
+    private static volatile boolean roamingRequested = true;
+    private static volatile boolean roamingMeteredRequested;
+    private static volatile int audioPassthroughRequested;
+    private static volatile int videoFecRequested = -2;
+    private static volatile boolean pyrowaveEarlyRequested;
+    private static volatile boolean codecDirectRequested;
+    private static volatile boolean receiveDecodePriorityRequested;
+    private static volatile boolean receiveCoalescingRequested = true;
+    private static volatile int decodeQueueBound;
+    private static volatile boolean frameWarpWanted;
+    private static volatile boolean frameWarpRequested;
+
+    /**
+     * Call before startConnection(): "Client roaming" and "Continue on mobile
+     * data" for the next stream.
+     */
+    public static void requestRoaming(boolean enabled, boolean metered) {
+        roamingRequested = enabled;
+        roamingMeteredRequested = metered;
+    }
+
+    /**
+     * Call before startConnection(): the passthrough codecs (AudioPassthrough.CODEC_* bits) the
+     * audio route plays, or 0 for Opus.
+     */
+    public static void requestAudioPassthrough(int codecs) {
+        audioPassthroughRequested = codecs;
+    }
+
+    /**
+     * Call before startConnection(): early record push for the next stream
+     * (PyroWaveDecoderRenderer.wantsEarlyRecords).
+     */
+    public static void requestPyroWaveEarly(boolean requested) {
+        pyrowaveEarlyRequested = requested;
+    }
+
+    /**
+     * Call before startConnection(): "Video data straight to the decoder" for the next stream, which
+     * debug.nightjar.codec_direct overrides.
+     */
+    public static void requestCodecDirect(boolean requested) {
+        codecDirectRequested = requested;
+    }
+
+    /**
+     * Call before startConnection(): "Decoder priority for receiving" for the next stream, which
+     * debug.nightjar.decode_priority overrides. Only direct submission uses it.
+     */
+    public static void requestReceiveDecodePriority(boolean requested) {
+        receiveDecodePriorityRequested = requested;
+    }
+
+    /**
+     * Call before startConnection(): "Group incoming video packets" for the next stream (UDP_GRO
+     * on the video socket).
+     */
+    public static void requestReceiveCoalescing(boolean requested) {
+        receiveCoalescingRequested = requested;
+    }
+
+    /**
+     * Call before startConnection(): Frame Warp for the next stream (docs/frame-warp.md). {@code wanted} is the
+     * setting, {@code listed} whether the host's serverinfo lists it.
+     */
+    public static void requestFrameWarp(boolean wanted, boolean listed) {
+        frameWarpWanted = wanted;
+        frameWarpRequested = wanted && listed;
+    }
+
+    /** frameWarpStatus(): no Frame Warp line (the setting is off). */
+    public static final int FRAME_WARP_OFF = 0;
+    /** frameWarpStatus(): the setting is on, the host does not offer it. */
+    public static final int FRAME_WARP_NOT_OFFERED = 1;
+    /** frameWarpStatus(): offered; the host has not learned this game's camera yet. */
+    public static final int FRAME_WARP_LEARNING = 2;
+    /** frameWarpStatus(): locked to the mouse; the gain is picture pixels per mouse count. */
+    public static final int FRAME_WARP_MOUSE = 3;
+    /** frameWarpStatus(): locked to the right stick; the gain is picture pixels per second of full stick. */
+    public static final int FRAME_WARP_STICK = 4;
+    /** frameWarpStatus(): asked for, but this stream draws without it (a renderer declined). */
+    public static final int FRAME_WARP_OFF_FOR_STREAM = 5;
+    /** frameWarpForPts() and the native table: draw the picture as it is. */
+    public static final int FRAME_WARP_INACTIVE = -2;
+    /** frameWarpForPts(): shift the whole picture, there is no HUD mask. */
+    public static final int FRAME_WARP_NO_MASK = -1;
+    /** frameWarpMask(): the mask the caller holds is current. */
+    public static final int FRAME_WARP_MASK_UNCHANGED = -1;
+    /** frameWarpMask(): there is no mask any more. */
+    public static final int FRAME_WARP_MASK_CLEARED = -2;
+    /** frameWarpMask(): the cells array is too small; size holds what it needs. */
+    public static final int FRAME_WARP_MASK_TOO_SMALL = -3;
+
+    /**
+     * Whether the running stream draws with Frame Warp: asked for, the host announced it, and no
+     * renderer declined it. Known from the end of the RTSP handshake, so while the renderers start.
+     */
+    public static boolean isFrameWarpStream() {
+        return frameWarpRequested && RustBridge.frameWarpOffered();
+    }
+
+    /** The address of the table the native renderers take (jni/frame_warp_api.h), 0 without Frame Warp. */
+    public static long frameWarpApi() {
+        return isFrameWarpStream() ? RustBridge.frameWarpApi() : 0;
+    }
+
+    /** The decoder queued frame {@code frame} with presentation time {@code ptsUs}; call only on a Frame Warp stream. */
+    public static void frameWarpNoteFrame(long ptsUs, int frame) {
+        RustBridge.frameWarpNoteFrame(ptsUs, frame);
+    }
+
+    /** The floats frameWarpForPts() and frameWarpPeekForPts() write, as the native table's warp() and peek(). */
+    public static final int FRAME_WARP_FLOATS = 8;
+
+    /**
+     * The shift for the picture queued with {@code ptsUs}, drawn now: {@code out} (FRAME_WARP_FLOATS floats) gets
+     * the shift of the picture's centre as fractions of the picture (x, y) and in picture pixels (x, y), then the lens
+     * terms the rest of the picture is turned through (k.x, k.y, n.x, n.y; 0, 0, 1, 1 for a flat picture, which is
+     * sampled at its position less the shift), all with y down. Returns the HUD mask generation,
+     * FRAME_WARP_NO_MASK, or FRAME_WARP_INACTIVE to draw the picture as it is (also when {@code out} is shorter).
+     */
+    public static int frameWarpForPts(long ptsUs, float[] out) {
+        return RustBridge.frameWarpForPts(ptsUs, out);
+    }
+
+    /**
+     * As {@link #frameWarpForPts}, without counting it in the overlay's statistics: whether the picture on screen
+     * should be drawn again. What a redraw then draws goes through frameWarpForPts().
+     */
+    public static int frameWarpPeekForPts(long ptsUs, float[] out) {
+        return RustBridge.frameWarpPeekForPts(ptsUs, out);
+    }
+
+    /** frameWarpInputState(): set while the tracked right stick is deflected. */
+    public static final long FRAME_WARP_STICK_DEFLECTED = 1L << 32;
+
+    /**
+     * Whether a redraw between pictures can have anything new to show, without asking for a shift: the count of
+     * mouse and controller inputs sent (the low 32 bits; read it before a draw's frameWarpForPts() and compare)
+     * and FRAME_WARP_STICK_DEFLECTED. 0 without a stream.
+     */
+    public static long frameWarpInputState() {
+        return RustBridge.frameWarpInputState();
+    }
+
+    /**
+     * The HUD mask when its generation is not {@code known} (-1 for none): {@code size} gets width and height and
+     * {@code cells}, when it has room, one byte per cell (0 or 255, rows from the top). Returns the generation or a
+     * FRAME_WARP_MASK_* code.
+     */
+    public static int frameWarpMask(int known, int[] size, byte[] cells) {
+        return RustBridge.frameWarpMask(known, size, cells);
+    }
+
+    /** The renderer cannot draw Frame Warp for this stream: the host stops its work for it. */
+    public static void frameWarpDecline() {
+        if (frameWarpRequested) RustBridge.frameWarpDecline();
+    }
+
+    /**
+     * The overlay's Frame Warp line: a FRAME_WARP_* state, and in {@code out} (4 floats) the gain, the game's lag in
+     * ms, the shift and the last second's peak in picture pixels.
+     */
+    public static int frameWarpStatus(float[] out) {
+        if (!frameWarpWanted) return FRAME_WARP_OFF;
+        if (!frameWarpRequested) return FRAME_WARP_NOT_OFFERED;
+        return RustBridge.frameWarpStatus(out);
+    }
+
+    /** Whether the running stream (or the last one) hands PyroWave frames over while they arrive. */
+    public static boolean isPyroWaveEarlyStream() {
+        return pyrowaveEarlyRequested;
+    }
+
+    /** networkChanged: the stream's connection goes on (same address, or no route yet). */
+    public static final int NETWORK_CARRIES_ON = 0;
+    /** networkChanged: a roam started, the stream moves onto the new network. */
+    public static final int NETWORK_ROAMED = 1;
+    /** networkChanged: the route toward the PC left the stream's address; it cannot carry on. */
+    public static final int NETWORK_CANNOT_CONTINUE = 2;
+
+    /**
+     * The default network changed while a stream runs; metered is the new network's
+     * !NET_CAPABILITY_NOT_METERED. Returns what it means for the stream (NETWORK_*).
+     */
+    public static int networkChanged(boolean metered) {
+        return RustBridge.networkChanged(metered);
+    }
+
     public static void requestPacked444(boolean requested) {
         packed444Requested = requested;
     }
+
+    /**
+     * Call before startConnection(): the one HdrFormatPolicy bit the next stream asks a Rubylight
+     * 3.0 host for, 0 for stock HDR10. The ANNOUNCE carries it only when the DESCRIBE offered it.
+     */
+    public static void requestHdrFormat(int format) {
+        hdrFormatRequested = format;
+    }
+
+    /**
+     * Call before startConnection(): the video FEC the next stream asks a Foundation Sunshine host
+     * for in its ANNOUNCE (FecChoice.summaryPercentage(): -2 host, -1 automatic, 0-100 fixed).
+     * Rubylight hosts take the choice at launch; other hosts ignore it.
+     */
+    public static void requestVideoFec(int percentage) {
+        videoFecRequested = Math.max(-2, Math.min(percentage, 100));
+    }
+
+    /** The HDR format this stream's ANNOUNCE asked for, 0 for stock (and before the ANNOUNCE). */
+    public static int getAnnouncedHdrFormat() {
+        // Nothing asked keeps the native libraries out of it (and out of tests without them).
+        if (hdrFormatRequested == 0) return 0;
+        return RustBridge.getAnnouncedHdrFormat();
+    }
+
+    /** The stage a start the engine cannot make is reported as failed in. */
+    public static final String ENGINE_STAGE = "streaming engine check";
 
     /**
      * A start that cannot go on, found before the engine ran a stage. The failure is reported as an
@@ -442,11 +804,10 @@ public class MoonBridge extends MoonBridgeForwarders {
      * start's result stays -1, so what the PC offers is not forgotten for a refusal that is not its own.
      */
     private static int refuseStart(String stage, int errorCode, String message) {
-        NvConnectionListener listener = connectionListener;
-        if (listener != null) {
-            listener.displayMessage(message);
+        bridgeClDisplayMessage(message);
+        if (connectionListener != null) {
             startFailureReported = true;
-            listener.stageFailed(stage, 0, errorCode);
+            connectionListener.stageFailed(stage, 0, errorCode);
         }
         return -1;
     }
@@ -483,9 +844,8 @@ public class MoonBridge extends MoonBridgeForwarders {
         LimeLog.info("Streaming engine: " + StreamEngine.summary());
         int packedModes = 0;
         if (packed444Requested) {
-            VideoDecoderRenderer renderer = videoRenderer;
-            packedModes = renderer == null ? 0 :
-                    renderer.preparePacked444Modes(supportedVideoFormats, width, height, fps);
+            packedModes = videoRenderer == null ? 0 :
+                    videoRenderer.preparePacked444Modes(supportedVideoFormats, width, height, fps);
             if (packedModes == 0) {
                 return refusePacked444("Full chroma requires a hardware decoder for the coded size/rate and verified raw 8/10-bit GL_EXT_YUV_target sampling.");
             }
@@ -506,14 +866,170 @@ public class MoonBridge extends MoonBridgeForwarders {
         networkGracePeriodMs = gracePeriodMs;
     }
 
+    /**
+     * Call before startConnection(): "Frames waiting for the decoder", the complete frames that may wait
+     * for a decoder without direct submission before they are dropped and a key frame is requested. 0 keeps
+     * 15, the bound it had before it was a setting; so does anything above 15.
+     */
+    public static void setDecodeQueueBound(int frames) {
+        decodeQueueBound = frames;
+    }
+
+    public static void stopConnection() {
+        RustBridge.stopConnection();
+    }
+
+    public static void interruptConnection() {
+        RustBridge.interruptConnection();
+    }
+
+    public static void sendMouseMove(short deltaX, short deltaY) {
+        if (!RustBridge.isAvailable()) return;
+        RustBridge.sendMouseMove(deltaX, deltaY);
+    }
+
+    public static void sendMousePosition(short x, short y, short referenceWidth, short referenceHeight) {
+        if (!RustBridge.isAvailable()) return;
+        RustBridge.sendMousePosition(x, y, referenceWidth, referenceHeight);
+    }
+
+    public static void sendMouseMoveAsMousePosition(short deltaX, short deltaY, short referenceWidth, short referenceHeight) {
+        if (!RustBridge.isAvailable()) return;
+        RustBridge.sendMouseMoveAsMousePosition(deltaX, deltaY, referenceWidth, referenceHeight);
+    }
+
+    public static void sendMouseButton(byte buttonEvent, byte mouseButton) {
+        if (!RustBridge.isAvailable()) return;
+        RustBridge.sendMouseButton(buttonEvent, mouseButton);
+    }
+
+    public static void sendMultiControllerInput(short controllerNumber,
+                                    short activeGamepadMask, int buttonFlags,
+                                    byte leftTrigger, byte rightTrigger,
+                                    short leftStickX, short leftStickY,
+                                    short rightStickX, short rightStickY) {
+        if (!RustBridge.isAvailable()) return;
+        RustBridge.sendMultiControllerInput(controllerNumber, activeGamepadMask, buttonFlags, leftTrigger, rightTrigger, leftStickX, leftStickY, rightStickX, rightStickY);
+    }
+
+    public static int sendTouchEvent(byte eventType, int pointerId, float x, float y, float pressure,
+                                            float contactAreaMajor, float contactAreaMinor, short rotation) {
+        if (!RustBridge.isAvailable()) return LI_ERR_UNSUPPORTED;
+        return RustBridge.sendTouchEvent(eventType, pointerId, x, y, pressure, contactAreaMajor, contactAreaMinor, rotation);
+    }
+
+    /** The host takes no touchpad fingers. */
+    public static final int TOUCHPAD_NONE = 0;
+    public static final int TOUCHPAD_INDIVIDUAL = 1;
+    public static final int TOUCHPAD_FRAME = 2;
+
+    /** How this stream takes a physical touchpad's fingers ("Touchpad gestures on the PC"). */
+    public static int touchpadTransport() {
+        if (!RustBridge.isAvailable()) return TOUCHPAD_NONE;
+        return RustBridge.touchpadTransport();
+    }
+
+    /** One motion event of a physical touchpad; 0, or the input error. */
+    public static int touchpadFrame(int device, int[] ids, float[] xs, float[] ys, float[] pressures, int count,
+                                    boolean button, short widthMm, short heightMm) {
+        if (!RustBridge.isAvailable()) return LI_ERR_UNSUPPORTED;
+        return RustBridge.touchpadFrame(device, ids, xs, ys, pressures, count, button, widthMm, heightMm);
+    }
+
+    /** Lifts the touchpad's fingers on the host. */
+    public static int touchpadCancel() {
+        if (!RustBridge.isAvailable()) return LI_ERR_UNSUPPORTED;
+        return RustBridge.touchpadCancel();
+    }
+
+    public static int sendPenEvent(byte eventType, byte toolType, byte penButtons, float x, float y,
+                                          float pressure, float contactAreaMajor, float contactAreaMinor,
+                                          short rotation, byte tilt) {
+        if (!RustBridge.isAvailable()) return LI_ERR_UNSUPPORTED;
+        return RustBridge.sendPenEvent(eventType, toolType, penButtons, x, y, pressure, contactAreaMajor, contactAreaMinor, rotation, tilt);
+    }
+
+    /** Controller identity (0x55000080): the engine drops it for a host without it. */
+    public static int sendControllerIdentityEvent(byte controllerNumber, int vendorId, int productId) {
+        if (!RustBridge.isAvailable()) return LI_ERR_UNSUPPORTED;
+        return RustBridge.sendControllerIdentityEvent(controllerNumber, vendorId, productId);
+    }
+
+    public static int sendControllerArrivalEvent(byte controllerNumber, short activeGamepadMask, byte type, int supportedButtonFlags, short capabilities) {
+        if (!RustBridge.isAvailable()) return LI_ERR_UNSUPPORTED;
+        return RustBridge.sendControllerArrivalEvent(controllerNumber, activeGamepadMask, type, supportedButtonFlags, capabilities);
+    }
+
+    public static int sendControllerTouchEvent(byte controllerNumber, byte eventType, int pointerId, float x, float y, float pressure) {
+        if (!RustBridge.isAvailable()) return LI_ERR_UNSUPPORTED;
+        return RustBridge.sendControllerTouchEvent(controllerNumber, eventType, pointerId, x, y, pressure);
+    }
+
+    public static int sendControllerMotionEvent(byte controllerNumber, byte motionType, float x, float y, float z) {
+        if (!RustBridge.isAvailable()) return LI_ERR_UNSUPPORTED;
+        return RustBridge.sendControllerMotionEvent(controllerNumber, motionType, x, y, z);
+    }
+
+    public static int sendControllerBatteryEvent(byte controllerNumber, byte batteryState, byte batteryPercentage) {
+        if (!RustBridge.isAvailable()) return LI_ERR_UNSUPPORTED;
+        return RustBridge.sendControllerBatteryEvent(controllerNumber, batteryState, batteryPercentage);
+    }
+
+    public static void sendKeyboardInput(short keyMap, byte keyDirection, byte modifier, byte flags) {
+        if (!RustBridge.isAvailable()) return;
+        RustBridge.sendKeyboardInput(keyMap, keyDirection, modifier, flags);
+    }
+
+    public static void sendMouseHighResScroll(short scrollAmount) {
+        if (!RustBridge.isAvailable()) return;
+        RustBridge.sendMouseHighResScroll(scrollAmount);
+    }
+
+    public static void sendMouseHighResHScroll(short scrollAmount) {
+        if (!RustBridge.isAvailable()) return;
+        RustBridge.sendMouseHighResHScroll(scrollAmount);
+    }
+
+    public static void sendUtf8Text(byte[] text) {
+        if (!RustBridge.isAvailable()) return;
+        RustBridge.sendUtf8Text(text);
+    }
     public static boolean sendServerCommand(byte[] payload) {
         return RustBridge.isAvailable() && RustBridge.sendServerCommand(payload);
+    }
+
+    public static String getStageName(int stage) {
+        return PortFlags.stageName(stage);
+    }
+
+    /** This device's WAN IPv4 address from a STUN server, or null (also when the Rust library did not load). */
+    public static String findExternalAddressIP4(String stunHostName, int stunPort) {
+        return RustBridge.isAvailable() ? RustBridge.findExternalAddressIP4(stunHostName, stunPort) : null;
+    }
+
+    public static int getPendingAudioDuration() {
+        return RustBridge.getPendingAudioDuration();
+    }
+
+    /** The engine's session clock in microseconds, which the Vulkan renderer maps receive times with. */
+    public static long sessionNowUs() {
+        return RustBridge.sessionNowUs();
+    }
+
+    /** The engine's Opus concealer for the AAudio callback, a C function pointer for aaudio_output.c. */
+    public static long audioConcealer() {
+        return RustBridge.audioConcealer();
+    }
+
+
+    public static int getPendingVideoFrames() {
+        return RustBridge.getPendingVideoFrames();
     }
 
     // Frames the engine dropped because its decode queue overflowed (the overflowing frame and those
     // dropped until the key frame it asked for), since the stream started: local, not network loss.
     public static long getDecoderDrops() {
-        return RustBridge.isAvailable() ? RustBridge.getDecoderDrops() : 0L;
+        return RustBridge.getDecoderDrops();
     }
 
     /**
@@ -525,6 +1041,10 @@ public class MoonBridge extends MoonBridgeForwarders {
                 : ML_TEST_RESULT_INCONCLUSIVE;
     }
 
+    public static int getPortFlagsFromStage(int stage) {
+        return PortFlags.fromStage(stage);
+    }
+
     public static int getPortFlagsFromTerminationErrorCode(int errorCode) {
         return PortFlags.fromTerminationErrorCode(errorCode);
     }
@@ -533,9 +1053,37 @@ public class MoonBridge extends MoonBridgeForwarders {
         return PortFlags.stringify(portFlags, separator);
     }
 
+    /** Whether this session's host's own disconnect ended the connection, not a silence past the timeout. */
+    public static boolean hostSaidGoodbye() {
+        return RustBridge.hostSaidGoodbye();
+    }
+
+    /** The address the running stream connected to (as text, no DNS), or null without one. */
+    public static String getHostAddress() {
+        return RustBridge.getHostAddress();
+    }
+
+    /** nightjar_core::host_loss, for both engines: one round of connection attempts (about 750 ms), as its code. */
+    public static int hostLossRound(String host, int port, String gateway) {
+        return RustBridge.hostLossRound(host, port, gateway);
+    }
+
+    /** nightjar_core::host_loss::after_goodbye: one round's verdict after the host's goodbye, as its code. */
+    public static int hostLossAfterGoodbye(boolean onLink, int round, long waitedMs) {
+        return RustBridge.hostLossAfterGoodbye(onLink, round, waitedMs);
+    }
+
+    public static boolean hostLossAvailable() {
+        return RustBridge.isAvailable();
+    }
+
     // The RTT is in the top 32 bits, and the RTT variance is in the bottom 32 bits
     public static long getEstimatedRttInfo() {
-        return RustBridge.isAvailable() ? RustBridge.getEstimatedRttInfo() : -1L;
+        return RustBridge.getEstimatedRttInfo();
+    }
+
+    public static String getLaunchUrlQueryParameters() {
+        return PortFlags.LAUNCH_URL_QUERY_PARAMETERS;
     }
 
     public static native byte guessControllerType(int vendorId, int productId);
@@ -548,50 +1096,219 @@ public class MoonBridge extends MoonBridgeForwarders {
     // Rubylight host can time frames to land just before it.
     // Collects locally; true means a new report is ready for the background sender.
     public static boolean reportFrameSlack(long slackNs, long periodNs) {
-        return RustBridge.isAvailable() && RustBridge.reportFrameSlack(slackNs, periodNs);
+        return RustBridge.reportFrameSlack(slackNs, periodNs);
+    }
+    public static void flushPhaseLockReport() {
+        RustBridge.flushPhaseLockReport();
     }
 
-    public static void flushPhaseLockReport() {
-        if (RustBridge.isAvailable()) RustBridge.flushPhaseLockReport();
+    // Bytes of every video and audio datagram received this stream, FEC parity included: the
+    // stream's bandwidth on the wire (Moonlight V+'s LiGetRTPVideoBytesReceived, with audio).
+    public static long getWireBytesReceived() {
+        return RustBridge.getWireBytesReceived();
     }
 
     // The video socket's receive buffer in bytes: asked in the top 32 bits, what the system granted in
     // the bottom. -1 when unknown.
     public static long getVideoReceiveBufferInfo() {
-        return RustBridge.isAvailable() ? RustBridge.getVideoReceiveBufferInfo() : -1L;
+        return RustBridge.getVideoReceiveBufferInfo();
+    }
+
+    // Early edge of the last phase-lock report in microseconds before the latch, or
+    // Integer.MIN_VALUE before the first one.
+    public static int getPhaseLockLeadUs() {
+        return RustBridge.getPhaseLockLeadUs();
     }
 
     // Whether this connection's host named the control message in its DESCRIBE answer
     // (a=x-rl-control, Rubylight 2.2.0+). False before the RTSP handshake and for other hosts.
     public static boolean hostSupportsControlMessage(int messageType) {
-        return RustBridge.isAvailable() && RustBridge.hostSupportsControlMessage(messageType);
+        return RustBridge.hostSupportsControlMessage(messageType);
     }
+
+    // Phase lock reports (reportFrameSlack), client to host (protocol/core/src/phase_lock.rs).
+    public static final int CONTROL_MESSAGE_PHASE_LOCK = 0x5530;
+
+    // Display HDR luminance, client to host (protocol/core/src/control.rs DisplayCaps).
+    public static final int CONTROL_MESSAGE_DISPLAY_CAPS = 0x5531;
+
+    // Sends the display's HDR luminance in nits (0 when unknown) on the encrypted control
+    // stream; false when the host did not announce 0x5531 or the stream is not up.
+    public static boolean sendDisplayCaps(boolean hdr, float maxNits, float maxAverageNits, float minNits) {
+        return RustBridge.sendDisplayCaps(hdr, maxNits, maxAverageNits, minNits);
+    }
+
+    // Microphone state for this session.
+    public static final int MIC_STATE_OFF = 0;
+    public static final int MIC_STATE_NOT_OFFERED = 1;
+    public static final int MIC_STATE_UNAVAILABLE = 2;
+    public static final int MIC_STATE_READY = 3;
 
     /**
      * The packed full-chroma modes the PC's DESCRIBE offered this stream (0 without), from the end
      * of the RTSP handshake on; -1 before it.
      */
     public static int getHostPacked444Modes() {
-        return RustBridge.isAvailable() ? RustBridge.getHostPacked444Modes() : -1;
+        return RustBridge.getHostPacked444Modes();
     }
 
     public static int getMicrophoneState() {
-        return RustBridge.isAvailable() ? RustBridge.getMicrophoneState() : MIC_STATE_OFF;
+        return RustBridge.getMicrophoneState();
     }
+
+    // Encodes one frame of 48 kHz mono PCM as Opus and sends it to the host. Returns the
+    // datagram length, or a negative value when the frame was not sent.
+    public static int sendMicrophonePcm(short[] pcm, int samples) {
+        return RustBridge.sendMicrophonePcm(pcm, samples);
+    }
+
+    // Rubylight 2.2 control message: change resolution or frame rate mid-stream.
+    public static final int CONTROL_MESSAGE_RECONFIGURE = 0x5532;
 
     // Asks the host to continue at width x height and fpsMillihz / 1000 fps; it answers with an
     // IDR at the new size. Only call when hostSupportsControlMessage(CONTROL_MESSAGE_RECONFIGURE).
     // Returns false when the request could not be sent.
     public static boolean requestReconfigure(int width, int height, int fpsMillihz) {
-        return RustBridge.isAvailable() && RustBridge.requestReconfigure(width, height, fpsMillihz);
+        return RustBridge.requestReconfigure(width, height, fpsMillihz);
     }
 
+    // Host timing, host to client (protocol/core/src/control.rs HostTimingRequest and HostTiming).
+    public static final int CONTROL_MESSAGE_HOST_TIMING = HostTimingReport.MESSAGE_TYPE;
+
+    // Asks the host to report each frame's present-to-sent time (or stop). Only call when
+    // hostSupportsControlMessage(CONTROL_MESSAGE_HOST_TIMING); false when it could not be sent.
+    public static boolean sendHostTimingRequest(boolean enabled) {
+        return RustBridge.sendHostTimingRequest(enabled);
+    }
+
+    // Link notice (0x5538, docs/control-messages.md in the Rubylight host): the host says when it
+    // lowers the video bitrate because of the network.
+    public static final int CONTROL_MESSAGE_LINK_NOTICE = 0x5538;
+
+    public static boolean sendLinkNoticeRequest(boolean enabled) {
+        return RustBridge.sendLinkNoticeRequest(enabled);
+    }
+
+    // Clock sync (0x5537) and timestamp presentation (protocol/core/src/present_clock.rs). Times are System.nanoTime().
+    public static final int CONTROL_MESSAGE_CLOCK_SYNC = 0x5537;
+
+    // Sends one probe to a host that announced clock sync; false otherwise.
+    public static boolean sendClockSyncProbe() {
+        return RustBridge.sendClockSyncProbe();
+    }
+    // adaptive: the display refreshes when a frame comes (adaptive refresh rate), so a frame much
+    // later than the typical one is shown when ready instead of every frame waiting for it.
+    public static void presentClockStart(int minIntervalUs, boolean adaptive) {
+        RustBridge.presentClockStart(minIntervalUs, adaptive);
+    }
+    public static void presentClockStop() {
+        RustBridge.presentClockStop();
+    }
+    public static void presentClockReset() {
+        RustBridge.presentClockReset();
+    }
+    // out: present time (ns), hold (us), host-to-present latency (us, -1 without clock sync), late.
+    public static boolean presentClockSchedule(long hostUs, long readyNs, long[] out) {
+        return RustBridge.presentClockSchedule(hostUs, readyNs, out);
+    }
+    // out: frames scheduled, frames late, clock sync round trip (us, -1 without).
+    public static boolean presentClockStats(long[] out) {
+        return RustBridge.presentClockStats(out);
+    }
+    // out: the host-to-client clock offset in us now (client = host + offset, the client clock
+    // being CLOCK_MONOTONIC like System.nanoTime()) and the round trip in us of the exchange it
+    // comes from. False before the first clock sync exchange or without a running clock.
+    public static boolean presentClockOffset(long[] out) {
+        return RustBridge.presentClockOffset(out);
+    }
     // PresentClock.schedule onto a display's vsync grid (present_clock.rs schedule_on_grid). out:
     // release time (ns), vsync (ns), vsync index from the anchor, flags (1 late, 2 shares the
     // previous frame's vsync), hold (us), host-to-vsync latency (us, -1 without clock sync) and
     // how late the frame was (us).
     public static boolean presentClockScheduleOnGrid(long hostUs, long readyNs, long anchorNs, long intervalNs,
             long leadNs, long slackNs, long[] out) {
-        return RustBridge.isAvailable() && RustBridge.presentClockScheduleOnGrid(hostUs, readyNs, anchorNs, intervalNs, leadNs, slackNs, out);
+        return RustBridge.presentClockScheduleOnGrid(hostUs, readyNs, anchorNs, intervalNs, leadNs, slackNs, out);
+    }
+    // Notes a frame's host time (us) for the content rate; the rate in millihertz once it held
+    // steady for two seconds, else 0.
+    public static void presentClockObserve(long hostUs) {
+        RustBridge.presentClockObserve(hostUs);
+    }
+    public static int presentClockContentRate() {
+        return RustBridge.presentClockContentRate();
+    }
+
+    // Host cursor shapes, client to host (docs/protocol/cursor-shape.md).
+    public static final int CONTROL_MESSAGE_CURSOR_SHAPE_REQUEST = 0x5540;
+
+    // The 3.0 extensions (protocol/core/src/ids.rs). Defined so hostSupportsControlMessage can ask
+    // for them. MoonBridgeControlMessagesTest holds these and the cursor shape request to test
+    // resources protocol/control-messages.txt, which nightjar-core checks too.
+    public static final int CONTROL_MESSAGE_FEC_REPORT = 0x5539;
+    public static final int CONTROL_MESSAGE_USB = 0x553A;
+    public static final int CONTROL_MESSAGE_TEXT_INPUT = 0x553B;
+    public static final int CONTROL_MESSAGE_RATE_CHANGE = 0x553C;
+    public static final int CONTROL_MESSAGE_PIPELINE_RATES = 0x553D;
+    public static final int CONTROL_MESSAGE_KEYBOARD_LAYOUT = 0x553E;
+    // Moonlight V+'s clipboard sync, which Rubylight hosts offer to launches that ask for it.
+    public static final int CONTROL_MESSAGE_CLIPBOARD_SYNC = 0x5508;
+    // Moonlight V+'s FEC summary, which the engine sends to Foundation Sunshine hosts that
+    // offer FEC control in DESCRIBE (no a=x-rl-control entry).
+    public static final int CONTROL_MESSAGE_FEC_SUMMARY = 0x5510;
+
+    // Asks the host to send its cursor image and leave it out of the video (true), or to stop
+    // (false). Only call when hostSupportsControlMessage(CONTROL_MESSAGE_CURSOR_SHAPE_REQUEST).
+    // Returns false when the request could not be sent.
+    public static boolean sendCursorShapeRequest(boolean enabled) {
+        return RustBridge.sendCursorShapeRequest(enabled);
+    }
+
+    // Asks the host for text field notices (0x553B; textInput on the listener), or to stop. Only
+    // call when hostSupportsControlMessage(CONTROL_MESSAGE_TEXT_INPUT).
+    public static boolean sendTextInputRequest(boolean enabled) {
+        return RustBridge.sendTextInputRequest(enabled);
+    }
+
+    // Asks the host for a bitrate in kbps, a rate in mHz or both (0x553C; rateChange on the
+    // listener with the same serial), 0 keeping that value. Only call when
+    // hostSupportsControlMessage(CONTROL_MESSAGE_RATE_CHANGE); false when it
+    // could not be sent or a value is out of range.
+    public static boolean sendRateChange(int serial, int bitrateKbps, int fpsMillihz) {
+        return RustBridge.sendRateChange(serial, bitrateKbps, fpsMillihz);
+    }
+
+    // Reports the client's keyboard layout as a BCP 47 tag (0x553E), so the host types keys the
+    // client did not normalize in that layout. Only call when
+    // hostSupportsControlMessage(CONTROL_MESSAGE_KEYBOARD_LAYOUT); false when it could not be
+    // sent or the tag is not a valid one (empty, over 64 characters, not printable ASCII).
+    public static boolean sendKeyboardLayout(String bcp47Tag) {
+        return RustBridge.sendKeyboardLayout(bcp47Tag);
+    }
+
+    // What clipboardSyncStart did: on, the host did not offer it, or the
+    // hello could not be sent.
+    public static final int CLIPBOARD_SYNC_ON = 0;
+    public static final int CLIPBOARD_SYNC_NOT_OFFERED = 1;
+    public static final int CLIPBOARD_SYNC_FAILED = 2;
+    // What clipboardSyncLocal did with a copy: sent, skipped (empty, or the host's own copy coming
+    // back), too large for a frame, or not sent (the sync is off or the send failed).
+    public static final int CLIPBOARD_COPY_SENT = 0;
+    public static final int CLIPBOARD_COPY_SKIPPED = 1;
+    public static final int CLIPBOARD_COPY_TOO_LARGE = 2;
+    public static final int CLIPBOARD_COPY_FAILED = 3;
+    // clipboardSyncRefused reasons: the host copied an image, or sent what the sync cannot use.
+    public static final int CLIPBOARD_REFUSED_IMAGE = 1;
+    public static final int CLIPBOARD_REFUSED_OTHER = 2;
+
+    // Starts clipboard sync (0x5508) once the connection started. current is this device's
+    // clipboard text as it is, which stays here; null when it could not be read. The host's
+    // copies then arrive on the listener's clipboardSync.
+    public static int clipboardSyncStart(String current) {
+        return RustBridge.clipboardSyncStart(current);
+    }
+
+    // Text copied on this device, for clipboard sync: one of CLIPBOARD_COPY_*.
+    public static int clipboardSyncLocal(String text) {
+        return RustBridge.clipboardSyncLocal(text);
     }
 }

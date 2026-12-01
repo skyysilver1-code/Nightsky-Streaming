@@ -1,5 +1,3 @@
-use std::fs::File;
-
 use super::*;
 
 fn folder(name: &str) -> PathBuf {
@@ -35,15 +33,6 @@ fn a_portable_copy_has_no_asset_and_nothing_to_run() {
 }
 
 #[test]
-fn macos_app_bundle_resolves_to_portable_not_managed() {
-    let exe = Path::new("/Applications/Nightjar.app/Contents/MacOS/nightjar");
-    let copy = detect_for_os("macos", exe, None, None, None);
-    assert_eq!(copy, CopyKind::Portable);
-    assert!(copy.checks(), "macOS .app bundles must check for updates");
-    assert_eq!(detect_for_os("linux", exe, None, None, None), CopyKind::Managed);
-}
-
-#[test]
 fn an_appimage_is_its_runtimes_word_and_where_this_program_runs() {
     let dir = folder("appimage");
     let image = dir.join("Nightjar.AppImage");
@@ -58,21 +47,6 @@ fn an_appimage_is_its_runtimes_word_and_where_this_program_runs() {
     assert_eq!(appimage_copy(Some(&image), None, &exe), CopyKind::Managed, "no runtime");
     assert_eq!(appimage_copy(Some(&image), Some(&appdir), &dir.join("nightjar")), CopyKind::Managed, "a variable leaked into something else");
     assert_eq!(appimage_copy(Some(&dir.join("gone")), Some(&appdir), &exe), CopyKind::Managed);
-}
-
-#[test]
-fn a_copy_without_a_program_path_keeps_the_check_and_is_never_replaced() {
-    let net: Arc<dyn Transport> = Arc::new(crate::update_net::Native::new("test".into()));
-    // An AppImage, an archive or a build whose path cannot be read still hears of a new release,
-    // through the release page's link: nothing ties $APPIMAGE to it, so nothing runs or replaces.
-    let unknown = unknown_copy(false);
-    assert_eq!(unknown, CopyKind::Portable);
-    assert!(unknown.checks(), "Check for updates stays");
-    assert!(unknown.asset_names("9.0.0").is_empty(), "no asset to download");
-    assert!(Steps::for_copy(&unknown, net).is_none(), "no Update now");
-    // Flathub updates a Flatpak: it stays out of the check, as before.
-    assert_eq!(unknown_copy(true), CopyKind::Managed);
-    assert!(!unknown_copy(true).checks());
 }
 
 #[test]
@@ -366,17 +340,4 @@ fn an_attempt_is_read_once_and_only_from_github() {
     std::fs::write(&path, b"<garbage>").unwrap();
     assert_eq!(take_attempt(&path), None);
     assert!(!path.exists());
-}
-
-#[test]
-fn run_setup_rejects_unsafe_asset_names_and_removes_part() {
-    let dir = folder("unsafe-setup");
-    for bad in ["", ".", "..", "../evil.exe", "sub\\evil.exe", "C:evil.exe"] {
-        let part = dir.join("download.part");
-        std::fs::write(&part, b"payload").unwrap();
-        let asset = Asset { name: bad.into(), url: String::new(), digest: String::new(), size: 7 };
-        assert!(matches!(run_setup(&part, &asset), Err(Failure::Apply(_))), "must reject {bad:?}");
-        assert!(!part.exists(), "part must be removed on unsafe name {bad:?}");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
 }

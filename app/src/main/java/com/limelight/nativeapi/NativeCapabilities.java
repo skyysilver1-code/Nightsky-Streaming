@@ -1,7 +1,8 @@
 package com.limelight.nativeapi;
 
-import com.limelight.nvstream.jni.Json;
-import com.limelight.nvstream.jni.NightjarConsoleJni;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -35,10 +36,6 @@ public final class NativeCapabilities {
     public static final String NIGHT_MODE = "audio.night_mode";
     /** GET /audio and POST /audio/settings carry headphone surround for this device's stream. */
     public static final String HEADPHONE_SURROUND = "audio.headphone_surround";
-    /** GET/POST /audio/party carry Couch Party Audio mix, per-guest spatial controls, and PC speaker mirroring. */
-    public static final String AUDIO_PARTY = "audio.party";
-    /** GET /session/suspend reads Quick Suspend's state; POST /session/suspend and /session/resume pause and resume the game. */
-    public static final String QUICK_SUSPEND = "session.quick_suspend";
 
     public final int apiVersion;
     public final String hostName;
@@ -79,11 +76,6 @@ public final class NativeCapabilities {
         return usb && has(USB);
     }
 
-    /** Whether the host pauses the running game on request and this device may ask: Launch or Host control. */
-    public boolean offersQuickSuspend() {
-        return (launch || hostControl) && has(QUICK_SUSPEND);
-    }
-
     /** Whether the host offers the audio setting {@code id} and lets this device change it: View or Launch. */
     public boolean offersAudio(String id) {
         return (view || launch) && has(id);
@@ -95,9 +87,9 @@ public final class NativeCapabilities {
             return false;
         }
         try {
-            NativeCapabilities capabilities = parse(knownJson);
+            NativeCapabilities capabilities = parse(new JSONObject(knownJson));
             return capabilities.view && capabilities.launch && capabilities.has(CONTINUE_HERE);
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             return false;
         }
     }
@@ -108,8 +100,8 @@ public final class NativeCapabilities {
             return false;
         }
         try {
-            return parse(knownJson).has(SESSION_GUESTS);
-        } catch (Json.SyntaxException e) {
+            return parse(new JSONObject(knownJson)).has(SESSION_GUESTS);
+        } catch (JSONException e) {
             return false;
         }
     }
@@ -119,31 +111,20 @@ public final class NativeCapabilities {
         return features.contains(feature);
     }
 
-    static NativeCapabilities parse(String raw) {
-        Json.Obj env = Json.parseObject(NightjarConsoleJni.parseCapabilitiesLenient(raw));
-        Json.Obj ok = env.optObject("ok");
-        if (ok == null) {
-            Json.Obj err = env.optObject("error");
-            throw new Json.SyntaxException(err != null ? err.optString("message", "malformed capabilities") : "malformed capabilities");
-        }
-        Json.Obj src = Json.parseObject(raw);
-        Json.Obj host = src.optObject("host");
-        Json.Obj permissions = ok.getObject("permissions");
+    static NativeCapabilities parse(JSONObject json) throws JSONException {
+        JSONObject host = json.optJSONObject("host");
+        JSONObject permissions = json.getJSONObject("permissions");
         List<String> features = new ArrayList<>();
-        Json.Arr array = ok.optArray("features");
+        JSONArray array = json.optJSONArray("features");
         for (int i = 0; array != null && i < array.length(); i++) {
-            String feature = array.getString(i);
-            if (!feature.isEmpty()) features.add(feature);
+            // A feature this client cannot read is one it does not use.
+            Object feature = array.opt(i);
+            if (feature instanceof String) features.add((String) feature);
         }
-        return new NativeCapabilities(ok.optInt("api_version", 0),
-                host == null ? null : host.optString("name", null),
+        return new NativeCapabilities(json.optInt("api_version"), host == null ? null : host.optString("name", null),
                 host == null ? null : host.optString("version", null), features,
                 permissions.optBoolean("list"), permissions.optBoolean("view"), permissions.optBoolean("launch"),
-                permissions.optBoolean("host_control"), permissions.optBoolean("usb"),
-                permissions.optBoolean("pairing_approve"));
-    }
-
-    static NativeCapabilities parse(Json.Obj json) {
-        return parse(json.toString());
+                permissions.optBoolean("host_control"), Boolean.TRUE.equals(permissions.opt("usb")),
+                Boolean.TRUE.equals(permissions.opt("pairing_approve")));
     }
 }

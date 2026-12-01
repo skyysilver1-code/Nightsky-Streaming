@@ -95,10 +95,10 @@ public class NativeCoopTest {
     @Test
     public void anUnavailableHostSaysWhy() throws Exception {
         transport.reply("pc", "coop", NativeApiFixtures.ok("{\"available\":false,\"reason\":"
-                + "\"The co-op helper is not set up.\",\"games\":[],\"sessions\":[]}"));
+                + "\"Nucleus Co-op is not installed.\",\"games\":[],\"sessions\":[]}"));
         NativeCoop coop = client().coop();
         assertFalse(coop.available);
-        assertEquals("The co-op helper is not set up.", coop.reason);
+        assertEquals("Nucleus Co-op is not installed.", coop.reason);
     }
 
     @Test

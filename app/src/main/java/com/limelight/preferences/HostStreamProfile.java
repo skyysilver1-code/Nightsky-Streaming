@@ -72,17 +72,11 @@ public final class HostStreamProfile {
     public Boolean hostFrameTimes, dropLateFrames;
     /** RTX HDR and RTX Video enhancement turned on or off for this PC's streams; null follows its app setting. */
     public Boolean rtxHdr, rtxVideo;
-    /** The "HDR format" row; null follows the layers below. */
-    public HdrFormatChoice hdrFormat;
-    /** Play audio on the PC too; null follows the layers below. */
-    public Boolean playHostAudio;
 
     /** The values a set can hold; each one falls through on its own. */
     public enum Field {
         RESOLUTION, REFRESH, BITRATE, CODEC, UPSCALING, SHARPNESS, HDR, VRR, YUV444, FULL_RANGE, PACING,
-        VIRTUAL_DISPLAY, RENDER_SCALE, DISPLAY_SCALE, RTX_HDR, RTX_VIDEO, HDR_FORMAT, PLAY_HOST_AUDIO,
-        // Nightsky: CAS's and Luma's own strengths.
-        CAS_STRENGTH, LUMA_STRENGTH
+        VIRTUAL_DISPLAY, RENDER_SCALE, DISPLAY_SCALE, CAS_STRENGTH, LUMA_STRENGTH, RTX_HDR, RTX_VIDEO
     }
 
     static final String[] PACING_VALUES = {"latency", "balanced", "cap-fps", "smoothness"};
@@ -153,8 +147,7 @@ public final class HostStreamProfile {
         return nativeResolution == null && refreshRateX100 == null && bitrate == null && renderScale == null &&
                 displayScale == null && codec == null && virtualDisplay == null && hdr == null && fullRange == null &&
                 yuv444 == null && vrr == null && realVrr == null && upscalingMode == null && upscalingSharpness == null && pacing == null &&
-                hostFrameTimes == null && dropLateFrames == null && rtxHdr == null && rtxVideo == null && hdrFormat == null &&
-                playHostAudio == null && casStrength == null && lumaStrength == null;
+                hostFrameTimes == null && dropLateFrames == null && casStrength == null && lumaStrength == null && rtxHdr == null && rtxVideo == null;
     }
 
     public boolean has(Field field) {
@@ -176,8 +169,6 @@ public final class HostStreamProfile {
             case DISPLAY_SCALE: return displayScale != null;
             case RTX_HDR: return rtxHdr != null;
             case RTX_VIDEO: return rtxVideo != null;
-            case HDR_FORMAT: return hdrFormat != null;
-            case PLAY_HOST_AUDIO: return playHostAudio != null;
             default: return renderScale != null;
         }
     }
@@ -213,8 +204,6 @@ public final class HostStreamProfile {
             case DISPLAY_SCALE: displayScale = from.displayScale; break;
             case RTX_HDR: rtxHdr = from.rtxHdr; break;
             case RTX_VIDEO: rtxVideo = from.rtxVideo; break;
-            case HDR_FORMAT: hdrFormat = from.hdrFormat; break;
-            case PLAY_HOST_AUDIO: playHostAudio = from.playHostAudio; break;
             default: renderScale = from.renderScale; break;
         }
     }
@@ -263,7 +252,6 @@ public final class HostStreamProfile {
         if (codec != null) config.videoFormat = codec;
         if (virtualDisplay != null) config.virtualDisplay = virtualDisplay;
         if (hdr != null) config.enableHdr = hdr;
-        if (hdrFormat != null) config.hdrFormat = hdrFormat;
         if (fullRange != null) config.fullRange = fullRange;
         // A layer's yuv444 is Sharper colored text: Automatic tries native 4:4:4, then packed full chroma.
         if (yuv444 != null) {
@@ -284,7 +272,6 @@ public final class HostStreamProfile {
         if (dropLateFrames != null) config.dropLateFrames = dropLateFrames;
         if (rtxHdr != null) config.rtxHdr = rtxHdr;
         if (rtxVideo != null) config.rtxVideo = rtxVideo;
-        if (playHostAudio != null) config.playHostAudio = playHostAudio;
         if (config.enableHdr || config.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE) {
             config.useTextureView = false;
         }
@@ -310,13 +297,11 @@ public final class HostStreamProfile {
         if (codec == global.videoFormat) codec = null;
         if (virtualDisplay != null && virtualDisplay == global.virtualDisplay) virtualDisplay = null;
         if (hdr != null && hdr == global.enableHdr) hdr = null;
-        if (hdrFormat == global.hdrFormat) hdrFormat = null;
         if (fullRange != null && fullRange == global.fullRange) fullRange = null;
         if (yuv444 != null && yuv444 == global.enableYuv444) yuv444 = null;
         if (vrr != null && vrr == global.vrr && (realVrr == null || realVrr == global.realVrr)) vrr = realVrr = null;
         if (upscalingMode == global.upscalingMode) upscalingMode = null;
         if (upscalingSharpness != null && upscalingSharpness == global.upscalingSharpness) upscalingSharpness = null;
-        if (playHostAudio != null && playHostAudio == global.playHostAudio) playHostAudio = null;
         return this;
     }
 
@@ -332,7 +317,6 @@ public final class HostStreamProfile {
         if (codec != null) out.append(";codec=").append(codec.name());
         if (virtualDisplay != null) out.append(";virtual=").append(virtualDisplay);
         if (hdr != null) out.append(";hdr=").append(hdr);
-        if (hdrFormat != null) out.append(";hdr_format=").append(hdrFormat.value);
         if (fullRange != null) out.append(";full_range=").append(fullRange);
         if (yuv444 != null) out.append(";yuv444=").append(yuv444);
         if (vrr != null) out.append(";vrr=").append(vrr);
@@ -346,7 +330,6 @@ public final class HostStreamProfile {
         if (dropLateFrames != null) out.append(";newest=").append(dropLateFrames);
         if (rtxHdr != null) out.append(";rtx_hdr=").append(rtxHdr);
         if (rtxVideo != null) out.append(";rtx_video=").append(rtxVideo);
-        if (playHostAudio != null) out.append(";host_audio=").append(playHostAudio);
         return out.toString();
     }
 
@@ -355,37 +338,101 @@ public final class HostStreamProfile {
     }
 
     static HostStreamProfile deserialize(String value) {
-        return isLegacy(value) ? deserializeLegacy(value) : deserializeOverrides(value, true);
+        return isLegacy(value) ? deserializeLegacy(value) : deserializeOverrides(value);
     }
 
-    /** Parses a stored profile while skipping only individual unreadable entries rather than dropping the whole layer. */
-    static HostStreamProfile deserializeLenient(String value) {
-        if (value == null) return new HostStreamProfile();
-        if (!isLegacy(value)) {
-            return deserializeOverrides(value, false);
-        }
-        try {
-            return deserializeLegacy(value);
-        } catch (IllegalArgumentException e) {
-            return new HostStreamProfile();
-        }
-    }
-
-    private static HostStreamProfile deserializeOverrides(String value, boolean strict) {
+    private static HostStreamProfile deserializeOverrides(String value) {
         HostStreamProfile profile = new HostStreamProfile();
         String[] entries = value.split(";");
         for (int i = 1; i < entries.length; i++) {
             int split = entries[i].indexOf('=');
             if (split <= 0) {
-                if (strict) throw new IllegalArgumentException("Invalid host profile entry");
-                continue;
+                throw new IllegalArgumentException("Invalid host profile entry");
             }
             String key = entries[i].substring(0, split);
             String field = entries[i].substring(split + 1);
-            try {
-                parseOverrideField(profile, key, field);
-            } catch (IllegalArgumentException e) {
-                if (strict) throw e;
+            switch (key) {
+                case "res":
+                    if (field.equals(NATIVE)) {
+                        profile.nativeResolution = true;
+                    } else {
+                        String[] size = field.split("x", -1);
+                        if (size.length != 2) throw new IllegalArgumentException("Invalid resolution");
+                        profile.nativeResolution = false;
+                        profile.width = requireRange(Integer.parseInt(size[0]), 64, 16384);
+                        profile.height = requireRange(Integer.parseInt(size[1]), 64, 16384);
+                    }
+                    break;
+                case "refresh":
+                    profile.refreshRateX100 = requireRange(Integer.parseInt(field), 100, 100000);
+                    break;
+                case "bitrate":
+                    profile.bitrate = requireRange(Integer.parseInt(field), 500, MAX_BITRATE_KBPS);
+                    break;
+                case "scale":
+                    profile.renderScale = requireRange(Integer.parseInt(field), 50, 200);
+                    break;
+                case "dpi":
+                    // A scale Windows does not offer reads as the PC's own, as on the desktop,
+                    // instead of dropping the PC's other values with it.
+                    profile.displayScale = PreferenceConfiguration.virtualDisplayDpi(field);
+                    break;
+                case "codec":
+                    profile.codec = PreferenceConfiguration.FormatOption.valueOf(field);
+                    break;
+                case "virtual":
+                    profile.virtualDisplay = parseBoolean(field);
+                    break;
+                case "hdr":
+                    profile.hdr = parseBoolean(field);
+                    break;
+                case "full_range":
+                    profile.fullRange = parseBoolean(field);
+                    break;
+                case "yuv444":
+                    profile.yuv444 = parseBoolean(field);
+                    break;
+                case "vrr":
+                    profile.vrr = parseBoolean(field);
+                    break;
+                case "real_vrr":
+                    profile.realVrr = parseBoolean(field);
+                    break;
+                case "upscaling": {
+                    String[] parts = field.split(":", -1);
+                    if (parts.length > 2) throw new IllegalArgumentException("Invalid upscaling");
+                    profile.upscalingMode = decodeUpscaling(parts[0]);
+                    // Older v2 profiles stored both values in the same field.
+                    if (parts.length == 2) profile.upscalingSharpness = requireRange(Integer.parseInt(parts[1]), 0, 100);
+                    break;
+                }
+                case "sharpness":
+                    profile.upscalingSharpness = requireRange(Integer.parseInt(field), 0, 100);
+                    break;
+                case "cas_strength":
+                    profile.casStrength = requireRange(Integer.parseInt(field), 0, 100);
+                    break;
+                case "luma_strength":
+                    profile.lumaStrength = requireRange(Integer.parseInt(field), 0, 100);
+                    break;
+                case "pacing":
+                    profile.pacing = requirePacing(field);
+                    break;
+                case "host_times":
+                    profile.hostFrameTimes = parseBoolean(field);
+                    break;
+                case "newest":
+                    profile.dropLateFrames = parseBoolean(field);
+                    break;
+                case "rtx_hdr":
+                    profile.rtxHdr = parseBoolean(field);
+                    break;
+                case "rtx_video":
+                    profile.rtxVideo = parseBoolean(field);
+                    break;
+                default:
+                    // A value a newer build added; this build leaves it to the global settings.
+                    break;
             }
         }
         // Real VRR is part of VRR on; alone it would change nothing a layer shows.
@@ -394,98 +441,6 @@ public final class HostStreamProfile {
         if (profile.pacing == null) profile.hostFrameTimes = null;
         if (!"balanced".equals(profile.pacing)) profile.dropLateFrames = null;
         return profile;
-    }
-
-    private static void parseOverrideField(HostStreamProfile profile, String key, String field) {
-        switch (key) {
-            case "res":
-                if (field.equals(NATIVE)) {
-                    profile.nativeResolution = true;
-                } else {
-                    String[] size = field.split("x", -1);
-                    if (size.length != 2) throw new IllegalArgumentException("Invalid resolution");
-                    profile.nativeResolution = false;
-                    profile.width = requireRange(Integer.parseInt(size[0]), 64, 16384);
-                    profile.height = requireRange(Integer.parseInt(size[1]), 64, 16384);
-                }
-                break;
-            case "refresh":
-                profile.refreshRateX100 = requireRange(Integer.parseInt(field), 100, 100000);
-                break;
-            case "bitrate":
-                profile.bitrate = requireRange(Integer.parseInt(field), 500, MAX_BITRATE_KBPS);
-                break;
-            case "scale":
-                profile.renderScale = requireRange(Integer.parseInt(field), 50, 200);
-                break;
-            case "dpi":
-                // A scale Windows does not offer reads as the PC's own, as on the desktop,
-                // instead of dropping the PC's other values with it.
-                profile.displayScale = PreferenceConfiguration.virtualDisplayDpi(field);
-                break;
-            case "codec":
-                profile.codec = PreferenceConfiguration.FormatOption.valueOf(field);
-                break;
-            case "virtual":
-                profile.virtualDisplay = parseBoolean(field);
-                break;
-            case "hdr":
-                profile.hdr = parseBoolean(field);
-                break;
-            case "hdr_format":
-                profile.hdrFormat = HdrFormatChoice.require(field);
-                break;
-            case "full_range":
-                profile.fullRange = parseBoolean(field);
-                break;
-            case "yuv444":
-                profile.yuv444 = parseBoolean(field);
-                break;
-            case "vrr":
-                profile.vrr = parseBoolean(field);
-                break;
-            case "real_vrr":
-                profile.realVrr = parseBoolean(field);
-                break;
-            case "upscaling": {
-                String[] parts = field.split(":", -1);
-                if (parts.length > 2) throw new IllegalArgumentException("Invalid upscaling");
-                profile.upscalingMode = decodeUpscaling(parts[0]);
-                // Older v2 profiles stored both values in the same field.
-                if (parts.length == 2) profile.upscalingSharpness = requireRange(Integer.parseInt(parts[1]), 0, 100);
-                break;
-            }
-            case "sharpness":
-                profile.upscalingSharpness = requireRange(Integer.parseInt(field), 0, 100);
-                break;
-            case "cas_strength":
-                profile.casStrength = requireRange(Integer.parseInt(field), 0, 100);
-                break;
-            case "luma_strength":
-                profile.lumaStrength = requireRange(Integer.parseInt(field), 0, 100);
-                break;
-            case "pacing":
-                profile.pacing = requirePacing(field);
-                break;
-            case "host_times":
-                profile.hostFrameTimes = parseBoolean(field);
-                break;
-            case "newest":
-                profile.dropLateFrames = parseBoolean(field);
-                break;
-            case "rtx_hdr":
-                profile.rtxHdr = parseBoolean(field);
-                break;
-            case "rtx_video":
-                profile.rtxVideo = parseBoolean(field);
-                break;
-            case "host_audio":
-                profile.playHostAudio = parseBoolean(field);
-                break;
-            default:
-                // A value a newer build added; this build leaves it to the global settings.
-                break;
-        }
     }
 
     private static boolean parseBoolean(String value) {
@@ -513,45 +468,13 @@ public final class HostStreamProfile {
                 fields.length == 13 ? Integer.parseInt(fields[12]) : null, nativeResolution);
     }
 
-    /** Clears decoder/stream-format/renderer/pacing overrides so a crash reset removes any failing video setting. */
-    boolean clearVideoCrashFields() {
-        boolean changed = nativeResolution != null || width != null || height != null
-                || refreshRateX100 != null || codec != null
-                || hdr != null || fullRange != null || yuv444 != null
-                || vrr != null || realVrr != null
-                || upscalingMode != null || upscalingSharpness != null || casStrength != null || lumaStrength != null
-                || pacing != null || hostFrameTimes != null || dropLateFrames != null
-                || rtxHdr != null || rtxVideo != null || hdrFormat != null;
-        nativeResolution = null;
-        width = null;
-        height = null;
-        refreshRateX100 = null;
-        codec = null;
-        hdr = null;
-        fullRange = null;
-        yuv444 = null;
-        vrr = null;
-        realVrr = null;
-        upscalingMode = null;
-        upscalingSharpness = null;
-        casStrength = null;
-        lumaStrength = null;
-        pacing = null;
-        hostFrameTimes = null;
-        dropLateFrames = null;
-        rtxHdr = null;
-        rtxVideo = null;
-        hdrFormat = null;
-        return changed;
-    }
-
     /** This PC's stored values, unread, or null when it has none. */
     static String raw(Context context, String hostUuid) {
         return hostUuid == null ? null : context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
                 .getString(hostUuid, null);
     }
 
-    public static HostStreamProfile load(Context context, String hostUuid) {
+    static HostStreamProfile load(Context context, String hostUuid) {
         if (hostUuid == null) {
             return null;
         }
@@ -560,11 +483,15 @@ public final class HostStreamProfile {
         if (value == null) {
             return null;
         }
-        HostStreamProfile profile = deserializeLenient(value);
-        return profile.isEmpty() ? null : profile;
+        try {
+            HostStreamProfile profile = deserialize(value);
+            return profile.isEmpty() ? null : profile;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
-    public void save(Context context, String hostUuid) {
+    void save(Context context, String hostUuid) {
         if (isEmpty()) {
             reset(context, hostUuid);
             return;
@@ -655,6 +582,6 @@ public final class HostStreamProfile {
 
     /** A copy, for the settings screen's draft. */
     HostStreamProfile copy() {
-        return deserializeOverrides(serialize(), true);
+        return deserializeOverrides(serialize());
     }
 }

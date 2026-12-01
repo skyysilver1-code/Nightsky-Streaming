@@ -2,19 +2,19 @@
 //! dialogs of the shared folder browser.
 
 use super::*;
-use nightjar_desktop_media::shortcuts_runtime::ButtonSdlExt;
 
-mod helpers;
-pub(crate) use helpers::{
-    animations_seen, effective_launcher_window_mode, pointer_input, window_shown, FolderPick,
-    StickNav,
-};
-use helpers::decodes_on_device;
+/// What a file dialog of the shared folder browser was opened for, with where the browser was
+/// then.
+pub(crate) enum FolderPick {
+    /// The folder to save the PC's file `name` in.
+    Download { host: u64, at: folders_page::Place, name: String, size: u64 },
+    /// The file to upload.
+    Upload { host: u64, at: folders_page::Place },
+}
 
 impl App {
     /// Gamepad buttons and the left stick become arrow keys, Enter and Escape for egui.
-    /// Returns `true` when navigation emitted a key or updated held stick state.
-    pub(crate) fn navigate(&mut self, event: &SDL_Event) -> bool {
+    pub(crate) fn navigate(&mut self, event: &SDL_Event) {
         // SAFETY: union members read by event type.
         unsafe {
             match SDL_EventType(event.r#type) {
@@ -52,69 +52,126 @@ impl App {
                         if matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight) {
                             self.nav_repeat.hold(event.gbutton.which.0, nav_repeat::Input::Button(event.gbutton.button), key, Instant::now());
                         }
-                        return true;
                     }
-                    false
                 }
                 SDL_EVENT_GAMEPAD_BUTTON_UP => {
                     self.nav_repeat.release(event.gbutton.which.0, nav_repeat::Input::Button(event.gbutton.button));
-                    true
                 }
                 SDL_EVENT_GAMEPAD_AXIS_MOTION => {
                     let a = event.gaxis;
                     let (slot, key_neg, key_pos) = match SDL_GamepadAxis(i32::from(a.axis)) {
                         SDL_GAMEPAD_AXIS_LEFTX => (0, egui::Key::ArrowLeft, egui::Key::ArrowRight),
                         SDL_GAMEPAD_AXIS_LEFTY => (1, egui::Key::ArrowUp, egui::Key::ArrowDown),
-                        _ => return false,
+                        _ => return,
                     };
-                    let (prev, next) = self.stick_nav.update(a.which.0, slot, a.value);
-                    if prev == next {
-                        return false;
-                    }
-                    if next != 0 {
-                        let key = if next < 0 { key_neg } else { key_pos };
+                    let held = i32::from(a.value).abs() > 24000;
+                    if held && !self.stick_held[slot] {
+                        let key = if a.value < 0 { key_neg } else { key_pos };
                         self.push_nav(key);
-                        self.nav_repeat.hold(a.which.0, nav_repeat::Input::Axis(a.axis, next > 0), key, Instant::now());
-                    } else {
-                        self.nav_repeat.release(a.which.0, nav_repeat::Input::Axis(a.axis, prev > 0));
+                        self.nav_repeat.hold(a.which.0, nav_repeat::Input::Axis(a.axis, a.value > 0), key, Instant::now());
                     }
-                    true
+                    self.stick_held[slot] = i32::from(a.value).abs() > 12000 && (held || self.stick_held[slot]);
+                    if !self.stick_held[slot] {
+                        self.nav_repeat.release(a.which.0, nav_repeat::Input::Axis(a.axis, a.value > 0));
+                    }
                 }
-                _ => false,
+                _ => {}
             }
         }
     }
 
-    pub(crate) fn handle_sc26_launcher_events(&mut self, events: &[SDL_Event]) {
-        for event in events {
-            // SAFETY: reading event type and matching union fields.
-            let kind = SDL_EventType(unsafe { event.r#type });
-            if kind == SDL_EVENT_GAMEPAD_REMOVED {
-                let pad_id = unsafe { event.gdevice.which.0 };
-                self.stick_nav.remove_pad(pad_id);
-                self.nav_repeat.remove_pad(pad_id);
-                continue;
-            }
-            if let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id)) {
-                if matches!(source, input_source::InputSource::Pad(_)) {
-                    self.screen_awake.active(Instant::now());
+    /// Steps a held D-pad direction or stick again (nav_repeat.rs). A hold whose release went to
+    /// the stream, or whose controller left, is checked against the controller and dropped.
+    /// True when it stepped.
+    pub(crate) fn repeat_navigation(&mut self) -> bool {
+        if self.launcher.screen == Screen::Controllers && self.launcher.controller_test {
+            self.nav_repeat.clear();
+            return false;
+        }
+        let keys = self.nav_repeat.due(Instant::now(), |pad, input| {
+            // SAFETY: SDL gamepad queries on the main thread; a null gamepad has left.
+            unsafe {
+                let gamepad = SDL_GetGamepadFromID(SDL_JoystickID(pad));
+                if gamepad.is_null() {
+                    return false;
                 }
-                self.launcher.input_source = source;
+                match input {
+                    nav_repeat::Input::Button(button) => SDL_GetGamepadButton(gamepad, SDL_GamepadButton(i32::from(button))),
+                    nav_repeat::Input::Axis(axis, positive) => {
+                        let value = i32::from(SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis(i32::from(axis))));
+                        if positive { value > 12000 } else { value < -12000 }
+                    }
+                }
             }
-            if matches!(
-                kind,
-                SDL_EVENT_GAMEPAD_BUTTON_DOWN
-                    | SDL_EVENT_GAMEPAD_BUTTON_UP
-                    | SDL_EVENT_GAMEPAD_AXIS_MOTION
-            ) && (self.launcher.screen != Screen::Controllers || !self.launcher.controller_test)
-                && self.navigate(event)
+        });
+        for key in &keys {
+            self.push_nav(*key);
+        }
+        !keys.is_empty()
+    }
+
+    /// A controller's navigation key for egui. In the launcher a press with nothing focused
+    /// focuses the page's first item (`Launcher::controller_key`); the stream menu focuses Return
+    /// to stream itself.
+    fn push_nav(&mut self, key: egui::Key) {
+        let events = if self.streaming.is_none() { self.launcher.controller_key(&self.gui.ctx, key) } else { gui::tap(key).to_vec() };
+        for e in events {
+            self.gui.push(e);
+        }
+    }
+
+    /// Puts the launcher's window in the Window setting's mode: Fullscreen and Borderless fill
+    /// the screen on the desktop's mode, without a stream's own mode; Windowed is an ordinary
+    /// window. Under gamescope, straight to the display, and on the second screen the window stays
+    /// as the start made it.
+    pub(crate) fn apply_launcher_window_mode(&mut self) {
+        self.launcher_window_mode = self.launcher.settings.window_mode;
+        if handheld::fills_screen() || second_screen::this_process() { return; }
+        let windowed = self.launcher.settings.window_mode == WindowMode::Windowed;
+        // SAFETY: window calls on the main thread.
+        unsafe {
+            let fullscreen = SDL_GetWindowFlags(self.window) & SDL_WINDOW_FULLSCREEN != 0;
+            if windowed && fullscreen {
+                SDL_SetWindowFullscreen(self.window, false);
+            } else if !windowed && (!fullscreen || !SDL_GetWindowFullscreenMode(self.window).is_null()) {
+                SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
+                SDL_SetWindowFullscreen(self.window, true);
+            }
+        }
+        self.window_changed = true;
+    }
+
+    /// Minimizing or hiding the window is leaving Nightjar for the PIN lock's grace time.
+    pub(crate) fn track_visibility(&mut self, event: &SDL_Event) {
+        // SAFETY: reading the event type.
+        let kind = SDL_EventType(unsafe { event.r#type });
+        let Some(pin) = self.launcher.pin.as_mut() else { return };
+        match kind {
+            SDL_EVENT_WINDOW_MINIMIZED | SDL_EVENT_WINDOW_HIDDEN => pin.left(),
+            SDL_EVENT_WINDOW_RESTORED | SDL_EVENT_WINDOW_SHOWN => pin.returned(),
+            _ => {}
+        }
+    }
+
+    /// Cocoa delivers a URL opened by Launch Services as an SDL drop event.
+    /// Queue it for the same confirmation and certificate checks as a command-line link.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_pairing_url(&self, event: &SDL_Event) -> bool {
+        unsafe {
+            if SDL_EventType(event.r#type) != SDL_EVENT_DROP_FILE || event.drop.data.is_null() {
+                return false;
+            }
+            if let Ok(url) = std::ffi::CStr::from_ptr(event.drop.data).to_str()
+                && cli::is_link(url)
             {
-                self.window_changed = true;
+                self.links.put(url.to_owned());
+                return true;
             }
         }
+        false
     }
 
-    pub(super) fn handle_launcher_event(&mut self, event: &SDL_Event) {
+    fn handle_launcher_event(&mut self, event: &SDL_Event) {
         #[cfg(target_os = "macos")]
         if self.take_pairing_url(event) { return; }
         log_window_hdr(event);
@@ -129,7 +186,6 @@ impl App {
         }
         // SAFETY: reading the event type.
         let kind = SDL_EventType(unsafe { event.r#type });
-        self.note_gamepad_activity(event);
         self.note_render_device(kind);
         if kind == SDL_EVENT_SYSTEM_THEME_CHANGED {
             // The System theme follows at once: the next frame has the other look.
@@ -141,7 +197,6 @@ impl App {
         }
         if another_display(kind) {
             self.gui.set_refresh(display_of(self.window).refresh_hz);
-            self.launcher.profiles.screen = screen_of(self.window);
         }
         // SAFETY: SDL cursor calls on the main thread.
         match self.pointer.input(pointer_input(event)) {
@@ -160,8 +215,6 @@ impl App {
                     }
                 }
                 SDL_EVENT_GAMEPAD_REMOVED => {
-                    self.stick_nav.remove_pad(event.gdevice.which.0);
-                    self.nav_repeat.remove_pad(event.gdevice.which.0);
                     self.pads.removed(event.gdevice.which);
                 }
                 SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP | SDL_EVENT_GAMEPAD_AXIS_MOTION => {
@@ -169,15 +222,15 @@ impl App {
                 }
                 // A stream hotkey being recorded takes every key, F11 and F12 too; an arrow or Enter
                 // alone goes on to egui and moves in the dialog.
-                SDL_EVENT_KEY_DOWN if self.launcher.recording_hotkey() && !hotkey_sdl::moves_in_hotkey_dialog(event.key.scancode, event.key.r#mod) => {
-                    if let Some(command) = self.launcher.hotkey_input(hotkey_sdl::hotkey_input(event.key.scancode, event.key.r#mod, event.key.repeat)) {
+                SDL_EVENT_KEY_DOWN if self.launcher.recording_hotkey() && !ui::moves_in_hotkey_dialog(event.key.scancode, event.key.r#mod) => {
+                    if let Some(command) = self.launcher.hotkey_key_down(event.key.scancode, event.key.r#mod, event.key.repeat) {
                         self.command(command);
                     }
                 }
-                SDL_EVENT_KEY_DOWN if shortcuts_runtime::key_action(Scope::Launcher, event.key.scancode, event.key.r#mod) == Some(Action::Screenshot) => {
+                SDL_EVENT_KEY_DOWN if shortcuts::key_action(Scope::Launcher, event.key.scancode, event.key.r#mod) == Some(Action::Screenshot) => {
                     self.screenshot_requested = true;
                 }
-                SDL_EVENT_KEY_DOWN if shortcuts_runtime::key_action(Scope::Launcher, event.key.scancode, event.key.r#mod) == Some(Action::Fullscreen) => {
+                SDL_EVENT_KEY_DOWN if shortcuts::key_action(Scope::Launcher, event.key.scancode, event.key.r#mod) == Some(Action::Fullscreen) => {
                     let fullscreen = SDL_GetWindowFlags(self.window) & SDL_WINDOW_FULLSCREEN != 0;
                     SDL_SetWindowFullscreen(self.window, !fullscreen);
                 }
@@ -195,36 +248,8 @@ impl App {
         for ended in self.attempts.drain_teardowns() {
             self.push_teardown(ended);
         }
-        // A controller paused while it was forwarded over USB comes back after the stream.
-        if self.pads.arbitration_due() {
-            for why in self.pads.arbitrate(None, false) {
-                self.launcher.notify(tr("Controller not connected"), why.message());
-            }
-        }
-        // Scan and drain physical SC26 HID pads only when controllers are enabled so Lizard Mode
-        // stays untouched while Controllers is Off.
-        if self.launcher.settings.controllers {
-            let _ = self.pads.poll_sc26(None, false);
-            let sc26_events = self.pads.take_sc26_events();
-            self.handle_sc26_launcher_events(&sc26_events);
-        }
-        // What Nightjar left shared in usbipd-win when it stopped: asked about once at start.
-        #[cfg(windows)]
-        {
-            use nightjar_desktop_media::usb_windows;
-            if let Some(count) = usb_windows::take_start_notice() {
-                self.launcher.ask_after(Dialog::ConfirmUsbGiveBack { count });
-            }
-            match usb_windows::take_given_back() {
-                Some(Ok(count)) if count > 0 => self.launcher.toast(trf("USB devices given back to Windows: {}", &[&count])),
-                Some(Err(why)) => self.launcher.notify(tr("USB devices"), why),
-                _ => {}
-            }
-        }
         #[cfg(target_os = "linux")]
         self.apply_renderer_choice();
-        #[cfg(target_os = "linux")]
-        self.leave_hdr_after_stream();
         #[cfg(windows)]
         self.apply_graphics_card();
         // Wait for input or a worker; animate the spinner while something runs.
@@ -234,11 +259,7 @@ impl App {
             || matches!(self.launcher.dialog, Dialog::Pairing { .. })
             || self.identity.is_some() || self.autostream.is_some()
             || self.launcher.pin.as_ref().is_some_and(pin_ui::PinLock::busy);
-        let timeout = if busy || (self.launcher.settings.controllers && self.pads.has_sc26()) {
-            16
-        } else {
-            250
-        };
+        let timeout = if busy { 16 } else { 250 };
         // A held direction wakes the loop for its next step.
         let timeout = self.nav_repeat.next(Instant::now()).map_or(timeout, |next| timeout.min(next.as_millis().min(250) as i32 + 1));
         // So does egui while it animates or settles a layout, at most once per refresh: without
@@ -248,8 +269,19 @@ impl App {
         let frame = Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
         // SAFETY: a live window, read on the main thread.
         let seen = animations_seen(unsafe { SDL_GetWindowFlags(self.window) });
-        let timeout = if self.is_renderer_lost() { 0 } else if seen { self.gui.repaint_in(frame).map_or(timeout, |wait| timeout.min(ceil_ms(wait))) } else { timeout };
-        self.wait_launcher_events(timeout, seen);
+        let timeout = if self.is_renderer_lost() { 0 } else if seen { self.gui.repaint_in(frame).map_or(timeout, |wait| timeout.min(wait.as_millis() as i32)) } else { timeout };
+        // SAFETY: event polling on the main thread.
+        unsafe {
+            let mut event: SDL_Event = std::mem::zeroed();
+            if if timeout > 0 { SDL_WaitEventTimeout(&mut event, timeout) } else { SDL_PollEvent(&mut event) } {
+                self.latency_input(&event);
+                self.handle_launcher_event(&event);
+                while SDL_PollEvent(&mut event) {
+                    self.latency_input(&event);
+                    self.handle_launcher_event(&event);
+                }
+            }
+        }
         if !self.running {
             return;
         }
@@ -357,20 +389,15 @@ impl App {
                 self.identity = None;
                 match result {
                     Ok(identity) => {
-                        let saved = nightjar_core::hosts::IdentityFile {
+                        let saved = config::Identity {
                             unique_id: identity.unique_id().to_owned(),
                             certificate_pem: identity.certificate_pem().to_owned(),
                             private_key_pem: identity.private_key_pem().to_owned(),
                         };
-                        if let Err(e) = self.identity_store.save_identity(&saved) {
+                        if let Err(e) = self.store.save_identity(&saved) {
                             eprintln!("nightjar: saving the pairing key failed: {e}");
-                            self.launcher.notify(
-                                crate::strings::tr("Could not save this choice"),
-                                crate::strings::trf(
-                                    "The pairing key could not be saved, so the PCs paired with this device have to be paired again after a restart: {}",
-                                    &[&e],
-                                ),
-                            );
+                            self.launcher.notify(crate::strings::tr("Could not save this choice"),
+                                format!("The pairing key could not be saved, so the PCs paired with this device have to be paired again after a restart: {e}"));
                         }
                         self.hosts.set_identity(Arc::new(identity));
                         self.launcher.identity_ready = true;
@@ -391,7 +418,21 @@ impl App {
             self.save_hosts();
         }
         self.show_pending_end();
-        self.save_host_caches();
+        for (unique_id, library) in self.hosts.take_library_saves() {
+            if let Err(e) = self.store.save_library(&unique_id, &library) {
+                eprintln!("nightjar: saving the library failed: {e}");
+            }
+        }
+        for (unique_id, apps) in self.hosts.take_classic_saves() {
+            match apps {
+                Some(apps) => {
+                    if let Err(e) = self.store.save_classic_apps(&unique_id, &apps) {
+                        eprintln!("nightjar: saving the app list failed: {e}");
+                    }
+                }
+                None => self.store.forget_classic_apps(&unique_id),
+            }
+        }
         for event in events {
             match event {
                 HostEvent::Invited { result, id } => {
@@ -401,12 +442,7 @@ impl App {
                     match (result, id) {
                         (Ok(redeemed), Some(id)) => {
                             self.save_hosts();
-                            // A punched invite swaps the invite tunnel for the device's own tunnel;
-                            // wait for `apply_invite`'s poll to bring it online so `follow_native`
-                            // / `follow_classic` loads apps instead of failing into `Apps::Failed`.
-                            if redeemed.path != nightjar_core::internet::InternetPath::Punched {
-                                self.hosts.load_apps(id);
-                            }
+                            self.hosts.load_apps(id);
                             self.launcher.open(Screen::Apps(id));
                             self.launcher.notify(
                                 tr("Invite accepted"),
@@ -421,12 +457,6 @@ impl App {
                     }
                 }
                 HostEvent::Paired { id, result, .. } => {
-                    let id = self.hosts.canonical_id(id);
-                    if let Dialog::Pairing { host, .. } = &mut self.launcher.dialog
-                        && self.hosts.canonical_id(*host) == id
-                    {
-                        *host = id;
-                    }
                     // The first pairing on this install: Home says what Auto set up for this PC.
                     if result.is_ok() && self.launcher.offer_setup_card(id, self.hosts.paired_with(id))
                         && let Err(e) = self.store.save_settings(&self.launcher.settings) {
@@ -445,16 +475,14 @@ impl App {
                     }
                     Ok(()) => {
                         if self.quitting_on_leave.as_ref().is_some_and(|(host, _)| *host == id) { self.quitting_on_leave = None; }
-                        if self.pending_launch.is_some_and(|(host, _)| host == id) {
-                            let (_, app) = self.pending_launch.take().expect("checked above");
-                            self.launch(id, app, false, LaunchKind::Stream, LaunchFrom::Replace);
-                        }
+                        if let Some((host, app)) = self.pending_launch.take()
+                            && host == id {
+                                self.launch(host, app, false, LaunchKind::Stream, LaunchFrom::Replace);
+                            }
                     }
                     Err(e) => {
-                        if self.pending_launch.is_some_and(|(host, _)| host == id) {
-                            self.pending_launch = None;
-                        }
-                        let name = self.hosts.get(id).map_or_else(|| tr("the running app").to_owned(), |h| crate::ui::running_name(&h.ui_view()));
+                        self.pending_launch = None;
+                        let name = self.hosts.get(id).map_or_else(|| tr("the running app").to_owned(), crate::ui::running_name);
                         self.launcher.notify(tr("Could not quit the game"), crate::hosts::quit_failure(&e, &name));
                     }
                 },
@@ -462,28 +490,17 @@ impl App {
                 // Only the running wake ends: a send of a cancelled one may fail after a new one began.
                 HostEvent::Wake { id, run, result: Err(e) } => {
                     if self.waking.failed(id, run) {
-                        self.away_wake.clear();
                         self.launcher.notify(tr("Could not wake the PC"), e);
                     }
                 }
-                HostEvent::WakeProgress { id, run, status } => {
-                    if self.away_wake.active && self.waking.current().is_some_and(|w| w.host == id && w.run == run) {
-                        self.away_wake.status = status;
-                    }
+                HostEvent::Sleep { id, ask, name, confirmed, result } => self.launcher.sleep_answered(id, ask, &name, confirmed, result),
+                HostEvent::PcPower { id, ask, name, action, confirmed, result } => {
+                    self.launcher.pc_power_answered(id, ask, &name, action, confirmed, result)
                 }
-                HostEvent::WakeRelayDone { id, run, name, outcome, relays } => {
-                    let mut ctx = super::WakeContext {
-                        hosts: &mut self.hosts,
-                        waking: &mut self.waking,
-                        away: &mut self.away_wake,
-                        launcher: &mut self.launcher,
-                    };
-                    super::on_wake_relay_done_at(&mut ctx, id, run, &name, outcome, &relays, Instant::now());
+                HostEvent::HostUpdate { id, name, result } => self.launcher.update_answered(id, &name, result),
+                HostEvent::PairingAnswer { id, request, name, denied, result } => {
+                    self.launcher.pairing_answered(id, &request, &name, denied, result);
                 }
-                HostEvent::Sleep { id, ask, name, confirmed, result } => self.launcher.sleep_answered(id, ask, &name, confirmed, result.map(|s| s.into_ui(&mut self.pending_power_handed, ask))),
-                HostEvent::PcPower { id, ask, name, action, confirmed, result } => self.launcher.pc_power_answered(id, ask, &name, action, confirmed, result.map(|s| s.into_ui(&mut self.pending_power_handed, ask))),
-                HostEvent::HostUpdate { id, name, result } => self.launcher.update_answered(id, &name, result.map(hosts::UpdateStep::into_ui)),
-                HostEvent::PairingAnswer { id, request, name, denied, result } => self.launcher.pairing_answered(id, &request, &name, denied, result),
                 HostEvent::Unpaired { id, result } => {
                     if crate::hosts::now_unpaired(&result) {
                         self.forget_library(id);
@@ -507,17 +524,52 @@ impl App {
                     self.launcher.notify(tr("Could not continue here"), e);
                 }
                 HostEvent::ContinueHere { id, app, result: Ok(()) } => self.launch(id, app, true, LaunchKind::Stream, LaunchFrom::Launcher),
-                HostEvent::SelectRead { id, app, resume, too, read } => self.handle_select_read(id, app, resume, too, read),
+                HostEvent::SelectRead { id, app, resume, too, read } => {
+                    self.select_read = false;
+                    if self.streaming.is_some() || self.attempts.is_connecting() {
+                        eprintln!("nightjar: another stream started while the PC said who plays; this start is dropped");
+                        continue;
+                    }
+                    let playing = read.as_ref().and_then(|read| self.hosts.get(id).and_then(|h| ui::playing_elsewhere(h, app, read)));
+                    let press_failed = read.as_ref().is_some_and(|read| read.press_failed);
+                    let known = self.hosts.get(id).and_then(|h| match &h.apps {
+                        hosts::Apps::Loaded(apps) => apps.iter().find(|known| known.id == app),
+                        _ => None,
+                    });
+                    let playing_on = read.as_ref().and_then(|read| read.playing_on.as_ref());
+                    let target = ui::join_target(known, app, playing_on);
+                    let (asked, asked_resume) = ui::asked_start(known, app, resume, playing_on);
+                    match select_step(resume, too, playing, press_failed) {
+                        SelectStep::Ask(name, device) => {
+                            let join = self.hosts.offers_session_guests(id);
+                            self.launcher.ask_after(Dialog::ContinueHere { host: id, app: asked, resume: asked_resume, name, device, join })
+                        }
+                        SelectStep::Join => self.launch(id, target, true, LaunchKind::JoinRunning, LaunchFrom::Launcher),
+                        SelectStep::Start => self.launch(id, app, resume, LaunchKind::Stream, LaunchFrom::Launcher),
+                    }
+                }
                 HostEvent::StreamMoved { id, app, device: Some(device) } if self.streaming.is_none() && !self.attempts.is_connecting() => {
                     eprintln!("nightjar: the stream moved to {device}");
                     self.show_moved(id, app, device);
                 }
-                HostEvent::MoveWatched { id, app, token, read } => self.handle_move_watched(id, app, token, read),
-                HostEvent::HubSync { id, engine, .. } => {
-                    if let Some(conflict) = engine.conflict
-                        && matches!(self.launcher.dialog, Dialog::None)
-                    {
-                        self.launcher.dialog = Dialog::HubConflict { host: id, conflict: Box::new(conflict) };
+                HostEvent::MoveWatched { id, app, token, read } => {
+                    if self.move_watch.answered(token) {
+                        match read {
+                            // Still moved, as far as the PC says.
+                            Ok(read) if read.moved_to.is_some() => {}
+                            Ok(read) => {
+                                self.move_watch.done();
+                                if nightjar_policy::continue_here::came_back(false, read.owns_game) {
+                                    eprintln!("nightjar: the move failed; the game is this device's again");
+                                    self.launcher.game_came_back(id, app);
+                                } else if read.press_failed {
+                                    eprintln!("nightjar: the move failed; the game stayed with another device");
+                                    self.launcher.move_failed(id, app);
+                                }
+                            }
+                            Err(e) => eprintln!("nightjar: could not ask the PC whether the move failed: {e}"),
+                        }
+                        self.watch_moved_prompt();
                     }
                 }
                 HostEvent::Action { result: Err(e), .. } => self.launcher.notify(tr("The PC action failed"), e),
@@ -636,10 +688,7 @@ impl App {
                 app_id: app,
             }
         }));
-        let waking = self.waking.host().and_then(|id| self.hosts.get(id)).map(|h| ui::WakingView {
-            host: h.display_name().to_owned(),
-            status: if self.away_wake.active { self.away_wake.status.clone() } else { String::new() },
-        });
+        let waking = self.waking.host().and_then(|id| self.hosts.get(id)).map(|h| h.display_name().to_owned());
         // Outside the frame: egui can run it twice, and the answer comes only once.
         if let Some(part) = self.updates.step() {
             self.save_for_next_run();
@@ -658,8 +707,8 @@ impl App {
         let demo_scrolling = self.demo_scrolling();
         let mut commands = Vec::new();
         let launcher = &mut self.launcher;
-        let hosts_view = self.hosts.ui_view();
-        let pads_view = self.pads.view();
+        let hosts = &self.hosts;
+        let pads = &self.pads;
         let updates = &mut self.updates;
         self.gui.set_readable(true);
         self.gui.set_over_video(false);
@@ -677,8 +726,8 @@ impl App {
             commands = launcher.ui(
                 ui,
                 View {
-                    hosts: &hosts_view,
-                    pads: &pads_view,
+                    hosts,
+                    pads,
                     connecting: connecting.clone(),
                     waking: waking.clone(),
                 },
@@ -689,7 +738,7 @@ impl App {
         self.gui.platform(self.window, &output.platform_output);
         if self.title_bar != *theme::NIGHT {
             self.title_bar = *theme::NIGHT;
-            crate::blend_title_bar(self.window, self.title_bar, *theme::ON_SURFACE);
+            sdl::blend_title_bar(self.window, self.title_bar, *theme::ON_SURFACE);
         }
         let renderer = self.renderer;
         // On a PQ renderer the launcher draws its white at the compositor's SDR white.
@@ -699,7 +748,7 @@ impl App {
         let rescaled = false;
         // The latency benchmark's frames each reach the screen, paced by V-Sync, as Android's
         // Choreographer frames are.
-        let must_draw = std::mem::take(&mut self.window_changed) || self.screenshot_requested || rescaled || self.latency_bench.timing();
+        let must_draw = std::mem::take(&mut self.window_changed) || self.screenshot_requested || rescaled || self.launcher.latency_bench.timing();
         // A screenshot or capture reads the frame back, and so does live glass's timed chain: the
         // frame stays in the GPU renderer's back buffer.
         #[cfg(feature = "demo-library")]
@@ -720,8 +769,7 @@ impl App {
             // SAFETY: a live renderer.
             present_failed = !unsafe { SDL_RenderPresent(self.renderer) };
             if !present_failed {
-                self.latency_bench.presented(session_now_ns());
-                self.launcher.latency_bench = self.latency_bench.state();
+                self.launcher.latency_bench.presented(session_now_ns());
             }
             static FIRST_FRAME_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if let Some(line) = first_frame_line(&FIRST_FRAME_SAID, LAUNCH.get().map(|at| at.elapsed())) {
@@ -734,6 +782,80 @@ impl App {
             self.command(command);
         }
     }
+
+    /// The latency benchmark's part of a launcher frame (`latency_bench`): leaving its page, or a
+    /// start under way, stops it; on the page the device it reports is read once, the test
+    /// advances, and while the timing test runs this frame is a sample.
+    fn latency_bench_frame(&mut self) {
+        if self.launcher.screen != Screen::LatencyBenchmark || self.attempts.is_connecting() || self.network_launch.is_some() || self.probe.is_some() {
+            let bench = &mut self.launcher.latency_bench;
+            if bench.running() || bench.device.is_some() {
+                bench.leave();
+            }
+            return;
+        }
+        if self.launcher.latency_bench.device.is_none() {
+            self.launcher.latency_bench.device = Some(self.latency_device());
+        }
+        self.launcher.latency_bench.step(Instant::now());
+        if self.launcher.latency_bench.timing() {
+            let vblank = stream::phase::timing(self.renderer, display_of(self.window).refresh_hz, 1, &mut Default::default()).map(|(latch_us, _)| latch_us.saturating_mul(1000));
+            self.launcher.latency_bench.frame(vblank, session_now_ns());
+        }
+    }
+
+    /// What the latency benchmark reports about this device: the display mode's refresh rate, the
+    /// default output's audio format and the renderer's GPU.
+    pub(crate) fn latency_device(&self) -> latency_bench::Device {
+        let display = display_of(self.window);
+        #[cfg(windows)]
+        let gpu = gpu_adapters::renderer_gpu(self.renderer_device());
+        #[cfg(not(windows))]
+        let gpu = None;
+        latency_bench::Device { panel_hz: display.refresh_reported.then_some(display.refresh_hz), audio: latency_bench::audio_format(), gpu }
+    }
+
+    /// An input event's age for the latency benchmark while its test runs: SDL stamps events in
+    /// `SDL_GetTicksNS` time.
+    fn latency_input(&mut self, event: &SDL_Event) {
+        if !self.launcher.latency_bench.timing() {
+            return;
+        }
+        // SAFETY: every event starts with its type and timestamp.
+        let (kind, stamp) = unsafe { (SDL_EventType(event.r#type), event.common.timestamp) };
+        let input = matches!(
+            kind,
+            SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP | SDL_EVENT_MOUSE_MOTION | SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP
+                | SDL_EVENT_MOUSE_WHEEL | SDL_EVENT_GAMEPAD_AXIS_MOTION | SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP
+                | SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_MOTION | SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP
+                | SDL_EVENT_PEN_MOTION
+        );
+        if input && stamp > 0 {
+            // SAFETY: SDL is up.
+            let age = unsafe { SDL_GetTicksNS() }.saturating_sub(stamp);
+            self.launcher.latency_bench.input(age.min(i64::MAX as u64) as i64);
+        }
+    }
+
+    fn take_screenshot(&mut self, label: &str) {
+        if !std::mem::take(&mut self.screenshot_requested) {
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let path = self.screenshot_dir.join(format!("nightjar-{label}-{stamp}.png"));
+        match sdl::screenshot(self.renderer, &path) {
+            Ok(()) => eprintln!("nightjar: screenshot {}", path.display()),
+            Err(e) => eprintln!("nightjar: screenshot failed: {e}"),
+        }
+    }
+}
+
+/// Whether `plan`'s decoder makes its pictures on the renderer's device (D3D11VA, PyroWave on the
+/// GPU), so that a stream whose device changed while connecting cannot show them.
+fn decodes_on_device(plan: &LaunchPlan) -> bool {
+    matches!(plan.hardware, Hardware::D3d11(_)) || plan.gpu_decoder.is_some()
 }
 
 /// The key egui gets for a controller button's launcher action (`shortcuts::PAD`).
@@ -743,6 +865,26 @@ fn nav_key(action: Action) -> Option<egui::Key> {
         Action::Back => Some(egui::Key::Escape),
         Action::Options => Some(egui::Key::F2),
         _ => None,
+    }
+}
+
+/// A stick or trigger past this counts as controller use for the pointer; jitter below it does not.
+const POINTER_AXIS_THRESHOLD: i16 = 12000;
+
+/// What a launcher event is for the pointer (handheld::Pointer). Touch and pen arrive as mouse
+/// events too, but a tap is not the trackpad, so they leave the pointer as it is.
+pub(crate) fn pointer_input(event: &SDL_Event) -> handheld::Input {
+    let synthetic = |which: SDL_MouseID| matches!(which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID);
+    // SAFETY: union members read by event type.
+    unsafe {
+        match SDL_EventType(event.r#type) {
+            SDL_EVENT_GAMEPAD_BUTTON_DOWN => handheld::Input::Controller,
+            SDL_EVENT_GAMEPAD_AXIS_MOTION if event.gaxis.value.unsigned_abs() > POINTER_AXIS_THRESHOLD as u16 => handheld::Input::Controller,
+            SDL_EVENT_MOUSE_MOTION if !synthetic(event.motion.which) => handheld::Input::Mouse,
+            SDL_EVENT_MOUSE_BUTTON_DOWN if !synthetic(event.button.which) => handheld::Input::Mouse,
+            SDL_EVENT_MOUSE_WHEEL if !synthetic(event.wheel.which) => handheld::Input::Mouse,
+            _ => handheld::Input::Other,
+        }
     }
 }
 
@@ -786,4 +928,15 @@ pub(crate) fn finish_folder_pick(
             tr("The shared folders were closed while the file dialog was open. Open them again to transfer the file.").to_owned(),
         )
     })
+}
+
+/// Whether anyone can see the launcher animate: its window shown, not minimized or covered, and in
+/// front. Otherwise no animation asks for frames.
+pub(crate) fn animations_seen(flags: SDL_WindowFlags) -> bool {
+    flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED) == 0 && flags & SDL_WINDOW_INPUT_FOCUS != 0
+}
+
+/// Whether the window is on screen at all: not minimized or hidden.
+pub(crate) fn window_shown(flags: SDL_WindowFlags) -> bool {
+    flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) == 0
 }

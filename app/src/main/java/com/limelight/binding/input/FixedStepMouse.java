@@ -1,7 +1,5 @@
 package com.limelight.binding.input;
 
-import com.limelight.nvstream.jni.NightjarInputJni;
-
 /**
  * Fixed-step pointer movement for controller mouse mode: while X is held, each report moves the
  * pointer a fixed number of pixels in the stick's direction; Y doubles the step, wrapping to 1.
@@ -14,7 +12,10 @@ public final class FixedStepMouse {
 
     /** The step after one press of Y: 1, 2, 4 … 128, then 1 again. */
     public static int nextStep(int step) {
-        return NightjarInputJni.fixedStepNext(step);
+        if (step < MIN_STEP || step >= MAX_STEP) {
+            return MIN_STEP;
+        }
+        return Math.min(MAX_STEP, Integer.highestOneBit(step) * 2);
     }
 
     /**
@@ -22,6 +23,6 @@ public final class FixedStepMouse {
      * one pixel stay still, so a nearly horizontal push does not drift vertically.
      */
     public static int delta(double component, int step) {
-        return NightjarInputJni.fixedStepDelta(component, step);
+        return Integer.signum((int) component) * step;
     }
 }

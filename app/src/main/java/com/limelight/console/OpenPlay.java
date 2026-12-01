@@ -14,11 +14,13 @@ import androidx.annotation.VisibleForTesting;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
-import com.limelight.nativeapi.ConsoleRepository;
 import com.limelight.nativeapi.ConsoleSnapshot;
+import com.limelight.nativeapi.PreferencesRecentsStore;
 import com.limelight.nativeapi.RecentsStore;
-import com.limelight.nvstream.jni.Json;
 import com.limelight.utils.LaunchSource;
+
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -92,10 +94,10 @@ public final class OpenPlay {
         String saved = state(context).getString(GAME, null);
         if (saved == null) return null;
         try {
-            Json.Obj json = Json.parseObject(saved);
+            JSONObject json = new JSONObject(saved);
             return new Game(json.getString("host"), json.optString("host_name"), json.getInt("app"), json.optString("title"),
                     json.optString(STABLE_ID));
-        } catch (Json.SyntaxException e) {
+        } catch (JSONException e) {
             LimeLog.warning("Automatic start: the chosen game is unreadable: " + e);
             return null;
         }
@@ -109,7 +111,7 @@ public final class OpenPlay {
     }
 
     private static Game last(Context context) {
-        List<RecentsStore.Recent> recents = ConsoleRepository.loadRecents(context);
+        List<RecentsStore.Recent> recents = new PreferencesRecentsStore(context).load();
         if (recents.isEmpty()) return null;
         RecentsStore.Recent recent = recents.get(0);
         return new Game(recent.hostUuid, recent.hostName, recent.appId, recent.title, recent.stableId);
@@ -184,38 +186,32 @@ public final class OpenPlay {
         return settle;
     }
 
-    /** Whether this game is the chosen one, matching its stable id when present before falling back to numeric app id. */
-    private static boolean isChosen(Context context, String hostUuid, int appId, String stableId) {
+    /** Whether this game is the chosen one, for its menu's wording. */
+    private static boolean isChosen(Context context, String hostUuid, int appId) {
         Game game = chosen(context);
-        if (game == null || !game.hostUuid.equals(hostUuid)) return false;
-        if (!game.stableId.isEmpty() && stableId != null && !stableId.isEmpty()) {
-            return game.stableId.equalsIgnoreCase(stableId);
-        }
-        return game.appId == appId;
+        return game != null && game.hostUuid.equals(hostUuid) && game.appId == appId;
     }
 
     /** The game menu's row. */
     public static String menuLabel(Context context, String hostUuid, int appId) {
-        return menuLabel(context, hostUuid, appId, "");
-    }
-
-    /** The game menu's row, matched by {@code stableId} before numeric {@code appId}. */
-    public static String menuLabel(Context context, String hostUuid, int appId, String stableId) {
-        return context.getString(isChosen(context, hostUuid, appId, stableId)
-                ? R.string.open_play_menu_stop : R.string.open_play_menu);
+        return context.getString(isChosen(context, hostUuid, appId) ? R.string.open_play_menu_stop : R.string.open_play_menu);
     }
 
     /** The game menu's choice, or taking it back: the setting follows, so the choice does what it says. */
     public static void toggle(Context context, String hostUuid, String hostName, int appId, String stableId, String title) {
         SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
-        if (isChosen(context, hostUuid, appId, stableId)) {
+        if (isChosen(context, hostUuid, appId)) {
             state(context).edit().remove(GAME).apply();
             if ("chosen".equals(settings.getString(SETTING, DEFAULT))) settings.edit().putString(SETTING, DEFAULT).apply();
             return;
         }
-        String game = Json.obj().put("host", hostUuid).put("host_name", hostName).put("app", appId)
-                .put("title", title).put(STABLE_ID, stableId).toString();
-        state(context).edit().putString(GAME, game).apply();
+        try {
+            String game = new JSONObject().put("host", hostUuid).put("host_name", hostName).put("app", appId)
+                    .put("title", title).put(STABLE_ID, stableId).toString();
+            state(context).edit().putString(GAME, game).apply();
+        } catch (JSONException impossible) {
+            throw new IllegalStateException(impossible);
+        }
         settings.edit().putString(SETTING, "chosen").apply();
         Toast.makeText(context, context.getString(R.string.open_play_chosen, title), Toast.LENGTH_SHORT).show();
     }

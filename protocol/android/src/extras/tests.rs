@@ -4,14 +4,8 @@ use super::*;
 fn passthrough_keeps_only_the_codecs_java_can_route() {
     use rubylight_protocol::audio_ext::{CODEC_AC3, CODEC_EAC3, CODEC_OPUS, CODEC_PCM};
     assert_eq!(audio_passthrough(0), 0);
-    assert_eq!(
-        audio_passthrough(i32::from(CODEC_AC3 | CODEC_EAC3)),
-        CODEC_AC3 | CODEC_EAC3
-    );
-    assert_eq!(
-        audio_passthrough(i32::from(CODEC_OPUS | CODEC_PCM)),
-        CODEC_PCM
-    );
+    assert_eq!(audio_passthrough(i32::from(CODEC_AC3 | CODEC_EAC3)), CODEC_AC3 | CODEC_EAC3);
+    assert_eq!(audio_passthrough(i32::from(CODEC_OPUS | CODEC_PCM)), CODEC_PCM);
     assert_eq!(audio_passthrough(-1), CODEC_PCM | CODEC_AC3 | CODEC_EAC3);
     assert_eq!(audio_passthrough(0x100), 0);
 }
@@ -19,13 +13,7 @@ fn passthrough_keeps_only_the_codecs_java_can_route() {
 #[test]
 fn the_video_fec_choice_comes_back_from_its_summary_percentage() {
     use rubylight_protocol::fec_report::FecChoice;
-    for choice in [
-        FecChoice::Host,
-        FecChoice::Auto,
-        FecChoice::Fixed(0),
-        FecChoice::Fixed(30),
-        FecChoice::Fixed(100),
-    ] {
+    for choice in [FecChoice::Host, FecChoice::Auto, FecChoice::Fixed(0), FecChoice::Fixed(30), FecChoice::Fixed(100)] {
         assert_eq!(video_fec(choice.summary_percentage()), choice);
     }
     assert_eq!(video_fec(i32::MIN), FecChoice::Host);
@@ -102,74 +90,6 @@ fn rate_changes_go_out_as_asked_and_refuse_what_the_host_would() {
     assert_eq!(rate_change_message(1, 40_000, -1), None);
     assert_eq!(rate_change_message(1, 40_000, 9_999), None);
     assert_eq!(rate_change_message(1, 0, 500_001), None);
-}
-
-#[test]
-fn stream_dvr_requests_reach_the_wire_and_answers_reach_java() {
-    use rubylight_protocol::stream_dvr::{Message, Outcome, Reason, State};
-    let save = stream_dvr_message(-1, 2, 30).expect("a save goes out");
-    assert_eq!(
-        Message::decode(&save.payload()),
-        Some(Message::Request(Request {
-            request_id: u32::MAX,
-            op: Op::SaveClip,
-            duration_secs: 30,
-        }))
-    );
-    assert!(stream_dvr_message(1, 1, 0).is_some());
-    assert_eq!(stream_dvr_message(1, 0, 0), None);
-    assert_eq!(stream_dvr_message(1, 5, 0), None);
-    assert_eq!(stream_dvr_message(1, 2, -1), None);
-    assert_eq!(stream_dvr_message(1, 2, 65_536), None);
-
-    let state = HostState {
-        request_id: 3,
-        state: State::Recording,
-        reason: Reason::None,
-        ring_buffered_secs: 60,
-        ring_capacity_secs: 120,
-        recording_elapsed_secs: 134,
-        quota_used_bytes: u64::MAX,
-        quota_limit_bytes: 20 << 30,
-    };
-    assert_eq!(
-        dvr_state_args(&state),
-        ([3, 2, 0, 60, 120, 134], [i64::MAX, 20 << 30])
-    );
-    let clip = ClipResult {
-        request_id: 4,
-        outcome: Outcome::Refused,
-        reason: Reason::Pyrowave,
-        duration_secs: 0,
-        file_bytes: 0,
-        clip_id: String::new(),
-    };
-    assert_eq!(dvr_clip_args(&clip), ([4, 1, 2, 0], 0));
-}
-
-#[test]
-fn quick_suspend_query_and_host_state_reach_the_wire_and_java() {
-    use rubylight_protocol::quick_suspend::{ClientRequest, HostState, Message, Op, Reason, State};
-    let query = quick_suspend_query();
-    assert!(query.is_valid());
-    assert_eq!(
-        Message::decode(&query.payload()),
-        Some(Message::Request(ClientRequest {
-            flags: 0,
-            request_id: 1,
-            op: Op::QueryState,
-        }))
-    );
-
-    let state = HostState {
-        flags: 0,
-        request_id: u32::MAX,
-        state: State::Suspended,
-        reason: Reason::AntiCheatDetected,
-        suspended_count: 4,
-        suspended_since_unix_ms: u64::MAX,
-    };
-    assert_eq!(quick_suspend_args(&state), ([-1, 2, 3, 4], i64::MAX));
 }
 
 #[test]
@@ -336,11 +256,7 @@ fn phase_lock_asks_for_more_room_at_one_frame_per_refresh() {
     let lead = |frame_ms: u64, period_ns: i64| {
         let mut reports = PhaseLockReports::default();
         let mut frame = 0;
-        while !reports.push(
-            2_000_000 + (frame % 10) as i64 * 400_000,
-            period_ns,
-            1000 + frame * frame_ms,
-        ) {
+        while !reports.push(2_000_000 + (frame % 10) as i64 * 400_000, period_ns, 1000 + frame * frame_ms) {
             frame += 1;
         }
         reports.lead_us()
@@ -362,10 +278,7 @@ fn microphone_frames_are_opus_sizes() {
 fn the_grid_is_converted_from_nanoseconds() {
     let grid = grid_from_ns(5_000_123_456, 16_666_667, 4_000_000, 8_333_333);
     assert_eq!(grid.anchor_us, 5_000_123);
-    assert_eq!(
-        grid.interval_us, 16_667,
-        "rounded to the nearest microsecond"
-    );
+    assert_eq!(grid.interval_us, 16_667, "rounded to the nearest microsecond");
     assert_eq!(grid.lead_us, 4_000);
     assert_eq!(grid.slack_us, 8_333);
     assert_eq!(grid_from_ns(0, 8_333_333, 0, 0).interval_us, 8_333);
@@ -387,10 +300,7 @@ fn a_grid_schedule_is_reported_in_nanoseconds() {
     assert_eq!(out[2], 1);
     assert_eq!(out[0], out[1] - lead_ns, "released a lead before it");
     assert_eq!(out[3], 0);
-    assert!(
-        (out[4] - (out[0] - ready_ns) / 1000).abs() <= 1,
-        "the hold, to rounding"
-    );
+    assert!((out[4] - (out[0] - ready_ns) / 1000).abs() <= 1, "the hold, to rounding");
     assert_eq!(out[5], -1, "no clock sync");
     assert_eq!(out[6], 0);
     // Ready 2 ms before the next vsync, inside the lead: released at the ready time, to the

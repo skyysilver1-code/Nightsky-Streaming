@@ -14,80 +14,42 @@ public final class FileTransferBridge {
     }
 
     public static boolean isAvailable() {
-        return NightjarJni.isAvailable();
+        return RustBridge.isAvailable();
     }
 
-    public static long create() {
-        NightjarJni.ensureLoaded();
-        return NightjarJni.fileTransferCreate();
-    }
+    public static native long create();
 
     /** Cancels what has not finished and forgets the list; workers still running finish on their own. */
-    public static void destroy(long handle) {
-        NightjarJni.ensureLoaded();
-        NightjarJni.fileTransferDestroy(handle);
-    }
+    public static native void destroy(long handle);
 
     /** The new transfer's id, or -1 for a list that is gone. */
-    public static long queueUpload(long handle, String localName, long size) {
-        NightjarJni.ensureLoaded();
-        return NightjarJni.fileTransferQueueUpload(handle, localName, size);
-    }
+    public static native long queueUpload(long handle, String localName, long size);
 
-    public static long queueDownload(long handle, String name, String localName, long size) {
-        NightjarJni.ensureLoaded();
-        return NightjarJni.fileTransferQueueDownload(handle, name, localName, size);
-    }
+    public static native long queueDownload(long handle, String name, String localName, long size);
 
-    public static boolean cancel(long handle, long id) {
-        NightjarJni.ensureLoaded();
-        return NightjarJni.fileTransferCancel(handle, id);
-    }
+    public static native boolean cancel(long handle, long id);
 
-    public static void cancelAll(long handle) {
-        NightjarJni.ensureLoaded();
-        NightjarJni.fileTransferCancelAll(handle);
-    }
+    public static native void cancelAll(long handle);
 
-    public static boolean retry(long handle, long id) {
-        NightjarJni.ensureLoaded();
-        return NightjarJni.fileTransferRetry(handle, id);
-    }
+    public static native boolean retry(long handle, long id);
 
-    public static void clearFinished(long handle) {
-        NightjarJni.ensureLoaded();
-        NightjarJni.fileTransferClearFinished(handle);
-    }
+    public static native void clearFinished(long handle);
 
     /** Every transfer, oldest first: a JSON array of rows. */
-    public static String snapshot(long handle) {
-        NightjarJni.ensureLoaded();
-        return NightjarJni.fileTransferSnapshot(handle);
-    }
+    public static native String snapshot(long handle);
 
     /** Starts what the host's limits allow: a JSON array of {id, direction, name, local_name, size}. */
-    public static String startNext(long handle) {
-        NightjarJni.ensureLoaded();
-        return NightjarJni.fileTransferStartNext(handle);
-    }
+    public static native String startNext(long handle);
 
     /** The PC's files: {"ok": {folder, free_bytes, max_file_bytes, files}} or {"error": {problem, message, ...}}. */
-    public static String list(String address, int httpPort, int httpsPort, String serverCertificatePem,
-                              String uniqueId, byte[] clientCertificateDer, byte[] clientPrivateKeyPkcs8) {
-        NightjarJni.ensureLoaded();
-        return NightjarJni.fileTransferList(address, httpPort, httpsPort, serverCertificatePem,
-                uniqueId, clientCertificateDer, clientPrivateKeyPkcs8);
-    }
+    public static native String list(String address, int httpPort, int httpsPort, String serverCertificatePem,
+                                     String uniqueId, byte[] clientCertificateDer, byte[] clientPrivateKeyPkcs8);
 
     /**
      * Runs a started transfer on {@code fd}, which the call takes over and closes (detached, -1 when the file
      * would not open): {"ok": row} or {"error": {problem, message}} when the list or the start is gone.
      */
-    public static String run(long handle, long id, String address, int httpPort, int httpsPort,
-                             String serverCertificatePem, String uniqueId, byte[] clientCertificateDer,
-                             byte[] clientPrivateKeyPkcs8, int fd, Progress progress) {
-        NightjarJni.ensureLoaded();
-        return NightjarJni.fileTransferRun(handle, id, address, httpPort, httpsPort,
-                serverCertificatePem, uniqueId, clientCertificateDer, clientPrivateKeyPkcs8, fd, progress);
-    }
+    public static native String run(long handle, long id, String address, int httpPort, int httpsPort,
+                                    String serverCertificatePem, String uniqueId, byte[] clientCertificateDer,
+                                    byte[] clientPrivateKeyPkcs8, int fd, Progress progress);
 }

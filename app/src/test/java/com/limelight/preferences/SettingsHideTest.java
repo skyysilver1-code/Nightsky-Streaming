@@ -48,17 +48,18 @@ import static org.robolectric.Shadows.shadowOf;
         shadows = com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
         instrumentedPackages = "com.limelight.nvstream.jni")
 public class SettingsHideTest {
-    /** A touch-screen handheld with nothing attached, that does not fold. */
+    /** A touch-screen handheld with nothing attached, that does not fold, on a chip Chipset tuning leaves alone. */
     static final SettingDevices NOTHING_ATTACHED = new Devices();
 
     /** Device facts a test switches. */
     static final class Devices implements SettingDevices {
-        boolean touchpad, mouse, keyboard, folds, television, touchscreen = true;
+        boolean touchpad, mouse, keyboard, folds, tunedChip, television, touchscreen = true;
         @Override public boolean touchscreen() { return touchscreen; }
         @Override public boolean touchpad() { return touchpad; }
         @Override public boolean mouse() { return mouse; }
         @Override public boolean keyboard() { return keyboard; }
         @Override public boolean folds() { return folds; }
+        @Override public boolean tunedChip() { return tunedChip; }
         @Override public boolean television() { return television; }
     }
 
@@ -152,10 +153,10 @@ public class SettingsHideTest {
             prefs().edit().putBoolean(SettingRules.SHOW_DEBUG, false).commit();
             settle(screen);
             assertFalse(listed(screen, "debug"));
-            prefs().edit().putBoolean("checkbox_show_gyro_diagnostics", true).commit();
+            prefs().edit().putBoolean("checkbox_link_probe", true).commit();
             settle(screen);
             assertTrue("a changed Debug setting keeps it in sight", listed(screen, "debug"));
-            prefs().edit().putBoolean("checkbox_show_gyro_diagnostics", false).commit();
+            prefs().edit().putBoolean("checkbox_link_probe", false).commit();
             settle(screen);
             assertFalse("back at its default", listed(screen, "debug"));
         }
@@ -165,21 +166,21 @@ public class SettingsHideTest {
     public void searchFindsADebugSettingAndALinkStillOpensDebug() {
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
-            StreamSettings.SettingsFragment results = search(screen, "decode time");
-            assertNotNull("found with the switch off", resultGroup(results, "checkbox_enable_post_stream_toast"));
-            result(results, "checkbox_enable_post_stream_toast").getOnPreferenceClickListener().onPreferenceClick(result(results, "checkbox_enable_post_stream_toast"));
+            StreamSettings.SettingsFragment results = search(screen, "Test the link");
+            assertNotNull("found with the switch off", resultGroup(results, "checkbox_link_probe"));
+            result(results, "checkbox_link_probe").getOnPreferenceClickListener().onPreferenceClick(result(results, "checkbox_link_probe"));
             settle(screen);
             StreamSettings.SettingsFragment debug = (StreamSettings.SettingsFragment) shown(screen);
-            assertTrue("the result opens Debug", visible(debug).contains("checkbox_enable_post_stream_toast"));
+            assertTrue("the result opens Debug", visible(debug).contains("checkbox_link_probe"));
             assertTrue("listed while it shows", screen.debugListed());
         }
-        Intent link = StreamSettings.intent(context(), null, "checkbox_enable_post_stream_toast");
+        Intent link = StreamSettings.intent(context(), null, "checkbox_link_probe");
         ActivityController<StreamSettings> built = Robolectric.buildActivity(StreamSettings.class, link);
         built.get().devices = devices;
         built.get().savedPcReader = task -> { };
         try (ActivityController<StreamSettings> controller = built.setup()) {
             settle(controller.get());
-            assertTrue("a link into Debug opens it", visible((StreamSettings.SettingsFragment) shown(controller.get())).contains("checkbox_enable_post_stream_toast"));
+            assertTrue("a link into Debug opens it", visible((StreamSettings.SettingsFragment) shown(controller.get())).contains("checkbox_link_probe"));
         }
     }
 
@@ -243,7 +244,6 @@ public class SettingsHideTest {
             new Row("list_trackpad_area", "input", true, NO_TOUCH_SCREEN, TOUCH_SCREEN, untouchable(set("list_trackpad_area", "right"))),
             new Row("checkbox_multi_touch_finger_taps", "input", true, NO_TOUCH_SCREEN, TOUCH_SCREEN, untouchable(on("checkbox_multi_touch_finger_taps"))),
             new Row("checkbox_finger_tap_on_cancel", "input", true, NO_TOUCH_SCREEN, TOUCH_SCREEN, untouchable(on("checkbox_finger_tap_on_cancel"))),
-            new Row("checkbox_pinch_to_zoom", "input", true, NO_TOUCH_SCREEN, TOUCH_SCREEN, untouchable(on("checkbox_pinch_to_zoom"))),
             new Row("seekbar_trackpad_sensitivity_x", "input", true, NOTHING, (e, d) -> d.touchpad = true, number("seekbar_trackpad_sensitivity_x", 150)),
             new Row("seekbar_trackpad_sensitivity_y", "input", true, NOTHING, (e, d) -> d.touchpad = true, number("seekbar_trackpad_sensitivity_y", 150)),
             new Row("checkbox_trackpad_swap_axis", "input", true, NOTHING, (e, d) -> d.touchpad = true, on("checkbox_trackpad_swap_axis")),
@@ -254,6 +254,8 @@ public class SettingsHideTest {
             new Row("list_resolution_screen2", "streaming", NOTHING, on("checkbox_dual_screen"), set("list_resolution_screen2", "1280x720")),
             new Row("checkbox_covering_decoder_size", "streaming", NOTHING, set(com.limelight.ui.StreamOrientation.PREF, "rotate"),
                     on("checkbox_covering_decoder_size")),
+            new Row("checkbox_experimental_chipset_tuning", "advanced", true, NOTHING, (e, d) -> d.tunedChip = true,
+                    on("checkbox_experimental_chipset_tuning")),
             new Row("checkbox_tv_display_compatibility", "advanced", true, NOTHING, (e, d) -> d.television = true,
                     on("checkbox_tv_display_compatibility")),
             new Row("game_info_igdb_client_secret", "advanced", NOTHING,
@@ -263,7 +265,7 @@ public class SettingsHideTest {
     private void reset(BiConsumer<SharedPreferences.Editor, Devices> state) {
         prefs().edit().clear().commit();
         gameInfoKeys().edit().clear().commit();
-        devices.touchpad = devices.mouse = devices.keyboard = devices.folds = devices.television = false;
+        devices.touchpad = devices.mouse = devices.keyboard = devices.folds = devices.tunedChip = devices.television = false;
         devices.touchscreen = true;
         SharedPreferences.Editor editor = prefs().edit();
         state.accept(editor, devices);
@@ -390,8 +392,7 @@ public class SettingsHideTest {
                 {"video", "adaptive_quality_min_resolution", "adaptive_quality_mode", "motion"},
                 {"video", "adaptive_quality_min_fps", "adaptive_quality_mode", "motion"},
                 {"display", "upscaling_sharpness", "upscaling_mode", "fsr1"},
-                {"streaming", PreferenceConfiguration.COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING,
-                        PreferenceConfiguration.ENABLE_PERF_OVERLAY_STRING, "bool:true"}};
+                {"debug", SettingRules.PYROWAVE_PREACQUIRE, "video_format", "forcepyrowave"}};
         assertEquals(rows.length, SettingRules.NOTE_ROWS.size());
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
@@ -405,11 +406,7 @@ public class SettingsHideTest {
                 CharSequence summary = fragment.findPreference(row[1]).getSummary();
                 assertTrue(row[1] + ": " + summary, summary != null && summary.toString().contains(reason));
                 // Its mode comes on: still shown, without the reason.
-                if ("bool:true".equals(row[3])) {
-                    prefs().edit().putBoolean(row[2], true).commit();
-                } else {
-                    prefs().edit().putString(row[2], row[3]).commit();
-                }
+                prefs().edit().putString(row[2], row[3]).commit();
                 settle(screen);
                 assertTrue(visible(fragment).contains(row[1]));
                 assertNull(row[1], SettingRules.whenReason(context(), row[1], prefs(), devices));
@@ -506,6 +503,17 @@ public class SettingsHideTest {
             }
         }
         return null;
+    }
+
+    @Test
+    public void chipsetTuningIsLeftOutOnlyOnAChipKnownNotToBeTuned() {
+        assertTrue(SettingDevices.tunedChip("Mediatek", "mt6893"));
+        assertTrue(SettingDevices.tunedChip("Samsung", "s5e9925"));
+        assertTrue("Tensor may name its decoders c2.exynos", SettingDevices.tunedChip("Google", "gs201"));
+        assertFalse(SettingDevices.tunedChip("QTI", "qcom"));
+        assertTrue("before Android 12, by its hardware name", SettingDevices.tunedChip(null, "exynos2100"));
+        assertFalse(SettingDevices.tunedChip(null, "qcom"));
+        assertTrue("an unknown chip may be one", SettingDevices.tunedChip(null, "something"));
     }
 
     @Test

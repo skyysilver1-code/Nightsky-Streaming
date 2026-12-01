@@ -184,7 +184,7 @@ public class NavigationDialogBuilderTest {
             dialog.show();
             frame();
             assertEquals("the sky covers the page", 2, content.getChildCount());
-            assertTrue(content.getChildAt(1) instanceof StageView);
+            assertTrue(content.getChildAt(1) instanceof NightSkyView);
             assertEquals(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, page.getImportantForAccessibility());
             assertEquals("no dim over the sky", 0, dialog.getWindow().getAttributes().flags
                     & android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
@@ -237,74 +237,6 @@ public class NavigationDialogBuilderTest {
             assertTrue("the row fits by its measured widths", first.getMeasuredWidth() + last.getMeasuredWidth() <= 236);
             assertTrue("the last button had to be squeezed", NavigationDialogBuilder.rowWiderThanBar(bar));
         } finally {
-            activity.destroy();
-        }
-    }
-
-    /** TV UI #4 (#7): dialog button bar and its ScrollView must not clip focused button borders. */
-    @Test public void dialogButtonBarAndScrollerDoNotClipFocusBorder() {
-        ActivityController<UiNavigationTest.Screen> activity = Robolectric.buildActivity(UiNavigationTest.Screen.class).setup();
-        AlertDialog dialog = new NavigationDialogBuilder(activity.get()).setTitle("Confirm")
-                .setPositiveButton(android.R.string.ok, null)
-                .setNegativeButton(android.R.string.cancel, null).show();
-        try {
-            android.widget.Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-            android.view.ViewGroup bar = (android.view.ViewGroup) positive.getParent();
-            assertFalse("button bar must not clip focused button border", bar.getClipChildren());
-            assertFalse("button bar padding must not clip focused button border", bar.getClipToPadding());
-            if (bar.getParent() instanceof android.view.ViewGroup) {
-                android.view.ViewGroup parent = (android.view.ViewGroup) bar.getParent();
-                assertFalse("button panel scroller must not clip focused button border", parent.getClipChildren());
-                assertFalse("button panel scroller padding must not clip focused button border", parent.getClipToPadding());
-            }
-        } finally {
-            dialog.dismiss();
-            activity.destroy();
-        }
-    }
-
-    /**
-     * Nightjar #211: a long single-choice picker (like Resolution) with three pill buttons stacks its bar vertically;
-     * buttonPanel must clip its scroller and raise its minimumHeight so stacked buttons never collide with the list rows.
-     */
-    @Test public void stackedButtonsInListDialogNeverOverlapTheListOrClipOffThePanel() {
-        ActivityController<UiNavigationTest.Screen> activity = Robolectric.buildActivity(UiNavigationTest.Screen.class).setup();
-        String[] choices = {"Match Display", "360p", "480p", "720p", "1080p", "1440p", "4K", "1600p", "2560x1080", "3440x1440"};
-        AlertDialog dialog = new NavigationDialogBuilder(activity.get())
-                .setTitle("Resolution")
-                .setSingleChoiceItems(choices, 0, null)
-                .setPositiveButton("Custom...", null)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setNeutralButton("Help", null)
-                .show();
-        try {
-            android.view.View decor = dialog.getWindow().getDecorView();
-            for (int pass = 0; pass < 3; pass++) {
-                decor.measure(android.view.View.MeasureSpec.makeMeasureSpec(300, android.view.View.MeasureSpec.EXACTLY),
-                        android.view.View.MeasureSpec.makeMeasureSpec(560, android.view.View.MeasureSpec.AT_MOST));
-                decor.layout(0, 0, decor.getMeasuredWidth(), decor.getMeasuredHeight());
-                Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
-            }
-            android.widget.Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-            android.widget.Button negative = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
-            android.widget.Button neutral = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
-            android.widget.LinearLayout bar = (android.widget.LinearLayout) positive.getParent();
-            android.view.ViewGroup panel = (android.view.ViewGroup) bar.getParent();
-            android.widget.ListView list = dialog.getListView();
-            assertEquals("narrow 3-button bar stacks vertically", android.widget.LinearLayout.VERTICAL, bar.getOrientation());
-            assertTrue("buttonPanel clips vertically so buttons cannot draw over list rows", panel.getClipChildren());
-            assertTrue("buttonPanel clips to padding", panel.getClipToPadding());
-            assertTrue("buttonPanel raises minimumHeight for stacked pills", panel.getMinimumHeight() > 80);
-            int[] listPos = new int[2], panelPos = new int[2];
-            list.getLocationInWindow(listPos);
-            panel.getLocationInWindow(panelPos);
-            assertTrue("ListView ends at or above buttonPanel top (" + (listPos[1] + list.getHeight()) + " <= " + panelPos[1] + ")",
-                    listPos[1] + list.getHeight() <= panelPos[1]);
-            for (android.widget.Button b : new android.widget.Button[] {positive, negative, neutral}) {
-                assertTrue(b.getText() + " laid out", b.getHeight() > 0 && b.getWidth() > 0);
-            }
-        } finally {
-            dialog.dismiss();
             activity.destroy();
         }
     }

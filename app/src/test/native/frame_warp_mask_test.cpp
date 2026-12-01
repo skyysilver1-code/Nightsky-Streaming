@@ -3,7 +3,6 @@
 #include <cstring>
 #include <vector>
 #include "../../main/jni/frame_warp_mask.h"
-#include "../../main/jni/vulkan/frame_warp_v2_pc.h"
 
 namespace {
 
@@ -133,10 +132,6 @@ void redrawsOnlyAfterAQuarterPixel() {
     // Diagonal: 0.2 across and 0.2 down is 0.28 pixels
     assert(frameWarpMoved(0.0f, 0.0f, 0.2f, 0.2f));
     assert(!frameWarpMoved(0.0f, 0.0f, 0.15f, 0.15f));
-    // Pure in-plane roll / off-diagonal homography cross terms (h01, h10) trigger redraws too
-    assert(!frameWarpMoved(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 5e-5f, 0.0f));
-    assert(frameWarpMoved(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1e-4f, 0.0f));
-    assert(frameWarpMoved(0.0f, 0.0f, -0.02f, 0.05f, 0.0f, 0.0f, 0.0f, 0.0f));
 }
 
 void looksAgainOnlyWhileLockedAndSomethingMoves() {
@@ -171,17 +166,9 @@ void looksAgainOnlyWhileLockedAndSomethingMoves() {
     assert(drawn.px[0] == 19.2f && drawn.px[1] == 0.0f);
     assert(drawn.mayMove(&api));
 
-    // Pure roll / off-diagonal homography cross terms (out[10], out[11]) also keep redraws active
-    const float rolling[FRAME_WARP_FLOATS] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-                                              1.0f, 1.0f, 0.35f, 2.0f, -0.02f, 0.05f};
-    drawn.note(FRAME_WARP_NO_MASK, rolling, 11);
-    assert(drawn.px[0] == 0.0f && drawn.px[1] == 0.0f);
-    assert(drawn.cross[0] == -0.02f && drawn.cross[1] == 0.05f);
-    assert(drawn.mayMove(&api));
-
-    // An inactive draw keeps no shift or cross terms
-    drawn.note(FRAME_WARP_INACTIVE, rolling, 11);
-    assert(!drawn.active && drawn.px[0] == 0.0f && drawn.cross[0] == 0.0f && drawn.cross[1] == 0.0f);
+    // An inactive draw keeps no shift
+    drawn.note(FRAME_WARP_INACTIVE, turning, 11);
+    assert(!drawn.active && drawn.px[0] == 0.0f);
 }
 
 void aPictureDrawnAsItIsHasNoShiftAndAFlatPicturesLens() {
@@ -191,35 +178,16 @@ void aPictureDrawnAsItIsHasNoShiftAndAFlatPicturesLens() {
         value = 7.0f;
     }
     frameWarpStill(out);
-    // The shift as fractions and in pixels, the lens terms k and n, then a row of zeros
-    const float expected[FRAME_WARP_FLOATS] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-                                               1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    assert(FRAME_WARP_FLOATS == 12);
+    // The shift as fractions and in pixels, then the lens terms k and n
+    const float expected[FRAME_WARP_FLOATS] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f};
+    assert(FRAME_WARP_FLOATS == 8);
     assert(std::memcmp(out, expected, sizeof(expected)) == 0);
     assert(out[FRAME_WARP_FLOATS] == 7.0f);
     // The fake host answers as frame_warp.rs does without a stream
-    float answered[FRAME_WARP_FLOATS];
-    for (float &value : answered) {
-        value = 7.0f;
-    }
+    float answered[FRAME_WARP_FLOATS] = {7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f};
     assert(api.warp(3, answered) == FRAME_WARP_INACTIVE);
     assert(std::memcmp(answered, expected, sizeof(expected)) == 0);
-    assert(api.version == 4);
-}
-
-void theShaderRowIsTheLastFourFloats() {
-    // The shift, the lens terms, then the edge fill's strength, the probe's reach, confidence, flags
-    const float out[FRAME_WARP_FLOATS] = {0.01f, 0.0f, 19.2f, 0.0f, 0.0f, 0.0f,
-                                          1.0f, 1.0f, 0.35f, 2.0f, 0.75f, 33.0f};
-    float row[kFrameWarpV2Floats + 1] = {7.0f, 7.0f, 7.0f, 7.0f, 7.0f};
-    frameWarpV2Row(out, row);
-    assert(row[0] == 0.35f && row[1] == 2.0f && row[2] == 0.75f && row[3] == 33.0f);
-    assert(row[kFrameWarpV2Floats] == 7.0f);
-    // A picture drawn as it is hands its shader a row of zeros
-    float still[FRAME_WARP_FLOATS];
-    frameWarpStill(still);
-    frameWarpV2Row(still, row);
-    assert(row[0] == 0.0f && row[1] == 0.0f && row[2] == 0.0f && row[3] == 0.0f);
+    assert(api.version == 3);
 }
 
 void thePictureLeavesOutAnEncodersPadding() {
@@ -255,7 +223,6 @@ int main() {
     redrawsOnlyAfterAQuarterPixel();
     looksAgainOnlyWhileLockedAndSomethingMoves();
     aPictureDrawnAsItIsHasNoShiftAndAFlatPicturesLens();
-    theShaderRowIsTheLastFourFloats();
     thePictureLeavesOutAnEncodersPadding();
     return 0;
 }

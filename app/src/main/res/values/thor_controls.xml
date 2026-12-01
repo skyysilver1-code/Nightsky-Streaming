@@ -1,4 +1,4 @@
-<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+<resources>
     <string name="stream_cas_intensity">Sharpening strength (%)</string>
     <string name="stream_cas_percent">%1$d%%</string>
     <string name="stream_cas_slider_help">Move the slider to preview and save sharpening. Tap OK to apply a typed value.</string>

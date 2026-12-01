@@ -12,9 +12,7 @@ use rubylight_protocol::control::DisplayCaps;
 use rubylight_protocol::keyboard_layout::{KeyboardLayout, LayoutSource};
 use rubylight_protocol::phase_lock::{self, SlackWindow};
 use rubylight_protocol::present_clock::{Grid, GridSchedule};
-use rubylight_protocol::quick_suspend;
 use rubylight_protocol::rate_change::RateChangeRequest;
-use rubylight_protocol::stream_dvr::{ClipResult, HostState, Op, Request};
 use rubylight_protocol::text_input::TextInputRequest;
 
 /// `LI_ERR_UNSUPPORTED`: the Java side falls back (touch to mouse, for example).
@@ -228,74 +226,6 @@ pub fn rate_change_message(
     message.is_valid().then_some(message)
 }
 
-/// `sendStreamDvr`: a Stream DVR request (0x554A) with the caller's id, an op (1 state, 2 save a
-/// clip, 3 start and 4 stop a recording) and the clip's seconds (0 for the whole buffer);
-/// `None` for an op or a length the wire cannot carry.
-pub fn stream_dvr_message(request_id: i32, op: i32, duration_secs: i32) -> Option<ClientMessage> {
-    Some(ClientMessage::StreamDvr(Request {
-        request_id: request_id as u32,
-        op: Op::from_u8(u8::try_from(op).ok()?)?,
-        duration_secs: u16::try_from(duration_secs).ok()?,
-    }))
-}
-
-/// The arguments of `bridgeClDvrState(requestId, state, reason, bufferedSecs, capacitySecs,
-/// recordingSecs, quotaUsedBytes, quotaLimitBytes)`, as the wire has them.
-pub fn dvr_state_args(state: &HostState) -> ([i32; 6], [i64; 2]) {
-    let bytes = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
-    (
-        [
-            state.request_id as i32,
-            state.state as i32,
-            state.reason as i32,
-            i32::from(state.ring_buffered_secs),
-            i32::from(state.ring_capacity_secs),
-            i32::try_from(state.recording_elapsed_secs).unwrap_or(i32::MAX),
-        ],
-        [
-            bytes(state.quota_used_bytes),
-            bytes(state.quota_limit_bytes),
-        ],
-    )
-}
-
-/// The arguments of `bridgeClDvrClip(requestId, outcome, reason, durationSecs, fileBytes)`.
-pub fn dvr_clip_args(clip: &ClipResult) -> ([i32; 4], i64) {
-    (
-        [
-            clip.request_id as i32,
-            clip.outcome as i32,
-            clip.reason as i32,
-            i32::from(clip.duration_secs),
-        ],
-        i64::try_from(clip.file_bytes).unwrap_or(i64::MAX),
-    )
-}
-
-/// Initial Quick Suspend state query (`0x554B`), sent once a host announces it so the host
-/// reports the current state and pushes changes made from the PC console or another device.
-pub fn quick_suspend_query() -> ClientMessage {
-    ClientMessage::QuickSuspend(quick_suspend::ClientRequest {
-        flags: 0,
-        request_id: 1,
-        op: quick_suspend::Op::QueryState,
-    })
-}
-
-/// The arguments of `bridgeClQuickSuspend(requestId, state, reason, suspendedCount,
-/// suspendedSinceUnixMs)`, as the wire has them.
-pub fn quick_suspend_args(state: &quick_suspend::HostState) -> ([i32; 4], i64) {
-    (
-        [
-            state.request_id as i32,
-            state.state as i32,
-            state.reason as i32,
-            i32::from(state.suspended_count),
-        ],
-        i64::try_from(state.suspended_since_unix_ms).unwrap_or(i64::MAX),
-    )
-}
-
 /// `sendKeyboardLayout`: the device's BCP-47 layout tag (0x553E), or `None` for an empty tag
 /// or one the wire cannot carry.
 pub fn keyboard_layout_message(tag: &str) -> Option<ClientMessage> {
@@ -339,11 +269,7 @@ pub fn grid_schedule_to_ns(
     lead_ns: i64,
 ) -> [i64; 7] {
     let vsync_ns = anchor_ns + s.vsync_index * interval_ns;
-    let release_ns = if s.hold_us == 0 {
-        ready_ns
-    } else {
-        (vsync_ns - lead_ns).max(ready_ns)
-    };
+    let release_ns = if s.hold_us == 0 { ready_ns } else { (vsync_ns - lead_ns).max(ready_ns) };
     [
         release_ns,
         vsync_ns,
@@ -390,10 +316,7 @@ impl PhaseLockReports {
         if now_ms - self.last_report_ms < PHASE_LOCK_REPORT_INTERVAL_MS {
             return false;
         }
-        let elapsed_ns = now_ms
-            .saturating_sub(self.last_report_ms)
-            .min(u32::MAX as u64) as i64
-            * 1_000_000;
+        let elapsed_ns = now_ms.saturating_sub(self.last_report_ms).min(u32::MAX as u64) as i64 * 1_000_000;
         self.last_report_ms = now_ms;
         match self.window.report_over(PHASE_LOCK_MIN_FRAMES, elapsed_ns) {
             Some(report) => {

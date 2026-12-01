@@ -61,9 +61,8 @@ impl RtpHeader {
 }
 
 struct FecBlock {
-    /// Four data packets (header and payload) then two parity shards, kept in a `Vec` so
-    /// cached blocks resize in place when audio packet sizes change.
-    storage: Vec<u8>,
+    /// Four data packets (header and payload) then two parity shards.
+    storage: Box<[u8]>,
     marks: [bool; TOTAL_SHARDS],
     payload_type: u8,
     base_seq: u16,
@@ -99,31 +98,24 @@ impl FecBlock {
     }
 
     /// The six RS shards: data payloads after their RTP headers, then the parity shards.
-    fn shards(&mut self) -> [&mut [u8]; TOTAL_SHARDS] {
+    fn shards(&mut self) -> Vec<&mut [u8]> {
         let size = self.data_packet_size();
-        let block = self.block_size as usize;
         let (data, fec) = self.storage.split_at_mut(DATA_SHARDS * size);
-        let (d0, data) = data.split_at_mut(size);
-        let (d1, data) = data.split_at_mut(size);
-        let (d2, d3) = data.split_at_mut(size);
-        let (f0, f1) = fec.split_at_mut(block);
-        [
-            &mut d0[RTP_HEADER..],
-            &mut d1[RTP_HEADER..],
-            &mut d2[RTP_HEADER..],
-            &mut d3[RTP_HEADER..],
-            f0,
-            &mut f1[..block],
-        ]
+        let mut shards: Vec<&mut [u8]> = data
+            .chunks_exact_mut(size)
+            .map(|p| &mut p[RTP_HEADER..])
+            .collect();
+        shards.extend(
+            fec.chunks_exact_mut(self.block_size.max(1) as usize)
+                .take(FEC_SHARDS),
+        );
+        shards
     }
 }
 
 fn is_before16(x: u16, y: u16) -> bool {
     x.wrapping_sub(y) > 0x7FFF
 }
-
-pub(super) const INCOMPATIBLE_STREAK: u32 = 8;
-pub(super) const MAX_FEC_BLOCKS: usize = 64;
 
 pub(super) struct AudioQueue {
     /// Blocks in sequence order.
@@ -136,7 +128,6 @@ pub(super) struct AudioQueue {
     received_oos_data: bool,
     synchronizing: bool,
     incompatible_server: bool,
-    incompatible_streak: u32,
     packet_duration: u32,
     /// AC3 and E-AC3 streams: a frame's chunks go out together, not one per packet duration.
     chunked: bool,
@@ -144,7 +135,10 @@ pub(super) struct AudioQueue {
 }
 
 impl AudioQueue {
-    pub(super) fn new(packet_duration_ms: u32) -> Self {
+    pub(super) fn new(packet_duration_ms: u32, app_version: [i32; 4]) -> Self {
+        let v = app_version;
+        // GFE before 3.19 breaks invariants the FEC logic needs; pass its audio straight through.
+        let modern = v[0] > 7 || (v[0] == 7 && (v[1] > 1 || (v[1] == 1 && v[2] >= 415)));
         Self {
             blocks: VecDeque::new(),
             free_blocks: Vec::new(),
@@ -155,8 +149,7 @@ impl AudioQueue {
             last_oos_seq: 0,
             received_oos_data: false,
             synchronizing: true,
-            incompatible_server: false,
-            incompatible_streak: 0,
+            incompatible_server: !modern,
             packet_duration: packet_duration_ms,
             chunked: false,
             stats: AudioStats::default(),
@@ -170,15 +163,15 @@ impl AudioQueue {
     }
 
     fn allocate_block(&mut self, block_size: u16) -> FecBlock {
-        let size =
-            DATA_SHARDS * (RTP_HEADER + block_size as usize) + FEC_SHARDS * block_size as usize;
-        if let Some(mut block) = self.free_blocks.pop() {
-            block.storage.resize(size, 0);
-            block.block_size = block_size;
+        if let Some(block) = self.free_blocks.pop()
+            && block.block_size == block_size
+        {
             return block;
         }
+        let size =
+            DATA_SHARDS * (RTP_HEADER + block_size as usize) + FEC_SHARDS * block_size as usize;
         FecBlock {
-            storage: vec![0; size],
+            storage: vec![0; size].into_boxed_slice(),
             marks: [true; TOTAL_SHARDS],
             payload_type: 0,
             base_seq: 0,
@@ -257,13 +250,9 @@ impl AudioQueue {
                 return None;
             }
             if base_seq % DATA_SHARDS as u16 != 0 {
-                // Blocks must start on a 4-packet boundary (not so on GFE 3.13). Require a
-                // consecutive streak before latching so a stray malformed packet cannot shut FEC off.
+                // Blocks must start on a 4-packet boundary (not so on GFE 3.13).
                 self.stats.packet_count_fec_invalid += 1;
-                self.incompatible_streak = self.incompatible_streak.saturating_add(1);
-                if self.incompatible_streak >= INCOMPATIBLE_STREAK {
-                    self.incompatible_server = true;
-                }
+                self.incompatible_server = true;
                 return None;
             }
             block_size = (length - RTP_HEADER - FEC_HEADER) as u16;
@@ -275,7 +264,6 @@ impl AudioQueue {
         if self.synchronizing && self.oldest_rtp_base_seq == 0 {
             self.oldest_rtp_base_seq = base_seq.wrapping_add(DATA_SHARDS as u16);
             self.next_rtp_seq = self.oldest_rtp_base_seq;
-            self.incompatible_streak = 0;
             return None;
         }
 
@@ -289,13 +277,9 @@ impl AudioQueue {
                 if block.block_size != block_size {
                     // Hosts with variable packet sizes cannot use this FEC scheme.
                     self.stats.packet_count_fec_invalid += 1;
-                    self.incompatible_streak = self.incompatible_streak.saturating_add(1);
-                    if self.incompatible_streak >= INCOMPATIBLE_STREAK {
-                        self.incompatible_server = true;
-                    }
+                    self.incompatible_server = true;
                     return None;
                 }
-                self.incompatible_streak = 0;
                 return if block.fully_reassembled {
                     None
                 } else {
@@ -305,11 +289,6 @@ impl AudioQueue {
                 position = index;
                 break;
             }
-        }
-
-        self.incompatible_streak = 0;
-        if self.blocks.len() >= MAX_FEC_BLOCKS {
-            return None;
         }
 
         let mut block = self.allocate_block(block_size);
@@ -407,8 +386,7 @@ impl AudioQueue {
         }
     }
 
-    /// `RtpaAddPacket`: `packet` is the whole datagram (at most `MAX_PACKET_SIZE` bytes, or
-    /// `MAX_UNCHUNKED_PACKET_SIZE` for unchunked AC3 and E-AC3; blocks size to their packets).
+    /// `RtpaAddPacket`: `packet` is the whole datagram (at most 1400 bytes).
     pub(super) fn add_packet(
         &mut self,
         header: &RtpHeader,
@@ -433,25 +411,18 @@ impl AudioQueue {
             if !block.marks[pos] {
                 return AddResult::Queued;
             }
-            let next_seq = header.seq.wrapping_add(1);
-            let in_order = header.seq == self.next_rtp_seq;
-            let finishes_block =
-                in_order && next_seq == block.base_seq.wrapping_add(DATA_SHARDS as u16);
-            // The 4th in-order head packet plays straight from `datagram` and frees the block.
-            if !finishes_block {
-                block.data_packet_mut(pos).copy_from_slice(packet);
-            }
+            block.data_packet_mut(pos).copy_from_slice(packet);
             block.marks[pos] = false;
             block.data_received += 1;
 
             // The common case: the next packet in order is played right away.
-            if in_order {
+            if header.seq == self.next_rtp_seq {
                 if usize::from(block.data_received) == DATA_SHARDS {
                     block.fully_reassembled = true;
                 }
-                self.next_rtp_seq = next_seq;
+                self.next_rtp_seq = header.seq.wrapping_add(1);
                 block.next_data_index += 1;
-                if finishes_block {
+                if self.next_rtp_seq == block.base_seq.wrapping_add(DATA_SHARDS as u16) {
                     self.free_block_head();
                 }
                 return if self.has_packet_ready() {

@@ -1,7 +1,7 @@
 [workspace]
-members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop", "desktop-config", "desktop-media", "desktop-ui", "policy", "traverse"]
+members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop", "policy", "traverse"]
 # The desktop client needs SDL3 and FFmpeg; plain `cargo test` here stays the engine's.
-default-members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop-config", "desktop-ui", "policy", "traverse"]
+default-members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "policy", "traverse"]
 exclude = ["vendor/sdl3-src"]
 resolver = "3"
 
@@ -14,7 +14,7 @@ sdl3-src = { path = "vendor/sdl3-src" }
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-rust-version = "1.94"
+rust-version = "1.91"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -30,79 +30,14 @@ unimplemented = "warn"
 [profile.release]
 panic = "abort"
 opt-level = 3
-lto = "thin"
+lto = true
 codegen-units = 1
 
-# Fast local debug APK profile (-PrustProfile=android-dev): optimized enough for smooth streaming
-# without thin-LTO / single-CGU link times. Release APKs stay on [profile.release].
-[profile.android-dev]
-inherits = "release"
-opt-level = 2
-lto = false
-codegen-units = 16
-debug = false
-
-# Match root Cargo.toml: line tables keep file:line in panics for workspace crates while
-# skipping full DWARF debug info for dependencies (shrinks client target dirs ~70% and speeds linking).
 [profile.dev]
 panic = "abort"
-debug = "line-tables-only"
 
-[profile.dev.package."*"]
-debug = false
-
-# RSA key generation and ring crypto/TLS (client identities, test hosts) take minutes unoptimized.
+# RSA key generation (client identities, test hosts) takes minutes unoptimized.
 [profile.dev.package.num-bigint-dig]
 opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
-[profile.dev.package.ring]
-opt-level = 3
-[profile.dev.package.regex]
-opt-level = 2
-[profile.dev.package.regex-automata]
-opt-level = 2
-[profile.dev.package.regex-syntax]
-opt-level = 2
-
-# Pure-CPU UI rendering, font shaping, image codecs, and AEC3 DSP dependencies:
-# unoptimized, desktop UI and font_loader unit tests take 20-60 s each. Compiled once
-# per target/sccache and reused across workspace edits.
-[profile.dev.package.egui]
-opt-level = 2
-[profile.dev.package.epaint]
-opt-level = 2
-[profile.dev.package.vello_cpu]
-opt-level = 2
-[profile.dev.package.vello_common]
-opt-level = 2
-[profile.dev.package.harfrust]
-opt-level = 2
-[profile.dev.package.skrifa]
-opt-level = 2
-[profile.dev.package.read-fonts]
-opt-level = 2
-[profile.dev.package.font-types]
-opt-level = 2
-[profile.dev.package.image]
-opt-level = 2
-[profile.dev.package.png]
-opt-level = 2
-[profile.dev.package.zune-jpeg]
-opt-level = 2
-[profile.dev.package.flate2]
-opt-level = 2
-[profile.dev.package.fdeflate]
-opt-level = 2
-[profile.dev.package.miniz_oxide]
-opt-level = 2
-[profile.dev.package.sonora]
-opt-level = 2
-[profile.dev.package.sonora-aec3]
-opt-level = 2
-[profile.dev.package.sonora-fft]
-opt-level = 2
-[profile.dev.package.sonora-ns]
-opt-level = 2
-[profile.dev.package.sonora-simd]
-opt-level = 2

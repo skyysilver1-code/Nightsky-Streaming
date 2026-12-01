@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="stream_touch_off_help">Il touch è disattivato. Scorri indietro o premi Indietro per il Centro di controllo.</string>
+    <string name="stream_touch_off_help">Il touch è disattivato. Scorri indietro o premi Indietro per il menu dello stream.</string>
     <string name="title_local_cursor_speed">Velocità del cursore locale</string>
     <string name="title_trackpad_acceleration">Accelerazione del trackpad</string>
     <string name="summary_trackpad_acceleration">I movimenti lenti del dito mirano con precisione e gli scorrimenti rapidi arrivano più lontano. Lasciala attiva a meno che tu non preferisca che il puntatore segua il dito uno a uno; Trackpad e Cursore locale la applicano dal prossimo stream.</string>
+    <string name="title_trackpad_acceleration_curve">Intensità dell’accelerazione</string>
     <string-array name="trackpad_acceleration_curve_names">
         <item>@string/settings_choice_off</item>
         <item>Leggera</item>
@@ -12,6 +13,7 @@
     </string-array>
     <string name="title_trackpad_momentum">Scivolamento dopo uno scatto</string>
     <string name="summary_trackpad_momentum">Dopo uno scatto rapido il puntatore continua a muoversi e rallenta; toccando lo schermo si ferma subito. Modalità touch Trackpad e Cursore locale.</string>
+    <string name="title_trackpad_momentum_glide">Distanza di scivolamento</string>
     <string-array name="trackpad_momentum_glide_names">
         <item>@string/settings_choice_off</item>
         <item>Corta</item>
@@ -44,6 +46,4 @@
     <string name="title_finger_tap_on_cancel">Tocchi annullati dal sistema</string>
     <string name="summary_finger_tap_on_cancel">I tocchi con tre e quattro dita che il sistema annulla, come su alcuni telefoni Oppo e ColorOS, eseguono comunque la loro azione se le dita sono atterrate insieme e sono rimaste ferme; da Android 13 in poi contano solo gli annullamenti che il sistema segnala come propri, su Android 12 e precedenti qualsiasi annullamento in quell’intervallo. Attivalo solo se i tocchi con tre o quattro dita non fanno nulla quando le dita sono vicine.</string>
     <string name="summary_multi_touch_finger_taps">Nella modalità Multi-touch, i tocchi con tre e quattro dita eseguono le loro azioni e non arrivano più al PC come tocchi. Lascialo disattivato se qualcosa sul PC usa quei tocchi.</string>
-    <string name="title_pinch_to_zoom">Pizzica per ingrandire</string>
-    <string name="summary_pinch_to_zoom">Pizzica con due dita sullo streaming per ingrandire e spostare l’immagine in qualsiasi momento quando la modalità touch è attiva. Lascia disattivata questa opzione per limitare i gesti a due dita allo scorrimento del touchpad o attiva temporaneamente Zoom dal Centro di controllo.</string>
 </resources>

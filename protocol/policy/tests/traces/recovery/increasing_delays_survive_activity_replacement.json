@@ -1,7 +1,7 @@
 {
   "source": "StreamRecoveryPolicyTest.increasingDelaysAndBudgetSurviveActivityReplacement",
   "rust": "recovery::StreamRecoveryPolicy",
-  "java": "com.limelight.policy.RecoveryPolicyTrace",
+  "java": "com.limelight.StreamRecoveryPolicy",
   "new": [0, 0],
   "calls": [
     {"call": "next_delay", "args": [10000, -1], "expect": 1000},
