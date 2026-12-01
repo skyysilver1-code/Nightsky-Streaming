@@ -487,6 +487,10 @@ final class GameConnection {
             // Nightsky: no "Input only" label on the top screen; the external-display touchpad hint stays.
             game.findViewById(R.id.inputOnlyStatus).setVisibility(
                     game.externalPresentation != null ? View.VISIBLE : View.GONE);
+            // Nightsky: Remote Input (and its small-stream form) leaves the top screen black.
+            game.findViewById(R.id.inputOnlyCover).setVisibility(
+                    game.app.getRole() == NvApp.Role.INPUT_ONLY && game.externalPresentation == null
+                            ? View.VISIBLE : View.GONE);
             game.currentBitrate = game.app.isSmallStreamInputOnly() ? game.prefConfig.bitrate : game.conn.getStartBitrateKbps();
             game.overlays.notePyroWaveFallback();
             game.adaptation.startStreamBitrate();

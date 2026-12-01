@@ -583,3 +583,33 @@ fn hdr10_only_asks_a_host_that_offers_it_to_leave_out_the_dynamic_metadata() {
     };
     assert!(!sdr.query(&offering, false).contains("rlHdrDynamic"));
 }
+
+#[test]
+fn remote_input_keeps_the_pc_on_its_own_displays() {
+    // Nightsky: a host with display modes is asked for its physical display, so no virtual
+    // display appears for a session that shows no picture.
+    let caps = rubylight();
+    assert!(caps.has(Feature::HostDisplayModes));
+    let input = LaunchRequest {
+        role: AppRole::InputOnly,
+        virtual_display: true,
+        host_display: HostDisplay::ExtendedPrimary,
+        ..request()
+    };
+    let q = input.query(&caps, false);
+    assert!(q.contains("&hostDisplay=physical"), "{q}");
+    assert!(!q.contains("virtualDisplay"), "{q}");
+    // A small stream keeps the host's own choice, and hosts without display modes get nothing.
+    let small = LaunchRequest {
+        small_stream_input_only: true,
+        ..input.clone()
+    };
+    assert!(!small.query(&caps, false).contains("hostDisplay"));
+    assert!(!input.query(&HostCapabilities::UNKNOWN, false).contains("hostDisplay"));
+    // Streams are unchanged.
+    let stream = LaunchRequest {
+        host_display: HostDisplay::ExtendedPrimary,
+        ..request()
+    };
+    assert!(stream.query(&caps, false).contains("&hostDisplay=extended_primary"));
+}

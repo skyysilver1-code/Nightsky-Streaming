@@ -312,10 +312,15 @@ impl super::HostClient {
 
 impl LaunchRequest {
     fn host_display_choice(&self, caps: &HostCapabilities) -> HostDisplay {
-        if caps.has(Feature::HostDisplayModes) {
-            self.host_display.for_role(self.role)
-        } else {
+        if !caps.has(Feature::HostDisplayModes) {
             HostDisplay::HostDefault
+        } else if self.role == AppRole::InputOnly && !self.small_stream_input_only {
+            // Nightsky: Remote Input shows no picture, so the PC keeps its own displays and makes no
+            // virtual one. A small stream keeps the host's choice: on a physical display its 640x360
+            // mode could change the PC monitor's resolution.
+            HostDisplay::Physical
+        } else {
+            self.host_display.for_role(self.role)
         }
     }
 

@@ -29,8 +29,9 @@ final class ThorPadStatsView extends TextView {
         this.sample = sample;
         setTextColor(ThorTheme.text(context));
         setShadowLayer(3f, 0f, 1f, ThorTheme.dark(context) ? Color.BLACK : 0x66000000);
-        setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        setTextSize(12);
+        // The clock's light face and size, so the stats read as part of the status bar.
+        setTypeface(Typeface.DEFAULT);
+        setTextSize(11);
         setLineSpacing(0f, 1.05f);
         setIncludeFontPadding(false);
         setClickable(false);

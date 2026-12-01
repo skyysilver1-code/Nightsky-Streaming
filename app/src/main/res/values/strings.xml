@@ -705,4 +705,6 @@
     <string name="party_audio_bt_a2dp_notice">Using your device’s built-in mic to keep Bluetooth headphones in stereo.</string>
     <string name="controller_studio_deadzone_readout_outer">%1$d%% · Outer %2$d%% · Trig %3$d%%</string>
     <string name="sharp_cas_menu" translatable="false">AMD CAS</string>
+    <!-- Nightsky: accessibility name of Remote Input's keyboard on the top screen. -->
+    <string name="thor_top_keyboard">Top screen keyboard</string>
 </resources>

@@ -51,6 +51,11 @@ public class DesktopControlsPanel extends LinearLayout {
         default CharSequence padStatsText() { return null; }
         /** Nightsky: the trackpad stats are on screen, so the stream keeps measuring them with the overlay off. */
         default void padStatsWanted(boolean wanted) { }
+        /** Nightsky: the keyboard button opens a keyboard on another screen (Remote Input's top screen). */
+        default boolean keyboardOnOtherScreen() { return false; }
+        default void toggleOtherScreenKeyboard() { }
+        /** Nightsky: Fn changed the keys; the keyboard on the other screen is rebuilt to match. */
+        default void otherScreenKeyboardChanged() { }
         default void gamepad(int control,boolean down) { }
         default boolean pictureFiltersAvailable() { return false; }
         default int pictureFilter(String key) { return 0; }
@@ -134,6 +139,16 @@ public class DesktopControlsPanel extends LinearLayout {
         setElevation(dp(12));
         setContentDescription(context.getString(R.string.desktop_controls_title));
         rebuild();
+    }
+
+    /** Nightsky: the bottom screen's keyboard by itself, for Remote Input's top screen. */
+    public static android.widget.LinearLayout keyboardOnly(Context context, Sink sink) {
+        return ThorControlsLayout.keyboardOnly(context, sink);
+    }
+
+    /** Nightsky: the bottom screen's "Show the keyboard on the top screen" choice for Remote Input. */
+    public static boolean remoteKeyboardOnTop(Context context) {
+        return ThorBindings.load(context).remoteKeyboardTop;
     }
 
     public Mode getMode() { return mode; }
