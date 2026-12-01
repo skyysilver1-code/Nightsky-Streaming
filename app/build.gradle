@@ -17,7 +17,7 @@ if (hasReleaseSigning && !releaseSigning.values().every { it }) {
 }
 def brandName = project.property('brandName').toString()
 // Nightsky: APKs are named Nightsky-Streaming-Build<N>-<flavor>-<type>.apk, with N taken from versionName below.
-base { archivesName = "Nightsky-Streaming-Build151" }
+base { archivesName = "Nightsky-Streaming-Build153" }
 // A build for a store that updates the app itself, such as Google Play: no in-app updater.
 def storeBuild = project.findProperty('githubUpdates') == 'false'
 
@@ -79,8 +79,8 @@ android {
         minSdk 25
         targetSdk 36
 
-        versionName "7.0.1-nightsky151"
-        versionCode = 1501
+        versionName "7.0.1-nightsky153"
+        versionCode = 1503
 
         resValue "string", "app_name", brandName
         buildConfigField "String", "BRAND_NAME", "\"${brandName}\""

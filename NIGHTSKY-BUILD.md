@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 151
+# Nightsky Streaming Build 153
 
-Based on Nightjar 7.0.1, tag `v7.0.1`, commit `f873dd9b`. Android package `com.butterpollo.client.nightskystreaming`, version `7.0.1-nightsky151`, version code 1501. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.0.1, tag `v7.0.1`, commit `f873dd9b`. Android package `com.butterpollo.client.nightskystreaming`, version `7.0.1-nightsky153`, version code 1503. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -12,7 +12,7 @@ bash gradlew -PabiFilters=arm64-v8a -PdebugNotDebuggable -PunsignedUpdate :app:a
 
 `gradle.properties` sets `debugIdSuffix=.nightskystreaming`, which gives the package name above. The SDL sources under `protocol/vendor/sdl3-src/SDL` are included in this archive (the git submodule pin is the same in 6.3.1 and 7.0.1).
 
-Sign the resulting APK with the original Nightsky keystore using `Sign-Nightsky.ps1 -UnsignedApk <apk> -Build 151`. The script refuses build numbers containing 2, 6 or 8. The expected signing certificate SHA-256 is `162be63796e67ed5a7143d03321b1eab991362773a482e3a0d07b0d51dfd1684`.
+Sign the resulting APK with the original Nightsky keystore using `Sign-Nightsky.ps1 -UnsignedApk <apk> -Build 153`. The script refuses build numbers containing 2, 6 or 8. The expected signing certificate SHA-256 is `162be63796e67ed5a7143d03321b1eab991362773a482e3a0d07b0d51dfd1684`.
 
 ## Building on GitHub
 
@@ -22,9 +22,14 @@ To have it signed there, add two repository secrets (Settings > Secrets and vari
 
 Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does not run them.
 
+## Changes in Build 153
+
+- Trackpad stats show the overlay's first line (resolution, codec, HDR, engine and FPS) again, on the trackpad and in fullscreen.
+- Settings: a link into a section (such as the stream size) opens it for that visit only, and picking a section shows its top; the whole Android unit-test suite passes.
+
 ## Changes in Build 151
 
-- Trackpad stats: in fullscreen they sit under the battery and clock instead of over them, use the clock's lighter type, and leave out the first line (resolution, codec and FPS), which the status bar already covers.
+- Trackpad stats: in fullscreen they sit under the battery and clock instead of over them, use the clock's lighter type.
 - Remote Input: the PC is asked to keep its own displays (`hostDisplay=physical`), so no virtual display appears, on hosts that offer display choices. The small-stream form keeps the host's choice, because a 640x360 mode on a physical display could change the monitor's resolution. The top screen stays black with no label; touches still reach the stream.
 - New bottom-screen setting, Keyboard > Remote Input > "Show the keyboard on the top screen". In Remote Input the keyboard button then opens the keyboard on the lower part of the black top screen while the bottom screen keeps the trackpad; Fn changes that keyboard. Off by default.
 

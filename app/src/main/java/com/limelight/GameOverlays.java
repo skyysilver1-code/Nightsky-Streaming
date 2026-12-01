@@ -488,10 +488,8 @@ final class GameOverlays {
 
     /** Nightsky: the statistics text for the AYN Thor trackpad, or "" before the first sample. */
     CharSequence thorPadStatsText() {
-        // The first line (resolution, codec, HDR, engine, FPS) is left out: the status bar already shows the FPS.
+        // The whole overlay text, its first line (resolution, codec, HDR, engine, FPS) included.
         String text = statisticsPerformanceText.toString();
-        int lineEnd = text.indexOf('\n');
-        text = lineEnd < 0 ? "" : text.substring(lineEnd + 1);
         return text.isEmpty() ? text : PerformanceOverlay.withLinkNotice(game, text, game.linkNotice);
     }
 

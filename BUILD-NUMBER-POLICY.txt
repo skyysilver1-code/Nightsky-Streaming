@@ -1,6 +1,6 @@
 User build-number preference: skip any build number whose decimal digits contain 2, 6 or 8, and skip 13.
-Current build: 151 (versionCode 1501, version 7.0.1-nightsky151). Next permitted build: 153.
+Current build: 153 (versionCode 1503, version 7.0.1-nightsky153). Next permitted build: 154.
 Build 149 (installed on the AYN Thor) came from another line of work; 150 and later sit above it.
 When changing the build number, also update archivesName in app/build.gradle and the workflow's default build.
 Android versionCode must stay monotonically increasing; also pick a versionCode without 2, 6 or 8
-(after 1501: 1503, 1504, 1505, 1507...).
+(after 1503: 1504, 1505, 1507, 1509...).
