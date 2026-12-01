@@ -18,9 +18,6 @@
     <!-- The fold: stores nothing, shows and hides the rows below it, and tells a screen reader which. -->
     <com.limelight.preferences.FoldPreference android:key="more_sections" android:title="@string/settings_more" />
     <com.limelight.preferences.PresetPreference android:key="stream_presets" android:title="@string/stream_presets" />
-    <!-- Nightsky: the user's own stream presets, beside the built-in ones. -->
-    <Preference android:key="nightsky_custom_presets" android:title="@string/custom_presets_settings"
-        android:summary="@string/custom_presets_summary" />
     <!-- Profiles span every section, so they sit with the presets; the summary names the one in use. -->
     <Preference android:key="stream_profiles" android:title="@string/profiles_title"
         android:summary="@string/profiles_summary_none" />

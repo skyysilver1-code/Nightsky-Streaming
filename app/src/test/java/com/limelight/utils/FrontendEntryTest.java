@@ -276,7 +276,7 @@ public class FrontendEntryTest {
 
         String rules = FrontendEntry.mergeEsFindRules("", "com.butterpollo.client");
         assertTrue(rules.contains("<entry>com.butterpollo.client/com.limelight.ShortcutTrampoline</entry>"));
-        assertTrue(rules.contains("<!-- Nightjar game streaming client -->"));
+        assertTrue(rules, rules.contains("<!-- " + com.limelight.BuildConfig.BRAND_NAME + " game streaming client -->"));
         assertTrue(rules.trim().endsWith("</ruleList>"));
     }
 

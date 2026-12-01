@@ -139,11 +139,11 @@ public class SettingsStructureTest {
             settle(screen);
             PreferenceScreen root = ((StreamSettings.RootFragment) shown(screen)).getPreferenceScreen();
             // Debug only on request (Show debug settings) or while one of its settings is changed.
-            assertEquals(Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "nightsky_custom_presets", "stream_profiles", "video", "display",
+            assertEquals(Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "stream_profiles", "video", "display",
                 "streaming", "advanced"), keys(root));
             prefs().edit().putBoolean(SettingRules.SHOW_DEBUG, true).commit();
             settle(screen);
-            assertEquals(Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "nightsky_custom_presets", "stream_profiles", "video", "display",
+            assertEquals(Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "stream_profiles", "video", "display",
                 "streaming", "advanced", "debug"), keys(root));
             assertEquals(screen.getString(R.string.settings_section_display), root.findPreference("display").getTitle());
             assertNotNull(root.findPreference("display").getSummary());
@@ -262,7 +262,8 @@ public class SettingsStructureTest {
             // Sharpness is always in the list (a PC's upscaler may use it); search finds it and says why it does nothing here.
             StreamSettings.SettingsFragment unused = search(screen, "sharpness");
             assertNotNull(resultGroup(unused, "upscaling_sharpness"));
-            assertTrue(String.valueOf(unused.getPreferenceScreen().findPreference("search_result_upscaling_sharpness").getSummary())
+            String sharpnessSummary = String.valueOf(unused.getPreferenceScreen().findPreference("search_result_upscaling_sharpness").getSummary());
+            assertTrue(sharpnessSummary, sharpnessSummary
                     .contains(screen.getString(R.string.tag_unused_without, screen.getString(R.string.title_upscaling))));
             ((SearchView) screen.findViewById(R.id.settings_search)).setQuery("", false);
             settle(screen);
