@@ -51,6 +51,9 @@ public class RecentStreamRowTest {
         @Implementation protected static long getVideoReceiveBufferInfo() {
             return info;
         }
+        @Implementation protected static long getDecoderDrops() {
+            return 0;
+        }
     }
 
     private ActivityController<Activity> activity;
@@ -205,6 +208,25 @@ public class RecentStreamRowTest {
                 "| dropped catch_up 2, replaced 1, other 3 |"}) {
             assertTrue(part + " in " + section, section.contains(part));
         }
+        String log = com.limelight.LimeLog.getRedactedLog();
+        assertTrue(log, log.contains("Stream summary: "));
+        assertTrue(log, log.contains("| dropped catch_up 2, replaced 1, other 3 |"));
+    }
+
+    @Test
+    public void pacingDropsOverlayLineFormatsDropsAndSharedSlots() {
+        assertNull(MediaCodecOverlayReport.formatPacingDropsLine("none", 0));
+        assertNull(MediaCodecOverlayReport.formatPacingDropsLine(null, 0));
+        assertNull(MediaCodecOverlayReport.formatPacingDropsLine("", 0));
+        assertNull(MediaCodecOverlayReport.formatPacingDropsLine("none", -1));
+        assertEquals("Discarded before display: catch_up 4",
+                MediaCodecOverlayReport.formatPacingDropsLine("catch_up 4", 0));
+        assertEquals("Discarded before display: catch_up 4, replaced 1 | shared refresh 2",
+                MediaCodecOverlayReport.formatPacingDropsLine("catch_up 4, replaced 1", 2));
+        assertEquals("Shared refresh slots: 3",
+                MediaCodecOverlayReport.formatPacingDropsLine("none", 3));
+        assertEquals("Shared refresh slots: 1",
+                MediaCodecOverlayReport.formatPacingDropsLine(null, 1));
     }
 
     @Test
@@ -262,6 +284,22 @@ public class RecentStreamRowTest {
         assertEquals(ThermalMonitor.NORMAL, (int) ReflectionHelpers.<Integer>getField(renderer, "hottestThermalLevel"));
     }
 
+
+    @Test
+    public void theRowSaysFullRangeAndTheOutputsColorRange() {
+        stream("TB375FC", "c2.mtk.hevc.decoder.lowlatency", 128);
+        ReflectionHelpers.<PreferenceConfiguration>getField(renderer, "prefs").fullRange = true;
+        MediaFormat output = MediaFormat.createVideoFormat("video/raw", 2944, 1840);
+        output.setInteger(MediaFormat.KEY_COLOR_FORMAT, 2130708361);
+        output.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
+        output.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+        output.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+        ReflectionHelpers.setField(renderer, "outputFormat", output);
+        renderer.cleanup();
+        String section = RecentStreams.section();
+        assertTrue(section, section.contains("HDR off full range"));
+        assertTrue(section, section.contains("output 2944x1840 color 2130708361 standard 1 transfer 3 range 2"));
+    }
 
     @Test
     public void aStreamThatNeverStartedLeavesNoRow() {

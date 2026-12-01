@@ -6,6 +6,7 @@ use nightjar_core::http::native_api::audio::{Audio, AudioWrite};
 use nightjar_core::http::native_api::capabilities::Capabilities;
 use nightjar_core::http::native_api::error::{ApiError, ErrorBody, ErrorCode};
 use nightjar_core::http::native_api::library::Library;
+use nightjar_core::http::native_api::party_audio::PartyAudioState;
 use nightjar_core::http::native_api::radeon::{Radeon, SettingsWrite};
 use nightjar_core::http::native_api::session::{
     ActionId, CouchMenu, CouchMenuRequest, Owner, Session, SessionApp, State,
@@ -22,7 +23,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../native-api/tests/fixtures");
-const NAMES: [&str; 17] = [
+const NAMES: [&str; 28] = [
     "capabilities",
     "library",
     "session",
@@ -30,7 +31,10 @@ const NAMES: [&str; 17] = [
     "radeon",
     "settings_write",
     "error",
+    "error_explained",
     "wake",
+    "wake_relay",
+    "wake_relay_enrolled",
     "audio",
     "audio_write",
     "files",
@@ -40,6 +44,14 @@ const NAMES: [&str; 17] = [
     "pairing_requests",
     "power",
     "update",
+    "quick_suspend",
+    "quick_suspend_refused",
+    "dvr",
+    "dvr_record",
+    "dvr_clips",
+    "stream_doctor",
+    "hub_snapshot",
+    "party_audio",
 ];
 
 fn fixture(name: &str) -> String {
@@ -89,6 +101,9 @@ fn the_hosts_fixtures_parse_and_write_back() {
     assert_eq!((write.gpu, write.changes.len()), (11520, 2));
     let error: ErrorBody = round_trip("error");
     assert_eq!(error.error.code, ErrorCode::HostControlRequired);
+    let explained: ErrorBody = round_trip("error_explained");
+    assert_eq!(explained.error.code, ErrorCode::DriverRejected);
+    assert!(explained.error.title.is_some() && explained.error.technical_detail.is_some());
     let wake: Wake = round_trip("wake");
     assert_eq!(wake.primary.as_deref(), Some("02:7C:16:B4:13:4F"));
     assert_eq!(
@@ -98,6 +113,7 @@ fn the_hosts_fixtures_parse_and_write_back() {
     assert_eq!(wake.targets[0].broadcasts, ["192.168.4.255"]);
     let _: Audio = round_trip("audio");
     let _: AudioWrite = round_trip("audio_write");
+    let _: PartyAudioState = round_trip("party_audio");
 }
 
 /// The vendored fixtures are copies of the pinned crate's, byte for byte, so a pin bump that
@@ -335,12 +351,7 @@ fn paired_client(host: &MockHost) -> HostClient {
 
 fn error_body(code: ErrorCode, message: &str) -> String {
     serde_json::to_string(&ErrorBody {
-        error: ApiError {
-            code,
-            message: message.into(),
-            setting: None,
-            retry_after_ms: None,
-        },
+        error: ApiError::new(code, message),
     })
     .unwrap()
 }
@@ -541,6 +552,44 @@ fn audio_reads_the_switches_and_writes_the_contracts_request() {
 }
 
 #[test]
+fn quick_suspend_reads_pauses_and_resumes_and_a_refusal_is_an_answer() {
+    use nightjar_core::http::native_api::quick_suspend::{QuickSuspendRequest, SuspendState};
+    let host = serve(|method, path, body| match (method, path) {
+        ("GET", "/api/native/v1/session/suspend") => (200, fixture("quick_suspend")),
+        ("POST", "/api/native/v1/session/suspend") => {
+            // The contract's request, which refuses unknown fields, takes the body.
+            let _: QuickSuspendRequest = serde_json::from_slice(body).unwrap();
+            (200, fixture("quick_suspend_refused"))
+        }
+        ("POST", "/api/native/v1/session/resume") => (200, fixture("quick_suspend")),
+        other => (404, error_body(ErrorCode::NotFound, &format!("{other:?}"))),
+    });
+    let client = paired_client(&host);
+    let paused = client.quick_suspend().unwrap();
+    assert_eq!(paused.state, SuspendState::Suspended);
+    assert_eq!(paused.suspended_by.as_deref(), Some("Living room TV"));
+    let refused = client.suspend_game().unwrap();
+    assert_eq!(
+        (refused.state, refused.reason.as_str()),
+        (SuspendState::Refused, "anti_cheat_detected")
+    );
+    assert!(refused.message.is_some());
+    assert_eq!(client.resume_game().unwrap(), paused);
+    let seen = host.seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|s| format!("{} {}", s.method, s.path))
+            .collect::<Vec<_>>(),
+        [
+            "GET /api/native/v1/session/suspend",
+            "POST /api/native/v1/session/suspend",
+            "POST /api/native/v1/session/resume"
+        ]
+    );
+    assert_eq!(seen[1].content_type.as_deref(), Some("application/json"));
+}
+
+#[test]
 fn a_refused_couch_menu_keeps_its_code() {
     for code in [
         ErrorCode::NoSession,
@@ -717,3 +766,7 @@ fn another_host_certificate_is_refused_for_every_native_call() {
     ));
     assert!(host.seen.lock().unwrap().is_empty());
 }
+
+// Stream DVR's calls.
+#[path = "native_api/dvr.rs"]
+mod dvr;

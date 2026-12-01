@@ -44,12 +44,12 @@ public class CasEightBitTest {
         ReflectionHelpers.setField(r,"renderWidth",1920);ReflectionHelpers.setField(r,"renderHeight",1080);
         ReflectionHelpers.setField(r,"refreshRate",120);
         ReflectionHelpers.setField(r,"videoFormat",ten?MoonBridge.VIDEO_FORMAT_H265_MAIN10:MoonBridge.VIDEO_FORMAT_H265);
-        ReflectionHelpers.setField(r,"sdr10",sdr);ReflectionHelpers.setField(r,"currentHdrMode",hdr);return r;
+        r.setSdr10Requested(sdr);ReflectionHelpers.setField(r,"currentHdrMode",hdr);return r;
     }
     private void format(MediaCodecDecoderRenderer r,int color,int transfer){
         MediaFormat f=MediaFormat.createVideoFormat("video/hevc",1920,1080);
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT,color);f.setInteger(MediaFormat.KEY_COLOR_TRANSFER,transfer);
-        ReflectionHelpers.setField(r,"outputFormat",f);ReflectionHelpers.callInstanceMethod(r,"checkUpscalingOutputFormat");
+        ReflectionHelpers.setField(r,"outputFormat",f);ReflectionHelpers.callInstanceMethod(r.vulkanHelper,"checkUpscalingOutputFormat");
     }
     @Test public void hevcEightBitSdrUsesTheOriginalEightBitCasConstructor(){
         try(ActivityController<Activity> c=Robolectric.buildActivity(Activity.class).create()){
@@ -87,7 +87,7 @@ public class CasEightBitTest {
         try(ActivityController<Activity> c=Robolectric.buildActivity(Activity.class).create()){
             MediaCodecDecoderRenderer r=renderer(c.get(),false,false,false);ReflectionHelpers.callInstanceMethod(r,"setupUpscaling");
             ReflectionHelpers.<UpscalingPolicy>getField(r,"upscalingPolicy").fail(UpscalingPolicy.Reason.GPU_ERROR);
-            Gles.detail="EGL swap failed";ReflectionHelpers.callInstanceMethod(r,"closeUpscaler");assertTrue(r.getCasStatus().contains(Gles.detail));r.prepareForStop();r.stop();
+            Gles.detail="EGL swap failed";ReflectionHelpers.callInstanceMethod(r.vulkanHelper,"closeUpscaler");assertTrue(r.getCasStatus().contains(Gles.detail));r.prepareForStop();r.stop();
         }
     }
     @Test public void aRealPresenterStallIsNamedSeparatelyFromTheRemovedFrameBudgetCutoff(){

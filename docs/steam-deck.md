@@ -49,10 +49,15 @@ Nightjar opens fullscreen without a window border. The controller drives everyth
 | Launcher | D-pad or left stick | Moves the focus; the first press focuses the page's first item |
 | Launcher | A / B | Selects / goes back or closes |
 | Launcher | L1 / R1 | Switches tabs |
-| Stream | **Start+Back** | Opens the stream menu |
-| Stream menu | B | Returns to the stream |
+| Stream | **Start+Back** | Opens the Control Center |
+| Control Center | LT / RT | Steps through its modules |
+| Control Center | B | Returns to the stream |
 
-Steam keeps the Steam button in Game Mode, so the Hold Guide shortcut does not reach Nightjar there; Start+Back opens the stream menu instead, and the first seconds of each stream say so. The trackpads move the pointer, and the pointer hides again as soon as the controller is used. The Quick Access menu (…) still opens Steam's own overlay.
+In Game Mode, when gamescope's frame queue holds a V-Sync stream back after a game changes its frame rate, Nightjar notices within a few seconds and shows the newest frame at each refresh instead, still without tearing, and says so. This applies to Lowest latency, Balanced and PC's frame times; a gamescope frame limit keeps its own pacing.
+
+Steam keeps the Steam button in Game Mode, so the Hold Guide shortcut does not reach Nightjar there; Start+Back opens the Control Center instead, and the first seconds of each stream say so. The trackpads move the pointer, and the pointer hides again as soon as the controller is used. The Quick Access menu (…) still opens Steam's own overlay.
+
+Gyroscope and accelerometer motion controls work automatically in Game Mode when **Motion controls** is enabled in Settings, even while Steam exposes the Deck through Steam Virtual Gamepad. To use the physical Deck's back grips and trackpads directly through SDL instead (with Steam Input disabled for Nightjar), prepend `SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0 SDL_GAMECONTROLLER_IGNORE_DEVICES="" %command%` before the existing `run ...` arguments in Steam's **Launch Options** (or pass `--env=SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0 --env=SDL_GAMECONTROLLER_IGNORE_DEVICES=` after `run`).
 
 ## HDR
 
@@ -60,7 +65,7 @@ With HDR turned on in the Steam Deck OLED's display settings (or gamescope start
 
 ## What the Flatpak can't do
 
-- **Forwarding webcams and audio devices.** Most USB devices are forwarded from the Flatpak as from the other packages. Webcams and audio devices go through Linux's USB/IP tools instead (usbip-host, bound through `pkexec` and Nightjar's helper as root), which the sandbox can't reach; the **USB devices** list says so for them. Use the `.deb`, `.rpm` or AppImage with your distribution's usbip package for those.
+- **Kernel `usbip-host` binding for USB devices.** Most USB devices — including webcams, audio devices and composite controllers with isochronous interfaces — are forwarded from the Flatpak through Nightjar's userspace `libusb` path. Binding devices through Linux's kernel `usbip-host` tools (`pkexec` and Nightjar's root helper) is unavailable inside the sandbox; use the `.deb`, `.rpm` or AppImage with your distribution's `usbip` package if you prefer kernel `usbip-host`.
 
 The Flatpak has the network, the GPU, controllers and audio, so discovery, Wake-on-LAN, controllers, the microphone and hardware decoding work as in the other Linux packages. The Steam Deck's AMD graphics decode with the runtime's own drivers; on Intel graphics, VA-API in a Flatpak needs `flatpak install --user flathub org.freedesktop.Platform.VAAPI.Intel//25.08`.
 

@@ -38,7 +38,7 @@ public class Thor030Test {
        for(int i=0;i<row.getChildCount();i++){View key=row.getChildAt(i);LinearLayout.LayoutParams s=(LinearLayout.LayoutParams)key.getLayoutParams();assertTrue(s.weight>0);assertTrue(key.getHeight()>0);occupied+=key.getWidth()+s.leftMargin+s.rightMargin;}
        assertEquals("each row fills horizontally",row.getWidth(),occupied);
       }
-      assertEquals("no empty vertical keyboard band",viewport.getHeight(),rowsHeight);
+      assertEquals("no empty vertical keyboard band beyond the gutters",viewport.getHeight(),rowsHeight+keys.getPaddingTop()+keys.getPaddingBottom());
       assertTrue(labeled(viewport,"Space").getWidth()>labeled(viewport,"a").getWidth()*2);
      }
     }

@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 154
+# Nightsky Streaming Build 155
 
-Based on Nightjar 6.3.1, commit `2e847def04d367bad870c95f3859f1cbe348aeb5`. Android package `com.butterpollo.client.nightskystreaming`, version `6.3.1-nightsky154`, version code 1504. Build 154 is the Build 149 source (version code 446), renumbered so it installs over Build 153; the Nightjar 7.0.1 line (Builds 150 to 153) is on the branch `build153-backup`. Includes the Rust engine, Thor controls, fullscreen keyboard, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.0.1, tag `v7.0.1`, commit `f873dd9b`. Android package `com.butterpollo.client.nightskystreaming`, version `7.0.1-nightsky155`, version code 1505. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -10,7 +10,9 @@ Use JDK 21, Android platform 37.0, NDK 29.0.14206865 and Rust with the aarch64-l
 bash gradlew -PabiFilters=arm64-v8a -PdebugNotDebuggable -PunsignedUpdate :app:assembleNonRootDebug -x :app:verifyReleaseSigning
 ```
 
-Sign the resulting APK with the original Nightsky keystore using `Sign-Nightsky.ps1 -UnsignedApk <apk> -Build 154`. The script refuses build numbers containing 2, 6 or 8. The expected signing certificate SHA-256 is `162be63796e67ed5a7143d03321b1eab991362773a482e3a0d07b0d51dfd1684`.
+`gradle.properties` sets `debugIdSuffix=.nightskystreaming`, which gives the package name above. The SDL sources under `protocol/vendor/sdl3-src/SDL` are included in this archive (the git submodule pin is the same in 6.3.1 and 7.0.1).
+
+Sign the resulting APK with the original Nightsky keystore using `Sign-Nightsky.ps1 -UnsignedApk <apk> -Build 155`. The script refuses build numbers containing 2, 6 or 8. The expected signing certificate SHA-256 is `162be63796e67ed5a7143d03321b1eab991362773a482e3a0d07b0d51dfd1684`.
 
 ## Building on GitHub
 
@@ -20,7 +22,50 @@ To have it signed there, add two repository secrets (Settings > Secrets and vari
 
 Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does not run them.
 
-## Changes in Build 149
+## Changes in Build 155
+
+- The same code as Build 153, back on Nightjar 7.0.1 after Build 154 (the Build 149 source on Nightjar 6.3.1). Renumbered so it installs over Build 154.
+
+## Changes in Build 153
+
+- Trackpad stats show the overlay's first line (resolution, codec, HDR, engine and FPS) again, on the trackpad and in fullscreen.
+- Settings: a link into a section (such as the stream size) opens it for that visit only, and picking a section shows its top; the whole Android unit-test suite passes.
+
+## Changes in Build 151
+
+- Trackpad stats: in fullscreen they sit under the battery and clock instead of over them, use the clock's lighter type.
+- Remote Input: the PC is asked to keep its own displays (`hostDisplay=physical`), so no virtual display appears, on hosts that offer display choices. The small-stream form keeps the host's choice, because a 640x360 mode on a physical display could change the monitor's resolution. The top screen stays black with no label; touches still reach the stream.
+- New bottom-screen setting, Keyboard > Remote Input > "Show the keyboard on the top screen". In Remote Input the keyboard button then opens the keyboard on the lower part of the black top screen while the bottom screen keeps the trackpad; Fn changes that keyboard. Off by default.
+
+Build 150 was the 7.0.1 rebase below, renumbered (version code 1500) to install over Build 149.
+
+## Changes in Build 145
+
+Rebase onto Nightjar 7.0.1. Upstream's tabbed Control Center replaces the old stream menu and its More page; Nightsky's items are added to it:
+
+- Floating keyboard and Bottom controls are Quick tiles; Sharpening is a Picture tile; Apply preset sits in Power next to Reconnect; Controller mouse settings is the first row of Quick's list and Customize buttons the last. The active preset's name shows in the Control Center heading.
+- Customize buttons now moves an item between its tab's cards and its tab's list (shown as Card or List). Saved choices from Build 144 still apply.
+- The Bitrate & FPS item shows the current bitrate and frame rate, and the Overlay item shows the overlay mode.
+
+New in Build 145: stream stats on the AYN Thor trackpad. Turn on "Show stream stats on the trackpad" in the bottom screen's settings (Appearance > Status bar). The main overlay's statistics then show in the trackpad's top left corner, in fullscreen too, and hide while the keyboard covers the trackpad. They are measured even with the main screen's overlay off. In Input-only mode the "Input only" label no longer shows on the top screen.
+
+Nightsky behavior kept where 7.0.1 changed it:
+
+- No blur behind the Control Center or stream sheets. The opaque panel keeps the game sharp and saves GPU time. Upstream's blur code is still there, behind a switch.
+- The PC list does not search the network on its own. Search runs for 10 seconds when asked, from the toolbar or from the empty page's Search button, and stops when the page is left. Upstream's footer under the PC list is gone.
+- The bitrate slider in the rate dialog sends the new bitrate as soon as it is released and keeps the dialog open; a typed frame rate still waits for OK.
+
+Fixes:
+
+- Without changes, 7.0.1's Control Center would have failed on every stream: the shared Rust model refuses tiles it does not know, and the label lookup throws for them. Nightsky's tiles now have a module in `nightjar-policy`, and the Android-only rows are placed on the Android side.
+- Steadier PyroWave bitrate recovery (`steady_pyrowave_bitrate`) was read but never reached the bitrate controller in Build 144. It is now passed to the Rust controller: unless congestion is severe, it waits for one more sample before lowering the bitrate, and it raises it back in steps half as large.
+- The settings catalog (`protocol/policy/settings.toml`) now lists Nightsky's three new settings rows, so `scripts/generate-settings.py --check` passes again; `docs/settings.md` is regenerated.
+- Upstream's new user-facing text says Nightsky in every language, apart from the wake-relay message, which refers to the desktop Nightjar app. The refresh-rate hints and the engine start-up errors say Nightsky too.
+- Tests updated for Nightsky behavior: on-demand PC search, the top row Settings → Presets → Search → Add PC, the rate dialog slider, floating-keyboard taps, the host FPS on the bottom screen, CAS and LumaSharpen strengths in host profiles, the Control Center without blur, and a new `NightskyControlCenterTest`.
+
+Not verified in this environment: the APK build, the Gradle unit tests, the Rust tests and the native (C++/Vulkan) build. Java sources were compiled against the Android 36 API with stand-ins for AndroidX and Material; the only errors left are from those missing libraries.
+
+## Changes in Build 144
 
 - Presets no longer save or restore the bottom-screen panel (`desktop_controls_config_v1`: pointer speed, scroll direction, double-tap right-click and so on) or the floating keyboard appearance. Bottom-screen layout and appearance stay global, and changing them no longer marks a preset Custom. Older presets that captured these keys are ignored for them on load.
 - Presets saved by older builds without the GPU-driver, host-profile, per-game or stream-profile sections now load, and show as the active preset, instead of failing.
@@ -28,14 +73,6 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 - TV/controller top row: hidden controls past the row's end now lead back to the last shown control. Before, with no PC, Right from Presets could follow a stale link and fall through to the content below.
 - `PcViewLifecycleTest` expects the intended path Settings → Presets → Search → Add PC (Presets ends the row with no PC).
 - Signing script renamed to `Sign-Nightsky.ps1` and takes `-Build`; it rejects build numbers containing 2, 6 or 8.
-- Version: `6.3.1-nightsky149`, versionCode 443.
+- Version: `6.3.1-nightsky144`, versionCode 443.
 
 Known host-side limits (not fixable in the client): Windows ignores an injected Win+L, and a Caps Lock that was already on at the host before streaming is not reported to the client, so the legends start out assuming it is off.
-
-## Trackpad statistics
-
-Bottom-screen settings → Trackpad → Stream statistics → Show statistics in trackpad. This optional view uses the existing detailed stream statistics and updates once per second in normal and fullscreen layouts. Pointer gestures pass through. Host hardware telemetry is outside this view. The native libraries are reused byte for byte from signed Build 143 because their source is unchanged.
-
-Build 149 fixes bottom-screen statistics collection when the main display overlay is disabled. Collection follows the trackpad statistics view lifecycle and stops when the view is detached, hidden or inactive.
-
-Build 149 automatically hides trackpad statistics and pauses their collection while the bottom keyboard is shown, including fullscreen mode. Closing the keyboard restores statistics when the option remains enabled.

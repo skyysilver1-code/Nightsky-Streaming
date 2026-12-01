@@ -55,10 +55,64 @@ public class CompositorHeartbeatTest {
 
         heartbeat.stop();
         assertFalse(heartbeat.running());
+        assertEquals(View.GONE, dot.getVisibility());
+        shadowOf(Looper.getMainLooper()).idle();
         assertNull("gone when stopped", dot.getParent());
         int stopped = color(dot);
         idle(CompositorHeartbeat.INTERVAL_MS * 3);
         assertEquals("no tick after stop", stopped, color(dot));
+    }
+
+    @Test
+    public void restartingBeforeDeferredRemovalReusesTheDotWithoutDuplicateAdd() {
+        FrameLayout window = new FrameLayout(RuntimeEnvironment.getApplication());
+        CompositorHeartbeat heartbeat = new CompositorHeartbeat(window);
+        View dot = heartbeat.dot();
+
+        heartbeat.start();
+        heartbeat.stop();
+        assertEquals(View.GONE, dot.getVisibility());
+        heartbeat.start();
+        shadowOf(Looper.getMainLooper()).idle();
+
+        assertSame(window, dot.getParent());
+        assertEquals(1, window.getChildCount());
+        assertEquals(View.VISIBLE, dot.getVisibility());
+        heartbeat.stop();
+        shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    @Test
+    public void stoppingDuringDispatchWindowVisibilityChangedDoesNotCrash() {
+        FrameLayout window = new FrameLayout(RuntimeEnvironment.getApplication());
+        CompositorHeartbeat heartbeat = new CompositorHeartbeat(window);
+        View dot = heartbeat.dot();
+        heartbeat.start();
+        View sibling = new View(RuntimeEnvironment.getApplication()) {
+            @Override
+            protected void onWindowVisibilityChanged(int visibility) {
+                super.onWindowVisibilityChanged(visibility);
+                if (visibility == View.GONE) {
+                    heartbeat.stop();
+                }
+            }
+        };
+        window.addView(sibling, 0);
+
+        window.dispatchWindowVisibilityChanged(View.GONE);
+        assertEquals(View.GONE, dot.getVisibility());
+        shadowOf(Looper.getMainLooper()).idle();
+        assertNull(dot.getParent());
+        assertEquals(1, window.getChildCount());
+    }
+
+    @Test
+    @Config(sdk = 35)
+    public void setRequestedFrameRateTargetsTheDotOnApi35() {
+        FrameLayout window = new FrameLayout(RuntimeEnvironment.getApplication());
+        CompositorHeartbeat heartbeat = new CompositorHeartbeat(window);
+        heartbeat.setRequestedFrameRate(144f);
+        assertEquals(144f, heartbeat.dot().getRequestedFrameRate(), 0f);
     }
 
     @Test
@@ -74,5 +128,60 @@ public class CompositorHeartbeatTest {
         assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, dot.getImportantForAccessibility());
         assertFalse(dot.isImportantForAccessibility());
         heartbeat.stop();
+    }
+
+    @Test
+    public void streamFallbackUsesNearZeroAlphaOnePixelAndOneSecondInterval() {
+        FrameLayout window = new FrameLayout(RuntimeEnvironment.getApplication());
+        CompositorHeartbeat heartbeat = CompositorHeartbeat.forStream(window, null);
+        assertFalse(heartbeat.usesSurfaceControl());
+        assertTrue(heartbeat.matchesStreamTarget(window, null));
+        assertFalse(heartbeat.matchesStreamTarget(new FrameLayout(RuntimeEnvironment.getApplication()), null));
+        View dot = heartbeat.dot();
+        assertNotNull(dot);
+
+        heartbeat.start();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals(1, dot.getLayoutParams().width);
+        assertEquals(1, dot.getLayoutParams().height);
+        assertEquals(CompositorHeartbeat.FALLBACK_ALPHA_ONE, color(dot));
+
+        idle(CompositorHeartbeat.STREAM_INTERVAL_MS - 100L);
+        assertEquals("must not tick before 1000 ms", CompositorHeartbeat.FALLBACK_ALPHA_ONE, color(dot));
+        idle(100L);
+        assertEquals(CompositorHeartbeat.FALLBACK_ALPHA_TWO, color(dot));
+
+        heartbeat.stop();
+        assertFalse(heartbeat.matchesStreamTarget(window, null));
+        shadowOf(Looper.getMainLooper()).idle();
+        assertNull(dot.getParent());
+    }
+
+    @Test
+    public void manualStreamUsesOpaqueOneDpViewBlackAt100Ms() {
+        FrameLayout window = new FrameLayout(RuntimeEnvironment.getApplication());
+        window.getResources().getDisplayMetrics().density = 2.0f;
+        CompositorHeartbeat heartbeat = CompositorHeartbeat.forManualStream(window);
+        assertFalse(heartbeat.usesSurfaceControl());
+        assertTrue(heartbeat.matchesStreamTarget(window, null, true));
+        assertFalse(heartbeat.matchesStreamTarget(window, null, false));
+        View dot = heartbeat.dot();
+        assertNotNull(dot);
+
+        heartbeat.start();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals(2, dot.getLayoutParams().width);
+        assertEquals(2, dot.getLayoutParams().height);
+        assertEquals(CompositorHeartbeat.COLOR_PHASE_ONE, color(dot));
+
+        idle(CompositorHeartbeat.INTERVAL_MS);
+        assertEquals(CompositorHeartbeat.COLOR_PHASE_TWO, color(dot));
+        idle(CompositorHeartbeat.INTERVAL_MS);
+        assertEquals(CompositorHeartbeat.COLOR_PHASE_ONE, color(dot));
+
+        heartbeat.stop();
+        assertFalse(heartbeat.matchesStreamTarget(window, null, true));
+        shadowOf(Looper.getMainLooper()).idle();
+        assertNull(dot.getParent());
     }
 }

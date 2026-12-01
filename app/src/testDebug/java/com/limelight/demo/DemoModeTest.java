@@ -127,7 +127,7 @@ public class DemoModeTest {
         try {
             MaterialToolbar toolbar = page.get().findViewById(R.id.host_profile_toolbar);
             assertEquals("Living-room PC", toolbar.getTitle().toString());
-            assertEquals("Rubylight 2.2.21", toolbar.getSubtitle().toString());
+            assertEquals("Rubylight 6.4.5", toolbar.getSubtitle().toString());
             PreferenceFragment fragment = (PreferenceFragment) page.get().getFragmentManager()
                     .findFragmentById(R.id.host_profile_settings);
             List<String> groups = new ArrayList<>();
@@ -136,6 +136,7 @@ public class DemoModeTest {
                 if (preference instanceof android.preference.PreferenceCategory) groups.add(preference.getTitle().toString());
             }
             assertEquals(List.of(demo.getString(R.string.settings_section_video), demo.getString(R.string.pc_settings_display),
+                    demo.getString(R.string.settings_section_audio),
                     // Debug only on request or while the PC sets its value, as in Settings.
                     demo.getString(R.string.pc_settings_connection), demo.getString(R.string.pc_settings_host)), groups);
             for (String key : new String[] {"host_display", "scale", "web_ui"}) {
@@ -269,7 +270,7 @@ public class DemoModeTest {
         try {
             StreamSettings screen = controller.get();
             // Robolectric's device has neither an Adreno GPU nor USB host support: the release checks hide both rows.
-            for (String[] row : new String[][] {{"input", "category_usb_controllers"}, {"advanced", "gpu_driver"}}) {
+            for (String[] row : new String[][] {{"controller", "category_usb_controllers"}, {"advanced", "gpu_driver"}}) {
                 ReflectionHelpers.callInstanceMethod(screen, "showSection", ReflectionHelpers.ClassParameter.from(String.class, row[0]));
                 ShadowLooper.idleMainLooper(150, TimeUnit.MILLISECONDS);
                 screen.getFragmentManager().executePendingTransactions();
@@ -330,6 +331,7 @@ public class DemoModeTest {
         assertFalse(store.hasPin());
         assertEquals(PinStore.Mode.OFF, store.mode());
         PinGate.resetForTests();
+        PinStore.clearForTests(context);
     }
 
     @Test public void driverScreenReadsAsOnASupportedPhoneAndImportsNothing() {
@@ -355,13 +357,12 @@ public class DemoModeTest {
 
     @Test public void streamMenuOffersTheMicrophoneAndTogglesItWithoutRecording() {
         Intent intent = new Intent(RuntimeEnvironment.getApplication(), DemoGameActivity.class).putExtra("state", "compact");
-        // The menu's grid comes from the shared model, which JVM tests read from nightjar-policy's sources.
-        com.limelight.ui.StreamMenuModel.use(new com.limelight.ui.RustStreamMenuModel());
         var stream = Robolectric.buildActivity(DemoGameActivity.class, intent).create();
         try {
             stream.get().onBackPressed();
             StreamMenu menu = ReflectionHelpers.getField(stream.get(), "menu");
-            MaterialButton microphone = menu.row(StreamMenu.Item.MICROPHONE);
+            // The Control Center opens on Quick; the microphone is on Audio.
+            MaterialButton microphone = menu.reveal(StreamMenu.Item.MICROPHONE);
             assertNotNull(microphone);
             assertTrue(microphone.isChecked());
             microphone.performClick();
@@ -369,7 +370,6 @@ public class DemoModeTest {
             assertTrue(menu.sheet().isShowing());
         } finally {
             stream.destroy();
-            com.limelight.ui.StreamMenuModel.use(null);
         }
     }
 }

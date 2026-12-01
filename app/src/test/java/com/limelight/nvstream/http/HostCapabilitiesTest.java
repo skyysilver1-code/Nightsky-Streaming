@@ -159,21 +159,25 @@ public class HostCapabilitiesTest {
         assertEquals(0, TestHosts.rubylight().hdrFormats());
         assertEquals(0, TestHosts.fixture("sunshine-serverinfo.xml").hdrFormats());
         // An AV1 host adds Dolby Vision 10.1 (16); bits past it are not this client's, but for the
-        // PyroWave HLG offer flag (128).
+        // offer flags: full-range Dolby Vision 8.1 (64) and HLG on PyroWave (128).
         String host = "<RustHostVersion>3.1.0</RustHostVersion><PairStatus>1</PairStatus>";
         assertEquals(31, caps(host + "<HdrFormats>31</HdrFormats>").hdrFormats());
         assertEquals(17, caps(host + "<HdrFormats>17</HdrFormats>").hdrFormats());
-        assertEquals(31 | 128, caps(host + "<HdrFormats>255</HdrFormats>").hdrFormats());
+        assertEquals(31 | 64 | 128, caps(host + "<HdrFormats>255</HdrFormats>").hdrFormats());
     }
 
     @Test
-    public void hdrFormatsKeepThePyroWaveHlgOfferFlag() {
+    public void hdrFormatsKeepTheOfferFlags() {
         String xml = TestHosts.serverInfo("rubylight-30-serverinfo.xml");
         assertEquals(143, TestHosts.caps(xml.replace("<HdrFormats>15<", "<HdrFormats>143<")).hdrFormats());
         assertEquals(131, TestHosts.caps(xml.replace("<HdrFormats>15<", "<HdrFormats>131<")).hdrFormats());
-        // Unknown bits drop out, Dolby Vision 10.1 (16) and the flag stay; the flag alone is no HDR offer.
-        assertEquals(159, TestHosts.caps(xml.replace("<HdrFormats>15<", "<HdrFormats>255<")).hdrFormats());
+        assertEquals(79, TestHosts.caps(xml.replace("<HdrFormats>15<", "<HdrFormats>79<")).hdrFormats());
+        // Unknown bits drop out, Dolby Vision 10.1 (16) and both flags (64 full-range Dolby Vision 8.1,
+        // 128 HLG on PyroWave) stay; a flag alone is no HDR offer.
+        assertEquals(223, TestHosts.caps(xml.replace("<HdrFormats>15<", "<HdrFormats>255<")).hdrFormats());
         assertEquals(0, TestHosts.caps(xml.replace("<HdrFormats>15<", "<HdrFormats>128<")).hdrFormats());
+        assertEquals(0, TestHosts.caps(xml.replace("<HdrFormats>15<", "<HdrFormats>64<")).hdrFormats());
+        assertEquals(0, TestHosts.caps(xml.replace("<HdrFormats>15<", "<HdrFormats>192<")).hdrFormats());
     }
 
     @Test
@@ -403,29 +407,31 @@ public class HostCapabilitiesTest {
     }
 
     @Test
-    public void frameWarpNeedsItsVersionFieldFromAnyHost() {
+    public void frameWarpNeedsFrameWarpProtocol2FromAnyHost() {
         for (String host : new String[] {"<appversion>7.1.431.-1</appversion>", "<Permission>0</Permission>",
                 "<FrameLimiterSupported>1</FrameLimiterSupported>", "<RustHostVersion>2.2.21</RustHostVersion>",
                 "<appversion>7.1.431.0</appversion>"}) {
-            assertTrue(host, caps(host + "<FrameWarpVersion>1</FrameWarpVersion>").has(FRAME_WARP));
-            assertTrue(host, caps(host + "<FrameWarpVersion>2</FrameWarpVersion>").has(FRAME_WARP));
-            for (String version : new String[] {"0", "-1", "bad", "", "65536"}) {
-                assertFalse(host + " " + version, caps(host + "<FrameWarpVersion>" + version +
-                        "</FrameWarpVersion>").has(FRAME_WARP));
+            assertTrue(host, caps(host + "<FrameWarpProtocol>2</FrameWarpProtocol>").has(FRAME_WARP));
+            // A host before 7.0 lists only FrameWarpVersion: Frame Warp needs the current version there.
+            assertReason(caps(host + "<FrameWarpVersion>1</FrameWarpVersion>"), FRAME_WARP, Reason.UPDATE_HOST);
+            assertReason(caps(host + "<FrameWarpVersion>2</FrameWarpVersion>"), FRAME_WARP, Reason.UPDATE_HOST);
+            for (String version : new String[] {"0", "1", "-1", "bad", "", "65536"}) {
+                assertFalse(host + " " + version, caps(host + "<FrameWarpProtocol>" + version +
+                        "</FrameWarpProtocol>").has(FRAME_WARP));
             }
             // Cursor shapes and Frame Warp are separate fields.
             assertFalse(host, caps(host + "<CursorShapeVersion>1</CursorShapeVersion>").has(FRAME_WARP));
         }
         assertNever(caps("<appversion>7.1.431.-1</appversion>"), FRAME_WARP);
         assertUnknown(caps("<appversion>7.1.431.0</appversion>"), FRAME_WARP);
-        HostCapabilities stored = caps("<RustHostVersion>2.2.21</RustHostVersion><FrameWarpVersion>1</FrameWarpVersion>");
+        HostCapabilities stored = caps("<RustHostVersion>2.2.21</RustHostVersion><FrameWarpProtocol>2</FrameWarpProtocol>");
         assertEquals(stored, HostCapabilities.fromJson(stored.toJson()));
         assertTrue(HostCapabilities.fromJson(stored.toJson()).has(FRAME_WARP));
         assertNotEquals(stored, caps("<RustHostVersion>2.2.21</RustHostVersion>"));
         // Capabilities stored before the field existed still load, without Frame Warp.
-        String olderJson = TestHosts.rubylight().toJson().replace(",\"frameWarpVersion\":-1", "")
-                .replace("\"frameWarpVersion\":-1,", "");
-        assertFalse(olderJson, olderJson.contains("frameWarpVersion"));
+        String olderJson = TestHosts.rubylight().toJson().replace(",\"frameWarpProtocol\":-1", "")
+                .replace("\"frameWarpProtocol\":-1,", "");
+        assertFalse(olderJson, olderJson.contains("frameWarpProtocol"));
         HostCapabilities older = HostCapabilities.fromJson(olderJson);
         assertTrue(older.isKnown());
         assertFalse(older.has(FRAME_WARP));
@@ -463,9 +469,15 @@ public class HostCapabilitiesTest {
             for (String value : (String[]) row[3]) {
                 assertNever(caps(host + "<" + field + ">" + value + "</" + field + ">"), feature);
             }
-            // Missing: never from Rubylight and Sunshine, unknown from an unrecognized host.
+            // Missing: never from Rubylight and Sunshine, unknown from an unrecognized host. A
+            // Sunshine-family host may still offer Dolby in its stream setup (x-ss-audio), which
+            // only the stream's handshake sees.
             assertNever(caps(host), feature);
-            assertNever(caps("<appversion>7.1.431.-1</appversion>"), feature);
+            if (feature == AUDIO_PASSTHROUGH) {
+                assertUnknown(caps("<appversion>7.1.431.-1</appversion>"), feature);
+            } else {
+                assertNever(caps("<appversion>7.1.431.-1</appversion>"), feature);
+            }
             assertUnknown(caps("<appversion>7.1.431.0</appversion>"), feature);
         }
         // Before the native API answered, its features are unknown, never supported.

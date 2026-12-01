@@ -9,6 +9,8 @@ import android.text.TextUtils;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 
+import androidx.core.content.ContextCompat;
+
 import com.limelight.R;
 import com.limelight.nvstream.http.HardwareMetrics;
 import com.limelight.nvstream.jni.MoonBridge;
@@ -197,25 +199,37 @@ public final class PerformanceOverlay {
     /**
      * The Frame Warp line of Statistics and Debug, from MoonBridge.frameWarpStatus(): whether the PC offers it and,
      * once it has learned the game's camera, the gain, the game's lag, the shift drawn last and the last second's
-     * peak. Null with the setting off.
+     * peak; then, once the PC sent them, its confidence and whether it has the gyro locked. Null with the setting off.
      */
     public static String frameWarpText(Context context, int status, float[] numbers) {
         Locale locale = context.getResources().getConfiguration().locale;
         switch (status) {
             case MoonBridge.FRAME_WARP_NOT_OFFERED: return context.getString(R.string.frame_warp_overlay_not_offered);
-            case MoonBridge.FRAME_WARP_LEARNING: return context.getString(R.string.frame_warp_overlay_learning);
+            case MoonBridge.FRAME_WARP_UPDATE_HOST: return context.getString(R.string.frame_warp_overlay_update_host);
+            case MoonBridge.FRAME_WARP_LEARNING:
+                return withConfidence(context, locale, context.getString(R.string.frame_warp_overlay_learning), numbers);
             case MoonBridge.FRAME_WARP_OFF_FOR_STREAM: return context.getString(R.string.frame_warp_overlay_off);
             case MoonBridge.FRAME_WARP_MOUSE:
             case MoonBridge.FRAME_WARP_STICK:
                 boolean mouse = status == MoonBridge.FRAME_WARP_MOUSE;
                 // Pixels per mouse count are a fraction; pixels per second of full stick are hundreds
-                return context.getString(mouse ? R.string.frame_warp_overlay_mouse : R.string.frame_warp_overlay_stick,
+                return withConfidence(context, locale, context.getString(
+                        mouse ? R.string.frame_warp_overlay_mouse : R.string.frame_warp_overlay_stick,
                         measurement(locale, numbers[0], mouse ? "%.2f" : "%.0f"),
                         measurement(locale, numbers[1], "%.0f"),
                         measurement(locale, numbers[2], "%.1f"),
-                        measurement(locale, numbers[3], "%.1f"));
+                        measurement(locale, numbers[3], "%.1f")), numbers);
             default: return null;
         }
+    }
+
+    // The Frame Warp line with the PC's confidence (numbers[4], 0 to 1, below 0 before the PC sent one) and its gyro
+    // lock (numbers[5]); a shorter array, or no confidence yet, leaves it as it is.
+    private static String withConfidence(Context context, Locale locale, String line, float[] numbers) {
+        if (numbers.length < MoonBridge.FRAME_WARP_STATUS_NUMBERS || !(numbers[4] >= 0f)) return line;
+        String percent = measurement(locale, Math.min(numbers[4], 1f) * 100f, "%.0f");
+        return context.getString(numbers[5] > 0.5f ? R.string.frame_warp_overlay_confidence_gyro
+                : R.string.frame_warp_overlay_confidence, line, percent);
     }
 
     public static CharSequence withDecoderDrops(Context context, CharSequence statistics, int decoderDrops) {
@@ -253,20 +267,15 @@ public final class PerformanceOverlay {
         return Health.GOOD;
     }
 
-    // The overlay is always over video, so it takes the night (media) tones of the shared status tokens:
-    // night_status_ok, night_status_warn, night_error, night_on_surface_variant and night_tertiary in palette.xml.
-    static final int MEDIA_OK = 0xff5fd38d;
-    static final int MEDIA_WARN = 0xfff5d06b;
-    static final int MEDIA_ERROR = 0xffffb4ab;
-    static final int MEDIA_INK_2 = 0xffcdd0dc;
-    static final int MEDIA_INFO = 0xffafc8e9;
-
-    static int healthColor(Health health) {
+    // The overlay is always over video, so it takes the night (media) tones of the shared status tokens,
+    // read from palette.xml (night_status_ok, night_status_warn, night_error, night_on_surface_variant and
+    // night_tertiary), so they follow the 7.0 tokens instead of copies of them.
+    static int healthColor(Context context, Health health) {
         switch (health) {
-            case GOOD: return MEDIA_OK;
-            case FAIR: return MEDIA_WARN;
-            case POOR: return MEDIA_ERROR;
-            default: return MEDIA_INK_2;
+            case GOOD: return ContextCompat.getColor(context, R.color.night_status_ok);
+            case FAIR: return ContextCompat.getColor(context, R.color.night_status_warn);
+            case POOR: return ContextCompat.getColor(context, R.color.night_error);
+            default: return ContextCompat.getColor(context, R.color.night_on_surface_variant);
         }
     }
 
@@ -338,16 +347,28 @@ public final class PerformanceOverlay {
         if (values.isEmpty()) return "";
         Health health = health(healthFps, receivedFps, refreshHz, networkMs, frameLossPercent, decodeMs);
         SpannableString text = new SpannableString(healthGlyph(health) + " " + android.text.TextUtils.join(" · ", values));
-        text.setSpan(new HealthSpan(health), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new HealthSpan(context, health), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return text;
+    }
+
+    /** Appends optional battery percentage and local clock time to an already-populated compact line. */
+    public static CharSequence withCompactDeviceInfo(CharSequence compactText, String batteryText, String clockText) {
+        if (compactText == null || compactText.length() == 0) return compactText;
+        boolean hasBattery = batteryText != null && !batteryText.isEmpty();
+        boolean hasClock = clockText != null && !clockText.isEmpty();
+        if (!hasBattery && !hasClock) return compactText;
+        android.text.SpannableStringBuilder out = new android.text.SpannableStringBuilder(compactText);
+        if (hasBattery) out.append(" \u00b7 ").append(batteryText);
+        if (hasClock) out.append(" \u00b7 ").append(clockText);
+        return out;
     }
 
     /** Colours the compact overlay's dot and remembers the health it stands for. */
     static final class HealthSpan extends ForegroundColorSpan {
         final Health health;
 
-        HealthSpan(Health health) {
-            super(healthColor(health));
+        HealthSpan(Context context, Health health) {
+            super(healthColor(context, health));
             this.health = health;
         }
     }
@@ -372,9 +393,9 @@ public final class PerformanceOverlay {
 
     public static CharSequence debugText(Context context, String video, String network, String decode) {
         SpannableStringBuilder text = new SpannableStringBuilder();
-        appendSection(text, context.getString(R.string.overlay_video), video);
-        appendSection(text, context.getString(R.string.overlay_network), network);
-        appendSection(text, context.getString(R.string.overlay_decode), decode);
+        appendSection(context, text, context.getString(R.string.overlay_video), video);
+        appendSection(context, text, context.getString(R.string.overlay_network), network);
+        appendSection(context, text, context.getString(R.string.overlay_decode), decode);
         return text;
     }
 
@@ -382,12 +403,12 @@ public final class PerformanceOverlay {
      * The status line under the statistics: lasting facts about this stream, such as HDR or a codec the
      * PC or device lacks, in a quieter colour, so the messages that said them once are not needed again.
      */
-    public static CharSequence withStatusLine(CharSequence base, java.util.List<String> notes) {
+    public static CharSequence withStatusLine(Context context, CharSequence base, java.util.List<String> notes) {
         if (notes.isEmpty()) return base;
         SpannableStringBuilder text = new SpannableStringBuilder(base);
         int start = text.length();
         for (String note : notes) text.append('\n').append(note);
-        text.setSpan(new ForegroundColorSpan(MEDIA_INK_2), start, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new ForegroundColorSpan(healthColor(context, Health.UNKNOWN)), start, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return text;
     }
 
@@ -403,7 +424,7 @@ public final class PerformanceOverlay {
         SpannableStringBuilder text = new SpannableStringBuilder(base);
         int start = text.length();
         text.append('\n').append(linkNoticeText(context, status));
-        text.setSpan(new ForegroundColorSpan(healthColor(Health.FAIR)), start, text.length(),
+        text.setSpan(new ForegroundColorSpan(healthColor(context, Health.FAIR)), start, text.length(),
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return text;
     }
@@ -426,6 +447,11 @@ public final class PerformanceOverlay {
                         hardwareValue(locale, values, "gpu_usage_percent", "%.1f"),
                         hardwareValue(locale, values, "gpu_temperature_c", "%.1f"),
                         hardwareValue(locale, values, "gpu_power_w", "%.1f")));
+                // The encoder load is left out where the PC sends none, as older PCs do.
+                if (values.containsKey("gpu_encoder_percent")) {
+                    hardware.append(" · ").append(context.getString(R.string.hardware_gpu_encoder_summary,
+                            hardwareValue(locale, values, "gpu_encoder_percent", "%.1f")));
+                }
                 continue;
             }
             hardware.append("\n\n").append(context.getString(R.string.hardware_gpu_name, gpu.id,
@@ -434,6 +460,10 @@ public final class PerformanceOverlay {
                     hardwareValue(locale, values, "gpu_usage_percent", "%.1f"),
                     hardwareValue(locale, values, "gpu_clock_mhz", "%.0f"),
                     hardwareValue(locale, values, "gpu_memory_clock_mhz", "%.0f")));
+            if (values.containsKey("gpu_encoder_percent")) {
+                hardware.append('\n').append(context.getString(R.string.hardware_gpu_encoder,
+                        hardwareValue(locale, values, "gpu_encoder_percent", "%.1f")));
+            }
             hardware.append('\n').append(context.getString(R.string.hardware_gpu_temperatures,
                     hardwareValue(locale, values, "gpu_temperature_c", "%.1f"),
                     hardwareValue(locale, values, "gpu_hotspot_temperature_c", "%.1f"),
@@ -451,7 +481,7 @@ public final class PerformanceOverlay {
         }
         SpannableStringBuilder text = new SpannableStringBuilder(base);
         if (debug) {
-            appendSection(text, context.getString(R.string.hardware_title), hardware.toString());
+            appendSection(context, text, context.getString(R.string.hardware_title), hardware.toString());
         } else {
             if (text.length() != 0) text.append('\n');
             text.append(hardware);
@@ -464,12 +494,12 @@ public final class PerformanceOverlay {
         return value == null ? "—" : String.format(locale, format, value);
     }
 
-    private static void appendSection(SpannableStringBuilder text, String title, String body) {
+    private static void appendSection(Context context, SpannableStringBuilder text, String title, String body) {
         if (text.length() != 0) text.append("\n\n");
         int start = text.length();
         text.append(title);
         text.setSpan(new StyleSpan(Typeface.BOLD), start, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        text.setSpan(new ForegroundColorSpan(MEDIA_INFO), start, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new ForegroundColorSpan(ContextCompat.getColor(context, R.color.night_tertiary)), start, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         text.append('\n').append(body);
     }
 }

@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="title_packed_444">Full chroma</string>
-    <string name="summary_packed_444">Requires Rubylight’s full chroma option and a compatible hardware HEVC/AV1 decoder. If the PC or this device can’t do it, the stream starts without it. HDR also requires a compatible 10-bit HDR display surface.</string>
     <string name="title_frame_warp">Frame Warp</string>
     <string name="summary_frame_warp">Shows mouse and right-stick camera turns on the next refresh by shifting the picture; the HUD stays in place, and edges are approximate while turning. Needs PC support. A Dolby Vision screen streams HDR10 with it on.</string>
     <string name="frame_warp_overlay_mouse">Frame Warp: locked %1$s px/count, lag %2$s ms, shift %3$s px (peak %4$s)</string>
@@ -14,12 +13,10 @@
     <string name="frame_warp_reason_full_chroma">Full chroma is on</string>
     <string name="frame_warp_reason_renderer">the GPU path did not start</string>
     <string name="frame_warp_replaces_upscaling">Frame Warp bypasses upscaling and sharpening.</string>
+    <string name="summary_hdr_shield_firmware_update">Update the firmware on your NVIDIA SHIELD Android TV to enable HDR</string>
     <!-- Shortcut strings -->
     <string name="scut_deleted_pc">PC deleted</string>
     <string name="scut_not_paired">PC not paired</string>
-    <string name="scut_pc_not_found">PC not found</string>
-    <string name="scut_invalid_uuid">Invalid PC</string>
-    <string name="scut_invalid_app_id">Invalid app</string>
     <string name="scut_outdated_title">Shortcut out of date</string>
     <string name="scut_pc_gone">The PC of this shortcut is no longer among your PCs. Add it again from your PCs.</string>
     <string name="scut_pc_unpaired">This device is no longer paired with the PC of this shortcut. Pair it again from your PCs.</string>
@@ -29,6 +26,7 @@
     <!-- Help strings -->
     <string name="help_loading_title">Help</string>
     <string name="help_loading_msg">Loading help page…</string>
+    <string name="help_loading_error">Cannot open help without WebView or a browser.</string>
 
     <!-- PC view menu entries -->
     <string name="pcview_menu_header_online">Online</string>
@@ -103,7 +101,6 @@
     <string name="conn_stage_audio">Starting audio</string>
     <string name="conn_stage_input">Connecting input</string>
     <string name="conn_error_title">Connection Error</string>
-    <string name="conn_error_msg">Failed to start</string>
     <string name="conn_terminated_title">Connection Terminated</string>
     <string name="conn_terminated_msg">The connection was terminated.</string>
     <string name="error_code_prefix">Error code:</string>
@@ -128,7 +125,6 @@
     <string name="resolution_source_fixed_profile">fixed, PC profile</string>
     <string name="perf_overlay_decoder">Decoder: %1$s</string>
     <string name="perf_overlay_incomingfps">Received: %1$.2f FPS</string>
-    <string name="perf_overlay_renderingfps">Rendered: %1$.2f FPS</string>
     <string name="perf_overlay_netdrops">Network frame loss: %1$.2f%%</string>
     <string name="perf_overlay_decoder_drops">Decoder drops: %1$d frames, the decoder fell behind</string>
     <string name="perf_overlay_netlatency">Network: %1$d ms (±%2$d ms)</string>
@@ -144,18 +140,12 @@
     <string name="applist_menu_cancel">Cancel</string>
     <string name="applist_menu_details">View details</string>
     <string name="applist_menu_scut">Create shortcut</string>
-    <string name="applist_menu_tv_channel">Add to channel</string>
     <string name="applist_menu_hide_app">Hide game</string>
-    <string name="applist_refresh_title">App list</string>
-    <string name="applist_refresh_msg">Refreshing apps…</string>
-    <string name="applist_refresh_error_title">Error</string>
-    <string name="applist_refresh_error_msg">Failed to get app list</string>
     <string name="applist_quit_app">Quitting</string>
     <string name="applist_quit_success">Successfully quit</string>
     <string name="applist_quit_fail_check">Couldn’t quit %1$s. Check that the PC is on and on this network, then try again.</string>
     <string name="applist_quit_other_device">Another device started this game, so it can only be quit from that device or on the PC.</string>
     <string name="applist_quit_confirmation">Quit the game on the PC?\nUnsaved progress in the running game is lost.</string>
-    <string name="applist_details_id">App ID:</string>
 
     <!-- Add computer manually activity -->
     <string name="title_add_pc">Add PC</string>
@@ -186,7 +176,6 @@
     <string name="summary_checkbox_enable_audiofx">Lets Android equalizers and effects process the sound. It can add audio delay; leave it off unless you use such an effect.</string>
 
     <string name="category_gamepad_settings">Controllers</string>
-    <string name="summary_checkbox_multi_controller">On: each controller is its own player, and the PC sees a controller only while one is connected. Off: every controller acts as player 1, and the PC always sees one controller.</string>
     <string name="title_checkbox_vibrate_fallback">Vibrate device for rumble</string>
     <string name="summary_checkbox_vibrate_fallback">This device vibrates for player 1’s rumble when the controller has no rumble motors. Turn on if you hold this device while you play.</string>
     <string name="title_seekbar_vibrate_fallback_strength">Device vibration strength</string>
@@ -195,6 +184,8 @@
     <string name="title_seekbar_deadzone">Stick dead zone</string>
     <string name="summary_seekbar_deadzone">Ignores small stick movements near the center. Raise it if a resting stick drifts; lower it so small movements register. Games can add their own dead zone on top.</string>
     <string name="suffix_seekbar_deadzone">%</string>
+    <string name="title_seekbar_stick_outer_deadzone">Stick outer dead zone</string>
+    <string name="summary_seekbar_stick_outer_deadzone">Reaches full stick deflection before the physical edge. Raise it if a stick falls short of full speed at the rim; it reduces room for fine outer aim, so leave it at 0 otherwise.</string>
     <string name="title_seekbar_trigger_deadzone">Trigger dead zone</string>
     <string name="summary_seekbar_trigger_deadzone" formatted="false">Ignores light trigger presses. Raise it if a resting trigger presses by itself; lower it so light presses register. Games can add their own dead zone on top.</string>
     <string name="title_checkbox_xb1_driver">USB controller driver</string>
@@ -209,7 +200,7 @@
     <string name="title_checkbox_usb_bind_all">Always use the USB driver</string>
     <string name="summary_checkbox_usb_bind_all">Uses Nightsky’s driver even for Xbox controllers Android supports. Turn on if a USB controller has no rumble through Android, then reconnect it.</string>
     <string name="title_checkbox_mouse_emulation">Controller mouse mode</string>
-    <string name="summary_checkbox_mouse_emulation">Holding Start switches the controller between gamepad and mouse. Turn it off if that happens by accident in a game; the stream menu’s Mouse tile still switches it.</string>
+    <string name="summary_checkbox_mouse_emulation">Holding Start switches the controller between gamepad and mouse. Turn it off if that happens by accident in a game; the Control Center’s Mouse tile still switches it.</string>
     <string name="title_checkbox_flip_face_buttons">Nintendo button layout</string>
     <string name="summary_checkbox_flip_face_buttons">Swaps A with B and X with Y. Turn on if a Nintendo-style controller’s buttons should send the letters printed on them.</string>
     <string name="title_checkbox_gamepad_touchpad_as_mouse">Controller touchpad as mouse</string>
@@ -304,7 +295,6 @@
     <string name="toast_controller_type_changed">Motion controls may change the controller type.</string>
 
     <!-- Permission justification -->
-    <string name="local_network_rationale">Allow local network access to find your PCs.</string>
 
     <!-- Array strings -->
     <string name="resolution_360p">360p</string>
@@ -419,10 +409,8 @@
     <string name="latency_csv_lost">CSV rows lost to backlog: %1$d</string>
     <string name="title_codec_low_latency">Android low-latency mode</string>
     <string name="summary_codec_low_latency">Asks the decoder for its lowest delay. Leave it on; turn it off only to check whether it causes a freeze or picture errors.</string>
-    <string name="title_experimental_chipset_tuning">Chipset tuning</string>
-    <string name="summary_experimental_chipset_tuning">Can break decoding on some devices. Gives MediaTek Dimensity and Samsung Exynos decoders extra low-latency settings meant to lower decoding delay; other chipsets are unaffected. Leave it off unless the decoder lags.</string>
-    <string name="title_tv_display_compatibility">TV display compatibility</string>
-    <string name="summary_tv_display_compatibility">For TVs that freeze, flash or restart during a stream unless something is drawn over the picture. Costs one nearly black dot in the top-left corner, redrawn ten times a second. Leave it off unless your TV does that.</string>
+    <string name="title_tv_display_compatibility">Keep TV video smooth</string>
+    <string name="summary_tv_display_compatibility">Keep this off on most TVs: Nightsky turns on an invisible compositor layer automatically if display pacing stalls or freezes. Turn it on to force that layer from the start on TVs that stutter, flash, or restart right away.</string>
     <string name="title_vendor_low_latency">Chipset low-latency mode</string>
     <string name="summary_vendor_low_latency">Uses the chipset’s own low-delay decoding. Leave it on; turn it off only to check whether it makes video unstable on this device.</string>
     <string name="title_codec_performance">Decoder performance hints</string>
@@ -440,7 +428,6 @@
     <string name="title_network_priority">Prioritize stream traffic</string>
     <string name="summary_network_priority">Gives the stream’s network traffic and threads priority on this device. Leave it on; turn it off only to compare how the stream runs under load.</string>
     <string name="stream_menu">Stream</string>
-    <string name="stream_continue">Continue streaming</string>
     <string name="stream_disconnect">Disconnect</string>
     <string name="stream_clipboard_send">Send clipboard to PC</string>
     <string name="stream_clipboard_receive">Copy PC clipboard</string>
@@ -480,8 +467,8 @@
     <string name="settings_navigate_up">Navigate up</string>
     <string name="settings_section_video">Video</string>
     <string name="settings_section_video_summary">%1$s · %2$s · %3$s · %4$s</string>
-    <string name="settings_section_input">Controls</string>
-    <string name="settings_section_input_summary">Controllers, touch, mouse and keyboard</string>
+    <string name="settings_section_input">Touch &amp; keyboard</string>
+    <string name="settings_section_input_summary">Touch, on-screen controls, mouse and keyboard</string>
     <string name="settings_section_app">App</string>
     <string name="settings_section_app_summary">Language, help and about · %1$s</string>
     <string name="title_reset_settings">Reset all settings</string>
@@ -495,7 +482,7 @@
     <string name="role_input_only">Input only</string>
     <string name="stream_monitor_title">Remote Monitor</string>
     <string name="stream_input_title">Input-only</string>
-    <string name="stream_input_only_help">Input only\nUse touch, keys or a controller.\nBack opens the stream menu.</string>
+    <string name="stream_input_only_help">Input only\nUse touch, keys or a controller.\nBack opens the Control Center.</string>
     <string name="stream_end_monitor">End monitor session</string>
     <string name="stream_end_input">End input session</string>
     <string name="launch_confirm_title">Confirm on this device</string>
@@ -513,14 +500,14 @@
     <string name="upscaling_fsr1">Sharp (FSR)</string>
     <string name="upscaling_sgsr1">Sharp, Snapdragon (SGSR)</string>
     <string name="upscaling_sharpen" translatable="false">AMD CAS (native resolution)</string>
-    <string name="upscaling_luma_sharpen">LumaSharpen (native resolution)</string>
+    <string name="upscaling_lumasharpen" tools:ignore="MissingTranslation">LumaSharpen (native resolution)</string>
     <string name="sharpen_luma" translatable="false">LumaSharpen</string>
-    <string name="sharpen_menu">Sharpening</string>
-    <string name="sharpen_preview">Preview %1$s sharpening</string>
-    <string name="sharpen_none_selected">Choose a native-resolution sharpening filter in Display &amp; image or bottom-screen Picture settings.</string>
-    <string name="sharpen_gles_required">LumaSharpen requires 8-bit SDR H.264, HEVC, or AV1 with Render through Vulkan off.</string>
-    <string name="sharpen_pyrowave_bypassed">%1$s is unavailable with PyroWave.</string>
-    <string name="sharpen_next_stream">Reconnect to apply %1$s.</string>
+    <string name="sharpen_menu" tools:ignore="MissingTranslation">Sharpening</string>
+    <string name="sharpen_preview" tools:ignore="MissingTranslation">Preview %1$s sharpening</string>
+    <string name="sharpen_none_selected" tools:ignore="MissingTranslation">Choose a native-resolution sharpening filter in Display &amp; image or bottom-screen Picture settings.</string>
+    <string name="sharpen_gles_required" tools:ignore="MissingTranslation">LumaSharpen requires 8-bit SDR H.264, HEVC, or AV1 with Render through Vulkan off.</string>
+    <string name="sharpen_pyrowave_bypassed" tools:ignore="MissingTranslation">%1$s is unavailable with PyroWave.</string>
+    <string name="sharpen_next_stream" tools:ignore="MissingTranslation">Reconnect to apply %1$s.</string>
     <string name="sharpen_packed_unavailable" translatable="false">Sharpening is unavailable with packed full chroma. Video continues without sharpening.</string>
     <string name="summary_upscaling">AMD CAS and LumaSharpen sharpen 8-bit SDR video at the stream resolution. LumaSharpen uses the GLES renderer for H.264, HEVC, or AV1. Turn off Render through Vulkan to use sharpening with those codecs. FSR and SGSR upscale lower-resolution streams. PyroWave uses SGSR for FSR and SGSR selections and supports AMD CAS. Reconnect to apply.</string>
     <string name="title_upscaling_sharpness">Sharpening strength</string>
@@ -549,7 +536,7 @@
     <string name="upscaling_unsupported">GLES 3.0 video textures or EGL presentation timing are unavailable.</string>
     <string name="upscaling_gpu_error">The GPU path or decoder surface failed. Direct output stays active until reconnect.</string>
     <string name="upscaling_slow">Added processing exceeded one frame repeatedly. Direct output stays active until reconnect.</string>
-    <string name="sharpen_stalled">CAS presentation stalled for over one second. Direct output stays active until reconnect.</string>
+    <string name="sharpen_stalled" tools:ignore="MissingTranslation">CAS presentation stalled for over one second. Direct output stays active until reconnect.</string>
     <string name="upscaling_dropped">The GPU path dropped frames repeatedly. Direct output stays active until reconnect.</string>
     <string name="upscaling_size_changed">The video or output size changed. Direct output stays active until reconnect.</string>
     <string name="perf_overlay_upscaling">Upscaling: %1$s · added %2$s</string>
@@ -560,8 +547,8 @@
     <string name="upscaling_timing_estimate">Estimate includes texture handoff, GPU completion and swap wait (1 ms polling). Display presentation timing is unavailable.</string>
     <string name="upscaling_last_timing">Last GPU path estimate: %1$s</string>
     <string name="keyboard_shortcuts_title">Keyboard shortcuts</string>
-    <string name="keyboard_shortcuts_summary">Key combinations such as Alt+F4, shown as tiles in the stream menu and sent to the PC with one press.</string>
-    <string name="keyboard_shortcuts_help">Create up to 32 shortcuts for Extra keyboard keys in the stream menu. Enter keys separated by +, for example CTRL + SHIFT + ESC or WIN + D. Each button presses the keys in order and releases them in reverse order.</string>
+    <string name="keyboard_shortcuts_summary">Key combinations such as Alt+F4, shown as tiles in the Control Center and sent to the PC with one press.</string>
+    <string name="keyboard_shortcuts_help">Create up to 32 shortcuts for Extra keyboard keys in the Control Center. Enter keys separated by +, for example CTRL + SHIFT + ESC or WIN + D. Each button presses the keys in order and releases them in reverse order.</string>
     <string name="keyboard_shortcuts_add">Add shortcut</string>
     <string name="keyboard_shortcuts_reorder">Drag, or select and press up or down, to change the order</string>
     <string name="keyboard_shortcuts_move_up">Move up</string>
@@ -623,5 +610,101 @@
     <string name="home_setup_title">Set up for this device and %1$s</string>
     <string name="home_setup_codec_auto">codec chosen when the stream starts</string>
     <string name="home_setup_dismiss">Dismiss</string>
+    <string name="full_range_vulkan_switched">The decoder dropped full color range. Switched to Vulkan to keep black levels right.</string>
+    <string name="full_range_vulkan_unavailable">Decoder dropped full color range, no Vulkan: blacks may be off. Turn off Full color range.</string>
+    <string name="launch_warning_virtual_display_unavailable">The PC’s virtual display is unavailable, so this stream shows its physical display.</string>
+    <string name="launch_warning_virtual_display_disabled_by_client">This device asked for the PC’s own display, so the stream does not use a virtual display.</string>
+    <string name="frame_warp_update_host">Frame Warp is off: it needs the current version of Nightsky and of the PC’s streaming app.</string>
+    <string name="frame_warp_overlay_update_host">Frame Warp: needs the current version on the PC</string>
+    <string name="frame_warp_overlay_confidence">%1$s, confidence %2$s%%</string>
+    <string name="frame_warp_overlay_confidence_gyro">%1$s, confidence %2$s%%, gyro locked</string>
+    <string name="title_hdr_format">HDR format</string>
+    <string name="summary_hdr_format">Automatic uses the best HDR format both sides take; the others leave out Dolby Vision, or everything beyond HDR10. Change it if a format looks wrong; with HDR10 only some PCs may still send HDR10+.</string>
+    <string name="hdr_format_auto">Automatic</string>
+    <string name="hdr_format_no_dolby_vision">No Dolby Vision</string>
+    <string name="hdr_format_hdr10">HDR10 only</string>
+    <string name="host_error_next_step">What to do: %1$s</string>
+    <string name="host_error_technical_detail">Technical details: %1$s</string>
+    <string name="stream_dvr_title">Instant Replay</string>
+    <string name="stream_dvr_save">Save clip</string>
+    <string name="stream_dvr_record_start">Start recording</string>
+    <string name="stream_dvr_record_stop">Stop recording</string>
+    <string name="stream_dvr_buffered">Last %1$d s ready</string>
+    <string name="stream_dvr_recording">Recording %1$s</string>
+    <string name="stream_dvr_saving">Saving clip…</string>
+    <string name="stream_dvr_clip_saved">Clip saved (%1$d s, %2$s)</string>
+    <string name="stream_dvr_recording_saved">Recording saved (%1$s, %2$s)</string>
+    <string name="stream_dvr_reason_disabled">Instant Replay is turned off on the host PC. Turn on Stream DVR in the host PC’s settings to save clips.</string>
+    <string name="stream_dvr_reason_pyrowave">Clips cannot be saved while streaming with PyroWave. Switch to H.264, HEVC, or AV1 to use Stream DVR.</string>
+    <string name="stream_dvr_reason_disk">Not enough free disk space on the host PC to save this clip. Free up space or delete older clips.</string>
+    <string name="stream_dvr_reason_no_keyframe">Waiting for the stream to capture a full frame. Try saving again in a moment.</string>
+    <string name="stream_dvr_reason_audio">Clips require Opus audio. Switch audio codec from passthrough to Opus to record clips.</string>
+    <string name="stream_dvr_reason_busy">The host PC is still saving the last clip. Try again in a moment.</string>
+    <string name="stream_dvr_reason_permission">Only the device that started this stream can save clips.</string>
+    <string name="stream_dvr_reason_io">The host PC could not write the clip to its disk.</string>
+    <string name="stream_dvr_reason_not_streaming">Clips can be saved only while a stream is running.</string>
+    <string name="stream_dvr_reason_unknown">The host PC could not save the clip.</string>
+    <string name="wake_relay_contacting">Contacting your wake relay (%1$s)…</string>
+    <string name="wake_relay_asking">Asking your wake relay (%1$s) to wake %2$s…</string>
+    <string name="wake_relay_sent">Wake signal sent. Waiting for %1$s to start…</string>
+    <string name="wake_relay_awake">%1$s is awake.</string>
+    <string name="wake_relay_sent_no_answer">The wake signal reached your home network, but your wake relay stopped answering. %1$s may still be starting, so check again in a minute.</string>
+    <string name="wake_relay_timed_out">The wake signal reached your home network, but %1$s did not answer within 45 seconds. Check Wake-on-LAN setup in the PC menu.</string>
+    <string name="wake_relay_rate_limited">Too many wake requests for %1$s lately. Try again in %2$d s.</string>
+    <string name="wake_relay_refused">Your wake relay turned this request down. Check that this device\'s clock is right, or connect once on your home network to refresh wake access.</string>
+    <string name="wake_relay_offline">Your wake relay (%1$s) is offline, so %2$s could not be woken from away. Turn on the relay or wake %2$s from your home network.</string>
+    <string name="wake_relay_unreachable">Nightsky could not reach your wake relay (%1$s). Check that it is on and online, then try again.</string>
+    <string name="wake_relay_elsewhere">Your wake relay (%1$s) is not on the same network as %2$s, so it could not wake it.</string>
+    <string name="wake_relay_network">Nightsky could not open a connection on this network. Check your internet connection and try again.</string>
+    <string name="wake_relay_none">%1$s can\'t be woken from outside your home network yet. To wake it from away, set up desktop Nightjar on an always-on computer at home as a wake relay.</string>
+    <string name="settings_section_controller">Controller</string>
+    <string name="controller_editor_summary">Sticks, triggers, motion, vibration and buttons</string>
+    <string name="controller_settings_menu">Controller settings</string>
+    <string name="controller_settings_stream_leaves">Opening controller settings leaves the stream; the game keeps running on the PC.</string>
+    <string name="controller_studio_gyro">Gyro</string>
+    <string name="controller_studio_touchpad">Touchpad</string>
+    <string name="controller_studio_deadzone_readout">%1$d%% · Trig %2$d%%</string>
+    <string name="controller_studio_a11y_summary">Controller Studio: %1$s button layout, stick dead zone %2$d%%, trigger dead zone %3$d%%</string>
+    <string name="hevc_low_latency_auto_disabled_notice">HEVC low-latency flags turned off automatically for this decoder to prevent freezes. Override in Settings → Advanced.</string>
+    <string name="hub_sync_sheet_title">Synced profiles &amp; PC overrides</string>
+    <string name="hub_sync_sheet_summary">Profiles, controller layouts, and PC overrides synced with this PC</string>
+    <string name="hub_sync_revision">Synced with PC (revision %1$d)</string>
+    <string name="hub_sync_not_loaded">Offline — waiting for PC connection</string>
+    <string name="hub_sync_conflict_title">Profile changed on another device</string>
+    <string name="hub_sync_conflict_body">This profile changed on another device. Choose which version to keep.</string>
+    <string name="hub_sync_keep_mine">Keep mine</string>
+    <string name="hub_sync_use_pc">Use PC’s</string>
+    <string name="hub_sync_save_copy">Save as new</string>
+    <string name="hub_sync_permission_denied">This device can view profiles from this PC, but needs Launch permission in the host console to save changes.</string>
+    <string name="hub_sync_offline_saved">PC is offline. Changes are saved on this device and will sync automatically when the PC reconnects.</string>
+    <string name="hub_override_badge">Overridden on PC for this game</string>
+    <string name="hub_override_explain">Host overrides take precedence in order: game on this device, game, device, then PC defaults (%1$s).</string>
+    <string name="hub_sync_profiles_section">Synced stream profiles</string>
+    <string name="hub_sync_no_profiles">No synced profiles saved on this PC yet.</string>
+    <string name="party_audio_title">Party Audio</string>
+    <string name="party_audio_loading">Loading party audio…</string>
+    <string name="party_audio_waiting">Waiting for the PC…</string>
+    <string name="party_audio_game_volume">Game volume</string>
+    <string name="party_audio_voice_volume">Voice volume</string>
+    <string name="party_audio_ducking">Voice ducking</string>
+    <string name="party_audio_ducking_off">Off</string>
+    <string name="party_audio_ducking_subtle">Subtle (-6 dB)</string>
+    <string name="party_audio_ducking_clear">Clear (-12 dB)</string>
+    <string name="party_audio_mute_voices">Mute party voices</string>
+    <string name="party_audio_participants">Participants</string>
+    <string name="party_audio_badge_host">Host</string>
+    <string name="party_audio_badge_you">You</string>
+    <string name="party_audio_speaking">Speaking</string>
+    <string name="party_audio_no_mic">No microphone active</string>
+    <string name="party_audio_mute_for_me">Mute for me</string>
+    <string name="party_audio_stereo_pan">Stereo pan</string>
+    <string name="party_audio_pc_speakers">PC speaker output</string>
+    <string name="party_audio_play_pc_speakers">Play on PC speakers</string>
+    <string name="party_audio_owner_only_note">Only the device hosting this session can change PC speaker output.</string>
+    <string name="party_audio_pc_speakers_unavailable">Could not play on PC speakers while streaming (device busy or disconnected). Headphones and remote devices continue normally.</string>
+    <string name="party_audio_bt_a2dp_notice">Using your device’s built-in mic to keep Bluetooth headphones in stereo.</string>
+    <string name="controller_studio_deadzone_readout_outer">%1$d%% · Outer %2$d%% · Trig %3$d%%</string>
     <string name="sharp_cas_menu" translatable="false">AMD CAS</string>
+    <!-- Nightsky: accessibility name of Remote Input's keyboard on the top screen. -->
+    <string name="thor_top_keyboard" tools:ignore="MissingTranslation">Top screen keyboard</string>
 </resources>

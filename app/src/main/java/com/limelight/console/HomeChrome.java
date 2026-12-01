@@ -189,6 +189,18 @@ final class HomeChrome {
             ((LinearLayout.LayoutParams) activity.findViewById(R.id.home_top_spacer_end).getLayoutParams()).weight = 0f;
         }
         styleTabs(activity, form);
+        if (form != GlassForm.PHONE) {
+            ViewGroup items = activity.findViewById(R.id.shell_bar_items);
+            if (items != null) {
+                for (int i = 0; i < items.getChildCount(); i++) {
+                    items.getChildAt(i).setNextFocusDownId(R.id.console_list);
+                }
+            }
+            for (int id : new int[] {R.id.home_pc, R.id.console_view, R.id.home_search, R.id.home_search_top}) {
+                View v = activity.findViewById(id);
+                if (v != null) v.setNextFocusDownId(R.id.console_list);
+            }
+        }
         keepRingUnclipped(activity.findViewById(R.id.shell_bar), activity.findViewById(R.id.shell_bar_items));
     }
 
@@ -342,7 +354,30 @@ final class HomeChrome {
         int capsule = res.getDimensionPixelSize(R.dimen.glass_capsule);
         int gap = res.getDimensionPixelSize(R.dimen.space_s);
         if (form == GlassForm.TELEVISION) {
+            float density = res.getDisplayMetrics().density;
             topRow.setPadding(left, top, right, 0);
+            View hero = activity.findViewById(R.id.home_hero);
+            if (hero != null && hero.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams hp = (ViewGroup.MarginLayoutParams) hero.getLayoutParams();
+                hp.topMargin = Math.round(88 * density) + top;
+                hero.setLayoutParams(hp);
+            }
+            if (list.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) list.getLayoutParams();
+                lp.topMargin = Math.round(176 * density) + top;
+                list.setLayoutParams(lp);
+            }
+            View pairing = activity.findViewById(R.id.home_pairing_banner);
+            if (pairing != null && pairing.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams pp = (ViewGroup.MarginLayoutParams) pairing.getLayoutParams();
+                pp.topMargin = Math.round(88 * density) + top;
+                pairing.setLayoutParams(pp);
+            }
+            if (card.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams cp = (ViewGroup.MarginLayoutParams) card.getLayoutParams();
+                cp.topMargin = Math.round(88 * density) + top;
+                card.setLayoutParams(cp);
+            }
             list.setPadding(left + listInset, list.getPaddingTop(), right + listInset, list.getPaddingBottom());
             ViewGroup.MarginLayoutParams row = (ViewGroup.MarginLayoutParams) topRow.getLayoutParams();
             placeSearch(left, right, top + row.topMargin, capsule, gap, bottom + res.getDimensionPixelSize(R.dimen.space_xl), row.getMarginStart());
@@ -368,14 +403,29 @@ final class HomeChrome {
         listTop = rowTop + capsule + gap;
         android.widget.FrameLayout.LayoutParams cardParams = (android.widget.FrameLayout.LayoutParams) card.getLayoutParams();
         cardParams.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
+        cardParams.width = handheld ? ViewGroup.LayoutParams.WRAP_CONTENT : ViewGroup.LayoutParams.MATCH_PARENT;
         cardParams.topMargin = listTop;
         cardParams.leftMargin = topRow.getPaddingLeft();
         cardParams.rightMargin = topRow.getPaddingRight();
         card.setLayoutParams(cardParams);
+        if (!handheld) {
+            View textWrap = card.findViewById(R.id.home_setup_text);
+            if (textWrap != null && textWrap.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+                LinearLayout.LayoutParams tp = (LinearLayout.LayoutParams) textWrap.getLayoutParams();
+                tp.width = 0;
+                tp.weight = 1f;
+                textWrap.setLayoutParams(tp);
+            }
+            TextView setupTitle = card.findViewById(R.id.home_setup_title);
+            TextView setupValues = card.findViewById(R.id.home_setup_values);
+            if (setupTitle != null) setupTitle.setMaxWidth(Integer.MAX_VALUE);
+            if (setupValues != null) setupValues.setMaxWidth(Integer.MAX_VALUE);
+        }
         bottomRow.setPadding(left + res.getDimensionPixelSize(R.dimen.space_m), 0, right + res.getDimensionPixelSize(R.dimen.space_m),
                 bottom + res.getDimensionPixelSize(R.dimen.space_s));
         int foot = handheld ? bottom + res.getDimensionPixelSize(R.dimen.space_xl)
-                : bottom + res.getDimensionPixelSize(R.dimen.nj_size_tab_bar_height) + 3 * res.getDimensionPixelSize(R.dimen.space_m);
+                : bottom + res.getDimensionPixelSize(R.dimen.nj_size_tab_bar_height)
+                        + res.getDimensionPixelSize(R.dimen.space_s) + 2 * res.getDimensionPixelSize(R.dimen.space_xl);
         list.setPadding(left + listInset, listTop, right + listInset, foot);
         fitSetupCard();
         // Scrolled, the list fades out under the top row: a bright button never slides whole under the PC capsule.

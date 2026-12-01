@@ -19,27 +19,36 @@
 //! paired or cannot be reached, and 1 when the app list cannot be read ([`run_list`]).
 //!
 //! `nightjar <pairing link>` is how the system opens a `rubylight:` link (see `link_channel`).
+//!
+//! `nightjar wake-relay [--name <name>] [--enroll]` runs this device as an away wake relay for
+//! the paired PCs that offer one, until Ctrl-C; `nightjar wake-relay --leave` leaves them all
+//! ([`wake_relay`]).
 
 use std::ffi::OsString;
-use std::time::{Duration, Instant};
-
-use nightjar_core::http::{App, AppControl};
+use nightjar_core::http::App;
 
 use crate::config::{AudioChannels, CodecPreference, DecoderPreference, FramePacing, MouseMode, Settings, WindowMode};
 
-/// How long the PC gets to answer and list its apps.
-const START_LIMIT: Duration = Duration::from_secs(60);
-/// How long a launched stream gets to start: a backstop, the connection's own steps time out
-/// sooner.
-const LAUNCH_LIMIT: Duration = Duration::from_secs(180);
+mod launch;
+pub use launch::{find_host, CliLaunch, HostEntry, Seen, Step};
+mod wake_relay;
+pub use wake_relay::{run as run_wake_relay, WakeRelay};
+#[cfg(test)]
+use launch::{find_app, AppsSeen, HostSeen, LAUNCH_LIMIT, START_LIMIT};
+#[cfg(test)]
+use nightjar_core::http::AppControl;
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "usage: nightjar [--kms | --no-kms] [--version | --host <name|uuid> [--app <name|uuid>] [--quit-on-exit] [stream options] | [stream options] stream <host> <app> | list <host> [--verbose] | <pairing link>]
+pub const USAGE: &str = "usage: nightjar [--kms | --no-kms] [--version | --host <name|uuid> [--app <name|uuid>] [--quit-on-exit] [stream options] | [stream options] stream <host> <app> | list <host> [--verbose] | wake-relay [--name <name>] [--enroll] | wake-relay --leave | <pairing link>]
 stream options, as moonlight-qt's: --resolution <W>x<H>, --720, --1080, --1440, --4K, --fps <n>, --bitrate <Kbps>,
   --packet-size <bytes>, --video-codec auto|H.264|HEVC|AV1, --video-decoder auto|software|hardware, --audio-config stereo|5.1-surround|7.1-surround,
   --display-mode fullscreen|windowed|borderless, --capture-system-keys never|fullscreen|always, and these with their --no- forms:
   --hdr, --vsync, --frame-pacing, --performance-overlay, --quit-after, --yuv444, --audio-on-host, --absolute-mouse,
   --game-optimization, --multi-controller, --swap-gamepad-buttons, --background-gamepad
-  --kms, --no-kms: on Linux, draw straight to the display (DRM/KMS) or through the desktop, whatever Display output says";
+  --kms, --no-kms: on Linux, draw straight to the display (DRM/KMS) or through the desktop, whatever Display output says
+wake-relay: wake the paired PCs that offer Away wake relay for their devices that are away, until stopped (Ctrl-C); --name names
+  this relay on the PCs, --enroll enrolls again with PCs that refused it, --leave leaves every PC and deletes the saved keys";
 
 /// Not the link itself: it holds a PIN and passphrase, and this goes to the log.
 const LINK_NOT_ALONE: &str = "a pairing link is the only argument";
@@ -308,6 +317,8 @@ pub enum Parsed {
     Launch(Launch),
     /// moonlight-qt's `list <host>`: print the PC's apps and exit, without a window.
     List(List),
+    /// `wake-relay`: relay wakes for the paired PCs in the foreground, without a window.
+    WakeRelay(WakeRelay),
     /// A link the system opened with Nightjar, as it came: the window asks before it pairs, or
     /// refuses it. Text that is not valid is empty here, and refused the same way.
     Link(String),
@@ -329,6 +340,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
     let mut words: Vec<String> = Vec::new();
     // `list`'s own options.
     let mut list_flags: Vec<String> = Vec::new();
+    // `wake-relay`'s own options.
+    let mut relay_name = None;
+    let mut relay_flags: Vec<String> = Vec::new();
     let mut first = true;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -372,6 +386,13 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
             "--version" if inline.is_none() => return Ok(Parsed::Version),
             "--quit-on-exit" if inline.is_none() => quit_on_exit = true,
             "--verbose" | "--csv" if inline.is_none() => list_flags.push(flag.clone()),
+            "--enroll" | "--leave" if inline.is_none() => relay_flags.push(flag.clone()),
+            "--name" => {
+                if relay_name.replace(value_of(inline)?).is_some() {
+                    return Err("--name is given twice".into());
+                }
+                relay_flags.push(flag.clone());
+            }
             "--host" | "--app" => {
                 let value = value_of(inline)?;
                 let slot = if flag == "--host" {
@@ -401,12 +422,21 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
             }
             // moonlight-qt finds its action anywhere among the words.
             _ if !flag.starts_with('-')
-                && (!words.is_empty() || flag.eq_ignore_ascii_case("stream") || flag.eq_ignore_ascii_case("list")) =>
+                && (!words.is_empty() || ["stream", "list", "wake-relay"].iter().any(|w| flag.eq_ignore_ascii_case(w))) =>
             {
                 words.push(flag.clone());
             }
             _ => return Err(format!("unknown argument {flag}")),
         }
+    }
+    if words.first().is_some_and(|w| w.eq_ignore_ascii_case("wake-relay")) {
+        if words.len() > 1 || host.is_some() || app.is_some() || quit_on_exit || options.any() || !list_flags.is_empty() {
+            return Err("wake-relay takes only --name, --enroll or --leave".into());
+        }
+        return wake_relay::options(relay_name, &relay_flags).map(Parsed::WakeRelay);
+    }
+    if let Some(flag) = relay_flags.first() {
+        return Err(format!("{flag} needs wake-relay"));
     }
     if words.first().is_some_and(|w| w.eq_ignore_ascii_case("list")) {
         if host.is_some() || app.is_some() || quit_on_exit || options.any() {
@@ -470,23 +500,35 @@ pub fn use_parent_console() {
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, GetFileType, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_PIPE, OPEN_EXISTING,
         };
-        use windows::Win32::System::Console::{AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE};
+        use windows::Win32::System::Console::{AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
         // SAFETY: plain console and file calls on handles of this process; a failure leaves stdout
-        // as it was, and printing then shows nothing, as before.
+        // and stderr as they were, and printing then shows nothing, as before.
         unsafe {
-            if let Ok(handle) = GetStdHandle(STD_OUTPUT_HANDLE)
-                && !handle.is_invalid() && !handle.0.is_null() {
-                    let kind = GetFileType(handle);
-                    if kind == FILE_TYPE_DISK || kind == FILE_TYPE_PIPE {
-                        return;
-                    }
-                }
+            let is_redirected = |std_id| {
+                GetStdHandle(std_id).is_ok_and(|handle| {
+                    !handle.is_invalid()
+                        && !handle.0.is_null()
+                        && matches!(GetFileType(handle), FILE_TYPE_DISK | FILE_TYPE_PIPE)
+                })
+            };
+            let out_redirected = is_redirected(STD_OUTPUT_HANDLE);
+            let err_redirected = is_redirected(STD_ERROR_HANDLE);
+            if out_redirected && err_redirected {
+                return;
+            }
             // A console parent hands a window program its own console's handles, which are no use
             // to it until it attaches; then CONOUT$ is that console's screen.
-            if AttachConsole(ATTACH_PARENT_PROCESS).is_ok()
-                && let Ok(out) = CreateFileW(w!("CONOUT$"), (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) {
+            if AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
+                let conout = || {
+                    CreateFileW(w!("CONOUT$"), (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None)
+                };
+                if !out_redirected && let Ok(out) = conout() {
                     let _ = SetStdHandle(STD_OUTPUT_HANDLE, out);
                 }
+                if !err_redirected && let Ok(err) = conout() {
+                    let _ = SetStdHandle(STD_ERROR_HANDLE, err);
+                }
+            }
         }
     }
 }
@@ -526,7 +568,8 @@ fn list_error(error: &nightjar_core::http::Error, host: &str) -> (String, i32) {
 /// stderr, and the exit code is moonlight-qt's.
 pub fn run_list(list: &List, store: &crate::config::Store) -> i32 {
     use std::io::Write;
-    let records = store.hosts();
+    let host_store = nightjar_core::hosts::HostStore::open(store.dir()).with_read_only(store.is_read_only());
+    let records: Vec<crate::config::HostRecord> = host_store.load_records(crate::config::keep_readable_settings_value);
     let entries = records.iter().enumerate().map(|(index, record)| HostEntry {
         id: index as u64,
         unique_id: &record.unique_id,
@@ -541,14 +584,11 @@ pub fn run_list(list: &List, store: &crate::config::Store) -> i32 {
             return LIST_NO_PC;
         }
     };
-    let identity = match store.identity() {
-        Ok(Some(saved)) => match nightjar_core::http::ClientIdentity::from_pem(saved.unique_id, &saved.certificate_pem, &saved.private_key_pem) {
-            Ok(identity) => std::sync::Arc::new(identity),
-            Err(e) => {
-                eprintln!("this device's pairing key cannot be read ({e}); open Nightjar once");
-                return LIST_NO_PC;
-            }
-        },
+    let identity = match nightjar_core::hosts::IdentityStore::open(store.dir())
+        .with_read_only(store.is_read_only())
+        .load_existing_client()
+    {
+        Ok(Some(identity)) => std::sync::Arc::new(identity),
         Ok(None) => {
             eprintln!("this device has no pairing key yet; pair the PC in Nightjar first");
             return LIST_NO_PC;
@@ -562,389 +602,44 @@ pub fn run_list(list: &List, store: &crate::config::Store) -> i32 {
     if list.verbose {
         let _ = out.write_all(b"Establishing connection to PC...\n");
     }
-    let client = match crate::hosts::client_for(&identity, record, &record.address) {
-        Ok(client) => client,
-        Err(why) => {
-            eprintln!("{why}");
-            return LIST_NO_PC;
+    let addresses = crate::hosts::poll_addresses(record);
+    let mut announced_loading = false;
+    match list_apps_from_addresses(&addresses, &record.address, |address| {
+        let client = crate::hosts::client_for(&identity, record, address).map_err(|why| (why, LIST_NO_PC))?;
+        if list.verbose && !announced_loading {
+            announced_loading = true;
+            let _ = out.write_all(b"Loading app list...\n");
         }
-    };
-    if list.verbose {
-        let _ = out.write_all(b"Loading app list...\n");
-    }
-    match client.app_list(&nightjar_core::http::HostCapabilities::UNKNOWN) {
+        client.app_list(&nightjar_core::http::HostCapabilities::UNKNOWN).map_err(|e| list_error(&e, &list.host))
+    }) {
         Ok(apps) => {
             let _ = out.write_all(app_names(&apps).as_bytes());
             let _ = out.flush();
             0
         }
-        Err(e) => {
-            let (why, code) = list_error(&e, &list.host);
+        Err((why, code)) => {
             eprintln!("{why}");
             code
         }
     }
 }
 
-/// A saved PC as `find_host` sees it.
-pub struct HostEntry<'a> {
-    pub id: u64,
-    pub unique_id: &'a str,
-    pub name: &'a str,
-    pub alias: Option<&'a str>,
-    pub paired: bool,
-}
-
-/// The saved PC with this unique id, or else the one with this name (its own or the one given
-/// on this device), ignoring case. Unknown, ambiguous and unpaired PCs are errors.
-pub fn find_host<'a>(
-    hosts: impl IntoIterator<Item = HostEntry<'a>>,
-    wanted: &str,
-) -> Result<u64, String> {
-    let hosts: Vec<HostEntry> = hosts.into_iter().collect();
-    let found = match hosts
-        .iter()
-        .find(|h| !h.unique_id.is_empty() && h.unique_id.eq_ignore_ascii_case(wanted))
-    {
-        Some(host) => host,
-        None => {
-            let named: Vec<&HostEntry> = hosts
-                .iter()
-                .filter(|h| {
-                    h.name.eq_ignore_ascii_case(wanted)
-                        || h.alias.is_some_and(|a| a.eq_ignore_ascii_case(wanted))
-                })
-                .collect();
-            match named.as_slice() {
-                [] => return Err(format!("no saved PC is named {wanted} or has that UUID")),
-                [host] => *host,
-                _ => {
-                    return Err(format!(
-                        "several saved PCs are named {wanted}; give its UUID instead"
-                    ))
-                }
-            }
-        }
-    };
-    if !found.paired {
-        return Err(format!(
-            "the PC {wanted} is not paired; pair it in Nightjar first"
-        ));
+fn list_apps_from_addresses(
+    addresses: &[String],
+    fallback: &str,
+    mut try_addr: impl FnMut(&str) -> Result<Vec<nightjar_core::http::App>, (String, i32)>,
+) -> Result<Vec<nightjar_core::http::App>, (String, i32)> {
+    if addresses.is_empty() {
+        return try_addr(fallback);
     }
-    Ok(found.id)
-}
-
-/// The app with this UUID, or else the one with this name, ignoring case. Host actions
-/// (disconnect, terminate) are no apps to stream.
-pub fn find_app<'a>(apps: &'a [App], wanted: &str) -> Result<&'a App, String> {
-    let found = match apps
-        .iter()
-        .find(|a| !a.uuid.is_empty() && a.uuid.eq_ignore_ascii_case(wanted))
-    {
-        Some(app) => app,
-        None => {
-            let named: Vec<&App> = apps
-                .iter()
-                .filter(|a| {
-                    // A list read before the client stripped `legacy_ordering`'s prefix.
-                    let bare = |s: &str| s.trim_start_matches(['\u{200b}', '\u{200c}']).to_owned();
-                    bare(&a.name).eq_ignore_ascii_case(&bare(wanted))
-                })
-                .collect();
-            match named.as_slice() {
-                [] => {
-                    return Err(format!(
-                        "the PC has no app named {wanted} or with that UUID"
-                    ))
-                }
-                [app] => *app,
-                _ => {
-                    return Err(format!(
-                        "the PC has several apps named {wanted}; give its UUID instead"
-                    ))
-                }
-            }
-        }
-    };
-    if found.is_control_action() {
-        return Err(format!(
-            "{} is an action on the PC, not an app to stream",
-            found.name
-        ));
-    }
-    Ok(found)
-}
-
-/// Whether starting `app` resumes it, by the rules of a click on its poster (`ui.rs`). Another
-/// app running is an error: the PC refuses a plain launch next to it unless it asks the user
-/// itself.
-fn resume(host: &HostSeen, apps: &[App], app: &App) -> Result<bool, String> {
-    if app.control != AppControl::None {
-        return Ok(false);
-    }
-    let Some((id, uuid)) = &host.running else {
-        return Ok(false);
-    };
-    if app.matches_running_app(*id, uuid.as_deref()) {
-        return Ok(true);
-    }
-    if host.confirms_replacement {
-        return Ok(false);
-    }
-    let running = apps
-        .iter()
-        .find(|a| a.matches_running_app(*id, uuid.as_deref()))
-        .map_or("another app", |a| a.name.as_str());
-    Err(format!(
-        "the PC is running {running}; quit it first or start that app instead"
-    ))
-}
-
-pub enum AppsSeen {
-    NotLoaded,
-    Loading,
-    Loaded(Vec<App>),
-    Failed(String),
-}
-
-pub struct HostSeen {
-    pub answered: bool,
-    pub paired: bool,
-    /// Why the PC could not be reached, when its last check failed.
-    pub offline: Option<String>,
-    /// The app the PC runs, as it reports it: its id and UUID.
-    pub running: Option<(i32, Option<String>)>,
-    pub confirms_replacement: bool,
-    pub apps: AppsSeen,
-}
-
-pub struct Seen {
-    pub identity: bool,
-    /// None once the PC is no longer saved.
-    pub host: Option<HostSeen>,
-    /// The launcher's error message, if one is up.
-    pub message: Option<String>,
-    /// A launch is under way: the network check, the connection or the stream.
-    pub busy: bool,
-    /// The launcher asks the user to confirm closing the app the PC runs.
-    pub confirming: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Step {
-    Wait,
-    OpenApps(u64),
-    LoadApps(u64),
-    /// Host, app, and whether to resume it.
-    Launch(u64, i32, bool),
-    Fail(String),
-    /// The user cancelled the start: close without an error.
-    Close,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Starting,
-    /// The launch was asked for; waiting for the stream.
-    Launched,
-    Streaming,
-    /// Nothing more to drive (the app list is open, or the stream ended without quitting).
-    Idle,
-}
-
-/// Drives one command-line start through the launcher, one step per frame.
-pub struct CliLaunch {
-    pub launch: Launch,
-    pub host: u64,
-    phase: Phase,
-    /// The app list was asked for and has not started loading since.
-    apps_asked: bool,
-    /// When the current phase began.
-    started: Instant,
-    /// The user cancelled the launch.
-    cancelled: bool,
-    /// Why the start failed; the process then exits with an error.
-    pub failed: Option<String>,
-}
-
-impl CliLaunch {
-    pub fn new(launch: Launch, hosts: &crate::hosts::Hosts) -> Result<Self, String> {
-        let entries = hosts.list.iter().map(|h| HostEntry {
-            id: h.id,
-            unique_id: &h.record.unique_id,
-            name: &h.record.name,
-            alias: h.record.alias.as_deref().filter(|a| !a.is_empty()),
-            paired: h.record.server_certificate.is_some(),
-        });
-        let host = find_host(entries, &launch.host)?;
-        Ok(Self::resolved(launch, host))
-    }
-
-    fn resolved(launch: Launch, host: u64) -> Self {
-        Self {
-            launch,
-            host,
-            phase: Phase::Starting,
-            apps_asked: false,
-            started: Instant::now(),
-            cancelled: false,
-            failed: None,
+    let mut last_err = None;
+    for address in addresses {
+        match try_addr(address) {
+            Ok(apps) => return Ok(apps),
+            Err(err) => last_err = Some(err),
         }
     }
-
-    pub fn host_seen(&self, hosts: &crate::hosts::Hosts) -> Option<HostSeen> {
-        use crate::hosts::{Apps, Reach};
-        let host = hosts.get(self.host)?;
-        Some(HostSeen {
-            answered: host.info.is_some(),
-            paired: host.paired(),
-            offline: (host.reach == Reach::Offline).then(|| host.error.clone().unwrap_or_default()),
-            running: host.running_app().map(|id| {
-                let uuid = host.info.as_ref().and_then(|i| i.current_game_uuid.clone());
-                (id, uuid)
-            }),
-            confirms_replacement: host.confirms_replacement(),
-            apps: match &host.apps {
-                Apps::NotLoaded => AppsSeen::NotLoaded,
-                Apps::Loading => AppsSeen::Loading,
-                Apps::Loaded(apps) => AppsSeen::Loaded(apps.clone()),
-                Apps::Failed(e) => AppsSeen::Failed(e.clone()),
-            },
-        })
-    }
-
-    /// What to do next, given what the launcher can see now. Each action is asked for once.
-    pub fn next(&mut self, seen: &Seen) -> Step {
-        match self.phase {
-            Phase::Streaming | Phase::Idle => return Step::Wait,
-            Phase::Launched => return self.launched(seen),
-            Phase::Starting => {}
-        }
-        // An error up now stops the start. None is up when the launch goes out, so every
-        // message in `Launched` is about the launch.
-        if let Some(message) = &seen.message {
-            return Step::Fail(message.clone());
-        }
-        let Some(host) = &seen.host else {
-            return Step::Fail(format!("the PC {} is no longer saved", self.launch.host));
-        };
-        if !seen.identity {
-            return self.in_time(Step::Wait);
-        }
-        let Some(wanted) = self.launch.app.clone() else {
-            self.phase = Phase::Idle;
-            return Step::OpenApps(self.host);
-        };
-        if let Some(why) = &host.offline {
-            return Step::Fail(format!(
-                "the PC {} cannot be reached: {why}",
-                self.launch.host
-            ));
-        }
-        if !host.answered {
-            return self.in_time(Step::Wait);
-        }
-        if !host.paired {
-            return Step::Fail(format!(
-                "the PC {} is not paired; pair it in Nightjar first",
-                self.launch.host
-            ));
-        }
-        match &host.apps {
-            AppsSeen::NotLoaded if !self.apps_asked => {
-                self.apps_asked = true;
-                Step::LoadApps(self.host)
-            }
-            AppsSeen::NotLoaded => self.in_time(Step::Wait),
-            AppsSeen::Loading => {
-                // A list that drops back to unloaded later is asked for again.
-                self.apps_asked = false;
-                self.in_time(Step::Wait)
-            }
-            AppsSeen::Failed(e) => Step::Fail(format!("could not load the apps: {e}")),
-            AppsSeen::Loaded(apps) => {
-                let found = match self.launch.join {
-                    Some(id) => Ok((id, true)),
-                    None => find_app(apps, &wanted).and_then(|app| Ok((app.id, resume(host, apps, app)?))),
-                };
-                match found {
-                    Ok((id, resume)) => {
-                        self.phase = Phase::Launched;
-                        self.started = Instant::now();
-                        Step::Launch(self.host, id, resume)
-                    }
-                    Err(why) => Step::Fail(why),
-                }
-            }
-        }
-    }
-
-    /// After the launch was asked for: the stream starts, or the launch ends without one.
-    fn launched(&mut self, seen: &Seen) -> Step {
-        if let Some(message) = &seen.message {
-            return Step::Fail(message.clone());
-        }
-        if seen.confirming {
-            // The user takes their time; the launch that follows the answer gets the full limit.
-            self.started = Instant::now();
-            return Step::Wait;
-        }
-        if !seen.busy {
-            // The launcher dropped the launch without saying why, or the user cancelled it.
-            return if self.cancelled {
-                Step::Close
-            } else {
-                Step::Fail("the stream did not start".into())
-            };
-        }
-        if self.started.elapsed() > LAUNCH_LIMIT {
-            return Step::Fail("the stream did not start in time".into());
-        }
-        Step::Wait
-    }
-
-    fn in_time(&self, step: Step) -> Step {
-        if self.started.elapsed() > START_LIMIT {
-            Step::Fail(format!(
-                "the PC {} did not answer in time",
-                self.launch.host
-            ))
-        } else {
-            step
-        }
-    }
-
-    pub fn streaming_began(&mut self) {
-        self.phase = Phase::Streaming;
-    }
-
-    /// The user cancelled the launch: Nightjar closes once it has stopped.
-    pub fn cancel(&mut self) {
-        if self.phase == Phase::Launched {
-            self.cancelled = true;
-        }
-    }
-
-    /// The stream is over (no reconnect follows). True when Nightjar should close now;
-    /// `message` is the error the launcher shows for it, if any.
-    pub fn stream_ended(&mut self, message: Option<String>) -> bool {
-        if self.phase != Phase::Streaming {
-            return false;
-        }
-        self.phase = Phase::Idle;
-        if !self.launch.quit_on_exit {
-            return false;
-        }
-        if let Some(message) = message {
-            self.fail(&message);
-        }
-        true
-    }
-
-    pub fn fail(&mut self, why: &str) {
-        eprintln!("nightjar: --host start failed: {why}");
-        self.failed = Some(why.to_owned());
-    }
+    Err(last_err.unwrap_or_else(|| ("this PC has no address".to_owned(), LIST_NO_PC)))
 }
 
 #[cfg(test)]

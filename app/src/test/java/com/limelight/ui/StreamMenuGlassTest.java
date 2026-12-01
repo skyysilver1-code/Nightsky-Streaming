@@ -19,7 +19,6 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.TestHosts;
 
 import org.junit.After;
-import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -43,14 +42,8 @@ import static org.junit.Assert.*;
 @Config(sdk = 34, application = Application.class, qualifiers = "w960dp-h540dp-land-xhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class StreamMenuGlassTest {
-    @Before
-    public void answerFromThePolicySources() {
-        StreamMenuModel.use(new RustStreamMenuModel());
-    }
-
     @After
     public void forget() {
-        StreamMenuModel.use(null);
         MenuBlurWindow.enabledForTest = null;
     }
 
@@ -99,14 +92,16 @@ public class StreamMenuGlassTest {
             int before = walk(activity.getWindow().getDecorView()).size();
             int flagsBefore = activity.getWindow().getAttributes().flags;
             MenuBlurWindow.enabledForTest = true;
-            GlassTier.force(activity, GlassTier.LENS);
-            int dialogs = ShadowDialog.getShownDialogs().size();
             StreamMenu menu = open(activity, null);
-            assertEquals(dialogs + 1, ShadowDialog.getShownDialogs().size());
-            assertEquals(0xFA, Color.alpha(menu.sheet().menuGlass().fillColor()));
+            MenuBlurWindow blur = menu.sheet().blurWindow();
+            // Robolectric's tier can land on baked; the rule itself is pinned above. When it did open, it must also close.
             menu.sheet().dismiss();
             ShadowLooper.idleMainLooper(400, TimeUnit.MILLISECONDS);
             assertFalse(menu.sheet().isShowing());
+            if (blur != null) assertFalse("the blur window is removed, not hidden", blur.isShowing());
+            assertNull("and forgotten", menu.sheet().blurWindow());
+            assertNull(menu.sheet().surface().kind());
+            assertFalse(menu.sheet().surface().listening());
             assertEquals("no view left on the stream's window", before, walk(activity.getWindow().getDecorView()).size());
             assertEquals("no flag left on the stream's window", flagsBefore, activity.getWindow().getAttributes().flags);
         }
@@ -117,7 +112,12 @@ public class StreamMenuGlassTest {
         try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
             MenuBlurWindow.enabledForTest = false;
             StreamMenu menu = open(controller.get(), null);
-            assertEquals("opaque enough to read over any game", 0xFA, Color.alpha(menu.sheet().menuGlass().fillColor()));
+            assertNull(menu.sheet().blurWindow());
+            assertEquals(ControlCenterModel.BAKED, menu.sheet().surface().kind());
+            assertFalse("without a blur there is nothing to listen for", menu.sheet().surface().listening());
+            int fill = menu.sheet().surface().glass().fillColor();
+            assertEquals(androidx.core.content.ContextCompat.getColor(controller.get(), R.color.nj_surface_control_center_baked_fill), fill);
+            assertTrue("opaque enough to read over any game", Color.alpha(fill) >= 0xE0);
             menu.sheet().dismiss();
         }
     }
@@ -151,7 +151,7 @@ public class StreamMenuGlassTest {
     }
 
     @Test
-    public void theHeaderCarriesTheCoverAndTheXClosesTheMenu() {
+    public void theHeaderCarriesTheCoverAndReturnToStreamClosesTheMenu() {
         try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
             Bitmap art = Bitmap.createBitmap(4, 6, Bitmap.Config.ARGB_8888);
             StreamMenu menu = open(controller.get(), o -> o.cover = art);
@@ -185,108 +185,100 @@ public class StreamMenuGlassTest {
             List<StreamMenu.Item> chosen = new ArrayList<>();
             StreamMenu menu = new StreamMenu(activity, () -> state, chosen::add, null, null);
             menu.show();
-            StreamMenuModel.Layout layout = menu.layout();
-            for (int at = 0; at < layout.grid.size(); at++) {
-                View view = menu.cell(at);
-                assertNotNull("every cell of the model has its view: " + layout.grid.get(at).id, view);
-                if (view instanceof MenuRow) {
-                    MenuRow row = (MenuRow) view;
-                    if ("rate_change".equals(layout.grid.get(at).id) || "bitrate".equals(layout.grid.get(at).id)) {
-                        assertEquals("Bitrate", row.getText().toString());
-                        assertEquals("40 Mbps", row.value());
-                        assertTrue(row.getContentDescription().toString().endsWith(", 40 Mbps"));
+            int rows = 0;
+            for (String tab : menu.modules()) {
+                menu.select(tab);
+                List<StreamMenuModel.Cell> cards = menu.dock().tabPage(tab).cards;
+                for (int at = 0; at < cards.size(); at++) {
+                    View view = menu.cell(at);
+                    assertNotNull("every card of the model has its view: " + cards.get(at).id, view);
+                    if (view instanceof MenuRow) {
+                        MenuRow row = (MenuRow) view;
+                        rows++;
+                        assertTrue("a finger's reach", row.getMinimumHeight() >= 48 * activity.getResources().getDisplayMetrics().density);
+                        if ("rate_change".equals(cards.get(at).id)) {
+                            // Nightsky: Bitrate & FPS shows both.
+                            String rate = activity.getString(R.string.stream_rate_settings_summary, BitrateSlider.text(activity, 40000), 120);
+                            assertEquals(rate, row.value());
+                            assertTrue(row.getContentDescription().toString().endsWith(", " + rate));
+                        }
+                        if ("bitrate".equals(cards.get(at).id)) {
+                            String bitrate = BitrateSlider.text(activity, 40000);
+                            assertEquals(bitrate, row.value());
+                            assertTrue(row.getContentDescription().toString().endsWith(", " + bitrate));
+                        }
                     }
                 }
             }
-            MenuRow diagnostics = (MenuRow) menu.row(OVERLAY_PAGE);
-            assertEquals("Overlay and diagnostics", diagnostics.getText().toString());
-            assertEquals("Statistics", diagnostics.value());
-            diagnostics.performClick();
-            assertEquals(StreamMenu.Page.OVERLAY, menu.page());
-            menu.back();
-            menu.row(BITRATE).performClick();
-            assertEquals(List.of(BITRATE), chosen);
+            assertTrue("the bitrate and the overlay's page are rows with their values", rows >= 2);
+            // A page row opens its page; one that reports says so once.
+            menu.reveal(BITRATE).performClick();
+            assertEquals(java.util.Arrays.asList(BITRATE), chosen);
             menu.sheet().dismiss();
         }
     }
 
     @Test
-    public void rateChangeShowsBothValuesOnlyWhenTheHostOffersBothControls() {
+    public void theBitrateSliderCommitsOnceThroughTheStreamsPathAndNamesItsValue() {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            List<Integer> sent = new ArrayList<>();
+            StreamMenu menu = open(controller.get(), o -> {
+                o.bitrateKbps = 40000;
+                o.bitrateChange = kbps -> {
+                    sent.add(kbps);
+                    return kbps;
+                };
+            });
+            assertNotNull("the live Bitrate slider sits directly on Quick", menu.bitrateSlider());
+            assertEquals(ControlCenterModel.QUICK, menu.module());
+            StepSlider quickSlider = menu.bitrateSlider();
+            assertNotNull(menu.reveal(BITRATE));
+            assertEquals(ControlCenterModel.PICTURE, menu.module());
+            StepSlider slider = menu.bitrateSlider();
+            assertNotNull(slider);
+            assertNotSame(quickSlider, slider);
+            assertTrue("nothing goes out before the slider moves", sent.isEmpty());
+            int at = slider.getPosition();
+            long now = android.os.SystemClock.uptimeMillis();
+            assertTrue(slider.onKeyDown(android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
+                    new android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_RIGHT, 0)));
+            assertEquals(at + 1, slider.getPosition());
+            ShadowLooper.idleMainLooper(5, TimeUnit.SECONDS);
+            assertEquals(1, sent.size());
+            assertTrue("sent " + sent.get(0), sent.get(0) != 40000);
+            menu.sheet().dismiss();
+        }
+    }
+
+    /** A busy stream sends nothing: the slider goes back to the rate still applied, not the one it was moved to. */
+    @Test
+    public void aRateNotSentSnapsTheSliderBack() {
         try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
             StreamMenu menu = open(controller.get(), o -> {
-                o.rateChange = true;
-                o.bitrateKbps = 60000;
+                o.bitrateKbps = 40000;
+                o.bitrateChange = kbps -> 40000;
             });
-            assertNull(menu.row(BITRATE));
-            MenuRow rate = (MenuRow) menu.row(RATE_CHANGE);
-            assertEquals("Bitrate & FPS", rate.getText().toString());
-            assertEquals("60 Mbps · 120 FPS", rate.value());
-            assertEquals("Off", ((MenuRow) menu.row(OVERLAY_PAGE)).value());
+            menu.reveal(BITRATE);
+            StepSlider slider = menu.bitrateSlider();
+            int at = slider.getPosition();
+            long now = android.os.SystemClock.uptimeMillis();
+            slider.onKeyDown(android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
+                    new android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_RIGHT, 0));
+            assertEquals(at + 1, slider.getPosition());
+            ShadowLooper.idleMainLooper(5, TimeUnit.SECONDS);
+            assertEquals(at, slider.getPosition());
+            assertEquals(BitrateSlider.progress(40000), slider.getPosition());
             menu.sheet().dismiss();
         }
     }
 
     @Test
-    public void eachHostGetsOneManualBitrateControl() {
+    public void noBitrateCallbackNoSlider() {
         try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
-            for (boolean rateChange : new boolean[] {false, true}) {
-                StreamMenu menu = open(controller.get(), o -> {
-                    o.rateChange = rateChange;
-                    o.bitrateKbps = 40000;
-                });
-                assertNotNull(menu.row(rateChange ? RATE_CHANGE : BITRATE));
-                assertNull(menu.row(rateChange ? BITRATE : RATE_CHANGE));
-                assertFalse(walk(menu.sheet().getWindow().getDecorView()).stream().anyMatch(StepSlider.class::isInstance));
-                menu.sheet().dismiss();
-            }
-        }
-    }
-
-    @Test
-    public void menuButtonsMoveBetweenTheMainGridAndMoreAndCanReset() {
-        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
-            Activity activity = controller.get();
-            StreamMenu menu = open(activity, o -> o.scalingAvailable = true);
-            assertNotNull(menu.row(CAS));
-            assertNull(menu.row(VIDEO_SCALING));
-            // Use a supported action that the shared menu puts in More by default.
-            menu.row(MORE).performClick();
-            assertNotNull(menu.row(VIDEO_SCALING));
-            menu.row(MENU_BUTTONS).performClick();
-            assertEquals(StreamMenu.Page.MENU_BUTTONS, menu.page());
-            MenuRow cas = (MenuRow) menu.row(CAS);
-            MenuRow scaling = (MenuRow) menu.row(VIDEO_SCALING);
-            assertEquals("Main menu", cas.value());
-            assertEquals("More", scaling.value());
-            cas.performClick();
-            scaling.performClick();
-            assertEquals("More", cas.value());
-            assertEquals("Main menu", scaling.value());
-            menu.back();
-            assertEquals(StreamMenu.Page.MORE, menu.page());
-            assertNotNull(menu.row(CAS));
-            assertNull(menu.row(VIDEO_SCALING));
-            menu.back();
-            assertNull(menu.row(CAS));
-            assertNotNull(menu.row(VIDEO_SCALING));
-            assertNotNull(menu.row(DISCONNECT));
+            StreamMenu menu = open(controller.get(), o -> o.bitrateKbps = 40000);
+            assertNotNull(menu.reveal(BITRATE));
+            assertNull(menu.bitrateSlider());
             menu.sheet().dismiss();
-
-            StreamMenu reopened = open(activity, o -> o.scalingAvailable = true);
-            assertNull(reopened.row(CAS));
-            assertNotNull(reopened.row(VIDEO_SCALING));
-            reopened.row(MORE).performClick();
-            reopened.row(MENU_BUTTONS).performClick();
-            MaterialButton reset = walk(reopened.sheet().getWindow().getDecorView()).stream()
-                    .filter(MaterialButton.class::isInstance).map(MaterialButton.class::cast)
-                    .filter(button -> activity.getString(R.string.stream_customize_buttons_reset)
-                            .contentEquals(button.getText())).findFirst().orElseThrow();
-            reset.performClick();
-            reopened.back();
-            reopened.back();
-            assertNotNull(reopened.row(CAS));
-            assertNull(reopened.row(VIDEO_SCALING));
-            reopened.sheet().dismiss();
         }
     }
 

@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="stream_touch_off_help">タッチはオフです。戻るジェスチャーまたは戻るボタンでストリームメニューを開きます。</string>
+    <string name="stream_touch_off_help">タッチはオフです。戻るジェスチャーまたは戻るボタンでコントロールセンターを開きます。</string>
     <string name="title_local_cursor_speed">ローカルカーソルの速度</string>
     <string name="title_trackpad_acceleration">トラックパッドの加速</string>
     <string name="summary_trackpad_acceleration">指をゆっくり動かすと正確に狙え、速くスワイプすると遠くまで動きます。指とポインタを1対1で動かしたい場合を除き、オンのままにしてください。タッチモード「トラックパッド」と「ローカルカーソル」で、次回のストリームから適用されます。</string>
-    <string name="title_trackpad_acceleration_curve">加速の強さ</string>
     <string-array name="trackpad_acceleration_curve_names">
         <item>@string/settings_choice_off</item>
         <item>弱</item>
@@ -13,7 +12,6 @@
     </string-array>
     <string name="title_trackpad_momentum">フリック後の慣性</string>
     <string name="summary_trackpad_momentum">素早くフリックした後もポインタが動き続け、徐々に遅くなります。画面に触れるとすぐに止まります。タッチモード「トラックパッド」と「ローカルカーソル」で使われます。</string>
-    <string name="title_trackpad_momentum_glide">慣性の距離</string>
     <string-array name="trackpad_momentum_glide_names">
         <item>@string/settings_choice_off</item>
         <item>短い</item>
@@ -46,4 +44,6 @@
     <string name="title_finger_tap_on_cancel">システムにキャンセルされた複数本指タップ</string>
     <string name="summary_finger_tap_on_cancel">Oppo や ColorOS の一部の端末のように、システムが 3 本指・4 本指のタップをキャンセルしても、指がまとめて置かれて動かなかった場合はそのタップの動作を実行します。Android 13 以降ではシステムが自身のキャンセルとして示したものだけが対象になり、Android 12 以前ではその時間内のあらゆるキャンセルが対象になります。指を近づけたときに 3 本指・4 本指のタップが何も起こさない場合にだけオンにしてください。</string>
     <string name="summary_multi_touch_finger_taps">「マルチタッチ」モードでも、3 本指と 4 本指のタップで設定した動作を実行します。これらのタップはタッチとして PC に届かなくなります。PC 側でこれらのタップを使う場合はオフのままにしてください。</string>
+    <string name="title_pinch_to_zoom">ピンチしてズーム</string>
+    <string name="summary_pinch_to_zoom">タッチモードがオンの間、2 本指でピンチしていつでもズームとパンを行えます。オフのままにすると 2 本指操作はタッチパッドのスクロール専用になり、コントロールセンターから一時的にズームを切り替えることもできます。</string>
 </resources>

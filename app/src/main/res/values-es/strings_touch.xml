@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="stream_touch_off_help">El táctil está desactivado. Desliza hacia atrás o pulsa Atrás para abrir el menú de transmisión.</string>
+    <string name="stream_touch_off_help">El táctil está desactivado. Desliza hacia atrás o pulsa Atrás para abrir el Centro de control.</string>
     <string name="title_local_cursor_speed">Velocidad del cursor local</string>
     <string name="title_trackpad_acceleration">Aceleración del trackpad</string>
     <string name="summary_trackpad_acceleration">Los movimientos lentos del dedo apuntan con precisión y los deslizamientos rápidos llegan más lejos. Déjala activada salvo que prefieras que el puntero siga el dedo uno a uno; Trackpad y Cursor local la aplican desde la próxima transmisión.</string>
-    <string name="title_trackpad_acceleration_curve">Intensidad de la aceleración</string>
     <string-array name="trackpad_acceleration_curve_names">
         <item>@string/settings_choice_off</item>
         <item>Suave</item>
@@ -13,7 +12,6 @@
     </string-array>
     <string name="title_trackpad_momentum">Deslizamiento tras un toque rápido</string>
     <string name="summary_trackpad_momentum">Tras un deslizamiento rápido, el puntero sigue moviéndose y se va frenando; tocar la pantalla lo detiene al instante. Modos táctiles Trackpad y Cursor local.</string>
-    <string name="title_trackpad_momentum_glide">Distancia de deslizamiento</string>
     <string-array name="trackpad_momentum_glide_names">
         <item>@string/settings_choice_off</item>
         <item>Corta</item>
@@ -46,4 +44,6 @@
     <string name="title_finger_tap_on_cancel">Toques con dedos cancelados por el sistema</string>
     <string name="summary_finger_tap_on_cancel">Los toques con tres y cuatro dedos que el sistema cancela, como ocurre en algunos teléfonos Oppo y ColorOS, siguen ejecutando su acción si los dedos cayeron juntos y quietos; en Android 13 y posteriores solo cuentan las cancelaciones que el sistema marca como propias, y en Android 12 y anteriores, cualquier cancelación en ese intervalo. Actívalo solo si los toques con tres o cuatro dedos no hacen nada cuando los dedos están juntos.</string>
     <string name="summary_multi_touch_finger_taps">En el modo Multitáctil, los toques con tres y cuatro dedos ejecutan sus acciones y dejan de llegar al PC como toques. Déjalo desactivado si algo en el PC usa esos toques.</string>
+    <string name="title_pinch_to_zoom">Pellizcar para hacer zoom</string>
+    <string name="summary_pinch_to_zoom">Pellizca con dos dedos en la transmisión para ampliar y desplazar en cualquier momento mientras el modo táctil está activado. Déjalo desactivado para limitar los gestos de dos dedos al desplazamiento del panel táctil o activa Zoom temporalmente en el Centro de control.</string>
 </resources>

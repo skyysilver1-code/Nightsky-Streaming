@@ -42,6 +42,53 @@ final class GameOverlays {
         hardwareMetrics = null;
         updatePerformanceOverlay();
     };
+    private boolean batteryReceiverRegistered;
+    private String cachedBatteryText;
+    private final android.content.BroadcastReceiver batteryReceiver = new android.content.BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, android.content.Intent intent) {
+            updateCachedBattery(intent);
+        }
+    };
+
+    /**
+     * Keeps passive 1 Hz HUD views from casting Android 15+ small-view 30/60 Hz frame-rate votes
+     * while the video surface or ARR governs the display refresh rate.
+     */
+    void applyPassiveFrameRateCategory() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            return;
+        }
+        setNoFrameRatePreference(game.performanceOverlayScroll);
+        if (game.performanceOverlayView != null) {
+            setNoFrameRatePreference(game.performanceOverlayView);
+            android.view.View row = game.performanceOverlayView.getParent() instanceof View
+                    ? (View) game.performanceOverlayView.getParent() : null;
+            setNoFrameRatePreference(row);
+            if (row != null) {
+                setNoFrameRatePreference(row.findViewById(R.id.performanceOverlayColumn2));
+            }
+        }
+        setNoFrameRatePreference(game.streamMenuHint);
+        setNoFrameRatePreference(game.notificationOverlayView);
+    }
+
+    private static void setNoFrameRatePreference(View view) {
+        if (view != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            view.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE);
+        }
+    }
+
+    void unregisterBatteryReceiver() {
+        if (!batteryReceiverRegistered) {
+            return;
+        }
+        batteryReceiverRegistered = false;
+        try {
+            game.unregisterReceiver(batteryReceiver);
+        } catch (IllegalArgumentException ignored) {
+        }
+    }
 
     void showPerformanceOverlay(String mode) {
         setPerformanceOverlayMode(mode);
@@ -121,6 +168,10 @@ final class GameOverlays {
         updateHardwareMetricsPolling();
     }
 
+    boolean isPerformanceOverlayVisible() {
+        return game.performanceOverlayScroll != null && game.performanceOverlayScroll.getVisibility() == View.VISIBLE;
+    }
+
     boolean isDebugOverlay() {
         return PerformanceOverlay.MODE_DEBUG.equals(game.overlayMode);
     }
@@ -170,17 +221,74 @@ final class GameOverlays {
 
     void updatePerformanceOverlay() {
         boolean compact = PerformanceOverlay.MODE_COMPACT.equals(game.overlayMode);
-        CharSequence text = compact ? compactPerformanceText : hardwarePerformanceText(isDebugOverlay());
+        CharSequence compactLine = compact && game.prefConfig != null && game.prefConfig.compactOverlayDeviceInfo
+                ? PerformanceOverlay.withCompactDeviceInfo(compactPerformanceText, compactBatteryText(), compactClockText())
+                : compactPerformanceText;
+        CharSequence text = compact ? compactLine : hardwarePerformanceText(isDebugOverlay());
         if (PerformanceOverlay.MODE_STATISTICS.equals(game.overlayMode) && text.length() != 0) {
-            text = PerformanceOverlay.withStatusLine(text, game.messages.notes());
+            text = PerformanceOverlay.withStatusLine(game, text, game.messages.notes());
         }
         if (text.length() == 0) {
             text = compact ? "● " + game.getString(R.string.overlay_compact_waiting) : game.getString(R.string.stats_waiting);
         }
         text = PerformanceOverlay.withLinkNotice(game, text, game.linkNotice);
         showOverlayText(text, compact ? 13 : isDebugOverlay() ? 11 : 12, !compact);
-        game.performanceOverlayView.setContentDescription(compact ?
-                PerformanceOverlay.describeCompact(game, compactPerformanceText, game.linkNotice) : null);
+        CharSequence description = compact
+                ? PerformanceOverlay.describeCompact(game, compactLine, game.linkNotice) : null;
+        if (!TextUtils.equals(game.performanceOverlayView.getContentDescription(), description)) {
+            game.performanceOverlayView.setContentDescription(description);
+        }
+    }
+
+    private String compactBatteryText() {
+        if (game.foreground && !game.isFinishing() && !game.isDestroyed()) {
+            if (!batteryReceiverRegistered) {
+                android.content.Intent sticky = game.registerReceiver(batteryReceiver,
+                        new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+                batteryReceiverRegistered = true;
+                updateCachedBattery(sticky);
+            }
+            return cachedBatteryText;
+        }
+        if (!game.isFinishing() && !game.isDestroyed()) {
+            updateCachedBattery(game.registerReceiver(null,
+                    new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)));
+        }
+        return cachedBatteryText;
+    }
+
+    private void updateCachedBattery(android.content.Intent battery) {
+        if (battery != null && battery.hasExtra(android.os.BatteryManager.EXTRA_PRESENT)
+                && !battery.getBooleanExtra(android.os.BatteryManager.EXTRA_PRESENT, true)) {
+            cachedBatteryText = null;
+            return;
+        }
+        if (battery != null && battery.getBooleanExtra(android.os.BatteryManager.EXTRA_PRESENT, false)) {
+            int level = battery.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+            int scale = battery.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1);
+            if (level >= 0 && scale > 0) {
+                int pct = Math.max(0, Math.min(100, (level * 100) / scale));
+                cachedBatteryText = pct + "%";
+                return;
+            }
+        }
+        android.os.BatteryManager bm = (android.os.BatteryManager) game.getSystemService(android.content.Context.BATTERY_SERVICE);
+        if (bm != null) {
+            int cap = bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);
+            if (cap > 0 && cap <= 100) {
+                cachedBatteryText = cap + "%";
+                return;
+            }
+            if (cap == 0 && battery != null && battery.getBooleanExtra(android.os.BatteryManager.EXTRA_PRESENT, false)) {
+                cachedBatteryText = "0%";
+                return;
+            }
+        }
+        cachedBatteryText = null;
+    }
+
+    private String compactClockText() {
+        return android.text.format.DateFormat.getTimeFormat(game).format(new java.util.Date());
     }
 
     private TextView secondOverlayColumn() {
@@ -214,13 +322,24 @@ final class GameOverlays {
         com.limelight.ui.OverlayPlacement.addVisible(game.notificationOverlayView, parent, out);
     }
 
-    CharSequence trackpadStatistics() {
-        return statisticsPerformanceText;
-    }
-
     private CharSequence hardwarePerformanceText(boolean debug) {
         HardwareMetrics fresh = SystemClock.uptimeMillis() < hardwareMetricsFreshUntil ? hardwareMetrics : null;
         return PerformanceOverlay.withHardwareMetrics(game, debug ? debugPerformanceText : statisticsPerformanceText, fresh, debug);
+    }
+
+    /**
+     * The PC's video encoder load for the Control Center's Picture page, as the statistics overlay words it: the
+     * busiest card's, null while the PC reports none. Nothing is polled for it; it is known while the overlay asks.
+     */
+    String encoderLoad() {
+        HardwareMetrics fresh = SystemClock.uptimeMillis() < hardwareMetricsFreshUntil ? hardwareMetrics : null;
+        if (fresh == null) return null;
+        Double busiest = null;
+        for (HardwareMetrics.Gpu gpu : fresh.gpus) {
+            Double load = gpu.metrics.get("gpu_encoder_percent");
+            if (load != null && (busiest == null || load > busiest)) busiest = load;
+        }
+        return busiest == null ? null : String.format(game.getResources().getConfiguration().locale, "%.1f", busiest);
     }
 
     void updateHardwareMetricsPolling() {
@@ -250,6 +369,8 @@ final class GameOverlays {
         game.bitrateHandler.removeCallbacks(expireHardwareMetrics);
         if (metrics != null) game.bitrateHandler.postAtTime(expireHardwareMetrics, hardwareMetricsFreshUntil);
         updatePerformanceOverlay();
+        // An open Control Center shows the encoder load beside the picture's settings.
+        game.menuActions.refreshStreamMenu();
     }
 
     void stopHardwareMetricsPolling() {
@@ -351,7 +472,7 @@ final class GameOverlays {
                     if (!note.equals(game.qualityStatus)) networkText += "\n" + note;
                 }
                 networkText += "\n" + game.menuActions.wifiText(game.streamHealth.stallPeriodMs());
-                float[] warpNumbers = new float[4];
+                float[] warpNumbers = new float[MoonBridge.FRAME_WARP_STATUS_NUMBERS];
                 String warpLine = PerformanceOverlay.frameWarpText(game, MoonBridge.frameWarpStatus(warpNumbers),
                         warpNumbers);
                 debugPerformanceText = PerformanceOverlay.debugText(game,
@@ -359,9 +480,17 @@ final class GameOverlays {
                 statisticsPerformanceText = warpLine != null ? TextUtils.concat(statisticsText, "\n", warpLine) :
                         statisticsText;
                 compactPerformanceText = compactText;
+                // Nightsky: the stats also come in for the Thor trackpad while the overlay is off.
                 if (game.prefConfig.enablePerfOverlay) updatePerformanceOverlay();
             }
         });
+    }
+
+    /** Nightsky: the statistics text for the AYN Thor trackpad, or "" before the first sample. */
+    CharSequence thorPadStatsText() {
+        // The whole overlay text, its first line (resolution, codec, HDR, engine, FPS) included.
+        String text = statisticsPerformanceText.toString();
+        return text.isEmpty() ? text : PerformanceOverlay.withLinkNotice(game, text, game.linkNotice);
     }
 
     private String displayRefreshOverlayLine() {

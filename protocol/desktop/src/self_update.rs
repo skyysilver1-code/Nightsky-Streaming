@@ -4,30 +4,30 @@
 //! A copy the Windows setup installed runs the new setup silently and exits; the setup replaces
 //! the files in the same folder and starts Nightjar again (/RELAUNCH in nightjar.iss). A copy run
 //! as an AppImage has its file replaced atomically and starts the new one. Every other copy has no
-//! Update now: a Windows copy the setup didn't install keeps the link to the release page, and a
-//! deb, rpm, Flatpak or archive doesn't check at all, as its package manager or its user updates it.
+//! Update now: a Windows copy the setup didn't install and macOS copies keep the link to the release
+//! page, and a deb, rpm, Flatpak or archive on Linux doesn't check at all, as its package manager or
+//! its user updates it. A Linux copy whose program path cannot be read keeps the link too, unless
+//! it is a Flatpak (`unknown_copy`).
 //! Either way the next Nightjar can start while this one is still leaving, so what it reads is saved
 //! before the hand-over (save_for_next_run in app.rs).
 //!
 //! The asset's size and SHA-256 come from GitHub's release answer. Nothing runs without both
 //! matching, and only https addresses at GitHub's own hosts are ever connected to, redirects included.
 
-use std::fs::File;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
+use nightjar_core::update::net::OpenError;
+use nightjar_core::update::{UpdateError, download_verified_file};
+use nightjar_policy::update::DesktopAssetError;
 
+pub use nightjar_core::update::net::{api_host, download_host};
+pub use nightjar_policy::update::DesktopAsset as Asset;
 use crate::update_net::{Response, Transport, Url};
 
-const REPOSITORY: &str = "RamazanKara/nightjar";
-/// The releases are around 12 MB.
-const MAX_SIZE: u64 = 512 << 20;
-const MAX_REDIRECTS: usize = 5;
 const PART_PREFIX: &str = ".nightjar-update-";
 /// A leftover younger than this may belong to another running Nightjar.
 const STALE_AFTER: Duration = Duration::from_secs(3600);
@@ -81,7 +81,8 @@ impl Failure {
 pub enum CopyKind {
     /// The setup installed this folder.
     Installed,
-    /// Windows, anywhere else: an unpacked zip or a build.
+    /// Windows, anywhere else: an unpacked zip or a build. macOS, and a Linux copy whose program
+    /// path cannot be read (`unknown_copy`): the release page's link, nothing replaced in place.
     Portable,
     AppImage(PathBuf),
     /// deb, rpm, Flatpak, an unpacked archive or a build.
@@ -170,12 +171,13 @@ fn native_machine() -> Option<u16> {
 pub fn current() -> &'static CopyKind {
     static COPY: OnceLock<CopyKind> = OnceLock::new();
     COPY.get_or_init(|| {
-        let fallback = if cfg!(windows) { CopyKind::Portable } else { CopyKind::Managed };
         let copy = match std::env::current_exe() {
             Ok(exe) => detect(&exe),
             Err(e) => {
-                eprintln!("nightjar: update: no path to this program: {e}");
-                fallback
+                let flatpak = cfg!(target_os = "linux") && (std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists());
+                let copy = unknown_copy(flatpak);
+                eprintln!("nightjar: update: no path to this program ({e}), so nothing is replaced in place: {copy:?}");
+                copy
             }
         };
         eprintln!("nightjar: update: this copy is {copy:?}");
@@ -183,10 +185,41 @@ pub fn current() -> &'static CopyKind {
     })
 }
 
+/// The kind of a copy whose program path cannot be read. Nothing then ties a runtime's `$APPIMAGE`
+/// to this program, so no copy is replaced in place; but hiding Check for updates (`Managed`)
+/// would leave an AppImage, an archive or a build without any word of a new release. Such a copy
+/// keeps the check and the release page's link (`Portable`), as Windows and macOS copies do. A
+/// Flatpak (`flatpak`: `FLATPAK_ID` or `/.flatpak-info`) stays out of it: Flathub updates it.
+pub fn unknown_copy(flatpak: bool) -> CopyKind {
+    if flatpak { CopyKind::Managed } else { CopyKind::Portable }
+}
+
 fn detect(exe: &Path) -> CopyKind {
-    if cfg!(windows) { return windows_copy(exe, install_location().as_deref()); }
     let env = |name| std::env::var_os(name).map(PathBuf::from);
-    appimage_copy(env("APPIMAGE").as_deref(), env("APPDIR").as_deref(), exe)
+    detect_for_os(
+        std::env::consts::OS,
+        exe,
+        install_location().as_deref(),
+        env("APPIMAGE").as_deref(),
+        env("APPDIR").as_deref(),
+    )
+}
+
+/// Resolves the update copy kind for an explicit target OS string (`"windows"`, `"macos"`,
+/// `"linux"`). macOS `.app` bundles always resolve to [`CopyKind::Portable`] so update checks
+/// stay enabled and link to the release page rather than falling into Linux's `CopyKind::Managed`.
+pub fn detect_for_os(
+    os: &str,
+    exe: &Path,
+    install_location: Option<&Path>,
+    appimage: Option<&Path>,
+    appdir: Option<&Path>,
+) -> CopyKind {
+    match os {
+        "windows" => windows_copy(exe, install_location),
+        "macos" => CopyKind::Portable,
+        _ => appimage_copy(appimage, appdir, exe),
+    }
 }
 
 /// Installed only when the folder of this program is the one the setup's uninstall entry names,
@@ -233,51 +266,21 @@ fn install_location() -> Option<PathBuf> {
     None
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Asset {
-    pub name: String,
-    pub url: String,
-    pub digest: String,
-    pub size: u64,
-}
-
-/// The named asset of a release answer, with what the download is checked against.
-pub fn asset(release: &serde_json::Value, tag: &str, name: &str) -> Result<Asset, Failure> {
-    let found = release["assets"].as_array().and_then(|list| list.iter().find(|asset| asset["name"] == name)).ok_or(Failure::NoInstaller)?;
-    let url = format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}");
-    if found["browser_download_url"] != url.as_str() {
-        return Err(Failure::Address(found["browser_download_url"].as_str().unwrap_or("").to_owned()));
+pub(crate) fn map_asset_error(err: DesktopAssetError) -> Failure {
+    match err {
+        DesktopAssetError::NoInstaller => Failure::NoInstaller,
+        DesktopAssetError::NoDigest => Failure::NoDigest,
+        DesktopAssetError::Address(url) => Failure::Address(url),
+        DesktopAssetError::Size => Failure::Size,
     }
-    let digest = found["digest"]
-        .as_str()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or(Failure::NoDigest)?;
-    let size = found["size"].as_u64().filter(|s| *s > 0 && *s <= MAX_SIZE).ok_or(Failure::Size)?;
-    Ok(Asset { name: name.to_owned(), url, digest: digest.to_ascii_lowercase(), size })
-}
-
-/// The hosts a release download goes through, GitHub's redirect to its asset storage included.
-pub fn download_host(url: &Url) -> bool {
-    url.secure && url.port == 443 && matches!(url.host.as_str(), "github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com")
-}
-
-/// The host of the release question.
-pub fn api_host(url: &Url) -> bool {
-    url.secure && url.port == 443 && url.host == "api.github.com"
 }
 
 /// A GET that follows redirects itself, judging each address before connecting to it.
 pub fn open(net: &dyn Transport, address: &str, allow: fn(&Url) -> bool, api: bool) -> Result<Response, Failure> {
-    let mut url = Url::parse(address).ok_or_else(|| Failure::Address(address.to_owned()))?;
-    for _ in 0..=MAX_REDIRECTS {
-        if !allow(&url) { return Err(Failure::Address(url.host)); }
-        let response = net.get(&url, api).map_err(Failure::Network)?;
-        if !matches!(response.status, 301 | 302 | 303 | 307 | 308) { return Ok(response); }
-        let location = response.location.as_deref().ok_or_else(|| Failure::Network("a redirect to nowhere".into()))?;
-        url = url.resolve(location).ok_or_else(|| Failure::Address(location.to_owned()))?;
-    }
-    Err(Failure::Network("too many redirects".into()))
+    nightjar_core::update::net::open(net, address, allow, api).map_err(|e| match e {
+        OpenError::Address(host) => Failure::Address(host),
+        OpenError::Network(msg) => Failure::Network(msg),
+    })
 }
 
 /// What the launcher and the download thread share.
@@ -289,45 +292,34 @@ pub struct Progress {
 
 /// Downloads to `part` and checks it. Afterwards `part` is the complete, verified file, or gone.
 pub fn download(net: &dyn Transport, allow: fn(&Url) -> bool, asset: &Asset, part: &Path, progress: &Progress) -> Result<(), Failure> {
-    let result = download_inner(net, allow, asset, part, progress);
-    if result.is_err()
-        && let Err(e) = std::fs::remove_file(part)
-            && e.kind() != std::io::ErrorKind::NotFound { eprintln!("nightjar: update: leftover {}: {e}", part.display()); }
-    result
-}
-
-fn download_inner(net: &dyn Transport, allow: fn(&Url) -> bool, asset: &Asset, part: &Path, progress: &Progress) -> Result<(), Failure> {
-    let cancelled = || progress.cancel.load(Ordering::Relaxed);
-    let mut response = open(net, &asset.url, allow, false)?;
-    if response.status != 200 { return Err(Failure::Network(format!("HTTP {}", response.status))); }
-    if response.length.is_some_and(|length| length != asset.size) { return Err(Failure::Size); }
-    let local = |e: std::io::Error| Failure::Apply(format!("{}: {e}", part.display()));
-    if let Some(dir) = part.parent() { std::fs::create_dir_all(dir).map_err(local)?; }
-    let mut file = File::create(part).map_err(local)?;
-    let mut hash = Sha256::new();
-    let mut received = 0u64;
-    let mut chunk = vec![0u8; 64 * 1024];
     let mut woke = Instant::now();
-    loop {
-        if cancelled() { return Err(Failure::Cancelled); }
-        let read = response.body.read(&mut chunk).map_err(|e| Failure::Network(e.to_string()))?;
-        if read == 0 { break; }
-        received += read as u64;
-        if received > asset.size { return Err(Failure::Size); }
-        hash.update(&chunk[..read]);
-        file.write_all(&chunk[..read]).map_err(local)?;
-        progress.received.store(received, Ordering::Relaxed);
-        if woke.elapsed() > Duration::from_millis(100) {
-            woke = Instant::now();
-            (progress.wake)();
-        }
-    }
-    if cancelled() { return Err(Failure::Cancelled); }
-    if received != asset.size { return Err(Failure::Size); }
-    let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if digest != asset.digest { return Err(Failure::Digest); }
-    file.sync_all().map_err(local)?;
-    Ok(())
+    download_verified_file(
+        net,
+        allow,
+        &asset.url,
+        Some(asset.size),
+        &asset.digest,
+        part,
+        None,
+        &|| progress.cancel.load(Ordering::Relaxed),
+        &mut |done, _| {
+            progress.received.store(done, Ordering::Relaxed);
+            if woke.elapsed() > Duration::from_millis(100) {
+                woke = Instant::now();
+                (progress.wake)();
+            }
+        },
+    )
+    .map_err(|err| match err {
+        UpdateError::Cancelled => Failure::Cancelled,
+        UpdateError::SizeMismatch => Failure::Size,
+        UpdateError::ChecksumMismatch => Failure::Digest,
+        UpdateError::Address(host) => Failure::Address(host),
+        UpdateError::Io(msg) => Failure::Apply(msg),
+        UpdateError::Network(msg) | UpdateError::Malformed(msg) => Failure::Network(msg),
+        UpdateError::RateLimited => Failure::Network("HTTP 429".into()),
+        UpdateError::NoApk | UpdateError::NoChecksums | UpdateError::ChecksumEntryMissing => Failure::NoDigest,
+    })
 }
 
 /// How one copy gets updated; what a test replaces.
@@ -457,6 +449,10 @@ pub fn setup_arguments(log: &Path) -> Vec<String> {
 }
 
 fn run_setup(part: &Path, asset: &Asset) -> Result<(), Failure> {
+    if !nightjar_policy::update::is_safe_asset_name(&asset.name) {
+        let _ = std::fs::remove_file(part);
+        return Err(Failure::Apply("unsafe setup asset name".into()));
+    }
     // Its asset name: Windows runs only what is called .exe.
     let setup = part.with_file_name(&asset.name);
     std::fs::rename(part, &setup).map_err(|e| {
@@ -542,7 +538,7 @@ pub fn replace_file(part: &Path, target: &Path) -> Result<(), String> {
     #[cfg(unix)]
     if let Some(dir) = target.parent() {
         // The rename reaches the disk; the new file itself already has (download).
-        if let Err(e) = File::open(dir).and_then(|dir| dir.sync_all()) { eprintln!("nightjar: update: {}: {e}", dir.display()); }
+        if let Err(e) = std::fs::File::open(dir).and_then(|dir| dir.sync_all()) { eprintln!("nightjar: update: {}: {e}", dir.display()); }
     }
     Ok(())
 }

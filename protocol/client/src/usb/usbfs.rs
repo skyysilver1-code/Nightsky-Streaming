@@ -22,376 +22,18 @@ use super::server::{Completion, Direction, Reply, Transfer, UsbDevice};
 // Only the Linux backend uses it outside its test.
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 mod abi;
+mod descriptors;
+mod kernel;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod linux;
 
-/// A Linux errno, positive, from an ioctl. Linux's values on every host, so the tests run
-/// anywhere.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Errno(pub i32);
-
-pub const EINTR: Errno = Errno(4);
-pub const EAGAIN: Errno = Errno(11);
-pub const EBUSY: Errno = Errno(16);
-pub const ENODEV: Errno = Errno(19);
-pub const EINVAL: Errno = Errno(22);
-
-impl Errno {
-    /// The negated errno a reply carries.
-    pub fn status(self) -> i32 {
-        -self.0
-    }
-}
-
-impl std::fmt::Display for Errno {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "errno {}", self.0)
-    }
-}
-
-/// `usbdevfs_urb.type`.
-pub const URB_ISO: u8 = 0;
-pub const URB_INTERRUPT: u8 = 1;
-pub const URB_CONTROL: u8 = 2;
-pub const URB_BULK: u8 = 3;
-
-/// `usbdevfs_urb.flags`, which share the USB/IP flags' values.
-pub const URB_SHORT_NOT_OK: u32 = 0x01;
-pub const URB_ISO_ASAP: u32 = 0x02;
-pub const URB_ZERO_PACKET: u32 = 0x40;
-
-/// `struct usbdevfs_urb`; as many [`IsoFrame`]s as `number_of_packets` follow it.
-#[repr(C)]
-#[derive(Debug)]
-pub struct Urb {
-    pub kind: u8,
-    pub endpoint: u8,
-    pub status: i32,
-    pub flags: u32,
-    pub buffer: *mut u8,
-    pub buffer_length: i32,
-    pub actual_length: i32,
-    pub start_frame: i32,
-    pub number_of_packets: i32,
-    pub error_count: i32,
-    pub signr: u32,
-    pub usercontext: usize,
-}
-
-/// `struct usbdevfs_iso_packet_desc`. `status` is a negated errno in an unsigned field.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct IsoFrame {
-    pub length: u32,
-    pub actual_length: u32,
-    pub status: u32,
-}
-
-/// One URB and its packets in one allocation, as the kernel reads them.
-pub struct UrbBox {
-    urb: std::ptr::NonNull<Urb>,
-    packets: usize,
-}
-
-// The kernel and the reaper only touch the URB under the device's state lock or after it
-// left the kernel.
-unsafe impl Send for UrbBox {}
-
-impl UrbBox {
-    fn layout(packets: usize) -> std::alloc::Layout {
-        let size = std::mem::size_of::<Urb>() + packets * std::mem::size_of::<IsoFrame>();
-        std::alloc::Layout::from_size_align(size, std::mem::align_of::<Urb>())
-            .expect("a URB's layout")
-    }
-
-    pub fn new(packets: usize) -> Self {
-        let layout = Self::layout(packets);
-        // Zeroed: a valid Urb (null buffer) and packets.
-        let raw = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Urb>();
-        let urb =
-            std::ptr::NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Self { urb, packets }
-    }
-
-    pub fn as_ptr(&self) -> *mut Urb {
-        self.urb.as_ptr()
-    }
-
-    pub fn urb(&self) -> &Urb {
-        unsafe { self.urb.as_ref() }
-    }
-
-    pub fn urb_mut(&mut self) -> &mut Urb {
-        unsafe { self.urb.as_mut() }
-    }
-
-    pub fn frames(&self) -> &[IsoFrame] {
-        unsafe { std::slice::from_raw_parts(frames_of(self.as_ptr()), self.packets) }
-    }
-
-    pub fn frames_mut(&mut self) -> &mut [IsoFrame] {
-        unsafe { std::slice::from_raw_parts_mut(frames_of(self.as_ptr()), self.packets) }
-    }
-}
-
-impl Drop for UrbBox {
-    fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.urb.as_ptr().cast(), Self::layout(self.packets)) }
-    }
-}
-
-/// The packets that follow `urb`.
-///
-/// # Safety
-/// `urb` points at a URB allocated with its packets, as [`UrbBox`] does.
-pub unsafe fn frames_of(urb: *mut Urb) -> *mut IsoFrame {
-    // SAFETY: caller guarantees `urb` was allocated with trailing `IsoFrame` slots.
-    unsafe { urb.cast::<u8>().add(std::mem::size_of::<Urb>()).cast() }
-}
-
-/// What [`Kernel::wait`] saw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ready {
-    /// A URB completed: reap it.
-    Completed,
-    /// Nothing within the timeout.
-    Idle,
-    /// The device was unplugged; what still completes can be reaped.
-    Gone,
-}
-
-/// The usbfs ioctls of one open device.
-pub trait Kernel: Send + Sync + 'static {
-    /// The device descriptor and every configuration's descriptors, as `read` returns them.
-    fn descriptors(&self) -> Result<Vec<u8>, Errno>;
-    /// The active configuration's value, 0 when unconfigured (GET_CONFIGURATION).
-    fn configuration(&self) -> Result<u8, Errno>;
-    /// `enum usb_device_speed`, which USB/IP's speeds follow; 0 when the kernel does not know.
-    /// Kernels before Linux 4.13 (many Android TV boxes) cannot say: `guessed_speed` then.
-    fn speed(&self) -> Result<u32, Errno>;
-    /// True for a low-speed device (USBDEVFS_CONNECTINFO, which every kernel answers).
-    fn low_speed(&self) -> Result<bool, Errno>;
-    /// A control read from the device; the bytes it answered.
-    fn control_in(
-        &self,
-        request_type: u8,
-        request: u8,
-        value: u16,
-        index: u16,
-        data: &mut [u8],
-    ) -> Result<usize, Errno>;
-    fn claim(&self, interface: u8) -> Result<(), Errno>;
-    fn release(&self, interface: u8) -> Result<(), Errno>;
-    /// Unbinds the kernel driver that has `interface`.
-    fn disconnect_driver(&self, interface: u8) -> Result<(), Errno>;
-    /// Lets the kernel bind a driver to `interface` again.
-    fn connect_driver(&self, interface: u8) -> Result<(), Errno>;
-    fn set_configuration(&self, value: u8) -> Result<(), Errno>;
-    fn set_interface(&self, interface: u8, alternate: u8) -> Result<(), Errno>;
-    /// Clears a halt on `endpoint` (an address, with the IN bit) and resets its toggle.
-    fn clear_halt(&self, endpoint: u8) -> Result<(), Errno>;
-    fn reset(&self) -> Result<(), Errno>;
-    /// Hands `urb` to the kernel.
-    ///
-    /// # Safety
-    /// `urb`, its packets and its buffer stay valid and in place until [`Kernel::reap`]
-    /// returns it, or until [`Kernel::close`] if it never does.
-    unsafe fn submit(&self, urb: *mut Urb) -> Result<(), Errno>;
-    /// Cancels `urb`; it still completes, with -ENOENT, and is reaped.
-    fn discard(&self, urb: *mut Urb) -> Result<(), Errno>;
-    /// A completed URB, its status and lengths written, or None when none has.
-    fn reap(&self) -> Result<Option<*mut Urb>, Errno>;
-    fn wait(&self, timeout: Duration) -> Result<Ready, Errno>;
-    /// Closes the file descriptor; every call after fails.
-    fn close(&self);
-}
-
-/// One interface of a configuration, at alternate setting 0.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Interface {
-    pub number: u8,
-    pub class: u8,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Configuration {
-    pub value: u8,
-    pub interfaces: Vec<Interface>,
-    /// Every endpoint address of every alternate setting, with its transfer type.
-    pub endpoints: Vec<(u8, u8)>,
-}
-
-/// What the descriptors say about the device.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Descriptors {
-    pub vendor: u16,
-    pub product: u16,
-    pub bcd_device: u16,
-    pub class: u8,
-    pub subclass: u8,
-    pub protocol: u8,
-    pub configurations: Vec<Configuration>,
-}
-
-impl Descriptors {
-    /// Parses what usbfs's `read` returns: the device descriptor, then each configuration's.
-    pub fn parse(raw: &[u8]) -> Result<Self, String> {
-        let device = raw
-            .get(..18)
-            .filter(|d| d[0] >= 18 && d[1] == 1)
-            .ok_or("no device descriptor")?;
-        let mut parsed = Self {
-            bcd_device: u16::from_le_bytes([device[12], device[13]]),
-            vendor: u16::from_le_bytes([device[8], device[9]]),
-            product: u16::from_le_bytes([device[10], device[11]]),
-            class: device[4],
-            subclass: device[5],
-            protocol: device[6],
-            configurations: Vec::new(),
-        };
-        let mut at = usize::from(device[0]);
-        while at < raw.len() {
-            let head = raw
-                .get(at..at + 9)
-                .ok_or("a cut configuration descriptor")?;
-            if head[1] != 2 || head[0] < 9 {
-                return Err(format!(
-                    "descriptor type {} where a configuration belongs",
-                    head[1]
-                ));
-            }
-            let total = usize::from(u16::from_le_bytes([head[2], head[3]]));
-            let body = raw
-                .get(at..at + total.max(9))
-                .ok_or("a configuration longer than the descriptors")?;
-            parsed.configurations.push(configuration(body)?);
-            at += total.max(9);
-        }
-        Ok(parsed)
-    }
-
-    pub fn configuration(&self, value: u8) -> Option<&Configuration> {
-        self.configurations.iter().find(|c| c.value == value)
-    }
-}
-
-fn configuration(body: &[u8]) -> Result<Configuration, String> {
-    let mut parsed = Configuration {
-        value: body[5],
-        ..Configuration::default()
-    };
-    let mut at = usize::from(body[0]);
-    while at + 2 <= body.len() {
-        let length = usize::from(body[at]);
-        if length < 2 || at + length > body.len() {
-            return Err(format!(
-                "a descriptor of {length} bytes in configuration {}",
-                parsed.value
-            ));
-        }
-        let descriptor = &body[at..at + length];
-        match descriptor[1] {
-            4 if length >= 9 => {
-                if !parsed.interfaces.iter().any(|i| i.number == descriptor[2]) {
-                    parsed.interfaces.push(Interface {
-                        number: descriptor[2],
-                        class: descriptor[5],
-                    });
-                }
-            }
-            5 if length >= 7
-                && !parsed
-                    .endpoints
-                    .iter()
-                    .any(|(address, _)| *address == descriptor[2]) =>
-            {
-                parsed.endpoints.push((descriptor[2], descriptor[3] & 3));
-            }
-            _ => {}
-        }
-        at += length;
-    }
-    Ok(parsed)
-}
-
-const SPEED_LOW: u32 = 1;
-const SPEED_FULL: u32 = 2;
-const SPEED_HIGH: u32 = 3;
-const SPEED_SUPER: u32 = 5;
-const SPEED_SUPER_PLUS: u32 = 6;
-
-/// The speed of a device whose kernel cannot say it (USBDEVFS_GET_SPEED is Linux 4.13's),
-/// from `raw`, its descriptors as parsed: low speed from the kernel's connect info, SuperSpeed
-/// from its 512-byte control endpoint, high speed from an endpoint only high speed allows or
-/// from a device qualifier, which a full-speed-only device does not have.
-fn guessed_speed<K: Kernel>(kernel: &K, raw: &[u8]) -> u32 {
-    if kernel.low_speed().unwrap_or(false) {
-        return SPEED_LOW;
-    }
-    let bcd_usb = u16::from_le_bytes([raw[2], raw[3]]);
-    if bcd_usb >= 0x0300 && raw[7] == 9 {
-        return SPEED_SUPER;
-    }
-    if bcd_usb < 0x0200 {
-        return SPEED_FULL;
-    }
-    if has_high_speed_endpoint(raw) {
-        return SPEED_HIGH;
-    }
-    // On a high-speed port a device that can run at high speed does.
-    let mut qualifier = [0u8; 10];
-    match kernel.control_in(0x80, 6, 0x0600, 0, &mut qualifier) {
-        Ok(read) if read >= 2 && qualifier[1] == 6 => SPEED_HIGH,
-        _ => SPEED_FULL,
-    }
-}
-
-/// `enum usb_device_speed` for sysfs's `speed` attribute, megabits a second.
-pub fn speed_of_megabits(megabits: &str) -> Option<u32> {
-    match megabits {
-        "1.5" => Some(SPEED_LOW),
-        "12" => Some(SPEED_FULL),
-        "480" => Some(SPEED_HIGH),
-        "5000" => Some(SPEED_SUPER),
-        "10000" | "20000" => Some(SPEED_SUPER_PLUS),
-        _ => None,
-    }
-}
-
-/// True when an endpoint is larger than full speed allows: bulk or interrupt over 64 bytes,
-/// isochronous over 1023, or more than one transaction a microframe.
-fn has_high_speed_endpoint(raw: &[u8]) -> bool {
-    let mut at = usize::from(raw[0]);
-    while at + 2 <= raw.len() {
-        let length = usize::from(raw[at]);
-        if length < 2 || at + length > raw.len() {
-            return false;
-        }
-        let descriptor = &raw[at..at + length];
-        if descriptor[1] == 5 && length >= 7 {
-            let packet = u16::from_le_bytes([descriptor[4], descriptor[5]]);
-            let size = packet & 0x7ff;
-            let larger = match descriptor[3] & 3 {
-                1 => size > 1023,
-                2 | 3 => size > 64,
-                _ => false,
-            };
-            if larger || (packet >> 11) & 3 != 0 {
-                return true;
-            }
-        }
-        at += length;
-    }
-    false
-}
-
-/// Bus and device number of an Android or Linux device node, `/dev/bus/usb/001/005`.
-pub fn bus_and_device(path: &str) -> Option<(u32, u32)> {
-    let mut parts = path.rsplit('/');
-    let device = parts.next()?.parse().ok()?;
-    let bus = parts.next()?.parse().ok()?;
-    Some((bus, device))
-}
+use descriptors::{guessed_speed, interface_count};
+pub use descriptors::{bus_and_device, speed_of_megabits, Configuration, Descriptors, Interface};
+pub use kernel::{
+    frames_of, Errno, IsoFrame, Kernel, Ready, Urb, UrbBox, EAGAIN, EBUSY, EINTR, EINVAL, ENODEV,
+    URB_BULK, URB_CONTROL, URB_INTERRUPT, URB_ISO, URB_ISO_ASAP, URB_SHORT_NOT_OK,
+    URB_ZERO_PACKET,
+};
 
 /// How long a reaper sleeps when nothing completes; only closing waits for it.
 const POLL: Duration = Duration::from_millis(100);
@@ -480,6 +122,8 @@ struct State {
     claimed: Vec<u8>,
     /// Interfaces whose kernel driver was unbound to claim them; bound again on close.
     disconnected: Vec<u8>,
+    /// Active alternate setting per interface (`SET_INTERFACE`, default 0).
+    active_alts: HashMap<u8, u8>,
     closed: bool,
     /// Unplugged: nothing submits any more.
     gone: bool,
@@ -522,6 +166,7 @@ impl<K: Kernel> UsbfsDevice<K> {
                         device,
                         claimed: Vec::new(),
                         disconnected: Vec::new(),
+                        active_alts: HashMap::new(),
                         closed: false,
                         gone: false,
                     }),
@@ -530,6 +175,7 @@ impl<K: Kernel> UsbfsDevice<K> {
                 let configuration = inner.state().device.configuration;
                 if let Err(e) = claim_all(&inner, configuration) {
                     release_all(&inner);
+                    reconnect_all(&inner);
                     inner.kernel.close();
                     return Err(e);
                 }
@@ -543,6 +189,7 @@ impl<K: Kernel> UsbfsDevice<K> {
                     }
                     Err(e) => {
                         release_all(&inner);
+                        reconnect_all(&inner);
                         inner.kernel.close();
                         return Err(format!("no reaper thread: {e}"));
                     }
@@ -600,17 +247,26 @@ impl<K: Kernel> UsbfsDevice<K> {
         Ok((descriptors, device))
     }
 
-    /// The endpoint's transfer type from the descriptors; bulk when they don't say.
+    /// The endpoint's transfer type from the active configuration and active interface alternate
+    /// settings; bulk when the descriptors don't say.
     fn kind_of(&self, address: u8) -> u8 {
-        let mut types = self
+        let state = self.inner.state();
+        let active_cfg = self
             .inner
             .descriptors
-            .configurations
-            .iter()
-            .flat_map(|c| c.endpoints.iter());
-        match types.find(|(a, _)| *a == address) {
-            Some((_, 1)) => URB_ISO,
-            Some((_, 3)) => URB_INTERRUPT,
+            .configuration(state.device.configuration);
+        let found = active_cfg
+            .and_then(|c| c.endpoint_type(address, &state.active_alts))
+            .or_else(|| {
+                self.inner
+                    .descriptors
+                    .configurations
+                    .iter()
+                    .find_map(|c| c.endpoint_type(address, &state.active_alts))
+            });
+        match found {
+            Some(1) => URB_ISO,
+            Some(3) => URB_INTERRUPT,
             _ => URB_BULK,
         }
     }
@@ -626,7 +282,7 @@ impl<K: Kernel> UsbfsDevice<K> {
             // SET_CONFIGURATION.
             (0x00, 9) => self.set_configuration(value as u8),
             // SET_INTERFACE.
-            (0x01, 11) => kernel.set_interface(index as u8, value as u8),
+            (0x01, 11) => self.set_interface(index as u8, value as u8),
             // CLEAR_FEATURE(ENDPOINT_HALT).
             (0x02, 1) if value == 0 => kernel.clear_halt(index as u8),
             // SET_FEATURE(PORT_RESET) to the port the device sits on.
@@ -637,6 +293,12 @@ impl<K: Kernel> UsbfsDevice<K> {
             Ok(()) => Reply::default(),
             Err(e) => Reply::failed(e.status()),
         })
+    }
+
+    fn set_interface(&self, interface: u8, alternate: u8) -> Result<(), Errno> {
+        self.inner.kernel.set_interface(interface, alternate)?;
+        self.inner.state().active_alts.insert(interface, alternate);
+        Ok(())
     }
 
     fn set_configuration(&self, value: u8) -> Result<(), Errno> {
@@ -656,15 +318,20 @@ impl<K: Kernel> UsbfsDevice<K> {
             let mut state = self.inner.state();
             state.device.configuration = value;
             state.device.interfaces = interface_count(&self.inner.descriptors, value);
+            state.active_alts.clear();
         }
         claim_all(&self.inner, value).map_err(|_| EBUSY)
     }
 
     fn reset(&self) -> Result<(), Errno> {
         self.inner.kernel.reset()?;
-        // A reset unbinds usbfs from the interfaces; take them back.
-        let configuration = self.inner.state().device.configuration;
-        self.inner.state().claimed.clear();
+        // A reset unbinds usbfs from the interfaces and resets alternate settings to 0.
+        let configuration = {
+            let mut state = self.inner.state();
+            state.claimed.clear();
+            state.active_alts.clear();
+            state.device.configuration
+        };
         claim_all(&self.inner, configuration).map_err(|_| EBUSY)
     }
 
@@ -742,12 +409,6 @@ impl<K: Kernel> UsbfsDevice<K> {
     }
 }
 
-fn interface_count(descriptors: &Descriptors, configuration: u8) -> u8 {
-    descriptors
-        .configuration(configuration)
-        .map_or(0, |c| c.interfaces.len().min(255) as u8)
-}
-
 /// Claims every interface of `configuration`, unbinding the kernel's driver from one it has.
 fn claim_all<K: Kernel>(inner: &Inner<K>, configuration: u8) -> Result<(), String> {
     let Some(config) = inner.descriptors.configuration(configuration) else {
@@ -784,6 +445,13 @@ fn release_all<K: Kernel>(inner: &Inner<K>) {
     let claimed = std::mem::take(&mut inner.state().claimed);
     for interface in claimed {
         let _ = inner.kernel.release(interface);
+    }
+}
+
+fn reconnect_all<K: Kernel>(inner: &Inner<K>) {
+    let disconnected = std::mem::take(&mut inner.state().disconnected);
+    for interface in disconnected {
+        let _ = inner.kernel.connect_driver(interface);
     }
 }
 
@@ -837,7 +505,9 @@ fn complete<K: Kernel>(inner: &Inner<K>, urb: *mut Urb) {
         let Some(flight) = state.flights.remove(&id) else {
             return;
         };
-        state.seqnums.remove(&flight.seqnum);
+        if state.seqnums.get(&flight.seqnum) == Some(&id) {
+            state.seqnums.remove(&flight.seqnum);
+        }
         flight
     };
     let reply = flight.reply();
@@ -936,7 +606,9 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
         // The flight owns the URB and its buffer until it is reaped, and closing frees them only
         // after the descriptor closed.
         if let Err(e) = unsafe { self.inner.kernel.submit(raw) } {
-            state.seqnums.remove(&transfer.seqnum);
+            if state.seqnums.get(&transfer.seqnum) == Some(&id) {
+                state.seqnums.remove(&transfer.seqnum);
+            }
             let flight = state.flights.remove(&id);
             drop(state);
             if let Some(flight) = flight {
@@ -946,19 +618,19 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
     }
 
     fn unlink(&self, seqnum: u32) {
-        let state = self.inner.state();
-        let Some(flight) = state
-            .seqnums
-            .get(&seqnum)
-            .and_then(|id| state.flights.get(id))
-        else {
+        let mut state = self.inner.state();
+        let Some(id) = state.seqnums.remove(&seqnum) else {
+            return;
+        };
+        let Some(flight) = state.flights.get(&id) else {
             return;
         };
         // Still ours under the lock: the reaper removes it only after taking it. It comes back
         // with -ENOENT, which the server drops, or completed already (EINVAL here). The lock
         // stays held: the kernel finds the URB by its address, which a reaped and freed URB
         // could hand to the next submit, and DISCARDURB only starts the unlink
-        // (usb_unlink_urb), so the reaper waits no longer than the ioctl.
+        // (usb_unlink_urb), so the reaper waits no longer than the ioctl. Removing `seqnum`
+        // here prevents an immediately reused `seqnum` from colliding with the unlinked flight.
         let _ = self.inner.kernel.discard(flight.urb.as_ptr());
     }
 
@@ -987,10 +659,7 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
             let _ = reaper.join();
         }
         release_all(&self.inner);
-        let disconnected = std::mem::take(&mut self.inner.state().disconnected);
-        for interface in disconnected {
-            let _ = self.inner.kernel.connect_driver(interface);
-        }
+        reconnect_all(&self.inner);
         self.inner.kernel.close();
         // Whatever the kernel never gave back goes now that it can't write to it.
         let (left, orphaned): (Vec<Flight>, Vec<(UrbBox, Vec<u8>)>) = {
@@ -1002,6 +671,12 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
             )
         };
         drop((left, orphaned));
+    }
+}
+
+impl<K: Kernel> Drop for UsbfsDevice<K> {
+    fn drop(&mut self) {
+        UsbDevice::close(self);
     }
 }
 

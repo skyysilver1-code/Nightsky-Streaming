@@ -14,8 +14,7 @@ use super::wire::{Delivery, channel, ptype};
 use crate::control::haptics;
 
 /// Largest edge of a cursor image the client accepts (docs/protocol/cursor-shape.md).
-pub const CURSOR_SHAPE_MAX_EDGE: u16 = 96;
-const CURSOR_SHAPE_VERSION: u8 = 1;
+pub const CURSOR_SHAPE_MAX_EDGE: u16 = rubylight_protocol::cursor_shape::MAX_EDGE;
 
 /// Sunshine's per-frame FEC report (`SS_FRAME_FEC_STATUS`). All fields are big-endian on
 /// the wire.
@@ -99,9 +98,11 @@ pub enum ClientMessage {
     /// [`ControlEvent::RateChange`](super::events::ControlEvent).
     RateChange(RateChangeRequest),
     /// Asks the host to send its cursor image (0x5541) and leave it out of the video, or to
-    /// stop.
+    /// stop. When `want_position` is set (on a host announcing `0x5542`), sends a v2 request so
+    /// the host also streams normalized cursor positions (`0x5542`).
     CursorShapeRequest {
         enabled: bool,
+        want_position: bool,
     },
     /// Asks the host to say when one of its text fields takes or loses focus (0x553B), or
     /// to stop.
@@ -121,10 +122,21 @@ pub enum ClientMessage {
     /// A clipboard item or the hello that starts the host's copies (0x5508), as
     /// [`super::clipboard_sync::ClipboardSync`] makes them.
     ClipboardSync(rubylight_protocol::clipboard_sync::Frame),
-    /// Starts or stops Frame Warp (0x5543): the host's model, tags and HUD mask.
-    FrameWarpRequest(rubylight_protocol::frame_warp::FrameWarpRequest),
+    /// Starts or stops Frame Warp (0x5543): the host's model, tags, HUD mask and meta.
+    FrameWarpRequest(rubylight_protocol::frame_warp_v2::RequestV2),
     /// When each video packet arrived, for the host's congestion control (0x5547).
     TransportFeedback(rubylight_protocol::transport_feedback::TransportFeedback),
+    /// Asks the host to pause or resume the running game, or for its state (0x554B). The host
+    /// answers each with a [`ControlEvent::QuickSuspend`](super::events::ControlEvent) of the
+    /// same request id, and from then on also says when the state changes.
+    QuickSuspend(rubylight_protocol::quick_suspend::ClientRequest),
+    /// A Stream DVR request (0x554A): the host's state, a clip, or a recording started or
+    /// stopped. The host answers with a state or a clip result
+    /// ([`ControlEvent`](super::events::ControlEvent)) carrying the same request id.
+    StreamDvr(rubylight_protocol::stream_dvr::Request),
+    /// A Couch Party Audio control command (0x554C): own mix, per-guest slot override, or
+    /// owner-only PC speaker mirror toggle.
+    PartyAudio(rubylight_protocol::party_audio::PartyAudioCommand),
 }
 
 impl ClientMessage {
@@ -156,56 +168,103 @@ impl ClientMessage {
             Self::ClipboardSync(_) => ptype::CLIPBOARD_SYNC,
             Self::FrameWarpRequest(_) => ptype::FRAME_WARP_REQUEST,
             Self::TransportFeedback(_) => ptype::TRANSPORT_FEEDBACK,
+            Self::QuickSuspend(_) => ptype::QUICK_SUSPEND,
+            Self::StreamDvr(_) => ptype::STREAM_DVR,
+            Self::PartyAudio(_) => ptype::PARTY_AUDIO,
+        }
+    }
+
+    /// Encodes the message payload into `out` (replacing its contents), avoiding a per-message
+    /// allocation when the caller reuses a scratch buffer.
+    pub fn encode_payload_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        match self {
+            Self::StartA | Self::RequestIdrFrame => out.extend_from_slice(&[0, 0]),
+            Self::StartB => out.push(0),
+            // Length 4, then a zero timestamp.
+            Self::PeriodicPing => out.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0, 0]),
+            Self::InvalidateReferenceFrames { first, last } => {
+                let mut buf = [0u8; 24];
+                buf[..4].copy_from_slice(&first.to_le_bytes());
+                buf[8..12].copy_from_slice(&last.to_le_bytes());
+                out.extend_from_slice(&buf);
+            }
+            Self::LtrFrameAck { frame } => {
+                let mut buf = [0u8; 8];
+                buf[..4].copy_from_slice(&frame.to_le_bytes());
+                out.extend_from_slice(&buf);
+            }
+            Self::FrameFecStatus(status) => out.extend_from_slice(&status.encode()),
+            Self::ServerCommand(bytes) | Self::ControllerMicrophone(bytes) => {
+                out.extend_from_slice(bytes);
+            }
+            Self::PhaseLockReport(report) => out.extend_from_slice(&report.encode()),
+            Self::DisplayCaps(caps) => out.extend_from_slice(&caps.encode()),
+            Self::Reconfigure(request) => out.extend_from_slice(&request.encode()),
+            Self::HostTimingRequest(request) => out.extend_from_slice(&request.encode()),
+            Self::ClockSync(request) => out.extend_from_slice(&request.encode()),
+            Self::LinkNoticeRequest(request) => out.extend_from_slice(&request.encode()),
+            Self::FecReport(report) => out.extend_from_slice(&report.encode()),
+            Self::FecSummary(summary) => out.extend_from_slice(&summary.encode()),
+            Self::PipelineRatesRequest(request) => out.extend_from_slice(&request.encode()),
+            Self::RateChange(request) => out.extend_from_slice(&request.encode()),
+            Self::CursorShapeRequest {
+                enabled,
+                want_position,
+            } => {
+                let bytes = rubylight_protocol::cursor_shape::CursorShapeRequest {
+                    enabled: *enabled,
+                    max_edge: CURSOR_SHAPE_MAX_EDGE,
+                    want_position: *want_position,
+                }
+                .encode_bytes();
+                out.extend_from_slice(&bytes);
+            }
+            Self::TextInputRequest(request) => out.extend_from_slice(&request.encode()),
+            // is_valid refuses a layout that does not encode.
+            Self::KeyboardLayout(layout) => {
+                if let Some(bytes) = layout.encode() {
+                    out.extend_from_slice(&bytes);
+                }
+            }
+            Self::ControllerAudioStatus { controller, flags } => {
+                let id = controller.to_le_bytes();
+                out.extend_from_slice(&[1, 1, id[0], id[1], *flags, 0, 0, 0]);
+            }
+            // `is_valid` refused what does not encode.
+            Self::Usb(message) => {
+                if let Some(bytes) = message.encode() {
+                    out.extend_from_slice(&bytes);
+                }
+            }
+            Self::ClipboardSync(frame) => {
+                if let Some(bytes) = frame.encode() {
+                    out.extend_from_slice(&bytes);
+                }
+            }
+            Self::FrameWarpRequest(request) => out.extend_from_slice(&request.encode()),
+            // `is_valid` refused what does not encode.
+            Self::TransportFeedback(report) => {
+                let _ = report.encode_into(out);
+            }
+            Self::QuickSuspend(request) => out.extend_from_slice(&request.encode()),
+            // A request has no clip id, so it always encodes.
+            Self::StreamDvr(request) => {
+                let message = rubylight_protocol::stream_dvr::Message::Request(*request);
+                out.extend_from_slice(&message.encode().unwrap_or_default());
+            }
+            Self::PartyAudio(command) => {
+                if let Some(bytes) = command.encode() {
+                    out.extend_from_slice(&bytes);
+                }
+            }
         }
     }
 
     pub fn payload(&self) -> Vec<u8> {
-        match self {
-            Self::StartA | Self::RequestIdrFrame => vec![0, 0],
-            Self::StartB => vec![0],
-            // Length 4, then a zero timestamp.
-            Self::PeriodicPing => vec![4, 0, 0, 0, 0, 0, 0, 0],
-            Self::InvalidateReferenceFrames { first, last } => {
-                let mut out = vec![0; 24];
-                out[..4].copy_from_slice(&first.to_le_bytes());
-                out[8..12].copy_from_slice(&last.to_le_bytes());
-                out
-            }
-            Self::LtrFrameAck { frame } => {
-                let mut out = vec![0; 8];
-                out[..4].copy_from_slice(&frame.to_le_bytes());
-                out
-            }
-            Self::FrameFecStatus(status) => status.encode().to_vec(),
-            Self::ServerCommand(bytes) | Self::ControllerMicrophone(bytes) => bytes.clone(),
-            Self::PhaseLockReport(report) => report.encode().to_vec(),
-            Self::DisplayCaps(caps) => caps.encode().to_vec(),
-            Self::Reconfigure(request) => request.encode().to_vec(),
-            Self::HostTimingRequest(request) => request.encode().to_vec(),
-            Self::ClockSync(request) => request.encode().to_vec(),
-            Self::LinkNoticeRequest(request) => request.encode().to_vec(),
-            Self::FecReport(report) => report.encode().to_vec(),
-            Self::FecSummary(summary) => summary.encode().to_vec(),
-            Self::PipelineRatesRequest(request) => request.encode().to_vec(),
-            Self::RateChange(request) => request.encode().to_vec(),
-            Self::CursorShapeRequest { enabled } => {
-                let edge = CURSOR_SHAPE_MAX_EDGE.to_le_bytes();
-                vec![CURSOR_SHAPE_VERSION, u8::from(*enabled), edge[0], edge[1]]
-            }
-            Self::TextInputRequest(request) => request.encode().to_vec(),
-            // is_valid refuses a layout that does not encode.
-            Self::KeyboardLayout(layout) => layout.encode().unwrap_or_default(),
-            Self::ControllerAudioStatus { controller, flags } => {
-                let id = controller.to_le_bytes();
-                vec![1, 1, id[0], id[1], *flags, 0, 0, 0]
-            }
-            // `is_valid` refused what does not encode.
-            Self::Usb(message) => message.encode().unwrap_or_default(),
-            Self::ClipboardSync(frame) => frame.encode().unwrap_or_default(),
-            Self::FrameWarpRequest(request) => request.encode().to_vec(),
-            // `is_valid` refused what does not encode.
-            Self::TransportFeedback(report) => report.encode().unwrap_or_default(),
-        }
+        let mut out = Vec::new();
+        self.encode_payload_into(&mut out);
+        out
     }
 
     pub fn channel(&self) -> u8 {
@@ -249,15 +308,24 @@ impl ClientMessage {
             | Self::FecReport(_)
             | Self::PipelineRatesRequest(_)
             | Self::RateChange(_)
-            | Self::CursorShapeRequest { .. }
             | Self::TextInputRequest(_)
             | Self::KeyboardLayout(_)
             | Self::ControllerMicrophone(_)
             | Self::ControllerAudioStatus { .. }
             | Self::Usb(_)
             | Self::ClipboardSync(_)
-            | Self::FrameWarpRequest(_)
-            | Self::TransportFeedback(_) => Some(self.message_type()),
+            | Self::TransportFeedback(_)
+            | Self::QuickSuspend(_)
+            | Self::StreamDvr(_)
+            | Self::PartyAudio(_) => Some(self.message_type()),
+            Self::CursorShapeRequest {
+                enabled: true,
+                want_position: true,
+            } => Some(ptype::CURSOR_POSITION),
+            Self::CursorShapeRequest { .. } => Some(ptype::CURSOR_SHAPE_REQUEST),
+            // A host before 7.0 announced 0x5543 to 0x5546 but not the meta, and took a request
+            // this client no longer sends: it gets none.
+            Self::FrameWarpRequest(_) => Some(ptype::FRAME_WARP_V2_META),
             _ => None,
         }
     }
@@ -286,18 +354,37 @@ impl ClientMessage {
             Self::ControllerAudioStatus { controller, flags } => {
                 *controller < 16 && flags & !15 == 0
             }
-            Self::KeyboardLayout(layout) => layout.encode().is_some(),
+            Self::KeyboardLayout(layout) => {
+                let tag = layout.tag.as_bytes();
+                tag.len() <= rubylight_protocol::keyboard_layout::MAX_TAG_BYTES
+                    && tag.iter().all(u8::is_ascii_graphic)
+            }
             // A change, or the query that asks for nothing.
             Self::RateChange(request) => request.valid() || request.is_query(),
-            Self::ClipboardSync(frame) => frame.encode().is_some(),
-            Self::TransportFeedback(report) => report.encode().is_some(),
-            // Only the client's kinds, and only what encodes.
-            Self::Usb(message) => {
-                matches!(
-                    message,
-                    UsbMessage::AttachRequest { .. } | UsbMessage::Detach { .. }
-                ) && message.encode().is_some()
+            Self::ClipboardSync(frame) => {
+                frame.payload.len() <= rubylight_protocol::clipboard_sync::MAX_PAYLOAD_BYTES
             }
+            Self::TransportFeedback(report) => report.is_valid(),
+            // The host echoes the id; 0 marks its own reports.
+            Self::QuickSuspend(request) => request.request_id != 0 && request.flags == 0,
+            Self::PartyAudio(command) => command.is_valid(),
+            // Only the client's kinds, and only what encodes.
+            Self::Usb(message) => match message {
+                UsbMessage::AttachRequest {
+                    request_id,
+                    busid,
+                    name,
+                    ..
+                } => {
+                    let busid = busid.as_bytes();
+                    *request_id != 0
+                        && (1..=rubylight_protocol::usb::MAX_BUSID_BYTES).contains(&busid.len())
+                        && busid.iter().all(u8::is_ascii_graphic)
+                        && name.len() <= rubylight_protocol::usb::MAX_NAME_BYTES
+                }
+                UsbMessage::Detach { request_id } => *request_id != 0,
+                _ => false,
+            },
             _ => true,
         }
     }
@@ -335,11 +422,27 @@ mod tests {
             [9, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
-            ClientMessage::CursorShapeRequest { enabled: true }.payload(),
+            ClientMessage::CursorShapeRequest {
+                enabled: true,
+                want_position: false,
+            }
+            .payload(),
             [1, 1, 96, 0]
         );
         assert_eq!(
-            ClientMessage::CursorShapeRequest { enabled: false }.payload(),
+            ClientMessage::CursorShapeRequest {
+                enabled: true,
+                want_position: true,
+            }
+            .payload(),
+            [2, 1, 96, 0, 1]
+        );
+        assert_eq!(
+            ClientMessage::CursorShapeRequest {
+                enabled: false,
+                want_position: false,
+            }
+            .payload(),
             [1, 0, 96, 0]
         );
         assert_eq!(
@@ -454,5 +557,34 @@ mod tests {
             .is_valid()
         );
         assert!(!ClientMessage::Usb(UsbMessage::Detach { request_id: 0 }).is_valid());
+    }
+
+    #[test]
+    fn quick_suspend_requests_go_reliably_only_to_a_host_that_offered_them() {
+        use rubylight_protocol::quick_suspend::{ClientRequest, Message, Op};
+        let request = ClientRequest {
+            flags: 0,
+            request_id: 7,
+            op: Op::Suspend,
+        };
+        let message = ClientMessage::QuickSuspend(request);
+        assert!(message.is_valid());
+        assert_eq!(message.message_type(), 0x554B);
+        assert_eq!(message.announcement(), Some(0x554B));
+        assert_eq!(message.delivery(), Delivery::Reliable);
+        assert_eq!(message.channel(), channel::GENERIC);
+        assert_eq!(
+            Message::decode(&message.payload()),
+            Some(Message::Request(request))
+        );
+        // Id 0 is the host's own report, and flags are reserved.
+        for (flags, request_id) in [(0, 0), (1, 7)] {
+            let bad = ClientRequest {
+                flags,
+                request_id,
+                op: Op::Resume,
+            };
+            assert!(!ClientMessage::QuickSuspend(bad).is_valid());
+        }
     }
 }

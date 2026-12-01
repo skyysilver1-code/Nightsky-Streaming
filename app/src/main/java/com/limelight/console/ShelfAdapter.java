@@ -181,7 +181,26 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
         params.width = innerWidth(width, params);
         params.height = ViewGroup.LayoutParams.WRAP_CONTENT;
         view.setLayoutParams(params);
-        return new CardHolder(env, view, cover, type == ALL_TILE);
+        CardHolder holder = new CardHolder(env, view, cover, type == ALL_TILE);
+        if (type == COVER_GAME && view instanceof com.limelight.ui.CoverCard) {
+            ((com.limelight.ui.CoverCard) view).setLift(() -> liftAt(view, holder.getBindingAdapterPosition()));
+        }
+        return holder;
+    }
+
+    /**
+     * Which side a shelf's card keeps still when focus lifts it. The first card rests on the row's start margin and the last,
+     * in a row longer than the screen, on its end margin: each lifts away from its margin, so the focus ring stays on the
+     * margin instead of reaching toward the screen's edge. The cards between them lift about their middle.
+     */
+    int liftAt(View card, int position) {
+        if (position == 0) return com.limelight.ui.CoverCard.LIFT_FROM_START;
+        if (position < 0 || position != items.size() - 1 || !(card.getParent() instanceof RecyclerView)) {
+            return com.limelight.ui.CoverCard.LIFT_MIDDLE;
+        }
+        RecyclerView row = (RecyclerView) card.getParent();
+        return row.computeHorizontalScrollRange() > row.computeHorizontalScrollExtent()
+                ? com.limelight.ui.CoverCard.LIFT_FROM_END : com.limelight.ui.CoverCard.LIFT_MIDDLE;
     }
 
     @Override
@@ -190,6 +209,12 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
         if (item.game != null) holder.bindGame(shelf, item);
         else if (item.all != null) holder.bindAll(shelf, item);
         else holder.bindHost(shelf, item);
+    }
+
+    @Override
+    public void onViewRecycled(@NonNull CardHolder holder) {
+        holder.clearMark();
+        super.onViewRecycled(holder);
     }
 
     /** A poster in grey: a game the host lists but has not installed. One filter for every such card, set at bind. */
@@ -344,6 +369,8 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
             ArtFit.reset(image);
             if (card.appId == 0) {
                 // A game not added has no app id, so no cover the host can send: its title on the poster's surface.
+                image.setTag(null);
+                com.limelight.grid.assets.CachedAppAssetLoader.clearBoundView(image);
                 image.setImageDrawable(null);
                 imageText.setText(card.title);
                 imageText.setVisibility(View.VISIBLE);
@@ -521,9 +548,18 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
             });
         }
 
+        void clearMark() {
+            markMore(false);
+        }
+
         private void markMore(boolean marked) {
+            if (moreMarked == marked) {
+                if (more != null) more.setHovered(marked);
+                return;
+            }
             moreMarked = marked;
-            more.setHovered(marked);
+            if (more != null) more.setHovered(marked);
+            if (env.listener != null) env.listener.onHostMoreMark(this, marked ? () -> markMore(false) : null);
         }
 
         /**

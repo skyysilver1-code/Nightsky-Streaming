@@ -38,7 +38,7 @@ macro_rules! contract {
     };
 }
 
-const CONTRACTS: [(&str, &str, &str); 15] = [
+const CONTRACTS: [(&str, &str, &str); 16] = [
     contract!("apollo"),
     contract!("apollo-http"),
     contract!("apollo-input-only"),
@@ -50,6 +50,7 @@ const CONTRACTS: [(&str, &str, &str); 15] = [
     contract!("rubylight-files-refused"),
     contract!("rubylight-30"),
     contract!("rubylight-30-refused"),
+    contract!("rubylight-dvr"),
     contract!("rubylight-native"),
     contract!("sunshine"),
     contract!("vibepollo"),
@@ -110,6 +111,17 @@ fn feature_name(feature: Feature) -> &'static str {
         Feature::MicOnly => "mic_only",
         Feature::ContinueHere => "continue_here",
         Feature::InternetPlay => "internet_play",
+        Feature::PcRestart => "pc_restart",
+        Feature::PcShutdown => "pc_shutdown",
+        Feature::HostUpdate => "host_update",
+        Feature::PairingApprove => "pairing_approve",
+        Feature::QuickSuspend => "quick_suspend",
+        Feature::StreamDvr => "stream_dvr",
+        Feature::AwayWakeRelay => "away_wake_relay",
+        Feature::StreamDoctorV2 => "stream_doctor_v2",
+        Feature::LaunchCurtain => "launch_curtain",
+        Feature::HubSync => "hub_sync",
+        Feature::PartyAudio => "party_audio",
     }
 }
 
@@ -125,6 +137,8 @@ fn reason_name(reason: Reason) -> &'static str {
         Reason::VirtualDisplayDriver => "virtual_display_driver",
         Reason::HardwareMetricsOff => "hardware_metrics_off",
         Reason::SleepPermission => "sleep_permission",
+        Reason::RestartShutdownPermission => "restart_shutdown_permission",
+        Reason::PairingApprovePermission => "pairing_approve_permission",
         Reason::FilePermission => "file_permission",
         Reason::UsbPermission => "usb_permission",
         Reason::FolderPermission => "folder_permission",

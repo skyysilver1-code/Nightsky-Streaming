@@ -15,7 +15,7 @@ on:
       build:
         description: Build number (no 2, 6 or 8, not 13)
         type: string
-        default: '154'
+        default: '155'
       run_tests:
         description: Also run the Rust tests and the Android unit tests (slower; the APK does not wait for them)
         type: boolean
@@ -86,8 +86,6 @@ jobs:
           bash protocol/build-android.sh
 
       - name: Settings catalog check
-        # A warning only: Build 149's catalog lacks three Nightsky rows, which the APK does not need.
-        continue-on-error: true
         run: python3 scripts/generate-settings.py --check
 
       - name: Build the APK

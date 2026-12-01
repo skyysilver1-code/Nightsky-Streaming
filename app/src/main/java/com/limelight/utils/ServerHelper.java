@@ -15,12 +15,11 @@ import com.limelight.R;
 import com.limelight.ShortcutTrampoline;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.computers.ComputerManagerService;
+import com.limelight.nativeapi.ConsoleRepository;
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.JniNativeApiTransport;
 import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nativeapi.NativeApiException;
-import com.limelight.nativeapi.PreferencesRecentsStore;
-import com.limelight.nativeapi.RecentsStore;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.pin.PinGate;
 import com.limelight.pin.PinLockActivity;
@@ -79,6 +78,10 @@ public class ServerHelper {
     }
 
     public static Intent createAppShortcutIntent(Activity parent, ComputerDetails computer, NvApp app) {
+        return createAppShortcutIntent(parent, computer, app, null);
+    }
+
+    public static Intent createAppShortcutIntent(Activity parent, ComputerDetails computer, NvApp app, String artKey) {
         Intent i = new Intent(parent, ShortcutTrampoline.class);
         i.putExtra(AppView.NAME_EXTRA, computer.displayName());
         i.putExtra(AppView.UUID_EXTRA, computer.uuid);
@@ -87,6 +90,11 @@ public class ServerHelper {
         i.putExtra(Game.EXTRA_APP_HDR, app.isHdrSupported());
         i.putExtra(Game.EXTRA_APP_UUID, app.getAppUuid());
         i.putExtra(Game.EXTRA_MONITOR_RESUME, app.getRole() == NvApp.Role.REMOTE_MONITOR);
+        String resolvedArtKey = com.limelight.grid.assets.DiskAssetLoader.isValidCacheKey(artKey) ? artKey
+                : (!app.getArtVersion().isEmpty() ? app.getAssetCacheKey() : null);
+        if (resolvedArtKey != null) {
+            i.putExtra(Game.EXTRA_APP_ART_KEY, resolvedArtKey);
+        }
         i.setAction(Intent.ACTION_DEFAULT);
         return i;
     }
@@ -136,8 +144,7 @@ public class ServerHelper {
                                             String source) {
         if (record && app.getRole() == NvApp.Role.STREAM) {
             // Every start goes through here, so this is the list "Continue playing" reads.
-            new PreferencesRecentsStore(parent).record(
-                    RecentsStore.Recent.of(computer, app, System.currentTimeMillis()));
+            ConsoleRepository.recordLaunch(parent, computer, app);
         }
         Intent intent = new Intent(parent, Game.class);
         intent.putExtra(Game.EXTRA_HOST, computer.activeAddress.address);

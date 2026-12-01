@@ -328,11 +328,11 @@ fn live_glass_leaves_an_idle_launcher_idle() {
     gui.glass = Glass::new(None);
     let mut stage = Counted::default();
     gui.glass.settle(&mut stage);
-    assert!(gui.glass.take_changed(), "the targets work: live from the next pass");
+    assert!(gui.glass.take_changed(), "the targets work: lens from the next pass");
     for n in 0..6 {
         glass_pass(&mut gui, n);
     }
-    assert_eq!(live_glass::tier(&gui.ctx), Tier::Live);
+    assert_eq!(live_glass::tier(&gui.ctx), Tier::Lens, "the live chain with its band");
     assert_eq!(gui.repaint_in(Duration::ZERO), None, "the boundary and the glass ask for no frames");
     let frame = glass_pass(&mut gui, 6);
     assert!(has_boundary(&frame));
@@ -448,4 +448,124 @@ fn focus_on_a_header_above_a_scrolled_area_does_not_scroll_it() {
     let mut offset = 0.0;
     for n in 4..8 { offset = frame(n, false); }
     assert_eq!(offset, 300.0, "the rows stay scrolled");
+}
+
+#[test]
+fn gui_event_updates_egui_modifiers_and_clipboard_shortcuts() {
+    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(800.0, 600.0) };
+    let mut gui = Gui::new();
+    let cmd_mod = if cfg!(target_os = "macos") { SDL_KMOD_GUI } else { SDL_KMOD_CTRL };
+
+    let key_event = |kind: SDL_EventType, key: SDL_Keycode, mods: SDL_Keymod, down: bool| -> SDL_Event {
+        // SAFETY: an all-zero SDL_Event is a valid value of the C union.
+        let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
+        ev.r#type = kind.0;
+        ev.key.key = key;
+        ev.key.r#mod = mods;
+        ev.key.down = down;
+        ev
+    };
+
+    // Pure modifier press alone notifies egui so Shift+click and chords observe it in i.modifiers.
+    gui.handle(&key_event(SDL_EVENT_KEY_DOWN, SDLK_LSHIFT, SDL_KMOD_SHIFT, true), scale);
+    assert!(gui.events.iter().any(|e| matches!(e, Event::ModifiersChanged(m) if m.shift)));
+
+    let run = |gui: &mut Gui| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            events: std::mem::take(&mut gui.events),
+            ..Default::default()
+        };
+        let mut saw_shift = false;
+        let mut saw_cmd = false;
+        let mut out = gui.ctx.run_ui(input, |ui| {
+            saw_shift = ui.input(|i| i.modifiers.shift);
+            saw_cmd = ui.input(|i| i.modifiers.command);
+        });
+        out.textures_delta.clear();
+        (saw_shift, saw_cmd)
+    };
+
+    assert_eq!(run(&mut gui), (true, false));
+
+    // Ctrl+F / Ctrl+Plus / Ctrl+0 chords see command modifier active in egui input state.
+    gui.handle(&key_event(SDL_EVENT_KEY_DOWN, SDLK_F, cmd_mod, true), scale);
+    assert!(gui.events.iter().any(|e| matches!(e, Event::ModifiersChanged(m) if m.command)));
+    assert_eq!(run(&mut gui), (false, true));
+
+    // Clipboard Cut/Copy variants (Cmd+X, Shift+Delete, Ctrl+Insert) reach events directly.
+    gui.handle(&key_event(SDL_EVENT_KEY_DOWN, SDLK_X, cmd_mod, true), scale);
+    assert!(gui.events.iter().any(|e| matches!(e, Event::Cut)));
+    gui.events.clear();
+
+    gui.handle(&key_event(SDL_EVENT_KEY_DOWN, SDLK_DELETE, SDL_KMOD_SHIFT, true), scale);
+    assert!(gui.events.iter().any(|e| matches!(e, Event::Cut)));
+    gui.events.clear();
+
+    gui.handle(&key_event(SDL_EVENT_KEY_DOWN, SDLK_INSERT, SDL_KMOD_CTRL, true), scale);
+    assert!(gui.events.iter().any(|e| matches!(e, Event::Copy)));
+    gui.events.clear();
+
+    // Window focus loss resets stale modifiers.
+    // SAFETY: an all-zero SDL_Event is a valid value of the C union.
+    let mut lost: SDL_Event = unsafe { std::mem::zeroed() };
+    lost.r#type = SDL_EVENT_WINDOW_FOCUS_LOST.0;
+    gui.handle(&lost, scale);
+    assert!(gui.events.iter().any(|e| matches!(e, Event::ModifiersChanged(m) if *m == Modifiers::NONE)));
+    assert_eq!(run(&mut gui), (false, false));
+}
+
+#[test]
+fn ime_preedit_and_commit_flow_through_gui_events() {
+    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    let mut gui = Gui::new();
+    let preedit = CString::new("nihao").unwrap();
+    // SAFETY: zeroed union populated with valid SDL_EVENT_TEXT_EDITING fields.
+    let mut edit: SDL_Event = unsafe { std::mem::zeroed() };
+    edit.r#type = SDL_EVENT_TEXT_EDITING.0;
+    edit.edit.text = preedit.as_ptr();
+    edit.edit.start = 0;
+    edit.edit.length = 2;
+    assert!(gui.handle(&edit, scale));
+    assert_eq!(
+        gui.events,
+        vec![Event::Ime(egui::ImeEvent::Preedit {
+            text: "nihao".into(),
+            active_range_chars: Some(0..2),
+        })]
+    );
+    gui.events.clear();
+
+    let committed = CString::new("你好").unwrap();
+    // SAFETY: zeroed union populated with valid SDL_EVENT_TEXT_INPUT fields.
+    let mut text_ev: SDL_Event = unsafe { std::mem::zeroed() };
+    text_ev.r#type = SDL_EVENT_TEXT_INPUT.0;
+    text_ev.text.text = committed.as_ptr();
+    assert!(gui.handle(&text_ev, scale));
+    assert_eq!(gui.events, vec![Event::Ime(egui::ImeEvent::Commit("你好".into()))]);
+    gui.events.clear();
+
+    let plain = CString::new("a").unwrap();
+    text_ev.text.text = plain.as_ptr();
+    assert!(gui.handle(&text_ev, scale));
+    assert_eq!(gui.events, vec![Event::Text("a".into())]);
+}
+
+#[test]
+fn numpad_digits_map_to_egui_digit_keys() {
+    let pairs = [
+        (SDLK_KP_0, Key::Num0),
+        (SDLK_KP_1, Key::Num1),
+        (SDLK_KP_2, Key::Num2),
+        (SDLK_KP_3, Key::Num3),
+        (SDLK_KP_4, Key::Num4),
+        (SDLK_KP_5, Key::Num5),
+        (SDLK_KP_6, Key::Num6),
+        (SDLK_KP_7, Key::Num7),
+        (SDLK_KP_8, Key::Num8),
+        (SDLK_KP_9, Key::Num9),
+    ];
+    for (sdl_key, egui_key) in pairs {
+        assert_eq!(key_of(sdl_key), Some(egui_key), "keypad {}", sdl_key.0);
+    }
 }

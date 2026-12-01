@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="stream_touch_off_help">Touch is off. Swipe back or press Back for the stream menu.</string>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="stream_touch_off_help">Touch is off. Swipe back or press Back for the Control Center.</string>
     <string name="title_local_cursor_speed">Local cursor speed</string>
     <string name="title_trackpad_acceleration">Trackpad acceleration</string>
     <string name="summary_trackpad_acceleration">Slow finger movement aims precisely and fast swipes cover more distance. Leave it on unless you prefer the pointer to follow your finger one to one; Trackpad and Local cursor apply it from the next stream.</string>
-    <string name="title_trackpad_acceleration_curve">Acceleration strength</string>
     <string-array name="trackpad_acceleration_curve_names">
         <item>@string/settings_choice_off</item>
         <item>Gentle</item>
@@ -13,7 +12,6 @@
     </string-array>
     <string name="title_trackpad_momentum">Glide after a flick</string>
     <string name="summary_trackpad_momentum">After a quick flick the pointer keeps moving and slows down; touching the screen stops it at once. Trackpad and Local cursor touch modes.</string>
-    <string name="title_trackpad_momentum_glide">Glide distance</string>
     <string-array name="trackpad_momentum_glide_names">
         <item>@string/settings_choice_off</item>
         <item>Short</item>
@@ -74,12 +72,14 @@
     <string name="title_finger_tap_on_cancel">Finger taps cancelled by the system</string>
     <string name="summary_finger_tap_on_cancel">Three- and four-finger taps that the system cancels, as some Oppo and ColorOS phones do, still run their action when the fingers landed together and stayed still; on Android 13 and newer only cancels the system flags count, on Android 12 and older any cancel in that window does. Turn on only if three- or four-finger taps do nothing when your fingers are close together.</string>
     <string name="summary_multi_touch_finger_taps">In Multi-touch mode, three- and four-finger taps run their actions and no longer reach the PC as touches. Leave it off if something on the PC uses those taps.</string>
-    <string name="floating_keyboard_title">Floating keyboard</string>
-    <string name="floating_keyboard_hide">Hide floating keyboard</string>
-    <string name="floating_keyboard_move">Move keyboard</string>
-    <string name="floating_keyboard_resize">Resize keyboard</string>
-    <string name="floating_keyboard_close">Close keyboard</string>
-    <string name="floating_keyboard_stealth">Stealth Black</string>
-    <string name="floating_keyboard_theme_toggle">Keyboard theme is %1$s. Tap to switch.</string>
-    <string name="floating_keyboard_oled">All Black OLED</string>
+    <string name="title_pinch_to_zoom">Pinch to zoom</string>
+    <string name="summary_pinch_to_zoom">Pinch with two fingers on the stream to zoom and pan at any time while Touch mode is on. Leave this off to keep two-finger gestures limited to touchpad scrolling, or toggle Zoom temporarily from the Control Center.</string>
+    <string name="floating_keyboard_title" tools:ignore="MissingTranslation">Floating keyboard</string>
+    <string name="floating_keyboard_hide" tools:ignore="MissingTranslation">Hide floating keyboard</string>
+    <string name="floating_keyboard_move" tools:ignore="MissingTranslation">Move keyboard</string>
+    <string name="floating_keyboard_resize" tools:ignore="MissingTranslation">Resize keyboard</string>
+    <string name="floating_keyboard_close" tools:ignore="MissingTranslation">Close keyboard</string>
+    <string name="floating_keyboard_stealth" tools:ignore="MissingTranslation">Stealth Black</string>
+    <string name="floating_keyboard_theme_toggle" tools:ignore="MissingTranslation">Keyboard theme is %1$s. Tap to switch.</string>
+    <string name="floating_keyboard_oled" tools:ignore="MissingTranslation">All Black OLED</string>
 </resources>

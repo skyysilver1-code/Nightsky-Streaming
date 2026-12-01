@@ -10,18 +10,25 @@
 pub mod audio;
 pub mod capabilities;
 pub mod coop;
+pub mod curtain;
+pub mod doctor;
+pub mod dvr;
 pub mod error;
 pub mod files;
 pub mod folders;
 pub mod guests;
+pub mod hub;
 pub mod library;
 pub mod neural;
 pub mod pairing;
+pub mod party_audio;
 pub mod power;
+pub mod quick_suspend;
 pub mod radeon;
 pub mod session;
 pub mod usb;
 pub mod wake;
+pub mod wake_relay;
 
 /// The version this crate describes. It is also the `NativeApiVersion` value
 /// a paired client sees in `/serverinfo`.
@@ -99,4 +106,27 @@ pub mod feature {
     /// [`crate::guests::InviteCreate`]: `GET /session/guests/invites` and its actions answer,
     /// while pairing new devices is on: invites to play over the internet.
     pub const GUEST_INVITES: &str = "session.guest-invites";
+    /// [`crate::quick_suspend`]: `GET /session/suspend`, `POST /session/suspend` and
+    /// `POST /session/resume`, while Quick Suspend is on in the host's settings.
+    pub const QUICK_SUSPEND: &str = "session.quick_suspend";
+    /// [`crate::dvr`]: `GET /dvr`, `POST /dvr/clip`, `POST /dvr/record`, `GET /dvr/clips` and
+    /// `DELETE /dvr/clips/{id}` answer: the host keeps instant-replay clips. Whether the
+    /// replay buffer runs for this stream is in `GET /dvr`.
+    pub const STREAM_DVR: &str = "stream.dvr";
+    /// [`crate::wake_relay`]: `GET /wake/relay` and `POST /wake/relay/enroll` answer, while the
+    /// host's `away_wake_relay` (with Play over the internet) is on: a paired device on the PC's
+    /// network wakes it for a device that is away.
+    pub const WAKE_RELAY: &str = "wake.relay";
+    /// [`crate::doctor`]: `GET /stream/doctor` reads which host stage lost the caller's stream
+    /// time, and `POST /stream/doctor/apply` applies or undoes a session-only remedy.
+    pub const STREAM_DOCTOR_V2: &str = "stream.doctor_v2";
+    /// [`crate::curtain`]: `GET /session/curtain` and `POST /session/curtain/dismiss` answer,
+    /// while the host follows a game's start for a launch curtain (`launch_curtain`).
+    pub const LAUNCH_CURTAIN: &str = "session.launch_curtain";
+    /// [`crate::hub`]: `GET /hub/snapshot`, `PUT`/`DELETE /hub/profiles/{id}`, and
+    /// `GET /hub/covers/{app_id}` sync covers, stream profiles, and override visibility.
+    pub const HUB_SYNC: &str = "hub.sync";
+    /// [`crate::party_audio`]: `GET` and `POST /audio/party` read and adjust per-device Couch
+    /// Party Audio mix, voice ducking, per-slot pan/mute, and host speaker mirroring.
+    pub const AUDIO_PARTY: &str = "audio.party";
 }

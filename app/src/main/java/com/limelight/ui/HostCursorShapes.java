@@ -61,6 +61,11 @@ public final class HostCursorShapes {
     private boolean displayPosted, displayShape, displayHidden;
     private Shape displayed;
     private final Runnable display = this::display;
+    // Latest host cursor position (0x5542), coalesced on the UI thread.
+    private final Object positionLock = new Object();
+    private boolean positionPosted, positionVisible;
+    private int positionXNorm, positionYNorm;
+    private final Runnable applyPosition = this::applyPosition;
     // UI thread: whether the host's cursor is hidden, and whether a hide waits out HIDE_DELAY_MS.
     private boolean hostHidden, hidePending;
     private final Runnable hide = this::hide;
@@ -78,15 +83,44 @@ public final class HostCursorShapes {
     /** Any thread; the message is not copied, so the caller must not reuse it. */
     public void accept(byte[] message) {
         if (closed) return;
-        if (pending.incrementAndGet() > MAX_PENDING) {
+        // Keep IMAGE definitions (kind 3) up to a wider cap so bursting SHOWs do not miss cache and drop to default arrow.
+        boolean isImage = message != null && message.length >= 2 && message[1] == CursorShapeMessage.Kind.IMAGE.ordinal();
+        int cap = isImage ? MAX_PENDING * 4 : MAX_PENDING;
+        if (pending.incrementAndGet() > cap) {
             pending.decrementAndGet();
-            LimeLog.warning("Cursor shape dropped: more than " + MAX_PENDING + " waiting to be decoded");
+            LimeLog.warning("Cursor shape dropped: more than " + cap + " waiting to be decoded");
             return;
         }
         decoder.post(() -> {
             pending.decrementAndGet();
             if (!closed) handle(message);
         });
+    }
+
+    /** Any thread: queues an authoritative host cursor position (0x5542) to sync the local cursor when idle. */
+    public void acceptPosition(boolean visible, int xNorm, int yNorm) {
+        if (closed) return;
+        synchronized (positionLock) {
+            positionVisible = visible;
+            positionXNorm = xNorm;
+            positionYNorm = yNorm;
+            if (positionPosted) return;
+            positionPosted = true;
+        }
+        ui.post(applyPosition);
+    }
+
+    private void applyPosition() {
+        boolean visible;
+        int xNorm, yNorm;
+        synchronized (positionLock) {
+            positionPosted = false;
+            visible = positionVisible;
+            xNorm = positionXNorm;
+            yNorm = positionYNorm;
+        }
+        if (closed) return;
+        pointer.syncHostPosition(visible, xNorm, yNorm);
     }
 
     /** UI thread: stops decoding and puts back Nightjar's arrow. */

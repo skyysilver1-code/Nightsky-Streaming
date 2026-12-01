@@ -44,10 +44,31 @@ public class StreamView extends FrameLayout {
         return surfaceView.getHolder();
     }
 
+    public SurfaceView getSurfaceView() {
+        return surfaceView;
+    }
+
     public TextureView getTextureView() {
         return textureView;
     }
     public android.graphics.RectF videoBoundsOnScreen(){android.view.View video=textureView!=null?textureView:surfaceView;if(video==null)return null;int[] position=new int[2];video.getLocationOnScreen(position);return new android.graphics.RectF(position[0],position[1],position[0]+video.getWidth()*video.getScaleX(),position[1]+video.getHeight()*video.getScaleY());}
+
+    /**
+     * Requests a frame rate on this container and its child video view on Android 15+ (API 35+).
+     * Android does not propagate {@code View.setRequestedFrameRate()} from a parent {@code ViewGroup}
+     * to its {@code SurfaceView} or {@code TextureView}, and some OEM ROMs also watch UI container
+     * votes alongside the video child, so this sets both.
+     */
+    public void setVideoRequestedFrameRate(float frameRate) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            return;
+        }
+        setRequestedFrameRate(frameRate);
+        android.view.View video = textureView != null ? textureView : surfaceView;
+        if (video != null) {
+            video.setRequestedFrameRate(frameRate);
+        }
+    }
 
     public void setVideoTransform(float scale, float x, float y) {
         android.view.View video = textureView != null ? textureView : surfaceView;
@@ -154,18 +175,27 @@ public class StreamView extends FrameLayout {
 
     public StreamView(Context context) {
         super(context);
+        init();
     }
 
     public StreamView(Context context, AttributeSet attrs) {
         super(context, attrs);
+        init();
     }
 
     public StreamView(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        init();
     }
 
     public StreamView(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        init();
+    }
+
+    private void init() {
+        setClipChildren(false);
+        setClipToPadding(false);
     }
 
     @Override
@@ -180,6 +210,7 @@ public class StreamView extends FrameLayout {
             outAttrs.inputType = field.inputType();
             outAttrs.imeOptions = field.imeOptions();
             outAttrs.initialSelStart = outAttrs.initialSelEnd = field.cursor();
+            outAttrs.initialCapsMode = field.capsMode(outAttrs.inputType);
             return new HostFieldConnection(field);
         }
         outAttrs.inputType = InputType.TYPE_NULL;
@@ -233,6 +264,22 @@ public class StreamView extends FrameLayout {
         HostFieldConnection(HostTextField field) {
             super(StreamView.this, false);
             this.field = field;
+        }
+
+        @Override
+        public int getCursorCapsMode(int reqModes) {
+            return field.capsMode(reqModes);
+        }
+
+        @Override
+        public boolean sendKeyEvent(KeyEvent event) {
+            if (event != null && event.getAction() == KeyEvent.ACTION_DOWN
+                    && event.getKeyCode() == KeyEvent.KEYCODE_DEL
+                    && (event.getMetaState() & KeyEvent.getModifierMetaStateMask()) == 0) {
+                field.mirrorBackspace();
+                updated(true);
+            }
+            return super.sendKeyEvent(event);
         }
 
         @Override
@@ -312,6 +359,42 @@ public class StreamView extends FrameLayout {
             }
             return result;
         }
+    }
+
+    // Picture position (StreamSafeAreaController): thousandths of the parent's sides to move the
+    // laid-out video by, kept on screen, as a translation under the soft keyboard's pan. Touch
+    // maps through getX() and getY(), which include it.
+    private int offsetPermilleX, offsetPermilleY, offsetX, offsetY;
+    private float keyboardPan;
+
+    public void setPictureOffset(int permilleX, int permilleY) {
+        if (permilleX == offsetPermilleX && permilleY == offsetPermilleY) return;
+        offsetPermilleX = permilleX;
+        offsetPermilleY = permilleY;
+        requestLayout();
+    }
+
+    /** The picture position's horizontal move in pixels. */
+    public int pictureOffsetX() { return offsetX; }
+
+    /** The picture position's vertical move in pixels, which the keyboard pan starts from. */
+    public int pictureOffsetY() { return offsetY; }
+
+    public float keyboardPan() { return keyboardPan; }
+
+    public void setKeyboardPan(float pan) {
+        keyboardPan = pan;
+        setTranslationY(offsetY + pan);
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        super.onLayout(changed, l, t, r, b);
+        android.view.View parent = getParent() instanceof android.view.View ? (android.view.View) getParent() : null;
+        offsetX = parent == null ? 0 : SafeAreaPolicy.offsetPx(offsetPermilleX, parent.getWidth(), l, r - l);
+        offsetY = parent == null ? 0 : SafeAreaPolicy.offsetPx(offsetPermilleY, parent.getHeight(), t, b - t);
+        setTranslationX(offsetX);
+        setTranslationY(offsetY + keyboardPan);
     }
 
     @Override

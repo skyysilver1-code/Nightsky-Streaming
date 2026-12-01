@@ -10,6 +10,8 @@ import androidx.annotation.VisibleForTesting;
 
 import com.limelight.LimeLog;
 import com.limelight.nvstream.http.NvApp;
+import com.limelight.nvstream.jni.Json;
+import com.limelight.nvstream.jni.NightjarHttpJni;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -37,12 +39,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-
-import okhttp3.MediaType;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.RequestBody;
-import okhttp3.Response;
 
 /**
  * SteamGridDB covers and IGDB facts for the library. One background thread runs every lookup, so the services' pace and
@@ -82,7 +78,7 @@ public final class GameInfo {
     public static synchronized GameInfo get(Context context) {
         if (instance == null) {
             Context app = context.getApplicationContext();
-            instance = new GameInfo(new File(app.getCacheDir(), "game-info"), null, null, () -> keys(app), true);
+            instance = new GameInfo(new File(app.getCacheDir(), "game-info"), null, () -> keys(app), true);
         }
         return instance;
     }
@@ -126,17 +122,23 @@ public final class GameInfo {
     }
 
     private final File dir;
-    private final GameInfoModel.Calls fixedCalls;
     private final GameInfoModel.Transport transport;
     private GameInfoModel.Sleeper sleeper;
     private final Supplier<GameInfoModel.Keys> keys;
-    /** Every lookup, one at a time. */
+    /** Interactive lookups run ahead of background library prefetches. */
     private final ExecutorService executor;
+    private final ExecutorService prefetchExecutor;
     /** Reads of what is kept on disk, off the main thread and away from the lookups; never touches the network. */
     private final ExecutorService readers;
-    private final OkHttpClient client;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Map<String, JSONObject> records = new ConcurrentHashMap<>();
+    private static final int MAX_RECORDS_CACHE = 512;
+    private final Map<String, JSONObject> records = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<String, JSONObject>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, JSONObject> eldest) {
+                    return size() > MAX_RECORDS_CACHE;
+                }
+            });
     private final Set<String> imagesFailed = ConcurrentHashMap.newKeySet();
     private final Set<String> factsAsked = ConcurrentHashMap.newKeySet();
     /** Who waits for a game's cover: one lookup per game, however many views ask. */
@@ -144,20 +146,19 @@ public final class GameInfo {
     /** The key set the per-key memory (facts asked, images failed) belongs to. */
     private String keysSeen;
     /** In memory only: the token and the pace of the services, for the key set in {@link #sessionKeys}. */
+    private final Object sessionLock = new Object();
     private JSONObject session;
     private String sessionKeys;
     private final AtomicInteger downloads = new AtomicInteger();
 
     @VisibleForTesting
-    GameInfo(File dir, GameInfoModel.Calls calls, GameInfoModel.Transport transport, Supplier<GameInfoModel.Keys> keys, boolean background) {
+    GameInfo(File dir, GameInfoModel.Transport transport, Supplier<GameInfoModel.Keys> keys, boolean background) {
         this.dir = dir;
-        this.fixedCalls = calls;
         this.keys = keys;
-        this.client = new OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS)
-                .callTimeout(40, TimeUnit.SECONDS).build();
         this.transport = transport != null ? transport : this::send;
         this.sleeper = Thread::sleep;
         this.executor = background ? Executors.newSingleThreadExecutor(r -> daemon(r, "game-info")) : null;
+        this.prefetchExecutor = background ? Executors.newSingleThreadExecutor(r -> daemon(r, "game-info-prefetch")) : null;
         this.readers = background ? new ThreadPoolExecutor(1, 2, 10, TimeUnit.SECONDS, new LinkedBlockingQueue<>(256),
                 r -> daemon(r, "game-info-read")) : null;
     }
@@ -176,10 +177,6 @@ public final class GameInfo {
     @VisibleForTesting
     int downloads() {
         return downloads.get();
-    }
-
-    private GameInfoModel.Calls calls() {
-        return fixedCalls != null ? fixedCalls : GameInfoModel.library();
     }
 
     private static long wallSecs() {
@@ -283,17 +280,28 @@ public final class GameInfo {
 
     /**
      * Looks the facts of these games up in the background, asking {@code changed} on the main thread after each one
-     * that found some. A game asked once is not asked again until the keys change.
+     * that found some. Failed lookups remain eligible on the next pass, and stale records refresh once expired.
      */
     public void prefetchFacts(List<Game> games, Runnable changed) {
         GameInfoModel.Keys k = keys.get();
-        if (executor == null || !k.info()) return;
+        if (prefetchExecutor == null || !k.info()) return;
         noteKeys(k);
         for (Game game : games) {
-            if (!factsAsked.add(game.id())) continue;
-            executor.execute(() -> {
+            prefetchExecutor.execute(() -> {
+                JSONObject cached = cachedRecord(game);
+                try {
+                    if (cached != null && GameInfoModel.fresh(cached, wallSecs(), k, false, true)
+                            && factsAsked.contains(game.id())) {
+                        return;
+                    }
+                } catch (JSONException | RuntimeException e) {
+                    // Corrupt record on disk: attempt a fresh lookup below.
+                }
                 Entry entry = resolve(game, false, true);
-                if (entry != null && entry.facts() != null) main.post(changed);
+                if (entry != null) {
+                    factsAsked.add(game.id());
+                    if (entry.facts() != null) main.post(changed);
+                }
             });
         }
     }
@@ -307,9 +315,8 @@ public final class GameInfo {
     /** The cover image a record on disk points at, without any request (nothing is downloaded); null when none is kept. */
     public File cachedCover(Game game) {
         try {
-            GameInfoModel.Calls calls = calls();
-            GameInfoModel.Cleaned c = GameInfoModel.clean(calls, game.name, game.gameId, game.storeSource, game.storeId);
-            JSONObject record = read(c.key, new File(dir, GameInfoModel.files(calls, c.key, null)[0]));
+            GameInfoModel.Cleaned c = GameInfoModel.clean(game.name, game.gameId, game.storeSource, game.storeId);
+            JSONObject record = read(c.key, new File(dir, GameInfoModel.files(c.key, null)[0]));
             return record == null ? null : imageFile(c.key, record, false);
         } catch (JSONException | RuntimeException | LinkageError e) {
             return null;
@@ -318,9 +325,8 @@ public final class GameInfo {
 
     private JSONObject cachedRecord(Game game) {
         try {
-            GameInfoModel.Calls calls = calls();
-            GameInfoModel.Cleaned c = GameInfoModel.clean(calls, game.name, game.gameId, game.storeSource, game.storeId);
-            return read(c.key, new File(dir, GameInfoModel.files(calls, c.key, null)[0]));
+            GameInfoModel.Cleaned c = GameInfoModel.clean(game.name, game.gameId, game.storeSource, game.storeId);
+            return read(c.key, new File(dir, GameInfoModel.files(c.key, null)[0]));
         } catch (JSONException | RuntimeException | LinkageError e) {
             return null;
         }
@@ -333,7 +339,7 @@ public final class GameInfo {
      * is wanted. Null when no service wanted here has a key. Failures keep what was known before.
      */
     @VisibleForTesting
-    synchronized Entry resolve(Game game, boolean wantCover, boolean wantFacts) {
+    Entry resolve(Game game, boolean wantCover, boolean wantFacts) {
         GameInfoModel.Keys k = keys.get();
         boolean art = wantCover && k.art();
         boolean info = wantFacts && k.info();
@@ -341,25 +347,33 @@ public final class GameInfo {
         try {
             // A token and a pace belong to one set of keys.
             String signature = k.json(true, true).toString();
-            if (!signature.equals(sessionKeys)) {
-                session = null;
-                sessionKeys = signature;
-            }
-            GameInfoModel.Calls calls = calls();
-            GameInfoModel.Cleaned c = GameInfoModel.clean(calls, game.name, game.gameId, game.storeSource, game.storeId);
-            File file = new File(dir, GameInfoModel.files(calls, c.key, null)[0]);
-            JSONObject record = read(c.key, file);
-            if (record == null || !GameInfoModel.fresh(calls, record, wallSecs(), k, art, info)) {
-                JSONObject lookedUp = new JSONObject().put("name", c.clean).put("steam", c.steam == null ? JSONObject.NULL : c.steam);
-                GameInfoModel.Finished finished = GameInfoModel.lookup(calls, transport, sleeper, GameInfo::wallSecs,
-                        SystemClock::elapsedRealtime, lookedUp, k, art, info, session);
-                if (finished != null) {
-                    session = finished.session;
-                    for (String line : finished.log) LimeLog.warning("Game info: " + line);
-                    record = GameInfoModel.merge(calls, finished.record, record);
-                    write(file, record);
-                    records.put(c.key, record);
+            JSONObject currentSession;
+            synchronized (sessionLock) {
+                if (!signature.equals(sessionKeys)) {
+                    session = null;
+                    sessionKeys = signature;
                 }
+                currentSession = session;
+            }
+            GameInfoModel.Cleaned c = GameInfoModel.clean(game.name, game.gameId, game.storeSource, game.storeId);
+            File file = new File(dir, GameInfoModel.files(c.key, null)[0]);
+            JSONObject record = read(c.key, file);
+            if (record == null || !GameInfoModel.fresh(record, wallSecs(), k, art, info)) {
+                JSONObject lookedUp = new JSONObject().put("name", c.clean).put("steam", c.steam == null ? JSONObject.NULL : c.steam);
+                GameInfoModel.Finished finished = GameInfoModel.lookup(transport, sleeper, GameInfo::wallSecs,
+                        SystemClock::elapsedRealtime, lookedUp, k, art, info, currentSession);
+                if (finished == null) {
+                    return null;
+                }
+                synchronized (sessionLock) {
+                    if (signature.equals(sessionKeys)) {
+                        session = finished.session;
+                    }
+                }
+                for (String line : finished.log) LimeLog.warning("Game info: " + line);
+                record = GameInfoModel.merge(finished.record, record);
+                write(file, record);
+                records.put(c.key, record);
             }
             if (record == null) return null;
             return new Entry(record, art ? imageFile(c.key, record, true) : null);
@@ -376,7 +390,7 @@ public final class GameInfo {
     private File imageFile(String key, JSONObject record, boolean fetch) throws JSONException {
         String url = record.isNull("cover") ? null : record.optString("cover", null);
         if (url == null || url.isEmpty()) return null;
-        File image = new File(new File(dir, "img"), GameInfoModel.files(calls(), key, url)[1]);
+        File image = new File(new File(dir, "img"), GameInfoModel.files(key, url)[1]);
         if (image.isFile() && image.length() > 0) return image;
         if (!fetch || imagesFailed.contains(url)) return null;
         if (!download(url, image)) {
@@ -392,20 +406,13 @@ public final class GameInfo {
         try {
             File folder = target.getParentFile();
             if (folder != null && !folder.isDirectory() && !folder.mkdirs()) return false;
-            try (Response response = client.newCall(new Request.Builder().url(url).get().build()).execute()) {
-                if (!response.isSuccessful() || response.body() == null) return false;
-                temporary = File.createTempFile("cover-", ".tmp", folder);
-                try (InputStream in = response.body().byteStream(); OutputStream out = new FileOutputStream(temporary)) {
-                    byte[] buffer = new byte[16 * 1024];
-                    int n;
-                    while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
-                }
-            }
+            temporary = File.createTempFile("cover-", ".tmp", folder);
+            if (!NightjarHttpJni.gameInfoDownload(url, temporary.getAbsolutePath(), true)) return false;
             if (temporary.length() == 0) return false;
             replace(temporary, target);
             temporary = null;
             return true;
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | RuntimeException | UnsatisfiedLinkError e) {
             return false;
         } finally {
             if (temporary != null) temporary.delete();
@@ -477,10 +484,6 @@ public final class GameInfo {
      * 90 h"), each only when there is something to say. Empty when there is nothing.
      */
     public static List<String> describe(Context context, JSONObject facts) {
-        return describe(context, GameInfoModel.library(), facts);
-    }
-
-    static List<String> describe(Context context, GameInfoModel.Calls calls, JSONObject facts) {
         List<String> lines = new ArrayList<>();
         if (facts == null) return lines;
         String genres = joined(facts, "genres");
@@ -488,7 +491,7 @@ public final class GameInfo {
         String themes = joined(facts, "themes");
         if (!themes.isEmpty()) lines.add(context.getString(com.limelight.R.string.game_info_themes) + ": " + themes);
         try {
-            GameInfoModel.TimeToBeat t = GameInfoModel.timeToBeat(calls, facts);
+            GameInfoModel.TimeToBeat t = GameInfoModel.timeToBeat(facts);
             StringBuilder time = new StringBuilder();
             String[] hours = {t.hastily, t.normally, t.completely};
             int[] labels = {com.limelight.R.string.game_info_story, com.limelight.R.string.game_info_extras,
@@ -510,32 +513,18 @@ public final class GameInfo {
     GameInfoModel.Reply send(JSONObject planned) {
         try {
             String method = planned.getString("method");
-            Request.Builder request = new Request.Builder().url(planned.getString("url"));
+            String url = planned.getString("url");
             org.json.JSONArray headers = planned.optJSONArray("headers");
-            for (int i = 0; headers != null && i < headers.length(); i++) {
-                org.json.JSONArray pair = headers.getJSONArray(i);
-                request.header(pair.getString(0), pair.getString(1));
-            }
             String body = planned.isNull("body") ? null : planned.getString("body");
-            if ("GET".equalsIgnoreCase(method)) {
-                request.get();
-            } else {
-                request.method(method, RequestBody.create(body == null ? "" : body, MediaType.parse("text/plain; charset=utf-8")));
-            }
-            try (Response response = client.newCall(request.build()).execute()) {
-                String text = response.body() == null ? "" : response.body().string();
-                Long retry = null;
-                String header = response.header("Retry-After");
-                if (header != null) {
-                    try {
-                        retry = Long.parseLong(header.trim());
-                    } catch (NumberFormatException ignored) {
-                        // An HTTP date: the library waits its own default.
-                    }
-                }
-                return new GameInfoModel.Reply(response.code(), text, retry);
-            }
-        } catch (IOException | JSONException | RuntimeException e) {
+            byte[] bodyBytes = "GET".equalsIgnoreCase(method) ? null
+                    : (body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8));
+            String raw = NightjarHttpJni.gameInfoExchange(method, url,
+                    headers == null ? "[]" : headers.toString(), bodyBytes, true);
+            Json.Obj res = Json.parseObject(raw);
+            int status = res.optInt("status", 0);
+            Long retry = res.has("retry_after") && !res.isNull("retry_after") ? res.optLong("retry_after") : null;
+            return new GameInfoModel.Reply(status, res.optString("body", ""), retry);
+        } catch (JSONException | RuntimeException | UnsatisfiedLinkError e) {
             return new GameInfoModel.Reply(0, "", null);
         }
     }

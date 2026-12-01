@@ -37,6 +37,7 @@ import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.utils.ServerHelper;
 import com.limelight.utils.ShortcutHelper;
 import com.limelight.utils.SpinnerDialog;
+import com.limelight.utils.TvChannelHelper;
 import com.limelight.utils.UiHelper;
 
 import org.xmlpull.v1.XmlPullParserException;
@@ -56,6 +57,7 @@ public class ShortcutTrampoline extends Activity {
     // A shortcut's or frontend's start, and the app that sent it: the stream logs it.
     private String launchSource = LaunchSource.SHORTCUT;
     private NvApp app;
+    private String appArtKey;
     private ArrayList<Intent> intentStack = new ArrayList<>();
 
     private ComputerDetails computer;
@@ -72,6 +74,7 @@ public class ShortcutTrampoline extends Activity {
     private boolean managerServiceBound;
     private Thread serviceWaitThread;
     private volatile boolean stopped;
+    private boolean handled;
 
     private final ServiceConnection serviceConnection = new ServiceConnection() {
         public void onServiceConnected(ComponentName className, IBinder binder) {
@@ -213,15 +216,28 @@ public class ShortcutTrampoline extends Activity {
             blockingLoadSpinner.dismiss();
             blockingLoadSpinner = null;
         }
+        if (handled) {
+            return;
+        }
         if (stopped || managerBinder == null || isFinishing() || isDestroyed()) {
             finish();
             return;
         }
+        handled = true;
         Dialog.displayDialog(this, getString(R.string.conn_error_title), message, true);
         managerBinder.stopPolling();
         unbindService(serviceConnection);
         managerServiceBound = false;
         managerBinder = null;
+    }
+
+    private Intent createGameStartIntent(ComputerDetails details) {
+        Intent startIntent = ServerHelper.createStartIntent(ShortcutTrampoline.this, app, details,
+                managerBinder, launchSource);
+        if (appArtKey != null && !appArtKey.isEmpty()) {
+            startIntent.putExtra(Game.EXTRA_APP_ART_KEY, appArtKey);
+        }
+        return startIntent;
     }
 
     /** Launches, or says why not, once the PC answered or the wait for it is over; then lets go of the manager. */
@@ -235,12 +251,17 @@ public class ShortcutTrampoline extends Activity {
             blockingLoadSpinner = null;
         }
 
+        if (handled) {
+            return;
+        }
+
         // If the managerBinder was destroyed before this callback,
         // just finish the activity.
         if (stopped || managerBinder == null || isFinishing() || isDestroyed()) {
             finish();
             return;
         }
+        handled = true;
 
         if (details.state == ComputerDetails.State.ONLINE && details.pairState == PairingManager.PairState.PAIRED) {
 
@@ -249,8 +270,7 @@ public class ShortcutTrampoline extends Activity {
                 if (details.runningGameId == 0 || app.getControl() != NvApp.Control.NONE ||
                         details.caps.has(HostCapabilities.Feature.HOST_CONFIRMS_REPLACEMENT) ||
                         app.matchesRunningApp(details.runningGameId, details.runningGameUuid)) {
-                    intentStack.add(ServerHelper.createStartIntent(ShortcutTrampoline.this, app, details, managerBinder,
-                            launchSource));
+                    intentStack.add(createGameStartIntent(details));
 
                     // Close this activity
                     finish();
@@ -260,8 +280,7 @@ public class ShortcutTrampoline extends Activity {
                 } else {
                     // Create the start intent immediately, so we can safely unbind the managerBinder
                     // below before we return.
-                    final Intent startIntent = ServerHelper.createStartIntent(ShortcutTrampoline.this, app, details,
-                            managerBinder, launchSource);
+                    final Intent startIntent = createGameStartIntent(details);
 
                     UiHelper.displayQuitConfirmationDialog(ShortcutTrampoline.this, new Runnable() {
                         @Override
@@ -456,6 +475,9 @@ public class ShortcutTrampoline extends Activity {
             return;
         }
 
+        int fallbackAppId = (appIdString != null && !appIdString.isEmpty()) ? Integer.parseInt(appIdString) : 0;
+        String incomingArtKey = getIntent().getStringExtra(Game.EXTRA_APP_ART_KEY);
+
         if (uuidString == null || uuidString.isEmpty()) {
             // Use nameString to find the corresponding UUID
             ComputerDetails _computer;
@@ -532,6 +554,13 @@ public class ShortcutTrampoline extends Activity {
                 // No readable list of the PC's games: its library loads it again.
                 gameGone();
                 return;
+            }
+        }
+
+        if (app != null) {
+            appArtKey = TvChannelHelper.resolveShortcutArtKey(this, uuidString, app, fallbackAppId, incomingArtKey);
+            if (appArtKey != null && !appArtKey.isEmpty()) {
+                setIntent(new Intent(getIntent()).putExtra(Game.EXTRA_APP_ART_KEY, appArtKey));
             }
         }
 

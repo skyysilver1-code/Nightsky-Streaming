@@ -23,22 +23,9 @@ const COVER_SHRINK_BELOW: f32 = 0.9;
 /// without reloading, and a library of thousands no longer keeps every cover it ever showed.
 const COVER_BUDGET: usize = 256 << 20;
 
-/// The covers drawn or asked for since [`Hosts::covers_shown`] last took them, by texture. A set,
-/// so it holds no more than there are covers however many frames pass before it is taken.
-#[derive(Clone, Default)]
-struct CoversUsed(std::collections::HashSet<egui::TextureId>);
-
-/// Notes that the cover `texture` is on screen (or needed off it) in this frame, so it is not one
-/// given up for room.
-pub fn cover_used(ctx: &egui::Context, texture: &egui::TextureHandle) {
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<CoversUsed>(egui::Id::NULL).0.insert(texture.id()));
-}
-
-/// The covers noted as in use since they were last taken, for a test of the pages that note them.
 #[cfg(test)]
-pub(crate) fn covers_noted(ctx: &egui::Context) -> std::collections::HashSet<egui::TextureId> {
-    ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<CoversUsed>(egui::Id::NULL).0))
-}
+pub use nightjar_desktop_ui::hosts_model::cover_used;
+pub use nightjar_desktop_ui::hosts_model::covers_noted;
 
 impl Hosts {
     /// As [`Self::spawn`], for a cover: on one of the few threads covers load on.
@@ -78,24 +65,46 @@ impl Hosts {
         let files = self.art_files.clone();
         let scale = self.art_scale;
         self.load_art(move || {
-            let file = std::fs::read(&cache).ok();
-            if file.is_none() && away {
+            let cached = std::fs::read(&cache).ok().and_then(|bytes| {
+                if nightjar_core::http::is_placeholder_box_art(&bytes) {
+                    Some((bytes, None))
+                } else if let Some(image) = decode_image(&bytes) {
+                    Some((bytes, Some(image)))
+                } else {
+                    let _ = std::fs::remove_file(&cache);
+                    None
+                }
+            });
+            if cached.is_none() && away {
                 return Some(Event::ArtAway { id, app, version });
             }
-            let bytes = match file {
-                Some(file) => Some(file),
+            let (bytes, decoded) = match cached {
+                Some((bytes, image)) => (Some(bytes), image),
                 None => match client_for(&identity, &record, &record.address).and_then(|c| c.box_art(app).map_err(|e| e.to_string())) {
                     Ok(bytes) => {
+                        let decoded = if nightjar_core::http::is_placeholder_box_art(&bytes) {
+                            None
+                        } else if let Some(image) = decode_image(&bytes) {
+                            Some(image)
+                        } else {
+                            eprintln!("nightjar: box art for app {app}: invalid image data");
+                            return Some(Event::ArtFailed { id, app, version });
+                        };
                         if let Some(dir) = cache.parent() {
                             let _ = std::fs::create_dir_all(dir);
                         }
-                        if std::fs::write(&cache, &bytes).is_ok() {
-                            files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).saved(&cache, app);
+                        let part = cache.with_extension("part");
+                        if std::fs::write(&part, &bytes).is_ok() {
+                            if std::fs::rename(&part, &cache).is_ok() {
+                                files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).saved(&cache, app);
+                            } else {
+                                let _ = std::fs::remove_file(&part);
+                            }
                         }
-                        Some(bytes)
+                        (Some(bytes), decoded)
                     }
                     // Hosts answer 404 for apps without art.
-                    Err(e) if e.starts_with("not found") => None,
+                    Err(e) if e.starts_with("not found") => (None, None),
                     Err(e) => {
                         eprintln!("nightjar: box art for app {app}: {e}");
                         return Some(Event::ArtFailed { id, app, version });
@@ -109,8 +118,11 @@ impl Hosts {
             if let Some(fallback) = fallback.filter(|_| !real) {
                 return fallback.fill(id, app, version, scale, bytes);
             }
-            let (image, ambient, sized) = art_and_ambient(bytes, scale);
-            Some(Event::Art { id, app, version, image, ambient, sized })
+            let (image, ambient, prepared, sized) = match decoded {
+                Some(image) => bake_art_and_ambient(image, scale),
+                None => (None, None, None, None),
+            };
+            Some(Event::Art { id, app, version, image, ambient, prepared, sized })
         });
     }
 
@@ -122,7 +134,7 @@ impl Hosts {
     /// the cover textures hold more than their budget, the ones longest off screen are given up.
     pub fn covers_shown(&mut self, ctx: &egui::Context, store: &Store) {
         self.art_frame += 1;
-        let used = ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<CoversUsed>(egui::Id::NULL).0));
+        let used = covers_noted(ctx);
         for texture in used {
             self.art_used.insert(texture, self.art_frame);
         }
@@ -134,6 +146,18 @@ impl Hosts {
         }
         if std::mem::take(&mut self.art_landed) {
             self.drop_covers(COVER_BUDGET);
+            let mut live = std::collections::HashSet::new();
+            for host in &self.list {
+                for handle in host.ambient.values() {
+                    live.insert(handle.id());
+                }
+                for art in host.art.values() {
+                    if let Art::Ready(texture) = art {
+                        live.insert(texture.id());
+                    }
+                }
+            }
+            crate::ambient::retain_covers(ctx, |id| live.contains(&id));
         }
     }
 
@@ -143,14 +167,23 @@ impl Hosts {
         let scale = self.art_scale;
         let mut jobs = Vec::new();
         for host in &mut self.list {
-            for (&app, sized) in &mut host.art_sized {
-                if *sized >= scale || !matches!(host.art.get(&app), Some(Art::Ready(_))) {
-                    continue;
-                }
-                let Some(version) = host.art_versions.get(&app) else { continue };
+            let updates: Vec<_> = host
+                .art_sized
+                .iter()
+                .filter(|&(&app, &sized)| sized < scale && matches!(host.art.get(&app), Some(Art::Ready(_))))
+                .filter_map(|(&app, _)| {
+                    let version = host.art_versions.get(&app)?.clone();
+                    Some((app, version))
+                })
+                .collect();
+            if updates.is_empty() {
+                continue;
+            }
+            let art_sized = Arc::make_mut(&mut host.art_sized);
+            for (app, version) in updates {
                 // Taken as sized for the new scale from here, so it is asked for once.
-                *sized = scale;
-                jobs.push((host.id, app, version.clone(), store.art_path(&host.record.unique_id, app, version)));
+                art_sized.insert(app, scale);
+                jobs.push((host.id, app, version.clone(), store.art_path(&host.record.unique_id, app, &version)));
             }
         }
         for (id, app, version, cache) in jobs {
@@ -183,7 +216,7 @@ impl Hosts {
         let mut covers = Vec::new();
         let mut held = 0;
         for (at, host) in self.list.iter().enumerate() {
-            for (&app, art) in &host.art {
+            for (&app, art) in host.art.iter() {
                 if let Art::Ready(texture) = art {
                     held += texture.byte_size();
                     covers.push((self.art_used.get(&texture.id()).copied().unwrap_or(0), at, app, texture.id(), texture.byte_size()));
@@ -202,8 +235,8 @@ impl Hosts {
                 break;
             }
             let host = &mut self.list[at];
-            host.art.insert(app, Art::Dropped);
-            host.art_sized.remove(&app);
+            Arc::make_mut(&mut host.art).insert(app, Art::Dropped);
+            Arc::make_mut(&mut host.art_sized).remove(&app);
             self.art_used.remove(&texture);
             held -= bytes;
         }
@@ -274,14 +307,34 @@ pub(super) fn art_image(bytes: Option<Vec<u8>>) -> Option<egui::ColorImage> {
     bytes.filter(|b| !nightjar_core::http::is_placeholder_box_art(b)).and_then(|b| decode_image(&b))
 }
 
-/// A cover and its ambient, both off the UI thread: the first draw only uploads two finished images.
-/// The ambient is baked from the cover as its file has it; the cover is then made no larger than a
-/// window of `scale` pixels per point needs ([`cover_sized`]), and the last value says for which.
-pub(super) fn art_and_ambient(bytes: Option<Vec<u8>>, scale: f32) -> (Option<egui::ColorImage>, Option<egui::ColorImage>, Option<f32>) {
-    let Some(image) = art_image(bytes) else { return (None, None, None) };
+/// Worker-prepared cover image, Night ambient backdrop, precomputed hero wash/thumbnail, and
+/// resize scale factor (`None` when kept at source dimensions).
+pub(super) type BakedArt = (
+    Option<egui::ColorImage>,
+    Option<egui::ColorImage>,
+    Option<crate::ambient::PreparedCover>,
+    Option<f32>,
+);
+
+/// A cover, its ambient, and its precomputed hero wash/thumbnail, all off the UI thread: the first
+/// draw only uploads finished textures without cloning or blurring on the UI thread.
+pub(super) fn art_and_ambient(bytes: Option<Vec<u8>>, scale: f32) -> BakedArt {
+    let Some(image) = art_image(bytes) else { return (None, None, None, None) };
+    bake_art_and_ambient(image, scale)
+}
+
+pub(super) fn bake_art_and_ambient(image: egui::ColorImage, scale: f32) -> BakedArt {
     let ambient = crate::ambient::bake(&image);
+    let prepared = crate::ambient::PreparedCover::from_cover(&image);
     let (image, sized) = cover_sized(image, scale);
-    (Some(image), Some(ambient), sized)
+    (Some(image), Some(ambient), Some(prepared), sized)
+}
+
+/// Converts an already-decoded [`image::DynamicImage`] to [`egui::ColorImage`] without re-decoding.
+pub(super) fn color_image(decoded: image::DynamicImage) -> egui::ColorImage {
+    let image = decoded.to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw())
 }
 
 /// The size a cover of `size` pixels is kept at for a window of `scale` pixels per point, or None
@@ -315,7 +368,5 @@ pub(super) fn cover_sized(image: egui::ColorImage, scale: f32) -> (egui::ColorIm
 }
 
 pub(super) fn decode_image(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let size = [image.width() as usize, image.height() as usize];
-    Some(egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()))
+    image::load_from_memory(bytes).ok().map(color_image)
 }

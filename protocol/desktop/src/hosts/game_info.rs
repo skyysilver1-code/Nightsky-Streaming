@@ -1,7 +1,7 @@
 //! Artwork and facts from SteamGridDB and IGDB for the PCs' games ([`crate::game_info`]): the
 //! worker that looks facts up for the library's filters and game pages, and what the pages read.
 
-use nightjar_policy::game_info::cache::{Facts, Record};
+use nightjar_policy::game_info::cache::Record;
 use nightjar_policy::game_info::job::{Game, Keys};
 
 use super::*;
@@ -31,13 +31,13 @@ impl CoverFallback {
     /// worker after it, in that order, so the PC's empty answer never lands over it.
     pub(super) fn fill(self, id: u64, app: i32, version: String, scale: f32, pc: Option<Vec<u8>>) -> Option<Event> {
         if let Some(kept) = self.info.kept_cover(&self.game) {
-            let (image, ambient, sized) = super::covers::art_and_ambient(Some(kept), scale);
+            let (image, ambient, prepared, sized) = super::covers::art_and_ambient(Some(kept), scale);
             if image.is_some() {
-                return Some(Event::Art { id, app, version, image, ambient, sized });
+                return Some(Event::Art { id, app, version, image, ambient, prepared, sized });
             }
         }
-        let (image, ambient, sized) = super::covers::art_and_ambient(pc, scale);
-        if self.events.send(Event::Art { id, app, version: version.clone(), image, ambient, sized }).is_ok() {
+        let (image, ambient, prepared, sized) = super::covers::art_and_ambient(pc, scale);
+        if self.events.send(Event::Art { id, app, version: version.clone(), image, ambient, prepared, sized }).is_ok() {
             (self.waker)();
         }
         let _ = self.worker.send(CoverJob { id, app, version, game: self.game, scale });
@@ -60,12 +60,13 @@ impl Hosts {
         let worker = info.clone();
         let started = std::thread::Builder::new().name("nightjar-game-art".into()).spawn(move || {
             for CoverJob { id, app, version, game, scale } in jobs {
-                let Some(bytes) = worker.cover(&game) else { continue };
-                let (image, ambient, sized) = super::covers::art_and_ambient(Some(bytes), scale);
+                let Some(decoded) = worker.cover(&game) else { continue };
+                let (image, ambient, prepared, sized) =
+                    super::covers::bake_art_and_ambient(super::covers::color_image(decoded), scale);
                 if image.is_none() {
                     continue;
                 }
-                if events.send(Event::Art { id, app, version, image, ambient, sized }).is_err() {
+                if events.send(Event::Art { id, app, version, image, ambient, prepared, sized }).is_err() {
                     return;
                 }
                 waker();
@@ -106,25 +107,18 @@ impl Hosts {
             return;
         }
         info.set_keys(keys);
-        self.facts_asked.clear();
+        Arc::make_mut(&mut self.facts_asked).clear();
+        if !info.keys().info() {
+            Arc::make_mut(&mut self.facts).clear();
+        }
         for host in &mut self.list {
-            host.art.retain(|_, art| !matches!(art, Art::Missing));
+            Arc::make_mut(&mut host.art).retain(|_, art| !matches!(art, Art::Missing));
         }
     }
 
     /// Whether facts can be looked up: IGDB has its keys.
     pub fn facts_offered(&self) -> bool {
         self.game_info.as_ref().is_some_and(|i| i.keys().info())
-    }
-
-    /// The facts of the game under `key` ([`crate::game_info::entry_key`]), when known.
-    pub fn facts(&self, key: &str) -> Option<&Facts> {
-        self.facts.get(key)
-    }
-
-    /// Whether the facts of `key` were asked for since the keys last changed.
-    pub fn facts_asked(&self, key: &str) -> bool {
-        self.facts_asked.contains(key)
     }
 
     /// Asks for the facts of `games` that were not asked for yet: from disk when kept, else from
@@ -136,7 +130,8 @@ impl Hosts {
         let Some(worker) = &self.facts_worker else { return };
         for game in games {
             let key = nightjar_policy::game_info::names::key(&game.name, game.steam);
-            if self.facts_asked.insert(key) && worker.send(game).is_err() {
+            if Arc::make_mut(&mut self.facts_asked).insert(key.clone()) && worker.send(game).is_err() {
+                Arc::make_mut(&mut self.facts_asked).remove(&key);
                 return;
             }
         }
@@ -144,12 +139,17 @@ impl Hosts {
 
     /// Takes in a record a worker finished.
     pub(super) fn game_info_landed(&mut self, record: Record) {
+        let retry = record.info == nightjar_policy::game_info::cache::Outcome::Failed;
+        let key = record.key;
         match record.facts.filter(|f| !f.is_empty()) {
             Some(facts) => {
-                self.facts.insert(record.key, facts);
+                Arc::make_mut(&mut self.facts).insert(key, facts);
             }
             None => {
-                self.facts.remove(&record.key);
+                Arc::make_mut(&mut self.facts).remove(&key);
+                if retry {
+                    Arc::make_mut(&mut self.facts_asked).remove(&key);
+                }
             }
         }
     }
@@ -162,11 +162,5 @@ impl Hosts {
         let game = host.library()?.games.iter().find(|g| g.app_id as i32 == app)?;
         let store = game.store.as_ref().map(|s| (s.source.as_str(), s.id.as_str()));
         Some(CoverFallback { info, worker, events: self.sender.clone(), waker: self.waker.clone(), game: crate::game_info::game_of(&game.title, game.game_id.as_deref(), store) })
-    }
-
-    /// Facts put in place without a worker, for tests.
-    #[cfg(test)]
-    pub(crate) fn put_facts(&mut self, key: &str, facts: Facts) {
-        self.facts.insert(key.to_owned(), facts);
     }
 }

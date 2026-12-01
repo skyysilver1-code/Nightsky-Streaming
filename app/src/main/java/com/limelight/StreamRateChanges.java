@@ -149,23 +149,33 @@ final class StreamRateChanges {
 
     // limitKbps is this client's cap on the range (see clientLimitKbps), 0 for none.
     void startAutomatic(int initialKbps, int limitKbps, long nowMs) {
+        if (automatic != null) automatic.close();
         automatic = new ClientHintBitrateController(initialKbps, limitKbps, nowMs);
         automaticSerial = 0;
     }
 
     // Automatic bitrate's own cap: the mobile data limit on a mobile network, none elsewhere, as
-    // on desktop (Profiles::bitrate_limit). Its range otherwise reaches twice the start.
+    // on desktop (Profiles::bitrate_limit). Its range never exceeds the stream's own bitrate.
     static int clientLimitKbps(StreamLayers.Network network, int mobileLimitKbps) {
         return network == StreamLayers.Network.MOBILE && mobileLimitKbps > 0 ? mobileLimitKbps : 0;
     }
 
     void stopAutomatic() {
+        if (automatic != null) automatic.close();
         automatic = null;
         automaticSerial = 0;
     }
 
     boolean automaticOn() {
         return automatic != null;
+    }
+
+    boolean hasRoomBeforeQualityReduction() {
+        return automatic != null && automatic.hasRoomBeforeQualityReduction();
+    }
+
+    void setThermalLevel(int level) {
+        if (automatic != null) automatic.setThermalLevel(level);
     }
 
     ClientHintBitrateController automatic() {

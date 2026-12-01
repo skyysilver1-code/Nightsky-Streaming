@@ -1,35 +1,34 @@
 //! Starting a stream: waking the PC, the command line's and autostream's steps, the questions before a
 //! start (replace, PIN, moved PC), and `launch_ready`, which resolves the settings and connects.
 
+mod types;
+mod wake;
+
 use super::*;
+pub(crate) use types::*;
+pub(crate) use wake::*;
+
+/// Whether a `--quit-on-exit` session is settled enough to inspect any final dialog message and close.
+pub(crate) fn cli_stream_settled(
+    streaming: bool,
+    connecting: bool,
+    pending_reconnect: bool,
+    pending_end: bool,
+) -> bool {
+    !streaming && !connecting && !pending_reconnect && !pending_end
+}
 
 impl App {
     /// Resends the wake packets while the PC stays away, and ends the wait when it answers or the
     /// time is up.
     pub(crate) fn wake_step(&mut self) {
-        let Some(waking) = self.waking.current() else { return };
-        let (id, run) = (waking.host, waking.run);
-        // A PC removed meanwhile has nothing left to wake.
-        let Some(host) = self.hosts.get(id) else {
-            self.waking.end();
-            return;
+        let mut ctx = WakeContext {
+            hosts: &mut self.hosts,
+            waking: &mut self.waking,
+            away: &mut self.away_wake,
+            launcher: &mut self.launcher,
         };
-        match waking.wait.next(host.reach == hosts::Reach::Online, Instant::now()) {
-            wol::Step::Send => self.hosts.wake(id, run),
-            wol::Step::Wait => {}
-            wol::Step::Online => self.waking.end(),
-            wol::Step::TimedOut => {
-                let name = host.display_name().to_owned();
-                self.waking.end();
-                self.launcher.notify(
-                    tr("The PC did not wake up"),
-                    trf(
-                        "{} did not answer within {} seconds. Check that Wake-on-LAN is on in its firmware and its network adapter settings.",
-                        &[&name, &wol::WakeWait::TIMEOUT.as_secs()],
-                    ),
-                );
-            }
-        }
+        wake_step_at(&mut ctx, Instant::now());
     }
 
     /// Drives the unattended measurement start (see `autostream`); does nothing otherwise.
@@ -84,13 +83,14 @@ impl App {
             eprintln!("nightjar: {}", controllers_line(&plan.settings, &plan.controllers_from, &pads, mask));
         }
         plan.gamepad_mask = mask;
+        plan.playstation_mask = self.pads.launch_playstation_mask(&plan.settings);
         plan.prepared_controllers = self.pads.launch_controllers(&plan.settings);
     }
 
     /// The PC refused `plan` until the user confirms closing the app it runs: ask.
     pub(crate) fn ask_replace(&mut self, plan: Box<LaunchPlan>) {
         eprintln!("nightjar: the PC asks to confirm closing its running app for app {}", plan.app.id);
-        let running = self.hosts.get(plan.host_id).map_or_else(|| tr("the running app").into(), ui::running_name);
+        let running = self.hosts.get(plan.host_id).map_or_else(|| tr("the running app").into(), |h| ui::running_name(&h.ui_view()));
         self.launcher.ask(Dialog::ConfirmReplace { app: plan.app.name.clone(), running });
         self.pending_replace = Some(plan);
     }
@@ -111,8 +111,14 @@ impl App {
         let Some(cli) = self.cli.as_mut() else { return };
         if cli.failed.is_some() { return; }
         let message = self.launcher.message_shown();
-        // The stream and any reconnect are over: --quit-on-exit closes Nightjar.
-        if self.streaming.is_none() && !self.attempts.is_connecting() && !pending_reconnect && cli.stream_ended(message.clone()) {
+        // The stream and any reconnect are over: --quit-on-exit closes Nightjar once any host reason arrives.
+        if cli_stream_settled(
+            self.streaming.is_some(),
+            self.attempts.is_connecting(),
+            pending_reconnect,
+            self.pending_end.is_some(),
+        ) && cli.stream_ended(message.clone())
+        {
             self.running = false;
             return;
         }
@@ -303,7 +309,13 @@ impl App {
                 match result {
                     ProbeResult::ColorAndBase { color, base } => {
                         if let Some((key, found)) = color { self.color_probed = Some((key, found)); }
-                        if let Some((key, found)) = base { self.base_probed = Some((key, found)); }
+                        if let Some((key, found)) = base {
+                            let sticky = base_probe_sticky(key, &found) || self.base_probe_retried == Some(key);
+                            if key.1 & !found.decodable == 0 {
+                                self.base_probe_retried = None;
+                            }
+                            self.base_probed = Some(CachedBaseProbe { key, result: found, sticky });
+                        }
                     }
                     ProbeResult::Packed(decoded) => {
                         // The draw and readback belong to the renderer's own thread: its targets do.
@@ -328,7 +340,16 @@ impl App {
         if self.attempts.is_connecting() {
             return;
         }
+        // The screen the stream starts on picks the profile kept for it, read now in case a
+        // move went unseen while another stream had the window.
+        self.launcher.profiles.screen = screen_of(self.window);
         let Some(host) = self.hosts.get(host_id) else {
+            self.start_failed(
+                (host_id, app_id, resume, kind),
+                None,
+                None,
+                tr("This PC is no longer in your list.").to_owned(),
+            );
             return;
         };
         // A microphone-only session names no app of the PC's list.
@@ -392,6 +413,12 @@ impl App {
         // The demo library has no identity: its launch goes as far as the checks.
         let identity = self.hosts.identity().cloned();
         if identity.is_none() && !cfg!(feature = "demo-library") {
+            self.start_failed(
+                (host_id, app_id, resume, kind),
+                Some(app.name.clone()),
+                None,
+                tr("This device’s pairing key is not ready yet. Try again in a moment.").to_owned(),
+            );
             return;
         }
         let Some(info) = self.hosts.get(host_id).and_then(|host| host.info.clone()) else {
@@ -399,14 +426,12 @@ impl App {
             return;
         };
         self.gpu_failure = None;
-        // Before the renderer may be made again for this stream and before its decoder.
-        stream::pyrowave_sdk::queue::use_async_compute(settings.pyrowave_async_compute);
         // Sharper colored text without the GPU renderer starts without it (`full_chroma::decide`), as
         // on a decoder without it; anything else that needs the renderer refuses the stream.
         self.kms_notes.clear();
+        self.switch_for_stream(&settings);
         #[cfg(unix)]
         let packed_without_gpu = {
-            self.switch_for_stream(&settings);
             // Straight to the display the GPU renderer could not be made: what needs it plays
             // without it and the start says so, instead of a refused stream.
             if kms::active() && self.gpu_failure.is_some() && sdl::renderer_name(self.renderer) != "gpu" {
@@ -527,9 +552,9 @@ impl App {
         let base_wanted = stream::base_probe_formats(&native);
         let base_key = probe_key(hardware, base_wanted, &native);
         let cached_color = self.color_probed.as_ref().filter(|(key, _)| *key == color_key).map(|(_, found)| found.clone());
-        let cached_base = self.base_probed.as_ref().filter(|(key, _)| *key == base_key).map(|(_, found)| found.clone());
+        let base_present = self.base_probed.as_ref().is_some_and(|entry| entry.key == base_key);
         let color_missing = color_asked && cached_color.is_none();
-        let base_missing = hardware != Hardware::None && cached_base.is_none();
+        let base_missing = hardware != Hardware::None && !base_present;
         if color_missing || base_missing {
             self.decoder_probe(
                 ProbeWork::ColorAndBase {
@@ -546,7 +571,8 @@ impl App {
         let color_decodable = if color_asked { cached_color.unwrap_or_default() } else { (0, String::new()) };
         let plain_decodable = match hardware {
             Hardware::None => stream::color_probe::Base::software(),
-            _ => cached_base.unwrap_or_else(stream::color_probe::Base::software),
+            _ => peek_base_probe(&self.base_probed, base_key)
+                .unwrap_or_else(stream::color_probe::Base::software),
         };
         // An update on either side since the PC refused full chroma: it is asked again. Written
         // before the packed check, whose answer the renewed record changes.
@@ -606,6 +632,9 @@ impl App {
         let (Some(identity), Some(host)) = (identity, self.hosts.get(host_id)) else {
             return;
         };
+        // All probe/guard early returns passed: consume any one-shot V4L2 base probe so the next
+        // launch re-probes at most once while this launch proceeds with `base_decodable`.
+        consume_non_sticky_base_probe(&mut self.base_probed, &mut self.base_probe_retried, base_key);
         let display = display_of(self.window);
         log_display(self.window, display);
         self.launcher.display = display;
@@ -640,6 +669,7 @@ impl App {
             pacing,
             vrr,
             gamepad_mask: self.pads.launch_mask(&settings),
+            playstation_mask: self.pads.launch_playstation_mask(&settings),
             prepared_controllers: self.pads.launch_controllers(&settings),
             controllers_from,
             network: self.launcher.network.clone(),
@@ -663,164 +693,6 @@ impl App {
     }
 }
 
-/// Input-only on a PC without its own mode: the smallest stream every host takes, as on Android.
-/// It leaves the PC's display mode and its speakers alone: no virtual display or VRR, and the
-/// PC keeps playing its sound.
-/// A session whose picture nobody sees (input only, microphone only): the plainest stream, and
-/// nothing that needs the GPU renderer (Linux would switch to it, or refuse with OpenGL set).
-pub(crate) fn input_only_settings(settings: &mut config::Settings) {
-    settings.hdr = false;
-    settings.experimental_packed_444 = false;
-    (settings.prefer_yuv444, settings.sdr_10bit) = (false, false);
-    (settings.upscaling, settings.frame_warp) = (config::Upscaling::Bilinear, false);
-    settings.codec = config::CodecPreference::H264;
-    settings.width = 1280;
-    settings.height = 720;
-    settings.fps = 60;
-}
-
-pub(crate) fn small_stream(settings: &mut config::Settings) {
-    use nightjar_policy::launch::{SMALL_BITRATE_KBPS, SMALL_FPS, SMALL_HEIGHT, SMALL_WIDTH};
-    (settings.width, settings.height, settings.fps, settings.bitrate_kbps) = (SMALL_WIDTH, SMALL_HEIGHT, SMALL_FPS, SMALL_BITRATE_KBPS);
-    settings.audio = config::AudioChannels::Stereo;
-    (settings.virtual_display, settings.vrr, settings.play_audio_on_host) = (false, false, true);
-    // Nothing is shown, so nothing is offered beyond plain 4:2:0 or said about it, or scaled.
-    (settings.prefer_yuv444, settings.sdr_10bit) = (false, false);
-    (settings.upscaling, settings.frame_warp) = (config::Upscaling::Bilinear, false);
-}
-
-/// What a decoder check's result holds for: the decoder, the formats it checked, and "Vulkan video
-/// first", which changes the backend order both checks decode through (`Hardware::order`).
-pub(crate) type ProbeKey = (Hardware, u32, bool);
-
-pub(crate) fn probe_key(hardware: Hardware, wanted: u32, settings: &config::Settings) -> ProbeKey {
-    (hardware, wanted, settings.vulkan_video_first)
-}
-
-/// Whether a start goes on waiting for the window's HDR report: while it can still come, until
-/// the deadline its first call sets in `wait`.
-pub(crate) fn hdr_wait_goes_on(wait: &mut Option<Instant>, now: Instant, may_come: bool) -> bool {
-    let deadline = *wait.get_or_insert(now + sdl::WINDOW_HDR_REPORT_WAIT);
-    may_come && now < deadline
-}
-
-/// `probe`'s answer for `hardware`, from `cache` when it was the last decoder checked.
-#[cfg(test)]
-pub(crate) fn probed_once<K: PartialEq, T: Clone>(cache: &mut Option<(K, T)>, hardware: K, probe: impl FnOnce() -> T) -> T {
-    match cache {
-        Some((probed, result)) if *probed == hardware => result.clone(),
-        _ => cache.insert((hardware, probe())).1.clone(),
-    }
-}
-
-/// A stream start the PIN lock holds until the PIN is entered.
-pub(crate) enum PinPending {
-    Launch { host: u64, app: i32, resume: bool, kind: LaunchKind, from: LaunchFrom },
-    QuitAndLaunch { host: u64, app: i32, named: Option<i32> },
-    /// Continue here's press, and with it the stream start it leads to.
-    ContinueHere { host: u64, app: i32 },
-}
-
-/// What asked for a launch. The log names it, so it shows what had the PC start or replace a game.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LaunchFrom {
-    /// A tile, Continue playing or Resume in the launcher.
-    Launcher,
-    /// The launcher's prompt to quit the running app and start this one.
-    Replace,
-    /// `--autostream`.
-    Autostream,
-    /// A `--host` command line.
-    CommandLine,
-}
-
-impl LaunchFrom {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            LaunchFrom::Launcher => "launcher",
-            LaunchFrom::Replace => "launcher, quit and start",
-            LaunchFrom::Autostream => "autostream",
-            LaunchFrom::CommandLine => "command line",
-        }
-    }
-}
-
-/// The packed picture is twice the stream's height: past the decoder's largest, that mode goes,
-/// and the start says why when none is left (`linux_diagnosis::packed_offer`).
-#[cfg(target_os = "linux")]
-pub(crate) fn packed_modes_that_fit(hardware: Hardware, modes: u8, (width, height): (u32, u32)) -> (u8, Option<String>) {
-    linux_diagnosis::packed_offer(hardware, modes, width, height)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn packed_modes_that_fit(_hardware: Hardware, modes: u8, _size: (u32, u32)) -> (u8, Option<String>) {
-    (modes, None)
-}
-
-/// What a launch starts besides an ordinary stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LaunchKind {
-    Stream,
-    /// Input-only through a small ordinary stream, on a PC without its own mode.
-    SmallInputOnly,
-    /// Only this device's microphone, on a PC that lists `Feature::MicOnly`.
-    MicOnly,
-    /// A resume of the game the PC runs, also another device's (`LaunchPlan::join`).
-    JoinRunning,
-}
-
-impl LaunchKind {
-    /// The kind of a start a plan made: a join, input only through a small stream, microphone
-    /// only, else an ordinary stream.
-    pub(crate) fn of_plan(join: bool, small_stream_input_only: bool, mic_only: bool) -> Self {
-        if mic_only { LaunchKind::MicOnly } else if small_stream_input_only { LaunchKind::SmallInputOnly } else if join { LaunchKind::JoinRunning } else { LaunchKind::Stream }
-    }
-
-    pub(crate) fn log_suffix(self) -> &'static str {
-        match self {
-            LaunchKind::Stream => "",
-            LaunchKind::SmallInputOnly => ", input only through a small stream",
-            LaunchKind::MicOnly => ", microphone only",
-            LaunchKind::JoinRunning => ", joining the running game",
-        }
-    }
-
-    /// Stream here too: a game selected by its tile launches beside the running one as it always
-    /// did; a resume would stop here, since the PC reports the game to its owner only.
-    pub(crate) fn stream_here_too(resume: bool) -> Self {
-        if resume { LaunchKind::JoinRunning } else { LaunchKind::Stream }
-    }
-}
-
-/// What a start does once the PC answered who plays.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SelectStep {
-    /// Another device plays this game: "X is playing on Y", with this title and device.
-    Ask(String, String),
-    Join,
-    Start,
-}
-
-pub(crate) fn select_step(resume: bool, too: bool, playing: Option<(String, String)>, press_failed: bool) -> SelectStep {
-    if resume && nightjar_policy::continue_here::joins_after_read(too, playing.is_some(), press_failed) {
-        return SelectStep::Join;
-    }
-    match playing {
-        Some((name, device)) => SelectStep::Ask(name, device),
-        None => SelectStep::Start,
-    }
-}
-
-/// A microphone-only session's settings: the microphone on, no controllers, and the PC keeps
-/// its own sound.
-pub(crate) fn mic_only_settings(settings: &mut config::Settings) {
-    settings.microphone = true;
-    settings.controllers = false;
-    settings.play_audio_on_host = true;
-    settings.clipboard_sync = false;
-    settings.usb_forwarding = false;
-}
-
 /// The microphone-only screen's title. An unavailable microphone says so rather than "muted";
 /// `busy`: the PC plays another device's microphone for now.
 pub(crate) fn mic_only_title(muted: bool, unavailable: bool, busy: bool) -> &'static str {
@@ -834,9 +706,6 @@ pub(crate) fn mic_only_title(muted: bool, unavailable: bool, busy: bool) -> &'st
         strings::en("Microphone on")
     }
 }
-
-/// The app id a microphone-only launch sends: it names no app, and the PC starts none.
-pub(crate) const MIC_ONLY_APP_ID: i32 = 0;
 
 /// The app a microphone-only session stands for in the stream's title and logs.
 pub(crate) fn mic_only_app() -> nightjar_core::http::App {
@@ -852,176 +721,12 @@ pub(crate) fn mic_only_app() -> nightjar_core::http::App {
     }
 }
 
-pub(crate) fn launch_line(from: LaunchFrom, app_id: i32, resume: bool, busy: bool) -> String {
-    format!(
-        "launch from {}: app {app_id}{}{}",
-        from.as_str(),
-        if resume { ", resume" } else { "" },
-        if busy { ", ignored: another stream is starting" } else { "" }
-    )
-}
-
-/// The saved switches of "Controllers" ([`nightjar_policy::controllers`]).
-const CONTROLLERS_KEYS: &[&str] = &["controllers", "multi_controller"];
-
-/// Where a stream's "Controllers" choice was made: any settings layer can hold it, and the topmost
-/// one wins, so the log and the start's notice name it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ControllersFrom {
-    /// The main settings.
-    #[default]
-    Settings,
-    /// The profile this network uses, by name.
-    Profile(String),
-    /// This PC's own settings.
-    Pc,
-    /// This game's own settings.
-    Game,
-    /// moonlight-qt's `--multi-controller` option, for this run's streams from its PC.
-    CommandLine,
-    /// The kind of stream: a microphone-only session or a second screen sends no controller.
-    StreamKind,
-}
-
-impl ControllersFrom {
-    /// The topmost layer holding the choice: for Off, the one that turned controllers off; else
-    /// the one that holds either switch. The main settings when no layer above holds it.
-    pub(crate) fn of_layers(off: bool, profile: Option<&config::Profile>, pc: Option<&config::Overrides>, game: Option<&config::Overrides>, command_line: bool) -> Self {
-        let keys = if off { &CONTROLLERS_KEYS[..1] } else { CONTROLLERS_KEYS };
-        let holds = |layer: Option<&config::Overrides>| layer.is_some_and(|own| own.has(keys));
-        // The command line sets only the player switch, never Off.
-        if command_line && !off {
-            Self::CommandLine
-        } else if holds(game) {
-            Self::Game
-        } else if holds(pc) {
-            Self::Pc
-        } else if let Some(profile) = profile.filter(|p| p.settings.has(keys)) {
-            Self::Profile(profile.name.clone())
-        } else {
-            Self::Settings
-        }
-    }
-
-    fn log_name(&self) -> String {
-        match self {
-            Self::Settings => "main settings".to_owned(),
-            Self::Profile(name) => format!("profile \"{name}\""),
-            Self::Pc => "this PC's settings".to_owned(),
-            Self::Game => "this game's settings".to_owned(),
-            Self::CommandLine => "command line".to_owned(),
-            Self::StreamKind => "stream kind".to_owned(),
-        }
-    }
-
-    /// What the stream's start says when Controllers Off made here leaves a controller on this
-    /// device; None where the stream's kind turned controllers off, not the player.
-    fn off_notice(&self) -> Option<String> {
-        Some(match self {
-            Self::Settings | Self::CommandLine => tr("Controllers is Off in Settings, so no controller reaches the PC.").to_owned(),
-            Self::Profile(name) => trf("Controllers is Off in the profile {}, so no controller reaches the PC.", &[name]),
-            Self::Pc => tr("Controllers is set to Off for this PC, so no controller reaches it.").to_owned(),
-            Self::Game => tr("Controllers is set to Off for this game, so no controller reaches the PC.").to_owned(),
-            Self::StreamKind => return None,
-        })
-    }
-}
-
-/// The launch's `controllers:` log line: the choice, where it was made, the controllers connected
-/// now and the gamepad mask the launch tells the PC.
-pub(crate) fn controllers_line(settings: &config::Settings, from: &ControllersFrom, connected: &[&str], mask: u32) -> String {
-    let choice = nightjar_policy::controllers::Controllers::from_saved(settings.controllers, settings.multi_controller);
-    let names = if connected.is_empty() { String::new() } else { format!(" ({})", connected.join(", ")) };
-    format!("controllers: {} from {}, {} connected{names}, gamepad mask {mask:#x}", choice.key(), from.log_name(), connected.len())
-}
-
-/// The notice that Controllers is Off, said once a stream: at its start when a controller is
-/// connected, else for the first controller connected during it.
-#[derive(Debug, Default)]
-pub(crate) struct ControllersOffNotice {
-    said: bool,
-}
-
-impl ControllersOffNotice {
-    pub(crate) fn take(&mut self, settings: &config::Settings, from: &ControllersFrom, connected: usize) -> Option<String> {
-        if self.said {
-            return None;
-        }
-        let text = controllers_notice(settings, from, connected)?;
-        self.said = true;
-        Some(text)
-    }
-}
-
-/// The notice that the `connected` controllers stay on this device, as the "Controllers" choice
-/// made in `from` is Off.
-pub(crate) fn controllers_notice(settings: &config::Settings, from: &ControllersFrom, connected: usize) -> Option<String> {
-    let choice = nightjar_policy::controllers::Controllers::from_saved(settings.controllers, settings.multi_controller);
-    choice.leaves_connected_here(connected).then(|| from.off_notice()).flatten()
-}
-
-/// What a launch can do with a PC's app list as it is now.
-pub(crate) enum LaunchApp {
-    Ready(nightjar_core::http::App),
-    /// The list is being read; the launch waits for it.
-    Wait,
-    /// No list was read yet.
-    Gone,
-    /// The list could not be read; the reason is shown.
-    Failed(String),
-    /// The list has no such app.
-    Missing,
-}
-
-pub(crate) fn launch_app(apps: &Apps, app_id: i32) -> LaunchApp {
-    match apps {
-        Apps::Loading => LaunchApp::Wait,
-        Apps::Loaded(apps) => apps.iter().find(|app| app.id == app_id).cloned().map_or(LaunchApp::Missing, LaunchApp::Ready),
-        Apps::NotLoaded => LaunchApp::Gone,
-        Apps::Failed(why) => LaunchApp::Failed(why.clone()),
-    }
-}
-
-/// What a launch starts on this PC. A resume names the running session and needs no entry of the
-/// list: the stream start asks for the id and UUID the PC reports, and checks them against a fresh
-/// read. A tile that happens to carry the running id is never its action.
-pub(crate) fn launch_target(host: &hosts::Host, app_id: i32, resume: bool) -> LaunchApp {
-    let listed = launch_app(&host.apps, app_id);
-    if !resume {
-        return listed;
-    }
-    let running = host.running_app() == Some(app_id);
-    match listed {
-        LaunchApp::Wait => LaunchApp::Wait,
-        LaunchApp::Ready(app) if !app.is_control_action() => LaunchApp::Ready(app),
-        _ if running => LaunchApp::Ready(running_app_unlisted(host, app_id)),
-        LaunchApp::Ready(_) => LaunchApp::Missing,
-        other => other,
-    }
-}
-
-/// The session the PC runs, for a resume its list has no entry for.
-fn running_app_unlisted(host: &hosts::Host, app_id: i32) -> nightjar_core::http::App {
-    nightjar_core::http::App {
-        name: ui::at_sentence_start(&ui::running_name(host)),
-        id: app_id,
-        hdr_supported: false,
-        uuid: host.info.as_ref().and_then(|info| info.current_game_uuid.clone()).unwrap_or_default(),
-        host_index: None,
-        art_version: String::new(),
-        control: nightjar_core::http::AppControl::None,
-        monitor_resume: false,
-    }
-}
+pub(crate) use crate::app_types::{controllers_line, ControllersFrom};
+#[cfg(test)]
+pub(crate) use crate::app_types::{controllers_notice, ControllersOffNotice};
 
 /// Why no read of the list a launch waits for could start: the PC was removed, or this device's
 /// key is still being made.
 pub(crate) fn unreadable_list(hosts: &Hosts, host: u64) -> &'static str {
     if hosts.get(host).is_none() { tr("This PC is no longer in your list.") } else { tr("This device’s pairing key is not ready yet. Try again in a moment.") }
-}
-
-/// Starts reading the list a launch waits for; false when no read could start.
-pub(crate) fn read_list_for_launch(hosts: &mut Hosts, host: u64) -> bool {
-    hosts.load_apps(host);
-    matches!(hosts.get(host).map(|h| &h.apps), Some(Apps::Loading))
 }

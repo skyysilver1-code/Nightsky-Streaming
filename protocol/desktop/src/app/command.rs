@@ -36,6 +36,7 @@ impl App {
                     self.power_request = Some((offer, power::request(offer, self.waker.clone())));
                 }
             }
+            Command::ResolveHubConflict { host, choice } => self.hosts.resolve_hub_conflict(host, choice),
             Command::Launch { host, app, resume } => self.read_then_start(host, app, resume, false),
             Command::LaunchUnasked { host, app, resume } => self.launch(host, app, resume, LaunchKind::Stream, LaunchFrom::Launcher),
             Command::StreamTooAfterFailedMove { host, app } => self.read_then_start(host, app, true, true),
@@ -60,7 +61,17 @@ impl App {
                         eprintln!("nightjar: could not save hidden games: {e}");
                     }
             }
-            Command::QuitApp(host) => self.hosts.quit_app(host),
+            Command::QuitApp { host, named } => {
+                let now = self.hosts.get(host).and_then(|h| h.running_app());
+                match console::recheck_running(named, now) {
+                    console::Running::Changed => self.launcher.message(
+                        tr("The running app changed"),
+                        tr("The PC runs another app now. Check the screen and try again."),
+                    ),
+                    console::Running::Gone => {}
+                    console::Running::Same => self.hosts.quit_app(host),
+                }
+            }
             Command::SetQuitOnLeave { host, uuid, id, enabled } => {
                 if let Some(h) = self.hosts.get_mut(host) {
                     h.record.set_quit_on_leave(&uuid, id, enabled);
@@ -124,15 +135,56 @@ impl App {
             Command::DenyPairing { host, request, name } => self.hosts.deny_pairing(host, request, name),
             Command::Wake(host) => {
                 if self.waking.start(host, Instant::now()) {
-                    self.wake_step();
+                    let run = self.waking.current().map_or(0, |w| w.run);
+                    match self.hosts.start_wake(host, run) {
+                        hosts::WakeStart::Lan => {
+                            self.away_wake.clear();
+                            self.wake_step();
+                        }
+                        hosts::WakeStart::Relay { initial_status } => {
+                            self.away_wake.begin(initial_status);
+                        }
+                        hosts::WakeStart::NoRelay { name } => {
+                            self.waking.end();
+                            self.away_wake.clear();
+                            self.launcher.notify(
+                                tr("Could not wake the PC"),
+                                hosts::wake_relay::no_relay_message(&name),
+                            );
+                        }
+                        hosts::WakeStart::Missing => {
+                            self.waking.end();
+                            self.away_wake.clear();
+                        }
+                    }
                 }
             }
-            Command::CancelWake => self.waking.end(),
+            Command::CancelWake => {
+                self.hosts.cancel_wake();
+                self.waking.end();
+                self.away_wake.clear();
+            }
             Command::SleepOffer { host, ask } => self.hosts.sleep_offer(host, ask),
-            Command::Sleep { host, ask, token, at } => self.hosts.sleep(host, ask, token, at),
+            Command::Sleep { host, ask, token, at } => {
+                let at = self
+                    .pending_power_handed
+                    .remove(&ask)
+                    .unwrap_or_else(|| hosts::Handed::from_instant(at.0));
+                self.hosts.sleep(host, ask, token, at);
+            }
             Command::PcPowerOffer { host, ask, action } => self.hosts.pc_power_offer(host, ask, action),
-            Command::PcPower { host, ask, action, token, at } => self.hosts.pc_power(host, ask, action, token, at),
+            Command::PcPower { host, ask, action, token, at } => {
+                let at = self
+                    .pending_power_handed
+                    .remove(&ask)
+                    .unwrap_or_else(|| hosts::Handed::from_instant(at.0));
+                self.hosts.pc_power(host, ask, action, token, at);
+            }
             Command::InstallUpdate { host } => self.hosts.install_update(host),
+            Command::GiveUsbDevicesBack => {
+                #[cfg(windows)]
+                nightjar_desktop_media::usb_windows::give_back_in_background();
+            }
             Command::Rename { host, alias } => {
                 if rename_host(&mut self.hosts, &self.store, host, &alias).is_err() {
                     self.save_failed();
@@ -151,7 +203,7 @@ impl App {
             }
             Command::HostSettings(id) => {
                 if let Some(host) = self.hosts.get(id) {
-                    self.launcher.open_host_settings(id, host);
+                    self.launcher.open_host_settings(id, &host.ui_view());
                 }
             }
             Command::SaveHostSettings(id) => {
@@ -162,7 +214,7 @@ impl App {
             }
             Command::AppSettings { host: id, app } => {
                 if let Some(host) = self.hosts.get(id) {
-                    self.launcher.open_app_settings(id, host, app);
+                    self.launcher.open_app_settings(id, &host.ui_view(), app);
                 }
             }
             Command::SaveAppSettings(id) => {
@@ -240,10 +292,7 @@ impl App {
                 if !self.launcher.controller_key.is_empty() {
                     let key = &self.launcher.controller_key;
                     let mapping = &self.launcher.controller_mapping;
-                    for pad in &mut self.pads.pads {
-                        if &pad.key == key { pad.mapping = mapping.clone(); }
-                    }
-                    self.pads.mappings.insert(key.clone(), mapping.clone());
+                    self.pads.apply_pad_mapping(key, mapping);
                     if let Err(e) = self.store.save_controller_mappings(&self.pads.mappings) {
                         self.launcher.message(tr("Could not save controller mapping"), e.to_string());
                     }
@@ -278,11 +327,25 @@ impl App {
                     self.launcher.message(tr("Could not open the logs folder"), e);
                 }
             }
-            // Android's ProblemReport: the redacted logs as one file, shown in the logs folder.
+            // Android's ProblemReport: the redacted logs as one file, shown in the logs folder, with
+            // the renderer and decoder; crash dumps are named, never included.
             Command::ReportProblem => {
+                let decoder = match self.hardware(&self.launcher.settings) {
+                    Hardware::None => "software",
+                    Hardware::D3d11(_) => "Direct3D 11",
+                    Hardware::Auto(..) => "automatic",
+                    Hardware::Vaapi => "VA-API",
+                    #[cfg(target_os = "macos")]
+                    Hardware::VideoToolbox => "VideoToolbox",
+                    Hardware::Vulkan(_) => "Vulkan video",
+                    Hardware::Cuda => "NVDEC",
+                    Hardware::V4l2m2m => "V4L2",
+                };
                 let header = format!("Nightjar {VERSION} / {} {}
-Redacted logs, oldest line first; addresses, PC names, PINs and credentials are removed.",
-                    std::env::consts::OS, std::env::consts::ARCH);
+Renderer {}, decoder {decoder} (setting {:?})
+Redacted logs, oldest line first; addresses, PC names, user folders, PINs and credentials are removed.",
+                    std::env::consts::OS, std::env::consts::ARCH, sdl::renderer_name(self.renderer),
+                    self.launcher.settings.decoder);
                 match logfile::logs_dir().and_then(|dir| logfile::write_report(&dir, &header)) {
                     Ok(_) => {
                         self.launcher.toast(tr("Problem report saved."));
@@ -296,10 +359,14 @@ Redacted logs, oldest line first; addresses, PC names, PINs and credentials are 
             // The latency benchmark page (`latency_bench`).
             Command::StartLatencyBenchmark => {
                 let hardware = self.hardware(&self.launcher.settings);
-                self.launcher.latency_bench.device = Some(self.latency_device());
-                self.launcher.latency_bench.start(hardware, self.waker.clone());
+                self.latency_bench.device = Some(self.latency_device());
+                self.latency_bench.start(hardware, self.waker.clone());
+                self.launcher.latency_bench = self.latency_bench.state();
             }
-            Command::StopLatencyBenchmark => self.launcher.latency_bench.stop(),
+            Command::StopLatencyBenchmark => {
+                self.latency_bench.stop();
+                self.launcher.latency_bench = self.latency_bench.state();
+            }
             // Android's Export latency CSV: the last stream's file, saved where the dialog says.
             Command::ExportLatencyCsv => {
                 if !self.store.dir().join("statistics").join(stream::LATENCY_CSV).is_file() {
@@ -313,6 +380,22 @@ Redacted logs, oldest line first; addresses, PC names, PINs and credentials are 
                     self.launcher.message(tr("No browser could open the page. Its address is below, to open on another device."), format!("{}\n\n{e}", ui::ABOUT_SOURCE));
                 }
             }
+            // A Mac's Own Space is SDL's to decide at start (`sdl::fullscreen_spaces`).
+            Command::RestartNightjar => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.pads.configure(&self.launcher.settings);
+                    if let Err(e) = self.store.save_settings(&self.launcher.settings) {
+                        eprintln!("nightjar: saving settings failed: {e}");
+                        self.save_failed();
+                    } else {
+                        match crate::startup::relaunch_when_closed() {
+                            Ok(()) => self.running = false,
+                            Err(e) => self.launcher.message(tr("Nightjar could not restart itself. Quit Nightjar and open it again."), e),
+                        }
+                    }
+                }
+            }
             // Android's UpdateFlow.checkNow: a toast says it asks; the answer is a toast or the notice.
             Command::CheckUpdatesNow => {
                 if self.updates.check_now() {
@@ -321,12 +404,12 @@ Redacted logs, oldest line first; addresses, PC names, PINs and credentials are 
             }
             Command::RemoteCheck(id) => {
                 if let Some(host) = self.hosts.get(id) {
-                    host_page::start_check(&mut self.launcher.remote, self.hosts.identity(), host, self.waker.clone());
+                    page_hosts::start_check(&mut self.launcher.remote, self.hosts.identity(), host, self.waker.clone());
                 }
             }
             Command::SharedFolders(id) => {
                 if let Some(host) = self.hosts.get(id) {
-                    folders_page::start(&mut self.launcher.folders, self.hosts.identity(), host, self.waker.clone());
+                    page_hosts::start_folders(&mut self.launcher.folders, self.hosts.identity(), host, self.waker.clone());
                 }
             }
             Command::FolderDownload { host, name, size } => {
@@ -339,12 +422,12 @@ Redacted logs, oldest line first; addresses, PC names, PINs and credentials are 
             }
             Command::Coop(id) => {
                 if let Some(host) = self.hosts.get(id) {
-                    coop_page::start(&mut self.launcher.coop, self.hosts.identity(), host, self.waker.clone());
+                    page_hosts::start_coop(&mut self.launcher.coop, self.hosts.identity(), host, self.waker.clone());
                 }
             }
             Command::Neural { host, game, app } => {
                 if let Some(host) = self.hosts.get(host) {
-                    neural_page::start(
+                    page_hosts::start_neural(
                         &mut self.launcher.neural,
                         self.hosts.identity(),
                         host,
@@ -356,7 +439,7 @@ Redacted logs, oldest line first; addresses, PC names, PINs and credentials are 
             }
             Command::OpenFiles(id) => {
                 if let Some(host) = self.hosts.get(id) {
-                    ui::files::open(&mut self.launcher, self.hosts.identity(), host, self.waker.clone());
+                    page_hosts::open_files(&mut self.launcher, self.hosts.identity(), host, self.waker.clone());
                 }
             }
             Command::ChooseFiles => {
@@ -436,11 +519,26 @@ Redacted logs, oldest line first; addresses, PC names, PINs and credentials are 
                     eprintln!("nightjar: saving settings failed: {e}");
                     self.save_failed();
                 }
-                // A changed Window setting is the launcher's window too, once nothing streams: a
-                // stream's own mode applies when it ends (app/session.rs).
-                if self.streaming.is_none() && self.launcher.settings.window_mode != self.launcher_window_mode {
+                // A changed Window or Windowed launcher setting updates the launcher window once
+                // nothing streams; a stream's own mode applies when it ends (app/session.rs).
+                let wanted_launcher = effective_launcher_window_mode(
+                    self.launcher.settings.window_mode,
+                    self.launcher.settings.windowed_launcher,
+                );
+                if self.streaming.is_none() && wanted_launcher != self.launcher_window_mode {
                     self.apply_launcher_window_mode();
                 }
+                self.sync_wake_relay();
+            }
+            Command::WakeRelayReenroll => self.wake_relay_worker.reenroll(),
+            Command::WakeRelayLeave => {
+                self.launcher.settings.wake_relay = false;
+                self.launcher.edit_settings.wake_relay = false;
+                if let Err(e) = self.store.save_settings(&self.launcher.settings) {
+                    eprintln!("nightjar: saving settings failed: {e}");
+                }
+                self.wake_relay_worker.request_leave(self.hosts.identity().cloned());
+                self.launcher.wake_relay = self.wake_relay_worker.status();
             }
             Command::RetryLaunch => {
                 if let Some((host, app, resume, kind)) = self.failed_launch.take() {
@@ -458,6 +556,9 @@ Redacted logs, oldest line first; addresses, PC names, PINs and credentials are 
                 if let Some(cli) = self.cli.as_mut() { cli.cancel(); }
                 self.network_launch = None;
                 self.hdr_wait = None;
+                if self.base_probed.as_ref().is_some_and(|entry| !entry.sticky) {
+                    self.base_probed = None;
+                }
                 if let Some(probe) = self.probe.take() {
                     eprintln!("nightjar: the start was cancelled while its decoder checks ran; they finish on their own");
                     self.ending_probes.push(probe);

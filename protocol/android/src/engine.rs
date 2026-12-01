@@ -6,12 +6,17 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use nightjar_core::control::clipboard_sync::{ClipboardItem, ClipboardSync, Local, Received};
 use nightjar_core::control::ClientMessage;
+use nightjar_core::control::clipboard_sync::{
+    ClipboardItem, ClipboardSync, PreparedLocal, Received,
+};
 use nightjar_core::rtsp::MicrophoneState;
 use nightjar_core::sdp::{self, StreamConfig};
-use nightjar_core::session::{HostInfo, Interrupt, NetworkChange, NetworkHint, Session, SessionConfig, VideoGauges};
-use rubylight_protocol::clipboard_sync::{Frame, CLIPBOARD_SYNC_MESSAGE_TYPE};
+use nightjar_core::session::{
+    AudioGauges, HostInfo, Interrupt, NetworkChange, NetworkHint, Session, SessionConfig,
+    VideoGauges,
+};
+use rubylight_protocol::clipboard_sync::{CLIPBOARD_SYNC_MESSAGE_TYPE, Frame};
 use rubylight_protocol::control::ClockSyncReply;
 use rubylight_protocol::present_clock::{Grid, GridSchedule, PresentClock, Schedule, Settings};
 
@@ -52,6 +57,7 @@ struct Engine {
     /// Each session has its own id, from 1: USB forwarding tells this stream from the last.
     session: Mutex<Option<(u64, Session)>>,
     sessions: AtomicU64,
+    active_session_id: AtomicU64,
     interrupt: Mutex<Interrupt>,
     phase_lock: Mutex<PhaseLockReports>,
     phase_lock_lead_us: AtomicI32,
@@ -62,6 +68,8 @@ struct Engine {
     /// receive thread under the receiver's lock, so it must not take `session` (another thread
     /// may hold it while it waits for that lock). Never held across another lock.
     video_gauges: Mutex<Option<VideoGauges>>,
+    /// Lock-free audio backlog gauge, mirrored with `video_gauges` so per-packet queries skip `session`.
+    audio_gauges: Mutex<Option<AudioGauges>>,
     /// The control message types the host announced, set by the handshake before the video
     /// renderer starts. The session is stored only after every stage ran, and the renderer's
     /// `start` already asks what the host supports (to run the clock sync for the timing CSV).
@@ -82,6 +90,7 @@ struct Engine {
 static ENGINE: LazyLock<Engine> = LazyLock::new(|| Engine {
     session: Mutex::new(None),
     sessions: AtomicU64::new(0),
+    active_session_id: AtomicU64::new(0),
     interrupt: Mutex::new(Interrupt::default()),
     phase_lock: Mutex::new(PhaseLockReports::default()),
     phase_lock_lead_us: AtomicI32::new(i32::MIN),
@@ -89,6 +98,7 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| Engine {
     microphone_state: AtomicI32::new(MIC_STATE_OFF),
     present_clock: Mutex::new(None),
     video_gauges: Mutex::new(None),
+    audio_gauges: Mutex::new(None),
     host_messages: Mutex::new(Vec::new()),
     phase_lock_supported: AtomicBool::new(false),
     host_packed444_modes: AtomicI32::new(-1),
@@ -187,7 +197,7 @@ pub fn stream_config(
 }
 
 /// `LiStartConnection`: blocks until the stream runs (0) or a stage failed (its code).
-pub fn start(bridge: &'static Bridge, params: StartParams) -> i32 {
+pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
     // A stream still stored here was never stopped; stop it first like a new C start would
     // find a stopped core.
     stop();
@@ -205,11 +215,21 @@ pub fn start(bridge: &'static Bridge, params: StartParams) -> i32 {
     *lock(&ENGINE.clipboard) = None;
     // Before the session starts: the renderers ask for it as the video starts.
     crate::frame_warp::begin(params.config.frame_warp.clone());
+    let rate_x100 = params.config.stream.client_refresh_rate_x100;
+    let lead_us = if rate_x100 > 0 {
+        (50_000_000u64 / rate_x100 as u64).min(8_000)
+    } else if params.config.stream.fps > 0 {
+        (500_000u64 / params.config.stream.fps as u64).min(8_000)
+    } else {
+        0
+    };
+    crate::frame_warp::set_scanout_lead_us(lead_us);
 
     let microphone_requested = params.config.stream.microphone;
     let controller_identity = params.controller_identity;
     let audio_passthrough = params.config.stream.audio_passthrough;
-    let events = Arc::new(Events::new(bridge));
+    let id = ENGINE.sessions.fetch_add(1, Ordering::SeqCst) + 1;
+    let events = Arc::new(Events::new(Arc::clone(&bridge), id));
     platform::info(&format!(
         "Starting a stream with the Rust engine: {}x{}@{} formats=0x{:x} input_only={}",
         params.config.stream.width,
@@ -222,11 +242,11 @@ pub fn start(bridge: &'static Bridge, params: StartParams) -> i32 {
         &params.host,
         params.config,
         Box::new(Video::new(
-            bridge,
+            Arc::clone(&bridge),
             params.early_records,
             params.codec_direct,
         )),
-        Box::new(Audio::new(bridge, audio_passthrough)),
+        Box::new(Audio::new(Arc::clone(&bridge), audio_passthrough)),
         events.clone(),
         &interrupt,
     ) {
@@ -249,6 +269,7 @@ pub fn start(bridge: &'static Bridge, params: StartParams) -> i32 {
     };
 
     let outcome = session.outcome();
+    let query_quick_suspend = should_query_quick_suspend(&outcome.host_control_messages);
     platform::info(&format!(
         "Stream negotiated: format=0x{:x} {}x{} packet={} encryption=0x{:x} control messages {:x?}",
         outcome.negotiated_video_format,
@@ -288,20 +309,38 @@ pub fn start(bridge: &'static Bridge, params: StartParams) -> i32 {
         .store(microphone_state, Ordering::SeqCst);
     // Before the session is published: no controller arrives before the queue knows.
     session.input(|q| q.set_controller_identity(controller_identity));
-    let id = ENGINE.sessions.fetch_add(1, Ordering::SeqCst) + 1;
     *lock(&ENGINE.video_gauges) = session.video_gauges();
+    *lock(&ENGINE.audio_gauges) = Some(session.audio_gauges());
+    ENGINE.active_session_id.store(id, Ordering::SeqCst);
     *lock(&ENGINE.session) = Some((id, session));
     crate::frame_warp::after_start();
     if events.started.load(Ordering::SeqCst) {
         bridge.post(bridge.m.connection_started, &[]);
     }
+    if query_quick_suspend && !send(extras::quick_suspend_query()) {
+        platform::warn("Quick Suspend: initial state query could not be sent");
+    }
+    events.publish_and_flush_termination();
     0
+}
+
+/// Whether the host announced Quick Suspend (`0x554B`), so Android should send an initial
+/// `Op::QueryState` to learn the state and subscribe to pushed changes.
+fn should_query_quick_suspend(messages: &[u16]) -> bool {
+    messages.contains(&rubylight_protocol::quick_suspend::QUICK_SUSPEND_MESSAGE_TYPE)
+}
+
+/// Whether `session_id` is still the active stream stored in `ENGINE.session`.
+pub(crate) fn is_current_session(session_id: u64) -> bool {
+    session_id != 0 && ENGINE.active_session_id.load(Ordering::SeqCst) == session_id
 }
 
 /// `LiStopConnection`.
 pub fn stop() {
+    ENGINE.active_session_id.store(0, Ordering::SeqCst);
     let session = lock(&ENGINE.session).take();
     *lock(&ENGINE.video_gauges) = None;
+    *lock(&ENGINE.audio_gauges) = None;
     *lock(&ENGINE.clipboard) = None;
     set_host_messages(&[]);
     crate::frame_warp::end();
@@ -466,7 +505,14 @@ pub fn send_microphone(pcm: &[i16]) -> i32 {
 /// ([`Settings::adaptive`]); on a fixed vsync grid the percentile rule stays as it is.
 pub fn present_clock_start(min_interval_us: i32, adaptive: bool) {
     let min_interval_us = i64::from(min_interval_us.max(0));
-    let settings = if adaptive { Settings::adaptive(min_interval_us) } else { Settings { min_interval_us, ..Settings::default() } };
+    let settings = if adaptive {
+        Settings::adaptive(min_interval_us)
+    } else {
+        Settings {
+            min_interval_us,
+            ..Settings::default()
+        }
+    };
     *lock(&ENGINE.present_clock) = Some(PresentClock::new(settings));
 }
 
@@ -483,8 +529,15 @@ pub fn present_clock_reset() {
 /// Frames still waiting in the decode queue. One that stays non-empty means the frame being
 /// scheduled is late by the decoder's backlog, so it is shown at once and its lateness is not
 /// learnt (`PresentClock::schedule_queued`, nightjar#80).
-fn decode_queue_len() -> usize {
+pub fn decode_queue_len() -> usize {
     video_gauges(0, |g| g.decode_queue_len())
+}
+
+/// Milliseconds of audio queued for the renderer, read without taking `ENGINE.session`.
+pub fn pending_audio_ms() -> u32 {
+    lock(&ENGINE.audio_gauges)
+        .as_ref()
+        .map_or(0, |g| g.pending_audio_ms())
 }
 
 /// Frames dropped over a full decode queue since the stream started (`VideoStats::decoder_drops`);
@@ -499,13 +552,17 @@ fn video_gauges<R>(default: R, f: impl FnOnce(&VideoGauges) -> R) -> R {
 
 pub fn present_clock_schedule(rtp: u32, ready_us: u64) -> Option<Schedule> {
     let queued = decode_queue_len();
-    lock(&ENGINE.present_clock).as_mut().map(|clock| clock.schedule_queued(rtp, ready_us, queued))
+    lock(&ENGINE.present_clock)
+        .as_mut()
+        .map(|clock| clock.schedule_queued(rtp, ready_us, queued))
 }
 
 /// As [`present_clock_schedule`], onto a vsync grid.
 pub fn present_clock_schedule_on_grid(rtp: u32, ready_us: u64, grid: Grid) -> Option<GridSchedule> {
     let queued = decode_queue_len();
-    lock(&ENGINE.present_clock).as_mut().map(|clock| clock.schedule_on_grid_queued(rtp, ready_us, grid, queued))
+    lock(&ENGINE.present_clock)
+        .as_mut()
+        .map(|clock| clock.schedule_on_grid_queued(rtp, ready_us, grid, queued))
 }
 
 /// Notes a frame for the content rate.
@@ -519,7 +576,7 @@ pub fn present_clock_observe(rtp: u32) {
 pub fn present_clock_content_rate() -> u32 {
     lock(&ENGINE.present_clock)
         .as_ref()
-        .and_then(|clock| clock.content_rate_mhz())
+        .and_then(|c| c.content_rate_mhz())
         .unwrap_or(0)
 }
 
@@ -579,17 +636,18 @@ pub fn clipboard_sync_local(text: String) -> i32 {
     let Some(sync) = clipboard.as_mut() else {
         return CLIPBOARD_COPY_FAILED;
     };
-    match sync.local(ClipboardItem::Text(text), Instant::now()) {
-        Local::Send(message) => {
-            if send(message) {
+    match sync.prepare_local(ClipboardItem::Text(text), Instant::now()) {
+        PreparedLocal::Send(pending) => {
+            if send(pending.message().clone()) {
+                sync.confirm_local(&pending);
                 CLIPBOARD_COPY_SENT
             } else {
                 platform::warn("Clipboard sync: a copy could not be sent");
                 CLIPBOARD_COPY_FAILED
             }
         }
-        Local::Skip => CLIPBOARD_COPY_SKIPPED,
-        Local::TooLarge(bytes) => {
+        PreparedLocal::Skip => CLIPBOARD_COPY_SKIPPED,
+        PreparedLocal::TooLarge(bytes) => {
             platform::warn(&format!(
                 "Clipboard sync: a copy of {bytes} bytes is too large to send"
             ));
@@ -622,216 +680,4 @@ pub(crate) fn tests_serial() -> MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_interrupted_start_leaves_no_host_messages_behind() {
-        let _serial = lock(&ENGINE_TESTS);
-        const CLOCK_SYNC: u16 = 0x5537;
-        *lock(&ENGINE.interrupt) = Interrupt::default();
-        set_host_messages(&[]);
-        announce_host_messages(&[CLOCK_SYNC]);
-        assert!(host_supports(CLOCK_SYNC), "a live start records the announcement");
-        set_host_messages(&[]);
-
-        // `LiInterruptConnection` and `LiStopConnection` run while the handshake is still going;
-        // the announcement that arrives afterwards is dropped.
-        interrupt();
-        stop();
-        announce_host_messages(&[CLOCK_SYNC]);
-        assert!(!host_supports(CLOCK_SYNC), "an interrupted start must not record messages");
-
-        *lock(&ENGINE.interrupt) = Interrupt::default();
-    }
-
-    #[test]
-    fn clipboard_sync_runs_only_with_a_host_that_offered_it_and_ends_with_the_stream() {
-        let _serial = lock(&ENGINE_TESTS);
-        *lock(&ENGINE.interrupt) = Interrupt::default();
-        stop();
-        let from_host = || Frame {
-            kind: rubylight_protocol::clipboard_sync::KIND_TEXT,
-            token: 9,
-            payload: b"pc".to_vec(),
-        };
-        assert_eq!(
-            clipboard_sync_start(Some("here".into())),
-            CLIPBOARD_SYNC_NOT_OFFERED
-        );
-        assert_eq!(clipboard_sync_local("copied".into()), CLIPBOARD_COPY_FAILED);
-        assert!(clipboard_sync_received(from_host()).is_none());
-
-        // Offered, but no stream takes the hello: said, and the sync stays off.
-        set_host_messages(&[CLIPBOARD_SYNC_MESSAGE_TYPE]);
-        assert_eq!(clipboard_sync_start(None), CLIPBOARD_SYNC_FAILED);
-        assert!(clipboard_sync_received(from_host()).is_none());
-
-        // Running, the host's copy applies once; a stop ends it.
-        *lock(&ENGINE.clipboard) = Some(ClipboardSync::new(false));
-        assert!(matches!(
-            clipboard_sync_received(from_host()),
-            Some(Received::Apply(ClipboardItem::Text(ref text))) if text == "pc"
-        ));
-        assert_eq!(
-            clipboard_sync_local("pc".into()),
-            CLIPBOARD_COPY_SKIPPED,
-            "the host's copy does not go back"
-        );
-        assert_eq!(
-            clipboard_sync_local("x".repeat(70_000)),
-            CLIPBOARD_COPY_TOO_LARGE
-        );
-        stop();
-        assert!(clipboard_sync_received(from_host()).is_none());
-    }
-
-    #[test]
-    fn the_host_packed_modes_last_from_the_handshake_until_stop() {
-        let _serial = lock(&ENGINE_TESTS);
-        *lock(&ENGINE.interrupt) = Interrupt::default();
-        stop();
-        assert_eq!(host_packed444_modes(), -1, "unknown before a handshake");
-        announce_host_packed444_modes(0b0101);
-        assert_eq!(
-            host_packed444_modes(),
-            0b0101,
-            "known before the session is stored"
-        );
-        stop();
-        assert_eq!(
-            host_packed444_modes(),
-            -1,
-            "a stopped stream leaves none behind"
-        );
-
-        // A DESCRIBE answered after an interrupt is not kept for the next stream.
-        interrupt();
-        announce_host_packed444_modes(0b1111);
-        assert_eq!(host_packed444_modes(), -1);
-        *lock(&ENGINE.interrupt) = Interrupt::default();
-    }
-
-    #[test]
-    fn the_announced_hdr_format_lasts_from_the_handshake_until_stop() {
-        let _serial = lock(&ENGINE_TESTS);
-        *lock(&ENGINE.interrupt) = Interrupt::default();
-        stop();
-        assert_eq!(announced_hdr_format(), 0, "stock before a handshake");
-        announce_hdr_format(rubylight_protocol::hdr::DV_81);
-        assert_eq!(announced_hdr_format(), 4, "known before the decoder's setup");
-        stop();
-        assert_eq!(announced_hdr_format(), 0, "a stopped stream leaves none behind");
-
-        interrupt();
-        announce_hdr_format(rubylight_protocol::hdr::HLG);
-        assert_eq!(announced_hdr_format(), 0);
-        *lock(&ENGINE.interrupt) = Interrupt::default();
-    }
-
-    #[test]
-    fn a_network_change_without_a_stream_starts_no_roam() {
-        let _serial = lock(&ENGINE_TESTS);
-        stop();
-        // The network callback can fire after the stream ended; it must not panic or roam.
-        assert_eq!(network_changed(false), NetworkChange::CarriesOn);
-        assert_eq!(network_changed(true), NetworkChange::CarriesOn);
-    }
-
-    // Regression (nightjar#80): MediaCodec's submit asked for the decoder drops through the
-    // session, from the receive thread under the receiver's lock, and every Rust-engine
-    // MediaCodec stream hung on its first frame. What the decoder reads must not wait for the
-    // session.
-    #[test]
-    fn the_decoders_own_reads_do_not_wait_for_the_session() {
-        let _serial = lock(&ENGINE_TESTS);
-        let held = lock(&ENGINE.session);
-        let (done, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done.send((decoder_drops(), decode_queue_len()));
-        });
-        let read = finished.recv_timeout(std::time::Duration::from_secs(5));
-        drop(held);
-        assert_eq!(read, Ok((0, 0)), "the reads waited for the session lock");
-    }
-
-    #[test]
-    fn the_host_messages_are_known_before_a_session_is_stored() {
-        let _serial = lock(&ENGINE_TESTS);
-        // The video renderer starts inside Session::start, before the engine holds the session;
-        // its start asks whether the host announced clock sync to decide on the probes.
-        const CLOCK_SYNC: u16 = 0x5537;
-        set_host_messages(&[]);
-        assert!(!host_supports(CLOCK_SYNC));
-        assert!(!with_session(false, |_| true), "no session stored");
-        set_host_messages(&[0x5530, CLOCK_SYNC]);
-        assert!(host_supports(CLOCK_SYNC));
-        assert!(!host_supports(0x5531));
-        set_host_messages(&[]);
-        assert!(!host_supports(CLOCK_SYNC));
-    }
-
-    #[test]
-    fn the_phase_lock_report_follows_the_announced_messages_without_their_lock() {
-        let _serial = lock(&ENGINE_TESTS);
-        set_host_messages(&[]);
-        assert!(!report_frame_slack(1_000, 8_333_333), "not announced: refused");
-        set_host_messages(&[0x5530]);
-        assert!(ENGINE.phase_lock_supported.load(Ordering::SeqCst));
-        set_host_messages(&[0x5531]);
-        assert!(!ENGINE.phase_lock_supported.load(Ordering::SeqCst));
-        set_host_messages(&[]);
-    }
-
-    #[test]
-    fn present_clock_offset_waits_for_a_clock_sync_exchange() {
-        let _serial = lock(&ENGINE_TESTS);
-        assert_eq!(present_clock_offset(1_000), None, "no clock running");
-        present_clock_start(0, false);
-        assert_eq!(present_clock_offset(1_000), None, "no exchange yet");
-        // client = host + offset: sent at 1000, answered at 1100, the host at 5000 and 5010.
-        clock_sync(
-            &ClockSyncReply {
-                sequence: 1,
-                client_us: 1_000,
-                host_receive_us: 5_000,
-                host_send_us: 5_010,
-            },
-            1_100,
-        );
-        assert_eq!(present_clock_offset(1_050), Some((-3_955, 90)));
-        present_clock_stop();
-        assert_eq!(present_clock_offset(1_050), None);
-    }
-
-    #[test]
-    fn an_adaptive_display_bounds_the_wait_for_late_frames_and_a_grid_does_not() {
-        let _serial = lock(&ENGINE_TESTS);
-        present_clock_start(8_333, true);
-        let spread = |clock: &Option<PresentClock>| clock.as_ref().map(|c| (c.settings.max_spread_us, c.settings.min_interval_us));
-        assert_eq!(spread(&lock(&ENGINE.present_clock)), Some((Some(rubylight_protocol::present_clock::ADAPTIVE_SPREAD_US), 8_333)));
-        present_clock_start(8_333, false);
-        assert_eq!(spread(&lock(&ENGINE.present_clock)), Some((None, 8_333)));
-        present_clock_stop();
-    }
-
-    #[test]
-    fn the_engine_clock_schedules_on_a_grid_and_follows_the_content_rate() {
-        let _serial = lock(&ENGINE_TESTS);
-        let grid = Grid { anchor_us: 0, interval_us: 16_667, lead_us: 4_000, slack_us: 0 };
-        assert_eq!(present_clock_schedule_on_grid(0, 1_000, grid), None, "no clock running");
-        assert_eq!(present_clock_content_rate(), 0);
-        present_clock_start(0, false);
-        let s = present_clock_schedule_on_grid(0, 1_000_000, grid).expect("scheduled");
-        assert!(s.vsync_us >= 1_000_000 && s.release_us >= 1_000_000);
-        for i in 0..400u32 {
-            present_clock_observe(i * 1_500); // 60 fps in 90 kHz ticks
-        }
-        let rate = present_clock_content_rate();
-        assert!(rate.abs_diff(60_000) <= 100, "{rate}");
-        present_clock_reset();
-        assert_eq!(present_clock_content_rate(), 0, "a reset starts the rate over");
-        present_clock_stop();
-        assert_eq!(present_clock_content_rate(), 0);
-    }
-}
+mod tests;

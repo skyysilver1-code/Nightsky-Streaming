@@ -2,6 +2,10 @@
 //! `SDL_RenderGeometryRaw` on the same renderer that shows the video, so the launcher, the
 //! stream and its overlay share one window and one swap chain.
 
+mod ime;
+mod overlay_bounds;
+mod stage;
+
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::time::{Duration, Instant};
@@ -9,7 +13,9 @@ use std::time::{Duration, Instant};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, TextureId, Vec2};
 use sdl3_sys::everything::*;
 
-use crate::live_glass::{self, Chain, Glass, Stage, Tier, LIVE_BACKDROP};
+#[cfg(test)]
+use crate::live_glass::{Stage, LIVE_BACKDROP};
+use crate::live_glass::{self, Chain, Glass, Tier};
 
 pub struct Gui {
     pub ctx: egui::Context,
@@ -22,6 +28,8 @@ pub struct Gui {
     cursor: Option<egui::CursorIcon>,
     cursors: HashMap<i32, *mut SDL_Cursor>,
     focused: bool,
+    ime_composing: bool,
+    ime_area: Option<([i32; 4], i32)>,
     /// Screen readers, once attached to the window (a11y.rs).
     a11y: Option<crate::a11y::Accessibility>,
     /// Whether the coming passes are worth a screen reader's tree (see [`Self::set_readable`]).
@@ -50,6 +58,7 @@ struct OverlayShown {
     digest: Option<u64>,
     primitives: Vec<egui::epaint::ClippedPrimitive>,
     ppp: f32,
+    bounds: Option<[i32; 4]>,
 }
 
 /// Whether an overlay pass runs egui, or repaints the shapes the last pass drew. Egui runs when a
@@ -158,6 +167,16 @@ fn key_of(code: SDL_Keycode) -> Option<Key> {
         SDLK_EQUALS => Key::Equals,
         SDLK_PLUS | SDLK_KP_PLUS => Key::Plus,
         SDLK_MINUS | SDLK_KP_MINUS => Key::Minus,
+        SDLK_KP_0 => Key::Num0,
+        SDLK_KP_1 => Key::Num1,
+        SDLK_KP_2 => Key::Num2,
+        SDLK_KP_3 => Key::Num3,
+        SDLK_KP_4 => Key::Num4,
+        SDLK_KP_5 => Key::Num5,
+        SDLK_KP_6 => Key::Num6,
+        SDLK_KP_7 => Key::Num7,
+        SDLK_KP_8 => Key::Num8,
+        SDLK_KP_9 => Key::Num9,
         // Shift and the key with ? on it (SDL's key codes follow the layout and Shift).
         SDLK_QUESTION => Key::Questionmark,
         _ => {
@@ -234,16 +253,6 @@ fn holds(ui: &egui::Ui, response: &egui::Response) -> bool {
     content.x_range().contains(rect.center().x) && rect.center().y >= content.top()
 }
 
-/// [`follow_focus`] for a scroll area whose content passes beneath `top_inset` points of chrome,
-/// without a place of its own for the last focus: egui's memory keeps it under `area`, the scroll
-/// area's id salt. Call it first in the scroll area's content.
-pub fn follow_focus_under(ui: &mut egui::Ui, area: impl std::hash::Hash + std::fmt::Debug, top_inset: f32) {
-    let key = egui::Id::unique(("follow-focus", area));
-    let mut last = ui.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten();
-    follow_focus_inset(ui, &mut last, top_inset);
-    ui.data_mut(|d| d.insert_temp(key, last));
-}
-
 /// Whether Text and button size is Auto, kept in egui's memory by the launcher for the passes that
 /// run without it (keyed by type, as `CoversUsed` is).
 #[derive(Clone, Copy, Default)]
@@ -260,7 +269,7 @@ impl Gui {
         }
         let scale = Scale::of(window);
         let height = monitor_size(window, &scale).map(|size| size.y);
-        let zoom = crate::config::auto_zoom(height, scale.pixels_per_point) as f32 / 100.0;
+        let zoom = nightjar_desktop_ui::ui::viewport_scale::auto_percent(height, scale.pixels_per_point) as f32 / 100.0;
         if (self.ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
             self.ctx.set_zoom_factor(zoom);
         }
@@ -282,11 +291,19 @@ impl Gui {
             cursor: None,
             cursors: HashMap::new(),
             focused: true,
+            ime_composing: false,
+            ime_area: None,
             a11y: None,
             readable: true,
             ran: Instant::now(),
             repaint_delay: Duration::MAX,
-            glass: Glass::new(live_glass::forced_by(std::env::var("NIGHTJAR_GLASS").ok().as_deref())),
+            glass: {
+                let glass = Glass::new(live_glass::forced_by(std::env::var("NIGHTJAR_GLASS").ok().as_deref()));
+                // The probe's result and crash guard live beside the settings; tests keep theirs in memory.
+                #[cfg(not(test))]
+                let glass = glass.remembering(nightjar_desktop_ui::live_glass::Memory::in_config_dir());
+                glass
+            },
             chain: Chain::default(),
             tier_set: None,
             no_output_said: false,
@@ -336,6 +353,8 @@ impl Gui {
         }
         // The stream menu and overlay keep the night look in every theme.
         crate::theme::set_over_video(&self.ctx, over_video);
+        // The motors and the speakers belong to the game while it is on screen.
+        nightjar_desktop_ui::ui::feedback_hook::set_stream_active(&self.ctx, over_video);
     }
 
     /// Tells this pass's glass its tier.
@@ -462,17 +481,33 @@ impl Gui {
                 }
                 SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
                     let k = event.key;
-                    self.modifiers = modifiers_of(k.r#mod);
+                    self.sync_modifiers(modifiers_of(k.r#mod));
                     if let Some(key) = key_of(k.key) {
-                        if k.down && key == Key::V && self.modifiers.command {
-                            let text = SDL_GetClipboardText();
-                            if !text.is_null() {
-                                let pasted = std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned();
-                                SDL_free(text.cast());
-                                self.events.push(Event::Paste(pasted));
+                        if k.down {
+                            let paste = (key == Key::V && self.modifiers.command)
+                                || (key == Key::Insert
+                                    && self.modifiers.shift
+                                    && !self.modifiers.command
+                                    && !self.modifiers.ctrl);
+                            let cut = (key == Key::X && self.modifiers.command)
+                                || (key == Key::Delete
+                                    && self.modifiers.shift
+                                    && !self.modifiers.command
+                                    && !self.modifiers.ctrl);
+                            let copy = (key == Key::C && self.modifiers.command)
+                                || (key == Key::Insert
+                                    && self.modifiers.ctrl
+                                    && !self.modifiers.shift
+                                    && !self.modifiers.alt);
+                            if paste {
+                                if let Some(pasted) = clipboard_text() {
+                                    self.events.push(Event::Paste(pasted));
+                                }
+                            } else if cut {
+                                self.events.push(Event::Cut);
+                            } else if copy {
+                                self.events.push(Event::Copy);
                             }
-                        } else if k.down && key == Key::C && self.modifiers.command {
-                            self.events.push(Event::Copy);
                         }
                         self.events.push(Event::Key {
                             key,
@@ -483,20 +518,23 @@ impl Gui {
                         });
                     }
                 }
+                SDL_EVENT_TEXT_EDITING => ime::handle_text_editing(&mut self.ime_composing, &mut self.events, &event.edit),
                 SDL_EVENT_TEXT_INPUT => {
-                    let text = std::ffi::CStr::from_ptr(event.text.text).to_string_lossy().into_owned();
-                    if !text.chars().any(char::is_control) {
-                        self.events.push(Event::Text(text));
+                    if !ime::handle_text_input(&mut self.ime_composing, &mut self.events, &event.text) {
+                        return false;
                     }
                 }
                 SDL_EVENT_WINDOW_FOCUS_GAINED => {
                     self.focused = true;
                     if let Some(a11y) = &mut self.a11y { a11y.focus(true); }
+                    self.sync_modifiers(modifiers_of(SDL_GetModState()));
                     self.events.push(Event::WindowFocused(true));
                 }
                 SDL_EVENT_WINDOW_FOCUS_LOST => {
                     self.focused = false;
                     if let Some(a11y) = &mut self.a11y { a11y.focus(false); }
+                    self.sync_modifiers(Modifiers::NONE);
+                    ime::clear_composition(&mut self.ime_composing, &mut self.events);
                     self.events.push(Event::WindowFocused(false));
                 }
                 SDL_EVENT_RENDER_TARGETS_RESET => {
@@ -512,6 +550,13 @@ impl Gui {
             }
         }
         true
+    }
+
+    fn sync_modifiers(&mut self, modifiers: Modifiers) {
+        if modifiers != self.modifiers {
+            self.modifiers = modifiers;
+            self.events.push(Event::ModifiersChanged(modifiers));
+        }
     }
 
     /// Runs one egui pass over the window.
@@ -530,6 +575,10 @@ impl Gui {
         let ppp = scale.pixels_per_point * self.ctx.zoom_factor();
         if let Some(a11y) = &mut self.a11y {
             a11y.begin_pass(&self.ctx, &mut self.events, self.readable);
+        }
+        let pointer = software_pointer(renderer);
+        if pointer {
+            self.sync_pointer(&scale);
         }
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
@@ -558,9 +607,37 @@ impl Gui {
         }
         self.prepare_glass();
         self.ran = Instant::now();
-        let output = self.ctx.run_ui(input, ui);
+        let mut ui = ui;
+        let output = self.ctx.run_ui(input, |root| {
+            ui(root);
+            if pointer {
+                paint_pointer(root.ctx());
+            }
+        });
         self.note_repaint(&output);
         output
+    }
+
+    /// Moves egui's pointer to where SDL has the mouse now, for the pointer the GUI draws
+    /// (`software_pointer`): during a stream the mouse's motion goes to the PC, not to `handle`,
+    /// so a menu opened over the stream would otherwise draw the arrow where egui last saw it.
+    /// Without a mouse there is nothing to follow, and no arrow appears where none moved.
+    fn sync_pointer(&mut self, scale: &Scale) {
+        let (mut x, mut y) = (0.0f32, 0.0f32);
+        // SAFETY: SDL's mouse state, on the main thread.
+        unsafe {
+            if !SDL_HasMouse() {
+                return;
+            }
+            SDL_GetMouseState(&mut x, &mut y);
+        }
+        let zoom = self.ctx.zoom_factor();
+        let p = scale.point(x, y);
+        let live = Pos2::new(p.x / zoom, p.y / zoom);
+        let seen = self.ctx.input(|input| input.pointer.latest_pos());
+        if seen.is_none_or(|seen| seen.distance(live) > 0.5) {
+            self.events.push(Event::PointerMoved(live));
+        }
     }
 
     fn note_repaint(&mut self, output: &egui::FullOutput) {
@@ -576,18 +653,9 @@ impl Gui {
         if let (Some(a11y), Some(update)) = (&mut self.a11y, &output.accesskit_update) {
             a11y.update(window, update);
         }
-        let wants_text = output.ime.is_some();
         // SDL's own state, not a copy: a stream's text field starts and stops text input too.
         // SAFETY: a live window.
-        unsafe {
-            if wants_text != SDL_TextInputActive(window) {
-                if wants_text {
-                    SDL_StartTextInput(window);
-                } else {
-                    SDL_StopTextInput(window);
-                }
-            }
-        }
+        unsafe { ime::sync_platform_text_input(window, &mut self.ime_area, output.ime, self.ctx.zoom_factor()) };
         for command in &output.commands {
             if let egui::OutputCommand::CopyText(text) = command
                 && let Ok(text) = CString::new(text.as_str()) {
@@ -638,6 +706,11 @@ impl Gui {
         self.overlay.digest
     }
 
+    /// Pixel bounding box `[x0, y0, x1, y1]` of the shapes the last overlay pass drew, if any.
+    pub fn overlay_bounds(&self) -> Option<[i32; 4]> {
+        self.overlay.bounds
+    }
+
     /// Whether input reached egui since its last pass.
     pub fn input_pending(&self) -> bool {
         !self.events.is_empty()
@@ -656,14 +729,18 @@ impl Gui {
         self.window_state = state;
     }
 
+    fn paint_stored_overlay(&mut self, renderer: *mut SDL_Renderer, output: egui::FullOutput) {
+        let primitives = std::mem::take(&mut self.overlay.primitives);
+        self.paint_tessellated(renderer, output, &primitives);
+        self.overlay.primitives = primitives;
+    }
+
     /// Repaints the shapes the last overlay pass drew, without running egui. Only valid while
     /// [`Self::overlay_shown`] is the digest of the frame being drawn.
     pub fn overlay_repaint(&mut self, renderer: *mut SDL_Renderer) {
         self.on_screen = None;
         let output = egui::FullOutput { pixels_per_point: self.overlay.ppp, ..Default::default() };
-        let primitives = std::mem::take(&mut self.overlay.primitives);
-        self.paint_tessellated(renderer, output, &primitives);
-        self.overlay.primitives = primitives;
+        self.paint_stored_overlay(renderer, output);
     }
 
     /// Draws a stream overlay pass that ran egui for `digest`, and keeps its shapes for
@@ -672,8 +749,9 @@ impl Gui {
         self.on_screen = None;
         let ppp = output.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut output.shapes), ppp);
-        self.overlay = OverlayShown { digest: Some(digest), primitives: primitives.clone(), ppp };
-        self.paint_tessellated(renderer, output, &primitives);
+        let bounds = overlay_bounds::primitive_bounds(&primitives, ppp);
+        self.overlay = OverlayShown { digest: Some(digest), primitives, ppp, bounds };
+        self.paint_stored_overlay(renderer, output);
     }
 
     pub fn paint_if_changed(&mut self, renderer: *mut SDL_Renderer, mut output: egui::FullOutput, must_draw: bool, clear: impl FnOnce()) -> bool {
@@ -691,83 +769,6 @@ impl Gui {
         clear();
         self.paint_tessellated(renderer, output, &primitives);
         true
-    }
-
-    fn paint_tessellated(&mut self, renderer: *mut SDL_Renderer, mut output: egui::FullOutput, primitives: &[egui::ClippedPrimitive]) {
-        let textures_changed = !output.textures_delta.set.is_empty();
-        for (id, deltas) in output.textures_delta.set.drain() {
-            for delta in deltas {
-                self.set_texture(renderer, id, &delta);
-            }
-        }
-        let ppp = output.pixels_per_point;
-        let mut stage = SdlStage {
-            renderer,
-            ppp,
-            textures: &self.textures,
-            xy: &mut self.xy,
-            colors: &mut self.colors,
-            chain: &mut self.chain,
-            no_output_said: &mut self.no_output_said,
-            window_state: self.window_state,
-        };
-        self.glass.paint(&mut stage, primitives, textures_changed);
-        self.glass.settle(&mut stage);
-        if self.glass.take_changed() {
-            // Laid out for the old tier; one more pass lands on the new one, then idle again.
-            self.repaint_delay = Duration::ZERO;
-        }
-        // SAFETY: a live renderer.
-        unsafe { SDL_SetRenderClipRect(renderer, std::ptr::null()) };
-        for id in output.textures_delta.free.drain() {
-            if let Some(texture) = self.textures.remove(&id) {
-                // SAFETY: a texture we created.
-                unsafe { SDL_DestroyTexture(texture) };
-            }
-        }
-    }
-
-    fn set_texture(&mut self, renderer: *mut SDL_Renderer, id: TextureId, delta: &egui::epaint::ImageDelta) {
-        let egui::ImageData::Color(image) = &delta.image;
-        let [w, h] = image.size;
-        // SAFETY: SDL calls on a live renderer with a buffer of w*h RGBA pixels.
-        unsafe {
-            let texture = match (delta.pos, self.textures.get(&id)) {
-                (Some(_), Some(&texture)) => texture,
-                _ => {
-                    if let Some(old) = self.textures.remove(&id) {
-                        SDL_DestroyTexture(old);
-                    }
-                    let texture = SDL_CreateTexture(
-                        renderer,
-                        SDL_PIXELFORMAT_RGBA32,
-                        SDL_TEXTUREACCESS_STATIC,
-                        w as i32,
-                        h as i32,
-                    );
-                    if texture.is_null() {
-                        return;
-                    }
-                    SDL_SetTextureBlendMode(texture, premultiplied_blend());
-                    let mode = if delta.options.magnification == egui::TextureFilter::Nearest {
-                        SDL_SCALEMODE_NEAREST
-                    } else {
-                        SDL_SCALEMODE_LINEAR
-                    };
-                    SDL_SetTextureScaleMode(texture, mode);
-                    self.textures.insert(id, texture);
-                    texture
-                }
-            };
-            let [x, y] = delta.pos.unwrap_or([0, 0]);
-            let rect = SDL_Rect {
-                x: x as i32,
-                y: y as i32,
-                w: w as i32,
-                h: h as i32,
-            };
-            SDL_UpdateTexture(texture, &rect, image.pixels.as_ptr().cast(), (w * 4) as i32);
-        }
     }
 
     /// Drops every texture, before the renderer goes away.
@@ -793,144 +794,44 @@ fn resend_fonts(ctx: &egui::Context) {
     ctx.set_glyph_rasterizers(Vec::new());
 }
 
-/// A frame's meshes on the renderer that shows the video.
-struct SdlStage<'a> {
-    renderer: *mut SDL_Renderer,
-    ppp: f32,
-    textures: &'a HashMap<TextureId, *mut SDL_Texture>,
-    xy: &'a mut Vec<f32>,
-    colors: &'a mut Vec<SDL_FColor>,
-    chain: &'a mut Chain,
-    no_output_said: &'a mut bool,
-    window_state: *mut SDL_GPURenderState,
-}
-
-impl Stage for SdlStage<'_> {
-    fn size(&self) -> (i32, i32) {
-        let (mut w, mut h) = (0, 0);
-        // SAFETY: a live renderer and two live integers.
-        unsafe { SDL_GetCurrentRenderOutputSize(self.renderer, &mut w, &mut h) };
-        (w, h)
-    }
-
-    fn mesh(&mut self, clip: Rect, mesh: &egui::epaint::Mesh) {
-        let ppp = self.ppp;
-        let texture = match self.textures.get(&mesh.texture_id) {
-            Some(&texture) => texture,
-            None if mesh.texture_id == LIVE_BACKDROP => {
-                let Some(output) = self.chain.output() else {
-                    if !std::mem::replace(self.no_output_said, true) {
-                        eprintln!("nightjar: glass sampled the live backdrop with no chain output: a surface without a boundary, or a chain that failed");
-                    }
-                    return;
-                };
-                output
-            }
-            None => return,
-        };
-        if mesh.indices.is_empty() {
-            return;
-        }
-        let rect = SDL_Rect {
-            x: (clip.min.x * ppp).round() as i32,
-            y: (clip.min.y * ppp).round() as i32,
-            w: ((clip.max.x - clip.min.x) * ppp).round() as i32,
-            h: ((clip.max.y - clip.min.y) * ppp).round() as i32,
-        };
-        if rect.w <= 0 || rect.h <= 0 {
-            return;
-        }
-        self.xy.clear();
-        self.colors.clear();
-        for v in &mesh.vertices {
-            self.xy.push(v.pos.x * ppp);
-            self.xy.push(v.pos.y * ppp);
-            let [r, g, b, a] = v.color.to_array();
-            self.colors.push(SDL_FColor {
-                r: f32::from(r) / 255.0,
-                g: f32::from(g) / 255.0,
-                b: f32::from(b) / 255.0,
-                a: f32::from(a) / 255.0,
-            });
-        }
-        let stride = std::mem::size_of::<egui::epaint::Vertex>() as i32;
-        let uv = &mesh.vertices[0].uv.x as *const f32;
-        // SAFETY: the arrays hold `vertices.len()` entries; uv points into the vertex
-        // array with the vertex stride; indices are u32.
-        unsafe {
-            // Glass's own targets keep SDL's draw; only the window's target takes the state.
-            let state = if SDL_GetRenderTarget(self.renderer).is_null() { self.window_state } else { std::ptr::null_mut() };
-            if !state.is_null() {
-                SDL_SetGPURenderState(self.renderer, state);
-            }
-            SDL_SetRenderClipRect(self.renderer, &rect);
-            SDL_RenderGeometryRaw(
-                self.renderer,
-                texture,
-                self.xy.as_ptr(),
-                8,
-                self.colors.as_ptr(),
-                std::mem::size_of::<SDL_FColor>() as i32,
-                uv,
-                stride,
-                mesh.vertices.len() as i32,
-                mesh.indices.as_ptr().cast(),
-                mesh.indices.len() as i32,
-                4,
-            );
-            if !state.is_null() {
-                SDL_SetGPURenderState(self.renderer, std::ptr::null_mut());
-            }
-        }
-    }
-
-    fn targets_work(&mut self) -> Result<(), String> {
-        Chain::check(self.renderer)
-    }
-
-    fn begin_scene(&mut self) -> Result<(), String> {
-        self.chain.begin(self.renderer)
-    }
-
-    fn end_scene(&mut self, timed: bool) -> Result<Option<f32>, String> {
-        self.chain.run(self.renderer, timed)
-    }
-
-    fn release(&mut self) {
-        self.chain.release();
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
-mod overlay_rerun_tests {
-    use super::overlay_must_run;
+mod overlay_rerun_tests;
 
-    #[test]
-    fn an_unchanged_overlay_repaints_its_shapes_without_egui() {
-        assert!(!overlay_must_run(Some(7), 7, false, false, false));
+/// Whether the GUI draws the pointer itself: straight to the display (KMS) on the GPU renderer
+/// the Vulkan driver holds DRM master, so SDL cannot put its cursor on the display's cursor plane,
+/// and the pointer SDL would show is drawn here instead, as an arrow. SDL shows its cursor while
+/// `SDL_CursorVisible` and the window is not in relative mouse mode, which hides it without
+/// changing that flag (a stream's Captured mouse mode).
+fn software_pointer(renderer: *mut SDL_Renderer) -> bool {
+    if !crate::kms::active() || !crate::kms::sdl_cursor_hidden(&crate::sdl::renderer_name(renderer)) {
+        return false;
     }
+    // SAFETY: SDL's mouse state, on the main thread; a live renderer and its window.
+    unsafe {
+        let window = SDL_GetRenderWindow(renderer);
+        SDL_CursorVisible() && (window.is_null() || !SDL_GetWindowRelativeMouseMode(window))
+    }
+}
 
-    #[test]
-    fn a_first_or_changed_overlay_runs_egui() {
-        assert!(overlay_must_run(None, 7, false, false, false));
-        assert!(overlay_must_run(Some(6), 7, false, false, false));
+/// An arrow at egui's pointer, over everything else, in points: white with a black outline.
+fn paint_pointer(ctx: &egui::Context) {
+    let Some(at) = ctx.input(|input| input.pointer.latest_pos()) else { return };
+    if ctx.input(|input| input.pointer.is_moving()) {
+        ctx.request_repaint();
     }
-
-    #[test]
-    fn a_live_screen_runs_egui_every_pass() {
-        assert!(overlay_must_run(Some(7), 7, true, false, false), "the stream menu, mic-only and Remote Input");
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::unique("nightjar-kms-pointer")));
+    let p = |x: f32, y: f32| at + Vec2::new(x, y);
+    let white = egui::Color32::WHITE;
+    let black = egui::Stroke::new(1.2, egui::Color32::BLACK);
+    // The arrow is concave, so it is filled as convex pieces that stay inside its outline:
+    // three triangles fanned from the tip, then the tail.
+    let outline = [p(0.0, 0.0), p(0.0, 17.0), p(4.0, 12.5), p(7.5, 20.0), p(10.0, 19.0), p(6.5, 11.5), p(12.0, 12.0)];
+    let [tip, left, notch_left, tail_left, tail_right, notch_right, right] = outline;
+    for piece in [vec![tip, left, notch_left], vec![tip, notch_left, notch_right], vec![tip, notch_right, right], vec![notch_left, tail_left, tail_right, notch_right]] {
+        painter.add(egui::Shape::convex_polygon(piece, white, egui::Stroke::NONE));
     }
-
-    #[test]
-    fn input_for_egui_runs_it_even_when_nothing_changed() {
-        assert!(overlay_must_run(Some(7), 7, false, true, false));
-    }
-
-    #[test]
-    fn a_pass_egui_asked_to_repeat_runs_again() {
-        assert!(overlay_must_run(Some(7), 7, false, false, true));
-    }
+    painter.add(egui::Shape::closed_line(outline.to_vec(), black));
 }

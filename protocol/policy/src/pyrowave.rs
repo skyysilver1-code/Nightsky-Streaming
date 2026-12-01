@@ -25,6 +25,9 @@ pub struct BitrateController {
     congested_samples: u32,
     previous_loss: Option<f32>,
     previous_queue_ms: Option<f32>,
+    /// Nightsky's "Steadier PyroWave bitrate recovery": mild congestion must last a sample longer
+    /// before the rate drops, and a healthy stream climbs back in half-size steps.
+    steady_recovery: bool,
 }
 
 impl BitrateController {
@@ -41,7 +44,13 @@ impl BitrateController {
             congested_samples: 0,
             previous_loss: None,
             previous_queue_ms: None,
+            steady_recovery: false,
         }
+    }
+
+    /// See [`BitrateController::steady_recovery`].
+    pub fn set_steady_recovery(&mut self, steady: bool) {
+        self.steady_recovery = steady;
     }
 
     /// Call once per second while no runtime request is pending. Returns the bitrate to request,
@@ -95,7 +104,11 @@ impl BitrateController {
                 self.floor_kbps.max(self.ceiling_kbps / 2)
             };
             self.congested_samples = self.congested_samples.saturating_add(1);
-            if self.congested_samples >= 2 && since_change >= if congested { 3000 } else { 15000 } {
+            let severe = s.poor_connection
+                || s.loss_percent.is_some_and(|loss| loss >= 5.0)
+                || s.queue_ms.is_some_and(|queue| queue >= 40f32.max(frame_ms * 4.0));
+            let needed = if self.steady_recovery && congested && !severe { 3 } else { 2 };
+            if self.congested_samples >= needed && since_change >= if congested { 3000 } else { 15000 } {
                 let target = floor.max(self.current_kbps * 85 / 100);
                 return (target < self.current_kbps && target > 0).then_some(target);
             }
@@ -114,7 +127,7 @@ impl BitrateController {
                 None => self.healthy_since_ms = Some(now_ms),
                 Some(since) => {
                     if now_ms.saturating_sub(since) >= 20_000 && since_change >= 20_000 {
-                        let step = 250.max(self.current_kbps / 50);
+                        let step = 250.max(self.current_kbps / if self.steady_recovery { 100 } else { 50 });
                         let target = self.ceiling_kbps.min(self.current_kbps + step);
                         return (target > self.current_kbps).then_some(target);
                     }

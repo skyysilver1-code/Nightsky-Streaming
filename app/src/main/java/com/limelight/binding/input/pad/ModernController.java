@@ -10,14 +10,19 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
 
+import com.limelight.R;
 import com.limelight.binding.input.HeldInputState;
 import com.limelight.binding.input.LayoutGamepad;
 import com.limelight.binding.input.touch.PointerAcceleration;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.ui.AdaptiveLayout;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * The modern on-screen controller: analog sticks that float or stay put, a D-pad, the face cluster,
@@ -26,7 +31,8 @@ import java.util.Map;
  * and Xbox, PlayStation or Nintendo glyphs. Controls are separate views in the stream's frame
  * so touches between them reach the stream. Its input is the on-screen gamepad, the same report the classic
  * controller sends (the WASD stick sends keys, the pointer touchpad mouse input), and its layout is kept per
- * orientation for all games or for one game. With the Steam Controller controls setting it adds that
+ * orientation for all games, for one game or for one physical controller, which brings its own layout while it is
+ * connected ({@link PadControllerLayouts}). With the Steam Controller controls setting it adds that
  * controller's trackpads, back buttons and grip touch — a tap on a trackpad clicks the pad — sent as
  * the classic controller sends them.
  */
@@ -42,13 +48,14 @@ public final class ModernController {
     private final String gameKey;
     private final SharedPreferences store;
     private final LayoutGamepad gamepad;
+    private final PadHeldInputs heldInputs;
     /** The WASD stick's keys, Windows virtual-key codes through the sink's {@code key}. */
     private final WasdKeys.Keys keys;
     private final PadPainter painter;
+    private final PadCustomOverlay overlay;
+    private final AdaptiveLayout.SafeInsetsListener safeInsetsListener = this::setSafeInsets;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Map<PadLayout.Control, PadControlView> views = new EnumMap<>(PadLayout.Control.class);
-    /** The press halos past the controls' edges, under every control; null while there are no controls. */
-    private PadControlView.HaloLayer halo;
     private final Runnable resend;
     private final View.OnLayoutChangeListener resize;
     private PadLayout layout;
@@ -57,6 +64,13 @@ public final class ModernController {
     private final float[] box = new float[4];
     private TouchSink touchSink;
     private PointerSink pointerSink;
+    /** The connected external controllers, {model, name} pairs in the order they connected. */
+    private List<String[]> controllers = Collections.emptyList();
+    /** The controller whose own layout shows, or null while the layout for this game or all games shows. */
+    private String controllerModel;
+    /** The controller the open editor's Only with switch saves for, or null when none is connected. */
+    private String editTarget;
+    private String editTargetName;
 
     /** Where the Steam Controller trackpads' touches go: touchpad 0 of the on-screen controls' pad. */
     public interface TouchSink {
@@ -85,8 +99,10 @@ public final class ModernController {
         this.gameKey = gameKey == null || gameKey.isEmpty() ? null : gameKey;
         this.store = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         this.gamepad = new LayoutGamepad(sink);
-        this.keys = sink::key;
+        this.heldInputs = new PadHeldInputs(sink);
+        this.keys = heldInputs.asWasdKeys();
         this.painter = new PadPainter(context);
+        this.overlay = new PadCustomOverlay(context, frame, painter.skin, heldInputs, gamepad, this::changed);
         this.landscape = landscape();
         resend = gamepad::resend;
         resize = (v, l, t, r, b, ol, ot, or, ob) -> {
@@ -101,6 +117,15 @@ public final class ModernController {
     }
 
     private void load() {
+        // A connected controller's own layout first: the player saved it for that controller, in any game.
+        controllerModel = chooseController();
+        if (controllerModel != null) {
+            perGame = false;
+            layout = PadLayout.parse(PadControllerLayouts.read(store, landscape, controllerModel));
+            painter.setGlyph(layout.glyph());
+            painter.setFacesSwapped(layout.facesSwapped());
+            return;
+        }
         // This game's own layout first, in this version or the older one, then the layout shared by all games. A
         // game's own choice always wins, so a shared layout saved later never shadows it.
         String text = store.getString(PadLayoutKeys.key(landscape, gameKey), null);
@@ -116,6 +141,47 @@ public final class ModernController {
         painter.setFacesSwapped(layout.facesSwapped());
     }
 
+    private String chooseController() {
+        return chooseController(store, controllers);
+    }
+
+    private static String chooseController(SharedPreferences store, List<String[]> connected) {
+        List<String> models = new ArrayList<>(connected.size());
+        for (String[] pair : connected) models.add(pair[0]);
+        return PadControllerLayouts.choose(models, model -> PadControllerLayouts.has(store, model));
+    }
+
+    /**
+     * Whether one of the connected controllers brings a layout of its own: the player saved it to use touch with that
+     * controller, so a connected controller does not hide the controls then. False without any such layout.
+     */
+    public static boolean controllerBringsLayout(Context context, List<String[]> connected) {
+        if (connected == null || connected.isEmpty()) return false;
+        return chooseController(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE), connected) != null;
+    }
+
+    /**
+     * The connected controllers changed: shows the layout saved for the last one to connect that has one, or the
+     * layout for this game or all games when none has, as before. An open editor keeps its draft; Done saves where
+     * its switches say and the layout to show is chosen then.
+     */
+    public void setControllers(List<String[]> connected) {
+        controllers = connected == null ? Collections.emptyList() : new ArrayList<>(connected);
+        if (editor != null || Objects.equals(controllerModel, chooseController())) return;
+        releaseInput();
+        load();
+        overlay.sync(layout, shown, editor != null, prefs.oscOpacity / 100f);
+        applyAppearance();
+        place();
+        if (onLayoutChanged != null) onLayoutChanged.run();
+    }
+
+    /** The name a connected controller model shows under, or the model itself. */
+    private String controllerName(String model) {
+        for (String[] pair : controllers) if (pair[0].equals(model)) return pair[1];
+        return model;
+    }
+
     /** Sends the Steam Controller trackpads' touches here; without a sink they send nothing. */
     public void setTouchSink(TouchSink sink) {
         touchSink = sink;
@@ -129,6 +195,14 @@ public final class ModernController {
     public void setPointerSink(PointerSink sink) {
         pointerSink = sink;
         for (PadControlView view : views.values()) view.setPointerSink(sink);
+        overlay.setPointerSink(sink);
+    }
+
+    /** Repositions custom buttons and edge-to-edge touch zones when Safe Fit or cutout padding flips. */
+    public void setSafeInsets(int left, int top, int right, int bottom) {
+        if (overlay.setSafeInsets(left, top, right, bottom)) {
+            place();
+        }
     }
 
     /** Whether the settings keep this control off whatever the layout says. */
@@ -156,23 +230,23 @@ public final class ModernController {
         String curve = prefs.trackpadAcceleration ? prefs.trackpadAccelerationCurve : PointerAcceleration.LINEAR;
         for (PadLayout.Control control : PadLayout.Control.values()) {
             if (forcedHidden(control)) continue;
-            if (halo == null) {
-                // Under the controls, so a halo never covers a neighbour's glyph.
-                halo = new PadControlView.HaloLayer(context, painter, views.values());
-                frame.addView(halo, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT));
-            }
             PadControlView view = new PadControlView(context, control, painter, gamepad, this::changed, keys);
-            view.setHaloLayer(halo);
             view.configureStick(prefs.oscFloatingSticks, prefs.oscStickDeadzone / 100f);
             view.setHaptics(prefs.vibrateOsc);
             view.setStickTouch(prefs.oscSteamControls);
             view.setTouchSink(this::touch);
             view.setPointerSink(pointerSink);
+            view.setAreas(this::nearestArea);
             if (control == PadLayout.Control.POINTER_PAD) {
                 view.configurePointer(layout.pointerMode() == PadLayout.PointerMode.CAMERA, curve, prefs.trackpadSpeed);
             }
             views.put(control, view);
+        }
+        // Each control's glow under every control, so one never covers a neighbour's glyph; then the controls.
+        for (PadControlView view : views.values()) {
+            frame.addView(view.haloLayer(), new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.START));
+        }
+        for (PadControlView view : views.values()) {
             frame.addView(view, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.START));
         }
         // A split cluster's members slide into each other: a finger that lands on one holds whichever it is over.
@@ -187,6 +261,10 @@ public final class ModernController {
             View knob = view.knobLayer();
             if (knob != null) frame.addView(knob, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.START));
         }
+        overlay.setHaptics(prefs.vibrateOsc);
+        overlay.setPointerSink(pointerSink);
+        overlay.sync(layout, shown, editor != null, prefs.oscOpacity / 100f);
+        frame.setTag(R.id.pad_safe_insets_observer, safeInsetsListener);
         frame.addOnLayoutChangeListener(resize);
         place();
     }
@@ -201,6 +279,16 @@ public final class ModernController {
             boolean visible = shown && editor == null && shows(layout, control);
             if (!visible) view.release();
             view.setVisibility(visible ? View.VISIBLE : View.GONE);
+            float reach = layout.spec(control).reach;
+            View area = view.reachLayer();
+            boolean reaching = visible && reach > PadLayout.MIN_REACH;
+            // A touch area past the box (#172) joins the frame only once the layout grows one, under the controls'
+            // glows and so under every control; at the default the frame holds what it always held.
+            int under = frame.indexOfChild(view.haloLayer());
+            if (reaching && area.getParent() == null && under >= 0) {
+                frame.addView(area, under, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.START));
+            }
+            area.setVisibility(reaching ? View.VISIBLE : View.GONE);
             if (width == 0 || height == 0) continue;
             layout.bounds(control, width, height, density, box);
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) view.getLayoutParams();
@@ -209,19 +297,64 @@ public final class ModernController {
             params.leftMargin = Math.round(box[0]);
             params.topMargin = Math.round(box[1]);
             view.setLayoutParams(params);
+            // Its glow's view: the box grown by the glow's reach on every side.
+            around(view.haloLayer(), params, view.haloReach());
+            // Its touch area: the box grown to the reach, centred on it.
+            if (area.getVisibility() == View.VISIBLE) {
+                FrameLayout.LayoutParams grown = (FrameLayout.LayoutParams) area.getLayoutParams();
+                grown.width = Math.round(params.width * reach);
+                grown.height = Math.round(params.height * reach);
+                grown.leftMargin = params.leftMargin - (grown.width - params.width) / 2;
+                grown.topMargin = params.topMargin - (grown.height - params.height) / 2;
+                area.setLayoutParams(grown);
+            }
             View knob = view.knobLayer();
             if (knob != null) {
                 // The control's box grown by the knob's overhang on every side; the control keeps the box.
-                int overhang = view.knobOverhang(params.width, params.height);
-                FrameLayout.LayoutParams knobParams = (FrameLayout.LayoutParams) knob.getLayoutParams();
-                knobParams.width = params.width + 2 * overhang;
-                knobParams.height = params.height + 2 * overhang;
-                knobParams.leftMargin = params.leftMargin - overhang;
-                knobParams.topMargin = params.topMargin - overhang;
-                knob.setLayoutParams(knobParams);
+                around(knob, params, view.knobOverhang(params.width, params.height));
             }
             view.setRestingAlpha(prefs.oscOpacity / 100f * layout.spec(control).opacity / 100f);
         }
+        overlay.place(shown, editor != null, prefs.oscOpacity / 100f);
+    }
+
+    /**
+     * The control a finger at the frame's point ({@code x}, {@code y}) works when it lands in {@code owner}'s touch
+     * area (#172): the shown control with the nearest box among those whose area holds the point, {@code owner} on a
+     * tie, so overlapping areas split between their controls instead of the topmost taking all.
+     */
+    private PadControlView nearestArea(PadControlView owner, float x, float y) {
+        PadControlView best = owner;
+        float bestDistance = distance(owner, x, y);
+        for (PadControlView view : views.values()) {
+            View area = view.reachLayer();
+            if (view == owner || view.getVisibility() != View.VISIBLE || area.getVisibility() != View.VISIBLE
+                    || area.getParent() == null || x < area.getLeft() || x >= area.getRight() || y < area.getTop()
+                    || y >= area.getBottom()) continue;
+            float distance = distance(view, x, y);
+            if (distance < bestDistance) {
+                best = view;
+                bestDistance = distance;
+            }
+        }
+        return best;
+    }
+
+    /** The squared distance from the frame's point to a view's box, 0 inside it. */
+    private static float distance(View box, float x, float y) {
+        float dx = Math.max(0, Math.max(box.getLeft() - x, x - box.getRight()));
+        float dy = Math.max(0, Math.max(box.getTop() - y, y - box.getBottom()));
+        return dx * dx + dy * dy;
+    }
+
+    /** Lays {@code layer} out as the box of {@code control} grown by {@code reach} pixels on every side. */
+    private static void around(View layer, FrameLayout.LayoutParams control, int reach) {
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) layer.getLayoutParams();
+        params.width = control.width + 2 * reach;
+        params.height = control.height + 2 * reach;
+        params.leftMargin = control.leftMargin - reach;
+        params.topMargin = control.topMargin - reach;
+        layer.setLayoutParams(params);
     }
 
     private void changed() {
@@ -254,6 +387,7 @@ public final class ModernController {
         if (editor != null) return;
         releaseInput();
         load();
+        overlay.sync(layout, shown, editor != null, prefs.oscOpacity / 100f);
         applyAppearance();
         place();
         if (onLayoutChanged != null) onLayoutChanged.run();
@@ -275,19 +409,25 @@ public final class ModernController {
 
     public void releaseInput() {
         for (PadControlView view : views.values()) view.release();
+        overlay.releaseInput();
         handler.removeCallbacks(resend);
         gamepad.releaseAll();
+        heldInputs.releaseAll();
     }
 
     public void removeElements() {
         frame.removeOnLayoutChangeListener(resize);
+        if (frame.getTag(R.id.pad_safe_insets_observer) == safeInsetsListener) {
+            frame.setTag(R.id.pad_safe_insets_observer, null);
+        }
+        overlay.removeViews();
         for (PadControlView view : views.values()) {
             frame.removeView(view);
+            frame.removeView(view.haloLayer());
+            frame.removeView(view.reachLayer());
             if (view.knobLayer() != null) frame.removeView(view.knobLayer());
         }
         views.clear();
-        if (halo != null) frame.removeView(halo);
-        halo = null;
     }
 
     /** Removes the controls and any open editor for good. */
@@ -302,6 +442,7 @@ public final class ModernController {
         for (PadControlView view : views.values()) {
             com.limelight.ui.OverlayPlacement.addVisible(view, frame, out);
         }
+        overlay.collectVisibleBounds(out);
     }
 
     /**
@@ -327,11 +468,21 @@ public final class ModernController {
         return editor != null;
     }
 
+    /** Whether the controls are on screen, unless the editor covers them. */
+    public boolean isShown() {
+        return shown;
+    }
+
     /** Opens the layout editor over the stream; input pauses until it closes. */
     public void startEditing() {
         if (editor != null) return;
         releaseInput();
-        editor = new PadEditor(context, this, painter, layout.copy(), perGame, gameKey != null);
+        // Only with names the controller whose layout shows, else the controller that connected last.
+        editTarget = controllerModel != null ? controllerModel
+                : controllers.isEmpty() ? null : controllers.get(controllers.size() - 1)[0];
+        editTargetName = editTarget == null ? null : controllerName(editTarget);
+        editor = new PadEditor(context, this, painter, layout.copy(), perGame, gameKey != null,
+                editTargetName, controllerModel != null);
         place();
         frame.addView(editor, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
@@ -343,12 +494,26 @@ public final class ModernController {
         PadEditor closing = editor;
         editor = null;
         frame.removeView(closing);
-        if (save) save(closing.draft(), closing.perGame());
+        if (save) save(closing.draft(), closing.perGame(), closing.forController() ? editTarget : null);
         else load(); // Cancel after a rotation shows the new orientation's saved layout, not the old one.
         // Cancel also restores the glyphs and pointer mode the editor previewed.
+        overlay.sync(layout, shown, false, prefs.oscOpacity / 100f);
         applyAppearance();
         place();
         if (onLayoutChanged != null) onLayoutChanged.run();
+    }
+
+    /**
+     * Removes the layout kept for the controller whose layout shows (#154) and closes the editor without saving: the
+     * layouts for this game and all games stay as they were, and the controls show the one that applies now.
+     */
+    void forgetControllerLayout() {
+        if (controllerModel == null) return;
+        SharedPreferences.Editor edit = store.edit();
+        PadControllerLayouts.remove(edit, controllerModel);
+        edit.apply();
+        controllerModel = null;
+        finishEditing(false);
     }
 
     private Runnable onLayoutChanged;
@@ -359,9 +524,37 @@ public final class ModernController {
     }
 
     void save(PadLayout draft, boolean forThisGame) {
+        save(draft, forThisGame, null);
+    }
+
+    /**
+     * Keeps {@code draft} for {@code forController}, a controller model, when it is set; else for this game or all
+     * games. Saving a controller's layout for a game or all games instead takes that controller's own layout away.
+     */
+    void save(PadLayout draft, boolean forThisGame, String forController) {
         layout.copyFrom(draft);
         SharedPreferences.Editor edit = store.edit();
         String text = draft.serialize();
+        if (forController != null) {
+            String name = editTargetName != null && Objects.equals(forController, editTarget)
+                    ? editTargetName : controllerName(forController);
+            PadControllerLayouts.save(edit, landscape, forController, name, text);
+            edit.apply();
+            editTargetName = null;
+            if (!Objects.equals(forController, chooseController())) {
+                load();
+            } else {
+                perGame = false;
+                controllerModel = forController;
+            }
+            applyAppearance();
+            return;
+        }
+        editTargetName = null;
+        if (controllerModel != null) {
+            PadControllerLayouts.remove(edit, controllerModel);
+            controllerModel = null;
+        }
         if (forThisGame && gameKey != null) {
             edit.putString(PadLayoutKeys.key(landscape, gameKey), text);
         } else {
@@ -380,6 +573,9 @@ public final class ModernController {
         }
         edit.apply();
         perGame = forThisGame && gameKey != null;
+        // Another connected controller with its own layout still brings it.
+        if (chooseController() != null) load();
+        overlay.sync(layout, shown, editor != null, prefs.oscOpacity / 100f);
         applyAppearance();
     }
 
@@ -426,5 +622,13 @@ public final class ModernController {
 
     FrameLayout frame() {
         return frame;
+    }
+
+    PadCustomOverlay customOverlay() {
+        return overlay;
+    }
+
+    PadHeldInputs heldInputs() {
+        return heldInputs;
     }
 }

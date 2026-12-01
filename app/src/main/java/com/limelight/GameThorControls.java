@@ -21,6 +21,7 @@ import com.limelight.ui.ThorScreenPoint;
 import com.limelight.ui.StreamView;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import java.util.function.Consumer;
 
 import com.limelight.binding.input.DesktopControlsConfig;
@@ -148,16 +149,42 @@ final class GameThorControls {
         if (videoUsesSecondScreen() || !game.foreground || !game.connected || game.isFinishing() || !display.isValid() ||
                 game.conn == null || !game.conn.canSendInput()) return;
         dismiss();
-        ThorControlsPresentation window = new ThorControlsPresentation(game, display, new DesktopControlsPanel.Sink() {
+        ThorControlsPresentation window = new ThorControlsPresentation(game, display, sink(), this::closeByUser);
+        presentation = window;
+        window.setOnDismissListener(dialog -> {
+            window.releaseInputs();
+            if (presentation == window) {
+                presentation = null;
+                hiddenForStreamMenu = false;
+            }
+        });
+        try {
+            window.show();
+            prefs().edit().putBoolean(ENABLED, true).putInt(DISPLAY, display.getDisplayId()).apply();
+            updateStatus();
+        } catch (WindowManager.InvalidDisplayException | WindowManager.BadTokenException | SecurityException e) {
+            dismiss();
+            Toast.makeText(game, R.string.thor_controls_failed, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** One sink for the bottom screen and for Remote Input's keyboard on the top screen. */
+    private DesktopControlsPanel.Sink sink;
+
+    private DesktopControlsPanel.Sink sink() {
+        if (sink != null) return sink;
+        sink = new DesktopControlsPanel.Sink() {
+            // Nightsky: Remote Input can show the keyboard on the black top screen.
+            @Override public boolean keyboardOnOtherScreen() { return remoteKeyboardOnTop(); }
+            @Override public void toggleOtherScreenKeyboard() { toggleTopKeyboard(); }
+            @Override public void otherScreenKeyboardChanged() { if (topKeyboard != null) { hideTopKeyboard(); showTopKeyboard(); } }
             @Override public void quitStream() { game.menuActions.quitGameFromThor(); }
             @Override public void sendText(String text) { if(game.touchInput.canSendDesktopInput()&&game.conn!=null)game.conn.sendUtf8Text(text); }
             @Override public void sendKeys(int[] keys) {
                 if (game.touchInput.canSendDesktopInput()) game.keyboardInput.sendKeyboardShortcut(keys);
             }
-            @Override public void trackpadStatisticsActive(boolean active) {
-                if (game.decoderRenderer != null) game.decoderRenderer.setTrackpadStatisticsEnabled(active);
-            }
-            @Override public CharSequence overlayStatistics(){return game.connected && game.foreground ? game.overlays.trackpadStatistics() : "";}
+            @Override public CharSequence padStatsText(){return game.connected&&game.foreground?game.overlays.thorPadStatsText():null;}
+            @Override public void padStatsWanted(boolean wanted){game.thorPadStatsWanted=wanted;if(game.decoderRenderer!=null)game.decoderRenderer.setExtraStatsWanted(wanted);}
             @Override public com.limelight.ui.ThorStreamStats streamStats(){return game.connected&&game.foreground&&game.decoderRenderer!=null?game.decoderRenderer.getThorStreamStats():com.limelight.ui.ThorStreamStats.UNKNOWN;}
             @Override public void gamepad(int control,boolean down){if(game.conn!=null&&(!down||game.touchInput.canSendDesktopInput()))game.conn.setThorGamepad(control,down);}
             @Override public boolean pictureFiltersAvailable() { return game.decoderRenderer!=null && game.decoderRenderer.pictureFiltersAvailable(); }
@@ -221,23 +248,47 @@ final class GameThorControls {
             @Override public void move(float dx, float dy) { game.touchInput.sendDesktopMotion(dx, dy); }
             @Override public void scroll(float v, float h) { game.touchInput.sendDesktopScroll(v, h); }
             @Override public void mouseButton(int button, boolean down) { game.touchInput.sendDesktopButton(button, down); }
-        }, this::closeByUser);
-        presentation = window;
-        window.setOnDismissListener(dialog -> {
-            window.releaseInputs();
-            if (presentation == window) {
-                presentation = null;
-                hiddenForStreamMenu = false;
-            }
-        });
-        try {
-            window.show();
-            prefs().edit().putBoolean(ENABLED, true).putInt(DISPLAY, display.getDisplayId()).apply();
-            updateStatus();
-        } catch (WindowManager.InvalidDisplayException | WindowManager.BadTokenException | SecurityException e) {
-            dismiss();
-            Toast.makeText(game, R.string.thor_controls_failed, Toast.LENGTH_LONG).show();
-        }
+        };
+        return sink;
+    }
+
+    // Nightsky: Remote Input's keyboard on the top screen, over its black cover.
+    private View topKeyboard;
+
+    private boolean remoteKeyboardOnTop() {
+        return game.app != null && game.app.getRole() == com.limelight.nvstream.http.NvApp.Role.INPUT_ONLY
+                && game.externalPresentation == null && !videoUsesSecondScreen()
+                && DesktopControlsPanel.remoteKeyboardOnTop(game);
+    }
+
+    boolean isTopKeyboardShown() { return topKeyboard != null; }
+
+    void toggleTopKeyboard() {
+        if (topKeyboard != null) hideTopKeyboard(); else showTopKeyboard();
+    }
+
+    private void showTopKeyboard() {
+        if (topKeyboard != null || !game.connected || game.isFinishing() || !remoteKeyboardOnTop()) return;
+        ViewGroup content = game.findViewById(android.R.id.content);
+        if (content == null) return;
+        Context themed = new android.view.ContextThemeWrapper(game, R.style.Theme_Nightjar_ThorControls);
+        View keyboard = DesktopControlsPanel.keyboardOnly(themed, sink());
+        keyboard.setContentDescription(game.getString(R.string.thor_top_keyboard));
+        // The lower part of the screen, like a system keyboard; the rest stays black.
+        int height = Math.round(content.getHeight() * 0.6f);
+        android.widget.FrameLayout.LayoutParams size = new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, height > 0 ? height : ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.Gravity.BOTTOM);
+        content.addView(keyboard, size);
+        topKeyboard = keyboard;
+    }
+
+    void hideTopKeyboard() {
+        View keyboard = topKeyboard;
+        topKeyboard = null;
+        if (keyboard == null) return;
+        if (keyboard.getParent() instanceof ViewGroup parent) parent.removeView(keyboard);
+        game.keyboardInput.releaseThorKeys();
     }
 
     void updateStatus() {
@@ -288,6 +339,7 @@ final class GameThorControls {
     }
 
     void dismiss() {
+        hideTopKeyboard();
         if(game.decoderRenderer!=null)game.decoderRenderer.setPictureComparison(false);
         screenTap.release();cancelPointPick();
         ThorControlsPresentation previous = presentation;

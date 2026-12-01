@@ -348,7 +348,7 @@ public class HostStreamProfileTest {
     public void everyFieldCanBeCopiedAloneAndFallsThroughWhenUnset() {
         HostStreamProfile full = HostStreamProfile.deserialize("v2;res=1920x1080;refresh=6000;bitrate=20000;" +
                 "scale=150;dpi=175;codec=FORCE_AV1;virtual=true;hdr=true;full_range=true;yuv444=true;vrr=false;" +
-                "upscaling=FSR1;sharpness=60;cas_strength=20;luma_strength=30;pacing=balanced;rtx_hdr=true;rtx_video=false");
+                "upscaling=FSR1;sharpness=60;cas_strength=20;luma_strength=30;pacing=balanced;rtx_hdr=true;rtx_video=false;hdr_format=hdr10;host_audio=true");
         assertEquals(HostStreamProfile.Field.values().length, full.count());
         HostStreamProfile copy = new HostStreamProfile();
         for (HostStreamProfile.Field field : HostStreamProfile.Field.values()) {
@@ -362,5 +362,71 @@ public class HostStreamProfileTest {
             copy.take(field, new HostStreamProfile());
         }
         assertTrue(copy.isEmpty());
+    }
+
+    @Test
+    public void lenientDeserializeKeepsValidFieldsAndSkipsUnknownOrCorruptTokens() {
+        HostStreamProfile profile = HostStreamProfile.deserializeLenient(
+                "v2;bitrate=30000;res=99999x1;hdr=maybe;fps=bad;unknown_key=value;yuv444=true");
+        assertEquals(Integer.valueOf(30000), profile.bitrate);
+        assertEquals(Boolean.TRUE, profile.yuv444);
+        assertNull(profile.hdr);
+        assertNull(profile.width);
+    }
+
+    @Test
+    public void clearVideoCrashFieldsClearsHdrChromaAndScaleWhileKeepingAudioOrBitrate() {
+        HostStreamProfile profile = HostStreamProfile.deserialize(
+                "v2;bitrate=40000;hdr=true;yuv444=true;full_range=true;codec=FORCE_AV1;scale=125;"
+                        + "vrr=true;real_vrr=true;upscaling=FSR1;sharpness=70;pacing=balanced;"
+                        + "host_times=true;newest=false;virtual=true;host_audio=true");
+        assertTrue(profile.clearVideoCrashFields());
+        assertNull(profile.hdr);
+        assertNull(profile.yuv444);
+        assertNull(profile.fullRange);
+        assertNull(profile.codec);
+        assertNull(profile.vrr);
+        assertNull(profile.realVrr);
+        assertNull(profile.upscalingMode);
+        assertNull(profile.upscalingSharpness);
+        assertNull(profile.pacing);
+        assertNull(profile.hostFrameTimes);
+        assertNull(profile.dropLateFrames);
+        assertEquals(Integer.valueOf(40000), profile.bitrate);
+        assertEquals(Integer.valueOf(125), profile.renderScale);
+        assertEquals(Boolean.TRUE, profile.virtualDisplay);
+        assertEquals(Boolean.TRUE, profile.playHostAudio);
+        assertFalse(profile.clearVideoCrashFields());
+    }
+
+    @Test
+    public void playHostAudioOverridesRoundTripAndFollowLayers() {
+        HostStreamProfile own = new HostStreamProfile();
+        own.playHostAudio = true;
+        assertFalse(own.isEmpty());
+        assertTrue(own.has(HostStreamProfile.Field.PLAY_HOST_AUDIO));
+        assertEquals(1, own.count());
+        assertEquals("v2;host_audio=true", own.serialize());
+
+        HostStreamProfile restored = HostStreamProfile.deserialize(own.serialize());
+        assertEquals(Boolean.TRUE, restored.playHostAudio);
+        PreferenceConfiguration config = new PreferenceConfiguration();
+        config.playHostAudio = false;
+        restored.applyTo(config);
+        assertTrue(config.playHostAudio);
+
+        HostStreamProfile off = HostStreamProfile.deserialize("v2;host_audio=false");
+        off.applyTo(config);
+        assertFalse(config.playHostAudio);
+
+        HostStreamProfile merged = new HostStreamProfile();
+        merged.take(HostStreamProfile.Field.PLAY_HOST_AUDIO, restored);
+        assertEquals(Boolean.TRUE, merged.playHostAudio);
+
+        PreferenceConfiguration global = new PreferenceConfiguration();
+        global.playHostAudio = true;
+        restored.keepOnlyDifferencesFrom(global);
+        assertNull(restored.playHostAudio);
+        assertTrue(restored.isEmpty());
     }
 }

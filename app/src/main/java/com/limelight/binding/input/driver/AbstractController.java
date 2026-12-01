@@ -91,7 +91,32 @@ public abstract class AbstractController {
     }
 
     private static synchronized ThreadPoolExecutor usbWorkerFor(String usbDeviceName) {
+        usbWorkers.entrySet().removeIf(entry ->
+                !entry.getKey().equals(usbDeviceName)
+                        && entry.getValue().getActiveCount() == 0
+                        && entry.getValue().getQueue().isEmpty());
         return usbWorkers.computeIfAbsent(usbDeviceName, name -> newUsbWorker());
+    }
+
+    /** Waits boundedly on a background thread for any queued USB stop/release work on {@code usbDeviceName}. */
+    static boolean awaitUsbWorker(String usbDeviceName, long timeoutMs) {
+        if (usbDeviceName == null) return true;
+        ThreadPoolExecutor worker;
+        synchronized (AbstractController.class) {
+            worker = usbWorkers.get(usbDeviceName);
+        }
+        if (worker == null) return true;
+        try {
+            worker.submit(() -> { }).get(timeoutMs, TimeUnit.MILLISECONDS);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (java.util.concurrent.ExecutionException
+                | java.util.concurrent.TimeoutException
+                | java.util.concurrent.RejectedExecutionException e) {
+            return false;
+        }
     }
 
     protected final void runOnUsbWorker(Runnable work) {
@@ -103,7 +128,9 @@ public abstract class AbstractController {
         runOnUsbWorker(() -> {
             if (!start()) {
                 stop();
-                onFailure.run();
+                // Queue onFailure behind any stop/release work queued by stop() so interface
+                // release and connection close finish before reporting failure or unplug.
+                runOnUsbWorker(onFailure);
             }
         });
     }
@@ -124,6 +151,12 @@ public abstract class AbstractController {
     public void setPlayerNumber(int playerNumber) {}
 
     public void setMotionEventState(byte motionType, short reportRateHz) {}
+
+    public void steamHaptic(byte[] report) {}
+
+    public void steamSettings(byte command, byte[] triples) {}
+
+    public byte[] readSteamAttributesPacket(byte controllerNumber) { return null; }
 
     protected void notifyDeviceRemoved() {
         listener.deviceRemoved(this);

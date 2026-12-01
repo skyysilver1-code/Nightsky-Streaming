@@ -217,13 +217,59 @@ public final class SimpleProfile {
         return true;
     }
 
+    /**
+     * The choice {@code key} currently matches on its own, or {@code null} when that row's
+     * advanced settings match none of its choices (so only that row reads as Custom).
+     */
+    static String rowChoice(Context context, String key) {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        SimpleProfileModel.Capabilities caps = capabilities(context);
+        SimpleProfileModel.Current cur = current(context);
+        if (HDR.equals(key)) {
+            String[] all = SimpleProfileModel.chosen(caps, cur);
+            return all != null ? all[2] : effectiveHdr(prefs);
+        }
+        if (SMOOTHNESS.equals(key)) {
+            String stored = read(prefs, SMOOTHNESS);
+            SimpleProfileModel.Values wanted = SimpleProfileModel.values(stored, "auto", "off", caps);
+            return wanted != null && matchesSmoothness(wanted, cur) ? stored : null;
+        }
+        if (PICTURE.equals(key)) {
+            String stored = read(prefs, PICTURE);
+            SimpleProfileModel.Values wanted = SimpleProfileModel.values("auto", stored, "off", caps);
+            return wanted != null && matchesPicture(wanted, cur) ? stored : null;
+        }
+        return null;
+    }
+
+    private static boolean matchesSmoothness(SimpleProfileModel.Values wanted, SimpleProfileModel.Current cur) {
+        if (cur.pacing == null || !wanted.pacing.equals(cur.pacing)) return false;
+        if (wanted.vrr != cur.vrr) return false;
+        if (wanted.vrr && wanted.realVrr != null && wanted.realVrr != cur.realVrr) return false;
+        return wanted.latencySwitches == cur.latencySwitches
+                && wanted.dropLateFrames == cur.dropLateFrames
+                && wanted.hostFrameTimes == cur.hostFrameTimes
+                && wanted.reduceRefresh == cur.reduceRefresh
+                && wanted.contentRate == cur.contentRate;
+    }
+
+    private static boolean matchesPicture(SimpleProfileModel.Values wanted, SimpleProfileModel.Current cur) {
+        if (cur.adaptiveQuality == null || !wanted.adaptiveQuality.equals(cur.adaptiveQuality)) return false;
+        boolean bitrateMatches = wanted.bitrateMilli == 1000
+                ? cur.bitrateMilli == null
+                : (cur.bitrateMilli != null && cur.bitrateMilli == wanted.bitrateMilli);
+        return bitrateMatches
+                && wanted.codec.equals(cur.codec)
+                && wanted.adaptiveBitrate == cur.adaptiveBitrate;
+    }
+
     /** {@code key} is Custom when the settings match no choice of the row. */
     static boolean custom(Context context, String key) {
-        return chosen(context) == null;
+        return rowChoice(context, key) == null;
     }
 
     /** The HDR choice the stream is using: Auto while its switch asks for HDR, Off while it does not. */
-    private static String effectiveHdr(SharedPreferences prefs) {
+    static String effectiveHdr(SharedPreferences prefs) {
         boolean streamed = prefs.getBoolean(PreferenceConfiguration.ENABLE_HDR_PREF_STRING,
                 PreferenceConfiguration.DEFAULT_ENABLE_HDR)
                 && !PreferenceConfiguration.isShieldAtvFirmwareWithBrokenHdr();
@@ -235,20 +281,18 @@ public final class SimpleProfile {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
         // The settings may equal a profile the stored choices do not name (a profile the player
         // matched by hand, or the app's defaults): a change starts from what the rows show.
-        String[] shown = chosen(context);
-        String smoothness = shown != null ? shown[0] : read(prefs, SMOOTHNESS);
-        String picture = shown != null ? shown[1] : read(prefs, PICTURE);
+        String smoothness = rowChoice(context, SMOOTHNESS);
+        if (smoothness == null) smoothness = read(prefs, SMOOTHNESS);
+        String picture = rowChoice(context, PICTURE);
+        if (picture == null) picture = read(prefs, PICTURE);
         // A pick in one row keeps the stream's own HDR choice: only the HDR row may change it.
-        String hdr = shown != null ? shown[2] : effectiveHdr(prefs);
+        String hdr = rowChoice(context, HDR);
+        if (hdr == null) hdr = effectiveHdr(prefs);
         if (SMOOTHNESS.equals(key)) smoothness = value;
         else if (PICTURE.equals(key)) picture = value;
         else if (HDR.equals(key)) hdr = value;
         else return false;
-        // Writing the whole profile must not turn the HDR switch on (or off) behind the player's
-        // back: a pick in another row keeps it exactly as it is.
-        boolean hdrSwitch = prefs.getBoolean(PreferenceConfiguration.ENABLE_HDR_PREF_STRING,
-                PreferenceConfiguration.DEFAULT_ENABLE_HDR);
-        return apply(context, prefs, smoothness, picture, hdr, HDR.equals(key) ? null : hdrSwitch);
+        return apply(context, prefs, smoothness, picture, hdr, key);
     }
 
     /** Writes the recommended profile: the one "Back to recommended" takes. */
@@ -260,68 +304,100 @@ public final class SimpleProfile {
                 recommended[0], recommended[1], recommended[2], null);
     }
 
+    /**
+     * Writes either the full recommended profile ({@code scopeKey == null}) or only the keys
+     * belonging to one Recommended row so changing HDR or Stream smoothness never silently wipes
+     * a user's manual bitrate, resolution, or frame rate (Rubylight #184).
+     */
     private static boolean apply(Context context, SharedPreferences prefs, String smoothness, String picture,
-                                 String hdr, Boolean hdrSwitch) {
+                                 String hdr, String scopeKey) {
         SimpleProfileModel.Capabilities caps = capabilities(context);
         SimpleProfileModel.Values values = SimpleProfileModel.values(smoothness, picture, hdr, caps);
         String nativeResolution = PreferenceConfiguration.nativeResolution(context);
         if (values == null || nativeResolution == null) return false;
-        String fps = Integer.toString(values.fps == null ? caps.refreshHz : values.fps);
-        int bitrate = PreferenceConfiguration.getDefaultBitrate(nativeResolution, fps) * values.bitrateMilli / 1000;
-        // Android's stored value for the Smoothest pacing is "smoothness" (FramePacingChoice).
-        String pacing = "smoothest".equals(values.pacing) ? "smoothness" : values.pacing;
-        // Remember the player's VRR before Smoothest turns it off; Balanced and the next choice
-        // restore it, also after the player changed VRR in Display since the last choice.
-        boolean currentVrr = prefs.getBoolean(PreferenceConfiguration.VRR_PREF_STRING, false);
-        boolean lastWritten = prefs.getBoolean(VRR_LAST, currentVrr);
-        boolean optIn = prefs.contains(VRR_OPT_IN) ? prefs.getBoolean(VRR_OPT_IN, false) : lastWritten;
-        if (currentVrr != lastWritten) optIn = currentVrr;
-        boolean writeVrr = values.vrr && DisplayFrameRatePolicy.vrrOffered(context);
-        // Lower it sooner that Save data wrote, before this choice replaces it.
-        boolean saveDataLowering = "save-data".equals(prefs.getString(PICTURE, null))
-                && AutoBitrateChoice.SOONER.equals(AutoBitrateChoice.read(prefs));
+        boolean full = scopeKey == null;
+        boolean writeSmoothness = full || SMOOTHNESS.equals(scopeKey);
+        boolean writePicture = full || PICTURE.equals(scopeKey);
+        boolean writeHdr = full || HDR.equals(scopeKey);
+
         SharedPreferences.Editor editor = prefs.edit()
                 .putString(SMOOTHNESS, smoothness)
                 .putString(PICTURE, picture)
-                .putString(HDR, hdr)
-                .putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, nativeResolution)
-                .putBoolean(PreferenceConfiguration.RESOLUTION_FOLLOWS_SCREEN_PREF_STRING, true)
-                .putString(PreferenceConfiguration.FPS_PREF_STRING, fps)
-                .putInt(PreferenceConfiguration.BITRATE_PREF_STRING, bitrate)
-                .putBoolean(PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING, values.bitrateMilli != 1000)
-                .putString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, pacing)
-                .putBoolean(SettingRules.DROP_LATE_FRAMES, values.dropLateFrames)
-                .putBoolean(PreferenceConfiguration.HOST_FRAME_TIMES_PREF_STRING, values.hostFrameTimes)
-                .putBoolean(PreferenceConfiguration.VRR_PREF_STRING, writeVrr)
-                .putBoolean(VRR_OPT_IN, optIn)
-                .putBoolean(VRR_LAST, writeVrr)
-                .putBoolean("checkbox_reduce_refresh_rate", values.reduceRefresh)
-                .putBoolean(PreferenceConfiguration.CONTENT_RATE_FRAME_RATE_PREF_STRING, values.contentRate)
-                .putString(PreferenceConfiguration.VIDEO_FORMAT_PREF_STRING, codec(values.codec))
-                .putBoolean(PreferenceConfiguration.ENABLE_HDR_PREF_STRING,
-                        hdrSwitch != null ? hdrSwitch : values.hdr)
-                .putString("adaptive_quality_mode", "save-power".equals(values.adaptiveQuality) ? "battery" : "off");
-        // A choice that turns Nightjar's own lowering on (Save data) sets Lower bitrate to Lower it sooner, and one
-        // that leaves Save data takes that back to The PC decides. The page does not show that row, so every other
-        // choice leaves it (an earlier Never: keep my bitrate too).
-        if (values.adaptiveBitrate || saveDataLowering) {
-            editor.putString(AutoBitrateChoice.SETTINGS_KEY,
-                            values.adaptiveBitrate ? AutoBitrateChoice.SOONER : AutoBitrateChoice.PC)
-                    .remove(AutoBitrateChoice.RETIRED_BUSY).remove(AutoBitrateChoice.RETIRED_LOST)
-                    .remove(AutoBitrateChoice.RETIRED_KEEP);
+                .putString(HDR, hdr);
+
+        String defaultFps = Integer.toString(values.fps == null ? caps.refreshHz : values.fps);
+        if (full || !prefs.contains(PreferenceConfiguration.RESOLUTION_PREF_STRING)) {
+            editor.putString(PreferenceConfiguration.RESOLUTION_PREF_STRING, nativeResolution)
+                    .putBoolean(PreferenceConfiguration.RESOLUTION_FOLLOWS_SCREEN_PREF_STRING, true);
         }
-        if (values.realVrr != null) editor.putBoolean(PreferenceConfiguration.REAL_VRR_PREF_STRING, values.realVrr);
-        if (values.latencySwitches) {
-            for (String switchKey : StreamPreset.LATENCY_SWITCHES) {
-                if (StreamPreset.setsLatencySwitch(switchKey)) editor.putBoolean(switchKey, true);
+        if (full || !prefs.contains(PreferenceConfiguration.FPS_PREF_STRING)) {
+            editor.putString(PreferenceConfiguration.FPS_PREF_STRING, defaultFps);
+        }
+
+        if (writeSmoothness) {
+            // Android's stored value for the Smoothest pacing is "smoothness" (FramePacingChoice).
+            String pacing = "smoothest".equals(values.pacing) ? "smoothness" : values.pacing;
+            // Remember the player's VRR before Smoothest turns it off; Balanced and the next choice
+            // restore it, also after the player changed VRR in Display since the last choice.
+            boolean currentVrr = prefs.getBoolean(PreferenceConfiguration.VRR_PREF_STRING, false);
+            boolean lastWritten = prefs.getBoolean(VRR_LAST, currentVrr);
+            boolean optIn = prefs.contains(VRR_OPT_IN) ? prefs.getBoolean(VRR_OPT_IN, false) : lastWritten;
+            if (currentVrr != lastWritten) optIn = currentVrr;
+            boolean writeVrr = values.vrr && DisplayFrameRatePolicy.vrrOffered(context);
+            editor.putString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, pacing)
+                    .putBoolean(SettingRules.DROP_LATE_FRAMES, values.dropLateFrames)
+                    .putBoolean(PreferenceConfiguration.HOST_FRAME_TIMES_PREF_STRING, values.hostFrameTimes)
+                    .putBoolean(PreferenceConfiguration.VRR_PREF_STRING, writeVrr)
+                    .putBoolean(VRR_OPT_IN, optIn)
+                    .putBoolean(VRR_LAST, writeVrr)
+                    .putBoolean("checkbox_reduce_refresh_rate", values.reduceRefresh)
+                    .putBoolean(PreferenceConfiguration.CONTENT_RATE_FRAME_RATE_PREF_STRING, values.contentRate);
+            if (values.realVrr != null) editor.putBoolean(PreferenceConfiguration.REAL_VRR_PREF_STRING, values.realVrr);
+            if (values.latencySwitches) {
+                for (String switchKey : StreamPreset.LATENCY_SWITCHES) {
+                    if (StreamPreset.setsLatencySwitch(switchKey)) editor.putBoolean(switchKey, true);
+                }
             }
         }
+
+        if (writePicture) {
+            String activeResolution = full ? nativeResolution
+                    : prefs.getString(PreferenceConfiguration.RESOLUTION_PREF_STRING, nativeResolution);
+            String activeFps = full ? defaultFps
+                    : prefs.getString(PreferenceConfiguration.FPS_PREF_STRING, defaultFps);
+            int bitrate = PreferenceConfiguration.getDefaultBitrate(activeResolution, activeFps) * values.bitrateMilli / 1000;
+            // Lower it sooner that Save data wrote, before this choice replaces it.
+            boolean saveDataLowering = "save-data".equals(prefs.getString(PICTURE, null))
+                    && AutoBitrateChoice.SOONER.equals(AutoBitrateChoice.read(prefs));
+            editor.putInt(PreferenceConfiguration.BITRATE_PREF_STRING, bitrate)
+                    .putBoolean(PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING, values.bitrateMilli != 1000)
+                    .putString(PreferenceConfiguration.VIDEO_FORMAT_PREF_STRING, codec(values.codec))
+                    .putString("adaptive_quality_mode", "save-power".equals(values.adaptiveQuality) ? "battery" : "off");
+            // A choice that turns Nightjar's own lowering on (Save data) sets Lower bitrate to Lower it sooner, and one
+            // that leaves Save data takes that back to The PC decides. The page does not show that row, so every other
+            // choice leaves it (an earlier Never: keep my bitrate too).
+            if (values.adaptiveBitrate || saveDataLowering) {
+                editor.putString(AutoBitrateChoice.SETTINGS_KEY,
+                                values.adaptiveBitrate ? AutoBitrateChoice.SOONER : AutoBitrateChoice.PC)
+                        .remove(AutoBitrateChoice.RETIRED_BUSY).remove(AutoBitrateChoice.RETIRED_LOST)
+                        .remove(AutoBitrateChoice.RETIRED_KEEP);
+            }
+        }
+
+        // Persist the effective HDR switch without flipping it when another row was picked.
+        editor.putBoolean(PreferenceConfiguration.ENABLE_HDR_PREF_STRING,
+                writeHdr ? values.hdr
+                        : prefs.getBoolean(PreferenceConfiguration.ENABLE_HDR_PREF_STRING,
+                                PreferenceConfiguration.DEFAULT_ENABLE_HDR));
+
         if (!editor.commit()) {
             com.limelight.LimeLog.warning("Simple settings: the profile could not be saved");
             return false;
         }
         cachedCapabilities = null;
-        AutoBitrateChoice.clearPcChoices(context);
+        if (writePicture) {
+            AutoBitrateChoice.clearPcChoices(context);
+        }
         return true;
     }
 
@@ -359,7 +435,7 @@ public final class SimpleProfile {
         }
         Integer bitrateMilli = null;
         if (prefs.getBoolean(PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING, false)) {
-            String res = nativeResolution != null ? nativeResolution
+            String res = (nativeSize && nativeResolution != null) ? nativeResolution
                     : storedResolution.contains("x") ? storedResolution : PreferenceConfiguration.DEFAULT_RESOLUTION;
             int defaultBitrate = PreferenceConfiguration.getDefaultBitrate(res, Integer.toString(storedFps));
             int stored = prefs.getInt(PreferenceConfiguration.BITRATE_PREF_STRING, defaultBitrate);
