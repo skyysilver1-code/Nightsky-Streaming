@@ -585,6 +585,11 @@ final class GameKeyboardInput {
         floatingKeyboard.setVisibility(View.GONE);
     }
 
+    /** Nightsky: Remote Input's PC keyboard on the top screen sends like the floating keyboard. */
+    void sendTopKeyboardKey(int vk, boolean down, byte modifiers) {
+        sendFloatingKey(vk, down, modifiers);
+    }
+
     private void sendFloatingKey(int vk, boolean down, byte modifiers) {
         boolean canSend = game.conn != null && game.conn.canSendInput();
         if (down && (!canSend || !game.connected || !game.foreground || !game.grabbedInput || game.streamMenu != null)) return;

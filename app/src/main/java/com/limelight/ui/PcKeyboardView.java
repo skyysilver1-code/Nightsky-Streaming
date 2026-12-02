@@ -43,6 +43,8 @@ public final class PcKeyboardView extends View {
     private boolean floating, oled;
     private ThorSounds floatingSounds;
     private int heightLimit = Integer.MAX_VALUE;
+    // Nightsky: the keys stretch to the height given (Remote Input's top-screen keyboard).
+    private boolean fillHeight;
 
     public PcKeyboardView(Context context, PcKeyboardController controller) {
         super(context);
@@ -86,7 +88,7 @@ public final class PcKeyboardView extends View {
         this.haptics = haptics;
     }
 
-    void setFloatingTheme(boolean oled) {
+    public void setFloatingTheme(boolean oled) {
         floating = true;
         if (floatingSounds == null) floatingSounds = new ThorSounds(getContext());
         this.oled = oled;
@@ -122,6 +124,12 @@ public final class PcKeyboardView extends View {
         super.onDetachedFromWindow();
     }
 
+    /** Nightsky: stretch the keys to the whole height the parent gives, instead of keeping them about square. */
+    public void setFillHeight(boolean fill) {
+        fillHeight = fill;
+        requestLayout();
+    }
+
     /** The most height the keys may take; the overlay sets it from the window and the size setting. */
     void setHeightLimit(int limit) {
         heightLimit = limit;
@@ -133,6 +141,9 @@ public final class PcKeyboardView extends View {
         PcKeyboardLayout layout = controller.layout();
         // Keys about as tall as they are wide at most; a short window squeezes them instead of scrolling.
         int natural = Math.round(width / layout.widthUnits() * layout.rowCount() * 1.1f);
+        if (fillHeight && MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED) {
+            natural = MeasureSpec.getSize(heightSpec);
+        }
         setMeasuredDimension(width, Math.max(1, Math.min(natural, heightLimit)));
     }
 

@@ -267,28 +267,46 @@ final class GameThorControls {
         if (topKeyboard != null) hideTopKeyboard(); else showTopKeyboard();
     }
 
-    /** Nightsky: the share of the top screen's height the Remote Input keyboard takes. */
-    static final float TOP_KEYBOARD_HEIGHT = 0.7f;
+    /** Nightsky: the margin around the Remote Input keyboard, which fills the rest of the top screen. */
+    static final int TOP_KEYBOARD_MARGIN_DP = 8;
+    private com.limelight.binding.input.keyboard.PcKeyboardController topKeys;
 
     private void showTopKeyboard() {
         if (topKeyboard != null || !game.connected || game.isFinishing() || !remoteKeyboardOnTop()) return;
         ViewGroup content = game.findViewById(android.R.id.content);
         if (content == null) return;
-        Context themed = new android.view.ContextThemeWrapper(game, R.style.Theme_Nightjar_ThorControls);
-        View keyboard = DesktopControlsPanel.keyboardOnly(themed, sink());
-        keyboard.setContentDescription(game.getString(R.string.thor_top_keyboard));
-        // The whole width and the lower 70% of the screen, like a large system keyboard; the rest stays black.
-        int height = Math.round(content.getHeight() * TOP_KEYBOARD_HEIGHT);
-        android.widget.FrameLayout.LayoutParams size = new android.widget.FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, height > 0 ? height : ViewGroup.LayoutParams.MATCH_PARENT,
-                android.view.Gravity.BOTTOM);
-        content.addView(keyboard, size);
-        topKeyboard = keyboard;
+        // A PC-style keyboard with the F keys (the floating keyboard's compact layout), over the whole black top screen.
+        android.widget.FrameLayout frame = new android.widget.FrameLayout(game);
+        frame.setBackgroundColor(0xFF000000);
+        frame.setClickable(true);
+        frame.setMotionEventSplittingEnabled(true);
+        frame.setContentDescription(game.getString(R.string.thor_top_keyboard));
+        com.limelight.ui.PcKeyboardView[] view = new com.limelight.ui.PcKeyboardView[1];
+        topKeys = new com.limelight.binding.input.keyboard.PcKeyboardController(
+                com.limelight.binding.input.keyboard.PcKeyboardLayout.COMPACT_ANSI, game.keyboardInput::sendTopKeyboardKey,
+                new com.limelight.binding.input.keyboard.PcKeyboardController.Host() {
+                    @Override public void close() { hideTopKeyboard(); }
+                    @Override public void changed() { if (view[0] != null) view[0].changed(); }
+                }, true);
+        view[0] = new com.limelight.ui.PcKeyboardView(game, topKeys);
+        view[0].setFloatingTheme(true);
+        view[0].setFillHeight(true);
+        int margin = Math.round(TOP_KEYBOARD_MARGIN_DP * game.getResources().getDisplayMetrics().density);
+        android.widget.FrameLayout.LayoutParams keys = new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        keys.setMargins(margin, margin, margin, margin);
+        frame.addView(view[0], keys);
+        content.addView(frame, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        topKeyboard = frame;
     }
 
     void hideTopKeyboard() {
         View keyboard = topKeyboard;
         topKeyboard = null;
+        com.limelight.binding.input.keyboard.PcKeyboardController keys = topKeys;
+        topKeys = null;
+        if (keys != null) keys.release();
         if (keyboard == null) return;
         if (keyboard.getParent() instanceof ViewGroup parent) parent.removeView(keyboard);
         game.keyboardInput.releaseThorKeys();
