@@ -210,7 +210,7 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
     // Nightsky: how long CAS and Luma take from the decoder's release to the present being queued, over the last
     // frames, so the host's phase lock can count a sharpened frame ready when it is (MediaCodecVsyncPacer).
     static final long PHASE_LEAD_MIN_NS = 2_000_000L, PHASE_LEAD_MAX_NS = 8_000_000L, PHASE_LEAD_MARGIN_NS = 1_000_000L;
-    private final long[] leadSamplesNs = new long[8];
+    private long[] leadSamplesNs;
     private int leadSampleIndex;
     private volatile long phaseLeadNs = PHASE_LEAD_MIN_NS;
 
@@ -722,6 +722,7 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         }
         if (tracksSharpeningHandoff() && frame[0] > 0) {
             long queuedNs = System.nanoTime();
+            if (leadSamplesNs == null) leadSamplesNs = new long[8];
             leadSamplesNs[leadSampleIndex] = Math.max(0, queuedNs - frame[0]);
             leadSampleIndex = (leadSampleIndex + 1) % leadSamplesNs.length;
             phaseLeadNs = phaseLead(leadSamplesNs, (long) (policy.getAddedMs() * 1_000_000f));
