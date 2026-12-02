@@ -212,7 +212,9 @@ public class ControlCenterTest {
                     assertSame(menu.sheet().primary(), menu.row(CLOSE));
                     assertSame(exits, menu.row(DISCONNECT).getParent());
                     assertEquals(role + " " + module, role == NvApp.Role.STREAM ? 1 : 0, danger(exits));
-                    assertEquals(role + " " + module, role == NvApp.Role.STREAM ? 2 : 1, exits.getChildCount());
+                    // Nightsky: Reconnect stands left of Disconnect.
+                    assertEquals(role + " " + module, role == NvApp.Role.STREAM ? 3 : 2, exits.getChildCount());
+                    assertEquals(role + " " + module, 0, exits.indexOfChild(menu.row(RECONNECT)));
                 }
                 menu.sheet().dismiss();
             }
