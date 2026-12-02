@@ -191,11 +191,11 @@ public final class StreamMenuModel {
                 }
                 grid.add(beforeShortcuts, new Cell(Cell.Kind.TILE, APPLY_PRESET, null, null, -1));
             }
-            // Nightsky puts Reconnect after the shortcuts and Add on the main page.
+            // Nightsky shows Reconnect in the footer, left of Disconnect (StreamMenu.addFooter), so no page lists it.
             if (more.remove("reconnect")) {
                 if (more.isEmpty()) grid.removeIf(cell -> MORE.equals(cell.id));
-                grid.add(new Cell(Cell.Kind.TILE, "reconnect", null, null, -1));
             }
+            grid.removeIf(cell -> "reconnect".equals(cell.id));
             List<String> footer = new ArrayList<>();
             Collections.addAll(footer, strings(answer.getJSONArray("footer")));
             java.util.Map<String, String> running = new java.util.HashMap<>();

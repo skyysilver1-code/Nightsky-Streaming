@@ -267,6 +267,9 @@ final class GameThorControls {
         if (topKeyboard != null) hideTopKeyboard(); else showTopKeyboard();
     }
 
+    /** Nightsky: the share of the top screen's height the Remote Input keyboard takes. */
+    static final float TOP_KEYBOARD_HEIGHT = 0.7f;
+
     private void showTopKeyboard() {
         if (topKeyboard != null || !game.connected || game.isFinishing() || !remoteKeyboardOnTop()) return;
         ViewGroup content = game.findViewById(android.R.id.content);
@@ -274,8 +277,8 @@ final class GameThorControls {
         Context themed = new android.view.ContextThemeWrapper(game, R.style.Theme_Nightjar_ThorControls);
         View keyboard = DesktopControlsPanel.keyboardOnly(themed, sink());
         keyboard.setContentDescription(game.getString(R.string.thor_top_keyboard));
-        // The lower part of the screen, like a system keyboard; the rest stays black.
-        int height = Math.round(content.getHeight() * 0.6f);
+        // The whole width and the lower 70% of the screen, like a large system keyboard; the rest stays black.
+        int height = Math.round(content.getHeight() * TOP_KEYBOARD_HEIGHT);
         android.widget.FrameLayout.LayoutParams size = new android.widget.FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, height > 0 ? height : ViewGroup.LayoutParams.MATCH_PARENT,
                 android.view.Gravity.BOTTOM);

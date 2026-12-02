@@ -368,8 +368,11 @@ public class StreamMenuNavigationTest {
             assertNotNull("the page that opens has something to choose", first);
             assertTrue("and the focus starts on it", first.isFocusedByDefault());
             assertNotSame(menu.row(DISCONNECT), first);
-            assertNotNull("Reconnect is on Controls & PC", menu.reveal(RECONNECT));
-            assertEquals(ControlCenterModel.CONTROLS_PC, menu.module());
+            // Nightsky: Reconnect is a footer button, left of Disconnect.
+            android.view.ViewGroup exits = menu.sheet().exits();
+            int reconnect = exits.indexOfChild(menu.row(RECONNECT));
+            assertTrue("Reconnect is in the footer", reconnect >= 0);
+            assertEquals("left of Disconnect", reconnect + 1, exits.indexOfChild(menu.row(DISCONNECT)));
             // Back opened the menu; Back again only closes it.
             menu.sheet().onBackPressed();
             assertFalse(menu.sheet().isShowing());

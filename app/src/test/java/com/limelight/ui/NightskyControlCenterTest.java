@@ -67,7 +67,7 @@ public class NightskyControlCenterTest {
             assertEquals(ControlCenterModel.QUICK, dock.moduleOf("floating_keyboard"));
             assertEquals(ControlCenterModel.QUICK, dock.moduleOf("thor_controls"));
             assertEquals(ControlCenterModel.PICTURE, dock.moduleOf("cas"));
-            assertEquals(ControlCenterModel.POWER, dock.moduleOf("apply_preset"));
+            assertEquals("Apply preset is on Quick", ControlCenterModel.QUICK, dock.moduleOf("apply_preset"));
             List<String> quickRows = dock.page(ControlCenterModel.QUICK).rows;
             assertEquals("Customize buttons ends Quick's list", "menu_buttons", quickRows.get(quickRows.size() - 1));
             for (String id : new String[] {"floating_keyboard", "thor_controls", "cas", "apply_preset"}) {

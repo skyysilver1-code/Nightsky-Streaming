@@ -709,6 +709,8 @@
     <string name="thor_top_keyboard" tools:ignore="MissingTranslation">Top screen keyboard</string>
     <string name="title_checkbox_local_mouse_cursor">Local mouse cursor</string>
     <string name="summary_checkbox_local_mouse_cursor">Draws a physical mouse or touchpad cursor on this device at display refresh rate with no round-trip delay. Games that hide the cursor still receive raw relative movement.</string>
+    <string name="title_nightsky_large_local_cursor" tools:ignore="MissingTranslation">Larger local cursor</string>
+    <string name="summary_nightsky_large_local_cursor" tools:ignore="MissingTranslation">Draws Nightsky’s own cursor bigger and easier to see, instead of at the PC cursor’s size. Turn it on if the cursor is hard to see; it then changes size when the PC’s own cursor shows.</string>
     <string name="title_checkbox_report_device_battery">Report device battery</string>
     <string name="summary_checkbox_report_device_battery">Reports this device’s battery level and charging state for controllers without a battery of their own (built-in handheld controls, USB-C grips and on-screen controls), so the PC and Steam can show it.</string>
 </resources>

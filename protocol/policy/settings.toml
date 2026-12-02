@@ -2470,6 +2470,15 @@ shown_only = "while a mouse or a touchpad is connected"
 advice = "Draw the mouse pointer on this device at display refresh rate with no round-trip delay; games that hide the cursor still get raw relative movement."
 
 [[android_setting]]
+key = "nightsky_large_local_cursor"
+category = "category_input_settings"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+advice = "Nightsky: off by default, which draws the local cursor (the trackpad's and Local mouse cursor's) at the PC cursor's size in the video, so it does not change size when the PC's own cursor shows. On draws it at Nightjar's larger size, one PC pixel at 100% scaling to one dp, which is easier to see on a small screen. Android only."
+
+[[android_setting]]
 key = "seekbar_trackpad_speed"
 category = "category_input_settings"
 tier = "more"

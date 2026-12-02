@@ -71,6 +71,9 @@ final class GameFingerTouchHandler {
 
     void ensureTrackpadPointer(int mode) {
         if (game.trackpadPointer == null) {
+            // Nightsky: the local cursor at the PC cursor's size unless Larger local cursor is on.
+            com.limelight.ui.LocalCursorView localCursor = game.findViewById(R.id.localCursor);
+            if (localCursor != null) localCursor.setPcSize(!game.prefConfig.largeLocalCursor);
             game.trackpadPointer = new TrackpadPointer(game.conn, game.streamView, game.findViewById(R.id.localCursor),
                     game.prefConfig.absoluteMouseMode && !isInputOnly(),
                     game.prefConfig.trackpadAcceleration ? PointerAcceleration.forCurve(game.prefConfig.trackpadAccelerationCurve) : null,

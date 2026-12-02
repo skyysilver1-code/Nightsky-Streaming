@@ -91,7 +91,8 @@ public class StreamMenuModelContractTest {
                     StreamMenuModel.Layout layout = StreamMenuModel.layout(Arrays.asList(new StreamMenuModel.Offer("keyboard", null),
                             new StreamMenuModel.Offer("overlay", false), new StreamMenuModel.Offer("reconnect", null),
                             new StreamMenuModel.Offer("disconnect", null), new StreamMenuModel.Offer("quit_game", null)), 1);
-                    assertEquals(5, layout.grid.size());
+                    // Nightsky: Reconnect is in the footer beside Disconnect, not on the grid.
+                    assertEquals(4, layout.grid.size());
                     assertEquals(StreamMenuModel.Cell.Kind.TILE, layout.grid.get(0).kind);
                     assertEquals("keyboard", layout.grid.get(0).id);
                     assertNull(layout.grid.get(0).on);
@@ -102,7 +103,6 @@ public class StreamMenuModelContractTest {
                     assertEquals(StreamMenuModel.Cell.Kind.SHORTCUT, layout.grid.get(2).kind);
                     assertEquals(0, layout.grid.get(2).shortcut);
                     assertEquals(StreamMenuModel.Cell.Kind.ADD, layout.grid.get(3).kind);
-                    assertEquals("reconnect", layout.grid.get(4).id);
                     assertTrue(layout.more.isEmpty());
                     assertEquals(Arrays.asList(StreamMenuModel.CLOSE, "disconnect", "quit_game"), layout.footer);
                     break;

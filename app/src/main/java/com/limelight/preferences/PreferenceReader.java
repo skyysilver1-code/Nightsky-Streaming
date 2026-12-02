@@ -435,6 +435,7 @@ final class PreferenceReader {
         }
         config.upscalingSharpness = config.defaultSharpness(config.upscalingMode);
         config.steadyPyroWaveBitrate = prefs.getBoolean("steady_pyrowave_bitrate", false);
+        config.largeLocalCursor = prefs.getBoolean("nightsky_large_local_cursor", false);
         config.vulkanRender = prefs.getBoolean(VULKAN_RENDER_PREF_STRING, false);
         config.debugHdrHlgOnly = prefs.getBoolean(DEBUG_HDR_HLG_ONLY_PREF_STRING, false);
         if (config.vrr) {

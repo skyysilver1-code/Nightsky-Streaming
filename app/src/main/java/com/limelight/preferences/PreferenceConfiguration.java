@@ -237,6 +237,8 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     int[] sharpeningDefaults;
     // Nightsky: PyroWave's bitrate held steady instead of following the network (Advanced).
     public boolean steadyPyroWaveBitrate;
+    /** Nightsky: the local cursor at Nightjar's larger size instead of the PC cursor's size in the video. */
+    public boolean largeLocalCursor;
 
     int defaultSharpness(UpscalingPolicy.Mode mode) {
         return sharpeningDefaults == null ? upscalingSharpness : sharpeningDefaults[mode.ordinal()];

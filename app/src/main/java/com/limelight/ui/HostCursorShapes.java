@@ -184,11 +184,14 @@ public final class HostCursorShapes {
 
     /**
      * One host pixel at the host's 100% scale becomes one dp here, so a 32-pixel Windows cursor
-     * sent from a 200% display (64 pixels) is as large as one from a 100% display.
+     * sent from a 200% display (64 pixels) is as large as one from a 100% display. With Nightsky's
+     * default PC size, a host pixel is drawn as large as a stream pixel is on screen instead.
      */
     private Shape decode(CursorShapeMessage message) {
         Bitmap bitmap = Bitmap.createBitmap(message.argbPixels(), message.width, message.height, Bitmap.Config.ARGB_8888);
-        float scale = resources.getDisplayMetrics().density * 100f / message.scalePercent;
+        // Nightsky: at the PC's size a host pixel covers what a stream pixel does in the video.
+        float pcScale = cursorView.pcCursorScale();
+        float scale = pcScale > 0 ? pcScale : resources.getDisplayMetrics().density * 100f / message.scalePercent;
         int width = Math.max(1, Math.round(message.width * scale));
         int height = Math.max(1, Math.round(message.height * scale));
         if (width != message.width || height != message.height) {

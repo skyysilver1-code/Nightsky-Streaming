@@ -544,7 +544,12 @@ public final class StreamMenu {
     private void renderWithoutModel(List<Entry> offered, String why) {
         failure = view.addNote(view.addGroup(), activity.getString(R.string.stream_menu_model_failed, why), true);
         List<Entry> plain = new ArrayList<>();
-        for (Entry entry : offered) if (!FALLBACK_FOOTER.contains(StreamMenuCatalog.id(entry.item))) plain.add(entry);
+        for (Entry entry : offered) {
+            if (FALLBACK_FOOTER.contains(StreamMenuCatalog.id(entry.item))) continue;
+            // Nightsky: Reconnect is in the footer beside Disconnect.
+            if (entry.item == Item.RECONNECT && reconnectBesideDisconnect(offered)) continue;
+            plain.add(entry);
+        }
         addRows(plain);
         entries.addAll(plain);
         if (!plain.isEmpty()) view.setFirstAction(rows.get(firstFocus(plain)));
@@ -595,8 +600,13 @@ public final class StreamMenu {
         for (Entry entry : offered) {
             if (entry.section == Section.SESSION && entry.destructive && footer.contains(StreamMenuCatalog.id(entry.item))) red = entry;
         }
+        Entry reconnect = StreamMenuCatalog.find(offered, StreamMenuCatalog.id(Item.RECONNECT));
         for (Entry entry : offered) {
             if (entry.section != Section.SESSION || !footer.contains(StreamMenuCatalog.id(entry.item))) continue;
+            // Nightsky: Reconnect, styled as Disconnect, to its left.
+            if (entry.item == Item.DISCONNECT && reconnect != null && !footer.contains(StreamMenuCatalog.id(Item.RECONNECT))) {
+                addFooterExit(reconnect, labels, model == null ? null : model.buttons, false, R.drawable.ic_refresh);
+            }
             String name = labels != null && labels.containsKey(StreamMenuCatalog.id(entry.item))
                     ? StreamMenuCatalog.label(activity, labels, StreamMenuCatalog.id(entry.item)) : activity.getString(entry.label);
             int icon = entry == red ? R.drawable.ic_glass_power : entry.item == Item.DISCONNECT ? R.drawable.ic_stream_leave : entry.icon;
@@ -607,6 +617,16 @@ public final class StreamMenu {
             entries.add(entry);
             button.setOnClickListener(pressed -> choose(entry));
         }
+    }
+
+    /** Nightsky: one more way out in the footer, as addFooter adds them. */
+    private void addFooterExit(Entry entry, Map<String, String> labels, Map<String, String> buttons, boolean red, int icon) {
+        String name = labels != null && labels.containsKey(StreamMenuCatalog.id(entry.item))
+                ? StreamMenuCatalog.label(activity, labels, StreamMenuCatalog.id(entry.item)) : activity.getString(entry.label);
+        MaterialButton button = dock.addExit(icon, name, red, StreamMenuCatalog.footerHotkey(buttons, entry.item));
+        rows.putIfAbsent(entry.item, button);
+        entries.add(entry);
+        button.setOnClickListener(pressed -> choose(entry));
     }
 
     /** A remote has no face buttons: the caps show only while a controller could press them. */
@@ -788,30 +808,31 @@ public final class StreamMenu {
         Set<String> pinned = prefs.getStringSet(PINNED_BUTTONS, Set.of());
         Set<String> moved = prefs.getStringSet(MORE_BUTTONS, Set.of());
         List<ControlCenterModel.Page> pages = new ArrayList<>();
-        boolean power = false;
+        // Reconnect stands in the footer, left of Disconnect (addFooter), so no page lists it.
+        String reconnect = StreamMenuCatalog.id(Item.RECONNECT);
+        boolean reconnectInFooter = reconnectBesideDisconnect(offered);
         for (ControlCenterModel.Page page : dock.pages) {
             List<StreamMenuModel.Cell> cards = new ArrayList<>();
             List<String> rows = new ArrayList<>();
             List<StreamMenuModel.Cell> late = new ArrayList<>();
             for (StreamMenuModel.Cell cell : page.cards) {
                 Entry entry = cell.id == null ? null : StreamMenuCatalog.find(offered, cell.id);
+                if (reconnectInFooter && reconnect.equals(cell.id)) continue;
                 if (cell.kind != StreamMenuModel.Cell.Kind.TILE) late.add(cell);
                 else if (customizable(entry) && moved.contains(buttonKey(entry.item))) rows.add(cell.id);
                 else cards.add(cell);
             }
             for (String id : page.rows) {
                 Entry entry = StreamMenuCatalog.find(offered, id);
+                if (reconnectInFooter && reconnect.equals(id)) continue;
                 if (customizable(entry) && pinned.contains(buttonKey(entry.item))) {
                     cards.add(new StreamMenuModel.Cell(StreamMenuModel.Cell.Kind.TILE, id, entry.checked, null, -1));
                 } else {
                     rows.add(id);
                 }
             }
-            if (ControlCenterModel.POWER.equals(page.module)) {
-                power = true;
-                placePreset(cards, rows, offered, pinned, moved);
-            }
             if (ControlCenterModel.QUICK.equals(page.module)) {
+                placePreset(cards, rows, offered, moved);
                 if (StreamMenuCatalog.find(offered, StreamMenuCatalog.id(Item.CONTROLLER_MOUSE_SETTINGS)) != null) {
                     rows.add(0, StreamMenuCatalog.id(Item.CONTROLLER_MOUSE_SETTINGS));
                 }
@@ -823,29 +844,22 @@ public final class StreamMenu {
             cards.addAll(late);
             pages.add(new ControlCenterModel.Page(page.module, cards, rows));
         }
-        if (!power && StreamMenuCatalog.find(offered, StreamMenuCatalog.id(Item.APPLY_PRESET)) != null) {
-            List<StreamMenuModel.Cell> cards = new ArrayList<>();
-            List<String> rows = new ArrayList<>();
-            placePreset(cards, rows, offered, pinned, moved);
-            pages.add(new ControlCenterModel.Page(ControlCenterModel.POWER, cards, rows));
-        }
         return dock.withPages(pages);
     }
 
-    // Apply preset sits beside Reconnect, which it is a kind of.
+    // Apply preset is one of Quick's cards, after the others and before the user's shortcuts.
     private static void placePreset(List<StreamMenuModel.Cell> cards, List<String> rows, List<Entry> offered,
-                                    Set<String> pinned, Set<String> moved) {
+                                    Set<String> moved) {
         String id = StreamMenuCatalog.id(Item.APPLY_PRESET);
         if (StreamMenuCatalog.find(offered, id) == null) return;
-        if (moved.contains(id)) {
-            rows.add(id);
-            return;
-        }
-        int at = 0;
-        for (int i = 0; i < cards.size(); i++) {
-            if (StreamMenuCatalog.id(Item.RECONNECT).equals(cards.get(i).id)) at = i + 1;
-        }
-        cards.add(at, new StreamMenuModel.Cell(StreamMenuModel.Cell.Kind.TILE, id, null, null, -1));
+        if (moved.contains(id)) rows.add(id);
+        else cards.add(new StreamMenuModel.Cell(StreamMenuModel.Cell.Kind.TILE, id, null, null, -1));
+    }
+
+    /** Nightsky: Reconnect is a footer button left of Disconnect whenever both are offered. */
+    static boolean reconnectBesideDisconnect(List<Entry> offered) {
+        return StreamMenuCatalog.find(offered, StreamMenuCatalog.id(Item.RECONNECT)) != null
+                && StreamMenuCatalog.find(offered, StreamMenuCatalog.id(Item.DISCONNECT)) != null;
     }
 
     private void renderMenuButtons(Options o) {

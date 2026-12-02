@@ -262,6 +262,8 @@ public final class TrackpadPointer {
     /** Places the drawn pointer over the stream pixel it points at, including desktop zoom and pan. */
     public void syncCursor() {
         if (!cursorShown || cursorView == null) return;
+        // Nightsky: how large a stream pixel is on screen, for a local cursor drawn at the PC's size.
+        if (streamView.getWidth() > 0 && referenceWidth > 1) cursorView.setPcScale((float) streamView.getWidth() / referenceWidth);
         float scale = 1, panX = 0, panY = 0;
         if (viewport != null) {
             scale = viewport.scale();
