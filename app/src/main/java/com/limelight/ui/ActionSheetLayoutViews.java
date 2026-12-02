@@ -284,20 +284,45 @@ final class ActionSheetLayoutViews {
             }
             int cell = (room - gap * (count - 1)) / count;
             int widest = 0;
+            int natural = 0;
             for (int i = 0; i < count; i++) {
                 android.view.View child = getChildAt(i);
                 child.measure(MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
                 widest = Math.max(widest, child.getMeasuredWidth());
+                natural += child.getMeasuredWidth();
             }
-            split = count > 1 && widest > cell;
+            // Nightsky: capsules of their own widths share the line when equal ones would not fit but these do,
+            // such as a small Reconnect beside Disconnect and Quit game.
+            boolean shared = count > 1 && widest > cell && natural + gap * (count - 1) <= room;
+            split = count > 1 && widest > cell && !shared;
             int height = getPaddingTop() + getPaddingBottom();
             if (split) {
                 height += measureLine(0, count - 1, (room - gap * (count - 2)) / (count - 1)) + gap;
                 height += measureLine(count - 1, count, room);
+            } else if (shared) {
+                height += measureShared(count, (room - gap * (count - 1) - natural) / count);
             } else {
                 height += measureLine(0, count, cell);
             }
             setMeasuredDimension(width, height);
+        }
+
+        // Nightsky: every child at its own width plus an equal share of the room left; answers the line's height.
+        private int measureShared(int count, int extra) {
+            int[] widths = new int[count];
+            for (int i = 0; i < count; i++) widths[i] = getChildAt(i).getMeasuredWidth() + extra;
+            int tallest = 0;
+            for (int i = 0; i < count; i++) {
+                android.view.View child = getChildAt(i);
+                child.measure(MeasureSpec.makeMeasureSpec(widths[i], MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                tallest = Math.max(tallest, child.getMeasuredHeight());
+            }
+            for (int i = 0; i < count; i++) {
+                getChildAt(i).measure(MeasureSpec.makeMeasureSpec(widths[i], MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(tallest, MeasureSpec.EXACTLY));
+            }
+            return tallest;
         }
 
         // Children [from, to) on one line, each as tall as the tallest; answers the line's height.

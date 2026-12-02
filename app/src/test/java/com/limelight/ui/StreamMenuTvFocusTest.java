@@ -100,13 +100,15 @@ public class StreamMenuTvFocusTest {
 
             View next = focused;
             boolean passedReturn = false;
-            for (int row = 0; row < 16 && next != null && next != menu.row(DISCONNECT); row++) {
+            // Nightsky: the first way out under the page is Reconnect, left of Disconnect.
+            for (int row = 0; row < 16 && next != null && next != menu.row(RECONNECT) && next != menu.row(DISCONNECT); row++) {
                 // As a remote's press does, the page scrolls the focused card into view before the next move.
                 assertTrue(next.requestFocus());
                 passedReturn |= next == menu.row(CLOSE);
                 next = next.focusSearch(View.FOCUS_DOWN);
             }
-            assertSame("Down through the cards and rows reaches Disconnect", menu.row(DISCONNECT), next);
+            assertTrue("Down through the cards and rows reaches the ways out",
+                    next != null && next.getParent() == menu.sheet().exits());
             assertTrue("past Return to stream, the first control under the page", passedReturn);
             assertTrue(focused.requestFocus());
             ShadowLooper.idleMainLooper(400, TimeUnit.MILLISECONDS);

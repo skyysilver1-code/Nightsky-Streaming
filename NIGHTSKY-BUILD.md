@@ -26,7 +26,7 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 - The local cursor (the trackpad's and Local mouse cursor's) is drawn at the PC cursor's size in the video by default, so it no longer jumps in size when the PC's own cursor shows: Nightsky's arrow at 0.8 stream pixels a unit, and the PC's cursor shapes one host pixel to one stream pixel on screen. New setting Touch & mouse → Larger local cursor (`nightsky_large_local_cursor`, off) brings back Nightjar's size, one PC pixel at 100% to one dp.
 - Remote Input's top-screen keyboard spans the whole width and 70% of the screen's height (was 60%).
-- Control Center: Reconnect is a footer button left of Disconnect, styled like it, and no page lists it. Apply preset is one of Quick's cards (it was on Power), after the others and before the user's shortcuts; Customize buttons can still move it to Quick's list.
+- Control Center: Reconnect is a footer button left of Disconnect, in its style but as an icon capsule (named for TalkBack and in a tooltip), and no page lists it; the dock's footer list holds it before Disconnect. The footer bar lets capsules of their own widths share the line when equal ones would not fit but these do, so Quit game stays beside Disconnect. Apply preset is one of Quick's cards (it was on Power), after the others and before the user's shortcuts; Customize buttons can still move it to Quick's list.
 
 ## Changes in Build 159
 

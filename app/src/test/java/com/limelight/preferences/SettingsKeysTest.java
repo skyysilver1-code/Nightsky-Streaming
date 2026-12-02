@@ -383,6 +383,7 @@ public class SettingsKeysTest {
         reads.put("checkbox_quick_resume", new Read(false, true, c -> c.quickResume));
         reads.put("checkbox_enable_sops", new Read(true, false, c -> c.enableSops));
         reads.put("steady_pyrowave_bitrate", new Read(false, true, c -> c.steadyPyroWaveBitrate));
+        reads.put("nightsky_large_local_cursor", new Read(false, true, c -> c.largeLocalCursor));
         reads.put("checkbox_codec_low_latency", new Read(true, false, c -> c.codecLowLatency));
         reads.put("checkbox_vendor_low_latency", new Read(true, false, c -> c.vendorLowLatency));
         reads.put("list_hevc_low_latency_mode", new Read("auto", "on", c -> c.hevcLowLatencyMode));

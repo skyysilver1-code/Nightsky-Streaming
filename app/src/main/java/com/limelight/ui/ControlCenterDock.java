@@ -417,7 +417,9 @@ public final class ControlCenterDock extends Dialog implements ControlCenterFram
     private void markExits() {
         boolean marks = !compact || isSheet();
         for (Map.Entry<MaterialButton, Integer> exit : exitMarks.entrySet()) {
-            if (!marks) exit.getKey().setIcon(null);
+            // Nightsky: a capsule without a name (Reconnect) keeps its icon.
+            boolean named = exit.getKey().getText() != null && exit.getKey().getText().length() > 0;
+            if (!marks && named) exit.getKey().setIcon(null);
             else if (exit.getKey().getIcon() == null) exit.getKey().setIconResource(exit.getValue());
         }
     }

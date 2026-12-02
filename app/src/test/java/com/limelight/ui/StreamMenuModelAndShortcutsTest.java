@@ -280,7 +280,10 @@ public class StreamMenuModelAndShortcutsTest {
                 android.view.ViewGroup footer = (android.view.ViewGroup) menu.row(DISCONNECT).getParent();
                 assertTrue(footer instanceof ActionSheet.FooterBar);
                 assertSame(footer, menu.row(quit).getParent());
-                assertEquals("Disconnect, then Quit game", 2, footer.getChildCount());
+                // Nightsky: Reconnect, Disconnect, then Quit game.
+                assertEquals("Reconnect, Disconnect, then Quit game", 3, footer.getChildCount());
+                assertSame(footer, menu.row(RECONNECT).getParent());
+                assertEquals(0, footer.indexOfChild(menu.row(RECONNECT)));
                 assertNull("End session is not a third way out", menu.row(END_HOST_SESSION));
                 assertEquals(activity.getString(R.string.stream_tile_quit_game), menu.row(quit).getText().toString());
                 assertEquals("Quit game", menu.row(quit).getText().toString());
@@ -296,9 +299,9 @@ public class StreamMenuModelAndShortcutsTest {
                         && ((GlassControlDrawable) menu.row(quit).getBackground()).kind() == GlassControlDrawable.Kind.DANGER);
                 assertFalse("End session is a plain row", end.getBackground() instanceof GlassControlDrawable
                         && ((GlassControlDrawable) end.getBackground()).kind() == GlassControlDrawable.Kind.DANGER);
-                // The same two ways out stand under Power too, and Quit game stays the one red control.
+                // The same ways out stand under Power too, and Quit game stays the one red control.
                 assertSame(footer, menu.row(quit).getParent());
-                assertEquals(2, footer.getChildCount());
+                assertEquals(3, footer.getChildCount());
                 end.performClick();
                 assertEquals(Arrays.asList(END_HOST_SESSION), chosen);
                 menu.sheet().dismiss();

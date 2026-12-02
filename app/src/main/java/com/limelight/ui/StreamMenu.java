@@ -600,11 +600,12 @@ public final class StreamMenu {
         for (Entry entry : offered) {
             if (entry.section == Section.SESSION && entry.destructive && footer.contains(StreamMenuCatalog.id(entry.item))) red = entry;
         }
-        Entry reconnect = StreamMenuCatalog.find(offered, StreamMenuCatalog.id(Item.RECONNECT));
+        // Nightsky: Reconnect, in Disconnect's style, to its left, whether the model or the fallback lists the ways out.
+        Entry reconnect = reconnectBesideDisconnect(offered) ? StreamMenuCatalog.find(offered, StreamMenuCatalog.id(Item.RECONNECT)) : null;
         for (Entry entry : offered) {
+            if (entry.item == Item.RECONNECT && reconnect != null) continue;
             if (entry.section != Section.SESSION || !footer.contains(StreamMenuCatalog.id(entry.item))) continue;
-            // Nightsky: Reconnect, styled as Disconnect, to its left.
-            if (entry.item == Item.DISCONNECT && reconnect != null && !footer.contains(StreamMenuCatalog.id(Item.RECONNECT))) {
+            if (entry.item == Item.DISCONNECT && reconnect != null) {
                 addFooterExit(reconnect, labels, model == null ? null : model.buttons, false, R.drawable.ic_refresh);
             }
             String name = labels != null && labels.containsKey(StreamMenuCatalog.id(entry.item))
@@ -619,11 +620,22 @@ public final class StreamMenu {
         }
     }
 
-    /** Nightsky: one more way out in the footer, as addFooter adds them. */
+    /**
+     * Nightsky: one more way out in the footer, as addFooter adds them, as an icon capsule in Disconnect's style: with its
+     * name on it, Disconnect and Quit game no longer fit on one line on a handheld.
+     */
     private void addFooterExit(Entry entry, Map<String, String> labels, Map<String, String> buttons, boolean red, int icon) {
         String name = labels != null && labels.containsKey(StreamMenuCatalog.id(entry.item))
                 ? StreamMenuCatalog.label(activity, labels, StreamMenuCatalog.id(entry.item)) : activity.getString(entry.label);
-        MaterialButton button = dock.addExit(icon, name, red, StreamMenuCatalog.footerHotkey(buttons, entry.item));
+        String hotkey = StreamMenuCatalog.footerHotkey(buttons, entry.item);
+        MaterialButton button = dock.addExit(icon, name, red, hotkey);
+        button.setText(null);
+        // The compact dock takes the icons off the named ways out; this one has only its icon.
+        if (button.getIcon() == null) button.setIconResource(icon);
+        button.setIconPadding(0);
+        button.setIconGravity(com.google.android.material.button.MaterialButton.ICON_GRAVITY_TEXT_START);
+        button.setContentDescription(hotkey != null && capsShown() ? name + ", " + hotkey : name);
+        androidx.appcompat.widget.TooltipCompat.setTooltipText(button, name);
         rows.putIfAbsent(entry.item, button);
         entries.add(entry);
         button.setOnClickListener(pressed -> choose(entry));
@@ -844,7 +856,13 @@ public final class StreamMenu {
             cards.addAll(late);
             pages.add(new ControlCenterModel.Page(page.module, cards, rows));
         }
-        return dock.withPages(pages);
+        if (!reconnectInFooter) return dock.withPages(pages);
+        // Reconnect joins the ways out, left of Disconnect.
+        List<String> footer = new ArrayList<>(dock.footer);
+        footer.remove(reconnect);
+        int disconnect = footer.indexOf(StreamMenuCatalog.id(Item.DISCONNECT));
+        footer.add(disconnect >= 0 ? disconnect : footer.size(), reconnect);
+        return dock.withPages(pages, footer);
     }
 
     // Apply preset is one of Quick's cards, after the others and before the user's shortcuts.
