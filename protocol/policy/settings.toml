@@ -2007,7 +2007,7 @@ kind = "list"
 xml_default = "off"
 scope = "global"
 shown_while = { parent = "checkbox_vrr", on = false }
-advice = "Off by default. Off, On or On, matched to the game, stored as before in `checkbox_reduce_refresh_rate` and `checkbox_content_rate_frame_rate`. On allows a lower screen refresh for power savings. Matched to the game: on a screen with several refresh modes, once the game's frame rate has held steady for two seconds, Android is told that rate and may move the screen to a mode that divides it evenly, for example 60 Hz for a 60 fps game in a 120 fps stream. Only seamless changes are requested (Android 11 or newer), at most one every two seconds. It needs a host that announces clock sync (Rubylight); with another host, a TextureView or PyroWave it works as On. Hidden while Variable refresh rate is on."
+advice = "Off by default. Off, On or On, matched to the game, stored as before in `checkbox_reduce_refresh_rate` and `checkbox_content_rate_frame_rate`. On allows a lower screen refresh for power savings. Matched to the game: on a screen with several refresh modes, once the game's frame rate has held steady for two seconds, Android is told that rate and may move the screen to a mode that divides it evenly, for example 60 Hz for a 60 fps game in a 120 fps stream. Only seamless changes are requested (Android 11 or newer), at most one every two seconds. It needs a host that announces clock sync (Rubylight); with another host or a TextureView it works as On. PyroWave streams on Android follow it too. Hidden while Variable refresh rate is on."
 
 [[android_setting]]
 key = "checkbox_arr_fixed_timing"

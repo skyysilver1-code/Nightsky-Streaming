@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 171
+# Nightsky Streaming Build 173
 
-Based on Nightjar 7.0.7, tag `v7.0.7`, commit `de374abf`. Android package `com.butterpollo.client.nightskystreaming`, version `7.0.7-nightsky171`, version code 1511. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.0.7, tag `v7.0.7`, commit `de374abf`. Android package `com.butterpollo.client.nightskystreaming`, version `7.0.7-nightsky173`, version code 1514. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -12,7 +12,7 @@ bash gradlew -PabiFilters=arm64-v8a -PdebugNotDebuggable -PunsignedUpdate :app:a
 
 `gradle.properties` sets `debugIdSuffix=.nightskystreaming`, which gives the package name above. The SDL sources under `protocol/vendor/sdl3-src/SDL` are included in this archive (the git submodule pin is the same in 6.3.1, 7.0.1 and 7.0.7).
 
-Sign the resulting APK with the original Nightsky keystore using `Sign-Nightsky.ps1 -UnsignedApk <apk> -Build 171`. The script refuses build numbers containing 2, 6 or 8. The expected signing certificate SHA-256 is `162be63796e67ed5a7143d03321b1eab991362773a482e3a0d07b0d51dfd1684`.
+Sign the resulting APK with the original Nightsky keystore using `Sign-Nightsky.ps1 -UnsignedApk <apk> -Build 173`. The script refuses build numbers containing 2, 6 or 8. The expected signing certificate SHA-256 is `162be63796e67ed5a7143d03321b1eab991362773a482e3a0d07b0d51dfd1684`.
 
 ## Building on GitHub
 
@@ -21,6 +21,10 @@ Push this source to a GitHub repository (private is fine) and run **Actions > Ni
 To have it signed there, add two repository secrets (Settings > Secrets and variables > Actions): `NIGHTSKY_KEYSTORE_B64`, the base64 of `Nightsky-Streaming.p12`, and `NIGHTSKY_KEYSTORE_PASSWORD`. The workflow checks the certificate against the SHA-256 above and fails if it differs. Without the secrets the APK is unsigned.
 
 Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does not run them.
+
+## Changes in Build 173
+
+- Lower refresh rate's "On, matched to the game" now works with PyroWave: the PyroWave session starts the host frame clock's content rate tracking (`MediaCodecSession.startPyroWave`), and `MediaCodecDecodeLoop.preparePyroWaveFrame` notes each frame's host time, as the MediaCodec path does, so the screen moves to the game's rate (for example 60 Hz for a 60 fps game in a 120 fps stream). Before, a PyroWave stream never measured the game's rate and the setting worked as plain On. It still needs a host that announces clock sync (Rubylight). `PyroWaveContentRateWiringTest`.
 
 ## Changes in Build 171
 

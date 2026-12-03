@@ -596,9 +596,13 @@ final class MediaCodecSession {
     }
 
     void startPyroWave() {
-        // Clock sync for the timing CSV only. With Real VRR the PyroWave presenter shows frames
-        // at the PC's frame times from a clock of its own (FramePacingPolicy.pyroWaveMode).
-        r.hostFrameClock.start(0, false, hostAnnouncesClockSync());
+        // Clock sync for the timing CSV, and the game's frame rate for Lower refresh rate's
+        // "matched to the game" (preparePyroWaveFrame notes each frame's host time). With Real VRR
+        // the PyroWave presenter shows frames at the PC's frame times from a clock of its own
+        // (FramePacingPolicy.pyroWaveMode).
+        boolean trackContentRate = r.prefs.contentRateFrameRate && hostAnnouncesClockSync();
+        this.trackContentRate = trackContentRate;
+        r.hostFrameClock.start(0, false, hostAnnouncesClockSync(), trackContentRate);
         if (FramePacingPolicy.usesPyroWaveDisplayClock(r.prefs.framePacing, r.prefs.vrr, r.outputVsyncAvailable)) {
             r.vsyncPacer.startChoreographerThread();
         }
