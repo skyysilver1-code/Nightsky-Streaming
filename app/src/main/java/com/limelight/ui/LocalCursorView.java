@@ -9,13 +9,14 @@ import android.view.View;
 import com.limelight.R;
 
 /**
- * The pointer drawn on this device in Local cursor touch mode. It moves by translation only, so a
- * move costs no layout pass. {@link #setCursor} swaps the image, for example for a host cursor shape.
+ * The pointer drawn on this device in Local cursor mode. The view covers its whole parent and draws
+ * the cursor at the pointer's position, so a move costs a redraw and no layout pass. Nightsky: a
+ * cursor-sized view moved by translation showed only inside a small patch over the video.
+ * {@link #setCursor} swaps the image, for example for a host cursor shape.
  */
 public class LocalCursorView extends View {
     private Drawable cursor;
     private float hotspotX, hotspotY;
-    private int cursorWidth = -1, cursorHeight = -1;
     private float pointerX = Float.NaN, pointerY = Float.NaN;
 
     public LocalCursorView(Context context) {
@@ -86,38 +87,38 @@ public class LocalCursorView extends View {
         this.hotspotX = hotspotX;
         this.hotspotY = hotspotY;
         if (cursor != null) cursor.setBounds(0, 0, width, height);
-        // A shape of the same size only needs a redraw; most cursor changes keep the size.
-        if (width != cursorWidth || height != cursorHeight) {
-            cursorWidth = width;
-            cursorHeight = height;
-            requestLayout();
-        }
         invalidate();
-        if (!Float.isNaN(pointerX)) moveTo(pointerX, pointerY);
     }
 
     /** Puts the hotspot at (x, y) in the parent's coordinates. */
     public void moveTo(float x, float y) {
         pointerX = x;
         pointerY = y;
-        setTranslationX(x - getLeft() - hotspotX);
-        setTranslationY(y - getTop() - hotspotY);
+        invalidate();
+    }
+
+    /** Where the image's left edge is drawn, in this view's coordinates. */
+    public float drawX() {
+        return Float.isNaN(pointerX) ? 0 : pointerX - getLeft() - hotspotX;
+    }
+
+    /** Where the image's top edge is drawn, in this view's coordinates. */
+    public float drawY() {
+        return Float.isNaN(pointerY) ? 0 : pointerY - getTop() - hotspotY;
     }
 
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
-        // The translation is relative to left/top. The stream view's layout listener can move the
-        // pointer before this view is laid out, with the position it had before a padding change.
-        if (changed && !Float.isNaN(pointerX)) moveTo(pointerX, pointerY);
-    }
-
-    @Override
-    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        setMeasuredDimension(Math.max(0, cursorWidth), Math.max(0, cursorHeight));
+        // The drawing is relative to left/top, which a padding change moves.
+        if (changed) invalidate();
     }
 
     @Override
     protected void onDraw(Canvas canvas) {
-        if (cursor != null) cursor.draw(canvas);
+        if (cursor == null) return;
+        int save = canvas.save();
+        canvas.translate(drawX(), drawY());
+        cursor.draw(canvas);
+        canvas.restoreToCount(save);
     }
 }

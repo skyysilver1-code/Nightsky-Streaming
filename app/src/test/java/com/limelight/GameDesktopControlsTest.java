@@ -98,11 +98,11 @@ public class GameDesktopControlsTest {
         viewport.zoom(2, 500, 250);
         pointer.setViewport(viewport);
         pointer.syncCursor();
-        float startX = cursor.getTranslationX();
-        float startY = cursor.getTranslationY();
+        float startX = cursor.drawX();
+        float startY = cursor.drawY();
         fixture.sink.move(.2f, -.2f);
-        assertEquals(startX + .2f, cursor.getTranslationX(), .001f);
-        assertEquals(startY - .2f, cursor.getTranslationY(), .001f);
+        assertEquals(startX + .2f, cursor.drawX(), .001f);
+        assertEquals(startY - .2f, cursor.drawY(), .001f);
         assertTrue(fixture.connection.positions.isEmpty());
         for (int i = 0; i < 4; i++) fixture.sink.move(.2f, -.2f);
         fixture.sink.scroll(120, -120);

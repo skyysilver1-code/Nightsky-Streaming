@@ -2,7 +2,6 @@ package com.limelight.ui;
 
 import android.app.Application;
 import android.content.Context;
-import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.view.View;
@@ -122,29 +121,6 @@ public class HostCursorShapesTest {
         } finally {
             shapes.close();
         }
-    }
-
-    @Test public void onlyANewCursorSizeLaysTheViewOutAgain() {
-        Context context = RuntimeEnvironment.getApplication();
-        LocalCursorView cursor = new LocalCursorView(context);
-        cursor.measure(0, 0);
-        cursor.layout(0, 0, cursor.getMeasuredWidth(), cursor.getMeasuredHeight());
-        ColorDrawable small = new ColorDrawable() {
-            @Override public int getIntrinsicWidth() { return 16; }
-            @Override public int getIntrinsicHeight() { return 16; }
-        };
-        cursor.setCursor(small, 0, 0);
-        assertTrue(cursor.isLayoutRequested());
-        cursor.measure(0, 0);
-        cursor.layout(0, 0, 16, 16);
-        assertFalse(cursor.isLayoutRequested());
-
-        ColorDrawable sameSize = new ColorDrawable() {
-            @Override public int getIntrinsicWidth() { return 16; }
-            @Override public int getIntrinsicHeight() { return 16; }
-        };
-        cursor.setCursor(sameSize, 2, 2);
-        assertFalse(cursor.isLayoutRequested());
     }
 
     @Test public void acceptPositionCoalescesBurstAndStopsAfterClose() {
