@@ -7,7 +7,7 @@ Based on Nightjar 7.1.2, tag `v7.1.2`. Android package `com.butterpollo.client.n
 Use JDK 21, Android platform 37.0, NDK 29.0.14206865 and Rust with the aarch64-linux-android target. Set ANDROID_HOME to the SDK directory and run:
 
 ```sh
-bash gradlew -PabiFilters=arm64-v8a -PdebugNotDebuggable -PunsignedUpdate :app:assembleNonRootDebug -x :app:verifyReleaseSigning
+bash gradlew -PabiFilters=arm64-v8a -PdebugNotDebuggable -PunsignedUpdate :app:assembleDebug -x :app:verifyReleaseSigning
 ```
 
 `gradle.properties` sets `debugIdSuffix=.nightskystreaming`, which gives the package name above. The SDL sources under `protocol/vendor/sdl3-src/SDL` are included in this archive (the git submodule pin is the same in 6.3.1, 7.0.1, 7.0.7 and 7.1.2).

@@ -92,7 +92,7 @@ jobs:
         run: >-
           bash gradlew --no-daemon --max-workers=4
           -PabiFilters=arm64-v8a -PdebugNotDebuggable -PunsignedUpdate
-          :app:assembleNonRootDebug -x :app:verifyReleaseSigning
+          :app:assembleDebug -x :app:verifyReleaseSigning
 
       - name: Sign (when the key secrets are set)
         id: sign
@@ -102,7 +102,7 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.NIGHTSKY_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
-          unsigned=$(ls app/build/outputs/apk/nonRoot/debug/*.apk | head -n 1)
+          unsigned=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
           mkdir -p out
           if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
             cp "$unsigned" "out/Nightsky-Streaming-Build$BUILD-arm64-unsigned.apk"
@@ -198,7 +198,7 @@ jobs:
             args+=(-PtestShard=${{ matrix.shard }}/3)
           fi
           bash gradlew --no-daemon --max-workers=2 -PunitTestForks=1 \
-            -Dorg.gradle.jvmargs=-Xmx2g :app:testNonRootDebugUnitTest "${args[@]}"
+            -Dorg.gradle.jvmargs=-Xmx2g :app:testDebugUnitTest "${args[@]}"
 
       - name: Show why tests failed
         if: failure()
