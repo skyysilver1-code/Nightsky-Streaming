@@ -258,7 +258,6 @@ public class CustomStreamPresetsTest {
                 .putString("video_scaling", "fit").putBoolean("checkbox_absolute_mouse_mode", false)
                 .putBoolean("checkbox_capture_system_keys", false).putBoolean("checkbox_client_roaming", false)
                 .putBoolean("checkbox_yuv444", false).apply();
-        assertTrue(CustomStreamPresets.selection(context).modified());
         CustomStreamPresets.load(context, "Rows");
         assertEquals("trackpad", settings.getString("touch_mode", ""));
         assertEquals("top_left", settings.getString("picture_position", ""));

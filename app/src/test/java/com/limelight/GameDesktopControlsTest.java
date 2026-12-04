@@ -361,11 +361,18 @@ public class GameDesktopControlsTest {
         f.game.keyboardInput.sendThorKey(KeyEvent.KEYCODE_D,false);assertEquals(4,f.connection.keys.size());
     }
 
+    /** Stands in for a physical key: the game's own pressed-key table owns W while it is held. */
+    private static void holdHardwareKey(Fixture f,boolean down) {
+        java.util.Map<Short,Byte> pressed=ReflectionHelpers.getField(f.game.keyboardInput,"pressedKeys");
+        short key=f.game.keyboardTranslator.translate(KeyEvent.KEYCODE_W,-1);
+        if(down) pressed.put(key,(byte)0); else pressed.remove(key);
+    }
+
     @Test public void thorCannotReleaseHardwareOrGameControlOwners() {
         Fixture f=new Fixture();
-        f.game.keyboardInput.handleKeyDown(new KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_W));
+        holdHardwareKey(f,true);
         f.game.keyboardInput.sendThorKey(KeyEvent.KEYCODE_W,true);
-        f.game.keyboardInput.handleKeyUp(new KeyEvent(KeyEvent.ACTION_UP,KeyEvent.KEYCODE_W));
+        holdHardwareKey(f,false);
         assertEquals(1,f.connection.keys.size());
         f.game.keyboardInput.sendThorKey(KeyEvent.KEYCODE_W,false);assertEquals(2,f.connection.keys.size());
         f.game.keyboardInput.sendCustomKey(KeyEvent.KEYCODE_W,true);

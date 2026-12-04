@@ -113,8 +113,8 @@ public class TrackpadPointerAutomaticMouseTest {
         pointer.moveMouseBy(10, 5);
         assertEquals(1, conn.moves.size());
         assertEquals(1, conn.positions.size());
-        assertEquals((int) (px(32768, W) + 10), conn.positions.get(0)[0]);
-        assertEquals((int) (px(16384, H) + 5), conn.positions.get(0)[1]);
+        assertEquals(Math.round(px(32768, W) + 10), conn.positions.get(0)[0]);
+        assertEquals(Math.round(px(16384, H) + 5), conn.positions.get(0)[1]);
         assertEquals(W, conn.positions.get(0)[2]);
         assertEquals(H, conn.positions.get(0)[3]);
     }

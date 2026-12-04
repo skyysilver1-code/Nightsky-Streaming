@@ -285,6 +285,7 @@ final class PcViewChrome {
         view.findViewById(R.id.find_network_pcs).setVisibility(empty ? View.GONE : View.VISIBLE);
         View presets = view.findViewById(R.id.custom_presets_button);
         presets.setNextFocusDownId(empty ? R.id.discovery_search : R.id.fragmentView);
+        com.limelight.ui.ShellFocus.setTabsNextFocusDown(view, empty ? R.id.discovery_search : R.id.fragmentView);
         if (form != GlassForm.PHONE) {
             ShellBar.linkTopRow(view, R.id.custom_presets_button, R.id.find_network_pcs, R.id.manuallyAddPc);
         } else {

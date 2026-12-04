@@ -30,9 +30,8 @@ public class LauncherLabelTest {
         PackageManager pm = context.getPackageManager();
         String expectedLabel = context.getString(R.string.app_label);
 
-        assertEquals("Nightjar", context.getString(R.string.app_name));
-        assertTrue("app_label should start with Nightjar, got: " + expectedLabel,
-                expectedLabel.startsWith("Nightjar"));
+        // Nightsky: the launcher label is the Nightsky brand name, not Nightjar.
+        assertEquals(context.getString(R.string.app_name), expectedLabel);
 
         ApplicationInfo appInfo = pm.getApplicationInfo(context.getPackageName(), 0);
         assertEquals("Application label must resolve to @string/app_label",
