@@ -1,6 +1,6 @@
 # Nightsky Streaming Build 175
 
-Based on Nightjar 7.1.2, tag `v7.1.2`. Android package `com.butterpollo.client.nightskystreaming`, version `7.1.2-nightsky175`, version code 1517. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.3.0, tag `v7.3.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.0-nightsky175`, version code 1517. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -10,7 +10,7 @@ Use JDK 21, Android platform 37.0, NDK 29.0.14206865 and Rust with the aarch64-l
 bash gradlew -PabiFilters=arm64-v8a -PdebugNotDebuggable -PunsignedUpdate :app:assembleDebug -x :app:verifyReleaseSigning
 ```
 
-`gradle.properties` sets `debugIdSuffix=.nightskystreaming`, which gives the package name above. The SDL sources under `protocol/vendor/sdl3-src/SDL` are included in this archive (the git submodule pin is the same in 6.3.1, 7.0.1, 7.0.7 and 7.1.2).
+`gradle.properties` sets `debugIdSuffix=.nightskystreaming`, which gives the package name above. The SDL sources under `protocol/vendor/sdl3-src/SDL` are included in this archive (the git submodule pin is the same in 6.3.1, 7.0.1, 7.0.7, 7.1.2 and 7.3.0).
 
 Sign the resulting APK with the original Nightsky keystore using `Sign-Nightsky.ps1 -UnsignedApk <apk> -Build 175`. The script refuses build numbers containing 2, 6 or 8. The expected signing certificate SHA-256 is `162be63796e67ed5a7143d03321b1eab991362773a482e3a0d07b0d51dfd1684`.
 
@@ -28,7 +28,7 @@ Always, before a new Nightjar release becomes the base: (1) audit the upstream d
 
 ## Changes in Build 175
 
-- Nightjar 7.1.2 is the new base (audited: no new endpoints, executables, permissions or dependency changes beyond the release's own; merged with the sharpening presenter, local cursor, bottom-screen controls, floating keyboard and slider-commit changes kept).
+- Nightjar 7.3.0 is the new base, via 7.1.2 (audited: no new endpoints, executables, permissions or dependency changes beyond the release's own; merged with the sharpening presenter, local cursor, bottom-screen controls, floating keyboard, stream menu customizations and slider-commit changes kept). 7.3.0 drops the root build flavor (tasks are now `assembleDebug` / `testDebugUnitTest`) and retires Drop late frames, Host frame times, Real VRR, the decode queue and the low-latency decoder switches, and folds packed 4:4:4 into 4:4:4; presets no longer list those keys.
 - Presets: they now also save touch mode, picture position, video scaling, absolute mouse, system key capture, client roaming and the sharp-colour keys, which had no schema default and were skipped. They no longer save or restore the stream menu's settings or the app's settings (theme, small icons, quick resume, update check, debug settings); presets from older builds stop restoring them too. `CustomStreamPresetsTest`.
 
 ## Changes in Build 174
