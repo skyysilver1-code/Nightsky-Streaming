@@ -90,6 +90,7 @@ final class GameFingerTouchHandler {
 
     void initializeTouchContexts(boolean usesTrackpadGestures) {
         boolean inputOnly = isInputOnly();
+        TrackpadContext.GestureState sharedTrackpadGesture = usesTrackpadGestures ? new TrackpadContext.GestureState() : null;
         for (int i = 0; i < touchContextMap.length; i++) {
             if (usesTrackpadGestures) {
                 // Same gestures as a physical touchpad: tap to click, two-finger scroll and right-click,
@@ -110,6 +111,8 @@ final class GameFingerTouchHandler {
                 gestures.setScrollSpeed(game.prefConfig.trackpadScrollSpeed);
                 DisplayMetrics metrics = game.streamView.getResources().getDisplayMetrics();
                 gestures.setUnitsPerMm((metrics.xdpi + metrics.ydpi) / 2f / 25.4f);
+                gestures.setDensity(metrics.density);
+                gestures.setGestureState(sharedTrackpadGesture);
                 touchContextMap[i] = gestures;
                 continue;
             }

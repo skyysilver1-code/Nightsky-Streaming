@@ -463,12 +463,28 @@ impl Hosts {
             (self.waker)();
             return;
         };
+        let known_lan: Vec<IpAddr> = self
+            .list
+            .iter()
+            .filter(|h| h.record.unique_id == link.unique_id)
+            .flat_map(|h| {
+                std::iter::once(h.record.address.as_str())
+                    .chain(h.record.other_addresses.iter().map(String::as_str))
+            })
+            .filter_map(|addr| addr.parse::<IpAddr>().ok())
+            .collect();
         self.spawn("invite", move || {
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            let result =
-                nightjar_core::invite::redeem(&link, identity, &device_name(), now).map(Box::new);
+            let result = nightjar_core::invite::redeem_with_lan(
+                &link,
+                &known_lan,
+                identity,
+                &device_name(),
+                now,
+            )
+            .map(Box::new);
             Some(Event::Invited { result, id: None })
         });
     }
@@ -508,6 +524,10 @@ impl Hosts {
         let id = match known {
             Some(at) => {
                 let host = &mut self.list[at];
+                if !redeemed.address.ip().is_loopback() || host.record.address.is_empty() {
+                    host.record.address = redeemed.address.ip().to_string();
+                    host.record.http_port = redeemed.address.port();
+                }
                 host.record.server_certificate = Some(redeemed.server_certificate_pem.clone());
                 host.record.internet_play = Some(redeemed.reply.clone());
                 host.record.https_port = redeemed.https_port;

@@ -98,7 +98,12 @@ impl Host<'_> {
         if matches!(page, stream_menu::Page::Shortcuts | stream_menu::Page::Editor(_) | stream_menu::Page::Commands | stream_menu::Page::PartyAudio) {
             ui.add_space(theme::space::M);
             if menu_style::action_keys(ui, glyphs::Icon::Back, tr("Back"), Some(crate::shortcuts::Key::Escape.cap().as_ref())).clicked() {
-                self.next = Some(stream_menu::Page::Grid);
+                self.s.pending_command = None;
+                self.next = Some(if matches!(page, stream_menu::Page::Editor(_)) {
+                    stream_menu::Page::Shortcuts
+                } else {
+                    stream_menu::Page::Grid
+                });
             }
         }
     }
@@ -122,10 +127,18 @@ impl Host<'_> {
                 });
             }
             None => {
+                let mut focused = false;
                 for (index, name) in s.facts.server_commands.iter().enumerate() {
-                    if !name.is_empty() && menu_style::action(ui, glyphs::Icon::Terminal, name, None).clicked() {
-                        s.pending_command = Some(index);
-                        ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
+                    if !name.is_empty() {
+                        let response = menu_style::action(ui, glyphs::Icon::Terminal, name, None);
+                        if focus_first && !focused {
+                            response.request_focus();
+                            focused = true;
+                        }
+                        if response.clicked() {
+                            s.pending_command = Some(index);
+                            ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
+                        }
                     }
                 }
             }
@@ -324,7 +337,7 @@ impl Host<'_> {
             menu_style::group(ui, |ui| {
                 if adaptive {
                     let mut enabled = s.adaptive_bitrate;
-                    if ui.add_enabled_ui(!s.bitrate_busy, |ui| menu_style::switch(ui, Icon::Gauge, tr("Lower bitrate when the network is busy"), &mut enabled)).inner.changed() {
+                    if ui.add_enabled_ui(!s.bitrate_busy, |ui| menu_style::switch(ui, Icon::Gauge, tr("Adaptive bitrate"), &mut enabled)).inner.changed() {
                         s.enable_adaptive_bitrate(enabled);
                     }
                 }
@@ -421,7 +434,7 @@ impl Host<'_> {
                 }
                 let current = s.video_scaling();
                 let (mut scaling, top) = current;
-                cards::stacked(ui, Icon::Screen, tr("Video size"), |ui, width| {
+                cards::stacked(ui, Icon::Screen, tr("Video scaling"), |ui, width| {
                     Combo::from_id_salt("stream-scaling").width(width).selected_text(tr(scaling.label())).show_ui(ui, |ui| {
                         use config::VideoScaling;
                         for mode in [VideoScaling::Fit, VideoScaling::Fill, VideoScaling::Stretch, VideoScaling::Native] {

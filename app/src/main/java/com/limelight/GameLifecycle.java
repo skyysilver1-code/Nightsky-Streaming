@@ -209,6 +209,9 @@ final class GameLifecycle {
             game.clipboardSync.focusChanged(hasFocus);
         }
         if (hasFocus) {
+            if (game.connected && game.streamMenu == null) {
+                game.videoOutput.hideSystemUi(150);
+            }
             // Let Android finish restoring IME focus before running a menu action.
             game.getWindow().getDecorView().post(game.runWindowFocusActions);
         }
@@ -327,6 +330,9 @@ final class GameLifecycle {
             game.touchInput.setInputGrabState(true);
         }
         restoreInputOnResume = false;
+        if (game.connected) {
+            game.videoOutput.hideSystemUi(150);
+        }
         game.overlays.updateHardwareMetricsPolling();
     }
 
@@ -421,13 +427,17 @@ final class GameLifecycle {
     }
 
     /**
-     * Back: leaves the layout editor, the PC keyboard or the system keyboard, else opens the menu, focused when a
-     * controller or remote sent it. Returns true if consumed.
+     * Back: leaves the layout editor (confirming when edits are unsaved), per-game touch controls
+     * move mode, Desktop Controls, the PC keyboard or the system keyboard, else opens the menu,
+     * focused when a controller or remote sent it. Returns true if consumed.
      */
     boolean onBack(boolean byController) {
         if (game.modernController != null && game.modernController.isEditing()) {
-            // Back leaves the layout editor without keeping its changes, as Cancel does.
-            game.modernController.finishEditing(false);
+            game.modernController.requestCancelEditing();
+        } else if (game.gameTouchControls != null && game.gameTouchControls.isEditing()) {
+            game.gameTouchControls.finishEditing(true);
+        } else if (game.connected && game.keyboardInput.isKeyboardOverlayVisible()) {
+            game.keyboardInput.hideKeyboardOverlay();
         } else if (game.connected && game.keyboardInput.isPcKeyboardVisible()) {
             game.keyboardInput.hidePcKeyboard();
         } else if (game.connected && game.keyboardInput.isSystemKeyboardVisible()) {

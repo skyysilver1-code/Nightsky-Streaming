@@ -42,6 +42,18 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// Cap per-device failed-URB diagnostic log lines so a misbehaving endpoint cannot spam logs.
 const MAX_ERROR_LOGS: u8 = 16;
 
+fn format_ifaces(ifaces: &[u8]) -> String {
+    let mut out = String::new();
+    for (i, iface) in ifaces.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "{iface}");
+    }
+    out
+}
+
 fn log_urb_error(state: &mut State, stage: &str, endpoint: u8, setup: Option<[u8; 8]>, status: i32) {
     if status == 0 || status == wire::ENOENT || status == wire::ECONNRESET {
         return;
@@ -218,11 +230,29 @@ impl<K: Kernel> UsbfsDevice<K> {
                 });
                 let configuration = inner.state().device.configuration;
                 if let Err(e) = claim_all(&inner, configuration) {
+                    let (vendor, product) = {
+                        let state = inner.state();
+                        (state.device.vendor, state.device.product)
+                    };
+                    super::warn(&format!(
+                        "usb usbfs open failed: vid={vendor:#06x} pid={product:#06x} cfg={configuration}: {e}",
+                    ));
                     release_all(&inner);
                     reconnect_all(&inner);
                     inner.kernel.close();
                     return Err(e);
                 }
+                let open_line = {
+                    let state = inner.state();
+                    let dev = &state.device;
+                    let ifaces = format_ifaces(&state.claimed);
+                    let detached = format_ifaces(&state.disconnected);
+                    format!(
+                        "usb usbfs open: vid={:#06x} pid={:#06x} cfg={} speed={} ifaces=[{ifaces}] detached=[{detached}]",
+                        dev.vendor, dev.product, dev.configuration, dev.speed
+                    )
+                };
+                super::warn(&open_line);
                 let reaping = inner.clone();
                 let spawned = std::thread::Builder::new()
                     .name("usb-reaper".into())
@@ -315,91 +345,6 @@ impl<K: Kernel> UsbfsDevice<K> {
         }
     }
 
-    /// A standard request that changes the kernel's state, run through its ioctl; None for
-    /// any other, which goes to the device.
-    fn intercept(&self, transfer: &Transfer) -> Option<Reply> {
-        let setup = transfer.setup;
-        let value = u16::from_le_bytes([setup[2], setup[3]]);
-        let index = u16::from_le_bytes([setup[4], setup[5]]);
-        let kernel = &self.inner.kernel;
-        let result = match (setup[0], setup[1]) {
-            // SET_CONFIGURATION.
-            (0x00, 9) => self.set_configuration(value as u8),
-            // SET_INTERFACE.
-            (0x01, 11) => self.set_interface(index as u8, value as u8),
-            // CLEAR_FEATURE(ENDPOINT_HALT).
-            (0x02, 1) if value == 0 => kernel.clear_halt(index as u8),
-            // SET_FEATURE(PORT_RESET) to the port the device sits on.
-            (0x23, 3) if value == 4 => self.reset(),
-            _ => return None,
-        };
-        Some(match result {
-            Ok(()) => Reply::default(),
-            Err(e) => {
-                let status = e.status();
-                let mut state = self.inner.state();
-                log_urb_error(&mut state, "intercept", 0, Some(setup), status);
-                Reply::failed(status)
-            }
-        })
-    }
-
-    fn set_interface(&self, interface: u8, alternate: u8) -> Result<(), Errno> {
-        let (current_alt, multi) = {
-            let state = self.inner.state();
-            let current_alt = state.active_alts.get(&interface).copied().unwrap_or(0);
-            let multi = self
-                .inner
-                .descriptors
-                .configuration(state.device.configuration)
-                .is_some_and(|c| c.has_multiple_alts(interface));
-            (current_alt, multi)
-        };
-        // Skip redundant SET_INTERFACE(alt 0) on single-alt interfaces (mirrors set_configuration):
-        // some Android TV HCDs glitch endpoints if USBDEVFS_SETINTERFACE runs right before HID
-        // report descriptor fetches (nightjar#242).
-        if alternate == current_alt && !multi {
-            return Ok(());
-        }
-        self.inner.kernel.set_interface(interface, alternate)?;
-        self.inner.state().active_alts.insert(interface, alternate);
-        Ok(())
-    }
-
-    fn set_configuration(&self, value: u8) -> Result<(), Errno> {
-        let current = self.inner.state().device.configuration;
-        // Android configured the device already, and the host's driver picks the same one:
-        // nothing changes, and the kernel would refuse it while interfaces are claimed.
-        if value == current {
-            return Ok(());
-        }
-        release_all(&self.inner);
-        if let Err(e) = self.inner.kernel.set_configuration(value) {
-            // Still in the old one.
-            let _ = claim_all(&self.inner, current);
-            return Err(e);
-        }
-        {
-            let mut state = self.inner.state();
-            state.device.configuration = value;
-            state.device.interfaces = interface_count(&self.inner.descriptors, value);
-            state.active_alts.clear();
-        }
-        claim_all(&self.inner, value).map_err(|_| EBUSY)
-    }
-
-    fn reset(&self) -> Result<(), Errno> {
-        self.inner.kernel.reset()?;
-        // A reset unbinds usbfs from the interfaces and resets alternate settings to 0.
-        let configuration = {
-            let mut state = self.inner.state();
-            state.claimed.clear();
-            state.active_alts.clear();
-            state.device.configuration
-        };
-        claim_all(&self.inner, configuration).map_err(|_| EBUSY)
-    }
-
     /// The URB and buffer for `transfer`, or the status it fails with.
     fn build(&self, transfer: &Transfer) -> Result<(UrbBox, Vec<u8>, Shape), i32> {
         if transfer.is_control() {
@@ -469,14 +414,105 @@ impl<K: Kernel> UsbfsDevice<K> {
     }
 }
 
-/// Build a control URB for EP0 (`address` is `0x80` for IN, `0x00` for OUT).
-fn build_control(transfer: &Transfer) -> Result<(UrbBox, Vec<u8>, Shape), i32> {
-    let address = transfer.endpoint
-        | if transfer.direction == Direction::In {
-            0x80
-        } else {
-            0
+/// Returns whether an EP0 control request is handled via a kernel ioctl (`SET_CONFIGURATION`,
+/// `SET_INTERFACE`, `CLEAR_FEATURE(ENDPOINT_HALT)`, or `SET_FEATURE(PORT_RESET)`).
+fn is_intercepted(transfer: &Transfer) -> bool {
+    let setup = transfer.setup;
+    let value = u16::from_le_bytes([setup[2], setup[3]]);
+    matches!(
+        (setup[0], setup[1], value),
+        (0x00, 9, _) | (0x01, 11, _) | (0x02, 1, 0) | (0x23, 3, 4)
+    )
+}
+
+impl<K: Kernel> Inner<K> {
+    /// A standard request that changes the kernel's state, run through its ioctl; None for
+    /// any other, which goes to the device.
+    fn intercept(&self, transfer: &Transfer) -> Option<Reply> {
+        let setup = transfer.setup;
+        let value = u16::from_le_bytes([setup[2], setup[3]]);
+        let index = u16::from_le_bytes([setup[4], setup[5]]);
+        let result = match (setup[0], setup[1]) {
+            // SET_CONFIGURATION.
+            (0x00, 9) => self.set_configuration(value as u8),
+            // SET_INTERFACE.
+            (0x01, 11) => self.set_interface(index as u8, value as u8),
+            // CLEAR_FEATURE(ENDPOINT_HALT).
+            (0x02, 1) if value == 0 => self.kernel.clear_halt(index as u8),
+            // SET_FEATURE(PORT_RESET) to the port the device sits on.
+            (0x23, 3) if value == 4 => self.reset(),
+            _ => return None,
         };
+        Some(match result {
+            Ok(()) => Reply::default(),
+            Err(e) => {
+                let status = e.status();
+                let mut state = self.state();
+                log_urb_error(&mut state, "intercept", 0, Some(setup), status);
+                Reply::failed(status)
+            }
+        })
+    }
+
+    fn set_interface(&self, interface: u8, alternate: u8) -> Result<(), Errno> {
+        let (current_alt, multi) = {
+            let state = self.state();
+            let current_alt = state.active_alts.get(&interface).copied().unwrap_or(0);
+            let multi = self
+                .descriptors
+                .configuration(state.device.configuration)
+                .is_some_and(|c| c.has_multiple_alts(interface));
+            (current_alt, multi)
+        };
+        // Skip redundant SET_INTERFACE(alt 0) on single-alt interfaces (mirrors set_configuration):
+        // some Android TV HCDs glitch endpoints if USBDEVFS_SETINTERFACE runs right before HID
+        // report descriptor fetches (nightjar#242).
+        if alternate == current_alt && !multi {
+            return Ok(());
+        }
+        self.kernel.set_interface(interface, alternate)?;
+        self.state().active_alts.insert(interface, alternate);
+        Ok(())
+    }
+
+    fn set_configuration(&self, value: u8) -> Result<(), Errno> {
+        let current = self.state().device.configuration;
+        // Android configured the device already, and the host's driver picks the same one:
+        // nothing changes, and the kernel would refuse it while interfaces are claimed.
+        if value == current {
+            return Ok(());
+        }
+        release_all(self);
+        if let Err(e) = self.kernel.set_configuration(value) {
+            // Still in the old one.
+            let _ = claim_all(self, current);
+            return Err(e);
+        }
+        {
+            let mut state = self.state();
+            state.device.configuration = value;
+            state.device.interfaces = interface_count(&self.descriptors, value);
+            state.active_alts.clear();
+        }
+        claim_all(self, value).map_err(|_| EBUSY)
+    }
+
+    fn reset(&self) -> Result<(), Errno> {
+        self.kernel.reset()?;
+        // A reset unbinds usbfs from the interfaces and resets alternate settings to 0.
+        let configuration = {
+            let mut state = self.state();
+            state.claimed.clear();
+            state.active_alts.clear();
+            state.device.configuration
+        };
+        claim_all(self, configuration).map_err(|_| EBUSY)
+    }
+}
+
+/// Build a control URB for EP0 (`address` direction bit derived from `bmRequestType` `setup[0] & 0x80`).
+fn build_control(transfer: &Transfer) -> Result<(UrbBox, Vec<u8>, Shape), i32> {
+    let address = (transfer.endpoint & 0x7f) | (transfer.setup[0] & 0x80);
     let length = transfer.length as usize;
     let mut buffer = Vec::with_capacity(8 + length);
     buffer.extend_from_slice(&transfer.setup);
@@ -487,8 +523,9 @@ fn build_control(transfer: &Transfer) -> Result<(UrbBox, Vec<u8>, Shape), i32> {
     let mut urb = UrbBox::new(0);
     let raw = urb.urb_mut();
     raw.kind = URB_CONTROL;
-    // Set full endpoint address (0x80 for IN control, 0x00 for OUT control) so vendor
-    // kernels checking uurb->endpoint before inspecting the setup packet accept IN control.
+    // Set full endpoint address (0x80 for IN control, 0x00 for OUT control) from bmRequestType
+    // so vendor kernels checking uurb->endpoint before inspecting the setup packet accept IN
+    // control even for zero-length IN requests where USB/IP direction may be Out.
     raw.endpoint = address;
     raw.buffer_length = i32::try_from(buffer.len()).map_err(|_| wire::EINVAL)?;
     Ok((urb, buffer, Shape::Control(transfer.setup)))
@@ -550,34 +587,51 @@ fn submit_built<K: Kernel>(
     Ok(())
 }
 
-/// Pop and submit the next queued EP0 control transfer if no EP0 transfer is active.
-/// Returns any immediate failures to complete outside the state lock.
-fn pump_ep0_queue<K: Kernel>(inner: &Inner<K>) -> Vec<(Completion, i32)> {
-    let mut immediate_failures = Vec::new();
+/// Pop and execute/submit queued EP0 control transfers while no EP0 transfer is active.
+/// Intercepted EP0 ioctls run outside `state`'s lock while holding `ep0_in_flight = true` so
+/// they serialize strictly with normal EP0 URBs and never collide on EP0 (nightjar#242).
+fn pump_ep0_queue<K: Kernel>(inner: &Inner<K>) {
     loop {
+        enum Next {
+            Intercept(Transfer, Completion),
+            Failed(Completion, i32),
+            Done,
+        }
         let next = {
             let mut state = inner.state();
             if state.ep0_in_flight || state.closed || state.gone {
-                break;
-            }
-            let Some((transfer, done)) = state.ep0_queue.pop_front() else {
-                break;
-            };
-            match build_control(&transfer) {
-                Ok((urb, buffer, shape)) => {
-                    match submit_built(inner, &mut state, &transfer, urb, buffer, shape, done) {
-                        Ok(()) => break,
-                        Err(failed) => Some(failed),
+                Next::Done
+            } else if let Some((transfer, done)) = state.ep0_queue.pop_front() {
+                if is_intercepted(&transfer) {
+                    state.ep0_in_flight = true;
+                    Next::Intercept(transfer, done)
+                } else {
+                    match build_control(&transfer) {
+                        Ok((urb, buffer, shape)) => match submit_built(
+                            inner, &mut state, &transfer, urb, buffer, shape, done,
+                        ) {
+                            Ok(()) => Next::Done,
+                            Err((failed_done, status)) => Next::Failed(failed_done, status),
+                        },
+                        Err(status) => Next::Failed(done, status),
                     }
                 }
-                Err(status) => Some((done, status)),
+            } else {
+                Next::Done
             }
         };
-        if let Some(failed) = next {
-            immediate_failures.push(failed);
+        match next {
+            Next::Intercept(transfer, done) => {
+                let reply = inner.intercept(&transfer).unwrap_or_default();
+                inner.state().ep0_in_flight = false;
+                done.complete(reply);
+            }
+            Next::Failed(done, status) => {
+                done.complete(Reply::failed(status));
+            }
+            Next::Done => break,
         }
     }
-    immediate_failures
 }
 
 /// Claims every interface of `configuration`, unbinding the kernel's driver from one it has.
@@ -698,9 +752,7 @@ fn complete<K: Kernel>(inner: &Inner<K>, urb: *mut Urb) {
     let reply = flight.reply();
     flight.done.complete(reply);
     if was_control {
-        for (done, status) in pump_ep0_queue(inner) {
-            done.complete(Reply::failed(status));
-        }
+        pump_ep0_queue(inner);
     }
 }
 
@@ -747,6 +799,57 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
     }
 
     fn submit(&self, transfer: Transfer, done: Completion) {
+        if transfer.is_control() {
+            enum Action {
+                QueuedOrSubmitted,
+                Intercept(Transfer, Completion),
+                Failed(Completion, i32),
+            }
+            let action = {
+                let mut state = self.inner.state();
+                if state.closed {
+                    Action::Failed(done, wire::ESHUTDOWN)
+                } else if state.gone {
+                    Action::Failed(done, wire::ENODEV)
+                } else if state.ep0_in_flight {
+                    state.ep0_queue.push_back((transfer, done));
+                    Action::QueuedOrSubmitted
+                } else if is_intercepted(&transfer) {
+                    state.ep0_in_flight = true;
+                    Action::Intercept(transfer, done)
+                } else {
+                    match build_control(&transfer) {
+                        Ok((urb, buffer, shape)) => match submit_built(
+                            &self.inner,
+                            &mut state,
+                            &transfer,
+                            urb,
+                            buffer,
+                            shape,
+                            done,
+                        ) {
+                            Ok(()) => Action::QueuedOrSubmitted,
+                            Err((failed_done, status)) => Action::Failed(failed_done, status),
+                        },
+                        Err(status) => Action::Failed(done, status),
+                    }
+                }
+            };
+            match action {
+                Action::QueuedOrSubmitted => {}
+                Action::Intercept(transfer, done) => {
+                    let reply = self.inner.intercept(&transfer).unwrap_or_default();
+                    self.inner.state().ep0_in_flight = false;
+                    done.complete(reply);
+                    pump_ep0_queue(&self.inner);
+                }
+                Action::Failed(failed_done, status) => {
+                    failed_done.complete(Reply::failed(status));
+                    pump_ep0_queue(&self.inner);
+                }
+            }
+            return;
+        }
         {
             let state = self.inner.state();
             if state.closed {
@@ -757,39 +860,6 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
                 drop(state);
                 return done.complete(Reply::failed(wire::ENODEV));
             }
-        }
-        if transfer.is_control()
-            && let Some(reply) = self.intercept(&transfer)
-        {
-            return done.complete(reply);
-        }
-        if transfer.is_control() {
-            let immediate = {
-                let mut state = self.inner.state();
-                if state.closed {
-                    Some((done, wire::ESHUTDOWN))
-                } else if state.gone {
-                    Some((done, wire::ENODEV))
-                } else if state.ep0_in_flight {
-                    state.ep0_queue.push_back((transfer, done));
-                    None
-                } else {
-                    match build_control(&transfer) {
-                        Ok((urb, buffer, shape)) => {
-                            submit_built(&self.inner, &mut state, &transfer, urb, buffer, shape, done)
-                                .err()
-                        }
-                        Err(status) => Some((done, status)),
-                    }
-                }
-            };
-            if let Some((failed_done, status)) = immediate {
-                failed_done.complete(Reply::failed(status));
-                for (queued_done, queued_status) in pump_ep0_queue(&self.inner) {
-                    queued_done.complete(Reply::failed(queued_status));
-                }
-            }
-            return;
         }
         let (urb, buffer, shape) = match self.build(&transfer) {
             Ok(built) => built,
@@ -889,3 +959,35 @@ impl<K: Kernel> Drop for UsbfsDevice<K> {
 #[cfg(test)]
 #[path = "usbfs_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ep0_direction_tests {
+    use super::*;
+
+    #[test]
+    fn build_control_derives_ep0_direction_from_bm_request_type() {
+        // Zero-length IN request where USB/IP header direction is Out (0), bmRequestType bit 7 = 1.
+        let transfer = Transfer {
+            seqnum: 1,
+            endpoint: 0,
+            direction: Direction::Out,
+            flags: 0,
+            length: 0,
+            start_frame: 0,
+            interval: 0,
+            setup: [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
+            data: Vec::new(),
+            iso: Vec::new(),
+        };
+        let (urb, _, _) = build_control(&transfer).expect("control URB builds");
+        assert_eq!(urb.urb().endpoint, 0x80);
+
+        let out_transfer = Transfer {
+            setup: [0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+            ..transfer
+        };
+        assert!(is_intercepted(&out_transfer));
+        let (out_urb, _, _) = build_control(&out_transfer).expect("OUT control URB builds");
+        assert_eq!(out_urb.urb().endpoint, 0x00);
+    }
+}

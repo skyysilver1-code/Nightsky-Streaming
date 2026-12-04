@@ -70,17 +70,15 @@ public final class BitrateSlider {
         return BigDecimal.valueOf(kbps, 3).stripTrailingZeros().toPlainString();
     }
 
-    /** A slider at {@code kbps} that fills {@code field} and runs {@code commit} when it settles. */
-    public static StepSlider create(Context context, EditText field, int kbps, Runnable commit) {
+    /** A modal dialog slider at {@code kbps} that syncs {@code field} without auto-submitting; the user confirms with OK or Cancel. */
+    public static StepSlider create(Context context, EditText field, int kbps) {
         StepSlider bar = new StepSlider(context);
         bar.setMax(MAX_PROGRESS);
         bar.setPosition(progress(kbps));
         bar.setKeyStep(1);
         String mbps = context.getString(com.limelight.R.string.suffix_seekbar_bitrate_mbps);
         bar.setPositionText(progress -> mbpsText(kbps(progress)) + " " + mbps);
-        Settle settle = new Settle(field, commit, new Handler(Looper.getMainLooper()));
-        bar.setOnPositionChangeListener(settle);
-        bar.addOnSliderTouchListener(settle);
+        bar.setOnPositionChangeListener((slider, progress) -> field.setText(mbpsText(kbps(progress))));
         return bar;
     }
 
@@ -99,6 +97,11 @@ public final class BitrateSlider {
         bar.setOnPositionChangeListener(settle);
         bar.addOnSliderTouchListener(settle);
         return bar;
+    }
+
+    /** A modal dialog slider at {@code kbps} that syncs {@code field}; {@code commit} is intentionally ignored so modal dialogs wait for OK. */
+    public static StepSlider create(Context context, EditText field, int kbps, Runnable commit) {
+        return create(context, field, kbps);
     }
 
     /**

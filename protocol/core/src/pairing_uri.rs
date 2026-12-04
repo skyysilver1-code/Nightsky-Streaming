@@ -80,6 +80,39 @@ impl PairingUri {
         text.starts_with(PREFIX) || text.starts_with(SHELL_PREFIX)
     }
 
+    /// Finds a Rubylight pairing link inside pasted text (such as a chat message containing the
+    /// link), scanning past malformed prefix occurrences until a valid link is found.
+    pub fn extract(text: &str) -> Option<&str> {
+        let mut offset = 0;
+        let mut fallback: Option<&str> = None;
+        while offset < text.len() {
+            let slice = &text[offset..];
+            let rel = match (slice.find(PREFIX), slice.find(SHELL_PREFIX)) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => break,
+            };
+            let start = offset + rel;
+            let rest = &text[start..];
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let token = rest[..end].trim_end_matches(|c| {
+                matches!(
+                    c,
+                    '>' | '"' | '\'' | ')' | ']' | '}' | '.' | ',' | ';' | '`' | '*' | '!'
+                )
+            });
+            if Self::parse(token).is_some() {
+                return Some(token);
+            }
+            if fallback.is_none() && Self::is_link(token) {
+                fallback = Some(token);
+            }
+            offset = start + 1;
+        }
+        fallback
+    }
+
     /// Parses a link. Another scheme, more than [`MAX_LEN`] bytes, a version other than 1, a
     /// missing or empty host, otp or fp, a host with anything but an address's characters, a port
     /// that is 0 or not a number, a fingerprint that is not 64 hex digits, a bad percent escape,
@@ -568,5 +601,18 @@ mod tests {
                 "must accept valid host {good:?}"
             );
         }
+    }
+
+    #[test]
+    fn extract_trims_markdown_and_scans_past_malformed_prefix() {
+        let uri = invitation().to_uri();
+        let wrapped = format!("Try `{uri}`!");
+        assert_eq!(PairingUri::extract(&wrapped), Some(uri.as_str()));
+        let bold = format!("**{uri}**");
+        assert_eq!(PairingUri::extract(&bold), Some(uri.as_str()));
+        let braced = format!("{{{uri}}}");
+        assert_eq!(PairingUri::extract(&braced), Some(uri.as_str()));
+        let after_bad = format!("Broken rubylight://pair?v=99 then valid {uri}!");
+        assert_eq!(PairingUri::extract(&after_bad), Some(uri.as_str()));
     }
 }

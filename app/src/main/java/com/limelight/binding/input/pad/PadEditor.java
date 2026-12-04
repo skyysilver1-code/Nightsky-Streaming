@@ -1,7 +1,9 @@
 package com.limelight.binding.input.pad;
 
 import android.annotation.SuppressLint;
+import android.app.Activity;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.text.TextPaint;
@@ -10,10 +12,13 @@ import android.util.TypedValue;
 import android.view.View;
 import android.widget.FrameLayout;
 
+import androidx.appcompat.app.AlertDialog;
 import androidx.core.content.ContextCompat;
 
 import com.limelight.R;
+import com.limelight.ui.ActionSheet;
 import com.limelight.ui.NavigationDialogBuilder;
+import com.limelight.ui.StreamGlass;
 
 import java.util.ArrayDeque;
 
@@ -545,6 +550,7 @@ final class PadEditor extends FrameLayout {
         if (zone != null) {
             checkpoint(zone.id);
             zone.setOpacity(value);
+            panel.update();
             surface.invalidate();
             return;
         }
@@ -552,6 +558,7 @@ final class PadEditor extends FrameLayout {
         if (button != null) {
             checkpoint(button.id);
             button.setOpacity(value);
+            panel.update();
             surface.invalidate();
             return;
         }
@@ -560,6 +567,15 @@ final class PadEditor extends FrameLayout {
             if (!editable(control) || (selected != null && control != selected)) continue;
             draft.setOpacity(control, value);
         }
+        if (selected == null) {
+            for (PadCustomButton custom : draft.customButtons()) {
+                custom.setOpacity(value);
+            }
+            for (PadTouchZone touchZone : draft.touchZones()) {
+                touchZone.setOpacity(value);
+            }
+        }
+        panel.update();
         surface.invalidate();
     }
 
@@ -574,6 +590,7 @@ final class PadEditor extends FrameLayout {
             if (!editable(control) || (selected != null && control != selected)) continue;
             draft.setReach(control, percent / 100f);
         }
+        panel.update();
         surface.invalidate();
     }
 
@@ -634,11 +651,61 @@ final class PadEditor extends FrameLayout {
         add(PadLayout.Control.POINTER_PAD);
     }
 
+    /** Currently open Studio sub-dialog (preset, glyphs, key picker, or discard confirm), dismissed on teardown. */
+    private AlertDialog activeDialog;
+
+    void showSubDialog(AlertDialog dialog) {
+        if (dialog == null) return;
+        dismissSubDialogs();
+        activeDialog = dialog;
+        Activity activity = findActivity(getContext());
+        if (activity != null) ActionSheet.keepSystemBarsHidden(dialog, activity);
+        dialog.setOnDismissListener(d -> {
+            if (activeDialog == dialog) activeDialog = null;
+        });
+        StreamGlass.show(dialog);
+    }
+
+    void dismissSubDialogs() {
+        AlertDialog dialog = activeDialog;
+        activeDialog = null;
+        if (dialog != null && dialog.isShowing()) {
+            dialog.dismiss();
+        }
+    }
+
+    void confirmDiscard() {
+        if (!canUndo()) {
+            finishEditing(false);
+            return;
+        }
+        showSubDialog(new NavigationDialogBuilder(getContext())
+                .startOnCancel()
+                .setTitle(R.string.layers_unsaved_context)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.host_profile_discard, (dialog, which) -> finishEditing(false))
+                .create());
+    }
+
+    private static Activity findActivity(Context context) {
+        while (context instanceof ContextWrapper) {
+            if (context instanceof Activity) return (Activity) context;
+            context = ((ContextWrapper) context).getBaseContext();
+        }
+        return null;
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        dismissSubDialogs();
+        super.onDetachedFromWindow();
+    }
+
     /** A preset replaces the layout with its selection of controls; Done keeps it, Cancel drops it. */
     void choosePreset() {
-        new NavigationDialogBuilder(getContext()).setTitle(R.string.pad_edit_preset)
+        showSubDialog(new NavigationDialogBuilder(getContext()).setTitle(R.string.pad_edit_preset)
                 .setItems(R.array.pad_preset_names, (dialog, which) -> applyPresetChoice(which))
-                .setNegativeButton(android.R.string.cancel, null).create().show();
+                .setNegativeButton(android.R.string.cancel, null).create());
     }
 
     void applyPresetChoice(int which) {
@@ -652,14 +719,14 @@ final class PadEditor extends FrameLayout {
 
     /** The face letters and shoulder names of one controller family. */
     void chooseGlyphs() {
-        new NavigationDialogBuilder(getContext()).setTitle(R.string.pad_edit_glyphs)
+        showSubDialog(new NavigationDialogBuilder(getContext()).setTitle(R.string.pad_edit_glyphs)
                 .setItems(R.array.pad_glyph_names, (dialog, which) -> {
                     checkpoint(null);
                     draft.setGlyph(PadLayout.Glyph.values()[which]);
                     painter.setGlyph(draft.glyph());
                     painter.setFacesSwapped(draft.facesSwapped());
                     changed();
-                }).setNegativeButton(android.R.string.cancel, null).create().show();
+                }).setNegativeButton(android.R.string.cancel, null).create());
     }
 
     /** The pointer touchpad's mode, from its Mouse and Camera cards. */

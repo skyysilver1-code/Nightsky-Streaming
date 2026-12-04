@@ -210,6 +210,7 @@ public class SteamController2026Driver extends AbstractController {
     private final Object outputLock = new Object();
     private final ArrayDeque<Runnable> outputQueue = new ArrayDeque<>();
     private final AtomicBoolean stopQueued = new AtomicBoolean(false);
+    private final java.util.concurrent.CountDownLatch closeLatch = new java.util.concurrent.CountDownLatch(1);
 
     private UsbInterface hidInterface;
     private UsbEndpoint inEndpoint;
@@ -224,8 +225,8 @@ public class SteamController2026Driver extends AbstractController {
     private boolean closeOnReadExit;
     private volatile long accelIntervalNs;
     private volatile long gyroIntervalNs;
-    private long lastAccelNs;
-    private long lastGyroNs;
+    private volatile long lastAccelNs;
+    private volatile long lastGyroNs;
     private boolean imuActive;
     private volatile boolean steamHapticActive;
     private short rumbleLow;
@@ -505,6 +506,18 @@ public class SteamController2026Driver extends AbstractController {
         return out;
     }
 
+    /**
+     * Builds the 64-byte {@code 0x87} feature report that re-enables lizard mode, clears IMU
+     * streaming, and re-enables the firmware Steam watchdog when releasing the controller.
+     */
+    static byte[] buildRestoreLizardSettingsReport() {
+        return buildFeatureRequest(
+                CMD_SET_SETTINGS_VALUES,
+                SETTING_LIZARD_MODE, (byte) 1, (byte) 0,
+                SETTING_IMU_MODE, (byte) 0, (byte) 0,
+                SETTING_STEAM_WATCHDOG_ENABLE, (byte) 1, (byte) 0);
+    }
+
     /** Builds a 64-byte SC26 HID {@code 0xAE} string attribute request padded to {@code 0x15} payload bytes. */
     public static byte[] buildStringAttributeRequest(byte tag) {
         byte[] payload = new byte[STRING_ATTRIBUTE_REQUEST_LENGTH];
@@ -707,6 +720,7 @@ public class SteamController2026Driver extends AbstractController {
                 LimeLog.warning("SteamController2026: failed to claim HID interface on " + device.getDeviceName());
                 return false;
             }
+            registerPendingRelease(device.getDeviceName(), closeLatch);
             for (int i = 0; i < claimed.getEndpointCount(); i++) {
                 UsbEndpoint ep = claimed.getEndpoint(i);
                 if (ep.getType() != UsbConstants.USB_ENDPOINT_XFER_INT) {
@@ -720,6 +734,8 @@ public class SteamController2026Driver extends AbstractController {
             }
             if (foundIn == null) {
                 connection.releaseInterface(claimed);
+                closeLatch.countDown();
+                clearPendingRelease(device.getDeviceName(), closeLatch);
                 LimeLog.warning("SteamController2026: missing interrupt IN endpoint");
                 return false;
             }
@@ -738,21 +754,27 @@ public class SteamController2026Driver extends AbstractController {
             cachedAttributes = probed;
         }
 
+        boolean abortStart = false;
         synchronized (stateLock) {
             if (stopped) {
-                closeUsbConnection();
-                return false;
+                abortStart = true;
+            } else {
+                started = true;
+                added = true;
+                readLoopActive = true;
+                outputThread = new Thread(this::outputLoop, "SC26-OUT-" + getControllerId());
+                inputThread = new Thread(this::readLoop, "SC26-HID-" + getControllerId());
+                outputThread.start();
+                inputThread.start();
+                notifyDeviceAdded();
             }
-            started = true;
-            added = true;
-            readLoopActive = true;
-            outputThread = new Thread(this::outputLoop, "SC26-OUT-" + getControllerId());
-            inputThread = new Thread(this::readLoop, "SC26-HID-" + getControllerId());
-            outputThread.start();
-            inputThread.start();
-            notifyDeviceAdded();
-            return true;
         }
+        if (abortStart) {
+            restoreLizardMode();
+            closeUsbConnection();
+            return false;
+        }
+        return true;
     }
 
     @Override
@@ -804,6 +826,7 @@ public class SteamController2026Driver extends AbstractController {
                 if (sendStopRumble) {
                     sendHapticReport(buildRumbleReport((short) 0, (short) 0), true);
                 }
+                restoreLizardMode();
                 closeUsbConnection();
             }
             if (wasAdded) {
@@ -824,16 +847,21 @@ public class SteamController2026Driver extends AbstractController {
     }
 
     private void closeUsbConnection() {
-        synchronized (usbWriteLock) {
-            if (closed) {
-                return;
+        try {
+            synchronized (usbWriteLock) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                if (hidInterface != null) {
+                    connection.releaseInterface(hidInterface);
+                    hidInterface = null;
+                }
+                connection.close();
             }
-            closed = true;
-            if (hidInterface != null) {
-                connection.releaseInterface(hidInterface);
-                hidInterface = null;
-            }
-            connection.close();
+        } finally {
+            closeLatch.countDown();
+            clearPendingRelease(device.getDeviceName(), closeLatch);
         }
     }
 
@@ -977,9 +1005,27 @@ public class SteamController2026Driver extends AbstractController {
         return null;
     }
 
+    private void restoreLizardMode() {
+        // Restore default settings, default digital mappings, lizard mode, and the firmware
+        // watchdog before releasing the USB interface so the controller keeps working on Android
+        // UI / Samsung DeX after Nightjar exits (nightjar#261). Bail out early on a failed
+        // transfer (e.g. physical unplug) so teardown never stacks multiple USB timeouts.
+        if (!sendFeatureReport(buildFeatureRequest(CMD_LOAD_DEFAULT_SETTINGS), true)) {
+            return;
+        }
+        if (!sendFeatureReport(buildFeatureRequest(CMD_SET_DEFAULT_DIGITAL_MAPPINGS), true)) {
+            return;
+        }
+        sendFeatureReport(buildRestoreLizardSettingsReport(), true);
+    }
+
     private boolean sendFeatureReport(byte[] report) {
+        return sendFeatureReport(report, false);
+    }
+
+    private boolean sendFeatureReport(byte[] report, boolean allowWhileStopping) {
         synchronized (usbWriteLock) {
-            if (stopped || closed || hidInterface == null || report == null) {
+            if ((!allowWhileStopping && stopped) || closed || hidInterface == null || report == null) {
                 return false;
             }
             int sent = connection.controlTransfer(
@@ -1132,6 +1178,7 @@ public class SteamController2026Driver extends AbstractController {
                 shouldClose = closeOnReadExit;
             }
             if (shouldClose) {
+                restoreLizardMode();
                 closeUsbConnection();
             }
             stop();

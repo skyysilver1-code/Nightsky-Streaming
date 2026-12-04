@@ -57,14 +57,27 @@ final class GameTouchInput {
             setInputGrabState(true);
         }
         game.cursorVisible = !game.cursorVisible;
-        boolean showSystem = game.cursorVisible || game.keyboardInput.isKeyboardOverlayVisible() || game.keyboardInput.isPcKeyboardVisible();
+        syncCursorVisibility();
+    }
+
+    /**
+     * Keeps Android's system cursor and the drawn local cursor in lockstep across grab changes,
+     * cursor-visibility toggles, and PC Keyboard / Desktop Controls overlay transitions.
+     */
+    void syncCursorVisibility() {
+        boolean showSystem = !game.grabbedInput
+                || game.cursorVisible
+                || (game.keyboardInput != null && (game.keyboardInput.isKeyboardOverlayVisible()
+                        || game.keyboardInput.isPcKeyboardVisible()));
         if (game.trackpadPointer != null) {
             game.trackpadPointer.setSystemCursorVisible(showSystem);
         }
-        if (showSystem) {
-            game.inputCaptureProvider.showCursor();
-        } else {
-            game.inputCaptureProvider.hideCursor();
+        if (game.inputCaptureProvider != null && game.grabbedInput) {
+            if (showSystem) {
+                game.inputCaptureProvider.showCursor();
+            } else {
+                game.inputCaptureProvider.hideCursor();
+            }
         }
     }
 
@@ -237,12 +250,6 @@ final class GameTouchInput {
         // Grab/ungrab the mouse cursor
         if (grab) {
             game.inputCaptureProvider.enableCapture();
-
-            // Enabling capture may hide the cursor again, so
-            // we will need to show it again.
-            if (game.cursorVisible || game.keyboardInput.isKeyboardOverlayVisible() || game.keyboardInput.isPcKeyboardVisible()) {
-                game.inputCaptureProvider.showCursor();
-            }
         }
         else {
             if (game.gameTouchControls != null) game.gameTouchControls.releaseInput();
@@ -259,6 +266,7 @@ final class GameTouchInput {
         game.setMetaKeyCaptureState(grab && game.prefConfig.sendsSystemKeys(game.inWindow()));
 
         game.grabbedInput = grab;
+        syncCursorVisibility();
         game.thorControls.updateStatus();
         if (game.controllerHandler != null) {
             game.controllerHandler.setInputEnabled(grab && game.hasWindowFocus());
@@ -406,13 +414,13 @@ final class GameTouchInput {
         }
         else if ((eventSource & InputDevice.SOURCE_CLASS_POINTER) != 0 ||
                  (eventSource & InputDevice.SOURCE_CLASS_POSITION) != 0 ||
-                 eventSource == InputDevice.SOURCE_MOUSE_RELATIVE)
+                 (eventSource & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE)
         {
             if (GameMouseInput.isMouseOrNonFingerEvent(event, eventSource)) {
                 mouseInput.handleMouseOrStylusEvent(view, event, eventSource, physicalTouchpad);
                 return true;
             }
-            if (eventSource == InputDevice.SOURCE_TOUCHPAD) {
+            if ((eventSource & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD) {
                 return physicalTouchpad.handleFingerEvent(event);
             }
             return fingerTouch.handleFingerEvent(view, event, touchMode(), usesTrackpadGestures());

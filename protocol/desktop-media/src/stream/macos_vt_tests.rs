@@ -8,9 +8,9 @@ use crate::stream::macos_metal_present::{
     direct_plane_wanted, select_path,
 };
 use crate::stream::macos_vt::{
-    VtCodec, VtPixelFormat, ZeroReorderQueue, annex_b_to_length_prefixed, extract_av1c_config,
-    extract_h264_parameter_sets, extract_hevc_parameter_sets, select_pixel_format, split_annex_b,
-    vt_direct_wanted,
+    VtCodec, VtFrameMeta, VtPixelFormat, ZeroReorderQueue, annex_b_to_length_prefixed,
+    direct_eligible, extract_av1c_config, extract_h264_parameter_sets, extract_hevc_parameter_sets,
+    parameter_set_key, select_pixel_format, split_annex_b, vt_direct_wanted,
 };
 use crate::stream::phase::Phase;
 
@@ -417,5 +417,156 @@ fn cadisplaylink_latch_feeds_phase_lock_reports_for_issue_116() {
         report.period_ns.abs_diff(8_333_333) < 20_000,
         "120 Hz period: {:?}",
         report.period_ns
+    );
+}
+
+#[test]
+fn direct_vt_eligibility_filters_codecs_and_chroma_modes() {
+    use nightjar_core::sdp::*;
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_H264, 0, false, true),
+        Some(VtCodec::H264)
+    );
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_H265, 0, false, true),
+        Some(VtCodec::Hevc)
+    );
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_H265_MAIN10, 0, false, true),
+        Some(VtCodec::Hevc)
+    );
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_AV1_MAIN8, 0, false, true),
+        Some(VtCodec::Av1)
+    );
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_AV1_MAIN10, 0, false, true),
+        Some(VtCodec::Av1)
+    );
+
+    // Excluded modes: PyroWave, native 4:4:4, packed 4:4:4, software-only, env opt-out.
+    assert_eq!(direct_eligible(VIDEO_FORMAT_PYROWAVE, 0, false, true), None);
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_H265_REXT8_444, 0, false, true),
+        None
+    );
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_H265_REXT10_444, 0, false, true),
+        None
+    );
+    assert_eq!(direct_eligible(VIDEO_FORMAT_H265, 1, false, true), None);
+    assert_eq!(direct_eligible(VIDEO_FORMAT_H265, 0, true, true), None);
+    assert_eq!(direct_eligible(VIDEO_FORMAT_H265, 0, false, false), None);
+}
+
+#[test]
+fn parameter_set_key_detects_headers_and_changes() {
+    let hevc_a = [
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, // VPS
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, // SPS A
+        0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x72, // PPS
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, // IDR
+    ];
+    let hevc_b = [
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, // VPS
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x61, // SPS B
+        0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x72, // PPS
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, // IDR
+    ];
+    let p_frame = [0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x55];
+    let key_a = parameter_set_key(VtCodec::Hevc, &hevc_a).expect("keyframe has VPS/SPS/PPS");
+    let key_b =
+        parameter_set_key(VtCodec::Hevc, &hevc_b).expect("updated keyframe has VPS/SPS/PPS");
+    assert_ne!(key_a, key_b);
+    assert_eq!(parameter_set_key(VtCodec::Hevc, &p_frame), None);
+}
+
+#[test]
+fn vt_frame_meta_maps_sdr_and_hdr_setup_into_frame_info() {
+    use nightjar_core::sdp::*;
+    use nightjar_core::session::VideoSetup;
+    let hdr_setup = VideoSetup {
+        format: VIDEO_FORMAT_H265_MAIN10,
+        width: 2560,
+        height: 1440,
+        fps: 120,
+        chroma_packing: 0,
+        logical_width: 2560,
+        logical_height: 1440,
+        color_space: COLORSPACE_REC_2020,
+        color_range: COLOR_RANGE_FULL,
+    };
+    let info = VtFrameMeta::from_setup(2560, 1440, &hdr_setup, 42).to_frame_info();
+    assert_eq!(info.kind, crate::media::FRAME_VIDEOTOOLBOX);
+    assert_eq!(info.ten_bit, 1);
+    assert_eq!(info.color_space, 9);
+    assert_eq!(info.color_range, 2);
+    assert_eq!(info.color_trc, 16);
+    assert_eq!(info.pts, 42);
+
+    let sdr_setup = VideoSetup {
+        format: VIDEO_FORMAT_H265,
+        color_space: COLORSPACE_REC_709,
+        color_range: COLOR_RANGE_LIMITED,
+        ..hdr_setup
+    };
+    let sdr = VtFrameMeta::from_setup(1920, 1088, &sdr_setup, 7).to_frame_info();
+    assert_eq!(sdr.ten_bit, 0);
+    assert_eq!(sdr.width, 1920);
+    assert_eq!(sdr.height, 1088);
+    assert_eq!(sdr.color_space, 1);
+    assert_eq!(sdr.color_range, 1);
+    assert_eq!(sdr.color_trc, 1);
+
+    // CoreVideo buffer attachments override setup (HLG and 10-bit BT.2020 SDR).
+    use crate::stream::macos_vt::{
+        VtColorInfo, annex_b_to_length_prefixed_au, strip_av1_temporal_delimiters,
+    };
+    let hlg = VtFrameMeta::from_buffer_or_setup(
+        2560,
+        1440,
+        VtColorInfo {
+            color_space: 9,
+            color_range: 1,
+            color_trc: 18,
+            ten_bit: Some(1),
+        },
+        &hdr_setup,
+        99,
+    );
+    assert_eq!((hlg.color_space, hlg.color_range, hlg.color_trc, hlg.ten_bit), (9, 1, 18, 1));
+    let sdr10 = VtFrameMeta::from_buffer_or_setup(
+        2560,
+        1440,
+        VtColorInfo {
+            color_space: 9,
+            color_range: 1,
+            color_trc: 1,
+            ten_bit: Some(1),
+        },
+        &hdr_setup,
+        100,
+    );
+    assert_eq!(sdr10.color_trc, 1, "10-bit BT.2020 SDR keeps BT.709 transfer");
+
+    // Trailing 0x00 padding trimmed in Annex-B, and param-set-only AU yields Ok(None).
+    let param_only = [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x2A, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80, 0x00,
+    ];
+    let units = split_annex_b(&param_only);
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0].payload, &[0x67, 0x64, 0x00, 0x2A]);
+    assert_eq!(units[1].payload, &[0x68, 0xEE, 0x3C, 0x80]);
+    assert_eq!(
+        annex_b_to_length_prefixed_au(VtCodec::H264, &param_only, true),
+        Ok(None)
+    );
+
+    // AV1 temporal delimiter OBU (0x12, 0x00) is stripped while preserving payload OBUs.
+    let av1_with_td = [0x12, 0x00, 0x0A, 0x02, 0xAA, 0xBB];
+    assert_eq!(
+        strip_av1_temporal_delimiters(&av1_with_td),
+        vec![0x0A, 0x02, 0xAA, 0xBB]
     );
 }

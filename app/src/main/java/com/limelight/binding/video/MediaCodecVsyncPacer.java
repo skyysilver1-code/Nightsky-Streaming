@@ -136,12 +136,25 @@ final class MediaCodecVsyncPacer {
         }
     }
 
+    private static final class RefreshSlotsAppliesCache {
+        final long frameIntervalNs;
+        final long refreshIntervalNs;
+        final boolean applies;
+
+        RefreshSlotsAppliesCache(long frameIntervalNs, long refreshIntervalNs, boolean applies) {
+            this.frameIntervalNs = frameIntervalNs;
+            this.refreshIntervalNs = refreshIntervalNs;
+            this.applies = applies;
+        }
+    }
+
     private volatile FrameIntervalCache frameIntervalCache;
     private volatile ExceedsRefreshCache exceedsRefreshCache;
     private volatile BalancedPacesCache balancedPacesCache;
     private volatile HeldRefreshesCache heldRefreshesCache;
     private volatile SchedulesCache schedulesCache;
     private volatile PyroClockCache pyroClockCache;
+    private volatile RefreshSlotsAppliesCache refreshSlotsAppliesCache;
     // Tracks whether native HoldStamp currently holds non-default state so 1:1 refresh frames skip JNI reset.
     private boolean holdStampActive;
 
@@ -149,6 +162,26 @@ final class MediaCodecVsyncPacer {
 
     MediaCodecVsyncPacer(MediaCodecDecoderRenderer renderer) {
         this.r = renderer;
+    }
+
+    private boolean cachedRefreshSlotsApplies(long frameIntervalNs, long refreshIntervalNs) {
+        RefreshSlotsAppliesCache cache = refreshSlotsAppliesCache;
+        if (cache != null && cache.frameIntervalNs == frameIntervalNs && cache.refreshIntervalNs == refreshIntervalNs) {
+            return cache.applies;
+        }
+        boolean applies = RefreshSlots.applies(frameIntervalNs, refreshIntervalNs);
+        refreshSlotsAppliesCache = new RefreshSlotsAppliesCache(frameIntervalNs, refreshIntervalNs, applies);
+        return applies;
+    }
+
+    private boolean needsVsyncCallbacks() {
+        if (!r.outputVsyncAvailable || r.vulkanRenderer != null) return false;
+        if ((r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0) {
+            return cachedUsesPyroWaveDisplayClock();
+        }
+        if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED) return true;
+        if (r.hostPhaseLock || r.hostFrameTimes || r.prefs.fractionalVsync) return true;
+        return !r.prefs.vrr;
     }
 
     long cachedFrameIntervalNs(int fpsMilliHz) {
@@ -331,10 +364,7 @@ final class MediaCodecVsyncPacer {
      * fixed offsets (see {@link VsyncTimeline}); values that cannot be right keep those.
      */
     void onFrameTimeline(long frameTimeNanos, long expectedPresentNs, long deadlineNs) {
-        long intervalNs;
-        synchronized (r.vsyncMonitor) {
-            intervalNs = r.vsyncIntervalNs;
-        }
+        long intervalNs = r.vsyncIntervalNs;
         long anchorNs = VsyncTimeline.anchorNs(expectedPresentNs, frameTimeNanos, intervalNs);
         // A presentation time that cannot be right says nothing about the deadline either.
         long leadNs = anchorNs > 0 ? VsyncTimeline.deadlineLeadNs(expectedPresentNs, deadlineNs, intervalNs) : -1;
@@ -401,7 +431,7 @@ final class MediaCodecVsyncPacer {
                         long handoffAtNs = vsyncRefreshSlot.vsyncNs != 0 ?
                                 releaseNs + vsyncRefreshSlot.holdNs : displayAtNs;
                         r.framePresenter.presentOutputFrame(nextOutputBuffer, releaseNs, handoffAtNs, displayAtNs);
-                        r.activeWindowVideoStats.totalFramesRendered++;
+                        r.noteFrameRendered();
                     }
                     nextFrameTimeNanos = FramePacingPolicy.nextFrameTimeNsMilliHz(
                             nextFrameTimeNanos, callbackVsyncNs, fpsMilliHz);
@@ -482,7 +512,10 @@ final class MediaCodecVsyncPacer {
         // External output still observes mode changes for upscaling, but cannot use
         // the internal display's callback as an external pacing or phase signal.
         // We use a separate thread to avoid any main thread delays from delaying rendering
-        HandlerThread thread = new HandlerThread("Video - Choreographer", Process.THREAD_PRIORITY_DISPLAY);
+        // Balanced pacing presents frames on Choreographer, so give it the same priority as the decoder thread.
+        int priority = r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED ?
+                Process.THREAD_PRIORITY_URGENT_DISPLAY : Process.THREAD_PRIORITY_DISPLAY;
+        HandlerThread thread = new HandlerThread("Video - Choreographer", priority);
         thread.start();
 
         r.streamDisplay = r.outputDisplay;
@@ -505,7 +538,7 @@ final class MediaCodecVsyncPacer {
             if (choreographerHandlerThread != thread) return;
             dm.registerDisplayListener(listener, handler);
             updateDisplayTiming();
-            if (r.outputVsyncAvailable) {
+            if (needsVsyncCallbacks()) {
                 postVsyncCallback();
             }
         });
@@ -573,14 +606,9 @@ final class MediaCodecVsyncPacer {
     }
 
     private int heldRefreshes(boolean fractional) {
-        long intervalNs;
-        boolean arr;
-        synchronized (r.vsyncMonitor) {
-            intervalNs = r.vsyncIntervalNs;
-            arr = adaptiveInUse();
-        }
+        long intervalNs = r.vsyncIntervalNs;
         if (intervalNs <= 0) return 1;
-        boolean vrr = vrrForHolds(arr);
+        boolean vrr = vrrForHolds(adaptiveInUse());
         int fpsMilliHz = r.streamFrameRateMilliHz;
         HeldRefreshesCache cache = heldRefreshesCache;
         if (cache != null
@@ -601,11 +629,7 @@ final class MediaCodecVsyncPacer {
     }
 
     boolean holdsNothingForVrr() {
-        boolean arr;
-        synchronized (r.vsyncMonitor) {
-            arr = adaptiveInUse();
-        }
-        return vrrForHolds(arr);
+        return vrrForHolds(adaptiveInUse());
     }
 
     long heldDisplayNs(long releaseNs) {
@@ -661,7 +685,7 @@ final class MediaCodecVsyncPacer {
         }
         int fpsMilliHz = r.streamFrameRateMilliHz;
         if (!grid || fpsMilliHz < 1000 || fpsMilliHz > 1_000_000 ||
-                !RefreshSlots.applies(cachedFrameIntervalNs(fpsMilliHz), intervalNs)) {
+                !cachedRefreshSlotsApplies(cachedFrameIntervalNs(fpsMilliHz), intervalNs)) {
             return false;
         }
         return !r.refreshSlots.earliestClaimed(nowNs, vsyncNs, intervalNs, deadlineNs);
@@ -688,7 +712,7 @@ final class MediaCodecVsyncPacer {
         }
         int fpsMilliHz = r.streamFrameRateMilliHz;
         if (!grid || fpsMilliHz < 1000 || fpsMilliHz > 1_000_000 ||
-                !RefreshSlots.applies(cachedFrameIntervalNs(fpsMilliHz), intervalNs)) {
+                !cachedRefreshSlotsApplies(cachedFrameIntervalNs(fpsMilliHz), intervalNs)) {
             r.refreshSlots.reset();
             slot.vsyncNs = 0;
             slot.shared = false;
@@ -711,11 +735,7 @@ final class MediaCodecVsyncPacer {
 
     /** Whether the stream exceeds the display's reported Choreographer refresh rate (nightjar#231). */
     boolean streamExceedsDisplayRefresh() {
-        long intervalNs;
-        synchronized (r.vsyncMonitor) {
-            intervalNs = r.vsyncIntervalNs;
-        }
-        return streamExceedsDisplayRefresh(r.streamFrameRateMilliHz, intervalNs);
+        return streamExceedsDisplayRefresh(r.streamFrameRateMilliHz, r.vsyncIntervalNs);
     }
 
     private boolean streamExceedsDisplayRefresh(int fpsMilliHz, long intervalNs) {
@@ -730,10 +750,7 @@ final class MediaCodecVsyncPacer {
 
     /** Balanced, see FramePacingPolicy.balancedPacesOnVsync. Host frame times keep the vsync callback. */
     boolean balancedPacesOnVsync() {
-        long intervalNs;
-        synchronized (r.vsyncMonitor) {
-            intervalNs = r.vsyncIntervalNs;
-        }
+        long intervalNs = r.vsyncIntervalNs;
         int fpsMilliHz = r.streamFrameRateMilliHz;
         if (streamExceedsDisplayRefresh(fpsMilliHz, intervalNs)) return false;
         if (r.hostFrameTimes) return true;
@@ -782,7 +799,8 @@ final class MediaCodecVsyncPacer {
 
         /** The caller has checked that the held frame may be dropped (the previous one was shown). */
         @Override public boolean replaceHeld(String reason, long basisNs) {
-            int newer = r.videoDecoder.dequeueOutputBuffer(info, 0);
+            int newer = r.asyncMode.isActive() ? r.asyncMode.pollPendingOutput(info) :
+                    r.videoDecoder.dequeueOutputBuffer(info, 0);
             if (newer == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 r.framePresenter.onOutputFormatChanged();
                 return false;

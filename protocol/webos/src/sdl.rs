@@ -70,6 +70,8 @@ pub mod pad {
     pub const BACK: u8 = 4;
     pub const GUIDE: u8 = 5;
     pub const START: u8 = 6;
+    pub const LEFTSHOULDER: u8 = 9;
+    pub const RIGHTSHOULDER: u8 = 10;
     pub const DPAD_UP: u8 = 11;
     pub const DPAD_DOWN: u8 = 12;
     pub const DPAD_LEFT: u8 = 13;
@@ -78,6 +80,8 @@ pub mod pad {
 
     pub const AXIS_LEFTX: u8 = 0;
     pub const AXIS_LEFTY: u8 = 1;
+    pub const AXIS_TRIGGERLEFT: u8 = 4;
+    pub const AXIS_TRIGGERRIGHT: u8 = 5;
 
     // SDL_GameControllerType (SDL 2.0.12+).
     pub const TYPE_XBOX360: i32 = 1;
@@ -278,6 +282,8 @@ sdl_api! {
         game_controller_set_sensor_enabled = b"SDL_GameControllerSetSensorEnabled\0": fn(*mut GameController, c_int, c_int) -> c_int;
         game_controller_get_num_touchpads = b"SDL_GameControllerGetNumTouchpads\0": fn(*mut GameController) -> c_int;
         webos_cursor_visibility = b"SDL_webOSCursorVisibility\0": fn(c_int) -> c_int;
+        webos_get_refresh_rate = b"SDL_webOSGetRefreshRate\0": fn(*mut c_int) -> c_int;
+        webos_get_panel_resolution = b"SDL_webOSGetPanelResolution\0": fn(*mut c_int, *mut c_int) -> c_int;
         has_screen_keyboard_support = b"SDL_HasScreenKeyboardSupport\0": fn() -> c_int;
         start_text_input = b"SDL_StartTextInput\0": fn();
         stop_text_input = b"SDL_StopTextInput\0": fn();
@@ -430,6 +436,29 @@ impl Sdl {
     pub fn disable_wake(&self) {
         *WAKE_PUSH.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
+
+    /// Probes the TV panel's real resolution and refresh rate via SDL-webOS, falling back to
+    /// [`crate::settings::TV_DISPLAY`] when either query is unavailable.
+    pub fn tv_display(&self) -> nightjar_desktop_config::stream_types::Display {
+        let mut display = crate::settings::TV_DISPLAY;
+        if let Some(f) = self.webos_get_panel_resolution {
+            let (mut w, mut h): (c_int, c_int) = (0, 0);
+            // SAFETY: SDL_webOSGetPanelResolution writes two ints and returns SDL_TRUE on success.
+            if unsafe { f(&mut w, &mut h) } != 0 && w >= 640 && h >= 360 {
+                display.width = w as u32;
+                display.height = h as u32;
+            }
+        }
+        if let Some(f) = self.webos_get_refresh_rate {
+            let mut rate: c_int = 0;
+            // SAFETY: SDL_webOSGetRefreshRate writes one int and returns SDL_TRUE on success.
+            if unsafe { f(&mut rate) } != 0 && (24..=240).contains(&rate) {
+                display.refresh_hz = rate as f32;
+                display.refresh_reported = true;
+            }
+        }
+        display
+    }
 }
 
 /// An opened game controller and what the host is told about it.
@@ -514,8 +543,9 @@ impl Controller {
 
     pub fn rumble(&self, sdl: &Sdl, low: u16, high: u16) {
         if let Some(f) = sdl.game_controller_rumble {
-            // SAFETY: an open controller handle; SDL stops the effect after the duration.
-            unsafe { f(self.handle.as_ptr(), low, high, 5_000) };
+            let duration_ms = if low == 0 && high == 0 { 0 } else { 5_000 };
+            // SAFETY: an open controller handle; SDL stops the effect after the duration (0 stops now).
+            unsafe { f(self.handle.as_ptr(), low, high, duration_ms) };
         }
     }
 }

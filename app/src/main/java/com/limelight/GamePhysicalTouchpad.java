@@ -43,12 +43,14 @@ final class GamePhysicalTouchpad {
     }
 
     void initializeContexts() {
+        TrackpadContext.GestureState sharedGesture = new TrackpadContext.GestureState();
         for (int i = 0; i < touchpadContextMap.length; i++) {
             TrackpadContext touchpad = new TrackpadContext(game.conn, i, game.prefConfig.trackpadSwapAxis,
                     game.prefConfig.trackpadSensitivityX, game.prefConfig.trackpadSensitivityY,
                     game.prefConfig.mouseSpeed, game.prefConfig.absoluteMouseMode ? game.streamView : null);
             touchpad.setScrollSpeed(game.prefConfig.trackpadScrollSpeed);
             touchpad.setLocalMousePointer(game.trackpadPointer);
+            touchpad.setGestureState(sharedGesture);
             touchpadContextMap[i] = touchpad;
         }
         touchpadResolutionDevice = -2;
@@ -72,21 +74,34 @@ final class GamePhysicalTouchpad {
         return handleTouchpadTouch(event);
     }
 
+    private static InputDevice.MotionRange touchpadRange(InputDevice device, int axis, int eventSource) {
+        if (device == null) return null;
+        InputDevice.MotionRange range = device.getMotionRange(axis, InputDevice.SOURCE_TOUCHPAD);
+        if (range == null && eventSource != InputDevice.SOURCE_TOUCHPAD) {
+            range = device.getMotionRange(axis, eventSource);
+        }
+        if (range == null) {
+            range = device.getMotionRange(axis);
+        }
+        return range != null && range.getRange() > 0f ? range : null;
+    }
+
     /** Tells the touchpad gestures how many input units are a millimetre, so scrolling does not depend on the device. */
     private void updateTouchpadResolution(MotionEvent event) {
-        if (event.getDeviceId() == touchpadResolutionDevice) {
+        int deviceId = event.getDeviceId();
+        if (deviceId == touchpadResolutionDevice) {
             return;
         }
-        touchpadResolutionDevice = event.getDeviceId();
-        float unitsPerMm = 0;
         InputDevice device = event.getDevice();
-        InputDevice.MotionRange range = device != null ? device.getMotionRange(MotionEvent.AXIS_X, event.getSource()) : null;
-        if (range != null) {
-            unitsPerMm = range.getResolution();
-            if (unitsPerMm <= 0) {
-                // Not reported: assume a pad about 100 mm wide.
-                unitsPerMm = range.getRange() / 100f;
-            }
+        InputDevice.MotionRange range = touchpadRange(device, MotionEvent.AXIS_X, event.getSource());
+        if (device == null || range == null) {
+            return;
+        }
+        touchpadResolutionDevice = deviceId;
+        float unitsPerMm = range.getResolution();
+        if (unitsPerMm <= 0) {
+            // Not reported: assume a pad about 100 mm wide.
+            unitsPerMm = range.getRange() / 100f;
         }
         for (TrackpadContext context : touchpadContextMap) {
             context.setUnitsPerMm(unitsPerMm);
@@ -157,33 +172,53 @@ final class GamePhysicalTouchpad {
         int deviceId = event.getDeviceId();
         if (deviceId != nativeRangeDeviceId) {
             InputDevice device = event.getDevice();
-            if (device != null || deviceId != 0) {
+            InputDevice.MotionRange xRange = touchpadRange(device, MotionEvent.AXIS_X, event.getSource());
+            InputDevice.MotionRange yRange = touchpadRange(device, MotionEvent.AXIS_Y, event.getSource());
+            if (device != null && xRange != null && yRange != null) {
                 nativeRangeDeviceId = deviceId;
+                nativeXMin = xRange.getMin();
+                nativeXMax = xRange.getMax();
+                nativeXLenMm = TouchpadSurface.lengthMm(xRange.getRange(), xRange.getResolution());
+                nativeYMin = yRange.getMin();
+                nativeYMax = yRange.getMax();
+                nativeYLenMm = TouchpadSurface.lengthMm(yRange.getRange(), yRange.getResolution());
+            } else {
+                nativeXMin = 0;
+                nativeXMax = 0;
+                nativeXLenMm = 0;
+                nativeYMin = 0;
+                nativeYMax = 0;
+                nativeYLenMm = 0;
             }
-            InputDevice.MotionRange xRange = device != null ? device.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_TOUCHPAD) : null;
-            InputDevice.MotionRange yRange = device != null ? device.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_TOUCHPAD) : null;
-            nativeXMin = xRange != null ? xRange.getMin() : 0;
-            nativeXMax = xRange != null ? xRange.getMax() : 0;
-            nativeXLenMm = TouchpadSurface.lengthMm(xRange != null ? xRange.getRange() : 0, xRange != null ? xRange.getResolution() : 0);
-            nativeYMin = yRange != null ? yRange.getMin() : 0;
-            nativeYMax = yRange != null ? yRange.getMax() : 0;
-            nativeYLenMm = TouchpadSurface.lengthMm(yRange != null ? yRange.getRange() : 0, yRange != null ? yRange.getResolution() : 0);
         }
+        boolean swapAxis = game.prefConfig.trackpadSwapAxis;
+        boolean invertX = game.prefConfig.trackpadSensitivityX < 0;
+        boolean invertY = game.prefConfig.trackpadSensitivityY < 0;
         int count = 0;
         for (int i = 0; i < pointers; i++) {
             if (i == lifted) {
                 continue;
             }
             ids[count] = event.getPointerId(i);
-            xs[count] = TouchpadSurface.unit(event.getX(i), nativeXMin, nativeXMax);
-            ys[count] = TouchpadSurface.unit(event.getY(i), nativeYMin, nativeYMax);
+            float u = TouchpadSurface.unit(event.getX(i), nativeXMin, nativeXMax);
+            float v = TouchpadSurface.unit(event.getY(i), nativeYMin, nativeYMax);
+            if (swapAxis) {
+                float tmp = u;
+                u = v;
+                v = tmp;
+            }
+            if (invertX) u = 1f - u;
+            if (invertY) v = 1f - v;
+            xs[count] = u;
+            ys[count] = v;
             pressures[count] = Math.max(0f, Math.min(1f, event.getPressure(i)));
             count++;
         }
         boolean button = (event.getButtonState() & MotionEvent.BUTTON_PRIMARY) != 0;
         nativeTouchpadHeld = count > 0 || button;
         game.conn.sendTouchpadFrame(deviceId, ids, xs, ys, pressures, count, button,
-                nativeXLenMm, nativeYLenMm);
+                swapAxis ? nativeYLenMm : nativeXLenMm,
+                swapAxis ? nativeXLenMm : nativeYLenMm);
     }
 
     private boolean handleTouchpadTouch(MotionEvent event) {

@@ -68,7 +68,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     // Controller, the controller editor: its main rows, then Controllers, Stream menu and USB.
     &[&["controllers", "multi_controller"], &["deadzone"], &["trigger_deadzone"], &["disable_rumble", "rumble_feel"],
         &["stick_outer_deadzone"], &["controller_motion"], &["swap_face_buttons"], &["gamepad_quit_combo"],
-        &["controller_mouse"], &["analog_scrolling"], &["mouse_fixed_step"], &["gamepad_touchpad_as_mouse"], &["background_controllers"],
+        &["controller_mouse"], &["analog_scrolling"], &["mouse_fixed_step"], &["mouse_emulation_sensitivity"], &["gamepad_touchpad_as_mouse"], &["background_controllers"],
         &["control_center_scale"], &["guide_hold_ms"], &["back_opens_menu", "back_as_guide"], &["stream_menu_buttons"],
         &["controller_audio"], &["usb_forwarding"]],
     // Mouse & keyboard: pointer, touchpad and keyboard rows.
@@ -76,8 +76,8 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["mouse_speed"], &["mouse_nav_buttons"], &["native_touchpad"],
         &["keyboard_follows_text_fields"], &["clipboard_sync"],
         &["capture_system_keys", "system_keys_fullscreen_only"], &["right_alt_as_meta"]],
-    &[&["audio"], &["play_audio_on_host"], &["microphone"], &["mic_echo_cancel"], &["mic_noise_suppression"], &["mic_auto_gain"], &["mic_gain"],
-        &["mute_audio"], &["audio_passthrough"]],
+    &[&["audio"], &["play_audio_on_host"], &["microphone"], &["mic_input_device"], &["mic_echo_cancel"], &["mic_noise_suppression"], &["mic_auto_gain"], &["mic_gain"],
+        &["audio_output_device"], &["mute_audio"], &["audio_passthrough"]],
     &[&["overlay", "overlay_mode"], &["overlay_position"], &["auto_reconnect"],
         &["client_roaming", "roaming_metered"], &["network_grace_ms"], &["receive_coalescing"], &["jumbo_frames"], &["internet_play"], &["hide_connection_warnings"],
         &["compact_overlay_device_info"], &["dual_screen"], &["second_screen_width", "second_screen_height"], &["input_only_any_host"], &["wake_relay"]],
@@ -437,6 +437,10 @@ impl Launcher {
     /// past the chips to the search or the chrome. Down from a chip goes to the first row, and Up
     /// from the rows that passed over the chips goes to the open section's chip.
     fn chips_to_rows(&mut self, ui: &Ui, rows: Rect, chips: &[Id], entries: &[(&'static str, Id)]) {
+        if egui::Popup::is_any_open(ui.ctx()) {
+            self.settings_view.vertical_from = None;
+            return;
+        }
         let focused = ui.memory(|m| m.focused());
         let rect = |id: Id| ui.ctx().read_response(id).map(|r| r.rect);
         if let Some((from, down)) = self.settings_view.vertical_from.take() {
@@ -558,6 +562,10 @@ impl Launcher {
     /// control with another left of it in its row (its Reset) still goes there, and a slider or a
     /// number field keeps the key for itself.
     fn left_to_sections(&mut self, ui: &Ui, rows: Rect, entries: &[(&'static str, Id)]) {
+        if egui::Popup::is_any_open(ui.ctx()) {
+            self.settings_view.left_from = None;
+            return;
+        }
         let focused = ui.memory(|m| m.focused());
         let rect = |id: Id| ui.ctx().read_response(id).map(|r| r.rect);
         let in_rows = |id: Id| rect(id).is_some_and(|r| rows.contains(r.center()));
@@ -565,12 +573,15 @@ impl Launcher {
             let open = entries.iter().find(|&&(name, _)| name == self.settings_view.section);
             // In the same row: beside the control focus left, not above or below it.
             let same_row = |id: Id| in_rows(id) && rect(id).is_some_and(|r| r.top() < from_rect.bottom() && from_rect.top() < r.bottom());
-            let strayed = focused.is_some_and(|id| id != from && !same_row(id) && open.is_none_or(|&(_, entry)| entry != id));
+            let strayed = focused.is_some_and(|id| {
+                (id == from || !same_row(id)) && open.is_none_or(|&(_, entry)| entry != id)
+            });
             if let (true, Some(&(_, entry))) = (strayed, open) {
                 ui.memory_mut(|m| m.request_focus(entry));
                 ui.ctx().request_repaint();
             }
         }
+        // Only track unconsumed Left keys: sliders and text fields consume Left for themselves.
         let left = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::ArrowLeft, pressed: true, modifiers, .. } if !modifiers.any())));
         if let Some(from) = focused.filter(|&id| left && in_rows(id)) {
             self.settings_view.left_from = rect(from).map(|r| (from, r));

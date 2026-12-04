@@ -43,6 +43,14 @@ public final class CustomStreamPresets {
      * {@code thor_} are excluded too; these two belong to the bottom screen without that prefix.
      */
     private static final Set<String> BOTTOM_SCREEN = Set.of("desktop_controls_config_v1", "floating_keyboard_oled");
+    /**
+     * The stream menu's own settings and the app's settings stay global as well: a preset describes a stream, not how
+     * the app or its menu looks and behaves. They are found by their category in the settings schema, so a setting
+     * added to one of these categories later is left out without a change here.
+     */
+    private static final Set<String> GLOBAL_CATEGORIES = Set.of("category_stream_menu", "category_app_main",
+            "category_more_app", "category_ui_settings", "category_game_info");
+    private static final Set<String> GLOBAL_KEYS = Set.of(AppTheme.THEME, "checkbox_small_icon_mode");
 
     private CustomStreamPresets() {}
 
@@ -60,7 +68,7 @@ public final class CustomStreamPresets {
 
     public static synchronized void save(Context context, String name) throws IOException, JSONException {
         JSONObject preset = new JSONObject();
-        Set<String> keys = presetSettingKeys(xmlDefaults(context).keySet());
+        Set<String> keys = presetSettingKeys(context, xmlDefaults(context).keySet());
         preset.put(SETTINGS_KEYS, new JSONArray(keys));
         SharedPreferences globals = PreferenceManager.getDefaultSharedPreferences(context);
         PreferenceConfiguration.migrateRemovedStreamModes(globals);
@@ -84,7 +92,7 @@ public final class CustomStreamPresets {
         SharedPreferences profiles = prefs(context, StreamProfiles.PREFERENCES);
         // Parse every store before applying the first edit so malformed data leaves settings intact.
         JSONObject values = restoredSettings(preset);
-        Set<String> availableKeys = capturedSettingKeys(presetSettingKeys(xmlDefaults(context).keySet()), preset);
+        Set<String> availableKeys = capturedSettingKeys(presetSettingKeys(context, xmlDefaults(context).keySet()), preset);
         SharedPreferences.Editor global = restore(globals, availableKeys, values);
         SharedPreferences.Editor usb = preset.has(UsbForwarding.AUTO_PREFS)
                 ? restore(prefs(context, UsbForwarding.AUTO_PREFS), USB_SETTINGS, preset.getJSONObject(UsbForwarding.AUTO_PREFS))
@@ -126,7 +134,7 @@ public final class CustomStreamPresets {
             Map<String, String> defaults = xmlDefaults(context);
             defaults.put(HEVC_DISABLED, "false");
             JSONObject values = restoredSettings(saved);
-            Set<String> captured = capturedSettingKeys(presetSettingKeys(defaults.keySet()), saved);
+            Set<String> captured = capturedSettingKeys(presetSettingKeys(context, defaults.keySet()), saved);
             boolean modified = differs(globals, captured, values, defaults)
                     || (saved.has(UsbForwarding.AUTO_PREFS) && differs(prefs(context, UsbForwarding.AUTO_PREFS),
                             USB_SETTINGS, saved.getJSONObject(UsbForwarding.AUTO_PREFS), Map.of()))
@@ -231,9 +239,33 @@ public final class CustomStreamPresets {
         edit.apply();
     }
 
-    private static Set<String> presetSettingKeys(Set<String> schemaKeys) {
+    private static Set<String> presetSettingKeys(Context context, Set<String> schemaKeys) throws IOException {
         Set<String> keys = settingKeys(schemaKeys);
-        keys.removeIf(key -> key.startsWith("thor_") || BOTTOM_SCREEN.contains(key));
+        Set<String> global = globalKeys(context);
+        keys.removeIf(key -> key.startsWith("thor_") || BOTTOM_SCREEN.contains(key) || GLOBAL_KEYS.contains(key)
+                || global.contains(key));
+        return keys;
+    }
+
+    /** Keys of the rows in the stream menu and app categories of the settings schema. */
+    private static Set<String> globalKeys(Context context) throws IOException {
+        Set<String> keys = new HashSet<>();
+        java.util.ArrayDeque<String> ancestors = new java.util.ArrayDeque<>();
+        try (XmlResourceParser parser = context.getResources().getXml(R.xml.preferences)) {
+            for (int event = parser.getEventType(); event != XmlPullParser.END_DOCUMENT; event = parser.next()) {
+                if (event == XmlPullParser.END_TAG) {
+                    ancestors.pop();
+                    continue;
+                }
+                if (event != XmlPullParser.START_TAG) continue;
+                String key = parser.getAttributeValue(ANDROID, "key");
+                boolean inside = key != null && !ancestors.isEmpty() && ancestors.stream().anyMatch(GLOBAL_CATEGORIES::contains);
+                if (inside) keys.add(key);
+                ancestors.push(key == null ? "" : key);
+            }
+        } catch (org.xmlpull.v1.XmlPullParserException e) {
+            throw new IOException("Could not read the settings schema", e);
+        }
         return keys;
     }
 
@@ -254,7 +286,12 @@ public final class CustomStreamPresets {
                 PreferenceConfiguration.OVERLAY_COMPACT_DEFAULT_PREF_STRING,
                 "sharp_picture_noise", "sharp_picture_deband", "thor_controls_enabled", "thor_controls_display",
                 "thor_controls_config_v1", "desktop_controls_config_v1", "thor_controls_dark_theme",
-                "thor_controls_theme_v2", "thor_surface_texture", "thor_controls_square_crop", "floating_keyboard_oled"));
+                "thor_controls_theme_v2", "thor_surface_texture", "thor_controls_square_crop", "floating_keyboard_oled",
+                // Rows that open a picker or a dialog have no default in the schema, so they are named here.
+                com.limelight.binding.input.touch.TouchMode.PREF, com.limelight.ui.PicturePosition.PREF,
+                com.limelight.ui.VideoScaling.PREF, SettingsCatalogGen.ABSOLUTE_MOUSE_MODE_PREF_STRING,
+                SettingsCatalogGen.CAPTURE_SYSTEM_KEYS_PREF_STRING, SettingsCatalogGen.CLIENT_ROAMING_PREF_STRING,
+                SettingsCatalogGen.YUV444_PREF_STRING, SettingsCatalogGen.PACKED_444_PREF_STRING));
         for (com.limelight.binding.video.UpscalingPolicy.Mode mode : com.limelight.binding.video.UpscalingPolicy.Mode.values()) {
             if (mode.isSharpening()) keys.add(SharpeningStrengthPreference.key(mode));
         }

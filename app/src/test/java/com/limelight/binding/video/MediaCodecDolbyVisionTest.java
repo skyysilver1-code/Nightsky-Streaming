@@ -50,11 +50,18 @@ public class MediaCodecDolbyVisionTest {
     public static class FakeCodec extends ShadowMediaCodec {
         static final List<String> calls = new ArrayList<>();
         static Runnable onDequeue;
+        static int dequeueIndex = -1;
+        static java.nio.ByteBuffer inputBuffer;
 
         @Implementation public int dequeueInputBuffer(long timeoutUs) {
             calls.add("dequeue");
             if (onDequeue != null) onDequeue.run();
-            return -1;
+            return dequeueIndex;
+        }
+
+        @Implementation public java.nio.ByteBuffer getInputBuffer(int index) {
+            calls.add("getInputBuffer");
+            return inputBuffer;
         }
 
         @Implementation public void queueInputBuffer(int index, int offset, int size, long ptsUs, int flags) {
@@ -70,6 +77,8 @@ public class MediaCodecDolbyVisionTest {
     public void setUp() {
         FakeCodec.calls.clear();
         FakeCodec.onDequeue = null;
+        FakeCodec.dequeueIndex = -1;
+        FakeCodec.inputBuffer = null;
         ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
         MediaCodecHelper.forgetCodecList();
         ShadowMediaCodecList.addCodec(decoder("c2.mtk.avc.decoder", "video/avc", CodecProfileLevel.AVCProfileHigh));
@@ -285,6 +294,148 @@ public class MediaCodecDolbyVisionTest {
             MediaFormat av1 = ReflectionHelpers.callInstanceMethod(renderer, "createBaseMediaFormat",
                     ReflectionHelpers.ClassParameter.from(String.class, "video/av01"));
             assertFalse(av1.containsKey(MediaFormat.KEY_PROFILE));
+        }
+    }
+
+    @Test
+    public void av1DolbyVisionRuntimeFailureQuiescesBeforeWritingStalePrefetchedBufferAndFallsBackToAv1() throws IOException {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodec codec = MediaCodec.createDecoderByType("video/avc");
+            MediaCodecDecoderRenderer renderer = renderer(activity.get());
+            decoderFor(renderer, MoonBridge.VIDEO_FORMAT_AV1_MAIN10, HdrFormatPolicy.DV_101);
+            ReflectionHelpers.setField(renderer, "videoDecoder", codec);
+            ReflectionHelpers.setField(renderer, "dolbyVisionActive", true);
+            ReflectionHelpers.setField(renderer, "recoveryAfterFailure", true);
+            ReflectionHelpers.setField(renderer, "numFramesOut", 0);
+            ReflectionHelpers.setField(renderer, "codecRecoveryThreadQuiescedFlags",
+                    (int) ReflectionHelpers.getStaticField(MediaCodecDecoderRenderer.class, "CR_FLAG_RENDER_THREAD"));
+            java.util.concurrent.atomic.AtomicInteger recoveryType =
+                    ReflectionHelpers.getField(renderer, "codecRecoveryType");
+            recoveryType.set(ReflectionHelpers.getStaticField(MediaCodecDecoderRenderer.class, "CR_RECOVERY_TYPE_RESET"));
+
+            // Simulate a stale prefetched ByteBuffer left over from Frame 1 when the codec crashes
+            // on the render thread before Frame 2 arrives (nightjar#249): writing to it throws.
+            MediaCodecDecodeLoop decodeLoop = ReflectionHelpers.getField(renderer, "decodeLoop");
+            decodeLoop.nextInputBuffer = java.nio.ByteBuffer.allocate(64).asReadOnlyBuffer();
+            ReflectionHelpers.setField(decodeLoop, "nextInputBufferIndex", 0);
+
+            java.nio.ByteBuffer av1Frame = java.nio.ByteBuffer.allocateDirect(8);
+            av1Frame.put(new byte[] {0x12, 0x00, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00}).flip();
+            int result = renderer.submitDirectDecodeUnit(av1Frame, 8, MoonBridge.BUFFER_TYPE_PICDATA, 2,
+                    MoonBridge.FRAME_TYPE_PFRAME, (char) 0, 2, 2, 2000, 0);
+
+            assertEquals(MoonBridge.DR_NEED_IDR, result);
+            assertEquals(true, ReflectionHelpers.getField(renderer, "dolbyVisionFailed"));
+            assertEquals(false, ReflectionHelpers.getField(renderer, "dolbyVisionActive"));
+            assertNull(name(ReflectionHelpers.callInstanceMethod(renderer, "dolbyVisionDecoderForStream")));
+            assertNull(decodeLoop.nextInputBuffer);
+            assertTrue(FakeCodec.calls.toString(), FakeCodec.calls.contains("release"));
+            assertFalse(FakeCodec.calls.toString(), FakeCodec.calls.contains("queue"));
+        }
+    }
+
+    @Test
+    public void prefetchDequeuesIndexWithoutCachingByteBufferAcrossFrames() throws IOException {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodec codec = MediaCodec.createDecoderByType("video/avc");
+            MediaCodecDecoderRenderer renderer = renderer(activity.get());
+            decoderFor(renderer, MoonBridge.VIDEO_FORMAT_AV1_MAIN10, HdrFormatPolicy.DV_101);
+            ReflectionHelpers.setField(renderer, "videoDecoder", codec);
+            FakeCodec.dequeueIndex = 0;
+            FakeCodec.inputBuffer = java.nio.ByteBuffer.allocate(64);
+
+            java.nio.ByteBuffer av1Frame = java.nio.ByteBuffer.allocateDirect(8);
+            av1Frame.put(new byte[] {0x12, 0x00, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00}).flip();
+            int result = renderer.submitDirectDecodeUnit(av1Frame, 8, MoonBridge.BUFFER_TYPE_PICDATA, 1,
+                    MoonBridge.FRAME_TYPE_IDR, (char) 0, 1, 1, 1000, 0);
+
+            assertEquals(MoonBridge.DR_OK, result);
+            MediaCodecDecodeLoop decodeLoop = ReflectionHelpers.getField(renderer, "decodeLoop");
+            assertNull("prefetch must not cache a raw DirectByteBuffer across frames", decodeLoop.nextInputBuffer);
+            assertEquals(0, (int) ReflectionHelpers.getField(decodeLoop, "nextInputBufferIndex"));
+            assertEquals(Arrays.asList("dequeue", "getInputBuffer", "queue", "dequeue"), FakeCodec.calls);
+            codec.release();
+        }
+    }
+
+    @Test
+    public void hungDolbyVisionDecoderAfterVendorKeyRetryFallsBackToBaseLayerInsteadOfGivingUp() throws IOException {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodec codec = MediaCodec.createDecoderByType("video/avc");
+            MediaCodecDecoderRenderer renderer = streaming(activity.get(), codec);
+            // Simulate a DV decoder that already hung with vendor keys, rebuilt without them, and hung again at 0 frames.
+            String decoderKey = VendorKeyHangs.key(PROFILE_8, HdrFormatPolicy.MIME_DOLBY_VISION);
+            renderer.session.lowLatencyKeysDecoder = decoderKey;
+            renderer.hungKeys.put(decoderKey, new MediaCodecDecoderRenderer.HungKeys(
+                    java.util.Collections.singletonList("vendor.mtk.vdec.low-latency.mode=1"), false));
+            renderer.lowLatencyKeysVendor = java.util.Collections.emptyList();
+            renderer.framesOutAtHangReset = 0;
+            renderer.numFramesOut = 0;
+            renderer.hangResetTimeoutMs = 5000;
+
+            assertTrue("DV decoder should trigger one base-layer fallback reset instead of giving up",
+                    renderer.recovery.resetHungDecoder(2000));
+            assertTrue(renderer.dolbyVisionFailed);
+            assertEquals(-1, renderer.framesOutAtHangReset);
+            assertEquals(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESET, renderer.codecRecoveryType.get());
+
+            // Performing the queued recovery rebuilds onto the HEVC base layer decoder.
+            assertTrue(renderer.recovery.doCodecRecoveryIfRequired(MediaCodecDecoderRenderer.CR_FLAG_INPUT_THREAD));
+            assertFalse("base-layer recovery leaves Dolby Vision inactive", renderer.dolbyVisionActive);
+            assertNull(name(ReflectionHelpers.callInstanceMethod(renderer, "dolbyVisionDecoderForStream")));
+
+            // Once on the base layer, a subsequent hang after reset does give up normally (no infinite loop).
+            renderer.framesOutAtHangReset = 0;
+            assertFalse(renderer.recovery.resetHungDecoder(2000));
+            renderer.stopping = true;
+            codec.release();
+        }
+    }
+
+    @Test
+    public void av1DolbyVisionBaseFormatIncludesAv1CInCsd0AndDvvCInCsd2() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(activity.get());
+            ReflectionHelpers.setField(renderer, "videoFormat", MoonBridge.VIDEO_FORMAT_AV1_MAIN10);
+            ReflectionHelpers.setField(renderer, "initialWidth", 2560);
+            ReflectionHelpers.setField(renderer, "initialHeight", 1600);
+            ReflectionHelpers.setField(renderer, "refreshRate", 165);
+
+            MediaFormat format = ReflectionHelpers.callInstanceMethod(renderer, "createBaseMediaFormat",
+                    ReflectionHelpers.ClassParameter.from(String.class, HdrFormatPolicy.MIME_DOLBY_VISION));
+            assertEquals(CodecProfileLevel.DolbyVisionProfileDvav110, format.getInteger(MediaFormat.KEY_PROFILE));
+            assertTrue("AV1 Dolby Vision must set csd-0 (av1C)", format.containsKey("csd-0"));
+            assertTrue("AV1 Dolby Vision must set csd-2 (dvvC)", format.containsKey("csd-2"));
+
+            java.nio.ByteBuffer csd0 = format.getByteBuffer("csd-0");
+            byte[] av1c = new byte[csd0.remaining()];
+            csd0.get(av1c);
+            assertArrayEquals(new byte[] {(byte) 0x81, 14, 0x4C, 0x00}, av1c);
+
+            java.nio.ByteBuffer csd2 = format.getByteBuffer("csd-2");
+            byte[] dvvc = new byte[csd2.remaining()];
+            csd2.get(dvvc);
+            assertEquals(24, dvvc.length);
+            assertEquals(1, dvvc[0]); // dv_version_major
+            assertEquals(0, dvvc[1]); // dv_version_minor
+            assertEquals(10, (dvvc[2] >> 1) & 0x7F); // profile 10
+            assertEquals(0x05, dvvc[3] & 0x07); // rpu_present=1, el_present=0, bl_present=1
+            assertEquals(0x10, dvvc[4]); // bl_signal_compatibility_id=1
+
+            // Verify level table across common AV1 modes.
+            assertArrayEquals(new byte[] {(byte) 0x81, 9, 0x4C, 0x00},
+                    MediaCodecSession.buildAv1ConfigRecord(1920, 1080, 60));
+            assertArrayEquals(new byte[] {(byte) 0x81, 12, 0x4C, 0x00},
+                    MediaCodecSession.buildAv1ConfigRecord(2560, 1600, 60));
+            assertArrayEquals(new byte[] {(byte) 0x81, 13, 0x4C, 0x00},
+                    MediaCodecSession.buildAv1ConfigRecord(3840, 2160, 60));
+
+            // HEVC Dolby Vision continues to deliver VPS/SPS/PPS in-band without synthetic csd-0/csd-2.
+            ReflectionHelpers.setField(renderer, "videoFormat", MoonBridge.VIDEO_FORMAT_H265_MAIN10);
+            MediaFormat hevcDv = ReflectionHelpers.callInstanceMethod(renderer, "createBaseMediaFormat",
+                    ReflectionHelpers.ClassParameter.from(String.class, HdrFormatPolicy.MIME_DOLBY_VISION));
+            assertFalse(hevcDv.containsKey("csd-0"));
+            assertFalse(hevcDv.containsKey("csd-2"));
         }
     }
 }

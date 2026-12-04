@@ -74,6 +74,7 @@ pub struct Gamepads {
     mouse_emulation: bool,
     analog_scrolling: crate::config::AnalogScrolling,
     mouse_fixed_step: bool,
+    mouse_emulation_sensitivity: u32,
     touchpad_as_mouse: bool,
     disable_rumble: bool,
     rumble_feel: nightjar_policy::rumble::RumbleFeel,
@@ -112,6 +113,9 @@ pub struct Gamepads {
     /// Backoff state for failed Steam Deck `hidraw` IMU probes so repeated `assign_slots()` calls
     /// never rescan `/sys/class/hidraw` or stall in `/dev/hidraw*` `poll()`.
     deck_imu_probe: steam_deck_imu::DeckImuProbeBackoff,
+    /// Last live-sending state reported to direct Steam Deck hidraw readers so on-demand attaches
+    /// inherit it immediately instead of waiting a frame.
+    deck_imu_sending: bool,
     #[cfg(test)]
     assign_slots_calls: usize,
     /// Windows only: `SDL_INIT_GAMEPAD` temporarily shut down while a USB forwarding open/import
@@ -217,6 +221,7 @@ impl Gamepads {
         self.mouse_emulation = settings.controller_mouse;
         self.analog_scrolling = settings.analog_scrolling;
         self.mouse_fixed_step = settings.mouse_fixed_step;
+        self.mouse_emulation_sensitivity = settings.mouse_emulation_sensitivity;
         self.touchpad_as_mouse = settings.gamepad_touchpad_as_mouse;
         self.disable_rumble = settings.disable_rumble;
         self.rumble_feel = settings.rumble_feel;
@@ -479,11 +484,17 @@ impl Gamepads {
             self.refresh_deck_imu();
             return;
         }
-        // The slots in-limit controllers already hold; the rest are free for a refused pad.
+        // The slots in-limit controllers (both SDL pads and SC26) already hold; the rest are free
+        // for any out-of-limit controller.
         let mut taken = [false; MAX_PADS];
         for pad in &self.pads {
             if u16::from(pad.index) < limit {
                 taken[usize::from(pad.index)] = true;
+            }
+        }
+        for idx in self.sc26.used_indices() {
+            if u16::from(idx) < limit {
+                taken[usize::from(idx)] = true;
             }
         }
         for pad in &mut self.pads {
@@ -494,12 +505,21 @@ impl Gamepads {
                     continue;
                 };
                 pad.index = slot as u8;
+                pad.announced = false;
                 taken[slot] = true;
             }
             pad.sent_as = pad.index;
             pad.refused = false;
         }
-        self.sc26.assign_slots(&taken, false, limit as u8);
+        // Pass only SDL-held slots into `sc26.assign_slots` so SC26 controllers keep their own
+        // in-limit slots while still detecting any collision with SDL pads.
+        let mut sdl_taken = [false; MAX_PADS];
+        for pad in &self.pads {
+            if !pad.refused && u16::from(pad.index) < limit {
+                sdl_taken[usize::from(pad.index)] = true;
+            }
+        }
+        self.sc26.assign_slots(&sdl_taken, false, limit as u8);
         self.refresh_deck_imu();
     }
 

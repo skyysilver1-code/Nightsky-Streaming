@@ -263,4 +263,66 @@ public class CustomStreamPresetsTest {
         assertNull(CustomStreamPresets.selection(context));
     }
 
+
+    @Test public void presetsKeepTheRowsThatOpenAPickerOrDialog() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
+        settings.edit().putString("touch_mode", "trackpad").putString("picture_position", "top_left")
+                .putString("video_scaling", "fill").putBoolean("checkbox_absolute_mouse_mode", true)
+                .putBoolean("checkbox_capture_system_keys", true).putBoolean("checkbox_client_roaming", true)
+                .putBoolean("checkbox_yuv444", true).putBoolean("experimental_packed_444", true).apply();
+        CustomStreamPresets.save(context, "Rows");
+        settings.edit().putString("touch_mode", "direct").putString("picture_position", "center")
+                .putString("video_scaling", "fit").putBoolean("checkbox_absolute_mouse_mode", false)
+                .putBoolean("checkbox_capture_system_keys", false).putBoolean("checkbox_client_roaming", false)
+                .putBoolean("checkbox_yuv444", false).putBoolean("experimental_packed_444", false).apply();
+        assertTrue(CustomStreamPresets.selection(context).modified());
+        CustomStreamPresets.load(context, "Rows");
+        assertEquals("trackpad", settings.getString("touch_mode", ""));
+        assertEquals("top_left", settings.getString("picture_position", ""));
+        assertEquals("fill", settings.getString("video_scaling", ""));
+        assertTrue(settings.getBoolean("checkbox_absolute_mouse_mode", false));
+        assertTrue(settings.getBoolean("checkbox_capture_system_keys", false));
+        assertTrue(settings.getBoolean("checkbox_client_roaming", false));
+        assertTrue(settings.getBoolean("checkbox_yuv444", false));
+        assertTrue(settings.getBoolean("experimental_packed_444", false));
+        assertFalse(CustomStreamPresets.selection(context).modified());
+    }
+
+    @Test public void presetsLeaveTheStreamMenuAndAppSettingsAlone() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
+        SharedPreferences presets = context.getSharedPreferences("NightskyCustomPresets", Context.MODE_PRIVATE);
+        String[] menu = {"list_control_center_scale", "list_guide_menu_hold", "checkbox_floating_menu_button",
+                "list_stream_menu_button_y"};
+        String[] app = {"theme", "checkbox_small_icon_mode", "checkbox_quick_resume", "checkbox_check_updates",
+                "checkbox_show_debug_settings"};
+        settings.edit().putString("list_control_center_scale", "130").putString("list_guide_menu_hold", "500")
+                .putBoolean("checkbox_floating_menu_button", true).putString("list_stream_menu_button_y", "quit")
+                .putString("theme", "dark").putBoolean("checkbox_small_icon_mode", true)
+                .putBoolean("checkbox_quick_resume", true).putBoolean("checkbox_check_updates", false)
+                .putBoolean("checkbox_show_debug_settings", true).putInt("seekbar_bitrate_kbps", 80_000).apply();
+        CustomStreamPresets.save(context, "Stream");
+        JSONObject saved = new JSONObject(presets.getString("preset.Stream", ""));
+        JSONObject values = saved.getJSONObject("settings");
+        for (String key : menu) assertFalse(key, values.has(key));
+        for (String key : app) assertFalse(key, values.has(key));
+        assertEquals(80_000, values.getInt("seekbar_bitrate_kbps"));
+
+        // A preset from an older build that still captured them.
+        values.put("list_control_center_scale", "100").put("theme", "light").put("checkbox_quick_resume", false);
+        saved.getJSONArray("settingsKeys").put("list_control_center_scale").put("theme").put("checkbox_quick_resume");
+        presets.edit().putString("preset.Legacy", saved.toString()).apply();
+
+        for (String name : new String[] {"Stream", "Legacy"}) {
+            CustomStreamPresets.load(context, name);
+            assertEquals("130", settings.getString("list_control_center_scale", ""));
+            assertEquals("quit", settings.getString("list_stream_menu_button_y", ""));
+            assertEquals("dark", settings.getString("theme", ""));
+            assertTrue(settings.getBoolean("checkbox_small_icon_mode", false));
+            assertTrue(settings.getBoolean("checkbox_quick_resume", false));
+            assertFalse(CustomStreamPresets.selection(context).modified());
+        }
+        assertTrue("the full settings import still carries them", CustomStreamPresets.settingKeys(context).contains("theme"));
+    }
 }

@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 174
+# Nightsky Streaming Build 175
 
-Based on Nightjar 7.0.7, tag `v7.0.7`, commit `de374abf`. Android package `com.butterpollo.client.nightskystreaming`, version `7.0.7-nightsky174`, version code 1515. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.1.2, tag `v7.1.2`. Android package `com.butterpollo.client.nightskystreaming`, version `7.1.2-nightsky175`, version code 1517. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -10,9 +10,9 @@ Use JDK 21, Android platform 37.0, NDK 29.0.14206865 and Rust with the aarch64-l
 bash gradlew -PabiFilters=arm64-v8a -PdebugNotDebuggable -PunsignedUpdate :app:assembleNonRootDebug -x :app:verifyReleaseSigning
 ```
 
-`gradle.properties` sets `debugIdSuffix=.nightskystreaming`, which gives the package name above. The SDL sources under `protocol/vendor/sdl3-src/SDL` are included in this archive (the git submodule pin is the same in 6.3.1, 7.0.1 and 7.0.7).
+`gradle.properties` sets `debugIdSuffix=.nightskystreaming`, which gives the package name above. The SDL sources under `protocol/vendor/sdl3-src/SDL` are included in this archive (the git submodule pin is the same in 6.3.1, 7.0.1, 7.0.7 and 7.1.2).
 
-Sign the resulting APK with the original Nightsky keystore using `Sign-Nightsky.ps1 -UnsignedApk <apk> -Build 174`. The script refuses build numbers containing 2, 6 or 8. The expected signing certificate SHA-256 is `162be63796e67ed5a7143d03321b1eab991362773a482e3a0d07b0d51dfd1684`.
+Sign the resulting APK with the original Nightsky keystore using `Sign-Nightsky.ps1 -UnsignedApk <apk> -Build 175`. The script refuses build numbers containing 2, 6 or 8. The expected signing certificate SHA-256 is `162be63796e67ed5a7143d03321b1eab991362773a482e3a0d07b0d51dfd1684`.
 
 ## Building on GitHub
 
@@ -21,6 +21,15 @@ Push this source to a GitHub repository (private is fine) and run **Actions > Ni
 To have it signed there, add two repository secrets (Settings > Secrets and variables > Actions): `NIGHTSKY_KEYSTORE_B64`, the base64 of `Nightsky-Streaming.p12`, and `NIGHTSKY_KEYSTORE_PASSWORD`. The workflow checks the certificate against the SHA-256 above and fails if it differs. Without the secrets the APK is unsigned.
 
 Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does not run them.
+
+## Merging a new Nightjar release
+
+Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 175
+
+- Nightjar 7.1.2 is the new base (audited: no new endpoints, executables, permissions or dependency changes beyond the release's own; merged with the sharpening presenter, local cursor, bottom-screen controls, floating keyboard and slider-commit changes kept).
+- Presets: they now also save touch mode, picture position, video scaling, absolute mouse, system key capture, client roaming and the sharp-colour keys, which had no schema default and were skipped. They no longer save or restore the stream menu's settings or the app's settings (theme, small icons, quick resume, update check, debug settings); presets from older builds stop restoring them too. `CustomStreamPresetsTest`.
 
 ## Changes in Build 174
 
