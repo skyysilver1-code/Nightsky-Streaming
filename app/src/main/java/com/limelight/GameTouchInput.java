@@ -36,6 +36,8 @@ final class GameTouchInput {
     // Set once a physical mouse/touchpad event arrives (covers built-in/DeX pointers where
     // InputDevice.isExternal() may be false), cleared only when an attached external mouse is removed.
     private boolean physicalMouseSeen;
+    // Nightsky: the host was told once this stream that no cursor request is open.
+    private boolean hostCursorRequestsCleared;
     // Tracks whether an external USB/Bluetooth mouse was attached so unrelated device hotplug
     // (e.g. a Bluetooth controller waking/sleeping) does not clear physicalMouseSeen for built-in/DeX touchpads.
     private boolean hadExternalMouse;
@@ -158,6 +160,15 @@ final class GameTouchInput {
                 details.caps.has(HostCapabilities.Feature.CURSOR_SHAPE) &&
                 MoonBridge.hostSupportsControlMessage(MoonBridge.CONTROL_MESSAGE_CURSOR_SHAPE_REQUEST);
         HostCursorShapes current = game.hostCursorShapes;
+        // Nightsky: with the PC's own cursor in the video, say once per stream that the client draws none, so a request
+        // an earlier session left on the host cannot keep the cursor out of the picture.
+        if (!wanted && current == null && !hostCursorRequestsCleared && game.connected && details != null &&
+                details.caps.has(HostCapabilities.Feature.CURSOR_SHAPE)) {
+            hostCursorRequestsCleared = true;
+            MoonBridge.sendCursorShapeRequest(false);
+            MoonBridge.sendCursorStateRequest(false);
+            LimeLog.info("Host cursor requests cleared: the PC's cursor stays in the video");
+        }
         if (wanted == (current != null)) return;
         if (wanted) {
             HostCursorShapes shapes = new HostCursorShapes(game.getResources(), game.findViewById(R.id.localCursor), game.trackpadPointer,
