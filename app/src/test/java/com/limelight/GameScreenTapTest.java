@@ -33,19 +33,14 @@ import static org.junit.Assert.*;
 import static org.robolectric.Shadows.shadowOf;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk=29,application=Application.class,shadows={GameScreenTapTest.Bridge.class,GameScreenTapTest.Forwarders.class},instrumentedPackages="com.limelight.nvstream.jni")
+@Config(sdk=29,application=Application.class,shadows={GameScreenTapTest.Bridge.class},instrumentedPackages="com.limelight.nvstream.jni")
 public class GameScreenTapTest {
     @Implements(MoonBridge.class)
     public static class Bridge {
         static final List<String> events=new ArrayList<>();
         @Implementation protected static void __staticInitializer__(){}
-    }
-    // 7.0.1 declares the input sends on MoonBridge's parent, which MoonBridge inherits.
-    @Implements(com.limelight.nvstream.jni.MoonBridgeForwarders.class)
-    public static class Forwarders {
-        @Implementation protected static void __staticInitializer__(){}
-        @Implementation protected static void sendMousePosition(short x,short y,short w,short h){Bridge.events.add("position:"+x+":"+y+":"+w+":"+h);}
-        @Implementation protected static void sendMouseButton(byte event,byte button){Bridge.events.add("button:"+event+":"+button);}
+        @Implementation protected static void sendMousePosition(short x,short y,short w,short h){events.add("position:"+x+":"+y+":"+w+":"+h);}
+        @Implementation protected static void sendMouseButton(byte event,byte button){events.add("button:"+event+":"+button);}
     }
     static class Connection extends NvConnection {
         boolean allowed=true;

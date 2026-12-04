@@ -363,9 +363,9 @@ public class GameDesktopControlsTest {
 
     @Test public void thorCannotReleaseHardwareOrGameControlOwners() {
         Fixture f=new Fixture();
-        f.game.keyboardInput.keyboardEvent(true,(short)KeyEvent.KEYCODE_W);
+        f.game.keyboardInput.handleKeyDown(new KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_W));
         f.game.keyboardInput.sendThorKey(KeyEvent.KEYCODE_W,true);
-        f.game.keyboardInput.keyboardEvent(false,(short)KeyEvent.KEYCODE_W);
+        f.game.keyboardInput.handleKeyUp(new KeyEvent(KeyEvent.ACTION_UP,KeyEvent.KEYCODE_W));
         assertEquals(1,f.connection.keys.size());
         f.game.keyboardInput.sendThorKey(KeyEvent.KEYCODE_W,false);assertEquals(2,f.connection.keys.size());
         f.game.keyboardInput.sendCustomKey(KeyEvent.KEYCODE_W,true);
