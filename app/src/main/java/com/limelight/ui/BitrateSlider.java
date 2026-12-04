@@ -118,6 +118,23 @@ public final class BitrateSlider {
         return bar;
     }
 
+    /** The same with PyroWave's extended range when {@code pyrowave} is set. */
+    public static StepSlider forBitrateField(Context context, EditText field, int kbps, boolean pyrowave,
+                                             java.util.function.IntConsumer commit) {
+        StepSlider bar = new StepSlider(context);
+        bar.setMax(maxProgress(pyrowave));
+        bar.setPosition(progress(kbps, pyrowave));
+        bar.setKeyStep(1);
+        bar.setPositionText(position -> text(context, kbps(position, pyrowave)));
+        Settle settle = new Settle(chosen -> field.setText(mbpsText(chosen)), () -> {
+            int value = kbps(bar.getPosition(), pyrowave);
+            if (mbpsText(value).contentEquals(field.getText())) commit.accept(value);
+        }, new Handler(Looper.getMainLooper()), pyrowave);
+        bar.setOnPositionChangeListener(settle);
+        bar.addOnSliderTouchListener(settle);
+        return bar;
+    }
+
     /** A settled drag commits only the bitrate that the slider last wrote to the field. */
     public static StepSlider forBitrateField(Context context, EditText field, int kbps,
                                              java.util.function.IntConsumer commit) {

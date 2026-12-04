@@ -295,7 +295,6 @@ final class PcViewChrome {
             view.findViewById(R.id.manuallyAddPc).setNextFocusLeftId(search.getId());
         }
         view.findViewById(R.id.discovery_search).setNextFocusUpId(presets.getId());
-        placeListFooter();
         boolean filled = listWasEmpty && !empty;
         listWasEmpty = empty;
         if (filled && pcList != null && !pcList.isInTouchMode()) {

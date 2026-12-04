@@ -119,12 +119,12 @@ public final class ControlCenterModel {
 
         /** Nightsky: the same answer with its pages laid out again on the Android side (see StreamMenu.nightskyLayout). */
         Dock withPages(List<Page> pages) {
-            return new Dock(pages, footer, buttons, request);
+            return new Dock(pages, footer, buttons);
         }
 
         /** Nightsky: the same answer with its pages and its footer laid out again on the Android side. */
         Dock withPages(List<Page> pages, List<String> footer) {
-            return new Dock(pages, footer, buttons, request);
+            return new Dock(pages, footer, buttons);
         }
 
         /** The page of a module or merged 4-tab drawer tab, or null when nothing is shown for it. */
