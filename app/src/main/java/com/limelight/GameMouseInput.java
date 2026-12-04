@@ -6,12 +6,10 @@ import android.view.MotionEvent;
 import android.view.View;
 
 import com.limelight.binding.input.MouseDeltaAccumulator;
-import com.limelight.binding.input.evdev.EvdevListener;
 import com.limelight.nvstream.input.MouseButtonPacket;
 
 /**
- * Handles mice, DeX desktop mice, stylus/eraser pointer fallback, and evdev mouse events for a
- * running stream.
+ * Handles mice, DeX desktop mice, and stylus/eraser pointer fallback for a running stream.
  */
 final class GameMouseInput {
     private static final int STYLUS_DOWN_DEAD_ZONE_DELAY = 100;
@@ -36,15 +34,36 @@ final class GameMouseInput {
         this.game = game;
     }
 
-    // A USB or Bluetooth mouse, not a touchscreen or a virtual device.
+    // A USB or Bluetooth mouse, not a touchscreen, stylus, gamepad touchpad, Steam Controller
+    // lizard mouse, or virtual device (nightjar#262).
     boolean hasExternalMouse() {
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice device = InputDevice.getDevice(id);
-            if (device == null || device.isVirtual() ||
-                    (device.getSources() & InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE) continue;
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || device.isExternal()) return true;
+            if (device == null) continue;
+            boolean external = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || device.isExternal();
+            if (isExternalMouseCandidate(device.isVirtual(), external, device.getSources(),
+                    game.isSteamControllerLizardEvent(device))) {
+                return true;
+            }
         }
         return false;
+    }
+
+    /**
+     * Pure classifier for whether an {@link InputDevice} is a dedicated external mouse/pointing
+     * device rather than a composite touchscreen (e.g. Samsung One UI {@code sec_touchpad}),
+     * stylus/S-Pen, gamepad with touchpad (DualSense/DS4), or Steam Controller lizard mouse.
+     */
+    static boolean isExternalMouseCandidate(boolean virtual, boolean external, int sources,
+                                            boolean steamControllerLizard) {
+        if (virtual || !external || steamControllerLizard) return false;
+        if ((sources & InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE) return false;
+        if ((sources & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN) return false;
+        if ((sources & InputDevice.SOURCE_STYLUS) == InputDevice.SOURCE_STYLUS) return false;
+        if ((sources & InputDevice.SOURCE_BLUETOOTH_STYLUS) == InputDevice.SOURCE_BLUETOOTH_STYLUS) return false;
+        if ((sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) return false;
+        if ((sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) return false;
+        return true;
     }
 
     static boolean isTrackpadDeviceName(String name) {
@@ -135,6 +154,14 @@ final class GameMouseInput {
         if ((eventSource & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD && touchpad.nativeTouchpad()) {
             touchpad.sendNativeTouchpadFrame(event);
             return;
+        }
+
+        // Physical mouse/touchpad input (not stylus/eraser): engage Automatic mouse mode if configured.
+        boolean isStylusEvent = event.getPointerCount() > 0 &&
+                (event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS ||
+                 event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER);
+        if (!isStylusEvent && game.touchInput != null) {
+            game.touchInput.notePhysicalMouseUsed();
         }
 
         boolean trackpadAxes = isTrackpadMotionEvent(event, eventSource) ||
@@ -294,6 +321,13 @@ final class GameMouseInput {
             }
         }
 
+        // Automatic mouse mode returns to absolute input only once every button is up, so a camera drag never ends
+        // in a jump; it hears of each change after it was sent.
+        int sentButtons = MotionEvent.BUTTON_PRIMARY | MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_TERTIARY |
+                MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_STYLUS_SECONDARY |
+                (game.prefConfig.mouseNavButtons ? MotionEvent.BUTTON_BACK | MotionEvent.BUTTON_FORWARD : 0);
+        if ((changedButtons & sentButtons) != 0) noteButtonsHeld((buttonState & sentButtons) != 0);
+
         // Handle stylus presses
         if (event.getPointerCount() == 1 && event.getActionIndex() == 0) {
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
@@ -383,48 +417,8 @@ final class GameMouseInput {
         }
     }
 
-    void mouseMove(int deltaX, int deltaY) {
-        short dx = (short)mouseDeltaX.scale(deltaX, game.prefConfig.mouseSpeed / 100f);
-        short dy = (short)mouseDeltaY.scale(deltaY, game.prefConfig.mouseSpeed / 100f);
-        if (dx == 0 && dy == 0) return;
-        if (game.trackpadPointer != null && game.trackpadPointer.isMouseLocalCursor()) {
-            game.trackpadPointer.moveMouseBy(dx, dy);
-        } else {
-            game.conn.sendMouseMove(dx, dy);
-        }
-    }
-
-    void mouseButtonEvent(int buttonId, boolean down) {
-        byte buttonIndex;
-
-        switch (buttonId)
-        {
-        case EvdevListener.BUTTON_LEFT:
-            buttonIndex = MouseButtonPacket.BUTTON_LEFT;
-            break;
-        case EvdevListener.BUTTON_MIDDLE:
-            buttonIndex = MouseButtonPacket.BUTTON_MIDDLE;
-            break;
-        case EvdevListener.BUTTON_RIGHT:
-            buttonIndex = MouseButtonPacket.BUTTON_RIGHT;
-            break;
-        case EvdevListener.BUTTON_X1:
-            buttonIndex = MouseButtonPacket.BUTTON_X1;
-            break;
-        case EvdevListener.BUTTON_X2:
-            buttonIndex = MouseButtonPacket.BUTTON_X2;
-            break;
-        default:
-            LimeLog.warning("Unhandled button: "+buttonId);
-            return;
-        }
-
-        if (down) {
-            game.conn.sendMouseButtonDown(buttonIndex);
-        }
-        else {
-            game.conn.sendMouseButtonUp(buttonIndex);
-        }
+    private void noteButtonsHeld(boolean held) {
+        if (game.trackpadPointer != null) game.trackpadPointer.mouseButtonsHeld(held);
     }
 
     void sendCustomMouse(int button, boolean down) {
@@ -433,7 +427,7 @@ final class GameMouseInput {
 
     void releaseMouseButtons() {
         if (game.connected) {
-            // Evdev, stylus and synthetic Back clicks do not share the MotionEvent button mask.
+            // Stylus and synthetic Back clicks do not share the MotionEvent button mask.
             byte[] buttons = {MouseButtonPacket.BUTTON_LEFT, MouseButtonPacket.BUTTON_RIGHT, MouseButtonPacket.BUTTON_MIDDLE,
                     MouseButtonPacket.BUTTON_X1, MouseButtonPacket.BUTTON_X2};
             for (byte button : buttons) {
@@ -441,5 +435,6 @@ final class GameMouseInput {
             }
         }
         lastButtonState = 0;
+        noteButtonsHeld(false);
     }
 }

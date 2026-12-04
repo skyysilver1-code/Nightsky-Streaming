@@ -3,7 +3,7 @@
 use super::*;
 
 /// The games of `pool` under `filter` whose title holds the lowercase `words`, in `sort`'s order.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn matching<'a>(pool: &'a [console::Entry], filter: &console::LibraryFilter, words: &str, sort: console::Sort, played: console::Played<'_>) -> Vec<&'a console::Entry> {
     let mut shown = console::filtered(pool, filter, sort, played);
     if !words.is_empty() {
@@ -22,7 +22,7 @@ pub(in crate::ui) fn entry_index_in(pool: &[console::Entry], entry: &console::En
 }
 
 /// A library entry as a facts lookup takes it, with the key its facts are kept under.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(in crate::ui) fn entry_game(entry: &console::Entry) -> (String, nightjar_policy::game_info::job::Game) {
     let steam = nightjar_policy::game_info::names::steam_id(entry.key.strip_prefix("game:"));
     let game = nightjar_policy::game_info::job::Game { name: entry.title.clone(), steam };
@@ -71,23 +71,25 @@ pub(super) fn count_chips(
         if !meta.title_lower.contains(words) {
             continue;
         }
+        let added = entry.added();
         let installed = entry.installed();
         let store = entry.store();
         let mut collections: Option<Vec<String>> = None;
         for chip in chips.iter_mut() {
             let hit = match &chip.filter {
-                console::LibraryFilter::All => true,
-                console::LibraryFilter::Installed => installed,
-                console::LibraryFilter::NotInstalled => !installed,
-                console::LibraryFilter::Store(s) => store == Some(s.as_str()),
-                console::LibraryFilter::Games => store.is_some(),
-                console::LibraryFilter::Other => store.is_none(),
+                console::LibraryFilter::All => added,
+                console::LibraryFilter::Installed => added && installed,
+                console::LibraryFilter::NotInstalled => added && !installed,
+                console::LibraryFilter::Store(s) => added && store == Some(s.as_str()),
+                console::LibraryFilter::Games => added && store.is_some(),
+                console::LibraryFilter::Other => added && store.is_none(),
                 console::LibraryFilter::Collection(c) => {
-                    collections.get_or_insert_with(|| entry.collections()).iter().any(|col| col == c)
+                    added && collections.get_or_insert_with(|| entry.collections()).iter().any(|col| col == c)
                 }
                 console::LibraryFilter::NoCollection => {
-                    collections.get_or_insert_with(|| entry.collections()).is_empty()
+                    added && collections.get_or_insert_with(|| entry.collections()).is_empty()
                 }
+                console::LibraryFilter::Unadded => !added,
                 console::LibraryFilter::Hidden => false,
             };
             if hit {
@@ -194,6 +196,17 @@ pub(in crate::ui) fn shown_art<'a>(view: &'a View<'_>, host: u64, app: u32) -> O
     match pc.art.get(&(app as i32)) {
         Some(art) => Some(art),
         None if pc.reach == Reach::Online => Some(&Art::Loading),
+        None => None,
+    }
+}
+
+/// [`shown_art`] gated on `has_cover`: when the PC reports no cover URL (`!has_cover`), an online
+/// PC immediately shows its fallback gradient tile instead of waiting on a placeholder.
+pub(in crate::ui) fn shown_cover_art<'a>(view: &'a View<'_>, host: u64, app: u32, has_cover: bool) -> Option<&'a Art> {
+    let pc = view.hosts.get(host)?;
+    match pc.art.get(&(app as i32)) {
+        Some(art) => Some(art),
+        None if has_cover && pc.reach == Reach::Online => Some(&Art::Loading),
         None => None,
     }
 }

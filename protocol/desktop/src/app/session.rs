@@ -40,7 +40,7 @@ impl App {
         // A VRR stream without Tear-free VRR accepts tearing (`wl_scanout::vrr_tearing`).
         #[cfg(target_os = "linux")]
         sdl::set_vrr_tearing(stream::wl_scanout::vrr_tearing(
-            settings.vrr_tear_free,
+            true,
             stream::wl_scanout::env_on(stream::wl_scanout::VRR_TEARING_ENV),
         ));
         // "HDR brightness follows the desktop": an installed description follows it in place.
@@ -241,11 +241,11 @@ impl App {
         } else {
             None
         };
-        let toast = start_toast(
-            warning,
-            (!notices.is_empty()).then_some(notices.as_str()),
-            handheld::gamescope(),
-        );
+        let pad = handheld::gamescope().then(|| {
+            let style = crate::glyphs::Style::of_brands(self.pads.pads.iter().map(gamepad::Pad::brand));
+            pad_menu_hint(self.pads.menu_combo(), self.pads.quit_combo(), |combo| style.quit_combo(combo))
+        }).flatten();
+        let toast = start_toast(warning, (!notices.is_empty()).then_some(notices.as_str()), pad);
         streaming.show_toast(toast);
         // Controllers this PC has no player slot for: said below the start's own notice.
         if let Some(refused) = self.pads.refused_notice() {
@@ -282,7 +282,7 @@ impl App {
         {
             let wishes = stream::kms_scanout::Wishes {
                 tearing: pacing != stream::present::PacingMode::Vsync,
-                tear_free: settings.vrr_tear_free,
+                tear_free: true,
                 vrr: settings.vrr,
                 fps: streaming.facts.fps.max(1) as u32,
             };
@@ -433,6 +433,7 @@ impl App {
         let host = streaming.host_id;
         // The launcher didn't see the window move while the stream had it.
         self.gui.set_refresh(display_of(self.window).refresh_hz);
+        self.refresh_hdr_display();
         self.open_play.left_by_player = matches!(exit, Exit::User | Exit::CloseWindow);
         let renderer_lost = self.note_stream_end_device(&exit, &mut streaming);
         // Microphone only has no video; it is going once connected.
@@ -516,10 +517,6 @@ impl App {
         if let Err(e) = streaming.keep_latency_csv(&csv) {
             eprintln!("nightjar: latency CSV {}: {e}", csv.display());
         }
-        // Show decode time after streaming, Android's post-stream toast; a reconnect isn't an end.
-        let decode_time = streaming
-            .decode_time_line()
-            .filter(|_| self.launcher.settings.post_stream_decode_time && reconnect.is_none());
         // A reconnect of the same stream starts on the decoder this one leaves when its
         // parameters still hold and the render device is still alive: never keep a decoder on a
         // lost device.
@@ -603,10 +600,6 @@ impl App {
                 }
             }
         }
-        if let Some(line) = decode_time.filter(|_| self.running) {
-            eprintln!("nightjar: {line}");
-            self.launcher.toast(line);
-        }
         // egui forgets held modifiers from before the stream.
         self.gui.push(egui::Event::WindowFocused(true));
         self.launcher.refocus();
@@ -668,6 +661,8 @@ impl App {
         };
         streaming.follow_text_field(window);
         streaming.follow_fullscreen(window);
+        // Automatic mouse mode: the PC's cursor states the notices brought, with the window.
+        streaming.follow_mouse(window);
         streaming.follow_curtain(window, &mut self.pads);
         #[cfg(windows)]
         streaming.follow_tab_chord(window);
@@ -675,6 +670,22 @@ impl App {
         streaming.follow_display(display);
         if streaming.export_statistics {
             streaming.save_statistics(&self.store.dir().join("statistics"));
+        }
+        if std::mem::take(&mut streaming.export_problem_report) {
+            let renderer_name = sdl::renderer_name(self.renderer);
+            let diag = streaming.diagnostics_text(VERSION, &renderer_name);
+            let header = format!(
+                "Nightjar {VERSION} / {} {}\nRenderer {renderer_name} (decoder setting {:?})\n\
+                Redacted logs, oldest line first; addresses, PC names, user folders, PINs and credentials are removed.\n\n\
+                Stream & device diagnostics:\n{diag}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                self.launcher.settings.decoder,
+            );
+            match logfile::logs_dir().and_then(|dir| logfile::write_report(&dir, &header)) {
+                Ok(_) => streaming.show_toast(tr("Problem report saved.")),
+                Err(e) => streaming.show_toast(format!("{}: {e}", tr("Could not save the report"))),
+            }
         }
         let pad_active = super::controllers_allowed_for(
             streaming,
@@ -1024,16 +1035,27 @@ pub(crate) const HDR_OFF_NOTE: &str =
     strings::en("HDR is off: gamescope offers no HDR output here, so this stream is in SDR.");
 
 /// The toast a stream starts with: a network warning, the PyroWave fallback and what became of
-/// 4:4:4 and 10-bit SDR, else the way to the stream menu (under gamescope, where the
-/// controller is the input and Steam keeps the Guide button, Start+Back's).
-pub(crate) fn start_toast(warning: Option<&str>, color: Option<&str>, gamescope: bool) -> String {
+/// 4:4:4 and 10-bit SDR, else the way to the Control Center: `pad`, the controller's
+/// ([`pad_menu_hint`], under gamescope), or the stream hotkeys.
+pub(crate) fn start_toast(warning: Option<&str>, color: Option<&str>, pad: Option<String>) -> String {
     let lines: Vec<&str> = warning.into_iter().chain(color).collect();
     if !lines.is_empty() {
         lines.join("\n")
-    } else if gamescope {
-        tr("Start+Back opens the Control Center").to_owned()
     } else {
-        controls_hint()
+        pad.unwrap_or_else(controls_hint)
+    }
+}
+
+/// Under gamescope, where the controller is the input and Steam keeps the Guide button, the
+/// start toast names the chosen "Buttons to show/hide the Control Center" (`name`, as the controller
+/// names its buttons); None when it is Unset (the hotkeys then), or the same as the quit combo.
+pub(crate) fn pad_menu_hint(menu: crate::config::GamepadMenuCombo, quit: crate::config::GamepadQuitCombo, name: impl Fn(crate::config::GamepadQuitCombo) -> String) -> Option<String> {
+    use crate::config::GamepadMenuCombo;
+    match (menu, menu.quit()) {
+        (GamepadMenuCombo::Unset, _) => None,
+        (_, None) => Some(tr("Start+Back opens the Control Center").to_owned()),
+        (_, Some(combo)) if combo == quit => None,
+        (_, Some(combo)) => Some(trf("{} opens the Control Center", &[&name(combo)])),
     }
 }
 

@@ -1,49 +1,26 @@
-//! VRR pacing, fractional V-Sync hold, scan-line wait, beam-race slices, and LFC/warp repeats.
+//! VRR pacing, fractional V-Sync hold, scan-line wait, and LFC/warp repeats.
 
 use super::super::*;
-use super::pump::{exclusive_fullscreen, refresh_period_us, seeded_predictor};
+use super::pump::{exclusive_fullscreen, refresh_period_us};
 
 #[cfg(target_os = "linux")]
 const MSG_GAMESCOPE_LEFT_FIFO: &str = en("Gamescope was holding frames back, so V-Sync now shows the newest frame at each refresh.");
 
 impl Streaming {
-    /// Works out whether the display allows racing slices and, if so, how the picture sits on its
-    /// beam; switches the pacing between `Immediate` and `BeamRace` when that changes.
-    pub(in crate::stream) fn sync_race(&mut self, renderer: *mut SDL_Renderer) {
-        if !self.facts.beam_race { return; }
-        let timing = self.race_probe.as_ref().and_then(race_probe::RaceProbe::racing);
-        let size = self.texture.size();
-        self.race_scan = timing.filter(|_| size.0 > 0 && size.1 > 0).map(|(beam, delta_ns)| {
-            let (mut w, mut h) = (0, 0);
-            // SAFETY: the live renderer belongs to the presenting thread.
-            unsafe { SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h) };
-            let dst = viewport(size, (w, h), self.settings.video_scaling, self.settings.align_video_top);
-            race::Scan::for_picture(&beam, delta_ns, size.1 as u32, dst.y.max(0.0) as u32, dst.h as u32)
-        });
-        match (self.pacer.mode, self.race_scan.is_some() && self.race_present) {
-            (PacingMode::Immediate, true) => {
-                self.pacer.mode = PacingMode::BeamRace;
-                eprintln!("nightjar: beam race: presenting slices ahead of the beam");
-            }
-            (PacingMode::BeamRace, false) => {
-                self.pacer.mode = PacingMode::Immediate;
-                // The slices it held let go of their plane sets now, not at the next frame.
-                self.racer.reset();
-                eprintln!("nightjar: beam race: the display no longer allows racing, presenting whole pictures");
-            }
-            _ => {}
-        }
-    }
-
     /// Refreshes each V-Sync picture is held for (fractional V-Sync,
     /// `nightjar_policy::vsync::refreshes_per_frame`): the multiple the display's refresh is of the
-    /// stream's rate, with the setting on, V-Sync pacing and VRR not chosen (VRR shows pictures as
-    /// they come; chosen, the settings screen hides the row, also where the display falls back).
-    /// The stream holds each picture itself (`hold_for_turn`), whatever the swap chain's sync interval.
+    /// stream's rate, with the setting on, V-Sync pacing and VRR not actively driving the display
+    /// (when VRR falls back to V-Sync on a fixed-refresh or windowed display, fractional V-Sync
+    /// engages). The stream holds each picture itself (`hold_for_turn`), whatever the swap chain's
+    /// sync interval.
     pub(super) fn vsync_refreshes(&mut self) -> u32 {
         let Some(refresh_hz) = self.plan.display.reported_refresh_hz() else { return 1 };
         let fps = f64::from(self.shared.fps_millihz.load(Ordering::Relaxed)) / 1000.0;
-        let vrr = present::fractional_vsync_stands_aside(self.plan.vrr, self.pacer.mode, self.settings.host_frame_times);
+        let vrr = present::fractional_vsync_stands_aside(
+            self.plan.vrr && !self.vrr.fell_back,
+            self.pacer.mode,
+            false,
+        );
         let refreshes = nightjar_policy::vsync::refreshes_per_frame(f64::from(refresh_hz), fps, vrr, self.settings.fractional_vsync);
         if refreshes <= 1 { return refreshes; }
         match self.held_times() {
@@ -195,14 +172,8 @@ impl Streaming {
     /// Turns Tear-free VRR to sync interval 1 once the display check finds presents to an idle
     /// display that start no scan (`scan_sync::UNTRUSTED_MISSES`), or a stream of this run found
     /// that on the same display, and says so once (`present::VrrPacing::distrust_scan`).
-    pub(super) fn distrust_scan_line(vrr: &mut present::VrrPacing, probe: &race_probe::RaceProbe, wait: crate::config::VrrWait) {
+    pub(super) fn distrust_scan_line(vrr: &mut present::VrrPacing, probe: &race_probe::RaceProbe) {
         let display = probe.display_id();
-        // Nightjar's wait does not take the display check's switch to Windows V-Sync, so choosing
-        // it forgets a display an earlier stream found not refreshing on present: Automatic starts
-        // afresh there. (A wait that would cost the next picture its turn still presents with sync
-        // interval 1, `scan_sync::scan_wait`; that is the wait's own budget, not this verdict.)
-        if wait == crate::config::VrrWait::Scan
-            && let Some(display) = display { scan_sync::clear_untrusted(display); }
         let scan = vrr.sync == present::VrrSync::Scan;
         if !scan || vrr.sync_forced { return; }
         let check = probe.restart_check();
@@ -235,25 +206,37 @@ impl Streaming {
         let keeping = self.keeper_on && self.keeper.is_some();
         let syncs = self.vrr.sync == present::VrrSync::Scan;
         if !syncs && !keeping { return false; }
-        let Some(beam) = self.race_probe.as_ref().and_then(race_probe::RaceProbe::beam) else { return false };
-        let Some(mut sample) = self.race_probe.as_ref().and_then(race_probe::RaceProbe::before) else { return false };
+        let Some(probe) = self.race_probe.as_ref() else { return false };
+        if !can_wait_out_scan(probe.verdict()) { return false; }
+        let Some(beam) = probe.beam() else { return false };
+        let Some(mut sample) = probe.before() else { return false };
         if let Some(keeper) = self.keeper.as_mut().filter(|_| keeping) {
             let seen = keeper.observe(session::now_us(), beam.since_scan_ns(&sample) / 1000, beam.row_of(&sample).is_some(), true);
             if let Some(floor) = seen.floor_us { eprintln!("nightjar: VRR low frame rate: the panel refreshes by itself after {:.1} ms", floor as f64 / 1e3); }
         }
         if !syncs && (self.pacer.mode != PacingMode::HostTimes || !self.keeper_repeats) { return false; }
-        // A picture that has to wait has its drawing finished meanwhile, so that its present is
-        // all that is left when it goes out. One that meets an idle display goes out at once:
-        // finished first, it reached a 240 Hz display 1.5 ms later at the median on uneven content.
-        if syncs && self.scan_settles && (beam.scan_left_ns(&sample).is_some() || self.flip_on_its_way(&beam, &sample).is_some()) {
-            // SAFETY: the live renderer of this thread.
-            match unsafe { scan_sync::finish_drawing(renderer, Duration::from_nanos(scan_sync::DRAWING_LIMIT_NS), &mut self.scan_query) } {
-                Some(took) => self.scan_tally.drawing.push(took.as_nanos() as u64),
-                None => self.scan_tally.undrawn += 1,
-            }
-            match self.race_probe.as_ref().and_then(race_probe::RaceProbe::before) {
-                Some(reading) => sample = reading,
-                None => return false,
+        // A picture that has to wait has its drawing finished meanwhile, bounded by the wait we
+        // already owe (the rest of the active scan or a predecessor flip on its way) and the
+        // remaining frame budget (`scan_sync::drawing_limit_ns`), so an integrated GPU whose draw
+        // sits behind `DecodeBridge::wait_on_renderer()` never stalls past the scan or burns the
+        // frame budget into unnecessary `ScanWait::Latch` sync-interval-1 presents. One that meets
+        // an idle display (or is already going to latch) goes out without waiting here.
+        if syncs && self.scan_settles {
+            let flip_wait_ns = self.flip_on_its_way(&beam, &sample)
+                .map(|since| scan_sync::LANDING_LIMIT_NS.saturating_sub(since));
+            let budget_ns = due_us.map(|due| scan_sync::wait_budget_ns(due, self.pacer.frame_us(), session::now_us()));
+            let landing_ns = self.scan_tally.landing.median_ns().unwrap_or(scan_sync::TEAR_LANDING_NS);
+            let draw_limit_ns = scan_sync::drawing_limit_ns(beam.scan_left_ns(&sample), flip_wait_ns, budget_ns, landing_ns);
+            if draw_limit_ns > 0 {
+                // SAFETY: the live renderer of this thread.
+                match unsafe { scan_sync::finish_drawing(renderer, Duration::from_nanos(draw_limit_ns), &mut self.scan_query) } {
+                    Some(took) => self.scan_tally.drawing.push(took.as_nanos() as u64),
+                    None => self.scan_tally.undrawn += 1,
+                }
+                match self.race_probe.as_ref().and_then(race_probe::RaceProbe::before) {
+                    Some(reading) => sample = reading,
+                    None => return false,
+                }
             }
         }
         if syncs { sample = self.wait_for_landing(&beam, sample); }
@@ -368,62 +351,6 @@ impl Streaming {
         Some(unsafe { present::present_adaptive(renderer, latched) || SDL_RenderPresent(renderer) })
     }
 
-    /// Takes the slices the decoder finished since the last call into the racer.
-    pub(super) fn observe_slices(&mut self, slices: &mut VecDeque<pyrowave::SliceReady>) {
-        // Anything the racer does not take is dropped here, which lets go of its plane set.
-        let (Some(scan), PacingMode::BeamRace, Some(_)) = (self.race_scan, self.pacer.mode, self.race_setup) else {
-            slices.clear();
-            return;
-        };
-        let margin = self.latency.margin_us(self.race_margin_ms);
-        let now = session::now_us();
-        let facts = &self.facts;
-        let predictor = self.predictor.get_or_insert_with(|| seeded_predictor(facts));
-        for ready in slices.drain(..) {
-            self.racer.observe(ready.seq, ready.band, ready.pin, now, &scan, predictor, &self.latency, margin);
-        }
-    }
-
-    /// Presents the slices of the frame being received that are due: the first at the planned
-    /// scan start, the others as they are ready. Returns whether it presented.
-    #[cfg(windows)]
-    pub(super) fn present_slices(&mut self, renderer: *mut SDL_Renderer, draw_overlay: &mut impl FnMut(&mut Self, *mut SDL_Renderer), now: u64) -> bool {
-        if self.pacer.mode != PacingMode::BeamRace { return false; }
-        let (Some(scan), Some(setup)) = (self.race_scan, self.race_setup) else { return false };
-        // The picture is decoded already: its own present shows the rows, a slice present first
-        // would only keep it waiting (a present costs 0.4 ms of this thread).
-        if self.pacer.front_race().is_some_and(|(seq, due)| seq != 0 && seq == self.racer.seq() && due <= now) { return false; }
-        let batch = self.racer.take(now);
-        if batch.is_empty() { return false; }
-        for run in race::runs(batch.iter().map(|(band, pin)| (*band, pin.set()))) {
-            let Some(rows) = race::scissor(run.first_row, run.end_row, setup.height as u32) else { continue };
-            if !self.texture.upload_slice(renderer, setup, &batch[run.last].1, run.fence_value, rows) {
-                self.end_pyrowave_unshown();
-                return true;
-            }
-        }
-        // One shift for all of a frame's slices and its own present (`Presenter::draw`),
-        // predicted forward by the same display scanout lead as whole frames.
-        if let Some(warp) = self.frame_warp.as_mut() {
-            warp.set_refresh_hz(self.plan.display.refresh_hz);
-            self.texture.warp = warp.draw(Some(self.racer.seq()));
-        }
-        let had_redraw = std::mem::replace(&mut self.needs_redraw, false);
-        let flipped = self.render_flip(renderer, draw_overlay, true, false, None);
-        if flipped.refused && had_redraw { self.needs_redraw = true; }
-        if flipped.device_lost { return true; }
-        self.racer.presented(flipped.issued_us, &scan);
-        for (band, _) in &batch {
-            self.latency.record(self.racer.presentable_us(band.ready_us), flipped.issued_us, flipped.returned_us, flipped.returned_us);
-        }
-        true
-    }
-
-    #[cfg(not(windows))]
-    pub(super) fn present_slices(&mut self, _renderer: *mut SDL_Renderer, _draw_overlay: &mut impl FnMut(&mut Self, *mut SDL_Renderer), _now: u64) -> bool {
-        false
-    }
-
     /// The PC's frame times at V-Sync: the display's refresh grid and the desktop's deadline before
     /// a refresh, for the pictures accepted next (`Pacer::set_grid`). Exclusive fullscreen, which
     /// nothing composes, has no deadline before the refresh.
@@ -472,7 +399,7 @@ impl Streaming {
     /// by itself into the next picture (`lfc::Keeper`). The scan line is read first: a scan under
     /// way, the panel's own or one that began late, is the refresh already.
     pub(super) fn lfc_repeat(&mut self, now: u64) -> bool {
-        if !self.keeper_on || !self.keeper_repeats || !self.first_frame || self.pacer.mode == PacingMode::BeamRace { return false; }
+        if !self.keeper_on || !self.keeper_repeats || !self.first_frame { return false; }
         let next = self.next_picture_us();
         let reading = self.race_probe.as_ref().and_then(|probe| Some((probe.beam()?, probe.before()?)));
         let Some(keeper) = self.keeper.as_mut() else { return false };
@@ -495,10 +422,9 @@ impl Streaming {
 
     /// Whether Frame Warp shows the held picture again now, its shift having moved
     /// (`frame_warp::Repeat`): at most once a refresh, never into the refresh a picture that is
-    /// waiting or expected is due for, and not while slices race the beam (their frame keeps the
-    /// shift of its first slice).
+    /// waiting or expected is due for.
     pub(super) fn warp_repeat(&mut self, now: u64) -> bool {
-        if self.frame_warp.is_none() || self.pacer.mode == PacingMode::BeamRace { return false; }
+        if self.frame_warp.is_none() { return false; }
         let next_picture_us = self.next_picture_us();
         let timing = frame_warp::Timing {
             refresh_us: refresh_period_us(self.plan.display.refresh_hz),
@@ -511,5 +437,59 @@ impl Streaming {
             warp.set_refresh_hz(refresh_hz);
             warp.repeat_now(now, timing, frame_us)
         })
+    }
+}
+
+/// Whether `wait_out_scan` may wait for a scan under way or finish drawing on `verdict`: only
+/// while the display check is still measuring or confirmed VRR is on, never once it returned
+/// `Verdict::Off(..)` (`Reason::Windowed`, `Reason::NoVrr`, etc.).
+fn can_wait_out_scan(verdict: &scanline::Verdict) -> bool {
+    matches!(verdict, scanline::Verdict::Checking | scanline::Verdict::On(..))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::scanline::{Beam, RaceCapability, Reason, Verdict};
+
+    #[test]
+    fn wait_out_scan_skips_when_verdict_is_off_including_windowed() {
+        let capability = RaceCapability {
+            tearing: true,
+            vrr: false,
+            flip_inferred: false,
+            scanline: true,
+        };
+        let beam = Beam {
+            rows: 1440,
+            blank_rows: 82,
+            total_rows: 1522,
+            scan_ns: 8_320_000,
+            refresh_hz: 120.0,
+            lines_per_ms: 183.0,
+            vblank_fraction: 0.05,
+            scans: 40,
+            idle_from: 1600,
+            longest_idle_ns: 0,
+            idle_scans: 0,
+        };
+        assert!(can_wait_out_scan(&Verdict::Checking));
+        assert!(can_wait_out_scan(&Verdict::On(
+            beam,
+            RaceCapability { vrr: true, flip_inferred: true, ..capability }
+        )));
+        for reason in [
+            Reason::Windowed,
+            Reason::NoVrr,
+            Reason::NoRestart,
+            Reason::NoIdle,
+            Reason::RowsDiffer,
+            Reason::NoScan,
+            Reason::NoScanline,
+            Reason::NoTearing,
+            Reason::VrrNoScanline,
+        ] {
+            assert!(!can_wait_out_scan(&Verdict::Off(reason, capability)), "{reason:?}");
+        }
     }
 }

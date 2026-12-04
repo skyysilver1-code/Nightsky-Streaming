@@ -17,6 +17,8 @@ mod mic_dsp;
 #[cfg(windows)]
 mod voice_capture;
 mod cursor;
+mod mouse_mode;
+mod automatic_mouse;
 pub mod direct_motion;
 mod system_keys;
 mod bitrate;
@@ -44,6 +46,8 @@ mod shader;
 mod upscale;
 #[cfg(target_os = "macos")]
 mod metalfx;
+#[cfg(target_os = "macos")]
+mod macos_activity;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod macos_vt;
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
@@ -102,14 +106,11 @@ mod amf_scaler;
 pub(crate) mod direct;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod win_directflip;
-#[cfg_attr(not(windows), allow(dead_code))]
-pub mod win_d3d12_decode;
 // The latency benchmark reads the launcher's vblanks with `phase::timing` too.
 pub mod phase;
 mod text_field;
 mod clipboard_sync;
 pub mod scanline;
-pub mod race;
 pub mod race_probe;
 pub mod lfc;
 pub mod scan_sync;
@@ -119,14 +120,6 @@ pub mod drm_vrr;
 pub mod kms_overlay;
 #[cfg(target_os = "linux")]
 pub mod kms_scanout;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub mod kms_atomic_fast;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub mod linux_syncobj;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub mod linux_dmabuf_direct;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub mod v4l2_m2m;
 // The timing CSV names its flags everywhere; the feedback itself is Wayland's.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod wl_presentation;
@@ -141,10 +134,6 @@ pub(crate) mod stage_times;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod gpu_clocks;
-// The GPU hold asks amdgpu for a stable pstate on Linux's render nodes; its sysfs reading is tested everywhere.
-#[cfg(any(target_os = "linux", test))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) mod gpu_hold;
 #[cfg(windows)]
 mod d3d11;
 #[cfg(windows)]
@@ -222,15 +211,13 @@ mod types;
 
 pub use types::{
     host_client_for, prune_teardowns, reap_session, sheet_chord, spawn_background, Display, Exit,
-    Facts, LaunchPlan, Overlay, OverlayChange, Sheet, SheetChord, Teardown, Wait, LATENCY_CSV,
-    TOAST_SHOWN,
+    Facts, HostDiagnostics, LaunchPlan, Overlay, OverlayChange, Sheet, SheetChord, Teardown, Wait,
+    LATENCY_CSV, TOAST_SHOWN,
 };
 use state::*;
 use types::*;
 
 // Kept in `stream/mod.rs` so `desktop-config`'s `strings::tests` scans every marked stream literal.
-const MSG_AVG_DECODE_TIME: &str = en("Average decode time:");
-const MSG_MS_UNIT: &str = en("{} ms");
 const MSG_IMAGE_TOO_LARGE: &str = en("The image is too large for the PC’s clipboard: {}");
 const MSG_LOCAL_NOT_PNG: &str = en("The image on this device’s clipboard is no valid PNG: {}");
 const MSG_HOST_NOT_PNG: &str = en("The PC sent no valid PNG image: {}");
@@ -281,6 +268,10 @@ pub struct Streaming {
     macos_display_link: Option<macos_metal_present::native::DisplayLinkLatch>,
     #[cfg(target_os = "macos")]
     macos_display_link_probed: bool,
+    /// `NSProcessInfo` latency-critical activity token inhibiting App Nap and timer coalescing
+    /// while streaming (nightjar#274).
+    #[cfg(target_os = "macos")]
+    _macos_activity: Option<macos_activity::LatencyActivity>,
     /// AI enhancement (`config::Upscaling::Ai`) for the current picture shape and output size.
     #[cfg(windows)]
     enhancer: Option<enhance::Enhancer>,
@@ -367,6 +358,10 @@ pub struct Streaming {
     scan_tally: scan_sync::Tally,
     /// Cached D3D11 event query for `scan_sync::finish_drawing`, dropped when the stream ends.
     scan_query: scan_sync::DrawQuery,
+    /// Last render output size seen on Windows: a change drops cached back-buffer RTVs and runs
+    /// one `SDL_RenderClear` so SDL flushes `D3D11_UpdateForWindowSizeChange`.
+    #[cfg(windows)]
+    last_output_size: (i32, i32),
     /// A `VrrSync::Scan` present has its drawing finished first and waits for the present before
     /// it to start its scan. `NIGHTJAR_VRR_SETTLE=0` leaves it to the beam's reading alone, as
     /// Nightjar 5.3.0 had it, and only counts (a measurement switch).
@@ -384,29 +379,16 @@ pub struct Streaming {
     keeper_repeats: bool,
     /// The flip history of `VrrSync::Blank`: its last present and how each present was latched.
     flip_guard: present::FlipGuard,
-    /// The picture on the display's beam, while racing it is possible (see `sync_race`).
-    race_scan: Option<race::Scan>,
-    /// The frame in flight under the raced presenter, and what it plans from.
-    racer: race::Racer<gpu_planes::Pin>,
-    predictor: Option<race::Predictor>,
-    latency: race::Latency,
-    /// The user's margin ahead of the beam in ms, 0 for the automatic one.
-    race_margin_ms: u32,
-    /// False under `NIGHTJAR_BEAM_RACE_PRESENT=0`: the display is probed and the picture's age at the
-    /// middle row is recorded, but whole pictures are presented (the A side of an A/B run).
-    race_present: bool,
-    /// The stream's setup as the last frame showed it, which slice draws need before a frame has.
-    race_setup: Option<session::VideoSetup>,
     pub overlay_visible: bool,
     /// The pictures on a display plane when Nightjar draws straight to the display.
     #[cfg(target_os = "linux")]
     pub kms: Option<kms_scanout::Scanout>,
-    /// The AMD GPUs held at their peak power state for this stream (`high_performance_gpu_power`);
-    /// dropped with the stream, which releases them.
-    #[cfg(target_os = "linux")]
-    _gpu_hold: Option<gpu_hold::GpuHold>,
     pub overlay_mode: OverlayMode,
     pub overlay_corner: OverlayCorner,
+    /// The overlay's opacity in percent; the Control Center's slider changes it and keeps it.
+    pub overlay_opacity: u32,
+    /// The opacity as last kept in the settings; see `take_overlay_opacity_change`.
+    overlay_opacity_kept: u32,
     /// The overlay as last kept in the settings; see `take_overlay_change`.
     overlay_kept: (bool, OverlayMode, OverlayCorner),
     pub overlay: Overlay,
@@ -518,10 +500,9 @@ pub struct Streaming {
     stream_sizes: render::StreamSizes,
     display_change: Option<Instant>,
     last_arrival: Option<(u32, u64)>,
-    /// Emptied buffers `pump` swaps with the decoder's queues, so taking a frame allocates nothing
+    /// Emptied buffer `pump` swaps with the decoder's queue, so taking a frame allocates nothing
     /// and holds the decoder's lock only for the swap.
     taken_frames: VecDeque<pipeline::Decoded>,
-    taken_slices: VecDeque<pyrowave::SliceReady>,
     jitter_ms: f64,
     focused: bool,
     pub microphone_muted: bool,
@@ -530,6 +511,7 @@ pub struct Streaming {
     /// Microphone only: asks the PC whether another device's microphone plays instead.
     microphone_busy: Option<MicrophoneBusyWatch>,
     pub export_statistics: bool,
+    pub export_problem_report: bool,
     statistics: VecDeque<String>,
     pub menu_visible: bool,
     /// Whether the UI's Session page is open (synced by the UI shell each frame).
@@ -551,7 +533,11 @@ pub struct Streaming {
     captured: bool,
     /// Whether the window was full screen at the last pass (`follow_fullscreen`).
     fullscreen: bool,
+    /// Absolute input (Desktop pointer); in automatic mouse mode, its decision as applied.
     absolute: bool,
+    /// Automatic mouse mode, with its setting on and a PC that reports its cursor's state
+    /// (`automatic_mouse.rs`); None keeps Captured, or Desktop pointer, as before.
+    mouse_auto: Option<mouse_mode::AutoMouse>,
     /// Captured motion sent from the thread that reads the mouse.
     pub direct_motion: direct_motion::DirectMotion,
     /// Wi-Fi in media streaming mode for the stream.
@@ -576,6 +562,7 @@ pub struct Streaming {
     last_counters: (u64, u64, u64, u64, u64, u64, u64),
     last_video_bytes: u64,
     last_wire_bytes: u64,
+    last_audio_bytes: u64,
     host_average: HostAverage,
     /// Early frames and fallbacks at the last overlay update.
     last_early: (u64, u64),
@@ -719,6 +706,8 @@ impl Streaming {
         {
             self.waitable_swapchain = None;
             self.waitable_probed = false;
+            self.texture.release_back_buffers();
+            self.last_output_size = (0, 0);
         }
         // The landing is the display's: the wait's budget measures it afresh on another one.
         self.scan_tally.forget_landing();
@@ -850,7 +839,5 @@ impl Streaming {
 mod tests;
 #[cfg(test)]
 mod macos_vt_tests;
-#[cfg(test)]
-mod linux_perf_tests;
 #[cfg(test)]
 mod win_perf_tests;

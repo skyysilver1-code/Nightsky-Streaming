@@ -59,7 +59,6 @@ use gui::{Gui, Scale};
 use hosts::{Apps, Event as HostEvent, Hosts};
 use media::Hardware;
 use shortcuts::{Action, Scope};
-use stream::present::pacing;
 use stream::{ConnectFailed, Connecting, Display, Exit, LaunchPlan, Streaming};
 use strings::{tr, trf};
 use ui::{Combo, Command, ConnectingView, Dialog, Launcher, Screen, View};
@@ -216,6 +215,8 @@ struct App {
     launcher_window_mode: WindowMode,
     /// The window changed since the last launcher frame: it needs one, whatever egui paints.
     window_changed: bool,
+    /// `launcher.hdr_display` was refreshed for the current visit to `Screen::Settings`.
+    hdr_probed_for_settings: bool,
     /// A save failed this run and the player was told: the one notice a run gives for it.
     save_failed_told: bool,
 }
@@ -443,8 +444,7 @@ fn run(launch: Option<cli::Launch>, started: open_play::Started, link: Option<St
     gui.set_refresh(display.refresh_hz);
     shortcuts::set_hotkeys(store.hotkeys());
     let mut launcher = Launcher::new(settings.clone(), profiles, store.shortcuts(), display);
-    launcher.hdr_display = sdl::any_display_hdr();
-    launcher.hdr_display_probe = Some(sdl::any_display_hdr);
+    launcher.hdr_display = sdl::display_hdr_capable(window, renderer);
     launcher.profiles.screen = screen_of(window);
     // SAFETY: a live window.
     launcher.fullscreen_modes = fullscreen_modes(unsafe { SDL_GetDisplayForWindow(window) });
@@ -531,16 +531,7 @@ fn run(launch: Option<cli::Launch>, started: open_play::Started, link: Option<St
         ui::demo::fill(&mut hosts_view, &mut launcher, &gui.ctx);
         hosts.apply_ui_demo(hosts_view);
     }
-    // A stream started from the command line waits for the next ordinary start.
-    let mut save_failed_told = false;
-    if cli.is_none()
-        && std::env::var_os("NIGHTJAR_AUTOSTREAM").is_none()
-        && launcher.show_kept_settings_once(&hosts.ui_view().list)
-        && let Err(e) = store.save_settings(&launcher.settings) {
-            eprintln!("nightjar: saving settings failed: {e}");
-            save_failed_told = true;
-            launcher.notify(crate::strings::tr("Changes could not be saved"), app::save_failed_text(store.dir()));
-        }
+    let save_failed_told = false;
     // A file that is there but cannot be read is not an identity to create a new one over: its
     // pairing key may still be recovered, so it stays as it is and the player is told.
     let mut identity_unreadable = false;
@@ -690,6 +681,7 @@ fn run(launch: Option<cli::Launch>, started: open_play::Started, link: Option<St
         title_bar: *theme::NIGHT,
         launcher_window_mode: launcher_mode,
         window_changed: true,
+        hdr_probed_for_settings: false,
         save_failed_told,
     };
     match identity {

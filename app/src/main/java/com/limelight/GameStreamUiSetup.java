@@ -70,7 +70,6 @@ import com.limelight.ui.MenuButton;
 import com.limelight.ui.MicButton;
 import com.limelight.ui.OverlayPlacement;
 import com.limelight.ui.StreamGlass;
-import com.limelight.ui.StreamMenuHint;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.LaunchSource;
 import com.limelight.utils.RedactedLog;
@@ -140,8 +139,8 @@ final class GameStreamUiSetup {
         if (DualScreen.isSecond(game.getIntent())) {
             DualScreen.configureSecond(game.prefConfig, game.getWindowManager().getDefaultDisplay());
         }
-        game.prefConfig.experimentalPacked444 = PackedFallback.effective(
-                game.prefConfig.experimentalPacked444, game.getIntent().getBooleanExtra(Game.EXTRA_PACKED_OFF, false));
+        game.prefConfig.packed444 = PackedFallback.effective(
+                game.prefConfig.packed444, game.getIntent().getBooleanExtra(Game.EXTRA_PACKED_OFF, false));
         game.getIntent().putExtra(Game.EXTRA_STREAM_NETWORK, game.prefConfig.layers.network.name());
         if (game.prefConfig.layers.screen != null) game.prefConfig.layers.screen.putInto(game.getIntent());
         HdrPolicy.setDebugHlgOnly(BuildConfig.DEBUG, game.prefConfig.debugHdrHlgOnly);
@@ -223,27 +222,16 @@ final class GameStreamUiSetup {
 
         game.notificationOverlayView = game.findViewById(R.id.notificationOverlay);
         game.streamMenuHint = game.findViewById(R.id.streamMenuHint);
-        game.streamMenuHint.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
-            if (game.streamMenuHint.getVisibility() == View.VISIBLE) {
-                StreamMenuHint.place(game.streamMenuHint, game.performanceOverlayScroll);
-            }
-        });
-        game.performanceOverlayView = game.findViewById(R.id.performanceOverlay);
-        game.performanceOverlayScroll = game.findViewById(R.id.performanceOverlayScroll);
-        game.overlays.applyPassiveFrameRateCategory();
-        StreamGlass.dressHud(game.performanceOverlayScroll, game.streamMenuHint, game.notificationOverlayView);
-        // AdaptiveLayout disables clipChildren on android.R.id.content while streaming; clipToOutline keeps
-        // the ScrollView's HWUI RenderNode clipped to its rounded GlassPanelDrawable bounds (nightjar#238).
-        game.performanceOverlayScroll.setClipToOutline(true);
-        game.performanceOverlayScroll.setOnTouchListener((view, event) ->
-                !game.overlays.isDebugOverlay() && game.touchInput.onOverlayTouch(view, event));
+        game.streamMenuHint.getViewTreeObserver().addOnGlobalLayoutListener(() ->
+                game.overlays.placeStreamMenuHint());
+        StreamGlass.dressHud(game.streamMenuHint, game.notificationOverlayView);
         game.overlayMode = PerformanceOverlay.normalizeMode(PreferenceManager.getDefaultSharedPreferences(game)
                 .getString("performance_overlay_mode", PerformanceOverlay.MODE_COMPACT));
         game.overlayCorner = OverlayPlacement.Corner.parse(game.prefConfig.overlayPosition);
-        game.overlays.attachOverlayPlacement((android.view.ViewGroup) game.streamView.getParent());
+        game.overlays.bindPerformanceOverlay();
         game.overlays.updatePerformanceOverlay();
 
-        game.inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(game, game);
+        game.inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(game);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             game.streamView.setOnCapturedPointerListener((view, motionEvent) ->
                     game.touchInput.handleMotionEvent(view, motionEvent));
@@ -445,12 +433,12 @@ final class GameStreamUiSetup {
                         game.prefConfig.layers == null ? null : game.prefConfig.layers.network, game.prefConfig.mobileBitrateLimit))
                 .setFecChoice(game.prefConfig.fecChoice).setRateChange(!smallStream)
                 .setHdrStaticOnly(game.prefConfig.hdrFormat == HdrFormatChoice.HDR10)
-                .setEnableSops(!smallStream && game.prefConfig.enableSops)
+                .setEnableSops(false)
                 .enableLocalAudioPlayback(smallStream || game.prefConfig.playHostAudio)
                 .setMaxPacketSize(1392).setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO)
                 .setSupportedVideoFormats(supportedVideoFormats).setSdr10Bit(game.streamSdr10)
-                .setPacked444(mediaStream && game.prefConfig.experimentalPacked444)
-                .setSharpColor(mediaStream && (game.prefConfig.enableYuv444 || game.prefConfig.experimentalPacked444),
+                .setPacked444(mediaStream && game.prefConfig.packed444)
+                .setSharpColor(mediaStream && game.prefConfig.enableYuv444,
                         game.prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE)
                 .setAttachedGamepadMask(gamepadMask)
                 .setPlayStationGamepadMask(ControllerHandler.getAttachedPlayStationMask(game))
@@ -570,16 +558,7 @@ final class GameStreamUiSetup {
                     game.getString(R.string.stream_h264_decoder_missing), true);
             return true;
         }
-        if (game.prefConfig.useTextureView) {
-            game.renderView.getTextureView().setSurfaceTextureListener(game);
-            if (game.renderView.getTextureView().isAvailable()) {
-                game.onSurfaceTextureAvailable(
-                        game.renderView.getTextureView().getSurfaceTexture(),
-                        game.renderView.getWidth(), game.renderView.getHeight());
-            }
-        } else {
-            game.renderView.getHolder().addCallback(game);
-        }
+        game.renderView.getHolder().addCallback(game);
         return true;
     }
 

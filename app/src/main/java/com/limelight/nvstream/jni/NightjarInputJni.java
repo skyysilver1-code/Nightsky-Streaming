@@ -21,12 +21,6 @@ public final class NightjarInputJni {
     public static native void applyStickDeadzoneRange(
             float x, float y, float innerRadius, float outerDeadzone, float[] out);
 
-    public static native float applyTriggerDeadzone(float value, float deadzone);
-
-    public static native byte maxByMagnitudeByte(byte a, byte b);
-
-    public static native short maxByMagnitudeShort(short a, short b);
-
     public static native void normalizeAxisSet(
             float lsX, float lsY, float rsX, float rsY,
             float lt, float rt, float hatX, float hatY,
@@ -54,8 +48,6 @@ public final class NightjarInputJni {
     public static final int QUIRK_BACK_IS_START = 1 << 8;
     public static final int QUIRK_MODE_IS_SELECT = 1 << 9;
     public static final int QUIRK_SEARCH_IS_MODE = 1 << 10;
-
-    public static native int[] androidButtonKeycodes();
 
     public static native int remapKeyEvent(
             boolean backAsGuide, int keyCode, int scanCode, int flags, boolean hasNoModifiers,
@@ -225,15 +217,13 @@ public final class NightjarInputJni {
 
     // --- 5. State Machines (Combos, GuideHold, Mouse Mode, Steer/Capture) ---
 
-    public static native int[] capturedButtonFlags();
-
     public static native long usbInputStateCreate();
 
     public static native void usbInputStateDestroy(long handle);
 
     public static native int usbSteerMenuStep(
             long handle, int controllerId, int buttons,
-            float leftTrigger, float rightTrigger, int[] outKeys);
+            float leftTrigger, float rightTrigger, int menuCombo, int[] outKeys);
 
     public static native void usbCapturePadStep(
             long handle, int controllerId, int buttons,
@@ -253,6 +243,19 @@ public final class NightjarInputJni {
 
     public static native boolean shouldArmMenuCombo(int heldButtons);
 
+    /** The chosen Control Center combo's button flags; 0 when Unset or the same as the quit combo. */
+    public static native int menuComboMask(String menuCombo, String quitCombo);
+
+    /** The chosen Control Center combo ({@link #menuComboMask}), which replaces the built-in one; the built-in one when 0. */
+    public static native boolean shouldArmMenuComboWith(int heldButtons, int customMask);
+
+    /**
+     * One controller button in the open Control Center through the menu combo's gate, kept in {@code state}
+     * (4 ints, zeroed when the menu opens): 0 the menu takes it, 1 it ignores it, 2 a combo button it held back
+     * is pressed and let go now, 3 the combo is complete and the menu closes.
+     */
+    public static native int menuComboGateStep(int[] state, int bit, boolean down, int combo);
+
     public static native boolean shouldOpenMenuOnRelease(
             boolean pendingExit, int inputMap, boolean pressedEmpty);
 
@@ -270,9 +273,6 @@ public final class NightjarInputJni {
     public static native int fixedStepNext(int step);
 
     public static native int fixedStepDelta(double component, int step);
-
-    public static native boolean mouseSilenced(
-            boolean sendControllers, boolean isDefaultContext);
 
     public static native int pickMenuMouseTarget(
             boolean[] eligible, short[] numbers, boolean[] active, int count);
@@ -292,8 +292,6 @@ public final class NightjarInputJni {
             int scrollStickMode, int fixedStep, int sensitivityPercent, float[] out);
 
     // --- 6. Rumble, Sensors, Gyro & Battery ---
-
-    public static native boolean rumbleAllows(boolean rumbleDisabled);
 
     public static native int rumbleFeelFromKey(String key);
 
@@ -383,4 +381,49 @@ public final class NightjarInputJni {
     public static native boolean evaluateBatteryUpdate(
             boolean sendControllers, int status, float capacity,
             int lastStatus, float lastCapacity, int[] out);
+
+    // --- 7. Automatic mouse mode (policy_input/cursor_mode.rs, nightjar_policy::cursor_mode) ---
+    // Positions are normalized like 0x5542 (0..65535 across the stream); points come back packed as
+    // (x << 16 | y), or -1 for none. Decisions are packed ints: mode = d & 3 (0 fallback, 1 absolute,
+    // 2 relative), source = (d >> 2) & 3 (0 fallback, 1 automatic, 2 locked), bit 4 draws the local
+    // cursor, bit 5 the sprite. Every nowMs is SystemClock.uptimeMillis().
+
+    public static native long cursorModeCreate(int streamWidth, int streamHeight);
+
+    public static native void cursorModeDestroy(long handle);
+
+    public static native void cursorModeSetPicture(long handle, int width, int height);
+
+    public static native int cursorModeUnavailable(long handle, long nowMs);
+
+    public static native long cursorModeState(long handle, long nowMs, int flags, int x, int y,
+            int clipLeft, int clipTop, int clipRight, int clipBottom, int localX, int localY, long tolerance);
+
+    public static native boolean cursorModeLocalMotion(long handle, long nowMs);
+
+    public static native void cursorModeNoteSent(long handle, int x, int y);
+
+    public static native int cursorModeButtonsHeld(long handle, long nowMs, boolean held);
+
+    public static native boolean cursorModeFlipAndLock(long handle, long nowMs);
+
+    public static native boolean cursorModeToggleLock(long handle, long nowMs);
+
+    public static native int cursorModeLocked(long handle);
+
+    public static native void cursorModeRestoreLock(long handle, int locked);
+
+    public static native int cursorModeUpdate(long handle, long nowMs);
+
+    public static native int cursorModeDecision(long handle);
+
+    public static native long cursorModeNextUpdate(long handle);
+
+    public static native boolean cursorModeAwaitingRelative(long handle, long nowMs);
+
+    public static native long cursorModeWarpTarget(long handle);
+
+    public static native boolean cursorModeConfinement(long handle, long nowMs, int[] out);
+
+    public static native long cursorModeEchoTolerance(int width, int height, float streamPixelsPerViewPixel);
 }

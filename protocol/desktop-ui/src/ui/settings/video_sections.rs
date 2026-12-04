@@ -221,6 +221,13 @@ pub(super) fn draw_video_sections(
     } else {
         trf("{} fps", &[&s.fps])
     };
+    // A TV streams at its panel's size and rate; above 4K60 it says the decoder may not keep up.
+    if rows.tv {
+        let (w, h, fps, _) = stream_mode(s, display);
+        if super::tv::stream_may_fall_behind(w, h, fps) {
+            rows.note(super::tv::fall_behind_warning().to_owned(), *WARN);
+        }
+    }
     let mut chose = None;
     setting_row(ui, s, rows, &["fps"], "Frame rate", "Stream frame rate (FPS). Higher looks smoother but needs more bandwidth and decoding power.", |ui, s| {
         Combo::from_id_salt("fps")
@@ -257,17 +264,18 @@ pub(super) fn draw_video_sections(
         r
     });
     if !automatic {
+        let max_mbps = nightjar_policy::bitrate::max_bitrate_kbps(s.codec.is_pyrowave()) as f32 / 1000.0;
         let mut mbps = bitrate as f32 / 1000.0;
         // A chosen bitrate below PyroWave's minimum stays; the row says what it costs.
         if let Some(warning) = pyrowave_bitrate_warning(s, w, h, fps) {
             rows.note(warning, *WARN);
         }
         setting_row(ui, s, rows, &["bitrate_kbps"], "Bitrate", "Video bandwidth per second. Higher looks sharper; lower it if the stream stutters or drops frames.", |ui, s| {
-            let r = log_slider(ui, &mut mbps, 0.5..=2000.0, 0.5, mbps_text,
+            let r = log_slider(ui, &mut mbps, 0.5..=max_mbps, 0.5, mbps_text,
                 |rail| rail.logarithmic(true).step_by(0.5),
                 |field| field.suffix(" Mbps").max_decimals(1).speed(0.5));
             if r.changed() {
-                s.bitrate_kbps = (mbps * 1000.0) as u32;
+                s.bitrate_kbps = (mbps * 1000.0).round() as u32;
             }
             r
         });
@@ -294,16 +302,20 @@ pub(super) fn draw_video_sections(
             }).response
         });
     }
+    // A TV decodes in its video hardware, which has no PyroWave: it is left off the list, and a
+    // PyroWave saved on another device reads as the Automatic the TV streams with.
+    let tv = rows.tv;
     setting_row(ui, s, rows, &["codec"], "Video codec", "Video compression format. Leave on Automatic unless video stalls; try H.264 for widest compatibility.", |ui, s| {
+        let shown = if tv && s.codec.is_pyrowave() { tv_codec_name(s.codec) } else { codec_name(s.codec).to_owned() };
         Combo::from_id_salt("codec")
-            .selected_text(codec_name(s.codec))
+            .selected_text(shown)
             .show_ui(ui, |ui| {
                 for codec in [CodecPreference::Auto, CodecPreference::H264, CodecPreference::Hevc, CodecPreference::Av1] {
                     ui.selectable_value(&mut s.codec, codec, codec_name(codec));
                 }
                 // A Mac decodes PyroWave on the processor where the GPU decoder cannot.
-                let menu_error = if cfg!(target_os = "macos") { None } else { gpu_probe(ui) };
-                if menu_error.is_none() {
+                let menu_error = if tv || cfg!(target_os = "macos") { None } else { gpu_probe(ui) };
+                if !tv && menu_error.is_none() {
                     for codec in [CodecPreference::PyroWave, CodecPreference::PyroWave444] {
                         ui.selectable_value(&mut s.codec, codec, codec_name(codec));
                     }
@@ -325,7 +337,7 @@ pub(super) fn draw_video_sections(
     rows.always();
     // PyroWave's 4:4:4 is a codec of its own.
     rows.when(!s.codec.is_pyrowave());
-    setting_row(ui, s, rows, &["prefer_yuv444", "experimental_packed_444"], "4:4:4 full color", "Uses full 4:4:4 color detail so colored text and thin UI lines stay crisp. Needs more decoding power and PC support.", |ui, s| {
+    setting_row(ui, s, rows, &["prefer_yuv444"], "4:4:4 full color", "Uses full 4:4:4 color detail so colored text and thin UI lines stay crisp. Needs more decoding power and PC support.", |ui, s| {
         let mut on = sharp_color(s);
         let response = Combo::from_id_salt("sharp-color").selected_text(sharp_color_name(on)).show_ui(ui, |ui| {
             for choice in [false, true] {
@@ -333,7 +345,7 @@ pub(super) fn draw_video_sections(
             }
         }).response;
         if on != sharp_color(s) {
-            (s.prefer_yuv444, s.experimental_packed_444) = (on, on);
+            s.prefer_yuv444 = on;
         }
         response
     });
@@ -459,79 +471,40 @@ pub(super) fn draw_video_sections(
             }
         }).response
     });
-    // One choice for VRR's three keys (`VrrChoice`). With Sharper colored text packed on
-    // Windows, VRR shows each frame at once whatever the choice: the stream leaves host
-    // times out, and the choice stays for the streams without it.
+    let windowed_vrr_fallback =
+        s.vrr && vrr_offered && s.window_mode == crate::config::WindowMode::Windowed;
     rows.when(vrr_offered);
-    setting_row(ui, s, rows, &["vrr", "present_at_host_times", "vrr_tear_free"], "Variable refresh rate", "Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", |ui, s| {
-        let current = vrr_choice(s);
-        let mut choice = current;
-        let response = Combo::from_id_salt("vrr").selected_text(vrr_choice_name(current)).show_ui(ui, |ui| {
-            // Custom is never offered: it only says a mix the file holds.
-            for each in VrrChoice::OFFERED {
-                ui.selectable_value(&mut choice, each, vrr_choice_name(each));
-            }
-        }).response;
-        if choice != current {
-            set_vrr_choice(s, choice);
-        }
-        response
-    });
-    // Tear-free VRR's wait for the scan line is Windows'; Variable refresh rate's On asks for it.
-    if cfg!(windows) {
-        rows.when(s.vrr && s.vrr_tear_free && vrr_offered);
-        setting_row(ui, s, rows, &["vrr_wait"], "VRR tear prevention", "Prevents screen tearing during VRR. Leave on Automatic; switch to Windows V-Sync only if tearing still appears (adds up to one frame of delay).", |ui, s| {
-            let before = s.vrr_wait;
-            let response = Combo::from_id_salt("vrr-wait")
-                .selected_text(tr(s.vrr_wait.label()))
-                .show_ui(ui, |ui| {
-                    for wait in crate::config::VrrWait::ALL {
-                        ui.selectable_value(&mut s.vrr_wait, wait, tr(wait.label()));
-                    }
-                })
-                .response;
-            // Nightjar's wait does not take the display check's switch to Windows V-Sync,
-            // so the choice forgets every display Automatic found not refreshing on
-            // present (`scan_untrusted.json`).
-            if before != crate::config::VrrWait::Scan && s.vrr_wait == crate::config::VrrWait::Scan {
-                (crate::platform_hooks::hooks().clear_scan_sync)();
-            }
-            response
-        });
+    if windowed_vrr_fallback {
+        rows.note(
+            tr("In Windowed mode, Variable refresh rate falls back to your V-Sync setting.").to_owned(),
+            *ON_SURFACE_VARIANT,
+        );
     }
+    setting_row(ui, s, rows, &["vrr"], "Variable refresh rate", "Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing).", |ui, s| {
+        toggle(ui, &mut s.vrr)
+    });
     rows.always();
     let vrr = s.vrr && vrr_offered;
+    let vrr_active = vrr && s.window_mode != crate::config::WindowMode::Windowed;
     rows.when(!vrr);
-    // A main row beside Variable refresh rate, as on Android. One choice over its three keys (`FramePacingChoice`, Android's own): Balanced's newest
-    // frame or every frame, and the PC's frame times, which take over from the pacing.
+    // A main row beside Variable refresh rate, as on Android.
     rows.preview(Preview::FramePacing);
-    setting_row(ui, s, rows, &["frame_pacing", "drop_late_frames", "host_frame_times"], "Frame pacing", "Lowest latency displays frames immediately. Balanced and Smoothest wait for screen refreshes for steadier motion with slightly higher latency.", |ui, s| {
-        let current = frame_pacing_choice(s);
-        let mut choice = current;
-        let response = Combo::from_id_salt("frame-pacing").selected_text(frame_pacing_choice_name(current)).show_ui(ui, |ui| {
-            for each in FramePacingChoice::ALL {
-                ui.selectable_value(&mut choice, each, frame_pacing_choice_name(each));
+    setting_row(ui, s, rows, &["frame_pacing"], "Frame pacing", "Lowest latency displays frames immediately. Balanced and Smoothest wait for screen refreshes for steadier motion with slightly higher latency.", |ui, s| {
+        Combo::from_id_salt("frame-pacing").selected_text(tr(s.frame_pacing.label())).show_ui(ui, |ui| {
+            for each in FramePacing::ALL {
+                ui.selectable_value(&mut s.frame_pacing, each, tr(each.label()));
             }
-        }).response;
-        if choice != current {
-            set_frame_pacing_choice(s, choice);
-        }
-        response
+        }).response
     });
     rows.group(en("Refresh rate"));
-    // VRR off, as Frame pacing; a pacing that waits for the refresh keeps it on, and so do
-    // the PC's frame times.
     // One row for V-Sync and Fractional V-Sync: Off, On, or On with an even cadence. The even cadence
-    // holds nothing with VRR, with the PC's frame times, which place each picture themselves
-    // (`present::fractional_vsync_stands_aside`), or where the display says not when the last
-    // picture was shown (`Streaming::held_times`), and says so there (client/AGENTS.md); the row
-    // is left out then unless changed, and while V-Sync is off the even cadence is not in play.
-    let cadence_in_play = s.vsync || s.frame_pacing.forces_vsync() || vrr || s.host_frame_times;
+    // holds nothing with VRR or where the display says not when the last picture was shown
+    // (`Streaming::held_times`), and says so there (client/AGENTS.md); the row is left out then
+    // unless changed, and while V-Sync is off the even cadence is not in play.
+    let cadence_in_play = s.vsync || s.frame_pacing.forces_vsync() || vrr_active;
     if cadence_in_play {
-        if vrr {
+        if vrr_active {
             unused_with(rows, tr("Variable refresh rate"));
-        } else if s.host_frame_times {
-            unused_with(rows, frame_pacing_choice_name(FramePacingChoice::HostTimes));
         } else if !fractional_vsync_applies(&video_driver()) {
             rows.note(tr("Not used: this desktop doesn’t report when pictures are shown").to_owned(), *ON_SURFACE_VARIANT);
         } else if let Some(reason) = fractional_vsync_display_reason(s, &display, ctx.fullscreen_modes, cfg!(windows), (crate::platform_hooks::hooks().kms_active)()) {
@@ -647,4 +620,10 @@ pub(super) fn window_modes(macos: bool, layered: bool) -> &'static [WindowMode] 
 /// differs from what SDL started with).
 pub(super) fn needs_own_space_restart(macos: bool, layered: bool, mode: WindowMode, fullscreen_spaces: bool) -> bool {
     macos && !layered && (mode == WindowMode::Space) != fullscreen_spaces
+}
+
+/// The codec a TV shows for a PyroWave chosen on another device: the Automatic it streams with.
+pub(super) fn tv_codec_name(codec: CodecPreference) -> String {
+    debug_assert!(codec.is_pyrowave());
+    format!("{} ({})", codec_name(CodecPreference::Auto), tr("PyroWave isn’t available on a TV"))
 }

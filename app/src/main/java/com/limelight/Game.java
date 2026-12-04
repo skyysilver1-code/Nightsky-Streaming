@@ -5,7 +5,6 @@ import com.limelight.binding.input.KeyboardTranslator;
 import com.limelight.binding.input.capture.InputCaptureProvider;
 import com.limelight.binding.input.driver.SteamControllerBleManager;
 import com.limelight.binding.input.driver.UsbDriverService;
-import com.limelight.binding.input.evdev.EvdevListener;
 import com.limelight.binding.input.pad.PointerMove;
 import com.limelight.binding.input.touch.TrackpadPointer;
 import com.limelight.binding.video.DecoderSetupFailure;
@@ -72,7 +71,7 @@ import android.widget.TextView;
 import java.util.Locale;
 
 public class Game extends Activity implements SurfaceHolder.Callback, TextureView.SurfaceTextureListener,
-        OnGenericMotionListener, OnTouchListener, NvConnectionListener, EvdevListener,
+        OnGenericMotionListener, OnTouchListener, NvConnectionListener,
         OnSystemUiVisibilityChangeListener, GameGestures, StreamView.InputCallbacks,
         PerfOverlayListener, UsbDriverService.UsbDriverStateListener, View.OnKeyListener,
         com.limelight.ui.StreamWindow {
@@ -132,6 +131,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     TrackpadPointer trackpadPointer;
     // Set while the host sends its cursor shapes for the Local cursor; read on the control thread.
     volatile HostCursorShapes hostCursorShapes;
+    // Automatic mouse mode for this stream (GameTouchInput.updateHostCursorShapes), while the PC sends its cursor state.
+    volatile com.limelight.binding.input.AutomaticMouse automaticMouse;
     boolean nativeTouchEnabled;
     // The modern controller's pointer touchpad, in the host's pixels as the screen touchpad is.
     final PointerMove pointerMove = new PointerMove();
@@ -377,6 +378,9 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     // Packed full chroma failed in this session and the reconnect runs without it (not the setting).
     static final String EXTRA_PACKED_OFF = "PackedChromaOff";
     static final String EXTRA_MICROPHONE_MUTED = "rubylight.microphoneMuted";
+    // The mouse mode the player locked with the mouse mode hotkeys (AutomaticMouse.locked), which lasts for the stream
+    // and its automatic reconnects.
+    static final String EXTRA_MOUSE_MODE_LOCK = "rubylight.mouseModeLock";
     // When the user returned from that trip: marks the resume and starts its own deadline.
     static final String EXTRA_TRIP_RESUME_STARTED = "rubylight.tripResumeStarted";
 
@@ -760,6 +764,13 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         if (shapes != null) shapes.acceptPosition(visible, xNorm, yNorm);
     }
 
+    @Override
+    public void cursorState(int flags, int xNorm, int yNorm, int clipLeft, int clipTop, int clipRight, int clipBottom,
+                            int seq) {
+        if (automaticMouse == null) return;
+        runOnUiThread(() -> touchInput.onCursorState(flags, xNorm, yNorm, clipLeft, clipTop, clipRight, clipBottom));
+    }
+
     @Override public void controllerAudio(int kind, byte[] payload) { controllerHandler.handleControllerAudio(kind, payload); }
     @Override public void controllerHaptics(short controllerNumber, int sequence, byte[] pcm) { controllerHandler.handleControllerHaptics(controllerNumber, sequence, pcm); }
 
@@ -821,11 +832,6 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {}
-    @Override public void mouseMove(int deltaX, int deltaY) { touchInput.mouseMove(deltaX, deltaY); }
-    @Override public void mouseButtonEvent(int buttonId, boolean down) { touchInput.mouseButtonEvent(buttonId, down); }
-    @Override public void mouseVScroll(byte amount) { conn.sendMouseScroll(amount); }
-    @Override public void mouseHScroll(byte amount) { conn.sendMouseHScroll(amount); }
-    @Override public void keyboardEvent(boolean buttonDown, short keyCode) { keyboardInput.keyboardEvent(buttonDown, keyCode); }
 
     @Override
     public void onSystemUiVisibilityChange(int visibility) {
@@ -837,8 +843,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
 
     @Override
     public void onPerfUpdate(final String video, final String network, final String decode, final CharSequence statisticsText,
-                             final CharSequence compactText) {
-        overlays.onPerfUpdate(video, network, decode, statisticsText, compactText);
+                             final CharSequence compactText, final CharSequence microText) {
+        overlays.onPerfUpdate(video, network, decode, statisticsText, compactText, microText);
     }
 
     @Override

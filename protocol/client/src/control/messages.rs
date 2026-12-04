@@ -37,27 +37,23 @@ pub struct FrameFecStatus {
 }
 
 impl FrameFecStatus {
-    pub const BYTES: usize = 21;
+    pub const BYTES: usize = rubylight_wire::fec_status::Status::BYTES;
 
     pub fn encode(&self) -> [u8; Self::BYTES] {
-        let mut out = [0; Self::BYTES];
-        out[..4].copy_from_slice(&self.frame_index.to_be_bytes());
-        let words = [
-            self.highest_received_sequence,
-            self.next_contiguous_sequence,
-            self.missing_before_highest_received,
-            self.total_data_packets,
-            self.total_parity_packets,
-            self.received_data_packets,
-            self.received_parity_packets,
-        ];
-        for (i, word) in words.iter().enumerate() {
-            out[4 + i * 2..6 + i * 2].copy_from_slice(&word.to_be_bytes());
+        rubylight_wire::fec_status::Status {
+            frame: self.frame_index,
+            highest_received: self.highest_received_sequence,
+            next_contiguous: self.next_contiguous_sequence,
+            missing_before_highest: self.missing_before_highest_received,
+            data: self.total_data_packets,
+            parity: self.total_parity_packets,
+            received_data: self.received_data_packets,
+            received_parity: self.received_parity_packets,
+            percentage: self.fec_percentage,
+            block: self.multi_fec_block_index,
+            blocks: self.multi_fec_block_count,
         }
-        out[18] = self.fec_percentage;
-        out[19] = self.multi_fec_block_index;
-        out[20] = self.multi_fec_block_count;
-        out
+        .encode()
     }
 }
 
@@ -102,10 +98,13 @@ pub enum ClientMessage {
     RateChange(RateChangeRequest),
     /// Asks the host to send its cursor image (0x5541) and leave it out of the video, or to
     /// stop. When `want_position` is set (on a host announcing `0x5542`), sends a v2 request so
-    /// the host also streams normalized cursor positions (`0x5542`).
+    /// the host also streams normalized cursor positions (`0x5542`); with `want_state` as well,
+    /// on a host with `CursorShapeVersion` 3, `0x5542` carries the cursor's whole state
+    /// ([`ControlEvent::CursorState`](super::events::ControlEvent)) for automatic mouse mode.
     CursorShapeRequest {
         enabled: bool,
         want_position: bool,
+        want_state: bool,
     },
     /// Asks the host to say when one of its text fields takes or loses focus (0x553B), or
     /// to stop.
@@ -214,11 +213,13 @@ impl ClientMessage {
             Self::CursorShapeRequest {
                 enabled,
                 want_position,
+                want_state,
             } => {
                 let bytes = rubylight_protocol::cursor_shape::CursorShapeRequest {
                     enabled: *enabled,
                     max_edge: CURSOR_SHAPE_REQUEST_MAX_EDGE,
                     want_position: *want_position,
+                    want_state: *want_state,
                 }
                 .encode_bytes();
                 out.extend_from_slice(&bytes);
@@ -231,8 +232,10 @@ impl ClientMessage {
                 }
             }
             Self::ControllerAudioStatus { controller, flags } => {
-                let id = controller.to_le_bytes();
-                out.extend_from_slice(&[1, 1, id[0], id[1], *flags, 0, 0, 0]);
+                out.extend_from_slice(&rubylight_wire::controller_audio::encode_status(
+                    *controller,
+                    *flags,
+                ));
             }
             // `is_valid` refused what does not encode.
             Self::Usb(message) => {
@@ -324,6 +327,7 @@ impl ClientMessage {
             Self::CursorShapeRequest {
                 enabled: true,
                 want_position: true,
+                ..
             } => Some(ptype::CURSOR_POSITION),
             Self::CursorShapeRequest { .. } => Some(ptype::CURSOR_SHAPE_REQUEST),
             // A host before 7.0 announced 0x5543 to 0x5546 but not the meta, and took a request
@@ -428,6 +432,7 @@ mod tests {
             ClientMessage::CursorShapeRequest {
                 enabled: true,
                 want_position: false,
+                want_state: false,
             }
             .payload(),
             [1, 1, 96, 0]
@@ -436,14 +441,25 @@ mod tests {
             ClientMessage::CursorShapeRequest {
                 enabled: true,
                 want_position: true,
+                want_state: false,
             }
             .payload(),
             [2, 1, 96, 0, 1]
         );
         assert_eq!(
             ClientMessage::CursorShapeRequest {
+                enabled: true,
+                want_position: true,
+                want_state: true,
+            }
+            .payload(),
+            [2, 1, 96, 0, 3]
+        );
+        assert_eq!(
+            ClientMessage::CursorShapeRequest {
                 enabled: false,
                 want_position: false,
+                want_state: false,
             }
             .payload(),
             [1, 0, 96, 0]

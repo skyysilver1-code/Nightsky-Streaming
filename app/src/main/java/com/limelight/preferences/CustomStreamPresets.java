@@ -35,8 +35,6 @@ public final class CustomStreamPresets {
     private static final String SETTINGS_KEYS = "settingsKeys";
     private static final String GPU_DRIVERS = "gpu-drivers";
     private static final Set<String> USB_SETTINGS = Set.of(UsbForwarding.AUTO_KEY);
-    private static final String HEVC_MODE = PreferenceConfiguration.HEVC_LOW_LATENCY_MODE_PREF_STRING;
-    private static final String HEVC_DISABLED = PreferenceConfiguration.DISABLE_HEVC_LOW_LATENCY_PREF_STRING;
     private static final String ANDROID = "http://schemas.android.com/apk/res/android";
     /**
      * Bottom-screen layout and appearance stay global: a preset neither saves nor restores them. Keys starting with
@@ -132,7 +130,6 @@ public final class CustomStreamPresets {
             SharedPreferences globals = PreferenceManager.getDefaultSharedPreferences(context);
             SharedPreferences profiles = prefs(context, StreamProfiles.PREFERENCES);
             Map<String, String> defaults = xmlDefaults(context);
-            defaults.put(HEVC_DISABLED, "false");
             JSONObject values = restoredSettings(saved);
             Set<String> captured = capturedSettingKeys(presetSettingKeys(context, defaults.keySet()), saved);
             boolean modified = differs(globals, captured, values, defaults)
@@ -160,10 +157,6 @@ public final class CustomStreamPresets {
         if (values.has(upscalingKey)) {
             values.put(upscalingKey, PreferenceConfiguration.supportedUpscaling(values.getString(upscalingKey)));
         }
-        // Old preset snapshots included the list value without the legacy flag that controls Off.
-        if (!values.has(HEVC_DISABLED) && "off".equals(values.optString(HEVC_MODE))) {
-            values.put(HEVC_DISABLED, true);
-        }
         if (values.has(AppTheme.RETIRED_OLED_BLACK) || values.has(AppTheme.RETIRED_ALWAYS_DARK)) {
             values.put(AppTheme.THEME, values.optBoolean(AppTheme.RETIRED_OLED_BLACK) ? AppTheme.THEME_OLED_BLACK :
                     values.optBoolean(AppTheme.RETIRED_ALWAYS_DARK) ? AppTheme.THEME_DARK : AppTheme.THEME_SYSTEM);
@@ -183,7 +176,6 @@ public final class CustomStreamPresets {
         Set<String> savedKeys = new HashSet<>();
         JSONArray captured = preset.getJSONArray(SETTINGS_KEYS);
         for (int i = 0; i < captured.length(); i++) savedKeys.add(captured.getString(i));
-        if (savedKeys.contains(HEVC_MODE)) savedKeys.add(HEVC_DISABLED);
         if (savedKeys.contains(AppTheme.RETIRED_ALWAYS_DARK) || savedKeys.contains(AppTheme.RETIRED_OLED_BLACK)) savedKeys.add(AppTheme.THEME);
         for (FoldedChoice choice : FoldedChoice.ALL) {
             if (savedKeys.contains(choice.switchKey)) savedKeys.add(choice.listKey);
@@ -278,9 +270,8 @@ public final class CustomStreamPresets {
         Set<String> keys = new HashSet<>(Arrays.asList(
                 "checkbox_native_touch", "checkbox_stretch_video", "checkbox_touchscreen_trackpad",
                 "checkbox_enable_perf_overlay", "checkbox_small_icon_mode", "low_latency_decoding",
-                HEVC_DISABLED, AppTheme.THEME, PreferenceConfiguration.FRAME_PACING_PREF_STRING, SettingRules.DROP_LATE_FRAMES,
-                PreferenceConfiguration.HOST_FRAME_TIMES_PREF_STRING, PreferenceConfiguration.VRR_PREF_STRING,
-                PreferenceConfiguration.REAL_VRR_PREF_STRING, PreferenceConfiguration.RESOLUTION_FOLLOWS_SCREEN_PREF_STRING, PreferenceConfiguration.UNLOCK_FPS_STRING, PreferenceConfiguration.BITRATE_PREF_STRING,
+                AppTheme.THEME, PreferenceConfiguration.FRAME_PACING_PREF_STRING,
+                PreferenceConfiguration.VRR_PREF_STRING, PreferenceConfiguration.RESOLUTION_FOLLOWS_SCREEN_PREF_STRING, PreferenceConfiguration.UNLOCK_FPS_STRING, PreferenceConfiguration.BITRATE_PREF_STRING,
                 PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING, PreferenceConfiguration.BITRATE_PREF_OLD_STRING,
                 PreferenceConfiguration.OVERLAY_MODE_PREF_STRING, PreferenceConfiguration.OVERLAY_POSITION_PREF_STRING,
                 PreferenceConfiguration.OVERLAY_COMPACT_DEFAULT_PREF_STRING,
@@ -291,7 +282,7 @@ public final class CustomStreamPresets {
                 com.limelight.binding.input.touch.TouchMode.PREF, com.limelight.ui.PicturePosition.PREF,
                 com.limelight.ui.VideoScaling.PREF, SettingsCatalogGen.ABSOLUTE_MOUSE_MODE_PREF_STRING,
                 SettingsCatalogGen.CAPTURE_SYSTEM_KEYS_PREF_STRING, SettingsCatalogGen.CLIENT_ROAMING_PREF_STRING,
-                SettingsCatalogGen.YUV444_PREF_STRING, SettingsCatalogGen.PACKED_444_PREF_STRING));
+                SettingsCatalogGen.YUV444_PREF_STRING));
         for (com.limelight.binding.video.UpscalingPolicy.Mode mode : com.limelight.binding.video.UpscalingPolicy.Mode.values()) {
             if (mode.isSharpening()) keys.add(SharpeningStrengthPreference.key(mode));
         }

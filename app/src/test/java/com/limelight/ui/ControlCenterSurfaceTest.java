@@ -77,6 +77,7 @@ public class ControlCenterSurfaceTest {
         MenuBlurWindow.enabledForTest = true;
         // These tests cover the blur window itself, which Nightsky keeps but does not open.
         ControlCenterSurface.nightskyNoBlur = false;
+        GlassSpec.menuWindowBlurForTest = 40f;
     }
 
     @After
@@ -84,28 +85,57 @@ public class ControlCenterSurfaceTest {
         ControlCenterSurface.signalsForTest = null;
         MenuBlurWindow.enabledForTest = null;
         ControlCenterSurface.nightskyNoBlur = true;
+        GlassSpec.menuWindowBlurForTest = null;
         highContrast(false);
     }
 
-    /** Nightsky: where the system would allow a blur, the Control Center still opens on the baked panel with no window. */
     @Test
-    public void nightskyOpensTheBakedPanelWithoutABlurWindow() {
-        ControlCenterSurface.nightskyNoBlur = true;
+    public void zeroBlurTokenNeverOpensABlurWindowOrRegistersListeners() {
+        GlassSpec.menuWindowBlurForTest = null;
         try (var controller = Robolectric.buildActivity(StreamGlassTest.Stream.class).setup().visible()) {
             Activity activity = controller.get();
-            GlassTier.force(activity, GlassTier.LENS);
+            GlassTier.force(activity, GlassTier.LIVE);
             try {
-                settle();
+                assertEquals("Obsidian Ruby 7.0 ships zero menu window blur", 0, GlassSpec.menuWindowBlurPx(activity));
                 int windows = windows();
                 StreamMenu menu = build(activity);
                 menu.show();
                 settle();
-                assertEquals(ControlCenterModel.BAKED, menu.sheet().surface().kind());
-                assertNull(menu.sheet().surface().blurWindow());
-                assertFalse(menu.sheet().surface().listening());
+                ControlCenterSurface surface = menu.sheet().surface();
+                assertNull("radius 0 never opens a second dialog window", surface.blurWindow());
+                assertEquals(ControlCenterModel.BAKED, surface.kind());
+                assertFalse("no blur means no system listeners", surface.listening());
+                assertEquals(0, next.listens);
+                assertEquals("only the Control Center window itself", windows + 1, windows());
                 menu.sheet().dismiss();
                 settle();
-                assertEquals(windows, windows());
+            } finally {
+                GlassTier.force(activity, null);
+            }
+        }
+    }
+
+    @Test
+    public void nightskyOpensTheBakedPanelWithoutABlurWindow() {
+        // Nightsky: where the system would allow a blur, the Control Center still opens on the baked panel with no window.
+        GlassSpec.menuWindowBlurForTest = 40f;
+        ControlCenterSurface.nightskyNoBlur = true;
+        try (var controller = Robolectric.buildActivity(StreamGlassTest.Stream.class).setup().visible()) {
+            Activity activity = controller.get();
+            GlassTier.force(activity, GlassTier.LIVE);
+            try {
+                int windows = windows();
+                StreamMenu menu = build(activity);
+                menu.show();
+                settle();
+                ControlCenterSurface surface = menu.sheet().surface();
+                assertNull("radius 0 never opens a second dialog window", surface.blurWindow());
+                assertEquals(ControlCenterModel.BAKED, surface.kind());
+                assertFalse("no blur means no system listeners", surface.listening());
+                assertEquals(0, next.listens);
+                assertEquals("only the Control Center window itself", windows + 1, windows());
+                menu.sheet().dismiss();
+                settle();
             } finally {
                 GlassTier.force(activity, null);
             }
@@ -147,7 +177,7 @@ public class ControlCenterSurfaceTest {
     public void closedItHoldsNoWindowNoListenerAndNoViewAndOpenOneBlurWindowAtItsOwnBounds() {
         try (var controller = Robolectric.buildActivity(StreamGlassTest.Stream.class).setup().visible()) {
             Activity activity = controller.get();
-            GlassTier.force(activity, GlassTier.LENS);
+            GlassTier.force(activity, GlassTier.LIVE);
             try {
                 settle();
                 int windows = windows();
@@ -231,7 +261,7 @@ public class ControlCenterSurfaceTest {
         for (String event : new String[] {"blur", "saver", "heat"}) {
             try (var controller = Robolectric.buildActivity(StreamGlassTest.Stream.class).setup().visible()) {
                 Activity activity = controller.get();
-                GlassTier.force(activity, GlassTier.LENS);
+                GlassTier.force(activity, GlassTier.LIVE);
                 try {
                     next = new Registry();
                     int windows = windows();
@@ -297,7 +327,7 @@ public class ControlCenterSurfaceTest {
         for (String why : cases) {
             try (var controller = Robolectric.buildActivity(StreamGlassTest.Stream.class).setup().visible()) {
                 Activity activity = controller.get();
-                GlassTier.force(activity, why.equals("tier") ? GlassTier.BAKED : GlassTier.LENS);
+                GlassTier.force(activity, why.equals("tier") ? GlassTier.BAKED : GlassTier.LIVE);
                 highContrast(why.equals("contrast"));
                 try {
                     next = new Registry();
@@ -342,7 +372,7 @@ public class ControlCenterSurfaceTest {
     public void aStreamThatIsGoingLeavesNoBlurBehind() {
         try (var controller = Robolectric.buildActivity(StreamGlassTest.Stream.class).setup().visible()) {
             Activity activity = controller.get();
-            GlassTier.force(activity, GlassTier.LENS);
+            GlassTier.force(activity, GlassTier.LIVE);
             try {
                 int windows = windows();
                 StreamMenu menu = build(activity);

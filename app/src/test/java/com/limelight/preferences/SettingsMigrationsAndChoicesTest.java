@@ -181,6 +181,95 @@ public class SettingsMigrationsAndChoicesTest {
     }
 
     @Test
+    public void mouseModeKeepsTheOlderSwitchAndAddsAutomaticAsTheDefault() {
+        Application app = RuntimeEnvironment.getApplication();
+        PreferenceConfiguration config = PreferenceConfiguration.readPreferences(app);
+        assertEquals(MouseModeChoice.AUTOMATIC, config.mouseMode);
+        assertFalse(config.absoluteMouseMode);
+
+        // A Desktop pointer picked in an older version stays one; its Captured (the switch off) becomes Automatic.
+        prefs().edit().putBoolean("checkbox_absolute_mouse_mode", true).commit();
+        config = PreferenceConfiguration.readPreferences(app);
+        assertEquals(MouseModeChoice.DESKTOP, config.mouseMode);
+        assertTrue(config.absoluteMouseMode);
+
+        for (int mode : new int[] {MouseModeChoice.CAPTURED, MouseModeChoice.DESKTOP, MouseModeChoice.AUTOMATIC}) {
+            SharedPreferences.Editor editor = prefs().edit();
+            MouseModeChoice.save(editor, mode);
+            editor.commit();
+            config = PreferenceConfiguration.readPreferences(app);
+            assertEquals(mode, config.mouseMode);
+            assertEquals(mode, MouseModeChoice.read(app, prefs()));
+            // An older version reads the switch: on only for Desktop pointer.
+            assertEquals(mode == MouseModeChoice.DESKTOP, prefs().getBoolean("checkbox_absolute_mouse_mode", false));
+            assertEquals(mode == MouseModeChoice.DESKTOP, config.absoluteMouseMode);
+        }
+        assertEquals("automatic", prefs().getString(MouseModeChoice.PREF, null));
+
+        // An older version turned the switch on after this one saved Automatic: its Desktop pointer wins.
+        prefs().edit().putBoolean("checkbox_absolute_mouse_mode", true).commit();
+        assertEquals(MouseModeChoice.DESKTOP, PreferenceConfiguration.readPreferences(app).mouseMode);
+        // ... and off after Desktop pointer: Automatic, the default for a switch that is off.
+        prefs().edit().putString(MouseModeChoice.PREF, "desktop").putBoolean("checkbox_absolute_mouse_mode", false).commit();
+        assertEquals(MouseModeChoice.AUTOMATIC, PreferenceConfiguration.readPreferences(app).mouseMode);
+    }
+
+    /** Below Android 8 the Mouse mode row is hidden: the player can't pick a mode, so it stays Captured. */
+    @Test
+    @Config(sdk = 25)
+    public void aDeviceWithoutPointerCaptureHidesTheRowAndStaysCaptured() {
+        Application app = RuntimeEnvironment.getApplication();
+        assertFalse(MouseModeChoice.offered(app));
+        // What PreferenceReader asks (the stream configuration's own read is covered on the SHIELD below).
+        assertEquals(MouseModeChoice.CAPTURED, MouseModeChoice.read(app, prefs()));
+        assertEquals(MouseModeChoice.CAPTURED, MouseModeChoice.resolve(app, null, false));
+        prefs().edit().putString(MouseModeChoice.PREF, "automatic").putBoolean("checkbox_absolute_mouse_mode", false).commit();
+        assertEquals(MouseModeChoice.CAPTURED, MouseModeChoice.read(app, prefs()));
+        assertEquals(MouseModeChoice.CAPTURED, MouseModeChoice.resolve(app, "automatic", false));
+    }
+
+    /** On the SHIELD's raw pointer path the row is hidden too; a normal device offers the choice and defaults to Automatic. */
+    @Test
+    public void theShieldHidesTheRowAndStaysCapturedWhereANormalDeviceIsAutomatic() {
+        Application app = RuntimeEnvironment.getApplication();
+        assertTrue(MouseModeChoice.offered(app));
+        assertEquals(MouseModeChoice.AUTOMATIC, PreferenceConfiguration.readPreferences(app).mouseMode);
+
+        org.robolectric.Shadows.shadowOf(app.getPackageManager()).setSystemFeature(MouseModeChoice.SHIELD_FEATURE, true);
+        try {
+            assertFalse(MouseModeChoice.offered(app));
+            assertEquals(MouseModeChoice.CAPTURED, PreferenceConfiguration.readPreferences(app).mouseMode);
+            prefs().edit().putString(MouseModeChoice.PREF, "automatic").commit();
+            PreferenceConfiguration config = PreferenceConfiguration.readPreferences(app);
+            assertEquals(MouseModeChoice.CAPTURED, config.mouseMode);
+            assertFalse(config.absoluteMouseMode);
+            assertEquals(MouseModeChoice.CAPTURED, MouseModeChoice.read(app, prefs()));
+        } finally {
+            org.robolectric.Shadows.shadowOf(app.getPackageManager()).setSystemFeature(MouseModeChoice.SHIELD_FEATURE, false);
+        }
+    }
+
+    @Test
+    public void mouseModeResolvesTheStoredValueOnlyWhileItAgreesWithTheSwitch() {
+        assertEquals(MouseModeChoice.AUTOMATIC, MouseModeChoice.resolve(null, false));
+        assertEquals(MouseModeChoice.DESKTOP, MouseModeChoice.resolve(null, true));
+        assertEquals(MouseModeChoice.AUTOMATIC, MouseModeChoice.resolve("bogus", false));
+        assertEquals(MouseModeChoice.CAPTURED, MouseModeChoice.resolve("captured", false));
+        assertEquals(MouseModeChoice.AUTOMATIC, MouseModeChoice.resolve("automatic", false));
+        assertEquals(MouseModeChoice.DESKTOP, MouseModeChoice.resolve("desktop", true));
+        assertEquals(MouseModeChoice.DESKTOP, MouseModeChoice.resolve("captured", true));
+        assertEquals(MouseModeChoice.DESKTOP, MouseModeChoice.resolve("automatic", true));
+        assertEquals(MouseModeChoice.AUTOMATIC, MouseModeChoice.resolve("desktop", false));
+        // The picker's names, in the order of the stored values.
+        String[] names = RuntimeEnvironment.getApplication().getResources().getStringArray(R.array.mouse_mode_names);
+        assertArrayEquals(new String[] {"Captured", "Desktop pointer", "Automatic"}, names);
+        assertEquals("captured", MouseModeChoice.value(MouseModeChoice.CAPTURED));
+        assertEquals("desktop", MouseModeChoice.value(MouseModeChoice.DESKTOP));
+        assertEquals("automatic", MouseModeChoice.value(MouseModeChoice.AUTOMATIC));
+        assertEquals(StreamSettings.MOUSE_MODE_KEY, MouseModeChoice.LEGACY_PREF);
+    }
+
+    @Test
     public void videoScalingKeepsTheOlderStretchSwitchAndAddsTheNewerModes() {
         Application app = RuntimeEnvironment.getApplication();
         PreferenceConfiguration config = PreferenceConfiguration.readPreferences(app);
@@ -214,7 +303,7 @@ public class SettingsMigrationsAndChoicesTest {
     }
 
     @Test
-    public void sharperColoredTextReadsEitherOldSwitchAsAutomatic() {
+    public void sharperColoredTextMigratesPacked444AndUsesSingleSwitch() {
         Application app = RuntimeEnvironment.getApplication();
         Boolean[][] cases = {
                 {null, null, false}, {false, null, false}, {null, false, false}, {false, false, false},
@@ -228,23 +317,23 @@ public class SettingsMigrationsAndChoicesTest {
             PreferenceConfiguration config = PreferenceConfiguration.readPreferences(app);
             String name = c[0] + "/" + c[1];
             assertEquals(name, c[2], config.enableYuv444);
-            assertEquals(name, c[2], config.experimentalPacked444);
+            assertEquals(name, c[2], config.packed444);
             assertEquals(name, c[2], PreferenceConfiguration.sharpColor(prefs()));
-            assertEquals(name, c[0], prefs().contains("checkbox_yuv444") ? prefs().getBoolean("checkbox_yuv444", false) : null);
+            assertFalse(name + ": retired key removed", prefs().contains("experimental_packed_444"));
         }
         SharedPreferences.Editor editor = prefs().edit().clear();
         PreferenceConfiguration.saveSharpColor(editor, true);
         editor.commit();
-        assertTrue(prefs().getBoolean("checkbox_yuv444", false) && prefs().getBoolean("experimental_packed_444", false));
+        assertTrue(prefs().getBoolean("checkbox_yuv444", false));
         editor = prefs().edit();
         PreferenceConfiguration.saveSharpColor(editor, false);
         editor.commit();
-        assertFalse(prefs().getBoolean("checkbox_yuv444", true) || prefs().getBoolean("experimental_packed_444", true));
+        assertFalse(prefs().getBoolean("checkbox_yuv444", true));
         PreferenceConfiguration layered = PreferenceConfiguration.readPreferences(app);
         HostStreamProfile.deserialize("v2;yuv444=true").applyTo(layered);
-        assertTrue(layered.enableYuv444 && layered.experimentalPacked444);
+        assertTrue(layered.enableYuv444 && layered.packed444);
         HostStreamProfile.deserialize("v2;yuv444=false").applyTo(layered);
-        assertFalse(layered.enableYuv444 || layered.experimentalPacked444);
+        assertFalse(layered.enableYuv444 || layered.packed444);
     }
 
     @Test
@@ -273,69 +362,6 @@ public class SettingsMigrationsAndChoicesTest {
         ControllersChoice.save(editor, ControllersChoice.ONE_PLAYER);
         editor.commit();
         assertEquals(ControllersChoice.ONE_PLAYER, ControllersChoice.read(prefs()));
-    }
-
-    @Test
-    public void variableRefreshRateIsOneChoiceOverTheTwoSwitches() {
-        Application app = RuntimeEnvironment.getApplication();
-        Object[][] cases = {
-                {null, null, VrrChoice.OFF}, {false, true, VrrChoice.OFF}, {false, false, VrrChoice.OFF},
-                {true, true, VrrChoice.ON}, {true, false, VrrChoice.FASTEST}, {true, null, VrrChoice.ON}};
-        for (Object[] c : cases) {
-            SharedPreferences.Editor editor = prefs().edit().clear();
-            if (c[0] != null) editor.putBoolean("checkbox_vrr", (Boolean) c[0]);
-            if (c[1] != null) editor.putBoolean("checkbox_real_vrr", (Boolean) c[1]);
-            editor.commit();
-            String label = c[0] + "/" + c[1];
-            assertEquals(label, c[2], VrrChoice.read(prefs()));
-            assertEquals(label, c[2], VrrChoice.shown(prefs(), true));
-            assertEquals("where VRR isn't offered every store reads as Off", VrrChoice.OFF, VrrChoice.shown(prefs(), false));
-            assertEquals(label + " stays as stored", c[0], prefs().contains("checkbox_vrr") ? prefs().getBoolean("checkbox_vrr", false) : null);
-            assertEquals(label + " stays as stored", c[1], prefs().contains("checkbox_real_vrr") ? prefs().getBoolean("checkbox_real_vrr", true) : null);
-        }
-
-        prefs().edit().clear().commit();
-        SharedPreferences.Editor editor = prefs().edit();
-        VrrChoice.save(editor, VrrChoice.FASTEST);
-        editor.commit();
-        assertTrue(prefs().getBoolean("checkbox_vrr", false));
-        assertFalse(prefs().getBoolean("checkbox_real_vrr", true));
-        PreferenceConfiguration config = PreferenceConfiguration.readPreferences(app);
-        assertTrue(config.vrr && !config.realVrr && !config.hostFrameTimes);
-
-        editor = prefs().edit();
-        VrrChoice.save(editor, VrrChoice.ON);
-        editor.commit();
-        assertTrue(prefs().getBoolean("checkbox_vrr", false));
-        assertTrue(prefs().getBoolean("checkbox_real_vrr", false));
-        config = PreferenceConfiguration.readPreferences(app);
-        assertTrue(config.vrr && config.realVrr && config.hostFrameTimes);
-
-        for (int before : new int[] {VrrChoice.ON, VrrChoice.FASTEST}) {
-            editor = prefs().edit();
-            VrrChoice.save(editor, before);
-            editor.commit();
-            editor = prefs().edit();
-            VrrChoice.save(editor, VrrChoice.OFF);
-            editor.commit();
-            assertFalse(prefs().getBoolean("checkbox_vrr", true));
-            assertEquals(before == VrrChoice.ON, prefs().getBoolean("checkbox_real_vrr", before != VrrChoice.ON));
-            assertEquals(VrrChoice.OFF, VrrChoice.read(prefs()));
-            assertFalse(PreferenceConfiguration.readPreferences(app).vrr);
-        }
-        PreferenceConfiguration layered = PreferenceConfiguration.readPreferences(app);
-        layered.realVrr = true;
-        HostStreamProfile.deserialize("v2;vrr=true;real_vrr=false").applyTo(layered);
-        layered.resolveHostFrameTimes();
-        assertTrue(layered.vrr && !layered.realVrr && !layered.hostFrameTimes);
-        PreferenceConfiguration older = PreferenceConfiguration.readPreferences(app);
-        older.realVrr = false;
-        HostStreamProfile.deserialize("v2;vrr=true").applyTo(older);
-        assertTrue(older.vrr && !older.realVrr);
-
-        assertEquals(Arrays.asList(VrrChoice.VALUES),
-                Arrays.asList(app.getResources().getStringArray(R.array.vrr_choice_values)));
-        assertEquals(VrrChoice.VALUES.length, app.getResources().getStringArray(R.array.vrr_choice_names).length);
     }
 
     @Test
@@ -373,7 +399,7 @@ public class SettingsMigrationsAndChoicesTest {
 
     @Test
     public void resetAllPutsThePickerChoicesBack() {
-        prefs().edit().putBoolean("checkbox_yuv444", true).putBoolean("experimental_packed_444", true)
+        prefs().edit().putBoolean("checkbox_yuv444", true)
                 .putBoolean("checkbox_send_controllers", false).putBoolean("checkbox_multi_controller", false)
                 .putBoolean("checkbox_console_home", false).putString("list_open_on_start", "last").commit();
         StreamSettings.resetAllSettings(RuntimeEnvironment.getApplication());
@@ -392,7 +418,6 @@ public class SettingsMigrationsAndChoicesTest {
         for (int i = 0; i < 3; i++) {
             ControllersChoice.save(editor, i);
             LowerRefreshChoice.save(editor, i);
-            VrrChoice.save(editor, i);
         }
         for (int i = 0; i < 4; i++) ThemeChoice.save(editor, i);
         for (int i = 0; i <= OverlayChoice.MODES.length; i++) OverlayChoice.save(editor, i);
@@ -402,54 +427,28 @@ public class SettingsMigrationsAndChoicesTest {
             for (int i = 0; i < 3; i++) pair.save(editor, i);
         }
         for (String choice : FramePacingChoice.VALUES) FramePacingChoice.save(editor, choice);
+        for (int i = 0; i < 3; i++) MouseModeChoice.save(editor, i);
         editor.commit();
         Set<String> pickerOnly = new HashSet<>(prefs().getAll().keySet());
         pickerOnly.removeAll(keysInXml().keySet());
-        assertTrue(pickerOnly.contains(PreferenceConfiguration.HOST_FRAME_TIMES_PREF_STRING));
-        assertEquals(FramePacingChoice.HOST_TIMES, FramePacingChoice.read(prefs()));
+        assertTrue(pickerOnly.contains(PreferenceConfiguration.CONTENT_RATE_FRAME_RATE_PREF_STRING));
+        assertTrue(pickerOnly.contains(MouseModeChoice.PREF));
 
         StreamSettings.resetAllSettings(RuntimeEnvironment.getApplication());
 
         for (String key : pickerOnly) {
             assertEquals("Reset all settings keeps " + key, untouched.get(key), prefs().getAll().get(key));
         }
-        assertEquals(FramePacingChoice.of(PreferenceConfiguration.DEFAULT_FRAME_PACING, true, false),
-                FramePacingChoice.read(prefs()));
+        assertEquals(PreferenceConfiguration.DEFAULT_FRAME_PACING, FramePacingChoice.read(prefs()));
     }
 
     @Test
-    public void lowLatencyDecodingMovesItsTwoSwitchesWithoutChangingPhoneHints() {
-        SharedPreferences prefs = prefs();
-        PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication());
-        assertEquals(2, PreferenceConfiguration.lowLatencyDecodingCount(prefs));
-        PreferenceConfiguration.setLowLatencyDecoding(prefs, false);
-        PreferenceConfiguration config = PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication());
-        assertFalse(config.codecLowLatency);
-        assertFalse(config.vendorLowLatency);
-        assertTrue("Phone performance hints stay independent of Low-latency decoding", config.phonePerformanceHints);
-        assertTrue(config.dropLateFrames && config.unbatchedInput && config.networkPriority && config.codecPerformance);
-        prefs.edit().putBoolean("checkbox_phone_performance_hints", false).commit();
-        PreferenceConfiguration.setLowLatencyDecoding(prefs, true);
-        assertEquals(2, PreferenceConfiguration.lowLatencyDecodingCount(prefs));
-        assertFalse("Enabling Low-latency decoding does not re-enable Phone performance hints",
-                PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).phonePerformanceHints);
-        for (String key : PreferenceConfiguration.LOW_LATENCY_DECODING_KEYS) {
-            assertTrue(Arrays.asList(StreamPreset.LATENCY_SWITCHES).contains(key));
-        }
-    }
-
-    @Test
-    public void resetAllClearsDisableHevcLowLatencyAndSimpleProfileVrrState() {
+    public void resetAllClearsSimpleProfileVrrState() {
         prefs().edit()
-                .putBoolean(PreferenceConfiguration.DISABLE_HEVC_LOW_LATENCY_PREF_STRING, true)
                 .putBoolean(SimpleProfile.VRR_OPT_IN, true)
                 .putBoolean(SimpleProfile.VRR_LAST, true)
                 .commit();
         StreamSettings.resetAllSettings(RuntimeEnvironment.getApplication());
-        assertFalse("HEVC low-latency disable flag resets to false",
-                prefs().getBoolean(PreferenceConfiguration.DISABLE_HEVC_LOW_LATENCY_PREF_STRING, true));
-        assertEquals(PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO,
-                PreferenceConfiguration.readHevcLowLatencyMode(prefs()));
         assertFalse(prefs().contains(SimpleProfile.VRR_OPT_IN));
         assertFalse(prefs().contains(SimpleProfile.VRR_LAST));
     }

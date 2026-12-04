@@ -53,7 +53,7 @@ final class MediaCodecOverlayReport {
                 " HDR " + onOff(Boolean.TRUE.equals(r.currentHdrMode)) +
                 (r.getPreferredColorRange() == MoonBridge.COLOR_RANGE_FULL ? " full range" : "") +
                 " | engine " + StreamEngine.label() +
-                " | low latency " + onOff(lowLatency) + ", vendor " + onOff(r.prefs.vendorLowLatency) +
+                " | low latency " + onOff(lowLatency) + ", vendor " + onOff(r.session.hungKeysOfConfigured() == null) +
                 ", hints " + onOff(r.prefs.phonePerformanceHints) + ", RFI " + onOff(rfi) +
                 ", keyframe net " + onOff(safetyNet != null) +
                 " | frames in " + r.numFramesIn + " out " + r.numFramesOut + " rendered " + total.totalFramesRendered +
@@ -109,9 +109,8 @@ final class MediaCodecOverlayReport {
                 (r.heldAnchorRefreshes > 1 ? ", each frame held " + r.heldAnchorRefreshes + " refreshes" : "") +
                 ", PC frame times " + onOff(r.hostFrameTimes) +
                 ", " + timedToScreen(r) +
-                ", ARR screen " + onOff(r.outputHasArrSupport) + ", fixed timing " + onOff(r.prefs.arrFixedTiming) +
-                ", VRR " + onOff(r.prefs.vrr) + ", newest only " + onOff(r.prefs.dropLateFrames) +
-                ", queue take-back " + onOff(r.prefs.displayQueueRecovery) +
+                ", ARR screen " + onOff(r.outputHasArrSupport) +
+                ", VRR " + onOff(r.prefs.vrr) +
                 ", vsync " + (refreshNs > 0 ? String.format(Locale.ROOT, "%.2f ms", refreshNs / 1e6) : "unknown");
     }
 
@@ -142,6 +141,48 @@ final class MediaCodecOverlayReport {
         return "Discarded before display: " + drops;
     }
 
+    static String formatAudioDiagnosticsLine(int codec, int bitrateKbps, int channels, int sampleRateHz, int bitDepth) {
+        if (codec == 0 && channels <= 0) return null;
+        StringBuilder sb = new StringBuilder("Audio: ");
+        boolean any = false;
+        String codecName = codec == MoonBridge.AUDIO_CODEC_OPUS ? "Opus"
+                : codec == MoonBridge.AUDIO_CODEC_PCM ? "PCM"
+                : codec == MoonBridge.AUDIO_CODEC_AC3 ? "AC-3"
+                : codec == MoonBridge.AUDIO_CODEC_EAC3 ? "E-AC-3"
+                : null;
+        if (codecName != null) {
+            sb.append(codecName);
+            any = true;
+        }
+        if (bitrateKbps > 0) {
+            if (any) sb.append(" · ");
+            sb.append(bitrateKbps).append(" kbps");
+            any = true;
+        }
+        if (channels > 0) {
+            if (any) sb.append(" · ");
+            sb.append(channels == 2 ? "stereo"
+                    : channels == 6 ? "5.1"
+                    : channels == 8 ? "7.1"
+                    : channels + " ch");
+            any = true;
+        }
+        if (sampleRateHz > 0) {
+            if (any) sb.append(" · ");
+            if (sampleRateHz % 1000 == 0) {
+                sb.append(sampleRateHz / 1000).append(" kHz");
+            } else {
+                sb.append(String.format(Locale.US, "%.1f kHz", sampleRateHz / 1000.0));
+            }
+            any = true;
+        }
+        if (bitDepth > 0) {
+            if (any) sb.append(" · ");
+            sb.append(bitDepth).append("-bit");
+        }
+        return sb.toString();
+    }
+
     static void updatePerformanceOverlay(MediaCodecDecoderRenderer r) {
         MediaCodecTelemetry t = r.telemetry;
         VideoStatsFps fps = t.overlayFps;
@@ -158,8 +199,10 @@ final class MediaCodecOverlayReport {
         String codec = (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0 ? "PyroWave" :
                 (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_AV1) != 0 ? "AV1" :
                 (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_H265) != 0 ? "HEVC" : "H.264";
+        boolean hdr10PlusActive = r.vulkanHelper.vulkanPassesHdr10Plus() ||
+                MediaCodecHdrControl.directPassesHdr10Plus(r);
         String color = Boolean.TRUE.equals(r.currentHdrMode) ?
-                HdrFormatPolicy.overlayWord(r.announcedHdrFormat, r.dolbyVisionActive, r.vulkanHelper.vulkanPassesHdr10Plus()) :
+                HdrFormatPolicy.overlayWord(r.announcedHdrFormat, r.dolbyVisionActive, hdr10PlusActive) :
                 Sdr10Policy.overlayColor((r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0, r.codecSelector.sdr10, r.currentHdrMode);
         String stream = r.reconfigure.streamWidth + "×" + r.reconfigure.streamHeight + " · " + codec + " · " + color
                 + " · " + StreamEngine.label();
@@ -242,9 +285,14 @@ final class MediaCodecOverlayReport {
                 formatPacingDropsLine(r.frameLatencyStats.describeDrops(0), r.refreshSlots.shared()) : null;
         if (dropsLine != null) decode.append('\n').append(dropsLine);
         decode.append('\n').append(r.vulkanHelper.upscalingStats());
+        String audioLine = formatAudioDiagnosticsLine(
+                t.audioCodec, t.audioBitrateKbps, t.audioChannels, t.audioSampleRateHz, t.audioBitDepth);
+        if (audioLine != null) decode.append('\n').append(audioLine);
         decode.append('\n').append(t.thermalStats());
         decode.append('\n').append(t.latencyOverlay);
         double[][] timings = t.latencySummary;
+        float panelHz = PerformanceOverlay.panelHz(vsyncNs, r.outputDisplay == null ? -1 :
+                r.outputDisplay.getMode().getRefreshRate());
         r.perfListener.onPerfUpdate(video.toString(), network, decode.toString(),
                 PerformanceOverlay.withDecoderDrops(r.context,
                         PerformanceOverlay.statisticsText(r.context, stream, PerformanceOverlay.renderedFps(frameRates),
@@ -254,10 +302,10 @@ final class MediaCodecOverlayReport {
                                 PerformanceOverlay.average(timings, 2), !mediaCodec),
                         fps.decoderDrops),
                 PerformanceOverlay.compactText(r.context, PerformanceOverlay.renderedFps(frameRates),
-                        PerformanceOverlay.healthFps(frameRates), frameRates[0],
-                        PerformanceOverlay.panelHz(vsyncNs, r.outputDisplay == null ? -1 :
-                                r.outputDisplay.getMode().getRefreshRate()),
-                        networkMs,
+                        PerformanceOverlay.healthFps(frameRates), frameRates[0], panelHz, networkMs,
+                        fps.lossPercent, t.getDecodeTimeMs()),
+                PerformanceOverlay.microText(r.context, PerformanceOverlay.renderedFps(frameRates),
+                        PerformanceOverlay.healthFps(frameRates), frameRates[0], panelHz, networkMs,
                         fps.lossPercent, t.getDecodeTimeMs()));
     }
 

@@ -127,6 +127,8 @@ pub(crate) struct StreamOverlay {
     pub(crate) hints: session_page::Hints,
     pub(crate) menu_page: stream_menu::Page,
     pub(crate) menu_hotkey: Option<nightjar_policy::stream_menu::Hotkey>,
+    /// The held buttons while the menu is open, for its show/hide combo (`menu_combo::Gate`).
+    pub(crate) menu_gate: nightjar_policy::controller::menu_combo::Gate,
     pub(crate) menu_hotkeys: Vec<nightjar_policy::stream_menu::Hotkey>,
     /// The game's cover from the launcher's PC, while the launch curtain is down.
     pub(crate) curtain_art: Option<nightjar_desktop_ui::hosts::Art>,
@@ -160,6 +162,7 @@ impl StreamOverlay {
             self.session_page_requested = false;
             self.menu_page = stream_menu::Page::Grid;
             self.menu_hotkey = None;
+            self.menu_gate = Default::default();
             streaming.pending_command = None;
             self.controller_audio.on_fold_closed();
             // Closed: the next frame the Control Center draws is an opening, back where it was left.
@@ -339,10 +342,10 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
             let from_menu = s.shortcut_sheet == Some(stream::Sheet::FromMenu);
             let style = glyphs::Style::of_brands(pads.pads.iter().map(gamepad::Pad::brand));
             let offered = s.controller_mouse_offered(pads);
-            let (quit, back_opens) = (pads.quit_combo(), pads.back_opens_menu());
+            let (quit, menu, back_opens) = (pads.quit_combo(), pads.menu_combo(), pads.back_opens_menu());
             let mut back = false;
             control_center::show_page(&ctx, s, overlay, pads, shortcuts.data.len(), tr("Shortcuts & help"), &title, |ui| {
-                back = menu_style::sheet(ui, style, quit, back_opens, offered, from_menu);
+                back = menu_style::sheet(ui, style, quit, menu, back_opens, offered, from_menu);
             });
             if back {
                 s.close_shortcut_sheet(window, pads);
@@ -351,19 +354,24 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
                 }
             }
         } else if s.menu_visible && overlay.session_page.is_none() {
-            shortcuts_changed |= control_center::show(&ctx, window, s, overlay, pads, shortcuts, &title);
+            let renderer_name = sdl::renderer_name(renderer);
+            shortcuts_changed |= control_center::show(&ctx, window, &renderer_name, s, overlay, pads, shortcuts, &title);
         } else {
             s.settle_bitrate_slider(nightjar_desktop_ui::stream_overlay_widgets::take_pending_bitrate_slider(&ctx));
         }
         // The HUD: shapes on `SURFACE_HUD_*`, no blur and no shadow, under the Control Center.
         if visible {
-            let stats = if mode == config::OverlayMode::Compact {
+            let stats = if mode == config::OverlayMode::Micro {
+                let line = &s.overlay.micro;
+                ui::stream_hud::Stats::Micro { mark: line.health.glyph(), health: stream::overlay::health_rgb(line.health), text: &line.text, notice: s.overlay.notice.as_deref() }
+            } else if mode == config::OverlayMode::Compact {
                 let line = compact_device_line.as_ref().unwrap_or(&s.overlay.compact);
                 ui::stream_hud::Stats::Compact { mark: line.health.glyph(), health: stream::overlay::health_rgb(line.health), text: &line.text, notice: s.overlay.notice.as_deref() }
             } else {
                 ui::stream_hud::Stats::Lines { title: &title, lines: s.overlay.lines(mode) }
             };
-            ui::stream_hud::stats(&ctx, anchor, offset, stats);
+            let (panel, text) = (nightjar_policy::overlay::panel_alpha(s.overlay_opacity), nightjar_policy::overlay::text_alpha(s.overlay_opacity));
+            ui::stream_hud::stats_at(&ctx, anchor, offset, stats, panel, text);
         }
         if let Some(text) = &toast {
             ui::stream_hud::toast(&ctx, text);
@@ -409,6 +417,9 @@ fn overlay_digest(s: &Streaming, mode: config::OverlayMode, live: bool, title: &
     let compact = compact_line.unwrap_or(&s.overlay.compact);
     compact.text.hash(&mut hasher);
     std::mem::discriminant(&compact.health).hash(&mut hasher);
+    s.overlay.micro.text.hash(&mut hasher);
+    std::mem::discriminant(&s.overlay.micro.health).hash(&mut hasher);
+    s.overlay_opacity.hash(&mut hasher);
     s.overlay.notice.hash(&mut hasher);
     hasher.finish()
 }

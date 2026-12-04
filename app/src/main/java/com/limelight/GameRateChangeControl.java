@@ -63,10 +63,12 @@ final class GameRateChangeControl {
         String[] bitrateText = {BigDecimal.valueOf(bitrateKbps, 3).stripTrailingZeros().toPlainString()};
         com.google.android.material.textfield.TextInputLayout bitrateField = rateChangeField(
                 game.getString(R.string.stream_bitrate), bitrateText[0], density);
+        boolean pyrowave = game.decoderRenderer != null
+                && (game.decoderRenderer.getActiveVideoFormat() & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0;
         final AlertDialog[] opened = new AlertDialog[1];
         // Nightsky: releasing the slider sends the bitrate at once and keeps the dialog open; a typed frame rate waits
         // for OK. A bitrate the PC refused stays as it was, so the same value can be tried again.
-        com.limelight.ui.StepSlider bitrateSlider = BitrateSlider.forBitrateField(game, bitrateField.getEditText(), bitrateKbps, value -> {
+        com.limelight.ui.StepSlider bitrateSlider = BitrateSlider.forBitrateField(game, bitrateField.getEditText(), bitrateKbps, pyrowave, value -> {
             if (opened[0] == null || !opened[0].isShowing() || !game.foreground || askingStream == stream) return;
             String text = BigDecimal.valueOf(value, 3).stripTrailingZeros().toPlainString();
             if (!text.equals(bitrateText[0]) && sendRateChange(stream, value, 0)) bitrateText[0] = text;
@@ -120,7 +122,7 @@ final class GameRateChangeControl {
             }
             bitrateField.setError(null);
             if (fpsField != null) fpsField.setError(null);
-            int kbps = parseRateChange(bitrateField, bitrateText[0], 500, StreamConfiguration.MAX_BITRATE_KBPS,
+            int kbps = parseRateChange(bitrateField, bitrateText[0], 500, StreamConfiguration.maxBitrateKbps(pyrowave),
                     R.string.stream_bitrate_invalid);
             int millihz = fpsField == null ? 0 : parseRateChange(fpsField, fpsText, 10_000, 500_000,
                     R.string.stream_rate_change_fps_invalid);

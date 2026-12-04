@@ -6,6 +6,11 @@
     <string name="overlay_compact_screen_hz">%1$s Hz screen</string>
     <string name="overlay_compact_rtt">%1$s ms RTT</string>
     <string name="overlay_compact_loss">%1$s%% loss</string>
+    <!-- Micro performance overlay: "● 120 · 8ms · 0%" -->
+    <string name="overlay_micro">Micro</string>
+    <string name="overlay_micro_rtt">%1$sms</string>
+    <string name="overlay_micro_loss">%1$s%%</string>
+    <string name="overlay_opacity_section">Opacity</string>
     <string name="overlay_compact_waiting">Waiting for video</string>
     <string name="link_notice_lowered">PC lowered the bitrate to %1$s Mbps: network</string>
     <string name="link_notice_keep">The PC lowered the bitrate to %1$s Mbps. To keep your bitrate, open the Control Center and turn on Keep my bitrate.</string>
@@ -26,6 +31,9 @@
     <string name="stream_cursor_show">Show mouse cursor</string>
     <string name="stream_cursor_hide">Hide mouse cursor</string>
     <string name="stream_overlay_page">Overlay and diagnostics</string>
+    <string name="stream_diagnostics">Stream &amp; device diagnostics</string>
+    <string name="diagnostics_copy">Copy diagnostics</string>
+    <string name="diagnostics_copied">Diagnostics copied</string>
     <string name="stream_picture_in_picture">Picture-in-picture</string>
     <string name="stream_quit_game">Quit game</string>
     <string name="stream_quit_game_confirm">Quit the game on the PC?\nUnsaved progress is lost.</string>
@@ -37,12 +45,13 @@
     <string name="stream_choice_not_selected">Not selected</string>
     <string name="stream_web_ui_leaves">Opening the browser leaves the stream; the game keeps running on the PC.</string>
 
-    <!-- First-stream hint: "To open the stream menu, swipe back from the screen edge or press …" -->
+    <!-- First-stream hint: "To open the Control Center, swipe back from the screen edge or press …"; the controller's
+         %1$s is the chosen "Buttons to show/hide the Control Center", as its list names it. -->
     <string name="stream_menu_hint">To open the Control Center, %1$s.</string>
     <string name="stream_menu_hint_swipe">swipe back from the screen edge</string>
     <string name="stream_menu_hint_buttons">swipe up from the bottom and tap Back</string>
     <string name="stream_menu_hint_back">press Back</string>
-    <string name="stream_menu_hint_controller">press Start + Back + LB + RB on the controller</string>
+    <string name="stream_menu_hint_controller">press %1$s on the controller</string>
     <string name="stream_menu_hint_keyboard">press %1$s</string>
     <string name="stream_menu_hint_or">%1$s or %2$s</string>
     <string name="stream_menu_hint_list">%1$s, %2$s</string>

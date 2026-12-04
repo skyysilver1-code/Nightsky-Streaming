@@ -72,7 +72,7 @@ impl Streaming {
             && std::mem::replace(&mut self.held_logged, self.vrr.refreshes) != self.vrr.refreshes {
             eprintln!("nightjar: pacing: fractional V-Sync, each picture shown for {} refreshes", self.vrr.refreshes);
         }
-        if let Some(probe) = probe { Self::distrust_scan_line(&mut self.vrr, probe, self.settings.vrr_wait); }
+        if let Some(probe) = probe { Self::distrust_scan_line(&mut self.vrr, probe); }
         let interval = self.vrr.step(&mut self.pacer.mode, probe.map(race_probe::RaceProbe::verdict), now);
         // MAILBOX for VRR on Wayland only while the display refreshes on present; a fixed refresh
         // one tears like any stream without V-Sync (`prefers_immediate`). SDL picks the mode
@@ -140,8 +140,22 @@ impl Streaming {
             // The video texture's picture goes into the window's target as it is, by the plane
             // pass or SDL, not through an upscaler or AI enhancement.
             let unscaled = !self.texture.texture.is_null() && !use_upscaler && !ai;
+            #[cfg(windows)]
+            let skip_clear = {
+                let output_changed = self.last_output_size != (w, h);
+                if output_changed {
+                    self.last_output_size = (w, h);
+                    self.texture.release_back_buffers();
+                }
+                let has_video = !self.texture.texture.is_null()
+                    && self.facts.role != AppRole::InputOnly
+                    && !self.mic_only();
+                flip::skip_window_clear(has_video, &dst, (w, h), self.texture.warp.is_identity(), output_changed)
+            };
+            #[cfg(not(windows))]
+            let skip_clear = false;
             // The plane pass draws only a picture the display places one texel to one pixel.
-            self.clear_window(renderer, unscaled && present::draws_one_to_one(&dst, input));
+            self.clear_window(renderer, unscaled && present::draws_one_to_one(&dst, input), skip_clear);
             #[cfg(windows)]
             if !unscaled { self.texture.release_back_buffers(); }
             if !self.texture.texture.is_null() {
@@ -240,9 +254,9 @@ impl Streaming {
             self.cursor.draw_overlay(renderer, &dst, input, cursor_state);
         }
         draw_overlay(self, renderer);
-        // The display probe reads the scan line around the present (nothing with the beam race off,
-        // no VRR check and no VRR sync on the scan).
-        if let (Some(topic), true, true) = (display_probe(self.facts.beam_race, &self.vrr), probe, self.race_probe.is_none()) {
+        // The display probe reads the scan line around the present (nothing without a VRR check or
+        // VRR sync on the scan).
+        if let (Some(topic), true, true) = (display_probe(&self.vrr), probe, self.race_probe.is_none()) {
             self.race_probe = Some(race_probe::RaceProbe::begin(renderer, self.pacer.mode != PacingMode::Vsync, f64::from(self.facts.fps), topic));
         }
         // Keys, clicks and controllers leave from their own threads while V-Sync holds the present,
@@ -315,6 +329,11 @@ impl Streaming {
         };
         let device_lost = crate::render_device::after_present_lost(present_failed, &self.plan.device);
         if device_lost { self.note_render_device_lost(crate::render_device::lost_reason().into()); } else if !refused && !present_failed { self.texture.mark_d3d11_flushed(); #[cfg(target_os = "linux")] if !skips || !self.no_wait_present { phase::note_external_present(); } }
+        #[cfg(windows)]
+        if present_failed {
+            self.texture.release_back_buffers();
+            self.last_output_size = (0, 0);
+        }
         self.flip_guard.last_flip_us = Some(issued_us);
         self.flip_guard.last_flip_latched = latched;
         if latched { self.scan_tally.latched += 1; }
@@ -372,23 +391,12 @@ impl Streaming {
                 self.needs_redraw = true;
             }
         }
-        self.sync_race(renderer);
         self.sync_vrr(renderer);
         self.sync_keeper();
         if self.pacer.host_grid() { self.sync_host_grid(renderer); }
-        // The slices of a frame still being received go out ahead of the beam.
-        // Slices are drawn by the renderer, which a display plane's pictures pass by.
-        let sliced = !self.kms_engaged() && self.present_slices(renderer, &mut draw_overlay, session::now_us());
-        if self.exit.is_some() || self.check_render_device_lost() { return sliced; }
         let now = session::now_us();
         let overdue = self.skipped.take_due(now);
         let (picture, mut dropped) = self.pacer.take_due(now);
-        // A newer frame's slices are on the screen: this older picture would step it back a frame.
-        let picture = picture.filter(|p| {
-            let older = self.racer.newer_on_screen(p.decoded.race_seq);
-            dropped += u32::from(older);
-            !older
-        });
         let (mut picture, replaced) = present::take_over_kept(picture, &mut self.skipped_picture, overdue);
         dropped += replaced;
         self.window.dropped_pacing += dropped;
@@ -396,12 +404,12 @@ impl Streaming {
         let mut has_picture = picture.is_some();
         // Without a picture or a redraw, the held picture may go out again: for a VRR panel
         // about to refresh by itself, or shifted anew by Frame Warp.
-        let kept = !has_picture && !self.needs_redraw && !sliced && self.lfc_repeat(now);
-        if !has_picture && !self.needs_redraw && !kept && (sliced || !self.warp_repeat(now)) {
-            return sliced;
+        let kept = !has_picture && !self.needs_redraw && self.lfc_repeat(now);
+        if !has_picture && !self.needs_redraw && !kept && !self.warp_repeat(now) {
+            return false;
         }
         // Wait on DXGI's frame-latency object strictly for blocking V-Sync presents (never in
-        // Immediate / HostTimes / BeamRace / NoWait modes), with exact 1:1 wait-per-actual-Present
+        // Immediate / HostTimes / NoWait modes), with exact 1:1 wait-per-actual-Present
         // credit tracking and DirectMotion armed across the blocking wait.
         #[cfg(windows)]
         {
@@ -426,7 +434,7 @@ impl Streaming {
                     self.waitable_swapchain = unsafe { win_directflip::native::WaitableSwapChain::attach(renderer) };
                     eprintln!(
                         "nightjar: windows presentation: {}",
-                        direct::win_perf_mode_label(false, self.waitable_swapchain.is_some())
+                        direct::win_perf_mode_label(self.waitable_swapchain.is_some())
                     );
                 }
                 if self.waitable_swapchain.as_ref().is_some_and(|ws| ws.should_wait(true)) {
@@ -441,9 +449,6 @@ impl Streaming {
             }
         }
         let begin = session::now_us();
-        // Whether the frame is under the racer, and which rows of it are left to draw.
-        let mut raced = false;
-        let mut rows = None;
         let mut freshly_uploaded = false;
         let mut scanned_out = false;
         let kms_was_engaged = self.kms_engaged();
@@ -486,13 +491,6 @@ impl Streaming {
                     let _ = self.session.send(ClientMessage::PhaseLockReport(report));
                 }
             } else { self.phase.reset(); }
-            if let (PacingMode::BeamRace, Some(scan), true) = (self.pacer.mode, self.race_scan, p.decoded.race_seq != 0) {
-                raced = true;
-                let first_row = p.decoded.bands.last().map_or(0, |band| band.first_row);
-                if let race::Final::Rows(first, end) = self.racer.finish(p.decoded.race_seq, first_row, begin, &scan, &self.latency) {
-                    rows = race::scissor(first, end, p.decoded.setup.height as u32);
-                }
-            }
             // Only a picture on the screen counts as the stream's video (`has_picture`, the
             // no-video watchdog, `video_started`). A refused `skipped_picture` was already
             // uploaded into `self.texture` / `direct_planes` / `held`, so retrying it must not
@@ -509,7 +507,7 @@ impl Streaming {
                 freshly_uploaded = true;
                 self.unshown.shown();
                 self.first_frame = true;
-            } else if self.texture.upload_take(renderer, &mut p.decoded, rows) {
+            } else if self.texture.upload_take(renderer, &mut p.decoded) {
                 p.uploaded = true;
                 self.uploaded_epoch = self.texture.destroy_epoch();
                 freshly_uploaded = true;
@@ -529,9 +527,6 @@ impl Streaming {
                         host_latency: 0,
                         early: 0,
                         first_block_us: 0,
-                        race_seq: 0,
-                        race: Default::default(),
-                        bands: Vec::new(),
                         setup: fallback_setup,
                         picture: crate::media::Picture::Taken,
                         visible: None,
@@ -583,9 +578,9 @@ impl Streaming {
         // Frame Warp's shift for the picture, predicted forward to mid-scanout (half a refresh,
         // capped at 8 ms) so right-stick and gyro turns align with photons on screen.
         if let Some(warp) = self.frame_warp.as_mut() {
-            if let Some(p) = &picture { warp.picture(p.decoded.number, p.decoded.race_seq, p.decoded.ready_us); }
+            if let Some(p) = &picture { warp.picture(p.decoded.number, p.decoded.ready_us); }
             warp.set_refresh_hz(self.plan.display.refresh_hz);
-            self.texture.warp = warp.draw(None);
+            self.texture.warp = warp.draw();
         }
         if self.kms_engaged() != kms_was_engaged {
             self.sync_cursor_mode(window);
@@ -600,7 +595,7 @@ impl Streaming {
             }
             None => {
                 if scanned_out && let Some(p) = picture.as_mut() {
-                    if !p.decoded.picture.is_taken() && self.texture.upload_take(renderer, &mut p.decoded, rows) {
+                    if !p.decoded.picture.is_taken() && self.texture.upload_take(renderer, &mut p.decoded) {
                         p.uploaded = true;
                         self.uploaded_epoch = self.texture.destroy_epoch();
                     } else {
@@ -693,7 +688,6 @@ impl Streaming {
             }
         }
         if let Some(p) = picture {
-            let timeline = self.finish_frame(&p.decoded, raced, flipped.issued_us, flipped.returned_us);
             let w = &mut self.window;
             w.shown += 1;
             let (drawing, present_call) = frame_shares(begin, flipped.issued_us, flipped.returned_us);
@@ -722,9 +716,7 @@ impl Streaming {
                     clock: self.offset.offset_at(d.enqueue_us as i64).zip(self.offset.rtt_us()),
                     early: d.early,
                     first_block_us: d.first_block_us,
-                    race: d.race,
                     scan: scan.unwrap_or_default(),
-                    presented: timeline,
                     due_us: p.present_us,
                     begin_us: begin,
                     flip,

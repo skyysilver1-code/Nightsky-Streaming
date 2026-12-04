@@ -186,10 +186,11 @@ final class GameVideoOutput {
         if (display.getDisplayId() != game.getWindowManager().getDefaultDisplay().getDisplayId()) {
             com.limelight.ui.StreamPresentation presentation = null;
             try {
-                presentation = new com.limelight.ui.StreamPresentation(game, display, game.prefConfig.useTextureView);
+                presentation = new com.limelight.ui.StreamPresentation(game, display, false);
                 game.externalPresentation = presentation;
                 game.renderView = presentation.videoView();
                 presentation.setOnDismissListener(ignored -> {
+                    game.overlays.teardownExternalOverlay();
                     if (!game.isFinishing() && !game.isDestroyed() && !game.outputSwitchPending) returnVideoToDevice();
                 });
                 presentation.show();
@@ -223,7 +224,7 @@ final class GameVideoOutput {
         // A hot-unplug can happen between reading preferences and creating the
         // presentation. Do not retain the missing monitor's VRR/FPS launch values.
         updateDisplayRefreshConfig(getVideoDisplay());
-        game.streamView.initializeSurface(game.prefConfig.useTextureView);
+        game.streamView.initializeSurface(false);
     }
 
     private void updateDisplayRefreshConfig(Display display) {
@@ -244,6 +245,7 @@ final class GameVideoOutput {
     }
 
     void returnVideoToDevice() {
+        game.overlays.teardownExternalOverlay();
         if (game.outputSwitchPending || game.isFinishing() || game.isDestroyed()) return;
         game.outputSwitchPending = true;
         game.getIntent().removeExtra(EXTRA_OUTPUT_DISPLAY);
@@ -340,9 +342,8 @@ final class GameVideoOutput {
                 game.bitrateHandler.removeCallbacks(endCompositorPulse);
             }
         }
-        boolean manualOn = game.prefConfig != null && game.prefConfig.tvDisplayCompatibility;
-        boolean keepalive = manualOn || autoCompositorKeepalive || autoCompositorPulse;
-        boolean preferView = manualOn || autoCompositorViewFallback;
+        boolean keepalive = autoCompositorKeepalive || autoCompositorPulse;
+        boolean preferView = autoCompositorViewFallback;
         boolean show = holder != null && keepalive && refresh.refreshHeartbeat == null
                 && game.connected && activeWindow && !game.isDestroyed()
                 && (game.app == null || game.app.getRole() != NvApp.Role.INPUT_ONLY);
@@ -704,14 +705,7 @@ final class GameVideoOutput {
         if (game.adaptiveBitrate != null) game.adaptiveBitrate.setStreamSize(width, height);
         configureStreamWindow();
         if (game.prefConfig.upscalingMode == UpscalingPolicy.Mode.OFF) {
-            if (game.prefConfig.useTextureView) {
-                SurfaceTexture texture = game.renderView.getTextureView().getSurfaceTexture();
-                if (texture != null) {
-                    texture.setDefaultBufferSize(width, height);
-                }
-            } else {
-                game.renderView.getHolder().setFixedSize(width, height);
-            }
+            game.renderView.getHolder().setFixedSize(width, height);
         }
         applyVideoScaling();
         if (game.trackpadPointer != null) {

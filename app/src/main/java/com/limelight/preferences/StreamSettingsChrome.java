@@ -120,7 +120,7 @@ final class StreamSettingsChrome {
             frame.setPaddingRelative(Math.max(0, left + side + inset - gutter),
                     rowTop + vertical + res.getDimensionPixelSize(R.dimen.glass_capsule) + res.getDimensionPixelSize(R.dimen.space_m),
                     right + side + inset, 0);
-            listFoot = bottom + vertical;
+            listFoot = bottom + vertical + (television ? res.getDimensionPixelSize(R.dimen.space_l) : 0);
         }
         applyListFoot(activity.listOf(R.id.stream_settings));
         applyListFoot(activity.listOf(R.id.settings_sections));
@@ -324,10 +324,11 @@ final class StreamSettingsChrome {
             LimeLog.warning("Unable to read preference keys: " + e);
             return;
         }
-        // Stored by the frame rate, overlay, theme, touch mode, video scaling and paired-switch pickers, which
-        // have no row of their own for them.
+        // Stored by the frame rate, overlay, theme, touch mode, mouse mode, video scaling and paired-switch pickers,
+        // which have no row of their own for them.
         editor.remove("checkbox_native_touch")
                 .remove(TouchMode.PREF)
+                .remove(MouseModeChoice.PREF)
                 .remove(TouchMode.TRACKPAD_PREF)
                 .remove(VideoScaling.PREF)
                 .remove(VideoScaling.STRETCH_PREF)
@@ -352,13 +353,9 @@ final class StreamSettingsChrome {
                 .remove(FoldedChoice.ACCELERATION.switchKey)
                 .remove(FoldedChoice.MOMENTUM.switchKey)
                 .remove(FoldedChoice.RETIRED_ACCELERATION_V1)
-                // Stored by the one switch that tells the PC about this device's network, beside its row's key.
-                .remove(PreferenceConfiguration.TELL_HOST_LINK_SPEED_PREF_STRING)
                 .remove(PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING)
                 .remove(PreferenceConfiguration.BITRATE_PREF_OLD_STRING)
                 .remove(PreferenceConfiguration.PREFS_VERSION_PREF_STRING)
-                .remove(PreferenceConfiguration.CODEC_LOW_LATENCY_CORRUPTION_OFF_PREF_STRING)
-                .remove(PreferenceConfiguration.DISABLE_HEVC_LOW_LATENCY_PREF_STRING)
                 .remove(SimpleProfile.VRR_OPT_IN)
                 .remove(SimpleProfile.VRR_LAST)
                 // Stored by the Sharper colored text, Controllers and When Nightjar opens pickers.
@@ -367,20 +364,16 @@ final class StreamSettingsChrome {
                 .remove(PreferenceConfiguration.SEND_CONTROLLERS_PREF_STRING)
                 .remove(PreferenceConfiguration.MULTI_CONTROLLER_PREF_STRING)
                 .remove(com.limelight.console.HomeSettings.PREF_KEY)
-                // Stored by the Frame pacing, Variable refresh rate and Lower refresh rate pickers beside their row's key.
-                .remove(PreferenceConfiguration.HOST_FRAME_TIMES_PREF_STRING)
-                .remove(SettingRules.DROP_LATE_FRAMES)
-                .remove(PreferenceConfiguration.REAL_VRR_PREF_STRING)
+                // Stored by the Lower refresh rate picker beside its row's key.
                 .remove(PreferenceConfiguration.CONTENT_RATE_FRAME_RATE_PREF_STRING)
                 .commit();
+        PreferenceMigrations.retireUnusedPrefs(prefs);
         PreferenceManager.setDefaultValues(context, R.xml.preferences, true);
         // Reset global defaults only; keep legacy PC profiles from re-running one-time migration.
         PreferenceMigrations.migrateToNativeDefaults(prefs, PreferenceResolution.nativeResolution(context),
                 PreferenceResolution.panelMaxRefreshRate(context));
         prefs.edit().putInt(SettingsCatalogGen.PREFS_VERSION_PREF_STRING, SettingsCatalogGen.PROFILE_NATIVE_VERSION).apply();
         FoldedChoice.migrate(prefs);
-        // The XML default just came back: where Android's low-latency mode can corrupt the picture it starts off again.
-        PreferenceConfiguration.migrateCodecLowLatencyCorruption(prefs);
         SimpleProfile.forgetCapabilities();
     }
 
@@ -480,6 +473,10 @@ final class StreamSettingsChrome {
         int foot = settings.ui.listFoot > 0 ? settings.ui.contentFoot(contentPane && settings.twoPane, form) : 0;
         list.setPadding(0, 0, 0, foot > 0 ? foot : view.getResources().getDimensionPixelSize(R.dimen.grid_padding_bottom));
         list.setClipToPadding(false);
+        boolean tvRail = !contentPane && settings.twoPane && form == GlassForm.TELEVISION;
+        if (list instanceof GroupedListView) {
+            ((GroupedListView) list).setBottomFadeEnabled(tvRail);
+        }
     }
 
     // "Automatic (recommended)" reads as "Automatic" in a one-line summary

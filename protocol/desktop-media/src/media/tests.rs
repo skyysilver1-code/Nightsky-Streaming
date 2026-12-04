@@ -473,10 +473,11 @@ fn a_picture_in_memory_from_any_hardware_decoder_says_it_was_refused() {
     // Software and V4L2 M2M decoders have no hardware format to be refused.
     assert!(!refused_by(AV_PIX_FMT_NONE, AV_PIX_FMT_NV12));
     let device = ptr::dangling_mut::<c_void>();
+    assert_eq!(refused_name("hevc_d3d11va", Hardware::D3d11(device)), "hevc (software, D3D11VA refused)");
+    assert_eq!(refused_name("av1_vaapi", Hardware::Vaapi), "av1 (software, VAAPI refused)");
+    assert_eq!(refused_name("hevc_vulkan", Hardware::Vulkan(device)), "hevc (software, Vulkan refused)");
+    assert_eq!(refused_name("h264_nvdec", Hardware::Cuda), "h264 (software, NVDEC refused)");
     assert_eq!(refused_name("hevc d3d11va", Hardware::D3d11(device)), "hevc (software, D3D11VA refused)");
-    assert_eq!(refused_name("av1 vaapi", Hardware::Vaapi), "av1 (software, VAAPI refused)");
-    assert_eq!(refused_name("hevc vulkan", Hardware::Vulkan(device)), "hevc (software, Vulkan refused)");
-    assert_eq!(refused_name("h264 nvdec", Hardware::Cuda), "h264 (software, NVDEC refused)");
 }
 
 /// A software decoder is synchronous and never refused; a clean picture is not damaged.
@@ -520,8 +521,7 @@ fn linux_tries_vaapi_then_vulkan_then_v4l2_m2m_then_nvdec_and_other_choices_alon
         assert_eq!(order(device, Choice::Off, gpu_first), [vaapi, v4l2, nvdec], "NIGHTJAR_VULKAN_VIDEO=0");
     }
     assert_eq!(Hardware::linux_order(device, Choice::Default, false, &mesa).1, "VA-API first, its pictures mapped into the renderer's Vulkan images");
-    // The setting, off by default, unless the environment says on or off.
-    assert!(!crate::config::Settings::default().vulkan_video_first);
+    // Off by default unless the environment says on or off.
     assert!(!crate::vulkan_video::gpu_first(None, false));
     assert!(crate::vulkan_video::gpu_first(None, true));
     assert!(crate::vulkan_video::gpu_first(Some(true), false));

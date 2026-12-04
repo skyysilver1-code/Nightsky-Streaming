@@ -15,8 +15,8 @@ fn hdr_enabled_at_startup_still_prepares_hdr10_for_the_first_stream() {
         };
         assert_eq!(handheld::renderer_switch(state.choice, now, settings.gpu_need(), settings.hdr, true, false),
             Some(RendererSwitch::ForHdr), "the launcher's scRGB output has never tried PQ");
-        assert_eq!(handheld::renderer_switch(state.choice, now, None, false, true, false), None,
-            "SDR streams keep the launcher's renderer");
+        assert_eq!(handheld::renderer_switch(state.choice, now, None, false, true, false), Some(RendererSwitch::ForSdr),
+            "SDR streams step back from an HDR swapchain");
         let prepared = RendererNow { made_for_hdr: true, ..now };
         assert_eq!(handheld::renderer_switch(state.choice, prepared, settings.gpu_need(), settings.hdr, true, false), None,
             "a prepared HDR stream does not rebuild again");
@@ -120,7 +120,7 @@ fn input_only_through_a_small_stream_asks_for_the_smallest_stream_and_leaves_the
 /// for them nor refuses them with Renderer set to OpenGL.
 #[test]
 fn a_session_nobody_sees_needs_no_gpu_renderer() {
-    let mut settings = config::Settings { hdr: true, prefer_yuv444: true, sdr_10bit: true, experimental_packed_444: true,
+    let mut settings = config::Settings { hdr: true, prefer_yuv444: true, sdr_10bit: true,
         upscaling: config::Upscaling::Fsr1, codec: config::CodecPreference::PyroWave, frame_warp: true, ..Default::default() };
     assert!(settings.needs_gpu());
     super::input_only_settings(&mut settings);
@@ -246,22 +246,6 @@ fn the_overlay_only_gets_a_refresh_rate_the_display_reported() {
 }
 
 #[test]
-fn the_decoder_checks_run_again_when_vulkan_video_first_changes() {
-    let mut settings = config::Settings::default();
-    let mut cache = None;
-    let mut runs = 0;
-    let mut probe = |settings: &config::Settings| probed_once(&mut cache, probe_key(Hardware::Vaapi, 1, settings), || { runs += 1; runs });
-    assert_eq!(probe(&settings), 1);
-    settings.vulkan_rfi = true;
-    assert_eq!(probe(&settings), 1, "recovery does not change what decodes");
-    settings.videotoolbox_rfi = true;
-    assert_eq!(probe(&settings), 1, "nor does VideoToolbox's");
-    settings.vulkan_video_first = true;
-    assert_eq!(probe(&settings), 2, "the backend order the check decodes through changed");
-    assert_eq!(probe(&settings), 2);
-}
-
-#[test]
 fn the_color_probe_runs_once_per_decoder() {
     let mut cache = None;
     let mut runs = 0;
@@ -275,18 +259,18 @@ fn the_color_probe_runs_once_per_decoder() {
 #[test]
 fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     shortcuts::isolate_thread_hotkeys_for_test();
-    assert_eq!(start_toast(None, None, false), "Ctrl+Alt+Shift+Tab opens controls, Ctrl+Alt+Shift+Q disconnects, Ctrl+Alt+Shift+Z releases input");
+    assert_eq!(start_toast(None, None, None), "Ctrl+Alt+Shift+Tab opens controls, Ctrl+Alt+Shift+Q disconnects, Ctrl+Alt+Shift+Z releases input");
     // It names the key the layout has there: the key labelled Y on QWERTZ.
     crate::shortcuts_runtime::use_layout(&[(sdl3_sys::everything::SDL_SCANCODE_Z, sdl3_sys::everything::SDLK_Y)]);
-    assert_eq!(start_toast(None, None, false), "Ctrl+Alt+Shift+Tab opens controls, Ctrl+Alt+Shift+Q disconnects, Ctrl+Alt+Shift+Y releases input");
+    assert_eq!(start_toast(None, None, None), "Ctrl+Alt+Shift+Tab opens controls, Ctrl+Alt+Shift+Q disconnects, Ctrl+Alt+Shift+Y releases input");
     crate::shortcuts_runtime::use_layout(&[]);
     // The hint follows the hotkeys as bound.
     shortcuts::record_hotkey("quit", &["CTRL".into(), "F9".into()]).unwrap();
     shortcuts::turn_off_hotkey("capture").unwrap();
-    assert_eq!(start_toast(None, None, false), "Ctrl+Alt+Shift+Tab opens controls, Ctrl+F9 disconnects");
-    assert_eq!(start_toast(None, Some("Streaming in YUV 4:4:4."), false), "Streaming in YUV 4:4:4.");
-    assert_eq!(start_toast(Some("Wi-Fi name unavailable."), Some("Streaming in YUV 4:4:4."), false), "Wi-Fi name unavailable.\nStreaming in YUV 4:4:4.");
-    assert_eq!(start_toast(Some("Wi-Fi name unavailable."), None, false), "Wi-Fi name unavailable.");
+    assert_eq!(start_toast(None, None, None), "Ctrl+Alt+Shift+Tab opens controls, Ctrl+F9 disconnects");
+    assert_eq!(start_toast(None, Some("Streaming in YUV 4:4:4."), None), "Streaming in YUV 4:4:4.");
+    assert_eq!(start_toast(Some("Wi-Fi name unavailable."), Some("Streaming in YUV 4:4:4."), None), "Wi-Fi name unavailable.\nStreaming in YUV 4:4:4.");
+    assert_eq!(start_toast(Some("Wi-Fi name unavailable."), None, None), "Wi-Fi name unavailable.");
 }
 
 #[test]
@@ -340,8 +324,15 @@ fn the_pointer_follows_real_controller_and_mouse_input_only() {
 
 #[test]
 fn under_gamescope_a_stream_starts_with_start_back_and_the_hdr_note() {
-    assert_eq!(start_toast(None, None, true), "Start+Back opens the Control Center");
-    assert_eq!(start_toast(None, Some(HDR_OFF_NOTE), true), HDR_OFF_NOTE, "a note replaces the hint");
+    use crate::config::{GamepadMenuCombo, GamepadQuitCombo};
+    let name = |combo: GamepadQuitCombo| format!("{combo:?}");
+    let pad = |menu| pad_menu_hint(menu, GamepadQuitCombo::StartSelectLbRb, name);
+    assert_eq!(start_toast(None, None, pad(GamepadMenuCombo::StartSelect)), "Start+Back opens the Control Center");
+    assert_eq!(start_toast(None, Some(HDR_OFF_NOTE), pad(GamepadMenuCombo::StartSelect)), HDR_OFF_NOTE, "a note replaces the hint");
+    // The hint follows "Buttons to show/hide the Control Center"; Unset leaves it to the hotkeys.
+    assert_eq!(start_toast(None, None, pad(GamepadMenuCombo::LbRbAB)), "LbRbAB opens the Control Center");
+    assert_eq!(pad(GamepadMenuCombo::Unset), None);
+    assert_eq!(pad(GamepadMenuCombo::StartSelectLbRb), None, "the quit combo leaves the stream");
     assert_eq!(shortcuts::stream_controls_mask(), 1 << SDL_GAMEPAD_BUTTON_START.0 | 1 << SDL_GAMEPAD_BUTTON_BACK.0,
         "the hint's chord is the one the stream opens its menu with");
 }
@@ -383,6 +374,18 @@ fn the_window_on_another_display_or_mode_is_told_apart() {
     assert!(another_display(SDL_EVENT_WINDOW_DISPLAY_CHANGED));
     assert!(another_display(SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED));
     assert!(!another_display(SDL_EVENT_WINDOW_MOVED) && !another_display(SDL_EVENT_WINDOW_RESIZED));
+}
+
+#[test]
+fn hdr_display_refreshes_on_hdr_display_hotplug_and_focus_events() {
+    assert!(app::refreshes_hdr_display(SDL_EVENT_WINDOW_HDR_STATE_CHANGED));
+    assert!(app::refreshes_hdr_display(SDL_EVENT_WINDOW_DISPLAY_CHANGED));
+    assert!(app::refreshes_hdr_display(SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED));
+    assert!(app::refreshes_hdr_display(SDL_EVENT_DISPLAY_ADDED));
+    assert!(app::refreshes_hdr_display(SDL_EVENT_DISPLAY_REMOVED));
+    assert!(app::refreshes_hdr_display(SDL_EVENT_WINDOW_FOCUS_GAINED));
+    assert!(!app::refreshes_hdr_display(SDL_EVENT_WINDOW_MOVED));
+    assert!(!app::refreshes_hdr_display(SDL_EVENT_KEY_DOWN));
 }
 
 #[test]
@@ -735,8 +738,11 @@ fn every_bound_key_has_a_handler() {
         let name = format!("Action::{:?}", binding.action);
         let handled = match (binding.scope, binding.press) {
             (Scope::Launcher, Press::Any(_)) => binding.action == Action::Move || main.contains(&name),
+            // The stream controls chord is the default "Buttons to show/hide the Control Center", which
+            // the gamepad's chords read through menu_combo_mask.
             (Scope::Stream, Press::Together(_)) => {
-                include_str!("../../desktop-media/src/gamepad.rs").contains("stream_controls_mask()")
+                include_str!("../../desktop-config/src/gamepad_types.rs").contains("stream_controls_mask()")
+                    && include_str!("../../desktop-media/src/gamepad.rs").contains("menu_combo_mask(self.menu_combo, self.quit_combo)")
             }
             (Scope::Stream, Press::QuitCombo) => {
                 include_str!("../../desktop-media/src/gamepad.rs").contains("quit_mask(self.quit_combo)")
@@ -838,4 +844,23 @@ fn startup_hooks_propagate_internet_play_setting_to_core() {
     );
 
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn overlay_diagnostics_has_single_report_a_problem_control() {
+    let pages = include_str!("app/control_center/pages.rs");
+    let start = pages.find("\"export_statistics\" =>").expect("export_statistics arm");
+    let rest = &pages[start..];
+    let end = rest.find("\"help\" =>").expect("help arm follows export_statistics");
+    let arm = &rest[..end];
+    assert_eq!(
+        arm.matches("tr(\"Copy diagnostics\")").count(),
+        1,
+        "diagnostics fold should keep one Copy diagnostics button"
+    );
+    assert_eq!(
+        arm.matches("tr(\"Report a problem\")").count(),
+        1,
+        "Overlay and diagnostics should expose exactly one Report a problem action"
+    );
 }

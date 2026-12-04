@@ -2,22 +2,6 @@
 
 use super::*;
 
-/// "Frames waiting for the decoder"'s choices, as Android's `decode_queue_frames_values`.
-pub(in crate::ui) const DECODE_QUEUE_CHOICES: [u32; 4] = [3, 5, 8, 15];
-
-/// The choice a saved bound shows as: the engine reads anything outside 1 to 15 as 15, and a
-/// value between the choices as the next larger one.
-pub(in crate::ui) fn decode_queue_choice(frames: u32) -> u32 {
-    if frames == 0 || frames > 15 {
-        return 15;
-    }
-    DECODE_QUEUE_CHOICES.into_iter().find(|&c| c >= frames).unwrap_or(15)
-}
-
-pub(super) fn decode_queue_name(frames: u32) -> String {
-    trf("{} frames", &[&frames])
-}
-
 pub(super) fn network_grace_name(seconds: u32) -> String {
     if seconds == 0 { tr("Off").to_owned() } else { trf("{} s", &[&seconds]) }
 }
@@ -104,9 +88,24 @@ pub(super) fn reduce_motion_name(mode: ReduceMotion) -> &'static str {
     }
 }
 
+/// The Control Center combo's name: Unset, or its buttons as the connected controller names them.
+pub(in crate::ui) fn menu_combo_name(combo: crate::config::GamepadMenuCombo, style: crate::glyphs::Style) -> String {
+    match (combo, combo.quit()) {
+        (crate::config::GamepadMenuCombo::Unset, _) => tr("Unset").to_owned(),
+        (_, Some(quit)) => style.quit_combo(quit),
+        (_, None) => style.chord(&[style.start(), style.select()]),
+    }
+}
+
 /// What a row shows for its value, as its control says it: the default beside a Reset, and the
 /// value a PC's or game's own setting stands in for.
+#[cfg(test)]
 pub(in crate::ui) fn value_text(key: &str, s: &Settings, display: &Display, style: crate::glyphs::Style) -> String {
+    value_text_for(key, s, display, style, false)
+}
+
+/// Like [`value_text`], applying TV display fallbacks when `tv` is true.
+pub(in crate::ui) fn value_text_for(key: &str, s: &Settings, display: &Display, style: crate::glyphs::Style, tv: bool) -> String {
     match key {
         "open_on_start" | "console_home" => start_screen_name(start_screen(s), None),
         "simple_smoothness" => tr(simple_smoothness_name(s.simple_smoothness)).to_owned(),
@@ -117,8 +116,7 @@ pub(in crate::ui) fn value_text(key: &str, s: &Settings, display: &Display, styl
         "back_opens_menu" | "back_as_guide" => tr(back_button_name(BackButton::from_saved(s.back_opens_menu, s.back_as_guide))).to_owned(),
         "capture_system_keys" | "system_keys_fullscreen_only" => tr(system_keys_name(SystemKeys::from_saved(s.capture_system_keys, s.system_keys_fullscreen_only))).to_owned(),
         "client_roaming" | "roaming_metered" => tr(roaming_name(Roaming::from_saved(s.client_roaming, s.roaming_metered))).to_owned(),
-        "prefer_yuv444" | "experimental_packed_444" => sharp_color_name(sharp_color(s)).to_owned(),
-        "vrr" | "present_at_host_times" | "vrr_tear_free" => vrr_choice_name(vrr_choice(s)).to_owned(),
+        "prefer_yuv444" => sharp_color_name(sharp_color(s)).to_owned(),
         "vsync" | "fractional_vsync" => vsync_name(vsync_choice(s)).to_owned(),
         "align_video_top" => video_position_name(s.align_video_top).to_owned(),
         "width" | "height" | "native_scale" if s.width == 0 || s.height == 0 => {
@@ -144,7 +142,6 @@ pub(in crate::ui) fn value_text(key: &str, s: &Settings, display: &Display, styl
         "decoder" => decoder_name(s.decoder).to_owned(),
         "renderer" => tr(s.renderer.label()).to_owned(),
         "graphics_card" => tr(s.graphics_card.label()).to_owned(),
-        "vrr_wait" => tr(s.vrr_wait.label()).to_owned(),
         "display_output" => tr(s.display_output.label()).to_owned(),
         "pyrowave_decoder" => tr(s.pyrowave_decoder.label()).to_owned(),
         "window_mode" => window_name(s.window_mode).to_owned(),
@@ -152,14 +149,15 @@ pub(in crate::ui) fn value_text(key: &str, s: &Settings, display: &Display, styl
         "host_display" => tr(display_choice_name(display_choice(s, true))).to_owned(),
         "virtual_display_scale" => format!("{}%", s.virtual_display_scale),
         "virtual_display_dpi" => display_scale_name(s.virtual_display_dpi),
-        "frame_pacing" | "drop_late_frames" | "host_frame_times" => frame_pacing_choice_name(frame_pacing_choice(s)).to_owned(),
-        "mouse_mode" => mouse_name(s.mouse_mode).to_owned(),
+        "frame_pacing" => tr(s.frame_pacing.label()).to_owned(),
+        "mouse_mode" => mouse_name(super::tv::effective_tv_mouse_mode(tv, s.mouse_mode)).to_owned(),
         "mouse_speed" => format!("{}%", s.mouse_speed),
         "mouse_emulation_sensitivity" => format!("{}%", s.mouse_emulation_sensitivity),
         "deadzone" => format!("{}%", s.deadzone),
         "stick_outer_deadzone" => format!("{}%", s.stick_outer_deadzone),
         "trigger_deadzone" => format!("{}%", s.trigger_deadzone),
         "gamepad_quit_combo" => style.quit_combo(s.gamepad_quit_combo),
+        "gamepad_menu_combo" => menu_combo_name(s.gamepad_menu_combo, style),
         "disable_rumble" | "rumble_feel" => vibration_name(vibration_choice(s)).to_owned(),
         "stream_menu_buttons" if s.stream_menu_buttons.is_empty() => tr("Default").to_owned(),
         "stream_menu_buttons" => s.stream_menu_buttons.iter().map(|(key, id)| format!("{}: {}", key.cap(), stream_menu_button_name(Some(id)))).collect::<Vec<_>>().join(", "),
@@ -175,10 +173,10 @@ pub(in crate::ui) fn value_text(key: &str, s: &Settings, display: &Display, styl
         "overlay" | "overlay_mode" if s.overlay => tr(s.overlay_mode.label()).to_owned(),
         "overlay" | "overlay_mode" => tr("Off").to_owned(),
         "overlay_position" => tr(s.overlay_position.label()).to_owned(),
+        "overlay_opacity" => format!("{}%", s.overlay_opacity),
         "second_screen_width" | "second_screen_height" if s.second_screen_width == 0 => tr("Second screen’s own size").to_owned(),
         "second_screen_width" | "second_screen_height" => format!("{}x{}", s.second_screen_width, s.second_screen_height),
         "network_grace_ms" => network_grace_name(nightjar_policy::recovery::network_grace_choice_s(s.network_grace_ms)),
-        "decode_queue_frames" => decode_queue_name(decode_queue_choice(s.decode_queue_frames)),
         "error_correction" => error_correction_name(s.error_correction),
         "hdr_format" => hdr_format_name(s.hdr_format),
         "rtx_hdr" => enhancement_name(s.rtx_hdr),
@@ -215,16 +213,14 @@ pub(in crate::ui) const MAIN_KEYS: [(&str, &[&str]); SECTION_COUNT] = [
     ("controller", &["controllers", "controller_button_mapping", "controller_test", "seekbar_deadzone", "seekbar_trigger_deadzone", "list_rumble_feel"]),
     ("input", &["touch_mode", "checkbox_absolute_mouse_mode", "checkbox_show_onscreen_controls"]),
     ("audio", &["list_audio_config", "checkbox_host_audio", "checkbox_enable_mic", "checkbox_mic_button"]),
-    ("streaming", &["checkbox_enable_perf_overlay", "performance_overlay_position", "network_tests"]),
+    ("streaming", &["checkbox_enable_perf_overlay", "performance_overlay_position", "performance_overlay_opacity", "network_tests"]),
     ("app", &["theme", "list_languages", "list_open_on_start", "help", "report_problem", "check_updates_now"]),
-    ("advanced", &["low_latency_decoding", "low_latency_customize", "checkbox_phone_performance_hints", "gpu_driver"]),
-    ("debug", &["list_fec_choice", "checkbox_tell_host_wireless", "checkbox_network_priority", "checkbox_unbatched_input"]),
+    ("advanced", &["checkbox_phone_performance_hints", "gpu_driver"]),
+    ("debug", &["list_fec_choice"]),
 ];
 
 /// Every desktop row on both platforms and the Android preference it is: a setting's first key or
 /// an action row's name, then Android's key. A row is main when its match is in `MAIN_KEYS`.
-/// `present_at_host_times` matches Android's `checkbox_real_vrr`; on the desktop it is a key of
-/// the Variable refresh rate row, as the desktop-only `vrr_tear_free` is.
 pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     // Recommended (the simple layer)
     ("simple_smoothness", "simple_smoothness"), ("simple_picture", "simple_picture"), ("simple_hdr", "simple_hdr"),
@@ -238,7 +234,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("adaptive_quality", "adaptive_quality_mode"), ("quality_min_short_edge", "adaptive_quality_min_resolution"),
     ("quality_min_fps", "adaptive_quality_min_fps"),
     // Display & image
-    ("video_scaling", "video_scaling"), ("vrr", "checkbox_vrr"), ("present_at_host_times", "checkbox_real_vrr"),
+    ("video_scaling", "video_scaling"), ("vrr", "checkbox_vrr"),
     ("frame_pacing", "frame_pacing"), ("fractional_vsync", "checkbox_fractional_vsync"), ("upscaling", "upscaling_mode"),
     ("upscale_sharpness", "upscaling_sharpness"),
     ("align_video_top", "video_alignment"),
@@ -250,7 +246,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     // Controller
     ("controllers", "controllers"), ("controller_buttons", "controller_button_mapping"),
     ("controller_test", "controller_test"), ("swap_face_buttons", "checkbox_flip_face_buttons"),
-    ("gamepad_quit_combo", "list_gamepad_quit_combo"), ("deadzone", "seekbar_deadzone"),
+    ("gamepad_quit_combo", "list_gamepad_quit_combo"), ("gamepad_menu_combo", "list_gamepad_menu_combo"), ("deadzone", "seekbar_deadzone"),
     ("stick_outer_deadzone", "seekbar_stick_outer_deadzone"), ("trigger_deadzone", "seekbar_trigger_deadzone"),
     ("controller_motion", "checkbox_gamepad_motion_sensors"), ("disable_rumble", "list_rumble_feel"), ("rumble_feel", "list_rumble_feel"),
     ("controller_mouse", "checkbox_mouse_emulation"), ("analog_scrolling", "analog_scrolling"),
@@ -269,9 +265,10 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("audio_passthrough", "checkbox_audio_passthrough"),
     // Streaming
     ("overlay", "checkbox_enable_perf_overlay"), ("overlay_position", "performance_overlay_position"),
+    ("overlay_opacity", "performance_overlay_opacity"),
     ("auto_reconnect", "checkbox_auto_reconnect"), ("connection_test", "network_tests"), ("client_roaming", "checkbox_client_roaming"),
     ("network_grace_ms", "list_network_grace"),
-    ("receive_coalescing", "checkbox_receive_coalescing"), ("jumbo_frames", "jumbo_frames"), ("internet_play", "checkbox_internet_play"),
+    ("jumbo_frames", "jumbo_frames"), ("internet_play", "checkbox_internet_play"),
     ("hide_connection_warnings", "checkbox_disable_warnings"), ("compact_overlay_device_info", "checkbox_compact_overlay_device_info"), ("dual_screen", "checkbox_dual_screen"),
     ("second_screen_width", "list_resolution_screen2"), ("input_only_any_host", "checkbox_input_only_any_host"),
     // App
@@ -281,14 +278,11 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     ("show_debug_settings", "checkbox_show_debug_settings"), ("about_app", "about_app"),
     ("reset_all", "reset_all"),
     ("ui_zoom", "list_ui_scale"), ("high_contrast", "checkbox_high_contrast"), ("reduce_motion", "list_reduce_motion"),
-    // Advanced
-    ("sops", "checkbox_enable_sops"), ("decode_queue_frames", "list_decode_queue_frames"),
     // Debug
     ("error_correction", "list_fec_choice"),
-    ("tell_host_wireless", "checkbox_tell_host_wireless"), ("tell_host_link_speed", "checkbox_tell_host_wireless"),
-    ("network_priority", "checkbox_network_priority"), ("unbatched_input", "checkbox_unbatched_input"), ("full_range", "checkbox_full_range"),
+    ("full_range", "checkbox_full_range"),
     ("pyrowave_pace", "pace_calibration"),
-    ("post_stream_decode_time", "checkbox_enable_post_stream_toast"), ("latency_benchmark", "latency_benchmark"),
+    ("latency_benchmark", "latency_benchmark"),
     ("export_latency_csv", "export_latency_csv"),
 ];
 

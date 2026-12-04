@@ -12,12 +12,17 @@ import com.limelight.R;
  * The pointer drawn on this device in Local cursor mode. The view covers its whole parent and draws
  * the cursor at the pointer's position, so a move costs a redraw and no layout pass. Nightsky: a
  * cursor-sized view moved by translation showed only inside a small patch over the video.
- * {@link #setCursor} swaps the image, for example for a host cursor shape.
+ * {@link #setCursor} swaps the image, for example for a host cursor shape;
+ * {@link #setStreamCursor} draws one at its size in the video (automatic mouse mode).
  */
 public class LocalCursorView extends View {
     private Drawable cursor;
     private float hotspotX, hotspotY;
     private float pointerX = Float.NaN, pointerY = Float.NaN;
+    // A setStreamCursor image: its size and hotspot in stream pixels, and how many view pixels one stream pixel takes.
+    private boolean streamSized;
+    private float streamWidth, streamHeight, streamHotspotX, streamHotspotY;
+    private float viewPixelsPerStreamPixel = 1;
 
     public LocalCursorView(Context context) {
         this(context, null);
@@ -63,7 +68,8 @@ public class LocalCursorView extends View {
         Drawable arrow = getContext().getDrawable(R.drawable.ic_local_cursor);
         if (pcSize && pcScale > 0 && arrow != null) {
             float unit = PC_ARROW_PIXELS_PER_UNIT * pcScale;
-            setCursor(arrow, unit, unit, Math.max(1, Math.round(20 * unit)), Math.max(1, Math.round(28 * unit)));
+            streamSized = false;
+            show(arrow, Math.max(1, Math.round(20 * unit)), Math.max(1, Math.round(28 * unit)), unit, unit);
         } else {
             // The arrow's tip sits 1dp inside the image so its outline is not clipped.
             float tip = getResources().getDisplayMetrics().density;
@@ -77,12 +83,40 @@ public class LocalCursorView extends View {
      * The hotspot stays where the pointer was, so a new shape does not jump.
      */
     public void setCursor(Drawable cursor, float hotspotX, float hotspotY) {
-        setCursor(cursor, hotspotX, hotspotY,
-                cursor != null ? cursor.getIntrinsicWidth() : 0, cursor != null ? cursor.getIntrinsicHeight() : 0);
+        streamSized = false;
+        showingDefault = false;
+        show(cursor, cursor != null ? cursor.getIntrinsicWidth() : 0, cursor != null ? cursor.getIntrinsicHeight() : 0,
+                hotspotX, hotspotY);
     }
 
-    private void setCursor(Drawable cursor, float hotspotX, float hotspotY, int width, int height) {
+    /**
+     * Draws cursor as large as the PC's cursor in the video: {@code width}, {@code height} and the hotspot are in
+     * stream pixels, and {@link #setStreamScale} says how large one is here.
+     */
+    public void setStreamCursor(Drawable cursor, float width, float height, float hotspotX, float hotspotY) {
+        streamSized = true;
         showingDefault = false;
+        streamWidth = width;
+        streamHeight = height;
+        streamHotspotX = hotspotX;
+        streamHotspotY = hotspotY;
+        showStreamSized(cursor);
+    }
+
+    /** View pixels per stream pixel, desktop zoom included, for a {@link #setStreamCursor} image. */
+    public void setStreamScale(float viewPixelsPerStreamPixel) {
+        if (!(viewPixelsPerStreamPixel > 0) || viewPixelsPerStreamPixel == this.viewPixelsPerStreamPixel) return;
+        this.viewPixelsPerStreamPixel = viewPixelsPerStreamPixel;
+        if (streamSized) showStreamSized(cursor);
+    }
+
+    private void showStreamSized(Drawable cursor) {
+        float scale = viewPixelsPerStreamPixel;
+        show(cursor, Math.max(1, Math.round(streamWidth * scale)), Math.max(1, Math.round(streamHeight * scale)),
+                streamHotspotX * scale, streamHotspotY * scale);
+    }
+
+    private void show(Drawable cursor, int width, int height, float hotspotX, float hotspotY) {
         this.cursor = cursor;
         this.hotspotX = hotspotX;
         this.hotspotY = hotspotY;

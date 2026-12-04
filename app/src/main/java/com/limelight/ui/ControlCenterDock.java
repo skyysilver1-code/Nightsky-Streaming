@@ -196,8 +196,8 @@ public final class ControlCenterDock extends Dialog implements ControlCenterFram
         int headerBottom = low ? Math.round(2 * density) : television ? Math.round(4 * density) : spacing;
         header.header.setPaddingRelative(edge, headerTop, edge, headerBottom);
         tabs.setCompactChrome(low || television, edge, spacing);
-        int footerTop = low ? Math.round(4 * density) : television ? Math.round(6 * density) : spacing;
-        int footerBottom = low ? Math.round(6 * density) : television ? Math.round(12 * density) : edge;
+        int footerTop = low ? Math.round(4 * density) : television ? Math.round(4 * density) : spacing;
+        int footerBottom = low ? Math.round(6 * density) : television ? Math.round(8 * density) : edge;
         footer.setPadding(edge, footerTop, edge, footerBottom);
         if (sheet) ActionSheetRows.addGrabber(panel, context, spacing);
         panel.addView(column, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
@@ -574,6 +574,22 @@ public final class ControlCenterDock extends Dialog implements ControlCenterFram
         }
     }
 
+    // "Buttons to show/hide the Control Center": Start+Select+LB+RB is the chord below, as before the setting;
+    // another chosen combo's buttons go through the gate (nightjar-policy menu_combo); none when Unset.
+    private boolean builtInChord = true;
+    private int menuCombo;
+    private final int[] menuComboGate = new int[4];
+
+    /**
+     * The chosen Control Center combo as button flags (NightjarInputJni.menuComboMask), which closes the Control
+     * Center: Start+Select+LB+RB works as it always has, another one's buttons do nothing here on the way; 0 for none.
+     */
+    public void setMenuCombo(int mask) {
+        builtInChord = mask == com.limelight.nvstream.jni.NightjarInputJni.menuComboMask("start_select_lb_rb", "off");
+        menuCombo = builtInChord ? 0 : mask;
+        java.util.Arrays.fill(menuComboGate, 0);
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
@@ -581,7 +597,37 @@ public final class ControlCenterDock extends Dialog implements ControlCenterFram
             if (source != null) InputSource.remember(source);
             if (source == InputSource.PAD) padSeen(InputSource.vendorOf(event));
         }
+        if (menuCombo != 0 && fromController(event)) {
+            int bit = com.limelight.nvstream.jni.NightjarInputJni.quitButtonFlag(event.getKeyCode());
+            if (bit != 0) {
+                if (event.getRepeatCount() > 0) {
+                    if ((menuComboGate[1] & bit) != 0) return true;
+                } else if (event.getAction() == KeyEvent.ACTION_DOWN || event.getAction() == KeyEvent.ACTION_UP) {
+                    int step = com.limelight.nvstream.jni.NightjarInputJni.menuComboGateStep(menuComboGate, bit,
+                            event.getAction() == KeyEvent.ACTION_DOWN, menuCombo);
+                    if (step == 1) return true;
+                    if (step == 3) {
+                        dismiss();
+                        return true;
+                    }
+                    // A combo button held back on its press runs now, as a whole press; not when the release
+                    // was cancelled (focus taken, the pad gone), which never let go of it here.
+                    if (step == 2 && event.isCanceled()) return true;
+                    if (step == 2) {
+                        KeyEvent press = KeyEvent.changeAction(event, KeyEvent.ACTION_DOWN);
+                        if (!steer(press.getKeyCode(), press)) super.dispatchKeyEvent(press);
+                    }
+                }
+            }
+        }
         return dpadEchoes.drop(event) || steer(event.getKeyCode(), event) || super.dispatchKeyEvent(event);
+    }
+
+    // Real controller keys; the USB driver's keys come already gated (UsbInputStates::steer_menu_with_triggers).
+    private static boolean fromController(KeyEvent event) {
+        int source = event.getSource();
+        return (source & android.view.InputDevice.SOURCE_GAMEPAD) == android.view.InputDevice.SOURCE_GAMEPAD
+                || (source & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK;
     }
 
     private static int chordBit(int key) {
@@ -623,7 +669,8 @@ public final class ControlCenterDock extends Dialog implements ControlCenterFram
             boolean chording = (held & (START | SELECT)) != 0;
             if (first) {
                 held |= bit;
-                if (held == CHORD) chordArmed = true;
+                // Another chosen menu combo, or Unset, replaces the built-in chord (setMenuCombo).
+                if (held == CHORD && builtInChord) chordArmed = true;
             } else if (up) {
                 held &= ~bit;
                 if (chordArmed && held == 0) {

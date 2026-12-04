@@ -140,6 +140,11 @@ public final class HdrPolicy {
         return (displayTypesMask(types) & NightjarPolicyJni.DISPLAY_HDR_DOLBY_VISION) != 0;
     }
 
+    /** Whether the screen reports HDR10+. */
+    public static boolean hasHdr10Plus(int[] types) {
+        return (displayTypesMask(types) & NightjarPolicyJni.DISPLAY_HDR_HDR10_PLUS) != 0;
+    }
+
     public static boolean hasHdr10(int[] types) {
         return NightjarPolicyJni.hdrHasHdr10(displayTypesMask(types));
     }
@@ -218,7 +223,7 @@ public final class HdrPolicy {
      * @param toneMapped the Vulkan renderer tone maps its current swapchain (isHdrToneMapped)
      */
     public static boolean handsBackFromVulkan(boolean hdrReported, boolean toneMapped) {
-        return NightjarPolicyJni.hdrHandsBackFromVulkan(hdrReported, toneMapped);
+        return hdrReported && toneMapped;
     }
 
     /**
@@ -231,7 +236,7 @@ public final class HdrPolicy {
      * @param stopFinished VulkanRendererBridge.stop returned true: the native stop completed
      */
     public static boolean handOverAfterVulkanStop(boolean hadRenderer, boolean stopFinished) {
-        return NightjarPolicyJni.hdrHandOverAfterVulkanStop(hadRenderer, stopFinished);
+        return !hadRenderer || stopFinished;
     }
 
     /**

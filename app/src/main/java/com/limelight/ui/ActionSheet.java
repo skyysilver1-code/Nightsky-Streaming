@@ -258,7 +258,7 @@ public final class ActionSheet extends BottomSheetDialog {
         // A panel over a page samples nothing live: its surface stays the near-opaque one, over the page's dim.
         // Nightsky: no blur window over the stream; the near-opaque panel keeps the video sharp and the GPU free.
         if (STREAM_BLUR && panel && anchor == null && blur == null && !isShowing() && owner != null) {
-            int radius = Math.round(GlassSpec.menuWindow(getContext()).blur);
+            int radius = GlassSpec.menuWindowBlurPx(getContext());
             blur = MenuBlurWindow.openIfAllowed(owner, radius, on -> menuGlass.setOverBlur(on));
             menuGlass.setOverBlur(blur != null);
             if (blur != null) {

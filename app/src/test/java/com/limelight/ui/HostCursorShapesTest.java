@@ -123,6 +123,39 @@ public class HostCursorShapesTest {
         }
     }
 
+    /** Automatic mouse mode: a host image is as large as the PC's cursor in the video, whatever the screen's density. */
+    @Test public void atVideoSizeAnImageScalesWithThePicture() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        LocalCursorView cursor = new LocalCursorView(context);
+        TrackpadPointer pointer = new TrackpadPointer(null, new View(context), cursor, false, null, null);
+        HostCursorShapes shapes = new HostCursorShapes(context.getResources(), cursor, pointer, () -> fail("rejected"), true);
+        try {
+            shapes.accept(image(1, 8));
+            decoded(shapes);
+            assertEquals(16, drawnWidth(cursor));
+            assertEquals(16, drawnHeight(cursor));
+            assertEquals(8f, (float) ReflectionHelpers.getField(cursor, "hotspotX"), 1e-3f);
+            // A 1080p stream drawn 2160 pixels high: one stream pixel takes two.
+            cursor.setStreamScale(2f);
+            assertEquals(32, drawnWidth(cursor));
+            assertEquals(32, drawnHeight(cursor));
+            assertEquals(16f, (float) ReflectionHelpers.getField(cursor, "hotspotX"), 1e-3f);
+            // Nightjar's own arrow keeps its size.
+            cursor.setDefaultCursor();
+            assertEquals(context.getDrawable(com.limelight.R.drawable.ic_local_cursor).getIntrinsicWidth(), drawnWidth(cursor));
+        } finally {
+            shapes.close();
+        }
+    }
+
+    private static int drawnWidth(LocalCursorView cursor) {
+        return ((android.graphics.drawable.Drawable) ReflectionHelpers.getField(cursor, "cursor")).getBounds().width();
+    }
+
+    private static int drawnHeight(LocalCursorView cursor) {
+        return ((android.graphics.drawable.Drawable) ReflectionHelpers.getField(cursor, "cursor")).getBounds().height();
+    }
+
     @Test public void acceptPositionCoalescesBurstAndStopsAfterClose() {
         Context context = RuntimeEnvironment.getApplication();
         View streamView = new View(context);

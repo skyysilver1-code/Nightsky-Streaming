@@ -63,7 +63,6 @@ final class MediaCodecCodecSelector {
     // Cached per-instance PyroWave support verdict so GameStreamUiSetup / format queries avoid re-probing.
     private Boolean cachedPyroWaveSupported;
     private PreferenceConfiguration.FormatOption cachedPyroWaveFormat;
-    private boolean cachedPyroWaveTextureView;
 
     MediaCodecCodecSelector(MediaCodecDecoderRenderer renderer) {
         this.r = renderer;
@@ -96,7 +95,10 @@ final class MediaCodecCodecSelector {
             LimeLog.warning("No AVC decoder found");
         }
 
-        selectHevcAndAv1Decoders(prefs, requestedHdr, false);
+        boolean preferHdr10Plus = requestedHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                prefs.hdrFormat != HdrFormatChoice.HDR10 &&
+                HdrPolicy.hasHdr10Plus(HdrPolicy.displayHdrTypes(outputDisplay));
+        selectHevcAndAv1Decoders(prefs, requestedHdr, false, preferHdr10Plus);
         if (requestedHdr) {
             r.dolbyVisionDecoder = MediaCodecHelper.findDolbyVisionDecoder(
                     MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheSt);
@@ -108,12 +110,12 @@ final class MediaCodecCodecSelector {
                     "No Dolby Vision profile 10 decoder");
         }
         if (Sdr10Policy.decoderChoiceMayChange(prefs.enableSdr10Bit, requestedHdr,
-                prefs.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE, prefs.experimentalPacked444)) {
+                prefs.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE, prefs.packed444)) {
             // 10-bit SDR may pick other decoders, but only for its own 10-bit formats and only ones that
             // report Main10. Everything 8-bit keeps exactly the decoders chosen with the setting off.
             MediaCodecInfo baseHevc = r.hevcDecoder;
             MediaCodecInfo baseAv1 = r.av1Decoder;
-            selectHevcAndAv1Decoders(prefs, requestedHdr, true);
+            selectHevcAndAv1Decoders(prefs, requestedHdr, true, false);
             r.hevcDecoder10 = DecoderSelection.reportsMain10(r.hevcDecoder, "video/hevc", prefs) ? r.hevcDecoder : null;
             r.av1Decoder10 = DecoderSelection.reportsMain10(r.av1Decoder, "video/av01", prefs) ? r.av1Decoder : null;
             r.hevcDecoder = baseHevc;
@@ -139,16 +141,16 @@ final class MediaCodecCodecSelector {
             LimeLog.info("Decoder " + r.avcDecoder.getName() + " wants " + avcOptimalSlicesPerFrame + " slices per frame");
         }
 
-        int hevcLowLatencyMode = prefs.hevcLowLatency();
+        boolean androidLowLatency = !MediaCodecHelper.hasLowLatencyCorruptingDecoder();
+        int hevcLowLatencyMode = PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO;
         if (r.hevcDecoder != null) {
             r.refFrameInvalidationHevc = MediaCodecHelper.decoderSupportsRefFrameInvalidationHevc(r.hevcDecoder,
-                    prefs.codecLowLatency, prefs.vendorLowLatency, hevcLowLatencyMode);
+                    androidLowLatency, true, hevcLowLatencyMode);
             hevcOptimalSlicesPerFrame = MediaCodecHelper.getDecoderOptimalSlicesPerFrame(r.hevcDecoder.getName());
 
             if (r.refFrameInvalidationHevc) {
                 LimeLog.info("Decoder " + r.hevcDecoder.getName() + " will use reference frame invalidation for HEVC");
-            } else if (hevcLowLatencyMode == PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO &&
-                    MediaCodecHelper.autoOmitsHevcLowLatencyFlags(r.hevcDecoder.getName())) {
+            } else if (MediaCodecHelper.autoOmitsHevcLowLatencyFlags(r.hevcDecoder.getName())) {
                 LimeLog.warning("Disabling HEVC RFI for " + r.hevcDecoder.getName() +
                         " because HEVC low-latency flags are omitted automatically");
             }
@@ -174,11 +176,10 @@ final class MediaCodecCodecSelector {
         optimalSlicesPerFrame10 = optimalSlicesPerFrame;
         if (r.hevcDecoder10 != null && r.hevcDecoder10 != r.hevcDecoder) {
             r.refFrameInvalidationHevc10 = MediaCodecHelper.decoderSupportsRefFrameInvalidationHevc(r.hevcDecoder10,
-                    prefs.codecLowLatency, prefs.vendorLowLatency, hevcLowLatencyMode);
+                    androidLowLatency, true, hevcLowLatencyMode);
             optimalSlicesPerFrame10 = (byte) Math.max(avcOptimalSlicesPerFrame,
                     MediaCodecHelper.getDecoderOptimalSlicesPerFrame(r.hevcDecoder10.getName()));
             if (!r.refFrameInvalidationHevc10 &&
-                    hevcLowLatencyMode == PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO &&
                     MediaCodecHelper.autoOmitsHevcLowLatencyFlags(r.hevcDecoder10.getName())) {
                 LimeLog.warning("Disabling 10-bit HEVC RFI for " + r.hevcDecoder10.getName() +
                         " because HEVC low-latency flags are omitted automatically");
@@ -231,15 +232,16 @@ final class MediaCodecCodecSelector {
         return sdr10 && (format & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0;
     }
 
-    private void selectHevcAndAv1Decoders(PreferenceConfiguration prefs, boolean requestedHdr, boolean wantsSdr10) {
-        r.hevcDecoder = DecoderSelection.findHevcDecoder(prefs, requestedHdr, wantsSdr10, r.avcDecoder);
+    private void selectHevcAndAv1Decoders(PreferenceConfiguration prefs, boolean requestedHdr, boolean wantsSdr10,
+                                          boolean preferHdr10Plus) {
+        r.hevcDecoder = DecoderSelection.findHevcDecoder(prefs, requestedHdr, wantsSdr10, r.avcDecoder, preferHdr10Plus);
         if (r.hevcDecoder != null) {
             LimeLog.info("Selected HEVC decoder: " + r.hevcDecoder.getName());
         } else {
             LimeLog.info("No HEVC decoder found");
         }
 
-        r.av1Decoder = DecoderSelection.findAv1Decoder(prefs, requestedHdr, wantsSdr10, r.avcDecoder, r.hevcDecoder);
+        r.av1Decoder = DecoderSelection.findAv1Decoder(prefs, requestedHdr, wantsSdr10, r.avcDecoder, r.hevcDecoder, preferHdr10Plus);
         if (r.av1Decoder != null) {
             LimeLog.info("Selected AV1 decoder: " + r.av1Decoder.getName());
         } else {
@@ -271,7 +273,7 @@ final class MediaCodecCodecSelector {
 
     private boolean runsCorruptingLowLatency(MediaCodecInfo decoder, String mimeType) {
         if (decoder == null || !MediaCodecHelper.runsCorruptingLowLatency(mimeType, decoder.getName(),
-                r.prefs.codecLowLatency, r.prefs.hevcLowLatency())) {
+                !MediaCodecHelper.hasLowLatencyCorruptingDecoder(), PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO)) {
             return false;
         }
         LimeLog.warning("Decoder " + decoder.getName() + " in Android low latency: no RFI for " + mimeType);
@@ -304,13 +306,11 @@ final class MediaCodecCodecSelector {
 
     boolean isPyroWaveSupported() {
         PreferenceConfiguration.FormatOption format = r.prefs.videoFormat;
-        boolean useTextureView = r.prefs.useTextureView;
-        if (format != PreferenceConfiguration.FormatOption.FORCE_PYROWAVE || useTextureView) {
+        if (format != PreferenceConfiguration.FormatOption.FORCE_PYROWAVE) {
             return false;
         }
         if (cachedPyroWaveSupported != null
-                && cachedPyroWaveFormat == format
-                && cachedPyroWaveTextureView == useTextureView) {
+                && cachedPyroWaveFormat == format) {
             return cachedPyroWaveSupported;
         }
         int reason = PyroWaveDecoderRenderer.unavailableReason(r.context);
@@ -320,7 +320,6 @@ final class MediaCodecCodecSelector {
         r.pyroWaveUnavailableReason = reason;
         boolean supported = reason == 0;
         cachedPyroWaveFormat = format;
-        cachedPyroWaveTextureView = useTextureView;
         cachedPyroWaveSupported = supported;
         return supported;
     }
@@ -331,7 +330,7 @@ final class MediaCodecCodecSelector {
     }
 
     static boolean pyroWaveFullChromaDrop(boolean packed444, boolean yuv444) {
-        return NightjarPolicyJni.videoPyroWaveFullChromaDrop(packed444, yuv444);
+        return packed444 && !yuv444;
     }
 
     static int pyroWaveDropReason(boolean chosen, boolean fullChroma, int deviceReason, int hostCodecs,
@@ -353,7 +352,7 @@ final class MediaCodecCodecSelector {
                         MoonBridge.VIDEO_FORMAT_MASK_10BIT;
         // Sharper colored text offers native 4:4:4 first (enableYuv444); packed alone, from an older
         // layer, keeps the 4:2:0 HEVC and AV1 formats packing needs.
-        if (r.prefs.experimentalPacked444 && !r.prefs.enableYuv444) {
+        if (r.prefs.packed444 && !r.prefs.enableYuv444) {
             return getDecoderVideoFormats(r.hevcDecoder, "video/hevc", hdr, false) |
                     getDecoderVideoFormats(r.av1Decoder, "video/av01", hdr, false) | tenBit;
         }
@@ -390,7 +389,7 @@ final class MediaCodecCodecSelector {
         if (!r.stopping) {
             pyroWaveDropReason = pyroWaveDropReason(
                     r.prefs.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE,
-                    pyroWaveFullChromaDrop(r.prefs.experimentalPacked444, r.prefs.enableYuv444),
+                    pyroWaveFullChromaDrop(r.prefs.packed444, r.prefs.enableYuv444),
                     r.pyroWaveUnavailableReason, hostCodecModeSupport, commonFormats,
                     choice, pyroWaveHdrFailure);
         }
@@ -408,7 +407,7 @@ final class MediaCodecCodecSelector {
     int gatePackedHdr(int formats, int width, int height, int fps) {
         packedHdrDrop = null;
         r.packedTenBitOffered = false;
-        if (!r.prefs.experimentalPacked444 ||
+        if (!r.prefs.packed444 ||
                 (formats & MoonBridge.VIDEO_FORMAT_MASK_10BIT) == 0) return formats;
         int modes = r.preparePacked444Modes(formats, width, height, fps);
         if (modes == 0) return formats;
@@ -431,7 +430,7 @@ final class MediaCodecCodecSelector {
 
     int preparePacked444Modes(int formats, int width, int height, int fps) {
         // Off for this session (or never on): nothing to verify, and no decode spent on it.
-        if (!r.prefs.experimentalPacked444) return 0;
+        if (!r.prefs.packed444) return 0;
         // The launch asks first (prepareVideoFormats) and the connection again; verifying costs a decode.
         int[] probe = packedProbe;
         if (probe != null && probe[0] == width && probe[1] == height && probe[2] == fps &&
@@ -445,10 +444,6 @@ final class MediaCodecCodecSelector {
         r.packedTenBitIssue = null;
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             LimeLog.info("Packed 4:4:4 skipped: requires Android 10+");
-            return 0;
-        }
-        if (r.prefs.useTextureView) {
-            LimeLog.info("Packed 4:4:4 skipped: disabled when TextureView is enabled");
             return 0;
         }
         Packed444 geometry = new Packed444(1, width, height, 0, 0);
@@ -529,7 +524,7 @@ final class MediaCodecCodecSelector {
     static boolean vulkanPresents(PreferenceConfiguration prefs, boolean frameWarpListed) {
         return VideoRendererChoice.choose(prefs.vulkanRender, false, Build.VERSION.SDK_INT,
                 VulkanRendererBridge::isSupported, false, prefs.upscalingMode,
-                NightjarPolicyJni.videoRendererFrameWarpAsked(prefs.frameWarp, frameWarpListed),
+                prefs.frameWarp && frameWarpListed,
                 true).renderer == VideoRendererChoice.Renderer.VULKAN;
     }
 
@@ -727,7 +722,7 @@ final class MediaCodecCodecSelector {
             r.packing = null;
             return 0;
         }
-        if ((version != 1 && version != 2) || !r.prefs.experimentalPacked444 ||
+        if ((version != 1 && version != 2) || !r.prefs.packed444 ||
                 width < 64 || height < 64 || width > 16384 || height > 8192) return -1;
         r.packing = new Packed444(version, width, height, colorSpace, colorRange);
         r.vulkanHelper.packingFailed = false;

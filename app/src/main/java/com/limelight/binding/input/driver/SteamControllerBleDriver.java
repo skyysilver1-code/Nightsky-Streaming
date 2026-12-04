@@ -32,6 +32,7 @@ import android.content.Context;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
 
@@ -42,7 +43,7 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.UUID;
 
-public class SteamControllerBleDriver extends AbstractController {
+public class SteamControllerBleDriver extends AbstractSteamController2026Driver {
 
     static final UUID VALVE_SERVICE = UUID.fromString("100f6c32-1735-4313-b402-38567131e5f3");
     private static final long VALVE_UUID_MSB_TAIL = 0x17354313L;
@@ -74,7 +75,7 @@ public class SteamControllerBleDriver extends AbstractController {
     private static final long SETUP_WATCHDOG_MS = 10_000L;
     private static final long CONNECT_WATCHDOG_MS = 40_000L;
     private static final long WRITE_RETRY_MS = 50L;
-    private static final long CLOSE_FALLBACK_MS = 1500L;
+    static final long CLOSE_FALLBACK_MS = 1500L;
     private static final long RUMBLE_RESEND_MS = 40L;
     private static final long RUMBLE_HOLD_MS = 500L;
     private static final int MAX_PENDING_WRITES = 32;
@@ -98,6 +99,8 @@ public class SteamControllerBleDriver extends AbstractController {
     private boolean announced;
     private volatile boolean closing;
     private volatile boolean stopped;
+    private final Object closeMonitor = new Object();
+    private boolean closeCompleted;
     private boolean everConnected;
     private int reconnectAttempts;
     private int shortReportsLogged;
@@ -129,22 +132,8 @@ public class SteamControllerBleDriver extends AbstractController {
     private byte[] devInfoReply;
     private byte[] unitSerialReply;
     private byte[] boardSerialReply;
-    private volatile byte[] cachedAttributes;
 
-    // Input, trackpad, motion, battery, and rumble state.
-    private final boolean[] padActive = new boolean[2];
-    private final float[] lastPadX = new float[2];
-    private final float[] lastPadY = new float[2];
-    private final float[] lastPadP = new float[2];
-    private byte lastBatteryState = MoonBridge.LI_BATTERY_STATE_UNKNOWN;
-    private byte lastBatteryPercent = MoonBridge.LI_BATTERY_PERCENTAGE_UNKNOWN;
-    private volatile long accelIntervalNs;
-    private volatile long gyroIntervalNs;
-    private volatile long lastAccelNs;
-    private volatile long lastGyroNs;
-    private volatile boolean imuActive;
-
-    private volatile boolean steamHapticActive;
+    // BLE-specific rumble resend state.
     private byte[] activeRumbleReport;
     private long rumbleDeadlineMs;
 
@@ -186,16 +175,15 @@ public class SteamControllerBleDriver extends AbstractController {
     public SteamControllerBleDriver(int deviceId, UsbDriverListener listener, Context context,
                                     BluetoothDevice device, boolean motionAllowed) {
         super(deviceId, listener, SteamController2026Driver.VALVE_VENDOR_ID,
-                SteamController2026Driver.PRODUCT_ID_BLE, device != null ? device.getAddress() : null);
+                SteamController2026Driver.PRODUCT_ID_BLE,
+                device != null ? device.getAddress() : null,
+                motionAllowed
+                        ? SteamController2026Driver.FULL_CAPABILITIES
+                        : (short) (SteamController2026Driver.FULL_CAPABILITIES
+                        & ~(MoonBridge.LI_CCAP_ACCEL | MoonBridge.LI_CCAP_GYRO)));
         this.context = context != null ? context.getApplicationContext() : null;
         this.device = device;
         this.motionAllowed = motionAllowed;
-        this.type = MoonBridge.LI_CTYPE_STEAM;
-        this.capabilities = motionAllowed
-                ? SteamController2026Driver.FULL_CAPABILITIES
-                : (short) (SteamController2026Driver.FULL_CAPABILITIES
-                & ~(MoonBridge.LI_CCAP_ACCEL | MoonBridge.LI_CCAP_GYRO));
-        this.supportedButtonFlags = SteamController2026Driver.SUPPORTED_BUTTONS;
         if (context != null && device != null) {
             this.handlerThread = new HandlerThread("SteamControllerBle-" + deviceId,
                     Process.THREAD_PRIORITY_URGENT_DISPLAY);
@@ -291,17 +279,6 @@ public class SteamControllerBleDriver extends AbstractController {
 
     public synchronized boolean isLinkReady() {
         return linkReady && !stopped;
-    }
-
-    @Override
-    public byte[] readSteamAttributesPacket(byte controllerNumber) {
-        byte[] attrs = cachedAttributes;
-        if (!SteamController2026Driver.hasValidAttributes(attrs)) {
-            return null;
-        }
-        byte[] copy = attrs.clone();
-        copy[8] = controllerNumber;
-        return copy;
     }
 
     @SuppressLint("MissingPermission")
@@ -402,6 +379,11 @@ public class SteamControllerBleDriver extends AbstractController {
             handler.removeCallbacksAndMessages(null);
         }
         if (restore) {
+            synchronized (this) {
+                if (writeBusy && gatt != null) {
+                    armWriteWatchdog(writeAttempt);
+                }
+            }
             flushWrites();
             if (handler != null) {
                 handler.postDelayed(closeLink, CLOSE_FALLBACK_MS);
@@ -412,6 +394,38 @@ public class SteamControllerBleDriver extends AbstractController {
         if (wasAnnounced) {
             releaseTouches();
             notifyDeviceRemoved();
+        }
+    }
+
+    /**
+     * Waits up to {@code timeoutMs} for pending teardown GATT writes and {@link BluetoothGatt#close()}
+     * to finish when running off the driver's own {@link HandlerThread}.
+     */
+    public boolean awaitClose(long timeoutMs) {
+        if (handlerThread == null || Looper.myLooper() == handlerThread.getLooper()) {
+            synchronized (closeMonitor) {
+                return !stopped || closeCompleted || !closing;
+            }
+        }
+        long deadlineMs = SystemClock.uptimeMillis() + Math.max(0L, timeoutMs);
+        boolean interrupted = false;
+        synchronized (closeMonitor) {
+            while (stopped && !closeCompleted) {
+                long remainingMs = deadlineMs - SystemClock.uptimeMillis();
+                if (remainingMs <= 0L) {
+                    break;
+                }
+                try {
+                    closeMonitor.wait(remainingMs);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            boolean done = !stopped || closeCompleted;
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            return done;
         }
     }
 
@@ -442,9 +456,14 @@ public class SteamControllerBleDriver extends AbstractController {
                     toClose.close();
                 }
             } catch (SecurityException | IllegalStateException ignored) {
-            }
-            if (quitThread) {
-                handlerThread.quitSafely();
+            } finally {
+                synchronized (closeMonitor) {
+                    closeCompleted = true;
+                    closeMonitor.notifyAll();
+                }
+                if (quitThread) {
+                    handlerThread.quitSafely();
+                }
             }
         }
     };
@@ -600,6 +619,14 @@ public class SteamControllerBleDriver extends AbstractController {
         @Override
         public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
             if (stopped) {
+                if (closing && g == gatt && newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    LimeLog.info("SteamControllerBle: disconnected while closing (status=" + status + ")");
+                    if (handler != null) {
+                        handler.post(closeLink);
+                    } else {
+                        closeLink.run();
+                    }
+                }
                 return;
             }
             if (g != gatt) {
@@ -969,42 +996,7 @@ public class SteamControllerBleDriver extends AbstractController {
         if (payload == null || payload.length < SteamController2026Driver.INPUT_PAYLOAD_WIRELESS_SIZE) {
             return;
         }
-        int padShift = timestamped ? 2 : 0;
-        int rawButtons = SteamController2026Driver.readLeInt(payload, 1);
-        buttonFlags = SteamController2026Driver.decodeButtons(rawButtons);
-        leftTrigger = SteamController2026Driver.triggerToFloat(SteamController2026Driver.readLeShort(payload, 5));
-        rightTrigger = SteamController2026Driver.triggerToFloat(SteamController2026Driver.readLeShort(payload, 7));
-        leftStickX = SteamController2026Driver.stickToFloat(SteamController2026Driver.readLeShort(payload, 9));
-        leftStickY = -SteamController2026Driver.stickToFloat(SteamController2026Driver.readLeShort(payload, 11));
-        rightStickX = SteamController2026Driver.stickToFloat(SteamController2026Driver.readLeShort(payload, 13));
-        rightStickY = -SteamController2026Driver.stickToFloat(SteamController2026Driver.readLeShort(payload, 15));
-        reportInput();
-
-        stepTrackpad((byte) 0, (rawButtons & SteamController2026Driver.SC26_BTN_LEFT_PAD_TOUCH) != 0,
-                SteamController2026Driver.readLeShort(payload, 17 + padShift),
-                SteamController2026Driver.readLeShort(payload, 19 + padShift),
-                SteamController2026Driver.readLeU16(payload, 21 + padShift));
-        stepTrackpad((byte) 1, (rawButtons & SteamController2026Driver.SC26_BTN_RIGHT_PAD_TOUCH) != 0,
-                SteamController2026Driver.readLeShort(payload, 23 + padShift),
-                SteamController2026Driver.readLeShort(payload, 25 + padShift),
-                SteamController2026Driver.readLeU16(payload, 27 + padShift));
-
-        long aInt = accelIntervalNs;
-        if (aInt != 0L && (lastAccelNs == 0L || nowNs - lastAccelNs >= aInt)) {
-            float ax = SteamController2026Driver.readLeShort(payload, 33) * SteamController2026Driver.ACCEL_SCALE;
-            float ay = SteamController2026Driver.readLeShort(payload, 35) * SteamController2026Driver.ACCEL_SCALE;
-            float az = SteamController2026Driver.readLeShort(payload, 37) * SteamController2026Driver.ACCEL_SCALE;
-            listener.reportControllerMotion(getControllerId(), MoonBridge.LI_MOTION_TYPE_ACCEL, ax, az, -ay);
-            lastAccelNs = SteamController2026Driver.advanceMotionTimestamp(lastAccelNs, nowNs, aInt);
-        }
-        long gInt = gyroIntervalNs;
-        if (gInt != 0L && (lastGyroNs == 0L || nowNs - lastGyroNs >= gInt)) {
-            float gx = SteamController2026Driver.readLeShort(payload, 39) * SteamController2026Driver.GYRO_SCALE;
-            float gy = SteamController2026Driver.readLeShort(payload, 41) * SteamController2026Driver.GYRO_SCALE;
-            float gz = SteamController2026Driver.readLeShort(payload, 43) * SteamController2026Driver.GYRO_SCALE;
-            listener.reportControllerMotion(getControllerId(), MoonBridge.LI_MOTION_TYPE_GYRO, gx, gz, -gy);
-            lastGyroNs = SteamController2026Driver.advanceMotionTimestamp(lastGyroNs, nowNs, gInt);
-        }
+        handleInputPayload(payload, 0, timestamped, nowNs);
     }
 
     /** Decodes an ID-less BLE battery payload ({@code [chargeState, percent, ...]}). */
@@ -1012,56 +1004,7 @@ public class SteamControllerBleDriver extends AbstractController {
         if (payload == null || payload.length < 2) {
             return;
         }
-        byte state = SteamController2026Driver.decodeBatteryState(payload[0] & 0xFF);
-        byte pct = (byte) Math.min(100, payload[1] & 0xFF);
-        if (state != lastBatteryState || pct != lastBatteryPercent) {
-            lastBatteryState = state;
-            lastBatteryPercent = pct;
-            listener.reportControllerBattery(getControllerId(), state, pct);
-        }
-    }
-
-    private void stepTrackpad(byte pad, boolean touched, short rawX, short rawY, int rawPressure) {
-        int idx = pad & 1;
-        if (touched) {
-            float x = SteamController2026Driver.clampUnit((rawX + 32768) / 65535.0f);
-            float y = SteamController2026Driver.clampUnit((32768 - rawY) / 65535.0f);
-            float p = SteamController2026Driver.clampUnit(Math.min(65535, rawPressure << 1) / 65535.0f);
-            byte event;
-            if (!padActive[idx]) {
-                padActive[idx] = true;
-                event = MoonBridge.LI_TOUCH_EVENT_DOWN;
-            } else if (lastPadX[idx] != x || lastPadY[idx] != y || lastPadP[idx] != p) {
-                event = MoonBridge.LI_TOUCH_EVENT_MOVE;
-            } else {
-                return;
-            }
-            lastPadX[idx] = x;
-            lastPadY[idx] = y;
-            lastPadP[idx] = p;
-            listener.reportControllerTouch(getControllerId(), event, pad, idx, x, y, p);
-        } else if (padActive[idx]) {
-            padActive[idx] = false;
-            lastPadP[idx] = 0.0f;
-            listener.reportControllerTouch(
-                    getControllerId(), MoonBridge.LI_TOUCH_EVENT_UP, pad, idx, lastPadX[idx], lastPadY[idx], 0.0f);
-        }
-    }
-
-    private void releaseTouches() {
-        for (int idx = 0; idx < 2; idx++) {
-            if (padActive[idx]) {
-                padActive[idx] = false;
-                lastPadP[idx] = 0.0f;
-                listener.reportControllerTouch(
-                        getControllerId(), MoonBridge.LI_TOUCH_EVENT_UP, (byte) idx, idx, lastPadX[idx], lastPadY[idx], 0.0f);
-            }
-        }
-    }
-
-    private void forgetTouches() {
-        padActive[0] = false;
-        padActive[1] = false;
+        handleBatteryPayload(payload, 0);
     }
 
     @SuppressLint("MissingPermission")
@@ -1475,22 +1418,9 @@ public class SteamControllerBleDriver extends AbstractController {
     @Override
     public void setMotionEventState(byte motionType, short reportRateHz) {
         int rate = motionAllowed ? (reportRateHz & 0xFFFF) : 0;
-        long intervalNs = rate > 0 ? 1_000_000_000L / rate : 0L;
-        if (motionType == MoonBridge.LI_MOTION_TYPE_ACCEL) {
-            accelIntervalNs = intervalNs;
-            lastAccelNs = 0L;
-        } else if (motionType == MoonBridge.LI_MOTION_TYPE_GYRO) {
-            gyroIntervalNs = intervalNs;
-            lastGyroNs = 0L;
-        } else {
-            return;
-        }
-        boolean wantImu = accelIntervalNs != 0L || gyroIntervalNs != 0L;
-        if (wantImu != imuActive) {
-            imuActive = wantImu;
-            if (handler != null && !stopped) {
-                handler.post(() -> enqueueWrite(buildLinkSettingsCommand(true, imuActive)));
-            }
+        Boolean wantImu = updateMotionState(motionType, rate);
+        if (wantImu != null && handler != null && !stopped) {
+            handler.post(() -> enqueueWrite(buildLinkSettingsCommand(true, imuActive)));
         }
     }
 
@@ -1515,10 +1445,5 @@ public class SteamControllerBleDriver extends AbstractController {
             rumbleDeadlineMs = SystemClock.uptimeMillis() + RUMBLE_HOLD_MS;
             rumbleRefresh.run();
         });
-    }
-
-    @Override
-    public void rumbleTriggers(short leftTrigger, short rightTrigger) {
-        // SC26 has no separate trigger motors.
     }
 }

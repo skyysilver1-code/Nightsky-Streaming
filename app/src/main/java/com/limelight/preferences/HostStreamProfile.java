@@ -16,8 +16,9 @@ import java.util.Map;
  */
 public final class HostStreamProfile {
     static final String PREFERENCES = "HostStreamProfiles";
-    // Rubylight accepts up to 2 Gbps at stream setup; PyroWave's clean 4K60 needs about 1.6 Gbps.
+    // Conventional codecs stay <= 2 Gbps; PyroWave profiles may store up to 8 Gbps.
     static final int MAX_BITRATE_KBPS = StreamConfiguration.MAX_BITRATE_KBPS;
+    static final int PYROWAVE_MAX_BITRATE_KBPS = StreamConfiguration.PYROWAVE_MAX_BITRATE_KBPS;
     static final String FORMAT = "v2";
     private static final String NATIVE = "native";
 
@@ -29,11 +30,6 @@ public final class HostStreamProfile {
     public Integer displayScale;
     public PreferenceConfiguration.FormatOption codec;
     public Boolean virtualDisplay, hdr, fullRange, yuv444, vrr;
-    /**
-     * Real VRR, set only with {@code vrr} on: the Variable refresh rate row's On (true) or Fastest (false), so the two
-     * travel together as one value (VrrChoice). Null with VRR set follows the layers below, as layers saved before it did.
-     */
-    public Boolean realVrr;
     public UpscalingPolicy.Mode upscalingMode;
     public Integer upscalingSharpness;
     private Integer casStrength, lumaStrength;
@@ -64,12 +60,6 @@ public final class HostStreamProfile {
     }
     /** A frame pacing choice as the global setting stores it, e.g. "balanced". */
     public String pacing;
-    /**
-     * The Frame pacing row's other two values, set with {@code pacing} by its choice (FramePacingChoice): the PC's
-     * frame times on a fixed refresh, and Balanced's "Keep only the newest frame". Null follows the layers below, as
-     * layers saved before them did: there the main switch for the PC's frame times still wins over a layer's pacing.
-     */
-    public Boolean hostFrameTimes, dropLateFrames;
     /** RTX HDR and RTX Video enhancement turned on or off for this PC's streams; null follows its app setting. */
     public Boolean rtxHdr, rtxVideo;
     /** The "HDR format" row; null follows the layers below. */
@@ -103,7 +93,7 @@ public final class HostStreamProfile {
         this.width = requireRange(width, 64, 16384);
         this.height = requireRange(height, 64, 16384);
         this.refreshRateX100 = requireRange(refreshRateX100, 100, 100000);
-        this.bitrate = requireRange(bitrate, 500, MAX_BITRATE_KBPS);
+        this.bitrate = requireRange(bitrate, 500, PYROWAVE_MAX_BITRATE_KBPS);
         this.renderScale = requireRange(renderScale, 50, 200);
         this.codec = codec;
         this.virtualDisplay = virtualDisplay;
@@ -135,7 +125,7 @@ public final class HostStreamProfile {
     static int parseBitrateMbps(String text) {
         try {
             return requireRange(new BigDecimal(text.trim().replace(',', '.'))
-                    .movePointRight(3).intValueExact(), 500, MAX_BITRATE_KBPS);
+                    .movePointRight(3).intValueExact(), 500, PYROWAVE_MAX_BITRATE_KBPS);
         } catch (ArithmeticException e) {
             throw new IllegalArgumentException("Bitrate needs at most three decimal places", e);
         }
@@ -152,8 +142,8 @@ public final class HostStreamProfile {
     public boolean isEmpty() {
         return nativeResolution == null && refreshRateX100 == null && bitrate == null && renderScale == null &&
                 displayScale == null && codec == null && virtualDisplay == null && hdr == null && fullRange == null &&
-                yuv444 == null && vrr == null && realVrr == null && upscalingMode == null && upscalingSharpness == null && pacing == null &&
-                hostFrameTimes == null && dropLateFrames == null && rtxHdr == null && rtxVideo == null && hdrFormat == null &&
+                yuv444 == null && vrr == null && upscalingMode == null && upscalingSharpness == null && pacing == null &&
+                rtxHdr == null && rtxVideo == null && hdrFormat == null &&
                 playHostAudio == null && casStrength == null && lumaStrength == null;
     }
 
@@ -171,7 +161,7 @@ public final class HostStreamProfile {
             case VRR: return vrr != null;
             case YUV444: return yuv444 != null;
             case FULL_RANGE: return fullRange != null;
-            case PACING: return pacing != null || hostFrameTimes != null || dropLateFrames != null;
+            case PACING: return pacing != null;
             case VIRTUAL_DISPLAY: return virtualDisplay != null;
             case DISPLAY_SCALE: return displayScale != null;
             case RTX_HDR: return rtxHdr != null;
@@ -198,17 +188,10 @@ public final class HostStreamProfile {
             case CAS_STRENGTH: casStrength = from.casStrength; break;
             case LUMA_STRENGTH: lumaStrength = from.lumaStrength; break;
             case HDR: hdr = from.hdr; break;
-            case VRR:
-                vrr = from.vrr;
-                realVrr = from.realVrr;
-                break;
+            case VRR: vrr = from.vrr; break;
             case YUV444: yuv444 = from.yuv444; break;
             case FULL_RANGE: fullRange = from.fullRange; break;
-            case PACING:
-                pacing = from.pacing;
-                hostFrameTimes = from.hostFrameTimes;
-                dropLateFrames = from.dropLateFrames;
-                break;
+            case PACING: pacing = from.pacing; break;
             case VIRTUAL_DISPLAY: virtualDisplay = from.virtualDisplay; break;
             case DISPLAY_SCALE: displayScale = from.displayScale; break;
             case RTX_HDR: rtxHdr = from.rtxHdr; break;
@@ -268,10 +251,9 @@ public final class HostStreamProfile {
         // A layer's yuv444 is Sharper colored text: Automatic tries native 4:4:4, then packed full chroma.
         if (yuv444 != null) {
             config.enableYuv444 = yuv444;
-            config.experimentalPacked444 = yuv444;
+            config.packed444 = yuv444;
         }
         if (vrr != null) config.vrr = vrr;
-        if (realVrr != null) config.realVrr = realVrr;
         if (upscalingMode != null && upscalingMode != config.upscalingMode) {
             config.upscalingSharpness = config.defaultSharpness(upscalingMode);
             config.upscalingMode = upscalingMode;
@@ -279,15 +261,9 @@ public final class HostStreamProfile {
         Integer strength = sharpeningStrength(config.upscalingMode);
         if (strength != null) config.upscalingSharpness = strength;
         if (pacing != null) config.framePacing = PreferenceConfiguration.framePacingValue(pacing);
-        // The caller resolves the PC's frame times against VRR afterwards (resolveHostFrameTimes).
-        if (hostFrameTimes != null) config.gridHostFrameTimes = hostFrameTimes;
-        if (dropLateFrames != null) config.dropLateFrames = dropLateFrames;
         if (rtxHdr != null) config.rtxHdr = rtxHdr;
         if (rtxVideo != null) config.rtxVideo = rtxVideo;
         if (playHostAudio != null) config.playHostAudio = playHostAudio;
-        if (config.enableHdr || config.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE) {
-            config.useTextureView = false;
-        }
     }
 
     /**
@@ -313,7 +289,7 @@ public final class HostStreamProfile {
         if (hdrFormat == global.hdrFormat) hdrFormat = null;
         if (fullRange != null && fullRange == global.fullRange) fullRange = null;
         if (yuv444 != null && yuv444 == global.enableYuv444) yuv444 = null;
-        if (vrr != null && vrr == global.vrr && (realVrr == null || realVrr == global.realVrr)) vrr = realVrr = null;
+        if (vrr != null && vrr == global.vrr) vrr = null;
         if (upscalingMode == global.upscalingMode) upscalingMode = null;
         if (upscalingSharpness != null && upscalingSharpness == global.upscalingSharpness) upscalingSharpness = null;
         if (playHostAudio != null && playHostAudio == global.playHostAudio) playHostAudio = null;
@@ -336,14 +312,11 @@ public final class HostStreamProfile {
         if (fullRange != null) out.append(";full_range=").append(fullRange);
         if (yuv444 != null) out.append(";yuv444=").append(yuv444);
         if (vrr != null) out.append(";vrr=").append(vrr);
-        if (realVrr != null) out.append(";real_vrr=").append(realVrr);
         if (upscalingMode != null) out.append(";upscaling=").append(upscalingMode.name());
         if (upscalingSharpness != null) out.append(";sharpness=").append(upscalingSharpness);
         if (casStrength != null) out.append(";cas_strength=").append(casStrength);
         if (lumaStrength != null) out.append(";luma_strength=").append(lumaStrength);
         if (pacing != null) out.append(";pacing=").append(pacing);
-        if (hostFrameTimes != null) out.append(";host_times=").append(hostFrameTimes);
-        if (dropLateFrames != null) out.append(";newest=").append(dropLateFrames);
         if (rtxHdr != null) out.append(";rtx_hdr=").append(rtxHdr);
         if (rtxVideo != null) out.append(";rtx_video=").append(rtxVideo);
         if (playHostAudio != null) out.append(";host_audio=").append(playHostAudio);
@@ -388,11 +361,6 @@ public final class HostStreamProfile {
                 if (strict) throw e;
             }
         }
-        // Real VRR is part of VRR on; alone it would change nothing a layer shows.
-        if (!Boolean.TRUE.equals(profile.vrr)) profile.realVrr = null;
-        // Both belong to the layer's own pacing, and the newest-frame switch to Balanced alone.
-        if (profile.pacing == null) profile.hostFrameTimes = null;
-        if (!"balanced".equals(profile.pacing)) profile.dropLateFrames = null;
         return profile;
     }
 
@@ -413,7 +381,7 @@ public final class HostStreamProfile {
                 profile.refreshRateX100 = requireRange(Integer.parseInt(field), 100, 100000);
                 break;
             case "bitrate":
-                profile.bitrate = requireRange(Integer.parseInt(field), 500, MAX_BITRATE_KBPS);
+                profile.bitrate = requireRange(Integer.parseInt(field), 500, PYROWAVE_MAX_BITRATE_KBPS);
                 break;
             case "scale":
                 profile.renderScale = requireRange(Integer.parseInt(field), 50, 200);
@@ -444,9 +412,6 @@ public final class HostStreamProfile {
             case "vrr":
                 profile.vrr = parseBoolean(field);
                 break;
-            case "real_vrr":
-                profile.realVrr = parseBoolean(field);
-                break;
             case "upscaling": {
                 String[] parts = field.split(":", -1);
                 if (parts.length > 2) throw new IllegalArgumentException("Invalid upscaling");
@@ -467,11 +432,11 @@ public final class HostStreamProfile {
             case "pacing":
                 profile.pacing = requirePacing(field);
                 break;
+            case "real_vrr":
             case "host_times":
-                profile.hostFrameTimes = parseBoolean(field);
-                break;
             case "newest":
-                profile.dropLateFrames = parseBoolean(field);
+                // Retired keys kept readable from older saved profiles.
+                parseBoolean(field);
                 break;
             case "rtx_hdr":
                 profile.rtxHdr = parseBoolean(field);
@@ -518,9 +483,9 @@ public final class HostStreamProfile {
         boolean changed = nativeResolution != null || width != null || height != null
                 || refreshRateX100 != null || codec != null
                 || hdr != null || fullRange != null || yuv444 != null
-                || vrr != null || realVrr != null
+                || vrr != null
                 || upscalingMode != null || upscalingSharpness != null || casStrength != null || lumaStrength != null
-                || pacing != null || hostFrameTimes != null || dropLateFrames != null
+                || pacing != null
                 || rtxHdr != null || rtxVideo != null || hdrFormat != null;
         nativeResolution = null;
         width = null;
@@ -531,14 +496,11 @@ public final class HostStreamProfile {
         fullRange = null;
         yuv444 = null;
         vrr = null;
-        realVrr = null;
         upscalingMode = null;
         upscalingSharpness = null;
         casStrength = null;
         lumaStrength = null;
         pacing = null;
-        hostFrameTimes = null;
-        dropLateFrames = null;
         rtxHdr = null;
         rtxVideo = null;
         hdrFormat = null;
@@ -591,7 +553,6 @@ public final class HostStreamProfile {
         // VRR turns off frame timing on a Rubylight PC; the old screen saved a copy of the global
         // switch with every profile, so it follows the main setting again.
         profile.vrr = null;
-        profile.realVrr = null;
         return profile.isEmpty() ? "" : profile.serialize();
     }
 

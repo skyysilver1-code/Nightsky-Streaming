@@ -12,9 +12,6 @@ pub use skipped_picture::*;
 pub enum PacingMode {
     HostTimes,
     Immediate,
-    /// Immediate, with the slices of a frame presented ahead of the beam (B10 step 4). Never
-    /// chosen by `pacing`: the stream switches to it when the display's probe allows.
-    BeamRace,
     Vsync,
 }
 
@@ -23,18 +20,23 @@ impl PacingMode {
         match self {
             PacingMode::HostTimes => "VRR, PC frame times",
             PacingMode::Immediate => "Immediate",
-            PacingMode::BeamRace => "Beam race",
             PacingMode::Vsync => "V-Sync",
         }
     }
 }
 
 pub fn pacing(settings: &crate::config::Settings, tearing_supported: bool) -> (PacingMode, bool) {
+    pacing_for(settings, tearing_supported, false)
+}
+
+pub fn pacing_for(
+    settings: &crate::config::Settings,
+    tearing_supported: bool,
+    packed_444: bool,
+) -> (PacingMode, bool) {
     let vrr = settings.vrr && tearing_supported;
     let mode = if vrr {
-        // `experimental_packed_444` is the stream's pick here: the launch's settings hold "Sharper
-        // colored text" as `full_chroma::decide` resolved it, packed full chroma or not.
-        if settings.present_at_host_times && !(cfg!(windows) && settings.experimental_packed_444) {
+        if !(cfg!(windows) && packed_444) {
             PacingMode::HostTimes
         } else {
             PacingMode::Immediate
@@ -46,10 +48,9 @@ pub fn pacing(settings: &crate::config::Settings, tearing_supported: bool) -> (P
 }
 
 /// The pacing without VRR: V-Sync, or immediate when the settings turn V-Sync off and the frame
-/// pacing is the lowest latency (every other frame pacing waits for the refresh, and so do the
-/// PC's frame times, whose pictures go out for a refresh).
+/// pacing is the lowest latency (every other frame pacing waits for the refresh).
 pub fn without_vrr(settings: &crate::config::Settings) -> PacingMode {
-    if settings.vsync || settings.frame_pacing.forces_vsync() || settings.host_frame_times {
+    if settings.vsync || settings.frame_pacing.forces_vsync() {
         PacingMode::Vsync
     } else {
         PacingMode::Immediate
@@ -111,17 +112,29 @@ pub fn frame_us(fps: u32) -> u64 {
 
 /// The pacing once the display check (`race_probe`) has a verdict: a VRR stream on a display that
 /// scans at its own rate whatever is presented tears on nearly every present (99% of them on a
-/// 120 Hz laptop panel), so it takes the pacing it would have without VRR (`fallback`, from
-/// `without_vrr`): V-Sync, or immediate when the settings turn V-Sync off. Anything else keeps its
-/// mode: still checking, VRR seen, or a reason that says nothing about the refresh (a window, no
-/// scan line, no restart seen under composition, a stream at the display's own rate).
+/// 120 Hz laptop panel), and a windowed stream is composed by the desktop rather than racing or
+/// varying the panel (`Reason::Windowed`), so both take the pacing they would have without VRR
+/// (`fallback`, from `without_vrr`): V-Sync, or immediate when the settings turn V-Sync off. Anything
+/// else keeps its mode: still checking, VRR seen, or a reason that says nothing about the refresh
+/// (no scan line, no restart seen under composition, a stream at the display's own rate).
 pub fn after_display_check(
     mode: PacingMode,
     verdict: &super::super::scanline::Verdict,
     fallback: PacingMode,
 ) -> PacingMode {
     match mode {
-        PacingMode::Immediate | PacingMode::HostTimes if verdict.fixed_refresh() => fallback,
+        PacingMode::Immediate | PacingMode::HostTimes
+            if verdict.fixed_refresh()
+                || matches!(
+                    verdict,
+                    super::super::scanline::Verdict::Off(
+                        super::super::scanline::Reason::Windowed,
+                        _
+                    )
+                ) =>
+        {
+            fallback
+        }
         mode => mode,
     }
 }
@@ -151,17 +164,16 @@ pub fn deadline_before_refresh(refresh_hz: f32) -> i64 {
     (3_000.0 + refresh_us / 4.0).min(refresh_us * 3.0 / 5.0) as i64
 }
 
-/// Whether fractional V-Sync stands aside for VRR: the user chose VRR where this display offers it
-/// (the launch plan's `vrr`, which the settings screen hides the row on), even where the display
-/// check turned the stream to V-Sync pacing, or the pacing shows pictures as they come. The PC's
-/// frame times place each picture on a refresh of their own (`Pacer::host_grid`), so it stands
-/// aside for them too. A row the screen hides never holds a picture.
+/// Whether fractional V-Sync stands aside for VRR: VRR is active on this display (`vrr_active`,
+/// false when VRR is off or when the display check fell back to V-Sync on a fixed-refresh or
+/// windowed display), or the pacing shows pictures as they come. The PC's frame times place each
+/// picture on a refresh of their own (`Pacer::host_grid`), so it stands aside for them too.
 pub fn fractional_vsync_stands_aside(
-    vrr_chosen: bool,
+    vrr_active: bool,
     mode: PacingMode,
     host_frame_times: bool,
 ) -> bool {
-    vrr_chosen || mode != PacingMode::Vsync || host_frame_times
+    vrr_active || mode != PacingMode::Vsync || host_frame_times
 }
 
 /// The draws a held picture's margin follows (`DrawTime`): 32, half a second at 60 fps.
@@ -672,14 +684,6 @@ impl Pacer {
             hold_us,
             late,
         )
-    }
-
-    /// The raced frame number of the next picture and when it is due, if one is waiting.
-    #[cfg(any(windows, test))]
-    pub fn front_race(&self) -> Option<(u64, u64)> {
-        super::super::pipeline::lock(&self.pending)
-            .front()
-            .map(|p| (p.decoded.race_seq, p.present_us))
     }
 
     /// When the next picture is due, if one is waiting.

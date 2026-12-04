@@ -347,6 +347,87 @@ public class GameTouchInputTest {
     }
 
     @Test
+    public void trackpadModeKeepsLocalCursorOffAndReliesOnHostCursorCompositing() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
+        config.localMouseCursor = false;
+        config.width = 1920;
+        config.height = 1080;
+        View background = layout(game, 0, 0);
+        ReflectionHelpers.callInstanceMethod(game.touchInput, "initializeTouchContexts");
+
+        TrackpadPointer pointer = ReflectionHelpers.getField(game, "trackpadPointer");
+        assertNotNull(pointer);
+        assertFalse("TouchMode.TRACKPAD without localMouseCursor must not enable local cursor",
+                pointer.isLocalCursor());
+        assertNull("TouchMode.TRACKPAD must not request 0x5540 host cursor shapes",
+                game.hostCursorShapes);
+
+        long now = android.os.SystemClock.uptimeMillis();
+        touchAt(game, background, MotionEvent.ACTION_DOWN, 500, 250, now);
+        touchAt(game, background, MotionEvent.ACTION_MOVE, 560, 290, now + 16);
+        touchAt(game, background, MotionEvent.ACTION_UP, 560, 290, now + 32);
+        assertTrue("TouchMode.TRACKPAD must not switch to absolute position sends when absoluteMouseMode is off",
+                connection.positions.isEmpty());
+        assertFalse(connection.moves.isEmpty());
+    }
+
+    @Test
+    public void automaticMouseDefaultDoesNotEngageInTrackpadModeWithoutAPhysicalMouse() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
+        config.mouseMode = com.limelight.preferences.MouseModeChoice.AUTOMATIC;
+        config.localMouseCursor = false;
+        config.width = 1920;
+        config.height = 1080;
+        layout(game, 0, 0);
+        ReflectionHelpers.callInstanceMethod(game.touchInput, "initializeTouchContexts");
+
+        TrackpadPointer pointer = ReflectionHelpers.getField(game, "trackpadPointer");
+        assertNotNull(pointer);
+        assertFalse("Without a physical mouse, Automatic mode must stay inactive in Trackpad mode (nightjar#262)",
+                game.touchInput.physicalMouseAvailable());
+        assertFalse("TouchMode.TRACKPAD must not enable local cursor when mouseMode is Automatic without a mouse",
+                pointer.isLocalCursor());
+        assertNull("TouchMode.TRACKPAD must not create AutomaticMouse without a physical mouse",
+                game.automaticMouse);
+        assertNull("TouchMode.TRACKPAD must not request 0x5540 cursor shapes without a physical mouse",
+                game.hostCursorShapes);
+
+        // Once a physical mouse event arrives, physicalMouseAvailable becomes true so Automatic mode can engage.
+        game.touchInput.notePhysicalMouseUsed();
+        assertTrue(game.touchInput.physicalMouseAvailable());
+    }
+
+    @Test
+    public void savedLocalMouseCursorDoesNotEngageInTrackpadModeWithoutAPhysicalMouse() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
+        config.mouseMode = com.limelight.preferences.MouseModeChoice.CAPTURED;
+        config.localMouseCursor = true;
+        config.width = 1920;
+        config.height = 1080;
+        layout(game, 0, 0);
+        ReflectionHelpers.callInstanceMethod(game.touchInput, "initializeTouchContexts");
+
+        TrackpadPointer pointer = ReflectionHelpers.getField(game, "trackpadPointer");
+        assertNotNull(pointer);
+        assertFalse("Saved localMouseCursor without a physical mouse must not enable local cursor in Trackpad mode (nightjar#262)",
+                pointer.isLocalCursor());
+        assertFalse(pointer.isMouseLocalCursor());
+        assertNull("TouchMode.TRACKPAD must not request 0x5540 host cursor shapes without a physical mouse",
+                game.hostCursorShapes);
+
+        // Once a physical mouse event arrives, local mouse cursor activates cleanly.
+        game.touchInput.notePhysicalMouseUsed();
+        assertTrue(pointer.isMouseLocalCursor());
+        assertTrue(pointer.isLocalCursor());
+    }
+
+    @Test
     public void cancelTouchInputCancelsPhysicalTouchpadFallbackDrag() {
         RecordingConnection connection = new RecordingConnection();
         Game game = game(connection);
@@ -409,6 +490,41 @@ public class GameTouchInputTest {
         touch(game, background, MotionEvent.ACTION_UP, 25, 200);
         assertArrayEquals(new int[] {0, 200, 600, 400}, connection.positions.get(0));
         Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS);
+    }
+
+    @Test
+    public void unrelatedInputDeviceHotplugKeepsBuiltInTouchpadCursorActive() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
+        config.mouseMode = com.limelight.preferences.MouseModeChoice.AUTOMATIC;
+        config.localMouseCursor = true;
+        layout(game, 0, 0);
+        ReflectionHelpers.callInstanceMethod(game.touchInput, "initializeTouchContexts");
+
+        TrackpadPointer pointer = ReflectionHelpers.getField(game, "trackpadPointer");
+        assertFalse("no physical mouse yet", game.touchInput.physicalMouseAvailable());
+        assertFalse("local mouse cursor stays off before pointer input", pointer.isMouseLocalCursor());
+
+        // Built-in or DeX touchpad sends input (isExternal() == false, so hasExternalMouse() == false).
+        game.touchInput.notePhysicalMouseUsed();
+        assertTrue(game.touchInput.physicalMouseAvailable());
+        assertTrue(pointer.isMouseLocalCursor());
+
+        // Unrelated device hotplug (e.g. Bluetooth controller wake/sleep) must not clear the latch.
+        game.touchInput.onInputDevicesChanged();
+        assertTrue("unrelated hotplug must keep built-in/DeX touchpad active",
+                game.touchInput.physicalMouseAvailable());
+        assertTrue("unrelated hotplug must not disable mouseLocalCursor",
+                pointer.isMouseLocalCursor());
+
+        // Unplugging a previously attached external mouse does clear the latch and local mouse cursor.
+        ReflectionHelpers.setField(game.touchInput, "hadExternalMouse", true);
+        game.touchInput.onInputDevicesChanged();
+        assertFalse("removing an attached external mouse clears physicalMouseSeen",
+                game.touchInput.physicalMouseAvailable());
+        assertFalse("removing an attached external mouse disables mouseLocalCursor",
+                pointer.isMouseLocalCursor());
     }
 
     static com.limelight.ui.DesktopGestures enableZoom(Game game) {

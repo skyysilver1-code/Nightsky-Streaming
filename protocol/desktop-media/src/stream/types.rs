@@ -10,9 +10,9 @@ use rubylight_protocol::control::Reconfigure;
 
 use super::{
     color_probe, overlay, pipeline, present::PacingMode, rate_change, recovery,
-    MSG_AVG_DECODE_TIME, MSG_HOST_NOT_PNG, MSG_HOST_UNCONVERTIBLE_IMAGE,
+    MSG_HOST_NOT_PNG, MSG_HOST_UNCONVERTIBLE_IMAGE,
     MSG_HOST_UNREADABLE_IMAGE, MSG_IMAGE_CLIPBOARD_FORBIDDEN, MSG_IMAGE_CLIPBOARD_NO_ANSWER,
-    MSG_IMAGE_TOO_LARGE, MSG_LOCAL_NOT_PNG, MSG_MS_UNIT, MSG_SHORTCUT_NEEDS_SYSTEM_KEYS,
+    MSG_IMAGE_TOO_LARGE, MSG_LOCAL_NOT_PNG, MSG_SHORTCUT_NEEDS_SYSTEM_KEYS,
     MSG_SHORTCUT_NOT_TAKING_INPUT,
 };
 use crate::config::{HostRecord, OverlayCorner, OverlayMode, QualityMode, Settings};
@@ -108,6 +108,17 @@ pub struct LaunchPlan {
     pub resume_quality: Option<Reconfigure>,
 }
 
+/// Optional host platform and version metadata gathered from Native API `/capabilities`
+/// (with `ServerInfo::app_version` as fallback for older or third-party hosts).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostDiagnostics {
+    pub version: Option<String>,
+    pub os: Option<String>,
+    pub gpu: Option<String>,
+    pub gpu_driver: Option<String>,
+    pub git_commit: Option<String>,
+}
+
 /// The stream's negotiated shape.
 #[derive(Clone, Debug)]
 pub struct Facts {
@@ -170,15 +181,6 @@ pub struct Facts {
     /// Early decode was asked for on a PyroWave stream but the host sent no records, so the
     /// frames arrive whole; the overlay and the log say so.
     pub early_without_records: bool,
-    /// The picture is decoded in slices as its bands complete (`Settings::beam_race`).
-    pub beam_race: bool,
-    /// Why the beam race setting did nothing on this stream, if it was on and did not run.
-    pub beam_race_off: Option<&'static str>,
-    /// The slices a frame is decoded in when the beam race is on (0 when not).
-    pub race_slices: u32,
-    /// The pace the host sends the picture at (Mbps), the raced presenter's first guess at when
-    /// slices are ready.
-    pub pace_mbps: u32,
     /// What "Prefer YUV 4:4:4" and "10-bit color (SDR)" came to, told once the stream starts.
     pub color_notice: Option<String>,
     /// PyroWave was chosen and the stream runs another codec: what to tell the player, once per
@@ -198,6 +200,8 @@ pub struct Facts {
     pub codec_fallback: Option<String>,
     pub app_name: String,
     pub host_name: String,
+    /// Host version, OS, GPU, and driver metadata when advertised by the host.
+    pub host_diagnostics: HostDiagnostics,
     /// Frame Warp's state, shared with the session, while the PC offered it to a stream with the
     /// setting on (`connect::frame_warp_for`).
     pub frame_warp: Option<Arc<nightjar_core::frame_warp::FrameWarp>>,
@@ -244,6 +248,8 @@ pub struct Overlay {
     pub lines: Vec<(String, String)>,
     pub statistics: Vec<(String, String)>,
     pub compact: overlay::Compact,
+    /// Micro: the Compact line's numbers without their labels.
+    pub micro: overlay::Compact,
     /// The host's lowered-bitrate notice, under the Compact line.
     pub notice: Option<String>,
 }
@@ -254,7 +260,7 @@ impl Overlay {
         match mode {
             OverlayMode::Debug => &self.lines,
             OverlayMode::Statistics => &self.statistics,
-            OverlayMode::Compact => &[],
+            OverlayMode::Compact | OverlayMode::Micro => &[],
         }
     }
 }
@@ -292,8 +298,8 @@ pub fn sheet_chord(menu_visible: bool, sheet: Option<Sheet>, session_page: Optio
     }
 }
 
-/// What the main loop should do next (`Precise` is Beam Race only).
-pub enum Wait { Now, For(Duration), Precise(Duration) }
+/// What the main loop should do next.
+pub enum Wait { Now, For(Duration) }
 
 /// A session's stop on a thread of its own, with the handle that lets an owner wait for it where
 /// it must: before the renderer it decodes on goes, or before the next launch's HTTP request. Every
@@ -364,18 +370,6 @@ pub(super) fn statistics_csv(rows: &VecDeque<String>) -> String {
         csv.push_str(row);
     }
     csv
-}
-
-/// Android's post-stream toast: "Average decode time: 3 ms [HEVC]". Whole milliseconds as
-/// Android shows them, a tenth below 10 ms, where a GPU decoder spends under one.
-pub(super) fn decode_time_text(total_us: u64, frames: u64, codec: &str) -> Option<String> {
-    if frames == 0 {
-        return None;
-    }
-    let ms = total_us as f64 / frames as f64 / 1000.0;
-    let number = if ms < 10.0 { format!("{ms:.1}") } else { format!("{ms:.0}") };
-    let number = if crate::strings::current().decimal_comma() { number.replace('.', ",") } else { number };
-    Some(format!("{} {} [{codec}]", tr(MSG_AVG_DECODE_TIME), trf(MSG_MS_UNIT, &[&number])))
 }
 
 /// What the stream menu says when the PC's image clipboard refused or failed (`send`: this

@@ -62,8 +62,6 @@ pub struct Decoder {
     setup: Option<VideoSetup>,
     pyrowave: Option<super::pyrowave::Pyrowave>,
     early: bool,
-    /// Slices per frame for the beam race (0 off, `Settings::beam_race`).
-    slices: u32,
     /// The renderer's GPU device when PyroWave is to be decoded on the GPU (`pyrowave_decoder = gpu`).
     gpu: Option<GpuDevice>,
     /// The presenter imports VAAPI pictures as DMA-BUFs (`crate::dmabuf`).
@@ -122,6 +120,10 @@ pub struct Decoder {
     d3d11_rebuilt: bool,
     /// D3D11 removal observed during `decode_frame`, consumed by `submit`.
     pub(super) last_d3d11_removal: media::D3d11Removal,
+    /// Set when `decode_frame` just switched to FFmpeg via `fallback_from_vt_direct`, so
+    /// `VideoDecoder::submit` does not evaluate `after_frame_checked` against the brand-new
+    /// decoder before it has received frame 1.
+    skip_after_frame: bool,
     /// Direct macOS `VTDecompressionSession` decoder (bypasses FFmpeg's synchronous wrapper).
     #[cfg(target_os = "macos")]
     vt_direct: Option<macos_vt_direct::VtDirect>,
@@ -129,6 +131,9 @@ pub struct Decoder {
     /// FFmpeg for the remainder of the stream.
     #[cfg(target_os = "macos")]
     vt_direct_refused: bool,
+    /// Test-only hook to trigger `fallback_from_vt_direct` inside `VideoDecoder::submit` on any OS.
+    #[cfg(test)]
+    vt_direct_test_fallback: Option<&'static str>,
 }
 
 impl Decoder {
@@ -147,7 +152,6 @@ impl Decoder {
             setup: None,
             pyrowave: None,
             early: false,
-            slices: 0,
             gpu: None,
             dmabuf: false,
             kms_planes: false,
@@ -170,10 +174,13 @@ impl Decoder {
             installed_us: 0,
             d3d11_rebuilt: false,
             last_d3d11_removal: media::D3d11Removal::None,
+            skip_after_frame: false,
             #[cfg(target_os = "macos")]
             vt_direct: None,
             #[cfg(target_os = "macos")]
             vt_direct_refused: false,
+            #[cfg(test)]
+            vt_direct_test_fallback: None,
         }
     }
 
@@ -249,18 +256,36 @@ impl Decoder {
 
     /// Drops the direct VideoToolbox decoder for this stream and falls back to FFmpeg's decoder
     /// chain (FFmpeg VideoToolbox or software).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub(super) fn fallback_from_vt_direct(&mut self, reason: &str) {
         eprintln!("nightjar: direct VideoToolbox unavailable ({reason}); falling back to FFmpeg");
-        self.vt_direct = None;
-        self.vt_direct_refused = true;
+        #[cfg(target_os = "macos")]
+        {
+            self.vt_direct = None;
+            self.vt_direct_refused = true;
+        }
         self.failing = Failing::default();
+        self.skip_after_frame = true;
         bump_decoder_generation();
         if let Some(setup) = self.setup
             && (self.setup_with_notice(&setup, true).is_err() || self.decoder.is_none())
         {
             self.failing.given_up = true;
         }
+    }
+
+    #[cfg(test)]
+    fn submit_decode_step(&mut self, frame: &Frame) -> DecodeStatus {
+        if let Some(reason) = self.vt_direct_test_fallback.take() {
+            self.fallback_from_vt_direct(reason);
+            return DecodeStatus::NeedIdr;
+        }
+        self.decode_frame(frame)
+    }
+
+    #[cfg(not(test))]
+    fn submit_decode_step(&mut self, frame: &Frame) -> DecodeStatus {
+        self.decode_frame(frame)
     }
 
     /// Drops the decoder, its device with it, and makes it anew; the stream ends saying why when
@@ -409,12 +434,6 @@ impl Decoder {
         self
     }
 
-    /// PyroWave decodes a row-ordered frame in `slices` slices while it arrives (0 off).
-    pub fn with_beam_race(mut self, slices: u32) -> Self {
-        self.slices = slices;
-        self
-    }
-
     /// VAAPI pictures go to the presenter as DMA-BUFs, which it imports into its textures.
     pub fn with_dmabuf(mut self, dmabuf: bool) -> Self {
         self.dmabuf = dmabuf;
@@ -536,7 +555,6 @@ fn say_cuda_fallback(shared: &Shared, decoder: &mut media::VideoDecoder) {
 
 impl Decoder {
     fn setup_with_notice(&mut self, setup: &VideoSetup, notify_failure: bool) -> Result<(), i32> {
-        lock(&self.shared.slices).clear();
         self.setup = Some(*setup);
         self.generation = super::decoder_cache::generation();
         self.shared.fps_millihz.store(setup.fps.max(1) as u32 * 1000, Ordering::Relaxed);
@@ -577,13 +595,7 @@ impl Decoder {
                 }, false),
             };
             return match created {
-                Ok((mut decoder, name)) => {
-                    if self.slices > 0
-                        && let Err(error) = decoder.set_beam_race(self.slices) { eprintln!("nightjar: beam race: {error}"); }
-                    #[cfg(windows)]
-                    if self.slices == 0 && let super::pyrowave::Pyrowave::Gpu(stream) = &mut decoder {
-                        stream.set_slices(0);
-                    }
+                Ok((decoder, name)) => {
                     self.pyrowave = Some(decoder);
                     if !reused && name == MAC_CPU_INSTEAD {
                         self.shared.notify(Notice::DecoderFallback(crate::strings::tr("PyroWave GPU decoding did not start on this Mac, so the processor decodes this stream.").to_owned()));
@@ -712,7 +724,6 @@ impl VideoDecoder for Decoder {
         if let Some(decoder) = &mut self.pyrowave {
             let start = session::now_us();
             decoder.chunk(first, flags, payload);
-            self.shared.push_slices(decoder.take_slices());
             self.shared.counters.early_us_total.fetch_add(session::now_us() - start, Ordering::Relaxed);
         }
     }
@@ -734,19 +745,21 @@ impl VideoDecoder for Decoder {
     fn submit(&mut self, frame: &Frame) -> DecodeStatus {
         self.lost = false;
         self.last_d3d11_removal = media::D3d11Removal::None;
-        let status = self.decode_frame(frame);
+        self.skip_after_frame = false;
+        let status = self.submit_decode_step(frame);
         let decoded_now = self.shared.counters.decoded.load(Ordering::Relaxed);
         let decoded = decoded_now != self.last_seen_decoded;
         self.last_seen_decoded = decoded_now;
         let removed = std::mem::take(&mut self.last_d3d11_removal);
-        self.after_frame_checked(decoded, status == DecodeStatus::NeedIdr, removed, session::now_us());
+        if !std::mem::take(&mut self.skip_after_frame) {
+            self.after_frame_checked(decoded, status == DecodeStatus::NeedIdr, removed, session::now_us());
+        }
         status
     }
 
     fn cleanup(&mut self) {
         lock(&self.shared.frames).clear();
         lock(&self.shared.pacer_backlog).clear();
-        lock(&self.shared.slices).clear();
         self.in_flight.clear();
         if let Some(summary) = self.pyrowave.as_ref().and_then(|decoder| decoder.stage_summary()) {
             eprintln!("nightjar: PyroWave decode stages {summary}");
@@ -820,7 +833,7 @@ mod cleanup_tests {
     use super::*;
 
     #[test]
-    fn decoder_cleanup_and_setup_drain_pacer_backlog_and_slices() {
+    fn decoder_cleanup_drains_frames_and_pacer_backlog() {
         let shared = Shared::new(Arc::new(|| {}), 8);
         let detached = shared.clone();
         let mut decoder = Decoder::new(shared.clone(), Hardware::None);
@@ -835,15 +848,7 @@ mod cleanup_tests {
             color_space: 1,
             color_range: 0,
         };
-        // Unix (Linux and macOS): gpu_planes::Pin is a unit struct without a live D3D11 device.
-        #[cfg(unix)]
-        lock(&shared.slices).push_back(super::super::pyrowave::SliceReady {
-            seq: 1,
-            band: super::super::pyrowave::BandReady { slice: 0, first_row: 0, end_row: 64, fence_value: 1, ready_us: 1 },
-            pin: super::super::gpu_planes::Pin,
-        });
         decoder.setup(&setup).unwrap();
-        assert!(lock(&shared.slices).is_empty(), "setup clears stale slices");
 
         lock(&shared.frames).push_back(super::super::present::tests::decoded(1));
         lock(&shared.pacer_backlog).push_back(super::super::present::Pending {
@@ -853,13 +858,6 @@ mod cleanup_tests {
             late: false,
             uploaded: false,
         });
-        // Unix (Linux and macOS): gpu_planes::Pin is a unit struct without a live D3D11 device.
-        #[cfg(unix)]
-        lock(&shared.slices).push_back(super::super::pyrowave::SliceReady {
-            seq: 2,
-            band: super::super::pyrowave::BandReady { slice: 0, first_row: 0, end_row: 64, fence_value: 2, ready_us: 2 },
-            pin: super::super::gpu_planes::Pin,
-        });
 
         decoder.cleanup();
         drop(decoder);
@@ -867,6 +865,5 @@ mod cleanup_tests {
 
         assert!(lock(&detached.frames).is_empty(), "frames drained on cleanup");
         assert!(lock(&detached.pacer_backlog).is_empty(), "pacer_backlog drained on cleanup");
-        assert!(lock(&detached.slices).is_empty(), "slices drained on cleanup");
     }
 }

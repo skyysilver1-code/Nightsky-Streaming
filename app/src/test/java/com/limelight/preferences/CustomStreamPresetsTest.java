@@ -20,20 +20,18 @@ import org.json.JSONObject;
         shadows = com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
         instrumentedPackages = "com.limelight.nvstream.jni")
 public class CustomStreamPresetsTest {
-    @Test public void presetRestoresFrameTimingVrrAndDecodeQueue() throws Exception {
+    @Test public void presetRestoresFramePacingAndVrr() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
         SharedPreferences.Editor edit = settings.edit();
-        FramePacingChoice.save(edit, FramePacingChoice.BALANCED_EVERY_FRAME);
-        edit.putBoolean("checkbox_vrr", true).putBoolean("checkbox_real_vrr", false)
-                .putString("list_decode_queue_frames", "4").apply();
+        edit.putString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, FramePacingChoice.BALANCED);
+        edit.putBoolean("checkbox_vrr", true).apply();
         CustomStreamPresets.save(context, "Timing");
-        settings.edit().putBoolean("checkbox_drop_late_frames", true).putBoolean("checkbox_host_frame_times", true)
-                .putBoolean("checkbox_real_vrr", true).putString("list_decode_queue_frames", "15").apply();
+        settings.edit().putString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, FramePacingChoice.CAP_FPS).apply();
+        settings.edit().putBoolean("checkbox_vrr", false).apply();
         CustomStreamPresets.load(context, "Timing");
-        assertEquals(FramePacingChoice.BALANCED_EVERY_FRAME, FramePacingChoice.read(settings));
-        assertFalse(settings.getBoolean("checkbox_real_vrr", true));
-        assertEquals("4", settings.getString("list_decode_queue_frames", ""));
+        assertEquals(FramePacingChoice.BALANCED, FramePacingChoice.read(settings));
+        assertTrue(settings.getBoolean("checkbox_vrr", false));
     }
 
     @Test public void oldPresetFoldsRumbleAndMomentumAndKeepsBottomTheme() throws Exception {
@@ -80,35 +78,22 @@ public class CustomStreamPresetsTest {
         assertEquals("saved-game-values", game.getString("pc/id:1", ""));
     }
 
-    @Test public void presetsRoundTripNightjarStreamSettingsAndBothHevcKeys() throws Exception {
+    @Test public void presetsRoundTripNightjarStreamSettingsAndUsbForwarding() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
         SharedPreferences usb = context.getSharedPreferences("usb_forwarding", Context.MODE_PRIVATE);
-        settings.edit().putBoolean("checkbox_frame_warp", true)
-                .putBoolean("checkbox_receive_coalescing", false).apply();
+        settings.edit().putBoolean("checkbox_frame_warp", true).apply();
         usb.edit().putStringSet("auto", java.util.Set.of("controller")).apply();
-        for (int mode : new int[] {PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO,
-                PreferenceConfiguration.HEVC_LOW_LATENCY_ON, PreferenceConfiguration.HEVC_LOW_LATENCY_OFF}) {
-            SharedPreferences.Editor edit = settings.edit();
-            PreferenceConfiguration.writeHevcLowLatencyMode(edit, mode);
-            edit.apply();
-            CustomStreamPresets.save(context, "mode" + mode);
-        }
-        for (int mode : new int[] {PreferenceConfiguration.HEVC_LOW_LATENCY_OFF,
-                PreferenceConfiguration.HEVC_LOW_LATENCY_ON, PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO}) {
-            settings.edit().putBoolean("checkbox_frame_warp", false)
-                    .putBoolean("checkbox_receive_coalescing", true).apply();
-            usb.edit().remove("auto").apply();
-            CustomStreamPresets.load(context, "mode" + mode);
-            assertEquals(mode, PreferenceConfiguration.readHevcLowLatencyMode(settings));
-            assertTrue(settings.getBoolean("checkbox_frame_warp", false));
-            assertFalse(settings.getBoolean("checkbox_receive_coalescing", true));
-            assertEquals(java.util.Set.of("controller"), usb.getStringSet("auto", java.util.Set.of()));
-            assertFalse(CustomStreamPresets.selection(context).modified());
-        }
+        CustomStreamPresets.save(context, "warp");
+        settings.edit().putBoolean("checkbox_frame_warp", false).apply();
+        usb.edit().remove("auto").apply();
+        CustomStreamPresets.load(context, "warp");
+        assertTrue(settings.getBoolean("checkbox_frame_warp", false));
+        assertEquals(java.util.Set.of("controller"), usb.getStringSet("auto", java.util.Set.of()));
+        assertFalse(CustomStreamPresets.selection(context).modified());
     }
 
-    @Test public void oldPresetMapsRetiredModesAndRecoversHevcOff() throws Exception {
+    @Test public void oldPresetMapsRetiredModes() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
         SharedPreferences presets = context.getSharedPreferences("NightskyCustomPresets", Context.MODE_PRIVATE);
@@ -117,17 +102,14 @@ public class CustomStreamPresetsTest {
         JSONObject saved = new JSONObject(presets.getString("preset.Old", ""));
         saved.remove("usb_forwarding");
         saved.getJSONObject("settings").put("frame_pacing", "precise-sync")
-                .put("upscaling_mode", "nvsharpen").put("list_hevc_low_latency_mode", "off");
-        saved.getJSONArray("settingsKeys").put("frame_pacing").put("upscaling_mode")
-                .put("list_hevc_low_latency_mode");
+                .put("upscaling_mode", "nvsharpen");
+        saved.getJSONArray("settingsKeys").put("frame_pacing").put("upscaling_mode");
         presets.edit().putString("preset.Old", saved.toString()).apply();
         usb.edit().putStringSet("auto", java.util.Set.of("current")).apply();
 
         CustomStreamPresets.load(context, "Old");
         assertEquals("balanced", settings.getString("frame_pacing", ""));
         assertEquals("off", settings.getString("upscaling_mode", ""));
-        assertEquals(PreferenceConfiguration.HEVC_LOW_LATENCY_OFF,
-                PreferenceConfiguration.readHevcLowLatencyMode(settings));
         assertEquals(java.util.Set.of("current"), usb.getStringSet("auto", java.util.Set.of()));
         assertFalse(CustomStreamPresets.selection(context).modified());
     }
@@ -270,12 +252,12 @@ public class CustomStreamPresetsTest {
         settings.edit().putString("touch_mode", "trackpad").putString("picture_position", "top_left")
                 .putString("video_scaling", "fill").putBoolean("checkbox_absolute_mouse_mode", true)
                 .putBoolean("checkbox_capture_system_keys", true).putBoolean("checkbox_client_roaming", true)
-                .putBoolean("checkbox_yuv444", true).putBoolean("experimental_packed_444", true).apply();
+                .putBoolean("checkbox_yuv444", true).apply();
         CustomStreamPresets.save(context, "Rows");
         settings.edit().putString("touch_mode", "direct").putString("picture_position", "center")
                 .putString("video_scaling", "fit").putBoolean("checkbox_absolute_mouse_mode", false)
                 .putBoolean("checkbox_capture_system_keys", false).putBoolean("checkbox_client_roaming", false)
-                .putBoolean("checkbox_yuv444", false).putBoolean("experimental_packed_444", false).apply();
+                .putBoolean("checkbox_yuv444", false).apply();
         assertTrue(CustomStreamPresets.selection(context).modified());
         CustomStreamPresets.load(context, "Rows");
         assertEquals("trackpad", settings.getString("touch_mode", ""));
@@ -285,7 +267,6 @@ public class CustomStreamPresetsTest {
         assertTrue(settings.getBoolean("checkbox_capture_system_keys", false));
         assertTrue(settings.getBoolean("checkbox_client_roaming", false));
         assertTrue(settings.getBoolean("checkbox_yuv444", false));
-        assertTrue(settings.getBoolean("experimental_packed_444", false));
         assertFalse(CustomStreamPresets.selection(context).modified());
     }
 

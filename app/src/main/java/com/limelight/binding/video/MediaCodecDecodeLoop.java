@@ -309,8 +309,7 @@ final class MediaCodecDecodeLoop {
     }
 
     void enableSubmitHandoff() {
-        int bound = r.prefs.decodeQueueFrames <= 0 || r.prefs.decodeQueueFrames > 15 ? 15 : r.prefs.decodeQueueFrames;
-        r.submitHandoff = new SubmitHandoff<>(bound, "InputSubmit",
+        r.submitHandoff = new SubmitHandoff<>(15, "InputSubmit",
                 () -> Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY),
                 r::submitHanded, u -> handoffPool.release(u.data));
     }
@@ -401,6 +400,11 @@ final class MediaCodecDecodeLoop {
             r.recovery.doCodecRecoveryIfRequired(MediaCodecDecoderRenderer.CR_FLAG_INPUT_THREAD);
             if (r.stopping) return 1;
             if (frameType != MoonBridge.FRAME_TYPE_IDR) return 2;
+        }
+        if (frameType == MoonBridge.FRAME_TYPE_IDR) {
+            r.recovery.clearStallIdrRequest();
+        } else if (r.recovery.consumeStallIdrRequest()) {
+            return 2;
         }
         return 0;
     }

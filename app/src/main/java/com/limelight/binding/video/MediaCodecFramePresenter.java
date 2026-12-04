@@ -161,6 +161,7 @@ final class MediaCodecFramePresenter {
         LimeLog.info("Output format changed");
         r.outputFormat = format;
         LimeLog.info("New output format: " + r.outputFormat);
+        MediaCodecHdrControl.checkOutputHdr10Plus(r, format);
         r.vulkanHelper.checkUpscalingOutputFormat();
         checkFullRangeOutputFormat();
         r.reconfigure.updateShownSize();
@@ -413,10 +414,9 @@ final class MediaCodecFramePresenter {
     }
 
     boolean displayQueueDropDue(long nowNs) {
-        if (!r.prefs.displayQueueRecovery) return false;
         long refreshNs = r.vsyncIntervalNs;
         boolean arr = r.vsyncPacer.adaptiveInUse();
-        boolean settingOn = r.prefs.displayQueueRecovery;
+        boolean settingOn = true;
         boolean latencyOrBalanced = r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY ||
                 r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED;
         boolean scheduled = r.hostFrameTimes || cachedSchedulesFrames();
@@ -490,7 +490,7 @@ final class MediaCodecFramePresenter {
 
     void queueOutputForDisplay(int lastIndex, long lastPtsUs) {
         // Discard the oldest buffer if we've exceeded our limit (producer side, since consumer may lag).
-        int queueLimit = r.prefs.dropLateFrames ? 1 : r.outputBufferQueueLimit;
+        int queueLimit = 1;
         int droppedIndex;
         synchronized (r.outputBufferQueue) {
             droppedIndex = r.outputBufferQueue.size() >= queueLimit ?

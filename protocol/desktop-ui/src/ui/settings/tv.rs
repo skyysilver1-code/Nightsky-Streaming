@@ -1,9 +1,9 @@
 //! The settings a TV leaves out (`Launcher::tv`, the webOS app): rows for what only the desktop
-//! app does with a stream (its windows, decoders, presentation, upscaling, mouse and keyboard
-//! handling, microphone, network tuning, updates and diagnostics). The TV's own decoder and
-//! panel take care of the picture, so these would change nothing there.
+//! app does with a stream (its windows, decoders, presentation, upscaling, desktop-only mouse and
+//! keyboard options, microphone, network tuning, updates and diagnostics). The TV's own decoder
+//! and panel take care of the picture, so these would change nothing there.
 
-use super::en;
+use super::{en, tr};
 
 /// Row ids (a row's first settings key, or its action id) that a TV does not draw.
 const HIDDEN: &[&str] = &[
@@ -27,7 +27,6 @@ const HIDDEN: &[&str] = &[
     "window_mode",
     "video_scaling",
     "vrr",
-    "vrr_wait",
     "frame_pacing",
     "vsync",
     "upscaling",
@@ -37,8 +36,7 @@ const HIDDEN: &[&str] = &[
     "host_display",
     "virtual_display_scale",
     "virtual_display_dpi",
-    // Mouse & keyboard
-    "mouse_mode",
+    // Mouse & keyboard (Mouse mode and Send system keys apply on webOS TVs too)
     "keyboard_follows_text_fields",
     "clipboard_sync",
     "mouse_speed",
@@ -46,7 +44,6 @@ const HIDDEN: &[&str] = &[
     "native_touchpad",
     "stream_hotkeys",
     "keyboard_shortcuts",
-    "capture_system_keys",
     "right_alt_as_meta",
     // Controller: the TV's app is always in front, its USB devices stay its own, and the Control
     // Center is driven with the D-pad.
@@ -55,6 +52,7 @@ const HIDDEN: &[&str] = &[
     "controller_audio",
     "usb_forwarding",
     // Audio
+    "audio_output_device",
     "microphone",
     "mic_echo_cancel",
     "mic_noise_suppression",
@@ -68,7 +66,6 @@ const HIDDEN: &[&str] = &[
     "connection_test",
     "client_roaming",
     "network_grace_ms",
-    "receive_coalescing",
     "jumbo_frames",
     "internet_play",
     "hide_connection_warnings",
@@ -90,31 +87,21 @@ const HIDDEN: &[&str] = &[
     "graphics_card",
     "renderer",
     "display_output",
-    "video_planes",
-    "high_performance_gpu_power",
-    "decode_queue_frames",
     "steamgriddb_key",
     "igdb_client_id",
     "igdb_client_secret",
     // Debug
     "error_correction",
-    "tell_host_wireless",
-    "network_priority",
-    "unbatched_input",
     "pyrowave_decoder",
     "decoder",
-    "vulkan_video_first",
-    "vulkan_rfi",
-    "videotoolbox_rfi",
     "cursor_shapes",
     "pyrowave_pace",
-    "post_stream_decode_time",
     "latency_benchmark",
     "export_latency_csv",
 ];
 
 /// Sections with no row left on a TV, left out of its section list.
-const HIDDEN_SECTIONS: &[&str] = &[en("Display & image"), en("Mouse & keyboard"), en("Debug")];
+const HIDDEN_SECTIONS: &[&str] = &[en("Display & image"), en("Advanced"), en("Debug")];
 
 pub(super) fn hides(id: &str) -> bool {
     HIDDEN.contains(&id)
@@ -122,4 +109,34 @@ pub(super) fn hides(id: &str) -> bool {
 
 pub(super) fn hides_section(name: &str) -> bool {
     HIDDEN_SECTIONS.contains(&name)
+}
+
+/// Whether a TV stream of `width`×`height` at `fps` asks more than 4K at 60 fps: the most a TV's
+/// decoder has been seen to keep up with. NDL sets an LG B2's decoder up for 60 fps (its resource
+/// manager logs `max-frame-rate=60, hfr=false`), and there 120 fps fell further behind every
+/// second at 1440p and 4K, while 90 fps at 1440p and 60 fps at 4K held steady. Other TVs'
+/// decoders differ, so the stream follows the panel and the player is told, not held back.
+pub fn stream_may_fall_behind(width: u32, height: u32, fps: u32) -> bool {
+    u64::from(width) * u64::from(height) > 3840 * 2160 || fps > 60
+}
+
+/// What a TV says of such a stream, in the player's language.
+pub fn fall_behind_warning() -> &'static str {
+    tr("This may be more than the TV can decode in time. If the stream falls behind, choose a lower frame rate or resolution.")
+}
+
+/// Note shown under Send system keys on a TV, explaining Esc/Windows forwarding and how to open
+/// the Control Center when short BACK goes to the PC as Esc.
+pub fn system_keys_note() -> &'static str {
+    tr("On a TV, Always sends Esc and the Windows key to the PC; hold BACK on the remote or press Ctrl+Alt+Shift+Tab for the Control Center.")
+}
+
+/// On a TV (webOS), `MouseMode::Automatic` falls back to `MouseMode::Capture` at runtime;
+/// map it consistently for display, summaries, and dependent-row notes.
+pub(in crate::ui) fn effective_tv_mouse_mode(tv: bool, mode: crate::config::MouseMode) -> crate::config::MouseMode {
+    if tv && mode == crate::config::MouseMode::Automatic {
+        crate::config::MouseMode::Capture
+    } else {
+        mode
+    }
 }

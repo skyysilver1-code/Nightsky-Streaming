@@ -61,6 +61,7 @@ public class StreamGlassTest {
     @After
     public void forget() {
         MenuBlurWindow.enabledForTest = null;
+        GlassSpec.menuWindowBlurForTest = null;
         highContrast(false);
     }
 
@@ -132,8 +133,9 @@ public class StreamGlassTest {
         try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
             Activity activity = controller.get();
             activity.setTheme(R.style.StreamTheme);
-            GlassTier.force(activity, GlassTier.LENS);
+            GlassTier.force(activity, GlassTier.LIVE);
             MenuBlurWindow.enabledForTest = true;
+            GlassSpec.menuWindowBlurForTest = 40f;
             MenuBlurWindow[] opened = new MenuBlurWindow[1];
             try {
                 StreamGlass.show(new Refused(activity), blur -> opened[0] = blur);
@@ -148,6 +150,27 @@ public class StreamGlassTest {
         }
     }
 
+    @Test
+    public void zeroRadiusNeverOpensAStreamBlurWindow() {
+        try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            GlassTier.force(activity, GlassTier.LIVE);
+            MenuBlurWindow.enabledForTest = true;
+            MenuBlurWindow[] opened = new MenuBlurWindow[1];
+            try {
+                assertNull(MenuBlurWindow.openIfAllowed(activity, 0, on -> { }));
+                assertNull(MenuBlurWindow.open(activity, 0, null));
+                AlertDialog dialog = new NavigationDialogBuilder(activity).setTitle("Touch mode").create();
+                StreamGlass.show(dialog, blur -> opened[0] = blur);
+                assertNull("radius 0 token opens no blur dialog", opened[0]);
+                dialog.dismiss();
+            } finally {
+                GlassTier.force(activity, null);
+            }
+        }
+    }
+
     /**
      * nightjar#108: Android 14 and later keep a window where it was for its whole open animation, so the blur window, opened in
      * the corner before the panel has a size, showed there at the panel's size. It opens without an enter animation, keeps its
@@ -158,7 +181,7 @@ public class StreamGlassTest {
         try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
             Activity activity = controller.get();
             activity.setTheme(R.style.StreamTheme);
-            GlassTier.force(activity, GlassTier.LENS);
+            GlassTier.force(activity, GlassTier.LIVE);
             MenuBlurWindow.enabledForTest = true;
             MenuBlurWindow blur;
             try {
@@ -233,15 +256,31 @@ public class StreamGlassTest {
             activity.setTheme(R.style.StreamTheme);
             GlassPanelDrawable panel = GlassPanelDrawable.hud(activity, new float[8]);
             int recipe = panel.fillColor();
+            int recipeAlpha = Color.alpha(recipe);
             panel.setFillOpacity(1f);
-            assertEquals("100% is opaque", 0xFF, Color.alpha(panel.fillColor()));
+            assertEquals("100% keeps the recipe fill alpha", recipeAlpha, Color.alpha(panel.fillColor()));
             assertEquals("in the recipe's colour", recipe & 0xFFFFFF, panel.fillColor() & 0xFFFFFF);
             panel.setFillOpacity(0.5f);
-            assertEquals(0x80, Color.alpha(panel.fillColor()));
-            // The PC keyboard as the desktop controls: the panel takes the setting, the keys stay opaque.
+            assertEquals("50% scales the recipe fill alpha", Math.round(recipeAlpha * 0.5f), Color.alpha(panel.fillColor()));
+            // Rubylight #145: the PC keyboard tray scales softer than the keys below 100% so the two layers stay translucent.
             PcKeyboardOverlay overlay = new PcKeyboardOverlay(activity, "auto", 50, 50, (vk, down, modifiers) -> { }, () -> { });
             assertEquals(1f, overlay.getAlpha(), 0);
-            assertEquals(0x80, Color.alpha(((GlassPanelDrawable) overlay.getBackground()).fillColor()));
+            float expectedTrayFactor = PcKeyboardOverlay.panelOpacity(50);
+            assertTrue("tray backdrop scales softer than key caps (0.5 * 0.6 = 0.30)", expectedTrayFactor < 0.30f);
+            assertEquals(Math.round(recipeAlpha * expectedTrayFactor),
+                    Color.alpha(((GlassPanelDrawable) overlay.getBackground()).fillColor()));
+            overlay.setOpacityPercent(100);
+            assertEquals("100% restores the recipe fill alpha", recipeAlpha,
+                    Color.alpha(((GlassPanelDrawable) overlay.getBackground()).fillColor()));
+        }
+
+        highContrast(true);
+        try (var controller = Robolectric.buildActivity(Stream.class).setup()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            GlassPanelDrawable solid = GlassPanelDrawable.hud(activity, new float[8]);
+            solid.setFillOpacity(0.3f);
+            assertEquals("High Contrast HUD stays solid even when fill opacity is lowered", 0xFF, Color.alpha(solid.fillColor()));
         }
     }
 
@@ -260,6 +299,36 @@ public class StreamGlassTest {
                 assertEquals(kind + " has the light rim", rim, control.restRimTop());
             }
             assertEquals("the HUD is the menu's solid", 0xFF, Color.alpha(GlassPanelDrawable.hud(activity, new float[8]).fillColor()));
+        }
+    }
+
+    @Test
+    public void highContrastHudPreservesContrastFloorWhenOverlayOpacityIsLowered() {
+        try (var controller = Robolectric.buildActivity(Stream.class).setup()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            GlassPanelDrawable standard = GlassPanelDrawable.hud(activity, new float[8]);
+            int standardBaseAlpha = Color.alpha(standard.fillColor());
+            standard.setOpacityScale(0.2f);
+            assertEquals("non-high-contrast HUD scales its fill alpha",
+                    Math.round(standardBaseAlpha * 0.2f), Color.alpha(standard.fillColor()));
+            assertEquals("non-high-contrast HUD scales its rim alpha",
+                    Math.round(255 * 0.2f), standard.rimAlpha());
+        }
+
+        highContrast(true);
+        try (var controller = Robolectric.buildActivity(Stream.class).setup()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            GlassPanelDrawable solid = GlassPanelDrawable.hud(activity, new float[8]);
+            solid.setOpacityScale(0.2f);
+            assertEquals("High Contrast HUD stays fully opaque at minimum overlay opacity", 0xFF, Color.alpha(solid.fillColor()));
+            assertEquals("High Contrast HUD keeps its full-strength rim", 0xFF, solid.rimAlpha());
+            int overWhite = ColorUtils.compositeColors(solid.fillColor(), Color.WHITE);
+            assertTrue("High Contrast white text over HUD on white frame stays >= 7:1",
+                    ColorUtils.calculateContrast(Color.WHITE, overWhite) >= 7.0);
+            solid.setOpacityScale(0f);
+            assertEquals("High Contrast HUD ignores even zero scale", 0xFF, Color.alpha(solid.fillColor()));
         }
     }
 
@@ -305,7 +374,7 @@ public class StreamGlassTest {
         try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
             Activity activity = controller.get();
             activity.setTheme(R.style.StreamTheme);
-            GlassTier.force(activity, GlassTier.LENS);
+            GlassTier.force(activity, GlassTier.LIVE);
             MenuBlurWindow.enabledForTest = true;
             try {
                 activity.finish();
@@ -379,7 +448,7 @@ public class StreamGlassTest {
             activity.getApplicationContext().getSharedPreferences("glass_tier", android.content.Context.MODE_PRIVATE)
                     .edit().clear().commit();
             java.util.concurrent.atomic.AtomicInteger stepDowns = new java.util.concurrent.atomic.AtomicInteger();
-            GlassProbe probe = GlassProbe.start(activity, GlassTier.LENS, tier -> stepDowns.incrementAndGet());
+            GlassProbe probe = GlassProbe.start(activity, GlassTier.LIVE, tier -> stepDowns.incrementAndGet());
             assertNotNull(probe);
             probe.stop();
             // Stopping twice is safe and never fires a verdict.
@@ -388,8 +457,7 @@ public class StreamGlassTest {
             assertEquals(0, stepDowns.get());
 
             activity.finish();
-            assertNull("no probe on finishing activity", GlassProbe.start(activity, GlassTier.LENS, tier -> stepDowns.incrementAndGet()));
-            assertNull("no follow-up probe on finishing activity", GlassProbe.continueAt(activity, GlassTier.LIVE, tier -> stepDowns.incrementAndGet()));
+            assertNull("no probe on finishing activity", GlassProbe.start(activity, GlassTier.LIVE, tier -> stepDowns.incrementAndGet()));
         }
     }
 

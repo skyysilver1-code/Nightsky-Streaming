@@ -717,6 +717,37 @@ public class ControlCenterTest {
             for (int i = 0; i < dock.exits().getChildCount(); i++) {
                 assertNoEllipsisAndTvMinSize("exit " + i, (TextView) dock.exits().getChildAt(i), scaled);
             }
+            // Controls & PC tab: below rows sit inside a grouped card (GlassControlDrawable.Kind.GROUP) (A-7).
+            menu.select(ControlCenterModel.CONTROLS_PC);
+            layOut(activity, menu);
+            View controllerSettings = menu.row(CONTROLLER_SETTINGS);
+            assertNotNull("Controller settings row present on Controls & PC", controllerSettings);
+            View rowParent = (View) controllerSettings.getParent();
+            // Page actions are wrapped in a FrameLayout inside the RowGroup.
+            View groupView = rowParent instanceof android.widget.FrameLayout ? (View) rowParent.getParent() : rowParent;
+            assertTrue("below rows are grouped in a Kind.GROUP card",
+                    groupView.getBackground() instanceof GlassControlDrawable
+                            && ((GlassControlDrawable) groupView.getBackground()).kind() == GlassControlDrawable.Kind.GROUP);
+            dock.dismiss();
+        }
+        // Standard TV Picture tab (Bitrate slider + Quality + Diagnostics, no extra host-only cards) fits Diagnostics above footer (A-4).
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            StreamMenu.Options state = options(nativeApiHost(), NvApp.Role.STREAM);
+            state.appName = "Skybound";
+            state.bitrateKbps = 20000;
+            state.bitrateChange = kbps -> kbps;
+            StreamMenu menu = open(activity, state, new ArrayList<>(), null);
+            menu.select(ControlCenterModel.PICTURE);
+            layOut(activity, menu);
+            ControlCenterDock dock = menu.sheet();
+            View scroll = dock.page().scroll();
+            View diagnostics = menu.row(OVERLAY_PAGE);
+            assertNotNull("Diagnostics row present on Picture tab", diagnostics);
+            int diagBottom = inWindow(diagnostics)[1] + diagnostics.getHeight();
+            int picScrollBottom = inWindow(scroll)[1] + scroll.getHeight();
+            assertTrue("Diagnostics fits above footer on 1080p TV (" + diagBottom + " <= " + picScrollBottom + ")",
+                    diagBottom <= picScrollBottom);
             dock.dismiss();
         }
     }
@@ -746,12 +777,11 @@ public class ControlCenterTest {
                 ControlCenterModel.PC,
                 Collections.emptyList(),
                 Collections.singletonList("reconnect"));
-        // Null JSONObject request proves stepTab never touches request/JNI.
+        // Dock constructed directly proves stepTab, step, and hotkey never touch JNI.
         ControlCenterModel.Dock dock = new ControlCenterModel.Dock(
                 Arrays.asList(quick, audio, pc),
                 Collections.singletonList("disconnect"),
-                Collections.emptyMap(),
-                null);
+                Collections.singletonMap("y", "mute"));
 
         List<String> shown = dock.tabs();
         assertEquals(Arrays.asList(ControlCenterModel.QUICK, ControlCenterModel.AUDIO, ControlCenterModel.CONTROLS_PC), shown);
@@ -764,5 +794,16 @@ public class ControlCenterTest {
         assertEquals(ControlCenterModel.AUDIO, dock.stepTab(ControlCenterModel.CONTROLS_PC, false));
         assertEquals(ControlCenterModel.AUDIO, dock.stepTab(ControlCenterModel.PC, false));
         assertEquals(ControlCenterModel.QUICK, dock.stepTab(ControlCenterModel.PICTURE, true));
+
+        assertEquals(ControlCenterModel.AUDIO, dock.step(ControlCenterModel.QUICK, true));
+        assertEquals(ControlCenterModel.QUICK, dock.step(ControlCenterModel.QUICK, false));
+        assertEquals(ControlCenterModel.PC, dock.step(ControlCenterModel.PC, true));
+        assertEquals(ControlCenterModel.QUICK, dock.step(ControlCenterModel.PICTURE, true));
+
+        ControlCenterModel.Place place = dock.hotkey("y");
+        assertNotNull(place);
+        assertEquals(ControlCenterModel.AUDIO, place.module);
+        assertEquals(0, place.card);
+        assertNull(dock.hotkey("x"));
     }
 }

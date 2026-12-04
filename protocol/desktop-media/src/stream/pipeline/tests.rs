@@ -1,7 +1,5 @@
 //! Unit tests for stream pipeline decoder lifecycle, notices, failure escalation and audio setup.
 
-use std::sync::atomic::AtomicU64;
-
 use nightjar_core::session::{AudioSetup, Listener};
 use super::ffmpeg::*;
 use super::*;
@@ -240,34 +238,6 @@ fn every_received_frame_with_a_header_value_counts_for_the_host_processing_avera
     assert_eq!(shared.counters.host_latency_total.load(Ordering::Relaxed), 15);
     assert_eq!(shared.counters.host_latency_frames.load(Ordering::Relaxed), 3);
     assert_eq!(shared.counters.decoded.load(Ordering::Relaxed), 0);
-}
-
-#[test]
-fn a_decoder_without_the_beam_race_hands_over_no_slices_and_wakes_nobody() {
-    let woken = Arc::new(AtomicU64::new(0));
-    let counter = woken.clone();
-    let shared = Shared::new(Arc::new(move || { counter.fetch_add(1, Ordering::Relaxed); }), 8);
-    let decoder = Decoder::new(shared.clone(), Hardware::None);
-    assert_eq!(decoder.slices, 0, "the race is off unless a stream asks for slices");
-    shared.push_slices(Vec::new());
-    assert!(lock(&shared.slices).is_empty());
-    assert_eq!(woken.load(Ordering::Relaxed), 0, "no slices, no wake-up");
-}
-
-#[test]
-fn chunks_through_a_decoder_with_the_beam_race_off_queue_no_slice_and_wake_nobody() {
-    let woken = Arc::new(AtomicU64::new(0));
-    let counter = woken.clone();
-    let shared = Shared::new(Arc::new(move || { counter.fetch_add(1, Ordering::Relaxed); }), 8);
-    let mut decoder = Decoder::new(shared.clone(), Hardware::None).with_early_decode(true);
-    decoder.pyrowave = Some(super::super::pyrowave::Pyrowave::cpu(256, 128, false).expect("the CPU decoder"));
-    let packet = [0u8; 64];
-    for n in 0..8 {
-        decoder.chunk(n == 0, 0, &packet);
-    }
-    assert!(lock(&shared.slices).is_empty(), "no slice is queued for the presenter");
-    assert_eq!(woken.load(Ordering::Relaxed), 0, "and the presenter is not woken for one");
-    assert!(decoder.pyrowave.as_mut().unwrap().take_slices().is_empty());
 }
 
 #[test]
@@ -635,4 +605,52 @@ fn d3d11_renderer_lost_drops_decoder_immediately_and_requests_renderer_recovery(
     assert!(decoder.decoder.is_none(), "releases bridge and D3D11 device refs immediately");
     assert!(decoder.failing.given_up);
     assert!(matches!(notices(&shared).as_slice(), [Notice::RenderDeviceLost(_)]));
+}
+
+#[test]
+fn vt_direct_fallback_with_cached_ffmpeg_decoder_does_not_fire_after_frame_before_frame_one() {
+    let _serial = super::super::decoder_cache::serialize();
+    let setup = VideoSetup {
+        format: nightjar_core::sdp::VIDEO_FORMAT_H264,
+        width: 192,
+        height: 96,
+        fps: 60,
+        chroma_packing: 0,
+        logical_width: 192,
+        logical_height: 96,
+        color_space: 1,
+        color_range: 0,
+    };
+    let (mut first, shared) = decoder();
+    first.setup(&setup).unwrap();
+    shared.keep_decoder.store(true, Ordering::Relaxed);
+    first.cleanup();
+
+    let taken_before = super::super::decoder_cache::TAKEN.load(Ordering::Relaxed);
+    let (mut second, second_shared) = decoder();
+    second.setup = Some(setup);
+    second.vt_direct_test_fallback = Some("silent stall");
+
+    // On the fallback submit, `decode_frame` swaps in the cached FFmpeg decoder (`reused = true`)
+    // and requests an IDR. `submit` must NOT call `after_frame_checked` against the newly
+    // installed decoder before it has received frame 1.
+    assert_eq!(second.submit(&Frame::default()), DecodeStatus::NeedIdr);
+    assert_eq!(
+        super::super::decoder_cache::TAKEN.load(Ordering::Relaxed),
+        taken_before + 1,
+        "fallback took the cached FFmpeg decoder"
+    );
+    assert!(second.decoder.is_some());
+    assert!(
+        second.reused,
+        "cached decoder keeps `reused = true` for its actual first frame instead of triggering an immediate reopen on fallback"
+    );
+    assert_eq!(second.failing, Failing::default());
+    assert!(notices(&second_shared).is_empty());
+
+    // A subsequent genuine failed frame on the cached FFmpeg decoder still reaches
+    // `after_frame_checked` and consumes `reused` normally.
+    second.pictured = true;
+    assert_eq!(second.submit(&Frame::default()), DecodeStatus::NeedIdr);
+    assert!(!second.reused, "skip_after_frame was one-shot and cleared on the next submit");
 }

@@ -163,9 +163,7 @@ impl Streaming {
         let hdr_stream = present::hdr_negotiated(settings.hdr, facts.format);
         let vrr_fallback = present::without_vrr(&settings);
         let stream_fps = u32::try_from(facts.fps).unwrap_or(0);
-        if settings.host_frame_times {
-            eprintln!("nightjar: PC's frame times without VRR at {stream_fps} fps");
-        } else if settings.frame_pacing != config::FramePacing::Latency {
+        if settings.frame_pacing != config::FramePacing::Latency {
             eprintln!(
                 "nightjar: frame pacing {:?} without VRR at {stream_fps} fps",
                 settings.frame_pacing
@@ -194,7 +192,7 @@ impl Streaming {
         );
         let sync_env = std::env::var("NIGHTJAR_VRR_SYNC").ok();
         let vrr_sync = if connecting.plan.vrr {
-            present::VrrSync::choose(sync_env.as_deref(), settings.vrr_tear_free, cfg!(windows))
+            present::VrrSync::choose(sync_env.as_deref(), true, cfg!(windows))
         } else {
             present::VrrSync::Off
         };
@@ -231,19 +229,7 @@ impl Streaming {
             present::VrrPacing::new(vrr_check, vrr_fallback, vrr_sync, connecting.pacing)
                 .with_present_check(present_check)
                 .with_lfc(vrr_lfc)
-                .with_wait(settings.vrr_wait, sync_set);
-        if vrr_pacing.distrusted {
-            eprintln!(
-                "nightjar: VRR: tear-free presents wait for the refresh (sync interval 1), as Whole frames under VRR asks"
-            );
-        } else if vrr_sync == present::VrrSync::Scan
-            && settings.vrr_wait == config::VrrWait::Scan
-            && !sync_set
-        {
-            eprintln!(
-                "nightjar: VRR: tear-free presents keep Nightjar's wait for the scan line, and go out with sync interval 1 (whole at the next refresh) when that wait would cost the next picture its turn, as Whole frames under VRR asks"
-            );
-        }
+                .with_sync_forced(sync_set);
         let mut doctor = doctor::Doctor::default();
         doctor.receive_buffer = session.video_receive_buffer();
         let direct_motion = direct_motion::DirectMotion::new(session.input_handle(), facts.touch);
@@ -256,6 +242,13 @@ impl Streaming {
             presenter
         });
         phase::reset_display_timing();
+        let mouse_auto =
+            Self::automatic_mouse_for(&settings, &facts, &connecting.plan, connecting.host_id);
+        // A reconnect of a stream locked to the desktop pointer starts in it.
+        let absolute = settings.mouse_mode == MouseMode::Absolute
+            || mouse_auto.as_ref().is_some_and(|auto| {
+                auto.policy.locked() == Some(nightjar_policy::cursor_mode::Mode::Absolute)
+            });
         let reconnect_recovery = connecting.plan.recovery.is_some();
         let dvr = facts.stream_dvr.then(dvr::Dvr::default);
         let party_audio =
@@ -287,8 +280,10 @@ impl Streaming {
             session,
             shared: connecting.shared,
             facts,
-            pacer: Pacer::with_backlog(connecting.pacing, min_interval, backlog).with_frame_pacing(settings.frame_pacing, stream_fps).with_drop_late_frames(settings.drop_late_frames)
-                .with_host_frame_times(settings.host_frame_times),
+            pacer: Pacer::with_backlog(connecting.pacing, min_interval, backlog)
+                .with_frame_pacing(settings.frame_pacing, stream_fps)
+                .with_drop_late_frames(true)
+                .with_host_frame_times(false),
             texture: VideoTexture::new(connecting.settings.upscaling == config::Upscaling::Bilinear, hdr_stream),
             upscaler: None,
             #[cfg(target_os = "macos")]
@@ -299,6 +294,8 @@ impl Streaming {
             macos_display_link: None,
             #[cfg(target_os = "macos")]
             macos_display_link_probed: false,
+            #[cfg(target_os = "macos")]
+            _macos_activity: macos_activity::LatencyActivity::begin(),
             #[cfg(windows)]
             enhancer: None,
             #[cfg(windows)]
@@ -343,25 +340,20 @@ impl Streaming {
             scan_waits: (0, 0),
             scan_tally: scan_sync::Tally::default(),
             scan_query: scan_sync::DrawQuery::new(),
+            #[cfg(windows)]
+            last_output_size: (0, 0),
             scan_settles: env_flag("NIGHTJAR_VRR_SETTLE") != Some(false),
             keeper: None,
             keeper_on: false,
             keeper_repeats: lfc_repeats,
             flip_guard: present::FlipGuard::default(),
-            race_scan: None,
-            racer: race::Racer::default(),
-            predictor: None,
-            latency: race::Latency::default(),
-            race_margin_ms: hint_override("NIGHTJAR_BEAM_RACE_MARGIN_MS", settings.beam_race_margin_ms),
-            race_present: env_flag("NIGHTJAR_BEAM_RACE_PRESENT").unwrap_or(true),
-            race_setup: None,
             overlay_visible: settings.overlay,
             #[cfg(target_os = "linux")]
             kms: None,
-            #[cfg(target_os = "linux")]
-            _gpu_hold: settings.high_performance_gpu_power.then(gpu_hold::acquire),
             overlay_mode: settings.overlay_mode,
             overlay_corner: settings.overlay_position,
+            overlay_opacity: settings.overlay_opacity,
+            overlay_opacity_kept: settings.overlay_opacity,
             overlay_kept: (settings.overlay, settings.overlay_mode, settings.overlay_position),
             overlay: Overlay::default(),
             hardware_poll: HardwarePoll::default(),
@@ -379,7 +371,8 @@ impl Streaming {
             network_moved: false,
             retry_now: false,
             host_id: connecting.host_id,
-            absolute: settings.mouse_mode == MouseMode::Absolute,
+            absolute,
+            mouse_auto,
             settings,
             microphone,
             cursor: cursor::Cursor::default(),
@@ -426,7 +419,6 @@ impl Streaming {
             display_change: None,
             last_arrival: None,
             taken_frames: VecDeque::new(),
-            taken_slices: VecDeque::new(),
             jitter_ms: -1.0,
             focused: false,
             microphone_muted: connecting.plan.microphone_muted,
@@ -435,6 +427,7 @@ impl Streaming {
             plan: connecting.plan,
             controllers_off: Default::default(),
             export_statistics: false,
+            export_problem_report: false,
             settings_after: None,
             settings_asked: false,
             closes_app: false,
@@ -466,6 +459,7 @@ impl Streaming {
             last_counters: (0, 0, 0, 0, 0, 0, 0),
             last_video_bytes: 0,
             last_wire_bytes: 0,
+            last_audio_bytes: 0,
             host_average: HostAverage::default(),
             last_early: (0, 0),
             last_video: (0, 0, 0),
@@ -545,12 +539,12 @@ impl Streaming {
         self.skipped_picture = None;
         phase::reset_display_timing();
         self.taken_frames.clear();
-        self.taken_slices.clear();
         clear_shared_pictures(&self.shared);
         self.upscaler = None;
         #[cfg(target_os = "macos")]
         {
             self.metalfx = None;
+            self._macos_activity = None;
         }
         #[cfg(windows)]
         {
@@ -609,32 +603,6 @@ impl Streaming {
                 )
             );
         }
-        if self.facts.beam_race {
-            let c = &self.shared.counters;
-            eprintln!(
-                "nightjar: beam race: {}",
-                race_line(
-                    c.race_frames.load(Ordering::Relaxed),
-                    c.race_slices.load(Ordering::Relaxed),
-                    c.race_unordered.load(Ordering::Relaxed)
-                )
-            );
-            eprintln!("nightjar: beam race: presenter, {}", self.raced_line());
-            eprintln!(
-                "nightjar: beam race: present timing, wake {} us, call p50 {} us p95 {} us (slowest {} us), spread {} us, margin {} us ahead of the beam",
-                self.latency.wake_us(),
-                self.latency.call_us(),
-                self.latency.call_p95_us(),
-                self.latency.slowest_call_us(),
-                self.latency.spread_us(),
-                self.latency.margin_us(self.race_margin_ms)
-            );
-            let skipped = self.racer.totals.skipped;
-            eprintln!(
-                "nightjar: beam race: frames not raced: {} with under 1 ms to gain, {} not in slices, {} with the first slice missed",
-                skipped[0], skipped[1], skipped[2]
-            );
-        }
         if self.vrr.sync == present::VrrSync::Scan || self.vrr.distrusted || self.keeper.is_some() {
             let (waits, ns) = self.scan_waits;
             eprintln!(
@@ -670,13 +638,12 @@ impl Streaming {
     }
 }
 
-/// Drains pictures and slice pins held inside [`Shared`] so detached threads holding
-/// `Arc<Shared>` (such as `start_host_abr`) can never drop GPU frames or plane-set pins
+/// Drains pictures held inside [`Shared`] so detached threads holding
+/// `Arc<Shared>` (such as `start_host_abr`) can never drop GPU frames
 /// after teardown or renderer destruction.
 fn clear_shared_pictures(shared: &Shared) {
     lock(&shared.frames).clear();
     lock(&shared.pacer_backlog).clear();
-    lock(&shared.slices).clear();
 }
 
 #[cfg(test)]
@@ -684,7 +651,7 @@ mod pipeline_finish_cleanup_tests {
     use super::*;
 
     #[test]
-    fn clear_shared_pictures_drains_frames_pacer_backlog_and_slices_with_detached_arc() {
+    fn clear_shared_pictures_drains_frames_and_pacer_backlog_with_detached_arc() {
         let shared = Shared::new(Arc::new(|| {}), 4);
         let detached = shared.clone();
         lock(&shared.frames).push_back(present::tests::decoded(1));
@@ -695,25 +662,11 @@ mod pipeline_finish_cleanup_tests {
             late: false,
             uploaded: false,
         });
-        // Unix (Linux and macOS): gpu_planes::Pin is a unit struct without a live D3D11 device.
-        #[cfg(unix)]
-        lock(&shared.slices).push_back(pyrowave::SliceReady {
-            seq: 1,
-            band: pyrowave::BandReady {
-                slice: 0,
-                first_row: 0,
-                end_row: 64,
-                fence_value: 1,
-                ready_us: 1,
-            },
-            pin: gpu_planes::Pin,
-        });
 
         clear_shared_pictures(&shared);
         drop(shared);
 
         assert!(lock(&detached.frames).is_empty());
         assert!(lock(&detached.pacer_backlog).is_empty());
-        assert!(lock(&detached.slices).is_empty());
     }
 }
