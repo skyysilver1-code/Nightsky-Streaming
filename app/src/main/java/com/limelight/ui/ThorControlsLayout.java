@@ -459,7 +459,7 @@ final class ThorControlsLayout extends LinearLayout {
             switch(event.getActionMasked()){
                 case MotionEvent.ACTION_DOWN:
                     pointer[0]=event.getPointerId(0);armedByHold[0]=false;view.setPressed(true);feedback();
-                    view.postDelayed(()->{if(pointer[0]>=0&&!capsLocked){armedByHold[0]=true;lastShiftTap=-1;modifiers.add(KeyEvent.KEYCODE_SHIFT_LEFT);refreshModifiers();}},100);
+                    view.postDelayed(()->{if(pointer[0]>=0){armedByHold[0]=true;lastShiftTap=-1;if(!capsLocked){modifiers.add(KeyEvent.KEYCODE_SHIFT_LEFT);refreshModifiers();}}},100);
                     view.getParent().requestDisallowInterceptTouchEvent(true);return true;
                 case MotionEvent.ACTION_MOVE:return true;
                 case MotionEvent.ACTION_UP:case MotionEvent.ACTION_POINTER_UP:
