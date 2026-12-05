@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 175
+# Nightsky Streaming Build 177
 
-Based on Nightjar 7.3.0, tag `v7.3.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.0-nightsky175`, version code 1517. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.3.0, tag `v7.3.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.0-nightsky177`, version code 1519. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 177
+
+- Cursor: with the PC's own cursor in the video (Local cursor off), the app now tells the PC once per stream that no cursor request is open, so a request left over from an earlier session cannot keep the cursor out of the picture. `GameTouchInput.updateHostCursorShapes`.
 
 ## Changes in Build 175
 
