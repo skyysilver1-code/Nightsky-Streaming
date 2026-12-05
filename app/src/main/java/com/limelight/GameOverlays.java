@@ -739,11 +739,34 @@ final class GameOverlays {
         });
     }
 
+    private final float[] padFrameTimes = new float[40];
+    private int padFrameTimeCount;
+
     /** Nightsky: the statistics text for the AYN Thor trackpad, or "" before the first sample. */
     CharSequence thorPadStatsText() {
         // The whole overlay text, its first line (resolution, codec, HDR, engine, FPS) included, with the PC's GPU lines.
-        String text = hardwarePerformanceText(false).toString();
-        return text.isEmpty() ? text : PerformanceOverlay.withLinkNotice(game, text, game.linkNotice);
+        HardwareMetrics fresh = SystemClock.uptimeMillis() < hardwareMetricsFreshUntil ? hardwareMetrics : null;
+        String text = PerformanceOverlay.withHardwareMetrics(game, statisticsPerformanceText, fresh, false, true).toString();
+        if (text.isEmpty()) return text;
+        text = PerformanceOverlay.withLinkNotice(game, text, game.linkNotice).toString();
+        // Frame time graph: the last 40 seconds, one block per second, taller for slower frames.
+        float frameTime = game.decoderRenderer == null ? -1 : game.decoderRenderer.getThorStreamStats().frameTimeMs();
+        if (frameTime > 0) {
+            if (padFrameTimeCount == padFrameTimes.length) {
+                System.arraycopy(padFrameTimes, 1, padFrameTimes, 0, padFrameTimes.length - 1);
+                padFrameTimeCount--;
+            }
+            padFrameTimes[padFrameTimeCount++] = frameTime;
+            float low = Float.MAX_VALUE, high = 0;
+            for (int i = 0; i < padFrameTimeCount; i++) { low = Math.min(low, padFrameTimes[i]); high = Math.max(high, padFrameTimes[i]); }
+            float range = Math.max(high - low, 2f);
+            StringBuilder graph = new StringBuilder();
+            for (int i = 0; i < padFrameTimeCount; i++) {
+                graph.append("\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588".charAt(Math.min(7, (int) ((padFrameTimes[i] - low) / range * 8))));
+            }
+            text += String.format(java.util.Locale.US, "\nFrame time %.1f ms (%.1f to %.1f)\n%s", frameTime, low, high, graph);
+        }
+        return text;
     }
 
     private String displayRefreshOverlayLine() {

@@ -478,6 +478,12 @@ public final class PerformanceOverlay {
     @SuppressWarnings("deprecation")
     public static CharSequence withHardwareMetrics(Context context, CharSequence base,
                                                     HardwareMetrics metrics, boolean debug) {
+        return withHardwareMetrics(context, base, metrics, debug, false);
+    }
+
+    /** Nightsky: with {@code gpuDetail} the statistics lines also name each PC GPU and show its VRAM, for the Thor bottom screen. */
+    public static CharSequence withHardwareMetrics(Context context, CharSequence base,
+                                                    HardwareMetrics metrics, boolean debug, boolean gpuDetail) {
         if (metrics == null) return base;
         Locale locale = context.getResources().getConfiguration().locale;
         StringBuilder hardware = new StringBuilder(context.getString(R.string.hardware_cpu,
@@ -489,6 +495,7 @@ public final class PerformanceOverlay {
         for (HardwareMetrics.Gpu gpu : metrics.gpus) {
             Map<String, Double> values = gpu.metrics;
             if (!debug) {
+                if (gpuDetail && !gpu.name.isEmpty()) hardware.append('\n').append(gpu.name);
                 hardware.append('\n').append(context.getString(R.string.hardware_gpu_summary, gpu.id,
                         hardwareValue(locale, values, "gpu_usage_percent", "%.1f"),
                         hardwareValue(locale, values, "gpu_temperature_c", "%.1f"),
@@ -497,6 +504,11 @@ public final class PerformanceOverlay {
                 if (values.containsKey("gpu_encoder_percent")) {
                     hardware.append(" · ").append(context.getString(R.string.hardware_gpu_encoder_summary,
                             hardwareValue(locale, values, "gpu_encoder_percent", "%.1f")));
+                }
+                if (gpuDetail && values.containsKey("gpu_vram_used_mb")) {
+                    hardware.append('\n').append(context.getString(R.string.hardware_gpu_memory,
+                            hardwareValue(locale, values, "gpu_vram_used_mb", "%.0f"),
+                            hardwareValue(locale, values, "gpu_vram_usage_percent", "%.1f")));
                 }
                 continue;
             }

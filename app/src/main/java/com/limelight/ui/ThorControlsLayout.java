@@ -757,9 +757,19 @@ final class ThorControlsLayout extends LinearLayout {
         if(down)noteModifierUse();
         if(b>=1&&b<6&&down&&!(fromPad?padHeld[b]:buttonHeld[b]))feedback();
         if(b<1||b>=6)return;boolean before=mouseHeld(b);(fromPad?padHeld:buttonHeld)[b]=down;
-        boolean after=mouseHeld(b);if(before!=after)sink.mouseButton(b,after);
+        boolean after=mouseHeld(b);
+        // Nightsky: a Shift armed on the keyboard goes down with the click and up after it, as a real Shift+click.
+        if(after&&!before&&!shiftForClick&&modifiers.contains(KeyEvent.KEYCODE_SHIFT_LEFT)&&keyOwners.getOrDefault(KeyEvent.KEYCODE_SHIFT_LEFT,0)==0){
+            sink.key(KeyEvent.KEYCODE_SHIFT_LEFT,true);shiftForClick=true;
+            if(!config.lockModifiers){modifiers.remove(KeyEvent.KEYCODE_SHIFT_LEFT);refreshModifiers();}
+        }
+        if(before!=after)sink.mouseButton(b,after);
+        if(shiftForClick&&!after){boolean any=false;for(int i=1;i<6;i++)any|=mouseHeld(i);if(!any)releaseClickShift();}
     }
+    private boolean shiftForClick;
+    private void releaseClickShift(){if(shiftForClick){shiftForClick=false;sink.key(KeyEvent.KEYCODE_SHIFT_LEFT,false);}}
     void releaseInputs(){
+        releaseClickShift();
         lastShiftTap=-1;
         liveIcons.stop();
         clearEdge();

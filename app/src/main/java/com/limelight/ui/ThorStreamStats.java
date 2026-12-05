@@ -23,6 +23,12 @@ public final class ThorStreamStats {
         return Float.isFinite(value) && value >= 0;
     }
 
+    /** The game's frame time in ms (the PC's presented rate, else the stream's), or -1 when unknown. */
+    public float frameTimeMs() {
+        float fps = valid(hostFps) && hostFps > 0 ? hostFps : streamFps;
+        return valid(fps) && fps > 0 ? 1000f / fps : -1;
+    }
+
     String text() {
         Locale locale = Locale.getDefault();
         float fps = valid(hostFps) && hostFps > 0 ? hostFps : streamFps;
