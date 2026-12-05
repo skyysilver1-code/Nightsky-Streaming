@@ -746,7 +746,7 @@ final class GameOverlays {
      * Nightsky: the AYN Thor trackpad's text, or "" before the first sample. The stream stats and the PC GPU and frame
      * time block are separate: either can be shown without the other, and neither follows the main screen's overlay.
      */
-    CharSequence thorPadStatsText(boolean stream, boolean gpu, int mode) {
+    CharSequence thorPadStatsText(boolean stream, boolean gpu, int mode, boolean frameTime) {
         StringBuilder out = new StringBuilder();
         if (stream) {
             // Statistics, Compact or Micro, as the main overlay words them.
@@ -754,13 +754,13 @@ final class GameOverlays {
             if (!text.isEmpty()) out.append(mode == 0 ? PerformanceOverlay.withLinkNotice(game, text, game.linkNotice) : text);
         }
         if (gpu) {
-            String block = padGpuText();
+            String block = padGpuText(frameTime);
             if (!block.isEmpty()) out.append(out.length() == 0 ? "" : "\n").append(block);
         }
         return out.toString();
     }
 
-    private String padGpuText() {
+    private String padGpuText(boolean showFrameTime) {
         java.util.Locale locale = game.getResources().getConfiguration().locale;
         StringBuilder out = new StringBuilder();
         HardwareMetrics fresh = SystemClock.uptimeMillis() < hardwareMetricsFreshUntil ? hardwareMetrics : null;
@@ -782,7 +782,7 @@ final class GameOverlays {
         }
         // Frame time with a graph of the last 40 seconds, one block per second, taller for slower frames.
         float frameTime = game.decoderRenderer == null ? -1 : game.decoderRenderer.getThorStreamStats().frameTimeMs();
-        if (frameTime > 0) {
+        if (showFrameTime && frameTime > 0) {
             if (padFrameTimeCount == padFrameTimes.length) {
                 System.arraycopy(padFrameTimes, 1, padFrameTimes, 0, padFrameTimes.length - 1);
                 padFrameTimeCount--;

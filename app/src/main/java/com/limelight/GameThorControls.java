@@ -183,8 +183,8 @@ final class GameThorControls {
             @Override public void sendKeys(int[] keys) {
                 if (game.touchInput.canSendDesktopInput()) game.keyboardInput.sendKeyboardShortcut(keys);
             }
-            @Override public CharSequence padStatsText(){return game.connected&&game.foreground?game.overlays.thorPadStatsText(true,false,0):null;}
-            @Override public CharSequence padStatsText(boolean stream,boolean gpu,int mode){return game.connected&&game.foreground?game.overlays.thorPadStatsText(stream,gpu,mode):null;}
+            @Override public CharSequence padStatsText(){return game.connected&&game.foreground?game.overlays.thorPadStatsText(true,false,0,false):null;}
+            @Override public CharSequence padStatsText(boolean stream,boolean gpu,int mode,boolean frameTime){return game.connected&&game.foreground?game.overlays.thorPadStatsText(stream,gpu,mode,frameTime):null;}
             @Override public void padGpuWanted(boolean wanted){game.thorPadGpuWanted=wanted;game.overlays.updateHardwareMetricsPolling();}
             @Override public void padStatsWanted(boolean wanted){game.thorPadStatsWanted=wanted;if(game.decoderRenderer!=null)game.decoderRenderer.setExtraStatsWanted(wanted);}
             @Override public com.limelight.ui.ThorStreamStats streamStats(){return game.connected&&game.foreground&&game.decoderRenderer!=null?game.decoderRenderer.getThorStreamStats():com.limelight.ui.ThorStreamStats.UNKNOWN;}

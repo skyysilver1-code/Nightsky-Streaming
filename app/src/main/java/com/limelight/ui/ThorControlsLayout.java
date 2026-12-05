@@ -162,7 +162,7 @@ final class ThorControlsLayout extends LinearLayout {
         fullscreenShortcuts = null;
         performance = new ThorPerformanceView(getContext(), sink::streamStats);
         performance.setVisibility(bindings.performance ? VISIBLE : GONE);
-        padStats = bindings.padStats && !keyboardOnly ? new ThorPadStatsView(getContext(), () -> sink.padStatsText(bindings.padStats, bindings.padStats && bindings.padMode == 0, bindings.padMode)) : null;
+        padStats = bindings.padStats && !keyboardOnly ? new ThorPadStatsView(getContext(), () -> sink.padStatsText(bindings.padStats, bindings.padStats && bindings.padMode == 0, bindings.padMode, !bindings.padHideFrameTime)) : null;
         if (!fullscreen && !keyboardOnly) addToolbar();
 
         LinearLayout padRow = row(); padRow.setPadding(dp(CONTROLS_GUTTER_DP),0,dp(CONTROLS_GUTTER_DP),dp(6));
@@ -194,8 +194,9 @@ final class ThorControlsLayout extends LinearLayout {
         LinearLayout keys = new LinearLayout(getContext());
         keys.setOrientation(VERTICAL);
         keys.setMotionEventSplittingEnabled(true);
-        keys.setPadding(dp(KEYBOARD_SIDE_GUTTER_DP), dp(KEYBOARD_VERTICAL_GUTTER_DP),
-                dp(KEYBOARD_SIDE_GUTTER_DP), dp(KEYBOARD_VERTICAL_GUTTER_DP));
+        boolean inPadFrame = keyboardVisible && !fullscreen && !keyboardOnly;
+        int side = inPadFrame ? 0 : dp(KEYBOARD_SIDE_GUTTER_DP), vertical = inPadFrame ? 0 : dp(KEYBOARD_VERTICAL_GUTTER_DP);
+        keys.setPadding(side, vertical, side, vertical);
         keys.setGravity(Gravity.CENTER);
         keyboard.addView(keys, new ScrollView.LayoutParams(-1, keyboardVisible && !fullscreen && !keyboardOnly ? -1 : -2));
         buildKeys(keys);
@@ -449,29 +450,8 @@ final class ThorControlsLayout extends LinearLayout {
             else {lastShiftTap=-1;if(!modifiers.remove(code))modifiers.add(code);refreshModifiers();}
         });
         ThorStyle.keycap(b,0,false);b.setTag(code); b.setTextColor(TEXT); modifierButtons.add(b); row.addView(b,weighted(weight,-1));
-        if(code==KeyEvent.KEYCODE_SHIFT_LEFT)bindShiftArm(b);else if(bindings.holdModifiers)bindModifierHold(b,code);
-    }
-    /** Nightsky: Shift held for about 100 ms arms for the next key or click; a quick tap toggles it, and a double tap is Caps Lock. */
-    @SuppressLint("ClickableViewAccessibility")
-    private void bindShiftArm(Button button){
-        boolean[] armedByHold={false};int[] pointer={-1};
-        button.setOnTouchListener((view,event)->{
-            switch(event.getActionMasked()){
-                case MotionEvent.ACTION_DOWN:
-                    pointer[0]=event.getPointerId(0);armedByHold[0]=false;view.setPressed(true);feedback();
-                    view.postDelayed(()->{if(pointer[0]>=0){armedByHold[0]=true;lastShiftTap=-1;if(!capsLocked){modifiers.add(KeyEvent.KEYCODE_SHIFT_LEFT);refreshModifiers();}}},100);
-                    view.getParent().requestDisallowInterceptTouchEvent(true);return true;
-                case MotionEvent.ACTION_MOVE:return true;
-                case MotionEvent.ACTION_UP:case MotionEvent.ACTION_POINTER_UP:
-                    if(event.getActionMasked()==MotionEvent.ACTION_POINTER_UP&&event.getPointerId(event.getActionIndex())!=pointer[0])return true;
-                    pointer[0]=-1;view.setPressed(false);
-                    if(!armedByHold[0])shiftTapped(true);
-                    return true;
-                case MotionEvent.ACTION_CANCEL:case MotionEvent.ACTION_OUTSIDE:
-                    pointer[0]=-1;view.setPressed(false);return true;
-                default:return true;
-            }
-        });
+        // Nightsky: Shift always works as a real Shift: down while held (run in games, Shift+click), a quick double tap is Caps Lock.
+        if(code==KeyEvent.KEYCODE_SHIFT_LEFT||bindings.holdModifiers)bindModifierHold(b,code);
     }
     private void windowsTapped(){
         lastShiftTap=-1;
@@ -506,7 +486,8 @@ final class ThorControlsLayout extends LinearLayout {
                     view.setPressed(true);refreshModifiers();view.getParent().requestDisallowInterceptTouchEvent(true);return true;
                 case MotionEvent.ACTION_MOVE:
                     int index=event.findPointerIndex(pointer[0]);
-                    if(index<0||event.getX(index)<-dp(8)||event.getX(index)>view.getWidth()+dp(8)||event.getY(index)<-dp(8)||event.getY(index)>view.getHeight()+dp(8)){pointer[0]=-1;releaseKey(view);if(code==KeyEvent.KEYCODE_SHIFT_LEFT)lastShiftTap=-1;}return true;
+                    if(code==KeyEvent.KEYCODE_SHIFT_LEFT){if(index<0){pointer[0]=-1;releaseKey(view);lastShiftTap=-1;}return true;}
+                    if(index<0||event.getX(index)<-dp(8)||event.getX(index)>view.getWidth()+dp(8)||event.getY(index)<-dp(8)||event.getY(index)>view.getHeight()+dp(8)){pointer[0]=-1;releaseKey(view);}return true;
                 case MotionEvent.ACTION_POINTER_UP:
                     if(event.getPointerId(event.getActionIndex())!=pointer[0])return true;
                 case MotionEvent.ACTION_UP:
@@ -845,7 +826,7 @@ final class ThorControlsLayout extends LinearLayout {
 
     void showSettings(){
         if(settingsVisible)return;
-        showSettings(config.copy(),new int[]{scrollSpeed,bindings.hapticIntensity,bindings.soundVolume,bindings.twoFingerSpeed,ThorTheme.mode(getContext()),ThorTexturedSurface.style(getContext()),prefs().contains(ThorTexturedSurface.PREF)?1:0,bindings.padMode},new boolean[]{bindings.scrollLeft,bindings.clock24,bindings.haptics,bindings.sounds,bindings.scrollMomentum,bindings.performance,ThorTheme.dark(getContext()),bindings.batteryNumber,bindings.holdModifiers,bindings.hotkeyLabels,bindings.extraAtTop,bindings.holdHideToQuit,bindings.batteryColors,bindings.padStats,bindings.remoteKeyboardTop},new SharpeningDraft());
+        showSettings(config.copy(),new int[]{scrollSpeed,bindings.hapticIntensity,bindings.soundVolume,bindings.twoFingerSpeed,ThorTheme.mode(getContext()),ThorTexturedSurface.style(getContext()),prefs().contains(ThorTexturedSurface.PREF)?1:0,bindings.padMode},new boolean[]{bindings.scrollLeft,bindings.clock24,bindings.haptics,bindings.sounds,bindings.scrollMomentum,bindings.performance,ThorTheme.dark(getContext()),bindings.batteryNumber,bindings.holdModifiers,bindings.hotkeyLabels,bindings.extraAtTop,bindings.holdHideToQuit,bindings.batteryColors,bindings.padStats,bindings.remoteKeyboardTop,!bindings.padHideFrameTime},new SharpeningDraft());
     }
     private void showSettings(DesktopControlsConfig draft,int[] speed,boolean[] options,SharpeningDraft sharpening){
         sink.pictureComparison(false);
@@ -881,7 +862,9 @@ final class ThorControlsLayout extends LinearLayout {
         padMode.setOnClickListener(v -> { speed[7] = (speed[7] + 1) % 3; padMode.setText("Trackpad stats style: " + padModes[speed[7]]); });
         display.addView(padMode, new LayoutParams(-1, dp(48)));
         settingsHelp(display, "Statistics is the full list, with the PC GPU's load, temperature, power and memory and the frame time with a graph of the last 40 seconds (needs a PC that reports GPU stats). Compact is one line of FPS, round trip and loss, and Micro the same numbers in smaller text. Tap to change; Save applies it.");
-                checkLabel(display, "Show battery percentage", options[7], v -> options[7] = v);
+                checkLabel(display, "Show frame time on the trackpad", options[15], v -> options[15] = v);
+        settingsHelp(display, "In Statistics, the frame time line and its 40-second graph under the PC GPU. Turn off to hide them.");
+        checkLabel(display, "Show battery percentage", options[7], v -> options[7] = v);
         check(display, R.string.thor_battery_colors, options[12], v -> options[12] = v);
         settingsHelp(display, "Green while charging, orange at 11–20%, and red at 10% or below.");
         checkLabel(display, "24-hour clock", options[1], v -> options[1] = v);
@@ -901,7 +884,7 @@ final class ThorControlsLayout extends LinearLayout {
         settingsHelp(remoteKeyboard, "In Remote Input, the keyboard button opens the keyboard on the black top screen and this screen keeps the trackpad. Tap it again to close it.");
         LinearLayout keyboardSettings = settingsCard(settingsSections.get("Keyboard"), "Modifier keys");
         checkLabel(keyboardSettings, "Hold modifier keys", options[8], v -> options[8] = v);
-        settingsHelp(keyboardSettings, "Hold Shift, Ctrl, Alt, or Win while pressing another key. Turn this off to tap a modifier before the next key.");
+        settingsHelp(keyboardSettings, "Hold Ctrl, Alt, or Win while pressing another key. Turn this off to tap them before the next key. Shift always works like a real Shift key.");
         check(keyboardSettings, R.string.desktop_controls_lock_modifiers, draft.lockModifiers, v -> draft.lockModifiers = v);
         settingsHelp(keyboardSettings, "Double-tap Shift to turn Caps Lock on. Tap Shift once to turn it off.");
 
@@ -972,7 +955,7 @@ final class ThorControlsLayout extends LinearLayout {
         Button apply=button(getContext().getString(R.string.desktop_controls_apply),"Apply",()->{
             sink.pictureComparison(false);
             sharpening.save();
-            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.padStats=options[13];bindings.remoteKeyboardTop=options[14];bindings.padMode=speed[7];ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
+            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.padStats=options[13];bindings.remoteKeyboardTop=options[14];bindings.padMode=speed[7];bindings.padHideFrameTime=!options[15];ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
         });
         ThorStyle.primaryAction(apply);
         actions.addView(apply,weighted(1,-1));
