@@ -3577,6 +3577,69 @@ scope = "global"
 advice = "Nightsky: off by default. With PyroWave's automatic bitrate, it waits for an extra calm sample before lowering the bitrate unless the congestion is severe (a poor connection, 5 or more lost frames, or a long send queue), and it raises the bitrate back in smaller steps. Fewer swings on a noisy Wi-Fi at the cost of slower recovery. Android only."
 
 [[android_setting]]
+key = "nightsky_receive_coalescing"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+advice = "Nightsky: on by default. The network stack hands over several video packets in one read (UDP GRO), which saves work at high bitrates and keeps latency steady. Turn it off if the picture turns blocky or black at some bitrates. Applies to the next stream. Android only."
+
+[[android_setting]]
+key = "nightsky_codec_direct"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+advice = "Nightsky: on by default. Video frames go into the decoder's buffer in place, one copy fewer, which lowers decode latency. Turn it off if video stops or shows errors on this device. Applies to the next stream. Android only."
+
+[[android_setting]]
+key = "nightsky_receive_decode_priority"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+advice = "Nightsky: on by default. Gives the receive thread the decoder's priority, which trims the time from packet to decoder when the CPU is busy. Turn it off to compare. Applies to the next stream. Android only."
+
+[[android_setting]]
+key = "nightsky_unbatched_input"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+advice = "Nightsky: on by default. Mouse and pen input is sent as it happens, not batched to the display rate, which lowers input latency but sends more input packets. Turn it off to cut CPU and network load. Applies to the next stream. Android only."
+
+[[android_setting]]
+key = "nightsky_network_priority"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+advice = "Nightsky: on by default. Requests a higher priority for the streaming threads and network socket, which keeps latency steady under load. Turn it off to compare. Applies to the next stream. Android only."
+
+[[android_setting]]
+key = "nightsky_decode_queue_frames"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "list"
+xml_default = "15"
+scope = "global"
+advice = "Nightsky: 15 frames by default. How many frames may wait for a decoder that falls behind before they are dropped and a key frame is requested. Fewer frames stop delay building up on a slow decoder, at the cost of more stutters while the key frame arrives. Only a decoder that queues frames uses it. Applies to the next stream. Android only."
+
+[[android_setting]]
+key = "nightsky_gpu_max_clocks"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+advice = "Nightsky: off by default. Asks the Adreno GPU for higher clocks during PyroWave streaming, which shortens decode time but uses more power and makes the device warmer. Thermal protection stays active. Adreno (Qualcomm) devices only; it does nothing elsewhere. Applies to the next stream. Android only."
+
+[[android_setting]]
 key = "game_info_steamgriddb"
 category = "category_game_info"
 tier = "more"

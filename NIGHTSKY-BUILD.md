@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 190
+# Nightsky Streaming Build 191
 
-Based on Nightjar 7.3.1, tag `v7.3.1`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.1-nightsky190`, version code 1531. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.3.1, tag `v7.3.1`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.1-nightsky191`, version code 1533. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 191
+
+- Advanced → Compatibility: seven engine tuning rows that Nightjar 7.3 made constant are Nightsky settings again, with 7.3's behaviour as the default, so nothing changes until one is switched: Group incoming video packets, Video data straight to the decoder, Decoder priority for receiving, Instant mouse and pen input, Prioritize stream traffic, Frames waiting for the decoder (3, 5, 8 or 15) and Boost GPU performance for PyroWave (Adreno). New keys `nightsky_receive_coalescing`, `nightsky_codec_direct`, `nightsky_receive_decode_priority`, `nightsky_unbatched_input`, `nightsky_network_priority`, `nightsky_decode_queue_frames`, `nightsky_gpu_max_clocks`; they feed the engine through `NvConnectionPreflight` and `MediaCodecDecoderRenderer`, which 7.3 hardcoded. The decoder low-latency flags, frame pacing options, compatibility video view, foldable decoder sizing and host frame times stay retired: Nightjar removed or rebuilt the code behind them.
 
 ## Changes in Build 190
 

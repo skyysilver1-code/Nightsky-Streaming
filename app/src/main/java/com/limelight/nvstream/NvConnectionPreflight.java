@@ -584,10 +584,10 @@ final class NvConnectionPreflight {
                     MoonBridge.requestPyroWaveEarly(PyroWaveDecoderRenderer.wantsEarlyRecords(
                             pyroWave, conn.hostDetails.caps.has(HostCapabilities.Feature.PYROWAVE_RECORDS),
                             PyroWaveDecoderRenderer.earlyRecordsAllowed()));
-                    MoonBridge.requestCodecDirect(true);
-                    MoonBridge.requestReceiveDecodePriority(true);
-                    MoonBridge.requestReceiveCoalescing(true);
-                    MoonBridge.setDecodeQueueBound(15);
+                    MoonBridge.requestCodecDirect(hintPrefs.nightskyCodecDirect);
+                    MoonBridge.requestReceiveDecodePriority(hintPrefs.nightskyReceiveDecodePriority);
+                    MoonBridge.requestReceiveCoalescing(hintPrefs.nightskyReceiveCoalescing);
+                    MoonBridge.setDecodeQueueBound(hintPrefs.nightskyDecodeQueueFrames);
                     MoonBridge.requestRoaming(hintPrefs.clientRoaming, hintPrefs.roamingMetered);
                     MoonBridge.requestAudioPassthrough(NvConnectionAudio.audioPassthroughCodecs(
                             hintPrefs.audioPassthrough, hintPrefs.muteAudio,
@@ -604,7 +604,7 @@ final class NvConnectionPreflight {
                             context.streamConfig.getAudioConfiguration().toInt(), context.negotiatedVideoFormats,
                             context.streamConfig.getClientRefreshRateX100(), context.riKey.getEncoded(), ib.array(),
                             context.videoCapabilities, context.streamConfig.getColorSpace(), context.streamConfig.getColorRange(),
-                            true, true, conn.hostDetails.caps.nativeFeatures(),
+                            hintPrefs.nightskyUnbatchedInput, hintPrefs.nightskyNetworkPriority, conn.hostDetails.caps.nativeFeatures(),
                             context.streamConfig.getApp().getRole() == NvApp.Role.INPUT_ONLY
                                     && !context.streamConfig.getApp().isSmallStreamInputOnly(),
                             context.streamConfig.getApp().getRole() == NvApp.Role.REMOTE_MONITOR,

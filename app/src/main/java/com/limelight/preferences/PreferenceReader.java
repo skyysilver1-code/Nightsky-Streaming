@@ -399,6 +399,19 @@ final class PreferenceReader {
         config.upscalingSharpness = config.defaultSharpness(config.upscalingMode);
         config.steadyPyroWaveBitrate = prefs.getBoolean("steady_pyrowave_bitrate", false);
         config.largeLocalCursor = prefs.getBoolean("nightsky_large_local_cursor", false);
+        config.nightskyReceiveCoalescing = prefs.getBoolean("nightsky_receive_coalescing", true);
+        config.nightskyCodecDirect = prefs.getBoolean("nightsky_codec_direct", true);
+        config.nightskyReceiveDecodePriority = prefs.getBoolean("nightsky_receive_decode_priority", true);
+        config.nightskyUnbatchedInput = prefs.getBoolean("nightsky_unbatched_input", true);
+        config.nightskyNetworkPriority = prefs.getBoolean("nightsky_network_priority", true);
+        config.nightskyGpuMaxClocks = prefs.getBoolean("nightsky_gpu_max_clocks", false);
+        config.nightskyDecodeQueueFrames = 15;
+        try {
+            int frames = Integer.parseInt(prefs.getString("nightsky_decode_queue_frames", "15").trim());
+            if (frames >= 1 && frames <= 15) config.nightskyDecodeQueueFrames = frames;
+        } catch (NumberFormatException ignored) {
+            // A value that is not a number reads as the default.
+        }
         config.vulkanRender = prefs.getBoolean(VULKAN_RENDER_PREF_STRING, false);
         config.debugHdrHlgOnly = prefs.getBoolean(DEBUG_HDR_HLG_ONLY_PREF_STRING, false);
         if (config.vrr) {

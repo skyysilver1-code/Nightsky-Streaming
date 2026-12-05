@@ -396,6 +396,13 @@ public class SettingsKeysTest {
         reads.put("checkbox_quick_resume", new Read(false, true, c -> c.quickResume));
         reads.put("steady_pyrowave_bitrate", new Read(false, true, c -> c.steadyPyroWaveBitrate));
         reads.put("nightsky_large_local_cursor", new Read(false, true, c -> c.largeLocalCursor));
+        reads.put("nightsky_receive_coalescing", new Read(true, false, c -> c.nightskyReceiveCoalescing));
+        reads.put("nightsky_codec_direct", new Read(true, false, c -> c.nightskyCodecDirect));
+        reads.put("nightsky_receive_decode_priority", new Read(true, false, c -> c.nightskyReceiveDecodePriority));
+        reads.put("nightsky_unbatched_input", new Read(true, false, c -> c.nightskyUnbatchedInput));
+        reads.put("nightsky_network_priority", new Read(true, false, c -> c.nightskyNetworkPriority));
+        reads.put("nightsky_decode_queue_frames", new Read("15", "3", c -> c.nightskyDecodeQueueFrames));
+        reads.put("nightsky_gpu_max_clocks", new Read(false, true, c -> c.nightskyGpuMaxClocks));
         reads.put("checkbox_phone_performance_hints", new Read(true, false, c -> c.phonePerformanceHints));
         reads.put("checkbox_fractional_vsync", new Read(true, false, c -> c.fractionalVsync));
         reads.put("checkbox_vulkan_render", new Read(false, true, c -> c.vulkanRender));

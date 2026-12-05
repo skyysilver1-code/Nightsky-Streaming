@@ -229,6 +229,14 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean steadyPyroWaveBitrate;
     /** Nightsky: the local cursor at Nightjar's larger size instead of the PC cursor's size in the video. */
     public boolean largeLocalCursor;
+    // Nightsky: engine tuning that Nightjar 7.3 made constant; the defaults are what 7.3 does.
+    public boolean nightskyReceiveCoalescing = true;
+    public boolean nightskyCodecDirect = true;
+    public boolean nightskyReceiveDecodePriority = true;
+    public boolean nightskyUnbatchedInput = true;
+    public boolean nightskyNetworkPriority = true;
+    public int nightskyDecodeQueueFrames = 15;
+    public boolean nightskyGpuMaxClocks;
 
     int defaultSharpness(UpscalingPolicy.Mode mode) {
         return sharpeningDefaults == null ? upscalingSharpness : sharpeningDefaults[mode.ordinal()];

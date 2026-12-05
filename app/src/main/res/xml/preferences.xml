@@ -1064,6 +1064,44 @@
             android:title="@string/nightsky_steady_pyrowave_bitrate"
             android:summary="@string/nightsky_steady_pyrowave_bitrate_summary"
             android:defaultValue="false" />
+        <!-- Nightsky: engine tuning that Nightjar 7.3 made constant, back as settings with 7.3's behaviour as the default. -->
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="nightsky_receive_coalescing"
+            android:title="@string/nightsky_receive_coalescing"
+            android:summary="@string/nightsky_receive_coalescing_summary"
+            android:defaultValue="true" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="nightsky_codec_direct"
+            android:title="@string/nightsky_codec_direct"
+            android:summary="@string/nightsky_codec_direct_summary"
+            android:defaultValue="true" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="nightsky_receive_decode_priority"
+            android:title="@string/nightsky_receive_decode_priority"
+            android:summary="@string/nightsky_receive_decode_priority_summary"
+            android:defaultValue="true" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="nightsky_unbatched_input"
+            android:title="@string/nightsky_unbatched_input"
+            android:summary="@string/nightsky_unbatched_input_summary"
+            android:defaultValue="true" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="nightsky_network_priority"
+            android:title="@string/nightsky_network_priority"
+            android:summary="@string/nightsky_network_priority_summary"
+            android:defaultValue="true" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="nightsky_decode_queue_frames"
+            android:title="@string/nightsky_decode_queue_frames"
+            android:dialogMessage="@string/nightsky_decode_queue_frames_summary"
+            android:entries="@array/nightsky_decode_queue_frames_names"
+            android:entryValues="@array/nightsky_decode_queue_frames_values"
+            android:defaultValue="15" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="nightsky_gpu_max_clocks"
+            android:title="@string/nightsky_gpu_max_clocks"
+            android:summary="@string/nightsky_gpu_max_clocks_summary"
+            android:defaultValue="false" />
     </PreferenceCategory>
 
     <!-- Debug: settings whose default is right for nearly everyone, kept for troubleshooting. -->
