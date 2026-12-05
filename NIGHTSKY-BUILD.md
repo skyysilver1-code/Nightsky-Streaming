@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 175
+# Nightsky Streaming Build 190
 
-Based on Nightjar 7.3.0, tag `v7.3.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.0-nightsky175`, version code 1517. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.3.1, tag `v7.3.1`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.1-nightsky190`, version code 1531. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 190
+
+- Nightjar 7.3.1 on the Build 174 (Nightjar 7.0.7) source: 7.3.1 fixes the missing cursor on devices whose OEM virtual mouse (for example a "Virtual Mouse" device) was taken for a real one, and lets a controller layout be saved per game. Compared against 7.0.7 to check that no Nightsky change was lost.
 
 ## Changes in Build 175
 
