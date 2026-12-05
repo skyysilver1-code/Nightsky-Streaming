@@ -20,4 +20,17 @@
     <string-array name="nightsky_decode_queue_frames_values" translatable="false"><item>3</item><item>5</item><item>8</item><item>15</item></string-array>
     <string name="nightsky_gpu_max_clocks">Boost GPU performance for PyroWave</string>
     <string name="nightsky_gpu_max_clocks_summary">Ask an Adreno GPU for higher clocks while streaming with PyroWave to shorten decode time, at more power and heat. Reconnect to apply.</string>
+    <string name="nightsky_android_low_latency">Android low-latency decoder mode</string>
+    <string name="nightsky_android_low_latency_summary">Ask the decoder for Android\'s low-latency mode. Auto skips devices known to corrupt with it. Reconnect to apply.</string>
+    <string name="nightsky_vendor_low_latency">Chipset low-latency keys</string>
+    <string name="nightsky_vendor_low_latency_summary">Add the chipset maker\'s own low-latency keys to the decoder. Turn off if video stops or freezes. Reconnect to apply.</string>
+    <string name="nightsky_hevc_low_latency">HEVC low-latency flags</string>
+    <string name="nightsky_hevc_low_latency_summary">Send the HEVC low-latency flags. Auto skips decoders that mishandle them. Change only if HEVC corrupts or stutters. Reconnect to apply.</string>
+    <string name="nightsky_performance_hints">Decoder performance hints</string>
+    <string name="nightsky_performance_hints_summary">Ask the decoder for a high operating rate and priority. Turn off to save power or if the device throttles. Reconnect to apply.</string>
+    <string name="nightsky_low_latency_auto">Auto (default)</string>
+    <string name="nightsky_low_latency_on">On</string>
+    <string name="nightsky_low_latency_off">Off</string>
+    <string-array name="nightsky_low_latency_names"><item>@string/nightsky_low_latency_auto</item><item>@string/nightsky_low_latency_on</item><item>@string/nightsky_low_latency_off</item></string-array>
+    <string-array name="nightsky_low_latency_values" translatable="false"><item>auto</item><item>on</item><item>off</item></string-array>
 </resources>

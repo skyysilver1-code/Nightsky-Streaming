@@ -3640,6 +3640,42 @@ scope = "global"
 advice = "Nightsky: off by default. Asks the Adreno GPU for higher clocks during PyroWave streaming, which shortens decode time but uses more power and makes the device warmer. Thermal protection stays active. Adreno (Qualcomm) devices only; it does nothing elsewhere. Applies to the next stream. Android only."
 
 [[android_setting]]
+key = "nightsky_android_low_latency"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "list"
+xml_default = "auto"
+scope = "global"
+advice = "Nightsky: Auto by default, which uses Android's low-latency decoder mode unless this device has a decoder known to corrupt the picture with it. On forces it, Off never asks for it; the picture decodes sooner with it, but a decoder that mishandles it can show corrupt frames. Change it only when the picture corrupts or to compare. Applies to the next stream. Android only."
+
+[[android_setting]]
+key = "nightsky_vendor_low_latency"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+advice = "Nightsky: on by default. Adds the chipset maker's own low-latency keys (Qualcomm, MediaTek, Exynos and others) to the decoder, which lowers decode latency on decoders that support them; the Vulkan renderer never gets them. Turn it off if video stops or freezes on this device. Applies to the next stream. Android only."
+
+[[android_setting]]
+key = "nightsky_hevc_low_latency"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "list"
+xml_default = "auto"
+scope = "global"
+advice = "Nightsky: Auto by default, which sends the HEVC low-latency flags except to decoders that mishandle them. On always sends them and Off never does; they lower HEVC decode latency, but a decoder that mishandles them can stall or corrupt. Change it only if HEVC stutters or corrupts. Applies to the next stream. Android only."
+
+[[android_setting]]
+key = "nightsky_performance_hints"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+advice = "Nightsky: on by default. Asks the decoder for a high operating rate and priority, which keeps decoding fast at high frame rates but can use more power. Turn it off to save power or if the device throttles. Applies to the next stream. Android only."
+
+[[android_setting]]
 key = "game_info_steamgriddb"
 category = "category_game_info"
 tier = "more"

@@ -1064,6 +1064,31 @@
             android:title="@string/nightsky_steady_pyrowave_bitrate"
             android:summary="@string/nightsky_steady_pyrowave_bitrate_summary"
             android:defaultValue="false" />
+        <!-- Nightsky: decoder low-latency choices that Nightjar 7.3 made automatic; Auto is what 7.3 does. -->
+        <com.limelight.preferences.MaterialListPreference
+            android:key="nightsky_android_low_latency"
+            android:title="@string/nightsky_android_low_latency"
+            android:dialogMessage="@string/nightsky_android_low_latency_summary"
+            android:entries="@array/nightsky_low_latency_names"
+            android:entryValues="@array/nightsky_low_latency_values"
+            android:defaultValue="auto" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="nightsky_vendor_low_latency"
+            android:title="@string/nightsky_vendor_low_latency"
+            android:summary="@string/nightsky_vendor_low_latency_summary"
+            android:defaultValue="true" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="nightsky_hevc_low_latency"
+            android:title="@string/nightsky_hevc_low_latency"
+            android:dialogMessage="@string/nightsky_hevc_low_latency_summary"
+            android:entries="@array/nightsky_low_latency_names"
+            android:entryValues="@array/nightsky_low_latency_values"
+            android:defaultValue="auto" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="nightsky_performance_hints"
+            android:title="@string/nightsky_performance_hints"
+            android:summary="@string/nightsky_performance_hints_summary"
+            android:defaultValue="true" />
         <!-- Nightsky: engine tuning that Nightjar 7.3 made constant, back as settings with 7.3's behaviour as the default. -->
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="nightsky_receive_coalescing"

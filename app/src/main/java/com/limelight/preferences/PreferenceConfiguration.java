@@ -237,6 +237,11 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean nightskyNetworkPriority = true;
     public int nightskyDecodeQueueFrames = 15;
     public boolean nightskyGpuMaxClocks;
+    // Nightsky: decoder low-latency choices (0 Auto, 1 On, 2 Off; HEVC uses HEVC_LOW_LATENCY_*, the same numbers).
+    public int nightskyAndroidLowLatency;
+    public boolean nightskyVendorLowLatency = true;
+    public int nightskyHevcLowLatency = HEVC_LOW_LATENCY_AUTO;
+    public boolean nightskyPerformanceHints = true;
 
     int defaultSharpness(UpscalingPolicy.Mode mode) {
         return sharpeningDefaults == null ? upscalingSharpness : sharpeningDefaults[mode.ordinal()];

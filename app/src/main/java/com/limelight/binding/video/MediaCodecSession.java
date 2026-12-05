@@ -427,15 +427,15 @@ final class MediaCodecSession {
     static boolean lowLatencyOptions(MediaFormat format, MediaCodecInfo decoder, int tryNumber,
                                      PreferenceConfiguration prefs, boolean vendorLowLatency) {
         return MediaCodecHelper.setDecoderLowLatencyOptions(format, decoder, tryNumber,
-                !MediaCodecHelper.hasLowLatencyCorruptingDecoder(),
-                vendorLowLatency, true, PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO);
+                NightskyLowLatency.android(prefs),
+                vendorLowLatency, NightskyLowLatency.performanceHints(prefs), NightskyLowLatency.hevc(prefs));
     }
 
     private List<String> vendorAddedKeys(List<String> triedKeys, String mimeType, MediaCodecInfo decoder, int tryNumber,
                                          List<String> vendorParams) {
         return MediaCodecHelper.vendorAddedKeys(triedKeys, createBaseMediaFormat(mimeType), decoder, tryNumber,
-                !MediaCodecHelper.hasLowLatencyCorruptingDecoder(), true,
-                PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO, vendorParams);
+                NightskyLowLatency.android(r.prefs), NightskyLowLatency.performanceHints(r.prefs),
+                NightskyLowLatency.hevc(r.prefs), vendorParams);
     }
 
     boolean dropsVendorKeysAfterHang(String decoderName, String mimeType) {
@@ -581,11 +581,11 @@ final class MediaCodecSession {
     }
 
     boolean prepareVendorLowLatency(MediaCodecInfo selectedDecoderInfo, String mimeType) {
-        boolean vendorLowLatency = MediaCodecHelper.usesVendorLowLatency(true,
+        boolean vendorLowLatency = MediaCodecHelper.usesVendorLowLatency(NightskyLowLatency.vendor(r.prefs),
                 selectedDecoderInfo.getName(), r.wantVulkan);
         if (!vendorLowLatency) {
             LimeLog.info("Decoder " + selectedDecoderInfo.getName() +
-                    " gets no vendor low-latency keys: the Vulkan renderer draws its frames");
+                    " gets no vendor low-latency keys: switched off, or the Vulkan renderer draws its frames");
         }
         String decoderKey = VendorKeyHangs.key(selectedDecoderInfo.getName(), mimeType);
         if (!decoderKey.equals(lowLatencyKeysDecoder)) {

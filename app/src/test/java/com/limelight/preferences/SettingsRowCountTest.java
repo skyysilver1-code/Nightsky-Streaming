@@ -44,7 +44,7 @@ public class SettingsRowCountTest {
     }
 
     /** Settings' rows at the defaults, every More row open, after Tier 2D simplification. */
-    static final int ROWS_AT_DEFAULTS = 123; // Nightsky: + Hotkey backups, Larger local cursor, and the seven engine tuning rows
+    static final int ROWS_AT_DEFAULTS = 127; // Nightsky: + Hotkey backups, Larger local cursor, the seven engine tuning rows and the four decoder low-latency rows
 
     @Test
     public void rowCountsAtTheDefaults() {

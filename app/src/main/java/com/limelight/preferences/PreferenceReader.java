@@ -178,6 +178,13 @@ final class PreferenceReader {
         return config;
     }
 
+    /** Nightsky: "on" and "off" are the numbers PreferenceConfiguration.HEVC_LOW_LATENCY_ON and _OFF; anything else is Auto. */
+    private static int lowLatencyMode(String value) {
+        if ("on".equals(value)) return PreferenceConfiguration.HEVC_LOW_LATENCY_ON;
+        if ("off".equals(value)) return PreferenceConfiguration.HEVC_LOW_LATENCY_OFF;
+        return PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO;
+    }
+
     private static void readResolutionAndFps(Context context, SharedPreferences prefs, PreferenceConfiguration config) {
         String str = prefs.getString(LEGACY_RES_FPS_PREF_STRING, null);
         if (str != null) {
@@ -405,6 +412,10 @@ final class PreferenceReader {
         config.nightskyUnbatchedInput = prefs.getBoolean("nightsky_unbatched_input", true);
         config.nightskyNetworkPriority = prefs.getBoolean("nightsky_network_priority", true);
         config.nightskyGpuMaxClocks = prefs.getBoolean("nightsky_gpu_max_clocks", false);
+        config.nightskyAndroidLowLatency = lowLatencyMode(prefs.getString("nightsky_android_low_latency", "auto"));
+        config.nightskyHevcLowLatency = lowLatencyMode(prefs.getString("nightsky_hevc_low_latency", "auto"));
+        config.nightskyVendorLowLatency = prefs.getBoolean("nightsky_vendor_low_latency", true);
+        config.nightskyPerformanceHints = prefs.getBoolean("nightsky_performance_hints", true);
         config.nightskyDecodeQueueFrames = 15;
         try {
             int frames = Integer.parseInt(prefs.getString("nightsky_decode_queue_frames", "15").trim());

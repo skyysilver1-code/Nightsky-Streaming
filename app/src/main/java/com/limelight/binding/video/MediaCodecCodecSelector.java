@@ -141,11 +141,11 @@ final class MediaCodecCodecSelector {
             LimeLog.info("Decoder " + r.avcDecoder.getName() + " wants " + avcOptimalSlicesPerFrame + " slices per frame");
         }
 
-        boolean androidLowLatency = !MediaCodecHelper.hasLowLatencyCorruptingDecoder();
-        int hevcLowLatencyMode = PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO;
+        boolean androidLowLatency = NightskyLowLatency.android(prefs);
+        int hevcLowLatencyMode = NightskyLowLatency.hevc(prefs);
         if (r.hevcDecoder != null) {
             r.refFrameInvalidationHevc = MediaCodecHelper.decoderSupportsRefFrameInvalidationHevc(r.hevcDecoder,
-                    androidLowLatency, true, hevcLowLatencyMode);
+                    androidLowLatency, NightskyLowLatency.vendor(prefs), hevcLowLatencyMode);
             hevcOptimalSlicesPerFrame = MediaCodecHelper.getDecoderOptimalSlicesPerFrame(r.hevcDecoder.getName());
 
             if (r.refFrameInvalidationHevc) {
@@ -176,7 +176,7 @@ final class MediaCodecCodecSelector {
         optimalSlicesPerFrame10 = optimalSlicesPerFrame;
         if (r.hevcDecoder10 != null && r.hevcDecoder10 != r.hevcDecoder) {
             r.refFrameInvalidationHevc10 = MediaCodecHelper.decoderSupportsRefFrameInvalidationHevc(r.hevcDecoder10,
-                    androidLowLatency, true, hevcLowLatencyMode);
+                    androidLowLatency, NightskyLowLatency.vendor(prefs), hevcLowLatencyMode);
             optimalSlicesPerFrame10 = (byte) Math.max(avcOptimalSlicesPerFrame,
                     MediaCodecHelper.getDecoderOptimalSlicesPerFrame(r.hevcDecoder10.getName()));
             if (!r.refFrameInvalidationHevc10 &&
@@ -273,7 +273,7 @@ final class MediaCodecCodecSelector {
 
     private boolean runsCorruptingLowLatency(MediaCodecInfo decoder, String mimeType) {
         if (decoder == null || !MediaCodecHelper.runsCorruptingLowLatency(mimeType, decoder.getName(),
-                !MediaCodecHelper.hasLowLatencyCorruptingDecoder(), PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO)) {
+                NightskyLowLatency.android(r.prefs), NightskyLowLatency.hevc(r.prefs))) {
             return false;
         }
         LimeLog.warning("Decoder " + decoder.getName() + " in Android low latency: no RFI for " + mimeType);

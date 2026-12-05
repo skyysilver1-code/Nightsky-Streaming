@@ -402,6 +402,10 @@ public class SettingsKeysTest {
         reads.put("nightsky_unbatched_input", new Read(true, false, c -> c.nightskyUnbatchedInput));
         reads.put("nightsky_network_priority", new Read(true, false, c -> c.nightskyNetworkPriority));
         reads.put("nightsky_decode_queue_frames", new Read("15", "3", c -> c.nightskyDecodeQueueFrames));
+        reads.put("nightsky_android_low_latency", new Read("on", "off", c -> c.nightskyAndroidLowLatency));
+        reads.put("nightsky_vendor_low_latency", new Read(true, false, c -> c.nightskyVendorLowLatency));
+        reads.put("nightsky_hevc_low_latency", new Read("on", "off", c -> c.nightskyHevcLowLatency));
+        reads.put("nightsky_performance_hints", new Read(true, false, c -> c.nightskyPerformanceHints));
         reads.put("nightsky_gpu_max_clocks", new Read(false, true, c -> c.nightskyGpuMaxClocks));
         reads.put("checkbox_phone_performance_hints", new Read(true, false, c -> c.phonePerformanceHints));
         reads.put("checkbox_fractional_vsync", new Read(true, false, c -> c.fractionalVsync));

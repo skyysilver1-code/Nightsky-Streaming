@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 191
+# Nightsky Streaming Build 193
 
-Based on Nightjar 7.3.1, tag `v7.3.1`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.1-nightsky191`, version code 1533. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.3.1, tag `v7.3.1`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.1-nightsky193`, version code 1534. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 193
+
+- Advanced → Compatibility: the decoder low-latency choices Nightjar 7.3 made automatic are settings again, with Auto (7.3's behaviour) as the default: Android low-latency decoder mode (Auto, On, Off), Chipset low-latency keys, HEVC low-latency flags (Auto, On, Off) and Decoder performance hints. Keys `nightsky_android_low_latency`, `nightsky_vendor_low_latency`, `nightsky_hevc_low_latency`, `nightsky_performance_hints`, read through `NightskyLowLatency` in `MediaCodecCodecSelector` and `MediaCodecSession`.
 
 ## Changes in Build 191
 
