@@ -291,7 +291,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     int requestedNotificationOverlayVisibility = View.GONE;
     TextView performanceOverlayView;
     /** Nightsky: the AYN Thor trackpad shows the stream stats, so they are measured with the overlay off. */
-    volatile boolean thorPadStatsWanted;
+    volatile boolean thorPadStatsWanted, thorPadGpuWanted;
     View performanceOverlayScroll;
     // What the host last said about holding the bitrate down for the network; null when it has not.
     LinkNoticeStatus linkNotice;

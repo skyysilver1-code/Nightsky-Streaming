@@ -489,11 +489,11 @@ final class GameOverlays {
     }
 
     void updateHardwareMetricsPolling() {
-        // Nightsky: the bottom screen's stats show the PC's GPU too, so polling also runs while the trackpad shows them.
+        // Nightsky: the bottom screen's stats show the PC's GPU too, so polling also runs while the trackpad shows the GPU block.
         boolean overlayStats = game.performanceOverlayScroll != null && game.performanceOverlayScroll.getVisibility() == View.VISIBLE
                 && !PerformanceOverlay.MODE_COMPACT.equals(game.overlayMode) && !PerformanceOverlay.MODE_MICRO.equals(game.overlayMode);
         if (!game.foreground || !game.connected || game.conn == null || game.isFinishing() || game.isDestroyed() || game.isHidingOverlays ||
-                !(overlayStats || game.thorPadStatsWanted)) {
+                !(overlayStats || game.thorPadGpuWanted)) {
             stopHardwareMetricsPolling();
             return;
         }
@@ -742,14 +742,45 @@ final class GameOverlays {
     private final float[] padFrameTimes = new float[40];
     private int padFrameTimeCount;
 
-    /** Nightsky: the statistics text for the AYN Thor trackpad, or "" before the first sample. */
-    CharSequence thorPadStatsText() {
-        // The whole overlay text, its first line (resolution, codec, HDR, engine, FPS) included, with the PC's GPU lines.
+    /**
+     * Nightsky: the AYN Thor trackpad's text, or "" before the first sample. The stream stats and the PC GPU and frame
+     * time block are separate: either can be shown without the other, and neither follows the main screen's overlay.
+     */
+    CharSequence thorPadStatsText(boolean stream, boolean gpu, int mode) {
+        StringBuilder out = new StringBuilder();
+        if (stream) {
+            // Statistics, Compact or Micro, as the main overlay words them.
+            String text = (mode == 2 ? microPerformanceText : mode == 1 ? compactPerformanceText : statisticsPerformanceText).toString();
+            if (!text.isEmpty()) out.append(mode == 0 ? PerformanceOverlay.withLinkNotice(game, text, game.linkNotice) : text);
+        }
+        if (gpu) {
+            String block = padGpuText();
+            if (!block.isEmpty()) out.append(out.length() == 0 ? "" : "\n").append(block);
+        }
+        return out.toString();
+    }
+
+    private String padGpuText() {
+        java.util.Locale locale = game.getResources().getConfiguration().locale;
+        StringBuilder out = new StringBuilder();
         HardwareMetrics fresh = SystemClock.uptimeMillis() < hardwareMetricsFreshUntil ? hardwareMetrics : null;
-        String text = PerformanceOverlay.withHardwareMetrics(game, statisticsPerformanceText, fresh, false, true).toString();
-        if (text.isEmpty()) return text;
-        text = PerformanceOverlay.withLinkNotice(game, text, game.linkNotice).toString();
-        // Frame time graph: the last 40 seconds, one block per second, taller for slower frames.
+        if (fresh != null) {
+            for (HardwareMetrics.Gpu gpu : fresh.gpus) {
+                // The CPU's built-in "AMD Radeon(TM) Graphics" is left out; the graphics card is what matters.
+                if (gpu.name.toLowerCase(java.util.Locale.ROOT).contains("radeon(tm) graphics")) continue;
+                java.util.Map<String, Double> v = gpu.metrics;
+                if (out.length() != 0) out.append('\n');
+                if (!gpu.name.isEmpty()) out.append(gpu.name.replace("AMD Radeon(TM) ", "").replace("AMD Radeon ", "")).append(": ");
+                out.append(padValue(locale, v, "gpu_usage_percent", "%.0f")).append("% · ")
+                        .append(padValue(locale, v, "gpu_temperature_c", "%.0f")).append(" °C · ")
+                        .append(padValue(locale, v, "gpu_power_w", "%.0f")).append(" W");
+                if (v.containsKey("gpu_vram_used_mb")) {
+                    out.append(" · VRAM ").append(padValue(locale, v, "gpu_vram_used_mb", "%.0f")).append(" MB");
+                    if (v.containsKey("gpu_vram_usage_percent")) out.append(" (").append(padValue(locale, v, "gpu_vram_usage_percent", "%.0f")).append("%)");
+                }
+            }
+        }
+        // Frame time with a graph of the last 40 seconds, one block per second, taller for slower frames.
         float frameTime = game.decoderRenderer == null ? -1 : game.decoderRenderer.getThorStreamStats().frameTimeMs();
         if (frameTime > 0) {
             if (padFrameTimeCount == padFrameTimes.length) {
@@ -764,9 +795,15 @@ final class GameOverlays {
             for (int i = 0; i < padFrameTimeCount; i++) {
                 graph.append("\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588".charAt(Math.min(7, (int) ((padFrameTimes[i] - low) / range * 8))));
             }
-            text += String.format(java.util.Locale.US, "\nFrame time %.1f ms (%.1f to %.1f)\n%s", frameTime, low, high, graph);
+            if (out.length() != 0) out.append('\n');
+            out.append(String.format(locale, "Frame time %.1f ms (%.1f to %.1f)\n%s", frameTime, low, high, graph));
         }
-        return text;
+        return out.toString();
+    }
+
+    private static String padValue(java.util.Locale locale, java.util.Map<String, Double> values, String key, String format) {
+        Double value = values.get(key);
+        return value == null || value.isNaN() ? "—" : String.format(locale, format, value);
     }
 
     private String displayRefreshOverlayLine() {

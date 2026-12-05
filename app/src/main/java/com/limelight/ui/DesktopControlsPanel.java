@@ -51,6 +51,9 @@ public class DesktopControlsPanel extends LinearLayout {
         default CharSequence padStatsText() { return null; }
         /** Nightsky: the trackpad stats are on screen, so the stream keeps measuring them with the overlay off. */
         default void padStatsWanted(boolean wanted) { }
+        /** Nightsky: the trackpad's stream stats and/or the PC GPU and frame time block, each on its own. */
+        default CharSequence padStatsText(boolean stream, boolean gpu, int mode) { return stream ? padStatsText() : null; }
+        default void padGpuWanted(boolean wanted) { }
         /** Nightsky: the keyboard button opens a keyboard on another screen (Remote Input's top screen). */
         default boolean keyboardOnOtherScreen() { return false; }
         default void toggleOtherScreenKeyboard() { }

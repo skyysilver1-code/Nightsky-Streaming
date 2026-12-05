@@ -27,6 +27,8 @@ final class ThorBindings {
     boolean extraAtTop;
     boolean hotkeyLabels=true;
     boolean holdModifiers;
+    /** Nightsky: the trackpad stream stats' style: 0 Statistics, 1 Compact, 2 Micro. */
+    int padMode;
     int twoFingerSpeed=100;
     boolean haptics;
     int hapticIntensity=50;
@@ -70,7 +72,7 @@ final class ThorBindings {
             JSONArray a=o.optJSONArray("hotkeys");if(a!=null)for(int i=0;i<15;i++)result.hotkeys[i]=ThorInputAction.fromJson(a.optJSONObject(i),result.hotkeys[i]);
             result.left=ThorInputAction.fromJson(o.optJSONObject("left"),result.left);
             result.right=ThorInputAction.fromJson(o.optJSONObject("right"),result.right);
-            result.performance=o.optBoolean("performance",false);result.padStats=o.optBoolean("padStats",false);result.remoteKeyboardTop=o.optBoolean("remoteKeyboardTop",false);result.scrollMomentum=o.optBoolean("scrollMomentum",false);result.twoFingerSpeed=Math.max(25,Math.min(300,o.optInt("twoFingerSpeed",100)));
+            result.performance=o.optBoolean("performance",false);result.padStats=o.optBoolean("padStats",false);result.padMode=Math.max(0,Math.min(2,o.optInt("padMode",0)));result.remoteKeyboardTop=o.optBoolean("remoteKeyboardTop",false);result.scrollMomentum=o.optBoolean("scrollMomentum",false);result.twoFingerSpeed=Math.max(25,Math.min(300,o.optInt("twoFingerSpeed",100)));
             result.extraPerRow=Math.max(DEFAULT_EXTRA_PER_ROW,Math.min(MAX_EXTRA_PER_ROW,o.optInt("extraPerRow",DEFAULT_EXTRA_PER_ROW)));
             result.extraAtTop=o.optBoolean("extraAtTop",false);result.hotkeyLabels=o.optBoolean("hotkeyLabels",true);
             result.holdModifiers=o.optBoolean("holdModifiers",false);
@@ -105,7 +107,7 @@ final class ThorBindings {
     void save(Context c){
         try{
             JSONObject o=new JSONObject();JSONArray a=new JSONArray();for(ThorInputAction action:hotkeys)a.put(action.toJson());
-            o.put("performance",performance);o.put("padStats",padStats);o.put("remoteKeyboardTop",remoteKeyboardTop);o.put("scrollMomentum",scrollMomentum);o.put("twoFingerSpeed",twoFingerSpeed);
+            o.put("performance",performance);o.put("padStats",padStats);o.put("padMode",padMode);o.put("remoteKeyboardTop",remoteKeyboardTop);o.put("scrollMomentum",scrollMomentum);o.put("twoFingerSpeed",twoFingerSpeed);
             JSONArray bottom=new JSONArray();for(ThorInputAction action:bottomButtons)bottom.put(action.withVisual(ThorHotkeyVisual.NONE).toJson());o.put("bottomButtons",bottom);
             JSONArray extra=new JSONArray();for(int i=0;i<Math.min(10,extraBottomButtons.size());i++)extra.put(extraBottomButtons.get(i).withVisual(ThorHotkeyVisual.NONE).toJson());o.put("extraBottomButtons",extra);
             o.put("extraPerRow",extraPerRow);o.put("extraAtTop",extraAtTop);o.put("hotkeyLabels",hotkeyLabels);
