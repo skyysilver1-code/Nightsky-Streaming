@@ -450,7 +450,7 @@ final class ThorControlsLayout extends LinearLayout {
             else {lastShiftTap=-1;if(!modifiers.remove(code))modifiers.add(code);refreshModifiers();}
         });
         ThorStyle.keycap(b,0,false);b.setTag(code); b.setTextColor(TEXT); modifierButtons.add(b); row.addView(b,weighted(weight,-1));
-        // Nightsky: Shift always works as a real Shift: down while held (run in games, Shift+click), a quick double tap is Caps Lock.
+        // Nightsky: Shift always works as a real Shift: down while held (run in games, Shift+click); a quick tap arms it, a double tap is Caps Lock.
         if(code==KeyEvent.KEYCODE_SHIFT_LEFT||bindings.holdModifiers)bindModifierHold(b,code);
     }
     private void windowsTapped(){
@@ -494,7 +494,8 @@ final class ThorControlsLayout extends LinearLayout {
                     boolean tap=pointer[0]>=0&&heldModifierCodes.containsKey(view)&&!usedModifiers.contains(view)&&event.getEventTime()-started[0]<=android.view.ViewConfiguration.getLongPressTimeout();
                     boolean windowsDown=heldChords.containsKey(view);pointer[0]=-1;releaseKey(view);
                     if(code==KeyEvent.KEYCODE_META_LEFT&&tap&&!windowsDown){if(wasArmed[0])modifiers.add(code);windowsTapped();}
-                    if(code==KeyEvent.KEYCODE_SHIFT_LEFT){if(tap)shiftTapped(false);else lastShiftTap=-1;}return true;
+                    // Nightsky: a quick Shift tap arms it for the next key or click (a tap on an armed Shift clears it), a double tap is Caps Lock.
+                    if(code==KeyEvent.KEYCODE_SHIFT_LEFT){if(tap){if(wasArmed[0])modifiers.add(code);shiftTapped(true);}else lastShiftTap=-1;}return true;
                 case MotionEvent.ACTION_CANCEL:case MotionEvent.ACTION_OUTSIDE:
                     pointer[0]=-1;releaseKey(view);if(code==KeyEvent.KEYCODE_SHIFT_LEFT)lastShiftTap=-1;return true;
                 default:return true;
@@ -884,7 +885,7 @@ final class ThorControlsLayout extends LinearLayout {
         settingsHelp(remoteKeyboard, "In Remote Input, the keyboard button opens the keyboard on the black top screen and this screen keeps the trackpad. Tap it again to close it.");
         LinearLayout keyboardSettings = settingsCard(settingsSections.get("Keyboard"), "Modifier keys");
         checkLabel(keyboardSettings, "Hold modifier keys", options[8], v -> options[8] = v);
-        settingsHelp(keyboardSettings, "Hold Ctrl, Alt, or Win while pressing another key. Turn this off to tap them before the next key. Shift always works like a real Shift key.");
+        settingsHelp(keyboardSettings, "Hold Ctrl, Alt, or Win while pressing another key. Turn this off to tap them before the next key. Shift always works like a real Shift key while held; a tap arms it for the next key or click.");
         check(keyboardSettings, R.string.desktop_controls_lock_modifiers, draft.lockModifiers, v -> draft.lockModifiers = v);
         settingsHelp(keyboardSettings, "Double-tap Shift to turn Caps Lock on. Tap Shift once to turn it off.");
 
