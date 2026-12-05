@@ -489,9 +489,11 @@ final class GameOverlays {
     }
 
     void updateHardwareMetricsPolling() {
+        // Nightsky: the bottom screen's stats show the PC's GPU too, so polling also runs while the trackpad shows them.
+        boolean overlayStats = game.performanceOverlayScroll != null && game.performanceOverlayScroll.getVisibility() == View.VISIBLE
+                && !PerformanceOverlay.MODE_COMPACT.equals(game.overlayMode) && !PerformanceOverlay.MODE_MICRO.equals(game.overlayMode);
         if (!game.foreground || !game.connected || game.conn == null || game.isFinishing() || game.isDestroyed() || game.isHidingOverlays ||
-                game.performanceOverlayScroll == null || game.performanceOverlayScroll.getVisibility() != View.VISIBLE ||
-                PerformanceOverlay.MODE_COMPACT.equals(game.overlayMode) || PerformanceOverlay.MODE_MICRO.equals(game.overlayMode)) {
+                !(overlayStats || game.thorPadStatsWanted)) {
             stopHardwareMetricsPolling();
             return;
         }
@@ -739,8 +741,8 @@ final class GameOverlays {
 
     /** Nightsky: the statistics text for the AYN Thor trackpad, or "" before the first sample. */
     CharSequence thorPadStatsText() {
-        // The whole overlay text, its first line (resolution, codec, HDR, engine, FPS) included.
-        String text = statisticsPerformanceText.toString();
+        // The whole overlay text, its first line (resolution, codec, HDR, engine, FPS) included, with the PC's GPU lines.
+        String text = hardwarePerformanceText(false).toString();
         return text.isEmpty() ? text : PerformanceOverlay.withLinkNotice(game, text, game.linkNotice);
     }
 
