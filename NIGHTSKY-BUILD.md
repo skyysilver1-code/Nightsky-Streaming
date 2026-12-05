@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 175
+# Nightsky Streaming Build 179
 
-Based on Nightjar 7.1.2, tag `v7.1.2`. Android package `com.butterpollo.client.nightskystreaming`, version `7.1.2-nightsky175`, version code 1517. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.1.2, tag `v7.1.2`. Android package `com.butterpollo.client.nightskystreaming`, version `7.1.2-nightsky179`, version code 1530. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 179
+
+- Back on Nightjar 7.1.2: Builds 175 and 177 (Nightjar 7.3.0) are rolled back, with their cursor-request change. This build is Build 175's 7.1.2 source (presets save more of what they should) under a new number.
 
 ## Changes in Build 175
 
