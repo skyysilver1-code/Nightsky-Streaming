@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 300
+# Nightsky Streaming Build 301
 
-Based on Nightjar 7.3.1, tag `v7.3.1`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.1-nightsky300`, version code 1543. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.3.1, tag `v7.3.1`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.1-nightsky301`, version code 1545. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,11 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 301
+
+- Network and error log: warnings, errors, connection changes, lost networks, disconnects (with error code and port test) and the last 15 seconds of round trip, loss and Wi-Fi signal before a drop, kept in a file across restarts. It appears in Report a problem.
+- AYN Thor bottom keyboard: with Shift on, comma types " and period types ?.
 
 ## Changes in Build 300
 
