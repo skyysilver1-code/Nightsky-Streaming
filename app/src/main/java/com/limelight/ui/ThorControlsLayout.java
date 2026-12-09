@@ -522,16 +522,16 @@ final class ThorControlsLayout extends LinearLayout {
         boolean upper=capsLocked^shift;
         for(Button b:characterButtons){int code=(Integer)b.getTag();
             if(code>=KeyEvent.KEYCODE_A&&code<=KeyEvent.KEYCODE_Z)b.setText(String.valueOf((char)((upper?'A':'a')+code-KeyEvent.KEYCODE_A)));
-            else if(code==KeyEvent.KEYCODE_COMMA)b.setText(shift?"?":",");
+            else if(code==KeyEvent.KEYCODE_COMMA)b.setText(shift?"\"":",");
             else if(code==KeyEvent.KEYCODE_MINUS)b.setText(shift?"_":"-");
-            else if(code==KeyEvent.KEYCODE_PERIOD)b.setText(shift?"\"":".");
+            else if(code==KeyEvent.KEYCODE_PERIOD)b.setText(shift?"?":".");
             else {int digit=code-KeyEvent.KEYCODE_0;b.setText(shift?String.valueOf(")!@#$%^&*(".charAt(digit)):String.valueOf(digit));}
         }
     }
     private void send(int code) {
         if(!modifierCode(code))noteModifierUse();
         feedback();
-        int[] chord = new int[modifiers.size()+1]; int i=0; for(int mod:modifiers)chord[i++]=mod; boolean shifted=modifiers.contains(KeyEvent.KEYCODE_SHIFT_LEFT)||heldModifierCodes.containsValue(KeyEvent.KEYCODE_SHIFT_LEFT); chord[i]=shifted&&code==KeyEvent.KEYCODE_COMMA?KeyEvent.KEYCODE_SLASH:shifted&&code==KeyEvent.KEYCODE_PERIOD?KeyEvent.KEYCODE_APOSTROPHE:code;
+        int[] chord = new int[modifiers.size()+1]; int i=0; for(int mod:modifiers)chord[i++]=mod; boolean shifted=modifiers.contains(KeyEvent.KEYCODE_SHIFT_LEFT)||heldModifierCodes.containsValue(KeyEvent.KEYCODE_SHIFT_LEFT); chord[i]=shifted&&code==KeyEvent.KEYCODE_COMMA?KeyEvent.KEYCODE_APOSTROPHE:shifted&&code==KeyEvent.KEYCODE_PERIOD?KeyEvent.KEYCODE_SLASH:code;
         sink.sendKeys(chord); if(!config.lockModifiers){modifiers.clear();refreshModifiers();}
     }
     private void toggleKeyboard(){
@@ -592,7 +592,7 @@ final class ThorControlsLayout extends LinearLayout {
         if(action.kind==ThorInputAction.Kind.KEY)for(int code:action.keys)if(!modifierCode(code))input=true;
         if(input)noteModifierUse();
         if(action.kind==ThorInputAction.Kind.KEY){
-            Set<Integer> chord=new LinkedHashSet<>();if(stickyModifiers)chord.addAll(modifiers);boolean shifted=stickyModifiers&&(modifiers.contains(KeyEvent.KEYCODE_SHIFT_LEFT)||heldModifierCodes.containsValue(KeyEvent.KEYCODE_SHIFT_LEFT));for(int code:action.keys)chord.add(shifted&&code==KeyEvent.KEYCODE_COMMA?KeyEvent.KEYCODE_SLASH:shifted&&code==KeyEvent.KEYCODE_PERIOD?KeyEvent.KEYCODE_APOSTROPHE:code);
+            Set<Integer> chord=new LinkedHashSet<>();if(stickyModifiers)chord.addAll(modifiers);boolean shifted=stickyModifiers&&(modifiers.contains(KeyEvent.KEYCODE_SHIFT_LEFT)||heldModifierCodes.containsValue(KeyEvent.KEYCODE_SHIFT_LEFT));for(int code:action.keys)chord.add(shifted&&code==KeyEvent.KEYCODE_COMMA?KeyEvent.KEYCODE_APOSTROPHE:shifted&&code==KeyEvent.KEYCODE_PERIOD?KeyEvent.KEYCODE_SLASH:code);
             int[] held=new int[chord.size()];int index=0;
             boolean capsSent=false;
             for(int code:chord){held[index++]=code;int owners=keyOwners.getOrDefault(code,0);keyOwners.put(code,owners+1);if(owners==0){sink.key(code,true);if(code==KeyEvent.KEYCODE_CAPS_LOCK)capsSent=true;}}

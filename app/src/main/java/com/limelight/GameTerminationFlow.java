@@ -26,6 +26,7 @@ final class GameTerminationFlow {
     static void stageFailed(Game game, GameConnection conn, final String stage,
             final int portFlags, final int errorCode) {
         LimeLog.info("Stream failed");
+        com.limelight.utils.NetworkLog.event("Start failed at " + stage + " (error " + errorCode + ", ports " + portFlags + ")");
         conn.streamFailed = true;
         final boolean packedRefused = NightjarSessionJni.isPacked444Refused(errorCode);
         final boolean transientRecoveryFailure = !packedRefused && game.streamRecovery.isRecoveryAttempt()
@@ -103,6 +104,7 @@ final class GameTerminationFlow {
     }
 
     static void connectionTerminated(Game game, GameConnection conn, final int reportedErrorCode) {
+        com.limelight.utils.NetworkLog.dumpSamples("disconnect (error " + reportedErrorCode + ")");
         LimeLog.info("Stream disconnected");
         game.streamTerminated = true;
         final boolean exitRequested = game.hostExitRequested;
@@ -154,6 +156,10 @@ final class GameTerminationFlow {
         final int portFlags = MoonBridge.getPortFlagsFromTerminationErrorCode(errorCode);
         final int portTestResult = skipPortTest ? MoonBridge.ML_TEST_RESULT_INCONCLUSIVE
                 : MoonBridge.testClientConnectivity(ServerHelper.CONNECTION_TEST_SERVER, 443, portFlags);
+        com.limelight.utils.NetworkLog.event("Disconnect: error " + reportedErrorCode + " (" + Game.terminationDescription(reportedErrorCode) + ")"
+                + (exitRequested ? ", this device ended it" : "") + (hostGone ? ", the PC is gone" : "")
+                + (transientFailure ? ", reconnecting automatically if allowed" : "")
+                + (skipPortTest ? "" : ", port test " + (portTestResult == MoonBridge.ML_TEST_RESULT_INCONCLUSIVE ? "inconclusive" : portTestResult == 0 ? "passed" : "blocked ports " + portTestResult)));
 
         game.runOnUiThread(() -> {
             if (game.isFinishing() || game.isDestroyed()) return;

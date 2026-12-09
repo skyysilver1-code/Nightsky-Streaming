@@ -378,7 +378,12 @@ final class GameConnection {
     void connectionStatusUpdate(final int connectionStatus) {
         game.runOnUiThread(() -> {
             if (!game.connected || game.isFinishing() || game.isDestroyed()) return;
-            game.poorConnection = connectionStatus == MoonBridge.CONN_STATUS_POOR;
+            boolean poor = connectionStatus == MoonBridge.CONN_STATUS_POOR;
+            if (poor != game.poorConnection) {
+                com.limelight.utils.NetworkLog.event(poor ? "Connection poor (the stream reports packet loss or delay)" : "Connection okay again");
+                if (poor) com.limelight.utils.NetworkLog.dumpSamples("connection poor");
+            }
+            game.poorConnection = poor;
             if (game.prefConfig.disableWarnings || streamNetworkLost) return;
             if (connectionStatus == MoonBridge.CONN_STATUS_POOR) {
                 game.notificationOverlayView.setText(game.getResources().getString(
@@ -395,6 +400,7 @@ final class GameConnection {
         game.runOnUiThread(() -> {
             if (!game.connected || game.displayedFailureDialog || game.isFinishing() || game.isDestroyed()) return;
             streamNetworkLost = true;
+            com.limelight.utils.NetworkLog.dumpSamples("network lost");
             boolean promises = game.streamRecovery.recoversAutomatically()
                     && game.prefConfig.networkGraceSeconds * 1000 <= NightjarPolicyJni.RECOVERY_PEER_TIMEOUT_MS;
             game.notificationOverlayView.setText(game.getString(
@@ -405,6 +411,7 @@ final class GameConnection {
     }
 
     void streamNetworkReturned(final int change, final boolean metered) {
+        com.limelight.utils.NetworkLog.event("Network back (" + (change == MoonBridge.NETWORK_CANNOT_CONTINUE ? "new address, the stream cannot continue on it" : "change " + change) + (metered ? ", metered" : "") + ")");
         game.runOnUiThread(() -> {
             if (streamNetworkLost) {
                 streamNetworkLost = false;
@@ -422,6 +429,28 @@ final class GameConnection {
             LimeLog.info("The network is back on another address the stream did not roam to: reconnecting now");
             if (!game.streamRecovery.tryAutomaticRecovery(false, true)) {
                 LimeLog.warning("The network is back, but no automatic reconnection is possible now");
+            }
+        });
+    }
+
+    private boolean networkSampling;
+
+    /** Nightsky: one network reading a second while connected, kept for the log's lead-up to a drop. */
+    private void startNetworkSampling() {
+        if (networkSampling) return;
+        networkSampling = true;
+        com.limelight.utils.NetworkLog.clearSamples();
+        game.bitrateHandler.post(new Runnable() {
+            @Override public void run() {
+                if (!game.connected || game.isFinishing() || game.isDestroyed() || game.decoderRenderer == null) {
+                    networkSampling = false;
+                    return;
+                }
+                long rtt = MoonBridge.getEstimatedRttInfo();
+                long now = android.os.SystemClock.uptimeMillis();
+                com.limelight.utils.NetworkLog.sample(rtt == -1 ? -1 : (int) (rtt >> 32), rtt == -1 ? -1 : (int) (rtt & 0xffffffffL),
+                        game.decoderRenderer.getNetworkFrameLossPercent(), game.decoderRenderer.hasRecentVideoFrames(now));
+                game.bitrateHandler.postDelayed(this, 1000);
             }
         });
     }
@@ -472,6 +501,7 @@ final class GameConnection {
             game.controllerHandler.resendControllerArrivals();
             game.overlays.updateHardwareMetricsPolling();
             LimeLog.info("Stream connected");
+            startNetworkSampling();
             game.connecting = false;
             DualScreen.start(game);
             if (!game.streamRecovery.isRecoveryAttempt()) {
@@ -543,6 +573,7 @@ final class GameConnection {
     }
 
     void displayMessage(final String message) {
+        com.limelight.utils.NetworkLog.event("Message: " + message);
         game.runOnUiThread(() -> {
             game.connectionErrorMessage = message;
             if (game.connected) game.messages.alert(message, Toast.LENGTH_LONG);
@@ -570,6 +601,7 @@ final class GameConnection {
     }
 
     void displayTransientMessage(final String message) {
+        com.limelight.utils.NetworkLog.event("Notice: " + message);
         game.runOnUiThread(() -> {
             if (game.prefConfig.disableWarnings) game.messages.note(message);
             else game.messages.countedNotice(message);

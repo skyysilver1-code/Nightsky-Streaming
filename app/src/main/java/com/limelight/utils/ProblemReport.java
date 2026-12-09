@@ -216,6 +216,7 @@ public final class ProblemReport {
                 + "Last audio configuration:\n" + audioDiagnostics + "\n\n"
                 + controllerRumbleSection()
                 + usbDiagnosticsSection()
+                + NetworkLog.section()
                 + LimeLog.getRedactedLog() + "\n\nLast crash record:\n" + CrashCapture.lastReport(activity);
         try (FileOutputStream output = new FileOutputStream(report)) {
             output.write(text.getBytes(StandardCharsets.UTF_8));

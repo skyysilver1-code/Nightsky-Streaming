@@ -7,17 +7,17 @@ public class LimeLog {
     private static final com.limelight.utils.RedactedLog REPORT_LOG = new com.limelight.utils.RedactedLog(System::currentTimeMillis);
 
     public static void info(String msg) {
-        REPORT_LOG.add("INFO", msg);
+        com.limelight.utils.NetworkLog.logged("INFO", REPORT_LOG.add("INFO", msg));
         LOGGER.info(msg);
     }
     
     public static void warning(String msg) {
-        REPORT_LOG.add("WARNING", msg);
+        com.limelight.utils.NetworkLog.logged("WARNING", REPORT_LOG.add("WARNING", msg));
         LOGGER.warning(msg);
     }
     
     public static void severe(String msg) {
-        REPORT_LOG.add("SEVERE", msg);
+        com.limelight.utils.NetworkLog.logged("ERROR", REPORT_LOG.add("SEVERE", msg));
         LOGGER.severe(msg);
     }
 

@@ -97,11 +97,12 @@ public final class RedactedLog {
         }
     }
 
-    public synchronized void add(String level, String message) {
+    /** Returns the redacted text it kept, or null when the line is not kept. */
+    public synchronized String add(String level, String message) {
         // Only fixed event text crosses the export boundary. Host replies can contain arbitrary secrets.
         boolean important = "WARNING".equals(level) || "SEVERE".equals(level);
         if (!important && (message == null || (!EVENTS.contains(message) && !keptInfo(message)))) {
-            return;
+            return null;
         }
         String safeMessage = redact(message);
         if (safeMessage == null) {
@@ -114,6 +115,7 @@ public final class RedactedLog {
                 Instant.ofEpochMilli(clockMs.getAsLong()).truncatedTo(ChronoUnit.SECONDS) + " ";
         entries.addLast(time + ("SEVERE".equals(level) ? "ERROR" : "WARNING".equals(level) ? "WARNING" : "INFO")
                 + " " + safeMessage);
+        return safeMessage;
     }
 
     static String redact(String message) {

@@ -722,6 +722,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void linkNotice(int state, int ceilingKbps, int currentKbps) {
         LinkNoticeStatus status = LinkNoticeStatus.parse(state, ceilingKbps, currentKbps);
+        com.limelight.utils.NetworkLog.event("PC link notice: state " + state + ", " + currentKbps + " of " + ceilingKbps + " kbps");
         runOnUiThread(() -> {
             linkNotice = status;
             // A cut before the PC's answer to the bitrate query: that answer may hold it.
