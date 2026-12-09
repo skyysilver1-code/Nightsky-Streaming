@@ -1101,14 +1101,6 @@
         <!-- System, Dark or OLED black, stored under theme (ThemeChoice). -->
         <Preference android:key="theme"
             android:title="@string/title_theme" android:persistent="false" />
-        <!-- Nightsky: classic (Nightjar 7.3.1 glass, colours and fonts) or current (7.8.0). -->
-        <com.limelight.preferences.MaterialListPreference
-            android:key="nightsky_look"
-            android:title="@string/nightsky_look"
-            android:dialogMessage="@string/nightsky_look_summary"
-            android:entries="@array/nightsky_look_names"
-            android:entryValues="@array/nightsky_look_values"
-            android:defaultValue="classic" />
         <com.limelight.preferences.LanguagePreference
             android:key="list_languages"
             android:title="@string/title_language_list"
@@ -1131,6 +1123,14 @@
         <Preference android:key="more_app" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_ui_settings">
+        <!-- Nightsky: classic (Nightjar 7.3.1 glass, colours and fonts) or current (7.8.0). -->
+        <com.limelight.preferences.MaterialListPreference
+            android:key="nightsky_look"
+            android:title="@string/nightsky_look"
+            android:dialogMessage="@string/nightsky_look_summary"
+            android:entries="@array/nightsky_look_names"
+            android:entryValues="@array/nightsky_look_values"
+            android:defaultValue="classic" />
         <!-- Nightsky: behind App's More row; a one-time import from Nightsky Build 070 and earlier. -->
         <Preference android:key="import_build070_settings"
             android:title="@string/nightsky_import_build070"
