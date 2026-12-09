@@ -21,9 +21,9 @@ final class NightskyLowLatency {
         return prefs == null || prefs.nightskyVendorLowLatency;
     }
 
-    /** The HEVC low-latency flags: one of the PreferenceConfiguration.HEVC_LOW_LATENCY_* values. */
+    /** The HEVC low-latency flags (Nightjar's own Auto/On/Off setting): one of the PreferenceConfiguration.HEVC_LOW_LATENCY_* values. */
     static int hevc(PreferenceConfiguration prefs) {
-        return prefs == null ? PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO : prefs.nightskyHevcLowLatency;
+        return prefs == null ? PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO : prefs.hevcLowLatency();
     }
 
     /** The decoder performance hints. */

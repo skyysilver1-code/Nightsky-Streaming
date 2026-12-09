@@ -121,8 +121,9 @@ final class GameTouchInput {
         boolean showSystem = !game.grabbedInput || game.cursorVisible || keyboardVisible;
         if (game.trackpadPointer != null) {
             // Only hide the drawn local cursor for Android's system pointer when a physical mouse
-            // is active or a keyboard overlay is open; touch-only streams never have a system cursor.
-            game.trackpadPointer.setSystemCursorVisible(keyboardVisible || (physicalMouseActive() && showSystem));
+            // is active; touch-only streams never have an Android system cursor (and Desktop Controls'
+            // touchpad drives TrackpadPointer directly in Local cursor mode).
+            game.trackpadPointer.setSystemCursorVisible(physicalMouseActive() && showSystem);
         }
         if (game.inputCaptureProvider != null && game.grabbedInput) {
             if (showSystem) {
@@ -457,6 +458,15 @@ final class GameTouchInput {
         game.ensureOnscreenControllers();
         // The controller edits in place: drag, pinch and the panel.
         if (game.modernController != null) game.modernController.startEditing();
+    }
+
+    /** Opens the quick named touch preset switcher from Control Center (Nightjar #302). */
+    void showTouchPresetSwitcherDialog() {
+        game.ensureOnscreenControllers();
+        if (game.modernController == null) return;
+        androidx.appcompat.app.AlertDialog dialog =
+                com.limelight.binding.input.pad.PadPresetDialog.createQuickSwitchDialog(game, game.modernController);
+        if (dialog != null) game.menuActions.showStreamDialog(dialog);
     }
 
     void setInputGrabState(boolean grab) {

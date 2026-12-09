@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 
 use nightjar_policy::hosts::{
-    HostReachState, is_internet_play_read_due, probe_plan_with_extras, punches_now,
+    HostReachState, filter_probe_plan_for_vpn, has_non_wan_candidate, is_internet_play_read_due,
+    probe_plan_with_extras, punches_now,
 };
 
 use crate::http::{Error, HostApiError};
@@ -151,14 +152,28 @@ impl HostManager {
         let cert_der = snap_before.entry.server_certificate_der();
         let slots = snap_before.entry.slots();
         let active_port = snap_before.active_endpoint.as_ref().map(|e| e.port);
-        let candidates = probe_plan_with_extras(
-            &slots,
-            &snap_before.entry.shared.other_addresses,
-            snap_before.entry.shared.http_port,
-            initial_state == HostReachState::Online,
-            active_port,
-            snap_before.entry.shared.https_port,
+        let active_online_address = (initial_state == HostReachState::Online)
+            .then(|| {
+                snap_before
+                    .active_endpoint
+                    .as_ref()
+                    .map(|e| e.address.as_str())
+            })
+            .flatten();
+        let vpn_active = self.inner.vpn_active.load(Ordering::Acquire);
+        let candidates = filter_probe_plan_for_vpn(
+            probe_plan_with_extras(
+                &slots,
+                &snap_before.entry.shared.other_addresses,
+                snap_before.entry.shared.http_port,
+                initial_state == HostReachState::Online,
+                active_port,
+                snap_before.entry.shared.https_port,
+            ),
+            vpn_active,
+            active_online_address,
         );
+        let has_non_wan = has_non_wan_candidate(&candidates);
         let likely_online = initial_state == HostReachState::Online;
         let direct = parallel_poll_direct_cancellable(
             &self.inner.pool,
@@ -179,6 +194,8 @@ impl HostManager {
 
         if winner.is_none()
             && slots.pinned.is_none()
+            && crate::internet::enabled()
+            && (!has_non_wan || (!vpn_active && !self.inner.vpn_active.load(Ordering::Acquire)))
             && let Some(reply_json) = snap_before.entry.shared.internet_play.as_deref()
         {
             let active_is_tunnel = snap_before
@@ -244,9 +261,7 @@ impl HostManager {
                     unreachable_msg,
                 },
             );
-            let taken_tunnel = stop_internet
-                .then(|| crate::internet::take(uuid))
-                .flatten();
+            let taken_tunnel = stop_internet.then(|| crate::internet::take(uuid)).flatten();
             let emitted = changed.then(|| t.snapshot.clone());
             drop(t);
             drop(_rem_guard);
@@ -281,9 +296,7 @@ impl HostManager {
             // for up to 3 s, and re-lock only to commit if the pass was not cancelled and the
             // network epoch has not advanced.
             let resolved = self.resolve_external_ipv4(win.info.external_port, Some(&pass_cancel));
-            if !is_cancelled()
-                && self.inner.network_epoch.load(Ordering::Acquire) == epoch_before
-            {
+            if !is_cancelled() && self.inner.network_epoch.load(Ordering::Acquire) == epoch_before {
                 let stun_net = network_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if !is_cancelled()
                     && self.inner.network_epoch.load(Ordering::Acquire) == epoch_before

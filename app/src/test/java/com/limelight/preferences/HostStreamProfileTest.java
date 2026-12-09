@@ -323,26 +323,75 @@ public class HostStreamProfileTest {
 
     @Test
     public void aPcsImageEnhancementChoicesRoundTripAndOverrideTheAppSetting() {
-        HostStreamProfile profile = HostStreamProfile.deserialize("v2;rtx_hdr=true;rtx_video=false");
-        assertEquals(Boolean.TRUE, profile.rtxHdr);
-        assertEquals(Boolean.FALSE, profile.rtxVideo);
-        assertEquals("v2;rtx_hdr=true;rtx_video=false", profile.serialize());
+        HostStreamProfile profile = HostStreamProfile.deserialize("v2;rtx_hdr=on;rtx_video=off");
+        assertEquals(HostStreamProfile.RTX_ENHANCE_ON, profile.rtxHdr);
+        assertEquals(HostStreamProfile.RTX_ENHANCE_OFF, profile.rtxVideo);
+        assertEquals("v2;rtx_hdr=on;rtx_video=off", profile.serialize());
         PreferenceConfiguration config = new PreferenceConfiguration();
         assertNull(config.rtxHdr);
         assertNull(config.rtxVideo);
         profile.applyTo(config);
         assertEquals(Boolean.TRUE, config.rtxHdr);
         assertEquals(Boolean.FALSE, config.rtxVideo);
-        // Unset, they follow the PC's app setting.
+
+        // Explicit "host" overrides an outer "on"/"off" layer back to the PC's own setting (null).
+        HostStreamProfile hostOverride = HostStreamProfile.deserialize("v2;rtx_hdr=host;rtx_video=host");
+        assertEquals(HostStreamProfile.RTX_ENHANCE_HOST, hostOverride.rtxHdr);
+        assertEquals(HostStreamProfile.RTX_ENHANCE_HOST, hostOverride.rtxVideo);
+        assertEquals("v2;rtx_hdr=host;rtx_video=host", hostOverride.serialize());
+        hostOverride.applyTo(config);
+        assertNull(config.rtxHdr);
+        assertNull(config.rtxVideo);
+
+        // Legacy persisted true/false/1/0 tokens remain readable and normalize to on/off.
+        HostStreamProfile legacyBool = HostStreamProfile.deserialize("v2;rtx_hdr=true;rtx_video=false");
+        assertEquals(HostStreamProfile.RTX_ENHANCE_ON, legacyBool.rtxHdr);
+        assertEquals(HostStreamProfile.RTX_ENHANCE_OFF, legacyBool.rtxVideo);
+        assertEquals("v2;rtx_hdr=on;rtx_video=off", legacyBool.serialize());
+
+        HostStreamProfile legacyNum = HostStreamProfile.deserialize("v2;rtx_hdr=1;rtx_video=0");
+        assertEquals(HostStreamProfile.RTX_ENHANCE_ON, legacyNum.rtxHdr);
+        assertEquals(HostStreamProfile.RTX_ENHANCE_OFF, legacyNum.rtxVideo);
+
+        assertThrows(IllegalArgumentException.class, () -> HostStreamProfile.deserialize("v2;rtx_hdr=maybe"));
+        assertThrows(IllegalArgumentException.class, () -> HostStreamProfile.deserialize("v2;rtx_video=2"));
+
+        // Unset, they inherit from the layer below.
         assertTrue(HostStreamProfile.deserialize("v2").isEmpty());
         assertFalse(HostStreamProfile.deserialize("v2;rtx_video=true").isEmpty());
+        assertFalse(HostStreamProfile.deserialize("v2;rtx_hdr=host").isEmpty());
+    }
+
+    @Test
+    public void keepOnlyDifferencesFromPrunesMatchingRtxEnhancementsAndKeepsOverrides() {
+        PreferenceConfiguration global = new PreferenceConfiguration();
+        global.rtxHdr = null; // host
+        global.rtxVideo = Boolean.TRUE; // on
+
+        HostStreamProfile matching = HostStreamProfile.deserialize("v2;rtx_hdr=host;rtx_video=on");
+        matching.keepOnlyDifferencesFrom(global);
+        assertNull(matching.rtxHdr);
+        assertNull(matching.rtxVideo);
+        assertTrue(matching.isEmpty());
+
+        HostStreamProfile differing = HostStreamProfile.deserialize("v2;rtx_hdr=on;rtx_video=host");
+        differing.keepOnlyDifferencesFrom(global);
+        assertEquals(HostStreamProfile.RTX_ENHANCE_ON, differing.rtxHdr);
+        assertEquals(HostStreamProfile.RTX_ENHANCE_HOST, differing.rtxVideo);
+
+        global.rtxHdr = Boolean.TRUE;
+        global.rtxVideo = Boolean.FALSE;
+        HostStreamProfile mixed = HostStreamProfile.deserialize("v2;rtx_hdr=host;rtx_video=off");
+        mixed.keepOnlyDifferencesFrom(global);
+        assertEquals(HostStreamProfile.RTX_ENHANCE_HOST, mixed.rtxHdr);
+        assertNull(mixed.rtxVideo);
     }
 
     @Test
     public void everyFieldCanBeCopiedAloneAndFallsThroughWhenUnset() {
         HostStreamProfile full = HostStreamProfile.deserialize("v2;res=1920x1080;refresh=6000;bitrate=20000;" +
                 "scale=150;dpi=175;codec=FORCE_AV1;virtual=true;hdr=true;full_range=true;yuv444=true;vrr=false;" +
-                "upscaling=FSR1;sharpness=60;cas_strength=20;luma_strength=30;pacing=balanced;rtx_hdr=true;rtx_video=false;hdr_format=hdr10;host_audio=true");
+                "upscaling=FSR1;sharpness=60;cas_strength=20;luma_strength=30;pacing=balanced;rtx_hdr=true;rtx_video=false;hdr_format=hdr10;host_audio=true;gamepad=steam");
         assertEquals(HostStreamProfile.Field.values().length, full.count());
         HostStreamProfile copy = new HostStreamProfile();
         for (HostStreamProfile.Field field : HostStreamProfile.Field.values()) {
@@ -373,7 +422,7 @@ public class HostStreamProfileTest {
         HostStreamProfile profile = HostStreamProfile.deserialize(
                 "v2;bitrate=40000;hdr=true;yuv444=true;full_range=true;codec=FORCE_AV1;scale=125;"
                         + "vrr=true;real_vrr=true;upscaling=FSR1;sharpness=70;pacing=balanced;"
-                        + "host_times=true;newest=false;virtual=true;host_audio=true");
+                        + "host_times=true;newest=false;virtual=true;host_audio=true;gamepad=steam");
         assertTrue(profile.clearVideoCrashFields());
         assertNull(profile.hdr);
         assertNull(profile.yuv444);
@@ -387,6 +436,7 @@ public class HostStreamProfileTest {
         assertEquals(Integer.valueOf(125), profile.renderScale);
         assertEquals(Boolean.TRUE, profile.virtualDisplay);
         assertEquals(Boolean.TRUE, profile.playHostAudio);
+        assertEquals("steam", profile.emulatedController);
         assertFalse(profile.clearVideoCrashFields());
     }
 
@@ -419,5 +469,44 @@ public class HostStreamProfileTest {
         restored.keepOnlyDifferencesFrom(global);
         assertNull(restored.playHostAudio);
         assertTrue(restored.isEmpty());
+    }
+
+    @Test
+    public void emulatedControllerOverridesRoundTripPruneAndNormalizeAliases() {
+        HostStreamProfile own = new HostStreamProfile();
+        own.emulatedController = EmulatedControllerPolicy.STEAM;
+        assertFalse(own.isEmpty());
+        assertTrue(own.has(HostStreamProfile.Field.EMULATED_CONTROLLER));
+        assertEquals(1, own.count());
+        assertEquals("v2;gamepad=steam", own.serialize());
+
+        HostStreamProfile restored = HostStreamProfile.deserialize(own.serialize());
+        assertEquals("steam", restored.emulatedController);
+        PreferenceConfiguration config = new PreferenceConfiguration();
+        config.emulatedController = "auto";
+        restored.applyTo(config);
+        assertEquals("steam", config.emulatedController);
+
+        // Aliases normalize on parse; explicit auto stays non-empty so it can clear an outer layer.
+        HostStreamProfile alias = HostStreamProfile.deserialize("v2;gamepad=vhf_steam");
+        assertEquals("steam", alias.emulatedController);
+        assertEquals("v2;gamepad=steam", alias.serialize());
+
+        HostStreamProfile autoOverride = HostStreamProfile.deserialize("v2;gamepad=auto");
+        assertFalse(autoOverride.isEmpty());
+        assertEquals("auto", autoOverride.emulatedController);
+        autoOverride.applyTo(config);
+        assertEquals("auto", config.emulatedController);
+
+        assertThrows(IllegalArgumentException.class, () -> HostStreamProfile.deserialize("v2;gamepad=bogus"));
+
+        PreferenceConfiguration global = new PreferenceConfiguration();
+        global.emulatedController = "xbox";
+        autoOverride.keepOnlyDifferencesFrom(global);
+        assertEquals("auto", autoOverride.emulatedController);
+        global.emulatedController = "auto";
+        autoOverride.keepOnlyDifferencesFrom(global);
+        assertNull(autoOverride.emulatedController);
+        assertTrue(autoOverride.isEmpty());
     }
 }

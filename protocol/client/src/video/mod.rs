@@ -36,12 +36,12 @@ pub const MAX_RTP_HEADER_SIZE: usize = 16;
 /// `ENC_VIDEO_HEADER`: IV, frame number and GCM tag before each encrypted packet.
 pub const ENC_VIDEO_HEADER_SIZE: usize = 32;
 
-/// The video socket's receive buffer size: 2048 packets, or about 60 ms at the stream's
-/// bitrate when that is more, capped at 64 MiB (Nightjar's `videoRecvBufferSize`). The OS
-/// may grant less.
+/// The video socket's receive buffer size: 4096 packets (~5.6 MiB at 1392 B), or about 120 ms at
+/// the stream's bitrate when that is more, capped at 64 MiB (Nightjar's `videoRecvBufferSize`).
+/// Gives 200–500+ Mbps 4K IDR bursts headroom against brief OS/decoder stalls; the OS may grant less.
 pub fn recv_buffer_size(bitrate_kbps: u32, packet_size: usize) -> usize {
-    let packets = 2048 * (packet_size + MAX_RTP_HEADER_SIZE) as u64;
-    let burst = u64::from(bitrate_kbps) * 1000 / 8 * 60 / 1000;
+    let packets = 4096 * (packet_size + MAX_RTP_HEADER_SIZE) as u64;
+    let burst = u64::from(bitrate_kbps) * 1000 / 8 * 120 / 1000;
     packets.max(burst).min(64 * 1024 * 1024) as usize
 }
 
@@ -66,6 +66,9 @@ pub struct VideoConfig {
     /// ([`VideoSink::chunk`]), ahead of the completed [`Frame`]. Ignored without
     /// `pyrowave_records`; the frames themselves are the same either way.
     pub early_chunks: bool,
+    /// Negotiated capture-timing extension (`x-ml-video.captureTiming:1`): each short video frame
+    /// header has an 8-byte LE host capture-start timestamp (us) appended.
+    pub capture_timing: bool,
 }
 
 impl VideoConfig {
@@ -74,7 +77,7 @@ impl VideoConfig {
         v[0] > major || (v[0] == major && (v[1] > minor || (v[1] == minor && v[2] >= patch)))
     }
 
-    fn sunshine(&self) -> bool {
+    pub(crate) fn sunshine(&self) -> bool {
         self.app_version[3] < 0
     }
 
@@ -129,6 +132,9 @@ pub struct FrameBuffer {
 pub struct Frame {
     pub number: u32,
     pub frame_type: FrameType,
+    /// True when the frame header marked type `5` (first frame after reference invalidation /
+    /// acked LTR repair anchor).
+    pub after_invalidation: bool,
     /// Host processing latency in 1/10 ms; zero when the host does not report it.
     pub host_processing_latency: u16,
     /// Receive time of the frame's first FEC block, in the caller's microsecond clock.
@@ -139,6 +145,9 @@ pub struct Frame {
     pub presentation_time_us: u64,
     /// The RTP timestamp in 90 kHz units.
     pub rtp_timestamp: u32,
+    /// Host capture-start timestamp in microseconds (on the host's capture-clock domain) when
+    /// negotiated capture timing is active; 0 when unavailable.
+    pub capture_start_host_us: u64,
     pub hdr_active: bool,
     pub colorspace: u8,
     data: FrameBytes,
@@ -497,12 +506,29 @@ struct Io<'a, S: VideoSink> {
     now_us: u64,
 }
 
+/// Trailing frames still authenticated before dropping when `0x5547` arrival feedback is active,
+/// so trailing FEC parity shards of just-completed frames are verified and tallied rather than
+/// turning into false `NOT_RECEIVED` (`0xFFFF`) entries.
+const ENCRYPTED_FEEDBACK_TRAILING_FRAMES: u32 = 16;
+
+/// Per-stream GF(2^16) reassembly state when `x-rl-video.fecGf16:1` was negotiated.
+#[derive(Default)]
+struct Gf16Receive {
+    assembler: crate::fec_gf16::Gf16FrameAssembler,
+    frame_buf: Vec<u8>,
+    current_frame: Option<u32>,
+    first_receive_us: u64,
+    rtp_timestamp: u32,
+    extra_flags: u8,
+}
+
 /// The video receive path of one stream.
 pub struct VideoReceiver {
     config: VideoConfig,
     queue: RtpQueue,
     depacketizer: Depacketizer,
     decryptor: Option<decrypt::Decryptor>,
+    gf16: Option<Gf16Receive>,
     pools: Pools,
     stats: VideoStats,
     /// Arrival feedback (0x5547) while the host takes it.
@@ -515,6 +541,7 @@ impl VideoReceiver {
             queue: RtpQueue::new(&config),
             depacketizer: Depacketizer::new(&config),
             decryptor: config.encryption_key.as_ref().map(decrypt::Decryptor::new),
+            gf16: None,
             pools: Pools {
                 packet_size: config.packet_size,
                 packets: Vec::new(),
@@ -523,6 +550,21 @@ impl VideoReceiver {
             stats: VideoStats::default(),
             feedback: None,
             config,
+        }
+    }
+
+    /// Enables GF(2^16) Leopard-RS reassembly for a stream that negotiated `x-rl-video.fecGf16:1`.
+    pub fn enable_gf16(&mut self) {
+        let gf16 = self.gf16.get_or_insert_with(Gf16Receive::default);
+        gf16.assembler.set_capture_timing(self.config.capture_timing);
+        self.depacketizer.enable_gf16();
+    }
+
+    /// Switches encrypted video decryption from AES-128-GCM to ChaCha20-Poly1305 using the
+    /// HKDF-derived 32-byte key negotiated via `x-rl-cipher.choice:2`.
+    pub fn enable_chacha20(&mut self, key: [u8; 32]) {
+        if self.config.encryption_key.is_some() {
+            self.decryptor = Some(decrypt::Decryptor::new_chacha20(&key));
         }
     }
 
@@ -562,26 +604,46 @@ impl VideoReceiver {
         }
         // Unencrypted streams count every arrived datagram before queue filtering; encrypted
         // streams must authenticate first so forged UDP datagrams cannot move the feedback base.
-        if self.decryptor.is_none()
-            && let Some(tally) = self.feedback.as_mut()
-        {
-            let id = rubylight_protocol::transport_feedback::packet_id(datagram, false);
-            if let Some(report) = id.and_then(|id| tally.packet(id, now_us)) {
-                sink.signal(VideoSignal::TransportFeedback(report));
-            }
-        }
-        // A datagram the queue would reject (its frame or block is finished) is dropped before a
-        // packet buffer is taken for it. Encrypted ones drop stale frames from the clear header
-        // first, and check the rest after decryption.
         if self.decryptor.is_none() {
-            if self.queue.rejects_datagram(datagram) {
+            if let Some(tally) = self.feedback.as_mut() {
+                let id = rubylight_protocol::transport_feedback::packet_id(datagram, false);
+                if let Some(report) = id.and_then(|id| tally.packet(id, now_us)) {
+                    sink.signal(VideoSignal::TransportFeedback(report));
+                }
+            }
+            if self.gf16.is_some() && Self::is_gf16_packet(datagram) {
+                self.receive_gf16(datagram, now_us, sink);
+                return;
+            }
+            if self.gf16.is_none() && self.queue.rejects_datagram(datagram) {
                 return;
             }
         } else {
-            let frame = le32(datagram, 12);
-            if frame != 0 && is_before32(frame, self.queue.current_frame_number()) {
+            // Encrypted streams drop stale/finished frames from the clear header before AEAD
+            // decryption whenever arrival feedback does not need to authenticate and tally them.
+            let clear_frame = le32(datagram, 12);
+            if let Some(gf16) = self.gf16.as_ref() {
+                if self.feedback.is_none()
+                    && clear_frame != 0
+                    && gf16.assembler.rejects_frame(clear_frame)
+                {
+                    return;
+                }
+            } else if clear_frame != 0
+                && is_before32(clear_frame, self.queue.current_frame_number())
+                && (self.feedback.is_none()
+                    || self
+                        .queue
+                        .current_frame_number()
+                        .wrapping_sub(clear_frame)
+                        > ENCRYPTED_FEEDBACK_TRAILING_FRAMES)
+            {
                 return;
             }
+        }
+        if self.decryptor.is_none() && self.gf16.is_some() && Self::is_gf16_packet(datagram) {
+            self.receive_gf16(datagram, now_us, sink);
+            return;
         }
         let mut buf = self.pools.packet();
         let len = if let Some(decryptor) = &self.decryptor {
@@ -592,6 +654,17 @@ impl VideoReceiver {
                         if let Some(report) = id.and_then(|id| tally.packet(id, now_us)) {
                             sink.signal(VideoSignal::TransportFeedback(report));
                         }
+                    }
+                    let clear_frame = le32(datagram, 12);
+                    let drop_after_tally = if let Some(gf16) = self.gf16.as_ref() {
+                        clear_frame != 0 && gf16.assembler.rejects_frame(clear_frame)
+                    } else {
+                        clear_frame != 0
+                            && is_before32(clear_frame, self.queue.current_frame_number())
+                    };
+                    if drop_after_tally {
+                        self.pools.recycle_packet(buf);
+                        return;
                     }
                     len
                 }
@@ -605,6 +678,11 @@ impl VideoReceiver {
             buf[..datagram.len()].copy_from_slice(datagram);
             datagram.len()
         };
+        if self.gf16.is_some() && Self::is_gf16_packet(&buf[..len]) {
+            self.receive_gf16(&buf[..len], now_us, sink);
+            self.pools.recycle_packet(buf);
+            return;
+        }
         let packet = Packet {
             seq: u16::from_be_bytes([buf[2], buf[3]]),
             timestamp: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
@@ -626,6 +704,61 @@ impl VideoReceiver {
             .add_packet(packet, &mut self.depacketizer, &mut io)
         {
             io.pools.recycle_packet(packet.buf);
+        }
+    }
+
+    fn is_gf16_packet(pkt: &[u8]) -> bool {
+        pkt.len() > rubylight_protocol::fec_gf16::MULTI_FEC_FLAGS_OFFSET
+            && pkt[rubylight_protocol::fec_gf16::MULTI_FEC_FLAGS_OFFSET]
+                & rubylight_protocol::fec_gf16::MULTI_FEC_FLAG_GF16
+                != 0
+    }
+
+    fn receive_gf16(&mut self, pkt: &[u8], now_us: u64, sink: &mut impl VideoSink) {
+        let Some(gf16) = self.gf16.as_mut() else {
+            return;
+        };
+        let prev_frame = gf16.current_frame;
+        let prev_dropped = gf16.assembler.frames_dropped;
+        // Validate and ingest the shard BEFORE mutating `Gf16Receive` metadata so a malformed
+        // or bogus-frame packet cannot poison `current_frame`, timestamps, or `extra_flags`.
+        let pushed = gf16.assembler.push_into(pkt, &mut gf16.frame_buf);
+        let mut io = Io {
+            sink,
+            pools: &mut self.pools,
+            stats: &mut self.stats,
+            now_us,
+        };
+        if let Ok(completed) = pushed {
+            let frame_index = le32(pkt, 20);
+            if prev_frame.is_none_or(|cur| is_before32(cur, frame_index)) {
+                gf16.current_frame = Some(frame_index);
+                gf16.first_receive_us = now_us;
+                gf16.rtp_timestamp = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                gf16.extra_flags = 0;
+                io.sink.signal(VideoSignal::FrameSeen { frame: frame_index });
+            }
+            if gf16.current_frame == Some(frame_index) {
+                gf16.extra_flags |= pkt[25];
+            }
+            if gf16.assembler.frames_dropped > prev_dropped
+                && let Some(dropped_frame) = prev_frame
+            {
+                self.depacketizer
+                    .notify_frame_lost(dropped_frame, false, &mut io);
+            }
+            if let Some(mut gf_frame) = completed {
+                io.stats.packets_recovered += gf_frame.recovered as u64;
+                self.depacketizer.process_gf16_frame(
+                    &mut gf_frame,
+                    gf16.extra_flags,
+                    gf16.first_receive_us,
+                    gf16.rtp_timestamp,
+                    &mut io,
+                );
+                gf16.frame_buf = gf_frame.data;
+                gf16.frame_buf.clear();
+            }
         }
     }
 
@@ -667,9 +800,12 @@ impl VideoReceiver {
         self.depacketizer.hdr_active = active;
     }
 
-    /// The frame the RTP queue is assembling.
+    /// The frame the RTP queue (or GF(2^16) assembler) is assembling.
     pub fn current_frame_number(&self) -> u32 {
-        self.queue.current_frame_number()
+        self.gf16
+            .as_ref()
+            .and_then(|g| g.current_frame)
+            .unwrap_or_else(|| self.queue.current_frame_number())
     }
 
     pub fn stats(&self) -> VideoStats {

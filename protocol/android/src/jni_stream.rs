@@ -31,6 +31,16 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_getPendingAud
     engine::pending_audio_ms() as jint
 }
 
+/// "Mute in background": the stream's sound is silenced while `muted` (`renderers::set_background_muted`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_setBackgroundAudioMuted(
+    _: JNIEnv,
+    _: JClass,
+    muted: jboolean,
+) {
+    renderers::set_background_muted(muted != JNI_FALSE);
+}
+
 /// The Opus concealer for the AAudio callback (`aaudio_output.c`), as a C function pointer.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_audioConcealer(
@@ -190,7 +200,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendMicrophon
         return -1;
     }
     let mut buf = [0i16; 2880];
-    if env.get_short_array_region(&pcm, 0, &mut buf[..samples]).is_err() {
+    if env
+        .get_short_array_region(&pcm, 0, &mut buf[..samples])
+        .is_err()
+    {
         return -1;
     }
     engine::send_microphone(&buf[..samples])
@@ -252,6 +265,63 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendClockSync
     jbool(engine::with_session(false, |s| {
         s.send_clock_sync_probe(now).is_ok()
     }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_tickCaptureClockProbe(
+    _: JNIEnv,
+    _: JClass,
+) -> jboolean {
+    jbool(engine::tick_capture_clock_probe())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_recordCaptureLatencySubmit(
+    _: JNIEnv,
+    _: JClass,
+    frame_number: jint,
+    submit_time_ns: jlong,
+) {
+    if submit_time_ns > 0 {
+        engine::capture_latency_record_submit(frame_number as u32, (submit_time_ns as u64) / 1000);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_recordCaptureLatencyDisplay(
+    _: JNIEnv,
+    _: JClass,
+    frame_number: jint,
+    display_time_ns: jlong,
+) {
+    if display_time_ns > 0 {
+        engine::capture_latency_record_display(
+            frame_number as u32,
+            (display_time_ns as u64) / 1000,
+        );
+    }
+}
+
+/// out: [display_confirmed (0/1), median_us, p95_us, uncertainty_us].
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_captureLatencyStats(
+    env: JNIEnv,
+    _: JClass,
+    out: JLongArray,
+) -> jboolean {
+    if env.get_array_length(&out).unwrap_or(0) < 4 {
+        return JNI_FALSE;
+    }
+    let Some(stats) = engine::capture_latency_stats() else {
+        return JNI_FALSE;
+    };
+    let values = [
+        i64::from(stats.display_confirmed),
+        stats.median_us as i64,
+        stats.p95_us as i64,
+        stats.uncertainty_us as i64,
+    ];
+    jbool(env.set_long_array_region(&out, 0, &values).is_ok())
 }
 
 #[unsafe(no_mangle)]
@@ -413,9 +483,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendCursorSha
 ) -> jboolean {
     let enabled = enabled == JNI_TRUE;
     let want_position = enabled
-        && engine::host_supports(
-            rubylight_protocol::cursor_shape::CURSOR_POSITION_MESSAGE_TYPE,
-        );
+        && engine::host_supports(rubylight_protocol::cursor_shape::CURSOR_POSITION_MESSAGE_TYPE);
     jbool(engine::send(ClientMessage::CursorShapeRequest {
         enabled,
         want_position,
@@ -511,6 +579,17 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_clipboardSync
     engine::clipboard_sync_start(string(&mut env, &current))
 }
 
+/// Starts clipboard sync with optional live PNG image support.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_clipboardSyncStartWithImages(
+    mut env: JNIEnv,
+    _: JClass,
+    current: JString,
+    images: jboolean,
+) -> jint {
+    engine::clipboard_sync_start_with_images(string(&mut env, &current), images != 0)
+}
+
 /// Text copied here, for clipboard sync: `MoonBridge.CLIPBOARD_COPY_*`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_clipboardSyncLocal(
@@ -519,6 +598,60 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_clipboardSync
     text: JString,
 ) -> jint {
     string(&mut env, &text).map_or(engine::CLIPBOARD_COPY_SKIPPED, engine::clipboard_sync_local)
+}
+
+/// Inline PNG copied here, for live clipboard sync: `MoonBridge.CLIPBOARD_COPY_*`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_clipboardSyncLocalPng(
+    env: JNIEnv,
+    _: JClass,
+    png: JByteArray,
+) -> jint {
+    if png.is_null() {
+        return engine::CLIPBOARD_COPY_SKIPPED;
+    }
+    match env.convert_byte_array(&png) {
+        Ok(bytes) => engine::clipboard_sync_local_png(bytes),
+        Err(_) => engine::CLIPBOARD_COPY_FAILED,
+    }
+}
+
+/// Out-of-band uploaded clipboard blob reference (`KIND_REF = 3`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_clipboardSyncLocalBlobRef(
+    mut env: JNIEnv,
+    _: JClass,
+    id: JString,
+    mime: JString,
+    size: jlong,
+) -> jint {
+    let (Some(id), Some(mime)) = (string(&mut env, &id), string(&mut env, &mime)) else {
+        return engine::CLIPBOARD_COPY_SKIPPED;
+    };
+    let Ok(size) = u64::try_from(size) else {
+        return engine::CLIPBOARD_COPY_SKIPPED;
+    };
+    engine::clipboard_sync_local_blob_ref(id, mime, size)
+}
+
+/// Records an inbound image/content hash for echo suppression.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_clipboardSyncRecordHash(
+    _env: JNIEnv,
+    _: JClass,
+    hash: jlong,
+) {
+    engine::clipboard_sync_record_hash(hash as u64);
+}
+
+/// Whether `hash` was recently received from the host.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_clipboardSyncIsRecentHash(
+    _env: JNIEnv,
+    _: JClass,
+    hash: jlong,
+) -> jboolean {
+    jbool(engine::clipboard_sync_is_recent_hash(hash as u64))
 }
 
 /// DualSense microphone PCM (0x5534) or USB audio endpoint status (0x5535).

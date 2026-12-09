@@ -3,6 +3,7 @@ package com.limelight;
 import com.limelight.binding.input.ControllerHandler;
 import com.limelight.binding.input.KeyboardTranslator;
 import com.limelight.binding.input.StreamHotkeys;
+import com.limelight.binding.input.StylusButtonMapper;
 import com.limelight.nvstream.input.KeyboardPacket;
 import com.limelight.nvstream.input.MouseButtonPacket;
 import com.limelight.nvstream.jni.MoonBridge;
@@ -103,6 +104,10 @@ final class GameKeyboardInput {
 
     void setMetaKeyCaptureState(boolean enabled) {
         pcKeyboard.setMetaKeyCaptureState(enabled);
+    }
+
+    void syncExternalDisplayKeyboardCapture(android.view.Window externalWindow, boolean attached) {
+        pcKeyboard.syncExternalDisplayKeyboardCapture(externalWindow, attached);
     }
 
     private static int getModifierMask(int androidKeyCode) {
@@ -228,6 +233,12 @@ final class GameKeyboardInput {
             case StreamHotkeys.OVERLAY:
                 game.overlays.togglePerformanceOverlay();
                 break;
+            case StreamHotkeys.SEND_CLIPBOARD:
+                game.menuActions.transferClipboard(true);
+                break;
+            case StreamHotkeys.FETCH_CLIPBOARD:
+                game.menuActions.transferClipboard(false);
+                break;
             case StreamHotkeys.CURSOR:
                 game.touchInput.toggleCursorVisibility();
                 break;
@@ -344,31 +355,322 @@ final class GameKeyboardInput {
         return true;
     }
 
+    private boolean handleStylusButtonKey(KeyEvent event, boolean down) {
+        StylusButtonMapper.Button button = StylusButtonMapper.Button.fromKeyCode(event.getKeyCode());
+        if (button == null) {
+            return false;
+        }
+        String mapping = game.stylusButtonMapping(button);
+        if (!down) {
+            // Always clear tracked keyHeld state on release, even if Control Center opened,
+            // capture dropped, or the stream disconnected while the button was held.
+            game.stylusButtons.onKeyButton(button, false, mapping);
+            return game.connected && game.streamMenu == null;
+        }
+        if (!game.connected || game.streamMenu != null) {
+            return false;
+        }
+        if (event.getRepeatCount() > 0) {
+            return true;
+        }
+        if (!game.grabbedInput && !StylusButtonMapper.VALUE_CONTROL_CENTER.equals(mapping)) {
+            return true;
+        }
+        game.stylusButtons.onKeyButton(button, true, mapping);
+        return true;
+    }
+
+    static final long MOUSE_NAV_DEDUP_WINDOW_MS = 100L;
+    private static final int LINUX_SCAN_CODE_ESC = 1;
+    private long lastMotionBackDownMs = Long.MIN_VALUE;
+    private long lastMotionBackUpMs = Long.MIN_VALUE;
+    private long lastMotionForwardDownMs = Long.MIN_VALUE;
+    private long lastMotionForwardUpMs = Long.MIN_VALUE;
+    private boolean dedupedBackKeyDown = false;
+    private boolean dedupedForwardKeyDown = false;
+
+    void noteMotionNavButtonHandled(int keyCode, boolean down, long nowMs) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (down) {
+                lastMotionBackDownMs = nowMs;
+            } else {
+                lastMotionBackUpMs = nowMs;
+            }
+        } else if (keyCode == KeyEvent.KEYCODE_FORWARD) {
+            if (down) {
+                lastMotionForwardDownMs = nowMs;
+            } else {
+                lastMotionForwardUpMs = nowMs;
+            }
+        }
+    }
+
+    private boolean isWithinMotionNavDedupWindow(int keyCode, boolean down, long nowMs) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            return down
+                    ? isWithinDedupWindow(nowMs, lastMotionBackDownMs)
+                    : isWithinDedupWindow(nowMs, lastMotionBackUpMs)
+                        || isWithinDedupWindow(nowMs, lastMotionBackDownMs);
+        }
+        if (keyCode == KeyEvent.KEYCODE_FORWARD) {
+            return down
+                    ? isWithinDedupWindow(nowMs, lastMotionForwardDownMs)
+                    : isWithinDedupWindow(nowMs, lastMotionForwardUpMs)
+                        || isWithinDedupWindow(nowMs, lastMotionForwardDownMs);
+        }
+        return false;
+    }
+
+    private static boolean isWithinDedupWindow(long nowMs, long recordedMs) {
+        return recordedMs != Long.MIN_VALUE
+                && nowMs >= recordedMs
+                && (nowMs - recordedMs) <= MOUSE_NAV_DEDUP_WINDOW_MS;
+    }
+
+    /**
+     * Returns whether {@code event} is a synthetic/paired Back/Forward key event that Android
+     * may emit alongside a mouse {@link MotionEvent} ({@code FLAG_FALLBACK}, null/virtual device,
+     * OEM {@code uinput_nav}, or mouse/consumer nav key; nightjar#317).
+     */
+    static boolean isDedupableSyntheticNavKey(KeyEvent event) {
+        if (event == null || (event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
+            return false;
+        }
+        int keyCode = event.getKeyCode();
+        if (keyCode != KeyEvent.KEYCODE_BACK && keyCode != KeyEvent.KEYCODE_FORWARD) {
+            return false;
+        }
+        if (event.getScanCode() == LINUX_SCAN_CODE_ESC) {
+            return false;
+        }
+        if ((event.getFlags() & KeyEvent.FLAG_FALLBACK) != 0) {
+            return true;
+        }
+        InputDevice device = event.getDevice();
+        if (device == null || device.isVirtual()) {
+            return true;
+        }
+        String name = device.getName();
+        if (name != null && name.toLowerCase(java.util.Locale.ROOT).contains("uinput")) {
+            return true;
+        }
+        return isMouseNavigationKeyEvent(event) || isMouseConsumerNavigationKeyEvent(event);
+    }
+
+    /**
+     * Returns whether {@code event} is a mouse-synthesized Back/Forward navigation key event
+     * (from a plain mouse or composite gaming mouse, including {@code KEYBOARD_TYPE_ALPHABETIC}
+     * macro-capable mice) rather than a trackpad/folio or virtual navigation key (nightjar#317).
+     */
+    static boolean isMouseNavigationKeyEvent(KeyEvent event) {
+        if (event == null || (event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
+            return false;
+        }
+        int keyCode = event.getKeyCode();
+        if (keyCode != KeyEvent.KEYCODE_BACK && keyCode != KeyEvent.KEYCODE_FORWARD) {
+            return false;
+        }
+        if (event.getScanCode() == LINUX_SCAN_CODE_ESC) {
+            return false;
+        }
+        if (!event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+                !event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) {
+            return false;
+        }
+        InputDevice device = event.getDevice();
+        if (!event.isFromSource(InputDevice.SOURCE_KEYBOARD)) {
+            if (device == null) {
+                return true;
+            }
+            int sources = device.getSources();
+            return (sources & InputDevice.SOURCE_TOUCHPAD) != InputDevice.SOURCE_TOUCHPAD
+                    && !GameMouseInput.isTrackpadDeviceName(device.getName());
+        }
+        if (device == null || device.isVirtual()) {
+            return false;
+        }
+        int sources = device.getSources();
+        if (GameMouseInput.isExcludedMouseDevice(false, sources, false, device.getName())
+                || (sources & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+                || GameMouseInput.isTrackpadDeviceName(device.getName())) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Returns whether {@code event} is a Back/Forward key event from a mouse's secondary
+     * HID consumer/keyboard interface (carrying {@code SOURCE_KEYBOARD} rather than
+     * {@code SOURCE_MOUSE}, so {@link GameMouseInput} may not receive a matching
+     * {@link MotionEvent}; nightjar#317). Allows {@code KEYBOARD_TYPE_ALPHABETIC} composite
+     * mice when an attached mouse shares the same VID:PID, excluding trackpads/folios and
+     * keyboard {@code KEY_ESC} scan codes.
+     */
+    static boolean isMouseConsumerNavigationKeyEvent(KeyEvent event) {
+        if (event == null || (event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
+            return false;
+        }
+        int keyCode = event.getKeyCode();
+        if (keyCode != KeyEvent.KEYCODE_BACK && keyCode != KeyEvent.KEYCODE_FORWARD) {
+            return false;
+        }
+        if (event.getScanCode() == LINUX_SCAN_CODE_ESC) {
+            return false;
+        }
+        if (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+                event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) {
+            return false;
+        }
+        InputDevice device = event.getDevice();
+        if (device == null || device.isVirtual()) {
+            return false;
+        }
+        boolean external = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || device.isExternal();
+        if (!external) {
+            return false;
+        }
+        if (ControllerHandler.isRemoteControlDevice(device)) {
+            return false;
+        }
+        int sources = device.getSources();
+        if (GameMouseInput.isExcludedMouseDevice(false, sources, false, device.getName())
+                || (sources & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+                || GameMouseInput.isTrackpadDeviceName(device.getName())) {
+            return false;
+        }
+        if (device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+            return false;
+        }
+        if (GameMouseInput.isExternalMouseOrRelativeCandidate(false, true, sources, false, device.getName())) {
+            return true;
+        }
+        return hasAttachedMouseWithVidPid(device.getVendorId(), device.getProductId());
+    }
+
+    private static boolean hasAttachedMouseWithVidPid(int vendorId, int productId) {
+        if (vendorId == 0 || productId == 0) {
+            return false;
+        }
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice candidate = InputDevice.getDevice(id);
+            if (candidate == null) {
+                continue;
+            }
+            if (candidate.getVendorId() != vendorId || candidate.getProductId() != productId) {
+                continue;
+            }
+            int candidateSources = candidate.getSources();
+            if ((candidateSources & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+                    || GameMouseInput.isTrackpadDeviceName(candidate.getName())) {
+                continue;
+            }
+            boolean external = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || candidate.isExternal();
+            if (GameMouseInput.isExternalMouseOrRelativeCandidate(
+                    candidate.isVirtual(), external, candidateSources, false, candidate.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean handleMouseNavigationKey(KeyEvent event, boolean down) {
+        int keyCode = event.getKeyCode();
+        if (keyCode != KeyEvent.KEYCODE_BACK && keyCode != KeyEvent.KEYCODE_FORWARD) {
+            return false;
+        }
+        if (event.getScanCode() == LINUX_SCAN_CODE_ESC) {
+            return false;
+        }
+
+        if (isDedupableSyntheticNavKey(event)) {
+            boolean pairedUp = !down
+                    && (keyCode == KeyEvent.KEYCODE_BACK ? dedupedBackKeyDown : dedupedForwardKeyDown);
+            if (pairedUp || isWithinMotionNavDedupWindow(keyCode, down, SystemClock.uptimeMillis())) {
+                if (keyCode == KeyEvent.KEYCODE_BACK) {
+                    dedupedBackKeyDown = down;
+                } else {
+                    dedupedForwardKeyDown = down;
+                }
+                return true;
+            }
+        }
+
+        if (isMouseNavigationKeyEvent(event)) {
+            // Mouse Back/Forward arriving without a preceding MotionEvent: when mouseNavButtons
+            // is enabled, forward X1/X2 directly instead of dropping KEYCODE_FORWARD (nightjar#317).
+            if (game.prefConfig.mouseNavButtons) {
+                if (game.grabbedInput && game.conn != null && game.conn.canSendInput()) {
+                    byte button = keyCode == KeyEvent.KEYCODE_BACK
+                            ? MouseButtonPacket.BUTTON_X1
+                            : MouseButtonPacket.BUTTON_X2;
+                    if (down) {
+                        if (event.getRepeatCount() == 0) {
+                            game.conn.sendMouseButtonDown(button);
+                        }
+                    } else {
+                        game.conn.sendMouseButtonUp(button);
+                    }
+                }
+            } else if (keyCode == KeyEvent.KEYCODE_BACK
+                    && game.grabbedInput
+                    && game.conn != null
+                    && game.conn.canSendInput()) {
+                if (down) {
+                    if (event.getRepeatCount() == 0) {
+                        game.conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
+                    }
+                } else {
+                    game.conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
+                }
+            }
+            // Always return true, otherwise Back/Forward will be propagated
+            // up to the parent, open the stream menu, or finish the activity.
+            return true;
+        }
+
+        if (game.prefConfig.mouseNavButtons && isMouseConsumerNavigationKeyEvent(event)) {
+            // Secondary HID consumer interfaces on composite 2.4GHz mice do not emit a
+            // MotionEvent, so translate Back/Forward directly to X1/X2 while captured.
+            if (game.grabbedInput && game.conn != null && game.conn.canSendInput()) {
+                byte button = keyCode == KeyEvent.KEYCODE_BACK
+                        ? MouseButtonPacket.BUTTON_X1
+                        : MouseButtonPacket.BUTTON_X2;
+                if (down) {
+                    if (event.getRepeatCount() == 0) {
+                        game.conn.sendMouseButtonDown(button);
+                    }
+                } else {
+                    game.conn.sendMouseButtonUp(button);
+                }
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    private boolean canConsumeUngrabbedEscape(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_ESCAPE
+                && game.connected
+                && game.streamMenu == null
+                && game.spinner == null
+                && (game.streamConnection == null || game.streamConnection.launchConfirmationDialog == null)
+                && !isKeyboardOverlayVisible();
+    }
+
     boolean handleKeyDown(KeyEvent event) {
         if (game.isSteamControllerLizardEvent(event.getDevice())) return true;
         if (handleRemoteMenuKey(event)) return true;
         // A key the keyboard took keeps being the keyboard's after it closed, so its repeats stay away from the game.
         if ((isPcKeyboardVisible() || pcKeyboardKeys.get(event.getKeyCode())) && handlePcKeyboardKey(event)) return true;
+        if (handleStylusButtonKey(event, true)) return true;
         // Pass-through virtual navigation keys
         if ((event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
             return false;
         }
 
-        // Handle a synthetic back button event that some Android OS versions
-        // create as a result of a right-click. This event WILL repeat if
-        // the right mouse button is held down, so we ignore those.
-        if ((event.isFromSource(InputDevice.SOURCE_MOUSE) ||
-                event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) &&
-                event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-
-            // Like other mouse input, synthetic Back must respect capture. If mouse
-            // navigation buttons are enabled, handleMotionEvent() handles the click.
-            if (game.grabbedInput && !game.prefConfig.mouseNavButtons) {
-                game.conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
-            }
-
-            // Always return true, otherwise the back press will be propagated
-            // up to the parent and finish the activity.
+        // Handle mouse-synthesized Back/Forward events and composite mouse HID consumer keys.
+        if (handleMouseNavigationKey(event, true)) {
             return true;
         }
 
@@ -378,7 +680,7 @@ final class GameKeyboardInput {
 
         boolean handled = false;
 
-        if (!ControllerHandler.isRemoteControlEvent(event) && ControllerHandler.isGameControllerDevice(event.getDevice())) {
+        if (game.controllerHandler != null && !ControllerHandler.isRemoteControlEvent(event) && ControllerHandler.isGameControllerDevice(event.getDevice())) {
             // Always try the controller handler first, unless it's an alphanumeric keyboard device.
             // Otherwise, controller handler will eat keyboard d-pad events.
             handled = game.controllerHandler.handleButtonDown(event);
@@ -393,8 +695,22 @@ final class GameKeyboardInput {
                 return true;
             }
 
-            // Pass through keyboard input if we're not grabbing
+            // Pass through keyboard input if we're not grabbing, except Esc while connected without an
+            // in-app dialog/Control Center: forward VK_ESCAPE instead of letting Android exit the Activity (nightjar#291).
             if (!game.grabbedInput) {
+                if (canConsumeUngrabbedEscape(keyCode)) {
+                    if (event.getRepeatCount() > 0) {
+                        return true;
+                    }
+                    if (game.conn != null && game.conn.canSendInput() && game.keyboardTranslator != null) {
+                        short translated = game.keyboardTranslator.translate(keyCode, event.getScanCode(), event.getDeviceId());
+                        if (translated != 0) {
+                            sendKeyboardInput(translated, KeyboardPacket.KEY_DOWN, getModifierState(event),
+                                    game.keyboardTranslator.hasNormalizedMapping(keyCode, event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                        }
+                    }
+                    return true;
+                }
                 return false;
             }
             hostKeyboard.onInput(SystemClock.uptimeMillis());
@@ -434,25 +750,14 @@ final class GameKeyboardInput {
         if (game.isSteamControllerLizardEvent(event.getDevice())) return true;
         if (handleRemoteMenuKey(event)) return true;
         if ((pcKeyboardKeys.size() > 0 || isPcKeyboardVisible()) && handlePcKeyboardKey(event)) return true;
+        if (handleStylusButtonKey(event, false)) return true;
         // Pass-through virtual navigation keys
         if ((event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
             return false;
         }
 
-        // Handle a synthetic back button event that some Android OS versions
-        // create as a result of a right-click.
-        if ((event.isFromSource(InputDevice.SOURCE_MOUSE) ||
-                event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) &&
-                event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-
-            // Releasing capture already releases held mouse buttons. Ignore any
-            // late synthetic Back release, while still consuming Android navigation.
-            if (game.grabbedInput && !game.prefConfig.mouseNavButtons) {
-                game.conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
-            }
-
-            // Always return true, otherwise the back press will be propagated
-            // up to the parent and finish the activity.
+        // Handle mouse-synthesized Back/Forward events and composite mouse HID consumer keys.
+        if (handleMouseNavigationKey(event, false)) {
             return true;
         }
 
@@ -461,7 +766,7 @@ final class GameKeyboardInput {
         if (game.connected && game.controllerHandler != null && game.controllerHandler.handleHandheldBackAsGuide(event)) return true;
 
         boolean handled = false;
-        if (!ControllerHandler.isRemoteControlEvent(event) && ControllerHandler.isGameControllerDevice(event.getDevice())) {
+        if (game.controllerHandler != null && !ControllerHandler.isRemoteControlEvent(event) && ControllerHandler.isGameControllerDevice(event.getDevice())) {
             // Always try the controller handler first, unless it's an alphanumeric keyboard device.
             // Otherwise, controller handler will eat keyboard d-pad events.
             handled = game.controllerHandler.handleButtonUp(event);
@@ -474,8 +779,19 @@ final class GameKeyboardInput {
                 return true;
             }
 
-            // Pass through keyboard input if we're not grabbing
+            // Pass through keyboard input if we're not grabbing, except Esc while connected without an
+            // in-app dialog/Control Center (nightjar#291).
             if (!game.grabbedInput) {
+                if (canConsumeUngrabbedEscape(keyCode)) {
+                    if (game.conn != null && game.conn.canSendInput() && game.keyboardTranslator != null) {
+                        short translated = game.keyboardTranslator.translate(keyCode, event.getScanCode(), event.getDeviceId());
+                        if (translated != 0) {
+                            sendKeyboardInput(translated, KeyboardPacket.KEY_UP, getModifierState(event),
+                                    game.keyboardTranslator.hasNormalizedMapping(keyCode, event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                        }
+                    }
+                    return true;
+                }
                 return false;
             }
 
@@ -808,10 +1124,13 @@ final class GameKeyboardInput {
     }
 
     void sendCustomKey(int keyCode, boolean down) {
+        if (game.keyboardTranslator == null) return;
+        boolean canSend = game.conn != null && game.conn.canSendInput();
+        if (down && !canSend) return;
         short key = game.keyboardTranslator.translate(keyCode, -1);
         synchronized (pressedKeys) {
             if (down) customPressedKeys.put(key, keyCode); else customPressedKeys.remove(key);
-            if (!pressedKeys.containsKey(key) && !stickPressedKeys.contains(key)
+            if (canSend && !pressedKeys.containsKey(key) && !stickPressedKeys.contains(key)
                     && !thorPressedKeys.containsKey(key) && !floatingPressedKeys.contains(key)) {
                 game.conn.sendKeyboardInput(key, down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP,
                         allModifiers(getModifierState()), (byte)0);
@@ -824,6 +1143,7 @@ final class GameKeyboardInput {
         game.thorControls.releaseInputs();
         releaseThorKeys();
         if (floatingKeyboard != null) floatingKeyboard.releaseInputs();
+        game.stylusButtons.releaseAll();
         if (game.gameTouchControls != null) game.gameTouchControls.releaseInput();
         pcKeyboard.releaseAll();
         // A shortcut still held goes up below with the other keys, once.
@@ -831,16 +1151,25 @@ final class GameKeyboardInput {
             shortcutRelease.removeCallbacks(pendingShortcutRelease);
             pendingShortcutRelease = null;
         }
+        boolean canSend = game.conn != null && game.conn.canSendInput();
         synchronized (pressedKeys) {
             // The stick's keys first: one a keyboard also holds goes up once, with the keyboard's below.
             for (short key : stickPressedKeys) {
-                if (!pressedKeys.containsKey(key) && !customPressedKeys.containsKey(key)) {
+                if (canSend && !pressedKeys.containsKey(key) && !customPressedKeys.containsKey(key)) {
                     game.conn.sendKeyboardInput(key, KeyboardPacket.KEY_UP, (byte) 0, (byte) 0);
                 }
             }
             stickPressedKeys.clear();
+            for (short key : customPressedKeys.keySet()) {
+                if (canSend && !pressedKeys.containsKey(key)) {
+                    game.conn.sendKeyboardInput(key, KeyboardPacket.KEY_UP, (byte) 0, (byte) 0);
+                }
+            }
+            customPressedKeys.clear();
             for (Map.Entry<Short, Byte> key : pressedKeys.entrySet()) {
-                game.conn.sendKeyboardInput(key.getKey(), KeyboardPacket.KEY_UP, (byte) 0, key.getValue());
+                if (canSend) {
+                    game.conn.sendKeyboardInput(key.getKey(), KeyboardPacket.KEY_UP, (byte) 0, key.getValue());
+                }
             }
             pressedKeys.clear();
         }

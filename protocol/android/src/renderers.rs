@@ -4,7 +4,7 @@
 //! in one buffer, and Opus is decoded here so Java receives PCM. Passthrough PCM goes on as
 //! shorts the same way; AC3 and E-AC3 frames go to `bridgeArPlayEncoded` as bytes.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use jni::objects::{GlobalRef, JShortArray};
@@ -56,13 +56,18 @@ fn record_audio_setup(setup: &AudioSetup) {
     } else {
         u32::from(setup.configuration.channel_count)
     };
-    let sample_rate = if setup.opus.sample_rate > 0 {
+    let sample_rate = if setup.codec == CODEC_PCM
+        && let Some(fmt) = setup.pcm_format
+    {
+        fmt.rate_hz
+    } else if setup.opus.sample_rate > 0 {
         setup.opus.sample_rate
     } else {
         48_000
     };
     let bit_depth = match setup.codec {
-        CODEC_OPUS | CODEC_PCM => 16,
+        CODEC_PCM => setup.pcm_format.map_or(16, |fmt| u32::from(fmt.bits)),
+        CODEC_OPUS => 16,
         _ => 0,
     };
     AUDIO_BYTES.store(0, Ordering::Relaxed);
@@ -346,6 +351,11 @@ impl VideoDecoder for Video {
     }
 
     fn submit(&mut self, frame: &Frame) -> DecodeStatus {
+        crate::engine::record_frame_capture_host_us(
+            frame.number,
+            frame.rtp_timestamp,
+            frame.capture_start_host_us,
+        );
         // Chunks still collected go first: the frame's end packet, which sends a batch, was lost.
         self.flush_chunks();
         let b = Arc::clone(&self.bridge);
@@ -479,6 +489,19 @@ enum AudioMode {
 /// The largest AC3 or E-AC3 frame: E-AC3's 11-bit `frmsiz` counts up to 2048 16-bit words.
 const MAX_ENCODED_FRAME: usize = 4096;
 
+/// "Mute in background" while another app is in front (`GameLifecycle.followFocusForAudio`):
+/// decoded and concealed audio is handed on as silence, and AC3 or E-AC3 frames are left out as
+/// lost ones, so the output keeps its timing and the sound comes back in step.
+static BACKGROUND_MUTED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_background_muted(muted: bool) {
+    BACKGROUND_MUTED.store(muted, Ordering::Relaxed);
+}
+
+fn background_muted() -> bool {
+    BACKGROUND_MUTED.load(Ordering::Relaxed)
+}
+
 /// The stream's Opus decoder and its channel count. The decode thread decodes with it; the
 /// AAudio callback conceals a stall with it ([`conceal`]) while that thread waits for packets.
 static DECODER: Mutex<Option<(opus::Decoder, usize)>> = Mutex::new(None);
@@ -507,7 +530,11 @@ pub unsafe extern "C" fn conceal(pcm: *mut i16, frames: i32) -> i32 {
     }
     // SAFETY: caller guarantees `pcm` holds `frames * 2` writable samples.
     let pcm = unsafe { std::slice::from_raw_parts_mut(pcm, frames as usize * 2) };
-    decoder.decode(None, pcm, frames as usize).max(0)
+    let concealed = decoder.decode(None, pcm, frames as usize).max(0);
+    if background_muted() {
+        pcm.fill(0);
+    }
+    concealed
 }
 
 pub struct Audio {
@@ -517,6 +544,7 @@ pub struct Audio {
     passthrough: u8,
     pcm: Vec<i16>,
     channels: usize,
+    sample_rate: u32,
     samples_per_frame: usize,
     array: Option<GlobalRef>,
     /// Stereo PCM tries the direct AAudio pointer path until Java reports a non-AAudio output.
@@ -533,6 +561,7 @@ impl Audio {
             passthrough,
             pcm: Vec::new(),
             channels: 0,
+            sample_rate: 48_000,
             samples_per_frame: 0,
             array: None,
             try_direct_audio: false,
@@ -580,6 +609,9 @@ impl AudioRenderer for Audio {
     fn init(&mut self, setup: &AudioSetup) -> Result<(), i32> {
         use rubylight_protocol::audio_ext::{CODEC_AC3, CODEC_EAC3, CODEC_OPUS, CODEC_PCM};
         let b = Arc::clone(&self.bridge);
+        if background_muted() {
+            platform::info("Mute in background: the stream's audio starts silenced");
+        }
         *shared_decoder() = None;
         let configuration = bridge::int(audio_configuration_to_int(setup.configuration));
         self.mode = match setup.codec {
@@ -636,6 +668,10 @@ impl AudioRenderer for Audio {
             return Err(result);
         }
         self.channels = usize::from(setup.configuration.channel_count);
+        self.sample_rate = setup
+            .pcm_format
+            .map_or(opus_config.sample_rate, |f| f.rate_hz)
+            .max(8_000);
         if self.mode == AudioMode::Opus {
             let decoder = match opus::Decoder::new(
                 opus_config.sample_rate,
@@ -688,6 +724,9 @@ impl AudioRenderer for Audio {
                 let Some(frame) = playable_frame(packet, &mut self.oversized_logged) else {
                     return;
                 };
+                if background_muted() {
+                    return;
+                }
                 b.with_env(|env| {
                     env.set_byte_array_region(byte_array(array), 0, bridge::jbytes(frame))?;
                     b.void(
@@ -716,7 +755,11 @@ impl AudioRenderer for Audio {
                 (decoded as usize * self.channels).min(self.pcm.len())
             }
         };
+        if background_muted() {
+            self.pcm[..samples].fill(0);
+        }
         let pcm = &self.pcm[..samples];
+        crate::audio_haptics::tap_pcm(pcm, self.channels, self.sample_rate);
         let pending_ms = crate::engine::pending_audio_ms() as i32;
         let try_direct = &mut self.try_direct_audio;
         b.with_env(|env| {
@@ -758,6 +801,7 @@ impl AudioRenderer for Audio {
 
     fn cleanup(&mut self) {
         reset_audio_stream_stats();
+        crate::audio_haptics::on_audio_cleanup();
         *shared_decoder() = None;
         self.array = None;
         self.try_direct_audio = false;

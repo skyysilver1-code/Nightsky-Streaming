@@ -83,7 +83,77 @@ impl App {
         self.launcher.wake_relay = self.wake_relay_worker.status();
     }
 
+    /// Synchronizes the optional system tray icon with `minimize_to_tray` and live wake relay state.
+    pub(crate) fn sync_tray(&mut self) {
+        let want_active = self.launcher.settings.minimize_to_tray
+            && !cfg!(target_os = "ios")
+            && !handheld::fills_screen()
+            && !second_screen::this_process()
+            && !cfg!(feature = "demo-library")
+            && self.cli.is_none()
+            && self.autostream.is_none();
+        self.tray.sync(
+            want_active,
+            self.launcher.settings.wake_relay,
+            &self.launcher.wake_relay,
+        );
+    }
+
+    /// Handles pending system tray clicks (`Show Nightjar` / `Quit`).
+    pub(crate) fn handle_tray_events(&mut self) {
+        for event in self.tray.poll() {
+            match event {
+                tray::TrayEvent::Show => self.show_from_tray(),
+                tray::TrayEvent::Quit => {
+                    self.quit_requested = true;
+                    if let Some((streaming, _)) = self.streaming.as_mut() {
+                        streaming.exit = Some(Exit::CloseWindow);
+                    }
+                    self.running = false;
+                }
+            }
+        }
+    }
+
+    /// Whether closing the window (`SDL_EVENT_WINDOW_CLOSE_REQUESTED`) should hide to system tray.
+    pub(crate) fn can_hide_to_tray(&self) -> bool {
+        let closes_app = self.cli.as_ref().is_some_and(|c| c.launch.quit_on_exit)
+            || self.autostream.is_some();
+        tray::should_hide_on_close(
+            self.launcher.settings.minimize_to_tray,
+            self.tray.is_active(),
+            self.quit_requested,
+            handheld::fills_screen(),
+            second_screen::this_process(),
+            closes_app,
+        )
+    }
+
+    /// Hides the window cleanly into the system tray without ending Nightjar.
+    pub(crate) fn hide_to_tray(&mut self) {
+        self.save_edits();
+        // SAFETY: live main-thread SDL_Window.
+        unsafe { SDL_HideWindow(self.window) };
+    }
+
+    /// Restores and focuses the window from the system tray.
+    pub(crate) fn show_from_tray(&mut self) {
+        // SAFETY: live main-thread SDL_Window.
+        unsafe {
+            SDL_ShowWindow(self.window);
+            if SDL_GetWindowFlags(self.window) & SDL_WINDOW_MINIMIZED != 0 {
+                SDL_RestoreWindow(self.window);
+            }
+            SDL_RaiseWindow(self.window);
+        }
+        self.window_changed = true;
+    }
+
     pub(crate) fn shutdown(&mut self) {
+        // Remove the tray icon and release the UI feedback audio stream immediately before
+        // shutdown/SDL_Quit so no orphan icon or dangling SDL audio stream stays behind.
+        self.tray.destroy();
+        self.ui_feedback.suspend_for_stream();
         self.hosts.cancel_wake();
         self.wake_relay_worker.stop_and_join();
         self.save_edits();
@@ -97,6 +167,7 @@ impl App {
             self.second_screen_gone();
         }
         // The PC's automatic bitrate goes off after the window has gone, not with the process.
+        self.teardown_kms_hdr_calibration();
         self.gui_back_from_overlay();
         let mut abr_stops: Vec<_> = self.abr_stops.drain(..).map(|(_, stop)| stop).collect();
         let (stop, teardown) = match self.streaming.take() {
@@ -112,6 +183,7 @@ impl App {
         }
         self.save_hosts_and_place();
         self.pads.close_all();
+        self.hdr_cal_painter.release();
         self.gui.destroy();
         let teardowns_pending = self.teardowns_busy();
         let quits_pending = self.hosts.has_pending_quits();
@@ -258,6 +330,7 @@ impl App {
         let Some(link) = self.links.take() else { return };
         // SAFETY: window calls on the main thread with a live window.
         unsafe {
+            SDL_ShowWindow(self.window);
             if SDL_GetWindowFlags(self.window) & SDL_WINDOW_MINIMIZED != 0 {
                 SDL_RestoreWindow(self.window);
             }
@@ -612,12 +685,9 @@ impl App {
     /// Loops internally across 16 ms joystick poll slices until either a waking event arrives or
     /// `timeout` elapses, avoiding redundant launcher redraws while a controller sits idle (#179).
     pub(super) fn wait_launcher_events(&mut self, timeout: i32, seen: bool) {
-        let deadline = if timeout > 0 {
-            Some(Instant::now() + Duration::from_millis(timeout as u64))
-        } else {
-            None
-        };
-        loop {
+        #[cfg(target_os = "ios")]
+        {
+            let _ = timeout;
             let now = Instant::now();
             let pads_open = !self.pads.pads.is_empty();
             if self.pad_poll.next_in(now, pads_open, false, false, seen).is_zero() {
@@ -625,36 +695,63 @@ impl App {
                 unsafe { SDL_UpdateJoysticks() };
                 self.pad_poll.polled(now);
             }
-            // SAFETY: event polling on the main thread.
+            let queued = std::mem::take(&mut self.pending_ios_events);
+            for event in queued {
+                let _ = self.poll_launcher_event(&event);
+            }
+            // SAFETY: non-blocking event drain inside UIKit's SDL_AppIterate callback.
             let mut event: SDL_Event = unsafe { std::mem::zeroed() };
-            let mut woke = false;
             while unsafe { SDL_PollEvent(&mut event) } {
-                woke |= self.poll_launcher_event(&event);
+                let _ = self.poll_launcher_event(&event);
             }
-            if woke || !self.running {
-                return;
-            }
-            let Some(deadline) = deadline else {
-                return;
+            return;
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let deadline = if timeout > 0 {
+                Some(Instant::now() + Duration::from_millis(timeout as u64))
+            } else {
+                None
             };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return;
-            }
-            let pad_wait =
-                self.pad_poll.next_in(Instant::now(), !self.pads.pads.is_empty(), false, false, seen);
-            if pad_wait.is_zero() {
-                continue;
-            }
-            let slice = launcher_wait_slice_ms(remaining, pad_wait).max(1);
-            // SAFETY: event polling on the main thread.
-            if unsafe { SDL_WaitEventTimeout(&mut event, slice) } {
-                woke |= self.poll_launcher_event(&event);
+            loop {
+                let now = Instant::now();
+                let pads_open = !self.pads.pads.is_empty();
+                if self.pad_poll.next_in(now, pads_open, false, false, seen).is_zero() {
+                    // SAFETY: SDL joystick update on the main thread.
+                    unsafe { SDL_UpdateJoysticks() };
+                    self.pad_poll.polled(now);
+                }
+                // SAFETY: event polling on the main thread.
+                let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+                let mut woke = false;
                 while unsafe { SDL_PollEvent(&mut event) } {
                     woke |= self.poll_launcher_event(&event);
                 }
                 if woke || !self.running {
                     return;
+                }
+                let Some(deadline) = deadline else {
+                    return;
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                let pad_wait =
+                    self.pad_poll.next_in(Instant::now(), !self.pads.pads.is_empty(), false, false, seen);
+                if pad_wait.is_zero() {
+                    continue;
+                }
+                let slice = launcher_wait_slice_ms(remaining, pad_wait).max(1);
+                // SAFETY: event polling on the main thread.
+                if unsafe { SDL_WaitEventTimeout(&mut event, slice) } {
+                    woke |= self.poll_launcher_event(&event);
+                    while unsafe { SDL_PollEvent(&mut event) } {
+                        woke |= self.poll_launcher_event(&event);
+                    }
+                    if woke || !self.running {
+                        return;
+                    }
                 }
             }
         }
@@ -672,6 +769,27 @@ impl App {
     ) {
         let now = Instant::now();
         self.pad_poll.sync_direct(direct_pad_us, now);
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (wait, menu_frame, menu_visible);
+            let pads_open = !self.pads.pads.is_empty();
+            if self.pad_poll.next_in(now, pads_open, true, pad_active, true).is_zero() {
+                // SAFETY: SDL joystick update on the main thread.
+                unsafe { SDL_UpdateJoysticks() };
+                self.pad_poll.polled(now);
+            }
+            let queued = std::mem::take(&mut self.pending_ios_events);
+            for event in queued {
+                let _ = self.poll_stream_event(&event);
+            }
+            // SAFETY: non-blocking event drain inside UIKit's SDL_AppIterate callback.
+            let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+            while unsafe { SDL_PollEvent(&mut event) } {
+                let _ = self.poll_stream_event(&event);
+            }
+            return;
+        }
+        #[cfg(not(target_os = "ios"))]
         // SAFETY: event calls on the main thread.
         unsafe {
             let mut event: SDL_Event = std::mem::zeroed();

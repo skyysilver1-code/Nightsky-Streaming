@@ -29,6 +29,8 @@ pub struct Decoded {
     pub ready_us: u64,
     /// Host processing latency in 1/10 ms (0 when the host does not report it).
     pub host_latency: u16,
+    /// Host capture-start timestamp in microseconds (capture-timing extension), 0 when absent.
+    pub capture_start_host_us: u64,
     /// How early decode went for this frame: 0 off or not PyroWave, 1 early, 2 fell back to
     /// decoding the whole frame (the timing CSV's `early`).
     pub early: u8,
@@ -64,6 +66,8 @@ pub enum Notice {
     /// An image sent to the PC (`None`) or taken from it, ready for the clipboard here; the
     /// error is the text to show.
     ClipboardImage(Result<Option<crate::clipboard::Prepared>, String>),
+    /// Background HTTPS/file-staging result for live automatic clipboard sync.
+    ClipboardSyncAsync(super::super::clipboard_sync::AsyncDone),
     ServerCommand(Result<Vec<u8>, String>),
     /// The host's answer to opening its menu; the error is the text to show.
     HostMenu(Result<(), String>),
@@ -184,6 +188,13 @@ pub struct Shared {
     /// device and codec context are kept for the session that follows it, when they serve it
     /// (`Decoder::cleanup`).
     pub keep_decoder: std::sync::atomic::AtomicBool,
+    /// "Mute in background": the window is not focused, and the audio plays silence
+    /// (`Streaming::audio_follows_focus`, `Playout::set_muted`).
+    pub background_muted: std::sync::atomic::AtomicBool,
+    /// Enable lock-free PCM tap into `audio_haptics_ring` for Audio-to-Haptics synthesis.
+    pub audio_haptics_enabled: std::sync::atomic::AtomicBool,
+    /// Lock-free SPSC stereo PCM ring feeding `nightjar_policy::audio_haptics::AudioHapticsDsp`.
+    pub audio_haptics_ring: Arc<nightjar_policy::audio_haptics::SpscPcmRing>,
     waker: Waker,
 }
 
@@ -223,6 +234,9 @@ impl Shared {
             present_refused: AtomicU64::new(0),
             audio_devices_changed: AtomicU64::new(0),
             keep_decoder: std::sync::atomic::AtomicBool::new(false),
+            background_muted: std::sync::atomic::AtomicBool::new(false),
+            audio_haptics_enabled: std::sync::atomic::AtomicBool::new(false),
+            audio_haptics_ring: Arc::new(nightjar_policy::audio_haptics::SpscPcmRing::new()),
             waker,
         })
     }

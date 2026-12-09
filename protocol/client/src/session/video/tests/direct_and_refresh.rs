@@ -406,3 +406,139 @@ fn each_datagram_of_a_batch_reports_its_own_arrival_to_the_feedback() {
     // 4 µs ticks: the second datagram arrived 400 µs after the first.
     assert_eq!(report.entries[..2], [0, 100], "{report:?}");
 }
+
+#[test]
+fn reanchor_gate_holds_concealed_p_frames_until_idr_or_ltr_recovery_anchor() {
+    let shared = VideoShared::new(records(false));
+    // Clean stream takes the lock-free path and presents P frames.
+    assert!(shared.reanchor_admit(&numbered(1, FrameType::P)));
+    // A network frame drop arms the gate without duplicating the depacketizer's own request.
+    assert!(!shared.reanchor_poll(1, false, None));
+    assert!(shared.reanchor_active.load(Ordering::Acquire));
+    // Concealed P frames without an anchor are held back.
+    assert!(!shared.reanchor_admit(&numbered(2, FrameType::P)));
+    assert!(shared.reanchor_active.load(Ordering::Acquire));
+    // A type-5 LTR repair anchor (`after_invalidation = true`) lifts the gate cleanly.
+    let mut anchor = numbered(3, FrameType::P);
+    anchor.after_invalidation = true;
+    assert!(shared.reanchor_admit(&anchor));
+    assert!(!shared.reanchor_active.load(Ordering::Acquire));
+    // A second loss lifts on a real IDR too.
+    assert!(!shared.reanchor_poll(2, false, None));
+    assert!(!shared.reanchor_admit(&numbered(4, FrameType::P)));
+    assert!(shared.reanchor_admit(&numbered(5, FrameType::Idr)));
+    assert!(!shared.reanchor_active.load(Ordering::Acquire));
+    // When a single receive() call observes a drop and also delivers the recovery anchor,
+    // folding that anchor leaves the gate disarmed so subsequent healthy P frames are not frozen.
+    assert!(!shared.reanchor_poll(3, false, Some((false, true))));
+    assert!(!shared.reanchor_active.load(Ordering::Acquire));
+    assert!(shared.reanchor_admit(&numbered(6, FrameType::P)));
+    // Disabled (PyroWave intra-only or non-Sunshine host) never arms.
+    assert!(!shared.reanchor_poll(4, true, None));
+    assert!(!shared.reanchor_active.load(Ordering::Acquire));
+}
+
+#[test]
+fn direct_submit_routes_signals_before_submit_and_skips_redundant_relock() {
+    #[derive(Debug, PartialEq)]
+    enum Order {
+        Signal,
+        Submit { unlocked: bool },
+    }
+    struct OrderDecoder {
+        shared: Arc<VideoShared>,
+        log: Arc<Mutex<Vec<Order>>>,
+    }
+    impl VideoDecoder for OrderDecoder {
+        fn setup(&mut self, _: &crate::session::VideoSetup) -> Result<(), i32> {
+            Ok(())
+        }
+        fn submit(&mut self, _frame: &Frame) -> DecodeStatus {
+            let unlocked = self.shared.receiver.try_lock().is_ok();
+            lock(&self.log).push(Order::Submit { unlocked });
+            DecodeStatus::Ok
+        }
+    }
+
+    let shared = Arc::new(VideoShared::new(VideoReceiver::new(
+        crate::video::tests::config(0x1),
+    )));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut direct = Direct::new(
+        Box::new(OrderDecoder {
+            shared: shared.clone(),
+            log: log.clone(),
+        }),
+        KeyFrameRequests::new(60),
+    );
+    let mut host = crate::video::tests::Host::new();
+    let mut signals = Vec::new();
+    // Synchronize the H.264 stream with an IDR first; IDR settles `decoded_key_frame`.
+    let idr = host.frame(&crate::video::tests::h264_idr(), 2);
+    receive_batch(
+        &shared,
+        Some(&mut direct),
+        &mut signals,
+        idr.len(),
+        |i| idr[i].as_slice(),
+        &mut None,
+        &mut StagedChunks::default(),
+        |signals| signals.clear(),
+    );
+    assert!(lock(&shared.receiver).idr_decoded());
+    lock(&log).clear();
+
+    // Single-frame batch of an H.264 P frame (2 data shards, completing on the last datagram)
+    // returning `DecodeStatus::Ok`: signals produced during assembly (FrameSeen / FecBlock)
+    // must route BEFORE `submit()`, and the loop must break immediately via `hand_back_done`
+    // without re-locking `shared.receiver`.
+    let p_frame = host.frame(&crate::video::tests::h264_p(2000), 1);
+    assert_eq!(p_frame.len(), 3);
+    receive_batch(
+        &shared,
+        Some(&mut direct),
+        &mut signals,
+        2,
+        |i| p_frame[i].as_slice(),
+        &mut None,
+        &mut StagedChunks::default(),
+        |signals| {
+            if !signals.is_empty() {
+                signals.clear();
+                lock(&log).push(Order::Signal);
+            }
+        },
+    );
+    let log = std::mem::take(&mut *lock(&log));
+    let first_signal = log
+        .iter()
+        .position(|e| matches!(e, Order::Signal))
+        .expect("signals routed");
+    let first_submit = log
+        .iter()
+        .position(|e| matches!(e, Order::Submit { .. }))
+        .expect("frame submitted");
+    assert!(
+        first_signal < first_submit,
+        "urgent signals must route before direct submit: {log:?}"
+    );
+    assert_eq!(log[first_submit], Order::Submit { unlocked: true });
+    assert!(direct.ready.is_empty() && direct.done.is_empty());
+    assert!(
+        shared.returns.pending.load(Ordering::Acquire),
+        "P frame should be handed back via lock-free return queue instead of re-locking receiver"
+    );
+    // Next batch drains the returned frame cleanly.
+    let p_frame2 = host.frame(&crate::video::tests::h264_p(2000), 1);
+    receive_batch(
+        &shared,
+        Some(&mut direct),
+        &mut signals,
+        2,
+        |i| p_frame2[i].as_slice(),
+        &mut None,
+        &mut StagedChunks::default(),
+        |signals| signals.clear(),
+    );
+    assert_eq!(shared.counters.submitted.load(Ordering::Relaxed), 3);
+}

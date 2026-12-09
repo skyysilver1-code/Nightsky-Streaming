@@ -37,6 +37,7 @@ import java.util.function.Supplier;
 public final class StreamMenu {
     public enum Item {
         KEYBOARD, PC_KEYBOARD, FLOATING_KEYBOARD, CAS, OVERLAY, MICROPHONE, NIGHT_MODE, HEADPHONE_SURROUND, PARTY_MIX,
+        AUDIO_HAPTICS, MIC_INPUT_DEVICE, WAVEFORM_HAPTICS,
         TOUCH_MODE, MOUSE_CURSOR, CONTROLLER_MOUSE, CONTROLLER_MOUSE_SETTINGS, ONSCREEN_CONTROLS, CONTROLS_LAYOUT, MIC_BUTTON, MENU_BUTTON,
         GAME_CONTROLS, KEYBOARD_KEYS, THOR_CONTROLS,
         VIDEO_SCALING, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
@@ -101,6 +102,12 @@ public final class StreamMenu {
         public boolean bitrateWaiting;
         public boolean canSendInput = true;
         public boolean microphoneOffered, microphoneMuted;
+        /** Client-side audio-to-haptics live sheet availability and active state. */
+        public boolean audioHapticsAvailable, audioHapticsEnabled;
+        /** Mid-stream Android microphone input device switcher availability. */
+        public boolean micInputSwitcherAvailable;
+        /** USB waveform haptics & PCM-to-rumble fallback status/test sheet availability. */
+        public boolean waveformHapticsAvailable;
         /** The stream has a microphone button (not on a remote monitor), and whether it shows (its setting is on). */
         public boolean micButtonAvailable, micButtonShown;
         /** The stream has a floating menu button, and whether it shows (its setting is on). */
@@ -116,6 +123,8 @@ public final class StreamMenu {
         public int overlayOpacity = PerformanceOverlay.OPACITY_DEFAULT;
         /** Shows and saves an opacity the slider moved to, at once; null leaves the slider out. */
         public java.util.function.IntConsumer overlayOpacityChange;
+        /** Opens the 4-style / per-metric / HDR-contrast HUD customization dialog. */
+        public Runnable overlayCustomize;
         /** False while video plays on an external display and this device is the touchpad. */
         public boolean localOutput = true;
         public boolean mouseConnected, cursorVisible;
@@ -126,6 +135,10 @@ public final class StreamMenu {
         public boolean hideFloatingKeyboard, customPresetsAvailable;
         /** Nightsky: the AYN Thor's bottom-screen controls can show, and whether they do. */
         public boolean thorControlsAvailable, thorControlsShown;
+        /** Name of the active saved touch layout preset, or null when using a custom/default layout (#302). */
+        public String activePadPresetName;
+        /** Opens the quick saved-preset switcher when on-screen controls are active and >= 1 preset exists (#302). */
+        public Runnable padPresetSwitch;
         /** Stretching can change live: local MediaCodec video without an upscaler. */
         public boolean scalingAvailable;
         /** The picture can be moved by hand, and a landscape window flipped over: video on this phone's own screen. */
@@ -483,6 +496,7 @@ public final class StreamMenu {
         entries = new ArrayList<>();
         modulePage.clear();
         shortcutsPage.clearViews();
+        shortcutsPage.setHostPlatform(o.host != null ? o.host.hostPlatform : null);
         failure = null;
         // A remote has no face buttons: the caps show only while a controller could press them.
         boolean caps = capsShown();
@@ -758,6 +772,11 @@ public final class StreamMenu {
                 shown.setText(OverlayOpacitySlider.text(percent));
                 o.overlayOpacityChange.accept(percent);
             });
+        }
+        if (o.overlayCustomize != null) {
+            MaterialButton customizeButton = view.addAction(R.drawable.ic_chart,
+                    activity.getString(R.string.hud_customize_title));
+            customizeButton.setOnClickListener(v -> o.overlayCustomize.run());
         }
         addRows(rest);
         view.setFirstAction(rows.get(firstFocus(list)));

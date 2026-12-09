@@ -173,6 +173,10 @@ public class AudioBufferPolicyTest {
         assertFalse(AudioBufferPolicy.useAAudio(36, 6, true, 48000, 48000));
         assertFalse(AudioBufferPolicy.useAAudio(36, 2, false, 48000, 44100));
         assertFalse(AudioBufferPolicy.useAAudio(36, 6, false, 48000, 44100));
+        // Amlogic HDMI HALs silently desync in AAudio low-latency mode (Rubylight #246).
+        assertFalse(AudioBufferPolicy.useAAudio(34, 2, false, 48000, 48000, "amlogic"));
+        assertFalse(AudioBufferPolicy.useAAudio(34, 6, false, 48000, 48000, "Amlogic"));
+        assertTrue(AudioBufferPolicy.useAAudio(34, 2, false, 48000, 48000, "qcom"));
     }
 
     @Test public void repeatedStarvationAtTheLimitRequestsFallback() {
@@ -426,5 +430,65 @@ public class AudioBufferPolicyTest {
         policy.sample(0, 35000);
         policy.sample(1, 36000);
         assertFalse(policy.needsFallback());
+    }
+
+    @Test public void multichannelTrackPolicyForbidsLowLatencyAndAllocatesFrameAlignedMinimum() {
+        assertTrue(AudioBufferPolicy.allowTrackLowLatency(2));
+        assertFalse(AudioBufferPolicy.allowTrackLowLatency(4));
+        assertFalse(AudioBufferPolicy.allowTrackLowLatency(6));
+        assertFalse(AudioBufferPolicy.allowTrackLowLatency(8));
+        assertFalse(AudioBufferPolicy.allowTrackLowLatency(12));
+
+        // 5.1 (6 ch, 12 bytes/frame): allocates at max(requested, minBufferBytes) aligned to frame size.
+        int frameBytes = 6 * 2;
+        assertEquals(3844 * frameBytes, AudioBufferPolicy.multichannelTrackBufferBytes(
+                2 * 240 * frameBytes, 3844 * frameBytes, frameBytes));
+        assertEquals(3845 * frameBytes, AudioBufferPolicy.multichannelTrackBufferBytes(
+                2 * 240 * frameBytes, 3844 * frameBytes + 1, frameBytes));
+        // Negative getMinBufferSize error falls back to requested bytes.
+        assertEquals(2 * 240 * frameBytes, AudioBufferPolicy.multichannelTrackBufferBytes(
+                2 * 240 * frameBytes, -2, frameBytes));
+        // Larger packet-aligned fallback is preserved without shrinking.
+        assertEquals(4080 * frameBytes, AudioBufferPolicy.multichannelTrackBufferBytes(
+                4080 * frameBytes, 3844 * frameBytes, frameBytes));
+    }
+
+    @Test public void audioTrackDropLateNeverLatchesWhenQueuedExceedsReserveAndPendingIsSmall() {
+        // Stalled/lagging getPlaybackHeadPosition() reporting 500 ms queued on an 80 ms 5.1 track must
+        // not drop packets while pendingMs is below LATE_BOUND_MS.
+        assertFalse(AudioBufferPolicy.dropLateForTrack(0, 24000, 3844, 48000));
+        assertFalse(AudioBufferPolicy.dropLateForTrack(39, 24000, 3844, 48000));
+        assertTrue(AudioBufferPolicy.dropLateForTrack(40, 24000, 3844, 48000));
+
+        // Drained track after a network stall keeps its refill headroom.
+        assertFalse(AudioBufferPolicy.dropLateForTrack(130, 1440, 9 * 864, 48000));
+        assertTrue(AudioBufferPolicy.dropLateForTrack(175, 1440, 9 * 864, 48000));
+
+        // Zero reserve still applies the 40 ms pending bound cleanly.
+        assertFalse(AudioBufferPolicy.dropLateForTrack(0, 4800, 0, 48000));
+        assertFalse(AudioBufferPolicy.dropLateForTrack(39, 4800, 0, 48000));
+        assertTrue(AudioBufferPolicy.dropLateForTrack(40, 4800, 0, 48000));
+    }
+
+    @Test public void amlogicDetectionCoversHardwareBoardAndSocManufacturer() {
+        assertTrue(AudioBufferPolicy.isAmlogicHardware("amlogic", null, null));
+        assertTrue(AudioBufferPolicy.isAmlogicHardware("Amlogic", null, null));
+        assertTrue(AudioBufferPolicy.isAmlogicHardware("meson", null, null));
+        assertTrue(AudioBufferPolicy.isAmlogicHardware("meson-g12a", null, null));
+        assertTrue(AudioBufferPolicy.isAmlogicHardware("sabrina", "meson-g12a", null));
+        assertTrue(AudioBufferPolicy.isAmlogicHardware("sabrina", "MesonSC2", null));
+        assertTrue(AudioBufferPolicy.isAmlogicHardware("sabrina", "amlogic", null));
+        assertTrue(AudioBufferPolicy.isAmlogicHardware("sabrina", "yell", "Amlogic"));
+        assertTrue(AudioBufferPolicy.isAmlogicHardware("sabrina", "yell", "Amlogic Inc."));
+
+        assertFalse(AudioBufferPolicy.isAmlogicHardware(null, null, null));
+        assertFalse(AudioBufferPolicy.isAmlogicHardware("qcom", "kalama", "Qualcomm"));
+        assertFalse(AudioBufferPolicy.isAmlogicHardware("mt6893", "mediatek", "MediaTek"));
+        assertFalse(AudioBufferPolicy.isAmlogicHardware("exynos2400", "s5e9945", "Samsung"));
+
+        assertFalse(AudioBufferPolicy.useAAudio(34, 2, false, 48000, 48000, "meson-g12a", "sabrina", null));
+        assertFalse(AudioBufferPolicy.useAAudio(34, 2, false, 48000, 48000, "sabrina", "mesong12b", null));
+        assertFalse(AudioBufferPolicy.useAAudio(34, 2, false, 48000, 48000, "sabrina", "yell", "Amlogic"));
+        assertTrue(AudioBufferPolicy.useAAudio(34, 2, false, 48000, 48000, "qcom", "kalama", "Qualcomm"));
     }
 }

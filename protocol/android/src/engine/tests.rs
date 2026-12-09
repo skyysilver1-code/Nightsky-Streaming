@@ -65,6 +65,20 @@ fn clipboard_sync_runs_only_with_a_host_that_offered_it_and_ends_with_the_stream
         clipboard_sync_local("x".repeat(70_000)),
         CLIPBOARD_COPY_TOO_LARGE
     );
+    // Live PNG + hash echo suppression when images are enabled.
+    *lock(&ENGINE.clipboard) = Some(ClipboardSync::new(true));
+    let png_frame = Frame {
+        kind: rubylight_protocol::clipboard_sync::KIND_PNG,
+        token: 12,
+        payload: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4],
+    };
+    assert!(matches!(
+        clipboard_sync_received(png_frame),
+        Some(Received::Apply(ClipboardItem::Png(_)))
+    ));
+    clipboard_sync_record_hash(0xDEAD_BEEF_1234_5678);
+    assert!(clipboard_sync_is_recent_hash(0xDEAD_BEEF_1234_5678));
+    assert!(!clipboard_sync_is_recent_hash(0x1111_2222_3333_4444));
     stop();
     assert!(clipboard_sync_received(from_host()).is_none());
 }
@@ -144,6 +158,23 @@ fn the_decoders_own_reads_do_not_wait_for_the_session() {
     let read = finished.recv_timeout(std::time::Duration::from_secs(5));
     drop(held);
     assert_eq!(read, Ok((0, 0, 0)), "the reads waited for the session lock");
+}
+
+#[test]
+fn jni_input_and_session_id_do_not_wait_for_the_session_lock() {
+    let _serial = lock(&ENGINE_TESTS);
+    let held = lock(&ENGINE.session);
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send((with_input(-2, |_| 0), session_id()));
+    });
+    let read = finished.recv_timeout(std::time::Duration::from_secs(5));
+    drop(held);
+    assert_eq!(
+        read,
+        Ok((-2, None)),
+        "JNI input and session_id waited for the ENGINE.session lock"
+    );
 }
 
 #[test]

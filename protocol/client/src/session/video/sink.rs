@@ -16,6 +16,7 @@ pub(super) struct Direct {
     pub(super) ready: Vec<Frame>,
     decoded_key_frame: bool,
     need_refresh: bool,
+    pub(super) rfi_cleared: bool,
     refresh: KeyFrameRequests,
     pub(super) done: Vec<Frame>,
 }
@@ -27,6 +28,7 @@ impl Direct {
             ready: Vec::new(),
             decoded_key_frame: false,
             need_refresh: false,
+            rfi_cleared: false,
             refresh,
             done: Vec::new(),
         }
@@ -36,6 +38,11 @@ impl Direct {
     /// for an input buffer.
     pub(super) fn submit(&mut self, shared: &VideoShared) {
         for frame in self.ready.drain(..) {
+            if !self.decoder.intra_only() && !shared.reanchor_admit(&frame) {
+                shared.counters.reanchor_held.fetch_add(1, Ordering::Relaxed);
+                self.done.push(frame);
+                continue;
+            }
             shared.counters.submitted.fetch_add(1, Ordering::Relaxed);
             let need_idr = match self.decoder.submit(&frame) {
                 DecodeStatus::Ok => {
@@ -66,9 +73,26 @@ impl Direct {
             direct: None,
             staged: None,
             signals,
+            recovery_anchor: None,
         };
         lock(&shared.receiver).request_decoder_refresh(&mut sink);
         true
+    }
+
+    /// Whether the last submission produced feedback that must be applied to the receiver before
+    /// the batch finishes (a decoded key frame, a refresh request, or a newly IDR-only decoder).
+    pub(super) fn needs_settle(&self) -> bool {
+        self.decoded_key_frame
+            || self.need_refresh
+            || (!self.rfi_cleared && !self.decoder.recovers_with_rfi())
+    }
+
+    /// Returns submitted frames via the lock-free return queue when no receiver feedback needs
+    /// settling, avoiding a redundant `shared.receiver` lock at the end of a direct-submit batch.
+    pub(super) fn hand_back_done(&mut self, shared: &VideoShared) {
+        for frame in self.done.drain(..) {
+            shared.returns.give(frame);
+        }
     }
 
     /// Hands the submissions' feedback and frames back to the receiver.
@@ -84,8 +108,9 @@ impl Direct {
         if std::mem::take(&mut self.decoded_key_frame) {
             receiver.frame_decoded(FrameType::Idr);
         }
-        if !self.decoder.recovers_with_rfi() {
+        if !self.rfi_cleared && !self.decoder.recovers_with_rfi() {
             receiver.recover_with_idr_only();
+            self.rfi_cleared = true;
         }
         if std::mem::take(&mut self.need_refresh) {
             let mut sink = Sink {
@@ -93,6 +118,7 @@ impl Direct {
                 direct: None,
                 staged: None,
                 signals,
+                recovery_anchor: None,
             };
             receiver.request_decoder_refresh(&mut sink);
         }
@@ -109,13 +135,20 @@ pub(super) struct Sink<'a> {
     /// call ([`super::receive_batch`]). Without, each chunk is queued at once.
     pub(super) staged: Option<&'a mut StagedChunks>,
     pub(super) signals: &'a mut Vec<VideoSignal>,
+    /// Set to `Some((is_idr, after_invalidation))` if this `receive` call already delivered a
+    /// recovery anchor to the decoder queue.
+    pub(super) recovery_anchor: Option<(bool, bool)>,
 }
 
 impl VideoSink for Sink<'_> {
     fn frame(&mut self, frame: Frame) -> Result<(), Frame> {
         let key_frame = frame.frame_type == FrameType::Idr;
+        let after_invalidation = frame.after_invalidation;
         if key_frame {
             self.shared.key_frame.store(true, Ordering::Relaxed);
+        }
+        if key_frame || after_invalidation {
+            self.recovery_anchor = Some((key_frame, after_invalidation));
         }
         if let Some(direct) = self.direct.as_deref_mut() {
             direct.ready.push(frame);

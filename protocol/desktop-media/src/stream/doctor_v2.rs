@@ -36,6 +36,8 @@ pub enum Answer {
 pub fn platform() -> Platform {
     if cfg!(target_os = "macos") {
         Platform::MacOs
+    } else if cfg!(target_os = "ios") {
+        Platform::Ios
     } else if cfg!(target_os = "linux") {
         Platform::Linux
     } else {
@@ -74,6 +76,7 @@ pub struct Look {
     pub undo_resolution: bool,
     pub replaced: bool,
     pub technical: String,
+    pub extra_advice: Vec<String>,
 }
 
 impl Streaming {
@@ -126,20 +129,23 @@ impl Streaming {
             screen_height: screen.1,
         };
         // MetalFX is offered where its probe passed and nothing but the stream's size held it back.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let metalfx = metalfx_supported()
             && !self.upscale_failed
             && self
                 .metalfx_blocked
                 .is_none_or(|why| why == "no upscale needed");
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let metalfx = false;
         let bytes = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let device = DeviceFacts {
             platform: platform(),
-            constrained: crate::handheld::gamescope(),
+            constrained: crate::handheld::gamescope() || cfg!(target_os = "ios"),
             metalfx,
-            upscaler: active_upscaler(self.settings.upscaling, cfg!(target_os = "macos")),
+            upscaler: active_upscaler(
+                self.settings.upscaling,
+                cfg!(any(target_os = "macos", target_os = "ios")),
+            ),
             receive_buffer: self
                 .doctor
                 .receive_buffer
@@ -148,14 +154,22 @@ impl Streaming {
         let host = self.doctor_v2.snapshot.as_ref().filter(|_| offered);
         let diagnosis = policy::diagnose(&report, host, &stream, &device, &can);
         let mut technical = doctor::report_text(&report);
+        let steamos_vrr_hint = steamos_vrr::overlay_warning::live_vrr_overlay_warning(
+            self.settings.vrr
+                && (self.settings.window_mode != config::WindowMode::Windowed
+                    || crate::handheld::gamescope()
+                    || crate::kms::active()),
+        );
         let hints = [
             doctor::packed_hint(&report, packed),
             self.doctor.receive_buffer_hint(),
+            steamos_vrr_hint.clone(),
         ];
         for hint in hints.into_iter().flatten() {
             technical.push_str("\n\n");
             technical.push_str(&hint);
         }
+        let extra_advice: Vec<String> = steamos_vrr_hint.into_iter().collect();
         Look {
             diagnosis,
             // A guest only while the PC knows the stream and names another device its owner.
@@ -167,6 +181,7 @@ impl Streaming {
             undo_resolution: self.doctor_v2.resize_undo(self.quality_ceiling).is_some(),
             replaced: self.doctor_v2.replaced(),
             technical,
+            extra_advice,
         }
     }
 

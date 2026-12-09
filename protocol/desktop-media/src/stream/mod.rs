@@ -36,6 +36,7 @@ pub mod menu_extras;
 pub mod guests;
 pub mod party_audio;
 pub mod quick_suspend;
+pub mod mobile_runtime;
 mod touch;
 /// Touchpad passthrough: Raw Input on Windows, evdev on Linux, trackpad touches on macOS.
 mod touchpad;
@@ -44,19 +45,19 @@ pub use present::macos_video_check::run as check_metal;
 
 mod shader;
 mod upscale;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod metalfx;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod macos_activity;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 pub mod macos_vt;
-#[cfg(any(target_os = "macos", test, feature = "test-support"))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "ios", test, feature = "test-support"))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 pub mod macos_metal_present;
 pub fn metalfx_supported() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     return metalfx::supported();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     false
 }
 static AUDIO_DEVICE_CACHE_GEN: std::sync::atomic::AtomicU64 =
@@ -116,8 +117,13 @@ pub mod lfc;
 pub mod scan_sync;
 #[cfg(any(target_os = "linux", test))]
 pub mod drm_vrr;
+// SteamOS Gamescope VRR overlay warning and opt-in BenQ GR10 dock VRR recovery; pure logic and
+// state machines are tested on every desktop OS, live hardware hooks run on Linux only.
+pub mod steamos_vrr;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod kms_overlay;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod kms_hdr_calibration;
 #[cfg(target_os = "linux")]
 pub mod kms_scanout;
 // The timing CSV names its flags everywhere; the feedback itself is Wayland's.
@@ -156,6 +162,7 @@ pub use negotiate::hlg_requested;
 pub(crate) mod connect;
 pub mod decoder_cache;
 mod stats;
+mod ime_guard;
 mod input;
 mod render;
 mod notices;
@@ -182,6 +189,7 @@ use nightjar_core::session::{self, HostInfo, Interrupt, Location, NetworkChange,
 use nightjar_policy::health::TrialOffer;
 use nightjar_policy::overlay::{HardwareAnswer, HardwarePoll};
 use nightjar_policy::stats::Stats;
+use rubylight_protocol::capture_latency::{CaptureClockTracker, CaptureLatencyTracker};
 use rubylight_protocol::control::{HostTimingRequest, LinkNotice, LinkNoticeRequest, LinkState, Reconfigure, CLOCK_SYNC_MESSAGE_TYPE, HOST_TIMING_MESSAGE_TYPE, LINK_NOTICE_MESSAGE_TYPE, RECONFIGURE_MESSAGE_TYPE};
 use rubylight_protocol::pipeline_rates::{PipelineRatesReport, PipelineRatesRequest, PIPELINE_RATES_MESSAGE_TYPE, UNKNOWN};
 use rubylight_protocol::present_clock::ClockOffset;
@@ -254,23 +262,24 @@ pub(super) use nightjar_policy::recovery::{automatic_bitrate_start, reconnect_bi
 pub struct Streaming {
     pub session: Session,
     pub shared: Arc<Shared>,
+    pub mobile: mobile_runtime::MobileRuntime,
     pub facts: Facts,
     pub pacer: Pacer,
     pub texture: VideoTexture,
     upscaler: Option<upscale::Upscaler>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     metalfx: Option<metalfx::Spatial>,
     /// Why MetalFX does not draw the current picture (`metalfx::blocker`), for the overlay.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     metalfx_blocked: Option<&'static str>,
-    /// macOS 14+ `CADisplayLink` latch reader for phase lock (#116).
-    #[cfg(target_os = "macos")]
+    /// Apple `CADisplayLink` latch reader for phase lock (#116) on macOS 14+ and iOS 16+.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     macos_display_link: Option<macos_metal_present::native::DisplayLinkLatch>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     macos_display_link_probed: bool,
     /// `NSProcessInfo` latency-critical activity token inhibiting App Nap and timer coalescing
     /// while streaming (nightjar#274).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     _macos_activity: Option<macos_activity::LatencyActivity>,
     /// AI enhancement (`config::Upscaling::Ai`) for the current picture shape and output size.
     #[cfg(windows)]
@@ -426,7 +435,7 @@ pub struct Streaming {
     /// The next automatic reconnect starts without its delay (a network came back).
     retry_now: bool,
     pub host_id: u64,
-    settings: Settings,
+    pub settings: Settings,
     pub plan: LaunchPlan,
     /// The notice that Controllers is Off while a controller is connected, said once a stream.
     controllers_off: crate::app_types::ControllersOffNotice,
@@ -438,11 +447,15 @@ pub struct Streaming {
     cursor: cursor::Cursor,
     cursor_warning: bool,
     text_field: text_field::TextField,
+    /// RAII guard suspending Windows IME while keyboard input is captured into the stream.
+    ime_guard: ime_guard::StreamImeGuard,
     /// The keyboard layout last reported to the host.
     keyboard_layout: Option<rubylight_protocol::keyboard_layout::KeyboardLayout>,
     clipboard_busy: bool,
     /// Clipboard sync, while the PC offered it.
     clipboard_sync: Option<clipboard_sync::Sync<clipboard_sync::Sdl>>,
+    /// Serialized background worker channel for clipboard HTTPS/file-staging actions.
+    clipboard_async_tx: Option<std::sync::mpsc::Sender<clipboard_sync::AsyncAction>>,
     command_busy: bool,
     last_command: Option<Instant>,
     audio_status: ([u8; 16], Instant),
@@ -538,12 +551,19 @@ pub struct Streaming {
     /// Automatic mouse mode, with its setting on and a PC that reports its cursor's state
     /// (`automatic_mouse.rs`); None keeps Captured, or Desktop pointer, as before.
     mouse_auto: Option<mouse_mode::AutoMouse>,
+    /// The active window mouse confinement rectangle `(x, y, w, h)` in window units, shared by
+    /// automatic mouse mode host clips and explicit pointer region lock (`pointer_region_lock`).
+    confined_rect: Option<(i32, i32, i32, i32)>,
     /// Captured motion sent from the thread that reads the mouse.
     pub direct_motion: direct_motion::DirectMotion,
     /// Wi-Fi in media streaming mode for the stream.
     #[cfg(windows)]
     _wlan: Option<wlan::StreamingMode>,
     offset: ClockOffset,
+    /// Conservative clock-sync tracker unified over both Rubylight 0x5537 and Vibepollo 0x5510/0x5511.
+    capture_clock: CaptureClockTracker,
+    /// Rolling 5-second capture-to-display (or capture-to-submit) latency tracker for the HUD.
+    capture_latency: CaptureLatencyTracker,
     /// The client timing CSV (`NIGHTJAR_TIMING_CSV`), off by default.
     timing_csv: Option<crate::timing_csv::TimingCsv>,
     /// What reached the glass: wp_presentation feedback of each picture (Wayland).
@@ -636,10 +656,18 @@ impl Streaming {
             }
             return;
         }
-        let (sync, hello) = clipboard_sync::Sync::start(clipboard_sync::Sdl);
+        let images = self.facts.image_clipboard;
+        let files_upload = self.plan.info.capabilities.has(nightjar_core::http::Feature::FileUpload);
+        let files_download = self.plan.info.capabilities.has(nightjar_core::http::Feature::FileDownload);
+        let (sync, hello) = clipboard_sync::Sync::start_with_caps(
+            clipboard_sync::Sdl,
+            images,
+            files_upload,
+            files_download,
+        );
         match self.session.send(hello) {
             Ok(()) => {
-                eprintln!("nightjar: clipboard sync on");
+                eprintln!("nightjar: clipboard sync on (images={images}, files_up={files_upload}, files_down={files_download})");
                 self.clipboard_sync = Some(sync);
             }
             Err(error) => {
@@ -650,24 +678,168 @@ impl Streaming {
     }
 
     fn clipboard_sync_step(&mut self, mut step: clipboard_sync::Step) {
-        if let Some(message) = step.send.clone() {
-            match self.session.send(message) {
-                Ok(()) => {
-                    if let Some(sync) = self.clipboard_sync.as_mut() {
-                        sync.confirm_sent(&mut step);
-                    }
-                }
-                Err(error) => eprintln!("nightjar: clipboard sync: could not send a copy: {error}"),
+        let mut all_ok = true;
+        for message in step.sends.clone() {
+            if let Err(error) = self.session.send(message) {
+                eprintln!("nightjar: clipboard sync: could not send a copy: {error}");
+                all_ok = false;
+                break;
             }
+        }
+        if all_ok
+            && !step.sends.is_empty()
+            && let Some(sync) = self.clipboard_sync.as_mut()
+        {
+            sync.confirm_sent(&mut step);
+        }
+        for action in step.actions {
+            self.enqueue_clipboard_sync_action(action);
         }
         if let Some(toast) = step.toast {
             self.show_toast(toast);
         }
     }
 
+    fn enqueue_clipboard_sync_action(&mut self, action: clipboard_sync::AsyncAction) {
+        if self.clipboard_async_tx.is_none() {
+            let Some(client) = lock(&self.shared.host_client).clone() else {
+                if let Some(sync) = self.clipboard_sync.as_mut() {
+                    sync.clear_in_flight_upload();
+                }
+                return;
+            };
+            let (tx, rx) = std::sync::mpsc::channel::<clipboard_sync::AsyncAction>();
+            let shared = self.shared.clone();
+            if std::thread::Builder::new()
+                .name("clipboard sync io".into())
+                .spawn(move || {
+                    for action in rx {
+                        let done = match action {
+                            clipboard_sync::AsyncAction::UploadBlob {
+                                mime,
+                                data,
+                                companion_text,
+                                content_hash,
+                            } => match client.upload_clipboard_blob(mime, &data) {
+                                Ok(blob_ref) => clipboard_sync::AsyncDone::BlobUploaded {
+                                    blob_ref,
+                                    companion_text,
+                                    content_hash,
+                                },
+                                Err(e) => clipboard_sync::AsyncDone::Failed(format!("upload blob: {e}")),
+                            },
+                            clipboard_sync::AsyncAction::DownloadBlob {
+                                blob_ref,
+                                companion_text,
+                            } => match client.download_clipboard_blob(&blob_ref.id) {
+                                Ok((mime, data)) => {
+                                    if mime == rubylight_protocol::clipboard_sync::MIME_PNG {
+                                        match crate::clipboard::prepare_png_with_hash(&data) {
+                                            Ok((prepared, hash)) => {
+                                                clipboard_sync::AsyncDone::BlobDownloaded {
+                                                    mime,
+                                                    data,
+                                                    prepared: Some((prepared, hash)),
+                                                    companion_text,
+                                                }
+                                            }
+                                            Err(e) => clipboard_sync::AsyncDone::Failed(format!(
+                                                "decode downloaded image: {e}"
+                                            )),
+                                        }
+                                    } else {
+                                        clipboard_sync::AsyncDone::BlobDownloaded {
+                                            mime,
+                                            data,
+                                            prepared: None,
+                                            companion_text,
+                                        }
+                                    }
+                                }
+                                Err(e) => clipboard_sync::AsyncDone::Failed(format!("download blob: {e}")),
+                            },
+                            clipboard_sync::AsyncAction::DownloadFiles { offer } => {
+                                match clipboard_sync::download_offer_to_staging(&client, &offer) {
+                                    Ok((staging, paths)) => clipboard_sync::AsyncDone::FilesDownloaded {
+                                        staging,
+                                        paths,
+                                        offer_hash: rubylight_protocol::clipboard_sync::content_hash_file_offer(&offer),
+                                    },
+                                    Err(e) => clipboard_sync::AsyncDone::Failed(format!("download files: {e}")),
+                                }
+                            }
+                            clipboard_sync::AsyncAction::ServeFileChunk { req, path } => {
+                                match clipboard_sync::read_file_chunk(&path, req.offset, req.length) {
+                                    Ok(bytes) => match client.upload_file_transfer_chunk(&req.ticket, &bytes) {
+                                        Ok(()) => clipboard_sync::AsyncDone::ChunkServed,
+                                        Err(e) => clipboard_sync::AsyncDone::Failed(format!("serve chunk: {e}")),
+                                    },
+                                    Err(e) => {
+                                        let _ = client.reject_file_transfer_chunk(&req.ticket, &e);
+                                        clipboard_sync::AsyncDone::Failed(format!("read chunk: {e}"))
+                                    }
+                                }
+                            }
+                            clipboard_sync::AsyncAction::RejectFileChunk { ticket, reason } => {
+                                let _ = client.reject_file_transfer_chunk(&ticket, &reason);
+                                clipboard_sync::AsyncDone::ChunkServed
+                            }
+                        };
+                        shared.notify(Notice::ClipboardSyncAsync(done));
+                    }
+                })
+                .is_ok()
+            {
+                self.clipboard_async_tx = Some(tx);
+            } else {
+                if let Some(sync) = self.clipboard_sync.as_mut() {
+                    sync.clear_in_flight_upload();
+                }
+                return;
+            }
+        }
+        if let Some(tx) = &self.clipboard_async_tx
+            && tx.send(action).is_err()
+        {
+            self.clipboard_async_tx = None;
+            if let Some(sync) = self.clipboard_sync.as_mut() {
+                sync.clear_in_flight_upload();
+            }
+        }
+    }
+
     /// Follows the host's focused text field with SDL text input, once per frame.
     pub fn follow_text_field(&mut self, window: *mut SDL_Window) {
         self.text_field.apply(window, self.menu_visible);
+        self.sync_ime(window);
+    }
+
+    /// Synchronizes local Windows IME suspension with current capture/focus/menu/OSK state.
+    pub(super) fn sync_ime(&mut self, window: *mut SDL_Window) {
+        self.ime_guard.backend_mut().bind_window(window);
+        let want_suspended = ime_guard::should_suspend_ime(
+            self.captured,
+            self.focused,
+            self.menu_visible,
+            self.text_field.active(),
+            self.plan.mic_only,
+        );
+        self.ime_guard.sync(want_suspended);
+    }
+
+    /// Whether the optional floating Control Center button is enabled for this stream.
+    pub fn floating_button_enabled(&self) -> bool {
+        self.settings.floating_stream_button
+    }
+
+    /// Whether the stream is actively in Captured (relative) mouse mode.
+    pub fn is_captured_relative(&self) -> bool {
+        self.captured && !self.absolute
+    }
+
+    /// Whether the stream window currently holds input focus.
+    pub fn is_focused(&self) -> bool {
+        self.focused
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>) {
@@ -697,7 +869,7 @@ impl Streaming {
             self.phase_first_miss_us = None;
             self.gamescope_fifo.restart();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             self.macos_display_link = None;
             self.macos_display_link_probed = false;
@@ -715,7 +887,16 @@ impl Streaming {
         (self.held_anchor, self.held_clock, self.held_stats) = Default::default();
         self.display_change = Some(Instant::now());
         if self.facts.display_caps && self.facts.role != AppRole::InputOnly {
-            let _ = self.session.send(ClientMessage::DisplayCaps(crate::sdl::display_caps(renderer)));
+            let os_caps = crate::sdl::display_caps(renderer);
+            let caps = if self.settings.hdr && os_caps.hdr {
+                self.plan
+                    .hdr_calibration
+                    .map(rubylight_protocol::hdr_calibration::HdrCalibrationVolume::to_display_caps)
+                    .unwrap_or(os_caps)
+            } else {
+                os_caps
+            };
+            let _ = self.session.send(ClientMessage::DisplayCaps(caps));
         }
     }
 
@@ -761,27 +942,31 @@ impl Streaming {
             }
             resolved.map(|(timing, _)| timing)
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             let _ = log_phase;
             if !self.macos_display_link_probed {
                 self.macos_display_link_probed = true;
                 // SAFETY: live renderer on the presenting (main) thread.
-                let cocoa = unsafe {
+                let native_window = unsafe {
                     let window = SDL_GetRenderWindow(renderer);
                     if window.is_null() {
                         std::ptr::null_mut()
                     } else {
+                        #[cfg(target_os = "ios")]
+                        let prop = SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER;
+                        #[cfg(target_os = "macos")]
+                        let prop = SDL_PROP_WINDOW_COCOA_WINDOW_POINTER;
                         SDL_GetPointerProperty(
                             SDL_GetWindowProperties(window),
-                            SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
+                            prop,
                             std::ptr::null_mut(),
                         )
                     }
                 };
-                // SAFETY: `cocoa` is null or SDL's live `NSWindow` on the main thread.
+                // SAFETY: `native_window` is null or SDL's live `NSWindow`/`UIWindow` on the main thread.
                 self.macos_display_link =
-                    unsafe { macos_metal_present::native::DisplayLinkLatch::new(cocoa) };
+                    unsafe { macos_metal_present::native::DisplayLinkLatch::new(native_window) };
             }
             if let Some((latch, now_media)) =
                 self.macos_display_link.as_ref().and_then(|link| link.latest())
@@ -792,7 +977,7 @@ impl Streaming {
             }
             phase::timing(renderer, refresh_hz, report_held, &mut self.held_anchor)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
         {
             let _ = (now_us, log_phase);
             phase::timing(renderer, refresh_hz, report_held, &mut self.held_anchor)

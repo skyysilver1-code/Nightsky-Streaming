@@ -16,6 +16,7 @@ import com.limelight.ui.PictureInPicturePolicy;
 import com.limelight.ui.StreamOrientation;
 import com.limelight.ui.VideoScaling;
 import com.limelight.utils.HdrBrightness;
+import com.limelight.utils.HdrCalibrationStore;
 import android.annotation.TargetApi;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -123,8 +124,12 @@ final class GameVideoOutput {
         // without reacting to brightness, rotation, or an automatic refresh-rate change.
         output += ":" + Math.min(mode.getPhysicalWidth(), mode.getPhysicalHeight()) + "x" +
                 Math.max(mode.getPhysicalWidth(), mode.getPhysicalHeight());
-        DisplayCapsReporter.Caps sent = game.displayCapsReporter.update(output, game.streamHdr && displayHdr,
-                maxNits, maxAverageNits, minNits, hdrSdrRatio(display));
+        HdrCalibrationStore.Volume calibrated = HdrCalibrationStore.getForCurrentDisplay(game);
+        DisplayCapsReporter.Caps sent = calibrated != null
+                ? game.displayCapsReporter.updateCalibrated(output, game.streamHdr && displayHdr,
+                        calibrated.peakNits, calibrated.maxFallNits, calibrated.minNits())
+                : game.displayCapsReporter.update(output, game.streamHdr && displayHdr,
+                        maxNits, maxAverageNits, minNits, hdrSdrRatio(display));
         if (sent != null) {
             LimeLog.info("Display luminance sent to host: " + sent);
         }
@@ -191,9 +196,16 @@ final class GameVideoOutput {
                 game.renderView = presentation.videoView();
                 presentation.setOnDismissListener(ignored -> {
                     game.overlays.teardownExternalOverlay();
+                    if (game.keyboardInput != null) {
+                        game.keyboardInput.syncExternalDisplayKeyboardCapture(
+                                game.externalPresentation != null ? game.externalPresentation.getWindow() : null, false);
+                    }
                     if (!game.isFinishing() && !game.isDestroyed() && !game.outputSwitchPending) returnVideoToDevice();
                 });
                 presentation.show();
+                if (game.keyboardInput != null) {
+                    game.keyboardInput.syncExternalDisplayKeyboardCapture(presentation.getWindow(), true);
+                }
                 game.prefConfig.touchscreenTrackpad = true;
                 // The phone is the touchpad; a pointer drawn on it would not match the external screen.
                 if (game.prefConfig.touchMode != TouchMode.OFF && game.prefConfig.touchMode != TouchMode.TOUCHPAD) {
@@ -658,6 +670,29 @@ final class GameVideoOutput {
         }
         View root = game.findViewById(android.R.id.content);
         if (root != null) ViewCompat.requestApplyInsets(root);
+        updateHdrMaxBrightness();
+    }
+
+    /**
+     * Raises window brightness to maximum while an HDR stream is active in the foreground when
+     * {@code checkbox_hdr_max_brightness} is enabled, and restores system brightness otherwise.
+     */
+    void updateHdrMaxBrightness() {
+        android.view.Window window = getVideoWindow();
+        if (window == null || game.prefConfig == null) return;
+        boolean inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && game.isInPictureInPictureMode();
+        boolean hostHdr = game.decoderRenderer == null
+                || !Boolean.FALSE.equals(game.decoderRenderer.getHostHdrReport());
+        boolean maximize = game.prefConfig.hdrMaxBrightness && game.streamHdr && hostHdr && game.foreground && !inPip;
+        float target = maximize ? 1.0f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+        WindowManager.LayoutParams attrs = window.getAttributes();
+        if (attrs != null && attrs.screenBrightness != target) {
+            attrs.screenBrightness = target;
+            window.setAttributes(attrs);
+            LimeLog.info(maximize
+                    ? "HDR screen brightness override applied (1.0)"
+                    : "HDR screen brightness override restored");
+        }
     }
 
     /**

@@ -99,6 +99,7 @@ final class GameMenuActions {
         }
         game.keyboardInput.hidePcKeyboard();
         game.keyboardInput.hideKeyboardOverlay();
+        game.radialWheel.dismiss(true);
         if (game.streamMenu == null) {
             game.restoreInputAfterMenu = game.grabbedInput;
         }
@@ -175,6 +176,11 @@ final class GameMenuActions {
         if (streamMenuSheet != null) streamMenuSheet.showBitrate(kbps, usable);
     }
 
+    /** Toggles host microphone mute when triggered from the radial quick wheel. */
+    void toggleMicrophoneMuteFromWheel() {
+        hostActions.toggleMicrophoneMute();
+    }
+
     /** The controller quit combo: leaves the stream like the menu's Disconnect. */
     void leaveStreamFromController() {
         if (!game.foreground || game.isFinishing()) {
@@ -246,6 +252,22 @@ final class GameMenuActions {
         hostActions.quickSuspend.reset();
     }
 
+    boolean isQuickSuspendOfferedForAutoSuspend() {
+        return hostActions.quickSuspend.offeredForAutoSuspend();
+    }
+
+    boolean isQuickSuspendPaused() {
+        return hostActions.quickSuspend.pausedForAutoSuspend();
+    }
+
+    boolean suspendForSleep(Runnable onComplete, Runnable onRefused) {
+        return hostActions.quickSuspend.suspendForSleep(onComplete, onRefused);
+    }
+
+    boolean resumeFromSleep() {
+        return hostActions.quickSuspend.resumeFromSleep();
+    }
+
     void onPartyAudioWire(byte[] payload) {
         if (game.isFinishing() || game.isDestroyed()) return;
         hostActions.onPartyAudioWire(payload);
@@ -275,6 +297,10 @@ final class GameMenuActions {
         options.sessionGuests = game.streamGuests != null && game.streamGuests.manages();
         options.microphoneOffered = game.conn.getMicrophoneStatus().canMute();
         options.microphoneMuted = game.conn.isMicrophoneMuted();
+        options.audioHapticsAvailable = game.audioHapticsEngine != null;
+        options.audioHapticsEnabled = game.audioHapticsEngine != null && game.audioHapticsEngine.getConfig().enabled;
+        options.micInputSwitcherAvailable = options.microphoneOffered && game.conn != null;
+        options.waveformHapticsAvailable = game.usbWaveformCompanion != null && game.controllerHandler != null;
         options.nightModeOffered = game.conn.offersHostAudio(com.limelight.nativeapi.NativeCapabilities.NIGHT_MODE);
         options.headphoneSurroundOffered = game.conn.offersHostAudio(com.limelight.nativeapi.NativeCapabilities.HEADPHONE_SURROUND);
         options.partyAudioOffered = com.limelight.ui.PartyAudioSheet.hostOffers(game.conn.getHostDetails());
@@ -298,12 +324,28 @@ final class GameMenuActions {
         options.overlayPosition = game.overlayCorner.key;
         options.overlayOpacity = game.prefConfig.overlayOpacity;
         options.overlayOpacityChange = game.overlays::setPerformanceOverlayOpacity;
+        options.overlayCustomize = () -> {
+            game.streamMenuAction = game.overlays::showCustomizeHudDialog;
+            if (streamMenuSheet != null) streamMenuSheet.sheet().dismiss();
+        };
         options.localOutput = game.externalPresentation == null;
         options.mouseConnected = game.touchInput.hasExternalMouse();
         options.controllerMouseAvailable = game.controllerHandler != null && game.controllerHandler.hasControllers();
         options.controllerMouseOn = game.controllerHandler != null && game.controllerHandler.isMouseEmulationActive();
         options.cursorVisible = game.cursorVisible;
         options.onscreenControls = game.prefConfig.onscreenController;
+        boolean isTv = (game.getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_TYPE_MASK)
+                == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
+        if (!isTv && options.onscreenControls && game.onscreenControlsShown()
+                && com.limelight.binding.input.pad.PadNamedPresets.hasAny(game)) {
+            options.activePadPresetName = game.modernController != null
+                    ? game.modernController.activePresetName() : null;
+            options.padPresetSwitch = () -> {
+                game.streamMenuAction = game.touchInput::showTouchPresetSwitcherDialog;
+                if (streamMenuSheet != null) streamMenuSheet.sheet().dismiss();
+            };
+        }
         options.gameControls = game.gameTouchControls != null;
         options.hideFloatingKeyboard = GameThorControls.isThor(Build.MANUFACTURER, Build.MODEL);
         options.floatingKeyboardShown = game.keyboardInput.isFloatingKeyboardVisible();
@@ -554,6 +596,9 @@ final class GameMenuActions {
             case SAVE_CLIP:
             case RECORD: action = () -> { if (game.streamDvr != null) game.streamDvr.choose(item); }; break;
             case PARTY_MIX: action = hostActions::showPartyAudio; break;
+            case AUDIO_HAPTICS: action = hostActions::showAudioHaptics; break;
+            case MIC_INPUT_DEVICE: action = hostActions::showMicInput; break;
+            case WAVEFORM_HAPTICS: action = hostActions::showWaveformHaptics; break;
             case RECONNECT: action = game.streamRecovery::reconnectStream; break;
             case DISCONNECT: action = this::leaveStream; break;
             case CONFIRM_DISCONNECT: action = this::confirmDisconnect; break;
@@ -684,7 +729,7 @@ final class GameMenuActions {
 
     void startUsbAutoForwarding() { hostActions.startUsbAutoForwarding(); }
 
-    private void transferClipboard(boolean send) { hostActions.transferClipboard(send); }
+    void transferClipboard(boolean send) { hostActions.transferClipboard(send); }
 
     private void transferClipboardImage(boolean send) { hostActions.transferClipboardImage(send); }
 

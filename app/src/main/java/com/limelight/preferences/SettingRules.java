@@ -76,6 +76,7 @@ final class SettingRules {
                         context.getString(R.string.title_adaptive_quality_setting));
             }
             case HdrFormatChoice.PREF_KEY:
+            case PreferenceConfiguration.HDR_MAX_BRIGHTNESS_PREF_STRING:
                 return prefs.getBoolean("checkbox_enable_hdr", false) ? null :
                         context.getString(R.string.tag_unused_without, context.getString(R.string.title_enable_hdr));
             case "adaptive_quality_mode":
@@ -85,6 +86,9 @@ final class SettingRules {
             case "checkbox_onscreen_own_player":
                 // ControllerHandler.onscreenOwnsPlayerOne: L3 and R3 alone only join a pad.
                 return prefs.getBoolean("checkbox_only_show_L3R3", false) ? unusedWith(context, R.string.title_only_l3r3) : null;
+            case "checkbox_mute_on_focus_loss":
+                // GameConnection.renderers: muted audio plays nothing to silence.
+                return prefs.getBoolean("checkbox_mute_audio", false) ? unusedWith(context, R.string.title_checkbox_mute_audio) : null;
             case "checkbox_audio_passthrough":
                 // NvConnection.audioPassthroughCodecs: muted audio asks for nothing to pass through.
                 return prefs.getBoolean("checkbox_mute_audio", false) ? unusedWith(context, R.string.title_checkbox_mute_audio) : null;
@@ -274,8 +278,8 @@ final class SettingRules {
 
     /** Rows hidden while Controllers is Off (Controls › Controllers and the stream menu's controller rows). */
     static final String[] CONTROLLER_ROWS = {"checkbox_flip_face_buttons", "list_gamepad_quit_combo", "seekbar_deadzone",
-            "seekbar_stick_outer_deadzone", "seekbar_trigger_deadzone", "checkbox_gamepad_motion_sensors", "gyro_mapping_profiles", "list_rumble_feel", "checkbox_mouse_emulation",
-            "checkbox_gamepad_touchpad_as_mouse", "list_gamepad_menu_combo", "list_guide_menu_hold", "back_button",
+            "seekbar_stick_outer_deadzone", "controller_stick_calibration", "seekbar_trigger_deadzone", "checkbox_gamepad_motion_sensors", "gyro_mapping_profiles", "list_rumble_feel", PreferenceConfiguration.EMULATED_CONTROLLER_PREF_STRING, "checkbox_mouse_emulation",
+            "gamepad_radial_wheel", "checkbox_gamepad_touchpad_as_mouse", "list_gamepad_menu_combo", "list_guide_menu_hold", "back_button",
             "list_stream_menu_button_y", "list_stream_menu_button_x", "list_stream_menu_button_lb", "list_stream_menu_button_rb"};
     /** Rows hidden while the on-screen controls are not shown. */
     static final String[] ON_SCREEN_ROWS = {PreferenceConfiguration.OSC_STICK_MODE_PREF_STRING,
@@ -285,7 +289,15 @@ final class SettingRules {
             PreferenceConfiguration.OSC_STEAM_CONTROLS_PREF_STRING, "seekbar_osc_opacity", "reset_osc"};
     /** Rows hidden while the microphone is not sent. */
     static final String[] MIC_ROWS = {"checkbox_mic_button", PreferenceConfiguration.MIC_ECHO_PREF_STRING,
-            PreferenceConfiguration.MIC_NOISE_PREF_STRING, PreferenceConfiguration.MIC_AUTO_GAIN_PREF_STRING, "seekbar_mic_gain"};
+            PreferenceConfiguration.MIC_NOISE_PREF_STRING, PreferenceConfiguration.MIC_AUTO_GAIN_PREF_STRING,
+            "seekbar_mic_gain", PreferenceConfiguration.MIC_INPUT_DEVICE_PREF_STRING,
+            PreferenceConfiguration.MIC_ALLOW_BLUETOOTH_PREF_STRING};
+    /** Rows hidden while client-side audio-to-haptics is off. */
+    static final String[] AUDIO_HAPTICS_ROWS = {
+            PreferenceConfiguration.AUDIO_HAPTICS_SCENE_PREF_STRING,
+            PreferenceConfiguration.AUDIO_HAPTICS_TARGET_PREF_STRING,
+            PreferenceConfiguration.AUDIO_HAPTICS_INTENSITY_PREF_STRING,
+            PreferenceConfiguration.AUDIO_HAPTICS_NOISE_GATE_PREF_STRING};
 
     /** "Show debug settings": the Debug section is listed with it on, or while one of its settings is changed. */
     static final String SHOW_DEBUG = "checkbox_show_debug_settings";
@@ -312,6 +324,10 @@ final class SettingRules {
     static final String TRACKPAD_SENSITIVITY_Y = "seekbar_trackpad_sensitivity_y";
     static final String TRACKPAD_SWAP_AXIS = "checkbox_trackpad_swap_axis";
     static final String NATIVE_TOUCHPAD = "checkbox_native_touchpad";
+    static final String STYLUS_BUTTON_PRIMARY = PreferenceConfiguration.STYLUS_BUTTON_PRIMARY_PREF_STRING;
+    static final String STYLUS_BUTTON_SECONDARY = PreferenceConfiguration.STYLUS_BUTTON_SECONDARY_PREF_STRING;
+    static final String STYLUS_BUTTON_TERTIARY = PreferenceConfiguration.STYLUS_BUTTON_TERTIARY_PREF_STRING;
+    static final String STYLUS_BUTTON_TAIL = PreferenceConfiguration.STYLUS_BUTTON_TAIL_PREF_STRING;
     static final String MOUSE_SPEED = "seekbar_mouse_speed";
     static final String MOUSE_NAV_BUTTONS = "checkbox_mouse_nav_buttons";
     static final String LOCAL_MOUSE_CURSOR = "checkbox_local_mouse_cursor";
@@ -335,6 +351,7 @@ final class SettingRules {
             VIBRATE_STRENGTH, MOUSE_SPEED, MOUSE_NAV_BUTTONS, LOCAL_MOUSE_CURSOR,
             TRACKPAD_SPEED, LOCAL_CURSOR_SPEED, ACCELERATION_CURVE,
             MOMENTUM_GLIDE, TRACKPAD_AREA, FINGER_TAPS, FINGER_TAP_ON_CANCEL, PINCH_TO_ZOOM, TRACKPAD_SENSITIVITY_X, TRACKPAD_SENSITIVITY_Y, TRACKPAD_SWAP_AXIS, NATIVE_TOUCHPAD,
+            STYLUS_BUTTON_PRIMARY, STYLUS_BUTTON_SECONDARY, STYLUS_BUTTON_TERTIARY, STYLUS_BUTTON_TAIL,
             BACK_AS_META, OVERLAY_POSITION, OVERLAY_OPACITY, SCREEN2_RESOLUTION, IGDB_SECRET);
 
     /**
@@ -389,6 +406,11 @@ final class SettingRules {
             case TRACKPAD_SWAP_AXIS:
             case NATIVE_TOUCHPAD:
                 return devices.touchpad();
+            case STYLUS_BUTTON_PRIMARY:
+            case STYLUS_BUTTON_SECONDARY:
+            case STYLUS_BUTTON_TERTIARY:
+            case STYLUS_BUTTON_TAIL:
+                return devices.stylus();
             case BACK_AS_META:
                 return devices.keyboard();
             case OVERLAY_POSITION:
@@ -441,6 +463,11 @@ final class SettingRules {
             case TRACKPAD_SWAP_AXIS:
             case NATIVE_TOUCHPAD:
                 return context.getString(R.string.tag_unused_no_touchpad);
+            case STYLUS_BUTTON_PRIMARY:
+            case STYLUS_BUTTON_SECONDARY:
+            case STYLUS_BUTTON_TERTIARY:
+            case STYLUS_BUTTON_TAIL:
+                return context.getString(R.string.tag_unused_no_stylus);
             case BACK_AS_META:
                 return context.getString(R.string.tag_unused_no_keyboard);
             case OVERLAY_POSITION:

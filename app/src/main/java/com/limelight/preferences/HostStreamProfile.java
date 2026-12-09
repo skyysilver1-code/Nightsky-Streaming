@@ -3,6 +3,7 @@ package com.limelight.preferences;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import com.limelight.backup.ClientBackupManager;
 import com.limelight.binding.video.UpscalingPolicy;
 import com.limelight.nvstream.StreamConfiguration;
 
@@ -21,6 +22,10 @@ public final class HostStreamProfile {
     static final int PYROWAVE_MAX_BITRATE_KBPS = StreamConfiguration.PYROWAVE_MAX_BITRATE_KBPS;
     static final String FORMAT = "v2";
     private static final String NATIVE = "native";
+    /** Tri-state values for {@link #rtxHdr} and {@link #rtxVideo}; null inherits from the layer below. */
+    public static final String RTX_ENHANCE_HOST = "host";
+    public static final String RTX_ENHANCE_ON = "on";
+    public static final String RTX_ENHANCE_OFF = "off";
 
     /** True: the size of the screen the stream starts on; false: width × height; null: all PCs. */
     public Boolean nativeResolution;
@@ -60,19 +65,28 @@ public final class HostStreamProfile {
     }
     /** A frame pacing choice as the global setting stores it, e.g. "balanced". */
     public String pacing;
-    /** RTX HDR and RTX Video enhancement turned on or off for this PC's streams; null follows its app setting. */
-    public Boolean rtxHdr, rtxVideo;
+    /**
+     * RTX HDR and RTX Video enhancement override ({@link #RTX_ENHANCE_HOST}, {@link #RTX_ENHANCE_ON},
+     * or {@link #RTX_ENHANCE_OFF}); null inherits from the layer below.
+     */
+    public String rtxHdr, rtxVideo;
     /** The "HDR format" row; null follows the layers below. */
     public HdrFormatChoice hdrFormat;
     /** Play audio on the PC too; null follows the layers below. */
     public Boolean playHostAudio;
+    /**
+     * Emulated controller override (e.g. "auto", "steam", "vhf_ds4"); null inherits from the
+     * layer below, while "auto" explicitly restores automatic / PC's setting over an outer layer.
+     */
+    public String emulatedController;
 
     /** The values a set can hold; each one falls through on its own. */
     public enum Field {
         RESOLUTION, REFRESH, BITRATE, CODEC, UPSCALING, SHARPNESS, HDR, VRR, YUV444, FULL_RANGE, PACING,
         VIRTUAL_DISPLAY, RENDER_SCALE, DISPLAY_SCALE, RTX_HDR, RTX_VIDEO, HDR_FORMAT, PLAY_HOST_AUDIO,
         // Nightsky: CAS's and Luma's own strengths.
-        CAS_STRENGTH, LUMA_STRENGTH
+        CAS_STRENGTH, LUMA_STRENGTH,
+        EMULATED_CONTROLLER
     }
 
     static final String[] PACING_VALUES = {"latency", "balanced", "cap-fps", "smoothness"};
@@ -144,7 +158,7 @@ public final class HostStreamProfile {
                 displayScale == null && codec == null && virtualDisplay == null && hdr == null && fullRange == null &&
                 yuv444 == null && vrr == null && upscalingMode == null && upscalingSharpness == null && pacing == null &&
                 rtxHdr == null && rtxVideo == null && hdrFormat == null &&
-                playHostAudio == null && casStrength == null && lumaStrength == null;
+                playHostAudio == null && casStrength == null && lumaStrength == null && emulatedController == null;
     }
 
     public boolean has(Field field) {
@@ -168,6 +182,7 @@ public final class HostStreamProfile {
             case RTX_VIDEO: return rtxVideo != null;
             case HDR_FORMAT: return hdrFormat != null;
             case PLAY_HOST_AUDIO: return playHostAudio != null;
+            case EMULATED_CONTROLLER: return emulatedController != null;
             default: return renderScale != null;
         }
     }
@@ -198,6 +213,7 @@ public final class HostStreamProfile {
             case RTX_VIDEO: rtxVideo = from.rtxVideo; break;
             case HDR_FORMAT: hdrFormat = from.hdrFormat; break;
             case PLAY_HOST_AUDIO: playHostAudio = from.playHostAudio; break;
+            case EMULATED_CONTROLLER: emulatedController = from.emulatedController; break;
             default: renderScale = from.renderScale; break;
         }
     }
@@ -221,6 +237,31 @@ public final class HostStreamProfile {
             if (known.equals(value)) return value;
         }
         throw new IllegalArgumentException("Invalid frame pacing");
+    }
+
+    static String parseEnhancement(String value) {
+        if (RTX_ENHANCE_ON.equals(value) || "true".equals(value) || "1".equals(value)) {
+            return RTX_ENHANCE_ON;
+        }
+        if (RTX_ENHANCE_OFF.equals(value) || "false".equals(value) || "0".equals(value)) {
+            return RTX_ENHANCE_OFF;
+        }
+        if (RTX_ENHANCE_HOST.equals(value)) {
+            return RTX_ENHANCE_HOST;
+        }
+        throw new IllegalArgumentException("Invalid enhancement value");
+    }
+
+    static Boolean enhancementToBoolean(String value) {
+        if (RTX_ENHANCE_ON.equals(value)) return Boolean.TRUE;
+        if (RTX_ENHANCE_OFF.equals(value)) return Boolean.FALSE;
+        return null;
+    }
+
+    static String enhancementFromBoolean(Boolean value) {
+        if (Boolean.TRUE.equals(value)) return RTX_ENHANCE_ON;
+        if (Boolean.FALSE.equals(value)) return RTX_ENHANCE_OFF;
+        return RTX_ENHANCE_HOST;
     }
 
     public boolean setsResolution() {
@@ -261,9 +302,10 @@ public final class HostStreamProfile {
         Integer strength = sharpeningStrength(config.upscalingMode);
         if (strength != null) config.upscalingSharpness = strength;
         if (pacing != null) config.framePacing = PreferenceConfiguration.framePacingValue(pacing);
-        if (rtxHdr != null) config.rtxHdr = rtxHdr;
-        if (rtxVideo != null) config.rtxVideo = rtxVideo;
+        if (rtxHdr != null) config.rtxHdr = enhancementToBoolean(rtxHdr);
+        if (rtxVideo != null) config.rtxVideo = enhancementToBoolean(rtxVideo);
         if (playHostAudio != null) config.playHostAudio = playHostAudio;
+        if (emulatedController != null) config.emulatedController = EmulatedControllerPolicy.normalize(emulatedController);
     }
 
     /**
@@ -292,7 +334,13 @@ public final class HostStreamProfile {
         if (vrr != null && vrr == global.vrr) vrr = null;
         if (upscalingMode == global.upscalingMode) upscalingMode = null;
         if (upscalingSharpness != null && upscalingSharpness == global.upscalingSharpness) upscalingSharpness = null;
+        if (rtxHdr != null && rtxHdr.equals(enhancementFromBoolean(global.rtxHdr))) rtxHdr = null;
+        if (rtxVideo != null && rtxVideo.equals(enhancementFromBoolean(global.rtxVideo))) rtxVideo = null;
         if (playHostAudio != null && playHostAudio == global.playHostAudio) playHostAudio = null;
+        if (emulatedController != null && EmulatedControllerPolicy.normalize(emulatedController)
+                .equals(EmulatedControllerPolicy.normalize(global.emulatedController))) {
+            emulatedController = null;
+        }
         return this;
     }
 
@@ -320,6 +368,7 @@ public final class HostStreamProfile {
         if (rtxHdr != null) out.append(";rtx_hdr=").append(rtxHdr);
         if (rtxVideo != null) out.append(";rtx_video=").append(rtxVideo);
         if (playHostAudio != null) out.append(";host_audio=").append(playHostAudio);
+        if (emulatedController != null) out.append(";gamepad=").append(EmulatedControllerPolicy.normalize(emulatedController));
         return out.toString();
     }
 
@@ -439,13 +488,16 @@ public final class HostStreamProfile {
                 parseBoolean(field);
                 break;
             case "rtx_hdr":
-                profile.rtxHdr = parseBoolean(field);
+                profile.rtxHdr = parseEnhancement(field);
                 break;
             case "rtx_video":
-                profile.rtxVideo = parseBoolean(field);
+                profile.rtxVideo = parseEnhancement(field);
                 break;
             case "host_audio":
                 profile.playHostAudio = parseBoolean(field);
+                break;
+            case "gamepad":
+                profile.emulatedController = EmulatedControllerPolicy.requireStored(field);
                 break;
             default:
                 // A value a newer build added; this build leaves it to the global settings.
@@ -533,11 +585,13 @@ public final class HostStreamProfile {
         }
         context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
                 .edit().putString(hostUuid, serialize()).apply();
+        ClientBackupManager.scheduleAutoSyncIfEnabled(context);
     }
 
     public static void reset(Context context, String hostUuid) {
         context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
                 .edit().remove(hostUuid).apply();
+        ClientBackupManager.scheduleAutoSyncIfEnabled(context);
     }
 
     /**

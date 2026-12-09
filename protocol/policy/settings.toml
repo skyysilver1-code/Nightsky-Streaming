@@ -326,20 +326,6 @@ reason = "Decoder priority and operating-rate hints are always on"
 
 [[retired]]
 platform = "android"
-key = "list_hevc_low_latency_mode"
-replacement = ""
-in_android_retired_set = true
-reason = "HEVC low-latency Amlogic handling is automatic"
-
-[[retired]]
-platform = "android"
-key = "checkbox_disable_hevc_low_latency"
-replacement = ""
-in_android_retired_set = true
-reason = "HEVC low-latency Amlogic handling is automatic"
-
-[[retired]]
-platform = "android"
 key = "checkbox_submit_hint"
 replacement = ""
 in_android_retired_set = true
@@ -713,6 +699,78 @@ type = "String"
 value = "checkbox_mic_button"
 
 [[android_const]]
+name = "MIC_INPUT_DEVICE_PREF_STRING"
+vis = "public"
+type = "String"
+value = "list_mic_input_device"
+
+[[android_const]]
+name = "MIC_ALLOW_BLUETOOTH_PREF_STRING"
+vis = "public"
+type = "String"
+value = "checkbox_mic_allow_bluetooth"
+
+[[android_const]]
+name = "AUDIO_HAPTICS_PREF_STRING"
+vis = "public"
+type = "String"
+value = "checkbox_audio_haptics"
+
+[[android_const]]
+name = "AUDIO_HAPTICS_SCENE_PREF_STRING"
+vis = "public"
+type = "String"
+value = "list_audio_haptics_scene"
+
+[[android_const]]
+name = "AUDIO_HAPTICS_TARGET_PREF_STRING"
+vis = "public"
+type = "String"
+value = "list_audio_haptics_target"
+
+[[android_const]]
+name = "STEAM_HAPTICS_TARGET_PREF_STRING"
+vis = "public"
+type = "String"
+value = "list_steam_haptics_target"
+
+[[android_const]]
+name = "DEFAULT_STEAM_HAPTICS_TARGET"
+vis = "public"
+type = "String"
+value = "controller"
+
+[[android_const]]
+name = "EMULATED_CONTROLLER_PREF_STRING"
+vis = "public"
+type = "String"
+value = "list_emulated_controller"
+
+[[android_const]]
+name = "DEFAULT_EMULATED_CONTROLLER"
+vis = "public"
+type = "String"
+value = "auto"
+
+[[android_const]]
+name = "AUDIO_HAPTICS_INTENSITY_PREF_STRING"
+vis = "public"
+type = "String"
+value = "seekbar_audio_haptics_intensity"
+
+[[android_const]]
+name = "AUDIO_HAPTICS_NOISE_GATE_PREF_STRING"
+vis = "public"
+type = "String"
+value = "seekbar_audio_haptics_noise_gate"
+
+[[android_const]]
+name = "WAVEFORM_RUMBLE_FALLBACK_PREF_STRING"
+vis = "public"
+type = "String"
+value = "checkbox_waveform_rumble_fallback"
+
+[[android_const]]
 name = "FLOATING_MENU_BUTTON_PREF_STRING"
 vis = "public"
 type = "String"
@@ -851,6 +909,36 @@ type = "String"
 value = "714"
 
 [[android_const]]
+name = "AUDIO_OUTPUT_DEVICE_PREF_STRING"
+vis = "package"
+type = "String"
+value = "audio_output_device"
+
+[[android_const]]
+name = "STYLUS_BUTTON_PRIMARY_PREF_STRING"
+vis = "package"
+type = "String"
+value = "stylus_button_primary"
+
+[[android_const]]
+name = "STYLUS_BUTTON_SECONDARY_PREF_STRING"
+vis = "package"
+type = "String"
+value = "stylus_button_secondary"
+
+[[android_const]]
+name = "STYLUS_BUTTON_TERTIARY_PREF_STRING"
+vis = "package"
+type = "String"
+value = "stylus_button_tertiary"
+
+[[android_const]]
+name = "STYLUS_BUTTON_TAIL_PREF_STRING"
+vis = "package"
+type = "String"
+value = "stylus_button_tail"
+
+[[android_const]]
 name = "USB_DRIVER_PREF_SRING"
 vis = "package"
 type = "String"
@@ -929,6 +1017,12 @@ type = "String"
 value = "checkbox_enable_hdr"
 
 [[android_const]]
+name = "HDR_MAX_BRIGHTNESS_PREF_STRING"
+vis = "package"
+type = "String"
+value = "checkbox_hdr_max_brightness"
+
+[[android_const]]
 name = "THERMAL_PROTECTION_PREF_STRING"
 vis = "package"
 type = "String"
@@ -951,6 +1045,12 @@ name = "AUTO_RECONNECT_PREF_STRING"
 vis = "package"
 type = "String"
 value = "checkbox_auto_reconnect"
+
+[[android_const]]
+name = "AUTO_QUICK_SUSPEND_PREF_STRING"
+vis = "public"
+type = "String"
+value = "checkbox_auto_quick_suspend"
 
 [[android_const]]
 name = "NETWORK_GRACE_PREF_STRING"
@@ -977,6 +1077,12 @@ type = "String"
 value = "checkbox_quick_resume"
 
 [[android_const]]
+name = "UI_SOUNDS_PREF_STRING"
+vis = "public"
+type = "String"
+value = "checkbox_ui_sounds"
+
+[[android_const]]
 name = "ENABLE_PERF_OVERLAY_STRING"
 vis = "package"
 type = "String"
@@ -993,6 +1099,12 @@ name = "MOUSE_EMULATION_STRING"
 vis = "package"
 type = "String"
 value = "checkbox_mouse_emulation"
+
+[[android_const]]
+name = "GAMEPAD_RADIAL_WHEEL_PREF_STRING"
+vis = "package"
+type = "String"
+value = "gamepad_radial_wheel"
 
 [[android_const]]
 name = "MOUSE_EMULATION_FIXED_STEP_STRING"
@@ -1313,6 +1425,12 @@ type = "String"
 value = "checkbox_mute_audio"
 
 [[android_const]]
+name = "MUTE_ON_FOCUS_LOSS_PREF_STRING"
+vis = "package"
+type = "String"
+value = "checkbox_mute_on_focus_loss"
+
+[[android_const]]
 name = "DUAL_SCREEN_PREF_STRING"
 vis = "package"
 type = "String"
@@ -1365,6 +1483,18 @@ name = "REPORT_DEVICE_BATTERY_PREF_STRING"
 vis = "package"
 type = "String"
 value = "checkbox_report_device_battery"
+
+[[android_const]]
+name = "DISABLE_HEVC_LOW_LATENCY_PREF_STRING"
+vis = "public"
+type = "String"
+value = "checkbox_disable_hevc_low_latency"
+
+[[android_const]]
+name = "HEVC_LOW_LATENCY_MODE_PREF_STRING"
+vis = "public"
+type = "String"
+value = "list_hevc_low_latency_mode"
 
 [[android_const]]
 name = "HEVC_LOW_LATENCY_AUTO"
@@ -1437,6 +1567,12 @@ name = "INTERNET_PLAY_PREF_STRING"
 vis = "public"
 type = "String"
 value = "checkbox_internet_play"
+
+[[android_const]]
+name = "WAKE_ON_LAN_PREF_STRING"
+vis = "public"
+type = "String"
+value = "checkbox_wake_on_lan"
 
 [[android_const]]
 name = "VIRTUAL_DISPLAY_PREF_STRING"
@@ -1641,6 +1777,12 @@ name = "DEFAULT_AUTO_RECONNECT"
 vis = "package"
 type = "boolean"
 value = true
+
+[[android_const]]
+name = "DEFAULT_AUTO_QUICK_SUSPEND"
+vis = "package"
+type = "boolean"
+value = false
 
 [[android_const]]
 name = "DEFAULT_ENABLE_PERF_OVERLAY"
@@ -2060,6 +2202,23 @@ desktop_key = "hdr_format"
 advice = "Automatic by default. No Dolby Vision never asks for Dolby Vision (any profile) and keeps HDR10, HDR10+ and HLG as Automatic picks them; HDR10 only asks for plain HDR10 and tells a PC that offers `HdrDynamicControl` to leave out HDR10+ and HDR Vivid (`rlHdrDynamic=0`), while other PCs may still send HDR10+. No Dolby Vision is listed only where the app asks for Dolby Vision, or while it is selected."
 
 [[android_setting]]
+key = "hdr_calibration"
+category = "category_basic_settings"
+tier = "more"
+kind = "action"
+scope = "global"
+advice = "Opens an interactive 3-step HDR display calibration tool (minimum luminance / black floor, 10% window peak brightness, and full-frame sustained luminance). Saves the measured luminance volume per display and sends it to hosts that advertise `HdrCalibrationVersion` (Rubylight 7.4+) to configure virtual display HDR metadata and tone mapping."
+
+[[android_setting]]
+key = "checkbox_hdr_max_brightness"
+category = "category_basic_settings"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+advice = "Off by default. Temporarily sets the stream window to maximum screen brightness while an HDR stream is active in the foreground so panels that scale HDR headroom with the system brightness slider reach their full peak luminance, then restores your normal brightness on SDR, pause, picture-in-picture, or exit."
+
+[[android_setting]]
 key = "more_video"
 category = "category_more_video"
 tier = "main"
@@ -2433,6 +2592,14 @@ desktop_key = "stick_outer_deadzone"
 advice = "Reaches full stick deflection before the physical edge. Raise it if a stick falls short of full speed at the rim; it reduces room for fine outer aim, so leave it at 0 otherwise."
 
 [[android_setting]]
+key = "controller_stick_calibration"
+category = "category_gamepad_settings"
+tier = "more"
+kind = "action"
+scope = "global"
+advice = "Samples analog stick rest center and full-circle outer range per connected controller to eliminate drift and restore full deflection before deadzone math runs. Saved per controller; reset anytime if you replace or recalibrate a pad."
+
+[[android_setting]]
 key = "seekbar_trigger_deadzone"
 category = "category_controller_main"
 tier = "main"
@@ -2510,6 +2677,15 @@ desktop_key = "controller_mouse"
 advice = "Leave on to toggle controller mouse mode by holding Start."
 
 [[android_setting]]
+key = "gamepad_radial_wheel"
+category = "category_gamepad_settings"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+advice = "Hold Start for about 0.4 s during a stream to open an 8-sector quick wheel for Control Center, mouse mode, keyboard, HUD cycle, Windows shortcuts, mic/clip, and cancelable disconnect. Short-tapping Start still passes to the game, and leaving this off adds zero Start delay."
+
+[[android_setting]]
 key = "analog_scrolling"
 category = "category_gamepad_settings"
 tier = "more"
@@ -2560,6 +2736,25 @@ kind = "bool"
 xml_default = "false"
 scope = "global"
 advice = "Off by default. Enable on handhelds, USB-C telescopic grips or on-screen controls to report this Android device's battery level and charging status as the controller's battery so Steam Big Picture and games can display it. Controllers that already report their own battery are unaffected."
+
+[[android_setting]]
+key = "list_steam_haptics_target"
+category = "category_gamepad_settings"
+tier = "more"
+kind = "list"
+xml_default = "controller"
+scope = "global"
+advice = "Selects where Steam Controller haptics play: the controller itself, this Android device's motor, or both simultaneously."
+
+[[android_setting]]
+key = "list_emulated_controller"
+category = "category_gamepad_settings"
+tier = "more"
+kind = "list"
+xml_default = "auto"
+scope = "layer"
+desktop_key = "emulated_controller"
+advice = "Overrides the virtual controller type the PC emulates for this stream (including Steam Controller and per-game overrides). Automatic follows the PC's own controller setting and per-controller mapping."
 
 [[android_setting]]
 key = "list_gamepad_menu_combo"
@@ -2844,6 +3039,46 @@ shown_only = "while a touchpad is connected (always on the desktop, which can't 
 advice = "Enable to send a physical touchpad's fingers, such as a keyboard cover's, to a PC that takes them, so the PC's own touchpad gestures (two-finger scroll, three- and four-finger swipes) work there. Needs a PC that takes touchpad fingers; otherwise the touchpad moves the mouse as before and the stream says so once. Off by default."
 
 [[android_setting]]
+key = "stylus_button_primary"
+category = "category_input_settings"
+tier = "more"
+kind = "list"
+xml_default = "default"
+scope = "global"
+shown_only = "while a stylus is connected"
+advice = "Choose what the stylus primary barrel button sends. Default uses the pen button or right-click; change it to another mouse button, holdable modifier key, Undo/Redo, or Control Center."
+
+[[android_setting]]
+key = "stylus_button_secondary"
+category = "category_input_settings"
+tier = "more"
+kind = "list"
+xml_default = "default"
+scope = "global"
+shown_only = "while a stylus is connected"
+advice = "Choose what the stylus secondary barrel button sends. Default uses the secondary pen button or middle-click; change it to another mouse button, holdable modifier key, Undo/Redo, or Control Center."
+
+[[android_setting]]
+key = "stylus_button_tertiary"
+category = "category_input_settings"
+tier = "more"
+kind = "list"
+xml_default = "default"
+scope = "global"
+shown_only = "while a stylus is connected"
+advice = "Choose what the stylus tertiary button (Android 14+) sends. Default sends Mouse Back; change it to another mouse button, holdable modifier key, Undo/Redo, or Control Center."
+
+[[android_setting]]
+key = "stylus_button_tail"
+category = "category_input_settings"
+tier = "more"
+kind = "list"
+xml_default = "default"
+scope = "global"
+shown_only = "while a stylus is connected"
+advice = "Choose what the stylus tail button (Android 14+) sends. Default acts as Eraser/right-click; change it to another mouse button, holdable modifier key, Undo/Redo, or Control Center."
+
+[[android_setting]]
 key = "stream_hotkeys"
 category = "category_keyboard_shortcuts"
 tier = "more"
@@ -3064,6 +3299,15 @@ shown_while = { parent = "checkbox_usb_dualsense", on = true }
 advice = "Enable alongside the USB DualSense driver for native waveform feedback. Hosts that support it (Rubylight) also forward controller speaker, headset and microphone audio. Microphone streaming needs its separate setting and Android permission; the controller mute button follows the stream mute. Reconnect after changing this option. USB only."
 
 [[android_setting]]
+key = "checkbox_waveform_rumble_fallback"
+category = "category_usb_controllers"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+advice = "Off by default. Converts incoming authored DualSense waveform haptics into smooth low- and high-frequency standard gamepad rumble on controllers that do not have a hardware waveform haptics sink (DualSense USB or Razer Kishi Sensa HD)."
+
+[[android_setting]]
 key = "checkbox_usb_switch_pro"
 category = "category_usb_controllers"
 tier = "more"
@@ -3175,6 +3419,36 @@ shown_while = { parent = "checkbox_enable_mic", on = true }
 advice = "Raise if the PC hears you too quietly, lower if it hears you too loudly. Applied before sending; loud peaks are rounded off rather than clipped. 100 % leaves the sound as it is."
 
 [[android_setting]]
+key = "list_mic_input_device"
+category = "category_audio_settings"
+tier = "more"
+kind = "list"
+xml_default = "auto"
+scope = "global"
+shown_while = { parent = "checkbox_enable_mic", on = true }
+advice = "Choose which Android microphone input to send (Automatic, Built-in, Wired headset, USB microphone, or Bluetooth headset). Automatic preserves stereo game audio on classic Bluetooth A2DP headphones by recording from the built-in microphone; can also be switched mid-stream in the Control Center."
+
+[[android_setting]]
+key = "checkbox_mic_allow_bluetooth"
+category = "category_audio_settings"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+shown_while = { parent = "checkbox_enable_mic", on = true }
+advice = "Off by default so classic Bluetooth headphones keep high-quality stereo A2DP audio. Enable to opt in to capturing from a classic Bluetooth headset microphone (HFP/SCO), which drops classic Bluetooth audio to mono hands-free quality while unmuted. LE Audio headsets stay stereo regardless."
+
+[[android_setting]]
+key = "audio_output_device"
+category = "category_audio_settings"
+tier = "more"
+kind = "list"
+xml_default = "auto"
+scope = "global"
+desktop_key = "audio_output_device"
+advice = "Choose which output plays stream audio on this device. Automatic follows Android while avoiding USB game-controller audio interfaces (such as DualSense or DS5Dongle) when TV/HDMI or speakers are available; pick TV / HDMI, Device speaker, Bluetooth, or USB audio to force one output."
+
+[[android_setting]]
 key = "checkbox_mute_audio"
 category = "category_audio_settings"
 tier = "more"
@@ -3183,6 +3457,16 @@ xml_default = "false"
 scope = "global"
 desktop_key = "mute_audio"
 advice = "Enable to stream without sound on this device, for example while the PC plays it (see Keep PC audio playing) or the device sits in a quiet place. Audio passthrough is not asked for. Applies to the next stream."
+
+[[android_setting]]
+key = "checkbox_mute_on_focus_loss"
+category = "category_audio_settings"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+desktop_key = "mute_on_focus_loss"
+advice = "Enable to silence the stream while another app is in front: in split screen, in a freeform window or in picture-in-picture. The stream keeps running and the sound returns as soon as it is back in front; what plays meanwhile is not heard later. Applies to the next stream."
 
 [[android_setting]]
 key = "checkbox_enable_audiofx"
@@ -3202,6 +3486,55 @@ xml_default = "false"
 scope = "global"
 desktop_key = "audio_passthrough"
 advice = "Enable for a receiver, soundbar or TV that decodes Dolby Digital or Dolby Digital Plus, or takes multichannel PCM as is. Asks the PC for a format the audio output reports it plays, and keeps Opus otherwise. Dolby comes in 32 ms frames, so sound arrives later than Opus. Android 10 and later; hidden elsewhere."
+
+[[android_setting]]
+key = "checkbox_audio_haptics"
+category = "category_audio_settings"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+advice = "Off by default (zero CPU or battery overhead when off). Converts decoded stream audio into real-time vibration on this Android device, connected rumble-capable controllers, or both. Works with any streaming host; real authored game rumble always takes priority. Toggleable live in the Control Center."
+
+[[android_setting]]
+key = "list_audio_haptics_scene"
+category = "category_audio_settings"
+tier = "more"
+kind = "list"
+xml_default = "auto"
+scope = "global"
+shown_while = { parent = "checkbox_audio_haptics", on = true }
+advice = "Selects the DSP profile for audio-to-haptics: Game emphasizes sustained low-frequency bass and impacts, Music highlights rhythmic beat transients, and Auto-detect adapts smoothly between both."
+
+[[android_setting]]
+key = "list_audio_haptics_target"
+category = "category_audio_settings"
+tier = "more"
+kind = "list"
+xml_default = "device"
+scope = "global"
+shown_while = { parent = "checkbox_audio_haptics", on = true }
+advice = "Selects where audio-to-haptics plays: this Android device's motor, connected rumble-capable controllers (yielding automatically to authored game rumble), or both simultaneously."
+
+[[android_setting]]
+key = "seekbar_audio_haptics_intensity"
+category = "category_audio_settings"
+tier = "more"
+kind = "int"
+xml_default = "100"
+scope = "global"
+shown_while = { parent = "checkbox_audio_haptics", on = true }
+advice = "Scales audio-to-haptics vibration strength from 10 % to 200 %."
+
+[[android_setting]]
+key = "seekbar_audio_haptics_noise_gate"
+category = "category_audio_settings"
+tier = "more"
+kind = "int"
+xml_default = "15"
+scope = "global"
+shown_while = { parent = "checkbox_audio_haptics", on = true }
+advice = "Suppresses quiet ambient audio below the threshold so dialogue and soft backgrounds do not buzz."
 
 [[android_setting]]
 key = "checkbox_enable_perf_overlay"
@@ -3243,6 +3576,15 @@ xml_default = "true"
 scope = "global"
 desktop_key = "auto_reconnect"
 advice = "On by default. Resume the same running game after transport failures or returning from screen lock, up to five attempts within one minute. Back or leaving during a retry cancels it. Graceful termination, pairing, permissions and decoder failures stay manual; recovery never launches or replaces a game. Installs that stored the old default (off) were switched on once; turning it off again is kept."
+
+[[android_setting]]
+key = "checkbox_auto_quick_suspend"
+category = "category_streaming_connection"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+advice = "Off by default. Automatically suspends the game on the PC when you press Power to sleep this device (never when pressing Home, switching apps, or in picture-in-picture), and reconnects and resumes once unlocked even if Auto-reconnect is off. Requires Quick Suspend on the PC; set its paused display timeout to \"Until the app closes\" for overnight sleep."
 
 [[android_setting]]
 key = "network_tests"
@@ -3299,6 +3641,16 @@ xml_default = "true"
 scope = "global"
 desktop_key = "internet_play"
 advice = "On by default. Away from home, Nightjar reaches a PC that offers Play over the internet (Rubylight with the option on) without port forwarding: it tries the local network, then the PC's IPv6 address, then a forwarded port, and only then a direct internet path that both sides punch through their routers, found through a public peer-to-peer directory that holds only encrypted notes (see Privacy). Connect once on the PC's network so it can give this device its key. At home nothing changes: the local network answers first. The host list shows the path in use. Turn it off to never look up or punch a path."
+
+[[android_setting]]
+key = "checkbox_wake_on_lan"
+category = "category_streaming_connection"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+desktop_key = "wake_on_lan"
+advice = "On by default. Turn it off to prevent Nightjar from sending any Wake-on-LAN magic packets (manual wake actions, shortcuts, widgets, or launching an offline PC)."
 
 [[android_setting]]
 key = "checkbox_disable_warnings"
@@ -3362,6 +3714,14 @@ desktop_key = "compact_overlay_device_info"
 advice = "Off by default, under Streaming's More rows. Adds this device's battery percentage and local clock time to the compact performance overlay."
 
 [[android_setting]]
+key = "performance_overlay_customize"
+category = "category_streaming"
+tier = "more"
+kind = "action"
+scope = "global"
+advice = "Choose Mini, Standard, Detailed or Classic HUD style, toggle individual metrics (FPS, decode time, capture latency, bitrate, RTT/loss, host CPU/GPU), enable HDR contrast boost, or reset a custom dragged overlay position. Also available live from the Control Center's Overlay and diagnostics page."
+
+[[android_setting]]
 key = "theme"
 category = "category_app_main"
 tier = "main"
@@ -3410,12 +3770,30 @@ desktop_key = "quick_resume"
 advice = "Enable to go straight back into the running game when you tap its PC, skipping the library. Use the PC's menu for the library while a game runs. Off keeps the tap opening the library."
 
 [[android_setting]]
+key = "checkbox_ui_sounds"
+category = "category_ui_settings"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+desktop_key = "ui_sounds"
+advice = "Play subtle interface sounds when moving focus, opening menus, or launching games. Automatically silenced while a stream is running."
+
+[[android_setting]]
 key = "pin_lock"
 category = "category_ui_settings"
 tier = "more"
 kind = "action"
 scope = "global"
 advice = "Off until a PIN is set. Asks for a PIN to open Nightjar or to start a stream. A forgotten PIN can only be reset by clearing Nightjar's app data in Android's settings, which also removes paired PCs."
+
+[[android_setting]]
+key = "backup_and_sync"
+category = "category_ui_settings"
+tier = "more"
+kind = "action"
+scope = "global"
+advice = "Exports or restores a password-encrypted AES-256-GCM backup of Nightjar preferences, per-PC/per-game profiles, and custom touch layouts with a pre-apply diff preview. Optionally syncs backups to a user-selected Android Storage Access Framework folder with zero storage permissions; private TLS pairing keys are excluded unless explicitly opted in."
 
 [[android_setting]]
 key = "help"
@@ -3551,6 +3929,15 @@ scope = "global"
 advice = "Import and select a compatible Adreno or Mali (MediaTek) Vulkan driver for PyroWave and Vulkan video rendering. Shown on arm64 Adreno and Mali devices only. The system driver remains the default; changes apply to the next stream."
 
 [[android_setting]]
+key = "list_hevc_low_latency_mode"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "list"
+xml_default = "auto"
+scope = "global"
+advice = "Auto by default: every HEVC decoder gets the Android and vendor low-latency flags except non-Fire-TV Codec2 Amlogic decoders (`c2.amlogic`), where Auto omits those flags and disables HEVC reference-frame invalidation (notifying once on stream start) to avoid ~1 FPS display stalls; Fire TV and older `omx.amlogic` decoders keep the flags. On forces the flags on `c2.amlogic` decoders too (and restores HEVC RFI outside Fire TV), with a warning in the log. Off omits them on any device and disables HEVC reference-frame invalidation; choose Off if HEVC video shows artifacts, stutters, or freezes. H.264, AV1 and decoder performance hints keep their own settings. Off is stored in the older switch's key `checkbox_disable_hevc_low_latency` as true, so older saved values keep their meaning; this key only tells Auto from On. Applies to the next stream and decoder benchmark; changing it invalidates previous benchmark results."
+
+[[android_setting]]
 key = "checkbox_vulkan_render"
 category = "category_advanced_compatibility"
 tier = "more"
@@ -3656,15 +4043,6 @@ kind = "bool"
 xml_default = "true"
 scope = "global"
 advice = "Nightsky: on by default. Adds the chipset maker's own low-latency keys (Qualcomm, MediaTek, Exynos and others) to the decoder, which lowers decode latency on decoders that support them; the Vulkan renderer never gets them. Turn it off if video stops or freezes on this device. Applies to the next stream. Android only."
-
-[[android_setting]]
-key = "nightsky_hevc_low_latency"
-category = "category_advanced_compatibility"
-tier = "more"
-kind = "list"
-xml_default = "auto"
-scope = "global"
-advice = "Nightsky: Auto by default, which sends the HEVC low-latency flags except to decoders that mishandle them. On always sends them and Off never does; they lower HEVC decode latency, but a decoder that mishandles them can stall or corrupt. Change it only if HEVC stutters or corrupts. Applies to the next stream. Android only."
 
 [[android_setting]]
 key = "nightsky_performance_hints"
@@ -3899,6 +4277,7 @@ rust_type = "String"
 default_expr = "String::new()"
 scope = "layer"
 override_allowed = true
+android_key = "audio_output_device"
 
 [[desktop_setting]]
 key = "play_audio_on_host"
@@ -3915,6 +4294,14 @@ default_expr = "false"
 scope = "layer"
 override_allowed = true
 android_key = "checkbox_mute_audio"
+
+[[desktop_setting]]
+key = "mute_on_focus_loss"
+rust_type = "bool"
+default_expr = "false"
+scope = "global"
+override_allowed = false
+android_key = "checkbox_mute_on_focus_loss"
 
 [[desktop_setting]]
 key = "audio_passthrough"
@@ -3934,7 +4321,7 @@ override_allowed = true
 [[desktop_setting]]
 key = "windowed_launcher"
 rust_type = "bool"
-default_expr = "false"
+default_expr = "cfg!(target_os = \"macos\")"
 scope = "global"
 override_allowed = false
 
@@ -4065,6 +4452,13 @@ override_allowed = true
 android_key = "checkbox_right_alt_as_meta"
 
 [[desktop_setting]]
+key = "swap_macos_modifiers"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
 key = "capture_system_keys"
 rust_type = "bool"
 default_expr = "true"
@@ -4086,6 +4480,14 @@ default_expr = "true"
 scope = "layer"
 override_allowed = true
 android_key = "controllers"
+
+[[desktop_setting]]
+key = "emulated_controller"
+rust_type = "String"
+default_expr = "String::from(\"auto\")"
+scope = "layer"
+override_allowed = true
+android_key = "list_emulated_controller"
 
 [[desktop_setting]]
 key = "multi_controller"
@@ -4286,6 +4688,13 @@ scope = "global"
 override_allowed = false
 
 [[desktop_setting]]
+key = "steamos_dock_vrr_recovery"
+rust_type = "bool"
+default_expr = "false"
+scope = "global"
+override_allowed = false
+
+[[desktop_setting]]
 key = "microphone"
 rust_type = "bool"
 default_expr = "false"
@@ -4392,6 +4801,14 @@ default_expr = "true"
 scope = "global"
 override_allowed = false
 android_key = "checkbox_internet_play"
+
+[[desktop_setting]]
+key = "wake_on_lan"
+rust_type = "bool"
+default_expr = "true"
+scope = "global"
+override_allowed = false
+android_key = "checkbox_wake_on_lan"
 
 [[desktop_setting]]
 key = "usb_forwarding"
@@ -4704,6 +5121,14 @@ override_allowed = false
 android_key = "list_reduce_motion"
 
 [[desktop_setting]]
+key = "ui_sounds"
+rust_type = "bool"
+default_expr = "true"
+scope = "global"
+override_allowed = false
+android_key = "checkbox_ui_sounds"
+
+[[desktop_setting]]
 key = "language"
 rust_type = "Language"
 default_expr = "Language::System"
@@ -4725,3 +5150,226 @@ rust_type = "bool"
 default_expr = "false"
 scope = "global"
 override_allowed = false
+
+[[desktop_setting]]
+key = "minimize_to_tray"
+rust_type = "bool"
+default_expr = "false"
+scope = "global"
+override_allowed = false
+
+[[desktop_setting]]
+key = "pointer_region_lock"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
+key = "disable_ui_gamepad"
+rust_type = "bool"
+default_expr = "false"
+scope = "global"
+override_allowed = false
+
+[[desktop_setting]]
+key = "floating_stream_button"
+rust_type = "bool"
+default_expr = "cfg!(target_os = \"ios\")"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
+key = "touch_mode"
+rust_type = "nightjar_policy::touch_modes::TouchMode"
+default_expr = "nightjar_policy::touch_modes::TouchMode::Trackpad"
+scope = "layer"
+override_allowed = true
+android_key = "touch_mode"
+
+[[desktop_setting]]
+key = "three_finger_tap"
+rust_type = "nightjar_policy::touch_modes::FingerTapAction"
+default_expr = "nightjar_policy::touch_modes::FingerTapAction::ControlCenter"
+scope = "layer"
+override_allowed = true
+android_key = "list_three_finger_tap"
+
+[[desktop_setting]]
+key = "four_finger_tap"
+rust_type = "nightjar_policy::touch_modes::FingerTapAction"
+default_expr = "nightjar_policy::touch_modes::FingerTapAction::Keyboard"
+scope = "layer"
+override_allowed = true
+android_key = "list_four_finger_tap"
+
+[[desktop_setting]]
+key = "pinch_to_zoom"
+rust_type = "bool"
+default_expr = "true"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_pinch_to_zoom"
+
+[[desktop_setting]]
+key = "show_onscreen_controls"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_show_onscreen_controls"
+
+[[desktop_setting]]
+key = "osc_auto_hide"
+rust_type = "bool"
+default_expr = "true"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_osc_auto_hide"
+
+[[desktop_setting]]
+key = "osc_only_l3_r3"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_only_show_L3R3"
+
+[[desktop_setting]]
+key = "osc_opacity"
+rust_type = "u32"
+default_expr = "65"
+scope = "layer"
+override_allowed = true
+android_key = "seekbar_osc_opacity"
+
+[[desktop_setting]]
+key = "osc_scale"
+rust_type = "u32"
+default_expr = "100"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
+key = "osc_stick_mode"
+rust_type = "nightjar_policy::onscreen_pad::OscStickMode"
+default_expr = "nightjar_policy::onscreen_pad::OscStickMode::Floating"
+scope = "layer"
+override_allowed = true
+android_key = "list_osc_stick_mode"
+
+[[desktop_setting]]
+key = "osc_haptics"
+rust_type = "bool"
+default_expr = "true"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_vibrate_osc"
+
+[[desktop_setting]]
+key = "stream_orientation"
+rust_type = "nightjar_policy::touch_modes::StreamOrientation"
+default_expr = "nightjar_policy::touch_modes::StreamOrientation::Auto"
+scope = "layer"
+override_allowed = true
+android_key = "stream_orientation"
+
+[[desktop_setting]]
+key = "safe_area_fit"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
+key = "picture_position_x"
+rust_type = "i32"
+default_expr = "0"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
+key = "picture_position_y"
+rust_type = "i32"
+default_expr = "0"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
+key = "flip_screen"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
+key = "device_haptics_fallback"
+rust_type = "bool"
+default_expr = "true"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_vibrate_fallback"
+
+[[desktop_setting]]
+key = "audio_haptics"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_audio_haptics"
+
+[[desktop_setting]]
+key = "audio_haptics_scene"
+rust_type = "nightjar_policy::audio_haptics::SceneMode"
+default_expr = "nightjar_policy::audio_haptics::SceneMode::Auto"
+scope = "layer"
+override_allowed = true
+android_key = "list_audio_haptics_scene"
+
+[[desktop_setting]]
+key = "audio_haptics_target"
+rust_type = "nightjar_policy::audio_haptics::OutputTarget"
+default_expr = "nightjar_policy::audio_haptics::OutputTarget::Device"
+scope = "layer"
+override_allowed = true
+android_key = "list_audio_haptics_target"
+
+[[desktop_setting]]
+key = "audio_haptics_intensity"
+rust_type = "u32"
+default_expr = "100"
+scope = "layer"
+override_allowed = true
+android_key = "seekbar_audio_haptics_intensity"
+
+[[desktop_setting]]
+key = "mobile_bitrate_kbps"
+rust_type = "u32"
+default_expr = "0"
+scope = "layer"
+override_allowed = true
+android_key = "list_mobile_bitrate_kbps"
+
+[[desktop_setting]]
+key = "hdr_max_brightness"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_hdr_max_brightness"
+
+[[desktop_setting]]
+key = "gamepad_motion_fallback"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_gamepad_motion_fallback"
+
+[[desktop_setting]]
+key = "mic_allow_bluetooth"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_mic_allow_bluetooth"

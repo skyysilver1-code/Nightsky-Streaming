@@ -63,14 +63,39 @@ fn native_scale_defaults_normalizes_and_scales_preserving_aspect() {
 }
 
 #[test]
-fn windowed_launcher_defaults_off_and_round_trips() {
-    assert!(!Settings::default().windowed_launcher);
+fn native_in_a_space_stops_below_a_macbooks_notch() {
+    use crate::stream_types::{Display, below_notch, stream_mode};
+    let mbp = Display { width: 3024, height: 1964, refresh_hz: 120.0, refresh_reported: true };
+    // Own Space: a fullscreen Space stops below the notch's 64 rows (32 points at 2x).
+    let space = below_notch(mbp, 64);
+    assert_eq!((space.width, space.height), (3024, 1900), "the area below the notch");
+    assert_eq!(space.refresh_hz, 120.0, "the refresh rate stays the display's");
+    let (w, h, fps, _) = stream_mode(&Settings::default(), space);
+    assert_eq!((w, h, fps), (3024, 1900, 120), "Native streams the window's own size");
+    let (w, h, _, _) = stream_mode(&Settings { native_scale: 50, ..Settings::default() }, space);
+    assert_eq!((w, h), (1512, 950), "a Native step scales the area below the notch");
+    let fixed = Settings { width: 2560, height: 1600, ..Settings::default() };
+    assert_eq!(stream_mode(&fixed, space).0, 2560, "a chosen size stays as chosen");
+    // Borderless covers the notch, and a display without one has nothing to leave out.
+    let whole = below_notch(mbp, 0);
+    assert_eq!((whole.width, whole.height), (3024, 1964));
+    assert_eq!(below_notch(mbp, 65).height, 1898, "an odd count keeps the height even, inside the area");
+    assert_eq!(below_notch(mbp, 1964).height, 1964, "rows that would leave nothing are no notch");
+}
+
+#[test]
+fn windowed_launcher_defaults_on_macos_and_round_trips() {
+    let expected = cfg!(target_os = "macos");
+    assert_eq!(Settings::default().windowed_launcher, expected);
     let old: Settings = serde_json::from_str("{}").unwrap();
-    assert!(!old.windowed_launcher);
-    let on: Settings = serde_json::from_str(r#"{"windowed_launcher":true}"#).unwrap();
-    assert!(on.windowed_launcher);
-    let back: Settings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
-    assert!(back.windowed_launcher);
+    assert_eq!(old.windowed_launcher, expected);
+    for value in [true, false] {
+        let json = format!(r#"{{"windowed_launcher":{value}}}"#);
+        let parsed: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.windowed_launcher, value);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(back.windowed_launcher, value);
+    }
 }
 
 /// The simple layer's choices are stored beside the settings they write; a file from before them
@@ -544,4 +569,57 @@ fn play_over_the_internet_is_on_by_default_and_in_old_files() {
     assert_eq!(saved.internet_play.as_deref(), Some("{\"version\":1}"));
     let old: HostRecord = serde_json::from_str(r#"{"address":"192.0.2.1"}"#).unwrap();
     assert!(old.internet_play.is_none());
+}
+
+#[test]
+fn hdr_calibrations_store_round_trips_per_display() {
+    let dir = std::env::temp_dir().join(format!("nightjar-hdr-cal-store-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::at(dir.clone()).unwrap();
+    assert!(store.hdr_calibrations().displays.is_empty());
+
+    let mut cal = nightjar_policy::hdr_calibration::CalibrationStore::default();
+    let vol = rubylight_protocol::hdr_calibration::HdrCalibrationVolume {
+        min_millinits: 0,
+        peak_nits: 1600,
+        max_fall_nits: 450,
+    };
+    cal.set("external:LG C4", "LG C4", vol);
+    store.save_hdr_calibrations(&cal).unwrap();
+
+    let reloaded = store.hdr_calibrations();
+    assert_eq!(reloaded.get("external:LG C4"), Some(vol));
+    assert!(reloaded.get("external:Other").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn swap_macos_modifiers_defaults_off_and_overrides() {
+    assert!(!Settings::default().swap_macos_modifiers);
+    let old: Settings = serde_json::from_str(r#"{"fps": 60}"#).unwrap();
+    assert!(!old.swap_macos_modifiers, "an older file gets it off");
+    let on: Settings = serde_json::from_str(r#"{"swap_macos_modifiers": true}"#).unwrap();
+    assert!(on.swap_macos_modifiers);
+    let saved = serde_json::to_value(&on).unwrap();
+    assert_eq!(saved["swap_macos_modifiers"], serde_json::json!(true));
+    let mut ov = Overrides::default();
+    ov.capture(&on, &["swap_macos_modifiers"]);
+    assert!(ov.apply(&Settings::default()).swap_macos_modifiers);
+}
+
+#[test]
+fn emulated_controller_defaults_to_auto_and_overrides() {
+    assert_eq!(Settings::default().emulated_controller, "auto");
+    let old: Settings = serde_json::from_str(r#"{"fps": 60}"#).unwrap();
+    assert_eq!(old.emulated_controller, "auto", "older files default to auto");
+    let steam: Settings = serde_json::from_str(r#"{"emulated_controller": "vhf_steam"}"#).unwrap();
+    assert_eq!(steam.emulated_controller, "vhf_steam");
+    let saved = serde_json::to_value(&steam).unwrap();
+    assert_eq!(saved["emulated_controller"], serde_json::json!("vhf_steam"));
+    let mut ov = Overrides::default();
+    ov.capture(&steam, &["emulated_controller"]);
+    assert!(ov.has(&["emulated_controller"]));
+    assert_eq!(ov.apply(&Settings::default()).emulated_controller, "vhf_steam");
+    assert_eq!(override_fields::field_differs(&Settings::default(), &steam, "emulated_controller"), Some(true));
+    assert_eq!(override_fields::field_differs(&Settings::default(), &Settings::default(), "emulated_controller"), Some(false));
 }

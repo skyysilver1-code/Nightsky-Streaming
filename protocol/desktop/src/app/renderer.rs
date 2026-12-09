@@ -28,6 +28,96 @@ impl RendererState {
     }
 }
 
+/// Whether Linux `Screen::HdrCalibration` may rebuild the SDL renderer to a Vulkan `"gpu"` HDR
+/// swapchain. Under tty/KMS (`kms_active`), an OpenGL launcher (`!is_gpu`) uses direct DRM/KMS
+/// planes (`stream::kms_hdr_calibration`) instead of rebuilding OpenGL into Vulkan `"gpu"`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const fn linux_calibration_uses_gpu_swapchain(
+    choice: config::Renderer,
+    gpu_failed: bool,
+    kms_active: bool,
+    is_gpu: bool,
+) -> bool {
+    if kms_active && !is_gpu {
+        return false;
+    }
+    !matches!(choice, config::Renderer::OpenGl) && !gpu_failed
+}
+
+/// Tracks Unix (macOS / Linux / SteamOS) HDR calibration swapchain transitions so entering
+/// `Screen::HdrCalibration` upgrades once to an HDR swapchain when the display supports HDR
+/// (without retrying every frame if the compositor or panel refuses HDR), and leaving restores
+/// the previous SDR swapchain cleanly.
+// Linux & macOS (Unix, plus unit tests on Windows): HDR calibration swapchain state machine.
+#[cfg(any(unix, test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnixHdrCalibrationSwapchain {
+    attempted_hdr: bool,
+    restore_gpu_on_exit: Option<bool>,
+}
+
+/// Requested Unix renderer rebuild for entering or leaving `Screen::HdrCalibration`.
+// Linux & macOS (Unix, plus unit tests on Windows): HDR calibration swapchain switch request.
+#[cfg(any(unix, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnixCalibrationSwitch {
+    pub(crate) gpu: bool,
+    pub(crate) hdr: bool,
+    pub(crate) reason: &'static str,
+}
+
+// Linux & macOS (Unix, plus unit tests on Windows): HDR calibration transition rules.
+#[cfg(any(unix, test))]
+impl UnixHdrCalibrationSwapchain {
+    /// Decides whether entering or leaving `Screen::HdrCalibration` requires rebuilding the
+    /// renderer swapchain.
+    ///
+    /// - `target_gpu_for_hdr`: `true` on Linux (requires SDL Vulkan `"gpu"` renderer for scRGB /
+    ///   HDR10 PQ), `is_gpu` on macOS (Metal supports `SDL_COLORSPACE_SRGB_LINEAR` directly).
+    /// - `can_use_hdr_backend`: `false` on Linux when the user forced OpenGL or GPU creation
+    ///   already failed this run; `true` on macOS.
+    pub(crate) fn decide(
+        &mut self,
+        calibrating: bool,
+        display_hdr: bool,
+        is_gpu: bool,
+        swapchain_hdr: bool,
+        can_use_hdr_backend: bool,
+        target_gpu_for_hdr: bool,
+    ) -> Option<UnixCalibrationSwitch> {
+        if calibrating {
+            if swapchain_hdr {
+                self.attempted_hdr = true;
+                return None;
+            }
+            if self.attempted_hdr || !display_hdr {
+                return None;
+            }
+            self.attempted_hdr = true;
+            if !can_use_hdr_backend {
+                return None;
+            }
+            self.restore_gpu_on_exit = Some(is_gpu);
+            return Some(UnixCalibrationSwitch {
+                gpu: target_gpu_for_hdr,
+                hdr: true,
+                reason: "HDR calibration",
+            });
+        }
+        self.attempted_hdr = false;
+        if let Some(prev_gpu) = self.restore_gpu_on_exit.take()
+            && (swapchain_hdr || is_gpu != prev_gpu)
+        {
+            return Some(UnixCalibrationSwitch {
+                gpu: prev_gpu,
+                hdr: false,
+                reason: "leaving HDR calibration",
+            });
+        }
+        None
+    }
+}
+
 /// Why `rebuild_renderer` did not make the renderer asked for.
 #[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,10 +275,102 @@ impl App {
             .then(|| trf("{} needs the GPU renderer. Set Renderer to Automatic or GPU (Vulkan).", &[&tr(config::gpu_need_label(need))]))
     }
 
-    /// The gui's textures back on the window's renderer, off a stream's overlay plane renderer
-    /// (`kms_scanout`) before that renderer goes.
+    /// The gui's textures back on the window's renderer, off a stream's or KMS calibration's
+    /// overlay plane renderer before that renderer goes.
     pub(crate) fn gui_back_from_overlay(&mut self) {
         overlay_back_to_main(&mut self.gui_overlay, &mut self.gui, &mut self.hosts, &mut self.launcher);
+    }
+
+    /// Moves `gui` textures onto a KMS overlay plane renderer (`kms_hdr_calibration`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn gui_to_overlay(&mut self, renderer: *mut SDL_Renderer) {
+        switch_overlay_target(
+            &mut self.gui_overlay,
+            self.renderer,
+            renderer,
+            &mut self.gui,
+            &mut self.overlay,
+        );
+    }
+
+    /// True while direct Linux tty/KMS HDR10 calibration planes are active (`nightjar#313`).
+    pub(crate) fn kms_hdr_calibration_active(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.kms_hdr_cal.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Software overlay `SDL_Renderer` for active Linux tty/KMS HDR10 calibration, if engaged.
+    pub(crate) fn kms_hdr_cal_overlay_renderer(&self) -> Option<*mut SDL_Renderer> {
+        #[cfg(target_os = "linux")]
+        {
+            self.kms_hdr_cal.as_ref().map(|c| c.overlay_renderer())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Detaches GUI textures from the KMS calibration overlay renderer first, then restores the
+    /// CRTC/connector/planes via `KmsHdrCalibration::drop`. Returns whether calibration was active.
+    pub(crate) fn teardown_kms_hdr_calibration(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(cal) = self.kms_hdr_cal.take() {
+            self.gui_back_from_overlay();
+            drop(cal);
+            return true;
+        }
+        false
+    }
+
+    /// Updates the KMS HDR10 calibration pattern, paints the egui HUD onto the software overlay
+    /// canvas with the premultiplied `sRGB -> PQ (~150 nits)` LUT, and commits atomically without
+    /// presenting the hidden OpenGL renderer.
+    pub(crate) fn present_kms_hdr_calibration(
+        &mut self,
+        ui_renderer: *mut SDL_Renderer,
+        output: egui::FullOutput,
+        still_calibrating: bool,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            if !still_calibrating {
+                // Leaving calibration this frame: skip painting onto the closing overlay; the
+                // post-frame `sync_hdr_calibration_swapchain` detaches and restores KMS state.
+                return;
+            }
+            let pattern = self.launcher.hdr_calibration.pattern();
+            if let Some(cal) = self.kms_hdr_cal.as_mut() {
+                cal.update_pattern(&pattern);
+                cal.clear_overlay_canvas();
+            }
+            self.gui.overlay_paint(ui_renderer, output, 0);
+            let bounds = self.gui.overlay_bounds();
+            let commit_err = if let Some(cal) = self.kms_hdr_cal.as_mut() {
+                cal.overlay_drawn(bounds);
+                cal.commit().err()
+            } else {
+                None
+            };
+            if let Some(why) = commit_err {
+                eprintln!(
+                    "nightjar: kms: HDR calibration commit failed, falling back to SDR preview: {why}"
+                );
+                let _ = self.teardown_kms_hdr_calibration();
+                self.window_changed = true;
+                self.gui.ctx.request_repaint();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (ui_renderer, output, still_calibrating);
+        }
     }
 
     /// Before a stream's checks on Linux: switches to the GPU renderer when the stream needs it
@@ -272,7 +454,164 @@ impl App {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    /// Switches macOS / Linux / SteamOS between an SDR swapchain and an HDR swapchain
+    /// (`SDL_COLORSPACE_SRGB_LINEAR` / HDR10 PQ) while `Screen::HdrCalibration` is open on an
+    /// HDR-capable display, restoring the previous SDR swapchain once calibration closes.
+    /// Returns `true` when the renderer was recreated.
+    // Linux & macOS (Unix): Windows uses `win_renderer::App::sync_hdr_calibration_swapchain`.
+    #[cfg(unix)]
+    pub(crate) fn sync_hdr_calibration_swapchain(&mut self) -> bool {
+        if self.streaming.is_some()
+            || self.attempts.is_busy()
+            || self.probe.is_some()
+            || !self.ending_probes.is_empty()
+            || self.pending_replace.is_some()
+        {
+            return false;
+        }
+        let calibrating = self.launcher.screen == Screen::HdrCalibration;
+        let is_gpu = sdl::renderer_name(self.renderer) == "gpu";
+        // Under Linux tty/KMS with Renderer::Auto, an earlier SDR stream that promoted the
+        // launcher to Vulkan `"gpu"` leaves `is_gpu == true`; return to OpenGL before opening
+        // direct DRM/KMS HDR calibration planes.
+        #[cfg(target_os = "linux")]
+        if kms::active()
+            && calibrating
+            && is_gpu
+            && self.renderer_state.choice == config::Renderer::Auto
+            && !self.kms_hdr_cal_attempted
+        {
+            if self.teardowns_busy() && !self.join_teardowns(stream::LEAVE_WAIT) {
+                return false;
+            }
+            match self.rebuild_renderer(false, false, false, false, "HDR calibration") {
+                Ok(()) => {
+                    self.gui.ctx.request_repaint();
+                    return true;
+                }
+                Err(Rebuild::Busy(_)) => return false,
+                Err(error @ Rebuild::Failed(_)) => {
+                    self.kms_hdr_cal_attempted = true;
+                    eprintln!(
+                        "nightjar: kms: could not return to OpenGL for HDR calibration: {}",
+                        error.text()
+                    );
+                    return false;
+                }
+            }
+        }
+        // Under Linux tty/KMS on the OpenGL launcher, drive 10-bit PQ DRM planes directly instead
+        // of rebuilding OpenGL into Vulkan `"gpu"` (nightjar#313).
+        #[cfg(target_os = "linux")]
+        if kms::active() && !is_gpu {
+            if calibrating {
+                if self.kms_hdr_cal.is_some() || self.kms_hdr_cal_attempted {
+                    return false;
+                }
+                self.kms_hdr_cal_attempted = true;
+                let pattern = self.launcher.hdr_calibration.pattern();
+                return match stream::kms_hdr_calibration::KmsHdrCalibration::open(
+                    self.window,
+                    &pattern,
+                ) {
+                    Ok(cal) => {
+                        let overlay_r = cal.overlay_renderer();
+                        self.kms_hdr_cal = Some(cal);
+                        self.gui_to_overlay(overlay_r);
+                        self.gui.ctx.request_repaint();
+                        true
+                    }
+                    Err(why) => {
+                        eprintln!(
+                            "nightjar: kms: HDR calibration planes unavailable, showing SDR preview: {why}"
+                        );
+                        false
+                    }
+                };
+            }
+            self.kms_hdr_cal_attempted = false;
+            if self.teardown_kms_hdr_calibration() {
+                self.window_changed = true;
+                self.gui.ctx.request_repaint();
+                return true;
+            }
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if !calibrating {
+            self.kms_hdr_cal_attempted = false;
+            let _ = self.teardown_kms_hdr_calibration();
+        }
+        let swapchain_hdr = sdl::swapchain_takes_hdr(self.renderer);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let (display_hdr, can_use_hdr_backend, target_gpu_for_hdr, vulkan_video) = (
+            sdl::window_display_hdr(self.window),
+            true,
+            is_gpu,
+            false,
+        );
+        #[cfg(target_os = "linux")]
+        let (display_hdr, can_use_hdr_backend, target_gpu_for_hdr, vulkan_video) = (
+            handheld::hdr_display(handheld::gamescope(), sdl::display_hdr_for(self.window)),
+            linux_calibration_uses_gpu_swapchain(
+                self.renderer_state.choice,
+                self.renderer_state.gpu_failed.is_some(),
+                kms::active(),
+                is_gpu,
+            ),
+            true,
+            self.renderer_state.vulkan_video,
+        );
+        let prev_state = self.hdr_calibration_swapchain;
+        let Some(switch) = self.hdr_calibration_swapchain.decide(
+            calibrating,
+            display_hdr,
+            is_gpu,
+            swapchain_hdr,
+            can_use_hdr_backend,
+            target_gpu_for_hdr,
+        ) else {
+            return false;
+        };
+        if self.teardowns_busy() && !self.join_teardowns(stream::LEAVE_WAIT) {
+            self.hdr_calibration_swapchain = prev_state;
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if switch.hdr {
+            stream::wl_scanout::set_brightness(stream::wl_scanout::Brightness::of_setting(
+                self.launcher.settings.hdr_desktop_brightness,
+            ));
+        }
+        match self.rebuild_renderer(
+            switch.gpu,
+            switch.hdr,
+            switch.hdr,
+            switch.gpu && vulkan_video,
+            switch.reason,
+        ) {
+            Ok(()) => {
+                self.gui.ctx.request_repaint();
+                true
+            }
+            Err(Rebuild::Busy(_)) => {
+                self.hdr_calibration_swapchain = prev_state;
+                false
+            }
+            Err(error @ Rebuild::Failed(_)) => {
+                #[cfg(target_os = "linux")]
+                if switch.gpu {
+                    let _ = self.renderer_state.rebuild_refused(&error);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = error;
+                self.gui.ctx.request_repaint();
+                true
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(crate) fn switch_for_stream(&mut self, settings: &config::Settings) {
         if self.streaming.is_some() || self.attempts.is_busy() || self.probe.is_some() || !self.ending_probes.is_empty()
             || self.pending_replace.is_some()
@@ -345,6 +684,9 @@ impl App {
     /// again after a pause.
     #[cfg(target_os = "linux")]
     pub(crate) fn leave_hdr_after_stream(&mut self) {
+        if self.launcher.screen == Screen::HdrCalibration {
+            return;
+        }
         // A renderer the KMS guard kept at SDR (`handheld::kms_gpu_hdr`) has no HDR to leave.
         let hdr_swapchain = self.renderer_state.made_for_hdr && kms::active() && sdl::swapchain_takes_hdr(self.renderer);
         if !hdr_swapchain || self.hdr_leave_retry.is_some_and(|at| Instant::now() < at) {
@@ -448,12 +790,14 @@ impl App {
             return Err(Rebuild::Busy(tr("A start that has ended is still using the graphics card, so it cannot be switched yet. The change is kept and applied when that start stops; if it does not stop, restart Nightjar.").to_owned()));
         }
         let from = sdl::renderer_name(self.renderer);
-        let wanted = if gpu { "gpu" } else if cfg!(target_os = "macos") { "metal" } else { "opengl" };
+        let wanted = if gpu { "gpu" } else if cfg!(any(target_os = "macos", target_os = "ios")) { "metal" } else { "opengl" };
         // Waits for a settings probe still on the old device, and forgets what it found.
         stream::pyrowave_mode::settings_probe_reset();
         // And for the latency benchmark's decoders, which may decode on the old device.
         self.latency_bench.finish();
         self.launcher.latency_bench = self.latency_bench.state();
+        let _ = self.teardown_kms_hdr_calibration();
+        self.hdr_cal_painter.release();
         self.gui.release_renderer();
         // SAFETY: the renderer run() made, its textures freed, with no stream or launch using it.
         unsafe { crate::sdl::destroy_renderer(self.renderer) };
@@ -490,7 +834,7 @@ impl App {
         if made.is_null() {
             #[cfg(target_os = "linux")]
             let previous_vulkan = self.renderer_state.vulkan_video;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             let previous_vulkan = false;
             made = sdl::create_renderer_with(self.window, from == "gpu", previous_vulkan);
         }
@@ -668,6 +1012,8 @@ impl App {
         stream::pyrowave_mode::settings_probe_reset();
         self.latency_bench.finish();
         self.launcher.latency_bench = self.latency_bench.state();
+        let _ = self.teardown_kms_hdr_calibration();
+        self.hdr_cal_painter.release();
         self.gui.release_renderer();
         let old = self.renderer;
         let kind = sdl::renderer_name(old);
@@ -824,5 +1170,114 @@ impl App {
         }
         #[cfg(not(target_os = "linux"))]
         false
+    }
+}
+
+#[cfg(test)]
+mod hdr_calibration_swapchain_tests {
+    use super::{UnixCalibrationSwitch, UnixHdrCalibrationSwapchain};
+
+    #[test]
+    fn macos_metal_calibration_switches_to_hdr_once_and_restores_sdr_on_exit() {
+        let mut state = UnixHdrCalibrationSwapchain::default();
+        // Entering calibration on HDR display upgrades Metal to linear HDR.
+        assert_eq!(
+            state.decide(true, true, false, false, true, false),
+            Some(UnixCalibrationSwitch {
+                gpu: false,
+                hdr: true,
+                reason: "HDR calibration",
+            })
+        );
+        // Subsequent frames on HDR swapchain do not rebuild.
+        assert_eq!(state.decide(true, true, false, true, true, false), None);
+        // Exiting calibration restores Metal SDR.
+        assert_eq!(
+            state.decide(false, true, false, true, true, false),
+            Some(UnixCalibrationSwitch {
+                gpu: false,
+                hdr: false,
+                reason: "leaving HDR calibration",
+            })
+        );
+        // Already back in SDR -> no further rebuilds.
+        assert_eq!(state.decide(false, true, false, false, true, false), None);
+    }
+
+    #[test]
+    fn linux_steamos_calibration_promotes_opengl_to_gpu_hdr_and_does_not_loop_on_sdr_panel() {
+        let mut state = UnixHdrCalibrationSwapchain::default();
+        // Linux launcher on OpenGL entering calibration on Wayland/Gamescope HDR promotes to GPU HDR.
+        assert_eq!(
+            state.decide(true, true, false, false, true, true),
+            Some(UnixCalibrationSwitch {
+                gpu: true,
+                hdr: true,
+                reason: "HDR calibration",
+            })
+        );
+        // Even if Gamescope is on an LCD (SDR-only) so `swapchain_hdr` stays false, do NOT retry!
+        assert_eq!(state.decide(true, true, true, false, true, true), None);
+        // Exiting restores original OpenGL SDR backend.
+        assert_eq!(
+            state.decide(false, true, true, false, true, true),
+            Some(UnixCalibrationSwitch {
+                gpu: false,
+                hdr: false,
+                reason: "leaving HDR calibration",
+            })
+        );
+        // Forced OpenGL (`can_use_hdr_backend == false`) never triggers a switch.
+        assert_eq!(state.decide(true, true, false, false, false, true), None);
+        // SDR display (`display_hdr == false`) never triggers a switch.
+        let mut sdr_state = UnixHdrCalibrationSwapchain::default();
+        assert_eq!(sdr_state.decide(true, false, false, false, true, true), None);
+    }
+
+    #[test]
+    fn kms_active_skips_opengl_to_gpu_calibration_rebuild() {
+        use crate::config::Renderer;
+
+        assert!(!super::linux_calibration_uses_gpu_swapchain(
+            Renderer::Auto,
+            false,
+            true,
+            false,
+        ));
+        assert!(!super::linux_calibration_uses_gpu_swapchain(
+            Renderer::OpenGl,
+            false,
+            true,
+            false,
+        ));
+        // Desktop (non-KMS) Automatic OpenGL launcher still promotes to GPU HDR.
+        assert!(super::linux_calibration_uses_gpu_swapchain(
+            Renderer::Auto,
+            false,
+            false,
+            false,
+        ));
+        // Forced GPU renderer already on GPU stays eligible for GPU HDR if not blocked/failed.
+        assert!(super::linux_calibration_uses_gpu_swapchain(
+            Renderer::Gpu,
+            false,
+            true,
+            true,
+        ));
+        assert!(!super::linux_calibration_uses_gpu_swapchain(
+            Renderer::Gpu,
+            true,
+            true,
+            true,
+        ));
+
+        let mut state = UnixHdrCalibrationSwapchain::default();
+        let can_use_gpu =
+            super::linux_calibration_uses_gpu_swapchain(Renderer::Auto, false, true, false);
+        assert_eq!(
+            state.decide(true, true, false, false, can_use_gpu, true),
+            None,
+            "KMS OpenGL launcher must never rebuild OpenGL -> Vulkan gpu for HDR calibration"
+        );
     }
 }

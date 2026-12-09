@@ -84,7 +84,16 @@ fn fixture_label(mode: usize) -> String {
 
 /// The fixture `data` decoded with `hardware` as a packed 4:2:0 picture of the mode's depth.
 fn decode(hardware: media::Hardware, codec: media::Codec, data: &[u8], ten_bit: bool) -> Result<media::Frame, String> {
-    let pictures = media::Pictures { ten_bit, chroma444: false, packed: true, waiting: 0, vaapi_node: media::vaapi_node(hardware), width: 128, height: 128, probe_only: false };
+    let pictures = media::Pictures {
+        ten_bit,
+        chroma444: false,
+        packed: true,
+        waiting: 0,
+        vaapi_node: media::vaapi_node(hardware),
+        width: 128,
+        height: 128,
+        probe_only: true,
+    };
     let mut decoder = media::VideoDecoder::open_first(codec, pictures, hardware, true, |_, _| {})?;
     #[cfg(target_os = "linux")]
     if let media::Hardware::Auto(gpu, _) = hardware
@@ -101,7 +110,7 @@ fn decode(hardware: media::Hardware, codec: media::Codec, data: &[u8], ten_bit: 
         media::Received::None => return Err("decoder produced no fixture frame".into()),
         media::Received::Error => return Err("fixture decoding failed".into()),
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let frame = if frame.info().kind == media::FRAME_VIDEOTOOLBOX {
         frame.map_to_memory().ok_or("VideoToolbox could not map the packed picture")?
     } else { frame };
@@ -557,9 +566,9 @@ impl Reconstruction {
         frame: &media::Frame,
         parameters: &[u32; 12],
     ) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let mapped = (frame.info().kind == media::FRAME_VIDEOTOOLBOX).then(|| frame.map_to_memory());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let frame = match &mapped {
             Some(Some(frame)) => frame,
             Some(None) => return false,

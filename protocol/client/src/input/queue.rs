@@ -218,6 +218,10 @@ pub struct InputQueue {
     wheel_units: (f64, f64),
     position: (f32, f32),
     last_mouse: Option<Instant>,
+    /// True once `poll_inner` armed a sub-interval wait timer for a coalesced mouse entry so
+    /// subsequent high-rate mouse reports merge into `self.relative`/`self.absolute` without
+    /// spuriously waking the control thread on every report.
+    mouse_timer_armed: bool,
     last_pen: Option<Instant>,
     text_ready_at: Option<Instant>,
     holding: bool,
@@ -229,6 +233,14 @@ pub struct InputQueue {
     /// The slots the host has a controller in, as the last arrival and controller packet told
     /// it: it ignores a speaker binding for one of them.
     speaker_slots: u16,
+    /// Optional direct-UDP sender (`a=x-rl-direct-input:1`) for continuous input fast path.
+    direct_input: Option<std::sync::Arc<crate::control::driver::direct_input::DirectInputSender>>,
+    /// Reusable buffer for encoding direct-UDP input payloads without heap allocation.
+    direct_scratch: Vec<u8>,
+    /// Last `(active_mask, buttons, axes_nonzero_mask)` sent per controller slot, so pure
+    /// analog updates bypass ENet while button/mask transitions and any single stick or trigger
+    /// returning to neutral stay on reliable ENet.
+    controller_direct_state: [Option<(u16, u32, u8)>; MAX_CONTROLLERS as usize],
 }
 
 impl InputQueue {
@@ -258,6 +270,7 @@ impl InputQueue {
             wheel_units: (0.0, 0.0),
             position: (0.5, 0.5),
             last_mouse: None,
+            mouse_timer_armed: false,
             last_pen: None,
             text_ready_at: None,
             holding: false,
@@ -265,9 +278,50 @@ impl InputQueue {
             frame_warp: None,
             ps_speaker: None,
             speaker_slots: 0,
+            direct_input: None,
+            direct_scratch: Vec::with_capacity(64),
+            controller_direct_state: [None; MAX_CONTROLLERS as usize],
         };
         let _ = queue.offer(Entry::Event(Pending::new(InputEvent::EnableHaptics)));
         queue
+    }
+
+    /// Attaches or clears the direct-UDP continuous input sender.
+    pub(crate) fn set_direct_input(
+        &mut self,
+        sender: Option<std::sync::Arc<crate::control::driver::direct_input::DirectInputSender>>,
+    ) {
+        self.direct_input = sender;
+    }
+
+    /// Whether the control thread needs to wake to process queued input. Returns `false` when
+    /// the queue is empty (e.g. sent directly over UDP) or when only a mouse flush timer is
+    /// pending and the control thread is already armed for that deadline.
+    pub(crate) fn needs_wake(&self) -> bool {
+        !self.is_empty() && !self.mouse_timer_armed
+    }
+
+    /// Clears the armed mouse-timer flag when the control thread skips polling the input queue
+    /// (e.g. while ENet's reliable window is full) so future mouse updates can wake it again.
+    pub(crate) fn clear_mouse_timer_armed(&mut self) {
+        self.mouse_timer_armed = false;
+    }
+
+    /// Attempts to send a continuous input event directly over UDP outside ENet.
+    pub(super) fn try_send_direct(&mut self, event: &InputEvent, flags: u8) -> bool {
+        if self.holding {
+            return false;
+        }
+        let Some(direct) = &self.direct_input else {
+            return false;
+        };
+        event.encode_into(self.sunshine, &mut self.direct_scratch);
+        if direct.try_send(&self.direct_scratch, flags) {
+            poll::note_sent(self.frame_warp.as_deref(), event);
+            true
+        } else {
+            false
+        }
     }
 
     /// The host's `x-ss-general.featureFlags`, for a client choosing how to send.
@@ -278,12 +332,14 @@ impl InputQueue {
     /// Refuses further input; what is queued can still be drained.
     pub fn stop(&mut self) {
         self.stopped = true;
+        self.mouse_timer_armed = false;
     }
 
     /// Never sends anything: drops what is queued (including the haptics enable) and refuses
     /// input, as when moonlight-common-c never starts the input stream of a remote monitor.
     pub fn disable(&mut self) {
         self.entries.clear();
+        self.mouse_timer_armed = false;
         self.stopped = true;
     }
 
@@ -292,12 +348,14 @@ impl InputQueue {
     /// the queue behind other packets.
     pub fn set_unbatched(&mut self, unbatched: bool) {
         self.unbatched = unbatched;
+        self.mouse_timer_armed = false;
     }
 
     /// Overrides the batching interval used for mouse and pen motion when [`Self::set_unbatched`]
     /// is false. Relative mouse motion still respects [`Self::set_relative_motion_floor`].
     pub fn set_motion_batching_interval(&mut self, interval: Duration) {
         self.motion_interval_override = Some(interval);
+        self.mouse_timer_armed = false;
     }
 
     /// Relative mouse motion leaves at most once per `floor` after the last packet, unbatched
@@ -307,6 +365,7 @@ impl InputQueue {
     /// mice's report interval ([`FAST_MOUSE_FLOOR`]).
     pub fn set_relative_motion_floor(&mut self, floor: Duration) {
         self.relative_floor = floor;
+        self.mouse_timer_armed = false;
     }
 
     /// Sends a pen's known barrel roll as 0x5500000B (`rubylight_protocol::pen`). Only for a
@@ -407,6 +466,7 @@ impl InputQueue {
             }
         }
         self.entries.push_back(entry);
+        self.mouse_timer_armed = false;
         Ok(())
     }
 

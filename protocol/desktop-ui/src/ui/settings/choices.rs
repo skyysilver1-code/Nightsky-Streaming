@@ -6,6 +6,7 @@ use super::*;
 pub(in crate::ui) fn preset_label(preset: Preset) -> &'static str {
     match preset {
         Preset::Native => en("Native (recommended)"),
+        Preset::Enthusiast => en("Enthusiast"),
         Preset::SmoothTv => en("Smooth TV"),
         Preset::WifiAway => en("Wi-Fi / Away"),
         Preset::BatterySaver => en("Battery saver"),
@@ -25,6 +26,7 @@ pub(in crate::ui) fn preset_value(preset: Preset) -> String {
 pub(super) fn preset_key(preset: Preset) -> &'static str {
     match preset {
         Preset::Native => "preset-native",
+        Preset::Enthusiast => "preset-enthusiast",
         Preset::SmoothTv => "preset-smooth-tv",
         Preset::WifiAway => "preset-wifi-away",
         Preset::BatterySaver => "preset-battery-saver",
@@ -53,14 +55,15 @@ pub(in crate::ui) fn preset_current(s: &Settings, vrr_offered: bool) -> presets:
             FramePacing::Balanced => Some(presets::Pacing::Balanced),
             FramePacing::Smoothness => Some(presets::Pacing::Smoothness),
         },
+        ultra_low_latency: !s.vsync,
         latency_switches_on: true,
         power: None,
     }
 }
 
 /// The keys [`apply_preset`] sets.
-pub(super) const PRESET_KEYS: [&str; 8] =
-    ["width", "height", "native_scale", "fps", "bitrate_kbps", "vrr", "upscaling", "frame_pacing"];
+pub(super) const PRESET_KEYS: [&str; 9] =
+    ["width", "height", "native_scale", "fps", "bitrate_kbps", "vrr", "vsync", "upscaling", "frame_pacing"];
 
 /// Whether `section` holds a row a preset changes: only those show the presets.
 pub(in crate::ui) fn preset_section(section: &str) -> bool {
@@ -75,6 +78,7 @@ pub(in crate::ui) fn apply_preset(s: &mut Settings, preset: Preset) {
     s.fps = preset.fps(None).unwrap_or(0);
     s.bitrate_kbps = 0;
     s.vrr = defaults.vrr;
+    s.vsync = if preset.ultra_low_latency() { false } else { defaults.vsync };
     s.upscaling = defaults.upscaling;
     s.frame_pacing = match preset.pacing() {
         presets::Pacing::Latency => FramePacing::Latency,
@@ -268,6 +272,78 @@ pub(super) fn controllers_name(choice: Controllers) -> &'static str {
         Controllers::Off => en("Off"),
         Controllers::OnePlayer => en("Single player"),
         Controllers::PlayerEach => en("Separate players"),
+    }
+}
+
+/// Base emulated controller choices offered on every host (via `LI_CTYPE_*` fallback when
+/// `Feature::GamepadOverride` is not advertised).
+pub(super) const EMULATED_CONTROLLER_BASE: [(&str, &str); 5] = [
+    ("auto", en("Automatic")),
+    ("xbox", en("Xbox")),
+    ("playstation", en("PlayStation")),
+    ("nintendo", en("Nintendo")),
+    ("steam", en("Steam Controller")),
+];
+
+/// Rubylight-specific emulated controller models offered on Main/Profile settings and on hosts
+/// whose capabilities are unknown or advertise `Feature::GamepadOverride`.
+pub(super) const EMULATED_CONTROLLER_EXTENDED: [(&str, &str); 6] = [
+    ("vhf_xbox_one", en("Xbox One")),
+    ("vigem_x360", en("Xbox 360 (ViGEmBus)")),
+    ("vhf_ds4", en("DualShock 4")),
+    ("usbip_ds5", en("DualSense (USB/IP)")),
+    ("usbip_switch2", en("Switch 2 Pro (USB/IP)")),
+    ("vigem_ds4", en("DualShock 4 (ViGEmBus)")),
+];
+
+/// Localized display label for a saved `emulated_controller` setting value.
+pub(in crate::ui) fn emulated_controller_name(value: &str) -> &'static str {
+    let key = match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => en("Automatic"),
+        "xbox" | "vhf_xbox" => en("Xbox"),
+        "playstation" | "vhf_ds5" => en("PlayStation"),
+        "nintendo" | "vhf_switch" => en("Nintendo"),
+        "steam" | "vhf_steam" => en("Steam Controller"),
+        "vhf_xbox_one" => en("Xbox One"),
+        "vigem_x360" => en("Xbox 360 (ViGEmBus)"),
+        "vhf_ds4" => en("DualShock 4"),
+        "usbip_ds5" => en("DualSense (USB/IP)"),
+        "usbip_switch2" => en("Switch 2 Pro (USB/IP)"),
+        "vigem_ds4" => en("DualShock 4 (ViGEmBus)"),
+        _ => en("Automatic"),
+    };
+    tr(key)
+}
+
+/// Whether a saved `emulated_controller` value selects the given menu option token.
+pub(super) fn emulated_controller_matches(saved: &str, option: &str) -> bool {
+    let normalized = match saved.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => "auto",
+        "xbox" | "vhf_xbox" => "xbox",
+        "playstation" | "vhf_ds5" => "playstation",
+        "nintendo" | "vhf_switch" => "nintendo",
+        "steam" | "vhf_steam" => "steam",
+        "vhf_xbox_one" => "vhf_xbox_one",
+        "vigem_x360" => "vigem_x360",
+        "vhf_ds4" => "vhf_ds4",
+        "usbip_ds5" => "usbip_ds5",
+        "usbip_switch2" => "usbip_switch2",
+        "vigem_ds4" => "vigem_ds4",
+        _ => "auto",
+    };
+    normalized == option
+}
+
+/// Whether Rubylight-specific emulated controller models should be listed in the picker:
+/// shown on Main/Profile settings (no host scope) and on hosts whose capabilities are absent
+/// or advertise `Feature::GamepadOverride`.
+pub(super) fn offers_extended_emulated_controllers(screen: Screen, hosts: &Hosts) -> bool {
+    match screen {
+        Screen::HostSettings(id) | Screen::AppSettings(id) => hosts
+            .get(id)
+            .and_then(|h| h.info.as_ref())
+            .is_none_or(|info| info.capabilities.has(nightjar_policy::http::Feature::GamepadOverride)),
+        _ => true,
     }
 }
 

@@ -96,6 +96,11 @@ public class ControllerMappingActivity extends NightjarActivity {
         testButton.setOnClickListener(v -> startActivity(new android.content.Intent(this, ControllerTestActivity.class)));
         root.addView(testButton);
 
+        MaterialButton calibrateButton = new MaterialButton(this, null, R.attr.nightjarButtonTonalStyle);
+        calibrateButton.setText(R.string.stick_calibration_title);
+        calibrateButton.setOnClickListener(v -> startActivity(new android.content.Intent(this, StickCalibrationActivity.class)));
+        root.addView(calibrateButton);
+
         mappingList = new LinearLayout(this);
         mappingList.setOrientation(LinearLayout.VERTICAL);
         root.addView(mappingList);
@@ -241,6 +246,7 @@ public class ControllerMappingActivity extends NightjarActivity {
             case ControllerButtonMap.CONNECT_AS_XBOX: return getString(R.string.controller_connect_as_xbox_summary);
             case ControllerButtonMap.CONNECT_AS_PLAYSTATION: return getString(R.string.controller_connect_as_playstation);
             case ControllerButtonMap.CONNECT_AS_NINTENDO: return getString(R.string.controller_connect_as_nintendo);
+            case ControllerButtonMap.CONNECT_AS_STEAM: return getString(R.string.controller_connect_as_steam);
             default: return getString(R.string.controller_connect_as_automatic);
         }
     }

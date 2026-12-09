@@ -7,7 +7,7 @@ import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.WindowManager;
+import android.view.Window;
 import android.widget.FrameLayout;
 
 import androidx.core.view.ViewCompat;
@@ -15,6 +15,7 @@ import androidx.core.view.WindowInsetsCompat;
 
 import com.limelight.binding.input.ControllerButtonMap;
 import com.limelight.binding.input.ControllerHandler;
+import com.limelight.binding.input.PhysicalKeyboardCapture;
 import com.limelight.binding.input.keyboard.PcKeyboardController;
 import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.ui.DesktopControlsPanel;
@@ -31,6 +32,8 @@ import java.lang.reflect.Method;
 final class GamePcKeyboardInput {
     private final Game game;
     private final GameKeyboardInput owner;
+    private boolean metaKeyCaptureEnabled;
+    private boolean metaKeyCaptureUnavailableLogged;
 
     GamePcKeyboardInput(Game game, GameKeyboardInput owner) {
         this.game = game;
@@ -38,15 +41,17 @@ final class GamePcKeyboardInput {
     }
 
     void setMetaKeyCaptureState(boolean enabled) {
-        // Android has native keyboard capture support starting in API 36.1
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1) {
-            WindowManager.LayoutParams windowLayoutParams = game.getWindow().getAttributes();
-            windowLayoutParams.setKeyboardCaptureEnabled(enabled);
-            game.getWindow().setAttributes(windowLayoutParams);
+        metaKeyCaptureEnabled = enabled;
+        // Android has native physical keyboard capture starting in API 36.1 (Android 16.1),
+        // applied to both the main window and any active external display presentation window.
+        if (PhysicalKeyboardCapture.isNativeCaptureSupported()) {
+            Window externalWindow = game.externalPresentation != null ? game.externalPresentation.getWindow() : null;
+            PhysicalKeyboardCapture.applyToWindows(game.getWindow(), externalWindow, enabled);
         }
         else {
             // This uses custom APIs present on some Samsung devices to allow capture of
             // meta key events while streaming.
+            boolean samsungCaptured = false;
             try {
                 Class<?> semWindowManager = Class.forName("com.samsung.android.view.SemWindowManager");
                 Method getInstanceMethod = semWindowManager.getMethod("getInstance");
@@ -58,6 +63,7 @@ final class GamePcKeyboardInput {
                     parameterTypes[1] = boolean.class;
                     Method requestMetaKeyEventMethod = semWindowManager.getDeclaredMethod("requestMetaKeyEvent", parameterTypes);
                     requestMetaKeyEventMethod.invoke(manager, game.getComponentName(), enabled);
+                    samsungCaptured = true;
                 }
                 else {
                     LimeLog.warning("SemWindowManager.getInstance() returned null");
@@ -70,6 +76,27 @@ final class GamePcKeyboardInput {
             } catch (IllegalAccessException e) {
                 e.printStackTrace();
             }
+            if (enabled && !samsungCaptured && !metaKeyCaptureUnavailableLogged) {
+                metaKeyCaptureUnavailableLogged = true;
+                LimeLog.info("System keys capture (Win/Meta): unavailable on Android API "
+                        + Build.VERSION.SDK_INT + " (requires Android 16.1+ or Samsung One UI)");
+            }
+        }
+    }
+
+    /**
+     * Synchronizes Android 16.1+ physical keyboard capture when an external display presentation
+     * attaches or detaches.
+     */
+    void syncExternalDisplayKeyboardCapture(Window externalWindow, boolean attached) {
+        if (!PhysicalKeyboardCapture.isNativeCaptureSupported()) {
+            return;
+        }
+        if (attached) {
+            PhysicalKeyboardCapture.applyToWindow(externalWindow, metaKeyCaptureEnabled);
+        } else {
+            PhysicalKeyboardCapture.applyToWindow(externalWindow, false);
+            PhysicalKeyboardCapture.applyToWindow(game.getWindow(), metaKeyCaptureEnabled);
         }
     }
 

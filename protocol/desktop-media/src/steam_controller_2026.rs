@@ -29,14 +29,44 @@ use nightjar_policy::sc26_hid::{
     SUPPORTED_BUTTON_FLAGS, TrackpadTracker, VALVE_VENDOR_ID, WirelessEvent,
 };
 use rubylight_protocol::steam_controller::{
-    LI_CTYPE_STEAM, STEAM_SETTINGS_LOAD_DEFAULTS, SteamHaptic, SteamSettings,
+    LEFT_PAD_CLICK_FLAG, LEFT_TRIGGER_CLICK_FLAG, LI_CCAP_GRIP_SENSE, LI_CCAP_SC26_BUTTONS,
+    LI_CCAP_STEAM_ATTRIBUTES, LI_CCAP_STICK_TOUCH, LI_CTYPE_STEAM, RIGHT_PAD_CLICK_FLAG,
+    RIGHT_TRIGGER_CLICK_FLAG, STEAM_SETTINGS_LOAD_DEFAULTS, SteamHaptic, SteamSettings,
 };
 use sdl3_sys::everything::*;
 
 use crate::gamepad::pad::Guide;
-use crate::gamepad_types::{BUTTON_MAP, MAX_PADS, invert};
+use crate::gamepad_types::{
+    BUTTON_MAP, CTYPE_PS, CTYPE_UNKNOWN, MAX_PADS, arrival_capabilities_for,
+    drops_motion_and_touchpad_for, effective_connect_as, invert,
+};
 use crate::pads_view::{PadBrand, PadEntry};
 use crate::usb_arbitration::{self, PadIdentity, Registry};
+
+/// Resolves `(controller_type, arrival_capabilities, supported_button_flags)` for a physical
+/// SC26 under stream-level `forced_ctype` (`0` = default `LI_CTYPE_STEAM`).
+pub(crate) fn sc26_arrival_spec(forced_ctype: u8, motion: bool) -> (u8, u16, u32) {
+    let kind = effective_connect_as(LI_CTYPE_STEAM, forced_ctype);
+    let mut base = sc26_hid::arrival_capabilities(motion);
+    if kind != LI_CTYPE_STEAM {
+        base &= !(LI_CCAP_STEAM_ATTRIBUTES
+            | LI_CCAP_GRIP_SENSE
+            | LI_CCAP_STICK_TOUCH
+            | LI_CCAP_SC26_BUTTONS);
+    }
+    let caps = arrival_capabilities_for(sc26_hid::scope_capabilities(kind, base), kind);
+    let buttons = if kind == LI_CTYPE_STEAM {
+        SUPPORTED_BUTTON_FLAGS
+    } else {
+        SUPPORTED_BUTTON_FLAGS
+            & !(sc26_hid::TOUCH_ONLY_FLAGS
+                | LEFT_PAD_CLICK_FLAG
+                | RIGHT_PAD_CLICK_FLAG
+                | LEFT_TRIGGER_CLICK_FLAG
+                | RIGHT_TRIGGER_CLICK_FLAG)
+    };
+    (kind, caps, buttons)
+}
 
 /// Synthetic `SDL_JoystickID` base assigned to directly claimed physical SC26 devices for local
 /// UI navigation (`App::navigate`, Control Center, Launch Curtain) and repeat tracking.
@@ -121,7 +151,7 @@ pub(crate) struct Sc26ChordState {
 
 /// How often the manager rescans for hotplugged physical SC26 HID endpoints.
 const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
-/// How often a Bluetooth LE SC26 link refreshes lizard-off / watchdog-off / IMU settings.
+/// How often a Bluetooth LE SC26 link refreshes lizard-off / IMU settings.
 const BLE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 /// Upper bound on HID reports drained per tick so a flood never starves the event loop.
 const MAX_REPORTS_PER_TICK: usize = 32;
@@ -148,10 +178,26 @@ pub struct HidDeviceInfo {
 /// Returns whether raw HID identifiers belong to the SC26 vendor controller collection (excluding
 /// non-SC26 Valve devices and lizard mouse/keyboard boot collections).
 pub fn is_sc26_hid_ids(vid: u16, pid: u16, usage_page: u16, interface_number: i32) -> bool {
+    is_sc26_hid_ids_for_os(vid, pid, usage_page, interface_number, cfg!(target_os = "macos"))
+}
+
+fn is_sc26_hid_ids_for_os(
+    vid: u16,
+    pid: u16,
+    usage_page: u16,
+    interface_number: i32,
+    is_macos: bool,
+) -> bool {
     if !sc26_hid::is_sc26(vid, pid) {
         return false;
     }
     if usage_page == HID_VENDOR_USAGE_PAGE {
+        return true;
+    }
+    if sc26_hid::is_sc26_ble(vid, pid) && is_macos && interface_number <= 0 {
+        // macOS IOHIDUserDevice exposes a single node per BLE HOGP peripheral whose primary
+        // usage page (`kIOHIDPrimaryUsagePageKey`) is often 0x0001 (Generic Desktop) rather than
+        // 0xFF00 even though the vendor HID collection is present on the same handle (nightjar#324).
         return true;
     }
     if usage_page == 0 {
@@ -315,6 +361,9 @@ pub struct SdlHidBackend;
 
 impl HidBackend for SdlHidBackend {
     fn enumerate_sc26(&self) -> Vec<HidDeviceInfo> {
+        if cfg!(target_os = "ios") {
+            return Vec::new();
+        }
         let Some(_guard) = crate::stream::direct_motion::try_enter_gamepad_subsystem() else {
             return Vec::new();
         };
@@ -586,8 +635,8 @@ fn query_feature_reply(
     None
 }
 
-/// Initializes a freshly opened SC26 HID handle (disabling lizard mode and the Steam watchdog)
-/// and queries firmware attributes (`0x83`, `0xF2`, `0xAE`) for `0x5500_0008`.
+/// Initializes a freshly opened SC26 HID handle (disabling lizard mode while keeping the firmware
+/// Steam watchdog enabled) and queries firmware attributes (`0x83`, `0xF2`, `0xAE`) for `0x5500_0008`.
 fn init_and_probe(dev: &mut dyn HidDevice, pid: u16) -> AttributesBuilder {
     let _ = dev.send_feature_report(&sc26_hid::build_clear_digital_mappings_request());
     let _ = dev.send_feature_report(&sc26_hid::build_link_settings_request(true, false));
@@ -792,27 +841,23 @@ impl Sc26Controller {
         self.needs_probe = false;
     }
 
-    /// Sends `ControllerIdentity`, `0x5500_0008` (`SteamAttributes`, when probe succeeded),
-    /// and `LI_CTYPE_STEAM` arrival in order with zero HID I/O under the `InputQueue` mutex.
-    fn announce(&mut self, active_mask: u16, motion: bool, queue: &mut InputQueue) {
+    /// Sends `ControllerIdentity`, `0x5500_0008` (`SteamAttributes`, when announcing as Steam and
+    /// probe succeeded), and controller arrival in order with zero HID I/O under the `InputQueue`
+    /// mutex.
+    fn announce(&mut self, active_mask: u16, motion: bool, forced_ctype: u8, queue: &mut InputQueue) {
         if !self.linked || self.refused || usize::from(self.sent_as) >= MAX_PADS {
             return;
         }
         let slot = self.sent_as;
-        let caps =
-            sc26_hid::scope_capabilities(LI_CTYPE_STEAM, sc26_hid::arrival_capabilities(motion));
+        let (kind, caps, supported_buttons) = sc26_arrival_spec(forced_ctype, motion);
         let _ = queue.send_controller_identity(slot, self.info.vid, self.info.pid);
-        let attrs = self.attributes.build_for_slot(slot);
-        if attrs.valid_mask != 0 {
-            let _ = queue.send_steam_attributes(attrs);
+        if kind == LI_CTYPE_STEAM {
+            let attrs = self.attributes.build_for_slot(slot);
+            if attrs.valid_mask != 0 {
+                let _ = queue.send_steam_attributes(attrs);
+            }
         }
-        let _ = queue.send_controller_arrival(
-            slot,
-            active_mask,
-            LI_CTYPE_STEAM,
-            SUPPORTED_BUTTON_FLAGS,
-            caps,
-        );
+        let _ = queue.send_controller_arrival(slot, active_mask, kind, supported_buttons, caps);
         self.announced = true;
         if let Some(battery) = self.last_battery {
             let _ = queue.send_controller_battery(slot, battery.state, battery.percentage);
@@ -1639,18 +1684,29 @@ fn run_sc26_worker(
         let mut i = 0;
         while i < devices.len() {
             let now = Instant::now();
-            if devices[i].is_ble()
+            if devices[i].linked
                 && now.saturating_duration_since(devices[i].last_keepalive_at)
                     >= ble_keepalive_interval
             {
                 devices[i].last_keepalive_at = now;
-                let imu_enabled = devices[i].imu_enabled;
-                let _ = devices[i]
-                    .device
-                    .send_feature_report(&sc26_hid::build_clear_digital_mappings_request());
-                let _ = devices[i]
-                    .device
-                    .send_feature_report(&sc26_hid::build_link_settings_request(true, imu_enabled));
+                if devices[i].is_ble() {
+                    let imu_enabled = devices[i].imu_enabled;
+                    let _ = devices[i]
+                        .device
+                        .send_feature_report(&sc26_hid::build_clear_digital_mappings_request());
+                    let _ = devices[i]
+                        .device
+                        .send_feature_report(&sc26_hid::build_link_settings_request(
+                            true,
+                            imu_enabled,
+                        ));
+                } else {
+                    // USB and Wireless Puck also keep SETTING_STEAM_WATCHDOG_ENABLE armed so a
+                    // crash recovers lizard mode; pet the watchdog without altering host-set IMU.
+                    let _ = devices[i]
+                        .device
+                        .send_feature_report(&sc26_hid::build_disable_lizard_mode_request());
+                }
             }
             let mut alive = true;
             for iter in 0..MAX_REPORTS_PER_TICK {
@@ -1807,6 +1863,7 @@ pub struct Sc26Manager {
     sdl_taken: [bool; MAX_PADS],
     one_player: bool,
     limit: u8,
+    forced_ctype: u8,
 }
 
 impl Default for Sc26Manager {
@@ -1836,6 +1893,7 @@ impl Sc26Manager {
             sdl_taken: [false; MAX_PADS],
             one_player: false,
             limit: MAX_PADS as u8,
+            forced_ctype: CTYPE_UNKNOWN,
         }
     }
 
@@ -1867,7 +1925,18 @@ impl Sc26Manager {
             sdl_taken: [false; MAX_PADS],
             one_player: false,
             limit: MAX_PADS as u8,
+            forced_ctype: CTYPE_UNKNOWN,
         }
+    }
+
+    /// Sets the active stream's forced controller type override (`LI_CTYPE_*` or `0` for default
+    /// `LI_CTYPE_STEAM`).
+    pub fn set_forced_ctype(&mut self, forced_ctype: u8) {
+        self.forced_ctype = nightjar_policy::controller::maps::lenient_connect_as(forced_ctype);
+    }
+
+    pub fn forced_ctype(&self) -> u8 {
+        self.forced_ctype
     }
 
     /// True when no SC26 HID handles (linked controllers or idle wireless pucks) are open.
@@ -1889,6 +1958,14 @@ impl Sc26Manager {
     /// Number of currently linked physical SC26 controllers (excludes idle wireless pucks).
     pub fn count(&self) -> usize {
         self.controllers.iter().filter(|c| c.linked).count()
+    }
+
+    /// Human-readable names of currently linked physical SC26 controllers (excludes idle wireless pucks).
+    pub fn connected_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.controllers
+            .iter()
+            .filter(|c| c.linked)
+            .map(|c| sc26_hid::product_name(c.info.pid))
     }
 
     /// Total open SC26 HID handles, including idle wireless puck receivers waiting for a controller.
@@ -2035,21 +2112,28 @@ impl Sc26Manager {
         now: Instant,
         drained: &mut Sc26Drained,
     ) -> SyncDrainOutcome {
-        let (is_ble, is_puck, pid) = {
+        let (is_ble, is_puck, linked, pid) = {
             let c = &self.controllers[idx];
-            (c.is_ble(), c.is_puck(), c.info.pid)
+            (c.is_ble(), c.is_puck(), c.linked, c.info.pid)
         };
-        if is_ble
+        if linked
             && now.saturating_duration_since(self.controllers[idx].last_keepalive_at)
                 >= BLE_KEEPALIVE_INTERVAL
         {
             self.controllers[idx].last_keepalive_at = now;
             let imu_enabled = self.controllers[idx].imu_enabled;
             if let Some(device) = self.controllers[idx].device.as_deref_mut() {
-                let _ =
-                    device.send_feature_report(&sc26_hid::build_clear_digital_mappings_request());
-                let _ = device
-                    .send_feature_report(&sc26_hid::build_link_settings_request(true, imu_enabled));
+                if is_ble {
+                    let _ = device
+                        .send_feature_report(&sc26_hid::build_clear_digital_mappings_request());
+                    let _ = device.send_feature_report(&sc26_hid::build_link_settings_request(
+                        true,
+                        imu_enabled,
+                    ));
+                } else {
+                    let _ = device
+                        .send_feature_report(&sc26_hid::build_disable_lizard_mode_request());
+                }
             }
         }
         let mut buf = [0u8; FEATURE_REPORT_SIZE];
@@ -2689,10 +2773,12 @@ impl Sc26Manager {
             settings.controllers,
             settings.multi_controller,
         );
-        let caps = sc26_hid::scope_capabilities(
-            LI_CTYPE_STEAM,
-            sc26_hid::arrival_capabilities(settings.controller_motion),
+        let (_, forced_ctype) = nightjar_policy::controller::resolve_emulated_controller(
+            &settings.emulated_controller,
+            false,
         );
+        let (kind, caps, supported_buttons) =
+            sc26_arrival_spec(forced_ctype, settings.controller_motion);
         self.controllers
             .iter()
             .filter(|c| c.linked && usize::from(c.index) < MAX_PADS)
@@ -2702,11 +2788,32 @@ impl Sc26Manager {
                     return None;
                 }
                 *listed |= 1 << sent;
-                Some(format!(
-                    "{sent}:{LI_CTYPE_STEAM}:{caps}:{SUPPORTED_BUTTON_FLAGS}"
-                ))
+                Some(format!("{sent}:{kind}:{caps}:{supported_buttons}"))
             })
             .collect()
+    }
+
+    /// PlayStation bitmask contribution for linked SC26 controllers when `emulated_controller`
+    /// overrides them to PlayStation (`psmap`).
+    pub fn launch_playstation_mask(&self, settings: &crate::config::Settings) -> u32 {
+        let (_, forced_ctype) = nightjar_policy::controller::resolve_emulated_controller(
+            &settings.emulated_controller,
+            false,
+        );
+        if forced_ctype != CTYPE_PS {
+            return 0;
+        }
+        let players = nightjar_policy::controllers::Controllers::from_saved(
+            settings.controllers,
+            settings.multi_controller,
+        );
+        self.controllers
+            .iter()
+            .filter(|c| c.linked && usize::from(c.index) < MAX_PADS)
+            .fold(0, |mask, c| match players.sent_index(c.index) {
+                Some(sent) if sent < 16 => mask | (1 << sent),
+                _ => mask,
+            })
     }
 
     pub fn has_refused(&self) -> bool {
@@ -2735,17 +2842,19 @@ impl Sc26Manager {
     }
 
     pub fn announce_all(&mut self, active_mask: u16, motion: bool, queue: &mut InputQueue) {
+        let forced_ctype = self.forced_ctype;
         for c in &mut self.controllers {
             if c.linked && !c.refused {
-                c.announce(active_mask, motion, queue);
+                c.announce(active_mask, motion, forced_ctype, queue);
             }
         }
     }
 
     pub fn announce_new(&mut self, active_mask: u16, motion: bool, queue: &mut InputQueue) {
+        let forced_ctype = self.forced_ctype;
         for c in &mut self.controllers {
             if c.linked && !c.announced && !c.refused {
-                c.announce(active_mask, motion, queue);
+                c.announce(active_mask, motion, forced_ctype, queue);
             }
         }
     }
@@ -2901,6 +3010,26 @@ impl Sc26Manager {
         send_live: bool,
         queue: &mut InputQueue,
     ) -> Vec<u8> {
+        Self::flush_drained_mode_with(
+            drained,
+            active_mask,
+            motion,
+            CTYPE_UNKNOWN,
+            send_live,
+            queue,
+        )
+    }
+
+    /// Like [`Self::flush_drained_mode`], applying the stream's `forced_ctype` override to button,
+    /// touchpad, and motion filtering.
+    pub fn flush_drained_mode_with(
+        drained: Sc26Drained,
+        active_mask: u16,
+        motion: bool,
+        forced_ctype: u8,
+        send_live: bool,
+        queue: &mut InputQueue,
+    ) -> Vec<u8> {
         for (slot, ev) in drained.cancelled_touches {
             let _ = queue.send_controller_touch(
                 slot,
@@ -2915,7 +3044,8 @@ impl Sc26Manager {
         if !send_live {
             return drained.removed_slots;
         }
-        let caps = sc26_hid::arrival_capabilities(motion);
+        let (kind, caps, allowed_buttons) = sc26_arrival_spec(forced_ctype, motion);
+        let drop_touch_motion = drops_motion_and_touchpad_for(kind);
         let has_identity = queue.controller_identity();
         for ev in drained.events {
             match ev {
@@ -2928,9 +3058,9 @@ impl Sc26Manager {
                     send_gyro,
                 } => {
                     let buttons = sc26_hid::filter_button_flags(
-                        LI_CTYPE_STEAM,
+                        kind,
                         caps,
-                        decoded.buttons,
+                        decoded.buttons & allowed_buttons,
                         has_identity,
                     );
                     let _ = queue.send_controller(
@@ -2942,24 +3072,28 @@ impl Sc26Manager {
                         decoded.left_stick,
                         decoded.right_stick,
                     );
-                    for touch in touches.into_iter().flatten() {
-                        let _ = queue.send_controller_touch(
-                            slot,
-                            touch.event,
-                            touch.touchpad,
-                            touch.pointer_id,
-                            touch.x,
-                            touch.y,
-                            touch.pressure,
-                        );
-                    }
-                    if send_accel {
-                        let [ax, ay, az] = decoded.accel_ms2;
-                        let _ = queue.send_controller_motion(slot, motion_type::ACCEL, ax, ay, az);
-                    }
-                    if send_gyro {
-                        let [gx, gy, gz] = decoded.gyro_dps;
-                        let _ = queue.send_controller_motion(slot, motion_type::GYRO, gx, gy, gz);
+                    if !drop_touch_motion {
+                        for touch in touches.into_iter().flatten() {
+                            let _ = queue.send_controller_touch(
+                                slot,
+                                touch.event,
+                                touch.touchpad,
+                                touch.pointer_id,
+                                touch.x,
+                                touch.y,
+                                touch.pressure,
+                            );
+                        }
+                        if send_accel {
+                            let [ax, ay, az] = decoded.accel_ms2;
+                            let _ =
+                                queue.send_controller_motion(slot, motion_type::ACCEL, ax, ay, az);
+                        }
+                        if send_gyro {
+                            let [gx, gy, gz] = decoded.gyro_dps;
+                            let _ =
+                                queue.send_controller_motion(slot, motion_type::GYRO, gx, gy, gz);
+                        }
                     }
                 }
                 Sc26QueuedEvent::Battery {
@@ -2984,7 +3118,14 @@ impl Sc26Manager {
     ) -> Vec<u8> {
         let drained = self.drain_reports(motion);
         match queue {
-            Some(q) => Self::flush_drained(drained, active_mask, motion, q),
+            Some(q) => Self::flush_drained_mode_with(
+                drained,
+                active_mask,
+                motion,
+                self.forced_ctype,
+                true,
+                q,
+            ),
             None => drained.removed_slots,
         }
     }
@@ -3085,7 +3226,9 @@ impl Sc26Manager {
 
     /// Applies host motion rate updates (`0x5501`) and enables/disables hardware IMU streaming.
     pub fn set_motion(&mut self, index: u16, kind: u8, rate_hz: u16, motion_enabled: bool) {
-        let effective = if motion_enabled { rate_hz } else { 0 };
+        let allow_motion =
+            motion_enabled && !drops_motion_and_touchpad_for(effective_connect_as(LI_CTYPE_STEAM, self.forced_ctype));
+        let effective = if allow_motion { rate_hz } else { 0 };
         let worker = match &self.driver {
             Sc26Driver::Async { worker, .. } => worker.as_ref(),
             Sc26Driver::Sync(_) => None,
@@ -3204,17 +3347,18 @@ impl Sc26Manager {
         buttons_override: u32,
         queue: &mut InputQueue,
     ) {
+        let forced_ctype = self.forced_ctype;
         let Some(c) = self.find_by_index_mut(index) else {
             return;
         };
         if c.refused || !c.announced {
             return;
         }
-        let caps = sc26_hid::arrival_capabilities(motion);
+        let (kind, caps, allowed_buttons) = sc26_arrival_spec(forced_ctype, motion);
         let buttons = sc26_hid::filter_button_flags(
-            LI_CTYPE_STEAM,
+            kind,
             caps,
-            buttons_override,
+            buttons_override & allowed_buttons,
             queue.controller_identity(),
         );
         let _ = queue.send_controller(
@@ -3231,6 +3375,7 @@ impl Sc26Manager {
     /// Resets per-stream announcement and IMU state at stream end so reconnects re-probe and
     /// re-send `0x5500_0008`.
     pub fn reset(&mut self) {
+        self.forced_ctype = CTYPE_UNKNOWN;
         for c in &mut self.controllers {
             c.announced = false;
             c.needs_probe = c.linked;
@@ -3990,7 +4135,10 @@ mod tests {
 
         let state = Arc::new(Mutex::new(MockState {
             devices: vec![
-                // Lizard keyboard/mouse collection on Windows/macOS must be ignored.
+                // Lizard keyboard/mouse collection on Windows must be ignored; on macOS,
+                // BLE 28de:1303 exposes a single IOHIDUserDevice with primary usage page
+                // 0x0001 (nightjar#324, covered by `macos_ble_hid_enumeration_accepts_primary_usage_page_0x0001`).
+                #[cfg(not(target_os = "macos"))]
                 HidDeviceInfo {
                     path: "ble://kbd".into(),
                     vid: VALVE_VENDOR_ID,
@@ -4070,7 +4218,7 @@ mod tests {
                 .any(|p| pkt_magic(p) == magic::CONTROLLER_TOUCH && p[11] == 1)
         );
 
-        // 1 s later, keep-alive refreshes clear-mappings + lizard=0 + watchdog=0.
+        // 1 s later, keep-alive refreshes clear-mappings + lizard=0 without disabling watchdog 71.
         let before_ka = state.lock().unwrap().sent_features.len();
         let _ = mgr.drain_reports_at(true, t0 + Duration::from_secs(2));
         {
@@ -4079,11 +4227,14 @@ mod tests {
             assert!(added.iter().any(|f| f[1] == CMD_CLEAR_DIGITAL_MAPPINGS));
             assert!(added.iter().any(|f| {
                 f[1] == STEAM_SETTINGS_SET_VALUES
-                    && f[2] == 9
+                    && f[2] == 6
                     && f[3] == SETTING_LIZARD_MODE
                     && f[4] == 0
-                    && f[9] == SETTING_STEAM_WATCHDOG_ENABLE
-                    && f[10] == 0
+                    && f[3..3 + usize::from(f[2])]
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .all(|t| t[0] != SETTING_STEAM_WATCHDOG_ENABLE)
             }));
         }
 
@@ -4146,7 +4297,12 @@ mod tests {
                 .any(|f| f[1] == CMD_SET_DEFAULT_DIGITAL_MAPPINGS)
         );
         assert!(st.sent_features.last().is_some_and(|f| {
-            f[1] == STEAM_SETTINGS_SET_VALUES && f[3] == SETTING_LIZARD_MODE && f[4] == 1
+            f[1] == STEAM_SETTINGS_SET_VALUES
+                && f[2] == 9
+                && f[3] == SETTING_LIZARD_MODE
+                && f[4] == 1
+                && f[9] == SETTING_STEAM_WATCHDOG_ENABLE
+                && f[10] == 1
         }));
     }
 
@@ -4919,5 +5075,99 @@ mod tests {
         assert_eq!(state.lock().unwrap().close_count, 0);
 
         mgr.shutdown();
+    }
+
+    #[test]
+    fn emulated_controller_override_retypes_sc26_and_scopes_capabilities() {
+        use crate::config::Settings;
+        use crate::gamepad_types::{CTYPE_UNKNOWN, CTYPE_XBOX};
+        use nightjar_core::input::packets::capability;
+        use rubylight_protocol::steam_controller::{
+            LI_CCAP_STEAM_ATTRIBUTES, LI_CCAP_STEAM_HAPTIC, LI_CCAP_STEAM_SETTINGS,
+        };
+
+        let state = Arc::new(Mutex::new(MockState {
+            devices: vec![sc26_info(SC26_USB_PRODUCT_ID, "1-2")],
+            fw_build_time: 0x6A4D_85E3,
+            unit_serial: "FXA001",
+            ..Default::default()
+        }));
+        let registry = Registry::new();
+        let mut mgr = Sc26Manager::with_backend(Arc::new(MockBackend(state)));
+        assert!(mgr.scan(&registry, &[], false, 16, true).is_empty());
+
+        // Under "auto", SC26 keeps LI_CTYPE_STEAM and Steam attributes/capabilities.
+        let auto = Settings::default();
+        let mut listed = 0u16;
+        let auto_entries = mgr.launch_controllers(&auto, &mut listed);
+        assert_eq!(auto_entries.len(), 1);
+        assert_eq!(auto_entries[0].split(':').nth(1).unwrap(), "4");
+        assert_eq!(mgr.launch_playstation_mask(&auto), 0);
+
+        // Under Xbox override, SC26 announces as Xbox without SteamAttributes or motion/touchpad caps.
+        let xbox = Settings {
+            emulated_controller: "vhf_xbox_one".into(),
+            ..Settings::default()
+        };
+        let mut listed = 0u16;
+        let xbox_entries = mgr.launch_controllers(&xbox, &mut listed);
+        let xbox_parts: Vec<&str> = xbox_entries[0].split(':').collect();
+        assert_eq!(xbox_parts[1], "1");
+        let xbox_caps: u16 = xbox_parts[2].parse().unwrap();
+        assert_eq!(
+            xbox_caps
+                & (LI_CCAP_STEAM_ATTRIBUTES
+                    | LI_CCAP_STEAM_HAPTIC
+                    | LI_CCAP_STEAM_SETTINGS
+                    | capability::ACCEL
+                    | capability::GYRO
+                    | capability::TOUCHPAD
+                    | capability::DUAL_TOUCHPAD),
+            0
+        );
+        assert_eq!(mgr.launch_playstation_mask(&xbox), 0);
+
+        let mut q = sunshine_queue();
+        mgr.set_forced_ctype(CTYPE_XBOX);
+        mgr.announce_all(mgr.active_mask(), true, &mut q);
+        let xbox_pkts = drain(&mut q);
+        assert!(
+            xbox_pkts.iter().all(|p| SteamAttributes::decode(p).is_err()),
+            "non-Steam override must not send SteamAttributes"
+        );
+        let arrival = xbox_pkts
+            .iter()
+            .find(|p| pkt_magic(p) == magic::CONTROLLER_ARRIVAL)
+            .expect("Xbox arrival");
+        assert_eq!(arrival[9], CTYPE_XBOX);
+        assert_eq!(u16::from_le_bytes([arrival[10], arrival[11]]), xbox_caps);
+
+        // Under PlayStation override, SC26 sets psmap and clears 0x4000 (not a PS speaker) + Steam caps.
+        let ps = Settings {
+            emulated_controller: "vhf_ds4".into(),
+            ..Settings::default()
+        };
+        let mut listed = 0u16;
+        let ps_entries = mgr.launch_controllers(&ps, &mut listed);
+        let ps_parts: Vec<&str> = ps_entries[0].split(':').collect();
+        assert_eq!(ps_parts[1], "2");
+        let ps_caps: u16 = ps_parts[2].parse().unwrap();
+        assert_eq!(
+            ps_caps & (LI_CCAP_STEAM_ATTRIBUTES | LI_CCAP_STEAM_HAPTIC | LI_CCAP_STEAM_SETTINGS),
+            0
+        );
+        assert_eq!(mgr.launch_playstation_mask(&ps), 1);
+
+        mgr.reset();
+        assert_eq!(mgr.forced_ctype(), CTYPE_UNKNOWN);
+    }
+
+    #[test]
+    fn macos_ble_hid_enumeration_accepts_primary_usage_page_0x0001() {
+        assert!(is_sc26_hid_ids_for_os(VALVE_VENDOR_ID, 0x1303, 0x0001, -1, true));
+        assert!(is_sc26_hid_ids_for_os(VALVE_VENDOR_ID, 0x1303, 0x0001, 0, true));
+        assert!(!is_sc26_hid_ids_for_os(VALVE_VENDOR_ID, 0x1303, 0x0001, 1, true));
+        assert!(!is_sc26_hid_ids_for_os(VALVE_VENDOR_ID, 0x1303, 0x0001, -1, false));
+        assert!(!is_sc26_hid_ids_for_os(VALVE_VENDOR_ID, 0x1302, 0x0001, -1, true));
     }
 }

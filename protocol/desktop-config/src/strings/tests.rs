@@ -363,7 +363,7 @@ fn every_marked_text_has_an_entry_in_every_language() {
 const SAME_IN_ENGLISH: &[&str] = &[
     "Xbox", "PlayStation", "Nintendo", "HDR", "CPU", "GPU", "Guide", "Start", "Radeon Anti-Lag", "Radeon Chill", "Radeon Boost",
     "Radeon Image Sharpening", "Enhanced Sync", "Frame Rate Target Control", "AMD Fluid Motion Frames", "Radeon Super Resolution",
-    "Rubylight {}", "NVIDIA GameStream", "Nightjar {}", "{} %", "Ctrl", "Shift", "Ctrl+F", "V-Sync", "{} ms", "{} fps", "OK",
+    "Rubylight {}", "NVIDIA GameStream", "Nightjar {}", "{} %", "Ctrl", "Shift", "Ctrl+F", "V-Sync", "{} ms", "{} fps", "{} nits", "OK",
     "Share / Misc", "PIN", "Co-op", "Enter", "Del", "{} s", "{} min", "Stereo", "Codec", "Back / Select", "Software", "Video", "Audio",
     "Jitter", "Offline", "PCs", "Streaming", "App", "Relay (DERP)", "Store", "Bitrate", "Debug", "Headset", "Overlay",
     "Frame pacing", "Input-only", "Mouse", "Display ({} Hz)", "X / West", "Paddle 1", "Paddle 2", "Paddle 3", "Paddle 4", "Type",
@@ -371,6 +371,9 @@ const SAME_IN_ENGLISH: &[&str] = &[
     "5.1 surround", "7.1 surround", "7.1.4 surround", "Game Bar", "Collection", "Online", "Desktop", "Renderer", "PC",
     "Low Latency Mode", "Smooth Motion", "PyroWave", "USB", "Decoder", "Image", "System", "Frame Warp", "RTX HDR", "RTX Video",
     "Online · {}", "Internet (IPv6)", "Controller", "Details", "Standard", "Genre", "Genres", "{} h", "Vibration", "Installation",
+    "Wake-on-LAN",
+    "Trackpad", "Touchpad", "Multi-touch",
+    "Steam Controller", "Xbox One", "Xbox 360 (ViGEmBus)", "DualShock 4", "DualSense (USB/IP)", "Switch 2 Pro (USB/IP)", "DualShock 4 (ViGEmBus)",
 ];
 
 #[test]

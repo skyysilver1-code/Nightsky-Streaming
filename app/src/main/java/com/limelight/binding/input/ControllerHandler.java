@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 import android.view.InputDevice;
@@ -21,11 +22,15 @@ import android.view.MotionEvent;
 import com.limelight.Game;
 import com.limelight.binding.audio.AndroidAudioRenderer;
 import com.limelight.binding.input.driver.AbstractController;
+import com.limelight.binding.input.driver.DualSenseController;
 import com.limelight.binding.input.driver.UsbDriverListener;
+import com.limelight.binding.input.haptics.UsbRumbleSink;
+import com.limelight.binding.input.haptics.WaveformHapticsSink;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarInputJni;
+import com.limelight.preferences.EmulatedControllerPolicy;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.GameGestures;
 import com.limelight.utils.Vector2d;
@@ -36,6 +41,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 
@@ -116,6 +122,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     final ConcurrentHashMap<Integer, InputDeviceContext> inputDeviceContexts = new ConcurrentHashMap<>();
     final ConcurrentHashMap<Integer, UsbDeviceContext> usbDeviceContexts = new ConcurrentHashMap<>();
     final ConcurrentHashMap<Short, AbstractController> waveformControllers = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<Short, WaveformHapticsSink> companionWaveformSinks = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<Short, UsbRumbleSink> companionRumbleSinks = new ConcurrentHashMap<>();
     final Set<Integer> failedUsbDevices = ConcurrentHashMap.newKeySet();
     final AtomicIntegerArray controllerSlotsWithInput = new AtomicIntegerArray(MAX_GAMEPADS);
 
@@ -153,6 +161,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     final PreferenceConfiguration prefConfig;
     // Nightsky: the controller mouse's buttons, speeds, scroll direction and deadzone (ControllerMouseSettingsView).
     private volatile com.limelight.preferences.ControllerMouseConfig controllerMouseConfig;
+    /** Session-wide LI_CTYPE_* override from {@code list_emulated_controller}; 0 keeps per-controller connectAs. */
+    final byte forcedControllerType;
     /** The chosen "Buttons to show/hide the Control Center" as button flags; 0 when Unset. */
     final int menuComboMask;
     final boolean touchpadButtonSession, onscreenOwnPlayerSession, steamControlsSession;
@@ -168,7 +178,9 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     ModelListener modelListener;
     java.util.List<String[]> controllerModels = java.util.Collections.emptyList();
     Runnable controllerAddedListener;
+    private final CopyOnWriteArrayList<Runnable> slotTopologyListeners = new CopyOnWriteArrayList<>();
     volatile PadCapture padCapture;
+    volatile RadialWheelHost radialWheelHost;
     final AtomicInteger captureGeneration = new AtomicInteger();
 
     final ControllerDeviceClassifier classifier = new ControllerDeviceClassifier(this);
@@ -179,6 +191,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     final ControllerGamepadRouter gamepad = new ControllerGamepadRouter(this);
     final ControllerButtonRouter buttons = new ControllerButtonRouter(this);
     final ControllerUsbRouter usb = new ControllerUsbRouter(this);
+    final JoyConControllerSupport joyCon = new JoyConControllerSupport(inputDeviceContexts::get);
 
     public ControllerHandler(Activity activityContext, NvConnection conn, GameGestures gestures, PreferenceConfiguration prefConfig) {
         this.activityContext = activityContext;
@@ -187,6 +200,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         this.prefConfig = prefConfig;
         this.controllerMouseConfig = com.limelight.preferences.ControllerMouseConfig.load(activityContext,
                 prefConfig.analogStickForScrolling);
+        this.forcedControllerType = EmulatedControllerPolicy.forcedControllerType(prefConfig.emulatedController);
         this.menuComboMask = NightjarInputJni.menuComboMask(prefConfig.gamepadMenuCombo, prefConfig.gamepadQuitCombo);
         this.touchpadButtonSession = prefConfig.showTouchpadButton && !prefConfig.onlyL3R3;
         this.onscreenOwnPlayerSession = onscreenOwnsPlayerOne(prefConfig);
@@ -255,6 +269,19 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         void stick(int controllerId, float x, float y);
     }
 
+    /** Host bridge for the "Hold Start" 8-sector radial quick wheel during a stream. */
+    public interface RadialWheelHost {
+        StartRadialWheelState.StartDownAction onStartDown(Object owner, boolean repeat);
+        boolean onChord(Object owner);
+        StartRadialWheelState.StartUpAction onStartUp(Object owner);
+        void onStickInput(float x, float y);
+        void onHatInput(float hatX, float hatY);
+        boolean onButtonWhileOverlayVisible(int keyCode, boolean down);
+        boolean isOverlayVisible();
+        boolean isWheelOpen();
+        void dismiss(boolean keepSwallowingIfHeld);
+    }
+
     /** What a controller's battery reported, in BatteryState's terms. */
     static final class BatteryReading {
         final int status;
@@ -299,6 +326,10 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         if (capture != null) gamepad.releaseInput(false);
     }
 
+    public void setRadialWheelHost(RadialWheelHost host) {
+        radialWheelHost = host;
+    }
+
     public void setInputEnabled(boolean enabled) {
         inputEnabled = enabled;
         if (!enabled) {
@@ -322,11 +353,161 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     /** Clears active and focus-cached rumble across all slots (e.g. when Quick Suspend pauses the game). */
     public void stopAllRumble() {
         backgroundThreadHandler.post(() -> {
+            rumble.clearSecondaryState();
             for (short slot = 0; slot < 16; slot++) {
                 rumble.handleRumble(slot, (short) 0, (short) 0);
                 rumble.handleRumbleTriggers(slot, (short) 0, (short) 0);
             }
         });
+    }
+
+    public void submitAudioHapticsRumble(short low, short high) {
+        rumble.submitAudioHapticsRumble(low, high, SystemClock.uptimeMillis());
+    }
+
+    public void clearAudioHapticsRumble() {
+        rumble.clearAudioHapticsRumble(SystemClock.uptimeMillis());
+    }
+
+    public boolean isDeviceHostRumbleActive() {
+        return rumble.isDeviceHostRumbleActive(SystemClock.uptimeMillis());
+    }
+
+    public boolean hasRumbleCapableController() {
+        return rumble.hasRumbleCapableController();
+    }
+
+    public void submitAuthoredFallbackRumble(short controllerNumber, short low, short high) {
+        rumble.submitAuthoredFallbackRumble(controllerNumber, low, high, SystemClock.uptimeMillis());
+    }
+
+    public void expireAuthoredFallbackRumble() {
+        rumble.expireAuthoredFallbackRumble(SystemClock.uptimeMillis());
+    }
+
+    public void setHardwareWaveformActive(short controllerNumber, boolean active) {
+        rumble.setHardwareWaveformActive(controllerNumber, active, SystemClock.uptimeMillis());
+    }
+
+    /** Whether rumble is enabled by the session's vibration preference. */
+    public boolean isRumbleAllowed() {
+        return rumbleAllowed;
+    }
+
+    /** Registers an output-only USB rumble companion (e.g. GameSir Android mode) for a player slot. */
+    public void registerCompanionRumbleSink(short controllerNumber, UsbRumbleSink sink) {
+        if (controllerNumber < 0 || sink == null || stopped) {
+            return;
+        }
+        companionRumbleSinks.put(controllerNumber, sink);
+        resendControllerArrivals();
+    }
+
+    /** Unregisters an output-only USB rumble companion for a player slot. */
+    public void unregisterCompanionRumbleSink(short controllerNumber, UsbRumbleSink sink) {
+        if (controllerNumber < 0 || sink == null) {
+            return;
+        }
+        if (companionRumbleSinks.remove(controllerNumber, sink) && !stopped) {
+            resendControllerArrivals();
+        }
+    }
+
+    /** Registers an output-only USB waveform companion (e.g. Razer Kishi) for a player slot. */
+    public void registerCompanionWaveformSink(short controllerNumber, WaveformHapticsSink sink) {
+        if (controllerNumber < 0 || sink == null || stopped) {
+            return;
+        }
+        companionWaveformSinks.put(controllerNumber, sink);
+        resendControllerArrivals();
+    }
+
+    /** Unregisters an output-only USB waveform companion for a player slot. */
+    public void unregisterCompanionWaveformSink(short controllerNumber, WaveformHapticsSink sink) {
+        if (controllerNumber < 0 || sink == null) {
+            return;
+        }
+        if (companionWaveformSinks.remove(controllerNumber, sink)) {
+            setHardwareWaveformActive(controllerNumber, false);
+            if (!stopped) {
+                resendControllerArrivals();
+            }
+        }
+    }
+
+    /**
+     * Finds the unique assigned Android InputDevice slot matching a USB vendor/product ID.
+     * Returns -1 if zero or multiple distinct slots match, preventing mis-association.
+     */
+    public synchronized short findUniqueInputSlotForUsb(int vendorId, int productId) {
+        short matchedSlot = -1;
+        for (InputDeviceContext ctx : inputDeviceContexts.values()) {
+            if (ctx.assignedControllerNumber && ctx.vendorId == vendorId && ctx.productId == productId) {
+                if (matchedSlot == -1) {
+                    matchedSlot = ctx.controllerNumber;
+                } else if (matchedSlot != ctx.controllerNumber) {
+                    return -1;
+                }
+            }
+        }
+        return matchedSlot;
+    }
+
+    /** Populates active USB DualSense controllers keyed by USB device name along with their slots. */
+    public synchronized void collectActiveDualSenses(
+            Map<String, DualSenseController> outControllers,
+            Map<String, Short> outSlots) {
+        for (UsbDeviceContext ctx : usbDeviceContexts.values()) {
+            if (ctx.device instanceof DualSenseController) {
+                DualSenseController ds = (DualSenseController) ctx.device;
+                String name = ds.getUsbDeviceName();
+                if (name != null) {
+                    outControllers.put(name, ds);
+                    outSlots.put(name, ctx.assignedControllerNumber ? ctx.controllerNumber : (short) -1);
+                }
+            }
+        }
+    }
+
+    /** Finds an active USB DualSense controller by its USB device name, or null. */
+    public synchronized DualSenseController findDualSenseByUsbName(String deviceKey) {
+        if (deviceKey == null) {
+            return null;
+        }
+        for (UsbDeviceContext ctx : usbDeviceContexts.values()) {
+            if (ctx.device instanceof DualSenseController) {
+                DualSenseController ds = (DualSenseController) ctx.device;
+                if (deviceKey.equals(ds.getUsbDeviceName())) {
+                    return ds;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Clears authored waveform-to-rumble fallback state (e.g. when toggled off live). */
+    public void resetWaveformFallback() {
+        usb.resetWaveformFallback();
+    }
+
+    /** Registers a listener notified asynchronously when controller slot assignments change. */
+    public void addSlotTopologyListener(Runnable listener) {
+        if (listener != null) {
+            slotTopologyListeners.addIfAbsent(listener);
+        }
+    }
+
+    /** Unregisters a previously added slot topology listener. */
+    public void removeSlotTopologyListener(Runnable listener) {
+        if (listener != null) {
+            slotTopologyListeners.remove(listener);
+        }
+    }
+
+    void notifySlotTopologyChanged() {
+        for (Runnable listener : slotTopologyListeners) {
+            listener.run();
+        }
     }
 
     public void disableSensors() {
@@ -448,6 +629,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     }
 
     static boolean isController(InputDevice device) { return ControllerDeviceClassifier.isController(device); }
+    public static boolean isRemoteControlDevice(InputDevice device) { return ControllerDeviceClassifier.isRemoteControlDevice(device); }
     public static boolean isRemoteControlEvent(KeyEvent event) { return ControllerDeviceClassifier.isRemoteControlEvent(event); }
     public static boolean isGameControllerDevice(InputDevice device) { return ControllerDeviceClassifier.isGameControllerDevice(device); }
     public static short getAttachedControllerMask(Context context) { return ControllerDeviceClassifier.getAttachedControllerMask(context); }
@@ -487,6 +669,39 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     static boolean takesDeviceMotion(boolean fallbackToDevice, short controllerNumber, short padCapabilities, ControllerButtonMap map) { return NightjarInputJni.takesDeviceMotion(fallbackToDevice, controllerNumber, padCapabilities, map.connectAs()); }
     static boolean motionOverridesType(byte detected, boolean hasMotion, ControllerButtonMap map) { return NightjarInputJni.motionOverridesType(detected, hasMotion, map.connectAs()); }
     static boolean needsClickpadEmulation(ControllerButtonMap map) { return NightjarInputJni.needsClickpadEmulation(map.targetButtonFlags()); }
+
+    /** Effective connect-as type for a controller: session emulated-controller override beats per-controller connectAs. */
+    byte effectiveConnectAs(ControllerButtonMap map) {
+        if (forcedControllerType != MoonBridge.LI_CTYPE_UNKNOWN) {
+            return forcedControllerType;
+        }
+        return map == null ? ControllerButtonMap.CONNECT_AS_AUTOMATIC : map.connectAs();
+    }
+
+    boolean isConnectAsForcedOrPinned(ControllerButtonMap map) {
+        return effectiveConnectAs(map) != ControllerButtonMap.CONNECT_AS_AUTOMATIC;
+    }
+
+    boolean dropsMotionAndTouchpadFor(ControllerButtonMap map) {
+        return NightjarInputJni.dropsMotionAndTouchpad(effectiveConnectAs(map));
+    }
+
+    short arrivalCapabilitiesFor(short capabilities, ControllerButtonMap map) {
+        return NightjarInputJni.arrivalCapabilities(capabilities, effectiveConnectAs(map));
+    }
+
+    byte inputDeviceArrivalTypeFor(byte detected, boolean hasMotion, ControllerButtonMap map) {
+        return NightjarInputJni.inputDeviceArrivalType(detected, hasMotion, effectiveConnectAs(map),
+                map == null ? 0 : map.targetButtonFlags());
+    }
+
+    boolean takesDeviceMotionFor(boolean fallbackToDevice, short controllerNumber, short padCapabilities, ControllerButtonMap map) {
+        return NightjarInputJni.takesDeviceMotion(fallbackToDevice, controllerNumber, padCapabilities, effectiveConnectAs(map));
+    }
+
+    boolean motionOverridesTypeFor(byte detected, boolean hasMotion, ControllerButtonMap map) {
+        return NightjarInputJni.motionOverridesType(detected, hasMotion, effectiveConnectAs(map));
+    }
 
     static boolean updateMappedButton(Map<Integer, Integer> pressedButtons, int physicalKey, int target, boolean down) {
         int normalized = NightjarInputJni.normalizeMappedTarget(target);
@@ -554,9 +769,10 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         public boolean external, reservedControllerNumber;
         public float leftStickDeadzoneRadius, rightStickDeadzoneRadius, stickOuterDeadzone, triggerDeadzone;
         public volatile boolean assignedControllerNumber;
-        public short controllerNumber;
+        public volatile short controllerNumber;
         public ControllerAxisMap axisMap = new ControllerAxisMap();
         public final ControllerAxisMap.Report mappedReport = new ControllerAxisMap.Report();
+        public GamepadStickCalibration stickCalibration = GamepadStickCalibration.IDENTITY;
         public int inputMap = 0;
         public byte leftTrigger = 0x00, rightTrigger = 0x00;
         public short rightStickX = 0x0000, rightStickY = 0x0000, leftStickX = 0x0000, leftStickY = 0x0000;
@@ -572,6 +788,13 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         };
         Runnable guideTapEnd;
         KeyEvent guideHeldDown;
+        boolean startTapping;
+        Runnable startTapEnd;
+        KeyEvent startHeldDown;
+        boolean usbStartDown;
+        boolean usbStartTapping;
+        boolean usbWheelSwallowB;
+        Runnable usbStartTapEnd;
         public int mouseEmulationLastInputMap;
         public boolean mouseEmulationFixedStepHeld;
         public int mouseEmulationStep = FixedStepMouse.MIN_STEP;
@@ -613,6 +836,19 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                 guideTapEnd = null;
             }
             guideTapping = false;
+            if (startTapEnd != null) {
+                mainThreadHandler.removeCallbacks(startTapEnd);
+                startTapEnd = null;
+            }
+            startTapping = false;
+            startHeldDown = null;
+            if (usbStartTapEnd != null) {
+                mainThreadHandler.removeCallbacks(usbStartTapEnd);
+                usbStartTapEnd = null;
+            }
+            usbStartDown = false;
+            usbStartTapping = false;
+            usbWheelSwallowB = false;
         }
 
         public void sendControllerArrival() {}
@@ -632,6 +868,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         public boolean quadVibrators, hasRgbLed, triggersIdleNegative, leftTriggerAxisUsed, rightTriggerAxisUsed, hatXAxisUsed, hatYAxisUsed;
         public short lowFreqMotor, highFreqMotor, leftTriggerMotor, rightTriggerMotor, gyroReportRateHz, accelReportRateHz;
         public SensorManager sensorManager;
+        public SensorManager gyroSensorManager;
+        SensorManager gyroListenerManager;
         public ControllerMotionBridge.MotionListener gyroListener, accelListener;
         public InputDevice inputDevice;
         public LightsManager.LightsSession lightsSession;
@@ -645,6 +883,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         public int emulatingButtonFlags = 0;
         public boolean hasSelect, hasMode, hasPaddles, hasShare, needsClickpadEmulation, hasHardwareDpadKeys;
         public long lastLbUpTime = 0, lastRbUpTime = 0, startDownTime = 0;
+        JoyConMapping.DeviceState joyCon;
         boolean destroyed;
 
         public final Runnable batteryStateUpdateRunnable = new Runnable() {
@@ -699,11 +938,11 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             @Override public void run() { lifecycle.runUsbBatteryStateUpdate(UsbDeviceContext.this, this); }
         };
 
-        byte arrivalType() { return inputDeviceArrivalType(device.getType(), deviceSensors != null, buttonMap); }
+        byte arrivalType() { return inputDeviceArrivalTypeFor(device.getType(), deviceSensors != null, buttonMap); }
 
         int clickpadButtons(int buttons) {
             NightjarInputJni.applyUsbClickpad(
-                    buttons, clickpadSwallowed, device.getType(), buttonMap.connectAs(),
+                    buttons, clickpadSwallowed, device.getType(), effectiveConnectAs(buttonMap),
                     deviceSensors != null, needsClickpadEmulation(buttonMap), clickpadOut);
             clickpadSwallowed = clickpadOut[1];
             return clickpadOut[0];

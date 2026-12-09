@@ -13,6 +13,8 @@ impl App {
         session: nightjar_core::session::Session,
         facts: stream::Facts,
     ) {
+        self.ui_feedback.suspend_for_stream();
+        ui::feedback_hook::set_stream_active(&self.gui.ctx, true);
         self.overlay = StreamOverlay::default();
         // The Control Center's hints start with what started the stream.
         self.overlay.input = self.launcher.input_source;
@@ -125,6 +127,37 @@ impl App {
         // A bitrate the player set before a reconnect keeps automatic bitrate off, as it was.
         let manual_bitrate = connecting.plan().bitrate_before_manual.is_some();
         let mut streaming = Streaming::new(connecting, session, facts, display);
+        // Load custom mobile virtual pad layouts if saved in the config folder.
+        let osc_land_path = self.store.dir().join("osc_layout_landscape.json");
+        if let Ok(bytes) = std::fs::read(&osc_land_path)
+            && let Ok(layout) = serde_json::from_slice(&bytes)
+        {
+            streaming.mobile.pad_layout_landscape = layout;
+        }
+        let osc_port_path = self.store.dir().join("osc_layout_portrait.json");
+        if let Ok(bytes) = std::fs::read(&osc_port_path)
+            && let Ok(layout) = serde_json::from_slice(&bytes)
+        {
+            streaming.mobile.pad_layout_portrait = layout;
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let ui_win = ios_bridge::uikit_window(self.window);
+            let with_mic = settings.microphone
+                && !streaming.microphone_muted
+                && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor
+                && streaming.session.microphone_available();
+            ios_bridge::configure_audio_session(with_mic, settings.mic_allow_bluetooth);
+            streaming.mobile.ios_audio_mic_state = Some((with_mic, settings.mic_allow_bluetooth));
+            ios_bridge::request_orientation(ui_win, settings.stream_orientation);
+            if settings.hdr && settings.hdr_max_brightness {
+                ios_bridge::set_hdr_brightness(ui_win, true);
+            }
+            if settings.gamepad_motion_fallback && settings.controller_motion {
+                ios_bridge::set_device_motion_enabled(true);
+            }
+            ios_bridge::install_pencil_interaction(ui_win);
+        }
         // Before automatic bitrate is turned on below. Another PC's off is not this stream's to wait
         // for: it stays for the app's end.
         if let Some(at) = self
@@ -161,6 +194,8 @@ impl App {
         }
         // SAFETY: a live window.
         let focused = unsafe { SDL_GetWindowFlags(self.window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+        // A stream that opens behind another window starts silent with Mute in background.
+        streaming.audio_follows_focus(focused);
         // The launch curtain's buttons keep the pointer; the stream takes it as the curtain lifts.
         let curtain = streaming.curtain_down();
         if focused && !curtain {
@@ -202,12 +237,16 @@ impl App {
         let decoder_notes: Vec<String> = Vec::new();
         let packed_note = self.packed_note.take();
         let pyrowave_note = self.pyrowave_note.take();
+        let steamos_vrr_overlay_note = self.steamos_vrr_overlay_note.take();
+        let dock_vrr_note = self.dock_vrr_note.take();
         let kms_notes = std::mem::take(&mut self.kms_notes);
         let notices: Vec<&str> = hdr_note
             .into_iter()
             .chain(kms_notes.iter().map(String::as_str))
             .chain(packed_note.as_deref())
             .chain(pyrowave_note.as_deref())
+            .chain(steamos_vrr_overlay_note.as_deref())
+            .chain(dock_vrr_note.as_deref())
             .chain(decoder_notes.iter().map(String::as_str))
             .chain(pyrowave.as_deref())
             .chain(streaming.facts.pyrowave_link.as_deref())
@@ -241,11 +280,20 @@ impl App {
         } else {
             None
         };
-        let pad = handheld::gamescope().then(|| {
-            let style = crate::glyphs::Style::of_brands(self.pads.pads.iter().map(gamepad::Pad::brand));
-            pad_menu_hint(self.pads.menu_combo(), self.pads.quit_combo(), |combo| style.quit_combo(combo))
-        }).flatten();
-        let toast = start_toast(warning, (!notices.is_empty()).then_some(notices.as_str()), pad);
+        let pad = handheld::gamescope()
+            .then(|| {
+                let style =
+                    crate::glyphs::Style::of_brands(self.pads.pads.iter().map(gamepad::Pad::brand));
+                pad_menu_hint(self.pads.menu_combo(), self.pads.quit_combo(), |combo| {
+                    style.quit_combo(combo)
+                })
+            })
+            .flatten();
+        let toast = start_toast(
+            warning,
+            (!notices.is_empty()).then_some(notices.as_str()),
+            pad,
+        );
         streaming.show_toast(toast);
         // Controllers this PC has no player slot for: said below the start's own notice.
         if let Some(refused) = self.pads.refused_notice() {
@@ -253,8 +301,21 @@ impl App {
         }
         // Controllers connected here while a settings layer has Controllers Off: said with the layer,
         // so a PC's or game's own Off is not mistaken for a controller the PC lost.
-        if let Some(off) = streaming.controllers_off_notice(self.pads.pads.len()) {
+        if let Some(off) = streaming.controllers_off_notice(self.pads.connected_count()) {
             streaming.add_toast(off);
+        }
+        #[cfg(target_os = "windows")]
+        if settings.controllers
+            && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor
+            && self.pads.has_sc26()
+            && gamepad::local_steam_running()
+        {
+            eprintln!(
+                "nightjar: Steam is running on this PC alongside a Steam Controller; close Steam or disable its Desktop Layout to avoid double inputs"
+            );
+            streaming.add_toast(tr(
+                "Steam is running on this PC alongside your Steam Controller, which can cause double inputs. Close Steam on this PC or turn off Steam’s Desktop Layout for this controller.",
+            ));
         }
         // Leaving for Settings or triggering a host update would close Nightjar instead where the
         // stream's end closes it.
@@ -524,7 +585,27 @@ impl App {
         // Kept for the next stream, which turns the PC's automatic bitrate on only after it is off.
         let stopped_host = streaming.host_id;
         let closes_app = streaming.closes_app;
+        self.overlay.floating_orb_finger = None;
+        let mut released_pc_mods = Vec::new();
+        self.overlay.pc_keyboard.release_modifiers(&mut released_pc_mods);
+        if !released_pc_mods.is_empty() {
+            let keys: Vec<(u16, bool, u8, u8)> = released_pc_mods
+                .iter()
+                .map(|ev| (ev.vk, ev.down, ev.modifiers, ev.flags))
+                .collect();
+            streaming.send_pc_keys(&keys);
+        }
+        self.overlay.pc_keyboard.visible = false;
         let (stop, teardown) = streaming.finish(self.window, &mut self.pads);
+        self.ui_feedback.resume_after_stream();
+        #[cfg(target_os = "ios")]
+        {
+            let ui_win = ios_bridge::uikit_window(self.window);
+            ios_bridge::request_orientation(
+                ui_win,
+                nightjar_policy::touch_modes::StreamOrientation::Rotate,
+            );
+        }
         // A player who just left a stream, maybe with a controller, is still there.
         self.screen_awake.active(Instant::now());
         // The ones that reached their PC are done with; another PC's stays beside this one.
@@ -570,7 +651,11 @@ impl App {
             };
             let ended = match exit {
                 Exit::CloseWindow => {
-                    self.running = false;
+                    if !self.quit_requested && self.can_hide_to_tray() {
+                        self.hide_to_tray();
+                    } else {
+                        self.running = false;
+                    }
                     None
                 }
                 Exit::User | Exit::Reconnect | Exit::Ended(None) => None,
@@ -611,7 +696,12 @@ impl App {
         self.second_screen_step();
         let window = self.window;
         let renderer = self.renderer;
-        let display = display_of(window);
+        #[cfg(target_os = "ios")]
+        let ios_info = ios_bridge::display_info(ios_bridge::uikit_window(window));
+        #[cfg(not(target_os = "ios"))]
+        let ios_info: Option<ios_bridge::DisplayInfo> = None;
+        let display = startup::display_of_with_info(window, ios_info);
+        self.overlay.cached_ios_info = ios_info;
         // The stream menu animates at most once per refresh.
         let menu_frame = Duration::from_secs_f32(1.0 / display.refresh_hz.max(30.0));
         let renderer_lost = self.is_renderer_lost()
@@ -622,6 +712,17 @@ impl App {
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
+        #[cfg(target_os = "ios")]
+        if let Some(info) = ios_info {
+            streaming
+                .mobile
+                .set_cached_safe_insets(stream::mobile_runtime::SafeInsets {
+                    top: info.safe_top.max(0.0),
+                    bottom: info.safe_bottom.max(0.0),
+                    left: info.safe_left.max(0.0),
+                    right: info.safe_right.max(0.0),
+                });
+        }
         // SAFETY: the window lives as long as the app.
         let away =
             unsafe { SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) != 0 };
@@ -742,6 +843,66 @@ impl App {
             streaming.needs_redraw = true;
         }
         streaming.pump_touchpad(window);
+        streaming.tick_mobile(window, &mut self.pads);
+        let gestures = std::mem::take(&mut streaming.mobile.pending_gestures);
+        for gesture in gestures {
+            use nightjar_policy::touch_modes::FingerTapAction;
+            match gesture {
+                FingerTapAction::None => {}
+                FingerTapAction::ControlCenter => {
+                    streaming.toggle_menu(window, &mut self.pads);
+                    streaming.needs_redraw = true;
+                }
+                FingerTapAction::Keyboard => {
+                    streaming.toggle_screen_keyboard(window);
+                }
+                FingerTapAction::PcKeyboard => {
+                    if self.overlay.pc_keyboard.visible {
+                        let mut released = Vec::new();
+                        self.overlay.pc_keyboard.release_modifiers(&mut released);
+                        if !released.is_empty() {
+                            let keys: Vec<(u16, bool, u8, u8)> = released
+                                .iter()
+                                .map(|ev| (ev.vk, ev.down, ev.modifiers, ev.flags))
+                                .collect();
+                            streaming.send_pc_keys(&keys);
+                        }
+                    } else {
+                        streaming.release_virtual_pad(&self.pads);
+                        streaming.mobile.osc_was_active = false;
+                    }
+                    self.overlay.pc_keyboard.visible = !self.overlay.pc_keyboard.visible;
+                    streaming.needs_redraw = true;
+                }
+                FingerTapAction::OnScreenControls => {
+                    streaming.settings.show_onscreen_controls =
+                        !streaming.settings.show_onscreen_controls;
+                    if !streaming.settings.show_onscreen_controls {
+                        streaming.release_virtual_pad(&self.pads);
+                        streaming.mobile.osc_was_active = false;
+                    }
+                    streaming.needs_redraw = true;
+                }
+                FingerTapAction::RightClick => {
+                    streaming.session.input(|q| {
+                        let _ = q.send_mouse_button(
+                            nightjar_core::input::packets::mouse_button::RIGHT,
+                            true,
+                        );
+                        let _ = q.send_mouse_button(
+                            nightjar_core::input::packets::mouse_button::RIGHT,
+                            false,
+                        );
+                    });
+                }
+                FingerTapAction::Escape => {
+                    streaming.session.input(|q| {
+                        let _ = q.send_keyboard(0x8000 | 0x1B, true, 0, 0);
+                        let _ = q.send_keyboard(0x8000 | 0x1B, false, 0, 0);
+                    });
+                }
+            }
+        }
         streaming.pump();
         if let Some(host) = self.hosts.get(streaming.host_id) {
             self.overlay.hints = host.native.session_hints();
@@ -776,6 +937,11 @@ impl App {
             &mut self.save_failed_told,
             streaming,
         );
+        // macOS asks for the password for a USB device, and its prompt may not say why: the
+        // stream does, again and again for as long as the prompt is up.
+        if let Some(why) = streaming.usb.as_mut().and_then(crate::usb::Panel::take_notice) {
+            streaming.add_toast(why);
+        }
         if let Some((_, at)) = &streaming.toast {
             // The lost-network notice stays until a network returns.
             if at.elapsed() > stream::TOAST_SHOWN && !streaming.network_lost {
@@ -837,6 +1003,15 @@ impl App {
         if shortcuts_changed && let Err(e) = self.store.save_shortcuts(&self.launcher.shortcuts) {
             streaming.show_toast(trf("Could not save shortcuts: {}", &[&e]));
         }
+        if std::mem::take(&mut self.overlay.osc_layout_dirty) {
+            let dir = self.store.dir();
+            if let Ok(json) = serde_json::to_vec_pretty(&streaming.mobile.pad_layout_landscape) {
+                let _ = std::fs::write(dir.join("osc_layout_landscape.json"), json);
+            }
+            if let Ok(json) = serde_json::to_vec_pretty(&streaming.mobile.pad_layout_portrait) {
+                let _ = std::fs::write(dir.join("osc_layout_portrait.json"), json);
+            }
+        }
         // No picture for 12 s after the start means the stream never came up.
         if streaming.facts.role != nightjar_core::http::AppRole::InputOnly
             && !streaming.has_picture()
@@ -862,7 +1037,7 @@ impl App {
         // The stream ends on it (`render_device_ended`); the launcher then makes the renderer again.
         // SAFETY: reading the event type.
         self.note_render_device(SDL_EventType(unsafe { event.r#type }));
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.take_pairing_url(event) {
             return;
         }
@@ -877,10 +1052,14 @@ impl App {
         self.track_visibility(event);
         // SAFETY: reading the event type.
         let kind = SDL_EventType(unsafe { event.r#type });
+        if kind == SDL_EVENT_QUIT {
+            self.quit_requested = true;
+        }
         if kind == SDL_EVENT_GAMEPAD_REMOVED {
             // SAFETY: union member matches `SDL_EVENT_GAMEPAD_REMOVED`.
             let pad_id = unsafe { event.gdevice.which.0 };
             self.stick_nav.remove_pad(pad_id);
+            self.trigger_nav.remove_pad(pad_id);
             self.nav_repeat.remove_pad(pad_id);
         }
         if matches!(
@@ -917,6 +1096,7 @@ impl App {
         if key_action == Some(Action::Screenshot) && !repeat {
             self.screenshot_requested = true;
             if let Some((s, _)) = self.streaming.as_mut() {
+                s.release_win_keys();
                 s.needs_redraw = true;
             }
             return;
@@ -957,13 +1137,189 @@ impl App {
         ) {
             streaming.display_changed(self.renderer);
         }
+        if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
+            self.gui.clear_touch_state();
+        }
         if streaming.menu_visible && self.dispatch_stream_menu(event, kind, key_action, repeat) {
+            return;
+        }
+        if (self.overlay.osc_editor.active || self.overlay.pc_keyboard.visible)
+            && !matches!(
+                kind,
+                SDL_EVENT_QUIT
+                    | SDL_EVENT_WINDOW_CLOSE_REQUESTED
+                    | SDL_EVENT_WINDOW_FOCUS_LOST
+                    | SDL_EVENT_WINDOW_FOCUS_GAINED
+                    | SDL_EVENT_GAMEPAD_ADDED
+                    | SDL_EVENT_GAMEPAD_REMOVED
+                    | SDL_EVENT_AUDIO_DEVICE_ADDED
+                    | SDL_EVENT_AUDIO_DEVICE_REMOVED
+                    | SDL_EVENT_RENDER_DEVICE_RESET
+                    | SDL_EVENT_RENDER_DEVICE_LOST
+            )
+        {
+            self.gui.handle(event, Scale::of(self.window));
+            if let Some((s, _)) = self.streaming.as_mut() {
+                s.needs_redraw = true;
+            }
             return;
         }
         let pad_allowed = self.stream_controllers_allowed();
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
+        // Optional draggable floating ruby Control Center orb: when visible and targeted by the
+        // mouse or touch (or mid-drag), route events to egui without leaking stray clicks to the PC.
+        let orb_visible = !self.overlay.osc_editor.active
+            && ui::stream_hud::floating_button_visible_for(
+                cfg!(target_os = "ios"),
+                streaming.floating_button_enabled(),
+                streaming.is_captured_relative(),
+                streaming.is_focused(),
+                streaming.menu_visible,
+                streaming.curtain_down(),
+                streaming.mic_only(),
+            );
+        if !orb_visible
+            || matches!(
+                kind,
+                SDL_EVENT_WINDOW_FOCUS_LOST | SDL_EVENT_WINDOW_MOUSE_LEAVE
+            )
+        {
+            self.overlay.floating_orb_finger = None;
+            if self.overlay.floating_orb.reset_interaction() {
+                self.gui.pointer_gone();
+                streaming.needs_redraw = true;
+            }
+        }
+        if orb_visible
+            && matches!(
+                kind,
+                SDL_EVENT_FINGER_DOWN
+                    | SDL_EVENT_FINGER_MOTION
+                    | SDL_EVENT_FINGER_UP
+                    | SDL_EVENT_FINGER_CANCELED
+            )
+        {
+            // SAFETY: union member matches the touch finger event checked above.
+            let f = unsafe { event.tfinger };
+            // SAFETY: querying SDL touch device type on the main thread.
+            let direct_touch = unsafe { SDL_GetTouchDeviceType(f.touchID) == SDL_TOUCH_DEVICE_DIRECT };
+            let orb_owns_finger = match kind {
+                SDL_EVENT_FINGER_DOWN => direct_touch && self.overlay.floating_orb_finger.is_none(),
+                _ => direct_touch && self.overlay.floating_orb_finger == Some(f.fingerID),
+            };
+            if orb_owns_finger {
+                if kind == SDL_EVENT_FINGER_CANCELED {
+                    self.overlay.floating_orb_finger = None;
+                    self.overlay.floating_orb.reset_interaction();
+                    self.gui.pointer_gone();
+                    streaming.needs_redraw = true;
+                    return;
+                }
+                let scale = Scale::of(self.window);
+                let zoom = self.gui.ctx.zoom_factor().max(0.01);
+                let p = scale.point(f.x * scale.size.x, f.y * scale.size.y);
+                let pos = egui::Pos2::new(p.x / zoom, p.y / zoom);
+                let orb_event = match kind {
+                    SDL_EVENT_FINGER_DOWN => ui::stream_hud::OrbMouseEvent::ButtonDown {
+                        pos,
+                        primary: true,
+                    },
+                    SDL_EVENT_FINGER_MOTION => ui::stream_hud::OrbMouseEvent::Motion {
+                        pos,
+                        buttons_down: true,
+                    },
+                    _ => ui::stream_hud::OrbMouseEvent::ButtonUp {
+                        pos,
+                        primary: true,
+                    },
+                };
+                match self.overlay.floating_orb.route_mouse_event(orb_event) {
+                    ui::stream_hud::OrbPointerRouting::ConsumeInOrb => {
+                        match kind {
+                            SDL_EVENT_FINGER_DOWN => {
+                                self.overlay.floating_orb_finger = Some(f.fingerID);
+                                self.gui.push(egui::Event::PointerMoved(pos));
+                                self.gui.push(egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed: true,
+                                    modifiers: egui::Modifiers::NONE,
+                                });
+                            }
+                            SDL_EVENT_FINGER_MOTION => {
+                                self.gui.push(egui::Event::PointerMoved(pos));
+                            }
+                            _ => {
+                                self.overlay.floating_orb_finger = None;
+                                self.gui.push(egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed: false,
+                                    modifiers: egui::Modifiers::NONE,
+                                });
+                                self.gui.pointer_gone();
+                            }
+                        }
+                        streaming.needs_redraw = true;
+                        return;
+                    }
+                    ui::stream_hud::OrbPointerRouting::PassToStreamAndClearHover => {
+                        if kind == SDL_EVENT_FINGER_UP {
+                            self.overlay.floating_orb_finger = None;
+                        }
+                        self.gui.pointer_gone();
+                        streaming.needs_redraw = true;
+                    }
+                    ui::stream_hud::OrbPointerRouting::PassToStream => {
+                        if kind == SDL_EVENT_FINGER_UP {
+                            self.overlay.floating_orb_finger = None;
+                        }
+                    }
+                }
+            }
+        }
+        if orb_visible
+            && matches!(
+                kind,
+                SDL_EVENT_MOUSE_MOTION | SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP
+            )
+        {
+            let scale = Scale::of(self.window);
+            let zoom = self.gui.ctx.zoom_factor().max(0.01);
+            // SAFETY: union member matches the mouse event variant checked above.
+            let orb_event = unsafe {
+                if kind == SDL_EVENT_MOUSE_MOTION {
+                    let p = scale.point(event.motion.x, event.motion.y);
+                    ui::stream_hud::OrbMouseEvent::Motion {
+                        pos: egui::Pos2::new(p.x / zoom, p.y / zoom),
+                        buttons_down: event.motion.state.0 != 0,
+                    }
+                } else {
+                    let p = scale.point(event.button.x, event.button.y);
+                    let pos = egui::Pos2::new(p.x / zoom, p.y / zoom);
+                    let primary = i32::from(event.button.button) == SDL_BUTTON_LEFT;
+                    if kind == SDL_EVENT_MOUSE_BUTTON_DOWN {
+                        ui::stream_hud::OrbMouseEvent::ButtonDown { pos, primary }
+                    } else {
+                        ui::stream_hud::OrbMouseEvent::ButtonUp { pos, primary }
+                    }
+                }
+            };
+            match self.overlay.floating_orb.route_mouse_event(orb_event) {
+                ui::stream_hud::OrbPointerRouting::ConsumeInOrb => {
+                    self.gui.handle(event, scale);
+                    streaming.needs_redraw = true;
+                    return;
+                }
+                ui::stream_hud::OrbPointerRouting::PassToStreamAndClearHover => {
+                    self.gui.pointer_gone();
+                    streaming.needs_redraw = true;
+                }
+                ui::stream_hud::OrbPointerRouting::PassToStream => {}
+            }
+        }
         // Microphone only's window has its own buttons; its chords still reach the stream. The
         // launch curtain's buttons take the pointer while it is down.
         let curtain = streaming.curtain_takes_pointer()
@@ -1037,7 +1393,11 @@ pub(crate) const HDR_OFF_NOTE: &str =
 /// The toast a stream starts with: a network warning, the PyroWave fallback and what became of
 /// 4:4:4 and 10-bit SDR, else the way to the Control Center: `pad`, the controller's
 /// ([`pad_menu_hint`], under gamescope), or the stream hotkeys.
-pub(crate) fn start_toast(warning: Option<&str>, color: Option<&str>, pad: Option<String>) -> String {
+pub(crate) fn start_toast(
+    warning: Option<&str>,
+    color: Option<&str>,
+    pad: Option<String>,
+) -> String {
     let lines: Vec<&str> = warning.into_iter().chain(color).collect();
     if !lines.is_empty() {
         lines.join("\n")
@@ -1049,7 +1409,11 @@ pub(crate) fn start_toast(warning: Option<&str>, color: Option<&str>, pad: Optio
 /// Under gamescope, where the controller is the input and Steam keeps the Guide button, the
 /// start toast names the chosen "Buttons to show/hide the Control Center" (`name`, as the controller
 /// names its buttons); None when it is Unset (the hotkeys then), or the same as the quit combo.
-pub(crate) fn pad_menu_hint(menu: crate::config::GamepadMenuCombo, quit: crate::config::GamepadQuitCombo, name: impl Fn(crate::config::GamepadQuitCombo) -> String) -> Option<String> {
+pub(crate) fn pad_menu_hint(
+    menu: crate::config::GamepadMenuCombo,
+    quit: crate::config::GamepadQuitCombo,
+    name: impl Fn(crate::config::GamepadQuitCombo) -> String,
+) -> Option<String> {
     use crate::config::GamepadMenuCombo;
     match (menu, menu.quit()) {
         (GamepadMenuCombo::Unset, _) => None,

@@ -1,16 +1,21 @@
 package com.limelight.preferences;
 
+import android.content.Context;
 import android.content.Intent;
 import android.preference.Preference;
 import android.preference.PreferenceCategory;
 
+import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.RemoteSetupActivity;
 import com.limelight.binding.video.DisplayFrameRatePolicy;
 import com.limelight.binding.video.UpscalingPolicy;
+import com.limelight.computers.ComputerDatabaseManager;
+import com.limelight.computers.HostCapabilityCache;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.PairingManager;
+import com.limelight.nvstream.wol.WakeOnLanSender;
 import com.limelight.nvstream.wol.WakeTargets;
 import com.limelight.ui.HostFeatureGate;
 import com.limelight.utils.HelpLauncher;
@@ -50,8 +55,9 @@ final class HostStreamProfileSummary {
         fragment.row(connection, "remote_setup", R.string.remote_setup_title, () -> fragment.startActivity(
                 new Intent(screen, RemoteSetupActivity.class).putExtra(RemoteSetupActivity.EXTRA_PC_UUID, screen.hostUuid)))
                 .setSummary(R.string.pc_settings_remote_summary);
-        fragment.row(connection, "wake", R.string.pc_settings_wake, screen::showWakeHelp).setSummary(WakeTargets.hasMac(screen, pc) ?
-                R.string.pc_settings_wake_ready : R.string.pc_settings_wake_unknown);
+        int wakeSummary = !WakeOnLanSender.isEnabled(screen) ? R.string.wol_disabled :
+                WakeTargets.hasMac(screen, pc) ? R.string.pc_settings_wake_ready : R.string.pc_settings_wake_unknown;
+        fragment.row(connection, "wake", R.string.pc_settings_wake, screen::showWakeHelp).setSummary(wakeSummary);
         List<String> wakeMacs = new WakeTargets(screen).manual(pc.uuid);
         fragment.row(connection, "wake_macs", R.string.pc_settings_wake_macs, fragment::showWakeMacs).setSummary(wakeMacs.isEmpty() ?
                 screen.getString(R.string.pc_settings_wake_macs_none) : android.text.TextUtils.join(", ", wakeMacs));
@@ -190,6 +196,12 @@ final class HostStreamProfileSummary {
                     own.playHostAudio != null, onOff(activity, config.playHostAudio))
                     + "\n" + activity.getString(R.string.hint_host_audio));
         }
+        Preference emulatedController = fragment.findPreference("emulated_controller");
+        if (emulatedController != null) {
+            emulatedController.setSummary(summary(activity, HostStreamProfile.Field.EMULATED_CONTROLLER,
+                    own.emulatedController != null, emulatedControllerText(activity, config.emulatedController))
+                    + "\n" + activity.getString(R.string.summary_list_emulated_controller));
+        }
         Preference display = fragment.findPreference("host_display");
         HostDisplayChoice displayChoice = pc && activity.caps.mayHave(HostCapabilities.Feature.HOST_DISPLAY_MODES) ?
                 HostDisplayChoice.load(activity, activity.hostUuid) : HostDisplayChoice.HOST_DEFAULT;
@@ -327,8 +339,46 @@ final class HostStreamProfileSummary {
         return onOff(activity, config.vrr && DisplayFrameRatePolicy.vrrOffered(activity));
     }
 
+    static int savedPcEnhancements(Context context) {
+        int offered = 0;
+        ComputerDatabaseManager db = new ComputerDatabaseManager(context);
+        try {
+            for (ComputerDetails pc : db.getAllComputers()) {
+                if (pc != null && pc.uuid != null) {
+                    offered |= HostCapabilityCache.load(context, pc.uuid).nvidiaEnhancements();
+                }
+            }
+        } catch (RuntimeException e) {
+            LimeLog.warning("PC settings could not read saved PCs: " + e);
+        } finally {
+            db.close();
+        }
+        return offered;
+    }
+
     static String enhancementText(HostStreamSettings activity, Boolean choice) {
         return choice == null ? activity.getString(R.string.fec_choice_host) : onOff(activity, choice);
+    }
+
+    static String emulatedControllerText(HostStreamSettings activity, String value) {
+        return activity.getString(EmulatedControllerPolicy.labelRes(value));
+    }
+
+    static boolean anySavedPcSupportsGamepadOverride(Context context) {
+        ComputerDatabaseManager db = new ComputerDatabaseManager(context);
+        try {
+            for (ComputerDetails pc : db.getAllComputers()) {
+                if (pc != null && pc.uuid != null
+                        && HostCapabilityCache.load(context, pc.uuid).has(HostCapabilities.Feature.GAMEPAD_OVERRIDE)) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException e) {
+            LimeLog.warning("PC settings could not read saved PCs: " + e);
+        } finally {
+            db.close();
+        }
+        return false;
     }
 
     static boolean ownDisplay(HostStreamSettings activity) {

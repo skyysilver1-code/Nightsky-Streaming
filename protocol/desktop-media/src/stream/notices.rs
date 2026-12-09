@@ -62,6 +62,11 @@ impl Streaming {
                         Err(error) => self.show_toast(error),
                     }
                 }
+                Notice::ClipboardSyncAsync(done) => {
+                    if let Some(step) = self.clipboard_sync.as_mut().map(|sync| sync.async_done(done, Instant::now())) {
+                        self.clipboard_sync_step(step);
+                    }
+                }
                 Notice::Control(event) => self.control_event(event, pads),
                 Notice::ServerCommand(result) => {
                     self.command_busy = false;
@@ -273,6 +278,19 @@ impl Streaming {
             } => {
                 if self.rumble_allowed() || (low_frequency == 0 && high_frequency == 0) {
                     pads.rumble(controller, low_frequency, high_frequency);
+                    let now_ms = self.started.elapsed().as_millis() as u64;
+                    let combined = low_frequency.max(high_frequency);
+                    let dev_amp = (combined >> 8) as u8;
+                    self.mobile
+                        .rumble_mixer
+                        .set_device_host_amplitude(dev_amp, now_ms);
+                    #[cfg(target_os = "ios")]
+                    if self.settings.device_haptics_fallback && pads.pads.is_empty() {
+                        crate::ios_bridge::set_haptics_rumble(
+                            f32::from(low_frequency) / 65535.0,
+                            f32::from(high_frequency) / 65535.0,
+                        );
+                    }
                 }
             }
             ControlEvent::RumbleTriggers { controller, left, right } => {
@@ -339,6 +357,11 @@ impl Streaming {
             ControlEvent::ClockSync { reply, received } => {
                 let receive_us = session::now_us().saturating_sub(received.elapsed().as_micros() as u64);
                 self.offset.add(&reply, receive_us);
+                self.capture_clock.accept_clock_sync_reply(&reply, receive_us);
+            }
+            ControlEvent::CaptureClock { reply, received } => {
+                let receive_us = session::now_us().saturating_sub(received.elapsed().as_micros() as u64);
+                self.capture_clock.accept_capture_reply(&reply, receive_us);
             }
             ControlEvent::HdrMode { enabled, metadata } => {
                 self.texture.set_hdr_mode(enabled, metadata);

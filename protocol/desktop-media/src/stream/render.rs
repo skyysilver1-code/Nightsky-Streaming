@@ -114,22 +114,50 @@ impl Streaming {
     /// Draws the texture and the overlay and presents. `fresh` is a whole newly decoded picture
     /// (for MetalFX reuse); `probe` reads the beam around the present; `due_us` is when the
     /// picture was due, for the wait's budget against the next one.
-    fn render_flip(&mut self, renderer: *mut SDL_Renderer, draw_overlay: &mut impl FnMut(&mut Self, *mut SDL_Renderer), probe: bool, #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] fresh: bool, due_us: Option<u64>) -> Flipped {
+    fn render_flip(&mut self, renderer: *mut SDL_Renderer, draw_overlay: &mut impl FnMut(&mut Self, *mut SDL_Renderer), probe: bool, #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(unused_variables))] fresh: bool, due_us: Option<u64>) -> Flipped {
         // SAFETY: drawing on a live renderer.
         unsafe {
             let (mut w, mut h) = (0, 0);
             SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h);
-            let dst = viewport(self.texture.size(), (w, h), self.settings.video_scaling, self.settings.align_video_top);
+            let window = SDL_GetRenderWindow(renderer);
+            let density = if window.is_null() {
+                1.0
+            } else {
+                SDL_GetWindowPixelDensity(window).clamp(1.0, 4.0)
+            };
+            let base_dst = viewport(
+                self.texture.size(),
+                (w, h),
+                self.settings.video_scaling,
+                self.settings.align_video_top,
+            );
+            let safe_insets = if cfg!(target_os = "ios") {
+                self.mobile.safe_insets_for(window)
+            } else {
+                super::mobile_runtime::SafeInsets::default()
+            };
+            let dst = super::mobile_runtime::adjust_video_rect(
+                base_dst,
+                (w, h),
+                safe_insets,
+                density,
+                super::mobile_runtime::effective_safe_area_fit(
+                    self.settings.safe_area_fit && cfg!(target_os = "ios"),
+                    self.settings.video_scaling,
+                ),
+                self.settings.picture_position_x,
+                self.settings.picture_position_y,
+                self.mobile.zoom_scale,
+                self.mobile.pan_x,
+                self.mobile.pan_y,
+            );
+            self.mobile.last_video_rect = Some((dst, (w, h)));
             let output = (dst.w as i32, dst.h as i32);
             let input = self.texture.size();
-            let density = {
-                let window = SDL_GetRenderWindow(renderer);
-                if window.is_null() { 1.0 } else { SDL_GetWindowPixelDensity(window).clamp(1.0, 4.0) }
-            };
             // An OS cursor is made at the size the picture draws it, and made again when a
             // resize or scaling change moves that scale.
             self.cursor.set_picture(&dst, input, density);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             if self.settings.upscaling != config::Upscaling::MetalFx { self.metalfx = None; }
             let use_upscaler = self.settings.upscaling.is_shader() && !self.upscale_failed
                 && !self.texture.is_hdr() && output.0 >= input.0 && output.1 >= input.1 && output != input
@@ -165,7 +193,7 @@ impl Streaming {
                     if let Some(enhanced) = self.enhanced(renderer, output) { texture = enhanced; }
                 } else if self.settings.upscaling == config::Upscaling::MetalFx {
                     self.upscaler = None;
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
                     {
                         let source = self.texture.metalfx_source();
                         // Decided by the stream's settings and picture, not by this present's Frame
@@ -236,7 +264,12 @@ impl Streaming {
                         }
                     }
                 } else { self.upscaler = None; }
-                if !self.draw_direct(renderer, &dst, texture) {
+                if self.settings.flip_screen {
+                    if texture == self.texture.texture { texture = self.texture.sdl_texture(renderer); }
+                    let source = self.texture.source_rect(texture);
+                    let src_ptr = source.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+                    SDL_RenderTextureRotated(renderer, texture, src_ptr, &dst, 180.0, std::ptr::null(), SDL_FLIP_NONE);
+                } else if !self.draw_direct(renderer, &dst, texture) {
                     if texture == self.texture.texture { texture = self.texture.sdl_texture(renderer); }
                     // The video texture's alignment padding stays out of the picture.
                     let source = self.texture.source_rect(texture);
@@ -267,7 +300,7 @@ impl Streaming {
         let mode_tears = self.pacer.mode != PacingMode::Vsync;
         let holds = !mode_tears
             || self.vrr.distrusted
-            || (cfg!(target_os = "macos") && self.pacer.mode == PacingMode::HostTimes)
+            || (cfg!(any(target_os = "macos", target_os = "ios")) && self.pacer.mode == PacingMode::HostTimes)
             || self.vrr.sync == present::VrrSync::Present1
             || (probe && matches!(self.vrr.sync, present::VrrSync::Blank | present::VrrSync::Scan))
             || (probe && self.pacer.mode == PacingMode::HostTimes && self.keeper_on && self.keeper_repeats);
@@ -408,21 +441,14 @@ impl Streaming {
         if !has_picture && !self.needs_redraw && !kept && !self.warp_repeat(now) {
             return false;
         }
-        // Wait on DXGI's frame-latency object strictly for blocking V-Sync presents (never in
-        // Immediate / HostTimes / NoWait modes), with exact 1:1 wait-per-actual-Present
-        // credit tracking and DirectMotion armed across the blocking wait.
+        // Attach DXGI's frame-latency waitable swapchain unconditionally so `SetMaximumFrameLatency(1)`
+        // is always enforced on Windows D3D11 (preventing hidden 3-frame queuing on NoWait fallbacks),
+        // while keeping `WaitForSingleObjectEx` strictly gated to blocking V-Sync presents (never in
+        // Immediate / HostTimes / NoWait modes), with exact 1:1 wait-per-actual-Present credit
+        // tracking and DirectMotion armed across the blocking wait.
         #[cfg(windows)]
         {
-            let no_wait = self.skip_over_waiting
-                && !self.skipped.must_wait()
-                && self.pacer.skips_instead_of_waiting(self.plan.display.refresh_hz);
-            let waitable_allowed = win_directflip::directflip_enabled()
-                && win_directflip::waitable_wait_allowed(
-                    self.pacer.mode == PacingMode::Vsync,
-                    no_wait,
-                    self.vrr.sync == present::VrrSync::Blank,
-                );
-            if waitable_allowed {
+            if win_directflip::directflip_enabled() {
                 let needs_probe = !self.waitable_probed
                     || self
                         .waitable_swapchain
@@ -437,7 +463,17 @@ impl Streaming {
                         direct::win_perf_mode_label(self.waitable_swapchain.is_some())
                     );
                 }
-                if self.waitable_swapchain.as_ref().is_some_and(|ws| ws.should_wait(true)) {
+                let no_wait = self.skip_over_waiting
+                    && !self.skipped.must_wait()
+                    && self.pacer.skips_instead_of_waiting(self.plan.display.refresh_hz);
+                let waitable_allowed = win_directflip::waitable_wait_allowed(
+                    self.pacer.mode == PacingMode::Vsync,
+                    no_wait,
+                    self.vrr.sync == present::VrrSync::Blank,
+                );
+                if waitable_allowed
+                    && self.waitable_swapchain.as_ref().is_some_and(|ws| ws.should_wait(true))
+                {
                     // SAFETY: a live renderer.
                     let wait_window = unsafe { SDL_GetRenderWindow(renderer) };
                     self.direct_motion.presenting(Some(self.direct_rules(wait_window)));
@@ -525,6 +561,7 @@ impl Streaming {
                         input_us: 0,
                         ready_us: 0,
                         host_latency: 0,
+                        capture_start_host_us: 0,
                         early: 0,
                         first_block_us: 0,
                         setup: fallback_setup,
@@ -557,6 +594,7 @@ impl Streaming {
                 if let Some(glass_us) = shown.glass_us() {
                     self.doctor.shown(0, shown.ready_us, glass_us);
                     self.held_clock.shown(shown.frame, glass_us);
+                    self.capture_latency.record_display(u64::from(shown.frame), glass_us, 0);
                 }
                 if let wl_presentation::Outcome::Presented { to_glass_ns, flags } = shown.outcome {
                     row = crate::timing_csv::Glass { frame: Some(shown.frame), to_glass_us: to_glass_ns.map(|ns| ns / 1000), flags: Some(flags) };
@@ -583,7 +621,10 @@ impl Streaming {
             self.texture.warp = warp.draw();
         }
         if self.kms_engaged() != kms_was_engaged {
-            self.sync_cursor_mode(window);
+            // Re-apply full capture state (not just `sync_cursor_mode`) so ending or re-entering
+            // automatic mouse mode updates relative mouse mode, hides/shows SDL's cursor, and
+            // re-syncs direct motion and pointer confinement (nightjar#293).
+            self.set_capture(window, self.captured);
         }
         let had_redraw = std::mem::replace(&mut self.needs_redraw, false);
         let (flipped, by_kms) = match self.kms_flip(window, &mut draw_overlay, has_picture) {
@@ -731,6 +772,22 @@ impl Streaming {
                     w.latency_n += 1;
                 }
             }
+            let capture_host_us = if p.decoded.capture_start_host_us != 0 {
+                Some(p.decoded.capture_start_host_us)
+            } else {
+                u64::try_from(host_us).ok().filter(|&us| us > 0)
+            };
+            if let Some(host_capture_us) = capture_host_us {
+                let now_us = session::now_us();
+                if let Some(estimate) = self.capture_clock.estimate(now_us, host_capture_us) {
+                    let id = u64::from(p.decoded.number);
+                    self.capture_latency
+                        .record_submit(Some(id), presented, host_capture_us, estimate);
+                    if by_kms {
+                        self.capture_latency.record_display(id, presented, 0);
+                    }
+                }
+            }
             // A picture on a display plane stays out of the decoder's pool while it shows.
             #[cfg(target_os = "linux")]
             if let Some(kms) = self.kms.as_mut().filter(|kms| kms.engaged()) {
@@ -770,7 +827,7 @@ impl Streaming {
         if lends { self.direct_motion.presenting(None); }
         if committed.is_err() {
             self.add_toast(tr("Video planes are unavailable; the stream is drawn by the renderer. The log says why."));
-            self.sync_cursor_mode(window);
+            self.set_capture(window, self.captured);
             self.needs_redraw = true;
             return None;
         }

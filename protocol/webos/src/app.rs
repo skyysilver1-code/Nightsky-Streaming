@@ -49,6 +49,8 @@ use crate::stream::{self, LaunchIntent, Running};
 const MAX_COVER_TEXTURES: usize = 56;
 /// Wait before retrying a cover whose fetch failed transiently (offline PC or network error).
 const ART_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// Keep the TV screen awake for 5 minutes after controller input or stream end (matching desktop).
+const LAUNCHER_AWAKE: Duration = Duration::from_secs(5 * 60);
 
 /// Sends a worker event to the main thread and wakes `SDL_WaitEventTimeout` if active.
 pub fn send_event(tx: &Sender<Event>, event: Event) -> bool {
@@ -192,6 +194,10 @@ struct Overlay {
     /// What the stream measured once a second, for the Stream Doctor.
     health: nightjar_policy::health::StreamHealth,
     started: Instant,
+    /// Consecutive 1-second ticks after startup grace where the TV decoder fell behind.
+    decoder_behind_ticks: u8,
+    /// Once-per-stream guard for the live TV decoder warning toast (Rubylight #248).
+    decoder_behind_warned: bool,
     /// The bitrate before the Doctor's step down, for its Undo.
     doctor_undo_kbps: Option<u32>,
     /// The shortcut the Editor page writes.
@@ -229,6 +235,8 @@ impl Default for Overlay {
             shortcut_held: None,
             health: nightjar_policy::health::StreamHealth::default(),
             started: Instant::now(),
+            decoder_behind_ticks: 0,
+            decoder_behind_warned: false,
             doctor_undo_kbps: None,
             draft: stream_menu::Draft::default(),
             health_drops: 0,
@@ -303,6 +311,12 @@ pub struct App<'a> {
     art_frame: u64,
     art_used: HashMap<egui::TextureId, u64>,
     art_landed: bool,
+    /// Keeps the TV screen awake for 5 minutes after controller input or stream end (`nightjar#295`).
+    launcher_awake_until: Option<Instant>,
+    /// Tracks stream active transitions so ending a stream extends the launcher awake window.
+    was_streaming: bool,
+    /// Last applied screensaver-inhibit state so `SDL_DisableScreenSaver`/`Enable` stays idempotent.
+    screen_awake_applied: Option<bool>,
 }
 
 impl<'a> App<'a> {
@@ -388,6 +402,9 @@ impl<'a> App<'a> {
             art_frame: 0,
             art_used: HashMap::new(),
             art_landed: false,
+            launcher_awake_until: None,
+            was_streaming: false,
+            screen_awake_applied: None,
         };
         app.pads.configure(&app.launcher.settings);
         app.pads.set_mappings(app.store.controller_mappings());
@@ -830,7 +847,12 @@ impl<'a> App<'a> {
                 }
             }
             sdl::CONTROLLERDEVICEREMOVED => {
-                if let Some(number) = self.pads.removed(self.sdl, e.controller_which()) {
+                let which = e.controller_which();
+                if let Some(running) = &self.running {
+                    let pads = &mut self.pads;
+                    running.session.input(|q| pads.release_mouse(q, which));
+                }
+                if let Some(number) = self.pads.removed(self.sdl, which) {
                     self.pads_view = self.pads.view();
                     self.toast("Controller disconnected".to_owned());
                     if let Some(running) = &self.running {
@@ -841,6 +863,9 @@ impl<'a> App<'a> {
             }
             sdl::CONTROLLERBUTTONDOWN | sdl::CONTROLLERBUTTONUP => {
                 let down = e.kind() == sdl::CONTROLLERBUTTONDOWN;
+                if down {
+                    self.launcher_awake_until = Some(Instant::now() + LAUNCHER_AWAKE);
+                }
                 let which = e.controller_which();
                 let button = e.controller_button();
                 if self.running.is_some() && !self.overlay.open && self.curtain_down() {
@@ -1326,6 +1351,11 @@ impl<'a> App<'a> {
                 }
             }
             Command::Wake(host) => {
+                if !self.launcher.settings.wake_on_lan {
+                    self.launcher
+                        .toast("Wake-on-LAN is turned off in Settings.".to_owned());
+                    return;
+                }
                 if let Some(uuid) = self.uuid_of(host) {
                     self.hosts.wake(&uuid);
                     self.launcher
@@ -1634,6 +1664,7 @@ impl<'a> App<'a> {
                 stage: "Connecting".to_owned(),
                 host_id: host,
                 app_id,
+                notice: None,
             },
             interrupt: interrupt.clone(),
             launch: LaunchSpec {
@@ -2047,6 +2078,24 @@ impl<'a> App<'a> {
             self.release_shortcut();
         }
         self.sync_stream_input_mode();
+        self.sync_screensaver();
+    }
+
+    fn sync_screensaver(&mut self) {
+        let now = Instant::now();
+        let streaming = self.streaming();
+        if self.was_streaming && !streaming {
+            self.launcher_awake_until = Some(now + LAUNCHER_AWAKE);
+        }
+        self.was_streaming = streaming;
+        if self.launcher_awake_until.is_some_and(|until| now >= until) {
+            self.launcher_awake_until = None;
+        }
+        let want_awake = streaming || self.launcher_awake_until.is_some();
+        if self.screen_awake_applied != Some(want_awake) {
+            self.sdl.keep_screen_awake(want_awake);
+            self.screen_awake_applied = Some(want_awake);
+        }
     }
 
     fn on_event(&mut self, event: Event) {
@@ -2592,6 +2641,39 @@ impl<'a> App<'a> {
         };
         self.overlay.health_drops = drops;
         self.overlay.health.add(&sample);
+        let loss_percent = sample.loss_percent.unwrap_or(0.0);
+        let queue_ms = sample.queue_ms.unwrap_or(0.0);
+        let submit_avg_ms = summary.as_ref().map(|t| t.submit_avg_ms);
+        if !self.overlay.decoder_behind_warned {
+            if self.overlay.started.elapsed() >= Duration::from_secs(5)
+                && tv_decoder_behind_tick(
+                    rx_fps,
+                    dec_fps,
+                    frame_ms,
+                    queue_ms,
+                    loss_percent,
+                    submit_avg_ms,
+                )
+            {
+                self.overlay.decoder_behind_ticks =
+                    self.overlay.decoder_behind_ticks.saturating_add(1);
+                if self.overlay.decoder_behind_ticks >= 4 {
+                    self.overlay.decoder_behind_warned = true;
+                    logf!(
+                        "decoder: TV decoder falling behind ({}x{}@{} rx={rx_fps:.1} dec={dec_fps:.1} queue={queue_ms:.0}ms submit={:.1}ms)",
+                        running.width,
+                        running.height,
+                        running.fps,
+                        submit_avg_ms.unwrap_or(0.0),
+                    );
+                    let warning = nightjar_desktop_ui::ui::tv_stream::decoder_falling_behind_warning().to_owned();
+                    self.overlay.toast = Some((warning, Instant::now()));
+                    self.dirty = true;
+                }
+            } else {
+                self.overlay.decoder_behind_ticks = 0;
+            }
+        }
         if !self.launcher.settings.overlay && !self.overlay.open {
             return;
         }
@@ -2670,6 +2752,11 @@ impl<'a> App<'a> {
         }
         if let Some((_, at)) = &self.overlay.shortcut_held {
             cap(Duration::from_millis(80).saturating_sub(now.saturating_duration_since(*at)));
+        }
+        if !self.streaming()
+            && let Some(until) = self.launcher_awake_until
+        {
+            cap(until.saturating_duration_since(now));
         }
         if self.streaming() {
             if self.curtain_down() {
@@ -2894,6 +2981,7 @@ impl<'a> App<'a> {
             suspend: self.overlay.suspend.tile(),
             dvr: self.overlay.replay.offer(),
             exits: self.exits(),
+            ..Default::default()
         };
         let shortcuts = &self.launcher.shortcuts;
         // The editor works on a copy, kept when it saves or deletes.
@@ -3124,6 +3212,7 @@ impl<'a> App<'a> {
                                     undo_resolution: false,
                                     replaced: false,
                                     technical: &technical,
+                                    extra_advice: &[],
                                 },
                             );
                         }
@@ -3524,6 +3613,26 @@ fn key_modifier(code: u16) -> u8 {
     }
 }
 
+/// Whether a 1-second webOS stats tick shows the TV's hardware decoder falling behind the
+/// incoming stream (Rubylight #248): decoded FPS < 85% of received FPS, saturated decoder queue
+/// without network loss, or `NDL_DirectVideoPlay` blocking >= 80% of a frame interval.
+fn tv_decoder_behind_tick(
+    rx_fps: f64,
+    dec_fps: f64,
+    frame_ms: f32,
+    queue_ms: f32,
+    loss_percent: f32,
+    submit_avg_ms: Option<f32>,
+) -> bool {
+    if rx_fps < 15.0 {
+        return false;
+    }
+    let throughput_behind = dec_fps < rx_fps * 0.85;
+    let buffer_saturated = loss_percent < 2.0 && queue_ms >= (frame_ms * 4.0).max(50.0);
+    let submit_stalled = submit_avg_ms.is_some_and(|avg| avg >= frame_ms * 0.8);
+    throughput_behind || buffer_saturated || submit_stalled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3664,5 +3773,23 @@ mod tests {
             .stream_session_id(),
             None
         );
+    }
+
+    #[test]
+    fn tv_decoder_behind_tick_detects_throughput_buffer_and_submit_stalls() {
+        let frame_60 = 1000.0 / 60.0;
+        let frame_120 = 1000.0 / 120.0;
+        // Healthy 60 fps and 120 fps streams do not trigger.
+        assert!(!tv_decoder_behind_tick(60.0, 60.0, frame_60, 16.0, 0.0, Some(1.0)));
+        assert!(!tv_decoder_behind_tick(120.0, 118.0, frame_120, 16.0, 0.0, Some(1.5)));
+        // Low static desktop FPS (< 15 fps) does not trigger.
+        assert!(!tv_decoder_behind_tick(10.0, 6.0, frame_60, 100.0, 0.0, Some(20.0)));
+        // Decoded FPS falling behind received FPS triggers.
+        assert!(tv_decoder_behind_tick(120.0, 90.0, frame_120, 16.0, 0.0, Some(1.0)));
+        // Saturated TV buffer without network loss triggers; with network loss it does not.
+        assert!(tv_decoder_behind_tick(60.0, 60.0, frame_60, 80.0, 0.0, Some(1.0)));
+        assert!(!tv_decoder_behind_tick(60.0, 60.0, frame_60, 80.0, 5.0, Some(1.0)));
+        // High NDL submit latency (>= 80% of frame interval) triggers.
+        assert!(tv_decoder_behind_tick(120.0, 120.0, frame_120, 8.0, 0.0, Some(7.0)));
     }
 }

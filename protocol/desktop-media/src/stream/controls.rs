@@ -189,7 +189,7 @@ impl Streaming {
     }
 
     pub fn controller_audio_available(&self) -> bool {
-        self.sends_controllers() && self.settings.controller_audio
+        !cfg!(target_os = "ios") && self.sends_controllers() && self.settings.controller_audio
     }
 
     /// Whether this session tells the host about controllers: not with Controllers off, and never
@@ -245,6 +245,26 @@ impl Streaming {
             .is_some_and(microphone::Microphone::take_reopen_requested)
         {
             self.microphone = None;
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let want_mic = permitted
+                && !self.microphone_muted
+                && !controller_route
+                && self.session.microphone_available();
+            let target = (want_mic, self.settings.mic_allow_bluetooth);
+            if self.mobile.ios_audio_mic_state != Some(target) {
+                let enabling = want_mic
+                    && !self.mobile.ios_audio_mic_state.is_some_and(|(was, _)| was);
+                if enabling {
+                    crate::ios_bridge::request_mic_permission();
+                }
+                crate::ios_bridge::configure_audio_session(
+                    want_mic,
+                    self.settings.mic_allow_bluetooth,
+                );
+                self.mobile.ios_audio_mic_state = Some(target);
+            }
         }
         if !permitted || self.microphone_muted || controller_route {
             self.microphone = None;
@@ -495,7 +515,14 @@ impl Streaming {
                 }
             } else {
                 SDL_SetWindowRelativeMouseMode(window, on);
-                if !on {
+                if on {
+                    // `sync_cursor_mode` -> `cursor.clear()` resets to SDL's default arrow and
+                    // calls `SDL_ShowCursor()`; when relative mouse mode was already active,
+                    // `SDL_SetWindowRelativeMouseMode` is a no-op and would otherwise leave
+                    // SDL's arrow visible (for example on Linux KMS OpenGL once video planes
+                    // end automatic mouse mode).
+                    SDL_HideCursor();
+                } else {
                     SDL_ShowCursor();
                 }
             }
@@ -507,9 +534,10 @@ impl Streaming {
             on && !self.absolute && self.focused,
             self.settings.mouse_speed,
         );
-        // Automatic mouse mode: its confinement goes with the capture, and its cursors follow.
+        // Automatic mouse mode & pointer region lock: confinement and Windows IME follow capture.
         self.sync_confinement(window);
         self.sync_automatic_cursor();
+        self.sync_ime(window);
         if on {
             // Taken back in desktop pointer: the PC's cursor comes to the pointer.
             self.pointer_to_pc(window);
@@ -517,23 +545,103 @@ impl Streaming {
     }
 
     pub fn raise_all_keys(&mut self) {
+        let active_pads_mask = self.mobile.last_active_pads_mask;
+        self.raise_all_keys_with_pad_mask(active_pads_mask);
+    }
+
+    pub(super) fn raise_all_keys_with_pad_mask(&mut self, active_pads_mask: u16) {
         self.release_shortcut();
         let (direct_keys, direct_buttons) = self.direct_motion.take_sent_down();
+        let ref_size = (
+            self.facts.width.clamp(1, i32::from(i16::MAX)) as i16,
+            self.facts.height.clamp(1, i32::from(i16::MAX)) as i16,
+        );
+        let mut mobile_actions = std::mem::take(&mut self.mobile.touch_actions_scratch);
+        mobile_actions.clear();
+        self.mobile.touch_sm.reset_contacts(&mut mobile_actions);
+        let flush_pad = self.mobile.pad_runtime.state
+            != nightjar_policy::onscreen_pad::VirtualGamepadState::default()
+            || self.mobile.last_pad_sent;
+        if flush_pad {
+            self.mobile.pad_runtime.clear();
+        }
+        let mobile = &mut self.mobile;
+        let keys_down = &mut self.keys_down;
+        let mouse_down = &mut self.mouse_down;
+        let touch = &mut self.touch;
         self.session.input(|q| {
             release_held_inputs(
-                &mut self.keys_down,
-                &mut self.mouse_down,
+                keys_down,
+                mouse_down,
                 direct_keys,
                 direct_buttons,
-                &mut self.touch,
+                touch,
                 q,
             );
+            if !mobile_actions.is_empty() {
+                mobile.apply_touch_actions(&mobile_actions, ref_size, q);
+            }
+            if flush_pad {
+                mobile.flush_virtual_pad(active_pads_mask, None, q);
+            }
         });
+        mobile_actions.clear();
+        self.mobile.touch_actions_scratch = mobile_actions;
         // Every button is up now: automatic mouse mode no longer holds a return to absolute
         // input for one (the next pass applies it, `follow_mouse`).
         if let Some(auto) = self.mouse_auto.as_mut() {
             auto.policy.set_buttons_held(recovery::now_ms(), false);
         }
+    }
+
+    /// Clears and flushes the virtual on-screen gamepad while preserving any physical controller
+    /// occupying slot 0 so hiding OSC or entering the layout editor never sticks virtual buttons
+    /// or zeroes a held physical pad.
+    pub fn release_virtual_pad(&mut self, pads: &Gamepads) {
+        let had_pad = self.mobile.pad_runtime.state
+            != nightjar_policy::onscreen_pad::VirtualGamepadState::default()
+            || self.mobile.last_pad_sent;
+        self.mobile.pad_runtime.clear();
+        if !had_pad {
+            return;
+        }
+        let active_mask = pads.active_mask();
+        let phys_slot0 =
+            super::mobile_runtime::MobileRuntime::physical_slot0_report(pads, &self.settings);
+        let mobile = &mut self.mobile;
+        self.session.input(|q| {
+            mobile.flush_virtual_pad(active_mask, phys_slot0, q);
+        });
+    }
+
+    /// Sends On-Screen PC Keyboard key events while recording pressed virtual keys in `keys_down`
+    /// so focus loss, Control Center open, or stream disconnect releases latched modifiers cleanly.
+    pub fn send_pc_keys(&mut self, events: &[(u16, bool, u8, u8)]) {
+        if events.is_empty() {
+            return;
+        }
+        for &(vk, down, _, _) in events {
+            if down {
+                self.keys_down.insert(vk);
+            } else {
+                self.keys_down.remove(&vk);
+            }
+        }
+        self.session.input(|q| {
+            for &(vk, down, modifiers, flags) in events {
+                let _ = q.send_keyboard(0x8000 | vk, down, modifiers, flags);
+            }
+        });
+    }
+
+    /// Releases any currently-held Windows keys (`VK_LWIN`/`VK_RWIN`) while other modifiers stay
+    /// down on the host, so consumed stream hotkeys (such as macOS `Control+Option+Shift+<key>`
+    /// with `swap_macos_modifiers`) never leave Windows seeing a bare Win tap.
+    pub fn release_win_keys(&mut self) {
+        let direct_win = self.direct_motion.take_sent_win_keys();
+        self.session.input(|q| {
+            release_held_win_keys(&mut self.keys_down, direct_win, q);
+        });
     }
 
     pub fn clipboard(&mut self, send: bool) {
@@ -697,7 +805,7 @@ impl Streaming {
             }
         }
         self.text_field.apply(window, self.menu_visible);
-        self.raise_all_keys();
+        self.raise_all_keys_with_pad_mask(pads.active_mask());
         self.session.input(|q| pads.release(q));
         // The launch curtain's buttons keep the pointer until it lifts (`follow_curtain`).
         self.set_capture(window, !self.menu_visible && !self.curtain_down());
@@ -952,8 +1060,28 @@ fn non_empty_clipboard_text(read: Result<String, ()>) -> Result<String, &'static
     }
 }
 
+const VK_LWIN: u16 = 0x5B;
+const VK_RWIN: u16 = 0x5C;
+
+/// Releases any currently-held Windows keys (`VK_LWIN`/`VK_RWIN`) from both the main loop and
+/// `DirectMotion` while leaving other held keys/modifiers untouched.
+fn release_held_win_keys(
+    keys_down: &mut HashSet<u16>,
+    direct_win_keys: [Option<u16>; 2],
+    q: &mut nightjar_core::input::InputQueue,
+) {
+    for win_key in [VK_LWIN, VK_RWIN] {
+        let was_main = keys_down.remove(&win_key);
+        let was_direct = direct_win_keys.contains(&Some(win_key));
+        if was_main || was_direct {
+            let _ = q.send_keyboard(0x8000 | win_key, false, 0, 0);
+        }
+    }
+}
+
 /// Releases every key, mouse button and touch point currently held by either the main loop or
-/// `DirectMotion` (before SDL's queue has been drained).
+/// `DirectMotion` (before SDL's queue has been drained). Windows keys (`VK_LWIN`/`VK_RWIN`) go up
+/// before Ctrl/Shift/Alt so Windows never observes a bare Win tap.
 fn release_held_inputs(
     keys_down: &mut HashSet<u16>,
     mouse_down: &mut HashSet<u8>,
@@ -965,6 +1093,11 @@ fn release_held_inputs(
     keys_down.extend(direct_keys);
     mouse_down.extend(direct_buttons);
     touch.release(q);
+    for win_key in [VK_LWIN, VK_RWIN] {
+        if keys_down.remove(&win_key) {
+            let _ = q.send_keyboard(0x8000 | win_key, false, 0, 0);
+        }
+    }
     for key in keys_down.drain() {
         let _ = q.send_keyboard(0x8000 | key, false, 0, 0);
     }
@@ -1065,5 +1198,54 @@ mod direct_motion_raise_keys_tests {
             non_empty_clipboard_text(Ok("copied".into())),
             Ok("copied".into())
         );
+    }
+
+    fn key_up_vks(queue: &mut InputQueue) -> Vec<u16> {
+        let mut packets = Vec::new();
+        queue.drain(Instant::now(), false, &mut packets);
+        packets
+            .iter()
+            .filter(|p| p.data.len() >= 11 && u32::from_le_bytes(p.data[4..8].try_into().unwrap()) == magic::KEY_UP)
+            .map(|p| u16::from_le_bytes(p.data[9..11].try_into().unwrap()) & 0x00FF)
+            .collect()
+    }
+
+    #[test]
+    fn raise_all_keys_releases_win_keys_before_ctrl_shift_and_alt() {
+        let mut queue = InputQueue::new(&HostCapabilities::default());
+        let mut keys_down = HashSet::from([0xA2u16, 0xA0u16, 0xA4u16, VK_LWIN]);
+        let direct_keys = HashSet::from([0xA3u16, 0xA1u16, VK_RWIN]);
+        let mut mouse_down = HashSet::new();
+        let mut touch = touch::Touch::default();
+
+        release_held_inputs(
+            &mut keys_down,
+            &mut mouse_down,
+            direct_keys,
+            HashSet::new(),
+            &mut touch,
+            &mut queue,
+        );
+
+        let vks = key_up_vks(&mut queue);
+        assert_eq!(vks.len(), 7, "all 7 keys released once: {vks:#x?}");
+        assert_eq!(
+            &vks[..2],
+            &[VK_LWIN, VK_RWIN],
+            "VK_LWIN and VK_RWIN must be released before Ctrl/Shift/Alt: {vks:#x?}"
+        );
+        for other in [0xA0u16, 0xA1, 0xA2, 0xA3, 0xA4] {
+            assert!(vks[2..].contains(&other), "expected {other:#x} released after Win keys: {vks:#x?}");
+        }
+    }
+
+    #[test]
+    fn release_held_win_keys_releases_win_without_disturbing_ctrl_or_shift() {
+        let mut queue = InputQueue::new(&HostCapabilities::default());
+        let mut keys_down = HashSet::from([0xA2u16, 0xA0u16, VK_LWIN]);
+        release_held_win_keys(&mut keys_down, [Some(VK_LWIN), Some(VK_RWIN)], &mut queue);
+
+        assert_eq!(key_up_vks(&mut queue), vec![VK_LWIN, VK_RWIN]);
+        assert_eq!(keys_down, HashSet::from([0xA2u16, 0xA0u16]));
     }
 }

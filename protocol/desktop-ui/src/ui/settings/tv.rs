@@ -14,6 +14,7 @@ const HIDDEN: &[&str] = &[
     // Video
     "lower_bitrate",
     "hdr_format",
+    "hdr_calibration",
     "prefer_yuv444",
     "sdr_10bit",
     "frame_warp",
@@ -37,6 +38,7 @@ const HIDDEN: &[&str] = &[
     "virtual_display_scale",
     "virtual_display_dpi",
     // Mouse & keyboard (Mouse mode and Send system keys apply on webOS TVs too)
+    "pointer_region_lock",
     "keyboard_follows_text_fields",
     "clipboard_sync",
     "mouse_speed",
@@ -45,9 +47,12 @@ const HIDDEN: &[&str] = &[
     "stream_hotkeys",
     "keyboard_shortcuts",
     "right_alt_as_meta",
+    "swap_macos_modifiers",
     // Controller: the TV's app is always in front, its USB devices stay its own, and the Control
     // Center is driven with the D-pad.
+    "emulated_controller",
     "background_controllers",
+    "disable_ui_gamepad",
     "stream_menu_buttons",
     "controller_audio",
     "usb_forwarding",
@@ -59,6 +64,8 @@ const HIDDEN: &[&str] = &[
     "mic_auto_gain",
     "mic_gain",
     "mute_audio",
+    // Always in front on the TV.
+    "mute_on_focus_loss",
     "audio_passthrough",
     // Streaming
     "overlay_position",
@@ -68,8 +75,10 @@ const HIDDEN: &[&str] = &[
     "network_grace_ms",
     "jumbo_frames",
     "internet_play",
+    "wake_on_lan",
     "hide_connection_warnings",
     "compact_overlay_device_info",
+    "floating_stream_button",
     "dual_screen",
     "second_screen_width",
     "input_only_any_host",
@@ -81,12 +90,14 @@ const HIDDEN: &[&str] = &[
     "check_updates",
     "sign_in",
     "windowed_launcher",
+    "minimize_to_tray",
     "show_debug_settings",
     "logs",
     // Advanced
     "graphics_card",
     "renderer",
     "display_output",
+    "steamos_dock_vrr_recovery",
     "steamgriddb_key",
     "igdb_client_id",
     "igdb_client_secret",
@@ -125,6 +136,11 @@ pub fn fall_behind_warning() -> &'static str {
     tr("This may be more than the TV can decode in time. If the stream falls behind, choose a lower frame rate or resolution.")
 }
 
+/// Live warning shown once per stream when the TV's decoder falls behind during playback.
+pub fn decoder_falling_behind_warning() -> &'static str {
+    tr("The TV’s decoder is falling behind. Lower the frame rate or resolution for smoother streaming.")
+}
+
 /// Note shown under Send system keys on a TV, explaining Esc/Windows forwarding and how to open
 /// the Control Center when short BACK goes to the PC as Esc.
 pub fn system_keys_note() -> &'static str {
@@ -138,5 +154,15 @@ pub(in crate::ui) fn effective_tv_mouse_mode(tv: bool, mode: crate::config::Mous
         crate::config::MouseMode::Capture
     } else {
         mode
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tv_hides_unimplemented_hdr_calibration() {
+        assert!(hides("hdr_calibration"));
     }
 }

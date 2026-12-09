@@ -32,6 +32,11 @@ pub fn os_reduces_motion() -> bool {
     unsafe { objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() }
 }
 
+#[cfg(target_os = "ios")]
+pub fn os_reduces_motion() -> bool {
+    crate::ios_bridge::reduces_motion()
+}
+
 /// Whether `org.freedesktop.appearance` `reduced-motion` (`1` = reduce) asks to reduce motion.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn portal_reduces_motion(value: u32) -> bool {
@@ -173,10 +178,10 @@ mod faces {
     ];
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 type Face = &'static str;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod faces {
     use super::Face;
     pub const SANS: &[Face] = &["HelveticaNeue", "ArialMT"];
@@ -196,7 +201,7 @@ mod faces {
     ];
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn load(&name: &Face) -> Option<FontData> {
     use skrifa::{string::StringId, MetadataProvider};
     let font = core_text::font::new_from_name(name, 14.0).ok()?;
@@ -323,7 +328,7 @@ mod tests {
     use super::*;
     use nightjar_desktop_ui::theme::{
         apply, definitions, fonts_for, fonts_key, regular, semibold, text, FIGTREE,
-        FIGTREE_SEMIBOLD, LOADED, LOADING,
+        FIGTREE_BOLD, FIGTREE_SEMIBOLD, LOADED, LOADING,
     };
 
     /// Whether the face at `index` in `bytes` maps `c` to a glyph.
@@ -333,7 +338,7 @@ mod tests {
     }
 
     fn figtree_covers(c: char) -> bool {
-        covers(FIGTREE, 0, c) && covers(FIGTREE_SEMIBOLD, 0, c)
+        covers(FIGTREE, 0, c) && covers(FIGTREE_SEMIBOLD, 0, c) && covers(FIGTREE_BOLD, 0, c)
     }
 
     /// Scripts written with spaces between words, where one word may not mix two faces.

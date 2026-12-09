@@ -134,7 +134,13 @@ public final class TrackpadPointer {
     public void setLocalCursor(boolean enabled) {
         stopMomentum();
         boolean wasActive = isLocalCursor();
+        boolean enablingTouch = enabled && !touchLocalCursor;
         touchLocalCursor = enabled;
+        if (enablingTouch) {
+            // Clear any stale host-hidden state (for example from a prior mouse/automatic hide)
+            // so switching to Local cursor shows the pointer immediately until the host says otherwise.
+            hostCursorHidden = false;
+        }
         onLocalCursorModeChanged(wasActive);
     }
 
@@ -183,7 +189,7 @@ public final class TrackpadPointer {
         setCursorShown(cursorShown);
     }
 
-    /** Android's own system cursor or an overlay keyboard is visible: avoid showing two cursors. */
+    /** Android's own system cursor is visible: avoid showing two cursors. */
     public void setSystemCursorVisible(boolean visible) {
         systemCursorVisible = visible;
         setCursorShown(cursorShown);

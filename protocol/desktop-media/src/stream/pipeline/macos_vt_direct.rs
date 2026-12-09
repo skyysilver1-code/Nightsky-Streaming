@@ -11,7 +11,9 @@ use nightjar_core::session::{self, DecodeStatus, VideoSetup};
 use nightjar_core::video::{Frame, FrameType};
 
 use super::super::macos_vt::native::{RetainedPixelBuffer, VtSession};
-use super::super::macos_vt::{VtCodec, VtFrameMeta, parameter_set_key, select_pixel_format};
+use super::super::macos_vt::{
+    VtCodec, VtFrameMeta, is_vt_session_invalidated, parameter_set_key, select_pixel_format,
+};
 use super::ffmpeg::IN_FLIGHT_LIMIT;
 use super::{Decoded, Shared, lock};
 use crate::media::Picture;
@@ -28,6 +30,7 @@ struct VtInFlight {
     enqueue_us: u64,
     input_us: u64,
     host_latency: u16,
+    capture_start_host_us: u64,
 }
 
 /// Live direct VideoToolbox decoder state owned by [`super::Decoder`] on macOS.
@@ -92,8 +95,15 @@ impl VtDirect {
             }
         }
 
-        let new_key = parameter_set_key(self.codec, frame.data());
-        let is_idr = frame.frame_type == FrameType::Idr || new_key.is_some();
+        // Skip full Annex-B / OBU parameter-set scanning on steady-state non-keyframe P-frames
+        // once a format description/session is already active.
+        let is_idr_frame = frame.frame_type == FrameType::Idr;
+        let new_key = if is_idr_frame || self.session.is_none() {
+            parameter_set_key(self.codec, frame.data())
+        } else {
+            None
+        };
+        let is_idr = is_idr_frame || new_key.is_some();
 
         if let Some(session) = &self.session
             && let Some(err) = session.take_last_error()
@@ -102,7 +112,18 @@ impl VtDirect {
                 .counters
                 .decode_errors
                 .fetch_add(1, Ordering::Relaxed);
-            if is_idr {
+            // iOS invalidates active VTDecompressionSession instances on backgrounding
+            // (`kVTInvalidSessionErr = -12903`, `kVTVideoDecoderMalfunctionErr = -12911`).
+            // Drop the dead session immediately so the next key frame rebuilds it cleanly.
+            if is_vt_session_invalidated(err) {
+                eprintln!(
+                    "nightjar: direct VideoToolbox session invalidated ({err}); resetting for key frame"
+                );
+                self.reset_session();
+                if !is_idr {
+                    return Ok(DecodeStatus::NeedIdr);
+                }
+            } else if is_idr {
                 eprintln!(
                     "nightjar: direct VideoToolbox decode error ({err}); recovering on incoming key frame"
                 );
@@ -179,6 +200,7 @@ impl VtDirect {
                     enqueue_us: frame.enqueue_time_us,
                     input_us: started,
                     host_latency: frame.host_processing_latency,
+                    capture_start_host_us: frame.capture_start_host_us,
                 },
             ));
         }
@@ -199,17 +221,26 @@ impl VtDirect {
                 Ok(DecodeStatus::Ok)
             }
             Err(err) => {
-                let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                if flight.back().is_some_and(|&(s, _)| s == seq) {
-                    flight.pop_back();
+                {
+                    let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    if flight.back().is_some_and(|&(s, _)| s == seq) {
+                        flight.pop_back();
+                    }
                 }
-                eprintln!(
-                    "nightjar: direct VideoToolbox submit failed ({err}); asking for a key frame"
-                );
                 self.shared
                     .counters
                     .decode_errors
                     .fetch_add(1, Ordering::Relaxed);
+                if err.is_session_invalidated() {
+                    eprintln!(
+                        "nightjar: direct VideoToolbox submit invalidated ({err}); resetting for key frame"
+                    );
+                    self.reset_session();
+                } else {
+                    eprintln!(
+                        "nightjar: direct VideoToolbox submit failed ({err}); asking for a key frame"
+                    );
+                }
                 Ok(DecodeStatus::NeedIdr)
             }
         }
@@ -274,6 +305,7 @@ impl VtDirect {
                 input_us: own.input_us,
                 ready_us: ready,
                 host_latency: own.host_latency,
+                capture_start_host_us: own.capture_start_host_us,
                 early: 0,
                 first_block_us: 0,
                 visible,

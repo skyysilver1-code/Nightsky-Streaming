@@ -461,6 +461,7 @@ public class StreamMenuTest {
             options.scalingAvailable = options.zoomEnabled = options.pictureInPicture = options.externalDisplays = true;
             options.picturePositionAvailable = options.flipAvailable = true;
             options.thorControlsAvailable = options.customPresetsAvailable = true;
+            options.audioHapticsAvailable = options.micInputSwitcherAvailable = options.waveformHapticsAvailable = true;
             reachable.addAll(items(StreamMenu.mainPage(options)));
             reachable.addAll(items(StreamMenu.overlayPage(options)));
             options.rateChange = true;

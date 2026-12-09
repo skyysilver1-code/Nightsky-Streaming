@@ -24,6 +24,7 @@ import androidx.appcompat.widget.SearchView;
 import com.google.android.material.appbar.MaterialToolbar;
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.backup.ClientBackupManager;
 import com.limelight.binding.video.GpuDriverStore;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.ui.NightjarActivity;
@@ -76,6 +77,8 @@ public class StreamSettings extends NightjarActivity {
     static final String HOST_DISPLAY_KEY = "host_display_location";
     /** A saved PC's PyroWave frame pace, opened from Debug › Diagnostics. */
     static final String PACE_CALIBRATION_KEY = "pace_calibration";
+    /** Opens the interactive 3-step HDR display calibration screen. */
+    static final String HDR_CALIBRATION_KEY = "hdr_calibration";
     /** The Automatic bitrate switch: stores nothing itself, it shows and sets whether the bitrate is the user's. */
     static final String AUTOMATIC_BITRATE_KEY = "automatic_bitrate";
     // Top-level screen keys (preferences_root.xml) and the preference categories each one shows. The last one
@@ -152,6 +155,8 @@ public class StreamSettings extends NightjarActivity {
     /** A saved PC advertises NVIDIA RTX HDR or RTX Video enhancement. */
     boolean anyRtxHdrPc;
     boolean anyRtxVideoPc;
+    /** A saved PC advertises per-game emulated controller overrides (GamepadOverrideVersion). */
+    boolean anyGamepadOverridePc;
     MaterialToolbar toolbar;
     String searchQuery = "";
     SearchView searchView;
@@ -667,6 +672,14 @@ public class StreamSettings extends NightjarActivity {
             nav.previousDisplayId = active != null ? active.getDisplayId() : Display.INVALID_DISPLAY;
             Display.Mode mode = active != null ? active.getMode() : null;
             nav.previousDisplayPixelCount = mode != null ? mode.getPhysicalWidth() * mode.getPhysicalHeight() : 0;
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (!isChangingConfigurations()) {
+            ClientBackupManager.scheduleAutoSyncIfEnabled(this);
         }
     }
 

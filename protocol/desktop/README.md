@@ -15,9 +15,11 @@ mapped-plane fallback. The client probes HEVC and AV1 with fixtures before offer
 
 ### Install
 
-Each release has `nightjar-desktop-<version>-macos-arm64.zip` for Apple Silicon and
-`nightjar-desktop-<version>-macos-x86_64.zip` for Intel Macs, both for macOS 13 or later. Unpack the
-ZIP and move `Nightjar.app` to Applications.
+Each release ships a single universal disk image, `nightjar-desktop-<version>-macos-universal.dmg`,
+for both Apple Silicon and Intel Macs running macOS 13 or later. Open the `.dmg` and drag
+`Nightjar.app` into the `Applications` folder shortcut inside the disk image. Apple Silicon Macs
+also receive the bundled KosmicKrisp Vulkan runtime for optional PyroWave GPU decoding; Intel Macs
+ignore those Apple Silicon-only runtime libraries and run natively on x86_64.
 
 The app has an ad-hoc signature and is not notarized by Apple, so macOS asks once before the first
 start. On macOS 15 or later, open Nightjar, close the warning with **Done**, then choose **Open Anyway**
@@ -28,8 +30,16 @@ choose **Open** and confirm. Alternatively, clear the download's quarantine flag
 xattr -dr com.apple.quarantine /Applications/Nightjar.app
 ```
 
-A newer version installs the same way: replace the app in Applications. Settings and paired PCs stay
-in `~/Library/Application Support/Nightjar/`. A Homebrew Cask template and generator for a
+When a newer version is out, the launcher's notice has **Update now**: it downloads the release's
+disk image, checks its size and SHA-256 against GitHub's release, copies the app out of it, replaces
+`Nightjar.app` and starts the new version. Nightjar downloads the image itself, so macOS does not ask
+again before that start. The app has to be where you can replace it: your own copy in a folder you
+can write to, such as Applications for an administrator. A copy started from the disk image or from
+the Downloads folder without having been moved, and a copy in a folder you cannot change, link to the
+release page instead; there a newer version installs as the first one did, by replacing the app in
+Applications. Until a later start removes it, the replaced app waits in a hidden folder beside the
+new one. Settings and paired PCs stay in `~/Library/Application Support/Nightjar/`, where the
+download waits in `update/` too. A Homebrew Cask template and generator for a
 self-hosted tap (`RamazanKara/homebrew-tap`) live under
 [`packaging/homebrew/`](../../packaging/homebrew/README.md).
 
@@ -75,6 +85,18 @@ The packager writes `Nightjar-<version>-macos-x86_64.zip` under
 for the requested architecture and minimum OS. Copy the ZIP to the Intel Mac, double-click it and
 move `Nightjar.app` to Applications. The receiving Mac needs only the app. Pair it as a new device
 on the streaming host.
+
+To merge an Apple Silicon bundle and an Intel bundle into a single Universal `.dmg` (with an
+`Applications` Finder shortcut and `arm64`-only KosmicKrisp libraries preserved cleanly):
+
+```sh
+python3 protocol/desktop/package-macos-universal.py \
+  --arm64 protocol/target/aarch64-apple-darwin/release/Nightjar.app \
+  --x86_64 protocol/target/x86_64-apple-darwin/release/Nightjar.app \
+  --out-dir protocol/target/universal/release
+python3 protocol/desktop/tests/verify_macos_bundle.py --arch universal \
+  protocol/target/universal/release/Nightjar-<version>-macos-universal.dmg
+```
 
 ### Connect to a PC
 
@@ -163,7 +185,7 @@ Every release carries these files. The installer and the packages contain the sa
 | `nightjar-desktop-<version>-x86_64.flatpak` | `flatpak install --user nightjar-desktop-<version>-x86_64.flatpak` (the runtime comes from Flathub); to update, the same with `--reinstall`. For the Steam Deck, see [Steam Deck and Linux handhelds](../../docs/steam-deck.md). | `flatpak uninstall io.github.ramazankara.nightjar` |
 | `nightjar-desktop-<version>-x86_64.AppImage` | Make it executable (`chmod +x`) and run it; nothing is installed. Without FUSE, run it with `--appimage-extract-and-run`. | Delete the file. |
 | `nightjar-desktop-<version>-linux-x86_64.tar.gz` | Unpack it and run `./nightjar`. `share/` holds the desktop entry and icons, laid out as under `/usr/share`. | Delete the folder. |
-| `nightjar-desktop-<version>-macos-arm64.zip`, `…-macos-x86_64.zip` | Unpack it and move `Nightjar.app` to Applications; `arm64` is for Apple Silicon, `x86_64` for Intel Macs (macOS 13 and later). The app is not notarized: [allow it once](#install) on first start. | Move `Nightjar.app` to the Trash. |
+| `nightjar-desktop-<version>-macos-universal.dmg` | Open the `.dmg` and drag `Nightjar.app` to Applications; works natively on both Apple Silicon and Intel Macs (macOS 13 and later). The app is not notarized: [allow it once](#install) on first start. Later versions install with **Update now** in the app. | Move `Nightjar.app` to the Trash. |
 
 The `.deb` and `.rpm` install the program in `/opt/nightjar`, `nightjar` in `/usr/bin`, and the desktop entry `io.github.ramazankara.nightjar.desktop`, the hicolor icons and the AppStream metadata in `/usr/share`. They require glibc 2.35 or newer, libopus, libva, libudev, and the ALSA, libX11 and libXext libraries without which SDL3 cannot start, and recommend the libraries SDL3 and PyroWave load at run time (Wayland, PulseAudio, PipeWire, Vulkan, a VA-API driver). The AppImage also carries libopus, plus libva, libva-drm and libdrm as fallbacks: its `AppRun` uses them only where the system has none, so an installed libva still finds the system's VA-API drivers (without one, decoding falls back to software, with a notice). ALSA and X11 come from the system.
 
@@ -258,11 +280,11 @@ Everything below works on Windows and Linux unless a platform is named; the [mac
 **Input**
 
 - Keyboard with system-key capture (optionally only in full screen), captured and desktop-pointer mouse modes with a locally drawn cursor, high-resolution scrolling, native touch and pen, touchpad gestures.
-- Controllers through SDL: rumble, trigger rumble, LEDs, motion, touchpad and battery; DualSense adaptive triggers, and USB DualSense audio and waveform haptics, which also play a Bluetooth DualSense's speaker and haptics, and speaker sound from hosts that send it in Nonary's format, such as Vibepollo ([DualSense audio and haptics](../../docs/dualsense-haptics.md#bluetooth-on-windows-and-linux)). **Settings → Controller** holds every controller setting in one place. Controller mouse mode, button mapping, stick dead zones, and saved keyboard shortcuts that import and export in the Android app's format. Stream hotkeys can be changed.
+- Controllers through SDL: rumble, trigger rumble, LEDs, motion, touchpad and battery; DualSense adaptive triggers, and USB DualSense audio and waveform haptics, which also play a Bluetooth DualSense's speaker and haptics, and speaker sound from hosts that send it in Nonary's format, such as Vibepollo ([DualSense audio and haptics](../../docs/dualsense-haptics.md#bluetooth-on-windows-linux-and-macos)). **Settings → Controller** holds every controller setting in one place. Controller mouse mode, button mapping, stick dead zones, and saved keyboard shortcuts that import and export in the Android app's format. Stream hotkeys can be changed.
 
 **Sharing**
 
-- Clipboard sync, file transfer, shared folders and USB forwarding on hosts that offer them (see [sharing](../../docs/sharing.md)). On Windows, **Forward with usbipd-win** forwards a device another driver holds while Windows keeps its driver; on Linux, a device your user may not open goes through Linux's own USB/IP server after a password prompt. A controller forwarded to the PC is not also read as a gamepad here.
+- Clipboard sync, file transfer, shared folders and USB forwarding on hosts that offer them (see [sharing](../../docs/sharing.md)). On Windows, **Forward with usbipd-win** forwards a device another driver holds while Windows keeps its driver; on Linux, a device your user may not open goes through Linux's own USB/IP server after a password prompt; on macOS, a device that macOS keeps for its own driver (a joystick, a gamepad) is taken from it after an administrator password prompt, which comes up by itself for a device with **Automatic** ticked, and given back when it is detached. A controller forwarded to the PC is not also read as a gamepad here.
 
 **Network and quality**
 
@@ -273,7 +295,7 @@ Everything below works on Windows and Linux unless a platform is named; the [mac
 
 - Performance overlay in Compact, Statistics and Debug modes, with the host's CPU and GPU readings and pipeline frame rates where offered; the [Stream Doctor](../../docs/stream-health.md) (**Why did my stream stutter?**), which names the cause with the number behind it and offers fixes for this stream with undo; statistics export.
 - Settings presets, including Smooth TV and Wi-Fi / Away; a stream profile kept for each screen (**Profile for this screen**).
-- 15 languages ([translations](../../docs/TRANSLATIONS.md#desktop)); settings search (Ctrl+F); UI zoom, high contrast, reduced motion, and screen readers through UI Automation on Windows and AT-SPI on Linux. PIN lock. On Windows and in the AppImage, an update check once per launch and a one-click update (a portable Windows copy links to the release page).
+- 15 languages ([translations](../../docs/TRANSLATIONS.md#desktop)); settings search (Ctrl+F); UI zoom, high contrast, reduced motion, and screen readers through UI Automation on Windows and AT-SPI on Linux. PIN lock. An update check once per launch, with a one-click update on Windows, in the AppImage and on a Mac (a portable Windows copy, and a Mac copy that cannot replace itself, link to the release page).
 - Early decode for PyroWave, off by default (see [early decode](../../docs/early-decode.md)).
 
 ### Differences from the Android app
@@ -452,8 +474,9 @@ All are off unless set, but for the A/B switches that say otherwise.
 | `src/hosts.rs`, `src/wol.rs` | Host list, mDNS discovery, serverinfo polling, pairing, app lists, cover art, the native library and session; Wake-on-LAN |
 | `src/config.rs` | Settings, identity, paired hosts and saved libraries on disk |
 | `src/pin_lock.rs` | The PIN lock, with the Android app's modes, grace time, backoff and hash format |
-| `src/update_check.rs` | The update check and its notice (Windows, AppImage) |
+| `src/update_check.rs` | The update check and its notice (Windows, AppImage, macOS) |
 | `src/self_update.rs` | Update now: which kind of copy this is, the checked download, the setup or AppImage hand-over |
+| `src/self_update/mac_app.rs` | Update now on a Mac: which bundles can be replaced, the copy out of the release's disk image and its check, the swap and the start of the new one |
 | `src/update_net.rs` | The GET under both: WinHTTP on Windows, ureq elsewhere, redirects judged by `self_update.rs` |
 | `src/crash_dump.rs` | Windows minidumps for unhandled crashes |
 | `src/stream/mod.rs` | The running stream: its state, menu actions, clipboard and the end of the stream |
@@ -466,7 +489,7 @@ All are off unless set, but for the A/B switches that say otherwise.
 | `src/timing_csv.rs` | The client timing CSV |
 | `src/gamepad.rs` | Controllers |
 | `src/keymap.rs` | SDL scancodes to Windows virtual keys |
-| `src/usb.rs`, `src/usb_linux.rs`, `src/usb_winusb.rs` | USB forwarding |
+| `src/usb.rs`, `src/usb_linux.rs`, `src/usb_macos.rs`, `src/usb_macos_root.rs`, `src/usb_winusb.rs` | USB forwarding |
 | `src/media.rs`, `src/media_shim.c` | FFmpeg and Opus |
 | `src/linux_video.rs`, `src/vulkan_video.rs`, `src/amd_decode.rs` | Linux: the VA driver and the decoder order; Vulkan video, the VA-API mapping and the CUDA copy into Vulkan; Mesa's low-latency decode flags |
 | `src/second_screen.rs` | Dual screen mode: the second stream's process |

@@ -208,9 +208,21 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn config_dir() -> std::io::Result<PathBuf> {
     match std::env::var_os("NIGHTJAR_CONFIG_DIR") {
         Some(dir) => Ok(PathBuf::from(dir)),
-        None => directories::ProjectDirs::from("", "", "Nightjar")
-            .map(|d| d.config_dir().to_path_buf())
-            .ok_or_else(|| std::io::Error::other("no config directory")),
+        None => {
+            #[cfg(target_os = "ios")]
+            {
+                // iOS app sandbox stores persistent app data under $HOME/Library/Application Support.
+                if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                    return Ok(PathBuf::from(home)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("Nightjar"));
+                }
+            }
+            directories::ProjectDirs::from("", "", "Nightjar")
+                .map(|d| d.config_dir().to_path_buf())
+                .ok_or_else(|| std::io::Error::other("no config directory"))
+        }
     }
 }
 
@@ -370,6 +382,42 @@ impl Store {
 
     pub fn save_profiles(&self, profiles: &Profiles) -> std::io::Result<()> {
         self.write(&self.dir.join("profiles.json"), profiles)
+    }
+
+    pub fn hdr_calibrations(&self) -> nightjar_policy::hdr_calibration::CalibrationStore {
+        let path = self.dir.join("hdr-calibration.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return nightjar_policy::hdr_calibration::CalibrationStore::default();
+            }
+            Err(e) => {
+                eprintln!(
+                    "nightjar: cannot read {} ({e}); it is left as it is",
+                    path.display()
+                );
+                self.leave_as_it_is(&path);
+                return nightjar_policy::hdr_calibration::CalibrationStore::default();
+            }
+        };
+        match nightjar_policy::hdr_calibration::CalibrationStore::from_json(&text) {
+            Some(store) => store,
+            None => {
+                eprintln!(
+                    "nightjar: ignoring unreadable {}; it is left as it is",
+                    path.display()
+                );
+                self.leave_as_it_is(&path);
+                nightjar_policy::hdr_calibration::CalibrationStore::default()
+            }
+        }
+    }
+
+    pub fn save_hdr_calibrations(
+        &self,
+        calibrations: &nightjar_policy::hdr_calibration::CalibrationStore,
+    ) -> std::io::Result<()> {
+        self.write(&self.dir.join("hdr-calibration.json"), calibrations)
     }
 
     pub fn controller_mappings(&self) -> BTreeMap<String, crate::gamepad_types::Mapping> {

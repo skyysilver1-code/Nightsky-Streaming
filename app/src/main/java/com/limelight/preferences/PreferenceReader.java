@@ -239,6 +239,7 @@ final class PreferenceReader {
         else {
             config.audioConfiguration = MoonBridge.AUDIO_CONFIGURATION_STEREO;
         }
+        config.audioOutputDevice = prefs.getString(AUDIO_OUTPUT_DEVICE_PREF_STRING, "auto");
     }
 
     private static void readStreamAndControlPrefs(Context context, SharedPreferences prefs, PreferenceConfiguration config) {
@@ -255,6 +256,24 @@ final class PreferenceReader {
         config.micAutoGain = prefs.getBoolean(MIC_AUTO_GAIN_PREF_STRING, false);
         config.micGainPercent = MicGain.clampPercent(prefs.getInt(MIC_GAIN_PREF_STRING, MicGain.DEFAULT_PERCENT));
         config.micButton = prefs.getBoolean(MIC_BUTTON_PREF_STRING, true);
+        config.micInputDevice = com.limelight.binding.audio.MicRoute.InputMode
+                .fromKey(prefs.getString(MIC_INPUT_DEVICE_PREF_STRING, "auto")).key;
+        config.micAllowBluetooth = prefs.getBoolean(MIC_ALLOW_BLUETOOTH_PREF_STRING, false);
+        config.audioHaptics = prefs.getBoolean(AUDIO_HAPTICS_PREF_STRING, false);
+        config.audioHapticsScene = com.limelight.binding.audio.AudioHapticsEngine.normalizeScene(
+                prefs.getString(AUDIO_HAPTICS_SCENE_PREF_STRING, com.limelight.binding.audio.AudioHapticsEngine.SCENE_AUTO));
+        config.audioHapticsTarget = com.limelight.binding.audio.AudioHapticsEngine.normalizeTarget(
+                prefs.getString(AUDIO_HAPTICS_TARGET_PREF_STRING, com.limelight.binding.audio.AudioHapticsEngine.TARGET_DEVICE));
+        config.audioHapticsIntensity = Math.max(
+                com.limelight.binding.audio.AudioHapticsEngine.MIN_INTENSITY_PCT,
+                Math.min(com.limelight.binding.audio.AudioHapticsEngine.MAX_INTENSITY_PCT,
+                        prefs.getInt(AUDIO_HAPTICS_INTENSITY_PREF_STRING,
+                                com.limelight.binding.audio.AudioHapticsEngine.DEFAULT_INTENSITY_PCT)));
+        config.audioHapticsNoiseGate = Math.max(
+                com.limelight.binding.audio.AudioHapticsEngine.MIN_NOISE_GATE_PCT,
+                Math.min(com.limelight.binding.audio.AudioHapticsEngine.MAX_NOISE_GATE_PCT,
+                        prefs.getInt(AUDIO_HAPTICS_NOISE_GATE_PREF_STRING,
+                                com.limelight.binding.audio.AudioHapticsEngine.DEFAULT_NOISE_GATE_PCT)));
         config.floatingMenuButton = prefs.getBoolean(FLOATING_MENU_BUTTON_PREF_STRING, false);
         config.oscFloatingSticks = !OSC_STICK_FIXED.equals(prefs.getString(OSC_STICK_MODE_PREF_STRING, null));
         config.oscStickDeadzone = Math.max(0, Math.min(MAX_OSC_STICK_DEADZONE,
@@ -265,6 +284,7 @@ final class PreferenceReader {
         config.usbDriver = prefs.getBoolean(USB_DRIVER_PREF_SRING, DEFAULT_USB_DRIVER);
         config.usbDualSense = prefs.getBoolean(USB_DUALSENSE_PREF_STRING, false);
         config.usbDualSenseHaptics = config.usbDualSense && prefs.getBoolean("checkbox_usb_dualsense_haptics", false);
+        config.waveformRumbleFallback = prefs.getBoolean(WAVEFORM_RUMBLE_FALLBACK_PREF_STRING, false);
         config.usbSwitchPro = prefs.getBoolean(USB_SWITCH_PRO_PREF_STRING, false);
         config.usbForwarding = prefs.getBoolean(USB_FORWARDING_PREF_STRING, false);
         config.onscreenController = prefs.getBoolean(ONSCREEN_CONTROLLER_PREF_STRING, ONSCREEN_CONTROLLER_DEFAULT);
@@ -276,15 +296,18 @@ final class PreferenceReader {
         config.oscSteamControls = prefs.getBoolean(OSC_STEAM_CONTROLS_PREF_STRING, OSC_STEAM_CONTROLS_DEFAULT);
         config.enableHdr = prefs.getBoolean(ENABLE_HDR_PREF_STRING, DEFAULT_ENABLE_HDR)
                 && !PreferenceConfiguration.isShieldAtvFirmwareWithBrokenHdr();
+        config.hdrMaxBrightness = prefs.getBoolean(HDR_MAX_BRIGHTNESS_PREF_STRING, false);
         config.hdrFormat = HdrFormatChoice.fromPreference(
                 prefs.getString(HdrFormatChoice.PREF_KEY, HdrFormatChoice.AUTO.value));
         config.enableSdr10Bit = prefs.getBoolean(ENABLE_SDR10_PREF_STRING, DEFAULT_ENABLE_SDR10);
         config.enablePip = prefs.getBoolean(ENABLE_PIP_PREF_STRING, DEFAULT_ENABLE_PIP);
         config.autoReconnect = prefs.getBoolean(AUTO_RECONNECT_PREF_STRING, DEFAULT_AUTO_RECONNECT);
+        config.autoQuickSuspend = prefs.getBoolean(AUTO_QUICK_SUSPEND_PREF_STRING, DEFAULT_AUTO_QUICK_SUSPEND);
         config.networkGraceSeconds = com.limelight.utils.NetworkGrace.parseSeconds(
                 prefs.getString(NETWORK_GRACE_PREF_STRING, "0"));
         config.fecChoice = FecChoice.fromPreference(prefs.getString(FEC_CHOICE_PREF_STRING, FecChoice.HOST.wireValue));
         config.quickResume = prefs.getBoolean(QUICK_RESUME_PREF_STRING, false);
+        config.uiSounds = prefs.getBoolean(UI_SOUNDS_PREF_STRING, true);
         config.adaptiveQualityMode = com.limelight.nvstream.AdaptiveQualityController.Mode.parse(
                 prefs.getString("adaptive_quality_mode", "off"));
         config.qualityMinShortEdge = PreferenceResolution.listChoice(
@@ -303,6 +326,7 @@ final class PreferenceReader {
                 prefs.getInt(OVERLAY_OPACITY_PREF_STRING, com.limelight.binding.video.PerformanceOverlay.OPACITY_DEFAULT)));
         config.bindAllUsb = prefs.getBoolean(BIND_ALL_USB_STRING, DEFAULT_BIND_ALL_USB);
         config.mouseEmulation = prefs.getBoolean(MOUSE_EMULATION_STRING, DEFAULT_MOUSE_EMULATION);
+        config.gamepadRadialWheel = prefs.getBoolean(GAMEPAD_RADIAL_WHEEL_PREF_STRING, false);
         config.mouseEmulationFixedStep = prefs.getBoolean(MOUSE_EMULATION_FIXED_STEP_STRING, false);
         config.mouseEmulationSensitivity = Math.max(25, Math.min(200,
                 prefs.getInt(MOUSE_EMULATION_SENSITIVITY_PREF_STRING, DEFAULT_MOUSE_EMULATION_SENSITIVITY)));
@@ -326,6 +350,10 @@ final class PreferenceReader {
         config.vibrateOsc = prefs.getBoolean(VIBRATE_OSC_PREF_STRING, DEFAULT_VIBRATE_OSC);
         config.vibrateFallbackToDevice = prefs.getBoolean(VIBRATE_FALLBACK_PREF_STRING, DEFAULT_VIBRATE_FALLBACK);
         config.vibrateFallbackToDeviceStrength = prefs.getInt(VIBRATE_FALLBACK_STRENGTH_PREF_STRING, DEFAULT_VIBRATE_FALLBACK_STRENGTH);
+        config.steamHapticsTarget = PreferenceConfiguration.normalizeSteamHapticsTarget(
+                prefs.getString(STEAM_HAPTICS_TARGET_PREF_STRING, DEFAULT_STEAM_HAPTICS_TARGET));
+        config.emulatedController = EmulatedControllerPolicy.normalize(
+                prefs.getString(EMULATED_CONTROLLER_PREF_STRING, DEFAULT_EMULATED_CONTROLLER));
         config.flipFaceButtons = prefs.getBoolean(FLIP_FACE_BUTTONS_PREF_STRING, DEFAULT_FLIP_FACE_BUTTONS);
         config.touchMode = TouchMode.resolve(
                 prefs.getString(TouchMode.PREF, null),
@@ -363,6 +391,14 @@ final class PreferenceReader {
         config.trackpadSensitivityY = Math.max(-200, Math.min(200, prefs.getInt(TRACKPAD_SENSITIVITY_Y_PREF_STRING, DEFAULT_TRACKPAD_SENSITIVITY)));
         config.trackpadSwapAxis = prefs.getBoolean(TRACKPAD_SWAP_AXIS_PREF_STRING, false);
         config.nativeTouchpad = prefs.getBoolean(NATIVE_TOUCHPAD_PREF_STRING, false);
+        config.stylusButtonPrimary = prefs.getString(STYLUS_BUTTON_PRIMARY_PREF_STRING,
+                com.limelight.binding.input.StylusButtonMapper.VALUE_DEFAULT);
+        config.stylusButtonSecondary = prefs.getString(STYLUS_BUTTON_SECONDARY_PREF_STRING,
+                com.limelight.binding.input.StylusButtonMapper.VALUE_DEFAULT);
+        config.stylusButtonTertiary = prefs.getString(STYLUS_BUTTON_TERTIARY_PREF_STRING,
+                com.limelight.binding.input.StylusButtonMapper.VALUE_DEFAULT);
+        config.stylusButtonTail = prefs.getString(STYLUS_BUTTON_TAIL_PREF_STRING,
+                com.limelight.binding.input.StylusButtonMapper.VALUE_DEFAULT);
         config.trackpadScrollSpeed = Math.max(10, Math.min(300, prefs.getInt(TRACKPAD_SCROLL_SPEED_PREF_STRING, DEFAULT_TRACKPAD_SCROLL_SPEED)));
     }
 
@@ -376,6 +412,7 @@ final class PreferenceReader {
         config.enableAudioFx = prefs.getBoolean(ENABLE_AUDIO_FX_PREF_STRING, DEFAULT_ENABLE_AUDIO_FX);
         config.audioPassthrough = prefs.getBoolean(AUDIO_PASSTHROUGH_PREF_STRING, false);
         config.muteAudio = prefs.getBoolean(MUTE_AUDIO_PREF_STRING, false);
+        config.muteOnFocusLoss = prefs.getBoolean(MUTE_ON_FOCUS_LOSS_PREF_STRING, false);
         config.dualScreen = prefs.getBoolean(DUAL_SCREEN_PREF_STRING, false);
         config.secondScreenResolution = prefs.getString(SECOND_SCREEN_RESOLUTION_PREF_STRING, SECOND_SCREEN_NATIVE);
         config.reduceRefreshRate = prefs.getBoolean(REDUCE_REFRESH_RATE_PREF_STRING, DEFAULT_REDUCE_REFRESH_RATE);
@@ -384,12 +421,15 @@ final class PreferenceReader {
         config.gamepadMotionSensors = prefs.getBoolean(GAMEPAD_MOTION_SENSORS_PREF_STRING, DEFAULT_GAMEPAD_MOTION_SENSORS);
         config.gamepadMotionSensorsFallbackToDevice = prefs.getBoolean(GAMEPAD_MOTION_FALLBACK_PREF_STRING, DEFAULT_GAMEPAD_MOTION_FALLBACK);
         config.reportDeviceBattery = prefs.getBoolean(REPORT_DEVICE_BATTERY_PREF_STRING, DEFAULT_REPORT_DEVICE_BATTERY);
+        config.hevcLowLatencyMode = PreferenceConfiguration.readHevcLowLatencyMode(prefs);
+        config.disableHevcLowLatency = config.hevcLowLatencyMode == HEVC_LOW_LATENCY_OFF;
         config.phonePerformanceHints = prefs.getBoolean(PHONE_PERFORMANCE_HINTS_PREF_STRING, true);
         config.fractionalVsync = prefs.getBoolean(FRACTIONAL_VSYNC_PREF_STRING, DEFAULT_FRACTIONAL_VSYNC);
         config.clientRoaming = prefs.getBoolean(CLIENT_ROAMING_PREF_STRING, true);
         config.roamingMetered = prefs.getBoolean(ROAMING_METERED_PREF_STRING, false);
         config.jumboFrames = prefs.getBoolean(JUMBO_FRAMES_PREF_STRING, false);
         config.internetPlay = prefs.getBoolean(INTERNET_PLAY_PREF_STRING, true);
+        config.wakeOnLan = prefs.getBoolean(WAKE_ON_LAN_PREF_STRING, true);
         config.virtualDisplay = prefs.getBoolean(VIRTUAL_DISPLAY_PREF_STRING, false);
         config.virtualDisplayScale = Math.max(50, Math.min(200, prefs.getInt(VIRTUAL_DISPLAY_SCALE_PREF_STRING, 100)));
         config.virtualDisplayDpi = PreferenceResolution.virtualDisplayDpi(prefs.getString(VIRTUAL_DISPLAY_DPI_PREF_STRING, "0"));
@@ -413,7 +453,6 @@ final class PreferenceReader {
         config.nightskyNetworkPriority = prefs.getBoolean("nightsky_network_priority", true);
         config.nightskyGpuMaxClocks = prefs.getBoolean("nightsky_gpu_max_clocks", false);
         config.nightskyAndroidLowLatency = lowLatencyMode(prefs.getString("nightsky_android_low_latency", "auto"));
-        config.nightskyHevcLowLatency = lowLatencyMode(prefs.getString("nightsky_hevc_low_latency", "auto"));
         config.nightskyVendorLowLatency = prefs.getBoolean("nightsky_vendor_low_latency", true);
         config.nightskyPerformanceHints = prefs.getBoolean("nightsky_performance_hints", true);
         config.nightskyDecodeQueueFrames = 15;

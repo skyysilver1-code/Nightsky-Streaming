@@ -142,6 +142,20 @@ pub(crate) struct StreamOverlay {
     /// Launcher UI zoom and Control Center scale in percent (0 = Auto), synced from launcher settings.
     pub(crate) ui_zoom: u32,
     pub(crate) control_center_scale: u32,
+    /// Optional draggable translucent ruby orb that opens the Control Center on click.
+    pub(crate) floating_orb: ui::stream_hud::FloatingOrbState,
+    /// Touch finger currently owning a floating orb press/drag so secondary fingers do not steal it.
+    pub(crate) floating_orb_finger: Option<SDL_FingerID>,
+    /// Per-frame cached iOS display metrics populated in `App::stream_frame`.
+    pub(crate) cached_ios_info: Option<ios_bridge::DisplayInfo>,
+    /// Interactive in-stream On-Screen Controls Layout Editor state.
+    pub(crate) osc_editor: ui::onscreen_pad::EditorState,
+    /// Translucent On-Screen PC Keyboard overlay state.
+    pub(crate) pc_keyboard: ui::pc_keyboard::PcKeyboardState,
+    /// Opens the system soft keyboard right after Control Center closes.
+    pub(crate) open_soft_keyboard: bool,
+    /// Set when the player edits or resets the on-screen virtual gamepad layout.
+    pub(crate) osc_layout_dirty: bool,
 }
 
 impl StreamOverlay {
@@ -218,6 +232,11 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
     // A stream started from the command line never drew the launcher, which loads these too.
     ensure_overlay_fonts(&gui.ctx, strings::current(), &s.facts.app_name, &s.facts.host_name);
     gui.follow_overlay_zoom(window, s.menu_visible, overlay.ui_zoom, overlay.control_center_scale);
+    s.mobile.ui_zoom_factor = gui.ctx.zoom_factor().max(0.1);
+    ui::safe_area::set_mobile_context(
+        &gui.ctx,
+        startup::mobile_context_with_info(window, gui.ctx.zoom_factor(), overlay.cached_ios_info),
+    );
     let mut shortcuts_changed = false;
     // While the game is paused on the PC, its line shows where a toast does.
     let toast = s.toast.as_ref().map(|(t, _)| t.clone()).or_else(|| s.quick_suspend.banner().map(str::to_owned));
@@ -227,10 +246,62 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
     if !s.menu_visible {
         s.settle_bitrate_slider(nightjar_desktop_ui::stream_overlay_widgets::take_pending_bitrate_slider(&gui.ctx));
     }
+    if s.menu_visible || !s.is_focused() {
+        let mut released = Vec::new();
+        overlay.pc_keyboard.release_modifiers(&mut released);
+        if !released.is_empty() {
+            let keys: Vec<(u16, bool, u8, u8)> = released
+                .iter()
+                .map(|ev| (ev.vk, ev.down, ev.modifiers, ev.flags))
+                .collect();
+            s.send_pc_keys(&keys);
+        }
+    }
     let curtain = s.curtain_view();
-    if !s.overlay_visible && toast.is_none() && !input_only && !s.menu_visible && curtain.is_none() && !mic_only {
+    let osc_visible = cfg!(target_os = "ios")
+        && nightjar_policy::onscreen_pad::should_show_onscreen_pad(
+            s.settings.show_onscreen_controls,
+            s.settings.osc_auto_hide,
+            s.settings.osc_only_l3_r3,
+            pads.connected_count() > 0,
+        )
+        && s.sends_controllers()
+        && !s.menu_visible
+        && curtain.is_none()
+        && !mic_only
+        && !overlay.osc_editor.active;
+    if s.mobile.osc_was_active && !osc_visible {
+        s.release_virtual_pad(pads);
+    }
+    s.mobile.osc_was_active = osc_visible;
+    let floating_orb_shown = !overlay.osc_editor.active
+        && ui::stream_hud::floating_button_visible_for(
+            cfg!(target_os = "ios"),
+            s.floating_button_enabled(),
+            s.is_captured_relative(),
+            s.is_focused(),
+            s.menu_visible,
+            curtain.is_some(),
+            mic_only,
+        );
+    if !floating_orb_shown {
+        overlay.floating_orb.dragging = false;
+        overlay.floating_orb.last_rect = None;
+        overlay.floating_orb_finger = None;
+    }
+    if !s.overlay_visible && toast.is_none() && !input_only && !s.menu_visible
+        && curtain.is_none()
+        && !mic_only
+        && !floating_orb_shown
+        && !osc_visible
+        && !overlay.osc_editor.active
+        && !overlay.pc_keyboard.visible
+    {
         if std::mem::take(&mut overlay.menu_was_visible) {
             gui.platform(window, &egui::PlatformOutput::default());
+        }
+        if std::mem::take(&mut overlay.open_soft_keyboard) {
+            s.open_screen_keyboard(window);
         }
         s.kms_overlay_hidden();
         return false;
@@ -243,13 +314,30 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
     gui.set_readable(s.menu_visible || input_only);
     // The menu and the screens that take input always run egui. The overlay repaints the shapes it
     // drew while what it shows is unchanged: its lines change once a second, not every present.
-    let live = s.menu_visible || mic_only || input_only || curtain.is_some();
+    let live = s.menu_visible
+        || mic_only
+        || input_only
+        || curtain.is_some()
+        || overlay.floating_orb.dragging
+        || overlay.osc_editor.active
+        || overlay.pc_keyboard.visible;
     let compact_device_line = (s.overlay_visible
         && mode == config::OverlayMode::Compact
         && s.compact_overlay_device_info()
         && !s.overlay.compact.text.is_empty())
     .then(|| compact_with_device_info(s));
-    let digest = overlay_digest(s, mode, live, &title, toast.as_deref(), gui.surface(window, renderer), compact_device_line.as_ref());
+    let digest = overlay_digest(
+        s,
+        mode,
+        live,
+        &title,
+        toast.as_deref(),
+        gui.surface(window, renderer),
+        compact_device_line.as_ref(),
+        floating_orb_shown,
+        (overlay.floating_orb.norm_x, overlay.floating_orb.norm_y),
+        osc_visible,
+    );
     if !gui::overlay_must_run(gui.overlay_shown(), digest, live, gui.input_pending(), gui.animating()) {
         if std::mem::take(&mut overlay.menu_was_visible) {
             gui.platform(window, &egui::PlatformOutput::default());
@@ -376,9 +464,96 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         if let Some(text) = &toast {
             ui::stream_hud::toast(&ctx, text);
         }
+        if osc_visible || overlay.osc_editor.active {
+            let screen = ctx.content_rect();
+            let safe = ui::safe_area::safe_area(&ctx);
+            let usable = safe.inset_rect(screen);
+            let bounds = nightjar_policy::onscreen_pad::PadBounds {
+                x: usable.left(),
+                y: usable.top(),
+                w: usable.width().max(1.0),
+                h: usable.height().max(1.0),
+            };
+            let portrait = screen.height() > screen.width();
+            let global_scale = (s.settings.osc_scale.clamp(60, 160) as f32) / 100.0;
+            let face_style = match s.settings.emulated_controller.as_str() {
+                "ps4" | "ps5" | "playstation" => ui::onscreen_pad::FaceGlyphStyle::PlayStation,
+                "nintendo" | "switch" => ui::onscreen_pad::FaceGlyphStyle::Nintendo,
+                _ => ui::onscreen_pad::FaceGlyphStyle::Xbox,
+            };
+            if overlay.osc_editor.active {
+                let layout = s.mobile.active_layout_mut(portrait);
+                match ui::onscreen_pad::draw_editor(
+                    &ctx,
+                    bounds,
+                    layout,
+                    global_scale,
+                    s.settings.osc_opacity,
+                    face_style,
+                    s.settings.swap_face_buttons,
+                    &mut overlay.osc_editor,
+                ) {
+                    ui::onscreen_pad::EditorAction::Changed => {
+                        overlay.osc_layout_dirty = true;
+                    }
+                    ui::onscreen_pad::EditorAction::Reset => {
+                        *layout = if portrait {
+                            nightjar_policy::onscreen_pad::PadLayout::default_portrait()
+                        } else {
+                            nightjar_policy::onscreen_pad::PadLayout::default_landscape()
+                        };
+                        overlay.osc_layout_dirty = true;
+                    }
+                    ui::onscreen_pad::EditorAction::Done => {
+                        overlay.osc_layout_dirty = true;
+                        s.needs_redraw = true;
+                    }
+                    ui::onscreen_pad::EditorAction::None => {}
+                }
+            } else {
+                let layout = s.mobile.active_layout(portrait);
+                ui::onscreen_pad::draw_overlay(
+                    &ctx,
+                    bounds,
+                    layout,
+                    &s.mobile.pad_runtime,
+                    s.settings.osc_opacity,
+                    global_scale,
+                    s.settings.osc_only_l3_r3,
+                    face_style,
+                    s.settings.swap_face_buttons,
+                );
+            }
+        }
+        if overlay.pc_keyboard.visible {
+            let events = ui::pc_keyboard::draw(&ctx, &mut overlay.pc_keyboard);
+            if !events.is_empty() {
+                let keys: Vec<(u16, bool, u8, u8)> = events
+                    .iter()
+                    .map(|ev| (ev.vk, ev.down, ev.modifiers, ev.flags))
+                    .collect();
+                s.send_pc_keys(&keys);
+            }
+        }
+        if floating_orb_shown
+            && ui::stream_hud::floating_orb(&ctx, &mut overlay.floating_orb)
+                == ui::stream_hud::FloatingButtonAction::OpenControlCenter
+        {
+            overlay.floating_orb.reset_interaction();
+            s.toggle_menu(window, pads);
+        }
     });
+    if (!floating_orb_shown && overlay.floating_orb.reset_interaction())
+        || std::mem::take(&mut overlay.floating_orb.clear_hover_after_snap)
+    {
+        gui.pointer_gone();
+        s.needs_redraw = true;
+    }
     if s.menu_visible || overlay.menu_was_visible {
         gui.platform(window, &output.platform_output);
+    }
+    if std::mem::take(&mut overlay.open_soft_keyboard) {
+        s.open_screen_keyboard(window);
     }
     overlay.menu_was_visible = s.menu_visible;
     s.kms_clear_overlay_canvas();
@@ -398,10 +573,41 @@ fn compact_with_device_info(s: &Streaming) -> stream::overlay::Compact {
 /// Digests what the overlay pass draws: the stream's overlay state, the title and toast, the
 /// language, the size and scale it draws at (`surface`) and whether a live screen is up. Equal
 /// digests draw the same shapes, so `gui::overlay_must_run` can repaint them.
-fn overlay_digest(s: &Streaming, mode: config::OverlayMode, live: bool, title: &str, toast: Option<&str>, surface: ((i32, i32), f32), compact_line: Option<&stream::overlay::Compact>) -> u64 {
+#[allow(clippy::too_many_arguments)]
+fn overlay_digest(
+    s: &Streaming,
+    mode: config::OverlayMode,
+    live: bool,
+    title: &str,
+    toast: Option<&str>,
+    surface: ((i32, i32), f32),
+    compact_line: Option<&stream::overlay::Compact>,
+    floating_orb_shown: bool,
+    floating_orb_pos: (f32, f32),
+    osc_visible: bool,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     live.hash(&mut hasher);
+    osc_visible.hash(&mut hasher);
+    if osc_visible {
+        let st = s.mobile.pad_runtime.state;
+        st.buttons.hash(&mut hasher);
+        st.left_trigger.hash(&mut hasher);
+        st.right_trigger.hash(&mut hasher);
+        st.left_stick_x.hash(&mut hasher);
+        st.left_stick_y.hash(&mut hasher);
+        st.right_stick_x.hash(&mut hasher);
+        st.right_stick_y.hash(&mut hasher);
+        s.settings.osc_opacity.hash(&mut hasher);
+        s.settings.osc_scale.hash(&mut hasher);
+        s.settings.osc_only_l3_r3.hash(&mut hasher);
+    }
+    floating_orb_shown.hash(&mut hasher);
+    if floating_orb_shown {
+        floating_orb_pos.0.to_bits().hash(&mut hasher);
+        floating_orb_pos.1.to_bits().hash(&mut hasher);
+    }
     std::mem::discriminant(&mode).hash(&mut hasher);
     std::mem::discriminant(&s.overlay_corner).hash(&mut hasher);
     s.overlay_visible.hash(&mut hasher);

@@ -271,10 +271,11 @@ fn the_button_hints_follow_the_last_input() {
         f.settle();
     }
     assert!(says(&f, "Options"), "a card with options takes focus by Tab: {:?}", f.placed);
-    assert!(says(&f, "F") && says(&f, "Enter"), "the keyboard's caps: {:?}", f.placed);
+    let go = if cfg!(target_os = "macos") { "Return" } else { "Enter" };
+    assert!(says(&f, "F") && says(&f, go), "the keyboard's caps: {:?}", f.placed);
     f.l.input_source = crate::input_source::InputSource::Pad(crate::glyphs::Style::PlayStation);
     f.settle();
-    assert!(says(&f, "Options") && !says(&f, "Enter"), "a pad's own labels: {:?}", f.placed);
+    assert!(says(&f, "Options") && !says(&f, go), "a pad's own labels: {:?}", f.placed);
     f.l.input_source = crate::input_source::InputSource::None;
     f.settle();
     assert!(!says(&f, "Options"), "none for a mouse");
@@ -419,7 +420,8 @@ fn the_search_field_takes_nothing_under_a_dialog() {
     f.settle();
     f.l.open_search();
     f.settle();
-    let field = f.placed.iter().find(|(t, ..)| t == "Search").map(|p| p.1).expect("the field");
+    let stage_id = egui::Id::unique(crate::ui::search::STAGE_SEARCH_ID);
+    let field = f.ctx.read_response(stage_id).expect("the stage search field").rect;
     f.frame(vec![egui::Event::Text("a".into())]);
     assert_eq!(f.l.library_query, "a", "the field has the keys while nothing covers it");
     f.l.add_host_dialog();
@@ -428,7 +430,7 @@ fn the_search_field_takes_nothing_under_a_dialog() {
     assert!(f.l.library_query == "a", "typing under a dialog: {}", f.l.library_query);
     f.click_at(field.center(), egui::PointerButton::Primary);
     f.settle();
-    f.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(chrome::SEARCH_ID)));
+    f.ctx.memory_mut(|m| m.request_focus(stage_id));
     f.frame(Vec::new());
     f.frame(vec![egui::Event::Text("c".into())]);
     assert!(f.l.library_query == "a", "a click, then typing, under a dialog: {}", f.l.library_query);

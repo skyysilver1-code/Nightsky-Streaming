@@ -314,6 +314,10 @@ impl Listener for Events {
         engine::announce_hdr_format(format);
     }
 
+    fn capture_timing(&self, enabled: bool) {
+        engine::set_capture_timing(enabled);
+    }
+
     fn connection_started(&self) {
         self.started.store(true, Ordering::SeqCst);
     }
@@ -491,6 +495,9 @@ impl Listener for Events {
             ControlEvent::ClockSync { reply, received } => {
                 engine::clock_sync(&reply, platform::monotonic_us_at(received));
             }
+            ControlEvent::CaptureClock { reply, received } => {
+                engine::capture_clock_reply(&reply, platform::monotonic_us_at(received));
+            }
             ControlEvent::CursorShape(shape) => {
                 self.bytes_callback(m.cursor_shape, None, &cursor_shape_message(&shape));
             }
@@ -596,8 +603,65 @@ impl Listener for Events {
                         });
                         return;
                     }
-                    // Images are off here, so the rules never apply one.
-                    Some(Received::Apply(ClipboardItem::Png(_))) => Refused::Images,
+                    Some(Received::Apply(ClipboardItem::Png(png))) => {
+                        b.with_env(|env| {
+                            let bytes = env.byte_array_from_slice(&png)?;
+                            b.void(
+                                env,
+                                m.clipboard_sync_image,
+                                &[
+                                    bridge::object(bytes.as_ref()),
+                                    bridge::object(jni::objects::JObject::null().as_ref()),
+                                ],
+                            );
+                            Ok(())
+                        });
+                        return;
+                    }
+                    Some(Received::Apply(ClipboardItem::TextAndPng { text, png })) => {
+                        b.with_env(|env| {
+                            let bytes = env.byte_array_from_slice(&png)?;
+                            let text = env.new_string(text)?;
+                            b.void(
+                                env,
+                                m.clipboard_sync_image,
+                                &[
+                                    bridge::object(bytes.as_ref()),
+                                    bridge::object(text.as_ref()),
+                                ],
+                            );
+                            Ok(())
+                        });
+                        return;
+                    }
+                    Some(Received::Apply(ClipboardItem::BlobRef {
+                        reference,
+                        compound_text,
+                    })) => {
+                        b.with_env(|env| {
+                            let id = env.new_string(&reference.id)?;
+                            let mime = env.new_string(&reference.mime)?;
+                            let text_obj = match compound_text {
+                                Some(t) => jni::objects::JObject::from(env.new_string(t)?),
+                                None => jni::objects::JObject::null(),
+                            };
+                            b.void(
+                                env,
+                                m.clipboard_sync_blob_ref,
+                                &[
+                                    bridge::object(id.as_ref()),
+                                    bridge::object(mime.as_ref()),
+                                    bridge::long(reference.size as i64),
+                                    bridge::object(text_obj.as_ref()),
+                                ],
+                            );
+                            Ok(())
+                        });
+                        return;
+                    }
+                    Some(Received::Apply(
+                        ClipboardItem::Files(_) | ClipboardItem::FileChunkRequest(_),
+                    )) => Refused::Files,
                     Some(Received::Refused(refused)) => refused,
                     Some(Received::Nothing) => return,
                     None => {

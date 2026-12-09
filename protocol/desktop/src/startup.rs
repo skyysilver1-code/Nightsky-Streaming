@@ -10,6 +10,49 @@ pub(crate) fn session_now_ns() -> i64 {
 }
 
 pub(crate) fn display_of(window: *mut SDL_Window) -> Display {
+    #[cfg(target_os = "ios")]
+    let ios_info = ios_bridge::display_info(ios_bridge::uikit_window(window));
+    #[cfg(not(target_os = "ios"))]
+    let ios_info = None;
+    display_of_with_info(window, ios_info)
+}
+
+/// Like [`display_of`], reusing an already-fetched [`ios_bridge::DisplayInfo`] to avoid redundant
+/// per-frame ObjC main-thread queries on iOS.
+pub(crate) fn display_of_with_info(
+    window: *mut SDL_Window,
+    ios_info: Option<ios_bridge::DisplayInfo>,
+) -> Display {
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(info) = ios_info {
+            let (mut w, mut h) = (0, 0);
+            // SAFETY: live SDL window on the main thread.
+            let density = unsafe {
+                SDL_GetWindowSize(window, &mut w, &mut h);
+                SDL_GetWindowPixelDensity(window)
+            };
+            let scale = if density > 0.0 { density } else { info.scale.max(1.0) };
+            let (width, height) = if w > 0 && h > 0 {
+                ((w as f32 * scale).round() as u32, (h as f32 * scale).round() as u32)
+            } else {
+                (info.native_width.max(1), info.native_height.max(1))
+            };
+            let hz = if info.max_fps.is_finite() && info.max_fps > 0.0 {
+                info.max_fps
+            } else {
+                60.0
+            };
+            return Display {
+                width,
+                height,
+                refresh_hz: hz,
+                refresh_reported: info.max_fps.is_finite() && info.max_fps > 0.0,
+            };
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = ios_info;
     // SAFETY: a live window; the mode pointer is owned by SDL.
     unsafe {
         let id = SDL_GetDisplayForWindow(window);
@@ -18,8 +61,94 @@ pub(crate) fn display_of(window: *mut SDL_Window) -> Display {
             return display_from_mode(None, None);
         }
         let m = &*mode;
-        display_from_mode(Some((m.w, m.h, m.pixel_density, m.refresh_rate)), panel_pixels(id))
+        let display = display_from_mode(Some((m.w, m.h, m.pixel_density, m.refresh_rate)), panel_pixels(id));
+        stream_types::below_notch(display, space_notch_rows(window, id, display.height))
     }
+}
+
+/// Captures live safe-area insets, soft keyboard height, and phone/tablet form factor for egui.
+pub(crate) fn mobile_context(window: *mut SDL_Window, zoom: f32) -> ui::safe_area::MobileContext {
+    mobile_context_with_info(window, zoom, None)
+}
+
+/// Like [`mobile_context`], reusing a cached [`ios_bridge::DisplayInfo`] when already queried this frame.
+pub(crate) fn mobile_context_with_info(
+    window: *mut SDL_Window,
+    zoom: f32,
+    ios_info: Option<ios_bridge::DisplayInfo>,
+) -> ui::safe_area::MobileContext {
+    if !cfg!(target_os = "ios") {
+        let _ = (window, zoom, ios_info);
+        return ui::safe_area::MobileContext::default();
+    }
+    let zoom = zoom.max(0.1);
+    let (mut w, mut h) = (0, 0);
+    // SAFETY: live SDL window on the main thread.
+    unsafe { SDL_GetWindowSize(window, &mut w, &mut h) };
+    let info = ios_info.or_else(|| ios_bridge::display_info(ios_bridge::uikit_window(window)));
+    let safe_pt = match info {
+        Some(i) => stream::mobile_runtime::SafeInsets {
+            top: i.safe_top.max(0.0),
+            bottom: i.safe_bottom.max(0.0),
+            left: i.safe_left.max(0.0),
+            right: i.safe_right.max(0.0),
+        },
+        // SAFETY: live SDL window on the main thread.
+        None => unsafe { stream::mobile_runtime::SafeInsets::of_window(window) },
+    };
+    let is_pad = info.is_some_and(|i| i.is_pad);
+    let kb_pt = ios_bridge::keyboard_height().max(0.0);
+    let width_pt = (w.max(1) as f32) / zoom;
+    let height_pt = (h.max(1) as f32) / zoom;
+    ui::safe_area::MobileContext {
+        safe: ui::safe_area::SafeAreaInsets {
+            top: safe_pt.top / zoom,
+            bottom: safe_pt.bottom / zoom,
+            left: safe_pt.left / zoom,
+            right: safe_pt.right / zoom,
+        },
+        keyboard_bottom: kb_pt / zoom,
+        form: ui::safe_area::classify_form_factor(true, is_pad, width_pt, height_pt),
+        touch_device: true,
+    }
+}
+
+/// macOS with Own Space (`sdl::fullscreen_spaces_on`): the rows of the window's panel, `height`
+/// pixels tall, beside a MacBook's camera notch (`mac_display::notch_rows`). The stream's
+/// fullscreen Space stops below them, so Native leaves them out. 0 without Own Space, where
+/// Borderless is SDL's own fullscreen over the whole panel. Kept once read, for the last display.
+#[cfg(target_os = "macos")]
+pub(crate) fn space_notch_rows(window: *mut SDL_Window, id: SDL_DisplayID, height: u32) -> u32 {
+    /// The display last read, its panel's height, and the rows beside its notch.
+    static NOTCH: std::sync::Mutex<Option<(SDL_DisplayID, u32, u32)>> = std::sync::Mutex::new(None);
+    if !sdl::fullscreen_spaces_on() {
+        return 0;
+    }
+    let mut notch = NOTCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((known, known_height, rows)) = *notch
+        && known == id
+        && known_height == height
+    {
+        return rows;
+    }
+    let mut bounds = SDL_Rect { x: 0, y: 0, w: 0, h: 0 };
+    // SAFETY: a display query with a valid out-pointer; SDL's live window, on the main thread.
+    let top = unsafe {
+        if !SDL_GetDisplayBounds(id, &mut bounds) {
+            return 0;
+        }
+        mac_display::notch_points(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, std::ptr::null_mut()))
+    };
+    // Not kept without a screen to read: the next call asks again.
+    let Some(top) = top else { return 0 };
+    let rows = mac_display::notch_rows(top, f64::from(bounds.h), height);
+    *notch = Some((id, height, rows));
+    rows
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn space_notch_rows(_: *mut SDL_Window, _: SDL_DisplayID, _: u32) -> u32 {
+    0
 }
 
 /// macOS: the panel's own size in pixels, from its native mode (`mac_display::native_pixels`),
@@ -147,8 +276,13 @@ pub(crate) fn log_display(window: *mut SDL_Window, display: Display) {
         (true, Some((w, h))) => format!(", native mode {w}x{h}"),
         (true, None) => ", no native mode listed".to_owned(),
     };
+    // Own Space's Native stops below a MacBook's notch (`space_notch_rows`).
+    let notch = match panel_pixels(id).map(|(_, h)| space_notch_rows(window, id, h)) {
+        Some(rows) if rows > 0 => format!(", {rows} rows beside the notch left out for Own Space"),
+        _ => String::new(),
+    };
     eprintln!(
-        "nightjar: display {}x{}@{} ({mode}, scaling {scale}{panel})",
+        "nightjar: display {}x{}@{} ({mode}, scaling {scale}{panel}{notch})",
         display.width, display.height, display.refresh_hz
     );
 }
@@ -192,11 +326,42 @@ pub(crate) fn blend_title_bar(window: *mut SDL_Window, bg: egui::Color32, fg: eg
     sdl::blend_title_bar(window, [bg.r(), bg.g(), bg.b()], [fg.r(), fg.g(), fg.b()]);
 }
 
-/// The launcher window's flags for how it opens (handheld.rs).
-pub(crate) fn start_flags(start: handheld::StartWindow) -> SDL_WindowFlags {
+/// Whether fullscreen entry must be deferred until after `SDL_ShowWindow`.
+/// On macOS, creating a window with `SDL_WINDOW_HIDDEN | SDL_WINDOW_FULLSCREEN` triggers an
+/// SDL3/Cocoa startup race that breaks initial fullscreen and window management (nightjar#289):
+/// create the hidden window in windowed mode, show it, and then enter desktop fullscreen.
+pub(crate) fn defer_fullscreen_until_shown(is_macos: bool, start_fullscreen: bool) -> bool {
+    is_macos && start_fullscreen
+}
+
+/// The launcher window's flags passed to `SDL_CreateWindow` (handheld.rs), omitting
+/// `SDL_WINDOW_FULLSCREEN` when fullscreen entry is deferred until after `SDL_ShowWindow`.
+pub(crate) fn create_window_flags(start: handheld::StartWindow, defer_fullscreen: bool) -> SDL_WindowFlags {
     SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN
-        | if start.fullscreen { SDL_WINDOW_FULLSCREEN } else { SDL_WindowFlags(0) }
+        | if start.fullscreen && !defer_fullscreen { SDL_WINDOW_FULLSCREEN } else { SDL_WindowFlags(0) }
         | if start.borderless { SDL_WINDOW_BORDERLESS } else { SDL_WindowFlags(0) }
+}
+
+/// Shows the newly created launcher window, then enters desktop fullscreen when fullscreen was
+/// deferred to avoid the SDL3/Cocoa `SDL_WINDOW_HIDDEN | SDL_WINDOW_FULLSCREEN` startup race.
+pub(crate) fn show_window(window: *mut SDL_Window, defer_fullscreen: bool) {
+    // SAFETY: a live window, on the main thread.
+    unsafe {
+        SDL_ShowWindow(window);
+        if defer_fullscreen {
+            SDL_SetWindowFullscreenMode(window, std::ptr::null());
+            SDL_SetWindowFullscreen(window, true);
+        }
+    }
+}
+
+/// The launcher window and renderer created at startup.
+pub(crate) struct OpenedWindow {
+    pub(crate) window: *mut SDL_Window,
+    pub(crate) renderer: *mut SDL_Renderer,
+    pub(crate) wake_event: u32,
+    pub(crate) launcher_mode: WindowMode,
+    pub(crate) defer_fullscreen: bool,
 }
 
 /// Deduplicates repeated PyroWave GPU probe failure log lines while Settings is open.
@@ -315,11 +480,48 @@ pub(crate) fn register_hooks() {
     });
 }
 
+/// Decodes raw bytes of `NIGHTJAR_FLATPAK_SAVED_PRELOAD` set by `nightjar-gamescope-launcher.sh`:
+/// empty means `LD_PRELOAD` was originally unset (`Some(None)`); `b"x<val>"` means `LD_PRELOAD`
+/// held `<val>` (`Some(Some("<val>"))`). Anything else leaves `LD_PRELOAD` untouched.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn decode_saved_flatpak_preload_bytes(saved: &[u8]) -> Option<Option<&[u8]>> {
+    if saved.is_empty() {
+        Some(None)
+    } else {
+        saved.strip_prefix(b"x").map(Some)
+    }
+}
+
+/// UTF-8 helper around [`decode_saved_flatpak_preload_bytes`] for unit tests.
+#[cfg(test)]
+pub(crate) fn decode_saved_flatpak_preload(saved: Option<&str>) -> Option<Option<&str>> {
+    match decode_saved_flatpak_preload_bytes(saved?.as_bytes())? {
+        None => Some(None),
+        Some(bytes) => std::str::from_utf8(bytes).ok().map(Some),
+    }
+}
+
 /// Sets process environment variables inspected by gamescope's WSI layer and Mesa before
 /// `logpipe::start` spawns threads (`std::env::set_var` is only sound while single-threaded on
 /// POSIX). Returns diagnostic lines to print once the log pipe is open.
 pub(crate) fn prepare_process_env() -> Vec<String> {
     let mut notes = Vec::new();
+    // Restore the original LD_PRELOAD if the Flatpak SteamOS Gamescope launcher preloaded the
+    // host C++ runtime solely for this process, so child processes never inherit it.
+    #[cfg(target_os = "linux")]
+    if let Some(saved) = std::env::var_os("NIGHTJAR_FLATPAK_SAVED_PRELOAD") {
+        use std::os::unix::ffi::OsStrExt as _;
+        // SAFETY: called in `main` before `logpipe::start` or any other thread spawns.
+        unsafe {
+            match decode_saved_flatpak_preload_bytes(saved.as_bytes()) {
+                Some(Some(prev)) => std::env::set_var("LD_PRELOAD", std::ffi::OsStr::from_bytes(prev)),
+                Some(None) => std::env::remove_var("LD_PRELOAD"),
+                None => {}
+            }
+            std::env::remove_var("NIGHTJAR_FLATPAK_SAVED_PRELOAD");
+        }
+        notes.push("nightjar: flatpak: restored LD_PRELOAD after host Gamescope WSI C++ preload".to_owned());
+    }
     // Before Vulkan loads: gamescope's layer without its socket would block the swapchain.
     if handheld::gamescope() {
         let socket = handheld::gamescope_socket(
@@ -424,6 +626,16 @@ pub(crate) fn init_sdl() -> Result<(), String> {
     // context on X11 as well (Wayland's always is), as moonlight-qt forces it.
     #[cfg(target_os = "linux")]
     sdl::set_hint(SDL_HINT_VIDEO_FORCE_EGL, c"1");
+    #[cfg(target_os = "ios")]
+    {
+        sdl::set_hint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, c"2");
+        sdl::set_hint(
+            SDL_HINT_ORIENTATIONS,
+            c"LandscapeLeft LandscapeRight Portrait PortraitUpsideDown",
+        );
+        sdl::set_hint(SDL_HINT_RETURN_KEY_HIDES_IME, c"1");
+        ios_bridge::start_network_monitor();
+    }
     // Keep Alt+Tab and the Windows key for the host while the keyboard is grabbed.
     sdl::set_hint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, c"0");
     sdl::set_hint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, c"0");
@@ -461,9 +673,9 @@ pub(crate) fn init_sdl() -> Result<(), String> {
     // The second screen's stream takes no controllers: they stay with the first.
     let gamepads = if second_screen::this_process() { SDL_InitFlags::default() } else { SDL_INIT_GAMEPAD };
     let subsystems = SDL_INIT_VIDEO | gamepads | SDL_INIT_EVENTS;
-    // On macOS the first stream opens Core Audio. Enumerating a cold audio driver
-    // can otherwise hold the Cocoa thread before the launcher has drawn a window.
-    #[cfg(not(target_os = "macos"))]
+    // On macOS and iOS the first stream opens Core Audio / AVAudioSession lazily.
+    // Enumerating a cold audio driver on startup can block launch before the first frame draws.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let subsystems = subsystems | SDL_INIT_AUDIO;
     sdl::screen_sleeps_outside_streams();
     // macOS, for the whole app: SDL reads it only in SDL_Init, so a change of the main Window
@@ -500,11 +712,11 @@ pub(crate) fn choose_renderer_gpu(
     hosts: &[config::HostRecord],
     profiles: &config::Profiles,
 ) -> (bool, bool) {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "ios", windows))]
     let _ = (settings, hosts, profiles);
-    #[cfg(any(target_os = "macos", windows))]
-    let gpu = false; // Start the launcher in SDR (8-bit BGRA on Windows, Metal SDR on macOS); streams switch as needed.
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(any(target_os = "macos", target_os = "ios", windows))]
+    let gpu = false; // Start the launcher in SDR (8-bit BGRA on Windows, Metal SDR on Apple); streams switch as needed.
+    #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
     let gpu = settings.needs_gpu() || hosts.iter()
         .any(|host| host.settings.as_ref().is_some_and(config::Overrides::needs_gpu) || host.app_settings.values().any(config::Overrides::needs_gpu))
         || profiles.entries.iter().any(|profile| profile.settings.needs_gpu());
@@ -534,7 +746,7 @@ pub(crate) fn open_window_and_renderer(
     settings: &config::Settings,
     gpu: bool,
     vulkan_video: bool,
-) -> Result<(*mut SDL_Window, *mut SDL_Renderer, u32, WindowMode), String> {
+) -> Result<OpenedWindow, String> {
     // Steam's Game Mode, and straight to the display: fullscreen without a border from the start
     // (handheld.rs), at the display's current mode in KMS mode. On a desktop the Window setting
     // opens the launcher as it opens its streams' window: Fullscreen and Borderless fill the
@@ -545,6 +757,7 @@ pub(crate) fn open_window_and_renderer(
         app::effective_launcher_window_mode(settings.window_mode, settings.windowed_launcher)
     };
     let start = handheld::start_window(launcher_mode, handheld::fills_screen());
+    let defer_fullscreen = defer_fullscreen_until_shown(cfg!(target_os = "macos"), start.fullscreen);
     if handheld::gamescope() {
         eprintln!("nightjar: gamescope: starting fullscreen without a border; Start+Back opens the stream menu");
     }
@@ -561,22 +774,29 @@ pub(crate) fn open_window_and_renderer(
     let (width, height) = handheld::start_size(kms::active(), screen, zoom);
     // SAFETY: window and renderer creation on the main thread.
     let (window, renderer, wake_event) = unsafe {
+        let flags = if cfg!(target_os = "ios") {
+            SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
+        } else {
+            create_window_flags(start, defer_fullscreen)
+        };
         let window = SDL_CreateWindow(
             c"Nightjar".as_ptr(),
             width,
             height,
-            start_flags(start),
+            flags,
         );
         if window.is_null() {
             return Err(format!("No window: {}", sdl::error()));
         }
-        window_place::set_minimum_size(window);
-        if let Some(point) = second_screen::point() {
-            if !window_place::move_to_display_at(window, point) {
-                return Err(format!("No monitor at {},{} for the second screen: {}", point.0, point.1, sdl::error()));
+        if !cfg!(target_os = "ios") {
+            window_place::set_minimum_size(window);
+            if let Some(point) = second_screen::point() {
+                if !window_place::move_to_display_at(window, point) {
+                    return Err(format!("No monitor at {},{} for the second screen: {}", point.0, point.1, sdl::error()));
+                }
+            } else if start.restore_place {
+                window_place::apply(window, store.window_placement().as_ref());
             }
-        } else if start.restore_place {
-            window_place::apply(window, store.window_placement().as_ref());
         }
         let renderer =
             sdl::create_renderer_with(window, gpu, vulkan_video);
@@ -594,7 +814,7 @@ pub(crate) fn open_window_and_renderer(
     sdl::exclude_from_capture_if_asked(window);
     // Before the window shows, so its first frame already has the dark bar; again when the palette changes.
     blend_title_bar(window, *theme::NIGHT, *theme::ON_SURFACE);
-    Ok((window, renderer, wake_event, launcher_mode))
+    Ok(OpenedWindow { window, renderer, wake_event, launcher_mode, defer_fullscreen })
 }
 
 /// Announces direct touch screens to egui before the window shows so finger-drag scrolling works.
@@ -625,8 +845,24 @@ pub(crate) fn configure_display_tearing(
     launcher: &mut Launcher,
     display: Display,
 ) {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let _ = window;
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(info) = ios_bridge::display_info(ios_bridge::uikit_window(window)) {
+            eprintln!(
+                "nightjar: iOS display {}x{} @{:.0} Hz (scale {:.1}, EDR {:.2}/{:.2}, pad={})",
+                info.native_width,
+                info.native_height,
+                info.max_fps,
+                info.scale,
+                info.edr_current,
+                info.edr_potential,
+                info.is_pad
+            );
+        }
+        launcher.tearing_supported = false;
+    }
     #[cfg(windows)]
     {
         launcher.tearing_supported =

@@ -81,6 +81,9 @@ pub struct Settings {
     /// "Mute audio": the stream's audio is received and never opened on an output
     /// (`pipeline::audio_renderer`).
     pub mute_audio: bool,
+    /// "Mute in background": the stream's sound is silenced while the window is not focused
+    /// (`Streaming::audio_follows_focus`); the stream and its timing go on.
+    pub mute_on_focus_loss: bool,
     /// Ask the PC for PCM audio instead of Opus (`pipeline::passthrough_codecs`).
     pub audio_passthrough: bool,
     pub window_mode: WindowMode,
@@ -120,6 +123,9 @@ pub struct Settings {
     /// on Linux, the trackpad's touches on macOS.
     pub native_touchpad: bool,
     pub right_alt_as_meta: bool,
+    /// macOS only: swap Command (`LGUI`/`RGUI`) with Alt (`LALT`/`RALT`) so Command sends Alt and
+    /// Option sends the Windows key (when Send system keys is enabled).
+    pub swap_macos_modifiers: bool,
     /// Send Alt+Tab, the Windows key and similar to the host while the stream has focus.
     pub capture_system_keys: bool,
     /// With `capture_system_keys`: only while the stream's window is full screen (the Fullscreen
@@ -130,6 +136,9 @@ pub struct Settings {
     /// "Controllers" A player each: every controller is its own player; off sends them all as
     /// player 1. Kept while `controllers` is off. On by default, as before it was a choice.
     pub multi_controller: bool,
+    /// Layered emulated controller override (`"auto"`, `"xbox"`, `"playstation"`, `"nintendo"`,
+    /// `"steam"`, or a Rubylight-specific `rlGamepad` token such as `"vhf_xbox_one"`).
+    pub emulated_controller: String,
     /// Nintendo layout: swap A/B and X/Y.
     pub swap_face_buttons: bool,
     pub controller_motion: bool,
@@ -176,6 +185,9 @@ pub struct Settings {
     pub graphics_card: GraphicsCard,
     /// Where Nightjar shows itself on Linux ([`DisplayOutput`]); for the whole app, read at start.
     pub display_output: DisplayOutput,
+    /// Opt-in SteamOS pre-stream recovery for BenQ GR10 docks when a VRR-capable display loses its
+    /// DRM `vrr_capable` state. Off by default; has zero effect on non-Steam-Deck / non-GR10 hardware.
+    pub steamos_dock_vrr_recovery: bool,
     pub microphone: bool,
     /// Echo cancellation on the microphone (`stream::microphone`), automatic by default.
     pub mic_echo_cancel: MicEcho,
@@ -216,6 +228,9 @@ pub struct Settings {
     /// IPv6 and a forwarded port, reach a PC that offers it through a punched path
     /// (`nightjar_core::internet`). On by default: at home the local network answers first.
     pub internet_play: bool,
+    /// Wake-on-LAN (Android's `checkbox_wake_on_lan`): allow Nightjar to send Wake-on-LAN
+    /// magic packets when waking a sleeping PC. On by default.
+    pub wake_on_lan: bool,
     /// USB forwarding (Experimental): attach USB devices plugged in here to the PC from the
     /// stream controls (src/usb.rs). Off by default.
     pub usb_forwarding: bool,
@@ -281,6 +296,8 @@ pub struct Settings {
     /// A click on a PC that runs a game goes straight back into it instead of opening its
     /// library (Android's `checkbox_quick_resume`). Not a per-PC or per-game override.
     pub quick_resume: bool,
+    /// Subtle interface sounds on menu focus, confirm, back, and launch (muted while streaming).
+    pub ui_sounds: bool,
     /// Offer Input-only in a game's menu on PCs whose host has no Input-only mode of its own: a
     /// small ordinary stream whose video and audio are not shown or played (Android's
     /// `checkbox_input_only_any_host`). Not a per-PC or per-game override.
@@ -325,6 +342,68 @@ pub struct Settings {
     /// Desktop-only: act as a wake relay on this local network so paired devices away from home
     /// can wake PCs on this LAN. Off by default; paused while streaming.
     pub wake_relay: bool,
+    /// Desktop-only: hide Nightjar to the system tray when closing the window instead of quitting,
+    /// keeping background features like the LAN wake relay running. Off by default.
+    pub minimize_to_tray: bool,
+    /// Desktop-only: confine the mouse cursor to the stream video rectangle while focused in
+    /// windowed or multi-monitor play. Releases on Alt+Tab, Control Center, or input release.
+    pub pointer_region_lock: bool,
+    /// Desktop-only: disable controller navigation of the launcher UI while preserving full
+    /// in-stream gamepad passthrough. Off by default.
+    pub disable_ui_gamepad: bool,
+    /// Show a draggable translucent ruby button inside the stream window to open the Control
+    /// Center on tap or click. Defaults on on iOS; auto-hides in desktop Captured mouse mode.
+    pub floating_stream_button: bool,
+    /// Mobile / touchscreen stream input mode (Android's `touch_mode`).
+    pub touch_mode: nightjar_policy::touch_modes::TouchMode,
+    /// Action for a 3-finger quick tap during a stream (Android's `list_three_finger_tap`).
+    pub three_finger_tap: nightjar_policy::touch_modes::FingerTapAction,
+    /// Action for a 4-finger quick tap during a stream (Android's `list_four_finger_tap`).
+    pub four_finger_tap: nightjar_policy::touch_modes::FingerTapAction,
+    /// Allow two-finger pinch to zoom and pan the stream picture (Android's `checkbox_pinch_to_zoom`).
+    pub pinch_to_zoom: bool,
+    /// Show the virtual on-screen touch gamepad during a stream (Android's `checkbox_show_onscreen_controls`).
+    pub show_onscreen_controls: bool,
+    /// Automatically hide on-screen controls while a physical gamepad is connected.
+    pub osc_auto_hide: bool,
+    /// Show only L3 and R3 touch buttons (for mobile grips lacking clickable sticks).
+    pub osc_only_l3_r3: bool,
+    /// On-screen controller opacity in percent (10 to 100).
+    pub osc_opacity: u32,
+    /// Global on-screen controller scale in percent (60 to 160).
+    pub osc_scale: u32,
+    /// On-screen analog stick anchor behavior (Floating or Fixed).
+    pub osc_stick_mode: nightjar_policy::onscreen_pad::OscStickMode,
+    /// Trigger subtle Taptic Engine feedback when pressing on-screen controls.
+    pub osc_haptics: bool,
+    /// Preferred screen orientation during a mobile stream.
+    pub stream_orientation: nightjar_policy::touch_modes::StreamOrientation,
+    /// Keep the stream picture clear of notch, Dynamic Island, and rounded corners.
+    pub safe_area_fit: bool,
+    /// Manual picture horizontal offset in thousandths of the screen side (`-150..=150`).
+    pub picture_position_x: i32,
+    /// Manual picture vertical offset in thousandths of the screen side (`-150..=150`).
+    pub picture_position_y: i32,
+    /// Flip the stream display orientation 180 degrees.
+    pub flip_screen: bool,
+    /// Route game rumble to the device Taptic Engine when no rumble gamepad is active.
+    pub device_haptics_fallback: bool,
+    /// Synthesize real-time tactile feedback from stream audio (`nightjar_policy::audio_haptics`).
+    pub audio_haptics: bool,
+    /// Audio-to-haptics scene profile (Auto, Game, Music).
+    pub audio_haptics_scene: nightjar_policy::audio_haptics::SceneMode,
+    /// Audio-to-haptics output target (Device, Controller, Both).
+    pub audio_haptics_target: nightjar_policy::audio_haptics::OutputTarget,
+    /// Audio-to-haptics intensity in percent (25 to 200).
+    pub audio_haptics_intensity: u32,
+    /// Optional bitrate cap in kbps when streaming on cellular or metered networks (0 = auto).
+    pub mobile_bitrate_kbps: u32,
+    /// Boost display brightness to maximum while streaming HDR on mobile.
+    pub hdr_max_brightness: bool,
+    /// Use the device's built-in gyroscope and accelerometer when the gamepad lacks motion sensors.
+    pub gamepad_motion_fallback: bool,
+    /// Allow Bluetooth HFP microphone routing on mobile (may lower Bluetooth audio quality).
+    pub mic_allow_bluetooth: bool,
 }
 
 impl Default for Settings {

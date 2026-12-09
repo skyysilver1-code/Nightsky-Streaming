@@ -4,9 +4,9 @@
 
 Which Nightjar features each client provides: Android (phones, handhelds, tablets, Android TV and Fire TV) and the [desktop client](../protocol/desktop/README.md) for Windows, Linux and macOS. Both clients run the same Rust streaming engine and share much of their behavior through the `nightjar-policy` crate. Host requirements are identical for both and are listed in [host feature support](PARITY-MATRIX.md).
 
-Downloads: an APK for Android; an installer and a zip for Windows (x86_64 and ARM64); `.deb`, `.rpm`, AppImage, Flatpak and `tar.gz` for Linux on x86_64 and aarch64; a zip with `Nightjar.app` for macOS 13 or later on Apple Silicon and Intel ([installing](../protocol/desktop/README.md#installing)).
+Downloads: an APK for Android; an installer and a zip for Windows (x86_64 and ARM64); `.deb`, `.rpm`, AppImage, Flatpak and `tar.gz` for Linux on x86_64 and aarch64; a single universal `.dmg` with `Nightjar.app` for macOS 13 or later on Apple Silicon and Intel ([installing](../protocol/desktop/README.md#installing)).
 
-The tables below have no macOS column. The Mac client shares the desktop library, protocol and controls, decodes directly with VideoToolbox and draws with Metal (with ProMotion, `CADisplayLink` phase-lock vblank timing on macOS 14+, MetalFX spatial upscaling, optional **Own Space** window mode, and Apple silicon PyroWave via KosmicKrisp); its differences and hardware checks are in the [macOS section](../protocol/desktop/README.md#macos) of the desktop guide.
+The tables below have no macOS or iOS column. The Mac client shares the desktop library, protocol and controls (including Bluetooth DualSense speaker and waveform haptics), decodes directly with VideoToolbox and draws with Metal (with ProMotion, `CADisplayLink` phase-lock vblank timing on macOS 14+, MetalFX spatial upscaling, optional **Own Space** window mode, and Apple silicon PyroWave via KosmicKrisp); its differences and hardware checks are in the [macOS section](../protocol/desktop/README.md#macos) of the desktop guide. The [iOS and iPadOS client](ios.md) builds the same Rust + VideoToolbox + Metal + MetalFX + ProMotion stack for iPhone and iPad (iOS 16+) and adds Nightjar's mobile 6-mode touch engine, sculpted on-screen controller with layout editor, on-screen PC keyboard, CoreHaptics / Audio-to-Haptics, CoreMotion gyro fallback, camera QR pairing and safe-area / orientation controls.
 
 | Status | Meaning |
 | --- | --- |
@@ -163,7 +163,7 @@ Android needs no scan-line check: SurfaceFlinger never flips mid-scan.
 | Steam Deck Game Mode (gamescope) | N/A | N/A | Yes | Under gamescope the Flatpak opens fullscreen without a border; built-in controls stay in Xbox mode under Automatic (gyro/accel engage when pinned to PlayStation or Nintendo), the pointer hides while the controller is used, and Start+Back opens the Control Center since Steam keeps the Guide button. [Steam Deck](steam-deck.md) |
 | Extra buttons: touchpad click, Share / Capture, paddles | Yes | Yes | Yes | The desktop maps every SDL button. |
 | DualSense, Xbox and Switch Pro USB drivers | Yes | N/A | N/A | SDL handles these controllers on the desktop. |
-| DualSense speaker and haptics over Bluetooth | No | Yes | Yes | The desktop sends Sony's Bluetooth audio reports through its own HID handle. Android without root lets no app send those reports to a Bluetooth controller, so there they need USB. [DualSense audio and haptics](dualsense-haptics.md#bluetooth-on-windows-and-linux) |
+| DualSense speaker and haptics over Bluetooth | No | Yes | Yes | The desktop (Windows, Linux and macOS) sends Sony's Bluetooth audio reports through its own HID handle. Android without root lets no app send those reports to a Bluetooth controller, so there they need USB. [DualSense audio and haptics](dualsense-haptics.md#bluetooth-on-windows-linux-and-macos) |
 | Sculpted on-screen controller, mobile FPS touch zones & custom KBM buttons | Yes | No | No | Dark-metal on-screen controller (double-ring analog sockets, ruby press glow), Touch area, per-controller layouts, floating WASD with push-to-sprint, floating analog sticks, stealth camera look with tap clicks, custom keyboard/chord/mouse/scroll buttons (Hold/Toggle/Aim-while-holding), and FPS presets. |
 | Per-game touch controls | Yes | No | No | |
 | Touch modes (trackpad, direct, multi-touch, local cursor) | Yes | Partial | Partial | The desktop sends native touch only. |
@@ -188,7 +188,7 @@ Each sharing feature appears only when the host reports it and allows it for thi
 | Clipboard images | Yes | Yes | Yes | |
 | Files | Yes | Yes | Yes | |
 | Shared folders | Yes | Yes | Yes | |
-| USB forwarding | Yes | Yes | Yes | On Windows, devices already shared in `usbipd-win` show an **Automatic** toggle and forward at stream start or plug-in with no administrator prompt (suspending local SDL/DirectInput handles for claimed controllers); on Linux, automatic forwarding queries polkit non-interactively so allowed devices forward without a password prompt. |
+| USB forwarding | Yes | Yes | Yes | On Windows, devices already shared in `usbipd-win` show an **Automatic** toggle and forward at stream start or plug-in with no administrator prompt (suspending local SDL/DirectInput handles for claimed controllers); on Linux, automatic forwarding queries polkit non-interactively so allowed devices forward without a password prompt; on macOS, a device one of macOS's own drivers keeps is taken as root after an administrator password prompt, which **Automatic** brings up by itself once per plug-in or stream start. |
 
 ## Diagnostics
 

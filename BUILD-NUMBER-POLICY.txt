@@ -1,5 +1,5 @@
 User build-number preference: skip any build number whose decimal digits contain 2, 6 or 8, and skip 13.
-Current build: 301 (versionCode 1545, version 7.3.1-nightsky301), on Nightjar 7.3.1 (Builds 175 and 177 were on 7.3.0, 179 on 7.1.2, 190 on 7.3.1 without the tuning rows). Next permitted build: 303.
+Current build: 303 (versionCode 1547, version 7.8.0-nightsky303), on Nightjar 7.8.0 (Builds 190 to 301 were on 7.3.1, 175 and 177 on 7.3.0, 179 on 7.1.2). Next permitted build: 305.
 Build 154 was the Build 149 source (Nightjar 6.3.1, versionCode 1504); Build 155 returns to the 7.0.1 line.
 Build 149 (installed on the AYN Thor) came from another line of work; 150 and later sit above it.
 When changing the build number, also update archivesName in app/build.gradle and the workflow's default build.

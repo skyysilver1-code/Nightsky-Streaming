@@ -475,9 +475,9 @@ public class SimpleProfileTest {
                         .build())
                 .build();
         ShadowMediaCodecList.addCodec(codec);
-        Method key = DecoderBenchmark.class.getDeclaredMethod("key");
+        Method key = DecoderBenchmark.class.getDeclaredMethod("key", int.class);
         key.setAccessible(true);
-        String benchmarkKey = (String) key.invoke(null);
+        String benchmarkKey = (String) key.invoke(null, PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO);
         context.getSharedPreferences("decoder_benchmark", Context.MODE_PRIVATE).edit().clear()
                 .putString("key", benchmarkKey)
                 .putLong(codec.getName() + "|video/hevc", 200_000)
@@ -586,6 +586,31 @@ public class SimpleProfileTest {
         assertNotNull("NJ#147: video section contains list_resolution", shown.findPreference("list_resolution"));
         assertNotNull("NJ#147: video section contains list_fps", shown.findPreference("list_fps"));
         assertNull("NJ#147: must not land in display section", shown.findPreference("checkbox_vrr"));
+    }
+
+    @Test
+    public void applyRecommendedResetsRtxEnhancementsToHostWhileRowPicksKeepThem() {
+        prefs.edit()
+                .putString(PreferenceConfiguration.RTX_HDR_PREF_STRING, HostStreamProfile.RTX_ENHANCE_ON)
+                .putString(PreferenceConfiguration.RTX_VIDEO_PREF_STRING, HostStreamProfile.RTX_ENHANCE_OFF)
+                .commit();
+
+        // Single-row picks leave RTX HDR and RTX Video alone.
+        assertTrue(SimpleProfile.apply(context, SimpleProfile.SMOOTHNESS, "balanced"));
+        assertEquals(HostStreamProfile.RTX_ENHANCE_ON,
+                prefs.getString(PreferenceConfiguration.RTX_HDR_PREF_STRING, null));
+        assertEquals(HostStreamProfile.RTX_ENHANCE_OFF,
+                prefs.getString(PreferenceConfiguration.RTX_VIDEO_PREF_STRING, null));
+
+        // "Back to recommended" resets both back to "host" so RTX HDR cannot remain stuck on.
+        assertTrue(SimpleProfile.applyRecommended(context));
+        assertEquals(HostStreamProfile.RTX_ENHANCE_HOST,
+                prefs.getString(PreferenceConfiguration.RTX_HDR_PREF_STRING, null));
+        assertEquals(HostStreamProfile.RTX_ENHANCE_HOST,
+                prefs.getString(PreferenceConfiguration.RTX_VIDEO_PREF_STRING, null));
+        PreferenceConfiguration config = PreferenceConfiguration.readPreferences(context);
+        assertNull(config.rtxHdr);
+        assertNull(config.rtxVideo);
     }
 
     private static void settleConsole(StreamSettings screen) {

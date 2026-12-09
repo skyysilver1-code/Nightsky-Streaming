@@ -1,8 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove" />
-    <!-- EchoProbeActivity switches to MODE_IN_COMMUNICATION for one of its arms. -->
-    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <application>
         <activity android:name="com.limelight.demo.DemoLauncherActivity" android:exported="true"
             android:theme="@style/StreamTheme" />

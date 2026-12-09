@@ -123,7 +123,10 @@ mod tests {
             "B",
             "the Nintendo layout setting trades them"
         );
-        assert_eq!(glyphs::spoken(&InputSource::Keyboard.go(false)), "Enter");
+        assert_eq!(
+            glyphs::spoken(&InputSource::Keyboard.go(false)),
+            if cfg!(any(target_os = "macos", target_os = "ios")) { "Return" } else { "Enter" }
+        );
         assert_eq!(glyphs::spoken(&InputSource::Keyboard.more(false)), "F");
         assert!(InputSource::None.go(false).is_empty() && InputSource::None.more(false).is_empty());
     }

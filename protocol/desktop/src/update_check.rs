@@ -2,10 +2,10 @@
 //! (qiin2333/moonlight-qt, `app/backend/autoupdatechecker.cpp`) and pointed at
 //! RamazanKara/nightjar: once per launch, when the setting is on and the PC is online, it asks
 //! GitHub for the latest release and, when that is a stable version newer than this one, the
-//! launcher says so. A copy the setup installed and an AppImage also get Update now, which starts
-//! the download only when clicked (self_update.rs does the work); a portable Windows copy keeps the
-//! link to the release page. A deb, rpm, Flatpak or archive gets updates from elsewhere, so it
-//! doesn't check.
+//! launcher says so. A copy the setup installed, an AppImage and a Mac's app bundle that its user
+//! can replace also get Update now, which starts the download only when clicked (self_update.rs
+//! does the work); a portable Windows copy and any other Mac copy keep the link to the release
+//! page. A deb, rpm, Flatpak or archive gets updates from elsewhere, so it doesn't check.
 //!
 //! The launcher holds the update back for a stream: a stream starting cancels a running download
 //! and nothing is handed over until the launcher is back.
@@ -109,6 +109,8 @@ pub struct Updates {
     /// Check for updates now, waiting for GitHub.
     asked: Option<Receiver<Result<Option<Release>, String>>>,
     answer: Option<Answer>,
+    /// Last manual-check status shown live in Settings -> App and About.
+    last_check_status: crate::ui::UpdateCheckStatus,
     found: Option<Release>,
     /// None for a copy that keeps the link.
     steps: Option<Steps>,
@@ -151,6 +153,9 @@ impl Updates {
     fn skip(&mut self) {
         let Some(release) = self.found.take() else { return };
         self.failure = None;
+        if matches!(self.last_check_status, crate::ui::UpdateCheckStatus::Available(_)) {
+            self.last_check_status = crate::ui::UpdateCheckStatus::Idle;
+        }
         if let Some(file) = &self.skip_file
             && let Err(e) = std::fs::write(file, &release.version) { eprintln!("nightjar: update: {}: {e}", file.display()); }
         eprintln!("nightjar: update: Nightjar {} skipped", release.version);
@@ -164,12 +169,12 @@ impl Updates {
             found = Some(Release { version: attempt.version, url: attempt.url, asset: Err(Failure::NotInstalled) });
             failure = Some(Failure::NotInstalled);
         }
-        let leftovers = steps.as_ref().map(|s| (s.dir.clone(), s.own_dir));
+        let leftovers: Vec<(PathBuf, bool)> = steps.iter().flat_map(|s| [Some((s.dir.clone(), s.own_dir)), s.beside.clone().map(|dir| (dir, false))]).flatten().collect();
         let asker = Asker { net: net.clone(), copy: copy.clone(), current, online };
         let (send, receive) = channel();
         let waker = wake.clone();
         let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-            if let Some((dir, own_dir)) = leftovers { self_update::remove_stale(&dir, own_dir); }
+            for (dir, own_dir) in leftovers { self_update::remove_stale(&dir, own_dir); }
             if !enabled { return; }
             // A launch before the network was up (a laptop opened before its Wi-Fi) checks once it is.
             if !online() { eprintln!("nightjar: update check: offline, asking again when online"); }
@@ -204,10 +209,14 @@ impl Updates {
             if let Some(wake) = wake { wake(); }
         });
         match spawned {
-            Ok(_) => self.asked = Some(receive),
+            Ok(_) => {
+                self.asked = Some(receive);
+                self.last_check_status = crate::ui::UpdateCheckStatus::Checking;
+            }
             Err(e) => {
                 eprintln!("nightjar: update check: no thread: {e}");
                 self.answer = Some(Answer::Failed);
+                self.last_check_status = crate::ui::UpdateCheckStatus::Failed(e.to_string());
             }
         }
         true
@@ -217,6 +226,20 @@ impl Updates {
     #[cfg(test)]
     pub fn checking(&self) -> bool {
         self.asked.is_some()
+    }
+
+    /// Live status for the Settings -> App and About "Check for updates now" controls.
+    pub fn ui_status(&self) -> crate::ui::UpdateCheckStatus {
+        if self.asked.is_some() {
+            return crate::ui::UpdateCheckStatus::Checking;
+        }
+        if !matches!(self.last_check_status, crate::ui::UpdateCheckStatus::Idle) {
+            return self.last_check_status.clone();
+        }
+        if let Some(release) = &self.found {
+            return crate::ui::UpdateCheckStatus::Available(release.version.clone());
+        }
+        crate::ui::UpdateCheckStatus::Idle
     }
 
     /// Check for updates now's answer, once.
@@ -258,8 +281,11 @@ impl Updates {
         let progress = Arc::new(Progress { cancel: AtomicBool::new(false), received: AtomicU64::new(0), wake: wake.clone() });
         let (send, done) = channel();
         let (net, allow, part, shared, size) = (steps.net.clone(), steps.allow, steps.part(), progress.clone(), asset.size);
+        let prepare = steps.prepare.clone();
         let spawned = std::thread::Builder::new().name("update-download".into()).spawn(move || {
-            let result = self_update::download(&*net, allow, &asset, &part, &shared).map(|()| part);
+            let downloaded = self_update::download(&*net, allow, &asset, &part, &shared);
+            let prepared = downloaded.and_then(|()| prepare.map_or(Ok(()), |prepare| prepare(&part, &asset, &shared.cancel)));
+            let result = prepared.map(|()| part);
             // Nobody waits any more: Cancel arrived after the last check. cancel() sets the flag
             // before it looks in the channel, so one of the two always sees the file.
             let part = result.as_ref().ok().cloned();
@@ -306,6 +332,8 @@ impl Updates {
             self.answer = Some(match answer {
                 Ok(Some(release)) => {
                     eprintln!("nightjar: update check now: Nightjar {} is available", release.version);
+                    self.last_check_status =
+                        crate::ui::UpdateCheckStatus::Available(release.version.clone());
                     // A notice dismissed earlier shows again; a download in progress keeps its own.
                     if self.job.is_none() {
                         self.failure = None;
@@ -315,10 +343,12 @@ impl Updates {
                 }
                 Ok(None) => {
                     eprintln!("nightjar: update check now: up to date");
+                    self.last_check_status = crate::ui::UpdateCheckStatus::UpToDate;
                     Answer::UpToDate
                 }
                 Err(e) => {
                     eprintln!("nightjar: update check now: {e}");
+                    self.last_check_status = crate::ui::UpdateCheckStatus::Failed(e);
                     Answer::Failed
                 }
             });
@@ -334,8 +364,8 @@ impl Updates {
         self.settle(ready)
     }
 
-    /// True when Nightjar should exit now for the update: the installer is running or the new
-    /// AppImage has started.
+    /// True when Nightjar should exit now for the update: the installer is running, or the new
+    /// AppImage or Mac app has started.
     pub fn hand_over(&mut self, part: &Path) -> bool {
         let result = self.apply(part);
         self.settle(result).is_some()
@@ -453,6 +483,7 @@ pub fn user_agent(version: &str, target_os: &str) -> String {
     let os = match target_os {
         "windows" => "Windows",
         "macos" => "macOS",
+        "ios" => "iOS",
         _ => "Linux",
     };
     format!("Nightjar/{version} ({os})")

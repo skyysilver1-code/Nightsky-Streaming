@@ -8,8 +8,8 @@ use nightjar_desktop_media::shortcuts_runtime::ButtonSdlExt;
 
 mod helpers;
 pub(crate) use helpers::{
-    animations_seen, effective_launcher_window_mode, pointer_input, window_shown, FolderPick,
-    StickNav,
+    animations_seen, effective_launcher_window_mode, pointer_input, ui_gamepad_navigation_allowed,
+    window_shown, FolderPick, StickNav, TriggerNav,
 };
 use helpers::decodes_on_device;
 
@@ -93,9 +93,23 @@ impl App {
             self.window_changed = true;
         }
     }
+    /// Whether controller navigation of launcher menus is currently enabled.
+    pub(crate) fn ui_gamepad_enabled(&self) -> bool {
+        ui_gamepad_navigation_allowed(
+            self.cli_disable_ui_gamepad,
+            self.launcher.settings.disable_ui_gamepad,
+        )
+    }
+
     /// Gamepad buttons and the left stick become arrow keys, Enter and Escape for egui.
     /// Returns `true` when navigation emitted a key or updated held stick state.
     pub(crate) fn navigate(&mut self, event: &SDL_Event) -> bool {
+        if self.streaming.is_none() && !self.ui_gamepad_enabled() {
+            self.stick_nav.clear();
+            self.trigger_nav.clear();
+            self.nav_repeat.clear();
+            return false;
+        }
         // SAFETY: union members read by event type.
         unsafe {
             match SDL_EventType(event.r#type) {
@@ -117,6 +131,17 @@ impl App {
                                 None
                             }
                             Some(action @ (Action::PreviousTab | Action::NextTab)) => {
+                                if self.streaming.is_none() && self.launcher.screen == Screen::HdrCalibration {
+                                    return {
+                                        let key = if action == Action::NextTab {
+                                            egui::Key::PageUp
+                                        } else {
+                                            egui::Key::PageDown
+                                        };
+                                        self.push_nav(key);
+                                        true
+                                    };
+                                }
                                 if self.streaming.is_none() && !self.attempts.is_connecting() && self.probe.is_none() {
                                     let mut commands = Vec::new();
                                     self.launcher.step_destination(&self.gui.ctx, action == Action::NextTab, &mut commands);
@@ -143,6 +168,23 @@ impl App {
                 }
                 SDL_EVENT_GAMEPAD_AXIS_MOTION => {
                     let a = event.gaxis;
+                    match SDL_GamepadAxis(i32::from(a.axis)) {
+                        SDL_GAMEPAD_AXIS_LEFT_TRIGGER if self.streaming.is_none() => {
+                            if self.trigger_nav.update(a.which.0, 0, a.value) {
+                                self.push_nav(ui::numpad::KEY_TRIGGER_LEFT);
+                                return true;
+                            }
+                            return false;
+                        }
+                        SDL_GAMEPAD_AXIS_RIGHT_TRIGGER if self.streaming.is_none() => {
+                            if self.trigger_nav.update(a.which.0, 1, a.value) {
+                                self.push_nav(ui::numpad::KEY_TRIGGER_RIGHT);
+                                return true;
+                            }
+                            return false;
+                        }
+                        _ => {}
+                    }
                     let (slot, key_neg, key_pos) = match SDL_GamepadAxis(i32::from(a.axis)) {
                         SDL_GAMEPAD_AXIS_LEFTX => (0, egui::Key::ArrowLeft, egui::Key::ArrowRight),
                         SDL_GAMEPAD_AXIS_LEFTY => (1, egui::Key::ArrowUp, egui::Key::ArrowDown),
@@ -173,7 +215,11 @@ impl App {
             if kind == SDL_EVENT_GAMEPAD_REMOVED {
                 let pad_id = unsafe { event.gdevice.which.0 };
                 self.stick_nav.remove_pad(pad_id);
+                self.trigger_nav.remove_pad(pad_id);
                 self.nav_repeat.remove_pad(pad_id);
+                continue;
+            }
+            if !self.ui_gamepad_enabled() {
                 continue;
             }
             if let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id)) {
@@ -201,7 +247,7 @@ impl App {
         if launcher_event_wakes_frame(event, controller_test, self.stick_nav.any_held()) {
             LAUNCHER_WAKE_EVENTS.with(|n| n.set(n.get().wrapping_add(1)));
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.take_pairing_url(event) { return; }
         log_window_hdr(event);
         self.track_visibility(event);
@@ -209,9 +255,13 @@ impl App {
         self.window_changed |= window_needs_a_frame(SDL_EventType(unsafe { event.r#type }));
         if let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id)) {
             if matches!(source, input_source::InputSource::Pad(_)) {
-                self.screen_awake.active(Instant::now());
+                if self.ui_gamepad_enabled() {
+                    self.screen_awake.active(Instant::now());
+                    self.launcher.input_source = source;
+                }
+            } else {
+                self.launcher.input_source = source;
             }
-            self.launcher.input_source = source;
         }
         // SAFETY: reading the event type.
         let kind = SDL_EventType(unsafe { event.r#type });
@@ -222,7 +272,7 @@ impl App {
             self.launcher.system_light = sdl::system_light();
             self.window_changed = true;
         }
-        if kind == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || another_display(kind) {
+        if !cfg!(target_os = "ios") && (kind == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || another_display(kind)) {
             window_place::set_minimum_size(self.window);
         }
         if another_display(kind) {
@@ -245,7 +295,17 @@ impl App {
         // SAFETY: union members read by event type.
         unsafe {
             match SDL_EventType(event.r#type) {
-                SDL_EVENT_QUIT | SDL_EVENT_WINDOW_CLOSE_REQUESTED => self.running = false,
+                SDL_EVENT_QUIT => {
+                    self.quit_requested = true;
+                    self.running = false;
+                }
+                SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
+                    if self.can_hide_to_tray() {
+                        self.hide_to_tray();
+                    } else {
+                        self.running = false;
+                    }
+                }
                 SDL_EVENT_GAMEPAD_ADDED => {
                     if let Err(why) = self.pads.added(event.gdevice.which) {
                         self.launcher.notify(tr("Controller not connected"), why.message());
@@ -253,11 +313,16 @@ impl App {
                 }
                 SDL_EVENT_GAMEPAD_REMOVED => {
                     self.stick_nav.remove_pad(event.gdevice.which.0);
+                    self.trigger_nav.remove_pad(event.gdevice.which.0);
                     self.nav_repeat.remove_pad(event.gdevice.which.0);
                     self.pads.removed(event.gdevice.which);
                 }
                 SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP | SDL_EVENT_GAMEPAD_AXIS_MOTION => {
-                    if self.launcher.screen != Screen::Controllers || !self.launcher.controller_test { self.navigate(event); }
+                    if self.ui_gamepad_enabled()
+                        && (self.launcher.screen != Screen::Controllers || !self.launcher.controller_test)
+                    {
+                        self.navigate(event);
+                    }
                 }
                 // A stream hotkey being recorded takes every key, F11 and F12 too; an arrow or Enter
                 // alone goes on to egui and moves in the dialog.
@@ -372,6 +437,11 @@ impl App {
         }
         state_changed |= self.repeat_navigation();
         let had_dialog = !matches!(self.launcher.dialog, Dialog::None);
+        #[cfg(target_os = "ios")]
+        if let Some(scanned) = ios_bridge::take_qr_scan_result() {
+            self.links.put(scanned);
+            state_changed = true;
+        }
         self.open_waiting_link();
         if !had_dialog && !matches!(self.launcher.dialog, Dialog::None) {
             state_changed = true;
@@ -768,6 +838,11 @@ impl App {
             state_changed = true;
             self.launcher.toast(toast);
         }
+        let update_status = self.updates.ui_status();
+        if self.launcher.update_status != update_status {
+            self.launcher.update_status = update_status;
+            state_changed = true;
+        }
         self.latency_bench_frame();
 
         // Skip egui layout/tessellation/present while minimized/hidden or when the wait woke
@@ -811,21 +886,29 @@ impl App {
         }
         LAUNCHER_DRAWN_ONCE.with(|drawn| drawn.set(true));
 
+        let launch_notice = match (&self.steamos_vrr_overlay_note, &self.dock_vrr_note) {
+            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
         let connecting = self.attempts.current().map(|c| ConnectingView {
             app: c.app_name.clone(),
             host: c.host_name.clone(),
             stage: c.stage.clone(),
             host_id: c.host_id,
             app_id: c.plan().app.id,
+            notice: launch_notice.clone(),
         }).or_else(|| self.probe.as_ref().map(|probe| {
             let (host, app, ..) = probe.launch();
             let pc = self.hosts.get(host);
             ConnectingView {
                 app: pc.and_then(|h| app_name_of(h, app)).unwrap_or_else(|| probe.app_name().to_owned()),
                 host: pc.map_or(String::new(), |h| h.display_name().to_owned()),
-                stage: strings::en("Connecting").into(),
+                stage: probe.stage().into(),
                 host_id: host,
                 app_id: app,
+                notice: launch_notice.clone(),
             }
         })).or_else(|| self.network_launch.map(|(host, app, ..)| {
             let pc = self.hosts.get(host);
@@ -836,6 +919,7 @@ impl App {
                 stage: strings::en("Connecting").into(),
                 host_id: host,
                 app_id: app,
+                notice: launch_notice,
             }
         }));
         let waking = self.waking.host().and_then(|id| self.hosts.get(id)).map(|h| ui::WakingView {
@@ -852,6 +936,18 @@ impl App {
         } else {
             self.hdr_probed_for_settings = false;
         }
+        // Sync the HDR calibration swapchain BEFORE `gui.run` so any renderer recreation
+        // (and its egui font-atlas rebuild) happens before building the frame's UI output,
+        // never between `gui.run` and `paint_if_changed`.
+        self.sync_hdr_calibration_swapchain();
+        let was_calibrating = self.launcher.screen == Screen::HdrCalibration;
+        let kms_cal_renderer = self.kms_hdr_cal_overlay_renderer();
+        if was_calibrating {
+            let hdr_active = kms_cal_renderer.is_some() || sdl::hdr_available(self.renderer);
+            self.launcher.hdr_calibration_output_hdr = hdr_active;
+            self.launcher.hdr_calibration_notice =
+                ui::calibration_notice(hdr_active, kms::active());
+        }
         let mut commands = Vec::new();
         let launcher = &mut self.launcher;
         let hosts_view = self.hosts.ui_view();
@@ -859,12 +955,21 @@ impl App {
         let updates = &mut self.updates;
         self.gui.set_readable(true);
         self.gui.set_over_video(false);
+        if kms_cal_renderer.is_some() {
+            self.gui.set_over_video(true);
+        }
         // The stream menu's demo pages stand in for a stream.
         #[cfg(feature = "demo-library")]
         if launcher.demo_menu.is_some() {
             self.gui.set_over_video(true);
         }
-        let output = self.gui.run(self.window, self.renderer, |ui| {
+        let ui_renderer = kms_cal_renderer.unwrap_or(self.renderer);
+        ui::safe_area::set_mobile_context(
+            &self.gui.ctx,
+            startup::mobile_context(self.window, self.gui.ctx.zoom_factor()),
+        );
+        ui::feedback_hook::set_sounds_enabled(&self.gui.ctx, launcher.settings.ui_sounds);
+        let output = self.gui.run(self.window, ui_renderer, |ui| {
             #[cfg(feature = "demo-library")]
             if demo_scrolling {
                 ui.ctx().request_repaint();
@@ -880,10 +985,29 @@ impl App {
                 },
             );
         });
+        let stream_active = self.streaming.is_some();
+        let sounds_enabled = self.launcher.settings.ui_sounds;
+        let feedback_batch = ui::feedback_hook::drain(&self.gui.ctx);
+        let pad_rumble_ok = !self.launcher.settings.disable_rumble
+            && matches!(self.launcher.input_source, crate::input_source::InputSource::Pad(_));
+        self.ui_feedback.play_batch(
+            &feedback_batch,
+            stream_active,
+            sounds_enabled,
+            pad_rumble_ok,
+        );
         if self.launcher.screen == Screen::Settings && !self.hdr_probed_for_settings {
             self.refresh_hdr_display();
             self.hdr_probed_for_settings = true;
         }
+        if let Some(screen) = screen_of(self.window)
+            && self.launcher.current_display_id != screen.id
+        {
+            self.launcher.current_display_id = screen.id.clone();
+            self.launcher.current_display_name = screen.name.clone();
+            self.launcher.profiles.screen = Some(screen);
+        }
+        let calibrating_after = self.launcher.screen == Screen::HdrCalibration;
         // Before the frame's commands, so a cover it asks for is sized for this window.
         self.hosts.covers_shown(&self.gui.ctx, &self.store);
         self.gui.platform(self.window, &output.platform_output);
@@ -891,47 +1015,81 @@ impl App {
             self.title_bar = *theme::NIGHT;
             crate::blend_title_bar(self.window, self.title_bar, *theme::ON_SURFACE);
         }
-        let renderer = self.renderer;
-        // On a PQ renderer the launcher draws its white at the compositor's SDR white.
-        #[cfg(target_os = "linux")]
-        let rescaled = sdl::launcher_white(renderer, self.streaming.is_none());
-        #[cfg(not(target_os = "linux"))]
-        let rescaled = false;
-        // The latency benchmark's frames each reach the screen, paced by V-Sync, as Android's
-        // Choreographer frames are.
-        let must_draw = std::mem::take(&mut self.window_changed) || self.screenshot_requested || rescaled || self.latency_bench.timing();
-        // A screenshot or capture reads the frame back, and so does live glass's timed chain: the
-        // frame stays in the GPU renderer's back buffer.
-        #[cfg(feature = "demo-library")]
-        let read_back = self.screenshot_requested || self.demo_capture_pending() || self.gui.glass_timing();
-        #[cfg(not(feature = "demo-library"))]
-        let read_back = self.screenshot_requested || self.gui.glass_timing();
-        sdl::read_back_frames(renderer, read_back);
-        // SAFETY: drawing on the live renderer.
-        let drew = self.gui.paint_if_changed(renderer, output, must_draw, || unsafe {
-            SDL_SetRenderDrawColor(renderer, 0x14, 0x16, 0x1F, 255);
-            SDL_RenderClear(renderer);
-        });
-        let mut present_failed = false;
-        if drew && !self.is_renderer_lost() {
+        if kms_cal_renderer.is_some() {
+            // Direct Linux tty/KMS HDR10 calibration owns the CRTC planes: paint the HUD onto
+            // the ARGB8888 overlay plane with the sRGB -> PQ (~150 nits) LUT and commit
+            // atomically, skipping `SDL_RenderPresent` on the hidden OpenGL renderer.
+            self.window_changed = false;
+            self.present_kms_hdr_calibration(ui_renderer, output, calibrating_after);
+        } else {
+            let renderer = self.renderer;
+            // On a PQ renderer the launcher draws its white at the compositor's SDR white,
+            // except during HDR calibration where exact 1:1 absolute PQ nits must be preserved.
+            #[cfg(target_os = "linux")]
+            let rescaled = sdl::launcher_white(renderer, self.streaming.is_none() && !was_calibrating);
+            #[cfg(not(target_os = "linux"))]
+            let rescaled = false;
+            // The latency benchmark's frames each reach the screen, paced by V-Sync, as Android's
+            // Choreographer frames are.
+            let must_draw = std::mem::take(&mut self.window_changed) || self.screenshot_requested || rescaled || self.latency_bench.timing() || was_calibrating;
+            // A screenshot or capture reads the frame back, and so does live glass's timed chain: the
+            // frame stays in the GPU renderer's back buffer.
             #[cfg(feature = "demo-library")]
-            self.demo_drew();
-            self.take_screenshot("launcher");
-            // SAFETY: a live renderer.
-            present_failed = !unsafe { SDL_RenderPresent(self.renderer) };
-            if !present_failed {
-                self.latency_bench.presented(session_now_ns());
-                self.launcher.latency_bench = self.latency_bench.state();
+            let read_back = self.screenshot_requested || self.demo_capture_pending() || self.gui.glass_timing();
+            #[cfg(not(feature = "demo-library"))]
+            let read_back = self.screenshot_requested || self.gui.glass_timing();
+            sdl::read_back_frames(renderer, read_back);
+            let pattern = was_calibrating.then(|| self.launcher.hdr_calibration.pattern());
+            let painter = &mut self.hdr_cal_painter;
+            // SAFETY: drawing on the live renderer.
+            let drew = self.gui.paint_if_changed(renderer, output, must_draw, || {
+                if let Some(pattern) = &pattern {
+                    painter.paint(renderer, pattern);
+                } else {
+                    unsafe {
+                        SDL_SetRenderDrawColor(renderer, 0x14, 0x16, 0x1F, 255);
+                        SDL_RenderClear(renderer);
+                    }
+                }
+            });
+            let mut present_failed = false;
+            if drew && !self.is_renderer_lost() {
+                #[cfg(feature = "demo-library")]
+                self.demo_drew();
+                self.take_screenshot("launcher");
+                // SAFETY: a live renderer.
+                present_failed = !unsafe { SDL_RenderPresent(self.renderer) };
+                if !present_failed {
+                    self.latency_bench.presented(session_now_ns());
+                    self.launcher.latency_bench = self.latency_bench.state();
+                }
+                static FIRST_FRAME_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if let Some(line) = first_frame_line(&FIRST_FRAME_SAID, LAUNCH.get().map(|at| at.elapsed())) {
+                    eprintln!("{line}");
+                }
             }
-            static FIRST_FRAME_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if let Some(line) = first_frame_line(&FIRST_FRAME_SAID, LAUNCH.get().map(|at| at.elapsed())) {
-                eprintln!("{line}");
-            }
+            // Recover a lost Windows D3D11 device before a command launches on it.
+            self.recover_after_launcher_present(present_failed);
         }
-        // Recover a lost Windows D3D11 device before a command launches on it.
-        self.recover_after_launcher_present(present_failed);
         for command in commands {
             self.command(command);
+        }
+        // Apply post-frame HDR calibration screen transitions AFTER `paint_if_changed`/present so
+        // recreating the swapchain never wipes egui's font atlas mid-frame.
+        let now_calibrating = self.launcher.screen == Screen::HdrCalibration;
+        if !now_calibrating {
+            self.hdr_cal_painter.release();
+        }
+        let swapchain_switched = self.sync_hdr_calibration_swapchain();
+        if now_calibrating {
+            let hdr_active = self.kms_hdr_calibration_active() || sdl::hdr_available(self.renderer);
+            self.launcher.hdr_calibration_output_hdr = hdr_active;
+            self.launcher.hdr_calibration_notice =
+                ui::calibration_notice(hdr_active, kms::active());
+        }
+        if swapchain_switched || was_calibrating != calibrating_after || was_calibrating != now_calibrating {
+            self.window_changed = true;
+            self.gui.ctx.request_repaint();
         }
     }
 }

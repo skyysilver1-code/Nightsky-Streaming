@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 301
+# Nightsky Streaming Build 303
 
-Based on Nightjar 7.3.1, tag `v7.3.1`. Android package `com.butterpollo.client.nightskystreaming`, version `7.3.1-nightsky301`, version code 1545. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky303`, version code 1547. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,13 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 303
+
+- Nightjar 7.8.0 is the base (was 7.3.1). Everything Nightsky added in Builds 190 to 301 is kept. Nightjar's changes since 7.3.1 are in its own release notes (7.3.2 to 7.8.0).
+- HEVC low-latency flags: Nightjar 7.5 brought back its own Auto/On/Off setting, so Nightsky's duplicate row is gone. A value saved in the old Nightsky row is still used until the new one is set. The Android low-latency mode, chipset keys and decoder performance hints rows stay.
+- PyroWave: Nightjar's new decoder patch 0006 (skip empty detail bands) is not applied on Android, because it is rebased on the desktop pin's PyroWave commit. Nightsky's own Android patch is now 0007.
+- Nightjar's iOS workflow was added to `.github/upstream-workflows/` with the other turned-off upstream workflows.
 
 ## Changes in Build 301
 

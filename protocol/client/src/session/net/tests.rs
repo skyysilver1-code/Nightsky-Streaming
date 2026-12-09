@@ -131,6 +131,31 @@ fn a_rebound_pinger_pings_from_the_new_socket_at_once_and_counts_on() {
 }
 
 #[test]
+fn ping_now_sends_immediately_without_waiting_out_the_interval() {
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let payload = Some(*b"0123456789abcdef");
+    let mut pinger =
+        Pinger::start("TestPing", &client, host.local_addr().unwrap(), payload).unwrap();
+    let mut buffer = [0u8; 64];
+    let (n, from) = host.recv_from(&mut buffer).unwrap();
+    assert_eq!(from, client.local_addr().unwrap());
+    assert_eq!(&buffer[..n], ping_datagram(payload, 1));
+    let waking = Instant::now();
+    pinger.handle().ping_now();
+    let (n, from) = host.recv_from(&mut buffer).unwrap();
+    assert!(
+        waking.elapsed() < PING_INTERVAL,
+        "ping_now waited for the ping interval: {:?}",
+        waking.elapsed()
+    );
+    assert_eq!(from, client.local_addr().unwrap());
+    assert_eq!(&buffer[..n], ping_datagram(payload, 2));
+    pinger.stop();
+}
+
+#[test]
 fn a_failed_receive_waits_a_while_for_the_next_socket_then_gives_up() {
     let stop = AtomicBool::new(false);
     let next = Arc::new(NextSocket::default());
@@ -504,4 +529,44 @@ fn datagrams_of_one_batch_carry_their_own_kernel_arrival() {
         second >= first + 15_000,
         "20 ms apart on the wire: {first} and {second}"
     );
+}
+
+#[test]
+fn recv_buffer_binary_search_converges_near_cap_in_at_most_15_calls() {
+    for (asked, cap) in [
+        (120 << 20, 208 * 1024),
+        (64 << 20, 7 << 20),
+        (64 << 20, (64 << 20) - 1),
+        (64 << 20, 32_768),
+        (16 << 20, 16 << 20),
+        (16 << 20, 16 * 1024),
+        (0, 1024 * 1024),
+    ] {
+        let mut calls = 0usize;
+        let mut applied = 0usize;
+        let granted = set_recv_buffer_with(asked, |size| {
+            calls += 1;
+            if size <= cap {
+                applied = size;
+                true
+            } else {
+                false
+            }
+        });
+        assert!(
+            calls <= 15,
+            "asked={asked} cap={cap}: expected <= 15 syscalls, made {calls}"
+        );
+        if asked == 0 || cap < RCV_BUFFER_SIZE_MIN {
+            assert_eq!(granted, 0, "asked={asked} cap={cap}");
+            assert_eq!(applied, 0, "asked={asked} cap={cap}");
+        } else {
+            let target = asked.min(cap);
+            assert_eq!(granted, applied, "last accepted size matches returned size");
+            assert!(
+                granted <= target && target.saturating_sub(granted) <= RCV_BUFFER_SIZE_STEP,
+                "asked={asked} cap={cap}: granted={granted} target={target}"
+            );
+        }
+    }
 }

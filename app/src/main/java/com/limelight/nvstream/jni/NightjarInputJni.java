@@ -382,6 +382,17 @@ public final class NightjarInputJni {
             boolean sendControllers, int status, float capacity,
             int lastStatus, float lastCapacity, int[] out);
 
+    /**
+     * Decodes a raw Steam Controller haptic report ({@code 0x80}/{@code 0x81}/{@code 0x82}) into
+     * controller-motor and Android phone LRA parameters.
+     *
+     * @param out 7-int output filled with
+     *            {@code [kind, sides, low, high, motorHoldMs, deviceAmplitude, deviceDurationMs]}:
+     *            {@code kind} is 0 (ignore), 1 (stop), 2 (tick), 3 (click), 4 (pulse), or 5 (continuous).
+     * @return {@code kind} (0 if the report is null, short, or unrenderable).
+     */
+    public static native int decodeSteamHaptic(byte[] report, int[] out);
+
     // --- 7. Automatic mouse mode (policy_input/cursor_mode.rs, nightjar_policy::cursor_mode) ---
     // Positions are normalized like 0x5542 (0..65535 across the stream); points come back packed as
     // (x << 16 | y), or -1 for none. Decisions are packed ints: mode = d & 3 (0 fallback, 1 absolute,
@@ -426,4 +437,25 @@ public final class NightjarInputJni {
     public static native boolean cursorModeConfinement(long handle, long nowMs, int[] out);
 
     public static native long cursorModeEchoTolerance(int width, int height, float streamPixelsPerViewPixel);
+
+    // --- 8. Client-side audio-to-haptics DSP & lock-free PCM tap (audio_haptics.rs) ---
+
+    public static native void audioHapticsConfigure(
+            boolean enabled, int sceneOrdinal, int targetOrdinal,
+            int intensityPct, int noiseGatePct);
+
+    public static native void audioHapticsReset();
+
+    public static native int audioHapticsPushPcm(short[] pcm, int length, int channels, int sampleRate);
+
+    /**
+     * Drains queued tapped PCM frames through the DSP analyzer.
+     *
+     * @param outInts 6-int output filled with
+     *                {@code [deviceAmplitude, gamepadLow, gamepadHigh, hasTransient, transientDurationMs, detectedSceneOrdinal]}.
+     * @return mono sample frames processed (0 when idle or buffer empty).
+     */
+    public static native int audioHapticsStep(int[] outInts);
+
+    public static native long audioHapticsDroppedFrames();
 }

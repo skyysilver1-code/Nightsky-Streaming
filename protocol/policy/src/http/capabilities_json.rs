@@ -203,6 +203,34 @@ impl Evidence {
             "partyAudioOffered".into(),
             Value::from(self.party_audio_offered),
         );
+        map.insert(
+            "fecGf16Version".into(),
+            Value::from(self.fec_gf16_version),
+        );
+        map.insert(
+            "audioHiResPcmVersion".into(),
+            Value::from(self.audio_hires_pcm_version),
+        );
+        map.insert(
+            "pairingPakeVersion".into(),
+            Value::from(self.pairing_pake_version),
+        );
+        map.insert(
+            "sessionCiphers".into(),
+            Value::from(self.session_ciphers),
+        );
+        map.insert(
+            "ltrAckVersion".into(),
+            Value::from(self.ltr_ack_version),
+        );
+        map.insert(
+            "hdrCalibrationVersion".into(),
+            Value::from(self.hdr_calibration_version),
+        );
+        map.insert(
+            "gamepadOverrideVersion".into(),
+            Value::from(self.gamepad_override_version),
+        );
         if let Some(version) = &self.rust_host_version {
             map.insert("rustHostVersion".into(), Value::from(version.as_str()));
         }
@@ -355,6 +383,13 @@ impl Evidence {
             party_audio_version: opt_i32("partyAudioVersion", -1)?,
             party_audio_offered: opt_bool("partyAudioOffered")?,
             max_video_packet,
+            fec_gf16_version: opt_i32("fecGf16Version", -1)?,
+            audio_hires_pcm_version: opt_i32("audioHiResPcmVersion", -1)?,
+            pairing_pake_version: opt_i32("pairingPakeVersion", -1)?,
+            session_ciphers: opt_i32("sessionCiphers", -1)?,
+            ltr_ack_version: opt_i32("ltrAckVersion", -1)?,
+            hdr_calibration_version: opt_i32("hdrCalibrationVersion", -1)?,
+            gamepad_override_version: opt_i32("gamepadOverrideVersion", -1)?,
         })
     }
 }

@@ -55,6 +55,7 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
+import com.limelight.preferences.EmulatedControllerPolicy;
 import com.limelight.preferences.HdrFormatChoice;
 import com.limelight.preferences.ControllersChoice;
 import com.limelight.preferences.GlPreferences;
@@ -71,6 +72,8 @@ import com.limelight.ui.MicButton;
 import com.limelight.ui.OverlayPlacement;
 import com.limelight.ui.StreamGlass;
 import com.limelight.utils.Dialog;
+import com.limelight.utils.HdrBrightness;
+import com.limelight.utils.HdrCalibrationStore;
 import com.limelight.utils.LaunchSource;
 import com.limelight.utils.RedactedLog;
 import com.limelight.utils.UiHelper;
@@ -213,6 +216,7 @@ final class GameStreamUiSetup {
         View content = game.findViewById(android.R.id.content);
         View backgroundTouchView = game.findViewById(R.id.backgroundTouchView);
         backgroundTouchView.setOnTouchListener(game);
+        backgroundTouchView.setOnGenericMotionListener(game);
         AdaptiveLayout.expandTouchSurface(content, backgroundTouchView);
         Window window = game.getWindow();
         UnbufferedInputDispatch.enable(
@@ -230,6 +234,7 @@ final class GameStreamUiSetup {
         game.overlayCorner = OverlayPlacement.Corner.parse(game.prefConfig.overlayPosition);
         game.overlays.bindPerformanceOverlay();
         game.overlays.updatePerformanceOverlay();
+        game.radialWheel.bindView(game.findViewById(R.id.radialQuickWheel));
 
         game.inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(game);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -347,6 +352,7 @@ final class GameStreamUiSetup {
             if (refusal != HdrPolicy.Refusal.NONE) { willStreamHdr = false; game.overlays.refuseHdr(refusal); }
         }
         game.streamHdr = willStreamHdr;
+        game.videoOutput.updateHdrMaxBrightness();
 
         if (mediaStream && game.prefConfig.pyroWaveUnavailable) {
             game.messages.notice(game.getIntent().getStringExtra(Game.EXTRA_PC_UUID),
@@ -410,6 +416,13 @@ final class GameStreamUiSetup {
         game.streamFps = chosenFrameRate;
         game.streamPanelHz = game.vrrRefreshRate;
 
+        byte forcedControllerType = EmulatedControllerPolicy.forcedControllerType(game.prefConfig.emulatedController);
+        int playStationGamepadMask = forcedControllerType == MoonBridge.LI_CTYPE_PS
+                ? gamepadMask
+                : forcedControllerType != MoonBridge.LI_CTYPE_UNKNOWN
+                ? 0
+                : ControllerHandler.getAttachedPlayStationMask(game);
+
         boolean smallStream = game.app.isSmallStreamInputOnly();
         int launchRefreshRateX100 = smallStream ? 0 : game.prefConfig.launchRefreshRateX100;
         int streamRefreshRate = smallStream ? NightjarPolicyJni.INPUT_ONLY_SMALL_FPS : chosenFrameRate;
@@ -441,7 +454,8 @@ final class GameStreamUiSetup {
                 .setSharpColor(mediaStream && game.prefConfig.enableYuv444,
                         game.prefConfig.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE)
                 .setAttachedGamepadMask(gamepadMask)
-                .setPlayStationGamepadMask(ControllerHandler.getAttachedPlayStationMask(game))
+                .setPlayStationGamepadMask(playStationGamepadMask)
+                .setEmulatedController(game.prefConfig.emulatedController)
                 .setClientRefreshRateX100(clientRefreshRateX100(launchRefreshRateX100, streamRefreshRate, game.desiredRefreshRate))
                 .setVirtualDisplay(!smallStream && game.prefConfig.virtualDisplay, game.prefConfig.virtualDisplayScale)
                 .setVirtualDisplayDpi(game.prefConfig.virtualDisplayDpi)
@@ -452,7 +466,8 @@ final class GameStreamUiSetup {
                 .setColorSpace(game.decoderRenderer.getPreferredColorSpace())
                 .setColorRange(game.decoderRenderer.getPreferredColorRange())
                 .setPersistGamepadsAfterDisconnect(!game.prefConfig.multiController)
-                .setDisplayLuminance(smallStream ? null : GameVideoOutput.launchLuminance(game.videoOutput.getVideoDisplay()))
+                .setHdrCalibration(smallStream ? null : HdrCalibrationStore.getForCurrentDisplay(game))
+                .setDisplayLuminance(smallStream ? null : launchLuminanceWithCalibration(game, game.videoOutput.getVideoDisplay()))
                 .build();
 
         game.conn = new NvConnection(
@@ -466,6 +481,7 @@ final class GameStreamUiSetup {
         game.controllerHandler.setPresenceListener(game::setPhysicalControllerConnected);
         game.physicalControllerConnected = game.controllerHandler.hasExternalControllers();
         if (DualScreen.isSecond(game.getIntent())) game.controllerHandler.stop();
+        game.controllerHandler.setRadialWheelHost(game.radialWheel);
         game.conn.setControllerPreparation(game.controllerHandler::prepareControllersForLaunch);
         game.videoOutput.updateInputPollingRate();
         ((android.hardware.display.DisplayManager) game.getSystemService(Context.DISPLAY_SERVICE))
@@ -538,6 +554,29 @@ final class GameStreamUiSetup {
             game.usbDriverReleased = false;
             game.usbDriverServiceBound = game.bindService(
                     new Intent(game, UsbDriverService.class), game.usbDriverServiceConnection, Service.BIND_AUTO_CREATE);
+            java.util.function.Predicate<android.hardware.usb.UsbDevice> isDeviceForwarded =
+                    dev -> (game.usbForwarding != null && game.usbForwarding.isForwarded(dev))
+                            || com.limelight.binding.usb.UsbForwarding.isForwardingDevice(dev);
+            game.usbWaveformCompanion = new com.limelight.binding.input.haptics.UsbWaveformCompanion(
+                    game,
+                    game.controllerHandler,
+                    isDeviceForwarded);
+            game.usbWaveformCompanion.start();
+            game.usbRumbleCompanion = new com.limelight.binding.input.haptics.UsbRumbleCompanion(
+                    game,
+                    game.controllerHandler,
+                    isDeviceForwarded);
+            game.usbRumbleCompanion.start();
+            if (mediaStream && !game.prefConfig.muteAudio) {
+                game.audioHapticsEngine = new com.limelight.binding.audio.AudioHapticsEngine(
+                        game, game.controllerHandler);
+                game.audioHapticsEngine.updateConfig(new com.limelight.binding.audio.AudioHapticsEngine.Config(
+                        game.prefConfig.audioHaptics,
+                        game.prefConfig.audioHapticsScene,
+                        game.prefConfig.audioHapticsTarget,
+                        game.prefConfig.audioHapticsIntensity,
+                        game.prefConfig.audioHapticsNoiseGate));
+            }
             if (game.prefConfig.sendControllers) {
                 game.steamControllerBleManager = new SteamControllerBleManager(
                         game, game.controllerHandler, game.prefConfig.gamepadMotionSensors);
@@ -580,6 +619,14 @@ final class GameStreamUiSetup {
             if (!game.connected) conn.connectingCover = cover;
             screen.showCover(cover);
         }, "Connecting cover").start();
+    }
+
+    private static HdrBrightness launchLuminanceWithCalibration(Game game, Display display) {
+        HdrCalibrationStore.Volume calibrated = HdrCalibrationStore.getForCurrentDisplay(game);
+        if (calibrated != null) {
+            return calibrated.toHdrBrightness();
+        }
+        return GameVideoOutput.launchLuminance(display);
     }
 
     private static Bitmap menuCover(Bitmap cover, int width, int height) {

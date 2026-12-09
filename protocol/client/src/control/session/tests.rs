@@ -23,6 +23,7 @@ fn rubylight() -> HostCapabilities {
             0x5530, 0x5531, 0x5532, 0x5534, 0x5535, 0x5536, 0x5537, 0x5538, 0x553D, 0x5540,
         ],
         client_roaming: false,
+        direct_input: false,
         cursor_shape_large: false,
         cursor_state: false,
     }
@@ -453,4 +454,63 @@ fn speaker_pcm_plays_only_when_asked_for_and_for_the_bound_owner() {
     assert_eq!(played.len(), 2);
     assert_eq!((played[0].controller, played[0].frames()), (1, 2));
     assert_eq!(played[1].sequence, played[0].sequence + 1);
+}
+
+#[test]
+fn capture_clock_0x5510_is_gated_on_capture_timing_and_mutually_exclusive_with_fec_summaries() {
+    use rubylight_protocol::capture_latency::{
+        CAPTURE_CLOCK_REPLY_MESSAGE_TYPE, CaptureClockReply, CaptureClockRequest,
+    };
+
+    let t0 = Instant::now();
+    // Unnegotiated: refused.
+    let mut off = session(SessionOptions::default());
+    off.start(t0);
+    assert_eq!(
+        off.send(ClientMessage::CaptureClockRequest(CaptureClockRequest {
+            client_us: 1000
+        })),
+        Err(SendError::Unsupported)
+    );
+
+    // Negotiated capture_timing + fec_summaries: refused because 0x5510 is shared with FecSummary.
+    let mut both = session(SessionOptions {
+        capture_timing: true,
+        fec_summaries: true,
+        ..SessionOptions::default()
+    });
+    both.start(t0);
+    assert_eq!(
+        both.send(ClientMessage::CaptureClockRequest(CaptureClockRequest {
+            client_us: 1000
+        })),
+        Err(SendError::Unsupported)
+    );
+
+    // Negotiated capture_timing without fec_summaries: sends 0x5510 and decodes 0x5511.
+    let mut on = session(SessionOptions {
+        capture_timing: true,
+        ..SessionOptions::default()
+    });
+    on.start(t0);
+    assert!(on
+        .send(ClientMessage::CaptureClockRequest(CaptureClockRequest {
+            client_us: 42_000
+        }))
+        .is_ok());
+    let expected = CaptureClockReply {
+        client_us: 42_000,
+        host_receive_us: 500_000,
+        host_send_us: 500_020,
+    };
+    let reply = expected.encode();
+    on.handle_datagram(t0, &from_host(1, CAPTURE_CLOCK_REPLY_MESSAGE_TYPE, &reply))
+        .unwrap();
+    assert_eq!(
+        on.take_events(),
+        [ControlEvent::CaptureClock {
+            reply: expected,
+            received: t0,
+        }]
+    );
 }

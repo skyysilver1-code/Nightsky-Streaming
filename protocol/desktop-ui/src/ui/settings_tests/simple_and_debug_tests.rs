@@ -418,13 +418,14 @@ fn resolution_offers_native_aspect_scales_and_windowed_launcher_saves_live() {
     open_folds(&mut f);
     f.settle();
     assert!(shows(&f, "Windowed launcher"), "{:?}", f.drawn);
+    let before = f.l.settings.windowed_launcher;
     let bounds = f.access.as_ref().expect("AccessKit is on").nodes.iter()
         .find(|(_, n)| n.label() == Some("Windowed launcher") && n.toggled().is_some())
         .map(|(_, n)| n.bounds().expect("laid out"))
         .expect("the Windowed launcher switch");
     let at = Pos2::new(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
     let commands = f.click_at(at, egui::PointerButton::Primary);
-    assert!(f.l.settings.windowed_launcher);
+    assert_eq!(f.l.settings.windowed_launcher, !before);
     assert!(commands.iter().any(|c| matches!(c, Command::SaveSettings)), "toggling Windowed launcher saves live ({} commands)", commands.len());
 }
 
@@ -456,11 +457,11 @@ fn row_counts_at_defaults() {
 /// Each platform lists only the rows its build can use, so the number is its own: macOS has none of
 /// Linux' renderer and display output rows; Windows has rows of its own in their place.
 const ROWS_AT_DEFAULTS: usize = if cfg!(windows) {
-    104
+    113
 } else if cfg!(target_os = "macos") {
-    102
+    112
 } else {
-    104
+    114
 };
 
 /// Debug is listed only with "Show debug settings", while one of its settings is changed, while it

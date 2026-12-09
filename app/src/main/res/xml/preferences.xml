@@ -125,6 +125,16 @@
             android:entryValues="@array/hdr_format_values"
             android:dialogMessage="@string/summary_hdr_format"
             android:defaultValue="auto" />
+        <Preference
+            android:key="hdr_calibration"
+            android:title="@string/hdr_calibration_title"
+            android:summary="@string/hdr_calibration_summary"
+            android:persistent="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_hdr_max_brightness"
+            android:title="@string/title_hdr_max_brightness"
+            android:dialogMessage="@string/summary_hdr_max_brightness"
+            android:defaultValue="false" />
         <!-- Off or On: writes checkbox_yuv444 and experimental_packed_444 alike (PreferenceConfiguration.sharpColor);
              a stream tries native 4:4:4, then packed full chroma (SharpColor). Hidden while the codec is PyroWave. -->
         <Preference android:key="sharp_color" android:title="@string/title_sharp_color"
@@ -432,6 +442,34 @@
             android:title="@string/title_native_touchpad"
             android:dialogMessage="@string/summary_native_touchpad"
             android:defaultValue="false" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="stylus_button_primary"
+            android:title="@string/title_stylus_button_primary"
+            android:dialogMessage="@string/summary_stylus_button_primary"
+            android:entries="@array/stylus_button_action_names"
+            android:entryValues="@array/stylus_button_action_values"
+            android:defaultValue="default" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="stylus_button_secondary"
+            android:title="@string/title_stylus_button_secondary"
+            android:dialogMessage="@string/summary_stylus_button_secondary"
+            android:entries="@array/stylus_button_action_names"
+            android:entryValues="@array/stylus_button_action_values"
+            android:defaultValue="default" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="stylus_button_tertiary"
+            android:title="@string/title_stylus_button_tertiary"
+            android:dialogMessage="@string/summary_stylus_button_tertiary"
+            android:entries="@array/stylus_button_action_names"
+            android:entryValues="@array/stylus_button_action_values"
+            android:defaultValue="default" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="stylus_button_tail"
+            android:title="@string/title_stylus_button_tail"
+            android:dialogMessage="@string/summary_stylus_button_tail"
+            android:entries="@array/stylus_button_action_names"
+            android:entryValues="@array/stylus_button_action_values"
+            android:defaultValue="default" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_keyboard_shortcuts" android:title="@string/settings_category_keyboard">
         <com.limelight.preferences.MaterialSwitchPreference
@@ -612,6 +650,11 @@
             android:dialogMessage="@string/summary_seekbar_stick_outer_deadzone"
             android:text="@string/suffix_seekbar_deadzone"
             android:title="@string/title_seekbar_stick_outer_deadzone"/>
+        <Preference
+            android:key="controller_stick_calibration"
+            android:title="@string/stick_calibration_title"
+            android:summary="@string/stick_calibration_summary"
+            android:persistent="false" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_gamepad_motion_sensors"
             android:title="@string/title_checkbox_gamepad_motion_sensors"
@@ -652,11 +695,30 @@
             android:dialogMessage="@string/summary_seekbar_vibrate_fallback_strength"
             android:text="@string/suffix_seekbar_vibrate_fallback_strength"
             android:title="@string/title_seekbar_vibrate_fallback_strength"/>
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_steam_haptics_target"
+            android:title="@string/title_list_steam_haptics_target"
+            android:dialogMessage="@string/summary_list_steam_haptics_target"
+            android:entries="@array/audio_haptics_target_names"
+            android:entryValues="@array/audio_haptics_target_values"
+            android:defaultValue="controller" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_emulated_controller"
+            android:title="@string/title_list_emulated_controller"
+            android:dialogMessage="@string/summary_list_emulated_controller"
+            android:entries="@array/emulated_controller_names"
+            android:entryValues="@array/emulated_controller_values"
+            android:defaultValue="auto" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_mouse_emulation"
             android:title="@string/title_checkbox_mouse_emulation"
             android:dialogMessage="@string/summary_checkbox_mouse_emulation"
             android:defaultValue="true" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="gamepad_radial_wheel"
+            android:title="@string/title_gamepad_radial_wheel"
+            android:dialogMessage="@string/summary_gamepad_radial_wheel"
+            android:defaultValue="false" />
         <com.limelight.preferences.MaterialListPreference
             android:key="analog_scrolling"
             android:title="@string/title_analog_scrolling"
@@ -773,6 +835,11 @@
             android:dialogMessage="@string/summary_usb_dualsense_haptics"
             android:defaultValue="false" />
         <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_waveform_rumble_fallback"
+            android:title="@string/title_waveform_rumble_fallback"
+            android:dialogMessage="@string/summary_waveform_rumble_fallback"
+            android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_usb_switch_pro"
             android:title="@string/title_usb_switch_pro"
             android:dialogMessage="@string/summary_usb_switch_pro"
@@ -841,10 +908,34 @@
             android:max="400"
             android:defaultValue="100"
             android:text="%" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_mic_input_device"
+            android:title="@string/title_list_mic_input_device"
+            android:dialogMessage="@string/summary_list_mic_input_device"
+            android:entries="@array/mic_input_device_names"
+            android:entryValues="@array/mic_input_device_values"
+            android:defaultValue="auto" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_mic_allow_bluetooth"
+            android:title="@string/title_checkbox_mic_allow_bluetooth"
+            android:dialogMessage="@string/summary_checkbox_mic_allow_bluetooth"
+            android:defaultValue="false" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="audio_output_device"
+            android:title="@string/title_audio_output_device"
+            android:dialogMessage="@string/summary_audio_output_device"
+            android:entries="@array/audio_output_device_names"
+            android:entryValues="@array/audio_output_device_values"
+            android:defaultValue="auto" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_mute_audio"
             android:title="@string/title_checkbox_mute_audio"
             android:dialogMessage="@string/summary_checkbox_mute_audio"
+            android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_mute_on_focus_loss"
+            android:title="@string/title_checkbox_mute_on_focus_loss"
+            android:dialogMessage="@string/summary_checkbox_mute_on_focus_loss"
             android:defaultValue="false" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_enable_audiofx"
@@ -857,6 +948,43 @@
             android:title="@string/title_checkbox_audio_passthrough"
             android:dialogMessage="@string/summary_checkbox_audio_passthrough"
             android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_audio_haptics"
+            android:title="@string/title_checkbox_audio_haptics"
+            android:dialogMessage="@string/summary_checkbox_audio_haptics"
+            android:defaultValue="false" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_audio_haptics_scene"
+            android:title="@string/title_list_audio_haptics_scene"
+            android:dialogMessage="@string/summary_list_audio_haptics_scene"
+            android:entries="@array/audio_haptics_scene_names"
+            android:entryValues="@array/audio_haptics_scene_values"
+            android:defaultValue="auto" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_audio_haptics_target"
+            android:title="@string/title_list_audio_haptics_target"
+            android:dialogMessage="@string/summary_list_audio_haptics_target"
+            android:entries="@array/audio_haptics_target_names"
+            android:entryValues="@array/audio_haptics_target_values"
+            android:defaultValue="device" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_audio_haptics_intensity"
+            android:title="@string/title_seekbar_audio_haptics_intensity"
+            android:dialogMessage="@string/summary_seekbar_audio_haptics_intensity"
+            seekbar:min="10"
+            seekbar:step="5"
+            android:max="200"
+            android:defaultValue="100"
+            android:text="%" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_audio_haptics_noise_gate"
+            android:title="@string/title_seekbar_audio_haptics_noise_gate"
+            android:dialogMessage="@string/summary_seekbar_audio_haptics_noise_gate"
+            seekbar:min="0"
+            seekbar:step="5"
+            android:max="100"
+            android:defaultValue="15"
+            android:text="%" />
     </PreferenceCategory>
 
     <!-- Streaming -->
@@ -894,6 +1022,11 @@
             android:title="@string/title_auto_reconnect"
             android:dialogMessage="@string/summary_auto_reconnect"
             android:defaultValue="true" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_auto_quick_suspend"
+            android:title="@string/title_auto_quick_suspend"
+            android:dialogMessage="@string/summary_auto_quick_suspend"
+            android:defaultValue="false" />
         <!-- Off, Except mobile data or Any network: writes
              checkbox_client_roaming and checkbox_roaming_metered (SwitchPairChoice). -->
         <Preference android:key="checkbox_client_roaming" android:title="@string/title_client_roaming"
@@ -918,12 +1051,22 @@
             android:dialogMessage="@string/summary_internet_play"
             android:defaultValue="true" />
         <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_wake_on_lan"
+            android:title="@string/title_wake_on_lan"
+            android:dialogMessage="@string/summary_wake_on_lan"
+            android:defaultValue="true" />
+        <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_disable_warnings"
             android:title="@string/title_checkbox_disable_warnings"
             android:dialogMessage="@string/summary_checkbox_disable_warnings"
             android:defaultValue="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_streaming">
+        <Preference
+            android:key="performance_overlay_customize"
+            android:title="@string/hud_customize_title"
+            android:summary="@string/hud_customize_summary"
+            android:persistent="false" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_compact_overlay_device_info"
             android:title="@string/title_compact_overlay_device_info"
@@ -990,8 +1133,15 @@
             android:title="@string/title_quick_resume"
             android:dialogMessage="@string/summary_quick_resume"
             android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_ui_sounds"
+            android:title="@string/title_ui_sounds"
+            android:dialogMessage="@string/summary_ui_sounds"
+            android:defaultValue="true" />
         <Preference android:key="pin_lock" android:title="@string/pin_lock_title"
             android:summary="@string/pin_lock_summary" android:persistent="false" />
+        <Preference android:key="backup_and_sync" android:title="@string/backup_sync_title"
+            android:summary="@string/backup_sync_summary" android:persistent="false" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_check_updates"
             android:title="@string/title_check_updates"
@@ -1054,6 +1204,15 @@
         <Preference android:key="more_advanced" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_advanced_compatibility" android:title="@string/settings_category_compatibility">
+        <!-- Off is still stored in checkbox_disable_hevc_low_latency; this key tells Auto from On
+             (HevcLowLatencyPreference). -->
+        <com.limelight.preferences.HevcLowLatencyPreference
+            android:key="list_hevc_low_latency_mode"
+            android:title="@string/title_disable_hevc_low_latency"
+            android:dialogMessage="@string/summary_disable_hevc_low_latency"
+            android:entries="@array/hevc_low_latency_mode_names"
+            android:entryValues="@array/hevc_low_latency_mode_values"
+            android:defaultValue="auto" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_vulkan_render"
             android:title="@string/title_vulkan_render"
@@ -1077,13 +1236,6 @@
             android:title="@string/nightsky_vendor_low_latency"
             android:summary="@string/nightsky_vendor_low_latency_summary"
             android:defaultValue="true" />
-        <com.limelight.preferences.MaterialListPreference
-            android:key="nightsky_hevc_low_latency"
-            android:title="@string/nightsky_hevc_low_latency"
-            android:dialogMessage="@string/nightsky_hevc_low_latency_summary"
-            android:entries="@array/nightsky_low_latency_names"
-            android:entryValues="@array/nightsky_low_latency_values"
-            android:defaultValue="auto" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="nightsky_performance_hints"
             android:title="@string/nightsky_performance_hints"

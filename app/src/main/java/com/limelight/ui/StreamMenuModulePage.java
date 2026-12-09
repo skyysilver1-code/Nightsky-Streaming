@@ -59,6 +59,9 @@ final class StreamMenuModulePage {
     private MenuRow bitrateRow;
     // What Quick shows of Instant Replay's state; null on another page.
     private String dvrShown;
+    // Whether the Controls & PC tab rendered the quick touch-preset switcher row (#302).
+    private boolean padPresetRowShown;
+    private String padPresetNameShown;
 
     StreamMenuModulePage(Activity activity, android.content.Context context, ControlCenterPage view, Host host) {
         this.activity = activity;
@@ -78,6 +81,8 @@ final class StreamMenuModulePage {
         hostUpdateShown = null;
         bitrateRow = null;
         dvrShown = null;
+        padPresetRowShown = false;
+        padPresetNameShown = null;
     }
 
     TileGrid grid() {
@@ -120,9 +125,14 @@ final class StreamMenuModulePage {
         boolean encoder = ControlCenterModel.PICTURE.equals(tab) && o.encoderLoad != null;
         String dvr = quick && o.dvr != null ? o.dvr.shown() : null;
         String update = quick && o.hostUpdateVersion != null && !o.hostUpdateVersion.isEmpty() ? o.hostUpdateVersion : null;
+        boolean padPreset = (ControlCenterModel.CONTROLS_PC.equals(tab) || ControlCenterModel.CONTROLLER.equals(tab))
+                && o.padPresetSwitch != null;
+        String padPresetName = padPreset ? o.activePadPresetName : null;
         return audio == (audioNote != null) && notice == (launchNotice != null) && encoder == (encoderLoad != null)
                 && java.util.Objects.equals(dvr, dvrShown)
-                && java.util.Objects.equals(update, hostUpdateShown);
+                && java.util.Objects.equals(update, hostUpdateShown)
+                && padPreset == padPresetRowShown
+                && java.util.Objects.equals(padPresetName, padPresetNameShown);
     }
 
     /**
@@ -167,8 +177,9 @@ final class StreamMenuModulePage {
             if (cell.kind == StreamMenuModel.Cell.Kind.SHORTCUT) {
                 if (saved == null || cell.shortcut >= saved.size()) continue;
                 KeyboardShortcuts.Shortcut shortcut = saved.get(cell.shortcut);
+                String hostPlatform = o.host != null ? o.host.hostPlatform : null;
                 card = ControlCenterCards.card(context, R.drawable.ic_keyboard, shortcut.name,
-                        StreamMenuShortcutsPage.keysUnder(shortcut), null, null, capsShown, view.windowHeightDp());
+                        StreamMenuShortcutsPage.keysUnder(shortcut, hostPlatform), null, null, capsShown, view.windowHeightDp());
                 card.setOnClickListener(pressed -> host.send(shortcut));
             } else if (cell.kind == StreamMenuModel.Cell.Kind.ADD) {
                 card = ControlCenterCards.card(context, R.drawable.ic_plus,
@@ -229,7 +240,9 @@ final class StreamMenuModulePage {
             dvrShown = o.dvr.shown();
             o.dvr.addNotes(view);
         }
-        if (!below.isEmpty()) {
+        boolean showPadPresetRow = (ControlCenterModel.CONTROLS_PC.equals(page.module)
+                || ControlCenterModel.CONTROLLER.equals(page.module)) && o.padPresetSwitch != null;
+        if (!below.isEmpty() || showPadPresetRow) {
             LinearLayout group = view.addRowGroup();
             for (Entry entry : below) {
                 MaterialButton row = entry.opensPage() ? view.addPageAction(group, entry.icon, activity.getString(entry.label))
@@ -241,6 +254,13 @@ final class StreamMenuModulePage {
                 host.put(entry, row);
                 cellsById.put(StreamMenuCatalog.id(entry.item), row);
                 row.setOnClickListener(pressed -> host.choose(entry));
+            }
+            if (showPadPresetRow) {
+                padPresetRowShown = true;
+                padPresetNameShown = o.activePadPresetName;
+                MenuRow presetRow = view.addStatusRow(group,
+                        activity.getString(R.string.pad_preset_switch_title), o.activePadPresetName, null);
+                presetRow.setOnClickListener(pressed -> o.padPresetSwitch.run());
             }
         }
     }

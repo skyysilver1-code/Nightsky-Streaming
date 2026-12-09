@@ -58,32 +58,36 @@ pub(super) fn debug_listed(s: &Settings, layer: Option<&Overrides>) -> bool {
 /// page draws.
 pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     &[&["simple_smoothness"], &["simple_picture"], &["simple_hdr"]],
-    &[&["width", "height", "native_scale"], &["fps"], &["bitrate_kbps"], &["hdr"], &["lower_bitrate"], &["codec"], &["hdr_format"],
+    &[&["width", "height", "native_scale"], &["fps"], &["bitrate_kbps"], &["hdr"], &["hdr_max_brightness"], &["lower_bitrate"], &["mobile_bitrate_kbps"], &["codec"], &["hdr_format"],
         &["prefer_yuv444"], &["sdr_10bit"], &["frame_warp"], &["adaptive_quality"], &["quality_min_short_edge"], &["quality_min_fps"],
         &["hdr_desktop_brightness"], &["rtx_hdr"], &["rtx_video"]],
-    &[&["window_mode"], &["video_scaling"], &["vrr"],
+    &[&["window_mode"], &["video_scaling"], &["stream_orientation"], &["safe_area_fit"], &["flip_screen"], &["vrr"],
         &["frame_pacing"], &["vsync", "fractional_vsync"],
         &["upscaling"], &["upscale_sharpness"], &["align_video_top"], &["full_range"],
         &["host_display", "virtual_display"], &["virtual_display_scale"], &["virtual_display_dpi"]],
     // Controller, the controller editor: its main rows, then Controllers, Stream menu and USB.
     &[&["controllers", "multi_controller"], &["deadzone"], &["trigger_deadzone"], &["disable_rumble", "rumble_feel"],
-        &["stick_outer_deadzone"], &["controller_motion"], &["swap_face_buttons"], &["gamepad_quit_combo"],
-        &["controller_mouse"], &["analog_scrolling"], &["mouse_fixed_step"], &["mouse_emulation_sensitivity"], &["gamepad_touchpad_as_mouse"], &["background_controllers"],
+        &["show_onscreen_controls"], &["osc_auto_hide"], &["osc_only_l3_r3"], &["osc_opacity"], &["osc_scale"], &["osc_stick_mode"], &["osc_haptics"],
+        &["device_haptics_fallback"], &["gamepad_motion_fallback"],
+        &["emulated_controller"], &["stick_outer_deadzone"], &["controller_motion"], &["swap_face_buttons"], &["gamepad_quit_combo"],
+        &["controller_mouse"], &["analog_scrolling"], &["mouse_fixed_step"], &["mouse_emulation_sensitivity"], &["gamepad_touchpad_as_mouse"], &["background_controllers"], &["disable_ui_gamepad"],
         &["gamepad_menu_combo"], &["control_center_scale"], &["guide_hold_ms"], &["back_opens_menu", "back_as_guide"], &["stream_menu_buttons"],
         &["controller_audio"], &["usb_forwarding"]],
     // Mouse & keyboard: pointer, touchpad and keyboard rows.
-    &[&["mouse_mode"],
+    &[&["touch_mode"], &["three_finger_tap"], &["four_finger_tap"], &["pinch_to_zoom"],
+        &["mouse_mode"], &["pointer_region_lock"],
         &["mouse_speed"], &["mouse_nav_buttons"], &["native_touchpad"],
         &["keyboard_follows_text_fields"], &["clipboard_sync"],
-        &["capture_system_keys", "system_keys_fullscreen_only"], &["right_alt_as_meta"]],
-    &[&["audio"], &["play_audio_on_host"], &["microphone"], &["mic_input_device"], &["mic_echo_cancel"], &["mic_noise_suppression"], &["mic_auto_gain"], &["mic_gain"],
-        &["audio_output_device"], &["mute_audio"], &["audio_passthrough"]],
+        &["capture_system_keys", "system_keys_fullscreen_only"], &["right_alt_as_meta"], &["swap_macos_modifiers"]],
+    &[&["audio"], &["play_audio_on_host"], &["microphone"], &["mic_input_device"], &["mic_allow_bluetooth"], &["mic_echo_cancel"], &["mic_noise_suppression"], &["mic_auto_gain"], &["mic_gain"],
+        &["audio_haptics"], &["audio_haptics_scene"], &["audio_haptics_target"], &["audio_haptics_intensity"],
+        &["audio_output_device"], &["mute_audio"], &["mute_on_focus_loss"], &["audio_passthrough"]],
     &[&["overlay", "overlay_mode"], &["overlay_position"], &["overlay_opacity"], &["auto_reconnect"],
-        &["client_roaming", "roaming_metered"], &["network_grace_ms"], &["jumbo_frames"], &["internet_play"], &["hide_connection_warnings"],
-        &["compact_overlay_device_info"], &["dual_screen"], &["second_screen_width", "second_screen_height"], &["input_only_any_host"], &["wake_relay"]],
-    &[&["theme"], &["language"], &["open_on_start", "console_home"], &["quick_resume"], &["check_updates"], &["windowed_launcher"], &["home_card_size"],
+        &["client_roaming", "roaming_metered"], &["network_grace_ms"], &["jumbo_frames"], &["internet_play"], &["wake_on_lan"], &["hide_connection_warnings"],
+        &["compact_overlay_device_info"], &["floating_stream_button"], &["dual_screen"], &["second_screen_width", "second_screen_height"], &["input_only_any_host"], &["wake_relay"]],
+    &[&["theme"], &["language"], &["open_on_start", "console_home"], &["quick_resume"], &["ui_sounds"], &["check_updates"], &["windowed_launcher"], &["minimize_to_tray"], &["home_card_size"],
         &["show_debug_settings"], &["ui_zoom"], &["high_contrast"], &["reduce_motion"]],
-    &[&["graphics_card"], &["renderer"], &["display_output"]],
+    &[&["graphics_card"], &["renderer"], &["display_output"], &["steamos_dock_vrr_recovery"]],
     &[&["error_correction"],
         &["pyrowave_decoder"],
         &["decoder"], &["cursor_shapes"]],
@@ -125,6 +129,7 @@ mod advanced_sections;
 mod choices;
 mod controller_section;
 mod controls_sections;
+pub(in crate::ui) mod ios;
 mod rows;
 mod tv;
 mod view;
@@ -144,7 +149,7 @@ pub(super) fn system_keys_note_for_test() -> &'static str {
 }
 
 pub use choices::{pick_display_choice, FullscreenMode, DISPLAY_CHOICES};
-pub use tv::{fall_behind_warning, stream_may_fall_behind};
+pub use tv::{decoder_falling_behind_warning, fall_behind_warning, stream_may_fall_behind};
 #[cfg(test)]
 pub(crate) use choices::closest_fullscreen_mode;
 pub(crate) use view::{
@@ -153,10 +158,10 @@ pub(crate) use view::{
 };
 pub(super) use choices::{
     apply_preset, codec_name, display_choice, display_choice_name, display_scale_gate,
-    display_scale_name, enhancement_name, error_correction_name, fractional_vsync_applies,
-    fractional_vsync_display_reason, hdr_format_name, host_display_name, preset_current,
-    preset_label, preset_section, preset_value, reset_to_defaults, sharp_color, video_driver,
-    Preview,
+    display_scale_name, emulated_controller_name, enhancement_name, error_correction_name,
+    fractional_vsync_applies, fractional_vsync_display_reason, hdr_format_name, host_display_name,
+    preset_current, preset_label, preset_section, preset_value, reset_to_defaults, sharp_color,
+    video_driver, Preview,
 };
 use super::settings_previews::{self, Mark, Picture};
 pub(super) use rows::{
@@ -172,10 +177,11 @@ pub(super) use view::SettingsView;
 pub(super) use widgets::setting_row;
 
 use choices::{
-    back_button_name, controllers_name, decoder_name, enhancement_choice, lower_bitrate_name,
-    mouse_name, no_results, picked_keys, preset_key, roaming_name, scrolling_name,
+    back_button_name, controllers_name, decoder_name, emulated_controller_matches,
+    enhancement_choice, lower_bitrate_name, mouse_name, no_results,
+    offers_extended_emulated_controllers, picked_keys, preset_key, roaming_name, scrolling_name,
     sharp_color_name, short_edge_name, system_keys_name, unused_with, video_position_name,
-    window_name,
+    window_name, EMULATED_CONTROLLER_BASE, EMULATED_CONTROLLER_EXTENDED,
 };
 use rows::{
     audio_name, drawable_language_name, guide_hold_name, menu_combo_name,
@@ -216,6 +222,8 @@ pub(super) struct SectionsCtx<'a, 'h> {
     /// Settings' Restart now, after a change to or from a Mac's Own Space.
     pub(super) restart: bool,
     pub(super) open_page: Option<Screen>,
+    pub(super) open_hdr_calibration: bool,
+    pub(super) hdr_calibration_summary: String,
     pub(super) probe_device: usize,
     pub(super) gpu_mode: bool,
     pub(super) ten_bit: bool,
@@ -228,6 +236,7 @@ pub(super) struct SectionsCtx<'a, 'h> {
     pub(super) pin: &'a mut Option<crate::pin_ui::PinLock>,
     pub(super) sign_in: Option<bool>,
     pub(super) wake_relay: &'a WakeRelayView,
+    pub(super) update_status: &'a UpdateCheckStatus,
     pub(super) screen: Screen,
     pub(super) style: crate::glyphs::Style,
 }
@@ -496,17 +505,20 @@ impl Launcher {
             // The chips' widths decide where they go, and beside the label they end at the row's
             // right edge: a wider row would widen the whole page of rows below it. The widths are
             // the last frame's, their labels' before the first.
+            const N: usize = Preset::ALL.len();
             let chips_id = Id::unique("settings-preset-chips");
-            let wide = ui.data(|d| d.get_temp::<[f32; 4]>(chips_id)).unwrap_or_else(|| {
+            let wide = ui.data(|d| d.get_temp::<[f32; N]>(chips_id)).unwrap_or_else(|| {
                 let font = semibold(text::CAPTION);
                 Preset::ALL.map(|p| ui.painter().layout_no_wrap(tr(preset_label(p)).to_owned(), font.clone(), Color32::WHITE).size().x + 40.0)
             });
             let gap = ui.spacing().item_spacing.x;
             let room = ui.available_width();
-            let line = wide.iter().sum::<f32>() + 3.0 * gap;
-            let columns = (wide[0].max(wide[2]), wide[1].max(wide[3]));
+            let line = wide.iter().sum::<f32>() + (N.saturating_sub(1) as f32) * gap;
+            let col0 = wide.iter().step_by(2).copied().fold(0.0f32, f32::max);
+            let col1 = wide.iter().skip(1).step_by(2).copied().fold(0.0f32, f32::max);
+            let columns = (col0, col1);
             let beside = room - gap - line >= LABEL_MIN;
-            let per_line = if line <= room { 4 } else if columns.0 + gap + columns.1 <= room { 2 } else { 1 };
+            let per_line = if line <= room { N } else if columns.0 + gap + columns.1 <= room { 2 } else { 1 };
             let label = |ui: &mut Ui, width: f32| {
                 ui.vertical(|ui| {
                     ui.set_width(width);
@@ -532,7 +544,7 @@ impl Launcher {
                 ui.horizontal(|ui| {
                     ui.set_min_height(design_tokens::SIZE_ROW_HEIGHT - 2.0 * 8.0);
                     label(ui, room - gap - line);
-                    for at in 0..4 {
+                    for at in 0..N {
                         chip(ui, at);
                     }
                 });
@@ -540,12 +552,12 @@ impl Launcher {
                 label(ui, room);
                 ui.add_space(space::XS);
                 ui.spacing_mut().item_spacing.y = gap;
-                for first in (0..4).step_by(per_line) {
+                for first in (0..N).step_by(per_line) {
                     ui.horizontal(|ui| {
-                        for at in first..first + per_line {
+                        for at in first..(first + per_line).min(N) {
                             chip(ui, at);
-                            // Two lines of two: the second chips start under each other.
-                            if per_line == 2 && at == first {
+                            // Multi-line grid of two: the second chips start under each other.
+                            if per_line == 2 && at == first && at + 1 < N {
                                 ui.add_space(columns.0 - wide[first]);
                             }
                         }
@@ -654,6 +666,7 @@ impl Launcher {
             custom_reset: None,
             preview: None,
             tv: self.tv,
+            ios: self.ios,
         };
         let screen = self.screen;
         // Variable refresh rate needs tearing on Windows: where the swap chain can't, the row is not
@@ -683,6 +696,7 @@ impl Launcher {
         let (mut open_controllers, mut open_help) = (None, false);
         let mut restart = false;
         let mut open_page: Option<Screen> = None;
+        let open_hdr_cal;
         {
             if searching {
                 ui.label(RichText::new(trf("Results for “{}”", &[&self.settings_view.query.trim()])).font(semibold(text::SECTION)).color(PAPER));
@@ -734,6 +748,11 @@ impl Launcher {
                 open_help,
                 restart,
                 open_page,
+                open_hdr_calibration: false,
+                hdr_calibration_summary: hdr_calibration::summary_for_display(
+                    &self.hdr_calibration_store,
+                    &self.current_display_id,
+                ),
                 probe_device,
                 gpu_mode,
                 ten_bit,
@@ -746,6 +765,7 @@ impl Launcher {
                 pin: &mut self.pin,
                 sign_in: self.sign_in,
                 wake_relay: &self.wake_relay,
+                update_status: &self.update_status,
                 screen,
                 style,
             };
@@ -758,6 +778,7 @@ impl Launcher {
             open_help = ctx.open_help;
             restart = ctx.restart;
             open_page = ctx.open_page;
+            open_hdr_cal = ctx.open_hdr_calibration;
             self.hdr_display = ctx.hdr_display;
             self.settings_view.hdr_probed = ctx.hdr_probed;
             rows.finish(ui);
@@ -823,6 +844,10 @@ impl Launcher {
         if let Some(page) = open_page {
             commands.push(Command::SaveSettings);
             self.open(page);
+        }
+        if open_hdr_cal {
+            commands.push(Command::SaveSettings);
+            self.open_hdr_calibration();
         }
     }
 

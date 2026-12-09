@@ -5,6 +5,7 @@
 
 use nightjar_core::http::{HardwareMetrics, Readings};
 use nightjar_policy::overlay::{faster_than_screen, health, Health};
+use rubylight_protocol::capture_latency::CaptureLatencyStats;
 
 /// One overlay window's measurements; `None` where nothing was measured.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -30,6 +31,9 @@ pub struct Measures {
     pub render_ms: Option<f32>,
     /// Frames dropped because the decode queue overflowed: this device's, never in `loss_percent`.
     pub decoder_drops: Option<u64>,
+    /// Clock-synced end-to-end capture-to-display (or capture-to-submit) latency with conservative
+    /// uncertainty bound.
+    pub capture_latency: Option<CaptureLatencyStats>,
 }
 
 /// The Compact line: the mark's health and the values after it, empty until one is measured.
@@ -99,7 +103,11 @@ fn sample_battery_percent() -> Option<u8> {
     {
         read_linux_battery_sysfs(std::path::Path::new("/sys/class/power_supply"))
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios_bridge::battery_percent()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "ios")))]
     {
         None
     }
@@ -209,6 +217,9 @@ pub fn statistics(stream: &str, m: &Measures) -> Vec<(String, String)> {
         lines.push(("Host incl. send".into(), format!("{} ms", value(m.host_to_network_ms, 1))));
     }
     lines.push(("Client".into(), format!("{} ms decode · {} ms render", value(m.decode_ms, 2), value(m.render_ms, 2))));
+    if let Some(latency) = m.capture_latency {
+        lines.push((latency.label().into(), latency.format_hud(false)));
+    }
     if let Some(drops) = m.decoder_drops {
         lines.push(("Decoder drops".into(), decoder_drops_line(drops)));
     }
@@ -320,7 +331,25 @@ mod tests {
             decode_ms: Some(1.234),
             render_ms: Some(0.5),
             decoder_drops: None,
+            capture_latency: None,
         }
+    }
+
+    #[test]
+    fn statistics_surfaces_capture_latency_with_conservative_bound() {
+        let stats = CaptureLatencyStats {
+            display_confirmed: true,
+            median_us: 14_250,
+            p95_us: 16_800,
+            uncertainty_us: 1_001,
+            eligible: 120,
+            displayed: 120,
+        };
+        let lines = statistics("s", &Measures { capture_latency: Some(stats), ..measured() });
+        assert!(lines.iter().any(|(k, v)| k == "Latency" && v == "14.3 ms (±1.1 ms) capture to display"), "{lines:?}");
+        let submit = CaptureLatencyStats { display_confirmed: false, ..stats };
+        let submit_lines = statistics("s", &Measures { capture_latency: Some(submit), ..measured() });
+        assert!(submit_lines.iter().any(|(k, v)| k == "Latency" && v == "14.3 ms (±1.1 ms) capture to submit"), "{submit_lines:?}");
     }
 
     // Regression (nightjar#80): a decoder that fell behind showed its queue drops as network loss.

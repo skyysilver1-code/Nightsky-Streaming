@@ -26,6 +26,8 @@ pub(super) fn draw_controls_sections(
     let open = ctx.open;
     super::controller_section::draw_controller_section(
         ui,
+        view.hosts,
+        ctx.screen,
         view.pads,
         open,
         s,
@@ -36,6 +38,44 @@ pub(super) fn draw_controls_sections(
         &mut open_controllers,
     );
     rows.section(ui, en("Mouse & keyboard"));
+    if rows.ios {
+        setting_row(ui, s, rows, &["touch_mode"], "Touch mode", "How screen touches control the PC: Trackpad moves relatively with acceleration, Touchpad emulates a laptop pad, Direct touch clicks where you tap, Local cursor moves a local pointer, and Multi-touch forwards touches to Windows.", |ui, s| {
+            use nightjar_policy::touch_modes::TouchMode as M;
+            Combo::from_id_salt("touch-mode")
+                .selected_text(tr(super::ios::touch_mode_name(s.touch_mode)))
+                .show_ui(ui, |ui| {
+                    for mode in [M::Trackpad, M::Touchpad, M::Direct, M::LocalCursor, M::MultiTouch, M::Off] {
+                        ui.selectable_value(&mut s.touch_mode, mode, tr(super::ios::touch_mode_name(mode)));
+                    }
+                })
+                .response
+        });
+        setting_row(ui, s, rows, &["three_finger_tap"], "Three-finger tap", "Action triggered by tapping the stream with three fingers.", |ui, s| {
+            use nightjar_policy::touch_modes::FingerTapAction as A;
+            Combo::from_id_salt("three-finger-tap")
+                .selected_text(tr(super::ios::finger_tap_name(s.three_finger_tap)))
+                .show_ui(ui, |ui| {
+                    for act in [A::ControlCenter, A::Keyboard, A::PcKeyboard, A::OnScreenControls, A::RightClick, A::Escape, A::None] {
+                        ui.selectable_value(&mut s.three_finger_tap, act, tr(super::ios::finger_tap_name(act)));
+                    }
+                })
+                .response
+        });
+        setting_row(ui, s, rows, &["four_finger_tap"], "Four-finger tap", "Action triggered by tapping the stream with four fingers.", |ui, s| {
+            use nightjar_policy::touch_modes::FingerTapAction as A;
+            Combo::from_id_salt("four-finger-tap")
+                .selected_text(tr(super::ios::finger_tap_name(s.four_finger_tap)))
+                .show_ui(ui, |ui| {
+                    for act in [A::ControlCenter, A::Keyboard, A::PcKeyboard, A::OnScreenControls, A::RightClick, A::Escape, A::None] {
+                        ui.selectable_value(&mut s.four_finger_tap, act, tr(super::ios::finger_tap_name(act)));
+                    }
+                })
+                .response
+        });
+        setting_row(ui, s, rows, &["pinch_to_zoom"], "Pinch to zoom", "Use a two-finger pinch gesture to zoom and pan the stream picture.", |ui, s| {
+            toggle(ui, &mut s.pinch_to_zoom)
+        });
+    }
     let tv = rows.tv;
     setting_row(ui, s, rows, &["mouse_mode"], "Mouse mode", "Automatic captures the mouse when a game takes it and gives you a desktop pointer drawn by this device when the PC shows its pointer; on PCs that can’t report their pointer it stays Captured. Pick Captured or Desktop pointer to keep one mode for every game.", |ui, s| {
         // On a TV (webOS), Automatic falls back to Captured at runtime: show Captured or Desktop pointer only.
@@ -58,6 +98,9 @@ pub(super) fn draw_controls_sections(
         response
     });
     rows.group(en("Touch & mouse"));
+    setting_row(ui, s, rows, &["pointer_region_lock"], "Lock pointer to stream window", if cfg!(target_os = "macos") { en("Confines the mouse cursor inside the stream video area in windowed or multi-monitor play. Releases automatically on Command+Tab, Control Center, or input release.") } else { en("Confines the mouse cursor inside the stream video area in windowed or multi-monitor play. Releases automatically on Alt+Tab, Control Center, or input release.") }, |ui, s| {
+        toggle(ui, &mut s.pointer_region_lock)
+    });
     // Automatic moves the PC's pointer as Captured does while a game holds it.
     if s.mouse_mode == MouseMode::Absolute {
         unused_with(rows, mouse_name(s.mouse_mode));
@@ -97,7 +140,7 @@ pub(super) fn draw_controls_sections(
         rows.note(super::tv::system_keys_note().to_owned(), *ON_SURFACE_VARIANT);
     }
     let tv = rows.tv;
-    setting_row(ui, s, rows, &["capture_system_keys", "system_keys_fullscreen_only"], "Send system keys", "Send system shortcuts like Alt+Tab and Windows key to the PC instead of this device. In full screen only captures them when full screen.", |ui, s| {
+    setting_row(ui, s, rows, &["capture_system_keys", "system_keys_fullscreen_only"], "Send system keys", if cfg!(any(target_os = "macos", target_os = "ios")) { en("Send system shortcuts like Command+Tab and the Command key to the PC instead of this device. In full screen only captures them when full screen.") } else { en("Send system shortcuts like Alt+Tab and Windows key to the PC instead of this device. In full screen only captures them when full screen.") }, |ui, s| {
         let saved = SystemKeys::from_saved(s.capture_system_keys, s.system_keys_fullscreen_only);
         // A TV app is always full screen: treat a synced FullScreen choice as Always.
         let current = if tv && saved == SystemKeys::FullScreen { SystemKeys::Always } else { saved };
@@ -115,7 +158,13 @@ pub(super) fn draw_controls_sections(
         }
         response
     });
-    setting_row(ui, s, rows, &["right_alt_as_meta"], "Right Alt as Windows key", "Map Right Alt to the Windows/Command key. Leave off if you need AltGr for typing special characters.", |ui, s| toggle(ui, &mut s.right_alt_as_meta));
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        rows.unused(!s.swap_macos_modifiers, || trf("Not used with {}", &[&tr("Swap Command and Option keys")]));
+    }
+    setting_row(ui, s, rows, &["right_alt_as_meta"], if cfg!(any(target_os = "macos", target_os = "ios")) { en("Right Option as Windows key") } else { en("Right Alt as Windows key") }, if cfg!(any(target_os = "macos", target_os = "ios")) { en("Map Right Option to the Windows key. Leave off if you need Right Option for typing special characters.") } else { en("Map Right Alt to the Windows/Command key. Leave off if you need AltGr for typing special characters.") }, |ui, s| toggle(ui, &mut s.right_alt_as_meta));
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        setting_row(ui, s, rows, &["swap_macos_modifiers"], "Swap Command and Option keys", "Send Command as Alt and Option as the Windows key so Mac keys match a Windows keyboard. Option as Windows key requires Send system keys.", |ui, s| toggle(ui, &mut s.swap_macos_modifiers));
+    }
 
     rows.section(ui, en("Audio"));
     setting_row(ui, s, rows, &["audio"], "Audio channels", "Choose Stereo for headphones or two speakers, or 5.1/7.1/7.1.4 surround if your speakers and PC support it.", |ui, s| {
@@ -160,6 +209,11 @@ pub(super) fn draw_controls_sections(
             })
             .response
     });
+    if rows.ios {
+        setting_row(ui, s, rows, &["mic_allow_bluetooth"], "Allow Bluetooth microphone", "Allow Bluetooth headsets (HFP) for microphone input. Turn off to keep high-quality Bluetooth stereo audio and use the built-in mic.", |ui, s| {
+            toggle(ui, &mut s.mic_allow_bluetooth)
+        });
+    }
     setting_row(ui, s, rows, &["mic_echo_cancel"], "Echo cancellation", "Prevents stream audio from echoing back into your microphone. Automatic turns off for headphones; pick On if echo persists.", |ui, s| {
         Combo::from_id_salt("mic-echo-cancel").selected_text(tr(s.mic_echo_cancel.label())).show_ui(ui, |ui| {
             for mode in crate::config::MicEcho::ALL {
@@ -178,6 +232,39 @@ pub(super) fn draw_controls_sections(
         slider(ui, &mut s.mic_gain, crate::config::MIC_GAIN, step, percent, |rail| rail.step_by(step), |field| field.suffix("%"))
     });
     rows.always();
+    if rows.ios {
+        rows.group(en("Audio-to-haptics"));
+        setting_row(ui, s, rows, &["audio_haptics"], "Audio-to-haptics", "Synthesize live tactile feedback from game audio when real game rumble is not active.", |ui, s| {
+            toggle(ui, &mut s.audio_haptics)
+        });
+        rows.when(s.audio_haptics);
+        setting_row(ui, s, rows, &["audio_haptics_scene"], "Haptics mode", "Auto adapts between explosions and rhythm; Game emphasizes bass impacts; Music emphasizes beats.", |ui, s| {
+            use nightjar_policy::audio_haptics::SceneMode as S;
+            Combo::from_id_salt("audio-haptics-scene")
+                .selected_text(tr(super::ios::audio_haptics_scene_name(s.audio_haptics_scene)))
+                .show_ui(ui, |ui| {
+                    for mode in S::ALL {
+                        ui.selectable_value(&mut s.audio_haptics_scene, mode, tr(super::ios::audio_haptics_scene_name(mode)));
+                    }
+                })
+                .response
+        });
+        setting_row(ui, s, rows, &["audio_haptics_target"], "Haptics output", "Choose whether audio-to-haptics plays on this device, connected controllers, or both.", |ui, s| {
+            use nightjar_policy::audio_haptics::OutputTarget as T;
+            Combo::from_id_salt("audio-haptics-target")
+                .selected_text(tr(super::ios::audio_haptics_target_name(s.audio_haptics_target)))
+                .show_ui(ui, |ui| {
+                    for target in T::ALL {
+                        ui.selectable_value(&mut s.audio_haptics_target, target, tr(super::ios::audio_haptics_target_name(target)));
+                    }
+                })
+                .response
+        });
+        setting_row(ui, s, rows, &["audio_haptics_intensity"], "Haptics intensity", "Strength of audio-derived vibration.", |ui, s| {
+            slider(ui, &mut s.audio_haptics_intensity, 10..=200, 10.0, percent, |rail| rail.step_by(10.0), |field| field.suffix("%"))
+        });
+        rows.always();
+    }
     setting_row(ui, s, rows, &["audio_output_device"], "Audio output device", "Choose which speaker or headset plays stream audio. System default follows your OS audio output.", |ui, s| {
         let devices = (crate::platform_hooks::hooks().audio_playback_devices)();
         let shown = if s.audio_output_device.is_empty() {
@@ -201,6 +288,7 @@ pub(super) fn draw_controls_sections(
             .response
     });
     setting_row(ui, s, rows, &["mute_audio"], "Mute audio", "Mutes stream playback on this device while keeping microphone forwarding and PC audio active.", |ui, s| toggle(ui, &mut s.mute_audio));
+    setting_row(ui, s, rows, &["mute_on_focus_loss"], "Mute in background", "Silences the stream while another app or window is in front; the sound comes back when you return. Turn on if you keep a stream running while you do something else.", |ui, s| toggle(ui, &mut s.mute_on_focus_loss));
     setting_row(ui, s, rows, &["audio_passthrough"], "Audio passthrough", "Receive uncompressed PCM audio from the PC (~1.5 Mbps stereo, up to 6 Mbps for 7.1). Leave off on slow networks; requires PC support.", |ui, s| {
         toggle(ui, &mut s.audio_passthrough)
     });
@@ -288,6 +376,9 @@ pub(super) fn draw_controls_sections(
     setting_row(ui, s, rows, &["internet_play"], "Play over the internet", "Connect to your PC from outside your home network without port forwarding. Connect once on your home network first.", |ui, s| {
         toggle(ui, &mut s.internet_play)
     });
+    setting_row(ui, s, rows, &["wake_on_lan"], "Wake-on-LAN", "Allows Nightjar to send Wake-on-LAN packets to wake sleeping PCs. Turn off to prevent all Wake-on-LAN packets.", |ui, s| {
+        toggle(ui, &mut s.wake_on_lan)
+    });
     setting_row(ui, s, rows, &["hide_connection_warnings"], "Hide connection warnings", "Hides in-stream poor connection banners once your network is already tuned.", |ui, s| {
         toggle(ui, &mut s.hide_connection_warnings)
     });
@@ -298,6 +389,9 @@ pub(super) fn draw_controls_sections(
         toggle(ui, &mut s.compact_overlay_device_info)
     });
     rows.always();
+    setting_row(ui, s, rows, &["floating_stream_button"], "Floating Control Center button", "Shows a draggable translucent ruby button inside the stream window to open the Control Center on click. Auto-hides in Captured mouse mode or when unfocused.", |ui, s| {
+        toggle(ui, &mut s.floating_stream_button)
+    });
     setting_row(ui, s, rows, &["dual_screen"], "Dual screen mode", "Mirror the stream onto a connected second screen (audio and controllers stay on the main screen). Requires PC support.", |ui, s| {
         toggle(ui, &mut s.dual_screen)
     });
@@ -372,15 +466,23 @@ pub(super) fn draw_controls_sections(
         });
         let self_updates = (crate::platform_hooks::hooks().self_update_checks)();
         if self_updates {
+            if let Some((status_text, warn)) = super::super::about::update_status_line(ctx.update_status) {
+                rows.note(status_text, if warn { *WARN } else { *ON_SURFACE_VARIANT });
+            }
             rows.action("check_updates_now");
             setting_row(ui, s, rows, &[], "Check for updates now", "Check immediately for a newer Nightjar release.", |ui, _| {
-                let button = quiet_button(ui, "Check now");
+                let checking = matches!(ctx.update_status, UpdateCheckStatus::Checking);
+                let label = if checking { en("Checking…") } else { en("Check now") };
+                let button = ui.add_enabled_ui(!checking, |ui| quiet_button(ui, label)).inner;
                 if button.clicked() { commands.push(Command::CheckUpdatesNow); }
                 button
             });
         }
         setting_row(ui, s, rows, &["quick_resume"], "Quick resume", "Jump straight back into a running game when selecting a PC, skipping the game list. Open the library from the PC menu if needed.", |ui, s| {
             toggle(ui, &mut s.quick_resume)
+        });
+        setting_row(ui, s, rows, &["ui_sounds"], "Interface sounds", "Play subtle sounds when moving focus, confirming, or opening menus. Automatically muted while a stream is running.", |ui, s| {
+            toggle(ui, &mut s.ui_sounds)
         });
         rows.action("pin_lock");
         setting_row(ui, s, rows, &[], "PIN lock", "Require a PIN to open Nightjar or start a stream.", |ui, _| {
@@ -408,6 +510,9 @@ pub(super) fn draw_controls_sections(
         }
         setting_row(ui, s, rows, &["windowed_launcher"], "Windowed launcher", "Keep Nightjar menus in a regular window even when streams use Fullscreen or Borderless. Handy for moving Nightjar between monitors.", |ui, s| {
             toggle(ui, &mut s.windowed_launcher)
+        });
+        setting_row(ui, s, rows, &["minimize_to_tray"], "Minimize to system tray", "Hides Nightjar to the system tray when closing the window instead of quitting, keeping the LAN wake relay running in the background. Use Quit in the tray menu to exit.", |ui, s| {
+            toggle(ui, &mut s.minimize_to_tray)
         });
         // Home's card size, which a PC's library and All games follow too: Small or Medium.
         setting_row(ui, s, rows, &["home_card_size"], "Compact game grid", "Show smaller cover art to fit more games on screen.", |ui, s| {

@@ -264,8 +264,10 @@ pub struct AudioSetup {
     /// but Opus.
     pub codec: u8,
     pub packet_duration_ms: u32,
-    /// 48 samples per millisecond of packet.
+    /// 48 samples per millisecond of packet, or sample frames per packet for Hi-Res PCM.
     pub samples_per_frame: u32,
+    /// Negotiated Hi-Res PCM format (`x-rl-audio.pcmFormat`), or `None` for standard 48 kHz 16-bit.
+    pub pcm_format: Option<rubylight_protocol::audio_ext::PcmFormat>,
 }
 
 /// The audio decoder and output (`AUDIO_RENDERER_CALLBACKS`). Packets come from the audio
@@ -313,6 +315,9 @@ pub trait Listener: Send + Sync {
     /// range; called with [`Listener::host_packed444_modes`]: before the decoder's setup, so
     /// it decodes what the host was actually asked for.
     fn announced_hdr_format(&self, _format: u8) {}
+    /// Called alongside [`Listener::host_control_messages`] when RTSP negotiated capture-start
+    /// timestamps (`x-ss-video.captureTiming:1` / `x-ml-video.captureTiming:1`).
+    fn capture_timing(&self, _enabled: bool) {}
     /// The stream ended without [`Session::stop`]: the host's reason, a control stream
     /// failure, a video timeout or a socket error. Called once, on its own thread, so it may
     /// stop the session.
@@ -593,6 +598,12 @@ impl Session {
             .with_session(|s| s.send_clock_sync_probe(client_us))
     }
 
+    /// Sends a Vibepollo / Rubylight capture-clock probe (0x5510) stamped `client_us`.
+    pub fn send_capture_clock_probe(&self, client_us: u64) -> Result<(), SendError> {
+        self.control()
+            .with_session(|s| s.send_capture_clock_probe(client_us))
+    }
+
     /// The host display's HDR state and metadata (`LiGetHdrMetadata`).
     pub fn hdr(&self) -> (bool, Option<HdrMetadata>) {
         self.control()
@@ -619,6 +630,19 @@ impl Session {
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no microphone stream"))?;
         let timestamp = mic.started.elapsed().as_millis() as u32;
+        if let Some(sealer) = mic.aead.as_deref_mut() {
+            if opus.is_empty() || opus.len() > 1360 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "bad Opus packet size",
+                ));
+            }
+            sealer
+                .seal_opus(timestamp, opus, &mut mic.aead_buf)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            mic.sequence = mic.sequence.wrapping_add(1);
+            return mic.socket.send_to(&mic.aead_buf, mic.target).map(|_| ());
+        }
         let len = microphone::build_packet_framed_into(
             &mic.cipher,
             mic.key_id,

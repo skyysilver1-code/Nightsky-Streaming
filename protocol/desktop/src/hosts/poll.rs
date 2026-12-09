@@ -1,18 +1,18 @@
 //! Host worker events (`Event`), per-PC background worker lanes, mDNS discovery, STUN lookup and polling.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::mpsc::channel;
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 use std::time::Instant;
 
 use nightjar_core::http::native_api::session::{ActionId, Session};
 use nightjar_core::http::{App, InfoPath, PcPower, ServerInfo, StreamMove};
 
-use crate::config::HostRecord;
 use super::{
-    client_for, poll_error, Art, Hosts, Lane, NativeRead, PcJob, PcPowerStep, PollFailure, Reach,
-    SleepStep, UpdateStep, ANOTHER_PC_ANSWERS, MDNS_SERVICE, RECHECK_WINDOW,
+    ANOTHER_PC_ANSWERS, Art, Hosts, Lane, MDNS_SERVICE, NativeRead, PcJob, PcPowerStep,
+    PollFailure, RECHECK_WINDOW, Reach, SleepStep, UpdateStep, client_for, poll_error,
 };
+use crate::config::HostRecord;
 
 pub enum Event {
     Info {
@@ -94,6 +94,25 @@ pub enum Event {
         version: String,
         image: egui::ColorImage,
         sized: Option<f32>,
+    },
+    /// Wide hero key art fetched from SteamGridDB cache or the host's hero asset endpoint.
+    HeroArt {
+        id: u64,
+        app: i32,
+        version: String,
+        image: Option<egui::ColorImage>,
+    },
+    /// Wide hero key art was not on disk while the PC was away; clear loading without a retry penalty.
+    HeroArtAway {
+        id: u64,
+        app: i32,
+        version: String,
+    },
+    /// Hero key art fetch failed with a transient error; retried after [`ART_RETRY_INTERVAL`].
+    HeroArtFailed {
+        id: u64,
+        app: i32,
+        version: String,
     },
     Native {
         id: u64,
@@ -210,6 +229,12 @@ pub enum Event {
     },
 }
 
+#[cfg(target_os = "ios")]
+static IOS_BONJOUR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static IOS_BONJOUR_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl Hosts {
     pub(super) fn spawn(&self, name: &str, work: impl FnOnce() -> Option<Event> + Send + 'static) {
         // The demo library never reaches for a network, even by accident.
@@ -234,7 +259,12 @@ impl Hosts {
     /// Runs `work` on PC `id`'s worker for `lane`, started on its first request: the lane's
     /// requests wait for each other rather than each starting a thread. False when no worker
     /// could take it.
-    pub(super) fn run_on(&mut self, id: u64, lane: Lane, work: impl FnOnce() -> Option<Event> + Send + 'static) -> bool {
+    pub(super) fn run_on(
+        &mut self,
+        id: u64,
+        lane: Lane,
+        work: impl FnOnce() -> Option<Event> + Send + 'static,
+    ) -> bool {
         // The demo library never reaches for a network, even by accident.
         if cfg!(feature = "demo-library") {
             return true;
@@ -253,16 +283,18 @@ impl Hosts {
             Lane::Asked => "pc-worker",
             Lane::Background => "pc-poller",
         };
-        let started = std::thread::Builder::new().name(name.into()).spawn(move || {
-            for job in queue {
-                if let Some(event) = job() {
-                    if sender.send(event).is_err() {
-                        return;
+        let started = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                for job in queue {
+                    if let Some(event) = job() {
+                        if sender.send(event).is_err() {
+                            return;
+                        }
+                        waker();
                     }
-                    waker();
                 }
-            }
-        });
+            });
         let accepted = started.is_ok() && jobs.send(job).is_ok();
         if accepted {
             self.pc_workers.insert((id, lane), jobs);
@@ -278,53 +310,113 @@ impl Hosts {
     /// Starts looking for PCs on the network again, when it could not start (a network not up yet,
     /// or its port held). True when it runs now.
     pub fn search_again(&mut self) -> bool {
-        if self._mdns.is_none() {
-            self._mdns = self.start_discovery();
-            self.discovering = self._mdns.is_some();
+        #[cfg(target_os = "ios")]
+        {
+            if !self.discovering {
+                self._mdns = self.start_discovery();
+                self.discovering =
+                    IOS_BONJOUR_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+            }
+            return self.discovering;
         }
-        self.discovering
+        #[cfg(not(target_os = "ios"))]
+        {
+            if self._mdns.is_none() {
+                self._mdns = self.start_discovery();
+                self.discovering = self._mdns.is_some();
+            }
+            self.discovering
+        }
     }
 
     pub(super) fn start_discovery(&self) -> Option<mdns_sd::ServiceDaemon> {
-        let daemon = mdns_sd::ServiceDaemon::new().ok()?;
-        let receiver = daemon.browse(MDNS_SERVICE).ok()?;
-        let sender = self.sender.clone();
-        let waker = self.waker.clone();
-        std::thread::Builder::new()
-            .name("mdns".into())
-            .spawn(move || {
-                while let Ok(event) = receiver.recv() {
-                    if let mdns_sd::ServiceEvent::ServiceResolved(service) = event {
-                        let mut addresses: Vec<IpAddr> = service
-                            .addresses
-                            .iter()
-                            .map(|a| a.to_ip_addr())
-                            .filter(|a| !a.is_loopback())
-                            .collect();
-                        // IPv4 first: link-local IPv6 needs a scope the HTTP client may lack.
-                        addresses.sort_by_key(|a| !a.is_ipv4());
-                        let name = service
-                            .fullname
-                            .split("._nvstream")
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned();
-                        if sender
-                            .send(Event::Discovered {
-                                name,
-                                addresses,
-                                port: service.port,
-                            })
-                            .is_err()
-                        {
-                            break;
+        #[cfg(target_os = "ios")]
+        {
+            let _ = MDNS_SERVICE;
+            if !crate::ios_bridge::start_bonjour_browser() {
+                return None;
+            }
+            let generation =
+                IOS_BONJOUR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            IOS_BONJOUR_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+            let sender = self.sender.clone();
+            let waker = self.waker.clone();
+            let started = std::thread::Builder::new()
+                .name("ios-bonjour".into())
+                .spawn(move || {
+                    while IOS_BONJOUR_GEN.load(std::sync::atomic::Ordering::Acquire) == generation {
+                        let hosts = crate::ios_bridge::poll_bonjour_hosts();
+                        for (name, addresses, port) in hosts {
+                            if sender
+                                .send(Event::Discovered {
+                                    name,
+                                    addresses,
+                                    port,
+                                })
+                                .is_err()
+                            {
+                                if IOS_BONJOUR_GEN.load(std::sync::atomic::Ordering::Acquire)
+                                    == generation
+                                {
+                                    IOS_BONJOUR_ACTIVE
+                                        .store(false, std::sync::atomic::Ordering::Release);
+                                    crate::ios_bridge::stop_bonjour_browser();
+                                }
+                                return;
+                            }
+                            waker();
                         }
-                        waker();
+                        std::thread::sleep(std::time::Duration::from_millis(250));
                     }
-                }
-            })
-            .ok()?;
-        Some(daemon)
+                });
+            if started.is_err() {
+                IOS_BONJOUR_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+                crate::ios_bridge::stop_bonjour_browser();
+            }
+            None
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let daemon = mdns_sd::ServiceDaemon::new().ok()?;
+            let receiver = daemon.browse(MDNS_SERVICE).ok()?;
+            let sender = self.sender.clone();
+            let waker = self.waker.clone();
+            std::thread::Builder::new()
+                .name("mdns".into())
+                .spawn(move || {
+                    while let Ok(event) = receiver.recv() {
+                        if let mdns_sd::ServiceEvent::ServiceResolved(service) = event {
+                            let mut addresses: Vec<IpAddr> = service
+                                .addresses
+                                .iter()
+                                .map(|a| a.to_ip_addr())
+                                .filter(|a| !a.is_loopback())
+                                .collect();
+                            // IPv4 first: link-local IPv6 needs a scope the HTTP client may lack.
+                            addresses.sort_by_key(|a| !a.is_ipv4());
+                            let name = service
+                                .fullname
+                                .split("._nvstream")
+                                .next()
+                                .unwrap_or_default()
+                                .to_owned();
+                            if sender
+                                .send(Event::Discovered {
+                                    name,
+                                    addresses,
+                                    port: service.port,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            waker();
+                        }
+                    }
+                })
+                .ok()?;
+            Some(daemon)
+        }
     }
 
     /// Asks STUN for this device's WAN address, which reaches a PC on its LAN from outside it
@@ -348,6 +440,10 @@ impl Hosts {
     /// woken (`waking`) and those in their recheck window are: a wake waits for its PC's answer,
     /// and a quit or a stream's end for the PC's new state. The others wait for the window.
     pub fn poll(&mut self, shown: bool, waking: Option<u64>) {
+        #[cfg(target_os = "ios")]
+        {
+            self.discovering = IOS_BONJOUR_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+        }
         for id in self.due(Instant::now(), shown, waking) {
             self.start_poll(id, Lane::Background);
         }
@@ -357,9 +453,14 @@ impl Hosts {
     pub(super) fn due(&self, now: Instant, shown: bool, waking: Option<u64>) -> Vec<u64> {
         self.list
             .iter()
-            .filter(|h| shown || Some(h.id) == waking || h.recheck_until.is_some_and(|until| now < until))
+            .filter(|h| {
+                shown || Some(h.id) == waking || h.recheck_until.is_some_and(|until| now < until)
+            })
             .filter(|h| !h.polling && h.background_poll.is_none())
-            .filter(|h| h.last_poll.is_none_or(|t| now.saturating_duration_since(t) >= h.poll_interval(now)))
+            .filter(|h| {
+                h.last_poll
+                    .is_none_or(|t| now.saturating_duration_since(t) >= h.poll_interval(now))
+            })
             .map(|h| h.id)
             .collect()
     }
@@ -437,11 +538,14 @@ impl Hosts {
         let likely_online = host.reach == Reach::Online;
         let away = host.reach == Reach::Offline;
         let poll = move || {
+            let internet_enabled = internet_enabled_for(&record);
             let mut failure = PollFailure::default();
             let mut tried = Vec::new();
-            for address in poll_addresses(&record) {
-                let result = client_for(&identity, &record, &address)
-                    .and_then(|c| c.server_info_checked(likely_online).map_err(|e| poll_error(&e)));
+            for address in poll_addresses_for(&record, internet_enabled) {
+                let result = client_for(&identity, &record, &address).and_then(|c| {
+                    c.server_info_checked(likely_online)
+                        .map_err(|e| poll_error(&e))
+                });
                 match result {
                     Ok((info, path)) => {
                         return Some(Event::Info {
@@ -450,7 +554,7 @@ impl Hosts {
                             address,
                             path,
                             result: Ok(Box::new(info)),
-                        })
+                        });
                     }
                     Err(e) => {
                         tried.push(address);
@@ -462,28 +566,41 @@ impl Hosts {
             // the PC reads as away (`punches_now`), or while its stored address is a tunnel or a
             // tunnel is already active/punching (for example right after redeeming a punched invite).
             let punch = punches_now(away, || {
-                should_punch_for_tunnel(&record.address, || nightjar_core::internet::active(&record.unique_id))
+                should_punch_for_tunnel(&record.address, || {
+                    nightjar_core::internet::active(&record.unique_id)
+                })
             });
-            if let Some(reply) = internet_reply(&record).filter(|_| record.pinned_address.is_none() && punch) {
+            if internet_enabled
+                && record.pinned_address.is_none()
+                && punch
+                && let Some(reply) = internet_reply(&record)
+            {
                 let asked = |address: String| tried.contains(&address);
                 let tried = nightjar_core::internet::Tried {
                     lan: asked(record.address.clone()),
                     ipv6: reply.ipv6.iter().any(|ip| asked(ip.to_string())),
                     mapped: reply.external_ipv4.is_some_and(|ip| asked(ip.to_string())),
                 };
-                let punched = nightjar_core::internet::punch(&record.unique_id, &reply, tried).and_then(|at| {
-                    let address = at.ip().to_string();
-                    client_for(&identity, &record, &address)
-                        .and_then(|c| c.server_info_checked(true).map_err(|e| poll_error(&e)))
-                        .map(|info| (address, info))
-                        .map_err(|e| {
-                            failure.another_pc |= e == ANOTHER_PC_ANSWERS;
-                            nightjar_core::internet::unreachable(&reply, tried, Some(e))
-                        })
-                });
+                let punched = nightjar_core::internet::punch(&record.unique_id, &reply, tried)
+                    .and_then(|at| {
+                        let address = at.ip().to_string();
+                        client_for(&identity, &record, &address)
+                            .and_then(|c| c.server_info_checked(true).map_err(|e| poll_error(&e)))
+                            .map(|info| (address, info))
+                            .map_err(|e| {
+                                failure.another_pc |= e == ANOTHER_PC_ANSWERS;
+                                nightjar_core::internet::unreachable(&reply, tried, Some(e))
+                            })
+                    });
                 match punched {
                     Ok((address, (info, path))) => {
-                        return Some(Event::Info { id, seq, address, path, result: Ok(Box::new(info)) })
+                        return Some(Event::Info {
+                            id,
+                            seq,
+                            address,
+                            path,
+                            result: Ok(Box::new(info)),
+                        });
                     }
                     Err(words) => failure.failed(words),
                 }
@@ -516,6 +633,7 @@ impl Hosts {
     pub fn renderer_changed(&mut self) {
         for host in &mut self.list {
             Arc::make_mut(&mut host.art).retain(|_, art| !matches!(art, Art::Ready(_)));
+            Arc::make_mut(&mut host.hero_art).retain(|_, art| !matches!(art, Art::Ready(_)));
             Arc::make_mut(&mut host.ambient).clear();
             Arc::make_mut(&mut host.art_sized).clear();
         }
@@ -526,15 +644,23 @@ impl Hosts {
     pub(crate) fn insert_test_cover(&mut self, app: i32, ctx: &egui::Context) {
         let id = self.list[0].id;
         Arc::make_mut(&mut self.list[0].art_versions).insert(app, "v1".into());
-        self.sender.send(Event::Art {
-            id,
-            app,
-            version: "v1".into(),
-            image: Some(egui::ColorImage::filled([30, 40], egui::Color32::from_rgb(20, 200, 20))),
-            ambient: Some(egui::ColorImage::filled([16, 16], egui::Color32::from_rgb(10, 40, 20))),
-            prepared: None,
-            sized: Some(1.0),
-        }).expect("art channel");
+        self.sender
+            .send(Event::Art {
+                id,
+                app,
+                version: "v1".into(),
+                image: Some(egui::ColorImage::filled(
+                    [30, 40],
+                    egui::Color32::from_rgb(20, 200, 20),
+                )),
+                ambient: Some(egui::ColorImage::filled(
+                    [16, 16],
+                    egui::Color32::from_rgb(10, 40, 20),
+                )),
+                prepared: None,
+                sized: Some(1.0),
+            })
+            .expect("art channel");
         self.drain(ctx);
     }
 
@@ -559,12 +685,26 @@ pub(super) fn should_punch_for_tunnel(address: &str, tunnel_active: impl FnOnce(
     nightjar_policy::hosts::is_tunnel_address(address) || tunnel_active()
 }
 
+/// Whether Play over the internet is allowed for `record`, combining the global setting
+/// (`nightjar_core::internet::enabled()`) with any per-PC override on `record.settings`.
+pub(super) fn internet_enabled_for(record: &HostRecord) -> bool {
+    let base = crate::config::Settings {
+        internet_play: nightjar_core::internet::enabled(),
+        ..crate::config::Settings::default()
+    };
+    record.settings(&base).internet_play
+}
+
 /// The addresses a poll tries in turn.
 pub(crate) fn poll_addresses(record: &HostRecord) -> Vec<String> {
-    nightjar_core::hosts::poll::desktop_poll_addresses(
-        &record.to_shared_fields(),
-        internet_reply(record).as_ref(),
-    )
+    poll_addresses_for(record, true)
+}
+
+/// The addresses a poll tries in turn, omitting cached `internet_play` WAN endpoints when
+/// `internet_enabled` is false.
+pub(crate) fn poll_addresses_for(record: &HostRecord, internet_enabled: bool) -> Vec<String> {
+    let reply = internet_enabled.then(|| internet_reply(record)).flatten();
+    nightjar_core::hosts::poll::desktop_poll_addresses(&record.to_shared_fields(), reply.as_ref())
 }
 
 /// The PC's stored internet play reply, read again.

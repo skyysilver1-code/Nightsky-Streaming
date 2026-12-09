@@ -20,7 +20,7 @@ use super::{feedback_hook, glass};
 use crate::glyphs::{self, Piece};
 use crate::input_source::InputSource;
 use crate::strings::{en, tr};
-use crate::theme::{obsidian_ruby as ob, regular, semibold, text};
+use crate::theme::{bold, obsidian_ruby as ob, regular, semibold, text};
 
 /// The round of the dock's corners that face the video.
 pub const RADIUS: f32 = 24.0;
@@ -143,7 +143,13 @@ pub struct Geometry {
 /// The dock at the right edge over the window's whole height (full width for content — no narrow
 /// vertical left rail), compact in a narrow window; bottom sheet only on tall narrow portrait.
 pub fn geometry(screen: Rect) -> Geometry {
-    let placement = model::placement(FormFactor::Desktop, screen.width(), screen.height());
+    geometry_for(screen, FormFactor::Desktop, super::safe_area::SafeAreaInsets::ZERO)
+}
+
+/// [`geometry`] with explicit [`FormFactor`] and [`SafeAreaInsets`] so portrait iPhones use a
+/// bottom sheet and landscape iPhones/iPads keep content clear of notches and home indicators.
+pub fn geometry_for(screen: Rect, form: FormFactor, safe: super::safe_area::SafeAreaInsets) -> Geometry {
+    let placement = model::placement(form, screen.width(), screen.height());
     match placement {
         Placement::Dock => {
             let width = if screen.width() < COMPACT_BELOW {
@@ -151,13 +157,20 @@ pub fn geometry(screen: Rect) -> Geometry {
             } else {
                 tokens::SIZE_CONTROL_CENTER_WIDTH
             };
-            let panel = Rect::from_min_max(pos2(screen.right() - width.min(screen.width()), screen.top()), screen.max);
-            let content = panel.shrink(MARGIN);
+            let panel_w = (width + safe.right).min(screen.width());
+            let panel = Rect::from_min_max(pos2(screen.right() - panel_w, screen.top()), screen.max);
+            let content = Rect::from_min_max(
+                pos2(panel.left() + MARGIN, panel.top() + MARGIN + safe.top),
+                pos2(panel.right() - MARGIN - safe.right, panel.bottom() - MARGIN - safe.bottom),
+            );
             Geometry { placement, panel, content }
         }
         Placement::Sheet => {
             let panel = Rect::from_min_max(pos2(screen.left(), screen.bottom() - (screen.height() * SHEET_PART).round()), screen.max);
-            let content = panel.shrink(MARGIN);
+            let content = Rect::from_min_max(
+                pos2(panel.left() + MARGIN + safe.left, panel.top() + MARGIN),
+                pos2(panel.right() - MARGIN - safe.right, panel.bottom() - MARGIN - safe.bottom),
+            );
             Geometry { placement, panel, content }
         }
     }
@@ -218,13 +231,20 @@ fn paint_panel(ui: &Ui, g: &Geometry, _surface: Surface) {
     };
     let fill = if high { ob::GLASS_SOLID_FILL } else { ob::DRAWER_PANEL_FILL };
     ui.painter().rect_filled(g.panel, corners, fill);
-    let (width, rim_color) = if high {
-        (2.0, ob::GLASS_SOLID_RIM)
-    } else {
-        (1.0, ob::DRAWER_PANEL_RIM)
-    };
     let mut shapes = Vec::new();
-    glass::rim(&mut shapes, ctx, outer, RADIUS, width, &|_| rim_color);
+    if high {
+        glass::rim(&mut shapes, ctx, outer, RADIUS, 2.0, &|_| ob::GLASS_SOLID_RIM);
+    } else {
+        // Luminous 1 px top-to-bottom specular rim over Smoked Obsidian (zero stream-time blur).
+        let top_y = outer.top();
+        let h = outer.height().max(1.0);
+        let rim_top = ob::DRAWER_PANEL_RIM_TOP;
+        let rim_bot = ob::DRAWER_PANEL_RIM;
+        glass::rim(&mut shapes, ctx, outer, RADIUS, 1.0, &|p| {
+            let t = ((p.y - top_y) / h).clamp(0.0, 1.0);
+            rim_top.lerp_to_gamma(rim_bot, t)
+        });
+    }
     ui.painter().extend(shapes);
 }
 
@@ -253,7 +273,7 @@ fn header(ui: &mut Ui, rect: Rect, frame: &Frame<'_>) -> f32 {
             InputSource::None => 0.0,
         }
     };
-    let title = line(ui, frame.title, semibold(text::CARD_TITLE), ink, (rect.width() - hint_w).max(80.0));
+    let title = line(ui, frame.title, bold(text::CARD_TITLE), ink, (rect.width() - hint_w).max(80.0));
     let top = rect.top() + 1.0;
     let mode_top = top + title.size().y + 3.0;
     ui.painter().galley(pos2(rect.left(), top), title, ink);
@@ -433,7 +453,7 @@ pub fn show(
     footer: impl FnOnce(&mut Ui),
 ) -> Shown {
     let screen = ctx.content_rect();
-    let g = geometry(screen);
+    let g = geometry_for(screen, super::safe_area::form_factor(ctx), super::safe_area::safe_area(ctx));
     if !state.open {
         state.open = true;
         if let Some(id) = state.focus {

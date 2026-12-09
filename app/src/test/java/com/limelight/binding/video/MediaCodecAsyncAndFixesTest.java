@@ -661,24 +661,24 @@ public class MediaCodecAsyncAndFixesTest {
     }
 
     @Test
-    public void av1DolbyVisionBaseFormatOmitsCsdAndClampsAdvertisedLevel() {
+    public void av1DolbyVisionBaseFormatOmitsCsdAndKeyLevel() {
         renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
         renderer.videoFormat = MoonBridge.VIDEO_FORMAT_AV1_MAIN10;
         renderer.initialWidth = 2560;
         renderer.initialHeight = 1600;
         renderer.refreshRate = 165;
 
-        // Without an advertised max level, AV1 Dolby Vision Profile 10 sets KEY_PROFILE only
-        // and omits synthetic csd-0/csd-2 (Media3 #2830/#3153, nightjar#249).
+        // Per Dolby's Media3 MediaCodecVideoRenderer, Media3 #2830/#3153, and Nightjar's working
+        // HEVC Profile 8.1 path, AV1 Dolby Vision Profile 10 sets KEY_PROFILE only and omits
+        // KEY_LEVEL and synthetic csd-0/csd-2 (nightjar#249).
         MediaFormat unadvertised = renderer.session.createBaseMediaFormat(HdrFormatPolicy.MIME_DOLBY_VISION);
         assertEquals(MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvav110,
                 unadvertised.getInteger(MediaFormat.KEY_PROFILE));
-        assertFalse("AV1 DV must omit KEY_LEVEL when decoder advertises no level",
-                unadvertised.containsKey(MediaFormat.KEY_LEVEL));
+        assertFalse("AV1 DV must omit KEY_LEVEL", unadvertised.containsKey(MediaFormat.KEY_LEVEL));
         assertFalse("AV1 DV must not attach synthetic av1C in csd-0", unadvertised.containsKey("csd-0"));
         assertFalse("AV1 DV must not attach orphaned dvvC in csd-2", unadvertised.containsKey("csd-2"));
 
-        // With an advertised max level, KEY_LEVEL is populated and clamped to maxAdvertised.
+        // Even when c2.dolby.vision.decoder advertises an explicit max level, KEY_LEVEL stays omitted.
         MediaCodecInfo.CodecProfileLevel uhd120 = new MediaCodecInfo.CodecProfileLevel();
         uhd120.profile = MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvav110;
         uhd120.level = MediaCodecInfo.CodecProfileLevel.DolbyVisionLevelUhd120;
@@ -695,18 +695,19 @@ public class MediaCodecAsyncAndFixesTest {
         MediaFormat format = renderer.session.createBaseMediaFormat(HdrFormatPolicy.MIME_DOLBY_VISION);
         assertEquals(MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvav110,
                 format.getInteger(MediaFormat.KEY_PROFILE));
-        assertEquals(MediaCodecInfo.CodecProfileLevel.DolbyVisionLevelUhd120,
-                format.getInteger(MediaFormat.KEY_LEVEL));
+        assertFalse("AV1 DV must omit KEY_LEVEL even when decoder advertises UHD120",
+                format.containsKey(MediaFormat.KEY_LEVEL));
         assertFalse(format.containsKey("csd-0"));
         assertFalse(format.containsKey("csd-2"));
 
-        // A lower advertised max level clamps KEY_LEVEL to the decoder's ceiling.
         uhd120.level = MediaCodecInfo.CodecProfileLevel.DolbyVisionLevelUhd60;
-        MediaFormat clamped = renderer.session.createBaseMediaFormat(HdrFormatPolicy.MIME_DOLBY_VISION);
-        assertEquals(MediaCodecInfo.CodecProfileLevel.DolbyVisionLevelUhd60,
-                clamped.getInteger(MediaFormat.KEY_LEVEL));
-        assertFalse(clamped.containsKey("csd-0"));
-        assertFalse(clamped.containsKey("csd-2"));
+        MediaFormat withUhd60 = renderer.session.createBaseMediaFormat(HdrFormatPolicy.MIME_DOLBY_VISION);
+        assertEquals(MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvav110,
+                withUhd60.getInteger(MediaFormat.KEY_PROFILE));
+        assertFalse("AV1 DV must omit KEY_LEVEL even when decoder advertises UHD60",
+                withUhd60.containsKey(MediaFormat.KEY_LEVEL));
+        assertFalse(withUhd60.containsKey("csd-0"));
+        assertFalse(withUhd60.containsKey("csd-2"));
     }
 
     @Test
@@ -854,5 +855,85 @@ public class MediaCodecAsyncAndFixesTest {
         renderer.numFramesIn += 5;
         renderer.recovery.onOutputProgressTick(); // T+1s again, NOT T+4s flush
         assertEquals(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE, renderer.codecRecoveryType.get());
+    }
+
+    @Test
+    public void pollInputIndexSkipsStaleWakeSentinelsAndWakesForRecovery() throws Exception {
+        renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
+        renderer.asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+        MediaCodec codec = MediaCodec.createDecoderByType("video/hevc");
+        AsyncShadowCodec.instance = codec;
+        renderer.videoDecoder = codec;
+        renderer.asyncMode.registerCallback(codec);
+
+        // Stale WAKE_SENTINEL entries queued ahead of live buffer indices must be skipped, not returned as empty.
+        renderer.asyncMode.wakeInputWaiters();
+        renderer.asyncMode.wakeInputWaiters();
+        AsyncShadowCodec.callback.onInputBufferAvailable(codec, 5);
+        assertEquals(5, renderer.asyncMode.pollInputIndexImmediate());
+
+        renderer.asyncMode.wakeInputWaiters();
+        AsyncShadowCodec.callback.onInputBufferAvailable(codec, 6);
+        AsyncShadowCodec.callback.onInputBufferAvailable(codec, 7);
+        assertEquals(6, renderer.asyncMode.pollInputIndex(50_000L));
+        assertEquals(7, renderer.asyncMode.pollInputIndex(50_000L));
+        assertEquals(-1, renderer.asyncMode.pollInputIndexImmediate());
+
+        // When recovery is requested, pollInputIndex must exit immediately instead of waiting on timeout.
+        renderer.codecRecoveryType.set(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH);
+        renderer.asyncMode.wakeInputWaiters();
+        long startNs = System.nanoTime();
+        assertEquals(-1, renderer.asyncMode.pollInputIndex(5_000_000L));
+        assertTrue("recovery wake must return immediately",
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs) < 1000L);
+    }
+
+    @Test
+    public void flushAndStartDiscardsPreFlushOutputBuffersQueuedBeforeFlush() throws Exception {
+        renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
+        renderer.asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+        MediaCodec codec = MediaCodec.createDecoderByType("video/hevc");
+        AsyncShadowCodec.instance = codec;
+        renderer.videoDecoder = codec;
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265;
+        renderer.initialWidth = 1920;
+        renderer.initialHeight = 1080;
+        renderer.refreshRate = 60;
+        renderer.streamFrameRateMilliHz = 60_000;
+        renderer.asyncMode.registerCallback(codec);
+
+        CountDownLatch inBlocker = new CountDownLatch(1);
+        CountDownLatch releaseBlocker = new CountDownLatch(1);
+        AsyncShadowCodec.callbackHandler.post(() -> {
+            inBlocker.countDown();
+            try {
+                releaseBlocker.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) { }
+        });
+        assertTrue(inBlocker.await(5, TimeUnit.SECONDS));
+
+        // Stale pre-flush output queued ahead of flushAndStart().
+        MediaCodec.BufferInfo staleInfo = new MediaCodec.BufferInfo();
+        staleInfo.set(0, 16, 1000L, 0);
+        AsyncShadowCodec.callbackHandler.post(() ->
+                AsyncShadowCodec.callback.onOutputBufferAvailable(codec, 88, staleInfo));
+
+        CountDownLatch postStartReleased = new CountDownLatch(1);
+        AsyncShadowCodec.releaseLatch = postStartReleased;
+
+        renderer.asyncMode.flushAndStart(codec);
+
+        // Fresh post-start output queued after the flush barrier.
+        MediaCodec.BufferInfo freshInfo = new MediaCodec.BufferInfo();
+        freshInfo.set(0, 16, 2000L, 0);
+        AsyncShadowCodec.callbackHandler.post(() ->
+                AsyncShadowCodec.callback.onOutputBufferAvailable(codec, 14, freshInfo));
+
+        releaseBlocker.countDown();
+        assertTrue("post-start output 14 must drain cleanly", postStartReleased.await(5, TimeUnit.SECONDS));
+        assertFalse("stale pre-flush output index 88 must never be released",
+                AsyncShadowCodec.releasedIndices.contains(88));
+        assertTrue("fresh post-start output index 14 must be released",
+                AsyncShadowCodec.releasedIndices.contains(14));
     }
 }

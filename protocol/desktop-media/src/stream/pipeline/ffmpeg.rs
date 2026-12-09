@@ -18,6 +18,7 @@ pub(super) struct InFlight {
     pub(super) enqueue_us: u64,
     pub(super) input_us: u64,
     pub(super) host_latency: u16,
+    pub(super) capture_start_host_us: u64,
 }
 
 /// More frames in flight than any decoder holds: the oldest are frames that made no picture.
@@ -425,6 +426,11 @@ pub(super) fn gpu_pyrowave(device: GpuDevice, setup: &VideoSetup, slots: usize) 
         super::super::pyrowave::GpuStream::new(setup.width as usize, setup.height as usize, chroma444, ten_bit, slots)
             .map(|stream| super::super::pyrowave::Pyrowave::Gpu(Box::new(stream)))
     }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (device, setup, slots);
+        Err("PyroWave GPU SDK is not available on iOS; use CPU decode with Metal GPU wavelets.".into())
+    }
     #[cfg(target_os = "linux")]
     {
         // The SDK decodes on the renderer's Vulkan device where it can share it, else on its own
@@ -569,12 +575,13 @@ impl Decoder {
             let decoded = Decoded { picture: output.picture, setup, rtp: frame.rtp_timestamp, number: frame.number,
                 receive_us: frame.receive_time_us,
                 enqueue_us: frame.enqueue_time_us, input_us: start, ready_us, host_latency: frame.host_processing_latency,
+                capture_start_host_us: frame.capture_start_host_us,
                 early, first_block_us: output.first_block_us, visible: None };
             self.shared.queue(decoded);
             return DecodeStatus::Ok;
         }
-        // Direct macOS VideoToolbox hardware decode path (bypasses FFmpeg's synchronous wrapper).
-        #[cfg(target_os = "macos")]
+        // Direct Apple VideoToolbox hardware decode path (bypasses FFmpeg's synchronous wrapper).
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.vt_direct.is_some() {
             let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
             if ready_us != 0 && ready_us >= self.installed_us {
@@ -607,6 +614,7 @@ impl Decoder {
             enqueue_us: frame.enqueue_time_us,
             input_us: started,
             host_latency: frame.host_processing_latency,
+            capture_start_host_us: frame.capture_start_host_us,
         };
         if self.in_flight.len() >= IN_FLIGHT_LIMIT {
             self.in_flight.pop_front();
@@ -652,6 +660,7 @@ impl Decoder {
                     input_us: own.input_us,
                     ready_us: ready,
                     host_latency: own.host_latency,
+                    capture_start_host_us: own.capture_start_host_us,
                     early: 0,
                     first_block_us: 0,
                     visible: None,

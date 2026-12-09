@@ -214,6 +214,9 @@ public final class NightjarJni {
 
     public static native long audioConcealer();
 
+    /** Mute in background: the stream's sound plays as silence while {@code muted}. */
+    public static native void setBackgroundAudioMuted(boolean muted);
+
     public static native int getPendingVideoFrames();
 
     public static native long getDecoderDrops();
@@ -272,6 +275,14 @@ public final class NightjarJni {
 
     public static native boolean sendClockSyncProbe();
 
+    public static native boolean tickCaptureClockProbe();
+
+    public static native void recordCaptureLatencySubmit(int frameNumber, long submitTimeNs);
+
+    public static native void recordCaptureLatencyDisplay(int frameNumber, long displayTimeNs);
+
+    public static native boolean captureLatencyStats(long[] out);
+
     public static native void presentClockStart(int minIntervalUs, boolean adaptive);
 
     public static native void presentClockStop();
@@ -318,7 +329,17 @@ public final class NightjarJni {
 
     public static native int clipboardSyncStart(String current);
 
+    public static native int clipboardSyncStartWithImages(String current, boolean images);
+
     public static native int clipboardSyncLocal(String text);
+
+    public static native int clipboardSyncLocalPng(byte[] png);
+
+    public static native int clipboardSyncLocalBlobRef(String id, String mime, long size);
+
+    public static native void clipboardSyncRecordHash(long hash);
+
+    public static native boolean clipboardSyncIsRecentHash(long hash);
 
     public static native int usbAttach(
             int fd, String path, String name, String address, int httpPort,
@@ -489,7 +510,14 @@ public final class NightjarJni {
         return nativeUriCall(request);
     }
 
+    public static String hdrCalibrationCall(String request) {
+        ensureLibraryLoaded();
+        return nativeHdrCalibrationCall(request);
+    }
+
     private static native String nativeCapabilitiesCall(String request);
 
     private static native String nativeUriCall(String request);
+
+    private static native String nativeHdrCalibrationCall(String request);
 }

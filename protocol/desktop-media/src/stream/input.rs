@@ -9,8 +9,47 @@ pub(super) struct KeyInput {
     pub(super) flags: u8,
 }
 
+/// Swaps macOS Command (`LGUI`/`RGUI`) and Option (`LALT`/`RALT`) scancodes and held modifier
+/// bits so physical Command acts as Windows Alt and physical Option acts as the Windows key.
+pub(crate) fn swap_macos_modifier_key(scancode: SDL_Scancode, held: SDL_Keymod) -> (SDL_Scancode, SDL_Keymod) {
+    let swapped_scancode = match scancode {
+        SDL_SCANCODE_LGUI => SDL_SCANCODE_LALT,
+        SDL_SCANCODE_RGUI => SDL_SCANCODE_RALT,
+        SDL_SCANCODE_LALT => SDL_SCANCODE_LGUI,
+        SDL_SCANCODE_RALT => SDL_SCANCODE_RGUI,
+        other => other,
+    };
+    let mask = SDL_KMOD_LGUI.0 | SDL_KMOD_RGUI.0 | SDL_KMOD_LALT.0 | SDL_KMOD_RALT.0;
+    let mut mods = held.0 & !mask;
+    if held.0 & SDL_KMOD_LGUI.0 != 0 {
+        mods |= SDL_KMOD_LALT.0;
+    }
+    if held.0 & SDL_KMOD_RGUI.0 != 0 {
+        mods |= SDL_KMOD_RALT.0;
+    }
+    if held.0 & SDL_KMOD_LALT.0 != 0 {
+        mods |= SDL_KMOD_LGUI.0;
+    }
+    if held.0 & SDL_KMOD_RALT.0 != 0 {
+        mods |= SDL_KMOD_RGUI.0;
+    }
+    (swapped_scancode, SDL_Keymod(mods))
+}
+
 /// What a key sends to the PC, or None for a key without a Windows code.
-pub(super) fn key_input(scancode: SDL_Scancode, held: SDL_Keymod, system_keys: bool, right_alt_as_meta: bool) -> Option<KeyInput> {
+pub(super) fn key_input(
+    scancode: SDL_Scancode,
+    held: SDL_Keymod,
+    system_keys: bool,
+    right_alt_as_meta: bool,
+    swap_macos_modifiers: bool,
+) -> Option<KeyInput> {
+    let (scancode, held) = if swap_macos_modifiers {
+        swap_macos_modifier_key(scancode, held)
+    } else {
+        (scancode, held)
+    };
+    let right_alt_as_meta = right_alt_as_meta && !swap_macos_modifiers;
     let has = |flag: SDL_Keymod| held.0 & flag.0 != 0;
     let mapped = if right_alt_as_meta && scancode == SDL_SCANCODE_RALT { SDL_SCANCODE_RGUI } else { scancode };
     let (code, flags) = keymap::virtual_key(mapped, system_keys || (right_alt_as_meta && scancode == SDL_SCANCODE_RALT))?;
@@ -117,6 +156,11 @@ pub(super) fn send_wheel(w: &SDL_MouseWheelEvent, q: &mut nightjar_core::input::
 }
 
 impl Streaming {
+    /// Whether Apple Command↔Alt and Option↔Win modifier swapping is active for this stream.
+    pub(super) fn swap_macos_modifiers(&self) -> bool {
+        cfg!(any(target_os = "macos", target_os = "ios")) && self.settings.swap_macos_modifiers
+    }
+
     /// What the input filter may send while the loop waits in the present: what this loop would
     /// send itself, with nothing changing it meanwhile (`direct_motion::Rules`).
     pub(super) fn direct_rules(&self, window: *mut SDL_Window) -> direct_motion::Rules {
@@ -128,6 +172,7 @@ impl Streaming {
             keys: ours.then_some(direct_motion::KeyRules {
                 system_keys: self.system_keys(),
                 right_alt_as_meta: self.settings.right_alt_as_meta,
+                swap_macos_modifiers: self.swap_macos_modifiers(),
             }),
             clicks: (ours && !self.absolute).then_some(direct_motion::ClickRules { nav_buttons: self.settings.mouse_nav_buttons }),
             // The launch curtain's A and B are the main loop's (`curtain_press`).
@@ -147,6 +192,13 @@ impl Streaming {
             pads.ensure_deck_imu_started(&input, &self.shared.waker());
             pads.flush_deck_extra_buttons(&input);
         }
+    }
+
+    /// "Mute in background": the stream's sound is silenced while the window is not `focused`,
+    /// and comes back when it is. The audio keeps playing, as silence, so it stays in step.
+    pub fn audio_follows_focus(&self, focused: bool) {
+        let muted = self.settings.mute_on_focus_loss && !focused;
+        self.shared.background_muted.store(muted, Ordering::Relaxed);
     }
 
     /// Handles one SDL event while streaming.
@@ -194,9 +246,12 @@ impl Streaming {
                     eprintln!("nightjar: {reason}");
                     self.note_render_device_lost(reason.into());
                 }
-                #[cfg(windows)]
                 SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
-                    self.last_output_size = (0, 0);
+                    #[cfg(windows)]
+                    {
+                        self.last_output_size = (0, 0);
+                    }
+                    self.sync_confinement(window);
                 }
                 SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => self.key(&event.key, direct_motion::sent(event), window, pads),
                 SDL_EVENT_TEXT_INPUT if !event.text.text.is_null() => {
@@ -212,7 +267,8 @@ impl Streaming {
                 }
                 SDL_EVENT_WINDOW_FOCUS_LOST => {
                     self.focused = false;
-                    self.raise_all_keys();
+                    self.audio_follows_focus(false);
+                    self.raise_all_keys_with_pad_mask(pads.active_mask());
                     if !self.settings.background_controllers {
                         pads.stop_rumble();
                         self.session.input(|q| pads.release(q));
@@ -224,13 +280,14 @@ impl Streaming {
                 }
                 SDL_EVENT_WINDOW_FOCUS_GAINED => {
                     self.focused = true;
+                    self.audio_follows_focus(true);
                     if self.captured && !self.menu_visible {
                         self.set_capture(window, true);
                     }
                 }
                 SDL_EVENT_MOUSE_MOTION => {
                     let m = event.motion;
-                    if self.facts.touch && self.captured && matches!(m.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID) { return; }
+                    if (self.facts.touch || cfg!(target_os = "ios")) && self.captured && matches!(m.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID) { return; }
                     if !self.captured && !crate::handheld::gamescope() && !SDL_CursorVisible() {
                         SDL_ShowCursor();
                     }
@@ -268,7 +325,7 @@ impl Streaming {
                         }
                         return;
                     }
-                    if self.facts.touch && self.captured && matches!(b.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID) { return; }
+                    if (self.facts.touch || cfg!(target_os = "ios")) && self.captured && matches!(b.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID) { return; }
                     if !self.captured {
                         if b.down && !self.curtain_down() {
                             if self.facts.role == AppRole::RemoteMonitor {
@@ -308,16 +365,242 @@ impl Streaming {
                     }
                     self.session.input(|q| send_wheel(&event.wheel, q));
                 }
-                SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_MOTION | SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_CANCELED
-                | SDL_EVENT_PEN_MOTION | SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP | SDL_EVENT_PEN_AXIS
+                SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_MOTION | SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_CANCELED => {
+                    if !self.captured || !self.focused || self.plan.mic_only { return; }
+                    let f = event.tfinger;
+                    // Ignore indirect touch devices (e.g. macOS Force Touch trackpads); only direct
+                    // touchscreens may drive on-screen controls or screen-touch input.
+                    if SDL_GetTouchDeviceType(f.touchID) != SDL_TOUCH_DEVICE_DIRECT {
+                        return;
+                    }
+                    if cfg!(target_os = "ios") {
+                        let mut win_size = (0, 0);
+                        SDL_GetWindowSize(window, &mut win_size.0, &mut win_size.1);
+                        let (win_w, win_h) = (win_size.0.max(1) as f32, win_size.1.max(1) as f32);
+                        let portrait = win_h > win_w;
+                        let display_scale = SDL_GetWindowDisplayScale(window);
+                        let density_raw = SDL_GetWindowPixelDensity(window);
+                        let density_val = if density_raw > 0.0 { density_raw } else { 1.0 };
+                        let ppp = if display_scale > 0.0 { display_scale } else { density_val };
+                        let zoom = self.mobile.ui_zoom_factor.max(0.1);
+                        let pt_scale = (density_val / ppp) / zoom;
+                        let logical_w = (win_w * pt_scale).max(1.0);
+                        let logical_h = (win_h * pt_scale).max(1.0);
+                        let px = f.x * logical_w;
+                        let py = f.y * logical_h;
+
+                        // 1. Virtual on-screen touch gamepad consumes touches over active pad controls.
+                        let osc_active = nightjar_policy::onscreen_pad::should_show_onscreen_pad(
+                            self.settings.show_onscreen_controls,
+                            self.settings.osc_auto_hide,
+                            self.settings.osc_only_l3_r3,
+                            pads.connected_count() > 0,
+                        ) && self.sends_controllers();
+                        if self.mobile.osc_was_active && !osc_active {
+                            self.release_virtual_pad(pads);
+                        }
+                        self.mobile.osc_was_active = osc_active;
+                        if osc_active {
+                            let safe_pt = self.mobile.safe_insets_for(window);
+                            let safe = super::mobile_runtime::SafeInsets {
+                                top: safe_pt.top / zoom,
+                                bottom: safe_pt.bottom / zoom,
+                                left: safe_pt.left / zoom,
+                                right: safe_pt.right / zoom,
+                            };
+                            let bounds = super::mobile_runtime::MobileRuntime::pad_bounds(
+                                (logical_w, logical_h),
+                                safe,
+                            );
+                            let scale = (self.settings.osc_scale as f32 / 100.0).clamp(0.6, 1.6);
+                            let fid = f.fingerID.0;
+                            let deadzone = self.settings.deadzone.max(8);
+                            let swap_face = self.settings.swap_face_buttons;
+                            let only_l3_r3 = self.settings.osc_only_l3_r3;
+                            let stick_mode = self.settings.osc_stick_mode;
+                            let (pad_runtime, layout) = self.mobile.pad_parts_mut(portrait);
+                            let (consumed, haptic) = match kind {
+                                SDL_EVENT_FINGER_DOWN => pad_runtime.touch_down(
+                                    fid,
+                                    px,
+                                    py,
+                                    bounds,
+                                    layout,
+                                    scale,
+                                    only_l3_r3,
+                                    stick_mode,
+                                    deadzone,
+                                    swap_face,
+                                ),
+                                SDL_EVENT_FINGER_MOTION => (
+                                    pad_runtime.touch_move(
+                                        fid,
+                                        px,
+                                        py,
+                                        bounds,
+                                        layout,
+                                        scale,
+                                        deadzone,
+                                        swap_face,
+                                    ),
+                                    false,
+                                ),
+                                _ => (
+                                    pad_runtime.touch_up(
+                                        fid,
+                                        bounds,
+                                        layout,
+                                        scale,
+                                        deadzone,
+                                        swap_face,
+                                    ),
+                                    false,
+                                ),
+                            };
+                            if consumed {
+                                if haptic && self.settings.osc_haptics {
+                                    crate::ios_bridge::tap_haptic(0);
+                                }
+                                let pad_mask = pads.active_mask();
+                                let phys_slot0 =
+                                    super::mobile_runtime::MobileRuntime::physical_slot0_report(
+                                        pads,
+                                        &self.settings,
+                                    );
+                                let mobile = &mut self.mobile;
+                                self.session.input(|q| {
+                                    mobile.flush_virtual_pad(pad_mask, phys_slot0, q);
+                                });
+                                self.needs_redraw = true;
+                                return;
+                            }
+                        }
+
+                        // 2. Mobile 6-mode touch engine (Trackpad, Touchpad, Direct, LocalCursor, MultiTouch, Off).
+                        let touch_cfg = super::mobile_runtime::MobileRuntime::touch_config(
+                            &self.settings,
+                            self.facts.touch,
+                        );
+                        let fallback = if self.mobile.last_video_rect.is_some() {
+                            None
+                        } else {
+                            let mut area = (0, 0);
+                            SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
+                            let picture = self.picture_size(area);
+                            let base_rect = viewport(
+                                picture,
+                                area,
+                                self.settings.video_scaling,
+                                self.settings.align_video_top,
+                            );
+                            let safe_pt = self.mobile.safe_insets_for(window);
+                            let adj = super::mobile_runtime::adjust_video_rect(
+                                base_rect,
+                                area,
+                                safe_pt,
+                                density_val.clamp(1.0, 4.0),
+                                super::mobile_runtime::effective_safe_area_fit(
+                                    self.settings.safe_area_fit && cfg!(target_os = "ios"),
+                                    self.settings.video_scaling,
+                                ),
+                                self.settings.picture_position_x,
+                                self.settings.picture_position_y,
+                                self.mobile.zoom_scale,
+                                self.mobile.pan_x,
+                                self.mobile.pan_y,
+                            );
+                            Some((adj, area))
+                        };
+                        let vp = self.mobile.video_viewport(fallback, (win_w, win_h));
+                        let (fx, fy) = if self.settings.flip_screen {
+                            (1.0 - f.x, 1.0 - f.y)
+                        } else {
+                            (f.x, f.y)
+                        };
+                        let now_ms = self.started.elapsed().as_millis() as u64;
+                        let mut actions = std::mem::take(&mut self.mobile.touch_actions_scratch);
+                        actions.clear();
+                        match kind {
+                            SDL_EVENT_FINGER_DOWN => self.mobile.touch_sm.finger_down(
+                                f.fingerID.0, fx, fy, now_ms, &touch_cfg, vp, &mut actions,
+                            ),
+                            SDL_EVENT_FINGER_MOTION => self.mobile.touch_sm.finger_move(
+                                f.fingerID.0, fx, fy, now_ms, &touch_cfg, vp, &mut actions,
+                            ),
+                            _ => self.mobile.touch_sm.finger_up(
+                                f.fingerID.0, fx, fy, now_ms, kind == SDL_EVENT_FINGER_CANCELED, &touch_cfg, &mut actions,
+                            ),
+                        }
+                        if !actions.is_empty() {
+                            let ref_w = (self.facts.width.clamp(1, i32::from(i16::MAX))) as i16;
+                            let ref_h = (self.facts.height.clamp(1, i32::from(i16::MAX))) as i16;
+                            let mobile = &mut self.mobile;
+                            self.session.input(|q| mobile.apply_touch_actions(&actions, (ref_w, ref_h), q));
+                            self.needs_redraw = true;
+                        }
+                        actions.clear();
+                        self.mobile.touch_actions_scratch = actions;
+                        if !nightjar_policy::touch_modes::TouchStateMachine::forwards_native_multi_touch(&touch_cfg) {
+                            return;
+                        }
+                    }
+                    if !self.facts.touch { return; }
+                    let density = SDL_GetWindowPixelDensity(window).max(0.01);
+                    let (rect, area) = self.mobile.last_video_rect.unwrap_or_else(|| {
+                        let mut area = (0, 0);
+                        SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
+                        let picture = self.picture_size(area);
+                        let rect = viewport(picture, area, self.settings.video_scaling, self.settings.align_video_top);
+                        (rect, area)
+                    });
+                    if self.settings.flip_screen {
+                        let mut flipped = *event;
+                        flipped.tfinger.x = 1.0 - f.x;
+                        flipped.tfinger.y = 1.0 - f.y;
+                        self.session.input(|q| self.touch.handle(&flipped, rect, area, density, q));
+                    } else {
+                        self.session.input(|q| self.touch.handle(event, rect, area, density, q));
+                    }
+                }
+                SDL_EVENT_PEN_MOTION | SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP | SDL_EVENT_PEN_AXIS
                 | SDL_EVENT_PEN_BUTTON_DOWN | SDL_EVENT_PEN_BUTTON_UP | SDL_EVENT_PEN_PROXIMITY_OUT => {
                     if !self.facts.touch || !self.captured || !self.focused { return; }
-                    let mut area = (0, 0);
-                    SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
-                    let picture = self.picture_size(area);
                     let density = SDL_GetWindowPixelDensity(window).max(0.01);
-                    let rect = viewport(picture, area, self.settings.video_scaling, self.settings.align_video_top);
-                    self.session.input(|q| self.touch.handle(event, rect, area, density, q));
+                    let (rect, area) = self.mobile.last_video_rect.unwrap_or_else(|| {
+                        let mut area = (0, 0);
+                        SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
+                        let picture = self.picture_size(area);
+                        let rect = viewport(picture, area, self.settings.video_scaling, self.settings.align_video_top);
+                        (rect, area)
+                    });
+                    if self.settings.flip_screen && kind != SDL_EVENT_PEN_PROXIMITY_OUT {
+                        let (mut win_w, mut win_h) = (0, 0);
+                        SDL_GetWindowSize(window, &mut win_w, &mut win_h);
+                        let (wf, hf) = (win_w.max(1) as f32, win_h.max(1) as f32);
+                        let mut flipped = *event;
+                        match kind {
+                            SDL_EVENT_PEN_MOTION => {
+                                flipped.pmotion.x = wf - flipped.pmotion.x;
+                                flipped.pmotion.y = hf - flipped.pmotion.y;
+                            }
+                            SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP => {
+                                flipped.ptouch.x = wf - flipped.ptouch.x;
+                                flipped.ptouch.y = hf - flipped.ptouch.y;
+                            }
+                            SDL_EVENT_PEN_BUTTON_DOWN | SDL_EVENT_PEN_BUTTON_UP => {
+                                flipped.pbutton.x = wf - flipped.pbutton.x;
+                                flipped.pbutton.y = hf - flipped.pbutton.y;
+                            }
+                            SDL_EVENT_PEN_AXIS => {
+                                flipped.paxis.x = wf - flipped.paxis.x;
+                                flipped.paxis.y = hf - flipped.paxis.y;
+                            }
+                            _ => {}
+                        }
+                        self.session.input(|q| self.touch.handle(&flipped, rect, area, density, q));
+                    } else {
+                        self.session.input(|q| self.touch.handle(event, rect, area, density, q));
+                    }
                 }
                 SDL_EVENT_GAMEPAD_ADDED => {
                     if let Err(why) = pads.added(event.gdevice.which) {
@@ -329,7 +612,7 @@ impl Streaming {
                         if let Some(refused) = pads.refused_notice() {
                             self.show_toast(refused);
                         }
-                    } else if let Some(off) = self.controllers_off_notice(pads.pads.len()) {
+                    } else if let Some(off) = self.controllers_off_notice(pads.connected_count()) {
                         self.add_toast(off);
                     }
                 }
@@ -488,9 +771,10 @@ impl Streaming {
 
     /// `sent`: the input filter sent it while the loop waited in the present.
     pub(super) fn key(&mut self, k: &SDL_KeyboardEvent, sent: bool, window: *mut SDL_Window, pads: &mut Gamepads) {
+        let swap_macos = self.swap_macos_modifiers();
         if k.repeat {
             // The PC repeats a held key itself; SDL's repeated text is that key's too.
-            let held = key_input(k.scancode, k.r#mod, self.system_keys(), self.settings.right_alt_as_meta)
+            let held = key_input(k.scancode, k.r#mod, self.system_keys(), self.settings.right_alt_as_meta, swap_macos)
                 .is_some_and(|key| self.keys_down.contains(&key.code));
             if k.down && held {
                 self.text_field.key_down(text_field::types(k.key, k.r#mod));
@@ -499,7 +783,7 @@ impl Streaming {
         }
         if sent {
             if let Some(KeyInput { code, .. }) =
-                key_input(k.scancode, k.r#mod, self.system_keys(), self.settings.right_alt_as_meta)
+                key_input(k.scancode, k.r#mod, self.system_keys(), self.settings.right_alt_as_meta, swap_macos)
                 && reconcile_sent_press(&mut self.keys_down, code, k.down, self.direct_motion.is_sent_key_down(code))
                 && self.captured
                 && self.focused
@@ -527,20 +811,23 @@ impl Streaming {
                     return;
                 }
                 Some(Action::FetchClipboard) => {
+                    self.release_win_keys();
                     self.clipboard(false);
                     return;
                 }
                 Some(Action::SendClipboard) => {
+                    self.release_win_keys();
                     self.clipboard(true);
                     return;
                 }
                 Some(Action::Disconnect) => {
+                    self.raise_all_keys_with_pad_mask(pads.active_mask());
                     self.exit = Some(Exit::User);
                     return;
                 }
                 Some(Action::Capture) => {
                     let on = !self.captured;
-                    self.raise_all_keys();
+                    self.raise_all_keys_with_pad_mask(pads.active_mask());
                     self.set_capture(window, on);
                     let release = crate::shortcuts::chord_for(Scope::Stream, Action::Capture).map(crate::shortcuts::Chord::text);
                     self.show_toast(match (on, release) {
@@ -551,12 +838,14 @@ impl Streaming {
                     return;
                 }
                 Some(Action::Overlay) => {
+                    self.release_win_keys();
                     self.overlay_visible = !self.overlay_visible;
                     self.needs_redraw = true;
                     return;
                 }
                 Some(Action::MouseMode) => {
                     use nightjar_policy::cursor_mode::Mode;
+                    self.release_win_keys();
                     // Wherever automatic mouse mode can run on this stream: the other mode,
                     // locked, from now on (before the PC's first state too).
                     if let Some(mode) = self.switch_mouse_lock(window) {
@@ -583,6 +872,7 @@ impl Streaming {
                 // the chord is the PC's.
                 Some(Action::MouseModeLock) if self.automatic_mouse_engaged() => {
                     use nightjar_policy::cursor_mode::{Mode, Source};
+                    self.release_win_keys();
                     if let Some(decision) = self.toggle_mouse_lock(window) {
                         self.show_toast(match (decision.source, decision.mode) {
                             (Source::Locked, Mode::Absolute) => tr("Mouse: desktop pointer, locked"),
@@ -641,11 +931,11 @@ impl Streaming {
                             SDL_SetWindowFullscreen(window, true);
                         }
                     }
-                    self.raise_all_keys();
+                    self.raise_all_keys_with_pad_mask(pads.active_mask());
                     return;
                 }
                 Some(Action::Minimize) => {
-                    self.raise_all_keys();
+                    self.raise_all_keys_with_pad_mask(pads.active_mask());
                     // SAFETY: a live window.
                     unsafe { SDL_MinimizeWindow(window) };
                     return;
@@ -659,7 +949,7 @@ impl Streaming {
             }
         }
         let Some(KeyInput { code, modifiers, flags }) =
-            key_input(k.scancode, k.r#mod, self.system_keys(), self.settings.right_alt_as_meta)
+            key_input(k.scancode, k.r#mod, self.system_keys(), self.settings.right_alt_as_meta, swap_macos)
         else {
             return;
         };
@@ -735,5 +1025,105 @@ mod mic_only_tests {
         // Press already released by raise_all_keys() before SDL_PollEvent drained it: not re-added.
         assert!(!reconcile_sent_press(&mut held, mouse_button::LEFT, true, false));
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn swap_macos_modifier_key_swaps_scancodes_and_modifier_bits_symmetrically() {
+        let base_other = SDL_Keymod(SDL_KMOD_LCTRL.0 | SDL_KMOD_LSHIFT.0 | SDL_KMOD_CAPS.0);
+        for (src_scan, dst_scan, src_mod, dst_mod) in [
+            (SDL_SCANCODE_LGUI, SDL_SCANCODE_LALT, SDL_KMOD_LGUI, SDL_KMOD_LALT),
+            (SDL_SCANCODE_LALT, SDL_SCANCODE_LGUI, SDL_KMOD_LALT, SDL_KMOD_LGUI),
+            (SDL_SCANCODE_RGUI, SDL_SCANCODE_RALT, SDL_KMOD_RGUI, SDL_KMOD_RALT),
+            (SDL_SCANCODE_RALT, SDL_SCANCODE_RGUI, SDL_KMOD_RALT, SDL_KMOD_RGUI),
+        ] {
+            let held = SDL_Keymod(base_other.0 | src_mod.0);
+            let (out_scan, out_mod) = swap_macos_modifier_key(src_scan, held);
+            assert_eq!(out_scan.0, dst_scan.0);
+            assert_eq!(out_mod.0, base_other.0 | dst_mod.0);
+            // Involution: swapping twice restores original scancode and modifier bits.
+            let (back_scan, back_mod) = swap_macos_modifier_key(out_scan, out_mod);
+            assert_eq!((back_scan.0, back_mod.0), (src_scan.0, held.0));
+        }
+        // Unrelated scancodes stay untouched, and both LGUI + LALT held simultaneously both stay set.
+        let both = SDL_Keymod(SDL_KMOD_LGUI.0 | SDL_KMOD_LALT.0 | SDL_KMOD_RCTRL.0);
+        let (a_scan, a_mod) = swap_macos_modifier_key(SDL_SCANCODE_A, both);
+        assert_eq!((a_scan.0, a_mod.0), (SDL_SCANCODE_A.0, both.0));
+    }
+
+    #[test]
+    fn key_input_with_swap_macos_modifiers_maps_command_to_alt_and_option_to_win() {
+        // With system_keys = true: Command -> VK_LMENU/VK_RMENU (ALT), Option -> VK_LWIN/VK_RWIN (META).
+        assert_eq!(
+            key_input(SDL_SCANCODE_LGUI, SDL_KMOD_LGUI, true, false, true),
+            Some(KeyInput { code: 0xA4, modifiers: modifier::ALT, flags: 0 })
+        );
+        assert_eq!(
+            key_input(SDL_SCANCODE_RGUI, SDL_KMOD_RGUI, true, false, true),
+            Some(KeyInput { code: 0xA5, modifiers: modifier::ALT, flags: 0 })
+        );
+        assert_eq!(
+            key_input(SDL_SCANCODE_LALT, SDL_KMOD_LALT, true, false, true),
+            Some(KeyInput { code: 0x5B, modifiers: modifier::META, flags: 0 })
+        );
+        assert_eq!(
+            key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, true, false, true),
+            Some(KeyInput { code: 0x5C, modifiers: modifier::META, flags: 0 })
+        );
+        // Chords: Command+Tab -> Alt+Tab; Option+D -> Win+D.
+        assert_eq!(
+            key_input(SDL_SCANCODE_TAB, SDL_KMOD_LGUI, true, false, true),
+            Some(KeyInput { code: 0x09, modifiers: modifier::ALT, flags: 0 })
+        );
+        assert_eq!(
+            key_input(SDL_SCANCODE_D, SDL_KMOD_LALT, true, false, true),
+            Some(KeyInput { code: 0x44, modifiers: modifier::META, flags: 0 })
+        );
+
+        // With system_keys = false: Command STILL sends VK_LMENU/VK_RMENU (ALT), while Option
+        // drops symmetrically on both down and up (zero stuck keys) and carries no META bit.
+        assert_eq!(
+            key_input(SDL_SCANCODE_LGUI, SDL_KMOD_LGUI, false, false, true),
+            Some(KeyInput { code: 0xA4, modifiers: modifier::ALT, flags: 0 })
+        );
+        assert_eq!(
+            key_input(SDL_SCANCODE_RGUI, SDL_KMOD_RGUI, false, false, true),
+            Some(KeyInput { code: 0xA5, modifiers: modifier::ALT, flags: 0 })
+        );
+        assert_eq!(key_input(SDL_SCANCODE_LALT, SDL_KMOD_LALT, false, false, true), None);
+        assert_eq!(key_input(SDL_SCANCODE_LALT, SDL_KMOD_NONE, false, false, true), None);
+        assert_eq!(key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, false, false, true), None);
+        assert_eq!(key_input(SDL_SCANCODE_RALT, SDL_KMOD_NONE, false, false, true), None);
+        assert_eq!(
+            key_input(SDL_SCANCODE_D, SDL_KMOD_LALT, false, false, true),
+            Some(KeyInput { code: 0x44, modifiers: 0, flags: 0 })
+        );
+    }
+
+    #[test]
+    fn key_input_skips_right_alt_as_meta_when_swap_macos_modifiers_is_enabled() {
+        // Physical Right Command (RGUI -> RALT) must stay VK_RMENU (ALT) even when right_alt_as_meta=true.
+        for system_keys in [false, true] {
+            assert_eq!(
+                key_input(SDL_SCANCODE_RGUI, SDL_KMOD_RGUI, system_keys, true, true),
+                Some(KeyInput { code: 0xA5, modifiers: modifier::ALT, flags: 0 }),
+                "system_keys={system_keys}: Right Command must not be turned back into Win"
+            );
+            assert_eq!(
+                key_input(SDL_SCANCODE_A, SDL_KMOD_RGUI, system_keys, true, true),
+                Some(KeyInput { code: 0x41, modifiers: modifier::ALT, flags: 0 }),
+                "system_keys={system_keys}: Right Command+A carries ALT, not META"
+            );
+        }
+        // Physical Right Option (RALT -> RGUI) obeys system_keys cleanly rather than bypassing it via right_alt_as_meta.
+        assert_eq!(key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, false, true, true), None);
+        assert_eq!(
+            key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, true, true, true),
+            Some(KeyInput { code: 0x5C, modifiers: modifier::META, flags: 0 })
+        );
+        // With swap_macos_modifiers=false, right_alt_as_meta still works as before.
+        assert_eq!(
+            key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, false, true, false),
+            Some(KeyInput { code: 0x5C, modifiers: modifier::META, flags: 0 })
+        );
     }
 }

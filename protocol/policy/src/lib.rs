@@ -5,6 +5,7 @@
 //! Until Android calls this crate, the Java originals (and Java ports such as [`stick`]'s) stay
 //! equal to it through the shared traces in `tests/traces` (see [`trace`]).
 
+pub mod audio_haptics;
 pub mod bitrate;
 pub mod choices;
 pub mod client_hint;
@@ -23,6 +24,7 @@ pub mod full_chroma;
 pub mod game_info;
 pub mod gamepad_constants;
 pub mod glass_probe;
+pub mod hdr_calibration;
 pub mod health;
 pub mod hosts;
 pub mod http;
@@ -34,6 +36,7 @@ pub mod launch_curtain;
 pub mod library_order;
 pub mod mdns;
 pub mod mic_route;
+pub mod onscreen_pad;
 pub mod open_play;
 pub mod overlay;
 pub mod party_audio;
@@ -43,6 +46,7 @@ pub mod presets;
 pub mod pyrowave;
 pub mod quality;
 pub mod quick_suspend;
+pub mod reanchor_gate;
 pub mod recovery;
 pub mod resolution_scale;
 pub mod roaming;
@@ -56,6 +60,7 @@ pub mod stats;
 pub mod stick;
 pub mod stream_menu;
 pub mod tile;
+pub mod touch_modes;
 pub mod trace;
 pub mod ui_feedback_contract;
 pub mod update;
