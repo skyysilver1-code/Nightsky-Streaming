@@ -120,6 +120,7 @@ pub const ANDROID_RETIRED_KEYS: &[RetiredKey] = &[
     RetiredKey { key: "receive_decode_priority_default_on", replacement: "" },
     RetiredKey { key: "submit_hint_default_on", replacement: "" },
     RetiredKey { key: "codec_low_latency_corruption_off", replacement: "" },
+    RetiredKey { key: "nightsky_hevc_low_latency", replacement: "list_hevc_low_latency_mode" },
 ];
 
 /// Retired Desktop JSON setting keys.

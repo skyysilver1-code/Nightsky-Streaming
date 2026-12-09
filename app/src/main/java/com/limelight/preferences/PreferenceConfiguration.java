@@ -591,12 +591,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
 
     /** The HEVC low-latency mode. */
     public static int readHevcLowLatencyMode(SharedPreferences prefs) {
-        // Nightsky: up to Build 301 this choice had its own setting; a value saved there still counts until the new one is set.
-        if (!prefs.contains(DISABLE_HEVC_LOW_LATENCY_PREF_STRING) && !prefs.contains(HEVC_LOW_LATENCY_MODE_PREF_STRING)) {
-            String earlier = prefs.getString("nightsky_hevc_low_latency", "auto");
-            if ("off".equals(earlier)) return HEVC_LOW_LATENCY_OFF;
-            if ("on".equals(earlier)) return HEVC_LOW_LATENCY_ON;
-        }
+        PreferenceMigrations.migrateNightskyHevcLowLatency(prefs);
         if (prefs.getBoolean(DISABLE_HEVC_LOW_LATENCY_PREF_STRING, false)) return HEVC_LOW_LATENCY_OFF;
         return "on".equals(prefs.getString(HEVC_LOW_LATENCY_MODE_PREF_STRING, "auto")) ?
                 HEVC_LOW_LATENCY_ON : HEVC_LOW_LATENCY_AUTO;

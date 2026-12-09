@@ -141,8 +141,27 @@ final class PreferenceMigrations {
         }
     }
 
+    /** Nightsky: up to Build 301 the HEVC low-latency choice had its own key; it is Nightjar's setting now (list_hevc_low_latency_mode). */
+    static final String RETIRED_NIGHTSKY_HEVC_LOW_LATENCY_PREF_STRING = "nightsky_hevc_low_latency";
+
+    /** Moves a value saved under the retired Nightsky key into Nightjar's setting, unless that one is already set, and clears the old key. */
+    static void migrateNightskyHevcLowLatency(SharedPreferences prefs) {
+        if (!prefs.contains(RETIRED_NIGHTSKY_HEVC_LOW_LATENCY_PREF_STRING)) return;
+        SharedPreferences.Editor editor = prefs.edit();
+        if (!prefs.contains(DISABLE_HEVC_LOW_LATENCY_PREF_STRING) && !prefs.contains(HEVC_LOW_LATENCY_MODE_PREF_STRING)) {
+            String earlier = prefs.getString(RETIRED_NIGHTSKY_HEVC_LOW_LATENCY_PREF_STRING, "auto");
+            if ("off".equals(earlier)) {
+                editor.putBoolean(DISABLE_HEVC_LOW_LATENCY_PREF_STRING, true);
+            } else if ("on".equals(earlier)) {
+                editor.putString(HEVC_LOW_LATENCY_MODE_PREF_STRING, "on");
+            }
+        }
+        editor.remove(RETIRED_NIGHTSKY_HEVC_LOW_LATENCY_PREF_STRING).apply();
+    }
+
     /** Removes every retired preference key listed in {@link SettingsCatalogGen#RETIRED_KEYS}. */
     static void retireUnusedPrefs(SharedPreferences prefs) {
+        migrateNightskyHevcLowLatency(prefs);
         SharedPreferences.Editor editor = null;
         for (String key : RETIRED_KEYS) {
             if (prefs.contains(key)) {

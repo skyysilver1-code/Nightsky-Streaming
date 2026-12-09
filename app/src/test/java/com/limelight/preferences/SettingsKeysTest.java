@@ -149,7 +149,8 @@ public class SettingsKeysTest {
             "checkbox_tv_display_compatibility",
             "receive_decode_priority_default_on",
             "submit_hint_default_on",
-            "codec_low_latency_corruption_off"));
+            "codec_low_latency_corruption_off",
+            "nightsky_hevc_low_latency"));
 
     static SharedPreferences prefs() {
         return PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication());

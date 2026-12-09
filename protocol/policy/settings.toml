@@ -409,6 +409,13 @@ in_android_retired_set = true
 reason = "Migration marker for retired checkbox_codec_low_latency"
 
 [[retired]]
+platform = "android"
+key = "nightsky_hevc_low_latency"
+replacement = "list_hevc_low_latency_mode"
+in_android_retired_set = true
+reason = "Nightsky's HEVC low-latency row merged into Nightjar's own Auto/On/Off setting; a stored value moves over"
+
+[[retired]]
 platform = "desktop"
 key = "experimental_packed_444"
 replacement = "prefer_yuv444"

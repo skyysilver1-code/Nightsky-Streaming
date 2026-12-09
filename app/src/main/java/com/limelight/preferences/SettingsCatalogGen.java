@@ -310,5 +310,6 @@ public class SettingsCatalogGen {
             "receive_decode_priority_default_on",
             "submit_hint_default_on",
             "codec_low_latency_corruption_off",
+            "nightsky_hevc_low_latency",
     };
 }
