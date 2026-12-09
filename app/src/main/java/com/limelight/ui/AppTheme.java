@@ -47,7 +47,20 @@ public final class AppTheme {
     public static final String UI_MODE_TV = "tv";
     public static final String UI_MODE_HANDHELD = "handheld";
 
+    /**
+     * Nightsky: the glass, colours and fonts of Nightjar 7.3.1 ("classic", the default) or of 7.8.0 ("current"). Layouts
+     * are the same in both; GlassSpec, a few drawn views and the {@code ThemeOverlay.Nightsky.Classic} overlays read it.
+     */
+    public static final String NIGHTSKY_LOOK = "nightsky_look";
+    public static final String LOOK_CLASSIC = "classic";
+    public static final String LOOK_CURRENT = "current";
+
     private AppTheme() { }
+
+    /** The classic look is chosen (the default). */
+    public static boolean isClassicLook(Context context) {
+        return !LOOK_CURRENT.equals(PreferenceManager.getDefaultSharedPreferences(context).getString(NIGHTSKY_LOOK, LOOK_CLASSIC));
+    }
 
     /** Black surfaces are in effect: the OLED black setting, or high contrast, which is always black. */
     public static boolean isOledBlack(Context context) {
@@ -237,13 +250,13 @@ public final class AppTheme {
     /** Everything that changes a screen's look and needs it recreated; compared before and after a settings change. */
     static String appearance(Context context) {
         return theme(PreferenceManager.getDefaultSharedPreferences(context)) + "/" + isOledBlack(context) + "/" +
-                isDark(context) + "/" + isHighContrast(context) + "/" +
+                isDark(context) + "/" + isHighContrast(context) + "/" + isClassicLook(context) + "/" +
                 uiScalePercent(context) + "/" + uiMode(context) + "/" + Motion.reduced(context);
     }
 
     static boolean affectsAppearance(String key) {
         return key == null || THEME.equals(key) || RETIRED_OLED_BLACK.equals(key) || RETIRED_ALWAYS_DARK.equals(key) ||
-                HIGH_CONTRAST.equals(key) ||
+                HIGH_CONTRAST.equals(key) || NIGHTSKY_LOOK.equals(key) ||
                 UI_SCALE.equals(key) || UI_MODE.equals(key) || Motion.REDUCE_MOTION.equals(key);
     }
 
@@ -338,9 +351,11 @@ public final class AppTheme {
         // OledBlackTheme is the stream's too, so it names no window animation: the app's screens get theirs here.
         if (isOledBlack(context)) theme.applyStyle(R.style.ThemeOverlay_Nightjar_WindowAnimation, true);
         // Robolectric's native graphics cannot build a font family from a resource.
-        if (!"robolectric".equals(android.os.Build.FINGERPRINT)
-                && figtreeCovers(androidx.core.os.ConfigurationCompat.getLocales(context.getResources().getConfiguration()).get(0))) {
-            theme.applyStyle(R.style.ThemeOverlay_Nightjar_Figtree, true);
+        boolean figtree = !"robolectric".equals(android.os.Build.FINGERPRINT)
+                && figtreeCovers(androidx.core.os.ConfigurationCompat.getLocales(context.getResources().getConfiguration()).get(0));
+        if (figtree) theme.applyStyle(R.style.ThemeOverlay_Nightjar_Figtree, true);
+        if (isClassicLook(context)) {
+            theme.applyStyle(figtree ? R.style.ThemeOverlay_Nightsky_ClassicFigtree : R.style.ThemeOverlay_Nightsky_Classic, true);
         }
         boolean highContrast = isHighContrast(context);
         boolean reduced = Motion.reduced(context);

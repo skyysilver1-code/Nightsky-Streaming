@@ -408,11 +408,13 @@ public class CoverCard extends LinearLayout {
             shaderW = w;
             shaderH = h;
             android.content.res.Resources res = getResources();
+            boolean classic = AppTheme.isClassicLook(getContext());
             int top = highContrast ? ResourcesCompat.getColor(res, R.color.nj_hc_color_rim, null)
-                    : ResourcesCompat.getColor(res, R.color.nj_cover_rim_top, null);
-            int bottom = highContrast ? top : ResourcesCompat.getColor(res, R.color.nj_cover_rim_bottom, null);
+                    : ResourcesCompat.getColor(res, classic ? R.color.nj_classic_cover_rim_top : R.color.nj_cover_rim_top, null);
+            int bottom = highContrast ? top : ResourcesCompat.getColor(res,
+                    classic ? R.color.nj_classic_cover_rim_bottom : R.color.nj_cover_rim_bottom, null);
             rim.setShader(new LinearGradient(0, 0, w * 0.2f, h, new int[] {top, bottom, bottom}, new float[] {0f, 0.3f, 1f}, Shader.TileMode.CLAMP));
-            int sheenTop = ResourcesCompat.getColor(res, R.color.nj_cover_sheen_top, null);
+            int sheenTop = ResourcesCompat.getColor(res, classic ? R.color.nj_classic_cover_sheen_top : R.color.nj_cover_sheen_top, null);
             sheen.setShader(new LinearGradient(0, 0, w * 0.26f, h * 0.26f, sheenTop, sheenTop & 0xFFFFFF, Shader.TileMode.CLAMP));
         }
         int save = canvas.save();

@@ -12,6 +12,8 @@ import java.util.Map;
 final class GlassSpec {
     /** True for {@link GlassTier#SOLID}: High Contrast surfaces stay opaque to preserve their contrast floor. */
     final boolean solid;
+    /** Nightsky classic look (Nightjar 7.3.1 values); GlassSurface skips the 7.8.0 inner highlight with it. */
+    final boolean classic;
     final float blur;
     final float saturate;
     final float brightness;
@@ -60,47 +62,51 @@ final class GlassSpec {
 
     private static GlassSpec of(Context context, String prefix, boolean dayTokens, boolean solid) {
         Resources res = context.getResources();
-        String key = prefix + res.getDisplayMetrics().density;
+        boolean classic = AppTheme.isClassicLook(context);
+        String key = (classic ? "classic:" : "") + prefix + res.getDisplayMetrics().density;
         GlassSpec spec = CACHE.get(key);
         if (spec == null) {
-            spec = new GlassSpec(res, context.getPackageName(), prefix, dayTokens, solid);
+            spec = new GlassSpec(res, context.getPackageName(), prefix, dayTokens, solid, classic);
             CACHE.put(key, spec);
         }
         return spec;
     }
 
-    private GlassSpec(Resources res, String pkg, String prefix, boolean day, boolean solid) {
+    private GlassSpec(Resources res, String pkg, String prefix, boolean day, boolean solid, boolean classic) {
         this.solid = solid;
-        blur = dimen(res, pkg, prefix + "blur");
-        saturate = number(res, pkg, prefix + "saturate");
-        brightness = number(res, pkg, prefix + "brightness");
-        fill = color(res, pkg, prefix + "fill");
-        sheenTop = color(res, pkg, prefix + "sheen_top");
-        sheenEnd = number(res, pkg, prefix + "sheen_end");
-        rimTop = color(res, pkg, prefix + "rim_top");
-        rimMid = color(res, pkg, prefix + "rim_mid");
-        rimBottom = color(res, pkg, prefix + "rim_bottom");
-        rimWidth = dimen(res, pkg, prefix + "rim_width");
-        hairline = day ? color(res, pkg, prefix + "hairline") : 0;
-        shadowColor = color(res, pkg, prefix + "shadow_color");
-        shadowY = dimen(res, pkg, prefix + "shadow_y");
-        shadowBlur = dimen(res, pkg, prefix + "shadow_blur");
+        this.classic = classic;
+        blur = dimen(res, pkg, classic, prefix + "blur");
+        saturate = number(res, pkg, classic, prefix + "saturate");
+        brightness = number(res, pkg, classic, prefix + "brightness");
+        fill = color(res, pkg, classic, prefix + "fill");
+        sheenTop = color(res, pkg, classic, prefix + "sheen_top");
+        sheenEnd = number(res, pkg, classic, prefix + "sheen_end");
+        rimTop = color(res, pkg, classic, prefix + "rim_top");
+        rimMid = color(res, pkg, classic, prefix + "rim_mid");
+        rimBottom = color(res, pkg, classic, prefix + "rim_bottom");
+        rimWidth = dimen(res, pkg, classic, prefix + "rim_width");
+        hairline = day ? color(res, pkg, classic, prefix + "hairline") : 0;
+        shadowColor = color(res, pkg, classic, prefix + "shadow_color");
+        shadowY = dimen(res, pkg, classic, prefix + "shadow_y");
+        shadowBlur = dimen(res, pkg, classic, prefix + "shadow_blur");
     }
 
-    private static float dimen(Resources res, String pkg, String name) {
-        return res.getDimension(id(res, pkg, name, "dimen"));
+    private static float dimen(Resources res, String pkg, boolean classic, String name) {
+        return res.getDimension(id(res, pkg, classic, name, "dimen"));
     }
 
-    private static int color(Resources res, String pkg, String name) {
-        return ResourcesCompat.getColor(res, id(res, pkg, name, "color"), null);
+    private static int color(Resources res, String pkg, boolean classic, String name) {
+        return ResourcesCompat.getColor(res, id(res, pkg, classic, name, "color"), null);
     }
 
-    private static float number(Resources res, String pkg, String name) {
-        return ResourcesCompat.getFloat(res, id(res, pkg, name, "dimen"));
+    private static float number(Resources res, String pkg, boolean classic, String name) {
+        return ResourcesCompat.getFloat(res, id(res, pkg, classic, name, "dimen"));
     }
 
-    private static int id(Resources res, String pkg, String name, String type) {
-        int id = res.getIdentifier(name, type, pkg);
+    /** The classic look reads {@code nj_classic_glass_...} (colors_classic_look.xml) where 7.3.1 had another value than 7.8.0. */
+    private static int id(Resources res, String pkg, boolean classic, String name, String type) {
+        int id = classic && name.startsWith("nj_") ? res.getIdentifier("nj_classic_" + name.substring(3), type, pkg) : 0;
+        if (id == 0) id = res.getIdentifier(name, type, pkg);
         if (id == 0) throw new Resources.NotFoundException(name);
         return id;
     }
