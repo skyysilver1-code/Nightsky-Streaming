@@ -32,7 +32,6 @@
         <item name="nightjarFace">sans-serif</item>
         <item name="nightjarFaceStrong">sans-serif-medium</item>
         <item name="nightjarFaceBold">sans-serif-medium</item>
-        <item name="nightjarTitleWeight">700</item>
         <item name="android:windowActionBar">false</item>
         <item name="android:windowNoTitle">true</item>
 
@@ -186,7 +185,6 @@
         <item name="nightjarFace">sans-serif</item>
         <item name="nightjarFaceStrong">sans-serif-medium</item>
         <item name="nightjarFaceBold">sans-serif-medium</item>
-        <item name="nightjarTitleWeight">700</item>
         <item name="android:windowActionBar">false</item>
         <item name="android:windowNoTitle">true</item>
 
@@ -369,16 +367,6 @@
         <!-- Not android:fontFamily on the theme: a TextView reads that after its text appearance, and every strong
              heading would come out regular. Text with no appearance of its own gets the face through this one. -->
         <item name="android:textViewStyle">@style/Widget.Nightjar.FigtreeText</item>
-    </style>
-    <!-- Nightsky's classic look (setting nightsky_look, the default): Nightjar 7.3.1's title weight and, behind the search field
-         of Settings, its plain surface. Applied after the Figtree overlay, which would give the 700 face. -->
-    <style name="ThemeOverlay.Nightsky.Classic" parent="">
-        <item name="nightjarTitleWeight">600</item>
-        <item name="glassSettingsSearchFill">?attr/colorSurfaceContainerHigh</item>
-        <item name="glassSettingsSearchRim">@android:color/transparent</item>
-    </style>
-    <style name="ThemeOverlay.Nightsky.ClassicFigtree" parent="ThemeOverlay.Nightsky.Classic">
-        <item name="nightjarFaceBold">@font/figtree_600</item>
     </style>
     <style name="Widget.Nightjar.FigtreeText" parent="android:Widget.TextView">
         <item name="android:textAppearance">@style/TextAppearance.Nightjar.FigtreeOnly</item>

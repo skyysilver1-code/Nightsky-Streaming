@@ -131,14 +131,11 @@ public class PcRow extends FrameLayout {
         if (!highContrast && h > 0) {
             Resources res = getResources();
             int topRim = ResourcesCompat.getColor(res,
-                    day ? R.color.nj_day_glass_chrome_live_rim_top :
-                            AppTheme.isClassicLook(getContext()) ? R.color.nj_classic_glass_chrome_live_rim_top : R.color.nj_glass_chrome_live_rim_top, null);
+                    day ? R.color.nj_day_glass_chrome_live_rim_top : R.color.nj_glass_chrome_live_rim_top, null);
             int midRim = ResourcesCompat.getColor(res,
-                    day ? R.color.nj_day_glass_chrome_live_rim_mid :
-                            AppTheme.isClassicLook(getContext()) ? R.color.nj_classic_glass_chrome_live_rim_mid : R.color.nj_glass_chrome_live_rim_mid, null);
+                    day ? R.color.nj_day_glass_chrome_live_rim_mid : R.color.nj_glass_chrome_live_rim_mid, null);
             int botRim = ResourcesCompat.getColor(res,
-                    day ? R.color.nj_day_glass_chrome_live_rim_bottom :
-                            AppTheme.isClassicLook(getContext()) ? R.color.nj_classic_glass_chrome_live_rim_bottom : R.color.nj_glass_chrome_live_rim_bottom, null);
+                    day ? R.color.nj_day_glass_chrome_live_rim_bottom : R.color.nj_glass_chrome_live_rim_bottom, null);
             rim.setShader(new LinearGradient(0, 0, 0, h,
                     new int[] {topRim, midRim, botRim}, new float[] {0f, 0.42f, 1f}, Shader.TileMode.CLAMP));
             sheen.setShader(new LinearGradient(0, 0, 0, Math.max(1f, h * 0.28f),

@@ -32,8 +32,6 @@
     <attr name="nightjarFace" format="string|reference" />
     <attr name="nightjarFaceStrong" format="string|reference" />
     <attr name="nightjarFaceBold" format="string|reference" />
-    <!-- Nightsky: the weight of headings and titles, 700 in the current look and 600 in the classic one (ThemeOverlay.Nightsky.Classic). -->
-    <attr name="nightjarTitleWeight" format="integer" />
     <declare-styleable name="GlassSurface">
         <!-- A recipe of the design tokens: chrome, panel, menu or chip. -->
         <attr name="glassMaterial" format="string" />

@@ -192,7 +192,7 @@ public class GlassSurface extends FrameLayout {
         } else {
             sheenPaint.setShader(null);
         }
-        if (!spec.solid && !spec.classic) {
+        if (!spec.solid) {
             int topSpec = day ? 0x66FFFFFF : 0x42FFFFFF;
             specularPaint.setStrokeWidth(Math.max(1f, getResources().getDisplayMetrics().density));
             specularPaint.setShader(new LinearGradient(0, 0, 0, Math.max(1f, h * 0.28f),

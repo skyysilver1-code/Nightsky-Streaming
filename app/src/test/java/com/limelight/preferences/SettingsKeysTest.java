@@ -101,7 +101,6 @@ public class SettingsKeysTest {
             "list_stream_menu_button_y", "list_stream_menu_button_x", "list_stream_menu_button_lb", "list_stream_menu_button_rb",
             com.limelight.console.OpenPlay.SETTING,
             com.limelight.ui.AppTheme.THEME,
-            com.limelight.ui.AppTheme.NIGHTSKY_LOOK,
             com.limelight.ui.AppTheme.HIGH_CONTRAST,
             com.limelight.binding.input.GyroDiagnosticOverlay.PREF_SHOW_DIAGNOSTICS,
             com.limelight.ui.AppTheme.UI_SCALE,
