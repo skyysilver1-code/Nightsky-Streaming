@@ -457,8 +457,7 @@ final class HomeChrome {
         if (search == null) return;
         // The covers line up under the field: each card stands in its slot by this much on every side.
         int inset = res.getDimensionPixelSize(R.dimen.space_s);
-        int barHeight = bar.height > 0 ? bar.height : capsule;
-        search.place(left + side - inset, rowTop + barHeight, gap, right + side - inset, foot);
+        search.place(left + side - inset, rowTop + capsule, gap, right + side - inset, foot);
     }
 
     private boolean bannerRestsOnHints;

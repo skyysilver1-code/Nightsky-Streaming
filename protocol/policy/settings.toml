@@ -416,6 +416,20 @@ in_android_retired_set = true
 reason = "Nightsky's HEVC low-latency row merged into Nightjar's own Auto/On/Off setting; a stored value moves over"
 
 [[retired]]
+platform = "android"
+key = "checkbox_ui_sounds"
+replacement = ""
+in_android_retired_set = true
+reason = "Nightsky returned to the Nightjar 7.3.1 screens, which play no interface sounds"
+
+[[retired]]
+platform = "android"
+key = "nightsky_look"
+replacement = ""
+in_android_retired_set = true
+reason = "Nightsky's Look choice (7.3.1 or 7.8.0 glass) ended when the app returned to the 7.3.1 screens"
+
+[[retired]]
 platform = "desktop"
 key = "experimental_packed_444"
 replacement = "prefer_yuv444"
@@ -1082,12 +1096,6 @@ name = "QUICK_RESUME_PREF_STRING"
 vis = "package"
 type = "String"
 value = "checkbox_quick_resume"
-
-[[android_const]]
-name = "UI_SOUNDS_PREF_STRING"
-vis = "public"
-type = "String"
-value = "checkbox_ui_sounds"
 
 [[android_const]]
 name = "ENABLE_PERF_OVERLAY_STRING"
@@ -3777,16 +3785,6 @@ desktop_key = "quick_resume"
 advice = "Enable to go straight back into the running game when you tap its PC, skipping the library. Use the PC's menu for the library while a game runs. Off keeps the tap opening the library."
 
 [[android_setting]]
-key = "checkbox_ui_sounds"
-category = "category_ui_settings"
-tier = "more"
-kind = "bool"
-xml_default = "true"
-scope = "global"
-desktop_key = "ui_sounds"
-advice = "Play subtle interface sounds when moving focus, opening menus, or launching games. Automatically silenced while a stream is running."
-
-[[android_setting]]
 key = "pin_lock"
 category = "category_ui_settings"
 tier = "more"
@@ -5133,7 +5131,6 @@ rust_type = "bool"
 default_expr = "true"
 scope = "global"
 override_allowed = false
-android_key = "checkbox_ui_sounds"
 
 [[desktop_setting]]
 key = "language"

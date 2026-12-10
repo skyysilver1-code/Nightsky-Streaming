@@ -4,7 +4,7 @@
 use std::ops::RangeInclusive;
 
 /// Total Android settings rows documented in `settings.toml`.
-pub const ANDROID_SETTING_COUNT: usize = 219;
+pub const ANDROID_SETTING_COUNT: usize = 218;
 /// Total Desktop `Settings` fields declared in `settings.toml`.
 pub const DESKTOP_SETTING_COUNT: usize = 160;
 
@@ -121,6 +121,8 @@ pub const ANDROID_RETIRED_KEYS: &[RetiredKey] = &[
     RetiredKey { key: "submit_hint_default_on", replacement: "" },
     RetiredKey { key: "codec_low_latency_corruption_off", replacement: "" },
     RetiredKey { key: "nightsky_hevc_low_latency", replacement: "list_hevc_low_latency_mode" },
+    RetiredKey { key: "checkbox_ui_sounds", replacement: "" },
+    RetiredKey { key: "nightsky_look", replacement: "" },
 ];
 
 /// Retired Desktop JSON setting keys.
@@ -670,12 +672,6 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "checkbox_quick_resume",
         desktop_key: "quick_resume",
-        tier: "more",
-        scope: "global",
-    },
-    SharedSetting {
-        android_key: "checkbox_ui_sounds",
-        desktop_key: "ui_sounds",
         tier: "more",
         scope: "global",
     },

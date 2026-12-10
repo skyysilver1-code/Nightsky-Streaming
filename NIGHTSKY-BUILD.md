@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 309
+# Nightsky Streaming Build 311
 
-Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky309`, version code 1553. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky311`, version code 1555. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,12 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 311
+
+- App screens back to Nightjar 7.3.1: the Android side of upstream's liquid-glass and Obsidian Ruby redesign (commits 191c10d59, d4dd1d870, b4e97242e, 3b7c20ecb) is reversed, so the home screen, game library, game details, search, settings layouts, glass, colours and fonts are the 7.3.1 ones. Streaming, audio, controller and network changes from 7.8.0 stay.
+- Removed with the redesign: hero art, IGDB rating rings, detail cards, the library filter popover, LT/RT tab switching and interface sounds. The settings "Interface sounds" (checkbox_ui_sounds) and Nightsky's "Look" (nightsky_look) are retired; stored values are cleared.
+- The bottom screen is unchanged from Build 309.
 
 ## Changes in Build 309
 

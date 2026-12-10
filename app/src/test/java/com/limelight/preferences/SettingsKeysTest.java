@@ -150,7 +150,9 @@ public class SettingsKeysTest {
             "receive_decode_priority_default_on",
             "submit_hint_default_on",
             "codec_low_latency_corruption_off",
-            "nightsky_hevc_low_latency"));
+            "nightsky_hevc_low_latency",
+            "checkbox_ui_sounds",
+            "nightsky_look"));
 
     static SharedPreferences prefs() {
         return PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication());
@@ -426,7 +428,6 @@ public class SettingsKeysTest {
         reads.put("nightsky_vendor_low_latency", new Read(true, false, c -> c.nightskyVendorLowLatency));
         reads.put("nightsky_performance_hints", new Read(true, false, c -> c.nightskyPerformanceHints));
         reads.put("nightsky_gpu_max_clocks", new Read(false, true, c -> c.nightskyGpuMaxClocks));
-        reads.put("checkbox_ui_sounds", new Read(true, false, c -> c.uiSounds));
         reads.put("list_hevc_low_latency_mode", new Read("auto", "on", c -> c.hevcLowLatencyMode));
         reads.put("checkbox_phone_performance_hints", new Read(true, false, c -> c.phonePerformanceHints));
         reads.put("checkbox_fractional_vsync", new Read(true, false, c -> c.fractionalVsync));

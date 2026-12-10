@@ -93,7 +93,6 @@ public class SettingsCatalogGen {
     static final String FEC_CHOICE_PREF_STRING = "list_fec_choice";
     static final String RETIRED_LINK_PROBE_PREF_STRING = "checkbox_link_probe";
     static final String QUICK_RESUME_PREF_STRING = "checkbox_quick_resume";
-    public static final String UI_SOUNDS_PREF_STRING = "checkbox_ui_sounds";
     static final String ENABLE_PERF_OVERLAY_STRING = "checkbox_enable_perf_overlay";
     static final String BIND_ALL_USB_STRING = "checkbox_usb_bind_all";
     static final String MOUSE_EMULATION_STRING = "checkbox_mouse_emulation";
@@ -311,5 +310,7 @@ public class SettingsCatalogGen {
             "submit_hint_default_on",
             "codec_low_latency_corruption_off",
             "nightsky_hevc_low_latency",
+            "checkbox_ui_sounds",
+            "nightsky_look",
     };
 }

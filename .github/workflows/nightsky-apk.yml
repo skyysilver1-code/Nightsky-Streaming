@@ -15,7 +15,7 @@ on:
       build:
         description: Build number (no 2, 6 or 8, not 13)
         type: string
-        default: '309'
+        default: '311'
       run_tests:
         description: Also run the Rust tests and the Android unit tests (slower; the APK does not wait for them)
         type: boolean
