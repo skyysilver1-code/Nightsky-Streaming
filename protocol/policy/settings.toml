@@ -3739,8 +3739,8 @@ advice = "Choose System to follow the system theme, Light for the day palette ev
 
 [[android_setting]]
 key = "nightsky_look"
-category = "category_ui_settings"
-tier = "more"
+category = "category_app_main"
+tier = "main"
 kind = "list"
 xml_default = "classic"
 scope = "global"

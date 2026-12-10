@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+<resources>
     <string name="nightsky_look">Look</string>
     <string name="nightsky_look_summary">Classic gives the softer glass edges, colours and title weight of the earlier builds. Current uses the newer Ruby glass with brighter edges; screens are laid out the same either way, and the change shows at once.</string>
     <string name="nightsky_look_classic">Classic</string>
