@@ -56,7 +56,7 @@ public class SettingsKeysTest {
             "checkbox_fractional_vsync", "checkbox_unlock_fps",
             "checkbox_reduce_refresh_rate", "checkbox_full_range", "checkbox_usb_driver", "checkbox_usb_dualsense",
             "checkbox_usb_dualsense_haptics", "checkbox_usb_bind_all",
-            "checkbox_disable_warnings", "export_latency_csv", "checkbox_quick_resume", "checkbox_ui_sounds",
+            "checkbox_disable_warnings", "export_latency_csv", "checkbox_quick_resume",
             com.limelight.console.HomeSettings.PREF_KEY,
             "list_virtual_display_dpi", "checkbox_mute_audio", "checkbox_mute_on_focus_loss", "checkbox_dual_screen", "list_resolution_screen2",
             "automatic_bitrate", "checkbox_system_keys_fullscreen_only",
