@@ -30,8 +30,8 @@ public class Thor031Test {
  @Test public void holdOptionApplyCancelAndCtrlLiftBeforeLetterDoesNotLeaveCtrlHeld(){
   try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
    Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);
-   p.showCustomization();((CheckBox)labeled(p,"Hold modifier keys")).setChecked(true);labeled(p,"Cancel").performClick();assertFalse(ThorBindings.load(c.get()).holdModifiers);
-   p.showCustomization();((CheckBox)labeled(p,"Hold modifier keys")).setChecked(true);labeled(p,"Apply").performClick();assertTrue(ThorBindings.load(c.get()).holdModifiers);Thor019Test.layout(p,640,480);
+   p.showCustomization();((CheckBox)labeled(p,"Hold Ctrl, Alt and Win")).setChecked(true);labeled(p,"Cancel").performClick();assertFalse(ThorBindings.load(c.get()).holdModifiers);
+   p.showCustomization();((CheckBox)labeled(p,"Hold Ctrl, Alt and Win")).setChecked(true);labeled(p,"Apply").performClick();assertTrue(ThorBindings.load(c.get()).holdModifiers);Thor019Test.layout(p,640,480);
    View ctrl=key(p,"Ctrl"),w=key(p,"w");touch(ctrl,0,MotionEvent.ACTION_DOWN,10,10);touch(w,20,MotionEvent.ACTION_DOWN,10,10);touch(ctrl,30,MotionEvent.ACTION_UP,10,10);touch(w,50,MotionEvent.ACTION_UP,10,10);
    assertEquals(Arrays.asList(KeyEvent.KEYCODE_CTRL_LEFT+":true",KeyEvent.KEYCODE_W+":true",KeyEvent.KEYCODE_CTRL_LEFT+":false",KeyEvent.KEYCODE_W+":false"),sink.held);
    assertTrue("physical holds do not latch on release",sink.keys.isEmpty());

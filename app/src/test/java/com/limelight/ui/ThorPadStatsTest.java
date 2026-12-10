@@ -68,7 +68,7 @@ public class ThorPadStatsTest {
             assertNull("off by default", stats(p));
 
             p.showCustomization();
-            ((CheckBox) labeled(p, "Show stream stats on the trackpad")).setChecked(true);
+            ((CheckBox) labeled(p, "Show stats on the trackpad")).setChecked(true);
             labeled(p, "Apply").performClick();
             layout(p);
             settle();

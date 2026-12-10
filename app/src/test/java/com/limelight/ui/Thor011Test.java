@@ -44,9 +44,9 @@ public class Thor011Test {
     @Test public void newSettingsApplyTogetherAndCancelPreservesDefaults(){
         try(ActivityController<UiNavigationTest.Screen> c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
             DesktopControlsPanel p=panel(c.get(),new Sink011());
-            p.showCustomization();((CheckBox)labeled(p,"Show FPS and latency")).setChecked(true);described(p,"Theme: Deep Navy").performClick();((CheckBox)labeled(p,"Scroll momentum")).setChecked(true);((SeekBar)described(p,"Two-finger scroll speed")).setProgress(175);labeled(p,"Cancel").performClick();
+            p.showCustomization();((CheckBox)labeled(p,"Show FPS and delay")).setChecked(true);described(p,"Theme: Deep Navy").performClick();((CheckBox)labeled(p,"Scroll momentum")).setChecked(true);((SeekBar)described(p,"Two-finger scroll speed")).setProgress(175);labeled(p,"Cancel").performClick();
             assertFalse(ThorBindings.load(c.get()).performance);assertFalse(ThorTheme.dark(c.get()));assertEquals(100,ThorBindings.load(c.get()).twoFingerSpeed);
-            p.showCustomization();((CheckBox)labeled(p,"Show FPS and latency")).setChecked(true);described(p,"Theme: Deep Navy").performClick();((CheckBox)labeled(p,"Scroll momentum")).setChecked(true);((SeekBar)described(p,"Two-finger scroll speed")).setProgress(175);labeled(p,"Apply").performClick();
+            p.showCustomization();((CheckBox)labeled(p,"Show FPS and delay")).setChecked(true);described(p,"Theme: Deep Navy").performClick();((CheckBox)labeled(p,"Scroll momentum")).setChecked(true);((SeekBar)described(p,"Two-finger scroll speed")).setProgress(175);labeled(p,"Apply").performClick();
             ThorBindings saved=ThorBindings.load(c.get());assertTrue(saved.performance);assertTrue(saved.scrollMomentum);assertEquals(200,saved.twoFingerSpeed);assertTrue(ThorTheme.dark(c.get()));assertEquals(0xff02050b,ThorTheme.background(c.get()));assertEquals(0xff0b1422,ThorTheme.surface(c.get()));
         }
     }

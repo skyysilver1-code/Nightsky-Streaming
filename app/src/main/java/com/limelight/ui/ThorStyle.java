@@ -41,6 +41,21 @@ final class ThorStyle {
     }
 
     static void primaryAction(Button button) {
+        Context context = button.getContext();
+        if (ThorTheme.classic(context)) {
+            button.setSelected(false);
+            button.setBackgroundTintList(null);
+            button.setStateListAnimator(null);
+            button.setTextColor(0xffffffff);
+            StateListDrawable ruby = new StateListDrawable();
+            ruby.addState(new int[]{android.R.attr.state_pressed}, ThorButtonShape.drawable(context, ThorTheme.RUBY_LO, ThorTheme.RUBY_HI));
+            ruby.addState(new int[]{}, ThorButtonShape.drawable(context, ThorTheme.RUBY, ThorTheme.RUBY_HI));
+            button.setBackground(ruby);
+            button.setSoundEffectsEnabled(false);
+            button.setHapticFeedbackEnabled(false);
+            button.setTypeface(button.getTypeface(), Typeface.BOLD);
+            return;
+        }
         button.setSelected(false);
         styleButton(button, !ThorTheme.flatGlass(button.getContext()));
         button.setTypeface(button.getTypeface(), Typeface.BOLD);

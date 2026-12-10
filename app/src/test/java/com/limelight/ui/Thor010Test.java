@@ -45,7 +45,7 @@ public class Thor010Test {
             for(int i=0;i<15;i++)bindings.hotkeys[i]=bindings.hotkeys[i].withVisual(new ThorHotkeyVisual(ThorHotkeyVisual.Mode.values()[1+i%3],id,new RectF(.1f,.1f,.3f,.3f),2,i%2==0));
             bindings.hotkeys[0]=new ThorInputAction(ThorInputAction.Kind.SCREEN_TAP,"Tap",null,0,false,bindings.hotkeys[0].visual,new ThorScreenPoint(.3f,.4f,2));
             bindings.create("Copy",true);bindings.select("Default");bindings.imagesVisible(false);bindings.save(c.get());
-            DesktopControlsPanel panel=new DesktopControlsPanel(theme(c.get()),new Sink(),()->{},()->{},true);c.get().setContentView(panel);panel.showCustomization();labeled(panel,"Hotkey profiles & buttons").performClick();
+            DesktopControlsPanel panel=new DesktopControlsPanel(theme(c.get()),new Sink(),()->{},()->{},true);c.get().setContentView(panel);panel.showCustomization();labeled(panel,"Hotkey profiles").performClick();
             for(String label:new String[]{"Fill all","Stretch all","Fit all"}){labeled(panel,label).performClick();ThorBindings saved=ThorBindings.load(c.get());ThorHotkeyVisual.Fit fit=label.startsWith("Fill")?ThorHotkeyVisual.Fit.FILL:label.startsWith("Stretch")?ThorHotkeyVisual.Fit.STRETCH:ThorHotkeyVisual.Fit.FIT;
                 for(int i=0;i<15;i++){assertEquals(fit,saved.hotkeys[i].visual.fit);assertEquals(id,saved.hotkeys[i].visual.image);assertEquals(i%2==0,saved.hotkeys[i].visual.showLabel);}
                 assertFalse(saved.imagesVisible());assertEquals(ThorInputAction.Kind.SCREEN_TAP,saved.hotkeys[0].kind);assertEquals(.3f,saved.hotkeys[0].point.x,0);saved.select("Copy");for(ThorInputAction action:saved.hotkeys)assertEquals(ThorHotkeyVisual.Fit.FIT,action.visual.fit);

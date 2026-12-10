@@ -854,20 +854,20 @@ final class ThorControlsLayout extends LinearLayout {
         themeTiles(settingsCard(appearance, "Theme"), speed);
         LinearLayout picture = settingsCard(appearance, "Sharpening");
         LinearLayout display = settingsCard(appearance, "Status bar");
-        checkLabel(display, "Show FPS and latency", options[5], v -> options[5] = v);
-        settingsHelp(display, "Show stream FPS and estimated latency at the top of the bottom screen.");
-        checkLabel(display, "Show stream stats on the trackpad", options[13], v -> options[13] = v);
-        settingsHelp(display, "The stats from the main screen's overlay, inside the trackpad, including in fullscreen. They hide while the keyboard covers the trackpad.");
+        checkLabel(display, "Show FPS and delay", options[5], v -> options[5] = v);
+        settingsHelp(display, "Shows the frame rate and delay at the top of this screen.");
+        checkLabel(display, "Show stats on the trackpad", options[13], v -> options[13] = v);
+        settingsHelp(display, "Shows live stats over the trackpad. They hide while the keyboard is open.");
         String[] padModes = {"Statistics", "Compact", "Micro"};
-        Button padMode = button("Trackpad stats style: " + padModes[speed[7]], "Trackpad stats style", null);
-        padMode.setOnClickListener(v -> { speed[7] = (speed[7] + 1) % 3; padMode.setText("Trackpad stats style: " + padModes[speed[7]]); });
+        Button padMode = button("Stats detail: " + padModes[speed[7]], "Stats detail", null);
+        padMode.setOnClickListener(v -> { speed[7] = (speed[7] + 1) % 3; padMode.setText("Stats detail: " + padModes[speed[7]]); });
         display.addView(padMode, new LayoutParams(-1, dp(48)));
-        settingsHelp(display, "Statistics is the full list, with the PC GPU's load, temperature, power and memory and the frame time with a graph of the last 40 seconds (needs a PC that reports GPU stats). Compact is one line of FPS, round trip and loss, and Micro the same numbers in smaller text. Tap to change; Save applies it.");
-                checkLabel(display, "Show frame time on the trackpad", options[15], v -> options[15] = v);
-        settingsHelp(display, "In Statistics, the frame time line and its 40-second graph under the PC GPU. Turn off to hide them.");
+        settingsHelp(display, "Statistics adds the PC's GPU load, temperature and power (if it reports them). Compact is one line. Micro is the same line, smaller.");
+                checkLabel(display, "Show the frame-time graph", options[15], v -> options[15] = v);
+        settingsHelp(display, "Adds the last 40 seconds of frame times to Statistics.");
         checkLabel(display, "Show battery percentage", options[7], v -> options[7] = v);
-        check(display, R.string.thor_battery_colors, options[12], v -> options[12] = v);
-        settingsHelp(display, "Green while charging, orange at 11–20%, and red at 10% or below.");
+        checkLabel(display, "Color the battery icon", options[12], v -> options[12] = v);
+        settingsHelp(display, "Green when charging, orange at 20% or less, red at 10% or less.");
         checkLabel(display, "24-hour clock", options[1], v -> options[1] = v);
 
         sharpeningOptions(picture, sharpening);
@@ -875,18 +875,18 @@ final class ThorControlsLayout extends LinearLayout {
             slider(picture, "Noise reduction", sink.pictureFilter("noise"), 0, 100, v -> sink.setPictureFilter("noise", v));
             slider(picture, "Debanding", sink.pictureFilter("deband"), 0, 100, v -> sink.setPictureFilter("deband", v));
             checkLabel(picture, "Compare with original", false, sink::pictureComparison);
-            settingsHelp(picture, "Filter changes save immediately. Comparison temporarily bypasses filters and sharpening.");
+            settingsHelp(picture, "Sliders save as you move them. Compare shows the stream without filters.");
         } else {
-            settingsHelp(picture, "Noise reduction and debanding are available with 8-bit SDR PyroWave and SGSR off.");
+            settingsHelp(picture, "Noise reduction and debanding need 8-bit SDR PyroWave with SGSR off.");
         }
 
         LinearLayout remoteKeyboard = settingsCard(settingsSections.get("Keyboard"), "Remote Input");
         checkLabel(remoteKeyboard, "Show the keyboard on the top screen", options[14], v -> options[14] = v);
-        settingsHelp(remoteKeyboard, "In Remote Input, the keyboard button opens the keyboard on the black top screen and this screen keeps the trackpad. Tap it again to close it.");
+        settingsHelp(remoteKeyboard, "In Remote Input, the keyboard opens on the top screen and this screen stays a trackpad.");
         LinearLayout keyboardSettings = settingsCard(settingsSections.get("Keyboard"), "Modifier keys");
-        checkLabel(keyboardSettings, "Hold modifier keys", options[8], v -> options[8] = v);
-        settingsHelp(keyboardSettings, "Hold Ctrl, Alt, or Win while pressing another key. Turn this off to tap them before the next key. Shift always works like a real Shift key while held; a tap arms it for the next key or click.");
-        check(keyboardSettings, R.string.desktop_controls_lock_modifiers, draft.lockModifiers, v -> draft.lockModifiers = v);
+        checkLabel(keyboardSettings, "Hold Ctrl, Alt and Win", options[8], v -> options[8] = v);
+        settingsHelp(keyboardSettings, "Hold the key while you press another. Turn off to tap it first instead.");
+        checkLabel(keyboardSettings, "Keep modifiers on for several keys", draft.lockModifiers, v -> draft.lockModifiers = v);
         settingsHelp(keyboardSettings, "Double-tap Shift to turn Caps Lock on. Tap Shift once to turn it off.");
 
         LinearLayout trackpadSettings = settingsSections.get("Trackpad");
@@ -896,9 +896,9 @@ final class ThorControlsLayout extends LinearLayout {
         check(pointer, R.string.desktop_controls_tap_to_click, draft.tapToClick, v -> draft.tapToClick = v);
         check(pointer, R.string.thor_double_tap_right_click, draft.doubleTapRightClick,
                 v -> draft.doubleTapRightClick = v);
-        settingsHelp(pointer, getContext().getString(R.string.thor_double_tap_right_click_summary));
+        settingsHelp(pointer, "Tap twice with one finger. Single taps then wait a moment for a second tap.");
         checkLabel(pointer, "Hold to drag", draft.holdToDrag, v -> draft.holdToDrag = v);
-        settingsHelp(pointer, "Touch and hold briefly, then move your finger to drag.");
+        settingsHelp(pointer, "Touch and hold, then move your finger to drag.");
 
         LinearLayout scrolling = settingsCard(trackpadSettings, "Scrolling");
         slider(scrolling, "Two-finger scroll speed", speed[3], 25, 300, v -> speed[3] = v);
@@ -910,21 +910,21 @@ final class ThorControlsLayout extends LinearLayout {
 
         LinearLayout inputShortcuts = settingsCard(trackpadSettings, "Other input");
         settingsLink(inputShortcuts, "Edge gestures", () -> showGestures(back));
-        settingsHelp(inputShortcuts, "Assign an action to each inward swipe.");
+        settingsHelp(inputShortcuts, "Choose what swiping in from each edge does.");
         settingsLink(inputShortcuts, getContext().getString(R.string.controller_mouse_settings),
                 () -> showControllerMouseSettings(back));
 
         LinearLayout hotkeys = settingsCard(settingsSections.get("Hotkeys"), "Profiles and labels");
-        settingsLink(hotkeys, "Hotkey profiles & buttons", () -> showProfiles(back));
-        settingsHelp(hotkeys, "Create profiles and assign PC inputs, labels, and images to hotkeys.");
-        checkLabel(hotkeys, "Show hotkey image labels", options[9], v -> options[9] = v);
-        settingsHelp(hotkeys, "This applies to buttons with images. Text-only hotkeys always show their labels.");
+        settingsLink(hotkeys, "Hotkey profiles", () -> showProfiles(back));
+        settingsHelp(hotkeys, "Make sets of hotkeys with your own labels and images.");
+        checkLabel(hotkeys, "Show labels on image hotkeys", options[9], v -> options[9] = v);
+        settingsHelp(hotkeys, "Hotkeys with only text always show their label.");
 
         LinearLayout buttons = settingsSections.get("Buttons");
         LinearLayout layout = settingsCard(buttons, "Button layout");
-        settingsLink(layout, "Bottom-row button bindings", () -> showBottomBindings(back));
-        checkLabel(layout, "Extra buttons above trackpad", options[10], v -> options[10] = v);
-        settingsHelp(layout, "Moves your added buttons above the trackpad. Use the toolbar button to show or hide them.");
+        settingsLink(layout, "Bottom-row buttons", () -> showBottomBindings(back));
+        checkLabel(layout, "Put extra buttons above the trackpad", options[10], v -> options[10] = v);
+        settingsHelp(layout, "Use the toolbar button to show or hide them.");
         check(layout, R.string.desktop_controls_mouse_buttons, draft.mouseButtons, v -> draft.mouseButtons = v);
         check(layout, R.string.desktop_controls_middle_visible, draft.middleButton, v -> draft.middleButton = v);
         LinearLayout behavior = settingsCard(buttons, "While streaming");
@@ -937,7 +937,7 @@ final class ThorControlsLayout extends LinearLayout {
             options[2] = v;
             haptics.pulse(v, speed[1]);
         }, false);
-        settingsHelp(vibration, "Feel a short vibration when you press a control or trigger an edge gesture.");
+        settingsHelp(vibration, "A short buzz when you press a control or swipe from an edge.");
         slider(vibration, "Vibration strength", speed[1], 0, 100, v -> speed[1] = v,
                 () -> haptics.pulse(options[2], speed[1]));
         vibration.addView(previewButton("Test vibration", () -> haptics.pulse(true, speed[1])), new LayoutParams(-1, dp(44)));
@@ -1087,14 +1087,14 @@ final class ThorControlsLayout extends LinearLayout {
     private LinearLayout card(LinearLayout parent){LinearLayout c=new LinearLayout(getContext());c.setOrientation(VERTICAL);c.setPadding(dp(12),dp(6),dp(12),dp(8));c.setBackground(ThorButtonShape.drawable(getContext(),ThorTheme.surface(getContext()),ThorTheme.line(getContext()),false));LayoutParams size=new LayoutParams(-1,-2);size.topMargin=dp(6);size.bottomMargin=dp(12);parent.addView(c,size);return c;}
     private View divider(String description){View line=new View(getContext());line.setBackgroundColor(ThorTheme.line(getContext()));line.setContentDescription(description);return line;}
     private void textureOptions(LinearLayout fields,int[] draft){
-        settingsHelp(fields, "Choose a finish for the trackpad and scroll strip. Nightsky Glass and Studio Glass use their own finish.");
+        settingsHelp(fields, "Choose the trackpad and scroll strip finish. Glass themes use their own.");
         for(int start=0;start<4;start+=2){LinearLayout choices=row();for(int i=start;i<start+2;i++){final int style=i;Button b=button(ThorTexturedSurface.NAMES[i],"Texture: "+ThorTexturedSurface.NAMES[i],()->{draft[5]=style;draft[6]=1;markTextures(style);});b.setTag("texture"+i);choices.addView(b,weighted(1,dp(44)));}fields.addView(choices,new LayoutParams(-1,dp(48)));}markTextures(draft[5]);
     }
     private void markTextures(int style){for(int i=0;i<4;i++){View v=findViewWithTag("texture"+i);if(v instanceof Button){v.setSelected(style==i);ThorStyle.button((Button)v,style==i);}}}
     private void themeTiles(LinearLayout parent, int[] draft) {
         String[] labels = {"Black OLED", "Deep Navy", "All Black OLED", "Stealth Black",
-                "Retro Ceramic", "Nightsky Glass", "Stealth Black Darker", "Studio Glass"};
-        int[] modes = {0, 1, 2, 4, 5, ThorTheme.GLASS, ThorTheme.STEALTH_DARKER, ThorTheme.STUDIO_GLASS};
+                "Retro Ceramic", "Nightsky Glass", "Stealth Black Darker", "Studio Glass", "Classic"};
+        int[] modes = {0, 1, 2, 4, 5, ThorTheme.GLASS, ThorTheme.STEALTH_DARKER, ThorTheme.STUDIO_GLASS, ThorTheme.CLASSIC};
         int selected = 0;
         for (int i = 0; i < modes.length; i++) {
             if (modes[i] == draft[4]) selected = i;
@@ -1132,7 +1132,7 @@ final class ThorControlsLayout extends LinearLayout {
     private void markThemeTiles(int mode) {
         Context context = getContext();
         int fill = ThorTheme.surface(context);
-        for (int i = 0; i <= ThorTheme.STUDIO_GLASS; i++) {
+        for (int i = 0; i <= ThorTheme.CLASSIC; i++) {
             if (findViewWithTag("theme" + i) instanceof Button button) {
                 boolean selected = mode == i;
                 int line = selected ? BLUE : ThorTheme.line(context);
@@ -1165,7 +1165,7 @@ final class ThorControlsLayout extends LinearLayout {
 
     private void showBottomBindings(Runnable back){
         LinearLayout fields=page("Bottom-row buttons",back);
-        settingsHelp(fields, "Edit the three buttons beside the keyboard toggle or add up to 10 more. Use the arrows to reorder them.");
+        settingsHelp(fields, "Edit the three buttons by the keyboard key, or add up to 10 more. Arrows change their order.");
         settingsHelp(fields, "Changes save as you make them. Extra buttons are shared across hotkey profiles.");
         fields.addView(caption("Extra buttons per row",13,DIM));
         LinearLayout densityChoices = row();
@@ -1397,7 +1397,7 @@ final class ThorControlsLayout extends LinearLayout {
     }
     private void showGestures(Runnable back){
         LinearLayout fields=page("Edge gestures",back);
-        settingsHelp(fields, "Swipe inward from the left or right edge to run its assigned action. Choose Disabled to turn off either edge.");
+        settingsHelp(fields, "Swipe in from the left or right edge to run its action. Choose Disabled to turn an edge off.");
         for(boolean left:new boolean[]{true,false}){
             String name=left?"Left edge →":"← Right edge";ThorInputAction action=left?bindings.left:bindings.right;
             fields.addView(button(name+" · "+action.description(),left?"Edit left edge":"Edit right edge",()->{

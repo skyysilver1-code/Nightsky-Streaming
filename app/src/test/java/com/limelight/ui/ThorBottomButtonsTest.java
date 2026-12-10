@@ -58,7 +58,7 @@ public class ThorBottomButtonsTest {
             };
             DesktopControlsPanel p = panel(c.get(), sink);
             p.showCustomization();
-            click(p, "Bottom-row button bindings");
+            click(p, "Bottom-row buttons");
             described(p, "Edit bottom left button").performClick();
             click(p, c.get().getString(R.string.thor_stream_menu_action));
             click(p, c.get().getString(R.string.sharp_cas_menu));
@@ -106,7 +106,7 @@ public class ThorBottomButtonsTest {
     }
     @Test public void editorSavesWinDChordAndCancelRetainsTheOriginalBinding(){
         try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
-            Inputs sink=new Inputs();DesktopControlsPanel p=panel(c.get(),sink);p.showCustomization();click(p,"Bottom-row button bindings");
+            Inputs sink=new Inputs();DesktopControlsPanel p=panel(c.get(),sink);p.showCustomization();click(p,"Bottom-row buttons");
             described(p,"Edit bottom left button").performClick();click(p,"Keyboard");click(p,"Key: W");click(p,"D");click(p,"Win");((CheckBox)labeled(p,"Hold while pressed")).setChecked(false);click(p,"Save binding");
             ThorInputAction saved=ThorBindings.load(c.get()).bottomButtons[0];assertArrayEquals(new int[]{KeyEvent.KEYCODE_META_LEFT,KeyEvent.KEYCODE_D},saved.keys);assertFalse(saved.hold);
             described(p,"Edit bottom left button").performClick();click(p,"Disabled");click(p,"Cancel");assertEquals(ThorInputAction.Kind.KEY,ThorBindings.load(c.get()).bottomButtons[0].kind);
@@ -133,7 +133,7 @@ public class ThorBottomButtonsTest {
             View space=labeled(find(p,android.widget.ScrollView.class),"Space");Rect rect=new Rect();assertTrue("Space must remain visible",space.getGlobalVisibleRect(rect));assertTrue("Space visible height="+rect.height()+" measured height="+space.getHeight()+" root height="+p.getHeight(),rect.height()>=30);
             tap(labeled(extra,"Skill 10"));assertEquals(KeyEvent.KEYCODE_F10+":true",sink.held.get(0));
 
-            p.showCustomization();click(p,"Bottom-row button bindings");assertFalse(described(p,"Add bottom button").isEnabled());described(p,"Remove extra bottom button 10").performClick();assertEquals(9,ThorBindings.load(c.get()).extraBottomButtons.size());
+            p.showCustomization();click(p,"Bottom-row buttons");assertFalse(described(p,"Add bottom button").isEnabled());described(p,"Remove extra bottom button 10").performClick();assertEquals(9,ThorBindings.load(c.get()).extraBottomButtons.size());
             described(p,"Add bottom button").performClick();click(p,"Cancel");assertEquals(9,ThorBindings.load(c.get()).extraBottomButtons.size());
         }
     }
@@ -172,7 +172,7 @@ public class ThorBottomButtonsTest {
             DesktopControlsPanel panel = panel(c.get(), new Inputs());
             for (int count : new int[] {6, 7}) {
                 panel.showCustomization();
-                click(panel, "Bottom-row button bindings");
+                click(panel, "Bottom-row buttons");
                 described(panel, count + " extra buttons per row").performClick();
                 assertEquals(count, ThorBindings.load(c.get()).extraPerRow);
                 click(panel, "Done");

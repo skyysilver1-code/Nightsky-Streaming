@@ -17,7 +17,7 @@ import static com.limelight.ui.ThorControlsPanelTest.*;
 public class Thor037Test {
  void labels(View v){if(v instanceof Button)assertEquals(((Button)v).getText().toString(),ThorTheme.CLOCK_COLOR,((Button)v).getCurrentTextColor());if(v instanceof ViewGroup)for(int i=0;i<((ViewGroup)v).getChildCount();i++)labels(((ViewGroup)v).getChildAt(i));}
  @Test public void labelsMatchClockInAllThemesAndNavyToolbarIsBlack(){for(int mode=0;mode<3;mode++)try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
-  ThorTheme.saveMode(c.get(),mode);DesktopControlsPanel p=Thor019Test.panel(c.get(),new Thor034Test.Inputs());Thor019Test.layout(p,640,480);labels(p);described(p,"Show or hide hotkeys").performClick();labels(p);if(mode==1)assertEquals(Color.BLACK,((ColorDrawable)described(p,"Bottom toolbar").getBackground()).getColor());p.showCustomization();assertNotNull(labeled(p,"Settings"));if(mode==1)assertEquals(Color.BLACK,((ColorDrawable)described(p,"Settings toolbar").getBackground()).getColor());assertNull(labeled(p,"Bottom-screen settings"));labels(p);labeled(p,"Hotkey profiles & buttons").performClick();labels(p);labeled(p,"Edit 15 hotkeys").performClick();described(p,"Edit hotkey 1").performClick();labels(p);
+  ThorTheme.saveMode(c.get(),mode);DesktopControlsPanel p=Thor019Test.panel(c.get(),new Thor034Test.Inputs());Thor019Test.layout(p,640,480);labels(p);described(p,"Show or hide hotkeys").performClick();labels(p);if(mode==1)assertEquals(Color.BLACK,((ColorDrawable)described(p,"Bottom toolbar").getBackground()).getColor());p.showCustomization();assertNotNull(labeled(p,"Settings"));if(mode==1)assertEquals(Color.BLACK,((ColorDrawable)described(p,"Settings toolbar").getBackground()).getColor());assertNull(labeled(p,"Bottom-screen settings"));labels(p);labeled(p,"Hotkey profiles").performClick();labels(p);labeled(p,"Edit 15 hotkeys").performClick();described(p,"Edit hotkey 1").performClick();labels(p);
  }}
  @Test public void batteryPercentageUsesClockGrayEvenWhileChargingOrLow()throws Exception{try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
   for(int mode=0;mode<3;mode++){ThorTheme.saveMode(c.get(),mode);ThorStatusView status=new ThorStatusView(c.get(),false,true);View battery=status.getChildAt(0);Field pct=battery.getClass().getDeclaredField("pct"),charging=battery.getClass().getDeclaredField("charging"),paint=battery.getClass().getDeclaredField("paint");pct.setAccessible(true);charging.setAccessible(true);paint.setAccessible(true);Thor019Test.layout(battery,24,12);for(int level:new int[]{10,83})for(boolean charge:new boolean[]{false,true}){pct.setInt(battery,level);charging.setBoolean(battery,charge);Bitmap image=Bitmap.createBitmap(24,12,Bitmap.Config.ARGB_8888);battery.draw(new Canvas(image));assertEquals(ThorTheme.CLOCK_COLOR,((Paint)paint.get(battery)).getColor());image.recycle();}}
@@ -50,7 +50,7 @@ public class Thor037Test {
    renderGlass(panel,"077-glass-trackpad.png");
    panel.showCustomization();
    described(panel,"Settings category: Hotkeys").performClick();
-   labeled(panel,"Hotkey profiles & buttons").performClick();
+   labeled(panel,"Hotkey profiles").performClick();
    View profileHeader=described(panel,"Settings toolbar");
    assertTrue(profileHeader.getParent() instanceof ThorEditorHeader);
    assertTrue(profileHeader.getBackground() instanceof android.graphics.drawable.GradientDrawable);

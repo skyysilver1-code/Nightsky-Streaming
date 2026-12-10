@@ -97,7 +97,7 @@ public class ThorHapticsTest {
         try(ActivityController<UiNavigationTest.Screen> c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
             DesktopControlsPanel p=panel(c.get(),new Sink(),false);p.showCustomization();((CheckBox)labeled(p,"Vibrate on input")).setChecked(true);((SeekBar)described(p,"Vibration strength")).setProgress(80);labeled(p,"Test vibration").performClick();assertEquals(204,amplitude(Recorder.effects.size()-1));
             labeled(p,"Cancel").performClick();assertFalse(ThorBindings.load(c.get()).haptics);assertEquals(50,ThorBindings.load(c.get()).hapticIntensity);
-            p.showCustomization();((CheckBox)labeled(p,"Vibrate on input")).setChecked(true);((SeekBar)described(p,"Vibration strength")).setProgress(75);labeled(p,"Hotkey profiles & buttons").performClick();labeled(p,"Done").performClick();
+            p.showCustomization();((CheckBox)labeled(p,"Vibrate on input")).setChecked(true);((SeekBar)described(p,"Vibration strength")).setProgress(75);labeled(p,"Hotkey profiles").performClick();labeled(p,"Done").performClick();
             assertTrue(((CheckBox)labeled(p,"Vibrate on input")).isChecked());assertEquals(75,((SeekBar)described(p,"Vibration strength")).getProgress());labeled(p,"Apply").performClick();assertTrue(ThorBindings.load(c.get()).haptics);assertEquals(75,ThorBindings.load(c.get()).hapticIntensity);
         }
     }

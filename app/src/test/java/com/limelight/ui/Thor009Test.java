@@ -51,7 +51,7 @@ public class Thor009Test {
             CasSink sink=new CasSink();DesktopControlsPanel panel=new DesktopControlsPanel(theme(c.get()),sink,()->{},()->{},true);c.get().setContentView(panel);
             panel.showCustomization();labeled(panel,"Apply").performClick();assertEquals(-1,sink.saved);
             panel.showCustomization();((SeekBar)described(panel,"Sharpening strength")).setProgress(70);
-            labeled(panel,"Hotkey profiles & buttons").performClick();labeled(panel,"Done").performClick();
+            labeled(panel,"Hotkey profiles").performClick();labeled(panel,"Done").performClick();
             assertEquals(70,((SeekBar)described(panel,"Sharpening strength")).getProgress());
             String output=System.getenv("NIGHTJAR_THOR_PREVIEW");if(output!=null){Bitmap b=draw(panel,640,480);try(FileOutputStream out=new FileOutputStream(new File(output,"640-cas-intensity.png"))){assertTrue(b.compress(Bitmap.CompressFormat.PNG,100,out));}}
             labeled(panel,"Apply").performClick();assertEquals(70,sink.saved);assertEquals(70,sink.intensity);

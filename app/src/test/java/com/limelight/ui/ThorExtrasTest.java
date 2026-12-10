@@ -85,7 +85,7 @@ public class ThorExtrasTest {
     }
     @Test public void inlineEditorSavesLabelAndChordWithoutOpeningADialog(){
         try(ActivityController<UiNavigationTest.Screen> c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
-            DesktopControlsPanel p=panel(c.get(),new Sink());android.app.Dialog before=org.robolectric.shadows.ShadowDialog.getLatestDialog();p.showCustomization();labeled(p,"Hotkey profiles & buttons").performClick();labeled(p,"Edit 15 hotkeys").performClick();described(p,"Edit hotkey 1").performClick();
+            DesktopControlsPanel p=panel(c.get(),new Sink());android.app.Dialog before=org.robolectric.shadows.ShadowDialog.getLatestDialog();p.showCustomization();labeled(p,"Hotkey profiles").performClick();labeled(p,"Edit 15 hotkeys").performClick();described(p,"Edit hotkey 1").performClick();
             labeled(p,"Label").performClick();labeled(p,"Edit label").performClick();labeled(p,"Clear label").performClick();for(String ch:new String[]{"h","e","a","l"})labeled(p,ch).performClick();labeled(p,"Binding").performClick();labeled(p,"Key: Esc").performClick();labeled(p,"F5").performClick();labeled(p,"Ctrl").performClick();labeled(p,"Save binding").performClick();
             ThorInputAction action=ThorBindings.load(c.get()).hotkeys[0];assertEquals("heal",action.label);assertArrayEquals(new int[]{KeyEvent.KEYCODE_CTRL_LEFT,KeyEvent.KEYCODE_F5},action.keys);assertSame(before,org.robolectric.shadows.ShadowDialog.getLatestDialog());
         }

@@ -26,7 +26,7 @@ public class ThorUiFeedbackTest {
         try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
             enable(c.get(),true);Sink sink=new Sink();int[] closed={0};DesktopControlsPanel p=new DesktopControlsPanel(new ContextThemeWrapper(c.get(),R.style.Theme_Nightjar_ThorControls),sink,()->{},()->closed[0]++,true);c.get().setContentView(p);p.setMode(DesktopControlsPanel.Mode.COMBINED);
             described(p,"Show or hide hotkeys").performClick();count(1);described(p,c.get().getString(R.string.thor_toggle_keyboard)).performClick();count(2);labeled(p,"Fn").performClick();count(3);
-            described(p,c.get().getString(R.string.desktop_controls_customize)).performClick();count(4);labeled(p,"Bottom-row button bindings").performClick();count(5);labeled(p,"Done").performClick();count(6);labeled(p,"Cancel").performClick();count(7);
+            described(p,c.get().getString(R.string.desktop_controls_customize)).performClick();count(4);labeled(p,"Bottom-row buttons").performClick();count(5);labeled(p,"Done").performClick();count(6);labeled(p,"Cancel").performClick();count(7);
             assertTrue(sink.held.isEmpty());assertTrue(sink.keys.isEmpty());assertTrue(sink.buttons.isEmpty());labeled(p,"w").performClick();count(8);assertFalse(sink.keys.isEmpty());
             described(p,c.get().getString(R.string.desktop_controls_hide)).performClick();count(9);assertEquals(1,closed[0]);
         }
