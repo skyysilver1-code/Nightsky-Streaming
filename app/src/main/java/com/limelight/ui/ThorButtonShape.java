@@ -21,7 +21,7 @@ final class ThorButtonShape {
 
     private ThorButtonShape() { }
 
-    private static final class GlassRim extends GradientDrawable {
+    static final class GlassRim extends GradientDrawable {
         private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF outline = new RectF();
         private final RectF inner = new RectF();
@@ -206,14 +206,37 @@ final class ThorButtonShape {
     static float radius(Context context) { return Math.round((ThorTheme.studioGlass(context) ? 5 : 9) * context.getResources().getDisplayMetrics().density); }
     static int border(Context context) { return Math.round(context.getResources().getDisplayMetrics().density); }
     static GradientDrawable glassTrackpad(Context context) {
+        if (ThorTheme.classic(context)) return classicPad(context, 14);
         if (ThorTheme.studioGlass(context)) return studioGlassPad(context);
         return new GlassRim(context, 14 * context.getResources().getDisplayMetrics().density,
                 GLASS_PAD_FILL, GLASS_RESTING_RIM, false);
     }
 
     static GradientDrawable glassScrollPad(Context context) {
+        if (ThorTheme.classic(context)) return classicPad(context, 9);
         if (ThorTheme.studioGlass(context)) return studioGlassPad(context);
         return new GlassRim(context, radius(context), GLASS_PAD_FILL, GLASS_RESTING_RIM, false);
+    }
+
+    /** Obsidian pad with a thin light edge, as the 7.3.1 trackpad and scroll strip looked. */
+    static GradientDrawable classicPad(Context context, float radiusDp) {
+        float density = context.getResources().getDisplayMetrics().density;
+        GradientDrawable shape = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[] {0xff14171e, 0xff0c0e13});
+        shape.setCornerRadius(radiusDp * density);
+        shape.setStroke(border(context), 0x33ffffff);
+        return shape;
+    }
+
+    /** Obsidian key face: lit from above, thin light edge, ruby edge when pressed or selected. */
+    static GradientDrawable classicButton(Context context, int fill, int line) {
+        boolean pressed = fill == ThorTheme.pressed(context);
+        boolean selected = line == ThorTheme.accent(context);
+        GradientDrawable shape = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                pressed ? new int[] {0xff2a2f3d, 0xff1c202b} : new int[] {0xff1a1d26, 0xff0f1218});
+        shape.setCornerRadius(radius(context));
+        shape.setStroke(border(context), pressed || selected ? ThorTheme.accent(context) : 0x40ffffff);
+        return shape;
     }
 
     private static GradientDrawable studioGlassPad(Context context) {
@@ -235,6 +258,8 @@ final class ThorButtonShape {
 
     static GradientDrawable drawable(Context context, int fill, int line, boolean button) {
         if(ThorTheme.raised(context))return new ThorKeycapDrawable(context,0,fill==ThorTheme.pressed(context),line==ThorTheme.accent(context));
+        if (ThorTheme.classic(context) && button
+                && fill != ThorTheme.RUBY && fill != ThorTheme.RUBY_LO) return classicButton(context, fill, line);
         if (ThorTheme.studioGlass(context) && button) {
             boolean active = fill == ThorTheme.pressed(context) || line == ThorTheme.accent(context);
             return new StudioGlassRim(context, active ? ThorTheme.pressed(context) : fill,

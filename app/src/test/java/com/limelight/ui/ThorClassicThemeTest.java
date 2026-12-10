@@ -57,4 +57,20 @@ public class ThorClassicThemeTest {
             assertFalse("mode " + mode, ThorTheme.classic(context));
         }
     }
+
+    @Test
+    public void classicPadsAndKeysAreNotTheGlassOnes() {
+        Context context = context();
+        ThorTheme.saveMode(context, ThorTheme.CLASSIC);
+        android.graphics.drawable.GradientDrawable pad = ThorButtonShape.glassTrackpad(context);
+        assertFalse(pad instanceof ThorButtonShape.GlassRim);
+        assertEquals(0xff14171e, pad.getColors()[0]);
+        assertFalse(ThorButtonShape.glassScrollPad(context) instanceof ThorButtonShape.GlassRim);
+        android.graphics.drawable.GradientDrawable key = ThorButtonShape.drawable(context,
+                ThorTheme.surface(context), ThorTheme.line(context));
+        assertEquals(0xff1a1d26, key.getColors()[0]);
+        android.graphics.drawable.GradientDrawable primary = ThorButtonShape.drawable(context,
+                ThorTheme.RUBY, ThorTheme.RUBY_HI);
+        assertEquals(ThorTheme.RUBY, primary.getColor().getDefaultColor());
+    }
 }
