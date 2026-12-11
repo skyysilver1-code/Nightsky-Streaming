@@ -719,10 +719,10 @@ final class ThorControlsLayout extends LinearLayout {
         pad.addView(right, new LayoutParams(0, -1, 1));
         Object[][] tall = {{"-", KeyEvent.KEYCODE_NUMPAD_SUBTRACT, 1}, {"+", KeyEvent.KEYCODE_NUMPAD_ADD, 2}, {"↵", KeyEvent.KEYCODE_NUMPAD_ENTER, 2}};
         for (Object[] entry : tall) {
-            LinearLayout holder = row();
-            key(holder, (String) entry[0], (Integer) entry[1], 1);
-            View keyView = holder.getChildAt(0);
-            holder.removeView(keyView);
+            LinearLayout temp = row();
+            key(temp, (String) entry[0], (Integer) entry[1], 1);
+            View keyView = temp.getChildAt(0);
+            temp.removeView(keyView);
             LayoutParams size = new LayoutParams(-1, 0, (Integer) entry[2]);
             size.setMargins(dp(1), dp(1), dp(1), dp(1));
             right.addView(keyView, size);
