@@ -66,6 +66,13 @@ final class ThorControlsLayout extends LinearLayout {
     private final Set<Object> usedModifiers=new java.util.HashSet<>();
     private boolean capsLocked;
     private long lastShiftTap=-1;
+    // Nightsky: the Shift beside Win sends the right Shift; the one on the letter row sends the left one. Both share one armed state.
+    private final Set<View> rightShiftButtons=new java.util.HashSet<>();
+    private boolean shiftRight;
+    private int hostShift(int code){return code==KeyEvent.KEYCODE_SHIFT_LEFT&&shiftRight?KeyEvent.KEYCODE_SHIFT_RIGHT:code;}
+    // Nightsky: Ctrl, Alt and Win behave like Shift: hold = real key down, tap = armed for the next key, double tap = stays armed.
+    private final Set<Integer> lockedModifiers=new LinkedHashSet<>();
+    private final Map<Integer,Long> lastModifierTap=new HashMap<>();
     private final Map<Object, int[]> heldChords = new HashMap<>();
     private final Map<Integer, Integer> keyOwners = new HashMap<>();
     private final List<LinearLayout> keyboardRows = new ArrayList<>();
@@ -442,23 +449,27 @@ final class ThorControlsLayout extends LinearLayout {
         row.addView(b,weighted(weight,-1));
     }
     private void key(LinearLayout row,String label,int code) { key(row,label,code,1); }
-    private void mod(LinearLayout row,String label,int code,float weight) {
+    private void mod(LinearLayout row,String label,int code,float weight) { mod(row,label,code,weight,false); }
+    private void mod(LinearLayout row,String label,int code,float weight,boolean right) {
         Button b = button(code==KeyEvent.KEYCODE_SHIFT_LEFT?new ThorKeyboardIconButton(getContext(),true):new ThorKeyButton(getContext()),label,label,()->{
-            if(code==KeyEvent.KEYCODE_META_LEFT)windowsTapped();
-            else if(bindings.holdModifiers){if(code==KeyEvent.KEYCODE_SHIFT_LEFT)shiftTapped(false);else pulse(ThorInputAction.key("",code));}
-            else if(code==KeyEvent.KEYCODE_SHIFT_LEFT)shiftTapped(true);
-            else {lastShiftTap=-1;if(!modifiers.remove(code))modifiers.add(code);refreshModifiers();}
+            if(code==KeyEvent.KEYCODE_SHIFT_LEFT)shiftTapped(true);
+            else modifierTapped(code);
         });
         ThorStyle.keycap(b,0,false);b.setTag(code); b.setTextColor(TEXT); modifierButtons.add(b); row.addView(b,weighted(weight,-1));
         // Nightsky: Shift always works as a real Shift: down while held (run in games, Shift+click); a quick tap arms it, a double tap is Caps Lock.
-        if(code==KeyEvent.KEYCODE_SHIFT_LEFT||bindings.holdModifiers)bindModifierHold(b,code);
+        if(right)rightShiftButtons.add(b);
+        bindModifierHold(b,code);
     }
-    private void windowsTapped(){
-        lastShiftTap=-1;
-        if(modifiers.remove(KeyEvent.KEYCODE_META_LEFT))sink.sendKeys(new int[]{KeyEvent.KEYCODE_META_LEFT});
-        else modifiers.add(KeyEvent.KEYCODE_META_LEFT);
+    /** A tap arms the modifier for the next key; a second tap inside the double-tap time keeps it armed until tapped again. */
+    private void modifierTapped(int code){
+        long now=android.os.SystemClock.uptimeMillis();Long last=lastModifierTap.get(code);
+        if(lockedModifiers.remove(code)){modifiers.remove(code);lastModifierTap.remove(code);}
+        else if(last!=null&&now-last<=android.view.ViewConfiguration.getDoubleTapTimeout()){lockedModifiers.add(code);modifiers.add(code);lastModifierTap.remove(code);}
+        else{lastModifierTap.put(code,now);if(!modifiers.remove(code))modifiers.add(code);}
         refreshModifiers();
     }
+    /** Clears armed modifiers after a key, except those kept armed by a double tap. */
+    private void clearArmedModifiers(){modifiers.clear();modifiers.addAll(lockedModifiers);refreshModifiers();}
     private void shiftTapped(boolean sticky){
         long now=android.os.SystemClock.uptimeMillis();
         if(capsLocked){capsLocked=false;lastShiftTap=-1;modifiers.remove(KeyEvent.KEYCODE_SHIFT_LEFT);sink.sendKeys(new int[]{KeyEvent.KEYCODE_CAPS_LOCK});refreshModifiers();return;}
@@ -479,10 +490,10 @@ final class ThorControlsLayout extends LinearLayout {
         button.setOnTouchListener((view,event)->{
             switch(event.getActionMasked()){
                 case MotionEvent.ACTION_DOWN:
-                    releaseKey(view);pointer[0]=event.getPointerId(0);started[0]=event.getEventTime();wasArmed[0]=modifiers.remove(code);if(code!=KeyEvent.KEYCODE_SHIFT_LEFT)lastShiftTap=-1;int serial=++generation[0];
+                    releaseKey(view);pointer[0]=event.getPointerId(0);started[0]=event.getEventTime();wasArmed[0]=modifiers.remove(code);lastShiftTap=code==KeyEvent.KEYCODE_SHIFT_LEFT?lastShiftTap:-1;int serial=++generation[0];
                     heldModifierCodes.put(view,code);feedback();
                     if(code==KeyEvent.KEYCODE_META_LEFT){button.postDelayed(()->{if(generation[0]==serial&&heldModifierCodes.containsKey(view)&&!heldChords.containsKey(view))pressAction(view,ThorInputAction.key("",code),false);},android.view.ViewConfiguration.getLongPressTimeout());}
-                    else pressAction(view,ThorInputAction.key("",code),false);
+                    else{if(code==KeyEvent.KEYCODE_SHIFT_LEFT)shiftRight=rightShiftButtons.contains(view);pressAction(view,ThorInputAction.key("",hostShift(code)),false);}
                     view.setPressed(true);refreshModifiers();view.getParent().requestDisallowInterceptTouchEvent(true);return true;
                 case MotionEvent.ACTION_MOVE:
                     int index=event.findPointerIndex(pointer[0]);
@@ -493,7 +504,7 @@ final class ThorControlsLayout extends LinearLayout {
                 case MotionEvent.ACTION_UP:
                     boolean tap=pointer[0]>=0&&heldModifierCodes.containsKey(view)&&!usedModifiers.contains(view)&&event.getEventTime()-started[0]<=android.view.ViewConfiguration.getLongPressTimeout();
                     boolean windowsDown=heldChords.containsKey(view);pointer[0]=-1;releaseKey(view);
-                    if(code==KeyEvent.KEYCODE_META_LEFT&&tap&&!windowsDown){if(wasArmed[0])modifiers.add(code);windowsTapped();}
+                    if(code!=KeyEvent.KEYCODE_SHIFT_LEFT){if(tap&&!windowsDown){if(wasArmed[0])modifiers.add(code);modifierTapped(code);}else if(wasArmed[0]&&lockedModifiers.contains(code)){modifiers.add(code);refreshModifiers();}}
                     // Nightsky: a quick Shift tap arms it for the next key or click (a tap on an armed Shift clears it), a double tap is Caps Lock.
                     if(code==KeyEvent.KEYCODE_SHIFT_LEFT){if(tap){if(wasArmed[0])modifiers.add(code);shiftTapped(true);}else lastShiftTap=-1;}return true;
                 case MotionEvent.ACTION_CANCEL:case MotionEvent.ACTION_OUTSIDE:
@@ -511,6 +522,7 @@ final class ThorControlsLayout extends LinearLayout {
             button.setTextColor(TEXT);
             button.setSelected(chosen);
             if (code == KeyEvent.KEYCODE_SHIFT_LEFT) button.setText(capsLocked ? "⇪" : "⇧");
+            else if (button.getContentDescription() != null) button.setText(lockedModifiers.contains(code) ? button.getContentDescription() + " •" : button.getContentDescription());
             int fill = chosen ? ThorTheme.pressed(context) : ThorTheme.surface(context);
             int line = chosen ? BLUE : ThorTheme.line(context);
             button.setBackground(ThorTheme.flatGlass(context)
@@ -531,8 +543,8 @@ final class ThorControlsLayout extends LinearLayout {
     private void send(int code) {
         if(!modifierCode(code))noteModifierUse();
         feedback();
-        int[] chord = new int[modifiers.size()+1]; int i=0; for(int mod:modifiers)chord[i++]=mod; boolean shifted=modifiers.contains(KeyEvent.KEYCODE_SHIFT_LEFT)||heldModifierCodes.containsValue(KeyEvent.KEYCODE_SHIFT_LEFT); chord[i]=shifted&&code==KeyEvent.KEYCODE_COMMA?KeyEvent.KEYCODE_APOSTROPHE:shifted&&code==KeyEvent.KEYCODE_PERIOD?KeyEvent.KEYCODE_SLASH:code;
-        sink.sendKeys(chord); if(!config.lockModifiers){modifiers.clear();refreshModifiers();}
+        int[] chord = new int[modifiers.size()+1]; int i=0; for(int mod:modifiers)chord[i++]=hostShift(mod); boolean shifted=modifiers.contains(KeyEvent.KEYCODE_SHIFT_LEFT)||heldModifierCodes.containsValue(KeyEvent.KEYCODE_SHIFT_LEFT); chord[i]=shifted&&code==KeyEvent.KEYCODE_COMMA?KeyEvent.KEYCODE_APOSTROPHE:shifted&&code==KeyEvent.KEYCODE_PERIOD?KeyEvent.KEYCODE_SLASH:code;
+        sink.sendKeys(chord); if(!config.lockModifiers)clearArmedModifiers();
     }
     private void toggleKeyboard(){
         if (fullscreen) {
@@ -592,13 +604,13 @@ final class ThorControlsLayout extends LinearLayout {
         if(action.kind==ThorInputAction.Kind.KEY)for(int code:action.keys)if(!modifierCode(code))input=true;
         if(input)noteModifierUse();
         if(action.kind==ThorInputAction.Kind.KEY){
-            Set<Integer> chord=new LinkedHashSet<>();if(stickyModifiers)chord.addAll(modifiers);boolean shifted=stickyModifiers&&(modifiers.contains(KeyEvent.KEYCODE_SHIFT_LEFT)||heldModifierCodes.containsValue(KeyEvent.KEYCODE_SHIFT_LEFT));for(int code:action.keys)chord.add(shifted&&code==KeyEvent.KEYCODE_COMMA?KeyEvent.KEYCODE_APOSTROPHE:shifted&&code==KeyEvent.KEYCODE_PERIOD?KeyEvent.KEYCODE_SLASH:code);
+            Set<Integer> chord=new LinkedHashSet<>();if(stickyModifiers)for(int mod:modifiers)chord.add(hostShift(mod));boolean shifted=stickyModifiers&&(modifiers.contains(KeyEvent.KEYCODE_SHIFT_LEFT)||heldModifierCodes.containsValue(KeyEvent.KEYCODE_SHIFT_LEFT));for(int code:action.keys)chord.add(shifted&&code==KeyEvent.KEYCODE_COMMA?KeyEvent.KEYCODE_APOSTROPHE:shifted&&code==KeyEvent.KEYCODE_PERIOD?KeyEvent.KEYCODE_SLASH:code);
             int[] held=new int[chord.size()];int index=0;
             boolean capsSent=false;
             for(int code:chord){held[index++]=code;int owners=keyOwners.getOrDefault(code,0);keyOwners.put(code,owners+1);if(owners==0){sink.key(code,true);if(code==KeyEvent.KEYCODE_CAPS_LOCK)capsSent=true;}}
             // A Caps Lock from a hotkey or bottom button toggles the host too: track it, or the letter legends showed the opposite case.
             if(capsSent){capsLocked=!capsLocked;lastShiftTap=-1;refreshModifiers();}
-            heldChords.put(owner,held);if(stickyModifiers&&!config.lockModifiers){modifiers.clear();refreshModifiers();}
+            heldChords.put(owner,held);if(stickyModifiers&&!config.lockModifiers)clearArmedModifiers();
         }else if(action.kind==ThorInputAction.Kind.GAMEPAD){boolean before=actionGamepad.containsValue(action.value);actionGamepad.put(owner,action.value);if(!before)sink.gamepad(action.value,true);}
         else if(action.kind==ThorInputAction.Kind.MOUSE){
             boolean before=mouseHeld(action.value);actionMouse.put(owner,action.value);if(!before)sink.mouseButton(action.value,true);
@@ -670,7 +682,7 @@ final class ThorControlsLayout extends LinearLayout {
 
     private void addKeyboardTopRow(LinearLayout keys) {
         LinearLayout r = keyRow(keys);
-        key(r,"Esc",KeyEvent.KEYCODE_ESCAPE,.9f);mod(r,"Win",KeyEvent.KEYCODE_META_LEFT,.9f);mod(r,"⇧",KeyEvent.KEYCODE_SHIFT_LEFT,1);
+        key(r,"Esc",KeyEvent.KEYCODE_ESCAPE,.9f);mod(r,"Win",KeyEvent.KEYCODE_META_LEFT,.9f);mod(r,"⇧",KeyEvent.KEYCODE_SHIFT_LEFT,1,true);
         mod(r,"Ctrl",KeyEvent.KEYCODE_CTRL_LEFT,1);mod(r,"Alt",KeyEvent.KEYCODE_ALT_LEFT,.9f);key(r,"Tab",KeyEvent.KEYCODE_TAB);
         key(r,"←",KeyEvent.KEYCODE_DPAD_LEFT,.75f);key(r,"↑",KeyEvent.KEYCODE_DPAD_UP,.75f);key(r,"↓",KeyEvent.KEYCODE_DPAD_DOWN,.75f);key(r,"→",KeyEvent.KEYCODE_DPAD_RIGHT,.75f);
         if (fullscreen) {
@@ -764,14 +776,15 @@ final class ThorControlsLayout extends LinearLayout {
         boolean after=mouseHeld(b);
         // Nightsky: a Shift armed on the keyboard goes down with the click and up after it, as a real Shift+click.
         if(after&&!before&&!shiftForClick&&modifiers.contains(KeyEvent.KEYCODE_SHIFT_LEFT)&&keyOwners.getOrDefault(KeyEvent.KEYCODE_SHIFT_LEFT,0)==0){
-            sink.key(KeyEvent.KEYCODE_SHIFT_LEFT,true);shiftForClick=true;
+            clickShiftCode=hostShift(KeyEvent.KEYCODE_SHIFT_LEFT);sink.key(clickShiftCode,true);shiftForClick=true;
             if(!config.lockModifiers){modifiers.remove(KeyEvent.KEYCODE_SHIFT_LEFT);refreshModifiers();}
         }
         if(before!=after)sink.mouseButton(b,after);
         if(shiftForClick&&!after){boolean any=false;for(int i=1;i<6;i++)any|=mouseHeld(i);if(!any)releaseClickShift();}
     }
     private boolean shiftForClick;
-    private void releaseClickShift(){if(shiftForClick){shiftForClick=false;sink.key(KeyEvent.KEYCODE_SHIFT_LEFT,false);}}
+    private int clickShiftCode=KeyEvent.KEYCODE_SHIFT_LEFT;
+    private void releaseClickShift(){if(shiftForClick){shiftForClick=false;sink.key(clickShiftCode,false);}}
     void releaseInputs(){
         releaseClickShift();
         lastShiftTap=-1;
@@ -782,7 +795,7 @@ final class ThorControlsLayout extends LinearLayout {
         for(Object owner:new ArrayList<>(actionGamepad.keySet()))releaseOwner(owner);
         if(pad!=null)pad.releaseInputs(); if(scrollStrip!=null)scrollStrip.cancel();
         for(int b=1;b<6;b++){boolean held=buttonHeld[b]||padHeld[b];buttonHeld[b]=padHeld[b]=false;if(held)sink.mouseButton(b,false);}
-        for(Button v:mouseButtons)v.setPressed(false);modifiers.clear();refreshModifiers();
+        for(Button v:mouseButtons)v.setPressed(false);modifiers.clear();lockedModifiers.clear();lastModifierTap.clear();refreshModifiers();
     }
     void setConnectionActive(boolean value){active=value;if(performance!=null)performance.active(value&&bindings.performance);updatePadStats();updateLiveIcons();}
     /** Nightsky: the trackpad stats run only while connected, shown, and not covered by the keyboard. */
@@ -884,7 +897,6 @@ final class ThorControlsLayout extends LinearLayout {
         checkLabel(remoteKeyboard, "Show the keyboard on the top screen", options[14], v -> options[14] = v);
         settingsHelp(remoteKeyboard, "In Remote Input, the keyboard opens on the top screen and this screen stays a trackpad.");
         LinearLayout keyboardSettings = settingsCard(settingsSections.get("Keyboard"), "Modifier keys");
-        checkLabel(keyboardSettings, "Hold Ctrl, Alt and Win", options[8], v -> options[8] = v);
         settingsHelp(keyboardSettings, "Hold the key while you press another. Turn off to tap it first instead.");
         checkLabel(keyboardSettings, "Keep modifiers on for several keys", draft.lockModifiers, v -> draft.lockModifiers = v);
         settingsHelp(keyboardSettings, "Double-tap Shift to turn Caps Lock on. Tap Shift once to turn it off.");

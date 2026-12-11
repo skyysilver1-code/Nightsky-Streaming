@@ -27,11 +27,9 @@ public class Thor031Test {
    ViewGroup toolbar=(ViewGroup)labeled(p,"Fn").getParent();for(int i=1;i<toolbar.getChildCount();i++)assertEquals(3,toolbar.getChildAt(i).getLeft()-toolbar.getChildAt(i-1).getRight());
   }
  }
- @Test public void holdOptionApplyCancelAndCtrlLiftBeforeLetterDoesNotLeaveCtrlHeld(){
+ @Test public void ctrlLiftBeforeLetterDoesNotLeaveCtrlHeld(){
   try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
    Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);
-   p.showCustomization();((CheckBox)labeled(p,"Hold Ctrl, Alt and Win")).setChecked(true);labeled(p,"Cancel").performClick();assertFalse(ThorBindings.load(c.get()).holdModifiers);
-   p.showCustomization();((CheckBox)labeled(p,"Hold Ctrl, Alt and Win")).setChecked(true);labeled(p,"Apply").performClick();assertTrue(ThorBindings.load(c.get()).holdModifiers);Thor019Test.layout(p,640,480);
    View ctrl=key(p,"Ctrl"),w=key(p,"w");touch(ctrl,0,MotionEvent.ACTION_DOWN,10,10);touch(w,20,MotionEvent.ACTION_DOWN,10,10);touch(ctrl,30,MotionEvent.ACTION_UP,10,10);touch(w,50,MotionEvent.ACTION_UP,10,10);
    assertEquals(Arrays.asList(KeyEvent.KEYCODE_CTRL_LEFT+":true",KeyEvent.KEYCODE_W+":true",KeyEvent.KEYCODE_CTRL_LEFT+":false",KeyEvent.KEYCODE_W+":false"),sink.held);
    assertTrue("physical holds do not latch on release",sink.keys.isEmpty());
@@ -65,6 +63,27 @@ public class Thor031Test {
    if(hold){touch(shift,140,MotionEvent.ACTION_DOWN,10,10);touch(shift,200,MotionEvent.ACTION_UP,10,10);}else shift.performClick();
    assertEquals(1,sink.keys.size());assertArrayEquals(new int[]{KeyEvent.KEYCODE_CAPS_LOCK},sink.keys.get(0));assertEquals("A",((TextView)key(p,"a")).getText().toString());assertEquals("1",((TextView)key(p,"1")).getText().toString());assertEquals("⇪",((TextView)shift).getText().toString());
    idle(400);if(hold){touch(shift,700,MotionEvent.ACTION_DOWN,10,10);idle(600);touch(shift,1400,MotionEvent.ACTION_UP,10,10);assertEquals("a long hold does not toggle caps",1,sink.keys.size());}
+  }
+ }
+ @Test public void ctrlAltAndWinHoldTapAndDoubleTapLikeShift(){
+  try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
+   Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);
+   View ctrl=key(p,"Ctrl"),w=key(p,"w");
+   touch(ctrl,0,MotionEvent.ACTION_DOWN,10,10);assertEquals("Ctrl goes down at once, as a real key",KeyEvent.KEYCODE_CTRL_LEFT+":true",sink.held.get(0));
+   touch(ctrl,40,MotionEvent.ACTION_UP,10,10);assertTrue("a tap arms it",ctrl.isSelected());
+   touch(w,200,MotionEvent.ACTION_DOWN,10,10);touch(w,240,MotionEvent.ACTION_UP,10,10);assertFalse("armed Ctrl is used up by one key",ctrl.isSelected());
+   touch(ctrl,1000,MotionEvent.ACTION_DOWN,10,10);touch(ctrl,1040,MotionEvent.ACTION_UP,10,10);touch(ctrl,1100,MotionEvent.ACTION_DOWN,10,10);touch(ctrl,1140,MotionEvent.ACTION_UP,10,10);
+   assertTrue("a double tap keeps it armed",ctrl.isSelected());
+   touch(w,1400,MotionEvent.ACTION_DOWN,10,10);touch(w,1440,MotionEvent.ACTION_UP,10,10);assertTrue("still armed after a key",ctrl.isSelected());
+   touch(ctrl,3000,MotionEvent.ACTION_DOWN,10,10);touch(ctrl,3040,MotionEvent.ACTION_UP,10,10);assertFalse("a tap on a kept Ctrl clears it",ctrl.isSelected());
+   View win=key(p,"Win");touch(win,4000,MotionEvent.ACTION_DOWN,10,10);touch(win,4040,MotionEvent.ACTION_UP,10,10);assertTrue(win.isSelected());
+  }
+ }
+ @Test public void shiftBesideWinSendsRightShift(){
+  try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
+   Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);
+   ViewGroup rows=(ViewGroup)((ScrollView)described(p,"PC keyboard")).getChildAt(0),top=(ViewGroup)rows.getChildAt(0);View shift=top.getChildAt(2);
+   touch(shift,0,MotionEvent.ACTION_DOWN,10,10);assertEquals(KeyEvent.KEYCODE_SHIFT_RIGHT+":true",sink.held.get(0));touch(shift,40,MotionEvent.ACTION_UP,10,10);
   }
  }
 }
