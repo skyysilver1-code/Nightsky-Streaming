@@ -89,7 +89,7 @@ final class ThorControlsLayout extends LinearLayout {
     private final Map<Object,Integer> actionMouse = new HashMap<>();
     private MotionEvent edgeDown;
     private boolean edgeTracking, edgeConsumed, edgeLeft;
-    private boolean keyboardVisible, symbols, extended, settingsVisible, active;
+    private boolean keyboardVisible, symbols, extended, settingsVisible, active, numpad;
     private boolean fullscreen, fullscreenFn, fullscreenSymbols, fullscreenShortcutsVisible;
     private boolean feedbackInClick;
 
@@ -124,6 +124,7 @@ final class ThorControlsLayout extends LinearLayout {
         liveIcons = new ThorLiveIcons(sink);
         keyboardVisible = keyboardOnly || !"trackpad".equals(config.mode);
         extended = prefs().getBoolean("thor_controls_extended_keys", false);
+        numpad = prefs().getBoolean("thor_controls_numpad", false);
         scrollSpeed = prefs().getInt("thor_controls_scroll_speed", 100);
         setOrientation(VERTICAL); setBackground(ThorTheme.backdrop(getContext())); setMotionEventSplittingEnabled(true);
         bindings = ThorBindings.load(context);
@@ -249,6 +250,13 @@ final class ThorControlsLayout extends LinearLayout {
             if (sink.keyboardOnOtherScreen()) { sink.otherScreenKeyboardChanged(); return; }
             keyboardVisible = true; persist(); buildControls();
         }); fn.setTextColor(TEXT); fn.setTextSize(12); top.addView(fn,topButtonSize(top));
+        // Nightsky: swaps the letter keys for a number pad (real numpad keys, Num Lock included).
+        Button num = button("123", "Number pad", () -> {
+            feedback();
+            numpad = !numpad; prefs().edit().putBoolean("thor_controls_numpad", numpad).apply();
+            if (sink.keyboardOnOtherScreen()) { sink.otherScreenKeyboardChanged(); return; }
+            keyboardVisible = true; persist(); buildControls();
+        }); num.setTextColor(TEXT); num.setTextSize(12); ThorStyle.button(num, numpad); num.setSelected(numpad); top.addView(num, topButtonSize(top));
         Button bottom=button(new ThorGlyphButton(getContext(),"rows"),"","Show or hide extra bottom buttons",()->{bindings.bottomVisible=!bindings.bottomVisible;bindings.save(getContext());buildControls();});bottom.setTextSize(18);bottom.setTextColor(TEXT);top.addView(bottom,topButtonSize(top));
         Button gear=button(new ThorGlyphButton(getContext(),"settings"),"",getContext().getString(R.string.desktop_controls_customize),this::showSettings);gear.setTextSize(17);
         top.addView(gear,topButtonSize(top));
@@ -646,6 +654,7 @@ final class ThorControlsLayout extends LinearLayout {
         }
         if (!hotkeysShown()) addKeyboardTopRow(keys);
 
+        if (numpad) { addNumpadRows(keys); return; }
         boolean showSymbols = fullscreen ? fullscreenSymbols : symbols;
         if (fullscreen && fullscreenFn) addFullscreenFunctionRows(keys);
         else addLetterRows(keys, showSymbols);
@@ -678,6 +687,40 @@ final class ThorControlsLayout extends LinearLayout {
         key(footer, "Space", KeyEvent.KEYCODE_SPACE, 3);
         key(footer, ".", KeyEvent.KEYCODE_PERIOD);
         key(footer, "↵", KeyEvent.KEYCODE_ENTER, 1.5f);
+    }
+
+    /** A real number pad: Num / * - on top, 7-8-9, 4-5-6, 1-2-3, a wide 0 and ., with + and Enter two rows tall. */
+    private void addNumpadRows(LinearLayout keys) {
+        boolean fillsPad = keyboardVisible && !fullscreen && !keyboardOnly;
+        LinearLayout pad = row();
+        keys.addView(pad, fillsPad ? new LayoutParams(-1, dp(250), 5) : new LayoutParams(-1, dp(250)));
+        LinearLayout left = new LinearLayout(getContext());
+        left.setOrientation(VERTICAL);
+        pad.addView(left, new LayoutParams(0, -1, 3));
+        Object[][][] rows = {
+            {{"Num", KeyEvent.KEYCODE_NUM_LOCK}, {"/", KeyEvent.KEYCODE_NUMPAD_DIVIDE}, {"*", KeyEvent.KEYCODE_NUMPAD_MULTIPLY}},
+            {{"7", KeyEvent.KEYCODE_NUMPAD_7}, {"8", KeyEvent.KEYCODE_NUMPAD_8}, {"9", KeyEvent.KEYCODE_NUMPAD_9}},
+            {{"4", KeyEvent.KEYCODE_NUMPAD_4}, {"5", KeyEvent.KEYCODE_NUMPAD_5}, {"6", KeyEvent.KEYCODE_NUMPAD_6}},
+            {{"1", KeyEvent.KEYCODE_NUMPAD_1}, {"2", KeyEvent.KEYCODE_NUMPAD_2}, {"3", KeyEvent.KEYCODE_NUMPAD_3}},
+            {{"0", KeyEvent.KEYCODE_NUMPAD_0, 2}, {".", KeyEvent.KEYCODE_NUMPAD_DOT}}};
+        for (Object[][] keyRow : rows) {
+            LinearLayout r = row();
+            left.addView(r, new LayoutParams(-1, 0, 1));
+            for (Object[] entry : keyRow) key(r, (String) entry[0], (Integer) entry[1], entry.length > 2 ? (Integer) entry[2] : 1);
+        }
+        LinearLayout right = new LinearLayout(getContext());
+        right.setOrientation(VERTICAL);
+        pad.addView(right, new LayoutParams(0, -1, 1));
+        Object[][] tall = {{"-", KeyEvent.KEYCODE_NUMPAD_SUBTRACT, 1}, {"+", KeyEvent.KEYCODE_NUMPAD_ADD, 2}, {"↵", KeyEvent.KEYCODE_NUMPAD_ENTER, 2}};
+        for (Object[] entry : tall) {
+            LinearLayout holder = row();
+            key(holder, (String) entry[0], (Integer) entry[1], 1);
+            View keyView = holder.getChildAt(0);
+            holder.removeView(keyView);
+            LayoutParams size = new LayoutParams(-1, 0, (Integer) entry[2]);
+            size.setMargins(dp(1), dp(1), dp(1), dp(1));
+            right.addView(keyView, size);
+        }
     }
 
     private void addKeyboardTopRow(LinearLayout keys) {

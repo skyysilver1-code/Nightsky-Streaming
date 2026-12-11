@@ -86,4 +86,14 @@ public class Thor031Test {
    touch(shift,0,MotionEvent.ACTION_DOWN,10,10);assertEquals(KeyEvent.KEYCODE_SHIFT_RIGHT+":true",sink.held.get(0));touch(shift,40,MotionEvent.ACTION_UP,10,10);
   }
  }
+ @Test public void numpadToggleSwapsLettersForRealNumpadKeys(){
+  try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
+   Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);
+   described(p,"Number pad").performClick();Thor019Test.layout(p,640,480);
+   View seven=key(p,"7");seven.performClick();assertArrayEquals(new int[]{KeyEvent.KEYCODE_NUMPAD_7},sink.keys.get(sink.keys.size()-1));
+   key(p,"+").performClick();assertArrayEquals(new int[]{KeyEvent.KEYCODE_NUMPAD_ADD},sink.keys.get(sink.keys.size()-1));
+   assertNotNull(key(p,"Num"));assertNotNull(key(p,"0"));
+   described(p,"Number pad").performClick();Thor019Test.layout(p,640,480);assertNotNull(key(p,"q"));
+  }
+ }
 }
