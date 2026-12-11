@@ -679,8 +679,10 @@ final class ThorControlsLayout extends LinearLayout {
             ThorStyle.button(fn, fullscreenFn);
             footer.addView(fn, weighted(1.2f, -1));
         } else {
-            footer.addView(button(new ThorClipboardButton(getContext()), "", "Clipboard",
-                    this::showClipboard), weighted(1.2f, -1));
+            // Nightsky: tap copies on the PC (Ctrl+C), double tap pastes the latest copied text, hold opens the clipboard.
+            Button clipboardKey = button(new ThorClipboardButton(getContext()), "", "Clipboard", this::clipboardTapped);
+            clipboardKey.setOnLongClickListener(v -> { feedback(); showClipboard(); return true; });
+            footer.addView(clipboardKey, weighted(1.2f, -1));
         }
         key(footer, ",", KeyEvent.KEYCODE_COMMA);
         key(footer, "-", KeyEvent.KEYCODE_MINUS);
@@ -769,13 +771,34 @@ final class ThorControlsLayout extends LinearLayout {
         else for(char c:"asdfghjkl".toCharArray())key(r,String.valueOf(c),KeyEvent.KEYCODE_A+c-'a');
         if(!showSymbols){r=keyRow(keys);mod(r,"⇧",KeyEvent.KEYCODE_SHIFT_LEFT,1.5f);for(char c:"zxcvbnm".toCharArray())key(r,String.valueOf(c),KeyEvent.KEYCODE_A+c-'a');key(r,"⌫",KeyEvent.KEYCODE_DEL,1.5f);}
     }
+    private long lastClipboardTap=-1;
+    private final Runnable singleClipboardTap=()->{lastClipboardTap=-1;sink.sendKeys(new int[]{KeyEvent.KEYCODE_CTRL_LEFT,KeyEvent.KEYCODE_C});};
+    private void clipboardTapped(){
+        long now=android.os.SystemClock.uptimeMillis();
+        if(lastClipboardTap>=0&&now-lastClipboardTap<=android.view.ViewConfiguration.getDoubleTapTimeout()){
+            removeCallbacks(singleClipboardTap);lastClipboardTap=-1;
+            String text=ThorClipboard.latest(getContext());
+            if(text.isEmpty())sink.sendKeys(new int[]{KeyEvent.KEYCODE_CTRL_LEFT,KeyEvent.KEYCODE_V});else sink.sendText(text);
+        }else{lastClipboardTap=now;postDelayed(singleClipboardTap,android.view.ViewConfiguration.getDoubleTapTimeout());}
+    }
     private void showClipboard(){
         LinearLayout fields=page("Clipboard",this::buildControls);
-        String text=ThorClipboard.text(getContext());
-        TextView preview=caption(text.isEmpty()?"Clipboard is empty or unavailable. Copy text on this device, then reopen Clipboard.":text,15,TEXT);preview.setTextIsSelectable(true);fields.addView(preview);
-        Button send=button("Type clipboard on PC","Type clipboard on PC",()->{sink.sendText(text);buildControls();});send.setEnabled(!text.isEmpty());fields.addView(send,new LayoutParams(-1,dp(48)));
+        java.util.List<String> items=ThorClipboard.items(getContext());
+        fields.addView(caption("Tap the clipboard key to copy on the PC (Ctrl+C), double tap it to paste the newest text below, hold it to open this list.",13,DIM));
+        if(items.isEmpty())fields.addView(caption("Nothing copied yet. Copy text on this device and it shows up here.",15,TEXT));
+        for(String item:items){
+            LinearLayout line=row();line.setGravity(Gravity.CENTER_VERTICAL);line.setPadding(0,dp(3),0,dp(3));
+            TextView label=caption(ThorClipboard.preview(item,140),15,TEXT);label.setMaxLines(3);label.setEllipsize(android.text.TextUtils.TruncateAt.END);label.setContentDescription("Copied text: "+ThorClipboard.preview(item,60));
+            line.addView(label,new LayoutParams(0,-2,1));
+            Button paste=button("Paste","Paste: "+ThorClipboard.preview(item,40),()->{sink.sendText(item);buildControls();});
+            Button remove=button("Remove","Remove: "+ThorClipboard.preview(item,40),()->{ThorClipboard.remove(item);showClipboard();});
+            LayoutParams pasteSize=new LayoutParams(dp(72),dp(44));pasteSize.leftMargin=dp(6);line.addView(paste,pasteSize);
+            LayoutParams removeSize=new LayoutParams(dp(80),dp(44));removeSize.leftMargin=dp(6);line.addView(remove,removeSize);
+            fields.addView(line,new LayoutParams(-1,-2));
+        }
+        if(!items.isEmpty())fields.addView(button("Clear all","Clear all copied texts",()->{ThorClipboard.clear();showClipboard();}),new LayoutParams(-1,dp(48)));
         fields.addView(button("Paste PC clipboard","Paste from PC clipboard",()->{sink.sendKeys(new int[]{KeyEvent.KEYCODE_CTRL_LEFT,KeyEvent.KEYCODE_V});buildControls();}),new LayoutParams(-1,dp(48)));
-        fields.addView(caption("Type sends this device's copied text to the PC. Paste PC clipboard sends Ctrl+V. Clipboard content is not saved by Nightsky.",13,DIM));done(this::buildControls);
+        fields.addView(caption("Copied texts are kept only while Nightsky is open and are never saved to storage.",13,DIM));done(this::buildControls);
     }
     private void symbol(LinearLayout r,char c){
         if(c=='€'){r.addView(button(new ThorKeyButton(getContext()),"€","Euro",()->sink.sendText("€")),weighted(1,-1));return;}
@@ -1542,8 +1565,12 @@ final class ThorControlsLayout extends LinearLayout {
             if(changed)super.onMeasure(widthSpec,heightSpec);
         }
     }
-    @Override protected void onDetachedFromWindow(){releaseInputs();if(!keyboardOnly){sink.padStatsWanted(false);sink.padGpuWanted(false);}super.onDetachedFromWindow();}
-    @Override protected void onAttachedToWindow(){super.onAttachedToWindow();updateLiveIcons();}
+    @Override protected void onDetachedFromWindow(){try{android.content.ClipboardManager cm=(android.content.ClipboardManager)getContext().getSystemService(Context.CLIPBOARD_SERVICE);if(cm!=null)cm.removePrimaryClipChangedListener(clipListener);}catch(RuntimeException unavailable){}removeCallbacks(singleClipboardTap);releaseInputs();if(!keyboardOnly){sink.padStatsWanted(false);sink.padGpuWanted(false);}super.onDetachedFromWindow();}
+    private final android.content.ClipboardManager.OnPrimaryClipChangedListener clipListener=()->ThorClipboard.remember(ThorClipboard.text(getContext()));
+    @Override protected void onAttachedToWindow(){
+        super.onAttachedToWindow();updateLiveIcons();
+        try{android.content.ClipboardManager cm=(android.content.ClipboardManager)getContext().getSystemService(Context.CLIPBOARD_SERVICE);if(cm!=null)cm.addPrimaryClipChangedListener(clipListener);}catch(RuntimeException unavailable){}
+    }
     @Override protected void onWindowVisibilityChanged(int visibility){super.onWindowVisibilityChanged(visibility);if(liveIcons!=null){if(visibility==VISIBLE)updateLiveIcons();else liveIcons.stop();}}
 
     /** Separate 44dp scroll lane, like ThorPad's right-hand vertical strip. */

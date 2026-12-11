@@ -31,6 +31,7 @@ Always, before a new Nightjar release becomes the base: (1) audit the upstream d
 - Bottom-screen keyboard: Ctrl, Alt and Win now work like Shift. Holding sends the real key (it registers in key testers), a tap arms it for the next key, and a double tap keeps it armed until tapped again (shown with a dot). Win's real key goes down after a long press.
 - The Shift beside Win sends the right Shift; the letter-row Shift still sends the left one.
 - New "123" button in the bottom toolbar swaps the keyboard for a real number pad (Num, / * -, 7-9, 4-6, 1-3, wide 0 and ., tall + and Enter), sending real numpad keys.
+- Clipboard key: tap copies on the PC (Ctrl+C), double tap pastes the newest copied text, hold opens a list of texts copied on this device with Paste and Remove for each and Clear all. The list lives in memory only.
 - The "Hold Ctrl, Alt and Win" option is gone from the bottom-screen settings, since this is now always on.
 
 ## Changes in Build 311

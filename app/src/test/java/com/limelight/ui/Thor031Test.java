@@ -96,4 +96,16 @@ public class Thor031Test {
    described(p,"Number pad").performClick();Thor019Test.layout(p,640,480);assertNotNull(key(p,"q"));
   }
  }
+ @Test public void clipboardKeyTapDoubleTapAndHoldList(){
+  try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
+   ThorClipboard.clear();
+   ((android.content.ClipboardManager)c.get().getSystemService(android.content.Context.CLIPBOARD_SERVICE)).setPrimaryClip(android.content.ClipData.newPlainText("t","first copy"));
+   Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);
+   View clip=described(p,"Clipboard");
+   clip.performClick();idle(500);assertArrayEquals("one tap is a real Ctrl+C",new int[]{KeyEvent.KEYCODE_CTRL_LEFT,KeyEvent.KEYCODE_C},sink.keys.get(sink.keys.size()-1));
+   clip.performClick();clip.performClick();idle(500);assertEquals("a double tap pastes the newest copied text",java.util.Collections.singletonList("first copy"),sink.texts);
+   clip.performLongClick();assertNotNull(described(p,"Paste: first copy"));
+   described(p,"Remove: first copy").performClick();assertNull(described(p,"Paste: first copy"));
+  }
+ }
 }
