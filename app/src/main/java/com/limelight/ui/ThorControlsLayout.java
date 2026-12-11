@@ -692,8 +692,12 @@ final class ThorControlsLayout extends LinearLayout {
     /** A real number pad: Num / * - on top, 7-8-9, 4-5-6, 1-2-3, a wide 0 and ., with + and Enter two rows tall. */
     private void addNumpadRows(LinearLayout keys) {
         boolean fillsPad = keyboardVisible && !fullscreen && !keyboardOnly;
+        // Nightsky: the pad sits in the middle at the size of a real number pad's keys, not stretched across the screen.
+        LinearLayout holder = row();
+        holder.setGravity(Gravity.CENTER);
+        keys.addView(holder, fillsPad ? new LayoutParams(-1, dp(250), 5) : new LayoutParams(-1, dp(250)));
         LinearLayout pad = row();
-        keys.addView(pad, fillsPad ? new LayoutParams(-1, dp(250), 5) : new LayoutParams(-1, dp(250)));
+        holder.addView(pad, new LayoutParams(dp(248), -1));
         LinearLayout left = new LinearLayout(getContext());
         left.setOrientation(VERTICAL);
         pad.addView(left, new LayoutParams(0, -1, 3));
