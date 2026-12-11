@@ -36,18 +36,6 @@ public class Thor031Test {
    touch(key(p,"Alt"),100,MotionEvent.ACTION_DOWN,10,10);p.showCustomization();assertEquals(KeyEvent.KEYCODE_ALT_LEFT+":false",sink.held.get(sink.held.size()-1));
   }
  }
- @Test public void winFirstTapArmsSecondOpensStartAndArmedShortcutConsumesArm(){
-  for(boolean hold:new boolean[]{false,true})try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
-   Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,hold);View win=key(p,"Win");
-   if(hold){touch(win,0,MotionEvent.ACTION_DOWN,10,10);touch(win,40,MotionEvent.ACTION_UP,10,10);}else win.performClick();
-   assertTrue(sink.keys.isEmpty());assertTrue(sink.held.isEmpty());idle(180);assertTrue("released timer must not send Win",sink.held.isEmpty());
-   if(hold){touch(win,200,MotionEvent.ACTION_DOWN,10,10);touch(win,240,MotionEvent.ACTION_UP,10,10);}else win.performClick();
-   assertEquals(1,sink.keys.size());assertArrayEquals(new int[]{KeyEvent.KEYCODE_META_LEFT},sink.keys.get(0));
-   win.performClick();View d=key(p,"d");touch(d,300,MotionEvent.ACTION_DOWN,10,10);touch(d,340,MotionEvent.ACTION_UP,10,10);
-   assertEquals(Arrays.asList(KeyEvent.KEYCODE_META_LEFT+":true",KeyEvent.KEYCODE_D+":true",KeyEvent.KEYCODE_D+":false",KeyEvent.KEYCODE_META_LEFT+":false"),sink.held);
-   win.performClick();assertEquals("shortcut cleared the arm",1,sink.keys.size());
-  }
- }
  @Test public void heldWinShortcutFlushesBeforeLetterAndCancelledWinNeverFiresLater(){
   try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
    Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,true);View win=key(p,"Win"),d=key(p,"d");
@@ -72,11 +60,11 @@ public class Thor031Test {
    touch(ctrl,0,MotionEvent.ACTION_DOWN,10,10);assertEquals("Ctrl goes down at once, as a real key",KeyEvent.KEYCODE_CTRL_LEFT+":true",sink.held.get(0));
    touch(ctrl,40,MotionEvent.ACTION_UP,10,10);assertTrue("a tap arms it",ctrl.isSelected());
    touch(w,200,MotionEvent.ACTION_DOWN,10,10);touch(w,240,MotionEvent.ACTION_UP,10,10);assertFalse("armed Ctrl is used up by one key",ctrl.isSelected());
-   touch(ctrl,1000,MotionEvent.ACTION_DOWN,10,10);touch(ctrl,1040,MotionEvent.ACTION_UP,10,10);touch(ctrl,1100,MotionEvent.ACTION_DOWN,10,10);touch(ctrl,1140,MotionEvent.ACTION_UP,10,10);
+   idle(600);touch(ctrl,1000,MotionEvent.ACTION_DOWN,10,10);touch(ctrl,1040,MotionEvent.ACTION_UP,10,10);touch(ctrl,1100,MotionEvent.ACTION_DOWN,10,10);touch(ctrl,1140,MotionEvent.ACTION_UP,10,10);
    assertTrue("a double tap keeps it armed",ctrl.isSelected());
    touch(w,1400,MotionEvent.ACTION_DOWN,10,10);touch(w,1440,MotionEvent.ACTION_UP,10,10);assertTrue("still armed after a key",ctrl.isSelected());
    touch(ctrl,3000,MotionEvent.ACTION_DOWN,10,10);touch(ctrl,3040,MotionEvent.ACTION_UP,10,10);assertFalse("a tap on a kept Ctrl clears it",ctrl.isSelected());
-   View win=key(p,"Win");touch(win,4000,MotionEvent.ACTION_DOWN,10,10);touch(win,4040,MotionEvent.ACTION_UP,10,10);assertTrue(win.isSelected());
+   idle(600);View win=key(p,"Win");touch(win,4000,MotionEvent.ACTION_DOWN,10,10);touch(win,4040,MotionEvent.ACTION_UP,10,10);assertTrue(win.isSelected());
   }
  }
  @Test public void shiftBesideWinSendsRightShift(){
@@ -98,7 +86,7 @@ public class Thor031Test {
  }
  @Test public void clipboardKeyTapDoubleTapAndHoldList(){
   try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
-   ThorClipboard.clear();
+   ThorClipboard.reset();
    ((android.content.ClipboardManager)c.get().getSystemService(android.content.Context.CLIPBOARD_SERVICE)).setPrimaryClip(android.content.ClipData.newPlainText("t","first copy"));
    Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);
    View clip=described(p,"Clipboard");

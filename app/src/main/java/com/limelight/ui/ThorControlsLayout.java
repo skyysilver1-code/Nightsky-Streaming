@@ -512,7 +512,7 @@ final class ThorControlsLayout extends LinearLayout {
                 case MotionEvent.ACTION_UP:
                     boolean tap=pointer[0]>=0&&heldModifierCodes.containsKey(view)&&!usedModifiers.contains(view)&&event.getEventTime()-started[0]<=android.view.ViewConfiguration.getLongPressTimeout();
                     boolean windowsDown=heldChords.containsKey(view);pointer[0]=-1;releaseKey(view);
-                    if(code!=KeyEvent.KEYCODE_SHIFT_LEFT){if(tap&&!windowsDown){if(wasArmed[0])modifiers.add(code);modifierTapped(code);}else if(wasArmed[0]&&lockedModifiers.contains(code)){modifiers.add(code);refreshModifiers();}}
+                    if(code!=KeyEvent.KEYCODE_SHIFT_LEFT){if(tap&&(code!=KeyEvent.KEYCODE_META_LEFT||!windowsDown)){if(wasArmed[0])modifiers.add(code);modifierTapped(code);}else if(wasArmed[0]&&lockedModifiers.contains(code)){modifiers.add(code);refreshModifiers();}}
                     // Nightsky: a quick Shift tap arms it for the next key or click (a tap on an armed Shift clears it), a double tap is Caps Lock.
                     if(code==KeyEvent.KEYCODE_SHIFT_LEFT){if(tap){if(wasArmed[0])modifiers.add(code);shiftTapped(true);}else lastShiftTap=-1;}return true;
                 case MotionEvent.ACTION_CANCEL:case MotionEvent.ACTION_OUTSIDE:
@@ -797,7 +797,7 @@ final class ThorControlsLayout extends LinearLayout {
             LayoutParams removeSize=new LayoutParams(dp(80),dp(44));removeSize.leftMargin=dp(6);line.addView(remove,removeSize);
             fields.addView(line,new LayoutParams(-1,-2));
         }
-        if(!items.isEmpty())fields.addView(button("Clear all","Clear all copied texts",()->{ThorClipboard.clear();showClipboard();}),new LayoutParams(-1,dp(48)));
+        if(!items.isEmpty())fields.addView(button("Clear all","Clear all copied texts",()->{ThorClipboard.clear(getContext());showClipboard();}),new LayoutParams(-1,dp(48)));
         fields.addView(button("Paste PC clipboard","Paste from PC clipboard",()->{sink.sendKeys(new int[]{KeyEvent.KEYCODE_CTRL_LEFT,KeyEvent.KEYCODE_V});buildControls();}),new LayoutParams(-1,dp(48)));
         fields.addView(caption("Copied texts are kept only while Nightsky is open and are never saved to storage.",13,DIM));done(this::buildControls);
     }
