@@ -772,7 +772,8 @@ final class ThorControlsLayout extends LinearLayout {
         if(!showSymbols){r=keyRow(keys);mod(r,"⇧",KeyEvent.KEYCODE_SHIFT_LEFT,1.5f);for(char c:"zxcvbnm".toCharArray())key(r,String.valueOf(c),KeyEvent.KEYCODE_A+c-'a');key(r,"⌫",KeyEvent.KEYCODE_DEL,1.5f);}
     }
     private long lastClipboardTap=-1;
-    private final Runnable singleClipboardTap=()->{lastClipboardTap=-1;sink.sendKeys(new int[]{KeyEvent.KEYCODE_CTRL_LEFT,KeyEvent.KEYCODE_C});};
+    private void copyOnPc(){lastClipboardTap=-1;sink.sendKeys(new int[]{KeyEvent.KEYCODE_CTRL_LEFT,KeyEvent.KEYCODE_C});}
+    private final Runnable singleClipboardTap=this::copyOnPc;
     private void clipboardTapped(){
         long now=android.os.SystemClock.uptimeMillis();
         if(lastClipboardTap>=0&&now-lastClipboardTap<=android.view.ViewConfiguration.getDoubleTapTimeout()){
