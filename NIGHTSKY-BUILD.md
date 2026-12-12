@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 315
+# Nightsky Streaming Build 317
 
-Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky315`, version code 1557. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky317`, version code 1559. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,11 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 317
+
+- Bottom-screen number pad: no function keys and no modifier row now, and the arrow keys sit left of the pad in an inverted T (up above, left, down, right below), as on a keyboard.
+- Hold the keyboard button to lock the bottom screen: every other button and the pad are dimmed and ignore touches, and a padlock shows on the keyboard button. Tap it to unlock.
 
 ## Changes in Build 315
 

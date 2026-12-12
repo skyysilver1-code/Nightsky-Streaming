@@ -9,6 +9,10 @@ final class ThorGlyphButton extends Button {
     private final String kind;
     private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
     ThorGlyphButton(Context c,String kind){super(c);this.kind=kind;}
+    private boolean locked;
+    boolean isLocked(){return locked;}
+    /** Draws a small padlock in the corner while the bottom screen is locked. */
+    void setLocked(boolean locked){if(this.locked!=locked){this.locked=locked;invalidate();}}
     @Override protected void onDraw(Canvas c){
         super.onDraw(c);int save=c.save();float d=getResources().getDisplayMetrics().density;
         c.translate(getWidth()/2f+getScrollX(),getHeight()/2f+getScrollY());c.scale(d,d);
@@ -19,6 +23,12 @@ final class ThorGlyphButton extends Button {
         else if(kind.equals("close")){c.drawLine(-6,-6,6,6,p);c.drawLine(-6,6,6,-6,p);}
         else if(kind.equals("settings")){c.drawCircle(0,0,6,p);c.drawCircle(0,0,2,p);for(int i=0;i<8;i++){double a=i*Math.PI/4;c.drawLine((float)Math.cos(a)*6,(float)Math.sin(a)*6,(float)Math.cos(a)*9,(float)Math.sin(a)*9,p);}}
         else {c.drawRoundRect(-10,-7,10,7,2,2,p);p.setStrokeWidth(1.2f);for(int y=-3;y<=1;y+=4)for(int x=-6;x<=6;x+=4)c.drawPoint(x,y,p);c.drawLine(-5,4,5,4,p);}
+        if(locked){
+            p.setStyle(Paint.Style.FILL_AND_STROKE);p.setStrokeWidth(1.2f);
+            c.drawRoundRect(4,2,11,9,1.5f,1.5f,p);
+            p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(1.4f);
+            c.drawArc(5.2f,-3f,9.8f,4f,180,180,false,p);
+        }
         c.restoreToCount(save);
     }
 

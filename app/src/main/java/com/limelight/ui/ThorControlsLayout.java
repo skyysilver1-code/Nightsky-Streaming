@@ -13,6 +13,8 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
@@ -66,6 +68,10 @@ final class ThorControlsLayout extends LinearLayout {
     private final Set<Object> usedModifiers=new java.util.HashSet<>();
     private boolean capsLocked;
     private long lastShiftTap=-1;
+    // Nightsky: holding the keyboard button locks every other button and the pad; tapping it unlocks them again.
+    private boolean inputLocked;
+    private boolean lockedTouchAllowed;
+    private ThorGlyphButton keyboardToggle;
     // Nightsky: the Shift beside Win sends the right Shift; the one on the letter row sends the left one. Both share one armed state.
     private final Set<View> rightShiftButtons=new java.util.HashSet<>();
     private boolean shiftRight;
@@ -165,7 +171,7 @@ final class ThorControlsLayout extends LinearLayout {
         palette();
         setBackground(ThorTheme.backdrop(getContext()));
         liveIcons.clear();
-        releaseInputs(); removeAllViews(); mouseButtons.clear(); modifierButtons.clear(); characterButtons.clear(); keyboardRows.clear();
+        releaseInputs(); removeAllViews(); keyboardToggle = null; mouseButtons.clear(); modifierButtons.clear(); characterButtons.clear(); keyboardRows.clear();
         settingsVisible = false; settingsReturn=null; settingsExit=this::buildControls; keyboard = null;
         fullscreenShortcuts = null;
         performance = new ThorPerformanceView(getContext(), sink::streamStats);
@@ -232,7 +238,33 @@ final class ThorControlsLayout extends LinearLayout {
         if (!fullscreen && !keyboardOnly) addNormalBottomControls();
         refreshModifiers();
         setConnectionActive(active);
+        applyInputLock();
         requestLayout();
+    }
+    private void setInputLocked(boolean locked){
+        if(inputLocked==locked)return;
+        inputLocked=locked;
+        if(locked)releaseInputs();
+        applyInputLock();
+    }
+    /** Dims everything but the keyboard button while locked and puts a padlock on that button. */
+    private void applyInputLock(){
+        if(keyboardToggle!=null)keyboardToggle.setLocked(inputLocked);
+        dimLocked(this);
+    }
+    private void dimLocked(View view){
+        if(view==keyboardToggle)return;
+        if(view instanceof ViewGroup&&containsView((ViewGroup)view,keyboardToggle)){
+            view.setAlpha(1f);
+            ViewGroup group=(ViewGroup)view;for(int i=0;i<group.getChildCount();i++)dimLocked(group.getChildAt(i));
+            return;
+        }
+        if(view!=this)view.setAlpha(inputLocked?.35f:1f);
+    }
+    private static boolean containsView(ViewGroup group,View target){
+        if(target==null)return false;
+        for(View v=target;v!=null;){ViewParent parent=v.getParent();if(parent==group)return true;v=parent instanceof View?(View)parent:null;}
+        return false;
     }
 
     private void addToolbar() {
@@ -440,9 +472,13 @@ final class ThorControlsLayout extends LinearLayout {
             if(config.middleButton) addBottomButton(footer,bindings.bottomButtons[1],"Bottom middle button");
             addBottomButton(footer,bindings.bottomButtons[2],"Bottom right button");
         }
-        Button kb = button(new ThorGlyphButton(getContext(),"keyboard"),"",getContext().getString(R.string.thor_toggle_keyboard),()->{
+        ThorGlyphButton kbGlyph = new ThorGlyphButton(getContext(),"keyboard");
+        keyboardToggle = kbGlyph;
+        Button kb = button(kbGlyph,"",getContext().getString(R.string.thor_toggle_keyboard),()->{
+            if (inputLocked) { setInputLocked(false); return; }
             toggleKeyboard();
         }); kb.setTextSize(23); kb.setTextColor(TEXT);
+        kb.setOnLongClickListener(v -> { feedback(); setInputLocked(!inputLocked); return true; });
         if(!config.mouseButtons){View spacer=new View(getContext());footer.addView(spacer,new LayoutParams(0,1,1));footer.addView(kb,new LayoutParams(dp(58),-1));}
         else footer.addView(kb,weighted(.65f,-1));
         addView(footer,new LayoutParams(-1,dp(52)));
@@ -646,6 +682,8 @@ final class ThorControlsLayout extends LinearLayout {
     private void feedback(){if(feedbackInClick)return;haptics.pulse(bindings.haptics,bindings.hapticIntensity);sounds.play(bindings.sounds,bindings.soundVolume);}
 
     private void buildKeys(LinearLayout keys) {
+        // Nightsky: the number pad has no function keys and no modifier row, just the pad and the arrows beside it.
+        if (numpad) { addNumpadRows(keys); return; }
         if (!fullscreen && extended){
             LinearLayout f=keyRow(keys);for(int i=0;i<10;i++)key(f,"F"+(i+1),KeyEvent.KEYCODE_F1+i);
             f=keyRow(keys);String[] names={"F11","F12","Ins","Del","Home","End","PgUp","PgDn","PrtSc"};
@@ -654,7 +692,6 @@ final class ThorControlsLayout extends LinearLayout {
         }
         if (!hotkeysShown()) addKeyboardTopRow(keys);
 
-        if (numpad) { addNumpadRows(keys); return; }
         boolean showSymbols = fullscreen ? fullscreenSymbols : symbols;
         if (fullscreen && fullscreenFn) addFullscreenFunctionRows(keys);
         else addLetterRows(keys, showSymbols);
@@ -698,8 +735,28 @@ final class ThorControlsLayout extends LinearLayout {
         LinearLayout holder = row();
         holder.setGravity(Gravity.CENTER);
         keys.addView(holder, fillsPad ? new LayoutParams(-1, dp(250), 5) : new LayoutParams(-1, dp(250)));
+        LinearLayout whole = row();
+        holder.addView(whole, new LayoutParams(dp(420), -1));
+        LinearLayout arrows = new LinearLayout(getContext());
+        arrows.setOrientation(VERTICAL);
+        whole.addView(arrows, new LayoutParams(0, -1, 3));
+        View gap = new View(getContext());
+        whole.addView(gap, new LayoutParams(0, 1, .4f));
         LinearLayout pad = row();
-        holder.addView(pad, new LayoutParams(dp(248), -1));
+        whole.addView(pad, new LayoutParams(0, -1, 4));
+        // Arrow keys in an inverted T, left of the pad and level with its bottom two rows, as on a keyboard.
+        View above = new View(getContext());
+        arrows.addView(above, new LayoutParams(-1, 0, 3));
+        LinearLayout upRow = row();
+        arrows.addView(upRow, new LayoutParams(-1, 0, 1));
+        upRow.addView(new View(getContext()), new LayoutParams(0, -1, 1));
+        key(upRow, "↑", KeyEvent.KEYCODE_DPAD_UP, 1);
+        upRow.addView(new View(getContext()), new LayoutParams(0, -1, 1));
+        LinearLayout downRow = row();
+        arrows.addView(downRow, new LayoutParams(-1, 0, 1));
+        key(downRow, "←", KeyEvent.KEYCODE_DPAD_LEFT, 1);
+        key(downRow, "↓", KeyEvent.KEYCODE_DPAD_DOWN, 1);
+        key(downRow, "→", KeyEvent.KEYCODE_DPAD_RIGHT, 1);
         LinearLayout left = new LinearLayout(getContext());
         left.setOrientation(VERTICAL);
         pad.addView(left, new LayoutParams(0, -1, 3));
@@ -1493,8 +1550,19 @@ final class ThorControlsLayout extends LinearLayout {
 
     private void clearEdge(){if(edgeDown!=null){edgeDown.recycle();edgeDown=null;}edgeTracking=false;edgeConsumed=false;}
     private void replayEdgeDown(){if(edgeDown!=null){MotionEvent down=edgeDown;edgeDown=null;super.dispatchTouchEvent(down);down.recycle();}edgeTracking=false;}
+    private boolean overKeyboardToggle(MotionEvent event){
+        if(keyboardToggle==null||keyboardToggle.getWidth()==0)return false;
+        int[] mine=new int[2],theirs=new int[2];getLocationOnScreen(mine);keyboardToggle.getLocationOnScreen(theirs);
+        float x=event.getX()+mine[0]-theirs[0],y=event.getY()+mine[1]-theirs[1];
+        return x>=0&&y>=0&&x<=keyboardToggle.getWidth()&&y<=keyboardToggle.getHeight();
+    }
     @Override public boolean dispatchTouchEvent(MotionEvent event){
         int action=event.getActionMasked();
+        if(inputLocked&&!settingsVisible){
+            if(action==MotionEvent.ACTION_DOWN)lockedTouchAllowed=overKeyboardToggle(event);
+            if(!lockedTouchAllowed)return true;
+            return super.dispatchTouchEvent(event);
+        }
         if(action==MotionEvent.ACTION_DOWN){
             clearEdge();
             if (!settingsVisible && !fullscreen) {

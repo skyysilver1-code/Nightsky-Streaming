@@ -96,4 +96,25 @@ public class Thor031Test {
    described(p,"Remove: first copy").performClick();assertNull(described(p,"Paste: first copy"));
   }
  }
+ @Test public void numpadDropsFunctionAndModifierKeysAndPutsArrowsBesideIt(){
+  try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
+   Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);
+   described(p,"Number pad").performClick();Thor019Test.layout(p,640,480);
+   assertNull(key(p,"Ctrl"));assertNull(key(p,"Alt"));assertNull(key(p,"Esc"));assertNull(key(p,"Tab"));
+   key(p,"↑").performClick();assertArrayEquals(new int[]{KeyEvent.KEYCODE_DPAD_UP},sink.keys.get(sink.keys.size()-1));
+   key(p,"←").performClick();assertArrayEquals(new int[]{KeyEvent.KEYCODE_DPAD_LEFT},sink.keys.get(sink.keys.size()-1));
+   assertNotNull(key(p,"↓"));assertNotNull(key(p,"→"));
+   assertTrue("arrows sit left of the pad",key(p,"←").getLeft()+((View)key(p,"←").getParent()).getLeft()<key(p,"7").getLeft()+((View)key(p,"7").getParent()).getLeft());
+  }
+ }
+ @Test public void holdingTheKeyboardButtonLocksEverythingElseAndTapUnlocks(){
+  try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
+   Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);
+   View kb=described(p,c.get().getString(com.limelight.R.string.thor_toggle_keyboard)),fn=described(p,"Number pad");
+   assertEquals(1f,fn.getAlpha(),0f);
+   kb.performLongClick();
+   assertEquals("other buttons are dimmed",.35f,fn.getAlpha(),.01f);assertEquals("the keyboard button stays bright",1f,kb.getAlpha(),0f);
+   kb.performClick();assertEquals("a tap unlocks",1f,fn.getAlpha(),0f);
+  }
+ }
 }
