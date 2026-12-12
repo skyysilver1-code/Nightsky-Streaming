@@ -96,6 +96,8 @@ public class Thor031Test {
    described(p,"Remove: first copy").performClick();assertNull(described(p,"Paste: first copy"));
   }
  }
+ private static float seen(View v){float a=1f;for(View x=v;x!=null;){a*=x.getAlpha();x=x.getParent() instanceof View?(View)x.getParent():null;}return a;}
+ private static int absLeft(View v,View top){int x=0;for(View c=v;c!=top&&c!=null;){x+=c.getLeft();c=c.getParent() instanceof View?(View)c.getParent():null;}return x;}
  @Test public void numpadDropsFunctionAndModifierKeysAndPutsArrowsBesideIt(){
   try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
    Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);
@@ -104,17 +106,17 @@ public class Thor031Test {
    key(p,"↑").performClick();assertArrayEquals(new int[]{KeyEvent.KEYCODE_DPAD_UP},sink.keys.get(sink.keys.size()-1));
    key(p,"←").performClick();assertArrayEquals(new int[]{KeyEvent.KEYCODE_DPAD_LEFT},sink.keys.get(sink.keys.size()-1));
    assertNotNull(key(p,"↓"));assertNotNull(key(p,"→"));
-   assertTrue("arrows sit left of the pad",key(p,"←").getLeft()+((View)key(p,"←").getParent()).getLeft()<key(p,"7").getLeft()+((View)key(p,"7").getParent()).getLeft());
+   assertTrue("arrows sit left of the pad",absLeft(key(p,"←"),p)<absLeft(key(p,"7"),p));
   }
  }
  @Test public void holdingTheKeyboardButtonLocksEverythingElseAndTapUnlocks(){
   try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
    Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);
    View kb=described(p,c.get().getString(com.limelight.R.string.thor_toggle_keyboard)),fn=described(p,"Number pad");
-   assertEquals(1f,fn.getAlpha(),0f);
+   assertEquals(1f,seen(fn),0f);
    kb.performLongClick();
-   assertEquals("other buttons are dimmed",.35f,fn.getAlpha(),.01f);assertEquals("the keyboard button stays bright",1f,kb.getAlpha(),0f);
-   kb.performClick();assertEquals("a tap unlocks",1f,fn.getAlpha(),0f);
+   assertEquals("other buttons are dimmed",.35f,seen(fn),.01f);assertEquals("the keyboard button stays bright",1f,seen(kb),0f);
+   kb.performClick();assertEquals("a tap unlocks",1f,seen(fn),0f);
   }
  }
 }
