@@ -9,6 +9,8 @@ public final class FingerTapGesture {
     public static final String PC_KEYBOARD = "pc_keyboard";
     public static final String NONE = "none";
     public static final long TIME_LIMIT_MS = 300;
+    /** Nightsky: the floating-keyboard tap counts from the third finger landing, and a phone-size tap takes longer. */
+    public static final long FLOATING_LIMIT_MS = 450;
 
     private boolean started, invalid;
     private long downTime;
@@ -44,9 +46,14 @@ public final class FingerTapGesture {
 
     /** Return 3, 4, or 0 for an invalid tap. Resets in every case. */
     public int finish(long time, float slop) {
+        return finish(time, slop, TIME_LIMIT_MS);
+    }
+
+    /** As {@link #finish(long, float)}, with the longest the tap may last, counted from {@link #start}. */
+    public int finish(long time, float slop, long limitMs) {
         long duration = time - downTime;
         int fingers = started && !invalid && maxPointers >= 3 && maxPointers <= 4 &&
-                duration >= 0 && duration < TIME_LIMIT_MS && travel <= slop ? maxPointers : 0;
+                duration >= 0 && duration < limitMs && travel <= slop ? maxPointers : 0;
         reset();
         return fingers;
     }

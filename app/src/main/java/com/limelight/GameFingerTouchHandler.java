@@ -255,16 +255,18 @@ final class GameFingerTouchHandler {
 
         if (action == MotionEvent.ACTION_POINTER_UP) floatingTapFingerLifted = true;
         if (!floatingTap.isStarted()) {
+            // Nightsky: three fingers may take up to FLOATING_LIMIT_MS to land, and the tap is timed from the third one,
+            // as the other finger taps are; timing it from the first finger made an ordinary tap on a big phone too slow.
             if (action != MotionEvent.ACTION_POINTER_DOWN || event.getPointerCount() != 3 || floatingTapMoved ||
-                    event.getEventTime() - event.getDownTime() >= FingerTapGesture.TIME_LIMIT_MS) return false;
+                    event.getEventTime() - event.getDownTime() >= FingerTapGesture.FLOATING_LIMIT_MS) return false;
             game.touchInput.cancelTouchInput();
-            floatingTap.start(event.getDownTime(), event.getPointerId(0), event.getX(0), event.getY(0));
+            floatingTap.start(event.getEventTime(), event.getPointerId(0), event.getX(0), event.getY(0));
         }
 
         floatingTap.pointers(event.getPointerCount());
         if (floatingTapMoved || action == MotionEvent.ACTION_CANCEL) floatingTap.invalidate();
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            int fingers = floatingTap.finish(event.getEventTime(), slop);
+            int fingers = floatingTap.finish(event.getEventTime(), slop, FingerTapGesture.FLOATING_LIMIT_MS);
             if (fingers == 3) onFingerTap(game.prefConfig.threeFingerTap);
             else if (fingers == 4) onFingerTap(game.prefConfig.fourFingerTap);
             floatingTapOrigins.clear();

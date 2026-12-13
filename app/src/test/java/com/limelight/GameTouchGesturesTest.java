@@ -645,4 +645,15 @@ public class GameTouchGesturesTest {
         finishTap(container, 3);
         assertFalse(game.keyboardInput.isFloatingKeyboardVisible());
     }
+
+    // Nightsky: an ordinary tap on a big phone (fingers land over ~100 ms, lift ~150 ms later) still counts.
+    @Test public void floatingKeyboardTapAcceptsAnUnhurriedTap() {
+        com.limelight.binding.input.touch.FingerTapGesture tap = new com.limelight.binding.input.touch.FingerTapGesture();
+        tap.start(1000, 0, 10, 10);
+        tap.pointers(3);
+        assertEquals(3, tap.finish(1000 + 400, 50, FingerTapGesture.FLOATING_LIMIT_MS));
+        tap.start(1000, 0, 10, 10);
+        tap.pointers(3);
+        assertEquals(0, tap.finish(1000 + 460, 50, FingerTapGesture.FLOATING_LIMIT_MS));
+    }
 }
