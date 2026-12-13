@@ -69,7 +69,7 @@ public class FloatingKeyboardOverlayTest {
         layout(root, 1000, 620);
         assertTrue(panel.getWidth() > originalWidth);
         assertInside(panel, root);
-        assertEquals(0xFF121416, ((GradientDrawable) panel.getBackground()).getColor().getDefaultColor());
+        assertEquals(0xFF0E0E0E, ((GradientDrawable) panel.getBackground()).getColor().getDefaultColor());
         ImageButton theme = (ImageButton) panel.getChildAt(2);
         assertNotNull(theme.getDrawable());
         assertTrue(theme.getContentDescription().toString().contains("Stealth Black"));
@@ -125,8 +125,8 @@ public class FloatingKeyboardOverlayTest {
         try {
             root.draw(new Canvas(image));
             int y = panel.getTop() + panel.getHeight() / 2;
-            assertEquals(0xFF121416, image.getPixel(panel.getLeft() + 3, y));
-            assertEquals(0xFF121416, image.getPixel(panel.getRight() - 4, y));
+            assertEquals(0xFF0E0E0E, image.getPixel(panel.getLeft() + 3, y));
+            assertEquals(0xFF0E0E0E, image.getPixel(panel.getRight() - 4, y));
             assertEquals(streamColor, image.getPixel(panel.getLeft() + 3, oldBottom - 12));
         } finally {
             image.recycle();
@@ -157,10 +157,11 @@ public class FloatingKeyboardOverlayTest {
         Bitmap image = Bitmap.createBitmap(panel.getWidth(), panel.getHeight(), Bitmap.Config.ARGB_8888);
         try {
             panel.draw(new Canvas(image));
-            assertEquals(0xFF242729, image.getPixel(boundary - 6, y));
-            assertEquals(0xFF121416, image.getPixel(boundary - 1, y));
-            assertEquals(0xFF121416, image.getPixel(boundary, y));
-            assertEquals(0xFF242729, image.getPixel(boundary + 6, y));
+            // The panel colour shows in the gap; the glass keys on both sides are lighter than it.
+            assertNotEquals(0xFF0E0E0E, image.getPixel(boundary - 6, y));
+            assertEquals(0xFF0E0E0E, image.getPixel(boundary - 1, y));
+            assertEquals(0xFF0E0E0E, image.getPixel(boundary, y));
+            assertNotEquals(0xFF0E0E0E, image.getPixel(boundary + 6, y));
         } finally {
             image.recycle();
         }

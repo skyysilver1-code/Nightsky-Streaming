@@ -246,22 +246,22 @@ public class SettingsPreviewCardTest {
         scroll.layout(0, 0, scroll.getMeasuredWidth(), scroll.getMeasuredHeight());
 
         List<SettingsPreviewCard> cards = cards(picker);
-        assertEquals(5, cards.size());
-        SettingsPreviewCard last = cards.get(VideoScaling.SAFE_FIT);
-        assertTrue("fifth choice card has wrap-sized non-zero height", last.getHeight() > 0 && grid.getHeight() > 0);
+        assertEquals(6, cards.size());
+        SettingsPreviewCard last = cards.get(VideoScaling.CENTRED_SAFE_FIT);
+        assertTrue("last choice card has wrap-sized non-zero height", last.getHeight() > 0 && grid.getHeight() > 0);
         if (grid.getHeight() > scroll.getHeight()) {
             assertTrue("ScrollView can scroll down when content exceeds short viewport", scroll.canScrollVertically(1));
             scroll.scrollTo(0, grid.getHeight() - scroll.getHeight());
-            assertTrue("scrolling to bottom reaches the fifth card", scroll.getScrollY() > 0);
+            assertTrue("scrolling to bottom reaches the last card", scroll.getScrollY() > 0);
         }
         last.performClick();
-        assertEquals(VideoScaling.SAFE_FIT, StreamSettingsSearchAndSummaries.storedVideoScaling(prefs()));
+        assertEquals(VideoScaling.CENTRED_SAFE_FIT, StreamSettingsSearchAndSummaries.storedVideoScaling(prefs()));
         assertFalse(picker.isShowing());
     }
 
     @Test
     @Config(qualifiers = "w640dp-h360dp-land")
-    public void onShortLandscapeScreenTheVideoSizePickerScrollsToTheFifthChoice() {
+    public void onShortLandscapeScreenTheVideoSizePickerScrollsToTheLastChoice() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             assertVideoSizePickerScrollsAndPicksLastChoice(controller.get(), 220);
         }
@@ -269,7 +269,7 @@ public class SettingsPreviewCardTest {
 
     @Test
     @Config(qualifiers = "w322dp-h792dp-port", fontScale = 1.4f)
-    public void onFoldCoverWithLargeFontScaleTheVideoSizePickerScrollsToAllFiveChoices() {
+    public void onFoldCoverWithLargeFontScaleTheVideoSizePickerScrollsToAllSixChoices() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             assertVideoSizePickerScrollsAndPicksLastChoice(controller.get(), 260);
         }

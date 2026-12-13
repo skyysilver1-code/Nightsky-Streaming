@@ -343,14 +343,15 @@ public class PcKeyboardEngineTest {
         engine.press(key("AltL"), 2, 120);
         engine.release(2, 180);
         assertEquals(StickyModifiers.State.LOCKED, engine.modifiers().state(PcModifier.ALT));
-        events.clear();
+        int start = events.size();
         engine.press(key("A"), 3, 500);
         engine.release(3, 540);
         engine.press(key("B"), 3, 600);
         engine.release(3, 640);
-        assertEquals("Alt stays down under both keys", List.of(A + "+", A + "-", B + "+", B + "-"), events);
-        assertEquals(KeyboardPacket.MODIFIER_ALT, (byte) modifierBits.get(0));
-        assertEquals(KeyboardPacket.MODIFIER_ALT, (byte) modifierBits.get(2));
+        assertEquals("Alt stays down under both keys", List.of(A + "+", A + "-", B + "+", B + "-"),
+                events.subList(start, events.size()));
+        assertEquals(KeyboardPacket.MODIFIER_ALT, (byte) modifierBits.get(start));
+        assertEquals(KeyboardPacket.MODIFIER_ALT, (byte) modifierBits.get(start + 2));
         assertEquals(StickyModifiers.State.LOCKED, engine.modifiers().state(PcModifier.ALT));
         engine.press(key("AltL"), 4, 2000);
         engine.release(4, 2060);
