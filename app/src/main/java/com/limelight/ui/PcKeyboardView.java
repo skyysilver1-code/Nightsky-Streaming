@@ -188,6 +188,7 @@ public final class PcKeyboardView extends View {
         unitX = w / layout.widthUnits();
         unitY = h / (float) layout.rowCount();
         updateGestureExclusion(w, h);
+        glassKeys.clear();
     }
 
     @Override
@@ -308,12 +309,6 @@ public final class PcKeyboardView extends View {
         canvas.translate(keyRect.left, keyRect.top);
         glass.draw(canvas);
         canvas.restoreToCount(save);
-    }
-
-    @Override
-    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-        super.onSizeChanged(w, h, oldw, oldh);
-        glassKeys.clear();
     }
 
     private void drawLabel(Canvas canvas, PcKey key, String label, boolean shift, float baseSize,
