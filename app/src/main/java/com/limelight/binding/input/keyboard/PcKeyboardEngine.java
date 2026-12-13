@@ -49,6 +49,92 @@ public final class PcKeyboardEngine {
     /** Whether a key was pressed while the modifier was down, so letting it go is not a lone tap. */
     private final boolean[] combined = new boolean[MODIFIERS.length];
     private final List<Held> held = new ArrayList<>();
+    // Nightsky: with touch-held modifiers a finger on Shift, Ctrl, Alt or Win sends the real key while it rests there
+    // (so it registers in a keyboard test), a quick tap arms it for the next key, and a second quick tap keeps it armed
+    // until it is tapped again, as on the AYN Thor's bottom-screen keyboard.
+    public static final long MODIFIER_TAP_MS = 400, MODIFIER_DOUBLE_TAP_MS = 300;
+    private boolean touchModifiers;
+    private long lastNow;
+    private final List<ModifierTouch> modifierTouches = new ArrayList<>(2);
+    private final EnumMap<PcModifier, Long> lastModifierTap = new EnumMap<>(PcModifier.class);
+
+    private static final class ModifierTouch {
+        final Object owner;
+        final PcModifier modifier;
+        final StickyModifiers.State before;
+        final long down;
+        boolean combinedWithKey;
+
+        ModifierTouch(Object owner, PcModifier modifier, StickyModifiers.State before, long down) {
+            this.owner = owner;
+            this.modifier = modifier;
+            this.before = before;
+            this.down = down;
+        }
+    }
+
+    /** Switches finger-held modifiers on: hold sends the key, tap arms, double tap keeps it armed. */
+    public void setTouchModifiers(boolean enabled) {
+        touchModifiers = enabled;
+    }
+
+    /** Whether a finger is resting on the modifier key, so the view draws it pressed. */
+    public boolean isModifierTouched(PcKey key) {
+        if (key.modifier == null) return false;
+        for (int i = 0; i < modifierTouches.size(); i++) {
+            if (modifierTouches.get(i).modifier == key.modifier) return true;
+        }
+        return false;
+    }
+
+    private ModifierTouch findModifierTouch(Object owner) {
+        for (int i = 0; i < modifierTouches.size(); i++) {
+            if (modifierTouches.get(i).owner.equals(owner)) return modifierTouches.get(i);
+        }
+        return null;
+    }
+
+    private void modifierDown(PcModifier modifier, Object owner, long now) {
+        if (findModifierTouch(owner) != null) return;
+        modifierTouches.add(new ModifierTouch(owner, modifier, sticky.state(modifier), now));
+        setHostDown(modifier, true);
+    }
+
+    private void modifierUp(ModifierTouch touch, long now) {
+        modifierTouches.remove(touch);
+        PcModifier modifier = touch.modifier;
+        boolean tap = !touch.combinedWithKey && now - touch.down < MODIFIER_TAP_MS;
+        if (tap) {
+            Long last = lastModifierTap.get(modifier);
+            if (touch.before == StickyModifiers.State.LOCKED) {
+                sticky.set(modifier, StickyModifiers.State.OFF);
+                lastModifierTap.remove(modifier);
+            } else if (touch.before == StickyModifiers.State.ONCE) {
+                boolean quick = last != null && now - last <= MODIFIER_DOUBLE_TAP_MS;
+                sticky.set(modifier, quick ? StickyModifiers.State.LOCKED : StickyModifiers.State.OFF);
+                lastModifierTap.remove(modifier);
+            } else {
+                sticky.set(modifier, StickyModifiers.State.ONCE);
+                lastModifierTap.put(modifier, now);
+            }
+        } else if (touch.before != StickyModifiers.State.LOCKED) {
+            // Held and used, or held long: let it go, and drop an arming it was resting on.
+            sticky.set(modifier, StickyModifiers.State.OFF);
+            lastModifierTap.remove(modifier);
+        }
+        // A locked modifier stays down; every other one is let go of now (an armed one rejoins with the next key).
+        if (sticky.state(modifier) != StickyModifiers.State.LOCKED && !usedByHeldKey(modifier)
+                && !modifierStillTouched(modifier)) {
+            setHostDown(modifier, false);
+        }
+    }
+
+    private boolean modifierStillTouched(PcModifier modifier) {
+        for (int i = 0; i < modifierTouches.size(); i++) {
+            if (modifierTouches.get(i).modifier == modifier) return true;
+        }
+        return false;
+    }
 
     public PcKeyboardEngine(Output output) {
         this(output, false);
@@ -79,6 +165,7 @@ public final class PcKeyboardEngine {
 
     /** Whether the key is down now, for any owner; the view draws it pressed. */
     public boolean isKeyHeld(PcKey key) {
+        if (isModifierTouched(key)) return true;
         for (int i = 0; i < held.size(); i++) {
             if (held.get(i).key == key) return true;
         }
@@ -87,17 +174,21 @@ public final class PcKeyboardEngine {
 
     /** Press a key for the given owner (a touch pointer or a controller button). A modifier key only changes state. */
     public void press(PcKey key, Object owner, long now) {
+        lastNow = now;
         if (key.modifier != null) {
-            tapModifier(key.modifier);
+            if (touchModifiers && owner instanceof Integer) modifierDown(key.modifier, owner, now);
+            else tapModifier(key.modifier);
             return;
         }
         if (find(owner) != null) return;
+        for (int i = 0; i < modifierTouches.size(); i++) modifierTouches.get(i).combinedWithKey = true;
         if (key.vk == KeyboardTranslator.VK_CAPS_LOCK) {
             if (isKeyHeld(key)) return;
             capsLockActive = !capsLockActive;
         }
         Held entry = new Held(owner, key);
         for (PcModifier modifier : MODIFIERS) {
+            if (isHostDown(modifier)) combined[modifier.ordinal()] = true;
             if (!sticky.isActive(modifier)) continue;
             setHostDown(modifier, true);
             combined[modifier.ordinal()] = true;
@@ -112,6 +203,17 @@ public final class PcKeyboardEngine {
 
     /** Release the key the owner pressed, and the armed modifiers it used. */
     public void release(Object owner) {
+        release(owner, lastNow);
+    }
+
+    /** As {@link #release(Object)}, at the time the finger lifted. */
+    public void release(Object owner, long now) {
+        lastNow = Math.max(lastNow, now);
+        ModifierTouch touch = findModifierTouch(owner);
+        if (touch != null) {
+            modifierUp(touch, now);
+            return;
+        }
         Held entry = find(owner);
         if (entry == null) return;
         held.remove(entry);
@@ -157,6 +259,12 @@ public final class PcKeyboardEngine {
 
     /** Release every key held by a touch pointer, leaving pad-owned keys and locked modifiers intact. */
     public void releaseTouches() {
+        for (int i = modifierTouches.size() - 1; i >= 0; i--) {
+            // A touch the system took away is a hold, not a tap.
+            ModifierTouch touch = modifierTouches.get(i);
+            touch.combinedWithKey = true;
+            modifierUp(touch, lastNow);
+        }
         for (int i = held.size() - 1; i >= 0; i--) {
             if (held.get(i).owner instanceof Integer) {
                 release(held.get(i).owner);
@@ -170,6 +278,8 @@ public final class PcKeyboardEngine {
             Held entry = held.remove(i);
             output.send(entry.key.vk, false, hostBits());
         }
+        modifierTouches.clear();
+        lastModifierTap.clear();
         for (PcModifier modifier : MODIFIERS) setHostDown(modifier, false);
         sticky.clear();
     }

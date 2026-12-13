@@ -297,4 +297,86 @@ public class PcKeyboardEngineTest {
         engine.releaseAll();
         assertNothingStuck();
     }
+
+    // Finger-held modifiers, as on the bottom-screen keyboard: hold sends the key, tap arms, double tap keeps it armed.
+
+    @Test
+    public void aFingerHeldModifierSendsTheRealKeyWhileItRests() {
+        engine.setTouchModifiers(true);
+        engine.press(key("CtrlL"), 1, 0);
+        assertEquals(List.of(CTRL + "+"), events);
+        engine.release(1, 900);
+        assertEquals(List.of(CTRL + "+", CTRL + "-"), events);
+        assertFalse(engine.modifiers().isActive(PcModifier.CTRL));
+        assertNothingStuck();
+    }
+
+    @Test
+    public void aHeldModifierJoinsTheKeyPressedMeanwhile() {
+        engine.setTouchModifiers(true);
+        engine.press(key("ShiftL"), 1, 0);
+        engine.press(key("A"), 2, 100);
+        engine.release(2, 150);
+        engine.release(1, 200);
+        assertEquals(List.of(SHIFT + "+", A + "+", A + "-", SHIFT + "-"), events);
+        assertFalse("a hold that joined a key arms nothing", engine.modifiers().isActive(PcModifier.SHIFT));
+    }
+
+    @Test
+    public void aQuickTapArmsTheModifierForTheNextKey() {
+        engine.setTouchModifiers(true);
+        engine.press(key("CtrlL"), 1, 0);
+        engine.release(1, 80);
+        assertTrue(engine.modifiers().isActive(PcModifier.CTRL));
+        events.clear();
+        engine.press(key("A"), 2, 500);
+        engine.release(2, 540);
+        assertEquals(List.of(CTRL + "+", A + "+", A + "-", CTRL + "-"), events);
+        assertFalse(engine.modifiers().isActive(PcModifier.CTRL));
+    }
+
+    @Test
+    public void aDoubleTapKeepsTheModifierArmedUntilTappedAgain() {
+        engine.setTouchModifiers(true);
+        engine.press(key("AltL"), 1, 0);
+        engine.release(1, 60);
+        engine.press(key("AltL"), 2, 120);
+        engine.release(2, 180);
+        assertEquals(StickyModifiers.State.LOCKED, engine.modifiers().state(PcModifier.ALT));
+        events.clear();
+        engine.press(key("A"), 3, 500);
+        engine.release(3, 540);
+        engine.press(key("B"), 3, 600);
+        engine.release(3, 640);
+        assertEquals("Alt stays down under both keys", List.of(A + "+", A + "-", B + "+", B + "-"), events);
+        assertEquals(KeyboardPacket.MODIFIER_ALT, (byte) modifierBits.get(0));
+        assertEquals(KeyboardPacket.MODIFIER_ALT, (byte) modifierBits.get(2));
+        assertEquals(StickyModifiers.State.LOCKED, engine.modifiers().state(PcModifier.ALT));
+        engine.press(key("AltL"), 4, 2000);
+        engine.release(4, 2060);
+        assertFalse(engine.modifiers().isActive(PcModifier.ALT));
+        engine.releaseAll();
+        assertNothingStuck();
+    }
+
+    @Test
+    public void aSlowSecondTapOnAnArmedModifierDisarmsIt() {
+        engine.setTouchModifiers(true);
+        engine.press(key("ShiftL"), 1, 0);
+        engine.release(1, 60);
+        engine.press(key("ShiftL"), 2, 1000);
+        engine.release(2, 1060);
+        assertFalse(engine.modifiers().isActive(PcModifier.SHIFT));
+        engine.releaseAll();
+        assertNothingStuck();
+    }
+
+    @Test
+    public void aCancelledTouchOnAModifierLeavesNothingStuck() {
+        engine.setTouchModifiers(true);
+        engine.press(key("ShiftL"), 1, 0);
+        engine.releaseTouches();
+        assertFalse(engine.modifiers().isActive(PcModifier.SHIFT));
+        assertNothingStuck();
+    }
 }

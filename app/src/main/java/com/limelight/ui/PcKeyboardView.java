@@ -23,7 +23,9 @@ import com.limelight.binding.input.keyboard.PcKeyboardLayout;
 import com.limelight.binding.input.keyboard.PcModifier;
 import com.limelight.binding.input.keyboard.StickyModifiers;
 
+import android.graphics.drawable.Drawable;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 
 /**
@@ -51,6 +53,11 @@ public final class PcKeyboardView extends View {
     private float keyOpacity = 1f;
     private boolean ticking, haptics = true;
     private boolean floating, oled;
+    // The floating keyboard's keys are the bottom screen's glass keys: resting, pressed, and armed or locked.
+    private static final int[] GLASS_RESTING = {0xff242424, 0xff131313, 0xff131313, 0xff202020};
+    private static final int[] GLASS_PRESSED = {0xff2e2e2e, 0xff1d1d1d, 0xff1d1d1d, 0xff2e2e2e};
+    private static final int GLASS_RIM = 0xff424242, GLASS_ACCENT = 0xff818a93, GLASS_TEXT = 0xffededed;
+    private final HashMap<Long, Drawable> glassKeys = new HashMap<>();
     private ThorSounds floatingSounds;
     private int heightLimit = Integer.MAX_VALUE;
     // Nightsky: the keys stretch to the height given (Remote Input's top-screen keyboard).
@@ -258,13 +265,13 @@ public final class PcKeyboardView extends View {
                 boolean modifierActive = state != StickyModifiers.State.OFF ||
                         (capsLock && key.vk == KeyboardTranslator.VK_CAPS_LOCK);
                 if (floating) {
-                    fill.setColor(pressed ? (oled ? 0xFF16191C : 0xFF191C1E) : oled ? 0xFF000000 : 0xFF242729);
+                    drawGlassKey(canvas, rect, radius, pressed, modifierActive);
                 } else {
                     int baseFill = pressed ? keyPressed : state == StickyModifiers.State.LOCKED ? locked
                             : state == StickyModifiers.State.ONCE ? armed : key.modifier != null ? keyModifier : this.key;
                     fill.setColor(applyKeyOpacity(baseFill));
                 }
-                canvas.drawRoundRect(rect, radius, radius, fill);
+                if (!floating) canvas.drawRoundRect(rect, radius, radius, fill);
                 int keyRim = floating ? 0 : rim != 0 ? rim : (translucent ? translucentRim : 0);
                 if (keyRim != 0) {
                     stroke.setStrokeWidth(Math.max(1f, gap / 2));
@@ -272,18 +279,41 @@ public final class PcKeyboardView extends View {
                     canvas.drawRoundRect(rect, radius, radius, stroke);
                     stroke.setStrokeWidth(ring);
                 }
-                if (floating || key == focused) {
-                    stroke.setColor(floating ? (modifierActive ? 0xFF838D99 : oled ? 0xFF34383B : 0xFF3B4043)
-                            : focusRing(state == StickyModifiers.State.LOCKED && !pressed));
+                if (!floating && key == focused) {
+                    stroke.setColor(focusRing(state == StickyModifiers.State.LOCKED && !pressed));
                     canvas.drawRoundRect(rect, radius, radius, stroke);
                 }
                 String legend = floating ? key.floatingLabelFor(shift, altGr, capsLock) : key.labelFor(shift, altGr);
-                int legendColor = floating ? 0xFFC1C7CB : pressed ? label : state == StickyModifiers.State.LOCKED
+                int legendColor = floating ? (modifierActive ? 0xFFFFFFFF : GLASS_TEXT) : pressed ? label : state == StickyModifiers.State.LOCKED
                         ? labelLocked : state == StickyModifiers.State.ONCE ? labelArmed : label;
                 drawLabel(canvas, key, legend, shift, baseSize, legendColor,
                         floating && pressed ? getResources().getDisplayMetrics().density : 0);
             }
         }
+    }
+
+    private void drawGlassKey(Canvas canvas, RectF keyRect, float radius, boolean pressed, boolean active) {
+        int w = Math.max(1, Math.round(keyRect.width())), h = Math.max(1, Math.round(keyRect.height()));
+        int look = pressed ? 1 : active ? 2 : 0;
+        long id = ((long) w << 34) | ((long) h << 4) | look;
+        Drawable glass = glassKeys.get(id);
+        if (glass == null) {
+            glass = new ThorButtonShape.GlassRim(getContext(), radius,
+                    pressed || active ? GLASS_PRESSED : GLASS_RESTING, active ? GLASS_ACCENT : GLASS_RIM,
+                    pressed || active);
+            glass.setBounds(0, 0, w, h);
+            glassKeys.put(id, glass);
+        }
+        int save = canvas.save();
+        canvas.translate(keyRect.left, keyRect.top);
+        glass.draw(canvas);
+        canvas.restoreToCount(save);
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        glassKeys.clear();
     }
 
     private void drawLabel(Canvas canvas, PcKey key, String label, boolean shift, float baseSize,
@@ -354,7 +384,7 @@ public final class PcKeyboardView extends View {
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
                 int pointerId = event.getPointerId(event.getActionIndex());
-                controller.touchUp(pointerId);
+                controller.touchUp(pointerId, event.getEventTime());
                 changed();
                 return true;
             }

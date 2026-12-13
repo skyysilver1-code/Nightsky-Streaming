@@ -29,6 +29,8 @@ Always, before a new Nightjar release becomes the base: (1) audit the upstream d
 ## Changes in Build 319
 
 - New Video scaling choice, Centered safe fit: like Safe fit, but the gap kept for the camera cutout and rounded corners is mirrored on the opposite side, so the picture stays centred and the camera sits over black. Stored as `safe_fit_centred`; older builds read it as Fit.
+- Floating keyboard: Shift, Ctrl, Alt and Win act like the bottom screen's modifiers (hold sends the real key, tap arms for the next key, double tap keeps it armed until tapped again), and its keys use the bottom screen's glass look. The theme button toggles dark glass and All Black OLED panels.
+- Three-finger tap for the floating keyboard is timed from the third finger landing and allows up to 450 ms from the first touch (was 300 ms from the first touch), for phones such as the OnePlus 15R.
 
 ## Changes in Build 317
 

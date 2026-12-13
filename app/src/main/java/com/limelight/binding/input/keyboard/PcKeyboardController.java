@@ -107,6 +107,12 @@ public final class PcKeyboardController {
         host.changed();
     }
 
+    /** As {@link #touchUp(int)}, at the time the finger lifted, so a quick tap on a modifier is told from a hold. */
+    public void touchUp(int pointerId, long now) {
+        engine.release(pointerId, now);
+        host.changed();
+    }
+
     /** Release every touch-held key without disturbing pad holds or locked modifiers. */
     public void releaseTouches() {
         engine.releaseTouches();

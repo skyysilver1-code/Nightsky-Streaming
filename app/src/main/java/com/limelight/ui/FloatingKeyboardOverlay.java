@@ -66,6 +66,7 @@ public final class FloatingKeyboardOverlay extends FrameLayout {
             @Override public void close() { close.run(); }
             @Override public void changed() { keys.changed(); }
         }, true);
+        controller.engine().setTouchModifiers(true);
         keys = new PcKeyboardView(context, controller);
         LayoutParams keysParams = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP);
         keysParams.setMargins(side, header, side, 0);
@@ -131,9 +132,9 @@ public final class FloatingKeyboardOverlay extends FrameLayout {
 
     private void applyTheme() {
         GradientDrawable panel = new GradientDrawable();
-        panel.setColor(oled ? 0xFF000000 : 0xFF121416);
+        panel.setColor(oled ? 0xFF000000 : 0xFF0E0E0E);
         panel.setCornerRadius(dp(12));
-        panel.setStroke(dp(1), oled ? 0xFF34383B : 0xFF3B4043);
+        panel.setStroke(dp(1), oled ? 0xFF303030 : 0xFF424242);
         this.panel.setBackground(panel);
         String themeName = getContext().getString(oled ? R.string.floating_keyboard_oled : R.string.floating_keyboard_stealth);
         theme.setContentDescription(getContext().getString(R.string.floating_keyboard_theme_toggle, themeName));
