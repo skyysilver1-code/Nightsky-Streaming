@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 319
+# Nightsky Streaming Build 331
 
-Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky319`, version code 1571. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky331`, version code 1573. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -26,11 +26,14 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
 
+## Changes in Build 331
+
+- Double tap on Win (floating and bottom-screen keyboards) sends a lone Windows key press to open Start; one tap still arms Win. Three-finger floating-keyboard tap now also counts a system cancel inside the tap window (fingers close together), tolerates finger-split flicker and palm-like tool types, and allows 36 dp of movement.
+
 ## Changes in Build 319
 
 - New Video scaling choice, Centered safe fit: like Safe fit, but the gap kept for the camera cutout and rounded corners is mirrored on the opposite side, so the picture stays centred and the camera sits over black. Stored as `safe_fit_centred`; older builds read it as Fit.
 - Floating keyboard: Shift, Ctrl, Alt and Win act like the bottom screen's modifiers (hold sends the real key, tap arms for the next key, double tap keeps it armed until tapped again), and its keys use the bottom screen's glass look. The theme button toggles dark glass and All Black OLED panels.
-- Double tap on Win (floating and bottom-screen keyboards) sends a lone Windows key press to open Start; one tap still arms Win. Three-finger floating-keyboard tap now also counts a system cancel inside the tap window (fingers close together), tolerates finger-split flicker and palm-like tool types, and allows 36 dp of movement.
 - Three-finger tap for the floating keyboard is timed from the third finger landing and allows up to 450 ms from the first touch (was 300 ms from the first touch), for phones such as the OnePlus 15R.
 
 ## Changes in Build 317
