@@ -554,6 +554,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override public boolean isWindowedStream() { return videoOutput.isWindowedStream(); }
     protected boolean windowCoversDisplay() { return videoOutput.windowCoversDisplay(); }
     @Override public boolean usesFullDisplayForVideo() { return videoOutput.usesFullDisplayForVideo(); }
+    @Override public boolean centresSafeArea() { return prefConfig != null && VideoScaling.centresSafeArea(prefConfig.videoScaling); }
     @Override public boolean keepsCornersClear() { return prefConfig != null && VideoScaling.keepsCornersClear(prefConfig.videoScaling); }
 
     @Override

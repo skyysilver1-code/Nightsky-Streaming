@@ -90,6 +90,17 @@ public class VideoScalingTest {
     }
 
     @Test
+    public void centredSafeFitKeepsTheCameraGapOnBothSides() {
+        assertEquals(VideoScaling.CENTRED_SAFE_FIT, VideoScaling.resolve("safe_fit_centred", false));
+        assertTrue(VideoScaling.keepsCornersClear(VideoScaling.CENTRED_SAFE_FIT));
+        assertTrue(VideoScaling.centresSafeArea(VideoScaling.CENTRED_SAFE_FIT));
+        assertFalse(VideoScaling.centresSafeArea(VideoScaling.SAFE_FIT));
+        assertFalse(VideoScaling.legacyStretch(VideoScaling.CENTRED_SAFE_FIT));
+        assertEquals(androidx.core.graphics.Insets.of(120, 30, 120, 30),
+                AdaptiveLayout.centred(androidx.core.graphics.Insets.of(120, 0, 40, 30)));
+    }
+
+    @Test
     public void fitLetterboxesAndPillarboxes() {
         // 16:9 on a 20:9 phone: bars left and right.
         assertRect(layout(VideoScaling.FIT, VideoScaling.CENTER, 1920, 1080, 2400, 1080), 240, 0, 1920, 1080);

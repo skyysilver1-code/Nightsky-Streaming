@@ -7,8 +7,9 @@
         <item>Rozciągnij</item>
         <item>Piksele 1:1</item>
         <item>Bezpieczne dopasowanie</item>
+        <item>Bezpieczne dopasowanie (wyśrodkowane)</item>
     </string-array>
-    <string name="video_scaling_help">Dopasuj: pokazuje cały obraz z pasami, jeśli proporcje są inne.\nWypełnij (przytnij): wypełnia ekran bez zniekształceń, przycinając nadmiar.\nRozciągnij: wypełnia ekran przez rozciągnięcie.\nPiksele 1:1: wyświetla natywne piksele strumienia (ramki, jeśli mniejszy; przycięcie, jeśli większy).\nBezpieczne dopasowanie: jak Dopasuj, z dala od wycięcia aparatu i zaokrąglonych rogów.\n\nPozycja wideo wyrównuje tryb Dopasuj lub 1:1 do górnej krawędzi. Powiększanie szczypnięciem działa w każdym trybie.</string>
+    <string name="video_scaling_help">Dopasuj: pokazuje cały obraz z pasami, jeśli proporcje są inne.\nWypełnij (przytnij): wypełnia ekran bez zniekształceń, przycinając nadmiar.\nRozciągnij: wypełnia ekran przez rozciągnięcie.\nPiksele 1:1: wyświetla natywne piksele strumienia (ramki, jeśli mniejszy; przycięcie, jeśli większy).\nBezpieczne dopasowanie: jak Dopasuj, z dala od wycięcia aparatu i zaokrąglonych rogów.\nBezpieczne dopasowanie (wyśrodkowane): jak wyżej, z takim samym marginesem po drugiej stronie, aby obraz pozostał na środku.\n\nPozycja wideo wyrównuje tryb Dopasuj lub 1:1 do górnej krawędzi. Powiększanie szczypnięciem działa w każdym trybie.</string>
     <string name="title_video_alignment">Pozycja wideo</string>
     <string name="summary_video_alignment">Ustawia obraz w trybie Dopasuj lub 1:1 na środku albo wyrównany do górnej krawędzi ekranu.</string>
     <string-array name="video_alignment_names">

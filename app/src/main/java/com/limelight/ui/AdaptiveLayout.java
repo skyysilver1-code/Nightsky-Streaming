@@ -174,6 +174,7 @@ public final class AdaptiveLayout {
         Insets insets = windowInsets.getInsets(types);
         if (types == WindowInsetsCompat.Type.displayCutout() && ((StreamWindow) activity).keepsCornersClear()) {
             insets = safeFitArea(insets);
+            if (((StreamWindow) activity).centresSafeArea()) insets = centred(insets);
         }
         if (!handleSystemInsets) {
             // Material accounts for system bars, but a landscape camera cutout may extend farther.
@@ -286,6 +287,12 @@ public final class AdaptiveLayout {
             }
         }
         return safeFitArea(cutout, windowInsets.getInsets(WindowInsetsCompat.Type.mandatorySystemGestures()), tl, tr, br, bl);
+    }
+
+    /** The larger gap on each axis on both sides, so a centred picture stays centred on the panel. */
+    static Insets centred(Insets area) {
+        int sides = Math.max(area.left, area.right), ends = Math.max(area.top, area.bottom);
+        return Insets.of(sides, ends, sides, ends);
     }
 
     static Insets safeFitArea(Insets cutout, Insets gestures, int tl, int tr, int br, int bl) {
