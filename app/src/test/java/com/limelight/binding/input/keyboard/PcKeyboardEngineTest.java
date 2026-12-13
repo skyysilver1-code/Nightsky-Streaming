@@ -380,4 +380,19 @@ public class PcKeyboardEngineTest {
         assertFalse(engine.modifiers().isActive(PcModifier.SHIFT));
         assertNothingStuck();
     }
+
+    @Test
+    public void aDoubleFingerTapOnWinOpensTheStartMenuInsteadOfLockingIt() {
+        engine.setTouchModifiers(true);
+        engine.press(key("WinL"), 1, 0);
+        engine.release(1, 60);
+        engine.press(key("WinL"), 2, 120);
+        engine.release(2, 180);
+        assertEquals(StickyModifiers.State.OFF, engine.modifiers().state(PcModifier.WIN));
+        assertEquals("Win goes down and up alone, with no neutral key to hide the Start menu",
+                List.of(WIN + "+", WIN + "-", WIN + "+", WIN + "-"),
+                events.stream().filter(e -> !e.startsWith(NEUTRAL)).collect(java.util.stream.Collectors.toList()));
+        assertFalse(events.subList(2, events.size()).contains(NEUTRAL + "+"));
+        assertNothingStuck();
+    }
 }

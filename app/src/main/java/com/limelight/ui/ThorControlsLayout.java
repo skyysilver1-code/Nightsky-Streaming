@@ -508,6 +508,9 @@ final class ThorControlsLayout extends LinearLayout {
     private void modifierTapped(int code){
         long now=android.os.SystemClock.uptimeMillis();Long last=lastModifierTap.get(code);
         if(lockedModifiers.remove(code)){modifiers.remove(code);lastModifierTap.remove(code);}
+        else if(code==KeyEvent.KEYCODE_META_LEFT&&last!=null&&now-last<=android.view.ViewConfiguration.getDoubleTapTimeout()){
+            // A double tap on Win opens the Start menu instead of keeping Win armed.
+            modifiers.remove(code);lastModifierTap.remove(code);sink.sendKeys(new int[]{KeyEvent.KEYCODE_META_LEFT});}
         else if(last!=null&&now-last<=android.view.ViewConfiguration.getDoubleTapTimeout()){lockedModifiers.add(code);modifiers.add(code);lastModifierTap.remove(code);}
         else{lastModifierTap.put(code,now);if(!modifiers.remove(code))modifiers.add(code);}
         refreshModifiers();

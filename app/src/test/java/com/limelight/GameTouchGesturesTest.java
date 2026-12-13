@@ -646,6 +646,19 @@ public class GameTouchGesturesTest {
         assertFalse(game.keyboardInput.isFloatingKeyboardVisible());
     }
 
+    // Nightsky: phones that cancel the touches when three fingers land close together still open the floating keyboard.
+    @Test public void floatingKeyboardTapCountsASystemCancelInsideTheTapWindow() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
+        config.threeFingerTap = FingerTapGesture.FLOATING_KEYBOARD;
+        FrameLayout container = gestureContainer(game);
+        beginTap(container, 3);
+        dispatch(container, MotionEvent.ACTION_CANCEL, 0, new int[] {0, 1, 2},
+                point(0), point(1), point(2));
+        assertTrue(game.keyboardInput.isFloatingKeyboardVisible());
+    }
+
     // Nightsky: an ordinary tap on a big phone (fingers land over ~100 ms, lift ~150 ms later) still counts.
     @Test public void floatingKeyboardTapAcceptsAnUnhurriedTap() {
         com.limelight.binding.input.touch.FingerTapGesture tap = new com.limelight.binding.input.touch.FingerTapGesture();

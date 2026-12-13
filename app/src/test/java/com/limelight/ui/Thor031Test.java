@@ -67,6 +67,15 @@ public class Thor031Test {
    idle(600);View win=key(p,"Win");touch(win,4000,MotionEvent.ACTION_DOWN,10,10);touch(win,4040,MotionEvent.ACTION_UP,10,10);assertTrue(win.isSelected());
   }
  }
+ @Test public void doubleTapOnWinOpensTheStartMenuInsteadOfKeepingItArmed(){
+  try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
+   Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);View win=key(p,"Win");
+   touch(win,1000,MotionEvent.ACTION_DOWN,10,10);touch(win,1040,MotionEvent.ACTION_UP,10,10);assertTrue("a tap arms Win",win.isSelected());
+   touch(win,1100,MotionEvent.ACTION_DOWN,10,10);touch(win,1140,MotionEvent.ACTION_UP,10,10);
+   assertFalse("a double tap does not keep Win armed",win.isSelected());
+   assertEquals(1,sink.keys.size());assertArrayEquals(new int[]{KeyEvent.KEYCODE_META_LEFT},sink.keys.get(0));
+  }
+ }
  @Test public void shiftBesideWinSendsRightShift(){
   try(var c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
    Thor019Test.Inputs sink=new Thor019Test.Inputs();DesktopControlsPanel p=panel(c.get(),sink,false);

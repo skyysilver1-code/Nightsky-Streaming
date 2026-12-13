@@ -37,7 +37,7 @@ final class GameFingerTouchHandler {
     private final TouchContext[] touchContextMap = new TouchContext[2];
     private final TwoFingerTapGesture twoFingerTap = new TwoFingerTapGesture();
     // Nightsky: the floating keyboard's three- or four-finger tap.
-    private static final int FLOATING_TAP_SLOP_DP = 24;
+    private static final int FLOATING_TAP_SLOP_DP = 36;
     private final FingerTapGesture floatingTap = new FingerTapGesture();
     private final SparseArray<PointF> floatingTapOrigins = new SparseArray<>();
     private boolean floatingTapMoved, floatingTapFingerLifted;
@@ -232,7 +232,9 @@ final class GameFingerTouchHandler {
         }
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             int index = event.getActionIndex();
-            if (floatingTapFingerLifted || event.getToolType(index) != MotionEvent.TOOL_TYPE_FINGER) {
+            // Nightsky: fingers close together can be reported as one blob that splits and joins, or as a palm, so a
+            // finger lifting before the tap has started and any finger-like tool type no longer spoil the tap.
+            if ((floatingTapFingerLifted && floatingTap.isStarted()) || !fingerLikeTool(event.getToolType(index))) {
                 floatingTapMoved = true;
             }
             floatingTapOrigins.put(event.getPointerId(index), new PointF(event.getX(index), event.getY(index)));
@@ -250,8 +252,11 @@ final class GameFingerTouchHandler {
                 floatingTapMoved |= exceededTapSlop(origin, event.getX(index), event.getY(index), slop);
             }
         }
+        // Some devices (seen on ColorOS) cancel the touches when three fingers land close together, taking them for
+        // a system gesture or a palm. Such a cancel inside the tap window, with the fingers still, is the tap.
+        boolean cancelIsTap = action == MotionEvent.ACTION_CANCEL && floatingTap.isStarted() && !floatingTapMoved;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0) floatingTapMoved = true;
+                (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0 && !cancelIsTap) floatingTapMoved = true;
 
         if (action == MotionEvent.ACTION_POINTER_UP) floatingTapFingerLifted = true;
         if (!floatingTap.isStarted()) {
@@ -264,7 +269,7 @@ final class GameFingerTouchHandler {
         }
 
         floatingTap.pointers(event.getPointerCount());
-        if (floatingTapMoved || action == MotionEvent.ACTION_CANCEL) floatingTap.invalidate();
+        if (floatingTapMoved || (action == MotionEvent.ACTION_CANCEL && !cancelIsTap)) floatingTap.invalidate();
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             int fingers = floatingTap.finish(event.getEventTime(), slop, FingerTapGesture.FLOATING_LIMIT_MS);
             if (fingers == 3) onFingerTap(game.prefConfig.threeFingerTap);
@@ -272,6 +277,11 @@ final class GameFingerTouchHandler {
             floatingTapOrigins.clear();
         }
         return true;
+    }
+
+    private static boolean fingerLikeTool(int toolType) {
+        return toolType == MotionEvent.TOOL_TYPE_FINGER || toolType == MotionEvent.TOOL_TYPE_UNKNOWN ||
+                toolType == 5; // TOOL_TYPE_PALM, which needs a newer SDK constant
     }
 
     private static boolean exceededTapSlop(PointF origin, float x, float y, float slop) {

@@ -111,8 +111,14 @@ public final class PcKeyboardEngine {
                 lastModifierTap.remove(modifier);
             } else if (touch.before == StickyModifiers.State.ONCE) {
                 boolean quick = last != null && now - last <= MODIFIER_DOUBLE_TAP_MS;
-                sticky.set(modifier, quick ? StickyModifiers.State.LOCKED : StickyModifiers.State.OFF);
                 lastModifierTap.remove(modifier);
+                if (quick && modifier == PcModifier.WIN) {
+                    // A double tap on Win is the Start menu: Win goes down and up on its own, with nothing to hide it.
+                    sticky.set(modifier, StickyModifiers.State.OFF);
+                    setHostDown(modifier, false, true);
+                    return;
+                }
+                sticky.set(modifier, quick ? StickyModifiers.State.LOCKED : StickyModifiers.State.OFF);
             } else {
                 sticky.set(modifier, StickyModifiers.State.ONCE);
                 lastModifierTap.put(modifier, now);
