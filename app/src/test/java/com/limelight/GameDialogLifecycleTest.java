@@ -122,7 +122,7 @@ public class GameDialogLifecycleTest {
 
     @Test
     @Config(qualifiers = "w640dp-h360dp-land")
-    public void showVideoScalingDialogOnShortLandscapeScreenOffersAllFiveModesAndScrollsToSafeFit() {
+    public void showVideoScalingDialogOnShortLandscapeScreenOffersAllSixModesAndScrollsToSafeFit() {
         Game game = establishedGame();
         try {
             com.limelight.preferences.PreferenceConfiguration config = ReflectionHelpers.getField(game, "prefConfig");
@@ -138,7 +138,7 @@ public class GameDialogLifecycleTest {
             android.widget.ListView list = dialog.getListView();
             assertNotNull(list);
             int expectedCount = game.getResources().getStringArray(R.array.video_scaling_modes).length;
-            assertEquals(5, expectedCount);
+            assertEquals(6, expectedCount);
             assertEquals(expectedCount, list.getCount());
 
             list.measure(android.view.View.MeasureSpec.makeMeasureSpec(640, android.view.View.MeasureSpec.EXACTLY),
