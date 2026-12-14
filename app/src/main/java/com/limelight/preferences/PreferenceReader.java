@@ -384,6 +384,7 @@ final class PreferenceReader {
         config.pinchToZoom = prefs.getBoolean(PINCH_TO_ZOOM_PREF_STRING, false);
         config.fingerTapOnCancel = prefs.getBoolean(FINGER_TAP_ON_CANCEL_PREF_STRING, false);
         config.phoneSplitControls = prefs.getBoolean(PHONE_SPLIT_CONTROLS_PREF_STRING, false);
+        config.phoneSplitDesktopSize = parseSplitDesktopSize(prefs.getString(PHONE_SPLIT_DESKTOP_SIZE_PREF_STRING, "100"));
         config.phoneSplitClearCutout = prefs.getBoolean(PHONE_SPLIT_CLEAR_CUTOUT_PREF_STRING, true);
         config.phoneSplitSize = Math.max(25, Math.min(50, prefs.getInt(PHONE_SPLIT_SIZE_PREF_STRING, 35)));
         config.pcKeyboardLayout = prefs.getString(PC_KEYBOARD_LAYOUT_PREF_STRING, "auto");
@@ -481,5 +482,12 @@ final class PreferenceReader {
         if ("on".equals(value)) return Boolean.TRUE;
         if ("off".equals(value)) return Boolean.FALSE;
         return null;
+    }
+
+    private static int parseSplitDesktopSize(String value) {
+        if ("75".equals(value)) return 75;
+        if ("60".equals(value)) return 60;
+        if ("50".equals(value)) return 50;
+        return 100;
     }
 }

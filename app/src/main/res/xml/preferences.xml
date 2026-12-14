@@ -417,6 +417,13 @@
             android:title="@string/title_phone_split_clear_cutout"
             android:dialogMessage="@string/summary_phone_split_clear_cutout"
             android:defaultValue="true" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_phone_split_desktop_size"
+            android:title="@string/title_phone_split_desktop_size"
+            android:dialogMessage="@string/summary_phone_split_desktop_size"
+            android:entries="@array/phone_split_desktop_size_names"
+            android:entryValues="@array/phone_split_desktop_size_values"
+            android:defaultValue="100" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_multi_touch_finger_taps"
             android:title="@string/title_multi_touch_finger_taps"

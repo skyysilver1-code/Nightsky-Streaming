@@ -6,4 +6,12 @@
     <string name="summary_phone_split_size">Phần chiều cao màn hình mà các nút điều khiển dưới video chiếm. Lớn hơn cho phím và bàn di chuột to hơn, nhỏ hơn chừa nhiều chỗ cho video.</string>
     <string name="title_phone_split_clear_cutout">Giữ video dưới camera</string>
     <string name="summary_phone_split_clear_cutout">Ở màn hình chia dọc, video bắt đầu bên dưới phần khuyết camera trước nên camera không che hình. Việc này tốn một chút chiều cao video; hãy tắt để hình lên tới mép trên.</string>
+    <string name="title_phone_split_desktop_size">Kích thước màn hình nền ở chế độ dọc</string>
+    <string name="summary_phone_split_desktop_size">Đặt số điểm ảnh của màn hình nền trong chia dọc, theo tỷ lệ so với Độ phân giải. Ít điểm ảnh hơn làm biểu tượng và chữ lớn hơn, luồng nhẹ hơn nhưng mờ hơn.</string>
+    <string-array name="phone_split_desktop_size_names">
+        <item>Tiêu chuẩn</item>
+        <item>Biểu tượng lớn hơn (75%)</item>
+        <item>Biểu tượng lớn (60%)</item>
+        <item>Biểu tượng lớn nhất (50%)</item>
+    </string-array>
 </resources>

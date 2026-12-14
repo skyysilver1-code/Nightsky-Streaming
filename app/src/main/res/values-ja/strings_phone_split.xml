@@ -6,4 +6,12 @@
     <string name="summary_phone_split_size">動画の下のコントロールが画面の高さに占める割合です。大きいほどキーとトラックパッドが大きくなり、小さいほど動画が広くなります。</string>
     <string name="title_phone_split_clear_cutout">映像をカメラの下に配置</string>
     <string name="summary_phone_split_clear_cutout">縦分割画面では、映像がフロントカメラの切り欠きの下から始まり、カメラが映像に重なりません。映像の高さが少し減ります。上端まで映像を広げたい場合はオフにしてください。</string>
+    <string name="title_phone_split_desktop_size">縦向きのデスクトップサイズ</string>
+    <string name="summary_phone_split_desktop_size">縦分割画面のデスクトップのピクセル数を、解像度に対する割合で設定します。ピクセルを減らすとアイコンや文字が大きくなりストリームも軽くなりますが、画質は粗くなります。</string>
+    <string-array name="phone_split_desktop_size_names">
+        <item>標準</item>
+        <item>やや大きいアイコン（75%）</item>
+        <item>大きいアイコン（60%）</item>
+        <item>最大のアイコン（50%）</item>
+    </string-array>
 </resources>

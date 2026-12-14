@@ -6,4 +6,12 @@
     <string name="summary_phone_split_size">Wie viel der Bildschirmhöhe die Steuerung unter dem Video einnimmt. Größer gibt größere Tasten und ein größeres Trackpad; kleiner lässt mehr vom Video.</string>
     <string name="title_phone_split_clear_cutout">Video unter der Kamera lassen</string>
     <string name="summary_phone_split_clear_cutout">Im geteilten Hochformat beginnt das Video unter der Frontkamera-Aussparung, sodass die Kamera das Bild nie verdeckt. Das kostet etwas Videohöhe; schalte es aus, damit das Bild bis zum oberen Rand reicht.</string>
+    <string name="title_phone_split_desktop_size">Desktopgröße im Hochformat</string>
+    <string name="summary_phone_split_desktop_size">Legt fest, wie viele Pixel der Desktop im geteilten Hochformat hat, als Anteil der Auflösung. Weniger Pixel machen Symbole und Text größer und den Stream leichter, aber unschärfer.</string>
+    <string-array name="phone_split_desktop_size_names">
+        <item>Standard</item>
+        <item>Größere Symbole (75 %)</item>
+        <item>Große Symbole (60 %)</item>
+        <item>Größte Symbole (50 %)</item>
+    </string-array>
 </resources>

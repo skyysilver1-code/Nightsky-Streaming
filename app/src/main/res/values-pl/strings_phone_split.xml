@@ -6,4 +6,12 @@
     <string name="summary_phone_split_size">Jaką część wysokości ekranu zajmuje sterowanie pod obrazem. Większe daje większe klawisze i trackpad; mniejsze zostawia więcej obrazu.</string>
     <string name="title_phone_split_clear_cutout">Wideo pod aparatem</string>
     <string name="summary_phone_split_clear_cutout">W pionowym podzielonym ekranie wideo zaczyna się pod wycięciem przedniego aparatu, więc aparat nigdy nie zasłania obrazu. Kosztuje to trochę wysokości wideo; wyłącz, aby obraz sięgał górnej krawędzi.</string>
+    <string name="title_phone_split_desktop_size">Rozmiar pulpitu w pionie</string>
+    <string name="summary_phone_split_desktop_size">Ustawia, ile pikseli ma pulpit w pionowym podzielonym ekranie, jako część rozdzielczości. Mniej pikseli powiększa ikony i tekst oraz odciąża strumień, ale obraz jest mniej ostry.</string>
+    <string-array name="phone_split_desktop_size_names">
+        <item>Standardowy</item>
+        <item>Większe ikony (75%)</item>
+        <item>Duże ikony (60%)</item>
+        <item>Największe ikony (50%)</item>
+    </string-array>
 </resources>

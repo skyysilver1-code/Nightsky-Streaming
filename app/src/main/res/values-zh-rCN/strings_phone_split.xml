@@ -6,4 +6,12 @@
     <string name="summary_phone_split_size">视频下方的控制区占屏幕高度的比例。越大，按键和触控板越大；越小，视频越大。</string>
     <string name="title_phone_split_clear_cutout">视频避开前置摄像头</string>
     <string name="summary_phone_split_clear_cutout">竖屏分屏时，视频从前置摄像头挖孔下方开始，摄像头不会遮住画面。这会少占一点视频高度；关闭后画面可延伸到顶边。</string>
+    <string name="title_phone_split_desktop_size">竖屏桌面大小</string>
+    <string name="summary_phone_split_desktop_size">设置竖屏分屏时桌面的像素数，按分辨率的比例计算。像素越少，图标和文字越大、串流越轻，但画面更模糊。</string>
+    <string-array name="phone_split_desktop_size_names">
+        <item>标准</item>
+        <item>较大图标（75%）</item>
+        <item>大图标（60%）</item>
+        <item>最大图标（50%）</item>
+    </string-array>
 </resources>

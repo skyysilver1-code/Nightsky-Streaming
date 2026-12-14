@@ -6,4 +6,12 @@
     <string name="summary_phone_split_size">Part de la hauteur de l\'écran prise par les commandes sous la vidéo. Plus grand donne de plus grandes touches et un plus grand trackpad ; plus petit laisse plus de vidéo.</string>
     <string name="title_phone_split_clear_cutout">Garder la vidéo sous la caméra</string>
     <string name="summary_phone_split_clear_cutout">En écran partagé vertical, la vidéo commence sous l’encoche de la caméra frontale, qui ne cache donc jamais l’image. Cela coûte un peu de hauteur ; désactivez-le pour que l’image atteigne le bord supérieur.</string>
+    <string name="title_phone_split_desktop_size">Taille du bureau en portrait</string>
+    <string name="summary_phone_split_desktop_size">Définit le nombre de pixels du bureau en écran partagé vertical, en proportion de la résolution. Moins de pixels agrandissent icônes et texte et allègent le flux, mais le rendent plus flou.</string>
+    <string-array name="phone_split_desktop_size_names">
+        <item>Standard</item>
+        <item>Icônes plus grandes (75 %)</item>
+        <item>Grandes icônes (60 %)</item>
+        <item>Très grandes icônes (50 %)</item>
+    </string-array>
 </resources>

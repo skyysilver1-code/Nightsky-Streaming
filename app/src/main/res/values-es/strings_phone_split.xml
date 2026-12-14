@@ -6,4 +6,12 @@
     <string name="summary_phone_split_size">Cuánta altura de pantalla ocupan los controles bajo el vídeo. Más grande da teclas y trackpad mayores; más pequeño deja más vídeo.</string>
     <string name="title_phone_split_clear_cutout">Mantener el vídeo bajo la cámara</string>
     <string name="summary_phone_split_clear_cutout">En la pantalla dividida vertical, el vídeo empieza debajo del recorte de la cámara frontal, así que nunca la tapa. Cuesta algo de altura de vídeo; desactívalo para que la imagen llegue al borde superior.</string>
+    <string name="title_phone_split_desktop_size">Tamaño del escritorio en vertical</string>
+    <string name="summary_phone_split_desktop_size">Define cuántos píxeles tiene el escritorio de la pantalla dividida vertical, como parte de la resolución. Menos píxeles agrandan iconos y texto y aligeran el stream, pero lo vuelven más borroso.</string>
+    <string-array name="phone_split_desktop_size_names">
+        <item>Estándar</item>
+        <item>Iconos más grandes (75 %)</item>
+        <item>Iconos grandes (60 %)</item>
+        <item>Iconos enormes (50 %)</item>
+    </string-array>
 </resources>

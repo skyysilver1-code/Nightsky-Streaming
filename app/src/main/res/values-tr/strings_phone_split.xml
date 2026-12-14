@@ -6,4 +6,12 @@
     <string name="summary_phone_split_size">Videonun altındaki kontrollerin ekran yüksekliğinden aldığı pay. Büyük olursa tuşlar ve izleme dörtgeni büyür, küçük olursa video daha çok görünür.</string>
     <string name="title_phone_split_clear_cutout">Videoyu kameranın altında tut</string>
     <string name="summary_phone_split_clear_cutout">Dikey bölünmüş ekranda video ön kamera çentiğinin altından başlar, böylece kamera görüntüyü hiç kapatmaz. Videodan biraz yükseklik götürür; görüntünün üst kenara ulaşması için kapatın.</string>
+    <string name="title_phone_split_desktop_size">Dikey modda masaüstü boyutu</string>
+    <string name="summary_phone_split_desktop_size">Dikey bölünmüş ekrandaki masaüstünün piksel sayısını çözünürlüğün bir oranı olarak belirler. Daha az piksel simgeleri ve metni büyütür, akışı hafifletir ama daha bulanık yapar.</string>
+    <string-array name="phone_split_desktop_size_names">
+        <item>Standart</item>
+        <item>Daha büyük simgeler (%75)</item>
+        <item>Büyük simgeler (%60)</item>
+        <item>En büyük simgeler (%50)</item>
+    </string-array>
 </resources>

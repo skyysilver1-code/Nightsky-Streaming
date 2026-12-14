@@ -349,6 +349,7 @@ public class SettingsKeysTest {
         reads.put("checkbox_multi_touch_finger_taps", new Read(false, true, c -> c.multiTouchFingerTaps));
         reads.put("checkbox_finger_tap_on_cancel", new Read(false, true, c -> c.fingerTapOnCancel));
         reads.put("checkbox_phone_split_controls", new Read(false, true, c -> c.phoneSplitControls));
+        reads.put("list_phone_split_desktop_size", new Read("100", "60", c -> c.phoneSplitDesktopSize));
         reads.put("checkbox_phone_split_clear_cutout", new Read(true, false, c -> c.phoneSplitClearCutout));
         reads.put("seekbar_phone_split_size", new Read(35, 45, c -> c.phoneSplitSize));
         reads.put("checkbox_pinch_to_zoom", new Read(false, true, c -> c.pinchToZoom));

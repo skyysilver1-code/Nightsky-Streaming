@@ -6,4 +6,12 @@
     <string name="summary_phone_split_size">Какую часть высоты экрана занимают элементы управления под видео. Больше — крупнее клавиши и трекпад, меньше — больше видео.</string>
     <string name="title_phone_split_clear_cutout">Видео ниже камеры</string>
     <string name="summary_phone_split_clear_cutout">В вертикальном разделённом экране видео начинается ниже выреза фронтальной камеры, поэтому камера не закрывает картинку. Это немного уменьшает высоту видео; выключите, чтобы картинка доходила до верхнего края.</string>
+    <string name="title_phone_split_desktop_size">Размер рабочего стола в портрете</string>
+    <string name="summary_phone_split_desktop_size">Задаёт число пикселей рабочего стола в вертикальном разделённом экране как долю от разрешения. Меньше пикселей — крупнее значки и текст и легче поток, но изображение мягче.</string>
+    <string-array name="phone_split_desktop_size_names">
+        <item>Стандартный</item>
+        <item>Крупнее значки (75%)</item>
+        <item>Крупные значки (60%)</item>
+        <item>Самые крупные значки (50%)</item>
+    </string-array>
 </resources>

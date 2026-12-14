@@ -6,4 +6,12 @@
     <string name="summary_phone_split_size">影片下方的控制區占螢幕高度的比例。越大，按鍵和觸控板越大；越小，影片越大。</string>
     <string name="title_phone_split_clear_cutout">影像避開前鏡頭</string>
     <string name="summary_phone_split_clear_cutout">直向分割畫面時，影像從前鏡頭開孔下方開始，鏡頭不會遮住畫面。這會少佔一點影像高度；關閉後畫面可延伸到頂端。</string>
+    <string name="title_phone_split_desktop_size">直向桌面大小</string>
+    <string name="summary_phone_split_desktop_size">設定直向分割畫面時桌面的像素數，依解析度的比例計算。像素越少，圖示和文字越大、串流越輕，但畫面更模糊。</string>
+    <string-array name="phone_split_desktop_size_names">
+        <item>標準</item>
+        <item>較大圖示（75%）</item>
+        <item>大圖示（60%）</item>
+        <item>最大圖示（50%）</item>
+    </string-array>
 </resources>
