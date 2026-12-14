@@ -33,6 +33,8 @@ public final class FingerTapGesture {
 
     public boolean isStarted() { return started; }
     public int pointerId() { return pointerId; }
+    /** The most fingers seen since the tap started. */
+    public int maxPointers() { return maxPointers; }
 
     public void pointers(int count) {
         if (started) maxPointers = Math.max(maxPointers, count);

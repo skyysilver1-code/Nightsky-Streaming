@@ -39,6 +39,8 @@ final class GameFingerTouchHandler {
     private final TwoFingerTapGesture twoFingerTap = new TwoFingerTapGesture();
     // Nightsky: the floating keyboard's three- or four-finger tap.
     private static final int FLOATING_TAP_SLOP_DP = 36;
+    // Nightsky: with swipes set, a tap may move less, so a short swipe is never taken for a tap.
+    private static final int SWIPE_TAP_SLOP_DP = 20;
     private final FingerTapGesture floatingTap = new FingerTapGesture();
     private final SparseArray<PointF> floatingTapOrigins = new SparseArray<>();
     private boolean floatingTapMoved, floatingTapFingerLifted;
@@ -220,9 +222,10 @@ final class GameFingerTouchHandler {
     // Nightsky: a swipe with three or four fingers presses the key combination set for its direction. It starts like
     // a tap, when the third finger lands soon after the first, and fires as soon as the fingers have moved far
     // enough along one axis, so it feels like the phone's own gestures. Until then it leaves the touches to the taps.
-    private static final int SWIPE_MIN_DP = 56;
+    private static final int SWIPE_MIN_DP = 40;
     private final SparseArray<PointF> swipeOrigins = new SparseArray<>();
     private boolean swipeWatching, swipeGaveUp, swipeFired;
+    private int swipeMostFingers;
 
     boolean handleFingerSwipe(MotionEvent event) {
         int action = event.getActionMasked();
@@ -245,23 +248,27 @@ final class GameFingerTouchHandler {
                     event.getEventTime() - event.getDownTime() >= FingerTapGesture.FLOATING_LIMIT_MS ||
                     !game.prefConfig.fingerShortcuts.hasSwipes()) return false;
             swipeWatching = true;
+            swipeMostFingers = 3;
         }
         if (ending) {
             swipeWatching = false;
             return false;
         }
-        int fingers = event.getPointerCount();
-        if (swipeGaveUp || fingers < 3 || fingers > 4) return false;
+        // Fingers the phone takes for a palm drop out of the touch one by one, so the swipe is read from those left.
+        int present = event.getPointerCount();
+        swipeMostFingers = Math.max(swipeMostFingers, present);
+        int fingers = swipeMostFingers;
+        if (swipeGaveUp || fingers > 4 || present < 2) return false;
         float dx = 0, dy = 0;
         int counted = 0;
-        for (int index = 0; index < fingers; index++) {
+        for (int index = 0; index < present; index++) {
             PointF origin = swipeOrigins.get(event.getPointerId(index));
             if (origin == null) continue;
             dx += event.getX(index) - origin.x;
             dy += event.getY(index) - origin.y;
             counted++;
         }
-        if (counted < 3) return false;
+        if (counted < 2) return false;
         float density = game.getResources().getDisplayMetrics().density;
         int direction = FingerShortcuts.direction(dx / counted, dy / counted, SWIPE_MIN_DP * density);
         if (direction == -1) return false;
@@ -312,7 +319,8 @@ final class GameFingerTouchHandler {
             floatingTapOrigins.put(event.getPointerId(index), new PointF(event.getX(index), event.getY(index)));
         }
 
-        float slop = FLOATING_TAP_SLOP_DP * game.getResources().getDisplayMetrics().density;
+        float slop = (game.prefConfig.fingerShortcuts.hasSwipes() ? SWIPE_TAP_SLOP_DP : FLOATING_TAP_SLOP_DP)
+                * game.getResources().getDisplayMetrics().density;
         if (!floatingTapMoved && action != MotionEvent.ACTION_CANCEL) {
             for (int index = 0; index < event.getPointerCount(); index++) {
                 PointF origin = floatingTapOrigins.get(event.getPointerId(index));
@@ -326,7 +334,10 @@ final class GameFingerTouchHandler {
         }
         // Some devices (seen on ColorOS) cancel the touches when three fingers land close together, taking them for
         // a system gesture or a palm. Such a cancel inside the tap window, with the fingers still, is the tap.
-        boolean cancelIsTap = action == MotionEvent.ACTION_CANCEL && floatingTap.isStarted() && !floatingTapMoved;
+        // Nightsky: with swipes set for these fingers, a cancel could be the start of a swipe the phone then hides,
+        // so it is no tap: the keyboard must not pop up while a swipe is being made.
+        boolean cancelIsTap = action == MotionEvent.ACTION_CANCEL && floatingTap.isStarted() && !floatingTapMoved &&
+                !game.prefConfig.fingerShortcuts.hasSwipes(Math.max(3, floatingTap.maxPointers()));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0 && !cancelIsTap) floatingTapMoved = true;
 
@@ -397,9 +408,11 @@ final class GameFingerTouchHandler {
             // a cancel the system flags as its own counts; older versions have no flag to check.
             boolean systemCancel = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
                     || (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0;
-            if (game.prefConfig.fingerTapOnCancel && systemCancel) {
+            if (game.prefConfig.fingerTapOnCancel && systemCancel &&
+                    !game.prefConfig.fingerShortcuts.hasSwipes(Math.max(3, fingerTap.maxPointers()))) {
                 int fingers = fingerTap.finish(event.getEventTime(),
-                        FINGER_TAP_SLOP_DP * game.getResources().getDisplayMetrics().density);
+                        (game.prefConfig.fingerShortcuts.hasSwipes() ? SWIPE_TAP_SLOP_DP : FINGER_TAP_SLOP_DP)
+                                * game.getResources().getDisplayMetrics().density);
                 if (fingers == 3) onFingerTap(game.prefConfig.threeFingerTap, 3);
                 else if (fingers == 4) onFingerTap(game.prefConfig.fourFingerTap, 4);
             } else {
@@ -412,7 +425,8 @@ final class GameFingerTouchHandler {
             }
             if (action == MotionEvent.ACTION_UP) {
                 int fingers = fingerTap.finish(event.getEventTime(),
-                        FINGER_TAP_SLOP_DP * game.getResources().getDisplayMetrics().density);
+                        (game.prefConfig.fingerShortcuts.hasSwipes() ? SWIPE_TAP_SLOP_DP : FINGER_TAP_SLOP_DP)
+                                * game.getResources().getDisplayMetrics().density);
                 if (fingers == 3) onFingerTap(game.prefConfig.threeFingerTap, 3);
                 else if (fingers == 4) onFingerTap(game.prefConfig.fourFingerTap, 4);
             }
