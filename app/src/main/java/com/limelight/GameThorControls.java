@@ -21,6 +21,7 @@ import com.limelight.ui.ThorScreenPoint;
 import com.limelight.ui.StreamView;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewOutlineProvider;
 import android.view.ViewGroup;
 import java.util.function.Consumer;
 
@@ -186,7 +187,31 @@ final class GameThorControls {
                 holder.setLayoutParams(params);
             }
             if (game.adaptiveLayout != null) game.adaptiveLayout.setExtraBottom(height + gap);
+            followScreenCurve(holder, content);
         });
+    }
+
+    // The panel's bottom corners follow the phone's own screen corners (Android 12 and newer report their radius).
+    private void followScreenCurve(View holder, View content) {
+        int radius = 0;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            android.view.WindowInsets insets = content.getRootWindowInsets();
+            if (insets != null) {
+                android.view.RoundedCorner left = insets.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_LEFT);
+                android.view.RoundedCorner right = insets.getRoundedCorner(android.view.RoundedCorner.POSITION_BOTTOM_RIGHT);
+                radius = Math.max(left == null ? 0 : left.getRadius(), right == null ? 0 : right.getRadius());
+            }
+        }
+        final int corner = radius;
+        // A rounded rectangle that reaches up past the panel's top rounds only its bottom corners.
+        holder.setOutlineProvider(corner <= 0 ? ViewOutlineProvider.BACKGROUND : new ViewOutlineProvider() {
+            @Override public void getOutline(View view, android.graphics.Outline outline) {
+                outline.setRoundRect(0, -corner, view.getWidth(), view.getHeight(), corner);
+            }
+        });
+        holder.setClipToOutline(corner > 0);
+        // Keys keep clear of the curve.
+        holder.setPadding(0, 0, 0, Math.round(corner * .3f));
     }
 
     private void removeInline() {
