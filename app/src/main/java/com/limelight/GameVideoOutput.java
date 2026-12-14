@@ -13,6 +13,7 @@ import com.limelight.preferences.HostDisplayChoice;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.ui.PictureInPicturePolicy;
+import com.limelight.ui.SplitScreenShape;
 import com.limelight.ui.StreamOrientation;
 import com.limelight.ui.VideoScaling;
 import com.limelight.utils.HdrBrightness;
@@ -463,6 +464,20 @@ final class GameVideoOutput {
                 config.onscreenController, game.keepsRequestedShape, config.width, config.height), freeWindow));
     }
 
+    private int[] splitAreaEstimate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null;
+        android.view.WindowMetrics metrics = game.getWindowManager().getCurrentWindowMetrics();
+        android.graphics.Rect bounds = metrics.getBounds();
+        android.view.WindowInsets insets = metrics.getWindowInsets();
+        android.graphics.Insets bars = insets.getInsets(
+                android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+        int navigation = Math.max(insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom,
+                insets.getInsets(android.view.WindowInsets.Type.mandatorySystemGestures()).bottom);
+        int gap = Math.round(6 * game.getResources().getDisplayMetrics().density);
+        return SplitScreenShape.videoArea(bounds.width(), bounds.height(), bars.left, bars.top, bars.right, bars.bottom,
+                game.prefConfig.phoneSplitSize, gap, navigation);
+    }
+
     // A host that draws the stream on its virtual display starts it in the shape the Orientation
     // setting gives the window; any other host keeps the size and the video is scaled into it.
     void startInWindowShape(HostCapabilities caps, boolean mediaStream) {
@@ -473,6 +488,14 @@ final class GameVideoOutput {
         boolean windowPortrait = game.getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
         int[] size = StreamOrientation.launchSize(game.streamOrientation, game.hostShapesStream, windowPortrait,
                 game.prefConfig.width, game.prefConfig.height);
+        // The portrait split screen: the desktop starts in the shape of the video area above the panel
+        // (the panel is not up yet, so the area is worked out from the window), and is refined once it is laid out.
+        if (windowPortrait && game.prefConfig.phoneSplitControls &&
+                StreamOrientation.followsRotation(game.streamOrientation, game.hostShapesStream)) {
+            int[] area = splitAreaEstimate();
+            int[] split = area == null ? null : SplitScreenShape.launchSize(area[0], area[1], Math.max(size[0], size[1]));
+            if (split != null) size = split;
+        }
         if (size[0] != game.prefConfig.width || size[1] != game.prefConfig.height) {
             LimeLog.info("Orientation " + StreamOrientation.value(game.streamOrientation) + ": stream request turned to " +
                     size[0] + "x" + size[1]);

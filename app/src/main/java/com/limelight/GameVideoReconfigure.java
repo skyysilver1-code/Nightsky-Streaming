@@ -277,7 +277,6 @@ final class GameVideoReconfigure {
         return size == null ? new int[] {width, height, fps} : new int[] {size[0], size[1], fps};
     }
 
-    @TargetApi(Build.VERSION_CODES.O)
     // The video area above the portrait split screen's panel, in window pixels; null when there is no panel.
     private int[] splitVideoArea() {
         if (!game.thorControls.isInline()) return null;
@@ -288,6 +287,7 @@ final class GameVideoReconfigure {
         return width > 0 && height > 0 ? new int[] {width, height} : null;
     }
 
+    @TargetApi(Build.VERSION_CODES.O)
     private int[] nativeStreamSize(int[] limits, boolean windowLandscape, String nativeResolution) {
         if (game.isInMultiWindowMode() || game.thorControls.isInline()) {
             // Split screen or a desktop window: the stream fills the window's pane, in panel pixels.
