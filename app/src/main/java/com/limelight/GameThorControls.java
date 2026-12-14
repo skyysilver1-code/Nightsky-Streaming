@@ -210,8 +210,23 @@ final class GameThorControls {
             }
         });
         holder.setClipToOutline(corner > 0);
+        curveRadius = corner;
+        curveButtons();
         // Keys keep clear of the curve.
         holder.setPadding(0, 0, 0, Math.round(corner * .3f));
+    }
+
+    private int curveRadius;
+    private android.view.ViewTreeObserver.OnGlobalLayoutListener curveListener;
+
+    // The buttons in the bottom corners curve with the screen too, in every theme.
+    private void curveButtons() {
+        if (inlineHolder == null) return;
+        if (curveListener == null) {
+            curveListener = () -> { if (inlinePanel != null) com.limelight.ui.ScreenCurve.apply(inlinePanel, curveRadius); };
+            inlineHolder.getViewTreeObserver().addOnGlobalLayoutListener(curveListener);
+        }
+        com.limelight.ui.ScreenCurve.apply(inlinePanel, curveRadius);
     }
 
     private void removeInline() {
@@ -219,6 +234,10 @@ final class GameThorControls {
         DesktopControlsPanel panel = inlinePanel;
         inlineHolder = null;
         inlinePanel = null;
+        if (holder != null && curveListener != null && holder.getViewTreeObserver().isAlive()) {
+            holder.getViewTreeObserver().removeOnGlobalLayoutListener(curveListener);
+        }
+        curveListener = null;
         ViewGroup content = game.findViewById(android.R.id.content);
         if (content != null && inlineLayout != null) content.removeOnLayoutChangeListener(inlineLayout);
         inlineLayout = null;
