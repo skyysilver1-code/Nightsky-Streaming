@@ -306,7 +306,7 @@ final class ThorControlsLayout extends LinearLayout {
                 "Enter fullscreen", this::toggleFullscreen);
         top.addView(expand, topButtonSize(top));
         Button x = button(new ThorGlyphButton(getContext(),"close"),"",getContext().getString(R.string.desktop_controls_hide),()->{releaseInputs();close.run();}); x.setTextColor(TEXT);x.setTextSize(18);
-        if (bindings.holdHideToQuit) {
+        if (bindings.holdHideToQuit || sink.phoneHaptics()) {
             x.setOnLongClickListener(view -> {
                 feedback();
                 releaseInputs();

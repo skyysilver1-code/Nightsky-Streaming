@@ -733,13 +733,14 @@ final class GameMenuActions {
 
     private void transferClipboardImage(boolean send) { hostActions.transferClipboardImage(send); }
 
-    void quitGameFromThor() {
+    boolean quitGameFromThor() {
         if (!game.foreground || !game.connected || game.isFinishing() || game.streamMenu != null
                 || game.streamConnection.streamEnding() || game.conn == null
                 || game.app.getRole() != NvApp.Role.STREAM
-                || !game.conn.getHostDetails().hasPermission(ComputerDetails.PERMISSION_LAUNCH)) return;
+                || !game.conn.getHostDetails().hasPermission(ComputerDetails.PERMISSION_LAUNCH)) return false;
 
         quitStreamApp();
+        return true;
     }
 
     private void confirmQuitApp() {

@@ -124,6 +124,8 @@ final class GameFingerTouchHandler {
                             }
                         });
                 gestures.setScrollSpeed(game.prefConfig.trackpadScrollSpeed);
+                // A click on the phone's trackpad is felt, like the Thor panel's trackpad.
+                gestures.setClickFeedback(() -> com.limelight.ui.Haptics.perform(game.streamView, com.limelight.ui.Haptics.Kind.CLICK));
                 DisplayMetrics metrics = game.streamView.getResources().getDisplayMetrics();
                 gestures.setUnitsPerMm((metrics.xdpi + metrics.ydpi) / 2f / 25.4f);
                 gestures.setDensity(metrics.density);

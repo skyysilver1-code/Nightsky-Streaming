@@ -96,6 +96,17 @@ public class TrackpadContext implements TouchContext {
     private static final int FLICK_VELOCITY_DECAY_TIMEOUT_MS = 50;
     private static final int SCROLL_TRANSITION_TIMEOUT_MS = 200;
 
+    private Runnable clickFeedback;
+
+    /** Called as each click goes out (a tap, a double tap, a held multi-tap), for a buzz under the finger. */
+    public void setClickFeedback(Runnable feedback) {
+        this.clickFeedback = feedback;
+    }
+
+    private void clickFeedback() {
+        if (clickFeedback != null) clickFeedback.run();
+    }
+
     public TrackpadContext(NvConnection conn, int actionIndex) {
         this.conn = conn;
         this.actionIndex = actionIndex;
@@ -261,6 +272,7 @@ public class TrackpadContext implements TouchContext {
 
     private void sendHeldMultiTapClick(byte button) {
         flushPendingMultiTapRelease();
+        clickFeedback();
         conn.sendMouseButtonDown(button);
         multiTapButton = button;
         multiTapButtonUpPending = true;
@@ -482,6 +494,7 @@ public class TrackpadContext implements TouchContext {
         if (isDblClickPending) {
             clearGestureRunnables();
             conn.sendMouseButtonUp(activeDragButton);
+            clickFeedback();
             conn.sendMouseButtonDown(activeDragButton);
             conn.sendMouseButtonUp(activeDragButton);
             isClickPending = false;
@@ -506,6 +519,7 @@ public class TrackpadContext implements TouchContext {
             if (buttonIndex == MouseButtonPacket.BUTTON_MIDDLE) {
                 clickedMiddle = true;
             }
+            clickFeedback();
             conn.sendMouseButtonDown(buttonIndex);
             isClickPending = true;
             pendingClickButton = buttonIndex;

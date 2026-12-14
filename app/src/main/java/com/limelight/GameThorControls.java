@@ -350,7 +350,10 @@ final class GameThorControls {
             @Override public boolean keyboardOnOtherScreen() { return remoteKeyboardOnTop(); }
             @Override public void toggleOtherScreenKeyboard() { toggleTopKeyboard(); }
             @Override public void otherScreenKeyboardChanged() { if (topKeyboard != null) { hideTopKeyboard(); showTopKeyboard(); } }
-            @Override public void quitStream() { game.menuActions.quitGameFromThor(); }
+            @Override public void quitStream() {
+                // Holding X under the video leaves the stream even when the PC's app cannot be quit from here.
+                if (!game.menuActions.quitGameFromThor() && isInline()) game.finish();
+            }
             @Override public void sendText(String text) { if(game.touchInput.canSendDesktopInput()&&game.conn!=null)game.conn.sendUtf8Text(text); }
             @Override public void sendKeys(int[] keys) {
                 if (game.touchInput.canSendDesktopInput()) game.keyboardInput.sendKeyboardShortcut(keys);
