@@ -464,17 +464,17 @@ final class GameVideoOutput {
                 config.onscreenController, game.keepsRequestedShape, config.width, config.height), freeWindow));
     }
 
+    // The video area as the layout will make it: the stream hides the system bars, so only the panel, the gap and
+    // the navigation clearance (as GameThorControls.applyInlineSize measures them) are taken from the window.
     private int[] splitAreaEstimate() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null;
         android.view.WindowMetrics metrics = game.getWindowManager().getCurrentWindowMetrics();
         android.graphics.Rect bounds = metrics.getBounds();
         android.view.WindowInsets insets = metrics.getWindowInsets();
-        android.graphics.Insets bars = insets.getInsets(
-                android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
         int navigation = Math.max(insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom,
                 insets.getInsets(android.view.WindowInsets.Type.mandatorySystemGestures()).bottom);
         int gap = Math.round(6 * game.getResources().getDisplayMetrics().density);
-        return SplitScreenShape.videoArea(bounds.width(), bounds.height(), bars.left, bars.top, bars.right, bars.bottom,
+        return SplitScreenShape.videoArea(bounds.width(), bounds.height(), 0, 0, 0, 0,
                 game.prefConfig.phoneSplitSize, gap, navigation);
     }
 
