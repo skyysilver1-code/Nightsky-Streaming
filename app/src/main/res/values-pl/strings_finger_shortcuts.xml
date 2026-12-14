@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">Skróty palcami</string>
+    <string name="finger_shortcuts_summary">Naciśnij kombinację klawiszy, na przykład Win + D, stuknięciem lub przesunięciem trzema albo czterema palcami.</string>
+    <string name="finger_shortcuts_help">Wybierz klawisze, które każdy gest naciska na komputerze. Gest ustawiony na Wyłączone zachowuje zwykłe działanie, a przesunięcia działają w każdym trybie dotyku.</string>
+    <string name="finger_shortcuts_tap">%1$d palce, stuknięcie</string>
+    <string name="finger_shortcuts_swipe">%1$d palce, przesunięcie: %2$s</string>
+    <string name="finger_shortcuts_up">w górę</string>
+    <string name="finger_shortcuts_down">w dół</string>
+    <string name="finger_shortcuts_left">w lewo</string>
+    <string name="finger_shortcuts_right">w prawo</string>
+    <string name="finger_shortcuts_type">Inna kombinacja…</string>
+    <string name="finger_shortcuts_option">Kombinacja klawiszy</string>
+</resources>

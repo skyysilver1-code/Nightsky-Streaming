@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">Phím tắt bằng ngón tay</string>
+    <string name="finger_shortcuts_summary">Nhấn một tổ hợp phím, như Win + D, bằng thao tác chạm hoặc vuốt ba hay bốn ngón.</string>
+    <string name="finger_shortcuts_help">Chọn các phím mà mỗi cử chỉ nhấn trên PC. Cử chỉ đặt ở Tắt giữ nguyên hành động thông thường, và thao tác vuốt hoạt động ở mọi chế độ cảm ứng.</string>
+    <string name="finger_shortcuts_tap">%1$d ngón, chạm</string>
+    <string name="finger_shortcuts_swipe">%1$d ngón, vuốt %2$s</string>
+    <string name="finger_shortcuts_up">lên</string>
+    <string name="finger_shortcuts_down">xuống</string>
+    <string name="finger_shortcuts_left">trái</string>
+    <string name="finger_shortcuts_right">phải</string>
+    <string name="finger_shortcuts_type">Tổ hợp khác…</string>
+    <string name="finger_shortcuts_option">Tổ hợp phím</string>
+</resources>

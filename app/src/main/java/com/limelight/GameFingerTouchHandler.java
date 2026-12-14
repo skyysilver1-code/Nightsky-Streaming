@@ -8,6 +8,7 @@ import android.view.MotionEvent;
 import android.view.View;
 
 import com.limelight.binding.input.touch.AbsoluteTouchContext;
+import com.limelight.binding.input.touch.FingerShortcuts;
 import com.limelight.binding.input.touch.FingerTapGesture;
 import com.limelight.binding.input.touch.PointerAcceleration;
 import com.limelight.binding.input.touch.RelativeTouchContext;
@@ -189,8 +190,13 @@ final class GameFingerTouchHandler {
         }
     }
 
-    private void onFingerTap(String action) {
+    private void onFingerTap(String action, int fingers) {
         if (FingerTapGesture.NONE.equals(action)) return;
+        if (FingerTapGesture.SHORTCUT.equals(action)) {
+            int[] keys = game.prefConfig.fingerShortcuts.tap(fingers);
+            if (keys != null) game.keyboardInput.sendKeyboardShortcut(keys);
+            return;
+        }
         if (FingerTapGesture.DESKTOP_CONTROLS.equals(action)) {
             game.keyboardInput.toggleKeyboardOverlay();
         } else if (FingerTapGesture.PC_KEYBOARD.equals(action)) {
@@ -209,6 +215,72 @@ final class GameFingerTouchHandler {
         } else {
             game.toggleKeyboard();
         }
+    }
+
+    // Nightsky: a swipe with three or four fingers presses the key combination set for its direction. It starts like
+    // a tap, when the third finger lands soon after the first, and fires as soon as the fingers have moved far
+    // enough along one axis, so it feels like the phone's own gestures. Until then it leaves the touches to the taps.
+    private static final int SWIPE_MIN_DP = 56;
+    private final SparseArray<PointF> swipeOrigins = new SparseArray<>();
+    private boolean swipeWatching, swipeGaveUp, swipeFired;
+
+    boolean handleFingerSwipe(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            swipeOrigins.clear();
+            swipeWatching = swipeGaveUp = swipeFired = false;
+        }
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            int index = event.getActionIndex();
+            swipeOrigins.put(event.getPointerId(index), new PointF(event.getX(index), event.getY(index)));
+        }
+        boolean ending = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
+        if (swipeFired) {
+            // Keep the rest of the sequence away from the trackpad and the PC until every finger is up.
+            if (ending) swipeFired = swipeWatching = false;
+            return true;
+        }
+        if (!swipeWatching) {
+            if (action != MotionEvent.ACTION_POINTER_DOWN || event.getPointerCount() != 3 || swipeGaveUp ||
+                    event.getEventTime() - event.getDownTime() >= FingerTapGesture.FLOATING_LIMIT_MS ||
+                    !game.prefConfig.fingerShortcuts.hasSwipes()) return false;
+            swipeWatching = true;
+        }
+        if (ending) {
+            swipeWatching = false;
+            return false;
+        }
+        int fingers = event.getPointerCount();
+        if (swipeGaveUp || fingers < 3 || fingers > 4) return false;
+        float dx = 0, dy = 0;
+        int counted = 0;
+        for (int index = 0; index < fingers; index++) {
+            PointF origin = swipeOrigins.get(event.getPointerId(index));
+            if (origin == null) continue;
+            dx += event.getX(index) - origin.x;
+            dy += event.getY(index) - origin.y;
+            counted++;
+        }
+        if (counted < 3) return false;
+        float density = game.getResources().getDisplayMetrics().density;
+        int direction = FingerShortcuts.direction(dx / counted, dy / counted, SWIPE_MIN_DP * density);
+        if (direction == -1) return false;
+        int[] keys = direction >= 0 ? game.prefConfig.fingerShortcuts.swipe(fingers, direction) : null;
+        if (keys == null) {
+            // A diagonal swipe, or one with nothing set for its direction, stays an ordinary touch.
+            swipeGaveUp = true;
+            return false;
+        }
+        // From here the fingers belong to the swipe: let go of everything they started on the PC.
+        if (fingerTap.isStarted()) fingerTap.invalidate();
+        game.touchInput.cancelTouchInput();
+        if (game.nativeTouchEnabled) {
+            game.conn.sendTouchEvent(MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL, 0, 0, 0, 0, 0, 0, MoonBridge.LI_ROT_UNKNOWN);
+            nativeTouchPointers.clear();
+        }
+        swipeFired = true;
+        game.keyboardInput.sendKeyboardShortcut(keys);
+        return true;
     }
 
     boolean usesFloatingKeyboardTap() {
@@ -272,8 +344,8 @@ final class GameFingerTouchHandler {
         if (floatingTapMoved || (action == MotionEvent.ACTION_CANCEL && !cancelIsTap)) floatingTap.invalidate();
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             int fingers = floatingTap.finish(event.getEventTime(), slop, FingerTapGesture.FLOATING_LIMIT_MS);
-            if (fingers == 3) onFingerTap(game.prefConfig.threeFingerTap);
-            else if (fingers == 4) onFingerTap(game.prefConfig.fourFingerTap);
+            if (fingers == 3) onFingerTap(game.prefConfig.threeFingerTap, 3);
+            else if (fingers == 4) onFingerTap(game.prefConfig.fourFingerTap, 4);
             floatingTapOrigins.clear();
         }
         return true;
@@ -297,7 +369,8 @@ final class GameFingerTouchHandler {
                 // Only fingers landing together tap: a third one beside two held thumbs is play.
                 event.getEventTime() - event.getDownTime() < FingerTapGesture.TIME_LIMIT_MS &&
                 (!FingerTapGesture.NONE.equals(game.prefConfig.threeFingerTap) ||
-                        !FingerTapGesture.NONE.equals(game.prefConfig.fourFingerTap))) {
+                        !FingerTapGesture.NONE.equals(game.prefConfig.fourFingerTap) ||
+                        game.prefConfig.fingerShortcuts.hasSwipes())) {
             fingerTap.start(event.getEventTime(), event.getPointerId(0), event.getX(0), event.getY(0));
             for (TouchContext context : touchContextMap) {
                 if (context != null) {
@@ -327,8 +400,8 @@ final class GameFingerTouchHandler {
             if (game.prefConfig.fingerTapOnCancel && systemCancel) {
                 int fingers = fingerTap.finish(event.getEventTime(),
                         FINGER_TAP_SLOP_DP * game.getResources().getDisplayMetrics().density);
-                if (fingers == 3) onFingerTap(game.prefConfig.threeFingerTap);
-                else if (fingers == 4) onFingerTap(game.prefConfig.fourFingerTap);
+                if (fingers == 3) onFingerTap(game.prefConfig.threeFingerTap, 3);
+                else if (fingers == 4) onFingerTap(game.prefConfig.fourFingerTap, 4);
             } else {
                 fingerTap.reset();
             }
@@ -340,8 +413,8 @@ final class GameFingerTouchHandler {
             if (action == MotionEvent.ACTION_UP) {
                 int fingers = fingerTap.finish(event.getEventTime(),
                         FINGER_TAP_SLOP_DP * game.getResources().getDisplayMetrics().density);
-                if (fingers == 3) onFingerTap(game.prefConfig.threeFingerTap);
-                else if (fingers == 4) onFingerTap(game.prefConfig.fourFingerTap);
+                if (fingers == 3) onFingerTap(game.prefConfig.threeFingerTap, 3);
+                else if (fingers == 4) onFingerTap(game.prefConfig.fourFingerTap, 4);
             }
         }
         return true;

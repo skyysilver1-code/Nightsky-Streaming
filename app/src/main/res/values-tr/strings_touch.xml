@@ -36,6 +36,7 @@
         <item>@string/stream_disabled</item>
         <item>@string/pc_keyboard_title</item>
         <item>@string/floating_keyboard_title</item>
+        <item>@string/finger_shortcuts_option</item>
     </string-array>
     <string name="stream_cursor_shape_rejected">Nightsky bilgisayarın imleç şeklini çizemiyor, bu yüzden varsayılan oku gösteriyor.</string>
     <string name="title_four_finger_tap">Dört parmakla dokunma</string>

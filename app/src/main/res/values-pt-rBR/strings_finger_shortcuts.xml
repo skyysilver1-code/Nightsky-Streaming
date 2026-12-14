@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">Atalhos com os dedos</string>
+    <string name="finger_shortcuts_summary">Pressione uma combinação de teclas, como Win + D, com um toque ou deslize de três ou quatro dedos.</string>
+    <string name="finger_shortcuts_help">Escolha as teclas que cada gesto pressiona no PC. Um gesto em Desativado mantém a ação normal, e os deslizes funcionam em todos os modos de toque.</string>
+    <string name="finger_shortcuts_tap">%1$d dedos, toque</string>
+    <string name="finger_shortcuts_swipe">%1$d dedos, deslizar para %2$s</string>
+    <string name="finger_shortcuts_up">cima</string>
+    <string name="finger_shortcuts_down">baixo</string>
+    <string name="finger_shortcuts_left">a esquerda</string>
+    <string name="finger_shortcuts_right">a direita</string>
+    <string name="finger_shortcuts_type">Outra combinação…</string>
+    <string name="finger_shortcuts_option">Combinação de teclas</string>
+</resources>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">手指快捷键</string>
+    <string name="finger_shortcuts_summary">用三指或四指轻点或滑动，按下 Win + D 等组合键。</string>
+    <string name="finger_shortcuts_help">选择每个手势在电脑上按下的按键。设为关闭的手势保持原有操作，滑动在所有触控模式下都可用。</string>
+    <string name="finger_shortcuts_tap">%1$d 指，轻点</string>
+    <string name="finger_shortcuts_swipe">%1$d 指，向%2$s滑动</string>
+    <string name="finger_shortcuts_up">上</string>
+    <string name="finger_shortcuts_down">下</string>
+    <string name="finger_shortcuts_left">左</string>
+    <string name="finger_shortcuts_right">右</string>
+    <string name="finger_shortcuts_type">其他组合…</string>
+    <string name="finger_shortcuts_option">组合键</string>
+</resources>

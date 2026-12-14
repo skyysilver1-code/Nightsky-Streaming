@@ -8,6 +8,8 @@ public final class FingerTapGesture {
     public static final String FLOATING_KEYBOARD = "floating_keyboard";
     public static final String PC_KEYBOARD = "pc_keyboard";
     public static final String NONE = "none";
+    /** Nightsky: press the key combination set under Finger shortcuts. */
+    public static final String SHORTCUT = "shortcut";
     public static final long TIME_LIMIT_MS = 300;
     /** Nightsky: the floating-keyboard tap counts from the third finger landing, and a phone-size tap takes longer. */
     public static final long FLOATING_LIMIT_MS = 450;

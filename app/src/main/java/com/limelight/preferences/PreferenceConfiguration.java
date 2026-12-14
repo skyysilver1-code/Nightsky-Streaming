@@ -211,6 +211,8 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public String pcKeyboardLayout;
     public int pcKeyboardSize, pcKeyboardOpacity;
     public String fourFingerTap = FingerTapGesture.NONE;
+    /** Nightsky: the key combinations for finger taps and swipes, from Finger shortcuts. */
+    public com.limelight.binding.input.touch.FingerShortcuts fingerShortcuts = new com.limelight.binding.input.touch.FingerShortcuts();
     /** Three- and four-finger taps run their actions in Multi-touch too. */
     public boolean multiTouchFingerTaps;
     public boolean pinchToZoom;

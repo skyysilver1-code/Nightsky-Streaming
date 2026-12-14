@@ -36,6 +36,7 @@
         <item>@string/stream_disabled</item>
         <item>@string/pc_keyboard_title</item>
         <item>@string/floating_keyboard_title</item>
+        <item>@string/finger_shortcuts_option</item>
     </string-array>
     <string name="stream_cursor_shape_rejected">Nightsky 無法繪製電腦的游標形狀，因此顯示預設箭頭。</string>
     <string name="title_four_finger_tap">四指輕點</string>

@@ -668,6 +668,10 @@ final class StreamSettingsRowBindings {
             fragment.startActivity(new Intent(fragment.getActivity(), KeyboardShortcutsActivity.class));
             return true;
         });
+        fragment.findPreference("finger_shortcuts_editor").setOnPreferenceClickListener(preference -> {
+            fragment.startActivity(new Intent(fragment.getActivity(), FingerShortcutsActivity.class));
+            return true;
+        });
         // Nightsky: Thor hotkey backups and the Build 070 settings import.
         Preference build070 = fragment.findPreference("import_build070_settings");
         if (build070 != null) build070.setOnPreferenceClickListener(preference -> {

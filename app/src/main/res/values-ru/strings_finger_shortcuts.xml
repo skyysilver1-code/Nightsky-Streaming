@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">Жесты-сочетания</string>
+    <string name="finger_shortcuts_summary">Нажимайте сочетание клавиш, например Win + D, касанием или свайпом тремя или четырьмя пальцами.</string>
+    <string name="finger_shortcuts_help">Выберите, какие клавиши нажимает каждый жест на ПК. Жест со значением «Выкл.» сохраняет обычное действие, а свайпы работают в любом режиме касания.</string>
+    <string name="finger_shortcuts_tap">%1$d пальца, касание</string>
+    <string name="finger_shortcuts_swipe">%1$d пальца, свайп %2$s</string>
+    <string name="finger_shortcuts_up">вверх</string>
+    <string name="finger_shortcuts_down">вниз</string>
+    <string name="finger_shortcuts_left">влево</string>
+    <string name="finger_shortcuts_right">вправо</string>
+    <string name="finger_shortcuts_type">Другое сочетание…</string>
+    <string name="finger_shortcuts_option">Сочетание клавиш</string>
+</resources>

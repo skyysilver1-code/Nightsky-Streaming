@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">Fingerkürzel</string>
+    <string name="finger_shortcuts_summary">Drücke eine Tastenkombination wie Win + D mit einem Tippen oder Wischen mit drei oder vier Fingern.</string>
+    <string name="finger_shortcuts_help">Lege fest, welche Tasten jede Geste am PC drückt. Eine Geste auf „Aus“ behält ihre normale Aktion, und Wischen funktioniert in jedem Touch-Modus.</string>
+    <string name="finger_shortcuts_tap">%1$d Finger, tippen</string>
+    <string name="finger_shortcuts_swipe">%1$d Finger, nach %2$s wischen</string>
+    <string name="finger_shortcuts_up">oben</string>
+    <string name="finger_shortcuts_down">unten</string>
+    <string name="finger_shortcuts_left">links</string>
+    <string name="finger_shortcuts_right">rechts</string>
+    <string name="finger_shortcuts_type">Andere Kombination…</string>
+    <string name="finger_shortcuts_option">Tastenkombination</string>
+</resources>

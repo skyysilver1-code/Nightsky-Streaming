@@ -395,6 +395,9 @@
             android:entries="@array/three_finger_tap_names"
             android:entryValues="@array/three_finger_tap_values"
             android:defaultValue="none" />
+        <Preference android:key="finger_shortcuts_editor"
+            android:title="@string/finger_shortcuts_title"
+            android:summary="@string/finger_shortcuts_summary" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_multi_touch_finger_taps"
             android:title="@string/title_multi_touch_finger_taps"

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">Жести-комбінації</string>
+    <string name="finger_shortcuts_summary">Натискайте комбінацію клавіш, наприклад Win + D, дотиком або свайпом трьома чи чотирма пальцями.</string>
+    <string name="finger_shortcuts_help">Виберіть, які клавіші натискає кожен жест на ПК. Жест зі значенням «Вимк.» зберігає звичайну дію, а свайпи працюють у будь-якому режимі дотику.</string>
+    <string name="finger_shortcuts_tap">%1$d пальці, дотик</string>
+    <string name="finger_shortcuts_swipe">%1$d пальці, свайп %2$s</string>
+    <string name="finger_shortcuts_up">вгору</string>
+    <string name="finger_shortcuts_down">вниз</string>
+    <string name="finger_shortcuts_left">вліво</string>
+    <string name="finger_shortcuts_right">вправо</string>
+    <string name="finger_shortcuts_type">Інша комбінація…</string>
+    <string name="finger_shortcuts_option">Комбінація клавіш</string>
+</resources>

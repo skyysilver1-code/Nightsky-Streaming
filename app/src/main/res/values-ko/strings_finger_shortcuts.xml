@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">손가락 단축키</string>
+    <string name="finger_shortcuts_summary">세 손가락 또는 네 손가락 탭이나 스와이프로 Win + D 같은 키 조합을 누릅니다.</string>
+    <string name="finger_shortcuts_help">각 제스처가 PC에서 누르는 키를 고르세요. 끔으로 둔 제스처는 기본 동작을 유지하며, 스와이프는 모든 터치 모드에서 작동합니다.</string>
+    <string name="finger_shortcuts_tap">손가락 %1$d개, 탭</string>
+    <string name="finger_shortcuts_swipe">손가락 %1$d개, %2$s 스와이프</string>
+    <string name="finger_shortcuts_up">위로</string>
+    <string name="finger_shortcuts_down">아래로</string>
+    <string name="finger_shortcuts_left">왼쪽으로</string>
+    <string name="finger_shortcuts_right">오른쪽으로</string>
+    <string name="finger_shortcuts_type">다른 조합…</string>
+    <string name="finger_shortcuts_option">키 조합</string>
+</resources>

@@ -659,6 +659,72 @@ public class GameTouchGesturesTest {
         assertTrue(game.keyboardInput.isFloatingKeyboardVisible());
     }
 
+    private static com.limelight.binding.input.touch.FingerShortcuts shortcuts(Game game, String... slotsAndChords) {
+        android.content.SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(game);
+        prefs.edit().clear().commit();
+        for (int i = 0; i < slotsAndChords.length; i += 2) {
+            assertTrue(com.limelight.binding.input.touch.FingerShortcuts.save(prefs, slotsAndChords[i], slotsAndChords[i + 1]));
+        }
+        return com.limelight.binding.input.touch.FingerShortcuts.load(prefs);
+    }
+
+    private static RecordingConnection keyRecorder(java.util.List<String> keys) {
+        return new RecordingConnection() {
+            @Override public void sendKeyboardInput(short keyMap, byte dir, byte mod, byte flags) {
+                keys.add(Integer.toHexString(keyMap & 0xffff) + (dir == 3 ? "+" : "-"));
+            }
+        };
+    }
+
+    private static void swipe(FrameLayout container, int fingers, float dx, float dy) {
+        beginTap(container, fingers);
+        int[] ids = new int[fingers];
+        float[][] moved = new float[fingers][];
+        for (int i = 0; i < fingers; i++) {
+            ids[i] = i;
+            moved[i] = new float[] {point(i)[0] + dx, point(i)[1] + dy};
+        }
+        dispatch(container, MotionEvent.ACTION_MOVE, 0, ids, moved);
+        finishTap(container, fingers);
+    }
+
+    // Nightsky: a three-finger swipe presses the key combination set for its direction, and nothing else.
+    @Test public void threeFingerSwipePressesItsKeyCombination() {
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        Game game = game(keyRecorder(keys));
+        PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
+        config.threeFingerTap = FingerTapGesture.NONE;
+        config.fingerShortcuts = shortcuts(game, "swipe3_up", "WIN + D");
+        FrameLayout container = gestureContainer(game);
+        swipe(container, 3, 0, -300);
+        assertEquals("Win and D go down", 2, keys.size());
+        assertTrue(keys.get(0).endsWith("+") && keys.get(1).endsWith("+"));
+        assertTrue("the cursor did not move", ((RecordingConnection) ReflectionHelpers.getField(game, "conn")).moves.isEmpty());
+        // A swipe the other way has nothing set, so it presses nothing.
+        keys.clear();
+        swipe(container, 3, 0, 300);
+        assertTrue(keys.isEmpty());
+        // Four fingers have their own slots.
+        swipe(container, 4, 0, -300);
+        assertTrue(keys.isEmpty());
+    }
+
+    @Test public void fourFingerSwipeAndTapUseTheirOwnCombinations() {
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        Game game = game(keyRecorder(keys));
+        PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
+        config.threeFingerTap = FingerTapGesture.SHORTCUT;
+        config.fingerShortcuts = shortcuts(game, "swipe4_left", "ALT + TAB", "tap3", "CTRL + C");
+        FrameLayout container = gestureContainer(game);
+        swipe(container, 4, -300, 0);
+        assertEquals(2, keys.size());
+        beginTap(container, 3);
+        finishTap(container, 3);
+        // The swipe's keys are let go first, then Ctrl and C go down for the tap.
+        assertEquals(6, keys.size());
+        assertTrue(keys.get(4).endsWith("+") && keys.get(5).endsWith("+"));
+    }
+
     // Nightsky: an ordinary tap on a big phone (fingers land over ~100 ms, lift ~150 ms later) still counts.
     @Test public void floatingKeyboardTapAcceptsAnUnhurriedTap() {
         com.limelight.binding.input.touch.FingerTapGesture tap = new com.limelight.binding.input.touch.FingerTapGesture();

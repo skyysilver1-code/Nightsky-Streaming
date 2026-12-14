@@ -36,6 +36,7 @@
         <item>@string/stream_disabled</item>
         <item>@string/pc_keyboard_title</item>
         <item>@string/floating_keyboard_title</item>
+        <item>@string/finger_shortcuts_option</item>
     </string-array>
 
     <string-array name="trackpad_acceleration_curve_values" translatable="false">
@@ -64,6 +65,7 @@
         <item>none</item>
         <item>pc_keyboard</item>
         <item>floating_keyboard</item>
+        <item>shortcut</item>
     </string-array>
     <string name="stream_cursor_shape_rejected">Nightsky can’t draw the PC’s cursor shape, so it shows the default arrow.</string>
     <string name="title_four_finger_tap">Four-finger tap</string>

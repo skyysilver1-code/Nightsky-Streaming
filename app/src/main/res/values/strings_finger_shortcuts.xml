@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">Finger shortcuts</string>
+    <string name="finger_shortcuts_summary">Press a key combination, like Win + D, with a three- or four-finger tap or swipe.</string>
+    <string name="finger_shortcuts_help">Choose the keys each gesture presses on the PC. A gesture set to Off keeps its normal action, and swipes work in every touch mode.</string>
+    <string name="finger_shortcuts_tap">%1$d fingers, tap</string>
+    <string name="finger_shortcuts_swipe">%1$d fingers, swipe %2$s</string>
+    <string name="finger_shortcuts_up">up</string>
+    <string name="finger_shortcuts_down">down</string>
+    <string name="finger_shortcuts_left">left</string>
+    <string name="finger_shortcuts_right">right</string>
+    <string name="finger_shortcuts_type">Other combination…</string>
+    <string name="finger_shortcuts_option">Key combination</string>
+</resources>

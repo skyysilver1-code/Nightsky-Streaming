@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">指ショートカット</string>
+    <string name="finger_shortcuts_summary">3本または4本指のタップやスワイプで、Win + D などのキーの組み合わせを押します。</string>
+    <string name="finger_shortcuts_help">各ジェスチャーがPCで押すキーを選びます。オフにしたジェスチャーは通常の動作のままで、スワイプはどのタッチモードでも使えます。</string>
+    <string name="finger_shortcuts_tap">%1$d本指、タップ</string>
+    <string name="finger_shortcuts_swipe">%1$d本指、%2$sにスワイプ</string>
+    <string name="finger_shortcuts_up">上</string>
+    <string name="finger_shortcuts_down">下</string>
+    <string name="finger_shortcuts_left">左</string>
+    <string name="finger_shortcuts_right">右</string>
+    <string name="finger_shortcuts_type">別の組み合わせ…</string>
+    <string name="finger_shortcuts_option">キーの組み合わせ</string>
+</resources>

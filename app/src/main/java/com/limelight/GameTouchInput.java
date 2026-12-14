@@ -689,6 +689,12 @@ final class GameTouchInput {
     boolean onTouch(View view, MotionEvent event) {
         noteTouchArrivals(event);
         game.keyboardInput.noteStreamPress(view, event);
+        // Nightsky: a three- or four-finger swipe with a key combination set is caught before the taps and the rest.
+        if (game.prefConfig != null && game.prefConfig.fingerShortcuts.hasSwipes() && game.foreground && game.connected &&
+                game.grabbedInput && game.streamMenu == null && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
+                (game.gameTouchControls == null || !game.gameTouchControls.isEditing()) &&
+                (game.modernController == null || !game.modernController.isEditing()) &&
+                fingerTouch.handleFingerSwipe(event)) return true;
         // Nightsky: a three- or four-finger tap set to the floating keyboard is caught before zoom or native touch.
         if (game.prefConfig != null && fingerTouch.usesFloatingKeyboardTap() && game.foreground && game.connected &&
                 game.grabbedInput && game.streamMenu == null && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&

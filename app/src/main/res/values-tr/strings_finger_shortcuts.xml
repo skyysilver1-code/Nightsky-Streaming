@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">Parmak kısayolları</string>
+    <string name="finger_shortcuts_summary">Üç veya dört parmakla dokunarak ya da kaydırarak Win + D gibi bir tuş birleşimine basın.</string>
+    <string name="finger_shortcuts_help">Her hareketin bilgisayarda hangi tuşlara bastığını seçin. Kapalı olan hareket normal eylemini korur, kaydırmalar her dokunma kipinde çalışır.</string>
+    <string name="finger_shortcuts_tap">%1$d parmak, dokunma</string>
+    <string name="finger_shortcuts_swipe">%1$d parmak, %2$s kaydırma</string>
+    <string name="finger_shortcuts_up">yukarı</string>
+    <string name="finger_shortcuts_down">aşağı</string>
+    <string name="finger_shortcuts_left">sola</string>
+    <string name="finger_shortcuts_right">sağa</string>
+    <string name="finger_shortcuts_type">Başka birleşim…</string>
+    <string name="finger_shortcuts_option">Tuş birleşimi</string>
+</resources>

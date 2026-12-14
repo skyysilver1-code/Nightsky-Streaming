@@ -2962,7 +2962,7 @@ tier = "more"
 kind = "list"
 xml_default = "keyboard"
 scope = "global"
-advice = "Choose System keyboard (default), PC keyboard, Keyboard & mouse, Middle click or Off. Works in Trackpad, Direct mouse and Local cursor modes."
+advice = "Choose System keyboard (default), PC keyboard, Keyboard & mouse, Middle click, Key combination or Off. Works in Trackpad, Direct mouse and Local cursor modes."
 
 [[android_setting]]
 key = "list_four_finger_tap"
@@ -2971,7 +2971,15 @@ tier = "more"
 kind = "list"
 xml_default = "none"
 scope = "global"
-advice = "Choose Keyboard & mouse, System keyboard, PC keyboard, Middle click or Off (default). Four fingers never also trigger the three-finger action."
+advice = "Choose Keyboard & mouse, System keyboard, PC keyboard, Middle click, Key combination or Off (default). Four fingers never also trigger the three-finger action."
+
+[[android_setting]]
+key = "finger_shortcuts_editor"
+category = "category_input_settings"
+tier = "more"
+kind = "action"
+scope = "global"
+advice = "Press a key combination such as Win + D with a three- or four-finger tap, or a swipe up, down, left or right. A gesture left Off keeps its normal action; swipes work in every touch mode."
 
 [[android_setting]]
 key = "checkbox_multi_touch_finger_taps"

@@ -379,6 +379,7 @@ final class PreferenceReader {
                     .putBoolean("floating_keyboard_gesture_initialized", true).apply();
         }
         config.fourFingerTap = prefs.getString(FOUR_FINGER_TAP_PREF_STRING, FingerTapGesture.NONE);
+        config.fingerShortcuts = com.limelight.binding.input.touch.FingerShortcuts.load(prefs);
         config.multiTouchFingerTaps = prefs.getBoolean(MULTI_TOUCH_FINGER_TAPS_PREF_STRING, false);
         config.pinchToZoom = prefs.getBoolean(PINCH_TO_ZOOM_PREF_STRING, false);
         config.fingerTapOnCancel = prefs.getBoolean(FINGER_TAP_ON_CANCEL_PREF_STRING, false);

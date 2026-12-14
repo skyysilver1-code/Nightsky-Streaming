@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">Scorciatoie con le dita</string>
+    <string name="finger_shortcuts_summary">Premi una combinazione di tasti, come Win + D, con un tocco o uno scorrimento a tre o quattro dita.</string>
+    <string name="finger_shortcuts_help">Scegli quali tasti preme ogni gesto sul PC. Un gesto su Disattivato mantiene la sua azione normale, e gli scorrimenti funzionano in ogni modalità touch.</string>
+    <string name="finger_shortcuts_tap">%1$d dita, tocco</string>
+    <string name="finger_shortcuts_swipe">%1$d dita, scorri verso %2$s</string>
+    <string name="finger_shortcuts_up">l’alto</string>
+    <string name="finger_shortcuts_down">il basso</string>
+    <string name="finger_shortcuts_left">sinistra</string>
+    <string name="finger_shortcuts_right">destra</string>
+    <string name="finger_shortcuts_type">Altra combinazione…</string>
+    <string name="finger_shortcuts_option">Combinazione di tasti</string>
+</resources>

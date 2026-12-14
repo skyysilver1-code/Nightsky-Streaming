@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finger_shortcuts_title">Raccourcis au doigt</string>
+    <string name="finger_shortcuts_summary">Appuyez sur une combinaison de touches, comme Win + D, avec un toucher ou un balayage à trois ou quatre doigts.</string>
+    <string name="finger_shortcuts_help">Choisissez les touches que chaque geste presse sur le PC. Un geste sur Désactivé garde son action normale, et les balayages fonctionnent dans tous les modes tactiles.</string>
+    <string name="finger_shortcuts_tap">%1$d doigts, toucher</string>
+    <string name="finger_shortcuts_swipe">%1$d doigts, balayer vers %2$s</string>
+    <string name="finger_shortcuts_up">le haut</string>
+    <string name="finger_shortcuts_down">le bas</string>
+    <string name="finger_shortcuts_left">la gauche</string>
+    <string name="finger_shortcuts_right">la droite</string>
+    <string name="finger_shortcuts_type">Autre combinaison…</string>
+    <string name="finger_shortcuts_option">Combinaison de touches</string>
+</resources>
