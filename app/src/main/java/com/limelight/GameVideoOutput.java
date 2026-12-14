@@ -456,7 +456,10 @@ final class GameVideoOutput {
         boolean squarish = !freeWindow && !largeScreen &&
                 PreferenceConfiguration.isSquarishScreen(game.getWindowManager().getDefaultDisplay());
         PreferenceConfiguration config = game.prefConfig != null ? game.prefConfig : new PreferenceConfiguration();
-        game.setRequestedOrientation(game.safeArea.requested(StreamOrientation.requested(game.streamOrientation, freeWindow, largeScreen, squarish,
+        // Nightsky: the portrait split screen needs the phone to turn upright, so Automatic follows the device.
+        int orientation = config.phoneSplitControls && game.streamOrientation == StreamOrientation.AUTO ?
+                StreamOrientation.ROTATE : game.streamOrientation;
+        game.setRequestedOrientation(game.safeArea.requested(StreamOrientation.requested(orientation, freeWindow, largeScreen, squarish,
                 config.onscreenController, game.keepsRequestedShape, config.width, config.height), freeWindow));
     }
 

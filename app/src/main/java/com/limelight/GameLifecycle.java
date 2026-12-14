@@ -162,6 +162,7 @@ final class GameLifecycle {
         }
 
         game.videoOutput.applyVideoScaling();
+        game.thorControls.onConfigurationChanged();
 
         // Hide on-screen overlays in PiP mode
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

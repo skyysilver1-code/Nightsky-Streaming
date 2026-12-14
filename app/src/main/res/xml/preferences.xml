@@ -399,6 +399,20 @@
             android:title="@string/finger_shortcuts_title"
             android:summary="@string/finger_shortcuts_summary" />
         <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_phone_split_controls"
+            android:title="@string/title_phone_split_controls"
+            android:dialogMessage="@string/summary_phone_split_controls"
+            android:defaultValue="false" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_phone_split_size"
+            android:title="@string/title_phone_split_size"
+            android:dialogMessage="@string/summary_phone_split_size"
+            android:defaultValue="35"
+            seekbar:min="25"
+            android:max="50"
+            seekbar:step="5"
+            android:text="%" />
+        <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_multi_touch_finger_taps"
             android:title="@string/title_multi_touch_finger_taps"
             android:dialogMessage="@string/summary_multi_touch_finger_taps"

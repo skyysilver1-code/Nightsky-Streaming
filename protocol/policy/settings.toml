@@ -1302,6 +1302,18 @@ type = "String"
 value = "checkbox_multi_touch_finger_taps"
 
 [[android_const]]
+name = "PHONE_SPLIT_SIZE_PREF_STRING"
+vis = "package"
+type = "String"
+value = "seekbar_phone_split_size"
+
+[[android_const]]
+name = "PHONE_SPLIT_CONTROLS_PREF_STRING"
+vis = "package"
+type = "String"
+value = "checkbox_phone_split_controls"
+
+[[android_const]]
 name = "FINGER_TAP_ON_CANCEL_PREF_STRING"
 vis = "package"
 type = "String"
@@ -2980,6 +2992,24 @@ tier = "more"
 kind = "action"
 scope = "global"
 advice = "Press a key combination such as Win + D with a three- or four-finger tap, or a swipe up, down, left or right. A gesture left Off keeps its normal action; swipes work in every touch mode."
+
+[[android_setting]]
+key = "checkbox_phone_split_controls"
+category = "category_input_settings"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+advice = "Off by default. Held upright, the keyboard, trackpad and other bottom-screen controls of the AYN Thor appear under the video, and Automatic orientation turns the stream upright with the phone. The video gets about two thirds of the screen, so turn it off to use the whole screen."
+
+[[android_setting]]
+key = "seekbar_phone_split_size"
+category = "category_input_settings"
+tier = "more"
+kind = "int"
+xml_default = "35"
+scope = "global"
+advice = "How much of the screen height the controls under the video take in the portrait split screen, 25-50%. Larger gives bigger keys and a bigger trackpad; smaller leaves more of the video."
 
 [[android_setting]]
 key = "checkbox_multi_touch_finger_taps"

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_phone_split_controls">Dikey bölünmüş ekran</string>
+    <string name="summary_phone_split_controls">Telefon dik tutulduğunda klavye ve izleme dörtgenini videonun altında gösterir, otomatik yönlendirme de yayını telefonla birlikte dikey yapar. Video ekranın yaklaşık üçte ikisini alır; tüm ekranı kullanmak için kapatın.</string>
+    <string name="title_phone_split_size">Bölünmüş ekran kontrol boyutu</string>
+    <string name="summary_phone_split_size">Videonun altındaki kontrollerin ekran yüksekliğinden aldığı pay. Büyük olursa tuşlar ve izleme dörtgeni büyür, küçük olursa video daha çok görünür.</string>
+</resources>

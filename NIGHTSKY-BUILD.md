@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 339
+# Nightsky Streaming Build 340
 
-Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky339`, version code 1590. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky340`, version code 1591. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 340
+
+- Portrait split screen (Settings > Touch & mouse, `checkbox_phone_split_controls`, off by default): on a phone held upright the AYN Thor bottom-screen panel (`DesktopControlsPanel`, docked) sits under the video inside the stream window, with a 6 dp gap. `seekbar_phone_split_size` sets its share of the height (25 to 50 %, default 35). `AdaptiveLayout.setExtraBottom` keeps that room clear of video; Automatic orientation turns the stream upright with the phone while the setting is on. Implemented in `GameThorControls` (`syncInline`).
 
 ## Changes in Build 339
 

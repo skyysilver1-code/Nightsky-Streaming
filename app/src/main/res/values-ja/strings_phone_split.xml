@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_phone_split_controls">縦向き分割画面</string>
+    <string name="summary_phone_split_controls">スマートフォンを縦に持つと、動画の下にキーボードとトラックパッドを表示し、自動の向きでストリームも縦になります。動画は画面の約3分の2になるので、画面全体を使うにはオフにしてください。</string>
+    <string name="title_phone_split_size">分割画面のコントローラーの大きさ</string>
+    <string name="summary_phone_split_size">動画の下のコントロールが画面の高さに占める割合です。大きいほどキーとトラックパッドが大きくなり、小さいほど動画が広くなります。</string>
+</resources>

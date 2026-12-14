@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_phone_split_controls">Geteilter Hochkant-Bildschirm</string>
+    <string name="summary_phone_split_controls">Zeigt Tastatur und Trackpad unter dem Video, wenn das Handy aufrecht gehalten wird, und die automatische Ausrichtung dreht den Stream mit. Das Video bekommt etwa zwei Drittel des Bildschirms; schalte es aus, um den ganzen Bildschirm zu nutzen.</string>
+    <string name="title_phone_split_size">Größe der Steuerung im geteilten Bildschirm</string>
+    <string name="summary_phone_split_size">Wie viel der Bildschirmhöhe die Steuerung unter dem Video einnimmt. Größer gibt größere Tasten und ein größeres Trackpad; kleiner lässt mehr vom Video.</string>
+</resources>

@@ -217,6 +217,10 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean multiTouchFingerTaps;
     public boolean pinchToZoom;
     public boolean fingerTapOnCancel;
+    /** Nightsky: the bottom-screen controls under the video while a phone is held upright. */
+    public boolean phoneSplitControls;
+    /** Percent of the screen height the split screen's controls take, 25 to 50. */
+    public int phoneSplitSize = 35;
     public MoonBridge.AudioConfiguration audioConfiguration;
     /** Preferred Android audio output route: auto, hdmi, speaker, bluetooth, or usb (nightjar#285). */
     public String audioOutputDevice = "auto";

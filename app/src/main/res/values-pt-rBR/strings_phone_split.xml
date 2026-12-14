@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_phone_split_controls">Tela dividida na vertical</string>
+    <string name="summary_phone_split_controls">Mostra o teclado e o trackpad abaixo do vídeo quando o celular está na vertical, e a orientação automática gira a transmissão junto com o celular. O vídeo ocupa cerca de dois terços da tela; desative para usar a tela inteira.</string>
+    <string name="title_phone_split_size">Tamanho dos controles na tela dividida</string>
+    <string name="summary_phone_split_size">Quanto da altura da tela os controles abaixo do vídeo ocupam. Maior dá teclas e trackpad maiores; menor deixa mais vídeo.</string>
+</resources>

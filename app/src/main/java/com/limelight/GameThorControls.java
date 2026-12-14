@@ -110,7 +110,101 @@ final class GameThorControls {
         }
     }
 
+    // Nightsky: on a phone held upright the same panel sits under the video, in the stream's own window, instead of
+    // on a second display. The stream's area shrinks by the panel's height (AdaptiveLayout.setExtraBottom).
+    // A small black space between the video and the panel.
+    private static final int SPLIT_GAP_DP = 6;
+    private View inlineHolder;
+    private DesktopControlsPanel inlinePanel;
+    private View.OnLayoutChangeListener inlineLayout;
+    private boolean inlineClosed;
+
+    boolean isInline() { return inlinePanel != null; }
+
+    /** The window turned or changed shape: a panel closed by its own button comes back when the phone turns. */
+    void onConfigurationChanged() {
+        inlineClosed = false;
+        autoShow();
+    }
+
+    /** True while the portrait split screen is in force, whether or not its panel is up yet. */
+    private boolean syncInline() {
+        boolean wanted = !destroyed && game.prefConfig != null && game.prefConfig.phoneSplitControls &&
+                !videoUsesSecondScreen() && !game.isFinishing() &&
+                game.getResources().getConfiguration().orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT &&
+                !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && game.isInPictureInPictureMode());
+        if (!wanted) {
+            removeInline();
+            return false;
+        }
+        if (inlineClosed) return true;
+        if (inlinePanel != null) {
+            applyInlineSize();
+            updateStatus();
+            return true;
+        }
+        if (!game.foreground || !game.connected || game.conn == null || !game.conn.canSendInput()) return true;
+        ViewGroup content = game.findViewById(android.R.id.content);
+        if (content == null) return true;
+        android.content.Context themed = new android.view.ContextThemeWrapper(game, R.style.Theme_Nightjar_ThorControls);
+        DesktopControlsPanel panel = new DesktopControlsPanel(themed, sink(), () -> { }, () -> {
+            inlineClosed = true;
+            removeInline();
+        }, true);
+        android.widget.FrameLayout holder = new android.widget.FrameLayout(themed);
+        holder.setBackgroundColor(com.limelight.ui.ThorTheme.background(themed));
+        holder.setClickable(true);
+        // The stream keeps the keyboard focus, so a hardware keyboard still reaches it.
+        holder.setFocusable(false);
+        holder.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        holder.addView(panel, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        content.addView(holder, new android.widget.FrameLayout.LayoutParams(-1, 1, android.view.Gravity.BOTTOM));
+        inlineHolder = holder;
+        inlinePanel = panel;
+        inlineLayout = (v, l, t, r, b, ol, ot, or, ob) -> {
+            if (b - t != ob - ot) applyInlineSize();
+        };
+        content.addOnLayoutChangeListener(inlineLayout);
+        applyInlineSize();
+        updateStatus();
+        return true;
+    }
+
+    private void applyInlineSize() {
+        View holder = inlineHolder;
+        if (holder == null) return;
+        holder.post(() -> {
+            ViewGroup content = game.findViewById(android.R.id.content);
+            if (inlineHolder != holder || content == null || content.getHeight() <= 0) return;
+            int height = Math.round(content.getHeight() * game.prefConfig.phoneSplitSize / 100f);
+            int gap = Math.round(SPLIT_GAP_DP * game.getResources().getDisplayMetrics().density);
+            android.widget.FrameLayout.LayoutParams params = (android.widget.FrameLayout.LayoutParams) holder.getLayoutParams();
+            // The panel sits in the room AdaptiveLayout keeps under the video, below the root's padding.
+            if (params.height != height || params.bottomMargin != -(height + gap)) {
+                params.height = height;
+                params.bottomMargin = -(height + gap);
+                holder.setLayoutParams(params);
+            }
+            if (game.adaptiveLayout != null) game.adaptiveLayout.setExtraBottom(height + gap);
+        });
+    }
+
+    private void removeInline() {
+        View holder = inlineHolder;
+        DesktopControlsPanel panel = inlinePanel;
+        inlineHolder = null;
+        inlinePanel = null;
+        ViewGroup content = game.findViewById(android.R.id.content);
+        if (content != null && inlineLayout != null) content.removeOnLayoutChangeListener(inlineLayout);
+        inlineLayout = null;
+        if (panel != null) panel.releaseInputs();
+        if (holder != null && holder.getParent() instanceof ViewGroup parent) parent.removeView(holder);
+        if (game.adaptiveLayout != null) game.adaptiveLayout.setExtraBottom(0);
+        if (panel != null) game.keyboardInput.releaseThorKeys();
+    }
+
     void autoShow() {
+        if (syncInline()) return;
         if (!game.foreground || !game.connected || game.isFinishing() || game.conn == null ||
                 !game.conn.canSendInput() || videoUsesSecondScreen() || imagePipSuppressed || hasControlsWindow() ||
                 !prefs().getBoolean(ENABLED, true) || (game.streamMenu != null && hideForStreamMenuEnabled())) return;
@@ -315,6 +409,13 @@ final class GameThorControls {
     }
 
     void updateStatus() {
+        if (inlinePanel != null) {
+            boolean active = game.foreground && game.connected && game.grabbedInput && game.desktopWindowFocused &&
+                    game.streamMenu == null && !imagePipSuppressed && game.conn != null && game.conn.canSendInput();
+            inlinePanel.setConnectionActive(active);
+            inlinePanel.setAlpha(active ? 1f : .45f);
+            if (!active) inlinePanel.releaseInputs();
+        }
         if (presentation != null) presentation.setActive(game.foreground && game.connected && game.grabbedInput &&
                 game.desktopWindowFocused && game.streamMenu == null && !hiddenForStreamMenu && !imagePipSuppressed &&
                 game.conn != null && game.conn.canSendInput() &&
@@ -352,6 +453,7 @@ final class GameThorControls {
 
     void releaseInputs() {
         screenTap.release();cancelPointPick();
+        if (inlinePanel != null) inlinePanel.releaseInputs();
         if (presentation != null) presentation.releaseInputs();
         game.keyboardInput.releaseThorKeys();
     }
@@ -362,6 +464,7 @@ final class GameThorControls {
     }
 
     void dismiss() {
+        removeInline();
         hideTopKeyboard();
         if(game.decoderRenderer!=null)game.decoderRenderer.setPictureComparison(false);
         screenTap.release();cancelPointPick();

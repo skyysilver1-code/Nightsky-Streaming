@@ -44,6 +44,8 @@ public final class AdaptiveLayout {
     private WindowInsetsCompat windowInsets = WindowInsetsCompat.CONSUMED;
     private FoldingFeature fold;
     private Consumer<WindowInsetsCompat> insetsObserver;
+    // Nightsky: room kept clear under the stream for a panel that sits there (the phone's portrait split screen).
+    private int extraBottom;
 
     private AdaptiveLayout(Activity activity, View root, boolean handleSystemInsets) {
         this.activity = activity;
@@ -140,6 +142,14 @@ public final class AdaptiveLayout {
         ViewCompat.requestApplyInsets(root);
     }
 
+    /** Keeps this many pixels at the bottom of a stream's root free of video; 0 gives them back. */
+    public void setExtraBottom(int pixels) {
+        pixels = Math.max(0, pixels);
+        if (extraBottom == pixels) return;
+        extraBottom = pixels;
+        update();
+    }
+
     public void start() {
         tracker.addWindowLayoutInfoListener(activity, ContextCompat.getMainExecutor(activity), listener);
     }
@@ -175,6 +185,7 @@ public final class AdaptiveLayout {
         if (types == WindowInsetsCompat.Type.displayCutout() && ((StreamWindow) activity).keepsCornersClear()) {
             insets = safeFitArea(insets);
         }
+        if (streaming && extraBottom > 0) insets = Insets.add(insets, Insets.of(0, 0, 0, extraBottom));
         if (!handleSystemInsets) {
             // Material accounts for system bars, but a landscape camera cutout may extend farther.
             @SuppressWarnings("deprecation") int materialTop = windowInsets.getSystemWindowInsetTop();

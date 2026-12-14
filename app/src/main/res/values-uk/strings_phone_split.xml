@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_phone_split_controls">Розділений екран у портретній орієнтації</string>
+    <string name="summary_phone_split_controls">Показує клавіатуру й трекпад під відео, коли телефон тримають вертикально, а автоматична орієнтація повертає трансляцію разом із телефоном. Відео займає близько двох третин екрана, тож вимкніть опцію, щоб використати весь екран.</string>
+    <string name="title_phone_split_size">Розмір керування на розділеному екрані</string>
+    <string name="summary_phone_split_size">Яку частину висоти екрана займає керування під відео. Більше — більші клавіші й трекпад, менше — більше відео.</string>
+</resources>

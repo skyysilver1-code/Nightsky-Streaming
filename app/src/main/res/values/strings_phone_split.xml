@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_phone_split_controls">Portrait split screen</string>
+    <string name="summary_phone_split_controls">Shows the keyboard and trackpad panel under the video while the phone is held upright, and Automatic orientation turns the stream upright with the phone. The video gets about two thirds of the screen, so turn it off to use the whole screen.</string>
+    <string name="title_phone_split_size">Split screen controls size</string>
+    <string name="summary_phone_split_size">How much of the screen height the controls under the video take. Larger gives bigger keys and a bigger trackpad; smaller leaves more of the video.</string>
+</resources>

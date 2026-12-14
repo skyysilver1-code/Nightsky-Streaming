@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_phone_split_controls">Podzielony ekran w pionie</string>
+    <string name="summary_phone_split_controls">Pokazuje klawiaturę i trackpad pod obrazem, gdy telefon jest trzymany pionowo, a automatyczna orientacja obraca strumień razem z telefonem. Obraz zajmuje około dwóch trzecich ekranu, więc wyłącz opcję, by użyć całego ekranu.</string>
+    <string name="title_phone_split_size">Rozmiar sterowania na podzielonym ekranie</string>
+    <string name="summary_phone_split_size">Jaką część wysokości ekranu zajmuje sterowanie pod obrazem. Większe daje większe klawisze i trackpad; mniejsze zostawia więcej obrazu.</string>
+</resources>

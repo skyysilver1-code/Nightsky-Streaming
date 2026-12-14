@@ -44,7 +44,7 @@ public class SettingsRowCountTest {
     }
 
     /** Settings' rows at the defaults, every More row open (+audio_output_device, +hdr_calibration, +radial_wheel, +stick_calibration, +hud_customize, +audio_haptics, +backup_and_sync, +mute_on_focus_loss, +wake_on_lan, +checkbox_auto_quick_suspend, +list_steam_haptics_target, +list_emulated_controller, +list_hevc_low_latency_mode; category_usb_controllers is hidden without USB host and HDR rows are hidden without HDR10). Nightsky: + Hotkey backups, Larger local cursor, the seven engine tuning rows and the three decoder low-latency rows (HEVC uses Nightjar's own row), so 127 + 12. */
-    static final int ROWS_AT_DEFAULTS = 140;
+    static final int ROWS_AT_DEFAULTS = 142;
 
     @Test
     public void rowCountsAtTheDefaults() {
