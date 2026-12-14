@@ -471,8 +471,10 @@ final class GameVideoOutput {
         android.view.WindowMetrics metrics = game.getWindowManager().getCurrentWindowMetrics();
         android.graphics.Rect bounds = metrics.getBounds();
         android.view.WindowInsets insets = metrics.getWindowInsets();
-        int navigation = Math.max(insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom,
-                insets.getInsets(android.view.WindowInsets.Type.mandatorySystemGestures()).bottom);
+        int navigation = SplitScreenShape.clearance(
+                Math.max(insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom,
+                        insets.getInsets(android.view.WindowInsets.Type.mandatorySystemGestures()).bottom),
+                game.getResources().getDisplayMetrics().density);
         int gap = Math.round(6 * game.getResources().getDisplayMetrics().density);
         int cutout = game.prefConfig.phoneSplitClearCutout ?
                 insets.getInsets(android.view.WindowInsets.Type.displayCutout()).top : 0;

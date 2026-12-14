@@ -28,4 +28,11 @@ public class SplitScreenShapeTest {
         assertNull(SplitScreenShape.launchSize(0, 1440, 1920));
         assertNull(SplitScreenShape.launchSize(1080, 1440, 0));
     }
+
+    @org.junit.Test
+    public void clearanceKeepsOnlyASmallStripForThePill() {
+        org.junit.Assert.assertEquals(43, SplitScreenShape.clearance(116, 2.7f));
+        org.junit.Assert.assertEquals(20, SplitScreenShape.clearance(20, 2.7f));
+        org.junit.Assert.assertEquals(0, SplitScreenShape.clearance(0, 2.7f));
+    }
 }

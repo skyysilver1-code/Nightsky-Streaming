@@ -213,8 +213,10 @@ final class GameThorControls {
         android.view.WindowInsets platform = content.getRootWindowInsets();
         if (platform == null) return 0;
         androidx.core.view.WindowInsetsCompat insets = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(platform, content);
-        return Math.max(insets.getInsetsIgnoringVisibility(androidx.core.view.WindowInsetsCompat.Type.navigationBars()).bottom,
-                insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.mandatorySystemGestures()).bottom);
+        return com.limelight.ui.SplitScreenShape.clearance(
+                Math.max(insets.getInsetsIgnoringVisibility(androidx.core.view.WindowInsetsCompat.Type.navigationBars()).bottom,
+                        insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.mandatorySystemGestures()).bottom),
+                content.getResources().getDisplayMetrics().density);
     }
 
     private void followScreenCurve(View holder, View content, int navigationBar) {

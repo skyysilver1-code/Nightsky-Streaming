@@ -17,6 +17,14 @@ public final class SplitScreenShape {
         return width > 0 && height > 0 ? new int[] {width, height} : null;
     }
 
+    /** The room kept under the panel for the navigation pill: what the system reserves, but never more than this. */
+    public static final int PILL_CLEARANCE_DP = 16;
+
+    /** The clearance under the panel: the system's navigation reserve, capped to a small strip for the pill. */
+    public static int clearance(int systemReserve, float density) {
+        return Math.max(0, Math.min(systemReserve, Math.round(PILL_CLEARANCE_DP * density)));
+    }
+
     /** A stream of that shape whose long side is longSide, both sides even. {width, height}, or null. */
     public static int[] launchSize(int areaWidth, int areaHeight, int longSide) {
         if (areaWidth <= 0 || areaHeight <= 0 || longSide <= 0) return null;
