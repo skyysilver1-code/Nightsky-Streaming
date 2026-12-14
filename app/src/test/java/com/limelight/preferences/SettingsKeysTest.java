@@ -203,7 +203,7 @@ public class SettingsKeysTest {
     @Test public void tapGestureActionsPersistIndependentlyAndMatchThePickerValues() {
         String[] actions = RuntimeEnvironment.getApplication().getResources()
                 .getStringArray(R.array.three_finger_tap_values);
-        assertArrayEquals(new String[] {"keyboard", "middle_click", "desktop_controls", "none", "pc_keyboard", "floating_keyboard"}, actions);
+        assertArrayEquals(new String[] {"keyboard", "middle_click", "desktop_controls", "none", "pc_keyboard", "floating_keyboard", "shortcut"}, actions);
         assertEquals(actions.length, RuntimeEnvironment.getApplication().getResources()
                 .getStringArray(R.array.three_finger_tap_names).length);
         for (String three : actions) {

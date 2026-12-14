@@ -692,6 +692,7 @@ public class GameTouchGesturesTest {
     @Test public void threeFingerSwipePressesItsKeyCombination() {
         java.util.List<String> keys = new java.util.ArrayList<>();
         Game game = game(keyRecorder(keys));
+        ReflectionHelpers.setField(game, "keyboardTranslator", new com.limelight.binding.input.KeyboardTranslator());
         PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
         config.threeFingerTap = FingerTapGesture.NONE;
         config.fingerShortcuts = shortcuts(game, "swipe3_up", "WIN + D");
@@ -712,6 +713,7 @@ public class GameTouchGesturesTest {
     @Test public void fourFingerSwipeAndTapUseTheirOwnCombinations() {
         java.util.List<String> keys = new java.util.ArrayList<>();
         Game game = game(keyRecorder(keys));
+        ReflectionHelpers.setField(game, "keyboardTranslator", new com.limelight.binding.input.KeyboardTranslator());
         PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
         config.threeFingerTap = FingerTapGesture.SHORTCUT;
         config.fingerShortcuts = shortcuts(game, "swipe4_left", "ALT + TAB", "tap3", "CTRL + C");
