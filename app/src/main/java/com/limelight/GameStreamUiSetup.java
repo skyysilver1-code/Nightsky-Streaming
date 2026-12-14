@@ -186,7 +186,10 @@ final class GameStreamUiSetup {
                 && PreferenceManager.getDefaultSharedPreferences(game).getBoolean("checkbox_native_touch", false);
         game.tombstonePrefs = game.getSharedPreferences("DecoderTombstone", 0);
         CrashAccounting.promoteUncleanStreamExit(game.tombstonePrefs, android.os.Process.myPid());
-        game.streamOrientation = game.prefConfig.streamOrientation;
+        // Nightsky: the portrait split screen turns the stream with the phone, so Automatic follows the device
+        // and, on a host that shapes the stream, the desktop takes the shape of the video area.
+        game.streamOrientation = game.prefConfig.phoneSplitControls && game.prefConfig.streamOrientation == com.limelight.ui.StreamOrientation.AUTO ?
+                com.limelight.ui.StreamOrientation.ROTATE : game.prefConfig.streamOrientation;
         game.lastWindowOrientation = game.getResources().getConfiguration().orientation;
 
         game.videoOutput.setPreferredOrientationForCurrentDisplay();
