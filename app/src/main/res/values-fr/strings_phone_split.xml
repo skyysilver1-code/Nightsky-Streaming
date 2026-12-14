@@ -4,4 +4,6 @@
     <string name="summary_phone_split_controls">Affiche le clavier et le trackpad sous la vidéo quand le téléphone est tenu à la verticale, et l\'orientation automatique redresse le flux avec le téléphone. La vidéo occupe environ deux tiers de l\'écran ; désactivez l\'option pour utiliser tout l\'écran.</string>
     <string name="title_phone_split_size">Taille des commandes en écran partagé</string>
     <string name="summary_phone_split_size">Part de la hauteur de l\'écran prise par les commandes sous la vidéo. Plus grand donne de plus grandes touches et un plus grand trackpad ; plus petit laisse plus de vidéo.</string>
+    <string name="title_phone_split_clear_cutout">Garder la vidéo sous la caméra</string>
+    <string name="summary_phone_split_clear_cutout">En écran partagé vertical, la vidéo commence sous l’encoche de la caméra frontale, qui ne cache donc jamais l’image. Cela coûte un peu de hauteur ; désactivez-le pour que l’image atteigne le bord supérieur.</string>
 </resources>

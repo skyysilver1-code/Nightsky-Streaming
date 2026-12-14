@@ -4,4 +4,6 @@
     <string name="summary_phone_split_controls">手機直持時，在影片下方顯示鍵盤和觸控板，自動方向也會讓串流隨手機轉為直向。影片約占螢幕的三分之二，想使用整個螢幕請關閉。</string>
     <string name="title_phone_split_size">分割畫面控制區大小</string>
     <string name="summary_phone_split_size">影片下方的控制區占螢幕高度的比例。越大，按鍵和觸控板越大；越小，影片越大。</string>
+    <string name="title_phone_split_clear_cutout">影像避開前鏡頭</string>
+    <string name="summary_phone_split_clear_cutout">直向分割畫面時，影像從前鏡頭開孔下方開始，鏡頭不會遮住畫面。這會少佔一點影像高度；關閉後畫面可延伸到頂端。</string>
 </resources>

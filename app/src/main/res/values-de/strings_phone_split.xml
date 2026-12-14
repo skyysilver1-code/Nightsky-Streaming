@@ -4,4 +4,6 @@
     <string name="summary_phone_split_controls">Zeigt Tastatur und Trackpad unter dem Video, wenn das Handy aufrecht gehalten wird, und die automatische Ausrichtung dreht den Stream mit. Das Video bekommt etwa zwei Drittel des Bildschirms; schalte es aus, um den ganzen Bildschirm zu nutzen.</string>
     <string name="title_phone_split_size">Größe der Steuerung im geteilten Bildschirm</string>
     <string name="summary_phone_split_size">Wie viel der Bildschirmhöhe die Steuerung unter dem Video einnimmt. Größer gibt größere Tasten und ein größeres Trackpad; kleiner lässt mehr vom Video.</string>
+    <string name="title_phone_split_clear_cutout">Video unter der Kamera lassen</string>
+    <string name="summary_phone_split_clear_cutout">Im geteilten Hochformat beginnt das Video unter der Frontkamera-Aussparung, sodass die Kamera das Bild nie verdeckt. Das kostet etwas Videohöhe; schalte es aus, damit das Bild bis zum oberen Rand reicht.</string>
 </resources>

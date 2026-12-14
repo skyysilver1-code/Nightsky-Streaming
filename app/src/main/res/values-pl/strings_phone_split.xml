@@ -4,4 +4,6 @@
     <string name="summary_phone_split_controls">Pokazuje klawiaturę i trackpad pod obrazem, gdy telefon jest trzymany pionowo, a automatyczna orientacja obraca strumień razem z telefonem. Obraz zajmuje około dwóch trzecich ekranu, więc wyłącz opcję, by użyć całego ekranu.</string>
     <string name="title_phone_split_size">Rozmiar sterowania na podzielonym ekranie</string>
     <string name="summary_phone_split_size">Jaką część wysokości ekranu zajmuje sterowanie pod obrazem. Większe daje większe klawisze i trackpad; mniejsze zostawia więcej obrazu.</string>
+    <string name="title_phone_split_clear_cutout">Wideo pod aparatem</string>
+    <string name="summary_phone_split_clear_cutout">W pionowym podzielonym ekranie wideo zaczyna się pod wycięciem przedniego aparatu, więc aparat nigdy nie zasłania obrazu. Kosztuje to trochę wysokości wideo; wyłącz, aby obraz sięgał górnej krawędzi.</string>
 </resources>

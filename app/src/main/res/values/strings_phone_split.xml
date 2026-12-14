@@ -4,4 +4,6 @@
     <string name="summary_phone_split_controls">Shows the keyboard and trackpad panel under the video while the phone is held upright, and Automatic orientation turns the stream upright with the phone. The video gets about two thirds of the screen, so turn it off to use the whole screen.</string>
     <string name="title_phone_split_size">Split screen controls size</string>
     <string name="summary_phone_split_size">How much of the screen height the controls under the video take. Larger gives bigger keys and a bigger trackpad; smaller leaves more of the video.</string>
+    <string name="title_phone_split_clear_cutout">Keep video clear of the camera</string>
+    <string name="summary_phone_split_clear_cutout">In the portrait split screen the video starts below the front camera cutout, so the camera never covers the picture. It costs a little video height; turn it off to let the picture reach the top edge.</string>
 </resources>

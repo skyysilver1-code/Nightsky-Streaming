@@ -384,6 +384,7 @@ final class PreferenceReader {
         config.pinchToZoom = prefs.getBoolean(PINCH_TO_ZOOM_PREF_STRING, false);
         config.fingerTapOnCancel = prefs.getBoolean(FINGER_TAP_ON_CANCEL_PREF_STRING, false);
         config.phoneSplitControls = prefs.getBoolean(PHONE_SPLIT_CONTROLS_PREF_STRING, false);
+        config.phoneSplitClearCutout = prefs.getBoolean(PHONE_SPLIT_CLEAR_CUTOUT_PREF_STRING, true);
         config.phoneSplitSize = Math.max(25, Math.min(50, prefs.getInt(PHONE_SPLIT_SIZE_PREF_STRING, 35)));
         config.pcKeyboardLayout = prefs.getString(PC_KEYBOARD_LAYOUT_PREF_STRING, "auto");
         config.pcKeyboardSize = Math.max(30, Math.min(70, prefs.getInt(PC_KEYBOARD_SIZE_PREF_STRING, 50)));

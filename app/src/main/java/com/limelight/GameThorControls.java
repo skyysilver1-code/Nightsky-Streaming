@@ -200,7 +200,10 @@ final class GameThorControls {
             }
             // The panel stops above the navigation gesture bar (the pill), which stays clear below it.
             int nav = navigationBarHeight(content);
-            if (game.adaptiveLayout != null) game.adaptiveLayout.setExtraBottom(height + gap + nav);
+            if (game.adaptiveLayout != null) {
+                game.adaptiveLayout.setClearCutoutTop(game.prefConfig.phoneSplitClearCutout);
+                game.adaptiveLayout.setExtraBottom(height + gap + nav);
+            }
             followScreenCurve(holder, content, nav);
         });
     }
@@ -266,7 +269,10 @@ final class GameThorControls {
         inlineLayout = null;
         if (panel != null) panel.releaseInputs();
         if (holder != null && holder.getParent() instanceof ViewGroup parent) parent.removeView(holder);
-        if (game.adaptiveLayout != null) game.adaptiveLayout.setExtraBottom(0);
+        if (game.adaptiveLayout != null) {
+            game.adaptiveLayout.setExtraBottom(0);
+            game.adaptiveLayout.setClearCutoutTop(false);
+        }
         if (panel != null) game.keyboardInput.releaseThorKeys();
     }
 

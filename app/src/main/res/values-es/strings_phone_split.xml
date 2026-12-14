@@ -4,4 +4,6 @@
     <string name="summary_phone_split_controls">Muestra el panel de teclado y trackpad bajo el vídeo cuando el teléfono está en vertical, y la orientación automática gira la transmisión con el teléfono. El vídeo ocupa unos dos tercios de la pantalla; desactívalo para usar toda la pantalla.</string>
     <string name="title_phone_split_size">Tamaño de los controles en pantalla dividida</string>
     <string name="summary_phone_split_size">Cuánta altura de pantalla ocupan los controles bajo el vídeo. Más grande da teclas y trackpad mayores; más pequeño deja más vídeo.</string>
+    <string name="title_phone_split_clear_cutout">Mantener el vídeo bajo la cámara</string>
+    <string name="summary_phone_split_clear_cutout">En la pantalla dividida vertical, el vídeo empieza debajo del recorte de la cámara frontal, así que nunca la tapa. Cuesta algo de altura de vídeo; desactívalo para que la imagen llegue al borde superior.</string>
 </resources>

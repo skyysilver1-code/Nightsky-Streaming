@@ -4,4 +4,6 @@
     <string name="summary_phone_split_controls">Hiển thị bàn phím và bàn di chuột bên dưới video khi giữ điện thoại thẳng đứng, và hướng tự động xoay luồng theo điện thoại. Video chiếm khoảng hai phần ba màn hình, hãy tắt để dùng toàn màn hình.</string>
     <string name="title_phone_split_size">Kích thước điều khiển khi chia đôi màn hình</string>
     <string name="summary_phone_split_size">Phần chiều cao màn hình mà các nút điều khiển dưới video chiếm. Lớn hơn cho phím và bàn di chuột to hơn, nhỏ hơn chừa nhiều chỗ cho video.</string>
+    <string name="title_phone_split_clear_cutout">Giữ video dưới camera</string>
+    <string name="summary_phone_split_clear_cutout">Ở màn hình chia dọc, video bắt đầu bên dưới phần khuyết camera trước nên camera không che hình. Việc này tốn một chút chiều cao video; hãy tắt để hình lên tới mép trên.</string>
 </resources>

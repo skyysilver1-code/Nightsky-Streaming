@@ -4,4 +4,6 @@
     <string name="summary_phone_split_controls">Mostra tastiera e trackpad sotto il video quando il telefono è in verticale, e l\'orientamento automatico ruota lo stream con il telefono. Il video occupa circa due terzi dello schermo; disattiva l\'opzione per usare tutto lo schermo.</string>
     <string name="title_phone_split_size">Dimensione dei controlli a schermo diviso</string>
     <string name="summary_phone_split_size">Quanta altezza dello schermo occupano i controlli sotto il video. Più grande dà tasti e trackpad più grandi; più piccolo lascia più video.</string>
+    <string name="title_phone_split_clear_cutout">Tieni il video sotto la fotocamera</string>
+    <string name="summary_phone_split_clear_cutout">Nello schermo diviso verticale il video parte sotto il foro della fotocamera frontale, che così non copre mai l’immagine. Costa un po’ di altezza del video; disattivalo per portare l’immagine al bordo superiore.</string>
 </resources>

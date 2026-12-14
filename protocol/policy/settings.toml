@@ -1308,6 +1308,12 @@ type = "String"
 value = "seekbar_phone_split_size"
 
 [[android_const]]
+name = "PHONE_SPLIT_CLEAR_CUTOUT_PREF_STRING"
+vis = "package"
+type = "String"
+value = "checkbox_phone_split_clear_cutout"
+
+[[android_const]]
 name = "PHONE_SPLIT_CONTROLS_PREF_STRING"
 vis = "package"
 type = "String"
@@ -3010,6 +3016,15 @@ kind = "int"
 xml_default = "35"
 scope = "global"
 advice = "How much of the screen height the controls under the video take in the portrait split screen, 25-50%. Larger gives bigger keys and a bigger trackpad; smaller leaves more of the video."
+
+[[android_setting]]
+key = "checkbox_phone_split_clear_cutout"
+category = "category_input_settings"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+advice = "On by default. In the portrait split screen the video starts below the front camera cutout, so the camera never covers the picture. It costs a little video height; turn it off to let the picture reach the top edge."
 
 [[android_setting]]
 key = "checkbox_multi_touch_finger_taps"

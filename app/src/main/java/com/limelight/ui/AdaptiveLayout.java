@@ -142,6 +142,15 @@ public final class AdaptiveLayout {
         ViewCompat.requestApplyInsets(root);
     }
 
+    private boolean clearCutoutTop;
+
+    /** Keeps the video clear of the camera cutout at the top, whatever the video scaling (the portrait split screen). */
+    public void setClearCutoutTop(boolean clear) {
+        if (clearCutoutTop == clear) return;
+        clearCutoutTop = clear;
+        update();
+    }
+
     /** Keeps this many pixels at the bottom of a stream's root free of video; 0 gives them back. */
     public void setExtraBottom(int pixels) {
         pixels = Math.max(0, pixels);
@@ -184,6 +193,10 @@ public final class AdaptiveLayout {
         Insets insets = windowInsets.getInsets(types);
         if (types == WindowInsetsCompat.Type.displayCutout() && ((StreamWindow) activity).keepsCornersClear()) {
             insets = safeFitArea(insets);
+        }
+        if (streaming && clearCutoutTop) {
+            insets = Insets.of(insets.left, Math.max(insets.top, windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout()).top),
+                    insets.right, insets.bottom);
         }
         if (streaming && extraBottom > 0) insets = Insets.add(insets, Insets.of(0, 0, 0, extraBottom));
         if (!handleSystemInsets) {

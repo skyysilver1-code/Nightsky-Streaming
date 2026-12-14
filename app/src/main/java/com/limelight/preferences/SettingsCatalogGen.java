@@ -128,6 +128,7 @@ public class SettingsCatalogGen {
     static final String FOUR_FINGER_TAP_PREF_STRING = "list_four_finger_tap";
     static final String MULTI_TOUCH_FINGER_TAPS_PREF_STRING = "checkbox_multi_touch_finger_taps";
     static final String PHONE_SPLIT_SIZE_PREF_STRING = "seekbar_phone_split_size";
+    static final String PHONE_SPLIT_CLEAR_CUTOUT_PREF_STRING = "checkbox_phone_split_clear_cutout";
     static final String PHONE_SPLIT_CONTROLS_PREF_STRING = "checkbox_phone_split_controls";
     static final String FINGER_TAP_ON_CANCEL_PREF_STRING = "checkbox_finger_tap_on_cancel";
     static final String PINCH_TO_ZOOM_PREF_STRING = "checkbox_pinch_to_zoom";

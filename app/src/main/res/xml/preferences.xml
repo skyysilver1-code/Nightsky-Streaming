@@ -413,6 +413,11 @@
             seekbar:step="5"
             android:text="%" />
         <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_phone_split_clear_cutout"
+            android:title="@string/title_phone_split_clear_cutout"
+            android:dialogMessage="@string/summary_phone_split_clear_cutout"
+            android:defaultValue="true" />
+        <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_multi_touch_finger_taps"
             android:title="@string/title_multi_touch_finger_taps"
             android:dialogMessage="@string/summary_multi_touch_finger_taps"

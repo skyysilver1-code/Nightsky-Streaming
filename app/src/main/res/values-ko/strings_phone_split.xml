@@ -4,4 +4,6 @@
     <string name="summary_phone_split_controls">휴대폰을 세로로 들면 영상 아래에 키보드와 트랙패드를 표시하고, 자동 방향에서는 스트림도 함께 세로로 바뀝니다. 영상이 화면의 약 3분의 2를 차지하므로, 전체 화면을 쓰려면 끄세요.</string>
     <string name="title_phone_split_size">분할 화면 컨트롤 크기</string>
     <string name="summary_phone_split_size">영상 아래 컨트롤이 화면 높이에서 차지하는 비율입니다. 크게 하면 키와 트랙패드가 커지고, 작게 하면 영상이 더 많이 보입니다.</string>
+    <string name="title_phone_split_clear_cutout">영상을 카메라 아래에 배치</string>
+    <string name="summary_phone_split_clear_cutout">세로 분할 화면에서 영상이 전면 카메라 컷아웃 아래에서 시작되어 카메라가 화면을 가리지 않습니다. 영상 높이가 조금 줄어듭니다. 화면을 맨 위까지 쓰려면 끄세요.</string>
 </resources>

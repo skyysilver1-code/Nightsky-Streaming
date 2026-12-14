@@ -219,6 +219,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean fingerTapOnCancel;
     /** Nightsky: the bottom-screen controls under the video while a phone is held upright. */
     public boolean phoneSplitControls;
+    public boolean phoneSplitClearCutout = true;
     /** Percent of the screen height the split screen's controls take, 25 to 50. */
     public int phoneSplitSize = 35;
     public MoonBridge.AudioConfiguration audioConfiguration;

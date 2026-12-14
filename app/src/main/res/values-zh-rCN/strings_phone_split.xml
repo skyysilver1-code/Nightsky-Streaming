@@ -4,4 +4,6 @@
     <string name="summary_phone_split_controls">手机竖持时，在视频下方显示键盘和触控板，自动方向也会让串流随手机转为竖屏。视频约占屏幕的三分之二，想使用整个屏幕请关闭。</string>
     <string name="title_phone_split_size">分屏控制区大小</string>
     <string name="summary_phone_split_size">视频下方的控制区占屏幕高度的比例。越大，按键和触控板越大；越小，视频越大。</string>
+    <string name="title_phone_split_clear_cutout">视频避开前置摄像头</string>
+    <string name="summary_phone_split_clear_cutout">竖屏分屏时，视频从前置摄像头挖孔下方开始，摄像头不会遮住画面。这会少占一点视频高度；关闭后画面可延伸到顶边。</string>
 </resources>
