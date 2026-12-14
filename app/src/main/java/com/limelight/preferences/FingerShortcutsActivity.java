@@ -8,7 +8,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.appcompat.app.AlertDialog;
-import androidx.preference.PreferenceManager;
+import android.preference.PreferenceManager;
 
 import com.google.android.material.button.MaterialButton;
 import com.limelight.R;
