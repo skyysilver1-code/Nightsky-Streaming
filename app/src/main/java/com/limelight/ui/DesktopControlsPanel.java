@@ -41,6 +41,8 @@ public class DesktopControlsPanel extends LinearLayout {
         void sendKeys(int[] keys);
         /** The panel sits on a phone, under the video: its buzz uses the touch-feedback channel and is on unless turned off. */
         default boolean phoneHaptics() { return false; }
+        /** Nightsky: the settings were saved; the invisible trackpad over the video follows its switch. */
+        default void screenPadChanged() { }
         default void sendText(String text) { }
         default void quitStream() { }
         default void saveControllerMouseSettings(com.limelight.preferences.ControllerMouseConfig config) { }

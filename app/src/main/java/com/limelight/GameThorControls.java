@@ -205,7 +205,44 @@ final class GameThorControls {
                 game.adaptiveLayout.setExtraBottom(height + gap + nav);
             }
             followScreenCurve(holder, content, nav);
+            syncScreenPad(content, height + gap + nav);
         });
+    }
+
+    // Nightsky: the invisible trackpad and scroll pads over the bottom of the video, when the panel's settings ask for them.
+    private View screenPad;
+
+    private void syncScreenPad(ViewGroup content, int below) {
+        boolean wanted = inlineHolder != null && com.limelight.ui.ScreenPad.enabled(game);
+        if (!wanted) {
+            removeScreenPad();
+            return;
+        }
+        if (screenPad == null) {
+            android.content.Context themed = new android.view.ContextThemeWrapper(game, R.style.Theme_Nightjar_ThorControls);
+            com.limelight.ui.ScreenPad pad = new com.limelight.ui.ScreenPad(themed, new com.limelight.ui.DesktopTrackpad.Sink() {
+                @Override public void move(float dx, float dy) { sink().move(dx, dy); }
+                @Override public void scroll(float v, float h) { sink().scroll(v, h); }
+                @Override public void mouseButton(int button, boolean down) { sink().mouseButton(button, down); }
+            });
+            content.addView(pad, new android.widget.FrameLayout.LayoutParams(-1, 1, android.view.Gravity.BOTTOM));
+            screenPad = pad;
+        }
+        int area = content.getHeight() - content.getPaddingTop() - below;
+        android.widget.FrameLayout.LayoutParams params = (android.widget.FrameLayout.LayoutParams) screenPad.getLayoutParams();
+        int height = Math.max(0, Math.round(area * com.limelight.ui.ScreenPad.VIDEO_SHARE));
+        // Its bottom edge is the video area's: the root's bottom padding already keeps the panel's room clear.
+        if (params.height != height) {
+            params.height = height;
+            screenPad.setLayoutParams(params);
+        }
+    }
+
+    private void removeScreenPad() {
+        if (screenPad == null) return;
+        ViewGroup parent = (ViewGroup) screenPad.getParent();
+        if (parent != null) parent.removeView(screenPad);
+        screenPad = null;
     }
 
     // The panel's bottom corners follow the phone's own screen corners (Android 12 and newer report their radius).
@@ -258,6 +295,7 @@ final class GameThorControls {
     }
 
     private void removeInline() {
+        removeScreenPad();
         View holder = inlineHolder;
         DesktopControlsPanel panel = inlinePanel;
         inlineHolder = null;
@@ -431,6 +469,7 @@ final class GameThorControls {
                 game.menuActions.runBottomStreamAction(item);
             }
             @Override public boolean phoneHaptics() { return isInline(); }
+            @Override public void screenPadChanged() { applyInlineSize(); }
             @Override public void move(float dx, float dy) { game.touchInput.sendDesktopMotion(dx, dy); }
             @Override public void scroll(float v, float h) { game.touchInput.sendDesktopScroll(v, h); }
             @Override public void mouseButton(int button, boolean down) { game.touchInput.sendDesktopButton(button, down); }

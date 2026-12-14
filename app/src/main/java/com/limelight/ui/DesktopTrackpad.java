@@ -116,8 +116,13 @@ public final class DesktopTrackpad extends View {
 
     private ThorTexturedSurface texturedSurface;
     private android.graphics.drawable.GradientDrawable glassSurface;
+    private boolean invisible;
+    /** Nightsky: the pad draws nothing, so it can lie over the video as an invisible touch area. */
+    public void setInvisible(boolean invisible) { this.invisible = invisible; }
+
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
+        if (invisible) return;
         if (cleanSurface) {
             if (ThorTheme.flatGlass(getContext())) {
                 if (glassSurface == null) glassSurface = ThorButtonShape.glassTrackpad(getContext());
