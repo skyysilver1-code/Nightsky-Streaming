@@ -509,7 +509,7 @@ final class GameTouchInput {
         return game.foreground && game.connected && game.grabbedInput && (game.desktopWindowFocused || game.dispatchingDesktopTouch) && !game.isFinishing() &&
                 game.streamMenu == null && game.conn != null && game.conn.canSendInput() &&
                 // Nightsky: the AYN Thor's bottom-screen trackpad and keys send desktop input too.
-                (game.keyboardInput.isKeyboardOverlayVisible() || game.thorControls.isVisible());
+                (game.keyboardInput.isKeyboardOverlayVisible() || game.thorControls.acceptsInput());
     }
 
     void sendDesktopMotion(float dx, float dy) {

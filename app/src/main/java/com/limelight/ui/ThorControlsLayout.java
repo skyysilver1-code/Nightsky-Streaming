@@ -165,7 +165,17 @@ final class ThorControlsLayout extends LinearLayout {
     private Button previewButton(String label,Runnable preview){
         Button b=button(label,label,preview);b.setOnClickListener(v->preview.run());return b;
     }
-    private LayoutParams topButtonSize(LinearLayout top){LayoutParams size=new LayoutParams(dp(36),dp(36));if(top.getChildCount()>0)size.leftMargin=dp(3);return size;}
+    // A short panel (the split screen at its smallest sizes) trims its fixed bars so the pad keeps its room.
+    private boolean compact;
+    private int dc(int dp){return dp(compact?Math.round(dp*.8f):dp);}
+    @Override protected void onSizeChanged(int width,int height,int oldWidth,int oldHeight){
+        super.onSizeChanged(width,height,oldWidth,oldHeight);
+        boolean now=height>0&&height<dp(300);
+        if(now==compact)return;
+        compact=now;
+        if(!settingsVisible&&getChildCount()>0)post(()->{if(isAttachedToWindow()&&!settingsVisible)buildControls();});
+    }
+    private LayoutParams topButtonSize(LinearLayout top){LayoutParams size=new LayoutParams(dc(36),dc(36));if(top.getChildCount()>0)size.leftMargin=dp(3);return size;}
     private void persist() { config.mode = keyboardVisible ? "combined" : "trackpad"; save.accept(config.copy()); }
     private void buildControls() {
         palette();
@@ -212,7 +222,7 @@ final class ThorControlsLayout extends LinearLayout {
         int side = inPadFrame ? 0 : dp(KEYBOARD_SIDE_GUTTER_DP), vertical = inPadFrame ? 0 : dp(KEYBOARD_VERTICAL_GUTTER_DP);
         keys.setPadding(side, vertical, side, vertical);
         keys.setGravity(Gravity.CENTER);
-        keyboard.addView(keys, new ScrollView.LayoutParams(-1, keyboardVisible && !fullscreen && !keyboardOnly ? -1 : -2));
+        keyboard.addView(keys, new ScrollView.LayoutParams(-1, (keyboardVisible && !fullscreen && !keyboardOnly) || numpad ? -1 : -2));
         buildKeys(keys);
 
         boolean glass = ThorTheme.flatGlass(getContext());
@@ -269,7 +279,7 @@ final class ThorControlsLayout extends LinearLayout {
 
     private void addToolbar() {
         LinearLayout header = row();
-        header.setPadding(dp(CONTROLS_GUTTER_DP), dp(6), dp(CONTROLS_GUTTER_DP), dp(6));
+        header.setPadding(dp(CONTROLS_GUTTER_DP), dc(6), dp(CONTROLS_GUTTER_DP), dc(6));
         header.setContentDescription("Bottom toolbar");
         header.setBackground(ThorTheme.header(getContext(), ThorTheme.dark(getContext()) ? Color.BLACK : ThorTheme.surface(getContext())));
         header.addView(statusRow(), new LayoutParams(0, -1, 1));
@@ -463,7 +473,7 @@ final class ThorControlsLayout extends LinearLayout {
                         button.setEllipsize(android.text.TextUtils.TruncateAt.END);
                     }
                 }
-                extra.addView(buttons, new LayoutParams(-1, dp(40)));
+                extra.addView(buttons, new LayoutParams(-1, dc(40)));
             }LayoutParams extraSize=new LayoutParams(-1,-2);extraSize.bottomMargin=dp(6);if(bindings.extraAtTop)addView(extra,2,extraSize);else addView(extra,extraSize);
         }
         LinearLayout footer = row(); footer.setPadding(dp(CONTROLS_GUTTER_DP)-dp(1),0,dp(CONTROLS_GUTTER_DP)-dp(1),dp(8));
@@ -481,7 +491,7 @@ final class ThorControlsLayout extends LinearLayout {
         kb.setOnLongClickListener(v -> { feedback(); setInputLocked(!inputLocked); return true; });
         if(!config.mouseButtons){View spacer=new View(getContext());footer.addView(spacer,new LayoutParams(0,1,1));footer.addView(kb,new LayoutParams(dp(58),-1));}
         else footer.addView(kb,weighted(.65f,-1));
-        addView(footer,new LayoutParams(-1,dp(52)));
+        addView(footer,new LayoutParams(-1,dc(52)));
     }
     private LinearLayout keyRow(LinearLayout keys) { LinearLayout r = row(); // Nightsky: in the trackpad's place the rows share its height (50 dp at least), as the trackpad fills it.
         boolean fillsPad=keyboardVisible&&!fullscreen&&!keyboardOnly;keys.addView(r,fillsPad?new LayoutParams(-1,dp(50),1):new LayoutParams(-1,dp(50))); keyboardRows.add(r); return r; }
@@ -682,7 +692,15 @@ final class ThorControlsLayout extends LinearLayout {
         if(owner instanceof View)((View)owner).setPressed(false);if(modifierOwner)refreshModifiers();
     }
     private boolean mouseHeld(int button){return buttonHeld[button]||padHeld[button]||actionMouse.containsValue(button);}
-    private void feedback(){if(feedbackInClick)return;haptics.pulse(bindings.haptics,bindings.hapticIntensity);sounds.play(bindings.sounds,bindings.soundVolume);}
+    private void feedback(){feedback(Haptics.Kind.KEY);}
+    /** A press felt on every control; on a phone it uses the touch channel and the buzz channel, on unless turned off. */
+    private void feedback(Haptics.Kind kind){
+        if(feedbackInClick)return;
+        if(sink.phoneHaptics()){
+            if(bindings.haptics||!bindings.hapticsChosen){Haptics.perform(this,kind);haptics.pulse(true,bindings.hapticIntensity);}
+        }else haptics.pulse(bindings.haptics,bindings.hapticIntensity);
+        sounds.play(bindings.sounds,bindings.soundVolume);
+    }
 
     private void buildKeys(LinearLayout keys) {
         // Nightsky: the number pad has no function keys and no modifier row, just the pad and the arrows beside it.
@@ -733,13 +751,23 @@ final class ThorControlsLayout extends LinearLayout {
 
     /** A real number pad: Num / * - on top, 7-8-9, 4-5-6, 1-2-3, a wide 0 and ., with + and Enter two rows tall. */
     private void addNumpadRows(LinearLayout keys) {
-        boolean fillsPad = keyboardVisible && !fullscreen && !keyboardOnly;
-        // Nightsky: the pad sits in the middle at the size of a real number pad's keys, not stretched across the screen.
+        // Nightsky: the pad sits in the middle at the size of a real number pad's keys, never wider than that and
+        // never taller than the room the keyboard has, so it fits a phone's panel at any size.
         LinearLayout holder = row();
         holder.setGravity(Gravity.CENTER);
-        keys.addView(holder, fillsPad ? new LayoutParams(-1, dp(250), 5) : new LayoutParams(-1, dp(250)));
-        LinearLayout whole = row();
-        holder.addView(whole, new LayoutParams(dp(420), -1));
+        keys.addView(holder, new LayoutParams(-1, 0, 1));
+        LinearLayout whole = new LinearLayout(getContext()) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int cap = dp(420);
+                if (MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED && MeasureSpec.getSize(widthSpec) > cap) {
+                    widthSpec = MeasureSpec.makeMeasureSpec(cap, MeasureSpec.EXACTLY);
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        whole.setGravity(Gravity.CENTER_VERTICAL);
+        whole.setMotionEventSplittingEnabled(true);
+        holder.addView(whole, new LayoutParams(-1, -1));
         LinearLayout arrows = new LinearLayout(getContext());
         arrows.setOrientation(VERTICAL);
         whole.addView(arrows, new LayoutParams(0, -1, 3));
@@ -748,8 +776,22 @@ final class ThorControlsLayout extends LinearLayout {
         LinearLayout pad = row();
         whole.addView(pad, new LayoutParams(0, -1, 4));
         // Arrow keys in an inverted T, left of the pad and level with its bottom two rows, as on a keyboard.
-        View above = new View(getContext());
+        LinearLayout above = new LinearLayout(getContext());
+        above.setOrientation(VERTICAL);
         arrows.addView(above, new LayoutParams(-1, 0, 3));
+        if (fullscreen) {
+            // The toolbar is hidden in fullscreen, so the way back to letters and out of fullscreen is here.
+            above.addView(new View(getContext()), new LayoutParams(-1, 0, 1));
+            LinearLayout tools = row();
+            above.addView(tools, new LayoutParams(-1, 0, 1));
+            tools.addView(button(new ThorKeyButton(getContext()), "abc", "Letters", () -> {
+                numpad = false;
+                prefs().edit().putBoolean("thor_controls_numpad", false).apply();
+                buildControls();
+            }), weighted(1, -1));
+            tools.addView(button(new ThorGlyphButton.FullscreenKey(getContext()), "", "Exit fullscreen",
+                    this::toggleFullscreen), weighted(1, -1));
+        }
         LinearLayout upRow = row();
         arrows.addView(upRow, new LayoutParams(-1, 0, 1));
         upRow.addView(new View(getContext()), new LayoutParams(0, -1, 1));
@@ -902,7 +944,7 @@ final class ThorControlsLayout extends LinearLayout {
     }
     private void mouse(int b,boolean down,boolean fromPad){
         if(down)noteModifierUse();
-        if(b>=1&&b<6&&down&&!(fromPad?padHeld[b]:buttonHeld[b]))feedback();
+        if(b>=1&&b<6&&down&&!(fromPad?padHeld[b]:buttonHeld[b]))feedback(Haptics.Kind.CLICK);
         if(b<1||b>=6)return;boolean before=mouseHeld(b);(fromPad?padHeld:buttonHeld)[b]=down;
         boolean after=mouseHeld(b);
         // Nightsky: a Shift armed on the keyboard goes down with the click and up after it, as a real Shift+click.
@@ -1099,7 +1141,7 @@ final class ThorControlsLayout extends LinearLayout {
         Button apply=button(getContext().getString(R.string.desktop_controls_apply),"Apply",()->{
             sink.pictureComparison(false);
             sharpening.save();
-            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.padStats=options[13];bindings.remoteKeyboardTop=options[14];bindings.padMode=speed[7];bindings.padHideFrameTime=!options[15];ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
+            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticsChosen=true;bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.padStats=options[13];bindings.remoteKeyboardTop=options[14];bindings.padMode=speed[7];bindings.padHideFrameTime=!options[15];ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
         });
         ThorStyle.primaryAction(apply);
         actions.addView(apply,weighted(1,-1));

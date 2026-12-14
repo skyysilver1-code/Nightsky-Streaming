@@ -351,7 +351,7 @@ final class GameMenuActions {
         options.floatingKeyboardShown = game.keyboardInput.isFloatingKeyboardVisible();
         options.keyboardKeysShown = game.keyboardInput.isKeyboardOverlayVisible();
         options.thorControlsAvailable = game.thorControls.isAvailable();
-        options.thorControlsShown = game.thorControls.hasControlsWindow();
+        options.thorControlsShown = game.thorControls.hasControlsWindow() || game.thorControls.isInline();
         options.scalingAvailable = game.videoOutput.canScaleLive();
         options.picturePositionAvailable = game.safeArea.applies();
         options.flipAvailable = game.safeArea.canFlip();

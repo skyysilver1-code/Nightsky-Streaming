@@ -262,7 +262,14 @@ final class GameVideoReconfigure {
         if (limits == null) {
             return null;
         }
+        int[] area = splitVideoArea();
         int[] size = game.nativeResolutionStream ? nativeStreamSize(limits, windowLandscape, nativeResolution) :
+                area != null && StreamOrientation.followsRotation(game.streamOrientation, game.hostShapesStream) ?
+                // The portrait split screen: the PC's desktop takes the shape of the video area above the panel,
+                // at the pixel budget (long side) the stream was asked for.
+                StreamResizePolicy.nativeSize(area[0], area[1],
+                        Math.max(output.launchWidth, output.launchHeight) / (float) Math.max(area[0], area[1]),
+                        StreamResizePolicy.ORIENTATION_OF_AREA, limits[0], limits[1], limits[2], limits[3]) :
                 StreamOrientation.followsRotation(game.streamOrientation, game.hostShapesStream) && !game.isInMultiWindowMode() ?
                 StreamOrientation.turnedSize(output.launchWidth, output.launchHeight, windowLandscape, limits[0], limits[1],
                         limits[2], limits[3]) : null;
@@ -271,8 +278,18 @@ final class GameVideoReconfigure {
     }
 
     @TargetApi(Build.VERSION_CODES.O)
+    // The video area above the portrait split screen's panel, in window pixels; null when there is no panel.
+    private int[] splitVideoArea() {
+        if (!game.thorControls.isInline()) return null;
+        View pane = game.findViewById(android.R.id.content);
+        if (pane == null) return null;
+        int width = pane.getWidth() - pane.getPaddingLeft() - pane.getPaddingRight();
+        int height = pane.getHeight() - pane.getPaddingTop() - pane.getPaddingBottom();
+        return width > 0 && height > 0 ? new int[] {width, height} : null;
+    }
+
     private int[] nativeStreamSize(int[] limits, boolean windowLandscape, String nativeResolution) {
-        if (game.isInMultiWindowMode()) {
+        if (game.isInMultiWindowMode() || game.thorControls.isInline()) {
             // Split screen or a desktop window: the stream fills the window's pane, in panel pixels.
             View pane = game.findViewById(android.R.id.content);
             int paneWidth = pane.getWidth() - pane.getPaddingLeft() - pane.getPaddingRight();
@@ -356,7 +373,7 @@ final class GameVideoReconfigure {
         lastPaneWidth = width;
         lastPaneHeight = height;
         // Full-screen sizes come from the display; only a window follows its own pane.
-        if (game.isInMultiWindowMode()) {
+        if (game.isInMultiWindowMode() || game.thorControls.isInline()) {
             scheduleReconfigureCheck();
         }
     }

@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 340
+# Nightsky Streaming Build 341
 
-Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky340`, version code 1591. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky341`, version code 1593. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,13 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 341
+
+- Portrait split screen: the panel's keys, trackpad and buttons now send input (`GameTouchInput.canSendDesktopInput` accepts the inline panel through `GameThorControls.acceptsInput`), and armed toggles are no longer cleared on every status refresh.
+- Every button, key and trackpad tap vibrates on the phone's panel (`Haptics.perform` with the buzz channel); on until the player chooses otherwise under Vibrate on input (`ThorBindings.hapticsChosen`).
+- The number pad fits the panel at any size (capped at 420 dp wide, filling the height), and in fullscreen it has its own abc and exit-fullscreen buttons. A short panel (under 300 dp) trims its toolbar, footer and extra rows (`ThorControlsLayout.dc`).
+- The PC's desktop follows the video area above the panel (`GameVideoReconfigure.splitVideoArea`) on a host that shapes the stream (Rubylight virtual display) or with a native-size stream; the stream menu's Bottom controls entry shows or hides the panel.
 
 ## Changes in Build 340
 

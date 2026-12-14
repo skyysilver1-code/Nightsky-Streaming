@@ -33,6 +33,8 @@ final class ThorBindings {
     boolean padHideFrameTime;
     int twoFingerSpeed=100;
     boolean haptics;
+    /** The player has chosen Vibrate on input; until then a phone's panel vibrates by default. */
+    boolean hapticsChosen;
     int hapticIntensity=50;
     boolean sounds;
     int soundVolume=50;
@@ -82,7 +84,7 @@ final class ThorBindings {
             result.bottomVisible=o.optBoolean("bottomVisible",true);result.batteryNumber=o.optBoolean("batteryNumber",false);
             result.batteryColors=o.optBoolean("batteryColors",false);
             result.visible=o.optBoolean("visible",false);result.scrollLeft=o.optBoolean("scrollLeft",false);result.clock24=o.optBoolean("clock24",false);
-            result.haptics=o.optBoolean("haptics",false);result.hapticIntensity=Math.max(0,Math.min(100,o.optInt("hapticIntensity",50)));
+            result.haptics=o.optBoolean("haptics",false);result.hapticsChosen=o.has("haptics");result.hapticIntensity=Math.max(0,Math.min(100,o.optInt("hapticIntensity",50)));
             result.sounds=o.optBoolean("sounds",false);result.soundVolume=Math.max(0,Math.min(100,o.optInt("soundVolume",50)));
             JSONArray profiles=o.optJSONArray("profiles");
             if(profiles!=null&&profiles.length()>0){
@@ -116,7 +118,7 @@ final class ThorBindings {
             o.put("holdHideToQuit",holdHideToQuit);
             o.put("holdModifiers",holdModifiers);o.put("bottomVisible",bottomVisible);o.put("batteryNumber",batteryNumber);o.put("batteryColors",batteryColors);
             o.put("hotkeys",a);o.put("left",left.toJson());o.put("right",right.toJson());o.put("visible",visible);o.put("scrollLeft",scrollLeft);o.put("clock24",clock24);
-            o.put("haptics",haptics);o.put("hapticIntensity",Math.max(0,Math.min(100,hapticIntensity)));
+            if(hapticsChosen||haptics)o.put("haptics",haptics);o.put("hapticIntensity",Math.max(0,Math.min(100,hapticIntensity)));
             o.put("sounds",sounds);o.put("soundVolume",Math.max(0,Math.min(100,soundVolume)));
             JSONArray all=new JSONArray();for(String name:profiles.keySet()){
                 JSONObject p=new JSONObject();p.put("name",name);p.put("showImages",profileImages.getOrDefault(name,true));JSONArray keys=new JSONArray();for(ThorInputAction action:profiles.get(name))keys.put(action.toJson());p.put("hotkeys",keys);all.put(p);

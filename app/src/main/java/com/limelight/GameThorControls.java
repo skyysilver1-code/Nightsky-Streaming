@@ -74,7 +74,7 @@ final class GameThorControls {
                 .toLowerCase(Locale.ROOT).contains("thor");
     }
 
-    boolean isAvailable() { return !videoUsesSecondScreen() && !candidates().isEmpty(); }
+    boolean isAvailable() { return splitWanted() || (!videoUsesSecondScreen() && !candidates().isEmpty()); }
 
     private boolean videoUsesSecondScreen() {
         return game.dualScreenStarted || DualScreen.isSecond(game.getIntent());
@@ -82,6 +82,11 @@ final class GameThorControls {
     boolean hasControlsWindow() { return presentation != null; }
 
     boolean isVisible() { return !hiddenForStreamMenu && presentation != null && presentation.isShowing(); }
+
+    /** True while a panel that can send input is up: on its own screen, or under the video in the portrait split. */
+    boolean acceptsInput() {
+        return isVisible() || (inlinePanel != null && inlineHolder != null && inlineHolder.getVisibility() == View.VISIBLE);
+    }
 
     private boolean hideForStreamMenuEnabled() {
         return DesktopControlsConfig.loadDocked(game).hideForStreamMenu;
@@ -119,6 +124,7 @@ final class GameThorControls {
     private DesktopControlsPanel inlinePanel;
     private View.OnLayoutChangeListener inlineLayout;
     private boolean inlineClosed;
+    private boolean inlineWasActive = true;
 
     boolean isInline() { return inlinePanel != null; }
 
@@ -128,12 +134,17 @@ final class GameThorControls {
         autoShow();
     }
 
-    /** True while the portrait split screen is in force, whether or not its panel is up yet. */
-    private boolean syncInline() {
-        boolean wanted = !destroyed && game.prefConfig != null && game.prefConfig.phoneSplitControls &&
+    /** The portrait split screen applies now: the setting is on and the phone is held upright. */
+    private boolean splitWanted() {
+        return !destroyed && game.prefConfig != null && game.prefConfig.phoneSplitControls &&
                 !videoUsesSecondScreen() && !game.isFinishing() &&
                 game.getResources().getConfiguration().orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT &&
                 !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && game.isInPictureInPictureMode());
+    }
+
+    /** True while the portrait split screen is in force, whether or not its panel is up yet. */
+    private boolean syncInline() {
+        boolean wanted = splitWanted();
         if (!wanted) {
             removeInline();
             return false;
@@ -162,6 +173,7 @@ final class GameThorControls {
         content.addView(holder, new android.widget.FrameLayout.LayoutParams(-1, 1, android.view.Gravity.BOTTOM));
         inlineHolder = holder;
         inlinePanel = panel;
+        inlineWasActive = true;
         inlineLayout = (v, l, t, r, b, ol, ot, or, ob) -> {
             if (b - t != ob - ot) applyInlineSize();
         };
@@ -278,6 +290,17 @@ final class GameThorControls {
     }
 
     void toggle() {
+        // The portrait split screen's panel: the stream menu shows or hides it under the video.
+        if (splitWanted()) {
+            if (inlinePanel != null) {
+                inlineClosed = true;
+                removeInline();
+            } else {
+                inlineClosed = false;
+                syncInline();
+            }
+            return;
+        }
         if (hasControlsWindow()) { closeByUser(); return; }
         if (!game.foreground || !game.connected || game.conn == null || !game.conn.canSendInput()) return;
         List<Display> displays = candidates();
@@ -396,6 +419,7 @@ final class GameThorControls {
             @Override public void streamAction(com.limelight.ui.StreamMenu.Item item) {
                 game.menuActions.runBottomStreamAction(item);
             }
+            @Override public boolean phoneHaptics() { return isInline(); }
             @Override public void move(float dx, float dy) { game.touchInput.sendDesktopMotion(dx, dy); }
             @Override public void scroll(float v, float h) { game.touchInput.sendDesktopScroll(v, h); }
             @Override public void mouseButton(int button, boolean down) { game.touchInput.sendDesktopButton(button, down); }
@@ -469,7 +493,9 @@ final class GameThorControls {
                     game.streamMenu == null && !imagePipSuppressed && game.conn != null && game.conn.canSendInput();
             inlinePanel.setConnectionActive(active);
             inlinePanel.setAlpha(active ? 1f : .45f);
-            if (!active) inlinePanel.releaseInputs();
+            // Armed toggles are cleared once when the panel goes quiet, not on every status refresh.
+            if (!active && inlineWasActive) inlinePanel.releaseInputs();
+            inlineWasActive = active;
         }
         if (presentation != null) presentation.setActive(game.foreground && game.connected && game.grabbedInput &&
                 game.desktopWindowFocused && game.streamMenu == null && !hiddenForStreamMenu && !imagePipSuppressed &&
