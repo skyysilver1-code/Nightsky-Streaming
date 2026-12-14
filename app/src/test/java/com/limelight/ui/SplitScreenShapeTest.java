@@ -14,7 +14,7 @@ public class SplitScreenShapeTest {
 
     @Test
     public void nothingLeftIsNull() {
-        assertNull(SplitScreenShape.videoArea(1000, 400, 0, 0, 0, 0, 50, 10, 40));
+        assertNull(SplitScreenShape.videoArea(1000, 400, 0, 0, 0, 0, 50, 10, 200));
     }
 
     @Test
