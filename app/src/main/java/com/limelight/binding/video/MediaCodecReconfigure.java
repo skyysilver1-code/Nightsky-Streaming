@@ -257,8 +257,15 @@ final class MediaCodecReconfigure {
             restart = true;
         }
         if (r.upscaler != null && (resize.width != r.initialWidth || resize.height != r.initialHeight)) {
-            // The GLES upscaler is built for the first size; continue on direct output.
-            r.upscalingPolicy.fail(UpscalingPolicy.Reason.SIZE_CHANGED);
+            if (r.prefs.upscalingMode.isSharpening() && r.packing == null &&
+                    r.upscalingPolicy.getReason() == UpscalingPolicy.Reason.NONE) {
+                // Nightsky: CAS and Luma are set up again for the new size when the decoder restarts, so the portrait
+                // split screen's stream resize does not switch them off.
+                r.upscalerNeedsRebuild = true;
+            } else {
+                // The GLES upscaler is built for the first size; continue on direct output.
+                r.upscalingPolicy.fail(UpscalingPolicy.Reason.SIZE_CHANGED);
+            }
             restart = true;
         }
         if (restart) {

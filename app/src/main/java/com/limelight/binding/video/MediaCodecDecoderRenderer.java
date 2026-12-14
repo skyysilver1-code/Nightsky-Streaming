@@ -67,6 +67,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     int[] coveringSize;
     Surface renderTarget;
     volatile GlesUpscaler upscaler;
+    /** Nightsky: a stream resize asked for CAS or Luma to be set up again at the new size, at the decoder's restart. */
+    volatile boolean upscalerNeedsRebuild;
     volatile UpscalingPolicy upscalingPolicy;
     // Nightsky: CAS / Luma sharpening, live from the stream menu and the bottom screen.
     volatile boolean casPreviewEnabled = true;

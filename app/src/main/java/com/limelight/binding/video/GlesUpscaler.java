@@ -675,7 +675,9 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
                 lastSurfaceQueryNs = gpuStartNs;
                 querySurfaceSize();
                 if (size[0] != surfaceWidth || size[1] != surfaceHeight) {
-                    if (packing == null && !frameWarp) {
+                    // Nightsky: CAS and Luma sharpen at any output size, so a view that is laid out again (the portrait
+                    // split screen's panel coming up) only moves their viewport, as packed and Frame Warp do.
+                    if (packing == null && !frameWarp && !mode.isSharpening()) {
                         policy.fail(UpscalingPolicy.Reason.SIZE_CHANGED);
                         return;
                     }

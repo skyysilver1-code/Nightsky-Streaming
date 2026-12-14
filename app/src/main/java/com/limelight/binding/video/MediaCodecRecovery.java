@@ -337,7 +337,9 @@ final class MediaCodecRecovery {
             }
 
             @Override public void configure() {
-                if (r.packing != null && r.upscalingPolicy.getReason() == UpscalingPolicy.Reason.NONE) {
+                boolean resized = r.upscalerNeedsRebuild;
+                r.upscalerNeedsRebuild = false;
+                if ((r.packing != null || resized) && r.upscalingPolicy.getReason() == UpscalingPolicy.Reason.NONE) {
                     r.vulkanHelper.closeUpscaler();
                     r.vulkanHelper.setupUpscaling();
                 }
