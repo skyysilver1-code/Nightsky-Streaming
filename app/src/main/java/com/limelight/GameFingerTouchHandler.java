@@ -223,6 +223,7 @@ final class GameFingerTouchHandler {
     // a tap, when the third finger lands soon after the first, and fires as soon as the fingers have moved far
     // enough along one axis, so it feels like the phone's own gestures. Until then it leaves the touches to the taps.
     private static final int SWIPE_MIN_DP = 40;
+    private static final int SWIPE_CANCEL_MIN_DP = 8;
     private final SparseArray<PointF> swipeOrigins = new SparseArray<>();
     private boolean swipeWatching, swipeGaveUp, swipeFired;
     private int swipeMostFingers;
@@ -252,6 +253,22 @@ final class GameFingerTouchHandler {
         }
         if (ending) {
             swipeWatching = false;
+            // Nightsky: the phone may cancel close-together fingers soon after they land. A cancel is the last thing
+            // this swipe gets, so whatever direction the fingers had already taken counts, from a smaller move.
+            if (action == MotionEvent.ACTION_CANCEL && !swipeGaveUp && swipeMostFingers <= 4) {
+                float[] moved = swipeMovement(event);
+                if (moved != null) {
+                    float density = game.getResources().getDisplayMetrics().density;
+                    int direction = FingerShortcuts.direction(moved[0], moved[1], SWIPE_CANCEL_MIN_DP * density);
+                    int[] keys = direction >= 0
+                            ? game.prefConfig.fingerShortcuts.swipe(Math.max(3, swipeMostFingers), direction) : null;
+                    if (keys != null) {
+                        if (fingerTap.isStarted()) fingerTap.invalidate();
+                        game.touchInput.cancelTouchInput();
+                        game.keyboardInput.sendKeyboardShortcut(keys);
+                    }
+                }
+            }
             return false;
         }
         // Fingers the phone takes for a palm drop out of the touch one by one, so the swipe is read from those left.
@@ -259,18 +276,10 @@ final class GameFingerTouchHandler {
         swipeMostFingers = Math.max(swipeMostFingers, present);
         int fingers = swipeMostFingers;
         if (swipeGaveUp || fingers > 4 || present < 2) return false;
-        float dx = 0, dy = 0;
-        int counted = 0;
-        for (int index = 0; index < present; index++) {
-            PointF origin = swipeOrigins.get(event.getPointerId(index));
-            if (origin == null) continue;
-            dx += event.getX(index) - origin.x;
-            dy += event.getY(index) - origin.y;
-            counted++;
-        }
-        if (counted < 2) return false;
+        float[] moved = swipeMovement(event);
+        if (moved == null) return false;
         float density = game.getResources().getDisplayMetrics().density;
-        int direction = FingerShortcuts.direction(dx / counted, dy / counted, SWIPE_MIN_DP * density);
+        int direction = FingerShortcuts.direction(moved[0], moved[1], SWIPE_MIN_DP * density);
         if (direction == -1) return false;
         int[] keys = direction >= 0 ? game.prefConfig.fingerShortcuts.swipe(fingers, direction) : null;
         if (keys == null) {
@@ -288,6 +297,20 @@ final class GameFingerTouchHandler {
         swipeFired = true;
         game.keyboardInput.sendKeyboardShortcut(keys);
         return true;
+    }
+
+    /** The average move of the fingers still in the touch since they landed, or null with fewer than two of them. */
+    private float[] swipeMovement(MotionEvent event) {
+        float dx = 0, dy = 0;
+        int counted = 0;
+        for (int index = 0; index < event.getPointerCount(); index++) {
+            PointF origin = swipeOrigins.get(event.getPointerId(index));
+            if (origin == null) continue;
+            dx += event.getX(index) - origin.x;
+            dy += event.getY(index) - origin.y;
+            counted++;
+        }
+        return counted < 2 ? null : new float[] {dx / counted, dy / counted};
     }
 
     boolean usesFloatingKeyboardTap() {

@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 337
+# Nightsky Streaming Build 339
 
-Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky337`, version code 1579. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky339`, version code 1590. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 339
+
+- Finger shortcuts: a three- or four-finger touch the phone cancels soon after landing (close fingers) still fires the swipe when the fingers had already moved 8 dp in one direction.
 
 ## Changes in Build 337
 

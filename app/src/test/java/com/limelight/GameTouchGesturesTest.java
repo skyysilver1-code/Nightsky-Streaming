@@ -710,6 +710,29 @@ public class GameTouchGesturesTest {
         assertTrue(keys.isEmpty());
     }
 
+    // Nightsky: the phone cancels close fingers soon after they land; the direction taken so far still counts.
+    @Test public void aCancelAfterAShortSwipePressesItsCombinationAndNoTap() {
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        Game game = game(keyRecorder(keys));
+        ReflectionHelpers.setField(game, "keyboardTranslator", new com.limelight.binding.input.KeyboardTranslator());
+        PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
+        config.threeFingerTap = FingerTapGesture.NONE;
+        config.fingerShortcuts = shortcuts(game, "swipe3_up", "WIN + D");
+        FrameLayout container = gestureContainer(game);
+        beginTap(container, 3);
+        int[] ids = {0, 1, 2};
+        float[][] moved = new float[3][];
+        for (int i = 0; i < 3; i++) moved[i] = new float[] {point(i)[0], point(i)[1] - 14};
+        dispatch(container, MotionEvent.ACTION_CANCEL, 0, ids, moved);
+        assertEquals("Win and D go down", 2, keys.size());
+        // A cancel with the fingers still presses nothing.
+        keys.clear();
+        beginTap(container, 3);
+        float[][] still = {point(0), point(1), point(2)};
+        dispatch(container, MotionEvent.ACTION_CANCEL, 0, ids, still);
+        assertTrue(keys.isEmpty());
+    }
+
     @Test public void fourFingerSwipeAndTapUseTheirOwnCombinations() {
         java.util.List<String> keys = new java.util.ArrayList<>();
         Game game = game(keyRecorder(keys));
