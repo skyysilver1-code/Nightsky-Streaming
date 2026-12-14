@@ -28,7 +28,7 @@ Always, before a new Nightjar release becomes the base: (1) audit the upstream d
 
 ## Changes in Build 340
 
-- Portrait split screen (Settings > Touch & mouse, `checkbox_phone_split_controls`, off by default): on a phone held upright the AYN Thor bottom-screen panel (`DesktopControlsPanel`, docked) sits under the video inside the stream window, with a 6 dp gap. `seekbar_phone_split_size` sets its share of the height (25 to 50 %, default 35). `AdaptiveLayout.setExtraBottom` keeps that room clear of video; Automatic orientation turns the stream upright with the phone while the setting is on. The panel's bottom corners follow the screen's own corner radius on Android 12 and newer. Implemented in `GameThorControls` (`syncInline`, `followScreenCurve`).
+- Portrait split screen (Settings > Touch & mouse, `checkbox_phone_split_controls`, off by default): on a phone held upright the AYN Thor bottom-screen panel (`DesktopControlsPanel`, docked) sits under the video inside the stream window, with a 6 dp gap. `seekbar_phone_split_size` sets its share of the height (25 to 50 %, default 35). `AdaptiveLayout.setExtraBottom` keeps that room clear of video; Automatic orientation turns the stream upright with the phone while the setting is on. The panel stops above the navigation gesture bar; its bottom corners and the buttons in the bottom corners (`ScreenCurve`, any theme) follow the screen's own corner radius on Android 12 and newer. Implemented in `GameThorControls` (`syncInline`, `followScreenCurve`).
 
 ## Changes in Build 339
 

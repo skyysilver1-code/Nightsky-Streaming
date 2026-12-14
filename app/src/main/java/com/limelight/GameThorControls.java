@@ -186,13 +186,23 @@ final class GameThorControls {
                 params.bottomMargin = -(height + gap);
                 holder.setLayoutParams(params);
             }
-            if (game.adaptiveLayout != null) game.adaptiveLayout.setExtraBottom(height + gap);
-            followScreenCurve(holder, content);
+            // The panel stops above the navigation gesture bar (the pill), which stays clear below it.
+            int nav = navigationBarHeight(content);
+            if (game.adaptiveLayout != null) game.adaptiveLayout.setExtraBottom(height + gap + nav);
+            followScreenCurve(holder, content, nav);
         });
     }
 
     // The panel's bottom corners follow the phone's own screen corners (Android 12 and newer report their radius).
-    private void followScreenCurve(View holder, View content) {
+    private static int navigationBarHeight(View content) {
+        android.view.WindowInsets platform = content.getRootWindowInsets();
+        if (platform == null) return 0;
+        androidx.core.view.WindowInsetsCompat insets = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(platform, content);
+        return Math.max(insets.getInsetsIgnoringVisibility(androidx.core.view.WindowInsetsCompat.Type.navigationBars()).bottom,
+                insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.mandatorySystemGestures()).bottom);
+    }
+
+    private void followScreenCurve(View holder, View content, int navigationBar) {
         int radius = 0;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             android.view.WindowInsets insets = content.getRootWindowInsets();
@@ -202,7 +212,9 @@ final class GameThorControls {
                 radius = Math.max(left == null ? 0 : left.getRadius(), right == null ? 0 : right.getRadius());
             }
         }
-        final int corner = radius;
+        curveRadius = radius;
+        // The panel ends above the navigation bar, so its own corners need only what is left of the curve.
+        final int corner = Math.max(0, radius - navigationBar);
         // A rounded rectangle that reaches up past the panel's top rounds only its bottom corners.
         holder.setOutlineProvider(corner <= 0 ? ViewOutlineProvider.BACKGROUND : new ViewOutlineProvider() {
             @Override public void getOutline(View view, android.graphics.Outline outline) {
@@ -210,7 +222,6 @@ final class GameThorControls {
             }
         });
         holder.setClipToOutline(corner > 0);
-        curveRadius = corner;
         curveButtons();
         // Keys keep clear of the curve.
         holder.setPadding(0, 0, 0, Math.round(corner * .3f));
