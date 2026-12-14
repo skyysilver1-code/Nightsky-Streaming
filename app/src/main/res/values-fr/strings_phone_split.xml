@@ -13,5 +13,7 @@
         <item>Icônes plus grandes (75 %)</item>
         <item>Grandes icônes (60 %)</item>
         <item>Très grandes icônes (50 %)</item>
+        <item>Icônes géantes (40 %)</item>
+        <item>Icônes maximales (30 %)</item>
     </string-array>
 </resources>

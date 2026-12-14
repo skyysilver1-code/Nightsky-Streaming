@@ -12,6 +12,8 @@
         <item>标准</item>
         <item>较大图标（75%）</item>
         <item>大图标（60%）</item>
-        <item>最大图标（50%）</item>
+        <item>超大图标（50%）</item>
+        <item>巨大图标（40%）</item>
+        <item>特大图标（30%）</item>
     </string-array>
 </resources>

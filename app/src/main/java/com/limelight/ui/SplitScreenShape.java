@@ -25,6 +25,15 @@ public final class SplitScreenShape {
         return Math.max(0, Math.min(systemReserve, Math.round(PILL_CLEARANCE_DP * density)));
     }
 
+    /** The smallest long side the size setting goes down to, so the desktop never gets too small for a host to take. */
+    public static final int MIN_LONG_SIDE = 480;
+
+    /** The long side after the size setting's percentage, never below MIN_LONG_SIDE and never above the original. */
+    public static int scaledLongSide(int longSide, int percent) {
+        int scaled = Math.round(longSide * percent / 100f);
+        return Math.min(longSide, Math.max(scaled, MIN_LONG_SIDE));
+    }
+
     /** A stream of that shape whose long side is longSide, both sides even. {width, height}, or null. */
     public static int[] launchSize(int areaWidth, int areaHeight, int longSide) {
         if (areaWidth <= 0 || areaHeight <= 0 || longSide <= 0) return null;

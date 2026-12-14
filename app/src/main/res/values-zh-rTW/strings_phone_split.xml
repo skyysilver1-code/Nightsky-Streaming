@@ -12,6 +12,8 @@
         <item>標準</item>
         <item>較大圖示（75%）</item>
         <item>大圖示（60%）</item>
-        <item>最大圖示（50%）</item>
+        <item>超大圖示（50%）</item>
+        <item>巨大圖示（40%）</item>
+        <item>特大圖示（30%）</item>
     </string-array>
 </resources>

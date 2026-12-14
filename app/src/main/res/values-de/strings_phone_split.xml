@@ -12,6 +12,8 @@
         <item>Standard</item>
         <item>Größere Symbole (75 %)</item>
         <item>Große Symbole (60 %)</item>
-        <item>Größte Symbole (50 %)</item>
+        <item>Sehr große Symbole (50 %)</item>
+        <item>Riesige Symbole (40 %)</item>
+        <item>Gigantische Symbole (30 %)</item>
     </string-array>
 </resources>

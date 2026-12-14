@@ -12,6 +12,8 @@
         <item>Standart</item>
         <item>Daha büyük simgeler (%75)</item>
         <item>Büyük simgeler (%60)</item>
-        <item>En büyük simgeler (%50)</item>
+        <item>Çok büyük simgeler (%50)</item>
+        <item>Dev simgeler (%40)</item>
+        <item>Devasa simgeler (%30)</item>
     </string-array>
 </resources>

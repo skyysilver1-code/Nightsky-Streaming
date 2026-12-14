@@ -12,6 +12,8 @@
         <item>Tiêu chuẩn</item>
         <item>Biểu tượng lớn hơn (75%)</item>
         <item>Biểu tượng lớn (60%)</item>
-        <item>Biểu tượng lớn nhất (50%)</item>
+        <item>Biểu tượng rất lớn (50%)</item>
+        <item>Biểu tượng khổng lồ (40%)</item>
+        <item>Biểu tượng cực đại (30%)</item>
     </string-array>
 </resources>

@@ -488,6 +488,8 @@ final class PreferenceReader {
         if ("75".equals(value)) return 75;
         if ("60".equals(value)) return 60;
         if ("50".equals(value)) return 50;
+        if ("40".equals(value)) return 40;
+        if ("30".equals(value)) return 30;
         return 100;
     }
 }

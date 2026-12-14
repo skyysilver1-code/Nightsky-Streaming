@@ -12,12 +12,16 @@
         <item>Standard</item>
         <item>Larger icons (75%)</item>
         <item>Large icons (60%)</item>
-        <item>Largest icons (50%)</item>
+        <item>Very large icons (50%)</item>
+        <item>Huge icons (40%)</item>
+        <item>Giant icons (30%)</item>
     </string-array>
     <string-array name="phone_split_desktop_size_values" translatable="false">
         <item>100</item>
         <item>75</item>
         <item>60</item>
         <item>50</item>
+        <item>40</item>
+        <item>30</item>
     </string-array>
 </resources>

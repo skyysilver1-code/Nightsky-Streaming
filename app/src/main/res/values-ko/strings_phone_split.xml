@@ -12,6 +12,8 @@
         <item>표준</item>
         <item>조금 큰 아이콘 (75%)</item>
         <item>큰 아이콘 (60%)</item>
-        <item>가장 큰 아이콘 (50%)</item>
+        <item>매우 큰 아이콘 (50%)</item>
+        <item>특대 아이콘 (40%)</item>
+        <item>초특대 아이콘 (30%)</item>
     </string-array>
 </resources>

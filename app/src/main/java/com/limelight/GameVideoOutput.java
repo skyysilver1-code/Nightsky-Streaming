@@ -497,8 +497,9 @@ final class GameVideoOutput {
         if (windowPortrait && game.prefConfig.phoneSplitControls &&
                 StreamOrientation.followsRotation(game.streamOrientation, game.hostShapesStream)) {
             int[] area = splitAreaEstimate();
+            int longSide = Math.max(size[0], size[1]);
             int[] split = area == null ? null : SplitScreenShape.launchSize(area[0], area[1],
-                    Math.round(Math.max(size[0], size[1]) * game.prefConfig.phoneSplitDesktopSize / 100f));
+                    SplitScreenShape.scaledLongSide(longSide, game.prefConfig.phoneSplitDesktopSize));
             if (split != null) size = split;
         }
         if (size[0] != game.prefConfig.width || size[1] != game.prefConfig.height) {

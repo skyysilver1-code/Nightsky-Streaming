@@ -220,7 +220,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     /** Nightsky: the bottom-screen controls under the video while a phone is held upright. */
     public boolean phoneSplitControls;
     public boolean phoneSplitClearCutout = true;
-    /** The portrait split screen's desktop size as a percentage of the Resolution's long side: 100, 75, 60 or 50. */
+    /** The portrait split screen's desktop size as a percentage of the Resolution's long side: 100, 75, 60, 50, 40 or 30. */
     public int phoneSplitDesktopSize = 100;
     /** Percent of the screen height the split screen's controls take, 25 to 50. */
     public int phoneSplitSize = 35;

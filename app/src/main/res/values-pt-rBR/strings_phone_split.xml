@@ -12,6 +12,8 @@
         <item>Padrão</item>
         <item>Ícones maiores (75%)</item>
         <item>Ícones grandes (60%)</item>
-        <item>Ícones enormes (50%)</item>
+        <item>Ícones muito grandes (50%)</item>
+        <item>Ícones gigantes (40%)</item>
+        <item>Ícones máximos (30%)</item>
     </string-array>
 </resources>

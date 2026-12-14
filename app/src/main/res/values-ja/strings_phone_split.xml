@@ -12,6 +12,8 @@
         <item>標準</item>
         <item>やや大きいアイコン（75%）</item>
         <item>大きいアイコン（60%）</item>
-        <item>最大のアイコン（50%）</item>
+        <item>非常に大きいアイコン（50%）</item>
+        <item>特大アイコン（40%）</item>
+        <item>最大級アイコン（30%）</item>
     </string-array>
 </resources>

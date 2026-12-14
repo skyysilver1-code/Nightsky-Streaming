@@ -35,4 +35,13 @@ public class SplitScreenShapeTest {
         org.junit.Assert.assertEquals(20, SplitScreenShape.clearance(20, 2.7f));
         org.junit.Assert.assertEquals(0, SplitScreenShape.clearance(0, 2.7f));
     }
+
+    @org.junit.Test
+    public void scaledLongSideStopsAtTheFloor() {
+        org.junit.Assert.assertEquals(1280, SplitScreenShape.scaledLongSide(1280, 100));
+        org.junit.Assert.assertEquals(768, SplitScreenShape.scaledLongSide(1280, 60));
+        org.junit.Assert.assertEquals(480, SplitScreenShape.scaledLongSide(1280, 30));
+        org.junit.Assert.assertEquals(576, SplitScreenShape.scaledLongSide(1920, 30));
+        org.junit.Assert.assertEquals(400, SplitScreenShape.scaledLongSide(400, 30));
+    }
 }

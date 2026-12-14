@@ -3039,7 +3039,7 @@ tier = "more"
 kind = "list"
 xml_default = "100"
 scope = "global"
-advice = "Standard streams the portrait desktop at the pixels Resolution gives it; Larger icons, Large icons and Largest icons use 75%, 60% or 50% of them. Fewer pixels make desktop icons and text bigger on the phone and the stream lighter, but blurrier. Applies to the portrait split screen on a host that shapes the stream to the screen (Virtual display on), from the next stream."
+advice = "Standard streams the portrait desktop at the pixels Resolution gives it; the other choices use 75%, 60%, 50%, 40% or 30% of its long side, never below 480 pixels. Fewer pixels make desktop icons and text bigger on the phone and the stream lighter, but blurrier. Applies to the portrait split screen on a host that shapes the stream to the screen (Virtual display on), from the next stream."
 
 [[android_setting]]
 key = "checkbox_multi_touch_finger_taps"
