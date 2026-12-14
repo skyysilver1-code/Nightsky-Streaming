@@ -10,11 +10,6 @@ public interface StreamWindow {
     boolean usesFullDisplayForVideo();
 
     /** True for Safe fit: the video also keeps clear of rounded screen corners and the swipe-home strip. */
-    /** Centred safe fit: keep the same gap on both sides so the picture stays centred. */
-    default boolean centresSafeArea() {
-        return false;
-    }
-
     default boolean keepsCornersClear() {
         return false;
     }

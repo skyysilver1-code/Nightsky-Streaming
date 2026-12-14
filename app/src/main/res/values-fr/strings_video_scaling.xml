@@ -7,9 +7,9 @@
         <item>Étirer</item>
         <item>Pixels 1:1</item>
         <item>Ajustement sûr</item>
-        <item>Ajustement sûr (centré)</item>
+        <item>Ajustement centré</item>
     </string-array>
-    <string name="video_scaling_help">Ajuster : affiche l’image entière avec des bandes si les formats diffèrent.\nRemplir (rogner) : remplit l’écran sans déformation en rognant le surplus.\nÉtirer : remplit l’écran en étirant l’image.\nPixels 1:1 : affiche les pixels natifs du flux (bordures si plus petit, rogné si plus grand).\nAjustement sûr : comme Ajuster, à l’écart des encoches de caméra et des coins arrondis.\nAjustement sûr (centré): comme ci-dessus, avec la même marge de l’autre côté pour garder l’image centrée.\n\nPosition de la vidéo aligne Ajuster ou 1:1 en haut. Le zoom par pincement fonctionne dans chaque mode.</string>
+    <string name="video_scaling_help">Ajuster : affiche l’image entière avec des bandes si les formats diffèrent.\nRemplir (rogner) : remplit l’écran sans déformation en rognant le surplus.\nÉtirer : remplit l’écran en étirant l’image.\nPixels 1:1 : affiche les pixels natifs du flux (bordures si plus petit, rogné si plus grand).\nAjustement sûr : comme Ajuster, à l’écart des encoches de caméra et des coins arrondis.\nAjustement centré: comme Ajuster, mais centré sur tout l’écran ; la caméra peut masquer une partie de l’image.\n\nPosition de la vidéo aligne Ajuster ou 1:1 en haut. Le zoom par pincement fonctionne dans chaque mode.</string>
     <string name="title_video_alignment">Position de la vidéo</string>
     <string name="summary_video_alignment">Place la vidéo en mode Ajuster ou 1:1 au centre ou alignée en haut de l’écran.</string>
     <string-array name="video_alignment_names">

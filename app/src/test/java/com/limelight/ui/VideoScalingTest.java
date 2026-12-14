@@ -90,14 +90,17 @@ public class VideoScalingTest {
     }
 
     @Test
-    public void centredSafeFitKeepsTheCameraGapOnBothSides() {
-        assertEquals(VideoScaling.CENTRED_SAFE_FIT, VideoScaling.resolve("safe_fit_centred", false));
-        assertTrue(VideoScaling.keepsCornersClear(VideoScaling.CENTRED_SAFE_FIT));
-        assertTrue(VideoScaling.centresSafeArea(VideoScaling.CENTRED_SAFE_FIT));
-        assertFalse(VideoScaling.centresSafeArea(VideoScaling.SAFE_FIT));
-        assertFalse(VideoScaling.legacyStretch(VideoScaling.CENTRED_SAFE_FIT));
-        assertEquals(androidx.core.graphics.Insets.of(120, 30, 120, 30),
-                AdaptiveLayout.centred(androidx.core.graphics.Insets.of(120, 0, 40, 30)));
+    public void centredFitFitsTheWholePanelInTheMiddle() {
+        assertEquals("the key Build 319 stored for it still works", VideoScaling.CENTRED_FIT, VideoScaling.resolve("safe_fit_centred", false));
+        assertFalse(VideoScaling.keepsCornersClear(VideoScaling.CENTRED_FIT));
+        assertTrue(VideoScaling.usesWholePanel(VideoScaling.CENTRED_FIT));
+        assertFalse(VideoScaling.usesWholePanel(VideoScaling.SAFE_FIT));
+        assertFalse(VideoScaling.legacyStretch(VideoScaling.CENTRED_FIT));
+        VideoScaling scaling = new VideoScaling();
+        scaling.layout(VideoScaling.CENTRED_FIT, VideoScaling.CENTER, 1920, 1080, 2400, 1080);
+        assertEquals(1920, scaling.width());
+        assertEquals(1080, scaling.height());
+        assertEquals(240, scaling.left());
     }
 
     @Test

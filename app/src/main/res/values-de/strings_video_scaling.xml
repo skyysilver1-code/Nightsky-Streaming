@@ -7,9 +7,9 @@
         <item>Strecken</item>
         <item>1:1-Pixel</item>
         <item>Sicher einpassen</item>
-        <item>Sicher einpassen (zentriert)</item>
+        <item>Zentriert einpassen</item>
     </string-array>
-    <string name="video_scaling_help">Einpassen: zeigt das ganze Bild, mit Balken bei abweichendem Seitenverhältnis.\nAusfüllen (zuschneiden): füllt den Bildschirm ohne Verzerrung und schneidet Überstehendes ab.\nStrecken: füllt den Bildschirm durch Strecken.\n1:1-Pixel: zeigt native Stream-Pixel (Ränder wenn kleiner, zugeschnitten wenn größer).\nSicher einpassen: wie Einpassen, bleibt aber frei von Kameraaussparungen und abgerundeten Ecken.\nSicher einpassen (zentriert): wie oben, mit gleichem Rand auf der anderen Seite, damit das Bild mittig bleibt.\n\nVideoposition richtet Einpassen oder 1:1 oben aus. Zweifinger-Zoom funktioniert in jedem Modus.</string>
+    <string name="video_scaling_help">Einpassen: zeigt das ganze Bild, mit Balken bei abweichendem Seitenverhältnis.\nAusfüllen (zuschneiden): füllt den Bildschirm ohne Verzerrung und schneidet Überstehendes ab.\nStrecken: füllt den Bildschirm durch Strecken.\n1:1-Pixel: zeigt native Stream-Pixel (Ränder wenn kleiner, zugeschnitten wenn größer).\nSicher einpassen: wie Einpassen, bleibt aber frei von Kameraaussparungen und abgerundeten Ecken.\nZentriert einpassen: wie Einpassen, aber mittig auf dem ganzen Bildschirm; die Kamera kann einen Teil des Bildes verdecken.\n\nVideoposition richtet Einpassen oder 1:1 oben aus. Zweifinger-Zoom funktioniert in jedem Modus.</string>
     <string name="title_video_alignment">Videoposition</string>
     <string name="summary_video_alignment">Richtet Videos im Modus Einpassen oder 1:1 mittig oder am oberen Bildschirmrand aus.</string>
     <string-array name="video_alignment_names">

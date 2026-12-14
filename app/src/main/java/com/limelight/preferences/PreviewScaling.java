@@ -27,7 +27,6 @@ final class PreviewScaling {
             case VideoScaling.NATIVE:
                 return NATIVE_WIDTH;
             case VideoScaling.SAFE_FIT:
-            case VideoScaling.CENTRED_SAFE_FIT:
                 return 0.84f;
             default:
                 return 1f;
@@ -43,7 +42,6 @@ final class PreviewScaling {
             case VideoScaling.NATIVE:
                 return NATIVE_WIDTH * SCREEN / PICTURE;
             case VideoScaling.SAFE_FIT:
-            case VideoScaling.CENTRED_SAFE_FIT:
                 return 0.84f * SCREEN / PICTURE;
             default:
                 return SCREEN / PICTURE;

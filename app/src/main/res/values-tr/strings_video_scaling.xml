@@ -7,9 +7,9 @@
         <item>Uzat</item>
         <item>1:1 piksel</item>
         <item>Güvenli sığdır</item>
-        <item>Güvenli sığdır (ortalı)</item>
+        <item>Ortalı sığdır</item>
     </string-array>
-    <string name="video_scaling_help">Sığdır: en-boy oranları farklıysa kenar şeritleriyle tüm görüntüyü gösterir.\nDoldur (kırp): bozulma olmadan ekranı doldurur, taşan kısımları kırpar.\nUzat: sığdırmak için uzatarak ekranı doldurur.\n1:1 piksel: doğal yayın piksellerinde gösterir (küçükse kenarlık, büyükse kırpma).\nGüvenli sığdır: Sığdır gibi, ancak kamera çentiği ve yuvarlak köşelerden uzak durur.\nGüvenli sığdır (ortalı): yukarıdaki gibi, görüntü ortada kalsın diye diğer tarafta da aynı boşluk bırakılır.\n\nVideo konumu, Sığdır veya 1:1 görüntüsünü üste hizalar. Kıstırarak yakınlaştırma her modda çalışır.</string>
+    <string name="video_scaling_help">Sığdır: en-boy oranları farklıysa kenar şeritleriyle tüm görüntüyü gösterir.\nDoldur (kırp): bozulma olmadan ekranı doldurur, taşan kısımları kırpar.\nUzat: sığdırmak için uzatarak ekranı doldurur.\n1:1 piksel: doğal yayın piksellerinde gösterir (küçükse kenarlık, büyükse kırpma).\nGüvenli sığdır: Sığdır gibi, ancak kamera çentiği ve yuvarlak köşelerden uzak durur.\nOrtalı sığdır: Sığdır gibi, ancak tüm ekranda ortalanır; kamera çentiği görüntünün bir kısmını kapatabilir.\n\nVideo konumu, Sığdır veya 1:1 görüntüsünü üste hizalar. Kıstırarak yakınlaştırma her modda çalışır.</string>
     <string name="title_video_alignment">Video konumu</string>
     <string name="summary_video_alignment">Sığdır veya 1:1 videoyu ekranın ortasına ya da üstüne hizalar.</string>
     <string-array name="video_alignment_names">

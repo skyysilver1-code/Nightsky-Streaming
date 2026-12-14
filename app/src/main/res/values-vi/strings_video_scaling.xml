@@ -7,9 +7,9 @@
         <item>Kéo giãn</item>
         <item>Điểm ảnh 1:1</item>
         <item>Vừa vùng an toàn</item>
-        <item>Vừa vùng an toàn (căn giữa)</item>
+        <item>Vừa căn giữa</item>
     </string-array>
-    <string name="video_scaling_help">Vừa màn hình: hiển thị toàn bộ ảnh, có viền đen nếu khác tỷ lệ.\nLấp đầy (cắt): lấp đầy màn hình không méo hình, cắt phần dư.\nKéo giãn: kéo giãn để lấp đầy màn hình.\nĐiểm ảnh 1:1: hiển thị đúng điểm ảnh gốc của luồng (có viền nếu nhỏ hơn, cắt nếu lớn hơn).\nVừa vùng an toàn: như Vừa màn hình, nhưng tránh phần khuyết camera và góc bo tròn.\nVừa vùng an toàn (căn giữa): như trên, chừa khoảng trống bằng nhau ở phía bên kia để hình ảnh luôn ở giữa.\n\nVị trí video căn Vừa màn hình hoặc 1:1 lên trên cùng. Thu phóng hai ngón hoạt động ở mọi chế độ.</string>
+    <string name="video_scaling_help">Vừa màn hình: hiển thị toàn bộ ảnh, có viền đen nếu khác tỷ lệ.\nLấp đầy (cắt): lấp đầy màn hình không méo hình, cắt phần dư.\nKéo giãn: kéo giãn để lấp đầy màn hình.\nĐiểm ảnh 1:1: hiển thị đúng điểm ảnh gốc của luồng (có viền nếu nhỏ hơn, cắt nếu lớn hơn).\nVừa vùng an toàn: như Vừa màn hình, nhưng tránh phần khuyết camera và góc bo tròn.\nVừa căn giữa: như Vừa, nhưng căn giữa toàn màn hình; camera có thể che một phần hình ảnh.\n\nVị trí video căn Vừa màn hình hoặc 1:1 lên trên cùng. Thu phóng hai ngón hoạt động ở mọi chế độ.</string>
     <string name="title_video_alignment">Vị trí video</string>
     <string name="summary_video_alignment">Đặt video Vừa khít hoặc 1:1 ở giữa hoặc căn theo cạnh trên màn hình.</string>
     <string-array name="video_alignment_names">

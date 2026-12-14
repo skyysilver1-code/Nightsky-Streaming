@@ -20,8 +20,8 @@ public final class VideoScaling {
     public static final int STRETCH = 2;
     public static final int NATIVE = 3;
     public static final int SAFE_FIT = 4;
-    /** Nightsky: Safe fit with the same gap on the opposite side, so the picture stays centred and the camera sits over black. */
-    public static final int CENTRED_SAFE_FIT = 5;
+    /** Nightsky: Fit on the whole panel, centred, ignoring the camera cutout (the camera may cover a bit of the picture). Stored as safe_fit_centred, the key Build 319 first wrote. */
+    public static final int CENTRED_FIT = 5;
 
     // Positions in the video_alignment_values array.
     public static final int CENTER = 0;
@@ -64,12 +64,12 @@ public final class VideoScaling {
 
     /** Safe fit keeps the picture clear of a cutout and rounded corners, whatever the stream's size. */
     public static boolean keepsCornersClear(int mode) {
-        return mode == SAFE_FIT || mode == CENTRED_SAFE_FIT;
+        return mode == SAFE_FIT;
     }
 
-    /** Centred safe fit mirrors the cutout's gap onto the other side of the screen. */
-    public static boolean centresSafeArea(int mode) {
-        return mode == CENTRED_SAFE_FIT;
+    /** Centred fit uses the whole panel, cutout included, so the picture sits in the middle of the screen. */
+    public static boolean usesWholePanel(int mode) {
+        return mode == CENTRED_FIT;
     }
 
     /** Picture-in-picture shows the whole stream: cropped or at 1:1, a small window would show only part of it. */
@@ -79,7 +79,7 @@ public final class VideoScaling {
 
     /** Top alignment moves a Fit or 1:1 picture up; Fill and Stretch have no border to move into. */
     public static boolean alignsTop(int mode, int alignment) {
-        return alignment == TOP && (mode == FIT || mode == SAFE_FIT || mode == CENTRED_SAFE_FIT || mode == NATIVE);
+        return alignment == TOP && (mode == FIT || mode == SAFE_FIT || mode == CENTRED_FIT || mode == NATIVE);
     }
 
     /**
@@ -92,7 +92,7 @@ public final class VideoScaling {
         if (videoWidth > 0 && videoHeight > 0 && areaWidth > 0 && areaHeight > 0) {
             double aspect = (double) videoWidth / videoHeight;
             boolean areaWider = areaWidth > areaHeight * aspect;
-            if (mode == FIT || mode == SAFE_FIT || mode == CENTRED_SAFE_FIT) {
+            if (mode == FIT || mode == SAFE_FIT || mode == CENTRED_FIT) {
                 // Round, never truncate, and never exceed the space: a stream of the panel's exact size
                 // (2184 / 1968 is not exact in floating point) must fill it rather than leave a 1 px line.
                 if (areaWider) w = Math.min(areaWidth, (int) Math.round(areaHeight * aspect));

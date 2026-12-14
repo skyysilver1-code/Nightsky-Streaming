@@ -2339,7 +2339,7 @@ tier = "main"
 kind = "action"
 scope = "global"
 desktop_key = "video_scaling"
-advice = "How the stream fills a screen of another shape: Fit shows all of it with bars, Safe fit does the same but keeps the picture clear of a camera cutout and rounded screen corners, Centered safe fit also leaves the same gap on the opposite side so the picture stays centered, Fill (crop) fills the screen and cuts off the edges that do not fit, Stretch fills it and distorts shapes, 1:1 pixels shows the stream at its own size, centred. The key is the older Stretch switch, still written (on only for Stretch) so older versions behave sensibly; the mode itself is stored as `video_scaling`. Also in the Control Center. See [video scaling](video-and-latency.md#video-scaling)."
+advice = "How the stream fills a screen of another shape: Fit shows all of it with bars, Safe fit does the same but keeps the picture clear of a camera cutout and rounded screen corners, Centered fit is Fit centered on the whole screen, so a camera cutout may cover part of the picture, Fill (crop) fills the screen and cuts off the edges that do not fit, Stretch fills it and distorts shapes, 1:1 pixels shows the stream at its own size, centred. The key is the older Stretch switch, still written (on only for Stretch) so older versions behave sensibly; the mode itself is stored as `video_scaling`. Also in the Control Center. See [video scaling](video-and-latency.md#video-scaling)."
 
 [[android_setting]]
 key = "stream_orientation"

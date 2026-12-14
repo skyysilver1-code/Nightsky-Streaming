@@ -247,7 +247,7 @@ public class SettingsPreviewCardTest {
 
         List<SettingsPreviewCard> cards = cards(picker);
         assertEquals(6, cards.size());
-        SettingsPreviewCard last = cards.get(VideoScaling.CENTRED_SAFE_FIT);
+        SettingsPreviewCard last = cards.get(VideoScaling.CENTRED_FIT);
         assertTrue("last choice card has wrap-sized non-zero height", last.getHeight() > 0 && grid.getHeight() > 0);
         if (grid.getHeight() > scroll.getHeight()) {
             assertTrue("ScrollView can scroll down when content exceeds short viewport", scroll.canScrollVertically(1));
@@ -255,7 +255,7 @@ public class SettingsPreviewCardTest {
             assertTrue("scrolling to bottom reaches the last card", scroll.getScrollY() > 0);
         }
         last.performClick();
-        assertEquals(VideoScaling.CENTRED_SAFE_FIT, StreamSettingsSearchAndSummaries.storedVideoScaling(prefs()));
+        assertEquals(VideoScaling.CENTRED_FIT, StreamSettingsSearchAndSummaries.storedVideoScaling(prefs()));
         assertFalse(picker.isShowing());
     }
 
