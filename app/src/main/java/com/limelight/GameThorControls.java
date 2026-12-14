@@ -153,7 +153,7 @@ final class GameThorControls {
             removeInline();
         }, true);
         android.widget.FrameLayout holder = new android.widget.FrameLayout(themed);
-        holder.setBackgroundColor(com.limelight.ui.ThorTheme.background(themed));
+        holder.setBackgroundColor(ThorControlsPresentation.background(themed));
         holder.setClickable(true);
         // The stream keeps the keyboard focus, so a hardware keyboard still reaches it.
         holder.setFocusable(false);
