@@ -27,6 +27,9 @@ final class ThorBindings {
     boolean padScroll;
     /** Nightsky: a vibration tick while scrolling with the scroll strip or the scroll pad. */
     boolean scrollHaptics=true;
+    /** Nightsky: how wide the left scroll pad is, in percent of its default width. */
+    int scrollPadWidth=100;
+    static final int SCROLL_PAD_WIDTH_MIN=50,SCROLL_PAD_WIDTH_MAX=200;
     /** Nightsky: Backspace sits in the top row after the arrow keys and the right Shift takes its old place. */
     boolean backspaceTop;
     /** Nightsky: toolbar buttons the player hid (bits of TOP_*); settings and close always stay. */
@@ -91,7 +94,7 @@ final class ThorBindings {
             result.extraAtTop=o.optBoolean("extraAtTop",false);result.hotkeyLabels=o.optBoolean("hotkeyLabels",true);
             result.holdModifiers=o.optBoolean("holdModifiers",false);
             result.holdHideToQuit=o.optBoolean("holdHideToQuit",false);
-            result.padScroll=o.optBoolean("padScroll",false);result.scrollHaptics=o.optBoolean("scrollHaptics",true);result.backspaceTop=o.optBoolean("backspaceTop",false);result.topHidden=o.optInt("topHidden",0)&TOP_ALL;
+            result.padScroll=o.optBoolean("padScroll",false);result.scrollHaptics=o.optBoolean("scrollHaptics",true);result.scrollPadWidth=Math.max(SCROLL_PAD_WIDTH_MIN,Math.min(SCROLL_PAD_WIDTH_MAX,o.optInt("scrollPadWidth",100)));result.backspaceTop=o.optBoolean("backspaceTop",false);result.topHidden=o.optInt("topHidden",0)&TOP_ALL;
             result.bottomVisible=o.optBoolean("bottomVisible",true);result.batteryNumber=o.optBoolean("batteryNumber",false);
             result.batteryColors=o.optBoolean("batteryColors",false);
             result.visible=o.optBoolean("visible",false);result.scrollLeft=o.optBoolean("scrollLeft",false);result.clock24=o.optBoolean("clock24",false);
@@ -126,7 +129,7 @@ final class ThorBindings {
             JSONArray bottom=new JSONArray();for(ThorInputAction action:bottomButtons)bottom.put(action.withVisual(ThorHotkeyVisual.NONE).toJson());o.put("bottomButtons",bottom);
             JSONArray extra=new JSONArray();for(int i=0;i<Math.min(10,extraBottomButtons.size());i++)extra.put(extraBottomButtons.get(i).withVisual(ThorHotkeyVisual.NONE).toJson());o.put("extraBottomButtons",extra);
             o.put("extraPerRow",extraPerRow);o.put("extraAtTop",extraAtTop);o.put("hotkeyLabels",hotkeyLabels);
-            o.put("holdHideToQuit",holdHideToQuit);o.put("padScroll",padScroll);o.put("scrollHaptics",scrollHaptics);o.put("backspaceTop",backspaceTop);o.put("topHidden",topHidden&TOP_ALL);
+            o.put("holdHideToQuit",holdHideToQuit);o.put("padScroll",padScroll);o.put("scrollHaptics",scrollHaptics);o.put("scrollPadWidth",Math.max(SCROLL_PAD_WIDTH_MIN,Math.min(SCROLL_PAD_WIDTH_MAX,scrollPadWidth)));o.put("backspaceTop",backspaceTop);o.put("topHidden",topHidden&TOP_ALL);
             o.put("holdModifiers",holdModifiers);o.put("bottomVisible",bottomVisible);o.put("batteryNumber",batteryNumber);o.put("batteryColors",batteryColors);
             o.put("hotkeys",a);o.put("left",left.toJson());o.put("right",right.toJson());o.put("visible",visible);o.put("scrollLeft",scrollLeft);o.put("clock24",clock24);
             if(hapticsChosen||haptics)o.put("haptics",haptics);o.put("hapticIntensity",Math.max(0,Math.min(100,hapticIntensity)));

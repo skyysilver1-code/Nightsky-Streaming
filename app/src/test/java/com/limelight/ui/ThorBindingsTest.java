@@ -40,6 +40,13 @@ public class ThorBindingsTest {
         assertTrue(loaded.topHidden(ThorBindings.TOP_FN));assertTrue(loaded.topHidden(ThorBindings.TOP_FULLSCREEN));
         assertFalse(loaded.topHidden(ThorBindings.TOP_HOTKEYS));assertEquals("unknown bits are dropped",ThorBindings.TOP_FN|ThorBindings.TOP_FULLSCREEN,loaded.topHidden);
     }
+    @Test public void scrollPadWidthDefaultsToOneHundredPersistsAndStaysInRange(){
+        Application c=RuntimeEnvironment.getApplication();ThorBindings b=ThorBindings.load(c);
+        assertEquals(100,b.scrollPadWidth);
+        b.scrollPadWidth=140;b.save(c);assertEquals(140,ThorBindings.load(c).scrollPadWidth);
+        b.scrollPadWidth=900;b.save(c);assertEquals(ThorBindings.SCROLL_PAD_WIDTH_MAX,ThorBindings.load(c).scrollPadWidth);
+        b.scrollPadWidth=1;b.save(c);assertEquals(ThorBindings.SCROLL_PAD_WIDTH_MIN,ThorBindings.load(c).scrollPadWidth);
+    }
     @Test public void scrollVibrationIsOnAndBackspaceStaysInPlaceUntilChosen(){
         Application c=RuntimeEnvironment.getApplication();ThorBindings b=ThorBindings.load(c);
         assertTrue(b.scrollHaptics);assertFalse(b.backspaceTop);

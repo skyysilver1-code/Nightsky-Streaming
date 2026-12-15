@@ -206,7 +206,7 @@ final class ThorControlsLayout extends LinearLayout {
         if (fullscreen) strip.width = dp(34);
         if(bindings.scrollLeft)padRow.addView(scrollStrip,strip);
         if(!fullscreen&&!keyboardOnly&&bindings.padScroll){
-            LayoutParams side=new LayoutParams(0,-1,SCROLL_PAD_WEIGHT);
+            LayoutParams side=new LayoutParams(0,-1,SCROLL_PAD_WEIGHT*bindings.scrollPadWidth/100f);
             side.setMargins(hotkeysShown()&&!bindings.scrollLeft?dp(6):0,0,dp(6),0);
             padRow.addView(axisScrollPad(),side);
         }
@@ -1046,7 +1046,7 @@ final class ThorControlsLayout extends LinearLayout {
 
     void showSettings(){
         if(settingsVisible)return;
-        showSettings(config.copy(),new int[]{scrollSpeed,bindings.hapticIntensity,bindings.soundVolume,bindings.twoFingerSpeed,ThorTheme.mode(getContext()),ThorTexturedSurface.style(getContext()),prefs().contains(ThorTexturedSurface.PREF)?1:0,bindings.padMode},new boolean[]{bindings.scrollLeft,bindings.clock24,bindings.haptics,bindings.sounds,bindings.scrollMomentum,bindings.performance,ThorTheme.dark(getContext()),bindings.batteryNumber,bindings.holdModifiers,bindings.hotkeyLabels,bindings.extraAtTop,bindings.holdHideToQuit,bindings.batteryColors,bindings.padStats,bindings.remoteKeyboardTop,!bindings.padHideFrameTime,bindings.screenPad,!bindings.topHidden(ThorBindings.TOP_HOTKEYS),!bindings.topHidden(ThorBindings.TOP_FN),!bindings.topHidden(ThorBindings.TOP_NUMPAD),!bindings.topHidden(ThorBindings.TOP_ROWS),!bindings.topHidden(ThorBindings.TOP_SCROLL),!bindings.topHidden(ThorBindings.TOP_FULLSCREEN),bindings.backspaceTop,bindings.scrollHaptics},new SharpeningDraft());
+        showSettings(config.copy(),new int[]{scrollSpeed,bindings.hapticIntensity,bindings.soundVolume,bindings.twoFingerSpeed,ThorTheme.mode(getContext()),ThorTexturedSurface.style(getContext()),prefs().contains(ThorTexturedSurface.PREF)?1:0,bindings.padMode,bindings.scrollPadWidth},new boolean[]{bindings.scrollLeft,bindings.clock24,bindings.haptics,bindings.sounds,bindings.scrollMomentum,bindings.performance,ThorTheme.dark(getContext()),bindings.batteryNumber,bindings.holdModifiers,bindings.hotkeyLabels,bindings.extraAtTop,bindings.holdHideToQuit,bindings.batteryColors,bindings.padStats,bindings.remoteKeyboardTop,!bindings.padHideFrameTime,bindings.screenPad,!bindings.topHidden(ThorBindings.TOP_HOTKEYS),!bindings.topHidden(ThorBindings.TOP_FN),!bindings.topHidden(ThorBindings.TOP_NUMPAD),!bindings.topHidden(ThorBindings.TOP_ROWS),!bindings.topHidden(ThorBindings.TOP_SCROLL),!bindings.topHidden(ThorBindings.TOP_FULLSCREEN),bindings.backspaceTop,bindings.scrollHaptics},new SharpeningDraft());
     }
     private void showSettings(DesktopControlsConfig draft,int[] speed,boolean[] options,SharpeningDraft sharpening){
         sink.pictureComparison(false);
@@ -1127,6 +1127,8 @@ final class ThorControlsLayout extends LinearLayout {
         check(scrolling, R.string.desktop_controls_natural_scroll, draft.naturalScroll, v -> draft.naturalScroll = v);
         checkLabel(scrolling, "Scroll momentum", options[4], v -> options[4] = v);
         checkLabel(scrolling, "Scroll strip on the left", options[0], v -> options[0] = v);
+        slider(scrolling, "Scroll pad width", speed[8], ThorBindings.SCROLL_PAD_WIDTH_MIN, ThorBindings.SCROLL_PAD_WIDTH_MAX, v -> speed[8] = v);
+        settingsHelp(scrolling, "How wide the left scroll pad is next to the trackpad. 100 is the default width.");
         checkLabel(scrolling, "Scroll vibration", options[24], v -> options[24] = v);
         settingsHelp(scrolling, "A tick as you scroll with the scroll strip or the scroll pad. Turn off to scroll silently.");
         if (sink.phoneHaptics()) {
@@ -1192,7 +1194,7 @@ final class ThorControlsLayout extends LinearLayout {
         Button apply=button(getContext().getString(R.string.desktop_controls_apply),"Apply",()->{
             sink.pictureComparison(false);
             sharpening.save();
-            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticsChosen=true;bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.padStats=options[13];bindings.remoteKeyboardTop=options[14];bindings.padMode=speed[7];bindings.padHideFrameTime=!options[15];bindings.screenPad=options[16];bindings.backspaceTop=options[23];bindings.scrollHaptics=options[24];bindings.topHidden=(options[17]?0:ThorBindings.TOP_HOTKEYS)|(options[18]?0:ThorBindings.TOP_FN)|(options[19]?0:ThorBindings.TOP_NUMPAD)|(options[20]?0:ThorBindings.TOP_ROWS)|(options[21]?0:ThorBindings.TOP_SCROLL)|(options[22]?0:ThorBindings.TOP_FULLSCREEN);ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
+            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticsChosen=true;bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.padStats=options[13];bindings.remoteKeyboardTop=options[14];bindings.padMode=speed[7];bindings.scrollPadWidth=Math.max(ThorBindings.SCROLL_PAD_WIDTH_MIN,Math.min(ThorBindings.SCROLL_PAD_WIDTH_MAX,speed[8]));bindings.padHideFrameTime=!options[15];bindings.screenPad=options[16];bindings.backspaceTop=options[23];bindings.scrollHaptics=options[24];bindings.topHidden=(options[17]?0:ThorBindings.TOP_HOTKEYS)|(options[18]?0:ThorBindings.TOP_FN)|(options[19]?0:ThorBindings.TOP_NUMPAD)|(options[20]?0:ThorBindings.TOP_ROWS)|(options[21]?0:ThorBindings.TOP_SCROLL)|(options[22]?0:ThorBindings.TOP_FULLSCREEN);ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
         });
         ThorStyle.primaryAction(apply);
         actions.addView(apply,weighted(1,-1));
