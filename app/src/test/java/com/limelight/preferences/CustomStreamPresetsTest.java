@@ -114,71 +114,71 @@ public class CustomStreamPresetsTest {
         assertFalse(CustomStreamPresets.selection(context).modified());
     }
 
-    @Test public void presetsKeepTheBottomScreenSettingsButNotItsAppearance() throws Exception {
+    @Test public void savingAndLoadingPresetsLeavesBottomScreenPreferencesAlone() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
         SharedPreferences presets = context.getSharedPreferences("NightskyCustomPresets", Context.MODE_PRIVATE);
         String bindings = "thor_controls_bindings_v1";
         String theme = "thor_controls_theme_v2";
         String docked = "thor_controls_config_v1";
-        String panel = "desktop_controls_config_v1";
-        String oled = "floating_keyboard_oled";
-        settings.edit().putString(bindings, "{\"screenPad\":true}").putString(docked, "docked A")
-                .putString(panel, "{\"pointerSpeedPercent\":50}").putInt(theme, 3).putBoolean(oled, false)
-                .putInt("thor_controls_display", 4).putInt("seekbar_bitrate_kbps", 80_000).apply();
+        settings.edit().putString(bindings, "{\"holdHideToQuit\":false}").putInt(theme, 3)
+                .putString(docked, "old layout").putInt("seekbar_bitrate_kbps", 80_000).apply();
         CustomStreamPresets.save(context, "Fast");
 
         JSONObject saved = new JSONObject(presets.getString("preset.Fast", ""));
+        assertFalse(saved.has(bindings));
         JSONObject values = saved.getJSONObject("settings");
-        assertEquals("{\"screenPad\":true}", values.getString(bindings));
-        assertEquals("docked A", values.getString(docked));
-        assertEquals("{\"pointerSpeedPercent\":50}", values.getString(panel));
         assertFalse(values.has(theme));
-        assertFalse(values.has(oled));
-        assertFalse(values.has("thor_controls_display"));
+        assertFalse(values.has(docked));
         assertEquals(80_000, values.getInt("seekbar_bitrate_kbps"));
         assertTrue(CustomStreamPresets.settingKeys(context).contains(theme));
 
-        // A preset from an older build that captured the appearance too still leaves it as it is.
-        values.put(theme, 3).put(oled, false).put("thor_controls_display", 4);
-        saved.getJSONArray("settingsKeys").put(theme).put(oled).put("thor_controls_display");
+        // Older presets stored both a bindings snapshot and Thor keys among the global settings.
+        saved.put(bindings, new JSONObject().put("holdHideToQuit", false));
+        values.put(theme, 3).put(docked, "old layout");
+        saved.getJSONArray("settingsKeys").put(theme).put(docked).put("thor_controls_display");
         presets.edit().putString("preset.Legacy", saved.toString()).apply();
-        settings.edit().putString(bindings, "{\"screenPad\":false}").putString(docked, "docked B")
-                .putString(panel, "{\"pointerSpeedPercent\":140}").putInt(theme, 6).putBoolean(oled, true)
-                .putInt("thor_controls_display", 5).putInt("seekbar_bitrate_kbps", 650_000).apply();
+        String currentBindings = "{\"holdHideToQuit\":true}";
+        settings.edit().putString(bindings, currentBindings).putInt(theme, 6)
+                .putString(docked, "new layout").putInt("thor_controls_display", 4)
+                .putInt("seekbar_bitrate_kbps", 650_000).apply();
 
         for (String name : new String[] {"Fast", "Legacy"}) {
-            settings.edit().putString(bindings, "{\"screenPad\":false}").putString(docked, "docked B")
-                    .putString(panel, "{\"pointerSpeedPercent\":140}").apply();
             CustomStreamPresets.load(context, name);
-            assertEquals("{\"screenPad\":true}", settings.getString(bindings, ""));
-            assertEquals("docked A", settings.getString(docked, ""));
-            assertEquals("{\"pointerSpeedPercent\":50}", settings.getString(panel, ""));
+            assertEquals(currentBindings, settings.getString(bindings, ""));
             assertEquals(6, settings.getInt(theme, 0));
-            assertTrue(settings.getBoolean(oled, false));
-            assertEquals(5, settings.getInt("thor_controls_display", 0));
+            assertEquals("new layout", settings.getString(docked, ""));
+            assertEquals(4, settings.getInt("thor_controls_display", 0));
             assertEquals(80_000, settings.getInt("seekbar_bitrate_kbps", 0));
-            assertFalse(CustomStreamPresets.selection(context).modified());
-            settings.edit().putString(bindings, "{\"screenPad\":false}").apply();
-            assertTrue("a changed bottom-screen setting marks the preset Custom",
-                    CustomStreamPresets.selection(context).modified());
-            settings.edit().putInt("seekbar_bitrate_kbps", 650_000).apply();
         }
     }
 
-    @Test public void presetsKeepThePortraitSplitScreenSettings() throws Exception {
+    @Test public void presetsLeaveTheBottomScreenPanelAndKeyboardAppearanceAlone() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
-        settings.edit().putBoolean("checkbox_phone_split_controls", true).putInt("seekbar_phone_split_size", 45)
-                .putBoolean("checkbox_phone_split_clear_cutout", false).putString("list_phone_split_desktop_size", "50").apply();
-        CustomStreamPresets.save(context, "Portrait");
-        settings.edit().putBoolean("checkbox_phone_split_controls", false).putInt("seekbar_phone_split_size", 30)
-                .putBoolean("checkbox_phone_split_clear_cutout", true).putString("list_phone_split_desktop_size", "100").apply();
-        CustomStreamPresets.load(context, "Portrait");
-        assertTrue(settings.getBoolean("checkbox_phone_split_controls", false));
-        assertEquals(45, settings.getInt("seekbar_phone_split_size", 0));
-        assertFalse(settings.getBoolean("checkbox_phone_split_clear_cutout", true));
-        assertEquals("50", settings.getString("list_phone_split_desktop_size", ""));
+        SharedPreferences presets = context.getSharedPreferences("NightskyCustomPresets", Context.MODE_PRIVATE);
+        String panel = "desktop_controls_config_v1";
+        String oled = "floating_keyboard_oled";
+        settings.edit().putString(panel, "{\"pointerSpeedPercent\":50}").putBoolean(oled, false)
+                .putInt("seekbar_bitrate_kbps", 80_000).apply();
+        CustomStreamPresets.save(context, "Fast");
+        JSONObject saved = new JSONObject(presets.getString("preset.Fast", ""));
+        assertFalse(saved.getJSONObject("settings").has(panel));
+        assertFalse(saved.getJSONObject("settings").has(oled));
+        assertTrue("the full settings import still carries them", CustomStreamPresets.settingKeys(context).contains(panel));
+
+        // A preset from an older build that still captured them.
+        saved.getJSONObject("settings").put(panel, "{\"pointerSpeedPercent\":50}").put(oled, false);
+        saved.getJSONArray("settingsKeys").put(panel).put(oled);
+        presets.edit().putString("preset.Legacy", saved.toString()).apply();
+        settings.edit().putString(panel, "{\"pointerSpeedPercent\":140}").putBoolean(oled, true).apply();
+
+        for (String name : new String[] {"Fast", "Legacy"}) {
+            CustomStreamPresets.load(context, name);
+            assertEquals("{\"pointerSpeedPercent\":140}", settings.getString(panel, ""));
+            assertTrue(settings.getBoolean(oled, false));
+            assertFalse("bottom-screen changes never mark a preset Custom", CustomStreamPresets.selection(context).modified());
+        }
     }
 
     @Test public void aPresetFromAnOlderBuildWithoutLaterSectionsStillLoadsAndIsSelected() throws Exception {

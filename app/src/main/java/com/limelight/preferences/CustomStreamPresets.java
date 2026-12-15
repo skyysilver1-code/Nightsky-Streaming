@@ -37,13 +37,10 @@ public final class CustomStreamPresets {
     private static final Set<String> USB_SETTINGS = Set.of(UsbForwarding.AUTO_KEY);
     private static final String ANDROID = "http://schemas.android.com/apk/res/android";
     /**
-     * Nightsky: the bottom screen's appearance stays global: a preset neither saves nor restores its theme, texture,
-     * crop, display or on/off switch. Its settings (the keyboard panel's bindings, pointer, scroll, haptics and the
-     * invisible trackpad over the portrait split screen) are saved and restored with the rest.
+     * Bottom-screen layout and appearance stay global: a preset neither saves nor restores them. Keys starting with
+     * {@code thor_} are excluded too; these two belong to the bottom screen without that prefix.
      */
-    private static final Set<String> BOTTOM_SCREEN = Set.of("floating_keyboard_oled", "thor_controls_enabled",
-            "thor_controls_display", "thor_controls_dark_theme", "thor_controls_theme_v2", "thor_surface_texture",
-            "thor_controls_square_crop");
+    private static final Set<String> BOTTOM_SCREEN = Set.of("desktop_controls_config_v1", "floating_keyboard_oled");
     /**
      * The stream menu's own settings and the app's settings stay global as well: a preset describes a stream, not how
      * the app or its menu looks and behaves. They are found by their category in the settings schema, so a setting
@@ -237,7 +234,8 @@ public final class CustomStreamPresets {
     private static Set<String> presetSettingKeys(Context context, Set<String> schemaKeys) throws IOException {
         Set<String> keys = settingKeys(schemaKeys);
         Set<String> global = globalKeys(context);
-        keys.removeIf(key -> BOTTOM_SCREEN.contains(key) || GLOBAL_KEYS.contains(key) || global.contains(key));
+        keys.removeIf(key -> key.startsWith("thor_") || BOTTOM_SCREEN.contains(key) || GLOBAL_KEYS.contains(key)
+                || global.contains(key));
         return keys;
     }
 
@@ -278,7 +276,7 @@ public final class CustomStreamPresets {
                 PreferenceConfiguration.OVERLAY_MODE_PREF_STRING, PreferenceConfiguration.OVERLAY_POSITION_PREF_STRING,
                 PreferenceConfiguration.OVERLAY_COMPACT_DEFAULT_PREF_STRING,
                 "sharp_picture_noise", "sharp_picture_deband", "thor_controls_enabled", "thor_controls_display",
-                "thor_controls_bindings_v1", "thor_controls_config_v1", "desktop_controls_config_v1", "thor_controls_dark_theme",
+                "thor_controls_config_v1", "desktop_controls_config_v1", "thor_controls_dark_theme",
                 "thor_controls_theme_v2", "thor_surface_texture", "thor_controls_square_crop", "floating_keyboard_oled",
                 // Rows that open a picker or a dialog have no default in the schema, so they are named here.
                 com.limelight.binding.input.touch.TouchMode.PREF, com.limelight.ui.PicturePosition.PREF,
