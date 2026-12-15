@@ -15,7 +15,7 @@ import com.limelight.binding.input.DesktopControlsConfig;
 public final class ScreenPad extends LinearLayout {
     /** The pad's share of the video area's height. */
     public static final float VIDEO_SHARE = 1f;
-    static final int SCROLL_WIDTH_DP = 168;
+    static final int SCROLL_WIDTH_DP = 80;
     /** Each scroll pad takes at most this share of the width, so the trackpad between them stays usable. */
     private static final float SCROLL_MAX_SHARE = 0.28f;
     private final View[] strips = new View[2];
