@@ -14,8 +14,11 @@ import com.limelight.binding.input.DesktopControlsConfig;
  */
 public final class ScreenPad extends LinearLayout {
     /** The pad's share of the video area's height. */
-    public static final float VIDEO_SHARE = 1f / 3f;
-    static final int SCROLL_WIDTH_DP = 56;
+    public static final float VIDEO_SHARE = 1f;
+    static final int SCROLL_WIDTH_DP = 168;
+    /** Each scroll pad takes at most this share of the width, so the trackpad between them stays usable. */
+    private static final float SCROLL_MAX_SHARE = 0.28f;
+    private final View[] strips = new View[2];
     private static final float TICK_DP = 18f;
 
     /** The Trackpad settings page's switch. */
@@ -35,9 +38,22 @@ public final class ScreenPad extends LinearLayout {
         pad.setHaptics(true);
         pad.setScrollOptions(bindings.twoFingerSpeed, bindings.scrollMomentum);
         int width = Math.round(SCROLL_WIDTH_DP * density);
-        addView(new ScrollPad(context, sink, stripSpeed, config.naturalScroll, bindings.scrollMomentum), new LayoutParams(width, -1));
+        strips[0] = new ScrollPad(context, sink, stripSpeed, config.naturalScroll, bindings.scrollMomentum);
+        strips[1] = new ScrollPad(context, sink, stripSpeed, config.naturalScroll, bindings.scrollMomentum);
+        addView(strips[0], new LayoutParams(width, -1));
         addView(pad, new LayoutParams(0, -1, 1));
-        addView(new ScrollPad(context, sink, stripSpeed, config.naturalScroll, bindings.scrollMomentum), new LayoutParams(width, -1));
+        addView(strips[1], new LayoutParams(width, -1));
+    }
+
+    @Override protected void onMeasure(int widthSpec, int heightSpec) {
+        int total = MeasureSpec.getSize(widthSpec);
+        int width = Math.min(Math.round(SCROLL_WIDTH_DP * getResources().getDisplayMetrics().density),
+                Math.round(total * SCROLL_MAX_SHARE));
+        for (View strip : strips) {
+            LayoutParams params = (LayoutParams) strip.getLayoutParams();
+            if (total > 0 && params.width != width) params.width = width;
+        }
+        super.onMeasure(widthSpec, heightSpec);
     }
 
     /** A strip that scrolls with a finger dragging along it, ticking as it goes. */

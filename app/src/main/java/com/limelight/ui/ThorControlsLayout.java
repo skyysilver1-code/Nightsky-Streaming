@@ -1094,7 +1094,7 @@ final class ThorControlsLayout extends LinearLayout {
         if (sink.phoneHaptics()) {
             LinearLayout screenPadCard = settingsCard(trackpadSettings, "Trackpad over the screen");
             checkLabel(screenPadCard, "Invisible trackpad and scroll pads", options[16], v -> options[16] = v);
-            settingsHelp(screenPadCard, "The bottom third of the video becomes a trackpad with a scroll pad on each side. Taps and drags there no longer reach the picture.");
+            settingsHelp(screenPadCard, "The whole video becomes a trackpad with a scroll pad on each side. Taps and drags there no longer reach the picture.");
         }
         textureOptions(settingsCard(trackpadSettings, "Surface texture"), speed);
 
