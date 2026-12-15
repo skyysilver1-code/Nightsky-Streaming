@@ -20,7 +20,7 @@ final class ThorGlyphButton extends Button {
         if(kind.equals("grid")){for(int y=-1;y<=1;y+=2)for(int x=-1;x<=1;x+=2)c.drawRoundRect(x*5-3,y*5-3,x*5+3,y*5+3,1,1,p);}
         else if(kind.equals("rows")){c.drawRoundRect(-9,-7,9,7,2,2,p);for(int y=-3;y<=3;y+=6)c.drawLine(-5,y,5,y,p);}
         else if (kind.equals("fullscreen")) drawFullscreen(c, p);
-        else if(kind.equals("scrollpad")){c.drawLine(-8,0,8,0,p);c.drawLine(0,-8,0,8,p);for(int d=-1;d<=1;d+=2){c.drawLine(-2.5f,d*5.5f,0,d*8,p);c.drawLine(2.5f,d*5.5f,0,d*8,p);c.drawLine(d*5.5f,-2.5f,d*8,0,p);c.drawLine(d*5.5f,2.5f,d*8,0,p);}}
+        else if(kind.equals("scrollpad")){c.drawLine(-8,0,8,0,p);c.drawLine(0,-8,0,8,p);for(int sgn=-1;sgn<=1;sgn+=2){c.drawLine(-2.5f,sgn*5.5f,0,sgn*8,p);c.drawLine(2.5f,sgn*5.5f,0,sgn*8,p);c.drawLine(sgn*5.5f,-2.5f,sgn*8,0,p);c.drawLine(sgn*5.5f,2.5f,sgn*8,0,p);}}
         else if(kind.equals("close")){c.drawLine(-6,-6,6,6,p);c.drawLine(-6,6,6,-6,p);}
         else if(kind.equals("settings")){c.drawCircle(0,0,6,p);c.drawCircle(0,0,2,p);for(int i=0;i<8;i++){double a=i*Math.PI/4;c.drawLine((float)Math.cos(a)*6,(float)Math.sin(a)*6,(float)Math.cos(a)*9,(float)Math.sin(a)*9,p);}}
         else {c.drawRoundRect(-10,-7,10,7,2,2,p);p.setStrokeWidth(1.2f);for(int y=-3;y<=1;y+=4)for(int x=-6;x<=6;x+=4)c.drawPoint(x,y,p);c.drawLine(-5,4,5,4,p);}
