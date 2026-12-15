@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 371
+# Nightsky Streaming Build 373
 
-Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky371`, version code 1711. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky373`, version code 1714. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,12 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 373
+
+- The two-way scroll pad is its own panel beside the trackpad instead of lying over it, 5% narrower than first planned.
+- The scroll strip ticks as you scroll, like the pad. "Scroll vibration" in Settings > Trackpad > Scrolling turns the ticks off for both.
+- "Backspace beside the arrow keys" in Settings > Keyboard > Key positions puts Backspace in the top row after the arrows and the right Shift where Backspace was. It applies while the hotkeys are hidden.
 
 ## Changes in Build 371
 

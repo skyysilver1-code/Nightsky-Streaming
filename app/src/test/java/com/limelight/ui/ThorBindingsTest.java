@@ -40,6 +40,12 @@ public class ThorBindingsTest {
         assertTrue(loaded.topHidden(ThorBindings.TOP_FN));assertTrue(loaded.topHidden(ThorBindings.TOP_FULLSCREEN));
         assertFalse(loaded.topHidden(ThorBindings.TOP_HOTKEYS));assertEquals("unknown bits are dropped",ThorBindings.TOP_FN|ThorBindings.TOP_FULLSCREEN,loaded.topHidden);
     }
+    @Test public void scrollVibrationIsOnAndBackspaceStaysInPlaceUntilChosen(){
+        Application c=RuntimeEnvironment.getApplication();ThorBindings b=ThorBindings.load(c);
+        assertTrue(b.scrollHaptics);assertFalse(b.backspaceTop);
+        b.scrollHaptics=false;b.backspaceTop=true;b.save(c);
+        ThorBindings loaded=ThorBindings.load(c);assertFalse(loaded.scrollHaptics);assertTrue(loaded.backspaceTop);
+    }
     @Test public void namesAreUniqueBoundedAndLastProfileCannotBeDeleted(){
         ThorBindings b=new ThorBindings();assertFalse(b.delete());assertFalse(b.create("  ",false));assertFalse(b.create("default",false));
         assertTrue(b.create(" Aion 2 ",true));assertEquals("Aion 2",b.profile);assertFalse(b.rename("DEFAULT"));assertTrue(b.rename("Games"));

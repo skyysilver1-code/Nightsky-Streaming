@@ -163,6 +163,23 @@ public class ThorControlsPanelTest {
         view.layout(0, 0, 640, 480);
     }
 
+    @Test public void backspaceCanRideTheTopRowWithTheRightShiftInItsPlace() {
+        try (ActivityController<UiNavigationTest.Screen> c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()) {
+            Context themed=new ContextThemeWrapper(c.get(),R.style.Theme_Nightjar_ThorControls);
+            ThorBindings bindings=ThorBindings.load(themed);bindings.backspaceTop=true;bindings.save(themed);
+            DesktopControlsPanel panel=new DesktopControlsPanel(themed,new Sink(),()->{},()->{},true);
+            c.get().setContentView(panel);
+            View right=labeled(panel,"→"),backspace=labeled(panel,"⌫"),m=labeled(panel,"m");
+            assertNotNull(backspace);
+            assertSame(right.getParent(),backspace.getParent());
+            ViewGroup top=(ViewGroup)right.getParent();
+            assertEquals(top.indexOfChild(right)+1,top.indexOfChild(backspace));
+            ViewGroup letters=(ViewGroup)m.getParent();
+            assertNotSame(top,letters);
+            assertEquals((Object)Integer.valueOf(KeyEvent.KEYCODE_SHIFT_LEFT),letters.getChildAt(letters.getChildCount()-1).getTag());
+        }
+    }
+
     @Test public void dockCopiesThorPadArrangementAndKeepsPreferencesSeparate() {
         try (ActivityController<UiNavigationTest.Screen> c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()) {
             Context themed=new ContextThemeWrapper(c.get(),R.style.Theme_Nightjar_ThorControls);

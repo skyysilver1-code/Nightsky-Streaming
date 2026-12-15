@@ -61,8 +61,8 @@ final class ThorControlsLayout extends LinearLayout {
     private DesktopControlsConfig config;
     private DesktopTrackpad pad;
     private ScrollStrip scrollStrip;
-    private static final int SCROLL_PAD_DP = 160;
-    private static final float SCROLL_PAD_MAX_SHARE = 0.45f;
+    /** Nightsky: the scroll pad takes this share of the trackpad row next to the trackpad, which takes 1. */
+    private static final float SCROLL_PAD_WEIGHT = 0.475f;
     private AxisScrollPad scrollPadView;
     private final boolean[] buttonHeld = new boolean[6], padHeld = new boolean[6];
     private final List<Button> mouseButtons = new ArrayList<>(), modifierButtons = new ArrayList<>(), characterButtons = new ArrayList<>();
@@ -205,7 +205,12 @@ final class ThorControlsLayout extends LinearLayout {
         strip.setMargins(bindings.scrollLeft?0:dp(6),0,bindings.scrollLeft?dp(6):0,0);
         if (fullscreen) strip.width = dp(34);
         if(bindings.scrollLeft)padRow.addView(scrollStrip,strip);
-        LayoutParams padSize=new LayoutParams(0,-1,1);if(hotkeysShown())padSize.setMargins(dp(6),0,0,0);
+        if(!fullscreen&&!keyboardOnly&&bindings.padScroll){
+            LayoutParams side=new LayoutParams(0,-1,SCROLL_PAD_WEIGHT);
+            side.setMargins(hotkeysShown()&&!bindings.scrollLeft?dp(6):0,0,dp(6),0);
+            padRow.addView(axisScrollPad(),side);
+        }
+        LayoutParams padSize=new LayoutParams(0,-1,1);if(hotkeysShown()&&scrollPadView==null)padSize.setMargins(dp(6),0,0,0);
         View padHolder = fullscreen ? fullscreenPad() : padWithStats();
         padRow.addView(padHolder, padSize);
         if(!bindings.scrollLeft)padRow.addView(scrollStrip,strip);
@@ -245,7 +250,7 @@ final class ThorControlsLayout extends LinearLayout {
         } else if (fullscreen) {
             addView(keyboard, new LayoutParams(-1, 0, 3));
             addView(padRow, new LayoutParams(-1, 0, 2));
-        } else if(keyboardVisible){padHolder.setVisibility(GONE);scrollStrip.setVisibility(GONE);padRow.addView(keyboard,new LayoutParams(0,-1,1));}
+        } else if(keyboardVisible){padHolder.setVisibility(GONE);scrollStrip.setVisibility(GONE);if(scrollPadView!=null)scrollPadView.setVisibility(GONE);padRow.addView(keyboard,new LayoutParams(0,-1,1));}
         else addView(keyboard,new LayoutParams(-1,0));
 
         if (!fullscreen && !keyboardOnly) addNormalBottomControls();
@@ -351,36 +356,17 @@ final class ThorControlsLayout extends LinearLayout {
 
     /** Nightsky: the trackpad, with the stream stats over its top left corner when they are turned on. */
     private View padWithStats() {
-        boolean scrollPadOn = bindings.padScroll && !keyboardOnly;
-        if (padStats == null && !scrollPadOn) return pad;
-        final AxisScrollPad axisPad = scrollPadOn ? axisScrollPad() : null;
-        FrameLayout surface = new FrameLayout(getContext()) {
-            @Override protected void onMeasure(int widthSpec, int heightSpec) {
-                if (axisPad != null) {
-                    int total = MeasureSpec.getSize(widthSpec);
-                    int width = Math.min(dp(SCROLL_PAD_DP), Math.round(total * SCROLL_PAD_MAX_SHARE));
-                    android.view.ViewGroup.LayoutParams params = axisPad.getLayoutParams();
-                    if (total > 0 && params.width != width) params.width = width;
-                }
-                super.onMeasure(widthSpec, heightSpec);
-            }
-        };
+        if (padStats == null) return pad;
+        FrameLayout surface = new FrameLayout(getContext());
         surface.setMotionEventSplittingEnabled(true);
         surface.addView(pad, new FrameLayout.LayoutParams(-1, -1));
-        if (axisPad != null) {
-            FrameLayout.LayoutParams padSize = new FrameLayout.LayoutParams(dp(SCROLL_PAD_DP), -1, Gravity.START);
-            padSize.setMargins(dp(4), dp(4), dp(4), dp(4));
-            surface.addView(axisPad, padSize);
-        }
-        if (padStats != null) {
-            FrameLayout.LayoutParams size = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-            size.setMargins(dp(10), dp(8), dp(10), dp(8));
-            surface.addView(padStats, size);
-        }
+        FrameLayout.LayoutParams size = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+        size.setMargins(dp(10), dp(8), dp(10), dp(8));
+        surface.addView(padStats, size);
         return surface;
     }
 
-    /** Nightsky: the two-way scroll pad; it shares the scroll strip's speed, direction and momentum. */
+    /** Nightsky: the two-way scroll pad, its own panel beside the trackpad; it shares the scroll strip's speed, direction and momentum. */
     private AxisScrollPad axisScrollPad() {
         AxisScrollPad axisPad = new AxisScrollPad(getContext(), (v, h) -> sink.scroll(v, h), scrollSpeed,
                 config.naturalScroll, bindings.scrollMomentum, this::scrollTick);
@@ -393,6 +379,7 @@ final class ThorControlsLayout extends LinearLayout {
 
     /** A scroll tick felt on the panel, without the click sound a press makes. */
     private void scrollTick() {
+        if (!bindings.scrollHaptics) return;
         if (sink.phoneHaptics()) {
             if (bindings.haptics || !bindings.hapticsChosen) { Haptics.perform(this, Haptics.Kind.STEP); haptics.pulse(true, bindings.hapticIntensity); }
         } else haptics.pulse(bindings.haptics, bindings.hapticIntensity);
@@ -876,9 +863,10 @@ final class ThorControlsLayout extends LinearLayout {
 
     private void addKeyboardTopRow(LinearLayout keys) {
         LinearLayout r = keyRow(keys);
-        key(r,"Esc",KeyEvent.KEYCODE_ESCAPE,.9f);mod(r,"Win",KeyEvent.KEYCODE_META_LEFT,.9f);mod(r,"⇧",KeyEvent.KEYCODE_SHIFT_LEFT,1,true);
+        key(r,"Esc",KeyEvent.KEYCODE_ESCAPE,.9f);mod(r,"Win",KeyEvent.KEYCODE_META_LEFT,.9f);if(!backspaceTop())mod(r,"⇧",KeyEvent.KEYCODE_SHIFT_LEFT,1,true);
         mod(r,"Ctrl",KeyEvent.KEYCODE_CTRL_LEFT,1);mod(r,"Alt",KeyEvent.KEYCODE_ALT_LEFT,.9f);key(r,"Tab",KeyEvent.KEYCODE_TAB);
         key(r,"←",KeyEvent.KEYCODE_DPAD_LEFT,.75f);key(r,"↑",KeyEvent.KEYCODE_DPAD_UP,.75f);key(r,"↓",KeyEvent.KEYCODE_DPAD_DOWN,.75f);key(r,"→",KeyEvent.KEYCODE_DPAD_RIGHT,.75f);
+        if(backspaceTop())key(r,"⌫",KeyEvent.KEYCODE_DEL,1);
         if (fullscreen) {
             r.addView(button(new ThorGlyphButton.FullscreenKey(getContext()), "", "Exit fullscreen",
                     this::toggleFullscreen), weighted(.78f, -1));
@@ -902,6 +890,8 @@ final class ThorControlsLayout extends LinearLayout {
         key(navigation, "PrtSc", KeyEvent.KEYCODE_SYSRQ);
     }
 
+    /** Nightsky: Backspace rides the top row and the right Shift the letter row; only where the top row shows. */
+    private boolean backspaceTop(){return bindings.backspaceTop&&!hotkeysShown();}
     private void addLetterRows(LinearLayout keys, boolean showSymbols) {
         LinearLayout r;
         r=keyRow(keys);for(char c:"1234567890".toCharArray()){
@@ -912,9 +902,9 @@ final class ThorControlsLayout extends LinearLayout {
         if(showSymbols){for(char c:"~`_+=[]{}|".toCharArray())symbol(r,c);}
         else for(char c:"qwertyuiop".toCharArray())key(r,String.valueOf(c),KeyEvent.KEYCODE_A+c-'a');
         r=keyRow(keys);
-        if(showSymbols){for(char c:";:'\"\\<>?/€".toCharArray())symbol(r,c);key(r,"⌫",KeyEvent.KEYCODE_DEL,1.5f);}
+        if(showSymbols){for(char c:";:'\"\\<>?/€".toCharArray())symbol(r,c);if(!backspaceTop())key(r,"⌫",KeyEvent.KEYCODE_DEL,1.5f);}
         else for(char c:"asdfghjkl".toCharArray())key(r,String.valueOf(c),KeyEvent.KEYCODE_A+c-'a');
-        if(!showSymbols){r=keyRow(keys);mod(r,"⇧",KeyEvent.KEYCODE_SHIFT_LEFT,1.5f);for(char c:"zxcvbnm".toCharArray())key(r,String.valueOf(c),KeyEvent.KEYCODE_A+c-'a');key(r,"⌫",KeyEvent.KEYCODE_DEL,1.5f);}
+        if(!showSymbols){r=keyRow(keys);mod(r,"⇧",KeyEvent.KEYCODE_SHIFT_LEFT,1.5f);for(char c:"zxcvbnm".toCharArray())key(r,String.valueOf(c),KeyEvent.KEYCODE_A+c-'a');if(backspaceTop())mod(r,"⇧",KeyEvent.KEYCODE_SHIFT_LEFT,1.5f,true);else key(r,"⌫",KeyEvent.KEYCODE_DEL,1.5f);}
     }
     private long lastClipboardTap=-1;
     private void copyOnPc(){lastClipboardTap=-1;sink.sendKeys(new int[]{KeyEvent.KEYCODE_CTRL_LEFT,KeyEvent.KEYCODE_C});}
@@ -1056,7 +1046,7 @@ final class ThorControlsLayout extends LinearLayout {
 
     void showSettings(){
         if(settingsVisible)return;
-        showSettings(config.copy(),new int[]{scrollSpeed,bindings.hapticIntensity,bindings.soundVolume,bindings.twoFingerSpeed,ThorTheme.mode(getContext()),ThorTexturedSurface.style(getContext()),prefs().contains(ThorTexturedSurface.PREF)?1:0,bindings.padMode},new boolean[]{bindings.scrollLeft,bindings.clock24,bindings.haptics,bindings.sounds,bindings.scrollMomentum,bindings.performance,ThorTheme.dark(getContext()),bindings.batteryNumber,bindings.holdModifiers,bindings.hotkeyLabels,bindings.extraAtTop,bindings.holdHideToQuit,bindings.batteryColors,bindings.padStats,bindings.remoteKeyboardTop,!bindings.padHideFrameTime,bindings.screenPad,!bindings.topHidden(ThorBindings.TOP_HOTKEYS),!bindings.topHidden(ThorBindings.TOP_FN),!bindings.topHidden(ThorBindings.TOP_NUMPAD),!bindings.topHidden(ThorBindings.TOP_ROWS),!bindings.topHidden(ThorBindings.TOP_SCROLL),!bindings.topHidden(ThorBindings.TOP_FULLSCREEN)},new SharpeningDraft());
+        showSettings(config.copy(),new int[]{scrollSpeed,bindings.hapticIntensity,bindings.soundVolume,bindings.twoFingerSpeed,ThorTheme.mode(getContext()),ThorTexturedSurface.style(getContext()),prefs().contains(ThorTexturedSurface.PREF)?1:0,bindings.padMode},new boolean[]{bindings.scrollLeft,bindings.clock24,bindings.haptics,bindings.sounds,bindings.scrollMomentum,bindings.performance,ThorTheme.dark(getContext()),bindings.batteryNumber,bindings.holdModifiers,bindings.hotkeyLabels,bindings.extraAtTop,bindings.holdHideToQuit,bindings.batteryColors,bindings.padStats,bindings.remoteKeyboardTop,!bindings.padHideFrameTime,bindings.screenPad,!bindings.topHidden(ThorBindings.TOP_HOTKEYS),!bindings.topHidden(ThorBindings.TOP_FN),!bindings.topHidden(ThorBindings.TOP_NUMPAD),!bindings.topHidden(ThorBindings.TOP_ROWS),!bindings.topHidden(ThorBindings.TOP_SCROLL),!bindings.topHidden(ThorBindings.TOP_FULLSCREEN),bindings.backspaceTop,bindings.scrollHaptics},new SharpeningDraft());
     }
     private void showSettings(DesktopControlsConfig draft,int[] speed,boolean[] options,SharpeningDraft sharpening){
         sink.pictureComparison(false);
@@ -1116,6 +1106,9 @@ final class ThorControlsLayout extends LinearLayout {
         settingsHelp(keyboardSettings, "Hold the key while you press another. Turn off to tap it first instead.");
         checkLabel(keyboardSettings, "Keep modifiers on for several keys", draft.lockModifiers, v -> draft.lockModifiers = v);
         settingsHelp(keyboardSettings, "Double-tap Shift to turn Caps Lock on. Tap Shift once to turn it off.");
+        LinearLayout keyPlaces = settingsCard(settingsSections.get("Keyboard"), "Key positions");
+        checkLabel(keyPlaces, "Backspace beside the arrow keys", options[23], v -> options[23] = v);
+        settingsHelp(keyPlaces, "Backspace moves to the top row after the arrows, and the right Shift takes its old place. It applies while the hotkeys are hidden.");
 
         LinearLayout trackpadSettings = settingsSections.get("Trackpad");
         LinearLayout pointer = settingsCard(trackpadSettings, "Pointer and touch");
@@ -1134,6 +1127,8 @@ final class ThorControlsLayout extends LinearLayout {
         check(scrolling, R.string.desktop_controls_natural_scroll, draft.naturalScroll, v -> draft.naturalScroll = v);
         checkLabel(scrolling, "Scroll momentum", options[4], v -> options[4] = v);
         checkLabel(scrolling, "Scroll strip on the left", options[0], v -> options[0] = v);
+        checkLabel(scrolling, "Scroll vibration", options[24], v -> options[24] = v);
+        settingsHelp(scrolling, "A tick as you scroll with the scroll strip or the scroll pad. Turn off to scroll silently.");
         if (sink.phoneHaptics()) {
             LinearLayout screenPadCard = settingsCard(trackpadSettings, "Trackpad over the screen");
             checkLabel(screenPadCard, "Invisible trackpad and scroll pads", options[16], v -> options[16] = v);
@@ -1197,7 +1192,7 @@ final class ThorControlsLayout extends LinearLayout {
         Button apply=button(getContext().getString(R.string.desktop_controls_apply),"Apply",()->{
             sink.pictureComparison(false);
             sharpening.save();
-            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticsChosen=true;bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.padStats=options[13];bindings.remoteKeyboardTop=options[14];bindings.padMode=speed[7];bindings.padHideFrameTime=!options[15];bindings.screenPad=options[16];bindings.topHidden=(options[17]?0:ThorBindings.TOP_HOTKEYS)|(options[18]?0:ThorBindings.TOP_FN)|(options[19]?0:ThorBindings.TOP_NUMPAD)|(options[20]?0:ThorBindings.TOP_ROWS)|(options[21]?0:ThorBindings.TOP_SCROLL)|(options[22]?0:ThorBindings.TOP_FULLSCREEN);ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
+            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticsChosen=true;bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.padStats=options[13];bindings.remoteKeyboardTop=options[14];bindings.padMode=speed[7];bindings.padHideFrameTime=!options[15];bindings.screenPad=options[16];bindings.backspaceTop=options[23];bindings.scrollHaptics=options[24];bindings.topHidden=(options[17]?0:ThorBindings.TOP_HOTKEYS)|(options[18]?0:ThorBindings.TOP_FN)|(options[19]?0:ThorBindings.TOP_NUMPAD)|(options[20]?0:ThorBindings.TOP_ROWS)|(options[21]?0:ThorBindings.TOP_SCROLL)|(options[22]?0:ThorBindings.TOP_FULLSCREEN);ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
         });
         ThorStyle.primaryAction(apply);
         actions.addView(apply,weighted(1,-1));
@@ -1746,7 +1741,7 @@ final class ThorControlsLayout extends LinearLayout {
     /** Separate 44dp scroll lane, like ThorPad's right-hand vertical strip. */
     private final class ScrollStrip extends View {
         private final ThorScrollMomentum inertia=new ThorScrollMomentum(sink::scroll);
-        private float lastY;private int pointer=-1;private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float lastY,travelled;private int pointer=-1;private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
         ScrollStrip(Context context) {
             super(context);
             if (ThorTheme.flatGlass(context)) setBackground(ThorButtonShape.glassScrollPad(context));
@@ -1762,9 +1757,9 @@ final class ThorControlsLayout extends LinearLayout {
         @SuppressLint("ClickableViewAccessibility") @Override public boolean onTouchEvent(MotionEvent e){
             if(!isEnabled())return false;
             switch(e.getActionMasked()){
-                case MotionEvent.ACTION_DOWN:inertia.begin(e.getEventTime());pointer=e.getPointerId(0);lastY=e.getY();getParent().requestDisallowInterceptTouchEvent(true);return true;
+                case MotionEvent.ACTION_DOWN:inertia.begin(e.getEventTime());pointer=e.getPointerId(0);lastY=e.getY();travelled=0;getParent().requestDisallowInterceptTouchEvent(true);return true;
                 case MotionEvent.ACTION_MOVE:int index=e.findPointerIndex(pointer);if(index<0){cancel();return true;}float y=e.getY(index),delta=y-lastY;lastY=y;
-                    if(delta!=0){float amount=delta/getResources().getDisplayMetrics().density*3f*scrollSpeed/100f*(config.naturalScroll?1:-1);sink.scroll(amount,0);inertia.record(amount,0,e.getEventTime());}return true;
+                    if(delta!=0){float amount=delta/getResources().getDisplayMetrics().density*3f*scrollSpeed/100f*(config.naturalScroll?1:-1);sink.scroll(amount,0);inertia.record(amount,0,e.getEventTime());travelled+=Math.abs(delta);float tickPx=dp(18);if(travelled>=tickPx){travelled%=tickPx;scrollTick();}}return true;
                 case MotionEvent.ACTION_POINTER_UP:if(e.getPointerId(e.getActionIndex())==pointer)cancel();return true;
                 case MotionEvent.ACTION_UP:if(bindings.scrollMomentum)inertia.fling(e.getEventTime());else inertia.stop();pointer=-1;getParent().requestDisallowInterceptTouchEvent(false);return true;
                 case MotionEvent.ACTION_CANCEL:cancel();return true;
