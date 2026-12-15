@@ -10,6 +10,7 @@
     <string name="thor_extended_keys">Show or hide function and navigation keys</string>
     <string name="thor_toggle_keyboard">Show or hide keyboard</string>
     <string name="thor_scroll_strip">Vertical scroll strip</string>
+    <string name="thor_scroll_pad">Scroll pad, up and down or left and right</string>
     <string name="thor_selected_theme">Selected theme: %1$s</string>
     <string name="thor_double_tap_right_click">Double-tap to right-click</string>
     <string name="thor_double_tap_right_click_summary">Tap twice in the same spot with one finger. When enabled, single-tap clicks wait briefly for a second tap.</string>

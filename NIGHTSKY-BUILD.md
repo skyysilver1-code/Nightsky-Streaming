@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 370
+# Nightsky Streaming Build 371
 
-Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky370`, version code 1710. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky371`, version code 1711. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,11 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 371
+
+- A new toolbar button shows a scroll pad over the left of the trackpad. It scrolls up and down or left and right, and a drag stays on the axis it started along, so the two never fight (`AxisScrollPad`). Its speed, direction and momentum are the scroll strip's.
+- Settings > Buttons > Toolbar buttons chooses which top buttons show (Hotkeys, Fn keys, Number pad, Extra bottom buttons, Scroll pad, Fullscreen). Settings and X always stay.
 
 ## Changes in Build 370
 

@@ -32,6 +32,14 @@ public class ThorBindingsTest {
         Application c=RuntimeEnvironment.getApplication();assertFalse(ScreenPad.enabled(c));
         ThorBindings b=ThorBindings.load(c);b.screenPad=true;b.save(c);assertTrue(ScreenPad.enabled(c));
     }
+    @Test public void scrollPadAndHiddenToolbarButtonsAreOffUntilChosenAndPersist(){
+        Application c=RuntimeEnvironment.getApplication();ThorBindings b=ThorBindings.load(c);
+        assertFalse(b.padScroll);assertEquals(0,b.topHidden);
+        b.padScroll=true;b.topHidden=ThorBindings.TOP_FN|ThorBindings.TOP_FULLSCREEN|512;b.save(c);
+        ThorBindings loaded=ThorBindings.load(c);assertTrue(loaded.padScroll);
+        assertTrue(loaded.topHidden(ThorBindings.TOP_FN));assertTrue(loaded.topHidden(ThorBindings.TOP_FULLSCREEN));
+        assertFalse(loaded.topHidden(ThorBindings.TOP_HOTKEYS));assertEquals("unknown bits are dropped",ThorBindings.TOP_FN|ThorBindings.TOP_FULLSCREEN,loaded.topHidden);
+    }
     @Test public void namesAreUniqueBoundedAndLastProfileCannotBeDeleted(){
         ThorBindings b=new ThorBindings();assertFalse(b.delete());assertFalse(b.create("  ",false));assertFalse(b.create("default",false));
         assertTrue(b.create(" Aion 2 ",true));assertEquals("Aion 2",b.profile);assertFalse(b.rename("DEFAULT"));assertTrue(b.rename("Games"));

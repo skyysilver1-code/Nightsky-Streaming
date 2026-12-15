@@ -61,6 +61,9 @@ final class ThorControlsLayout extends LinearLayout {
     private DesktopControlsConfig config;
     private DesktopTrackpad pad;
     private ScrollStrip scrollStrip;
+    private static final int SCROLL_PAD_DP = 160;
+    private static final float SCROLL_PAD_MAX_SHARE = 0.45f;
+    private AxisScrollPad scrollPadView;
     private final boolean[] buttonHeld = new boolean[6], padHeld = new boolean[6];
     private final List<Button> mouseButtons = new ArrayList<>(), modifierButtons = new ArrayList<>(), characterButtons = new ArrayList<>();
     private final Set<Integer> modifiers = new LinkedHashSet<>();
@@ -181,7 +184,7 @@ final class ThorControlsLayout extends LinearLayout {
         palette();
         setBackground(ThorTheme.backdrop(getContext()));
         liveIcons.clear();
-        releaseInputs(); removeAllViews(); keyboardToggle = null; mouseButtons.clear(); modifierButtons.clear(); characterButtons.clear(); keyboardRows.clear();
+        releaseInputs(); scrollPadView = null; removeAllViews(); keyboardToggle = null; mouseButtons.clear(); modifierButtons.clear(); characterButtons.clear(); keyboardRows.clear();
         settingsVisible = false; settingsReturn=null; settingsExit=this::buildControls; keyboard = null;
         fullscreenShortcuts = null;
         performance = new ThorPerformanceView(getContext(), sink::streamStats);
@@ -284,27 +287,30 @@ final class ThorControlsLayout extends LinearLayout {
         header.setBackground(ThorTheme.header(getContext(), ThorTheme.dark(getContext()) ? Color.BLACK : ThorTheme.surface(getContext())));
         header.addView(statusRow(), new LayoutParams(0, -1, 1));
         LinearLayout top = row();
-        Button hotkeys = button(new ThorGlyphButton(getContext(),"grid"),"","Show or hide hotkeys",this::toggleHotkeys);hotkeys.setTextSize(20);hotkeys.setTextColor(TEXT);top.addView(hotkeys,topButtonSize(top));
+        Button hotkeys = button(new ThorGlyphButton(getContext(),"grid"),"","Show or hide hotkeys",this::toggleHotkeys);hotkeys.setTextSize(20);hotkeys.setTextColor(TEXT);if(!bindings.topHidden(ThorBindings.TOP_HOTKEYS))top.addView(hotkeys,topButtonSize(top));
         Button fn = button("Fn",getContext().getString(R.string.thor_extended_keys),()->{
             feedback();
             extended = !extended; prefs().edit().putBoolean("thor_controls_extended_keys",extended).apply();
             // Nightsky: with Remote Input's keyboard on the top screen, Fn changes that keyboard instead.
             if (sink.keyboardOnOtherScreen()) { sink.otherScreenKeyboardChanged(); return; }
             keyboardVisible = true; persist(); buildControls();
-        }); fn.setTextColor(TEXT); fn.setTextSize(12); top.addView(fn,topButtonSize(top));
+        }); fn.setTextColor(TEXT); fn.setTextSize(12); if(!bindings.topHidden(ThorBindings.TOP_FN))top.addView(fn,topButtonSize(top));
         // Nightsky: swaps the letter keys for a number pad (real numpad keys, Num Lock included).
         Button num = button("123", "Number pad", () -> {
             feedback();
             numpad = !numpad; prefs().edit().putBoolean("thor_controls_numpad", numpad).apply();
             if (sink.keyboardOnOtherScreen()) { sink.otherScreenKeyboardChanged(); return; }
             keyboardVisible = true; persist(); buildControls();
-        }); num.setTextColor(TEXT); num.setTextSize(12); ThorStyle.button(num, numpad); num.setSelected(numpad); top.addView(num, topButtonSize(top));
-        Button bottom=button(new ThorGlyphButton(getContext(),"rows"),"","Show or hide extra bottom buttons",()->{bindings.bottomVisible=!bindings.bottomVisible;bindings.save(getContext());buildControls();});bottom.setTextSize(18);bottom.setTextColor(TEXT);top.addView(bottom,topButtonSize(top));
+        }); num.setTextColor(TEXT); num.setTextSize(12); ThorStyle.button(num, numpad); num.setSelected(numpad); if(!bindings.topHidden(ThorBindings.TOP_NUMPAD))top.addView(num, topButtonSize(top));
+        Button bottom=button(new ThorGlyphButton(getContext(),"rows"),"","Show or hide extra bottom buttons",()->{bindings.bottomVisible=!bindings.bottomVisible;bindings.save(getContext());buildControls();});bottom.setTextSize(18);bottom.setTextColor(TEXT);if(!bindings.topHidden(ThorBindings.TOP_ROWS))top.addView(bottom,topButtonSize(top));
+        // Nightsky: shows the two-way scroll pad over the left of the trackpad.
+        Button scrollPadToggle=button(new ThorGlyphButton(getContext(),"scrollpad"),"","Show or hide the scroll pad",()->{feedback();bindings.padScroll=!bindings.padScroll;bindings.save(getContext());buildControls();});
+        scrollPadToggle.setTextColor(TEXT);ThorStyle.button(scrollPadToggle,bindings.padScroll);scrollPadToggle.setSelected(bindings.padScroll);if(!bindings.topHidden(ThorBindings.TOP_SCROLL))top.addView(scrollPadToggle,topButtonSize(top));
         Button gear=button(new ThorGlyphButton(getContext(),"settings"),"",getContext().getString(R.string.desktop_controls_customize),this::showSettings);gear.setTextSize(17);
         top.addView(gear,topButtonSize(top));
         Button expand = button(new ThorGlyphButton(getContext(), "fullscreen"), "",
                 "Enter fullscreen", this::toggleFullscreen);
-        top.addView(expand, topButtonSize(top));
+        if(!bindings.topHidden(ThorBindings.TOP_FULLSCREEN))top.addView(expand, topButtonSize(top));
         Button x = button(new ThorGlyphButton(getContext(),"close"),"",getContext().getString(R.string.desktop_controls_hide),()->{releaseInputs();close.run();}); x.setTextColor(TEXT);x.setTextSize(18);
         if (bindings.holdHideToQuit || sink.phoneHaptics()) {
             x.setOnLongClickListener(view -> {
@@ -345,14 +351,51 @@ final class ThorControlsLayout extends LinearLayout {
 
     /** Nightsky: the trackpad, with the stream stats over its top left corner when they are turned on. */
     private View padWithStats() {
-        if (padStats == null) return pad;
-        FrameLayout surface = new FrameLayout(getContext());
+        boolean scrollPadOn = bindings.padScroll && !keyboardOnly;
+        if (padStats == null && !scrollPadOn) return pad;
+        final AxisScrollPad axisPad = scrollPadOn ? axisScrollPad() : null;
+        FrameLayout surface = new FrameLayout(getContext()) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                if (axisPad != null) {
+                    int total = MeasureSpec.getSize(widthSpec);
+                    int width = Math.min(dp(SCROLL_PAD_DP), Math.round(total * SCROLL_PAD_MAX_SHARE));
+                    android.view.ViewGroup.LayoutParams params = axisPad.getLayoutParams();
+                    if (total > 0 && params.width != width) params.width = width;
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
         surface.setMotionEventSplittingEnabled(true);
         surface.addView(pad, new FrameLayout.LayoutParams(-1, -1));
-        FrameLayout.LayoutParams size = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-        size.setMargins(dp(10), dp(8), dp(10), dp(8));
-        surface.addView(padStats, size);
+        if (axisPad != null) {
+            FrameLayout.LayoutParams padSize = new FrameLayout.LayoutParams(dp(SCROLL_PAD_DP), -1, Gravity.START);
+            padSize.setMargins(dp(4), dp(4), dp(4), dp(4));
+            surface.addView(axisPad, padSize);
+        }
+        if (padStats != null) {
+            FrameLayout.LayoutParams size = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+            size.setMargins(dp(10), dp(8), dp(10), dp(8));
+            surface.addView(padStats, size);
+        }
         return surface;
+    }
+
+    /** Nightsky: the two-way scroll pad; it shares the scroll strip's speed, direction and momentum. */
+    private AxisScrollPad axisScrollPad() {
+        AxisScrollPad axisPad = new AxisScrollPad(getContext(), (v, h) -> sink.scroll(v, h), scrollSpeed,
+                config.naturalScroll, bindings.scrollMomentum, this::scrollTick);
+        if (ThorTheme.flatGlass(getContext())) axisPad.setBackground(ThorButtonShape.glassScrollPad(getContext()));
+        else if (ThorTexturedSurface.enabled(getContext())) axisPad.setBackground(new ThorTexturedSurface(getContext()));
+        else axisPad.setBackground(shape(Color.BLACK));
+        this.scrollPadView = axisPad;
+        return axisPad;
+    }
+
+    /** A scroll tick felt on the panel, without the click sound a press makes. */
+    private void scrollTick() {
+        if (sink.phoneHaptics()) {
+            if (bindings.haptics || !bindings.hapticsChosen) { Haptics.perform(this, Haptics.Kind.STEP); haptics.pulse(true, bindings.hapticIntensity); }
+        } else haptics.pulse(bindings.haptics, bindings.hapticIntensity);
     }
 
     private View fullscreenPad() {
@@ -966,7 +1009,7 @@ final class ThorControlsLayout extends LinearLayout {
         for(Object owner:new ArrayList<>(heldChords.keySet()))releaseOwner(owner);
         for(Object owner:new ArrayList<>(actionMouse.keySet()))releaseOwner(owner);
         for(Object owner:new ArrayList<>(actionGamepad.keySet()))releaseOwner(owner);
-        if(pad!=null)pad.releaseInputs(); if(scrollStrip!=null)scrollStrip.cancel();
+        if(pad!=null)pad.releaseInputs(); if(scrollStrip!=null)scrollStrip.cancel();if(scrollPadView!=null)scrollPadView.cancel();
         for(int b=1;b<6;b++){boolean held=buttonHeld[b]||padHeld[b];buttonHeld[b]=padHeld[b]=false;if(held)sink.mouseButton(b,false);}
         for(Button v:mouseButtons)v.setPressed(false);modifiers.clear();lockedModifiers.clear();lastModifierTap.clear();refreshModifiers();
     }
@@ -1013,7 +1056,7 @@ final class ThorControlsLayout extends LinearLayout {
 
     void showSettings(){
         if(settingsVisible)return;
-        showSettings(config.copy(),new int[]{scrollSpeed,bindings.hapticIntensity,bindings.soundVolume,bindings.twoFingerSpeed,ThorTheme.mode(getContext()),ThorTexturedSurface.style(getContext()),prefs().contains(ThorTexturedSurface.PREF)?1:0,bindings.padMode},new boolean[]{bindings.scrollLeft,bindings.clock24,bindings.haptics,bindings.sounds,bindings.scrollMomentum,bindings.performance,ThorTheme.dark(getContext()),bindings.batteryNumber,bindings.holdModifiers,bindings.hotkeyLabels,bindings.extraAtTop,bindings.holdHideToQuit,bindings.batteryColors,bindings.padStats,bindings.remoteKeyboardTop,!bindings.padHideFrameTime,bindings.screenPad},new SharpeningDraft());
+        showSettings(config.copy(),new int[]{scrollSpeed,bindings.hapticIntensity,bindings.soundVolume,bindings.twoFingerSpeed,ThorTheme.mode(getContext()),ThorTexturedSurface.style(getContext()),prefs().contains(ThorTexturedSurface.PREF)?1:0,bindings.padMode},new boolean[]{bindings.scrollLeft,bindings.clock24,bindings.haptics,bindings.sounds,bindings.scrollMomentum,bindings.performance,ThorTheme.dark(getContext()),bindings.batteryNumber,bindings.holdModifiers,bindings.hotkeyLabels,bindings.extraAtTop,bindings.holdHideToQuit,bindings.batteryColors,bindings.padStats,bindings.remoteKeyboardTop,!bindings.padHideFrameTime,bindings.screenPad,!bindings.topHidden(ThorBindings.TOP_HOTKEYS),!bindings.topHidden(ThorBindings.TOP_FN),!bindings.topHidden(ThorBindings.TOP_NUMPAD),!bindings.topHidden(ThorBindings.TOP_ROWS),!bindings.topHidden(ThorBindings.TOP_SCROLL),!bindings.topHidden(ThorBindings.TOP_FULLSCREEN)},new SharpeningDraft());
     }
     private void showSettings(DesktopControlsConfig draft,int[] speed,boolean[] options,SharpeningDraft sharpening){
         sink.pictureComparison(false);
@@ -1117,6 +1160,14 @@ final class ThorControlsLayout extends LinearLayout {
         settingsHelp(layout, "Use the toolbar button to show or hide them.");
         check(layout, R.string.desktop_controls_mouse_buttons, draft.mouseButtons, v -> draft.mouseButtons = v);
         check(layout, R.string.desktop_controls_middle_visible, draft.middleButton, v -> draft.middleButton = v);
+        LinearLayout toolbarButtons = settingsCard(buttons, "Toolbar buttons");
+        checkLabel(toolbarButtons, "Hotkeys", options[17], v -> options[17] = v);
+        checkLabel(toolbarButtons, "Fn keys", options[18], v -> options[18] = v);
+        checkLabel(toolbarButtons, "Number pad", options[19], v -> options[19] = v);
+        checkLabel(toolbarButtons, "Extra bottom buttons", options[20], v -> options[20] = v);
+        checkLabel(toolbarButtons, "Scroll pad", options[21], v -> options[21] = v);
+        checkLabel(toolbarButtons, "Fullscreen", options[22], v -> options[22] = v);
+        settingsHelp(toolbarButtons, "Choose which buttons show at the top. Settings and X always stay.");
         LinearLayout behavior = settingsCard(buttons, "While streaming");
         checkLabel(behavior, "Hide controls when the stream menu opens", draft.hideForStreamMenu, v -> draft.hideForStreamMenu = v);
         check(behavior, R.string.thor_hold_hide_to_quit, options[11], v -> options[11] = v);
@@ -1146,7 +1197,7 @@ final class ThorControlsLayout extends LinearLayout {
         Button apply=button(getContext().getString(R.string.desktop_controls_apply),"Apply",()->{
             sink.pictureComparison(false);
             sharpening.save();
-            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticsChosen=true;bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.padStats=options[13];bindings.remoteKeyboardTop=options[14];bindings.padMode=speed[7];bindings.padHideFrameTime=!options[15];bindings.screenPad=options[16];ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
+            config=draft;scrollSpeed=speed[0];bindings.scrollLeft=options[0];bindings.clock24=options[1];bindings.batteryNumber=options[7];bindings.batteryColors=options[12];bindings.holdModifiers=options[8];bindings.hotkeyLabels=options[9];bindings.extraAtTop=options[10];bindings.holdHideToQuit=options[11];bindings.haptics=options[2];bindings.hapticsChosen=true;bindings.hapticIntensity=speed[1];bindings.sounds=options[3];bindings.soundVolume=speed[2];bindings.twoFingerSpeed=speed[3];bindings.scrollMomentum=options[4];bindings.performance=options[5];bindings.padStats=options[13];bindings.remoteKeyboardTop=options[14];bindings.padMode=speed[7];bindings.padHideFrameTime=!options[15];bindings.screenPad=options[16];bindings.topHidden=(options[17]?0:ThorBindings.TOP_HOTKEYS)|(options[18]?0:ThorBindings.TOP_FN)|(options[19]?0:ThorBindings.TOP_NUMPAD)|(options[20]?0:ThorBindings.TOP_ROWS)|(options[21]?0:ThorBindings.TOP_SCROLL)|(options[22]?0:ThorBindings.TOP_FULLSCREEN);ThorTheme.saveMode(getContext(),speed[4]);if(speed[6]!=0)ThorTexturedSurface.save(getContext(),speed[5]);bindings.save(getContext());prefs().edit().putInt("thor_controls_scroll_speed",scrollSpeed).apply();persist();buildControls();
         });
         ThorStyle.primaryAction(apply);
         actions.addView(apply,weighted(1,-1));
