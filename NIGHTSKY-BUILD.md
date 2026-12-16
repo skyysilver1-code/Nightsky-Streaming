@@ -28,6 +28,7 @@ Always, before a new Nightjar release becomes the base: (1) audit the upstream d
 
 ## Changes in Build 390
 
+- The desktop no longer shakes when the portrait split screen starts. The stream's starting size was worked out with the old 6 dp gap above the panel, so it was resized a moment later once the panel was up. Both now use the same gap.
 - No gap is left between the desktop video and the split-screen keyboard's top border: the panel reaches up to the picture's bottom edge, however the video was fitted.
 
 ## Changes in Build 379

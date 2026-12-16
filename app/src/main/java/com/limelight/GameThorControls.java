@@ -119,7 +119,7 @@ final class GameThorControls {
     // Nightsky: on a phone held upright the same panel sits under the video, in the stream's own window, instead of
     // on a second display. The stream's area shrinks by the panel's height (AdaptiveLayout.setExtraBottom).
     // No space between the video and the panel's top line.
-    private static final int SPLIT_GAP_DP = 0;
+    static final int SPLIT_GAP_DP = 0;
     private View inlineHolder;
     private DesktopControlsPanel inlinePanel;
     private View.OnLayoutChangeListener inlineLayout;

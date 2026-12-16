@@ -475,7 +475,7 @@ final class GameVideoOutput {
                 Math.max(insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom,
                         insets.getInsets(android.view.WindowInsets.Type.mandatorySystemGestures()).bottom),
                 game.getResources().getDisplayMetrics().density);
-        int gap = Math.round(6 * game.getResources().getDisplayMetrics().density);
+        int gap = Math.round(GameThorControls.SPLIT_GAP_DP * game.getResources().getDisplayMetrics().density);
         int cutout = game.prefConfig.phoneSplitClearCutout ?
                 insets.getInsets(android.view.WindowInsets.Type.displayCutout()).top : 0;
         return SplitScreenShape.videoArea(bounds.width(), bounds.height(), 0, cutout, 0, 0,
