@@ -16,6 +16,7 @@ public class GlesHandoffStatsTest {
         assertEquals(17,pts);assertEquals(0,stats.summarize()[2][0],0);
         assertEquals(-1, stats.averageMs(FrameLatencyStats.CLIENT_STAGE), 0);
         stats.onPresenterHandedOff(pts,9_000_000,0);
+        assertEquals("the capture clock hears of a sharpened frame too",9_000_000,stats.lastCaptureSubmitNs);
         assertEquals(stats.summarize()[FrameLatencyStats.CLIENT_STAGE][1],
                 stats.averageMs(FrameLatencyStats.CLIENT_STAGE), 0.0001);
         assertArrayEquals(new double[]{1,4,4,4},stats.summarize()[2],0);

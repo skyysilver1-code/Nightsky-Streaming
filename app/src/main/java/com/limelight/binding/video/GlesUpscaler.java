@@ -253,6 +253,11 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         return frames.release(System.nanoTime(), targetNs, ptsUs);
     }
 
+    /** Whether this only draws the 3D LUT at the stream's own size, upscaling nothing. */
+    boolean drawsColorLutOnly() {
+        return colorLutOnly;
+    }
+
     /** Nightsky: CAS and Luma hand each frame over through this presenter and count its handoff. */
     boolean tracksSharpeningHandoff() {
         return mode != null && mode.isSharpening();

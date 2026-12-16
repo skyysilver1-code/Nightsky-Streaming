@@ -257,9 +257,9 @@ final class MediaCodecReconfigure {
             restart = true;
         }
         if (r.upscaler != null && (resize.width != r.initialWidth || resize.height != r.initialHeight)) {
-            if (r.prefs.upscalingMode.isSharpening() && r.packing == null &&
+            if ((r.prefs.upscalingMode.isSharpening() || r.upscaler.drawsColorLutOnly()) && r.packing == null &&
                     r.upscalingPolicy.getReason() == UpscalingPolicy.Reason.NONE) {
-                // Nightsky: CAS and Luma are set up again for the new size when the decoder restarts, so the portrait
+                // Nightsky: CAS, Luma and a 3D LUT on its own are set up again for the new size when the decoder restarts, so the portrait
                 // split screen's stream resize does not switch them off.
                 r.upscalerNeedsRebuild = true;
             } else {

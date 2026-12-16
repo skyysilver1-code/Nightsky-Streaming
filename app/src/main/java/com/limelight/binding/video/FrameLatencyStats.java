@@ -502,9 +502,17 @@ class FrameLatencyStats {
         return frame.ptsUs;
     }
 
-    synchronized void onPresenterHandedOff(long ptsUs, long queuedNs, long displayAtNs) {
+    void onPresenterHandedOff(long ptsUs, long queuedNs, long displayAtNs) {
+        // As for frames without a presenter: the capture clock is told outside the monitor.
+        int number = presenterHandedOff(ptsUs, queuedNs, displayAtNs);
+        if (number >= 0) recordCaptureSubmit(number, handoffNs(queuedNs, displayAtNs));
+    }
+
+    /** The frame's number once it is counted as queued for display, or -1 for one that is not waiting for that. */
+    private synchronized int presenterHandedOff(long ptsUs, long queuedNs, long displayAtNs) {
         Frame frame = pending.get(ptsUs);
-        if (frame == null || !frame.awaitingPresenter) return;
+        if (frame == null || !frame.awaitingPresenter) return -1;
+        int number = frame.number;
         frame.awaitingPresenter = false;
         frame.handoffNs = handoffNs(queuedNs, displayAtNs);
         if (frame.inputNs > 0 && frame.outputNs >= frame.inputNs && queuedNs >= frame.outputNs) {
@@ -520,6 +528,7 @@ class FrameLatencyStats {
         }
         // No physical scanout timestamp: do not populate the on-screen stage or confirmed FPS.
         finish(frame, "present_queued");
+        return number;
     }
 
     /**

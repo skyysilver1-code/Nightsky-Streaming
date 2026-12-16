@@ -302,17 +302,8 @@ final class MediaCodecVsyncPacer {
         // hostPhaseLock is read once at the stream start: with the host not taking reports, the
         // rest, and the bridge's locks, would only run to be turned down
         if (r.stopping || !r.outputVsyncAvailable || !r.hostPhaseLock) return;
-        GlesUpscaler upscaler = r.upscaler;
-        if (upscaler != null) {
-            // Nightsky: CAS and Luma sharpen at the picture's size and keep the host's phase lock; their frame is ready
-            // when the presenter's draw is, not when the decoder returns it. Upscalers still turn it off.
-            if (!upscaler.tracksSharpeningHandoff()) {
-                r.telemetry.phaseLockOff = "upscaling";
-                return;
-            }
-            UpscalingPolicy policy = r.upscalingPolicy;
-            if (policy != null && policy.getReason() == UpscalingPolicy.Reason.NONE) readyNs += upscaler.phaseLeadNs();
-        }
+        readyNs = displayReadyNs(readyNs);
+        if (readyNs < 0) return;
         // The scheduler gives each frame the first vsync its plan allows. With the cluster right at
         // the latch, ordinary jitter flips frames between two refreshes, so the host keeps it a
         // little earlier there.
@@ -347,6 +338,23 @@ final class MediaCodecVsyncPacer {
     }
 
     /**
+     * When a frame the decoder returned at readyNs can go to the screen, or -1 with phase lock off for it. Nightsky: CAS
+     * and Luma sharpen at the picture's size and keep the host's phase lock; their frame is ready when the presenter's
+     * draw is, not when the decoder returns it. Upscalers still turn it off.
+     */
+    private long displayReadyNs(long readyNs) {
+        GlesUpscaler upscaler = r.upscaler;
+        if (upscaler == null) return readyNs;
+        if (!upscaler.tracksSharpeningHandoff()) {
+            r.telemetry.phaseLockOff = "upscaling";
+            return -1;
+        }
+        UpscalingPolicy policy = r.upscalingPolicy;
+        return policy != null && policy.getReason() == UpscalingPolicy.Reason.NONE ?
+                readyNs + upscaler.phaseLeadNs() : readyNs;
+    }
+
+    /**
      * Phase lock for Balanced on-vsync pacing: reports when each rendered frame's decoded output
      * became ready against the {@code refreshes * vsyncIntervalNs} Choreographer wakeup grid so
      * host capture stays ahead of the polling tick instead of drifting across the refresh cliff.
@@ -355,10 +363,8 @@ final class MediaCodecVsyncPacer {
         if (readyNs <= 0 || callbackFrameTimeNs <= 0 || r.stopping || !r.outputVsyncAvailable || !r.hostPhaseLock) {
             return;
         }
-        if (r.upscaler != null) {
-            r.telemetry.phaseLockOff = "upscaling";
-            return;
-        }
+        readyNs = displayReadyNs(readyNs);
+        if (readyNs < 0) return;
         int refreshes = heldRefreshes(true);
         if (refreshes <= 1) {
             return;
@@ -1063,13 +1069,12 @@ final class MediaCodecVsyncPacer {
             if (r.upscaler == null) {
                 r.frameLatencyStats.onScheduledHandedOff(r.heldIndex, planned ? dueNs : 0, holdNs, late, inFlightCount,
                         nowNs, releaseNs, r.framePresenter.reportsRenderTimes());
+                r.framePresenter.releaseOutputFrame(r.heldIndex, releaseNs);
             } else {
                 r.frameLatencyStats.onScheduled(r.heldIndex, planned ? dueNs : 0, holdNs, late, inFlightCount);
                 // Nightsky: CAS and Luma count the frame where their presenter shows it.
                 r.framePresenter.presentOutputFrame(r.heldIndex, nowNs, releaseNs, releaseNs);
-                return;
             }
-            r.framePresenter.releaseOutputFrame(r.heldIndex, releaseNs);
             // Sample the final output after any scheduler replacement and before codec handoff.
             // Never report 60 Hz phase slack when the stream runs above the reported display rate.
             if (!streamExceedsDisplayRefresh()) reportPhaseSlack(nowNs);

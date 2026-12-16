@@ -506,6 +506,60 @@ public class MediaCodecPhaseReportTest {
     }
 
     @Test public void aScheduledFrameReportsThePhaseOfItsReadyTimeNotOfItsDueTime() throws Exception {
+        scheduledFrameReportsItsReadyPhase(false);
+    }
+
+    // Nightsky: a frame CAS sharpens goes to its presenter instead, and still reports.
+    @Test public void aScheduledFrameStillReportsItsPhaseWithCas() throws Exception {
+        scheduledFrameReportsItsReadyPhase(true);
+    }
+
+    /** A CAS presenter that takes frames and needs leadNs to draw them. */
+    private static void sharpen(MediaCodecDecoderRenderer renderer, long leadNs) throws Exception {
+        GlesUpscaler cas = unconstructed(GlesUpscaler.class);
+        ReflectionHelpers.setField(cas, "mode", UpscalingPolicy.Mode.SHARPEN);
+        ReflectionHelpers.setField(cas, "phaseLeadNs", leadNs);
+        ReflectionHelpers.setField(cas, "frames", new UpscalingFrameQueue());
+        UpscalingPolicy policy = unconstructed(UpscalingPolicy.class);
+        ReflectionHelpers.setField(policy, "reason", UpscalingPolicy.Reason.NONE);
+        ReflectionHelpers.setField(renderer, "upscalingPolicy", policy);
+        ReflectionHelpers.setField(renderer, "upscaler", cas);
+    }
+
+    @Test public void balancedReportsTheHeldGridWithCasLessItsLead() throws Exception {
+        long iv120 = 8_333_333L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            PreferenceConfiguration prefs = ReflectionHelpers.getField(renderer, "prefs");
+            prefs.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+            renderer.setStreamFrameRateMilliHz(60_000);
+            ReflectionHelpers.setField(renderer, "outputVsyncAvailable", true);
+            ReflectionHelpers.setField(renderer, "outputHasArrSupport", false);
+            ReflectionHelpers.setField(renderer, "vsyncIntervalNs", iv120);
+            ReflectionHelpers.setField(renderer, "appVsyncOffsetNs", 1_000_000L);
+            MediaCodec codec = MediaCodec.createDecoderByType("video/avc");
+            try {
+                ReflectionHelpers.setField(renderer, "videoDecoder", codec);
+                sharpen(renderer, 1_500_000L);
+                IntRing queue = ReflectionHelpers.getField(renderer, "outputBufferQueue");
+                long cbNs = 1_000_000_000L;
+                long readyNs = cbNs - 5_000_000L;
+                renderer.frameLatencyStats.onDecoderInput(10, 10L, readyNs - 1_000_000L,
+                        readyNs - 1_000_000L, readyNs - 1_000_000L, (char) 0);
+                renderer.frameLatencyStats.onDecoderOutput(10, 10L, readyNs);
+                queue.add(10);
+                renderer.onFrameTimeline(cbNs, cbNs + 11_333_333L, cbNs + 1_000_000L);
+                assertEquals(Collections.singletonList(
+                        5_000_000L - 1_500_000L - MediaCodecDecoderRenderer.SCHEDULED_LATCH_ROOM_NS), SlackBridge.slacks);
+            } finally {
+                ReflectionHelpers.setField(renderer, "upscaler", null);
+                ReflectionHelpers.setField(renderer, "stopping", true);
+                codec.release();
+            }
+        }
+    }
+
+    private void scheduledFrameReportsItsReadyPhase(boolean cas) throws Exception {
         try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
             ShadowSystemClock.advanceBy(Duration.ofSeconds(2));
             MediaCodecDecoderRenderer renderer = renderer(controller.get(), true);
@@ -517,6 +571,7 @@ public class MediaCodecPhaseReportTest {
             MediaCodec codec = MediaCodec.createDecoderByType("video/avc");
             try {
                 ReflectionHelpers.setField(renderer, "videoDecoder", codec);
+                if (cas) sharpen(renderer, 1_500_000L);
                 // Refreshes long enough that the test's own delays stay inside one, and schedule
                 // on the grid so dueNs carries the scheduled presentation lead (deadlineNs).
                 long vsyncNs = System.nanoTime();
@@ -543,8 +598,9 @@ public class MediaCodecPhaseReportTest {
                 assertTrue("slack " + slackNs, slackNs <= MediaCodecDecoderRenderer.latchSlackNs(
                         vsyncNs, vsyncNs, intervalNs, latchNs));
                 assertTrue("slack " + slackNs, slackNs >= MediaCodecDecoderRenderer.latchSlackNs(
-                        OneFrameCodec.releasedAtNs, vsyncNs, intervalNs, latchNs));
+                        OneFrameCodec.releasedAtNs + (cas ? 1_500_000L : 0), vsyncNs, intervalNs, latchNs));
             } finally {
+                ReflectionHelpers.setField(renderer, "upscaler", null);
                 renderer.stop();
                 codec.release();
             }
