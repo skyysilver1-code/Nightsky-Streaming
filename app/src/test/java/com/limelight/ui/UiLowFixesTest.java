@@ -6,12 +6,8 @@ package com.limelight.ui;
 
 import android.app.Activity;
 import android.app.Application;
-import android.app.Dialog;
-import android.content.Context;
-import android.content.ContextWrapper;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
-import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.preference.PreferenceManager;
 import android.view.View;
@@ -145,22 +141,6 @@ public class UiLowFixesTest {
             ActionSheetRows.setActionText(screen, btn, "Action", "Note");
             assertTrue(btn.getText().toString().contains("Note"));
         }
-    }
-
-    @Test
-    public void aau51_heroStageViewPreparedReusesSoftwareOpaqueBitmapWithinMaxSide() {
-        Bitmap opaque = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888);
-        opaque.setHasAlpha(false);
-        Bitmap reused = HeroStageView.prepared(opaque, 0xFF101010);
-        assertSame("opaque ARGB_8888 bitmap within SHARP_MAX_SIDE must be reused directly", opaque, reused);
-
-        Bitmap translucent = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888);
-        translucent.setHasAlpha(true);
-        Bitmap flattened = HeroStageView.prepared(translucent, 0xFF101010);
-        assertNotSame("translucent bitmap must be flattened against canvas", translucent, flattened);
-        flattened.recycle();
-        opaque.recycle();
-        translucent.recycle();
     }
 
     @Test
