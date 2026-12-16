@@ -20,6 +20,44 @@ import org.json.JSONObject;
         shadows = com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
         instrumentedPackages = "com.limelight.nvstream.jni")
 public class CustomStreamPresetsTest {
+    @Test public void presetsKeepShortcutsHotkeysAndOverlayCustomisation() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
+        settings.edit().putString("finger_shortcuts", "{\"a\":1}").putString("keyboard_shortcuts", "{\"data\":[1]}")
+                .putString("stream_hotkey_quit", "CTRL+Q").putInt("performance_overlay_metrics_mask", 5)
+                .putBoolean("performance_overlay_custom_pos_enabled", true).apply();
+        CustomStreamPresets.save(context, "Shortcuts");
+        assertFalse(CustomStreamPresets.selection(context) != null && CustomStreamPresets.selection(context).modified());
+        settings.edit().putString("finger_shortcuts", "{\"a\":2}").remove("keyboard_shortcuts")
+                .putString("stream_hotkey_quit", "ALT+Q").putString("stream_hotkey_extra", "F9")
+                .putInt("performance_overlay_metrics_mask", 9).remove("performance_overlay_custom_pos_enabled").apply();
+        CustomStreamPresets.load(context, "Shortcuts");
+        assertEquals("{\"a\":1}", settings.getString("finger_shortcuts", ""));
+        assertEquals("{\"data\":[1]}", settings.getString("keyboard_shortcuts", ""));
+        assertEquals("CTRL+Q", settings.getString("stream_hotkey_quit", ""));
+        assertFalse("a hotkey the preset lacks is removed", settings.contains("stream_hotkey_extra"));
+        assertEquals(5, settings.getInt("performance_overlay_metrics_mask", 0));
+        assertTrue(settings.getBoolean("performance_overlay_custom_pos_enabled", false));
+        assertFalse(CustomStreamPresets.selection(context).modified());
+        settings.edit().putString("stream_hotkey_extra", "F9").apply();
+        assertTrue("changing a hotkey marks the preset as customised", CustomStreamPresets.selection(context).modified());
+    }
+
+    @Test public void aPresetWithoutTheShortcutSectionLeavesShortcutsAndHotkeysAlone() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
+        SharedPreferences presets = context.getSharedPreferences("NightskyCustomPresets", Context.MODE_PRIVATE);
+        CustomStreamPresets.save(context, "Older");
+        JSONObject old = new JSONObject(presets.getString("preset.Older", ""));
+        old.remove("inputExtras");
+        presets.edit().putString("preset.Older", old.toString()).apply();
+        settings.edit().putString("finger_shortcuts", "{\"keep\":1}").putString("stream_hotkey_quit", "CTRL+Q").apply();
+        CustomStreamPresets.load(context, "Older");
+        assertEquals("{\"keep\":1}", settings.getString("finger_shortcuts", ""));
+        assertEquals("CTRL+Q", settings.getString("stream_hotkey_quit", ""));
+        assertFalse(CustomStreamPresets.selection(context).modified());
+    }
+
     @Test public void presetRestoresFramePacingAndVrr() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);

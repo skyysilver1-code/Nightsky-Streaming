@@ -23,7 +23,7 @@ public final class KeyboardShortcuts {
     public static final int MAX_SHORTCUTS = 32;
     public static final int MAX_KEYS = 8;
     public static final int MAX_BYTES = 64 * 1024;
-    private static final String PREF = "keyboard_shortcuts";
+    public static final String PREF = "keyboard_shortcuts";
 
     private KeyboardShortcuts() { }
 

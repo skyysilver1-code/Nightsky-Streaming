@@ -34,6 +34,17 @@ public final class CustomStreamPresets {
     private static final String DEFAULTS = "settings";
     private static final String SETTINGS_KEYS = "settingsKeys";
     private static final String GPU_DRIVERS = "gpu-drivers";
+    /** Input and overlay choices the editors keep in the settings file without a row that has a default. */
+    private static final String INPUT_EXTRAS = "inputExtras";
+    private static final Set<String> INPUT_EXTRA_KEYS = Set.of(
+            com.limelight.binding.input.touch.FingerShortcuts.PREF, com.limelight.binding.input.KeyboardShortcuts.PREF,
+            com.limelight.binding.video.PerformanceHudConfig.PREF_STYLE,
+            com.limelight.binding.video.PerformanceHudConfig.PREF_STYLE_CUSTOMIZED,
+            com.limelight.binding.video.PerformanceHudConfig.PREF_METRICS_MASK,
+            com.limelight.binding.video.PerformanceHudConfig.PREF_HDR_CONTRAST,
+            com.limelight.binding.video.PerformanceHudConfig.PREF_CUSTOM_POS_ENABLED,
+            com.limelight.binding.video.PerformanceHudConfig.PREF_CUSTOM_POS_X,
+            com.limelight.binding.video.PerformanceHudConfig.PREF_CUSTOM_POS_Y);
     private static final Set<String> USB_SETTINGS = Set.of(UsbForwarding.AUTO_KEY);
     private static final String ANDROID = "http://schemas.android.com/apk/res/android";
     /**
@@ -71,6 +82,7 @@ public final class CustomStreamPresets {
         SharedPreferences globals = PreferenceManager.getDefaultSharedPreferences(context);
         PreferenceConfiguration.migrateRemovedStreamModes(globals);
         preset.put(DEFAULTS, snapshot(globals, keys));
+        preset.put(INPUT_EXTRAS, snapshot(globals, extraKeys(globals, null)));
         preset.put(UsbForwarding.AUTO_PREFS, snapshot(prefs(context, UsbForwarding.AUTO_PREFS), USB_SETTINGS));
         preset.put(HOST, snapshot(prefs(context, HOST), null));
         preset.put(GAME, snapshot(prefs(context, GAME), null));
@@ -92,6 +104,9 @@ public final class CustomStreamPresets {
         JSONObject values = restoredSettings(preset);
         Set<String> availableKeys = capturedSettingKeys(presetSettingKeys(context, xmlDefaults(context).keySet()), preset);
         SharedPreferences.Editor global = restore(globals, availableKeys, values);
+        // Presets saved before these were kept have no such section and leave them as they are.
+        SharedPreferences.Editor extras = preset.has(INPUT_EXTRAS) ? restore(globals,
+                extraKeys(globals, preset.getJSONObject(INPUT_EXTRAS)), preset.getJSONObject(INPUT_EXTRAS)) : null;
         SharedPreferences.Editor usb = preset.has(UsbForwarding.AUTO_PREFS)
                 ? restore(prefs(context, UsbForwarding.AUTO_PREFS), USB_SETTINGS, preset.getJSONObject(UsbForwarding.AUTO_PREFS))
                 : null;
@@ -109,6 +124,7 @@ public final class CustomStreamPresets {
         if (profile != null) profile.apply();
         if (driver != null) driver.apply();
         global.apply();
+        if (extras != null) extras.apply();
         if (usb != null) usb.apply();
         prefs(context, STORAGE).edit().putString(SELECTED, name).apply();
     }
@@ -133,6 +149,8 @@ public final class CustomStreamPresets {
             JSONObject values = restoredSettings(saved);
             Set<String> captured = capturedSettingKeys(presetSettingKeys(context, defaults.keySet()), saved);
             boolean modified = differs(globals, captured, values, defaults)
+                    || (saved.has(INPUT_EXTRAS) && differs(globals, extraKeys(globals, saved.getJSONObject(INPUT_EXTRAS)),
+                            saved.getJSONObject(INPUT_EXTRAS), Map.of()))
                     || (saved.has(UsbForwarding.AUTO_PREFS) && differs(prefs(context, UsbForwarding.AUTO_PREFS),
                             USB_SETTINGS, saved.getJSONObject(UsbForwarding.AUTO_PREFS), Map.of()))
                     || (saved.has(HOST) && differs(prefs(context, HOST), null, saved.getJSONObject(HOST), Map.of()))
@@ -145,6 +163,24 @@ public final class CustomStreamPresets {
         } catch (IOException | JSONException e) {
             return null;
         }
+    }
+
+    /**
+     * The finger and keyboard shortcuts, the overlay's customised metrics and every stream hotkey. Hotkeys are one
+     * key each, so the keys held now and the keys the preset holds are both listed: loading removes a hotkey the
+     * preset does not have.
+     */
+    private static Set<String> extraKeys(SharedPreferences globals, JSONObject saved) {
+        Set<String> keys = new HashSet<>(INPUT_EXTRA_KEYS);
+        String prefix = com.limelight.binding.input.StreamHotkeys.PREFIX;
+        for (String key : globals.getAll().keySet()) if (key.startsWith(prefix)) keys.add(key);
+        if (saved != null) {
+            for (Iterator<String> it = saved.keys(); it.hasNext();) {
+                String key = it.next();
+                if (key.startsWith(prefix)) keys.add(key);
+            }
+        }
+        return keys;
     }
 
     private static JSONObject restoredSettings(JSONObject preset) throws JSONException {
