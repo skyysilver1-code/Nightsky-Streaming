@@ -123,6 +123,33 @@ final class GameThorControls {
     private View inlineHolder;
     private DesktopControlsPanel inlinePanel;
     private View.OnLayoutChangeListener inlineLayout;
+    // Nightsky: the video is fitted into the room above the panel and can leave a few black pixels under it; the panel
+    // reaches up over them (inlineExtend pixels) so its top line meets the picture.
+    private int inlineExtend, inlineBaseHeight, inlineLineHeight;
+    private android.view.ViewTreeObserver.OnGlobalLayoutListener gapListener;
+
+    private void closeVideoGap() {
+        View holder = inlineHolder;
+        DesktopControlsPanel panel = inlinePanel;
+        com.limelight.ui.StreamView video = game.renderView != null ? game.renderView : game.streamView;
+        if (holder == null || panel == null || video == null || inlineBaseHeight <= 0 || holder.getHeight() <= 0) return;
+        android.graphics.RectF bounds = video.videoBoundsOnScreen();
+        if (bounds == null || bounds.height() <= 0) return;
+        int[] at = new int[2];
+        holder.getLocationOnScreen(at);
+        int baseTop = at[1] + inlineExtend;
+        float limit = 24 * game.getResources().getDisplayMetrics().density;
+        float gap = baseTop - bounds.bottom;
+        int extend = gap > 0 && gap <= limit ? Math.round(gap) : 0;
+        if (extend == inlineExtend) return;
+        inlineExtend = extend;
+        android.widget.FrameLayout.LayoutParams params = (android.widget.FrameLayout.LayoutParams) holder.getLayoutParams();
+        params.height = inlineBaseHeight + extend;
+        holder.setLayoutParams(params);
+        android.widget.FrameLayout.LayoutParams panelParams = (android.widget.FrameLayout.LayoutParams) panel.getLayoutParams();
+        panelParams.topMargin = inlineLineHeight + extend;
+        panel.setLayoutParams(panelParams);
+    }
     private boolean inlineClosed;
     private boolean inlineWasActive = true;
 
@@ -173,6 +200,8 @@ final class GameThorControls {
         int lineHeight = Math.max(1, Math.round(game.getResources().getDisplayMetrics().density));
         android.widget.FrameLayout.LayoutParams panelParams = new android.widget.FrameLayout.LayoutParams(-1, -1);
         panelParams.topMargin = lineHeight;
+        inlineLineHeight = lineHeight;
+        inlineExtend = 0;
         holder.addView(panel, panelParams);
         View topLine = new View(themed);
         topLine.setBackgroundColor(ThorControlsPresentation.line(themed));
@@ -181,6 +210,8 @@ final class GameThorControls {
         content.addView(holder, new android.widget.FrameLayout.LayoutParams(-1, 1, android.view.Gravity.BOTTOM));
         inlineHolder = holder;
         inlinePanel = panel;
+        gapListener = this::closeVideoGap;
+        holder.getViewTreeObserver().addOnGlobalLayoutListener(gapListener);
         inlineWasActive = true;
         inlineLayout = (v, l, t, r, b, ol, ot, or, ob) -> {
             if (b - t != ob - ot) applyInlineSize();
@@ -201,8 +232,9 @@ final class GameThorControls {
             int gap = Math.round(SPLIT_GAP_DP * game.getResources().getDisplayMetrics().density);
             android.widget.FrameLayout.LayoutParams params = (android.widget.FrameLayout.LayoutParams) holder.getLayoutParams();
             // The panel sits in the room AdaptiveLayout keeps under the video, below the root's padding.
-            if (params.height != height || params.bottomMargin != -(height + gap)) {
-                params.height = height;
+            inlineBaseHeight = height;
+            if (params.height != height + inlineExtend || params.bottomMargin != -(height + gap)) {
+                params.height = height + inlineExtend;
                 params.bottomMargin = -(height + gap);
                 holder.setLayoutParams(params);
             }
@@ -312,6 +344,11 @@ final class GameThorControls {
             holder.getViewTreeObserver().removeOnGlobalLayoutListener(curveListener);
         }
         curveListener = null;
+        if (holder != null && gapListener != null && holder.getViewTreeObserver().isAlive()) {
+            holder.getViewTreeObserver().removeOnGlobalLayoutListener(gapListener);
+        }
+        gapListener = null;
+        inlineExtend = 0;
         ViewGroup content = game.findViewById(android.R.id.content);
         if (content != null && inlineLayout != null) content.removeOnLayoutChangeListener(inlineLayout);
         inlineLayout = null;
