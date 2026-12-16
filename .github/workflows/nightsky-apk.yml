@@ -187,6 +187,8 @@ jobs:
 
       - name: Android unit tests (part ${{ matrix.shard }} of 3)
         env:
+          # Google's copy of Maven Central (Nightjar's own switch): Central limits GitHub's shared addresses (HTTP 429).
+          NIGHTJAR_CENTRAL_MIRROR: '1'
           FILTER: ${{ inputs.test_filter }}
         run: |
           args=()

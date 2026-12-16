@@ -59,6 +59,8 @@ public class HostUpdateCheckerTest {
 
     @Before
     public void setUp() {
+        // Nightsky builds have no in-app updater, and the PC's update check goes with it.
+        org.junit.Assume.assumeTrue(com.limelight.BuildConfig.GITHUB_UPDATES);
         fakeNow = new AtomicLong(BASE_TIME_MS);
         HostUpdateChecker.clock = fakeNow::get;
         HostUpdateChecker.inFlight.set(false);

@@ -26,7 +26,7 @@ public class CasEightBitTest {
         @Implementation protected void __constructor__(Context context, Surface output, UpscalingPolicy.Mode mode,
                                                        int width, int height, boolean stretch, int sharpness,
                                                        UpscalingPolicy policy, Packed444 packing, boolean ten,
-                                                       byte[] metadata, boolean frameWarp) {
+                                                       byte[] metadata, boolean frameWarp, boolean colorLutOnly) {
             created++;
             tenBit = ten;
         }

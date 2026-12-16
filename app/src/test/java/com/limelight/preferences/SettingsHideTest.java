@@ -575,7 +575,7 @@ public class SettingsHideTest {
             open(screen, "video");
 
             // Search once to populate all search summaries and clear searchSummariesStale.
-            StreamSettings.SettingsFragment initialSearch = search(screen, "Sharpness");
+            StreamSettings.SettingsFragment initialSearch = search(screen, "Sharpening");
             Preference initialSharpness = result(initialSearch, PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING);
             assertNotNull(initialSharpness);
             assertEquals(1, countOccurrences(String.valueOf(initialSharpness.getSummary()), sharpnessReason));
@@ -588,7 +588,7 @@ public class SettingsHideTest {
             }
 
             // Re-searching hits the early-return in prepareSearchSummaries(): off-screen rows must not repeat reasons.
-            StreamSettings.SettingsFragment searchSharpness = search(screen, "Sharpness");
+            StreamSettings.SettingsFragment searchSharpness = search(screen, "Sharpening");
             Preference cachedSharpness = result(searchSharpness, PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING);
             assertNotNull(cachedSharpness);
             assertEquals(String.valueOf(cachedSharpness.getSummary()),
