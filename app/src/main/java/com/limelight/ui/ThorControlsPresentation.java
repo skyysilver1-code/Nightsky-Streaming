@@ -43,6 +43,9 @@ public final class ThorControlsPresentation extends Presentation {
     /** The panel's background, for the phone's split screen to draw behind the same panel. */
     public static int background(android.content.Context context) { return ThorTheme.background(context); }
 
+    /** The theme's divider colour, for the thin line above the phone's split-screen panel. */
+    public static int line(android.content.Context context) { return ThorTheme.line(context); }
+
     public void setActive(boolean value) {
         active = value;
         if (panel == null) return;

@@ -118,8 +118,8 @@ final class GameThorControls {
 
     // Nightsky: on a phone held upright the same panel sits under the video, in the stream's own window, instead of
     // on a second display. The stream's area shrinks by the panel's height (AdaptiveLayout.setExtraBottom).
-    // A small black space between the video and the panel.
-    private static final int SPLIT_GAP_DP = 6;
+    // A small black space between the video and the panel's top line.
+    private static final int SPLIT_GAP_DP = 1;
     private View inlineHolder;
     private DesktopControlsPanel inlinePanel;
     private View.OnLayoutChangeListener inlineLayout;
@@ -169,7 +169,15 @@ final class GameThorControls {
         // The stream keeps the keyboard focus, so a hardware keyboard still reaches it.
         holder.setFocusable(false);
         holder.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-        holder.addView(panel, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        // A subtle 1 dp line in the theme's divider colour along the panel's top edge, between the video and the keys.
+        int lineHeight = Math.max(1, Math.round(game.getResources().getDisplayMetrics().density));
+        android.widget.FrameLayout.LayoutParams panelParams = new android.widget.FrameLayout.LayoutParams(-1, -1);
+        panelParams.topMargin = lineHeight;
+        holder.addView(panel, panelParams);
+        View topLine = new View(themed);
+        topLine.setBackgroundColor(ThorControlsPresentation.line(themed));
+        topLine.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        holder.addView(topLine, new android.widget.FrameLayout.LayoutParams(-1, lineHeight, android.view.Gravity.TOP));
         content.addView(holder, new android.widget.FrameLayout.LayoutParams(-1, 1, android.view.Gravity.BOTTOM));
         inlineHolder = holder;
         inlinePanel = panel;

@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 375
+# Nightsky Streaming Build 377
 
-Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky375`, version code 1717. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky377`, version code 1719. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,11 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 377
+
+- The phone's split-screen keyboard panel has a subtle 1 dp line along its top edge, in the selected theme's divider colour, between the desktop video and the keyboard.
+- The space above the top toolbar buttons now matches the space below them. The trackpad and keys get the room back.
 
 ## Changes in Build 375
 
