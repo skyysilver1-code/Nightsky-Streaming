@@ -55,6 +55,10 @@ final class GameDetailView {
     private TextView hdr;
     private TextView store;
     private ComputerDetails shownComputer;
+    private ActionSheet profileSheet;
+    private Boolean lastPadActive;
+    private int lastPadVendor;
+    private com.limelight.ui.InputSource lastInputSource;
 
     GameDetailView(GameDetailActivity activity) {
         this.activity = activity;
@@ -251,9 +255,22 @@ final class GameDetailView {
 
     /** Opens the profile chooser; a choice is the active profile, and the values above follow it. */
     private void chooseProfile() {
+        if (profileSheet != null && profileSheet.isShowing()) return;
         ActionSheet picker = StreamProfilePicker.chooser(activity, activity::rerender);
         if (picker != null) {
+            profileSheet = picker;
+            picker.setOnDismissListener(d -> {
+                if (profileSheet == picker) profileSheet = null;
+            });
             picker.show();
+        }
+    }
+
+    /** Dismisses any open action sheet when the owning activity is torn down. */
+    void dismissDialogs() {
+        if (profileSheet != null) {
+            if (profileSheet.isShowing()) profileSheet.dismiss();
+            profileSheet = null;
         }
     }
 

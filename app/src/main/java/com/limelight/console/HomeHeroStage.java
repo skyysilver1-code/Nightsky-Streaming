@@ -74,6 +74,7 @@ final class HomeHeroStage {
         this.hosts = hosts;
         this.covers = covers;
         stage = new HeroStageView(activity);
+        stage.setArtSuppressed(!com.limelight.ui.AppTheme.isHomeArtworkEnabled(activity));
         stage.setCanvasColor(canvas);
         stage.setHeroShare(ViewportScaler.of(activity, false).heroHeight);
         backdrop.addView(stage, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));

@@ -72,6 +72,10 @@ import android.widget.TextView;
 
 import java.util.Locale;
 
+/**
+ * Primary streaming session activity coordinating video surfaces, input routing, overlays,
+ * recovery, and lifecycle helpers.
+ */
 public class Game extends Activity implements SurfaceHolder.Callback, TextureView.SurfaceTextureListener,
         OnGenericMotionListener, OnTouchListener, NvConnectionListener,
         OnSystemUiVisibilityChangeListener, GameGestures, StreamView.InputCallbacks,
@@ -202,8 +206,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
 
     NvConnection conn;
     com.limelight.ui.ConnectingScreen spinner;
-    boolean displayedFailureDialog = false;
-    boolean connecting = false;
+    volatile boolean displayedFailureDialog = false;
+    volatile boolean connecting = false;
     // The second screen's stream has been started beside this one (DualScreen).
     boolean dualScreenStarted;
     // Names this first stream to its second (DualScreen.EXTRA_FIRST_STREAM).
@@ -245,7 +249,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     // Set while this device asks the host to end the session. Hosts drop the stream while
     // handling that request, often without an end message, so any termination is expected.
     volatile boolean hostExitRequested;
-    boolean foreground;
+    volatile boolean foreground;
     int foregroundGeneration;
     boolean restoreInputAfterMenu;
     final WindowFocusActionQueue windowFocusActions = new WindowFocusActionQueue();
@@ -325,7 +329,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     final BroadcastReceiver pipReceiver = streamLoops.pipReceiver();
     InputCaptureProvider inputCaptureProvider;
     int modifierFlags = 0;
-    boolean grabbedInput = true;
+    boolean grabbedInput = false;
     boolean cursorVisible = false;
     StreamView streamView;
     final StreamSafeAreaController safeArea = new StreamSafeAreaController(this);
@@ -796,8 +800,10 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void setHdrMode(boolean enabled, byte[] hdrMetadata) {
         LimeLog.info("Display HDR mode: " + (enabled ? "enabled" : "disabled"));
+        if (decoderRenderer == null) return;
         decoderRenderer.setHdrMode(enabled, hdrMetadata);
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
             if (videoOutput != null) {
                 videoOutput.updateHdrMaxBrightness();
             }
@@ -812,6 +818,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         LinkNoticeStatus status = LinkNoticeStatus.parse(state, ceilingKbps, currentKbps);
         com.limelight.utils.NetworkLog.event("PC link notice: state " + state + ", " + currentKbps + " of " + ceilingKbps + " kbps");
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
             linkNotice = status;
             // A cut before the PC's answer to the bitrate query: that answer may hold it.
             if (status != null) adaptation.pcLowered();
@@ -855,11 +862,43 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         if (shapes != null) shapes.acceptPosition(visible, xNorm, yNorm);
     }
 
+    private final Object cursorStateLock = new Object();
+    private boolean cursorStatePosted;
+    private int pendingCursorFlags, pendingCursorXNorm, pendingCursorYNorm;
+    private int pendingCursorClipLeft, pendingCursorClipTop, pendingCursorClipRight, pendingCursorClipBottom;
+    private final Runnable applyCursorState = () -> {
+        int flags, xNorm, yNorm, clipLeft, clipTop, clipRight, clipBottom;
+        synchronized (cursorStateLock) {
+            cursorStatePosted = false;
+            flags = pendingCursorFlags;
+            xNorm = pendingCursorXNorm;
+            yNorm = pendingCursorYNorm;
+            clipLeft = pendingCursorClipLeft;
+            clipTop = pendingCursorClipTop;
+            clipRight = pendingCursorClipRight;
+            clipBottom = pendingCursorClipBottom;
+        }
+        if (!isFinishing() && !isDestroyed()) {
+            touchInput.onCursorState(flags, xNorm, yNorm, clipLeft, clipTop, clipRight, clipBottom);
+        }
+    };
+
     @Override
     public void cursorState(int flags, int xNorm, int yNorm, int clipLeft, int clipTop, int clipRight, int clipBottom,
                             int seq) {
         if (automaticMouse == null) return;
-        runOnUiThread(() -> touchInput.onCursorState(flags, xNorm, yNorm, clipLeft, clipTop, clipRight, clipBottom));
+        synchronized (cursorStateLock) {
+            pendingCursorFlags = flags;
+            pendingCursorXNorm = xNorm;
+            pendingCursorYNorm = yNorm;
+            pendingCursorClipLeft = clipLeft;
+            pendingCursorClipTop = clipTop;
+            pendingCursorClipRight = clipRight;
+            pendingCursorClipBottom = clipBottom;
+            if (cursorStatePosted) return;
+            cursorStatePosted = true;
+        }
+        runOnUiThread(applyCursorState);
     }
 
     @Override public void controllerAudio(int kind, byte[] payload) { controllerHandler.handleControllerAudio(kind, payload); }

@@ -1,6 +1,5 @@
 package com.limelight.preferences;
 
-import android.app.Activity;
 import android.content.Context;
 import android.preference.Preference;
 import android.util.AttributeSet;
@@ -13,6 +12,10 @@ import com.limelight.R;
 import com.limelight.utils.UiHelper;
 import com.limelight.binding.video.DisplayFrameRatePolicy;
 
+/**
+ * Settings preference row displaying one-tap {@link StreamPreset} chips and a preset chooser
+ * dialog adapted for handheld and TV layouts.
+ */
 public class PresetPreference extends Preference {
     public PresetPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
@@ -56,7 +59,8 @@ public class PresetPreference extends Preference {
     private void confirmPreset(StreamPreset preset) {
         String nativeResolution = PreferenceConfiguration.nativeResolution(getContext());
         if (nativeResolution == null) return;
-        float refresh = DisplayFrameRatePolicy.maxRefreshRate(((Activity) getContext()).getWindowManager().getDefaultDisplay());
+        android.view.Display display = PreferenceConfiguration.activeDisplay(getContext());
+        float refresh = display == null ? 60f : DisplayFrameRatePolicy.maxRefreshRate(display);
         boolean vrrOffered = DisplayFrameRatePolicy.vrrOffered(getContext());
         UiHelper.showDialog(getContext(), new NavigationDialogBuilder(getContext())
                 .setTitle(getContext().getResources().getStringArray(R.array.stream_preset_names)[preset.ordinal()])
@@ -72,7 +76,8 @@ public class PresetPreference extends Preference {
     @Override
     protected void onBindView(View view) {
         super.onBindView(view);
-        float refresh = DisplayFrameRatePolicy.maxRefreshRate(((Activity) getContext()).getWindowManager().getDefaultDisplay());
+        android.view.Display display = PreferenceConfiguration.activeDisplay(getContext());
+        float refresh = display == null ? 60f : DisplayFrameRatePolicy.maxRefreshRate(display);
         String nativeResolution = PreferenceConfiguration.nativeResolution(getContext());
         boolean vrrOffered = DisplayFrameRatePolicy.vrrOffered(getContext());
         StreamPreset[] offered = offeredPresets(vrrOffered);

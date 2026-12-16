@@ -24,7 +24,17 @@ import static com.limelight.preferences.SettingsCatalogGen.*;
  * Reads global and layered (named profile, PC, game) {@link PreferenceConfiguration} snapshots from {@link SharedPreferences}.
  */
 final class PreferenceReader {
+    // Android-only switch (the desktop runs the network test only by hand), so it is not in the
+    // shared settings catalog: the automatic port test after a failure may be turned off.
+    static final String CONNTEST_AUTO_PREF_STRING = "conntest_auto";
+
     private PreferenceReader() {}
+
+    /** Whether the network port test may run by itself after a failure (on unless turned off). */
+    static boolean conntestAuto(Context context) {
+        return PreferenceManager.getDefaultSharedPreferences(context)
+                .getBoolean(CONNTEST_AUTO_PREF_STRING, true);
+    }
 
     static StreamLayers.Input layerInput(Context context, PreferenceConfiguration main, String hostUuid,
                                          String appUuid, int appId) {
@@ -69,6 +79,10 @@ final class PreferenceReader {
             // Nightsky: a layer's strength for the mode it runs, else that mode's own saved strength.
             config.upscalingSharpness = layers.sharpeningStrength(config.upscalingMode,
                     config.defaultSharpness(config.upscalingMode));
+            if (MoonBridge.AUDIO_CONFIGURATION_714_SURROUND.equals(config.audioConfiguration)
+                    && !Surround714.playable(context)) {
+                config.audioConfiguration = MoonBridge.AUDIO_CONFIGURATION_71_SURROUND;
+            }
             config.vrr &= com.limelight.binding.video.DisplayFrameRatePolicy.vrrOffered(context);
             StreamLayers.Source resolution = layers.source(HostStreamProfile.Field.RESOLUTION);
             config.fromPcProfile = resolution == StreamLayers.Source.PC || resolution == StreamLayers.Source.GAME;
@@ -142,10 +156,6 @@ final class PreferenceReader {
         if (!prefs.contains(SMALL_ICONS_PREF_STRING)) {
             missingDefaults = prefs.edit().putBoolean(SMALL_ICONS_PREF_STRING, PreferenceResolution.getDefaultSmallMode(context));
         }
-        if (!prefs.contains(GAMEPAD_MOTION_SENSORS_PREF_STRING) && Build.VERSION.SDK_INT == Build.VERSION_CODES.S) {
-            if (missingDefaults == null) missingDefaults = prefs.edit();
-            missingDefaults.putBoolean(GAMEPAD_MOTION_SENSORS_PREF_STRING, false);
-        }
         if (missingDefaults != null) {
             missingDefaults.apply();
         }
@@ -164,12 +174,14 @@ final class PreferenceReader {
         config.mobileBitrateLimit = PreferenceResolution.mobileBitrateLimit(prefs.getString(MOBILE_BITRATE_PREF_STRING, "0"));
         config.framePacing = PreferenceResolution.getFramePacingValue(context);
         config.analogStickForScrolling = PreferenceResolution.getAnalogStickForScrollingValue(context);
-        config.deadzonePercentage = prefs.getInt(DEADZONE_PREF_STRING, DEFAULT_DEADZONE);
+        config.deadzonePercentage = Math.max(-20, Math.min(20,
+                safeInt(prefs, DEADZONE_PREF_STRING, DEFAULT_DEADZONE)));
         config.stickOuterDeadzonePercentage = Math.max(0, Math.min(MAX_STICK_OUTER_DEADZONE,
                 prefs.getInt(STICK_OUTER_DEADZONE_PREF_STRING, DEFAULT_STICK_OUTER_DEADZONE)));
         config.triggerDeadzonePercentage = Math.max(0, Math.min(MAX_TRIGGER_DEADZONE,
                 prefs.getInt(TRIGGER_DEADZONE_PREF_STRING, DEFAULT_TRIGGER_DEADZONE)));
-        config.oscOpacity = prefs.getInt(OSC_OPACITY_PREF_STRING, DEFAULT_OPACITY);
+        config.oscOpacity = Math.max(0, Math.min(100,
+                safeInt(prefs, OSC_OPACITY_PREF_STRING, DEFAULT_OPACITY)));
         config.language = prefs.getString(LANGUAGE_PREF_STRING, DEFAULT_LANGUAGE);
 
         readStreamAndControlPrefs(context, prefs, config);
@@ -185,8 +197,17 @@ final class PreferenceReader {
         return PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO;
     }
 
+    /** A stored int, or {@code def} when the stored value has another type (a corrupt or migrated pref). */
+    private static int safeInt(SharedPreferences prefs, String key, int def) {
+        try {
+            return prefs.getInt(key, def);
+        } catch (ClassCastException e) {
+            return def;
+        }
+    }
+
     private static void readResolutionAndFps(Context context, SharedPreferences prefs, PreferenceConfiguration config) {
-        String str = prefs.getString(LEGACY_RES_FPS_PREF_STRING, null);
+        String str = PreferenceResolution.safeString(prefs, LEGACY_RES_FPS_PREF_STRING, null);
         if (str != null) {
             if (str.equals("360p30")) { config.width = 640; config.height = 360; config.fps = 30; }
             else if (str.equals("360p60")) { config.width = 640; config.height = 360; config.fps = 60; }
@@ -204,18 +225,40 @@ final class PreferenceReader {
                     .apply();
             return;
         }
-        String resStr = prefs.getString(RESOLUTION_PREF_STRING, DEFAULT_RESOLUTION);
+        String resStr = PreferenceResolution.safeString(prefs, RESOLUTION_PREF_STRING, DEFAULT_RESOLUTION);
+        try {
+            prefs.getString(RESOLUTION_PREF_STRING, DEFAULT_RESOLUTION);
+        } catch (ClassCastException e) {
+            // Stored under the wrong type: put the default back so later reads see a string.
+            prefs.edit().putString(RESOLUTION_PREF_STRING, DEFAULT_RESOLUTION).apply();
+            resStr = DEFAULT_RESOLUTION;
+        }
         if (!resStr.contains("x")) {
             resStr = PreferenceResolution.convertFromLegacyResolutionString(resStr);
             prefs.edit().putString(RESOLUTION_PREF_STRING, resStr).apply();
         }
-        String savedResolution = resStr;
-        resStr = PreferenceResolution.effectiveResolution(prefs, resStr, PreferenceResolution.nativeResolution(context));
-        config.resolutionFollowsScreen = !resStr.equals(savedResolution) ||
-                prefs.getBoolean(RESOLUTION_FOLLOWS_SCREEN_PREF_STRING, false);
+            String savedResolution = resStr;
+            boolean followScreen = prefs.getBoolean(RESOLUTION_FOLLOWS_SCREEN_PREF_STRING, false);
+            if (followScreen) {
+                resStr = PreferenceResolution.effectiveResolution(prefs, resStr,
+                        PreferenceResolution.nativeResolution(context));
+            }
+            config.resolutionFollowsScreen = followScreen || !resStr.equals(savedResolution);
         config.width = PreferenceResolution.getWidthFromResolutionString(resStr);
         config.height = PreferenceResolution.getHeightFromResolutionString(resStr);
-        config.fps = Integer.parseInt(prefs.getString(FPS_PREF_STRING, DEFAULT_FPS));
+        String fpsStr = PreferenceResolution.safeString(prefs, FPS_PREF_STRING, DEFAULT_FPS);
+        config.fps = PreferenceResolution.parseFps(fpsStr);
+        // A corrupt stored value (wrong type or not a number) is replaced by the default, so the
+        // next launch reads a clean value instead of tripping over the same one again.
+        boolean fpsCorruptType = false;
+        try {
+            prefs.getString(FPS_PREF_STRING, DEFAULT_FPS);
+        } catch (ClassCastException e) {
+            fpsCorruptType = true;
+        }
+        if (fpsCorruptType || !fpsStr.trim().equals(Integer.toString(config.fps))) {
+            prefs.edit().putString(FPS_PREF_STRING, Integer.toString(config.fps)).apply();
+        }
     }
 
     private static void readAudioConfig(Context context, SharedPreferences prefs, PreferenceConfiguration config) {
@@ -302,6 +345,7 @@ final class PreferenceReader {
         config.enableSdr10Bit = prefs.getBoolean(ENABLE_SDR10_PREF_STRING, DEFAULT_ENABLE_SDR10);
         config.enablePip = prefs.getBoolean(ENABLE_PIP_PREF_STRING, DEFAULT_ENABLE_PIP);
         config.autoReconnect = prefs.getBoolean(AUTO_RECONNECT_PREF_STRING, DEFAULT_AUTO_RECONNECT);
+        config.conntestAuto = prefs.getBoolean(CONNTEST_AUTO_PREF_STRING, true);
         config.autoQuickSuspend = prefs.getBoolean(AUTO_QUICK_SUSPEND_PREF_STRING, DEFAULT_AUTO_QUICK_SUSPEND);
         config.networkGraceSeconds = com.limelight.utils.NetworkGrace.parseSeconds(
                 prefs.getString(NETWORK_GRACE_PREF_STRING, "0"));
@@ -422,12 +466,16 @@ final class PreferenceReader {
         config.reduceRefreshRate = prefs.getBoolean(REDUCE_REFRESH_RATE_PREF_STRING, DEFAULT_REDUCE_REFRESH_RATE);
         config.fullRange = prefs.getBoolean(FULL_RANGE_PREF_STRING, DEFAULT_FULL_RANGE);
         config.gamepadTouchpadAsMouse = prefs.getBoolean(GAMEPAD_TOUCHPAD_AS_MOUSE_PREF_STRING, DEFAULT_GAMEPAD_TOUCHPAD_AS_MOUSE);
-        config.gamepadMotionSensors = prefs.getBoolean(GAMEPAD_MOTION_SENSORS_PREF_STRING, DEFAULT_GAMEPAD_MOTION_SENSORS);
+        // Android 12 (API 31) had buggy native gamepad SensorManager handles; default off in-memory
+        // without permanently persisting false across OS upgrades or explicit user opt-in (nightjar#329).
+        boolean defaultMotionSensors = DEFAULT_GAMEPAD_MOTION_SENSORS && Build.VERSION.SDK_INT != Build.VERSION_CODES.S;
+        config.gamepadMotionSensors = prefs.getBoolean(GAMEPAD_MOTION_SENSORS_PREF_STRING, defaultMotionSensors);
         config.gamepadMotionSensorsFallbackToDevice = prefs.getBoolean(GAMEPAD_MOTION_FALLBACK_PREF_STRING, DEFAULT_GAMEPAD_MOTION_FALLBACK);
         config.reportDeviceBattery = prefs.getBoolean(REPORT_DEVICE_BATTERY_PREF_STRING, DEFAULT_REPORT_DEVICE_BATTERY);
         config.hevcLowLatencyMode = PreferenceConfiguration.readHevcLowLatencyMode(prefs);
         config.disableHevcLowLatency = config.hevcLowLatencyMode == HEVC_LOW_LATENCY_OFF;
         config.phonePerformanceHints = prefs.getBoolean(PHONE_PERFORMANCE_HINTS_PREF_STRING, true);
+        config.decoderCpuWarmup = prefs.getString(DECODER_CPU_WARMUP_PREF_STRING, "off");
         config.fractionalVsync = prefs.getBoolean(FRACTIONAL_VSYNC_PREF_STRING, DEFAULT_FRACTIONAL_VSYNC);
         config.clientRoaming = prefs.getBoolean(CLIENT_ROAMING_PREF_STRING, true);
         config.roamingMetered = prefs.getBoolean(ROAMING_METERED_PREF_STRING, false);
@@ -467,6 +515,7 @@ final class PreferenceReader {
             // A value that is not a number reads as the default.
         }
         config.vulkanRender = prefs.getBoolean(VULKAN_RENDER_PREF_STRING, false);
+        config.vulkanFrontBuffer = prefs.getBoolean(VULKAN_FRONT_BUFFER_PREF_STRING, false);
         config.debugHdrHlgOnly = prefs.getBoolean(DEBUG_HDR_HLG_ONLY_PREF_STRING, false);
         if (config.vrr) {
             config.framePacing = FRAME_PACING_MIN_LATENCY;

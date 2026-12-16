@@ -18,6 +18,15 @@ use crate::ui::design_tokens as t;
 
 /// A wide window: the art's share of the stage's width, from its end edge.
 pub(in crate::ui) const ART_SHARE: f32 = 0.62;
+/// The narrowest art that may take the sharp full-bleed stage: below this aspect (portrait
+/// covers are ~0.67) a cover-scale crop fills the banner with a slice of the picture, so it
+/// takes the baked wash instead and the page's ambient carries the rest.
+pub(in crate::ui) const SHARP_MIN_ASPECT: f32 = 1.2;
+
+/// Whether art of `size` is wide enough for the sharp full-bleed hero.
+pub(in crate::ui) fn sharp_hero(size: Vec2) -> bool {
+    size.y > 0.0 && size.x / size.y >= SHARP_MIN_ASPECT
+}
 /// The mask's middle, down the art's height, on the end edge.
 const MIDDLE_DOWN: f32 = 0.34;
 /// A tall window: how far the mask reaches across, in window widths, and its middle down the art.
@@ -143,8 +152,9 @@ pub(in crate::ui) enum Source {
     /// Fallback held cover texture when a synthetic unit-test texture has no baked wash.
     #[allow(dead_code)]
     Cover(TextureId, Vec2),
-    /// A game without art: its tile's two colours, top and bottom.
-    Tile(Color32, Color32),
+    /// A game without art: its tile's two colours, top and bottom, and the title hash that
+    /// places the tile's disc, so the hero carries the same motif as the tile itself.
+    Tile(Color32, Color32, u32),
 }
 
 /// Where in the cover each point of `rect` samples: it covers the rect, centred across, and most of
@@ -178,6 +188,92 @@ fn grid(place: &Place, texture: TextureId, uv: &dyn Fn(Pos2) -> Pos2, color: &dy
     mesh
 }
 
+fn tile_disc_mesh(place: &Place, center: Pos2, radius: f32, white: TextureId, alpha: f32) -> Mesh {
+    const SEGMENTS: usize = 24;
+    let rect = place.rect;
+    let origin = pos2(
+        center.x.clamp(rect.left(), rect.right()),
+        center.y.clamp(rect.top(), rect.bottom()),
+    );
+    let rim_width = (radius * 0.08).max(1.0);
+    let inner_r = (radius - 0.5 * rim_width).max(0.0);
+    let outer_r = radius + 0.5 * rim_width;
+    let rings = [0.5 * inner_r, inner_r, outer_r];
+
+    let mut mesh = Mesh::with_texture(white);
+    let vertex_at = |p: Pos2| {
+        let clamped = pos2(
+            p.x.clamp(rect.left(), rect.right()),
+            p.y.clamp(rect.top(), rect.bottom()),
+        );
+        let dist = ((clamped.x - origin.x).powi(2) + (clamped.y - origin.y).powi(2)).sqrt();
+        let rim = ((radius - dist) / rim_width + 0.5).clamp(0.0, 1.0);
+        let tint = Color32::WHITE.gamma_multiply(t::TILE_DISC_ALPHA * rim);
+        Vertex {
+            pos: clamped,
+            uv: WHITE_UV,
+            color: tint.gamma_multiply(mask(place, clamped) * alpha),
+        }
+    };
+    mesh.vertices.push(vertex_at(origin));
+
+    let dirs: Vec<(f32, f32)> = (0..SEGMENTS)
+        .map(|i| {
+            let angle = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            angle.sin_cos()
+        })
+        .collect();
+    let max_ts: Vec<f32> = dirs
+        .iter()
+        .map(|&(sin_a, cos_a)| {
+            let tx = if cos_a > 1e-6 {
+                (rect.right() - origin.x) / cos_a
+            } else if cos_a < -1e-6 {
+                (rect.left() - origin.x) / cos_a
+            } else {
+                f32::INFINITY
+            };
+            let ty = if sin_a > 1e-6 {
+                (rect.bottom() - origin.y) / sin_a
+            } else if sin_a < -1e-6 {
+                (rect.top() - origin.y) / sin_a
+            } else {
+                f32::INFINITY
+            };
+            tx.min(ty).max(0.0)
+        })
+        .collect();
+
+    for ring_r in rings {
+        for (i, &(sin_a, cos_a)) in dirs.iter().enumerate() {
+            let dist = ring_r.min(max_ts[i]);
+            mesh.vertices.push(vertex_at(origin + vec2(cos_a * dist, sin_a * dist)));
+        }
+    }
+
+    let segs = SEGMENTS as u32;
+    for i in 0..segs {
+        let next = (i + 1) % segs;
+        mesh.indices.extend([0, 1 + i, 1 + next]);
+    }
+    for ring in 0..2u32 {
+        let inner_base = 1 + ring * segs;
+        let outer_base = 1 + (ring + 1) * segs;
+        for i in 0..segs {
+            let next = (i + 1) % segs;
+            mesh.indices.extend([
+                inner_base + i,
+                outer_base + i,
+                outer_base + next,
+                inner_base + i,
+                outer_base + next,
+                inner_base + next,
+            ]);
+        }
+    }
+    mesh
+}
+
 /// The art's shapes in `look`, `alpha` of it shown (it fades in once its cover arrives). Nothing in
 /// high contrast, whose page is solid.
 pub(in crate::ui) fn shapes(place: &Place, source: &Source, look: Look, alpha: f32) -> Vec<Shape> {
@@ -187,14 +283,27 @@ pub(in crate::ui) fn shapes(place: &Place, source: &Source, look: Look, alpha: f
     let day = look == Look::Day;
     let white = TextureId::default();
     match source {
-        Source::Tile(top, bottom) => {
+        Source::Tile(top, bottom, hash) => {
             let (top, bottom) = (held(*top, day), held(*bottom, day));
             let fill = crate::ui::glass::gradient(place.rect, 165.0, &[(0.0, top), (1.0, bottom)]);
-            vec![Shape::mesh(grid(place, white, &|_| WHITE_UV, &|p, m| fill(p).gamma_multiply(m * alpha)))]
+            // The tile's disc motif under the same mask, so a game without art is a tile
+            // writ large here, not a flat slab of gradient. Drawn on a finer mesh than the
+            // gradient's, with the alpha falling off across the rim, so at hero size its
+            // edge is a soft circle rather than a staircase.
+            let (center, radius) = crate::ui::cards::tile_disc(place.rect, *hash);
+            let disc = tile_disc_mesh(place, center, radius, white, alpha);
+            vec![
+                Shape::mesh(grid(place, white, &|_| WHITE_UV, &|p, m| fill(p).gamma_multiply(m * alpha))),
+                Shape::mesh(disc),
+            ]
         }
-        Source::Hero(texture, size) => {
+        Source::Hero(texture, size) if sharp_hero(*size) => {
             hero_banner_shapes(place.rect, *texture, *size, look, alpha, false)
         }
+        // Narrow hero art never full-bleeds and draws nothing sharp here: callers pass the
+        // baked wash (`Source::Wash`) for it instead, and the page's ambient carries it
+        // until a wash is registered.
+        Source::Hero(..) => Vec::new(),
         Source::Wash(texture, size) => {
             let uv = cover_uv(*size, place.rect);
             let oled_dim = if look == Look::Oled { 0.78 } else { 1.0 };
@@ -258,7 +367,9 @@ pub(in crate::ui) fn hero_banner_shapes(
     let uv = hero_uv(size, banner);
     let art_base = if day || look == Look::Oled { 0.90 } else { 0.98 };
     let art_rows = 16usize;
-    let fade_start = if centered_fade { 0.62 } else { 0.66 };
+    // The fade starts higher than the art's foot so the melt finishes into the page instead of
+    // cutting off over the shelves below (nightjar#338).
+    let fade_start = if centered_fade { 0.60 } else { 0.56 };
     let mut art_mesh = Mesh::with_texture(texture);
     for row in 0..=art_rows {
         let ty = row as f32 / art_rows as f32;
@@ -334,9 +445,9 @@ pub(in crate::ui) fn hero_banner_shapes(
                 } else {
                     1.0
                 };
-                let bottom_a = if ty > 0.52 {
-                    let u = ((ty - 0.52) / 0.32).clamp(0.0, 1.0);
-                    u * u * (3.0 - 2.0 * u) * if day { 0.68 } else { 0.72 }
+                let bottom_a = if ty > 0.44 {
+                    let u = ((ty - 0.44) / 0.40).clamp(0.0, 1.0);
+                    u * u * (3.0 - 2.0 * u) * if day { 0.74 } else { 0.78 }
                 } else {
                     0.0
                 };
@@ -373,7 +484,7 @@ fn hero_uv(size: Vec2, rect: Rect) -> impl Fn(Pos2) -> Pos2 {
     let size = size.max(Vec2::splat(1.0));
     let scale = (rect.width() / size.x).max(rect.height() / size.y);
     let shown = size * scale;
-    let crop_above = if size.x / size.y >= 1.2 { 0.42 } else { CROP_ABOVE };
+    let crop_above = if sharp_hero(size) { 0.42 } else { CROP_ABOVE };
     let origin = pos2(
         rect.left() + (rect.width() - shown.x) / 2.0,
         rect.top() - (shown.y - rect.height()) * crop_above,
@@ -438,10 +549,25 @@ mod tests {
     fn high_contrast_shows_no_art() {
         let (stage, window) = wide();
         let at = place(stage, window);
-        let tile = Source::Tile(Color32::RED, Color32::BLUE);
+        let tile = Source::Tile(Color32::RED, Color32::BLUE, nightjar_policy::tile::title_hash("Racing Game"));
         assert!(shapes(&at, &tile, Look::HighContrast, 1.0).is_empty());
-        assert_eq!(shapes(&at, &tile, Look::Night, 1.0).len(), 1);
+        assert_eq!(shapes(&at, &tile, Look::Night, 1.0).len(), 2, "the tile gradient and its disc");
         assert_eq!(shapes(&at, &Source::Cover(TextureId::Managed(7), vec2(300.0, 450.0)), Look::Day, 1.0).len(), 2);
+    }
+
+    #[test]
+    fn only_wide_art_takes_the_sharp_full_bleed_stage() {
+        assert!(sharp_hero(vec2(600.0, 500.0)), "at the threshold");
+        assert!(!sharp_hero(vec2(599.0, 500.0)), "just below it");
+        assert!(!sharp_hero(vec2(300.0, 450.0)), "a portrait cover");
+        let (stage, window) = wide();
+        let at = place(stage, window);
+        let sharp = shapes(&at, &Source::Hero(TextureId::Managed(7), vec2(960.0, 540.0)), Look::Night, 1.0);
+        assert_eq!(sharp.len(), 2, "wide art: the banner and its scrim");
+        let washed = shapes(&at, &Source::Hero(TextureId::Managed(7), vec2(300.0, 450.0)), Look::Night, 1.0);
+        assert!(washed.is_empty(), "portrait art: nothing sharp, never full-bleed");
+        let wash = shapes(&at, &Source::Wash(TextureId::Managed(7), vec2(300.0, 450.0)), Look::Night, 1.0);
+        assert_eq!(wash.len(), 1, "the baked wash still draws masked");
     }
 
     #[test]
@@ -452,5 +578,27 @@ mod tests {
         assert!(top.x.abs() < 1e-4 && (uv(rect.right_top()).x - 1.0).abs() < 1e-4, "it covers the width");
         let cut = 1.0 - (bottom.y - top.y);
         assert!((top.y - cut * CROP_ABOVE).abs() < 1e-3, "{top:?} {bottom:?}");
+    }
+
+    #[test]
+    fn tile_disc_is_compact_radial_mesh_within_place_rect() {
+        let (stage, window) = wide();
+        let at = place(stage, window);
+        let tile = Source::Tile(Color32::RED, Color32::BLUE, nightjar_policy::tile::title_hash("Racing Game"));
+        let out = shapes(&at, &tile, Look::Night, 1.0);
+        assert_eq!(out.len(), 2);
+        let Shape::Mesh(mesh) = &out[1] else {
+            panic!("expected tile disc mesh");
+        };
+        let triangles = mesh.indices.len() / 3;
+        assert_eq!(triangles, 120, "expected 24-segment 3-ring radial disc (120 triangles)");
+        for v in &mesh.vertices {
+            assert!(
+                at.rect.expand(1e-3).contains(v.pos),
+                "disc vertex {:?} escaped place.rect {:?}",
+                v.pos,
+                at.rect
+            );
+        }
     }
 }

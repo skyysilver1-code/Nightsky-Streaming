@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop", "desktop-config", "desktop-media", "desktop-ui", "policy", "traverse", "webos"]
+members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop", "desktop-config", "desktop-media", "desktop-ui", "desktop-usb", "policy", "traverse", "webos"]
 # The desktop client needs SDL3 and FFmpeg; plain `cargo test` here stays the engine's.
 default-members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop-config", "desktop-ui", "policy", "traverse"]
 exclude = ["vendor/sdl3-src"]
@@ -111,4 +111,9 @@ opt-level = 2
 [profile.dev.package.sonora-ns]
 opt-level = 2
 [profile.dev.package.sonora-simd]
+opt-level = 2
+
+# Optimize the desktop UI crate in dev/test (while keeping debug assertions) so regular
+# builds, unit tests, and ignored CPU screenshot tests share one compiled profile.
+[profile.dev.package.nightjar-desktop-ui]
 opt-level = 2

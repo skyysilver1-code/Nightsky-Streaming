@@ -22,20 +22,16 @@ use std::time::Duration;
 
 static USER_AGENT: OnceLock<String> = OnceLock::new();
 
-/// Names the app's version in every request's `User-Agent`, `Nightjar/<version>`; until it is
-/// set (tools and tests) the header is plain `Nightjar`. The first call wins.
+/// Every request's `User-Agent` is plain `Nightjar`, with no version: hosts and GitHub learn
+/// nothing about which Nightjar version asked. `version` is accepted (and ignored) so existing
+/// callers keep their shape. The first call wins.
 pub fn set_app_version(version: &str) {
     let _ = USER_AGENT.set(user_agent_for(version));
 }
 
-/// `Nightjar/<version>` with only printable ASCII kept, so a version can never end the header.
-fn user_agent_for(version: &str) -> String {
-    let version: String = version.chars().filter(|c| c.is_ascii_graphic()).collect();
-    if version.is_empty() {
-        "Nightjar".into()
-    } else {
-        format!("Nightjar/{version}")
-    }
+/// Plain `Nightjar`, whatever version was offered: the version itself is never sent.
+fn user_agent_for(_version: &str) -> String {
+    "Nightjar".into()
 }
 
 pub(super) fn user_agent() -> &'static str {
@@ -577,10 +573,12 @@ fn is_connect_in_progress(err: &std::io::Error) -> bool {
         use windows_sys::Win32::Networking::WinSock::{WSAEINPROGRESS, WSAEWOULDBLOCK};
         matches!(err.raw_os_error(), Some(code) if code == WSAEWOULDBLOCK || code == WSAEINPROGRESS)
     }
+    // POSIX/Unix (Linux, Android, macOS, iOS): non-blocking TCP connect returns EINPROGRESS.
     #[cfg(unix)]
     {
         err.raw_os_error() == Some(libc::EINPROGRESS)
     }
+    // Non-Windows, non-Unix targets rely solely on ErrorKind::WouldBlock above.
     #[cfg(not(any(windows, unix)))]
     {
         false
@@ -623,6 +621,7 @@ fn poll_connect_ready(socket: &socket2::Socket, timeout: Duration) -> std::io::R
     }
 }
 
+// POSIX/Unix (Linux, Android, macOS, iOS): poll(POLLOUT) waits for non-blocking TCP connect.
 #[cfg(unix)]
 fn poll_connect_ready(socket: &socket2::Socket, timeout: Duration) -> std::io::Result<ConnectPoll> {
     use std::os::unix::io::AsRawFd;
@@ -650,6 +649,7 @@ fn poll_connect_ready(socket: &socket2::Socket, timeout: Duration) -> std::io::R
     }
 }
 
+// Other platforms without WinSock select or POSIX poll fall back to sleeping before retry.
 #[cfg(not(any(windows, unix)))]
 fn poll_connect_ready(_socket: &socket2::Socket, timeout: Duration) -> std::io::Result<ConnectPoll> {
     std::thread::sleep(timeout);

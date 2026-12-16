@@ -20,6 +20,8 @@ use crate::live_glass::{self, Chain, Glass, Tier};
 pub struct Gui {
     pub ctx: egui::Context,
     textures: HashMap<TextureId, *mut SDL_Texture>,
+    /// Queried once per renderer, including when switching between the launcher and a stream.
+    max_texture_side: Option<usize>,
     events: Vec<Event>,
     modifiers: Modifiers,
     start: Instant,
@@ -40,6 +42,9 @@ pub struct Gui {
     /// Which tier glass lands on, and the render targets of its live blur.
     glass: Glass,
     chain: Chain,
+    /// Whether `set_over_video` has already pushed `theme::set_over_video` and
+    /// `feedback_hook::set_stream_active` for the current state, avoiding per-frame `ctx` locks.
+    over_video_set: Option<bool>,
     /// The tier the context holds, so a stream's frames do not write it again.
     tier_set: Option<Tier>,
     no_output_said: bool,
@@ -75,6 +80,8 @@ struct OverlayShown {
     primitives: Vec<egui::epaint::ClippedPrimitive>,
     ppp: f32,
     bounds: Option<[i32; 4]>,
+    /// `live_glass::frame_print` of the shapes, kept only by [`Gui::overlay_paint_unchanged`].
+    print: Option<u64>,
 }
 
 /// Whether an overlay pass runs egui, or repaints the shapes the last pass drew. Egui runs when a
@@ -82,6 +89,12 @@ struct OverlayShown {
 /// pass, or when what the pass draws (`digest`, against `shown`) differs from the last one's.
 pub fn overlay_must_run(shown: Option<u64>, digest: u64, live: bool, input: bool, animating: bool) -> bool {
     live || input || animating || shown != Some(digest)
+}
+
+/// Whether a pass that ran egui can skip painting because the KMS overlay plane already shows
+/// exactly these shapes: the plane keeps its frame, the shapes print as before, no texture changed.
+pub fn overlay_paint_skippable(keeps_frame: bool, shown: Option<u64>, print: u64, textures: bool) -> bool {
+    keeps_frame && !textures && shown == Some(print)
 }
 
 /// The system clipboard's text, or None when it holds none.
@@ -280,20 +293,32 @@ impl Gui {
         menu_visible: bool,
         ui_zoom: u32,
         control_center_scale: u32,
-    ) {
-        let scale = Scale::of(window);
-        let height = monitor_size(window, &scale).map(|size| size.y);
-        let zoom = nightjar_desktop_ui::ui::viewport_scale::overlay_zoom_percent(
-            menu_visible,
-            ui_zoom,
-            control_center_scale,
-            height,
-            scale.pixels_per_point,
-        ) as f32
-            / 100.0;
+    ) -> f32 {
+        let zoom = if (menu_visible && control_center_scale != 0) || ui_zoom != 0 {
+            nightjar_desktop_ui::ui::viewport_scale::overlay_zoom_percent(
+                menu_visible,
+                ui_zoom,
+                control_center_scale,
+                None,
+                1.0,
+            ) as f32
+                / 100.0
+        } else {
+            let scale = Scale::of(window);
+            let height = monitor_size(window, &scale).map(|size| size.y);
+            nightjar_desktop_ui::ui::viewport_scale::overlay_zoom_percent(
+                menu_visible,
+                ui_zoom,
+                control_center_scale,
+                height,
+                scale.pixels_per_point,
+            ) as f32
+                / 100.0
+        };
         if (self.ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
             self.ctx.set_zoom_factor(zoom);
         }
+        zoom
     }
 
     pub fn new() -> Self {
@@ -304,6 +329,7 @@ impl Gui {
         Self {
             ctx,
             textures: HashMap::new(),
+            max_texture_side: None,
             events: Vec::new(),
             modifiers: Modifiers::NONE,
             start: Instant::now(),
@@ -326,6 +352,7 @@ impl Gui {
                 glass
             },
             chain: Chain::default(),
+            over_video_set: None,
             tier_set: None,
             no_output_said: false,
             window_state: std::ptr::null_mut(),
@@ -354,6 +381,7 @@ impl Gui {
     /// A new renderer: egui sends the font atlas whole on the next frame ([`resend_fonts`]), and
     /// the next frame is drawn whole, glass tried and measured again on it, as at start.
     pub fn renderer_changed(&mut self) {
+        self.max_texture_side = None;
         self.overlay.digest = None;
         resend_fonts(&self.ctx);
         self.glass.renderer_changed();
@@ -379,10 +407,13 @@ impl Gui {
             self.chain.release();
             self.clear_touch_state();
         }
-        // The stream menu and overlay keep the night look in every theme.
-        crate::theme::set_over_video(&self.ctx, over_video);
-        // The motors and the speakers belong to the game while it is on screen.
-        nightjar_desktop_ui::ui::feedback_hook::set_stream_active(&self.ctx, over_video);
+        if self.over_video_set != Some(over_video) {
+            self.over_video_set = Some(over_video);
+            // The stream menu and overlay keep the night look in every theme.
+            crate::theme::set_over_video(&self.ctx, over_video);
+            // The motors and the speakers belong to the game while it is on screen.
+            nightjar_desktop_ui::ui::feedback_hook::set_stream_active(&self.ctx, over_video);
+        }
     }
 
     /// Tells this pass's glass its tier.
@@ -739,6 +770,17 @@ impl Gui {
         if pointer {
             self.sync_pointer(&scale);
         }
+        let max_texture_side = *self.max_texture_side.get_or_insert_with(|| {
+            // SAFETY: the live renderer owns this property set for the duration of the query.
+            let limit = unsafe {
+                SDL_GetNumberProperty(
+                    SDL_GetRendererProperties(renderer),
+                    SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER,
+                    0,
+                )
+            };
+            font_atlas_side(limit)
+        });
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -747,7 +789,7 @@ impl Gui {
             time: Some(self.start.elapsed().as_secs_f64()),
             events: self.take_events(),
             focused: self.focused,
-            max_texture_side: Some(8192),
+            max_texture_side: Some(max_texture_side),
             ..Default::default()
         };
         if let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
@@ -814,8 +856,13 @@ impl Gui {
             a11y.update(window, update);
         }
         // SDL's own state, not a copy: a stream's text field starts and stops text input too.
+        // The candidate rect is in window coordinates: egui points times the zoom, the display
+        // scale and the inverse pixel density (as the mouse path's `density /
+        // pixels_per_point` inverted); the zoom alone put it at the wrong place on HiDPI.
+        let scale = Scale::of(window);
+        let factor = self.ctx.zoom_factor() * scale.pixels_per_point / scale.density;
         // SAFETY: a live window.
-        unsafe { ime::sync_platform_text_input(window, &mut self.ime_area, output.ime, self.ctx.zoom_factor()) };
+        unsafe { ime::sync_platform_text_input(window, &mut self.ime_area, output.ime, factor) };
         for command in &output.commands {
             if let egui::OutputCommand::CopyText(text) = command
                 && let Ok(text) = CString::new(text.as_str()) {
@@ -910,8 +957,40 @@ impl Gui {
         let ppp = output.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut output.shapes), ppp);
         let bounds = overlay_bounds::primitive_bounds(&primitives, ppp);
-        self.overlay = OverlayShown { digest: Some(digest), primitives, ppp, bounds };
+        self.overlay = OverlayShown { digest: Some(digest), primitives, ppp, bounds, print: None };
         self.paint_stored_overlay(renderer, output);
+    }
+
+    /// Like [`Self::overlay_paint`] for the KMS software canvas, where a repaint costs a full
+    /// software rasterization on the present thread: when the plane keeps its frame and the shapes
+    /// print as the last pass's, nothing is cleared or painted and false is returned. Otherwise
+    /// `clear` runs, the shapes are painted and true is returned.
+    pub fn overlay_paint_unchanged(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        mut output: egui::FullOutput,
+        digest: u64,
+        keeps_frame: bool,
+        clear: impl FnOnce(),
+    ) -> bool {
+        let ppp = output.pixels_per_point;
+        let primitives = self.ctx.tessellate(std::mem::take(&mut output.shapes), ppp);
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: a live renderer and two live integers.
+        unsafe { SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h) };
+        let print = live_glass::frame_print(&primitives, ppp, (w, h));
+        let skip = overlay_paint_skippable(keeps_frame, self.overlay.print, print, !output.textures_delta.is_empty());
+        let bounds = if skip { self.overlay.bounds } else { overlay_bounds::primitive_bounds(&primitives, ppp) };
+        self.overlay = OverlayShown { digest: Some(digest), primitives, ppp, bounds, print: Some(print) };
+        if skip {
+            return false;
+        }
+        self.on_screen = None;
+        clear();
+        let primitives = std::mem::take(&mut self.overlay.primitives);
+        self.paint_tessellated(renderer, output, &primitives);
+        self.overlay.primitives = primitives;
+        true
     }
 
     pub fn paint_if_changed(&mut self, renderer: *mut SDL_Renderer, mut output: egui::FullOutput, must_draw: bool, clear: impl FnOnce()) -> bool {
@@ -946,6 +1025,12 @@ impl Gui {
             unsafe { SDL_DestroyCursor(cursor) };
         }
     }
+}
+
+/// egui allocates the full width immediately and requires at least 1024 pixels. Keep the
+/// usual 8192 on large and unbounded renderers, but fit smaller ones (Rubylight #274).
+fn font_atlas_side(limit: i64) -> usize {
+    if limit <= 0 { 8192 } else { limit.clamp(1024, 8192) as usize }
 }
 
 /// Makes egui build its fonts again, so the next frame sends the font atlas whole instead of only
@@ -994,4 +1079,54 @@ fn paint_pointer(ctx: &egui::Context) {
         painter.add(egui::Shape::convex_polygon(piece, white, egui::Stroke::NONE));
     }
     painter.add(egui::Shape::closed_line(outline.to_vec(), black));
+}
+
+#[cfg(test)]
+mod dda37_cache_tests {
+    use super::*;
+    use nightjar_desktop_ui::theme;
+
+    #[test]
+    fn set_over_video_caches_state_and_follow_overlay_zoom_skips_display_on_fixed_scale() {
+        theme::own_look(theme::Look::Day);
+        let mut gui = Gui::new();
+        assert_eq!(gui.over_video_set, None);
+        assert_eq!(theme::look(), theme::Look::Day);
+
+        gui.set_over_video(true);
+        assert_eq!(gui.over_video_set, Some(true));
+        assert_eq!(theme::look(), theme::Look::Night);
+
+        // Reset thread-local over_video behind `gui`: repeated `set_over_video(true)` must hit
+        // the `over_video_set` cache and skip redundant `theme::set_over_video` / `ctx` writes.
+        theme::set_over_video(&gui.ctx, false);
+        assert_eq!(theme::look(), theme::Look::Day);
+        gui.set_over_video(true);
+        assert_eq!(
+            theme::look(),
+            theme::Look::Day,
+            "cached set_over_video(true) must skip redundant theme/ctx updates"
+        );
+        gui.set_over_video(false);
+        assert_eq!(gui.over_video_set, Some(false));
+        gui.set_over_video(true);
+        assert_eq!(theme::look(), theme::Look::Night);
+
+        // Fixed Control Center scale (130%) or UI zoom (150%) never queries a window/display.
+        let cc_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), true, 0, 130);
+        assert!((cc_zoom - 1.30).abs() < 1e-4);
+        gui.ctx
+            .run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        assert!((gui.ctx.zoom_factor() - 1.30).abs() < 1e-4);
+
+        let fixed_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), false, 150, 0);
+        assert!((fixed_zoom - 1.50).abs() < 1e-4);
+        gui.ctx
+            .run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        assert!((gui.ctx.zoom_factor() - 1.50).abs() < 1e-4);
+    }
 }

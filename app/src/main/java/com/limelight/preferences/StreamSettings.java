@@ -79,6 +79,8 @@ public class StreamSettings extends NightjarActivity {
     static final String PACE_CALIBRATION_KEY = "pace_calibration";
     /** Opens the interactive 3-step HDR display calibration screen. */
     static final String HDR_CALIBRATION_KEY = "hdr_calibration";
+    /** Opens the per-display client-side 3D color LUT manager. */
+    static final String COLOR_LUT_KEY = "color_lut";
     /** The Automatic bitrate switch: stores nothing itself, it shows and sets whether the bitrate is the user's. */
     static final String AUTOMATIC_BITRATE_KEY = "automatic_bitrate";
     // Top-level screen keys (preferences_root.xml) and the preference categories each one shows. The last one
@@ -714,8 +716,24 @@ public class StreamSettings extends NightjarActivity {
         nav.navigateBack();
     }
 
+    private com.limelight.ui.ControllerStudioCardView visibleStudio() {
+        android.app.Fragment page = getFragmentManager().findFragmentById(R.id.stream_settings);
+        return page instanceof StreamSettingsFragment ? ((StreamSettingsFragment) page).visibleStudio() : null;
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
+        if (event.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)) {
+            com.limelight.ui.ControllerStudioCardView card = visibleStudio();
+            if (card != null) card.observe(event);
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        com.limelight.ui.ControllerStudioCardView card = visibleStudio();
+        if (card != null) card.observe(event);
         if (nav.handlePaneKeyBeforeSuper(event)) return true;
         if (super.dispatchKeyEvent(event)) return true;
         return nav.handlePaneKeyAfterSuper(event);

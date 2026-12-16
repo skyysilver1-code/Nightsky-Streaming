@@ -234,6 +234,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
 
     @Override
     protected void onDestroy() {
+        views.dismissDialogs();
         com.limelight.utils.Dialog.closeDialogs(this);
         handler.removeCallbacksAndMessages(null);
         if (feed != null) {

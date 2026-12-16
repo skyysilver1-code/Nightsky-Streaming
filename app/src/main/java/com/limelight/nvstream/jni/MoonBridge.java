@@ -14,8 +14,12 @@ import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import java.nio.ByteBuffer;
 import java.util.function.BooleanSupplier;
 
+/**
+ * Static JNI bridge connecting Android stream renderers, input senders, and control-stream
+ * handlers to the native streaming and Nightjar core libraries.
+ */
 public class MoonBridge implements MoonBridgeConstants {
-    /* See documentation in Limelight.h for information about these functions and constants */
+    /* Wire values match client/protocol/core and client/protocol/client (originally derived from Moonlight's Limelight.h). */
 
     public static final short LI_CCAP_ANALOG_TRIGGERS = 0x01;
     public static final short LI_CCAP_RUMBLE          = 0x02;
@@ -860,6 +864,14 @@ public class MoonBridge implements MoonBridgeConstants {
                                             float contactAreaMajor, float contactAreaMinor, short rotation) {
         return NightjarJni.isAvailable()
                 ? NightjarJni.sendTouchEvent(eventType, pointerId, x, y, pressure, contactAreaMajor, contactAreaMinor, rotation)
+                : LI_ERR_UNSUPPORTED;
+    }
+
+    /** Batched touch samples in sample-major order under one input lock and wake. */
+    public static int sendTouchEvents(byte[] events, int[] ids, float[] xs, float[] ys, float[] pressures,
+                                      float[] majors, float[] minors, short[] rotations, int count) {
+        return NightjarJni.isAvailable()
+                ? NightjarJni.sendTouchEvents(events, ids, xs, ys, pressures, majors, minors, rotations, count)
                 : LI_ERR_UNSUPPORTED;
     }
 

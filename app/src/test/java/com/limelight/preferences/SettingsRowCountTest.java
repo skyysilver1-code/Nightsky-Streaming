@@ -43,8 +43,8 @@ public class SettingsRowCountTest {
         context().getSharedPreferences("SettingsScreenState", Context.MODE_PRIVATE).edit().clear().commit();
     }
 
-    /** Settings' rows at the defaults, every More row open (+audio_output_device, +hdr_calibration, +radial_wheel, +stick_calibration, +hud_customize, +audio_haptics, +backup_and_sync, +mute_on_focus_loss, +wake_on_lan, +checkbox_auto_quick_suspend, +list_steam_haptics_target, +list_emulated_controller, +list_hevc_low_latency_mode; category_usb_controllers is hidden without USB host and HDR rows are hidden without HDR10). Nightsky: + Hotkey backups, Larger local cursor, the seven engine tuning rows and the three decoder low-latency rows (HEVC uses Nightjar's own row), so 127 + 12. */
-    static final int ROWS_AT_DEFAULTS = 144;
+    /** Settings' rows at the defaults, every More row open, Nightsky's 16 included (+audio_output_device, +hdr_calibration, +radial_wheel, +stick_calibration, +hud_customize, +audio_haptics, +backup_and_sync, +mute_on_focus_loss, +wake_on_lan, +checkbox_auto_quick_suspend, +list_steam_haptics_target, +list_emulated_controller, +list_hevc_low_latency_mode, +checkbox_ui_sounds, +checkbox_home_artwork, +conntest_auto, +color_lut, +checkbox_vulkan_front_buffer; category_usb_controllers is hidden without USB host and HDR rows are hidden without HDR10; the waveform fallback counts here since it lives in Audio, not the hidden USB category). */
+    static final int ROWS_AT_DEFAULTS = 149;
 
     @Test
     public void rowCountsAtTheDefaults() {

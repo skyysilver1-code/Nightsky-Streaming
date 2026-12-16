@@ -740,6 +740,7 @@ fn sample_usb_panel() -> crate::stream_overlay_widgets::UsbPanelView {
                 usbipd: false,
                 can_auto: true,
                 auto_on: false,
+                ignored: false,
                 opening: false,
                 active: None,
             },
@@ -752,10 +753,12 @@ fn sample_usb_panel() -> crate::stream_overlay_widgets::UsbPanelView {
                 usbipd: false,
                 can_auto: true,
                 auto_on: true,
+                ignored: false,
                 opening: false,
                 active: None,
             },
         ],
+        helper_installed: true,
         ..Default::default()
     }
 }

@@ -30,6 +30,19 @@ uniform vec2 sourceTexel;
 uniform mediump float strength;
 in vec2 uv;
 out vec4 color;
+#ifdef LUT3D
+uniform highp sampler3D colorLut;
+uniform int lutEnabled;
+uniform vec3 lutDomainMin;
+uniform vec3 lutDomainInvSpan;
+uniform float lutSize;
+
+vec3 applyLut3D(vec3 c) {
+    vec3 norm = clamp((c - lutDomainMin) * lutDomainInvSpan, 0.0, 1.0);
+    vec3 uvw = norm * ((lutSize - 1.0) / lutSize) + (0.5 / lutSize);
+    return clamp(texture(colorLut, uvw).rgb, 0.0, 1.0);
+}
+#endif
 // AMD FidelityFX CAS sharpen-only adaptation. See NOTICE-CAS.txt.
 // The CAS weights match the PyroWave shader. The transfer is gamma 2.0 (c * c and sqrt), a common CAS shortcut, in
 // place of the sRGB curve: it saves the 18 pow() calls a pixel the exact curve costs, for a near-identical result.
@@ -76,5 +89,8 @@ void main() {
         rgb = casSharpen(rgb, loadColor(tc + back.y * yAxis), loadColor(tc + back.x * xAxis),
                 loadColor(tc + ahead.x * xAxis), loadColor(tc + ahead.y * yAxis), strength);
     }
+#ifdef LUT3D
+    if (lutEnabled != 0) rgb = applyLut3D(rgb);
+#endif
     color = vec4(rgb, 1.0);
 }

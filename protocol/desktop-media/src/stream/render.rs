@@ -64,7 +64,12 @@ impl Streaming {
         let refreshes = self.vsync_refreshes();
         // The turns are on a new grid, and a display mode may restart its refresh count: the old
         // grid's aim and lateness say nothing about them. A stream at one rate keeps its turns.
-        self.held_anchor.restart_on_rate_change(self.vrr.refreshes, refreshes);
+        if self
+            .held_anchor
+            .restart_on_rate_change(self.vrr.refreshes, refreshes)
+        {
+            self.held_clock = phase::HeldClock::default();
+        }
         self.vrr.set_refreshes(refreshes);
         let probe = self.race_probe.as_ref();
         // Once per hold: a swap chain whose statistics failed tries the hold again every few seconds.
@@ -74,6 +79,7 @@ impl Streaming {
         }
         if let Some(probe) = probe { Self::distrust_scan_line(&mut self.vrr, probe); }
         let interval = self.vrr.step(&mut self.pacer.mode, probe.map(race_probe::RaceProbe::verdict), now);
+        self.pacer.set_held_refreshes(self.vrr.held(self.pacer.mode));
         // MAILBOX for VRR on Wayland only while the display refreshes on present; a fixed refresh
         // one tears like any stream without V-Sync (`prefers_immediate`). SDL picks the mode
         // again when it is given a sync interval, the current one if it did not change.
@@ -165,25 +171,54 @@ impl Streaming {
             // AI enhancement only where it runs: a picture it does not read, or a failed
             // enhancer, costs what bilinear scaling costs.
             let ai = self.ai_enhances(renderer, output);
+            #[cfg(windows)]
+            let enhancer_sdr_to_hdr = ai && self.enhancer.as_ref().is_some_and(|e| e.sdr_to_hdr);
+            #[cfg(not(windows))]
+            let enhancer_sdr_to_hdr = false;
+            // Resolve active 3D LUT BEFORE `clear_window` (`video_only` / `pq_target`) and
+            // `draw_direct` so SDL keeps its regular linear back buffer + presentation shaders.
+            // Never mutate `direct_packed` on redraws so an uploaded packed picture is preserved.
+            self.prepare_color_lut(renderer, None, enhancer_sdr_to_hdr, false);
             // The video texture's picture goes into the window's target as it is, by the plane
             // pass or SDL, not through an upscaler or AI enhancement.
             let unscaled = !self.texture.texture.is_null() && !use_upscaler && !ai;
-            #[cfg(windows)]
-            let skip_clear = {
+            #[cfg(any(windows, target_os = "linux"))]
+            let (has_video, output_changed) = {
                 let output_changed = self.last_output_size != (w, h);
                 if output_changed {
                     self.last_output_size = (w, h);
+                    #[cfg(windows)]
                     self.texture.release_back_buffers();
                 }
                 let has_video = !self.texture.texture.is_null()
                     && self.facts.role != AppRole::InputOnly
                     && !self.mic_only();
-                flip::skip_window_clear(has_video, &dst, (w, h), self.texture.warp.is_identity(), output_changed)
+                (has_video, output_changed)
             };
-            #[cfg(not(windows))]
+            #[cfg(windows)]
+            let skip_clear = flip::skip_window_clear(
+                has_video,
+                &dst,
+                (w, h),
+                self.texture.warp.is_identity(),
+                output_changed,
+            );
+            #[cfg(not(any(windows, target_os = "linux")))]
             let skip_clear = false;
             // The plane pass draws only a picture the display places one texel to one pixel.
-            self.clear_window(renderer, unscaled && present::draws_one_to_one(&dst, input), skip_clear);
+            let unscaled_draw = unscaled && present::draws_one_to_one(&dst, input);
+            #[cfg(target_os = "linux")]
+            self.clear_window(
+                renderer,
+                unscaled_draw,
+                has_video,
+                &dst,
+                (w, h),
+                self.texture.warp.is_identity(),
+                output_changed,
+            );
+            #[cfg(not(target_os = "linux"))]
+            self.clear_window(renderer, unscaled_draw, skip_clear);
             #[cfg(windows)]
             if !unscaled { self.texture.release_back_buffers(); }
             if !self.texture.texture.is_null() {
@@ -191,6 +226,14 @@ impl Streaming {
                 if ai {
                     self.upscaler = None;
                     if let Some(enhanced) = self.enhanced(renderer, output) { texture = enhanced; }
+                    // Re-resolve active 3D LUT if AI enhancement (RTX Video HDR) promoted SDR to HDR10 PQ.
+                    #[cfg(windows)]
+                    {
+                        let promoted = self.enhancer.as_ref().is_some_and(|e| e.sdr_to_hdr);
+                        if promoted != enhancer_sdr_to_hdr {
+                            self.prepare_color_lut(renderer, None, promoted, false);
+                        }
+                    }
                 } else if self.settings.upscaling == config::Upscaling::MetalFx {
                     self.upscaler = None;
                     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -264,11 +307,124 @@ impl Streaming {
                         }
                     }
                 } else { self.upscaler = None; }
-                if self.settings.flip_screen {
+                let lut_active = self.lut.is_active();
+                if self.settings.flip_screen && cfg!(target_os = "ios") {
                     if texture == self.texture.texture { texture = self.texture.sdl_texture(renderer); }
                     let source = self.texture.source_rect(texture);
-                    let src_ptr = source.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-                    SDL_RenderTextureRotated(renderer, texture, src_ptr, &dst, 180.0, std::ptr::null(), SDL_FLIP_NONE);
+                    let ten_bit = self.texture.is_ten_bit_source();
+                    #[cfg(windows)]
+                    let lut_drawn = lut_active
+                        && self.lut.draw_video(
+                            renderer,
+                            texture,
+                            source.as_ref(),
+                            &dst,
+                            true,
+                            &self.texture.warp,
+                            &mut self.texture.warp_mesh,
+                            ten_bit,
+                            None,
+                        );
+                    #[cfg(not(windows))]
+                    let lut_drawn = lut_active
+                        && self.lut.draw_video(
+                            renderer,
+                            texture,
+                            source.as_ref(),
+                            &dst,
+                            true,
+                            &self.texture.warp,
+                            &mut self.texture.warp_mesh,
+                            ten_bit,
+                        );
+                    if let Some(toast) = self.lut.take_draw_failure_toast() {
+                        self.add_toast(toast);
+                    }
+                    if !lut_drawn {
+                        let src_ptr = source.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+                        SDL_RenderTextureRotated(renderer, texture, src_ptr, &dst, 180.0, std::ptr::null(), SDL_FLIP_NONE);
+                    }
+                } else if lut_active {
+                    let ten_bit = self.texture.is_ten_bit_source();
+                    #[cfg(windows)]
+                    let lut_drawn = {
+                        let can_direct_mat = self.texture.can_direct_materialize(texture);
+                        if can_direct_mat {
+                            let source = self.texture.source_rect(texture);
+                            let warp_snapshot = self.texture.warp.clone();
+                            let mut warp_mesh_unused = frame_warp::Mesh::default();
+                            let video_tex = &mut self.texture;
+                            let mut cb = |target: *mut SDL_Texture, linear: bool, headroom: f32| {
+                                video_tex.materialize_direct_for_lut(
+                                    renderer, texture, target, linear, headroom,
+                                )
+                            };
+                            self.lut.draw_video(
+                                renderer,
+                                texture,
+                                source.as_ref(),
+                                &dst,
+                                false,
+                                &warp_snapshot,
+                                &mut warp_mesh_unused,
+                                ten_bit,
+                                Some(&mut cb),
+                            )
+                        } else {
+                            if texture == self.texture.texture {
+                                texture = self.texture.sdl_texture(renderer);
+                            }
+                            // Never route an SDR P010 texture (e.g. AMF-enhanced 10-bit SDR if direct
+                            // materialization failed) through SDL's generic PQ P010 converter.
+                            let sdr_p010 = !texture.is_null()
+                                && (*texture).format == SDL_PIXELFORMAT_P010
+                                && !self.texture.is_hdr();
+                            if sdr_p010 {
+                                self.lut.note_draw_failure(
+                                    "SDR P010 requires Direct3D 11 materialization",
+                                );
+                                false
+                            } else {
+                                let source = self.texture.source_rect(texture);
+                                self.lut.draw_video(
+                                    renderer,
+                                    texture,
+                                    source.as_ref(),
+                                    &dst,
+                                    false,
+                                    &self.texture.warp,
+                                    &mut self.texture.warp_mesh,
+                                    ten_bit,
+                                    None,
+                                )
+                            }
+                        }
+                    };
+                    #[cfg(not(windows))]
+                    let lut_drawn = {
+                        if texture == self.texture.texture {
+                            texture = self.texture.sdl_texture(renderer);
+                        }
+                        let source = self.texture.source_rect(texture);
+                        self.lut.draw_video(
+                            renderer,
+                            texture,
+                            source.as_ref(),
+                            &dst,
+                            false,
+                            &self.texture.warp,
+                            &mut self.texture.warp_mesh,
+                            ten_bit,
+                        )
+                    };
+                    if let Some(toast) = self.lut.take_draw_failure_toast() {
+                        self.add_toast(toast);
+                    }
+                    if !lut_drawn && !self.draw_direct_fallback(renderer, &dst, texture) {
+                        if texture == self.texture.texture { texture = self.texture.sdl_texture(renderer); }
+                        let source = self.texture.source_rect(texture);
+                        frame_warp::render_texture(renderer, texture, source.as_ref(), &dst, &self.texture.warp, &mut self.texture.warp_mesh);
+                    }
                 } else if !self.draw_direct(renderer, &dst, texture) {
                     if texture == self.texture.texture { texture = self.texture.sdl_texture(renderer); }
                     // The video texture's alignment padding stays out of the picture.
@@ -485,6 +641,27 @@ impl Streaming {
             }
         }
         let begin = session::now_us();
+        // Resolve active 3D LUT BEFORE KMS scanout (`scan_out`) and texture upload (`direct_packed`).
+        #[cfg(windows)]
+        let current_enhancer_hdr = self.enhancer.as_ref().is_some_and(|e| e.sdr_to_hdr);
+        #[cfg(not(windows))]
+        let current_enhancer_hdr = false;
+        // Only allow packed 4:4:4 mode changes right before a fresh picture upload. Retries of
+        // a previously uploaded picture (`p.uploaded && self.uploaded_epoch == destroy_epoch()`)
+        // or already-taken pictures must not destroy the retained packed reconstruction.
+        let will_freshly_upload = picture.as_ref().is_some_and(|p| {
+            let already_uploaded =
+                p.uploaded && self.uploaded_epoch == self.texture.destroy_epoch();
+            !already_uploaded && !p.decoded.picture.is_taken()
+        });
+        self.prepare_color_lut(
+            renderer,
+            will_freshly_upload
+                .then(|| picture.as_ref().map(|p| &p.decoded))
+                .flatten(),
+            current_enhancer_hdr,
+            will_freshly_upload,
+        );
         let mut freshly_uploaded = false;
         let mut scanned_out = false;
         let kms_was_engaged = self.kms_engaged();
@@ -591,14 +768,28 @@ impl Streaming {
             let now = session::now_us();
             let mut row = crate::timing_csv::Glass::default();
             for shown in self.glass.poll(now) {
-                if let Some(glass_us) = shown.glass_us() {
+                if self.vrr.check
+                    && self.vrr.fallback == PacingMode::Vsync
+                    && self.pacer.mode == PacingMode::HostTimes
+                    && self.settings.fractional_vsync
+                    && let Some(probe) = self.race_probe.as_mut()
+                    && let Some(hz) = self.plan.display.reported_refresh_hz()
+                {
+                    probe.observe_wayland(
+                        shown,
+                        hz,
+                        self.shared.fps_millihz.load(Ordering::Relaxed),
+                    );
+                }
+                let Some(answer) = crate::timing_csv::Glass::presented(shown) else {
+                    continue;
+                };
+                if let Some(glass_us) = answer.at_us {
                     self.doctor.shown(0, shown.ready_us, glass_us);
                     self.held_clock.shown(shown.frame, glass_us);
                     self.capture_latency.record_display(u64::from(shown.frame), glass_us, 0);
                 }
-                if let wl_presentation::Outcome::Presented { to_glass_ns, flags } = shown.outcome {
-                    row = crate::timing_csv::Glass { frame: Some(shown.frame), to_glass_us: to_glass_ns.map(|ns| ns / 1000), flags: Some(flags) };
-                }
+                row = answer;
             }
             (row, self.glass.timing(now))
         };
@@ -669,7 +860,9 @@ impl Streaming {
             self.held_draw.reset();
         }
         // A held stream's turns count from its pictures, not its redraws (`phase::HeldAnchor`).
-        if let Some(p) = picture.as_ref().filter(|_| !flipped.refused && self.vrr.held(self.pacer.mode) > 1) {
+        if let Some(p) = picture.as_ref().filter(|_| {
+            !flipped.refused && !flipped.present_failed && self.vrr.held(self.pacer.mode) > 1
+        }) {
             if cfg!(windows) {
                 self.held_anchor.presented(phase::last_present_count(renderer));
             } else {
@@ -802,6 +995,12 @@ impl Streaming {
     /// (then the renderer draws this frame).
     #[cfg(target_os = "linux")]
     fn kms_flip(&mut self, window: *mut SDL_Window, draw_overlay: &mut impl FnMut(&mut Self, *mut SDL_Renderer), picture: bool) -> Option<Flipped> {
+        if lut::gates_direct_paths(self.lut.is_active()) {
+            if let Some(kms) = self.kms.as_mut().filter(|k| k.engaged()) {
+                kms.give_up("3D LUT color calibration uses the renderer");
+            }
+            return None;
+        }
         if !self.kms_engaged() {
             return None;
         }

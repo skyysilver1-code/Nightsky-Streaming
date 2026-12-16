@@ -61,7 +61,7 @@ final class GameConnection {
     volatile Bitmap menuCover;
     HostLossWatch hostLossWatch;
     private Runnable openPlaySettled;
-    boolean streamFailed;
+    volatile boolean streamFailed;
     volatile String movedAwayTo;
     long moveWatchHandle;
     Runnable moveWatchTask;
@@ -196,6 +196,7 @@ final class GameConnection {
     void readCoverInto(ConnectingScreen screen) { GameStreamUiSetup.readCoverInto(game, this, screen); }
     Bitmap connectingCover() { Bitmap full = connectingCover; return full != null ? full : menuCover; }
     void dropConnectingCover() { connectingCover = null; }
+    void dropAllCovers() { connectingCover = null; menuCover = null; }
 
     void stageStarting(final String stage) {
         game.runOnUiThread(() -> {
@@ -258,6 +259,11 @@ final class GameConnection {
         hostLossWatch = new HostLossWatch(connectivity, host, game.conn.hostHttpsPort());
     }
 
+    private void endPlayback() {
+        game.videoOutput.stopDecoderWarmup();
+        launchCurtain.end();
+    }
+
     void stopConnection() {
         game.keyboardInput.hideFloatingKeyboard();
         game.thorControls.dismiss();
@@ -268,11 +274,12 @@ final class GameConnection {
             }
         }
         destroyMoveWatch();
-        launchCurtain.end();
+        endPlayback();
         if (hostLossWatch != null) hostLossWatch.stop();
         if (openPlaySettled != null) game.bitrateHandler.removeCallbacks(openPlaySettled);
         game.adaptation.stopFoundationAbr();
-        game.stylusButtons.releaseAll();
+        if (game.keyboardInput != null) game.keyboardInput.releaseKeyboardInput();
+        else game.stylusButtons.releaseAll();
         game.touchInput.releaseDesktopInput();
         if (game.trackpadPointer != null) game.trackpadPointer.stopMomentum();
         game.streamRecovery.rememberMicrophoneMute();
@@ -423,8 +430,8 @@ final class GameConnection {
     }
 
     void connectionTerminated(final int reportedErrorCode) {
-        // A curtain still down ends with the stream, even when a failure dialog skips stopConnection.
-        game.runOnUiThread(launchCurtain::end);
+        // Stop immediately, even when recovery checks delay stopConnection or a dialog skips it.
+        game.runOnUiThread(this::endPlayback);
         GameTerminationFlow.connectionTerminated(game, this, reportedErrorCode);
     }
 
@@ -524,13 +531,14 @@ final class GameConnection {
                 openPlaySettled = OpenPlay.settleAfter(game, game.bitrateHandler);
             }
             dropConnectingCover();
+            game.connected = true;
             // Stays over the stream while the game starts on the PC, when the launch has a curtain.
             if (game.spinner != null) {
                 game.spinner.setOnMenuListener(game::showStreamMenuFromController);
                 launchCurtain.hold(game.spinner);
             }
-            game.connected = true;
-            game.videoOutput.updateCompositorHeartbeat();
+            game.videoOutput.startDecoderWarmup();
+            game.videoOutput.updatePlaybackState();
             startHostLossWatch();
             game.conn.refreshNativeHostControl(() -> game.runOnUiThread(() -> {
                 game.menuActions.startUsbAutoForwarding();
@@ -561,12 +569,20 @@ final class GameConnection {
                 com.limelight.update.UpdateFlow.notifyForStream(game, game.conn.getHostDetails(),
                         () -> game.foreground && game.connected, text -> game.messages.alert(text, Toast.LENGTH_LONG));
                 // The PC's setup fallback, once per launch: a recovery's resume does not repeat it.
+                // A code this client knows keeps its alert; an unknown code's host text goes to the
+                // status line only, so a future host warning cannot toast on every connect until
+                // this client learns it. (No severity exists in the protocol yet: that is a
+                // separate host/client decision.)
+                String warningCode = game.conn.getLaunchWarningCode();
                 String warning = com.limelight.nvstream.http.LaunchWarning.text(
-                        game.conn.getLaunchWarningCode(), game.conn.getLaunchWarningMessage(),
+                        warningCode, game.conn.getLaunchWarningMessage(),
                         game.getString(R.string.launch_warning_virtual_display_unavailable),
                         game.getString(R.string.launch_warning_virtual_display_disabled_by_client));
                 if (warning != null) {
-                    game.messages.alert(warning, Toast.LENGTH_LONG);
+                    boolean known = com.limelight.nvstream.http.LaunchWarning.VIRTUAL_DISPLAY_UNAVAILABLE.equals(warningCode)
+                            || com.limelight.nvstream.http.LaunchWarning.VIRTUAL_DISPLAY_DISABLED_BY_CLIENT.equals(warningCode);
+                    if (known) game.messages.alert(warning, Toast.LENGTH_LONG);
+                    else game.messages.note(warning);
                 }
             }
             if (game.app.getRole() != NvApp.Role.INPUT_ONLY && !game.app.isControlAction()) {
@@ -579,6 +595,7 @@ final class GameConnection {
             game.keyboardInput.requestTextInput();
             startClipboardSync();
             game.touchInput.updateHostCursorShapes();
+            game.touchInput.updateMicButton();
             if (!game.conn.canSendInput()) {
                 if (game.gameTouchControls != null) game.gameTouchControls.hideForPip(true);
                 if (game.modernController != null) game.modernController.hide();
@@ -717,7 +734,7 @@ final class GameConnection {
         game.appSurfaceFrameRateVote = null;
         game.surfaceCreated = true;
         if (game.streamRecovery.resumeStoppedStreamIfNeeded()) return;
-        game.videoOutput.updateCompositorHeartbeat();
+        game.videoOutput.updatePlaybackState();
         LimeLog.info("Video surface: SurfaceView, pacing: " + game.prefConfig.framePacing);
         game.videoOutput.voteSurfaceFrameRate(surface);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) surface.setProducerThrottlingEnabled(false);
@@ -728,7 +745,7 @@ final class GameConnection {
         game.surfaceCreated = false;
         game.videoSurface = null;
         game.appSurfaceFrameRateVote = null;
-        game.videoOutput.updateCompositorHeartbeat();
+        game.videoOutput.updatePlaybackState();
         if (game.attemptedConnection && game.decoderRenderer != null) game.decoderRenderer.prepareForStop();
         if (game.exiting) {
             return;

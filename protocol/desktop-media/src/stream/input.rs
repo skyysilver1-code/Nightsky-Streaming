@@ -194,11 +194,19 @@ impl Streaming {
         }
     }
 
-    /// "Mute in background": the stream's sound is silenced while the window is not `focused`,
-    /// and comes back when it is. The audio keeps playing, as silence, so it stays in step.
+    /// "Mute in background" and session-lock muting: silences playback while the OS session is
+    /// locked (regardless of `mute_on_focus_loss` or window focus) or while unfocused with
+    /// `mute_on_focus_loss` enabled. Audio keeps playing as silence so it stays in step.
     pub fn audio_follows_focus(&self, focused: bool) {
-        let muted = self.settings.mute_on_focus_loss && !focused;
+        let muted = audio_should_mute(self.session_locked, self.settings.mute_on_focus_loss, focused);
         self.shared.background_muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Updates session-lock mute state independently of `mute_on_focus_loss`, and re-evaluates
+    /// playback mute against the current window focus.
+    pub fn set_session_locked(&mut self, locked: bool, focused: bool) {
+        self.session_locked = locked;
+        self.audio_follows_focus(focused);
     }
 
     /// Handles one SDL event while streaming.
@@ -227,18 +235,30 @@ impl Streaming {
             if self.touchpad_swallows(event) {
                 return;
             }
+            // macOS: hiding or minimizing gives the Mac's shortcuts back even when Microphone
+            // only drops the event below.
+            #[cfg(target_os = "macos")]
+            if self.plan.mic_only && matches!(kind, SDL_EVENT_WINDOW_MINIMIZED | SDL_EVENT_WINDOW_HIDDEN) {
+                self.direct_motion.set_mac_system_keys(window, false);
+            }
             if self.plan.mic_only && !mic_only_handles(kind) {
                 return;
             }
             match kind {
                 // Closing Microphone only's window goes back to the PCs; quitting still quits.
                 SDL_EVENT_WINDOW_CLOSE_REQUESTED if self.plan.mic_only => {
+                    #[cfg(target_os = "macos")]
+                    self.direct_motion.set_mac_system_keys(window, false);
                     self.exit = Some(Exit::User);
                 }
                 SDL_EVENT_QUIT if self.plan.mic_only => {
+                    #[cfg(target_os = "macos")]
+                    self.direct_motion.set_mac_system_keys(window, false);
                     self.exit.get_or_insert(Exit::CloseWindow);
                 }
                 SDL_EVENT_QUIT | SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
+                    #[cfg(target_os = "macos")]
+                    self.direct_motion.set_mac_system_keys(window, false);
                     self.exit = Some(Exit::CloseWindow);
                 }
                 SDL_EVENT_RENDER_DEVICE_RESET | SDL_EVENT_RENDER_DEVICE_LOST => {
@@ -247,7 +267,7 @@ impl Streaming {
                     self.note_render_device_lost(reason.into());
                 }
                 SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     {
                         self.last_output_size = (0, 0);
                     }
@@ -266,6 +286,10 @@ impl Streaming {
                     }
                 }
                 SDL_EVENT_WINDOW_FOCUS_LOST => {
+                    // Unconditional: even without capture (or with a stale grab), losing focus is
+                    // never the PC's keyboard anymore.
+                    #[cfg(target_os = "macos")]
+                    self.direct_motion.set_mac_system_keys(window, false);
                     self.focused = false;
                     self.audio_follows_focus(false);
                     self.raise_all_keys_with_pad_mask(pads.active_mask());
@@ -277,6 +301,10 @@ impl Streaming {
                         self.set_capture(window, false);
                         self.captured = true; // recapture on focus
                     }
+                }
+                #[cfg(target_os = "macos")]
+                SDL_EVENT_WINDOW_MINIMIZED | SDL_EVENT_WINDOW_HIDDEN => {
+                    self.direct_motion.set_mac_system_keys(window, false);
                 }
                 SDL_EVENT_WINDOW_FOCUS_GAINED => {
                     self.focused = true;
@@ -512,7 +540,7 @@ impl Streaming {
                             Some((adj, area))
                         };
                         let vp = self.mobile.video_viewport(fallback, (win_w, win_h));
-                        let (fx, fy) = if self.settings.flip_screen {
+                        let (fx, fy) = if self.settings.flip_screen && cfg!(target_os = "ios") {
                             (1.0 - f.x, 1.0 - f.y)
                         } else {
                             (f.x, f.y)
@@ -553,7 +581,7 @@ impl Streaming {
                         let rect = viewport(picture, area, self.settings.video_scaling, self.settings.align_video_top);
                         (rect, area)
                     });
-                    if self.settings.flip_screen {
+                    if self.settings.flip_screen && cfg!(target_os = "ios") {
                         let mut flipped = *event;
                         flipped.tfinger.x = 1.0 - f.x;
                         flipped.tfinger.y = 1.0 - f.y;
@@ -573,7 +601,7 @@ impl Streaming {
                         let rect = viewport(picture, area, self.settings.video_scaling, self.settings.align_video_top);
                         (rect, area)
                     });
-                    if self.settings.flip_screen && kind != SDL_EVENT_PEN_PROXIMITY_OUT {
+                    if self.settings.flip_screen && cfg!(target_os = "ios") && kind != SDL_EVENT_PEN_PROXIMITY_OUT {
                         let (mut win_w, mut win_h) = (0, 0);
                         SDL_GetWindowSize(window, &mut win_w, &mut win_h);
                         let (wf, hf) = (win_w.max(1) as f32, win_h.max(1) as f32);
@@ -887,8 +915,7 @@ impl Streaming {
                     unsafe {
                         let fullscreen = SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN != 0;
                         if fullscreen {
-                            SDL_SetWindowFullscreenMode(window, std::ptr::null());
-                            SDL_SetWindowFullscreen(window, false);
+                            crate::sdl::set_window_fullscreen(window, false);
                         } else {
                             let exclusive = self.settings.window_mode
                                 == crate::config::WindowMode::Fullscreen
@@ -896,7 +923,6 @@ impl Streaming {
                                 && !crate::kms::active();
                             if exclusive {
                                 let id = SDL_GetDisplayForWindow(window);
-                                let mut mode: SDL_DisplayMode = std::mem::zeroed();
                                 let refresh_hz = if self.plan.vrr {
                                     let mut count = 0;
                                     let modes = SDL_GetFullscreenDisplayModes(id, &mut count);
@@ -913,23 +939,17 @@ impl Streaming {
                                 } else {
                                     self.facts.fps as f32
                                 };
-                                if SDL_GetClosestFullscreenDisplayMode(
-                                    id,
+                                crate::sdl::enter_exclusive_fullscreen(
+                                    window,
                                     self.facts.width,
                                     self.facts.height,
                                     refresh_hz,
-                                    true,
-                                    &mut mode,
-                                ) {
-                                    SDL_SetWindowFullscreenMode(window, &mode);
-                                } else {
-                                    SDL_SetWindowFullscreenMode(window, std::ptr::null());
-                                }
+                                );
                             } else {
-                                SDL_SetWindowFullscreenMode(window, std::ptr::null());
+                                crate::sdl::set_window_fullscreen(window, true);
                             }
-                            SDL_SetWindowFullscreen(window, true);
                         }
+                        crate::sdl::sync_window(window);
                     }
                     self.raise_all_keys_with_pad_mask(pads.active_mask());
                     return;
@@ -980,6 +1000,12 @@ impl Streaming {
             }
         });
     }
+}
+
+/// Whether audio output should be muted: a locked OS session always mutes (regardless of
+/// `mute_on_focus_loss`), while focus loss only mutes when `mute_on_focus_loss` is enabled.
+fn audio_should_mute(session_locked: bool, mute_on_focus_loss: bool, focused: bool) -> bool {
+    session_locked || (mute_on_focus_loss && !focused)
 }
 
 #[cfg(test)]
@@ -1125,5 +1151,18 @@ mod mic_only_tests {
             key_input(SDL_SCANCODE_RALT, SDL_KMOD_RALT, false, true, false),
             Some(KeyInput { code: 0x5C, modifiers: modifier::META, flags: 0 })
         );
+    }
+
+    #[test]
+    fn session_lock_mutes_independently_of_focus_loss_setting() {
+        // Default mute_on_focus_loss = false: locked session must still mute even if focused.
+        assert!(audio_should_mute(true, false, true));
+        assert!(audio_should_mute(true, false, false));
+        assert!(!audio_should_mute(false, false, false));
+        assert!(!audio_should_mute(false, false, true));
+        // With mute_on_focus_loss = true: unlocking restores focus-based muting.
+        assert!(audio_should_mute(true, true, true));
+        assert!(audio_should_mute(false, true, false));
+        assert!(!audio_should_mute(false, true, true));
     }
 }

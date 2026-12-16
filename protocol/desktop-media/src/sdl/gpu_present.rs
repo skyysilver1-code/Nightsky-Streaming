@@ -191,7 +191,7 @@ pub(super) unsafe fn pq_renderer(window: *mut SDL_Window, props: SDL_PropertiesI
                 }
                 let why = if renderer.is_null() { super::error() } else { "the swapchain is not HDR10".to_owned() };
                 if !renderer.is_null() {
-                    crate::sdl::destroy_renderer(renderer);
+                    let _ = crate::sdl::destroy_renderer(renderer);
                 }
                 SDL_ClearProperty(window_props, PASS_THROUGH_PROPERTY.as_ptr());
                 why
@@ -238,6 +238,16 @@ pub fn read_back_frames(renderer: *mut SDL_Renderer, read_back: bool) {
 pub fn window_target_frames(renderer: *mut SDL_Renderer) -> i64 {
     // SAFETY: a live renderer and a property name constant.
     unsafe { SDL_GetNumberProperty(SDL_GetRendererProperties(renderer), WINDOW_TARGET_FRAMES_PROPERTY.as_ptr(), 0) }
+}
+
+/// Whether SDL's current video driver is `name`, without [`video_driver`]'s String allocation.
+#[cfg(target_os = "linux")]
+pub fn video_driver_is(name: &str) -> bool {
+    // SAFETY: SDL returns a static string or null.
+    unsafe {
+        let driver = SDL_GetCurrentVideoDriver();
+        !driver.is_null() && CStr::from_ptr(driver).to_bytes() == name.as_bytes()
+    }
 }
 
 /// SDL's video driver ("wayland", "x11", ...), empty before SDL_Init.

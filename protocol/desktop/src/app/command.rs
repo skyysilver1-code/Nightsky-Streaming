@@ -166,8 +166,7 @@ impl App {
                     plan.confirm_replace = true;
                     self.refresh_plan(&mut plan);
                     let stopping = self.take_stopping();
-                    self.attempts
-                        .begin(Connecting::start(*plan, self.waker.clone(), stopping));
+                    self.begin_attempt(Connecting::start(*plan, self.waker.clone(), stopping));
                 }
             }
             Command::Pair(host) => {
@@ -605,6 +604,67 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                     Err(e) => self
                         .launcher
                         .message(tr("Could not save HDR calibration"), e.to_string()),
+                }
+            }
+            Command::ImportColorLut {
+                display_id,
+                display_name,
+                kind,
+            } => {
+                if !cfg!(target_os = "ios")
+                    && self.color_lut_file.is_none()
+                    && !display_id.trim().is_empty()
+                {
+                    self.launcher.color_lut_error = None;
+                    self.color_lut_file = Some((
+                        kind,
+                        display_id,
+                        display_name,
+                        sdl::choose_cube_file(self.window),
+                    ));
+                }
+            }
+            Command::SetColorLutEnabled {
+                display_id,
+                kind,
+                enabled,
+            } => {
+                if display_id.trim().is_empty() {
+                    return;
+                }
+                self.launcher.color_lut_error = None;
+                let mut next = self.launcher.color_lut_store.clone();
+                if next.set_enabled(&display_id, kind, enabled) {
+                    match self.store.save_color_luts(&next) {
+                        Ok(()) => {
+                            self.launcher.color_lut_store = next;
+                            self.sync_color_lut_status();
+                        }
+                        Err(e) => {
+                            self.launcher.color_lut_error =
+                                Some(trf("Could not save 3D LUT settings: {}", &[&e]));
+                        }
+                    }
+                }
+            }
+            Command::RemoveColorLut { display_id, kind } => {
+                if display_id.trim().is_empty() {
+                    return;
+                }
+                self.launcher.color_lut_error = None;
+                let mut next = self.launcher.color_lut_store.clone();
+                if next.remove_slot(&display_id, kind) {
+                    match self.store.save_color_luts(&next) {
+                        Ok(()) => {
+                            self.launcher.color_lut_store = next;
+                            self.sync_color_lut_status();
+                            self.launcher.toast(tr("3D LUT removed."));
+                        }
+                        Err(e) => {
+                            self.launcher.color_lut_error =
+                                Some(trf("Could not save 3D LUT settings: {}", &[&e]));
+                        }
+                    }
                 }
             }
             // Android's Export latency CSV: the last stream's file, saved where the dialog says.

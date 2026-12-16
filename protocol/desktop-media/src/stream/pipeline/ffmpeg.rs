@@ -74,6 +74,54 @@ impl PictureDecoder for media::VideoDecoder {
     }
 }
 
+/// The rav1d software AV1 floor (`media::SwAv1`) behind the same seam, so what feeds a
+/// `VideoDecoder` feeds it unchanged; in the stream it stands inside one (the AV1 software
+/// rung, `media::VideoDecoder::open_for`), never in place of the FFmpeg rung order.
+impl PictureDecoder for media::SwAv1 {
+    type Picture = media::Frame;
+    fn send(&mut self, data: &[u8], pts: i64) -> i32 {
+        media::SwAv1::send(self, data, pts)
+    }
+    fn receive(&mut self) -> Received {
+        media::SwAv1::receive(self)
+    }
+    fn asynchronous(&self) -> bool {
+        media::SwAv1::asynchronous(self)
+    }
+}
+
+/// The libde265 software HEVC floor (`media::SwHevc`) behind the same seam, so what feeds a
+/// `VideoDecoder` feeds it unchanged; in the stream it stands inside one (the HEVC software
+/// rung, `media::VideoDecoder::open_for`), never in place of the FFmpeg rung order.
+impl PictureDecoder for media::SwHevc {
+    type Picture = media::Frame;
+    fn send(&mut self, data: &[u8], pts: i64) -> i32 {
+        media::SwHevc::send(self, data, pts)
+    }
+    fn receive(&mut self) -> Received {
+        media::SwHevc::receive(self)
+    }
+    fn asynchronous(&self) -> bool {
+        media::SwHevc::asynchronous(self)
+    }
+}
+
+/// The openh264 software H.264 floor (`media::SwH264`) behind the same seam, so what feeds a
+/// `VideoDecoder` feeds it unchanged; in the stream it stands inside one (the H.264 software
+/// rung, `media::VideoDecoder::open_for`), never in place of the FFmpeg rung order.
+impl PictureDecoder for media::SwH264 {
+    type Picture = media::Frame;
+    fn send(&mut self, data: &[u8], pts: i64) -> i32 {
+        media::SwH264::send(self, data, pts)
+    }
+    fn receive(&mut self) -> Received {
+        media::SwH264::receive(self)
+    }
+    fn asynchronous(&self) -> bool {
+        media::SwH264::asynchronous(self)
+    }
+}
+
 impl DecodedPicture for media::Frame {
     fn pts(&self) -> i64 {
         self.info().pts
@@ -527,10 +575,11 @@ impl Decoder {
         #[cfg(target_os = "linux")]
         eprintln!("nightjar: video path: {}, pictures {}", decoder.hardware.label(), decoder.route());
         *lock(&self.shared.decoder_name) = decoder.name.clone();
-        let from_memory = packed_from_memory(setup, mapped || matches!(decoder.hardware, Hardware::Vulkan(_)));
+        let on_gpu = mapped || matches!(decoder.hardware, Hardware::Vulkan(_));
+        let from_memory = packed_from_memory(setup, on_gpu);
         if let Some((width, height)) = from_memory {
             eprintln!("nightjar: full chroma (packed 4:4:4): each {width}x{height} picture is copied through memory and rebuilt on the GPU");
-        } else if setup.chroma_packing != 0 {
+        } else if setup.chroma_packing != 0 && on_gpu {
             eprintln!("nightjar: full chroma (packed 4:4:4): pictures are rebuilt on the GPU from its Vulkan images");
         }
         *lock(&self.shared.packed_from_memory) = from_memory;
@@ -563,7 +612,7 @@ impl Decoder {
             let ready_us = session::now_us();
             let counters = &self.shared.counters;
             counters.decoded.fetch_add(1, Ordering::Relaxed);
-            counters.decode_us_total.fetch_add(ready_us - start, Ordering::Relaxed);
+            counters.record_decode_us(ready_us - start);
             let mut timing = lock(&self.shared.decode_window);
             timing.samples += 1;
             timing.queue_us += start.saturating_sub(frame.enqueue_time_us);
@@ -601,8 +650,102 @@ impl Decoder {
                 }
             };
         }
+        // Native Vulkan Video H.264 path (bypasses FFmpeg's synchronous wrapper; default off,
+        // and the rung refuses at setup until the presenter can sample its pictures).
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        if self.vk_direct.is_some() {
+            let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
+            if ready_us != 0 && ready_us >= self.installed_us {
+                self.fallback_from_vk_direct("its pictures cannot be shown");
+                return DecodeStatus::NeedIdr;
+            }
+            let result = self
+                .vk_direct
+                .as_mut()
+                .expect("checked above")
+                .submit_frame(frame);
+            return match result {
+                Ok(status) => status,
+                Err(super::vk_direct::VkDirectError::DeviceLost(reason)) => {
+                    eprintln!(
+                        "nightjar: native Vulkan decode lost the shared render device ({reason}); stopping decoder for renderer recovery"
+                    );
+                    // Publish loss BEFORE dropping `self.vk_direct` so renderer recovery observes
+                    // it even if destroying the dead Vulkan session blocks or runs during teardown.
+                    self.shared.render_device_lost.store(true, Ordering::Release);
+                    self.shared.notify(crate::stream::Notice::RenderDeviceLost(
+                        crate::strings::tr(crate::render_device::lost_reason()).to_owned(),
+                    ));
+                    self.vk_direct = None;
+                    self.decoder = None;
+                    self.in_flight.clear();
+                    self.failing.given_up = true;
+                    DecodeStatus::Ok
+                }
+                Err(super::vk_direct::VkDirectError::Fallback(reason)) => {
+                    self.fallback_from_vk_direct(&reason);
+                    DecodeStatus::NeedIdr
+                }
+            };
+        }
+        // Native D3D12VA H.264 path (bypasses FFmpeg's synchronous wrapper; default off,
+        // and the rung refuses at setup until the presenter can show its pictures).
+        #[cfg(windows)]
+        if self.d3d12_direct.is_some() {
+            let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
+            if ready_us != 0 && ready_us >= self.installed_us {
+                self.fallback_from_d3d12_direct("its pictures cannot be shown");
+                return DecodeStatus::NeedIdr;
+            }
+            let result = self
+                .d3d12_direct
+                .as_mut()
+                .expect("checked above")
+                .submit_frame(frame);
+            return match result {
+                Ok(status) => status,
+                Err(reason) => {
+                    self.fallback_from_d3d12_direct(&reason);
+                    DecodeStatus::NeedIdr
+                }
+            };
+        }
+        // Native V4L2 M2M path (bypasses FFmpeg's synchronous wrapper; default off,
+        // and the rung refuses at setup until the presenter can import its pictures).
+        #[cfg(target_os = "linux")]
+        if self.v4l2_direct.is_some() {
+            let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
+            if ready_us != 0 && ready_us >= self.installed_us {
+                self.fallback_from_v4l2_direct("its pictures cannot be shown");
+                return DecodeStatus::NeedIdr;
+            }
+            let result = self
+                .v4l2_direct
+                .as_mut()
+                .expect("checked above")
+                .submit_frame(frame);
+            return match result {
+                Ok(status) => status,
+                Err(reason) => {
+                    self.fallback_from_v4l2_direct(&reason);
+                    DecodeStatus::NeedIdr
+                }
+            };
+        }
         // The next decoder starts from a key frame.
         if self.presenter_refused() { return DecodeStatus::NeedIdr; }
+        // A native VA-API session replaces the FFmpeg decoder. Submit even its first
+        // picture here, before the empty-FFmpeg-slot early return below.
+        #[cfg(target_os = "linux")]
+        if let Some(vaapi) = self.vaapi_direct.as_mut() {
+            return match vaapi.submit_frame(frame) {
+                Ok(status) => status,
+                Err(reason) => {
+                    self.fallback_from_vaapi_direct(&reason);
+                    DecodeStatus::NeedIdr
+                }
+            };
+        }
         let Some(decoder) = self.decoder.as_mut() else {
             return DecodeStatus::Ok;
         };
@@ -641,7 +784,7 @@ impl Decoder {
                 let own = take_in_flight(in_flight, (pts >> 32) as u32).unwrap_or(sent);
                 let counters = &shared.counters;
                 counters.decoded.fetch_add(1, Ordering::Relaxed);
-                counters.decode_us_total.fetch_add(ready.saturating_sub(own.input_us), Ordering::Relaxed);
+                counters.record_decode_us(ready.saturating_sub(own.input_us));
                 let mut timing = lock(&shared.decode_window);
                 if timing.samples == 0 { timing.first_us = ready; }
                 timing.last_us = ready;

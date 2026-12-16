@@ -143,7 +143,7 @@ pub fn module_of(tile: &str) -> Option<Module> {
         "floating_keyboard" | "thor_controls" => Module::Quick,
         // Nightsky: CAS / Luma sharpening is part of the picture.
         "cas" => Module::Picture,
-        "bitrate" | "rate_change" | "video_output" | "overlay_page" | "picture" | "video_scaling" | "automatic_quality"
+        "bitrate" | "rate_change" | "video_output" | "overlay_page" | "picture" | "color_lut" | "video_scaling" | "automatic_quality"
         | "automatic_bitrate" | "stream_size" | "stream_health" | "export_statistics" | "picture_position"
         | "flip_screen" => Module::Picture,
         // The PC's night mode and headphone surround are sound, beside the microphone.

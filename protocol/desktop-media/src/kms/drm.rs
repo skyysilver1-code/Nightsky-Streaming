@@ -3,8 +3,9 @@
 //! commits, property blobs, framebuffers of DMA-BUFs and dumb buffers. Everything works on a file
 //! descriptor the caller owns (SDL's, which holds DRM master on the KMSDRM video driver).
 
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 
 use super::plan::{self, Mode, Output, Plane, PlaneKind, Zpos};
 
@@ -321,6 +322,8 @@ const OBJ_GETPROPERTIES: u32 = iowr::<ObjProperties>(0xB9);
 const ATOMIC: u32 = iowr::<Atomic>(0xBC);
 const CREATEPROPBLOB: u32 = iowr::<CreateBlob>(0xBD);
 const DESTROYPROPBLOB: u32 = iowr::<DestroyBlob>(0xBE);
+/// `DRM_IO(0x1f)`: no argument, refused when this descriptor is not the master.
+const DROP_MASTER: u32 = (0x64 << 8) | 0x1f;
 
 pub const OBJECT_CRTC: u32 = 0xcccc_cccc;
 pub const OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
@@ -340,8 +343,26 @@ const PROP_SIGNED_RANGE: u32 = 2 << 6;
 
 pub const ATOMIC_PAGE_FLIP_ASYNC: u32 = 0x02;
 pub const ATOMIC_TEST_ONLY: u32 = 0x0100;
+pub const ATOMIC_NONBLOCK: u32 = 0x0200;
 pub const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
 const FB_MODIFIERS: u32 = 1 << 1;
+
+/// Ensures `ATOMIC_NONBLOCK` is always paired with `ATOMIC_PAGE_FLIP_ASYNC`, as required by the
+/// Linux kernel's `drm_mode_atomic_ioctl` (`-EINVAL` otherwise).
+pub const fn effective_atomic_flags(flags: u32) -> u32 {
+    if (flags & ATOMIC_PAGE_FLIP_ASYNC) != 0 {
+        flags | ATOMIC_NONBLOCK
+    } else {
+        flags
+    }
+}
+
+/// Whether an ioctl failure is worth an immediate retry: only an interrupted call. A
+/// persistent `EAGAIN` returned as an error instead of spinning here, so a stuck device
+/// cannot hang the present thread at 100% CPU (nightjar#260 follow-up).
+fn worth_retrying(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EINTR)
+}
 
 fn ioctl<T>(fd: RawFd, request: u32, arg: &mut T) -> std::io::Result<()> {
     loop {
@@ -349,7 +370,7 @@ fn ioctl<T>(fd: RawFd, request: u32, arg: &mut T) -> std::io::Result<()> {
         // through the call with the counts it gives.
         if unsafe { libc::ioctl(fd, request as _, arg as *mut T) } == 0 { return Ok(()); }
         let error = std::io::Error::last_os_error();
-        if !matches!(error.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) { return Err(error); }
+        if !worth_retrying(&error) { return Err(error); }
     }
 }
 
@@ -405,6 +426,15 @@ impl Props {
 /// A DRM card through a file descriptor the caller owns and keeps open.
 pub struct Card {
     fd: RawFd,
+    /// A second descriptor for the same device node, opened by [`Card::new`] and used only to
+    /// import DMA-BUF framebuffers. GEM handles are per-descriptor and are not refcounted per
+    /// importer: importing through SDL's descriptor (whose handle namespace Mesa/VA-API share)
+    /// and closing the imported handle deletes Mesa's own handle for that buffer, so the next
+    /// submission aborts with a rejected CS (nightjar#260). On this private descriptor our
+    /// handles are ours alone to close. `None` when no second open was possible.
+    prime_fd: Option<std::fs::File>,
+    /// Set once importing on `prime_fd` has failed, so later pictures use `fd` directly.
+    prime_disabled: Cell<bool>,
     /// Property definitions by id, read once.
     infos: std::cell::RefCell<HashMap<u32, PropInfo>>,
 }
@@ -414,6 +444,19 @@ pub struct Card {
 pub struct Framebuffer {
     pub id: u32,
     handles: Vec<u32>,
+    /// The handles live on the card's private import descriptor, so removal closes them there.
+    on_prime: bool,
+}
+
+#[cfg(test)]
+impl Framebuffer {
+    pub(crate) fn test_dummy(id: u32) -> Self {
+        Self {
+            id,
+            handles: Vec::new(),
+            on_prime: false,
+        }
+    }
 }
 
 /// A dumb buffer mapped into memory.
@@ -434,6 +477,47 @@ impl DumbBuffer {
     }
 }
 
+/// Opens the device node behind `fd` a second time, as this process's private descriptor for
+/// importing DMA-BUFs (see [`Card::prime_fd`]). The node is matched by device number, so SDL's
+/// descriptor and this one are different open file descriptions of the same card. Opening a card
+/// no one masters would make this descriptor master, so master is dropped at once, as in
+/// `stream::drm_vrr`. `None` when the node cannot be reopened; the caller then imports on `fd`.
+fn open_prime_fd(fd: RawFd) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // SAFETY: `fd` is the caller's live card descriptor; `stat` addresses a stack struct.
+    let mut wanted = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd, &mut wanted) } != 0 {
+        return None;
+    }
+    let mut names: Vec<std::path::PathBuf> = std::fs::read_dir("/dev/dri")
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.file_name().is_some_and(|name| name.to_str().is_some_and(|name| name.starts_with("card"))))
+        .collect();
+    names.sort();
+    for path in names {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&path)
+            .or_else(|_| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_CLOEXEC).open(&path))
+        else {
+            continue;
+        };
+        // SAFETY: `file` is a live descriptor we own; `stat` addresses a stack struct.
+        let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut stat) } != 0 || stat.st_rdev != wanted.st_rdev {
+            continue;
+        }
+        // SAFETY: DROP_MASTER takes no argument; refused when not master, which is fine.
+        unsafe { libc::ioctl(file.as_raw_fd(), DROP_MASTER as _, 0) };
+        return Some(file);
+    }
+    None
+}
+
 /// How many connectors have a display connected, on card `index` (`SDL_KMSDRM_DEVICE_INDEX`) or
 /// every card in /dev/dri; None when no card could be read. Reads only: no DRM master needed.
 pub fn connected_displays(index: Option<u32>) -> Option<usize> {
@@ -445,7 +529,7 @@ pub fn connected_displays(index: Option<u32>) -> Option<usize> {
         let Some(number) = name.to_str().and_then(|n| n.strip_prefix("card")).and_then(|n| n.parse::<u32>().ok()) else { continue };
         if index.is_some_and(|wanted| wanted != number) { continue; }
         let Ok(file) = std::fs::File::open(entry.path()) else { continue };
-        let card = Card { fd: file.as_raw_fd(), infos: Default::default() };
+        let card = Card { fd: file.as_raw_fd(), prime_fd: None, prime_disabled: Cell::new(false), infos: Default::default() };
         let Ok((_, connectors)) = card.resources() else { continue };
         read_any = true;
         count += connectors.iter().filter(|&&id| card.connector(id).is_ok_and(|(conn, _)| conn.connection == CONNECTED)).count();
@@ -457,7 +541,7 @@ impl Card {
     /// The card behind `fd`, with atomic modesetting and universal planes asked for (SDL 3.4
     /// turns them off on its descriptor whenever it drops DRM master).
     pub fn new(fd: RawFd) -> Result<Self, String> {
-        let card = Self { fd, infos: Default::default() };
+        let card = Self { fd, prime_fd: open_prime_fd(fd), prime_disabled: Cell::new(false), infos: Default::default() };
         card.set_client_cap(CLIENT_CAP_UNIVERSAL_PLANES, 1).map_err(|e| format!("universal planes: {e}"))?;
         card.set_client_cap(CLIENT_CAP_ATOMIC, 1).map_err(|e| format!("atomic modesetting is unsupported: {e}"))?;
         Ok(card)
@@ -661,14 +745,36 @@ impl Card {
     }
 
     /// A framebuffer of DMA-BUFs (`fds` the objects of `layout`): each object becomes a GEM handle
-    /// of this card, closed with the framebuffer.
+    /// of this card, closed with the framebuffer. Imported on the private descriptor when one is
+    /// open (see [`Card::prime_fd`]), so closing our handles can never delete a handle Mesa or
+    /// VA-API owns on SDL's descriptor (nightjar#260); a driver that refuses framebuffer creation
+    /// across the non-master descriptor falls back to importing on `fd` itself. Per-frame
+    /// parameter errors (`EINVAL`, etc.) propagate instead of disabling `prime_fd`.
     pub fn add_dmabuf_fb(&self, layout: &plan::FbLayout, fds: &[i32]) -> std::io::Result<Framebuffer> {
+        if !self.prime_disabled.get()
+            && let Some(prime) = self.prime_fd.as_ref()
+        {
+            match self.add_fb_on(prime.as_raw_fd(), layout, fds, true) {
+                Ok(fb) => return Ok(fb),
+                Err(error) if should_disable_prime_fd(&error) => {
+                    // Importing on SDL's descriptor reopens the #260 handle-aliasing
+                    // hazard, so say so once instead of failing silently forever.
+                    eprintln!("nightjar: kms: importing pictures on the private descriptor failed ({error}); falling back to SDL's descriptor for this session");
+                    self.prime_disabled.set(true);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.add_fb_on(self.fd, layout, fds, false)
+    }
+
+    fn add_fb_on(&self, card_fd: RawFd, layout: &plan::FbLayout, fds: &[i32], on_prime: bool) -> std::io::Result<Framebuffer> {
         let mut handles: Vec<u32> = Vec::new();
         let mut object_handles = Vec::new();
         for &fd in fds {
             let mut prime = PrimeHandle { fd, ..Default::default() };
-            if let Err(error) = ioctl(self.fd, PRIME_FD_TO_HANDLE, &mut prime) {
-                self.close_handles(&handles);
+            if let Err(error) = ioctl(card_fd, PRIME_FD_TO_HANDLE, &mut prime) {
+                self.close_handles(card_fd, &handles);
                 return Err(error);
             }
             if !handles.contains(&prime.handle) { handles.push(prime.handle); }
@@ -679,7 +785,7 @@ impl Card {
         if modifiers { cmd.flags = FB_MODIFIERS; }
         for (i, plane) in layout.planes.iter().enumerate().take(4) {
             let Some(&handle) = object_handles.get(plane.object) else {
-                self.close_handles(&handles);
+                self.close_handles(card_fd, &handles);
                 return Err(std::io::Error::other(format!("no object {}", plane.object)));
             };
             cmd.handles[i] = handle;
@@ -687,24 +793,30 @@ impl Card {
             cmd.offsets[i] = plane.offset;
             if modifiers { cmd.modifier[i] = layout.modifier; }
         }
-        if let Err(error) = ioctl(self.fd, ADDFB2, &mut cmd) {
-            self.close_handles(&handles);
+        if let Err(error) = ioctl(card_fd, ADDFB2, &mut cmd) {
+            self.close_handles(card_fd, &handles);
             return Err(error);
         }
-        Ok(Framebuffer { id: cmd.fb_id, handles })
+        Ok(Framebuffer { id: cmd.fb_id, handles, on_prime })
     }
 
-    fn close_handles(&self, handles: &[u32]) {
+    fn close_handles(&self, card_fd: RawFd, handles: &[u32]) {
         for &handle in handles {
             let mut close = GemClose { handle, pad: 0 };
-            let _ = ioctl(self.fd, GEM_CLOSE, &mut close);
+            let _ = ioctl(card_fd, GEM_CLOSE, &mut close);
         }
     }
 
     pub fn remove_fb(&self, fb: Framebuffer) {
+        // The framebuffer (and its handles) were created on one descriptor; remove them there.
+        let card_fd = if fb.on_prime {
+            self.prime_fd.as_ref().map_or(self.fd, |prime| prime.as_raw_fd())
+        } else {
+            self.fd
+        };
         let mut id = fb.id;
-        let _ = ioctl(self.fd, RMFB, &mut id);
-        self.close_handles(&fb.handles);
+        let _ = ioctl(card_fd, RMFB, &mut id);
+        self.close_handles(card_fd, &fb.handles);
     }
 
     /// A 32-bit dumb buffer of `format` (ARGB8888, XRGB8888, XRGB2101010, or XBGR2101010)
@@ -833,9 +945,9 @@ impl Card {
         let _ = ioctl(self.fd, DESTROY_DUMB, &mut destroy);
     }
 
-    /// One atomic commit of `sets` (object, property, value), with `flags` (TEST_ONLY,
-    /// ALLOW_MODESET, PAGE_FLIP_ASYNC). Blocking: it returns once the commit is on the screen,
-    /// as a V-Sync present returns.
+    /// One atomic commit of `sets` (object, property, value), with `flags` (`TEST_ONLY`,
+    /// `NONBLOCK`, `ALLOW_MODESET`, `PAGE_FLIP_ASYNC`). Without `NONBLOCK`, it blocks until the
+    /// commit is on the screen, as a V-Sync present returns.
     pub fn commit(&self, sets: &[(u32, u32, u64)], flags: u32) -> std::io::Result<()> {
         self.commit_with(&mut plan::AtomicBuffers::default(), sets, flags)
     }
@@ -845,7 +957,7 @@ impl Card {
     pub fn commit_with(&self, buffers: &mut plan::AtomicBuffers, sets: &[(u32, u32, u64)], flags: u32) -> std::io::Result<()> {
         buffers.fill(sets);
         let mut atomic = Atomic {
-            flags,
+            flags: effective_atomic_flags(flags),
             count_objs: buffers.objects().len() as u32,
             objs_ptr: buffers.objects().as_ptr() as u64,
             count_props_ptr: buffers.counts().as_ptr() as u64,
@@ -854,5 +966,65 @@ impl Card {
             ..Default::default()
         };
         ioctl(self.fd, ATOMIC, &mut atomic)
+    }
+}
+
+fn should_disable_prime_fd(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EACCES | libc::EPERM | libc::ENODEV)
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_interrupted_ioctl_is_retried() {
+        let interrupted = std::io::Error::from_raw_os_error(libc::EINTR);
+        let again = std::io::Error::from_raw_os_error(libc::EAGAIN);
+        let other = std::io::Error::from_raw_os_error(libc::EINVAL);
+        assert!(worth_retrying(&interrupted));
+        assert!(!worth_retrying(&again), "a persistent EAGAIN must surface as an error, not spin");
+        assert!(!worth_retrying(&other));
+    }
+
+    #[test]
+    fn async_page_flip_always_includes_atomic_nonblock() {
+        assert_eq!(ATOMIC_NONBLOCK, 0x0200);
+        assert_eq!(
+            effective_atomic_flags(ATOMIC_PAGE_FLIP_ASYNC),
+            ATOMIC_NONBLOCK | ATOMIC_PAGE_FLIP_ASYNC
+        );
+        assert_eq!(
+            effective_atomic_flags(ATOMIC_ALLOW_MODESET),
+            ATOMIC_ALLOW_MODESET
+        );
+        assert_eq!(effective_atomic_flags(0), 0);
+    }
+
+    #[test]
+    fn prime_fd_fallback_only_disables_for_permission_or_device_errors() {
+        for errno in [libc::EACCES, libc::EPERM, libc::ENODEV] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert!(
+                should_disable_prime_fd(&err),
+                "errno {errno} should fall back off prime_fd"
+            );
+        }
+        let perm = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(should_disable_prime_fd(&perm));
+
+        for errno in [libc::EINVAL, libc::ENOMEM, libc::ENOENT, libc::EBADF] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert!(
+                !should_disable_prime_fd(&err),
+                "transient/format error {errno} must not permanently disable prime_fd"
+            );
+        }
+        let other = std::io::Error::other("bad object");
+        assert!(!should_disable_prime_fd(&other));
     }
 }

@@ -52,8 +52,13 @@ final class MediaCodecAsyncMode {
     private volatile boolean active;
     private volatile boolean modeCommitted;
     private volatile HandlerThread callbackThread;
+    private volatile int callbackThreadId;
     private volatile Handler callbackHandler;
     private volatile Thread drainThread;
+    // Guarded by lifecycleLock. Detached workers cannot receive new work, but may
+    // still be inside MediaCodec when the bounded stop returns.
+    private Thread retiringDrain;
+    private Thread retiringCallback;
     private volatile ArrayBlockingQueue<Integer> availableInputBuffers;
     private final AtomicInteger codecGeneration = new AtomicInteger();
     // Counts in-flight flush barriers posted to callbackHandler: any callback executing while > 0
@@ -110,6 +115,12 @@ final class MediaCodecAsyncMode {
             if (r.stopping) {
                 return;
             }
+            if (!retiredWorkersEndedLocked()) {
+                // A failed setCallback rolled back to sync. Reusing the shared queues
+                // and setting active again could let the old drain consume new frames.
+                LimeLog.warning("Staying in sync mode while the previous async decoder workers stop");
+                return;
+            }
             modeCommitted = false;
             synchronized (pendingOutputs) {
                 quiesceRequested = false;
@@ -123,6 +134,8 @@ final class MediaCodecAsyncMode {
                 thread.start();
                 callbackThread = thread;
                 callbackHandler = new Handler(thread.getLooper());
+                // Cached once per callback thread instead of reading it on every frame.
+                callbackThreadId = thread.getThreadId();
             }
             if (availableInputBuffers == null) {
                 availableInputBuffers = new ArrayBlockingQueue<>(INPUT_QUEUE_CAPACITY);
@@ -336,6 +349,11 @@ final class MediaCodecAsyncMode {
     /**
      * Polls the next already-decoded output coalesced on {@code drainThread} without invoking
      * synchronous {@code dequeueOutputBuffer}. Called only on {@code drainThread}.
+     *
+     * <p>When a format-change sentinel is at the head of {@code pendingOutputs}, this returns
+     * {@link MediaCodec#INFO_OUTPUT_FORMAT_CHANGED} without consuming it so {@code drainLoop()}
+     * applies {@code item.format} once in FIFO order; callers must not invoke
+     * {@code onOutputFormatChanged()} manually on async polls.
      */
     int pollPendingOutput(BufferInfo outInfo) {
         synchronized (pendingOutputs) {
@@ -461,7 +479,14 @@ final class MediaCodecAsyncMode {
         requestQuiesce();
     }
 
-    void stopAndJoin() {
+    private boolean retiredWorkersEndedLocked() {
+        if (retiringDrain != null && !retiringDrain.isAlive()) retiringDrain = null;
+        if (retiringCallback != null && !retiringCallback.isAlive()) retiringCallback = null;
+        return retiringDrain == null && retiringCallback == null;
+    }
+
+    /** Wait only for newly detached workers. Cleanup rechecks any late exits without waiting again. */
+    boolean stopAndJoin() {
         HandlerThread cbThread;
         Handler cbHandler;
         Thread dThread;
@@ -477,17 +502,21 @@ final class MediaCodecAsyncMode {
                 wakeInputWaiters();
                 availableInputBuffers = null;
             }
+            if (cbThread != null) retiringCallback = cbThread;
+            if (dThread != null) retiringDrain = dThread;
             callbackHandler = null;
             callbackThread = null;
+            callbackThreadId = 0;
             drainThread = null;
-        }
-        synchronized (pendingOutputs) {
-            quiesceRequested = false;
-            startHintsRequested = false;
-            while (!pendingOutputs.isEmpty()) {
-                recycleOutputLocked(pendingOutputs.pollFirst());
+            // Finish resetting the queues before another setup can reuse them.
+            synchronized (pendingOutputs) {
+                quiesceRequested = false;
+                startHintsRequested = false;
+                while (!pendingOutputs.isEmpty()) {
+                    recycleOutputLocked(pendingOutputs.pollFirst());
+                }
+                pendingOutputs.notifyAll();
             }
-            pendingOutputs.notifyAll();
         }
         if (cbHandler != null && cbThread != null) {
             if (!cbHandler.post(cbThread::quit)) {
@@ -503,6 +532,9 @@ final class MediaCodecAsyncMode {
         }
         if (interrupted) {
             Thread.currentThread().interrupt();
+        }
+        synchronized (lifecycleLock) {
+            return drainThread == null && callbackThread == null && retiredWorkersEndedLocked();
         }
     }
 
@@ -553,8 +585,8 @@ final class MediaCodecAsyncMode {
     private void drainLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
         DecoderPerformanceHints performanceHints = null;
-        boolean hintsActive = false;
-        boolean cpuTime = false;
+        boolean cpuTime = r.prefs.phonePerformanceHints &&
+                MediaCodecHelper.debugSwitch(DecoderPerformanceHints.CPU_TIME_SWITCH, true);
         try {
             while (active && !r.stopping) {
                 boolean initHints = false;
@@ -612,9 +644,6 @@ final class MediaCodecAsyncMode {
                         performanceHints.close();
                     }
                     performanceHints = new DecoderPerformanceHints(r.context, r.prefs.phonePerformanceHints, r.refreshRate);
-                    hintsActive = performanceHints.isActive();
-                    cpuTime = hintsActive && r.prefs.phonePerformanceHints &&
-                            MediaCodecHelper.debugSwitch(DecoderPerformanceHints.CPU_TIME_SWITCH, true);
                 }
 
                 if (doRecovery) {
@@ -627,12 +656,14 @@ final class MediaCodecAsyncMode {
                 }
 
                 long workCpuStartNs = 0;
+                boolean hintsActive = false;
                 try {
                     if (formatChange != null) {
                         r.framePresenter.onOutputFormatChanged(formatChange);
                     } else {
+                        hintsActive = performanceHints != null && performanceHints.isActive();
                         drainInfo.set(0, 0, ptsUs, 0);
-                        if (cpuTime) workCpuStartNs = Debug.threadCpuTimeNanos();
+                        if (hintsActive && cpuTime) workCpuStartNs = Debug.threadCpuTimeNanos();
                         long outputDrainStartNs = r.elapsedNs();
                         r.framePresenter.handleDecodedOutput(outIndex, workStartNs, drainInfo, outputDrainStartNs);
                     }
@@ -643,9 +674,8 @@ final class MediaCodecAsyncMode {
                         long workNs = cpuTime ? Debug.threadCpuTimeNanos() - workCpuStartNs :
                                 System.nanoTime() - workStartNs;
                         if (r.submitHints) {
-                            HandlerThread cbThread = callbackThread;
-                            int cbTid = cbThread != null ? cbThread.getThreadId() : 0;
-                            performanceHints.setSubmitThreads(r.submitWork.threadId(), r.submitWork.secondThreadId(), cbTid);
+                            performanceHints.setSubmitThreads(r.submitWork.threadId(), r.submitWork.secondThreadId(),
+                                    callbackThreadId);
                             workNs += r.submitWork.take();
                         }
                         performanceHints.reportWorkDuration(workNs, r.refreshRate);

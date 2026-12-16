@@ -63,7 +63,7 @@ public class SettingsKeysTest {
     };
     // Rows that open a screen or a dialog and store nothing under their key.
     private static final Set<String> ACTIONS = new HashSet<>(Arrays.asList(
-            "gpu_driver", "keyboard_shortcuts_editor", "finger_shortcuts_editor", "stream_hotkeys", "controller_button_mapping",
+            "gpu_driver", "color_lut", "keyboard_shortcuts_editor", "finger_shortcuts_editor", "stream_hotkeys", "controller_button_mapping",
             "thor_hotkey_backups", "import_build070_settings",
             "controller_test", "controller_stick_calibration", "gyro_mapping_profiles", "stream_profiles", "performance_overlay_customize", "reset_osc", "check_updates_now", "help", "latency_benchmark", "report_problem", "about_app", "reset_all", "export_latency_csv",
             "pin_lock",
@@ -102,6 +102,7 @@ public class SettingsKeysTest {
             com.limelight.console.OpenPlay.SETTING,
             com.limelight.ui.AppTheme.THEME,
             com.limelight.ui.AppTheme.HIGH_CONTRAST,
+            com.limelight.ui.AppTheme.HOME_ARTWORK,
             com.limelight.binding.input.GyroDiagnosticOverlay.PREF_SHOW_DIAGNOSTICS,
             com.limelight.ui.AppTheme.UI_SCALE,
             com.limelight.ui.AppTheme.CONTROL_CENTER_SCALE,
@@ -238,13 +239,15 @@ public class SettingsKeysTest {
         Map<String, String> keys = keysInXml();
         for (String key : new String[] {com.limelight.ui.AppTheme.UI_SCALE, com.limelight.ui.AppTheme.CONTROL_CENTER_SCALE,
                 com.limelight.ui.AppTheme.UI_MODE, com.limelight.ui.AppTheme.HIGH_CONTRAST,
-                com.limelight.ui.Motion.REDUCE_MOTION}) {
+                com.limelight.ui.AppTheme.HOME_ARTWORK, com.limelight.ui.Motion.REDUCE_MOTION}) {
             assertTrue("Missing: " + key, keys.containsKey(key));
         }
         assertEquals("list_ui_scale", com.limelight.ui.AppTheme.UI_SCALE);
         assertEquals("list_control_center_scale", com.limelight.ui.AppTheme.CONTROL_CENTER_SCALE);
         assertEquals("list_ui_mode", com.limelight.ui.AppTheme.UI_MODE);
         assertEquals("checkbox_high_contrast", com.limelight.ui.AppTheme.HIGH_CONTRAST);
+        assertEquals("checkbox_home_artwork", com.limelight.ui.AppTheme.HOME_ARTWORK);
+        assertTrue(com.limelight.ui.AppTheme.isHomeArtworkEnabled(RuntimeEnvironment.getApplication()));
         assertEquals("list_reduce_motion", com.limelight.ui.Motion.REDUCE_MOTION);
     }
 
@@ -434,13 +437,16 @@ public class SettingsKeysTest {
         reads.put("nightsky_gpu_max_clocks", new Read(false, true, c -> c.nightskyGpuMaxClocks));
         reads.put("list_hevc_low_latency_mode", new Read("auto", "on", c -> c.hevcLowLatencyMode));
         reads.put("checkbox_phone_performance_hints", new Read(true, false, c -> c.phonePerformanceHints));
+        reads.put("list_decoder_cpu_warmup", new Read("off", "strong", c -> c.decoderCpuWarmup));
         reads.put("checkbox_fractional_vsync", new Read(true, false, c -> c.fractionalVsync));
         reads.put("checkbox_vulkan_render", new Read(false, true, c -> c.vulkanRender));
+        reads.put("checkbox_vulkan_front_buffer", new Read(false, true, c -> c.vulkanFrontBuffer));
         reads.put("checkbox_unlock_fps", new Read(false, true, c -> c.unlockFps));
         reads.put("checkbox_client_roaming", new Read(true, false, c -> c.clientRoaming));
         reads.put("checkbox_roaming_metered", new Read(false, true, c -> c.roamingMetered));
         reads.put("jumbo_frames", new Read(false, true, c -> c.jumboFrames));
         reads.put("checkbox_internet_play", new Read(true, false, c -> c.internetPlay));
+        reads.put("conntest_auto", new Read(true, false, c -> c.conntestAuto));
         reads.put("checkbox_wake_on_lan", new Read(true, false, c -> c.wakeOnLan));
         reads.put("checkbox_frame_warp", new Read(false, true, c -> c.frameWarp));
         return reads;

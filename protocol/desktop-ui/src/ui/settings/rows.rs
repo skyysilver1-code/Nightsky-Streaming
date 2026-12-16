@@ -117,7 +117,7 @@ pub(in crate::ui) fn value_text_for(key: &str, s: &Settings, display: &Display, 
         "capture_system_keys" | "system_keys_fullscreen_only" => tr(system_keys_name(SystemKeys::from_saved(s.capture_system_keys, s.system_keys_fullscreen_only))).to_owned(),
         "client_roaming" | "roaming_metered" => tr(roaming_name(Roaming::from_saved(s.client_roaming, s.roaming_metered))).to_owned(),
         "prefer_yuv444" => sharp_color_name(sharp_color(s)).to_owned(),
-        "vsync" | "fractional_vsync" => vsync_name(vsync_choice(s)).to_owned(),
+        "vrr" | "vrr_tear_free" => vrr_choice_name(vrr_choice(s)).to_owned(),
         "align_video_top" => video_position_name(s.align_video_top).to_owned(),
         "width" | "height" | "native_scale" if s.width == 0 || s.height == 0 => {
             let scale = crate::stream_types::normalize_native_scale(s.native_scale);
@@ -228,7 +228,7 @@ pub(in crate::ui) const MAIN_KEYS: [(&str, &[&str]); SECTION_COUNT] = [
     ("audio", &["list_audio_config", "checkbox_host_audio", "checkbox_enable_mic", "checkbox_mic_button"]),
     ("streaming", &["checkbox_enable_perf_overlay", "performance_overlay_position", "performance_overlay_opacity", "network_tests"]),
     ("app", &["theme", "list_languages", "list_open_on_start", "help", "report_problem", "check_updates_now"]),
-    ("advanced", &["checkbox_phone_performance_hints", "gpu_driver"]),
+    ("advanced", &["checkbox_phone_performance_hints", "list_decoder_cpu_warmup", "gpu_driver"]),
     ("debug", &["list_fec_choice"]),
 ];
 
@@ -241,7 +241,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     // Video
     ("width", "list_resolution"), ("fps", "list_fps"), ("bitrate_kbps", "seekbar_bitrate_kbps"),
     ("lower_bitrate", "lower_bitrate"), ("mobile_bitrate", "list_mobile_bitrate_kbps"), ("codec", "video_format"),
-    ("hdr", "checkbox_enable_hdr"), ("hdr_format", "list_hdr_format"), ("hdr_calibration", "hdr_calibration"), ("prefer_yuv444", "sharp_color"), ("sdr_10bit", "checkbox_enable_sdr_10bit"),
+    ("hdr", "checkbox_enable_hdr"), ("hdr_format", "list_hdr_format"), ("hdr_calibration", "hdr_calibration"), ("color_lut", "color_lut"), ("prefer_yuv444", "sharp_color"), ("sdr_10bit", "checkbox_enable_sdr_10bit"),
     ("frame_warp", "checkbox_frame_warp"),
     ("rtx_hdr", "list_rtx_hdr"), ("rtx_video", "list_rtx_video"),
     ("adaptive_quality", "adaptive_quality_mode"), ("quality_min_short_edge", "adaptive_quality_min_resolution"),
@@ -288,7 +288,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     // App
     ("theme", "theme"), ("language", "list_languages"), ("open_on_start", "list_open_on_start"),
     ("quick_resume", "checkbox_quick_resume"), ("ui_sounds", "checkbox_ui_sounds"), ("pin_lock", "pin_lock"), ("help", "help"), ("report_problem", "report_problem"), ("check_updates_now", "check_updates_now"),
-    ("check_updates", "checkbox_check_updates"), ("home_card_size", "checkbox_small_icon_mode"),
+    ("check_updates", "checkbox_check_updates"), ("home_card_size", "checkbox_small_icon_mode"), ("home_artwork", "checkbox_home_artwork"),
     ("show_debug_settings", "checkbox_show_debug_settings"), ("about_app", "about_app"),
     ("reset_all", "reset_all"),
     ("ui_zoom", "list_ui_scale"), ("high_contrast", "checkbox_high_contrast"), ("reduce_motion", "list_reduce_motion"),
@@ -307,7 +307,7 @@ pub(in crate::ui) const DESKTOP_MAIN: [&str; 4] = ["window_mode", "restart_night
 
 /// The action rows: they open a page or run a test and store nothing, so no setting key names them.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(in crate::ui) const ACTION_ROWS: [&str; 25] = ["mobile_bitrate", "hdr_calibration", "restart_nightjar", "controller_buttons", "controller_test", "keyboard_shortcuts", "stream_hotkeys",
+pub(in crate::ui) const ACTION_ROWS: [&str; 26] = ["mobile_bitrate", "hdr_calibration", "color_lut", "restart_nightjar", "controller_buttons", "controller_test", "keyboard_shortcuts", "stream_hotkeys",
     "connection_test", "pin_lock", "help", "report_problem", "check_updates_now", "sign_in", "about_app", "logs", "reset_all", "pyrowave_pace",
     "latency_benchmark", "export_latency_csv", "steamgriddb_key", "igdb_client_id", "igdb_client_secret",
     "simple_console", "simple_screen", "simple_back"];
@@ -609,23 +609,38 @@ pub(super) fn stream_menu_button_name(choice: Option<&str>) -> String {
 
 /// A button's saved choice as the list shows it: close_game, saved before Quit game was one
 /// choice, is Quit game, so the list highlights it.
+#[cfg(test)]
 pub(super) fn stream_menu_button_choice(s: &Settings, key: Hotkey) -> Option<String> {
     s.stream_menu_buttons.get(&key).map(|saved| nightjar_policy::stream_menu::saved_choice(saved).to_owned())
 }
 
 /// The list of what a controller button can run in the stream menu: its own tile, nothing, or any of ours.
 pub(super) fn stream_menu_button(ui: &mut Ui, s: &mut Settings, key: Hotkey) -> Response {
-    let mut choice = stream_menu_button_choice(s, key);
-    let response = egui::ComboBox::from_id_salt(("stream-menu-button", key.cap())).selected_text(stream_menu_button_name(choice.as_deref())).show_ui(ui, |ui| {
-        ui.selectable_value(&mut choice, None, tr("Default"));
-        ui.selectable_value(&mut choice, Some(NO_TILE.to_owned()), tr("Off"));
-        for (tile, label) in crate::stream_menu::ASSIGNABLE {
-            ui.selectable_value(&mut choice, Some(tile.to_owned()), tr(label));
+    use std::borrow::Cow;
+    let before = s
+        .stream_menu_buttons
+        .get(&key)
+        .map(|saved| Cow::Borrowed(nightjar_policy::stream_menu::saved_choice(saved)));
+    let mut choice = before.clone();
+    let response = Combo::from_id_salt(("stream-menu-button", key.cap()))
+        .selected_text(stream_menu_button_name(choice.as_deref()))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut choice, None, tr("Default"));
+            ui.selectable_value(&mut choice, Some(Cow::Borrowed(NO_TILE)), tr("Off"));
+            for (tile, label) in crate::stream_menu::ASSIGNABLE {
+                ui.selectable_value(&mut choice, Some(Cow::Borrowed(tile)), tr(label));
+            }
+        })
+        .response;
+    if choice != before {
+        match choice {
+            Some(id) => {
+                s.stream_menu_buttons.insert(key, id.into_owned());
+            }
+            None => {
+                s.stream_menu_buttons.remove(&key);
+            }
         }
-    }).response;
-    match choice {
-        Some(id) => { s.stream_menu_buttons.insert(key, id); }
-        None => { s.stream_menu_buttons.remove(&key); }
     }
     response
 }
@@ -697,39 +712,5 @@ pub(in crate::ui) fn vibration_name(choice: Vibration) -> &'static str {
     match choice {
         Vibration::Off => tr("Off"),
         Vibration::Feel(feel) => tr(crate::config::rumble_feel_label(feel)),
-    }
-}
-
-/// V-Sync's choices: Off, On, or On with every frame held the same number of refreshes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(in crate::ui) enum VsyncChoice {
-    Off,
-    On,
-    EvenCadence,
-}
-
-pub(in crate::ui) const VSYNC_CHOICES: [VsyncChoice; 3] = [VsyncChoice::Off, VsyncChoice::On, VsyncChoice::EvenCadence];
-
-/// A pacing that waits for the refresh keeps V-Sync on whatever the switch holds.
-pub(in crate::ui) fn vsync_choice(s: &Settings) -> VsyncChoice {
-    if !s.vsync && !s.frame_pacing.forces_vsync() { VsyncChoice::Off }
-    else if s.fractional_vsync { VsyncChoice::EvenCadence }
-    else { VsyncChoice::On }
-}
-
-/// Off keeps the even-cadence field, so it is not lost to a look at Off; On and the cadence set both.
-pub(in crate::ui) fn set_vsync_choice(s: &mut Settings, choice: VsyncChoice) {
-    match choice {
-        VsyncChoice::Off => s.vsync = false,
-        VsyncChoice::On => { s.vsync = true; s.fractional_vsync = false; }
-        VsyncChoice::EvenCadence => { s.vsync = true; s.fractional_vsync = true; }
-    }
-}
-
-pub(in crate::ui) fn vsync_name(choice: VsyncChoice) -> &'static str {
-    match choice {
-        VsyncChoice::Off => tr("Off"),
-        VsyncChoice::On => tr("On"),
-        VsyncChoice::EvenCadence => tr("On, even cadence"),
     }
 }

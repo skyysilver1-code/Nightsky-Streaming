@@ -8,11 +8,24 @@ import plistlib
 import subprocess
 import tempfile
 
+USB_HELPER = "nightjar-usb-helper"
 ARM64_ONLY_RUNTIME_DYLIBS = frozenset(
     {
         "libvulkan.1.dylib",
         "libvulkan_kosmickrisp.dylib",
         "libpyrowave-shared.dylib",
+    }
+)
+
+# The TCC usage descriptions package-macos.py writes into Info.plist (its `info` dict):
+# without one, macOS silently denies the matching grant (Local Network discovery, the
+# microphone, Bluetooth controllers, Input Monitoring HID) instead of prompting.
+TCC_USAGE_KEYS = frozenset(
+    {
+        "NSLocalNetworkUsageDescription",
+        "NSMicrophoneUsageDescription",
+        "NSBluetoothAlwaysUsageDescription",
+        "NSInputMonitoringUsageDescription",
     }
 )
 
@@ -45,6 +58,23 @@ def check_links(binary, frameworks, *, executable, arch_slice=None):
             raise ValueError(f"{binary.name} references a missing bundled library: {name}")
 
 
+def check_usb_helper(helper, *, arch):
+    """The USB helper beside Nightjar: root runs a copy of it from outside the bundle, so every
+    slice may load the system's libraries only."""
+    if not helper.is_file():
+        raise ValueError(f"{helper.name} is missing beside Nightjar")
+    slices = subprocess.check_output(["lipo", "-archs", str(helper)], text=True).split()
+    want = expected_slices(helper.name, arch, executable=True)
+    if set(slices) != want or len(slices) != len(want):
+        raise ValueError(f"{helper.name}: expected {sorted(want)}, found {slices}")
+    for arch_slice in sorted(want):
+        lines = subprocess.check_output(["otool", "-arch", arch_slice, "-L", str(helper)], text=True).splitlines()
+        for line in lines[1:]:
+            name = line.strip().rsplit(" (compatibility version ", 1)[0]
+            if not name.startswith(("/usr/lib/", "/System/Library/")):
+                raise ValueError(f"{helper.name} ({arch_slice}) loads {name}, which is not part of macOS")
+
+
 def verify_app(app_source, *, arch, kosmickrisp, inspect_only):
     with tempfile.TemporaryDirectory(prefix="Nightjar relocation ") as folder:
         app = Path(folder) / "Nightjar.app"
@@ -52,6 +82,11 @@ def verify_app(app_source, *, arch, kosmickrisp, inspect_only):
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
         contents = app / "Contents"
         info = plistlib.loads((contents / "Info.plist").read_bytes())
+        missing_tcc = sorted(key for key in TCC_USAGE_KEYS if not str(info.get(key, "")).strip())
+        if missing_tcc:
+            raise ValueError(
+                f"Info.plist is missing TCC usage descriptions the packager sets: {', '.join(missing_tcc)}"
+            )
         icns_path = contents / "Resources" / info["CFBundleIconFile"]
         icns = icns_path.read_bytes()
         if not icns.startswith(b"icns") or b"ic10" not in icns:
@@ -69,6 +104,8 @@ def verify_app(app_source, *, arch, kosmickrisp, inspect_only):
                     check_links(item, frameworks, executable=is_exec, arch_slice=arch_slice)
             else:
                 check_links(item, frameworks, executable=is_exec)
+        helper = binary.with_name(USB_HELPER)
+        check_usb_helper(helper, arch=arch)
         # The executable opens Vulkan and the PyroWave SDK at run time only, so a Mac without them
         # (Intel, macOS before 26) starts.
         for arch_slice in sorted(expected_slices(binary.name, arch, executable=True)):
@@ -87,6 +124,9 @@ def verify_app(app_source, *, arch, kosmickrisp, inspect_only):
                    if not (contents / "Resources/Licenses/FFmpeg" / change.name).is_file()]
         if missing:
             raise ValueError(f"FFmpeg is bundled without its patches: {', '.join(missing)}")
+        for notice in ("NOTICE-DECODERS.txt", "libde265/COPYING"):
+            if not (contents / "Resources/Licenses" / notice).is_file():
+                raise ValueError(f"{contents} is missing Resources/Licenses/{notice}")
         if kosmickrisp:
             # macos-vulkan.sh copies these from the sources it builds; the app must carry them.
             missing = [name for name in (
@@ -111,6 +151,9 @@ def verify_app(app_source, *, arch, kosmickrisp, inspect_only):
         version = subprocess.check_output([str(binary), "--version"], cwd=folder, text=True).strip()
         if version != "Nightjar " + info["CFBundleShortVersionString"]:
             raise ValueError(f"Unexpected version from relocated app: {version}")
+        # It runs where it is, and says which version of it Nightjar would install.
+        if not subprocess.check_output([str(helper), "--version"], cwd=folder, text=True).strip().isdigit():
+            raise ValueError(f"{helper.name} did not report its version")
         print(f"{version} launched from a relocated, signed {arch} bundle")
 
 

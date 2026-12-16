@@ -42,9 +42,8 @@ fn the_section_key_table_is_what_the_page_draws() {
         // Only where a saved PC offers more than stock packets; the fixture PC has no serverinfo.
         "jumbo_frames" => false,
         "frame_pacing" => !vrr,
-        // One row with Fractional V-Sync, saying why the even cadence holds nothing (VRR, macOS, X11).
+        // Separate V-Sync and Fractional V-Sync switches, always shown with status notes where unused.
         "vsync" => true,
-        // Everywhere, saying why where it holds nothing (VRR, macOS, X11).
         "fractional_vsync" => true,
         "renderer" | "display_output" | "steamos_dock_vrr_recovery" => cfg!(target_os = "linux"),
         "swap_macos_modifiers" => cfg!(any(target_os = "macos", target_os = "ios")),
@@ -157,6 +156,23 @@ fn the_vrr_rows_follow_their_own_gates() {
         windowed.drawn
     );
     assert!(!shows(&windowed, "Not used with Variable refresh rate"), "{:?}", windowed.drawn);
+    if crate::ui::settings::vrr_tear_free_applies() {
+        let mut f = display(Settings::default(), true);
+        assert!(row_words(&f, vrr_row).contains(&"On"), "{:?}", row_words(&f, vrr_row));
+        click_value(&mut f, vrr_row, "On");
+        click_last(&mut f, "Fastest");
+        f.settle();
+        assert_eq!((f.l.settings.vrr, f.l.settings.vrr_tear_free), (true, false));
+        assert!(row_words(&f, vrr_row).contains(&"Fastest"), "{:?}", row_words(&f, vrr_row));
+        click_value(&mut f, vrr_row, "Fastest");
+        click_last(&mut f, "Off");
+        f.settle();
+        assert!(!f.l.settings.vrr);
+        click_value(&mut f, vrr_row, "Off");
+        click_last(&mut f, "On");
+        f.settle();
+        assert_eq!((f.l.settings.vrr, f.l.settings.vrr_tear_free), (true, true));
+    }
 }
 
 /// Sharper colored text is one choice, Off or On; under PyroWave it has
@@ -410,6 +426,11 @@ fn ios_settings_hides_desktop_rows_and_shows_mobile_rows() {
     f.settle();
     open_folds(&mut f);
     assert!(!shows(&f, "Minimize to system tray"), "{:?}", f.drawn);
+
+    f.l.settings_view.section = "Video";
+    f.settle();
+    open_folds(&mut f);
+    assert!(!shows(&f, "Native decoders"), "{:?}", f.drawn);
 }
 
 /// When Nightjar opens is one choice for Home and the start screen; A chosen game is listed once a
@@ -620,4 +641,48 @@ fn emulated_controller_extended_models_gate_on_gamepad_override_and_round_trip()
     click_last(&mut f, "DualSense (USB/IP)");
     assert_eq!(f.l.edit_settings.emulated_controller, "usbip_ds5");
     assert!(f.l.edit_overrides.has(&["emulated_controller"]));
+}
+
+#[test]
+fn layered_quit_and_menu_combo_conflict_captures_override_and_survives_untick() {
+    use crate::config::{GamepadMenuCombo, GamepadQuitCombo};
+    let mut f = settings_read_with(Settings {
+        gamepad_quit_combo: GamepadQuitCombo::LbRbAB,
+        gamepad_menu_combo: GamepadMenuCombo::StartSelectLbRb,
+        ..Settings::default()
+    });
+    let pc = f.hosts.list[0].id;
+    f.l.open_host_settings(pc, &f.hosts.list[0]);
+    open_folds(&mut f);
+    in_section(&mut f, "Controller");
+
+    // Changing the PC's exit shortcut onto the inherited Control Center combo resets the
+    // Control Center combo and records that reset in layered overrides so it persists.
+    f.l.edit_settings.gamepad_quit_combo = GamepadQuitCombo::StartSelectLbRb;
+    f.l.edit_overrides
+        .capture(&f.l.edit_settings, &["gamepad_quit_combo"]);
+    f.settle();
+    assert_eq!(
+        f.l.edit_settings.gamepad_menu_combo,
+        GamepadMenuCombo::StartSelect
+    );
+    assert!(
+        f.l.edit_overrides.has(&["gamepad_menu_combo"]),
+        "reset menu combo must be captured in layered overrides"
+    );
+    assert_eq!(
+        f.l.edit_overrides.apply(&f.l.settings).gamepad_menu_combo,
+        GamepadMenuCombo::StartSelect
+    );
+
+    // Clearing the Control Center override back onto a conflicting inherited value resolves the
+    // conflict after the Control Center row and keeps the non-conflicting default captured.
+    f.l.edit_overrides.clear(&["gamepad_menu_combo"]);
+    f.l.edit_settings.gamepad_menu_combo = f.l.settings.gamepad_menu_combo;
+    f.settle();
+    assert_eq!(
+        f.l.edit_settings.gamepad_menu_combo,
+        GamepadMenuCombo::StartSelect
+    );
+    assert!(f.l.edit_overrides.has(&["gamepad_menu_combo"]));
 }

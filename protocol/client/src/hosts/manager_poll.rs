@@ -5,8 +5,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 
 use nightjar_policy::hosts::{
-    HostReachState, filter_probe_plan_for_vpn, has_non_wan_candidate, is_internet_play_read_due,
-    probe_plan_with_extras, punches_now,
+    HostReachState, has_non_wan_candidate, is_internet_play_read_due, probe_plan_with_extras,
+    punches_now,
+};
+use nightjar_policy::hosts::poll::{
+    filter_probe_plan_for_vpn_with_failures, vpn_wan_re_admitted,
 };
 
 use crate::http::{Error, HostApiError};
@@ -110,7 +113,13 @@ impl HostManager {
         let _active_guard = ActivePollGuard(&self.inner);
 
         let pass_cancel = PollCancel::new();
-        let (initial_state, snap_before, last_internet_read_ms, displaced_cancel) = {
+        let (
+            initial_state,
+            snap_before,
+            last_internet_read_ms,
+            displaced_cancel,
+            consecutive_poll_failures,
+        ) = {
             let mut t = arc.lock().unwrap_or_else(|e| e.into_inner());
             let bg_stopped = bg_stop.is_some_and(|sig| {
                 *sig.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -130,6 +139,7 @@ impl HostManager {
                 t.snapshot.clone(),
                 t.last_internet_read_ms,
                 displaced,
+                t.poll_state.consecutive_poll_failures,
             )
         };
         if let Some(prev) = displaced_cancel {
@@ -161,7 +171,11 @@ impl HostManager {
             })
             .flatten();
         let vpn_active = self.inner.vpn_active.load(Ordering::Acquire);
-        let candidates = filter_probe_plan_for_vpn(
+        // After repeated failures of the LAN candidates the WAN candidates are re-admitted
+        // despite the VPN (egress goes through it either way); `wan_re_admitted` then also
+        // lets the internet-play fallback below run despite it.
+        let wan_re_admitted = vpn_wan_re_admitted(consecutive_poll_failures);
+        let candidates = filter_probe_plan_for_vpn_with_failures(
             probe_plan_with_extras(
                 &slots,
                 &snap_before.entry.shared.other_addresses,
@@ -172,6 +186,7 @@ impl HostManager {
             ),
             vpn_active,
             active_online_address,
+            consecutive_poll_failures,
         );
         let has_non_wan = has_non_wan_candidate(&candidates);
         let likely_online = initial_state == HostReachState::Online;
@@ -195,7 +210,9 @@ impl HostManager {
         if winner.is_none()
             && slots.pinned.is_none()
             && crate::internet::enabled()
-            && (!has_non_wan || (!vpn_active && !self.inner.vpn_active.load(Ordering::Acquire)))
+            && (!has_non_wan
+                || wan_re_admitted
+                || (!vpn_active && !self.inner.vpn_active.load(Ordering::Acquire)))
             && let Some(reply_json) = snap_before.entry.shared.internet_play.as_deref()
         {
             let active_is_tunnel = snap_before
@@ -230,12 +247,15 @@ impl HostManager {
             }
         }
 
-        let needs_vpn_stun = winner.as_ref().is_some_and(|w| {
-            snap_before.entry.remote_endpoint.is_none()
-                && w.info.external_ip.is_none()
-                && self.stun_eligible_host(&w.candidate.address)
-                && self.inner.vpn_active.load(Ordering::Acquire)
-        });
+        // The VPN re-ask is a legacy-STUN send too: like every other legacy STUN below, it
+        // happens only while Play over the internet is on.
+        let needs_vpn_stun = crate::internet::enabled()
+            && winner.as_ref().is_some_and(|w| {
+                snap_before.entry.remote_endpoint.is_none()
+                    && w.info.external_ip.is_none()
+                    && self.stun_eligible_host(&w.candidate.address)
+                    && self.inner.vpn_active.load(Ordering::Acquire)
+            });
         let committed_win = winner.clone();
         let mut changed_any = {
             let _rem_guard = self
@@ -244,7 +264,16 @@ impl HostManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut t = arc.lock().unwrap_or_else(|e| e.into_inner());
-            if t.removal_tombstone || t.snapshot.entry.server_certificate_der() != cert_der {
+            // A discovery or pin change can supersede this poll between the last
+            // network cancellation check and acquiring the commit locks.
+            if t.removal_tombstone
+                || !t
+                    .active_cancel
+                    .as_ref()
+                    .is_some_and(|c| c.ptr_eq(&pass_cancel))
+                || t.snapshot.pinned_endpoint != snap_before.pinned_endpoint
+                || t.snapshot.entry.server_certificate_der() != cert_der
+            {
                 return false;
             }
             let (changed, stop_internet) = self.commit_poll_outcome(
@@ -279,7 +308,10 @@ impl HostManager {
         let Some(ref win) = winner else {
             return changed_any;
         };
-        let need_stun = snap_before.entry.remote_endpoint.is_none()
+        // Legacy STUN for the remote address only while Play over the internet is on; with it
+        // off there is no STUN send and no backoff bookkeeping for one.
+        let need_stun = crate::internet::enabled()
+            && snap_before.entry.remote_endpoint.is_none()
             && win.info.external_ip.is_none()
             && self.stun_eligible_host(&win.candidate.address)
             && !self.inner.vpn_active.load(Ordering::Acquire)

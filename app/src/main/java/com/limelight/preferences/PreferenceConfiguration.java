@@ -104,6 +104,10 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean enableSdr10Bit;
     public boolean enablePip;
     public boolean autoReconnect;
+    /** Run the network (conntest) port test by itself after a failed start/termination or a
+     *  failed manual add (on by default, the long-standing behaviour). Android only: the
+     *  desktop client runs that test only by hand. The manual button is never gated by it. */
+    public boolean conntestAuto = true;
     /** Automatically Quick Suspend the game on the PC when pressing Power to sleep, and resume on unlock. */
     public boolean autoQuickSuspend;
     /** Seconds a stream waits for a silent network; 0 is off (see NetworkGrace). */
@@ -250,6 +254,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     /** Auto or On while {@link #disableHevcLowLatency} is false; use {@link #hevcLowLatency()}. */
     public int hevcLowLatencyMode;
     public boolean phonePerformanceHints;
+    public String decoderCpuWarmup = "off";
     public boolean fractionalVsync;
     public boolean clientRoaming, roamingMetered;
     /** Jumbo video packets (Rubylight's MaxVideoPacket and x-rl-max-packet-size). Off by default. */
@@ -295,6 +300,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
         return sharpeningDefaults == null ? upscalingSharpness : sharpeningDefaults[mode.ordinal()];
     }
     public boolean vulkanRender;
+    public boolean vulkanFrontBuffer;
     public boolean debugHdrHlgOnly;
 
     public static boolean isNativeResolution(int width, int height) {
@@ -533,8 +539,12 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
         if (resolution == null || !resolution.matches("\\d{2,5}x\\d{2,5}")) {
             return false;
         }
-        int fixedWidth = getWidthFromResolutionString(resolution);
-        int fixedHeight = getHeightFromResolutionString(resolution);
+        // Raw sides, not the getWidthFromResolutionString helpers: those fall back to 1280/720 for a
+        // non-positive side, which would turn "00x720" into a valid fixed size instead of rejecting it.
+        // The regex above guarantees two parseable digit groups.
+        String[] parts = resolution.split("x");
+        int fixedWidth = Integer.parseInt(parts[0]);
+        int fixedHeight = Integer.parseInt(parts[1]);
         if (fixedWidth < 64 || fixedHeight < 64 || fixedWidth > 16384 || fixedHeight > 16384) {
             return false;
         }

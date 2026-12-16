@@ -15,8 +15,10 @@ const HIDDEN: &[&str] = &[
     "lower_bitrate",
     "hdr_format",
     "hdr_calibration",
+    "color_lut",
     "prefer_yuv444",
     "sdr_10bit",
+    "native_decoders",
     "frame_warp",
     "adaptive_quality",
     "quality_min_short_edge",
@@ -164,5 +166,6 @@ mod tests {
     #[test]
     fn tv_hides_unimplemented_hdr_calibration() {
         assert!(hides("hdr_calibration"));
+        assert!(hides("color_lut"));
     }
 }

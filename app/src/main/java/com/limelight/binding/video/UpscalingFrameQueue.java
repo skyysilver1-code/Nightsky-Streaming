@@ -1,5 +1,9 @@
 package com.limelight.binding.video;
 
+/**
+ * Bounded FIFO correlating decoder-released frame timestamps, target presentation times, and PTS
+ * values across coalesced {@code SurfaceTexture} callbacks.
+ */
 final class UpscalingFrameQueue {
     interface DropListener { void dropped(long ptsUs); }
     private final DropListener drops;

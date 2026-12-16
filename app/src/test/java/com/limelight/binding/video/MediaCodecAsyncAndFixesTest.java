@@ -438,6 +438,49 @@ public class MediaCodecAsyncAndFixesTest {
     }
 
     @Test
+    public void asyncSetupRollbackKeepsTrackOfAStillExitingCallback() throws Exception {
+        renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
+        MediaCodecAsyncMode asyncMode = renderer.asyncMode;
+        asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+        MediaCodec codec = MediaCodec.createDecoderByType("video/hevc");
+        renderer.videoDecoder = codec;
+        AsyncShadowCodec.setCallbackFailure = new IllegalStateException("refused during setup");
+        Handler handler = ReflectionHelpers.getField(asyncMode, "callbackHandler");
+        Thread callback = handler.getLooper().getThread();
+        CountDownLatch rolledBack = new CountDownLatch(1);
+        CountDownLatch exit = new CountDownLatch(1);
+        // Roll back on the callback thread itself. It cannot join itself, so this
+        // deterministically leaves one retired thread alive without a driver timeout.
+        assertTrue(handler.post(() -> {
+            asyncMode.registerCallback(codec);
+            rolledBack.countDown();
+            try {
+                exit.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }));
+        try {
+            assertTrue(rolledBack.await(5, TimeUnit.SECONDS));
+            assertFalse(asyncMode.isActive());
+            assertFalse(asyncMode.stopAndJoin());
+            AsyncShadowCodec.setCallbackFailure = null;
+            asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+            assertFalse("a second setup must not revive retiring workers", asyncMode.isActive());
+        } finally {
+            exit.countDown();
+            callback.join(5000);
+        }
+        assertFalse(callback.isAlive());
+        assertTrue(asyncMode.stopAndJoin());
+        asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+        assertTrue("a later setup can retry async once both workers exit", asyncMode.isActive());
+        renderer.stop();
+        asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+        assertFalse("a stopped stream never restarts its workers", asyncMode.isActive());
+    }
+
+    @Test
     public void asyncSetCallbackFailureFallsBackBeforeStartButEscalatesDuringRecovery() throws Exception {
         renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
         renderer.asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
@@ -464,6 +507,38 @@ public class MediaCodecAsyncAndFixesTest {
         }
         assertTrue("after start() commits to async mode, setCallback failure must escalate", threw);
         assertTrue("async mode must stay active so Video - CodecAsync stays alive for escalation", renderer.asyncMode.isActive());
+    }
+
+    @Test
+    public void vulkanDrainsOnlyReadyCallbacksBeforeTheNextFormatChange() throws Exception {
+        renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
+        renderer.prefs.vrr = false;
+        renderer.vulkanRenderer = new VulkanRendererBridge(0);
+        renderer.testClockNs = System.nanoTime();
+        renderer.streamFrameRateMilliHz = 60_000;
+        renderer.asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+        MediaCodec codec = MediaCodec.createDecoderByType("video/hevc");
+        renderer.videoDecoder = codec;
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265;
+        renderer.asyncMode.registerCallback(codec);
+        MediaFormat format = MediaFormat.createVideoFormat("video/hevc", 1280, 720);
+        AsyncShadowCodec.releaseLatch = new CountDownLatch(4);
+        // Publish the whole burst before the drain thread wakes.
+        synchronized (ReflectionHelpers.<Object>getField(renderer.asyncMode, "pendingOutputs")) {
+            for (int i = 1; i <= 4; i++) {
+                if (i == 4) AsyncShadowCodec.callback.onOutputFormatChanged(codec, format);
+                MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                info.set(0, 16, i * 1000L, 0);
+                AsyncShadowCodec.callback.onOutputBufferAvailable(codec, i, info);
+            }
+        }
+        assertTrue(AsyncShadowCodec.releaseLatch.await(5, TimeUnit.SECONDS));
+        assertSame(format, renderer.outputFormat);
+        assertEquals(Arrays.asList(1, 2, 3, 4), AsyncShadowCodec.releasedIndices);
+        assertEquals(Arrays.asList(false, false, true, true), AsyncShadowCodec.releasedRenders);
+        assertEquals(4, renderer.numFramesOut);
+        assertEquals(2, renderer.vulkanOutputs);
+        assertEquals(0, AsyncShadowCodec.syncDequeueOutputCalls.get());
     }
 
     @Test
@@ -935,5 +1010,43 @@ public class MediaCodecAsyncAndFixesTest {
                 AsyncShadowCodec.releasedIndices.contains(88));
         assertTrue("fresh post-start output index 14 must be released",
                 AsyncShadowCodec.releasedIndices.contains(14));
+    }
+
+    @Test
+    public void asyncVsyncReplaceHeldDoesNotDuplicateOnOutputFormatChanged() throws Exception {
+        renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_BALANCED);
+        MediaCodec codec = MediaCodec.createDecoderByType("video/hevc");
+        AsyncShadowCodec.instance = codec;
+        renderer.videoDecoder = codec;
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265;
+        renderer.initialWidth = 1920;
+        renderer.initialHeight = 1080;
+        renderer.refreshRate = 60;
+        renderer.streamFrameRateMilliHz = 60_000;
+
+        MediaFormat initialFormat = MediaFormat.createVideoFormat("video/hevc", 1920, 1080);
+        MediaFormat updatedFormat = MediaFormat.createVideoFormat("video/hevc", 2560, 1440);
+        renderer.outputFormat = initialFormat;
+        // Mark async mode active and queue the format-change sentinel without racing drainThread,
+        // mirroring a format-change callback arriving while drainThread is inside handleDecodedOutput.
+        ReflectionHelpers.setField(renderer.asyncMode, "active", true);
+        ReflectionHelpers.callInstanceMethod(renderer.asyncMode, "enqueuePendingOutput",
+                ReflectionHelpers.ClassParameter.from(int.class, -1),
+                ReflectionHelpers.ClassParameter.from(long.class, 0L),
+                ReflectionHelpers.ClassParameter.from(long.class, 0L),
+                ReflectionHelpers.ClassParameter.from(MediaFormat.class, updatedFormat));
+
+        // Call ScheduledRelease.Port.replaceHeld() while pending format sentinel is peeked: async mode must skip it,
+        // leaving renderer.outputFormat untouched and the format sentinel still queued for drainLoop.
+        Object scheduled = ReflectionHelpers.getField(renderer, "scheduledRelease");
+        Object releasePort = ReflectionHelpers.getField(scheduled, "port");
+        boolean replaced = ReflectionHelpers.callInstanceMethod(releasePort, "replaceHeld",
+                ReflectionHelpers.ClassParameter.from(String.class, "late"),
+                ReflectionHelpers.ClassParameter.from(long.class, 16_666_667L));
+        assertFalse(replaced);
+        assertSame("Async replaceHeld must not apply or duplicate onOutputFormatChanged",
+                initialFormat, renderer.outputFormat);
+        assertEquals(MediaCodec.INFO_OUTPUT_FORMAT_CHANGED,
+                renderer.asyncMode.pollPendingOutput(new MediaCodec.BufferInfo()));
     }
 }

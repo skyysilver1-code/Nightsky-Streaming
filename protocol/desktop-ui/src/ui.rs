@@ -4,6 +4,7 @@ mod about;
 mod backdrop;
 mod cards;
 mod chrome;
+mod color_lut;
 pub mod control_center;
 pub mod control_center_cards;
 mod controller_studio;
@@ -63,7 +64,9 @@ use crate::console::{self, EndAction, GameState, Source};
 use crate::hosts::{Apps, Art, Handed, Host, Hosts, PcPowerStep, Reach, SleepStep, UpdateStep};
 use nightjar_policy::http::PcPower;
 use crate::strings::{en, tr, trf};
-use crate::stream_types::{pyrowave_bitrate_warning, stream_mode, Display};
+use crate::stream_types::{
+    Display, pyrowave_bitrate_warning, stream_mode, stream_mode_default_bitrate,
+};
 use crate::theme::*;
 use cards::*;
 use dialogs::*;
@@ -125,6 +128,8 @@ pub struct Launcher {
     pub ios: bool,
     pub controller_mapping: crate::gamepad_types::Mapping,
     pub controller_test: bool,
+    /// Physical pad and start time for leaving input capture without a keyboard.
+    test_exit_hold: Option<(u8, f64)>,
     /// The device in the hand: what the button hints name.
     pub input_source: crate::input_source::InputSource,
     pub shortcuts: crate::shortcuts::Shortcuts,
@@ -262,6 +267,14 @@ pub struct Launcher {
     pub latency_bench: crate::latency_bench_state::Bench,
     /// Per-display HDR calibration store (`hdr-calibration.json`).
     pub hdr_calibration_store: nightjar_policy::hdr_calibration::CalibrationStore,
+    /// Per-display 3D LUT color calibration store (`color-luts.json`).
+    pub color_lut_store: nightjar_policy::color_lut::ColorLutStore,
+    /// Last plain-English `.cube` import/save error displayed inside the Color LUT modal.
+    pub color_lut_error: Option<String>,
+    /// Whether the active display's `(sdr, hdr)` assigned `.njlut` asset file is missing on disk.
+    pub color_lut_missing_assets: (bool, bool),
+    /// Renderer/mode note shown when 3D LUT calibration cannot run on the active renderer.
+    pub color_lut_renderer_note: Option<String>,
     /// Active 3-step interactive HDR calibration wizard state.
     pub hdr_calibration: nightjar_policy::hdr_calibration::CalibrationSession,
     /// Normalized display id (`DisplayMatcher::id`) for the window's active monitor.
@@ -302,6 +315,17 @@ fn auto_zoom_now(ctx: &egui::Context) -> u32 {
 }
 
 impl Launcher {
+    /// Whether this platform and display offer VRR in the settings UI: matches `startup.rs`,
+    /// where Linux always enables tearing/VRR probing, Windows queries the DXGI swap chain, macOS
+    /// requires a variable display + `NIGHTJAR_MAC_VRR=1`, and iOS leaves `tearing_supported` off.
+    pub(in crate::ui) fn vrr_offered_for(tearing_supported: bool) -> bool {
+        tearing_supported || cfg!(target_os = "linux")
+    }
+
+    pub(in crate::ui) fn vrr_offered(&self) -> bool {
+        Self::vrr_offered_for(self.tearing_supported)
+    }
+
     pub fn new(settings: Settings, profiles: Profiles, shortcuts: crate::shortcuts::Shortcuts, display: Display) -> Self {
         let more_settings = settings.settings_more_open;
         Self {
@@ -328,6 +352,7 @@ impl Launcher {
             ios: cfg!(target_os = "ios"),
             controller_mapping: crate::gamepad_types::Mapping::default(),
             controller_test: false,
+            test_exit_hold: None,
             input_source: crate::input_source::InputSource::None,
             shortcuts,
             recents: Vec::new(),
@@ -399,6 +424,10 @@ impl Launcher {
             files: Default::default(),
             latency_bench: Default::default(),
             hdr_calibration_store: Default::default(),
+            color_lut_store: Default::default(),
+            color_lut_error: None,
+            color_lut_missing_assets: (false, false),
+            color_lut_renderer_note: None,
             hdr_calibration: Default::default(),
             current_display_id: "default".into(),
             current_display_name: String::new(),
@@ -689,8 +718,8 @@ impl Launcher {
         use backdrop::Want;
         match self.screen {
             Screen::Home => match &self.hero {
-                Some(hero) => home::ambient_for(view, hero.host, hero.app, &hero.title),
-                None => Want::Stage,
+                Some(hero) if self.settings.home_artwork => home::ambient_for(view, hero.host, hero.app, &hero.title),
+                _ => Want::Stage,
             },
             Screen::Game { host, app } => {
                 let game = sources.iter().find(|s| s.id == host).and_then(|s| s.library).and_then(|l| l.games.iter().find(|g| g.app_id == app));

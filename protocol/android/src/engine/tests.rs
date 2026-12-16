@@ -28,6 +28,21 @@ fn an_interrupted_start_leaves_no_host_messages_behind() {
     *lock(&ENGINE.interrupt) = Interrupt::default();
 }
 
+/// Every stop bumps the publish generation a start captured on entry, so a start that
+/// finishes after the stop landed refuses to publish instead of orphaning a live session.
+#[test]
+fn stop_bumps_the_generation_a_start_checks_before_publishing() {
+    let _serial = lock(&ENGINE_TESTS);
+    stop();
+    let generation = ENGINE.stop_generation.load(Ordering::SeqCst);
+    stop();
+    assert!(
+        ENGINE.stop_generation.load(Ordering::SeqCst) > generation,
+        "a stop moves the generation the next publish checks"
+    );
+    assert_eq!(session_id(), None, "and leaves no active session behind");
+}
+
 #[test]
 fn clipboard_sync_runs_only_with_a_host_that_offered_it_and_ends_with_the_stream() {
     let _serial = lock(&ENGINE_TESTS);
@@ -158,6 +173,21 @@ fn the_decoders_own_reads_do_not_wait_for_the_session() {
     let read = finished.recv_timeout(std::time::Duration::from_secs(5));
     drop(held);
     assert_eq!(read, Ok((0, 0, 0)), "the reads waited for the session lock");
+}
+
+#[test]
+fn session_owned_audio_gauges_read_pending_ms_without_engine_mutex() {
+    let _serial = lock(&ENGINE_TESTS);
+    let gauges = Arc::new(OnceLock::<AudioGauges>::new());
+    // Hold the global gauge mutex: the renderer's per-packet read must not wait on it.
+    let held = lock(&ENGINE.audio_gauges);
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(crate::renderers::pending_audio_ms(&gauges));
+    });
+    let read = finished.recv_timeout(std::time::Duration::from_secs(5));
+    drop(held);
+    assert_eq!(read, Ok(0));
 }
 
 #[test]

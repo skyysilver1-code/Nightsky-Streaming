@@ -190,7 +190,8 @@ final class GameStreamLoops {
 
     DisplayManager.DisplayListener inputDisplayListener() {
         return new DisplayManager.DisplayListener() {
-            // Nightsky: the AYN Thor's bottom screen follows displays coming and going.
+            // Nightsky: the AYN Thor's bottom screen follows displays coming and going. Moving the video to an
+            // already-chosen external output is GameVideoOutput's own listener, registered beside this one.
             @Override public void onDisplayAdded(int displayId) { game.thorControls.displayChanged(-1); }
             @Override public void onDisplayRemoved(int displayId) {
                 game.thorControls.displayChanged(displayId);
@@ -202,6 +203,7 @@ final class GameStreamLoops {
             }
             @Override public void onDisplayChanged(int displayId) {
                 game.thorControls.updateStatus();
+                game.videoOutput.invalidateHdrCapabilitiesCache(displayId);
                 Display display = game.videoOutput.getVideoDisplay();
                 if (display.getDisplayId() == displayId) game.streamConnection.noteVideoDisplay(display, false);
                 if (game.conn != null && display.getDisplayId() == displayId) {
@@ -209,6 +211,9 @@ final class GameStreamLoops {
                     // Also fires when a foldable moves the stream to its other screen.
                     game.videoOutput.reportDisplayCaps();
                     game.videoOutput.onDisplayModesChanged();
+                    if (game.decoderRenderer != null) {
+                        game.decoderRenderer.onOutputDisplayChanged(display);
+                    }
                 }
             }
         };

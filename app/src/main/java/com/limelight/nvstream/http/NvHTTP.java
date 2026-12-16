@@ -38,7 +38,6 @@ public class NvHTTP implements AutoCloseable {
     public static final String SECOND_SCREEN_PARAMETER = "rlSecondScreen";
     public static final int LINK_PROBE_BYTES = 4 * 1024 * 1024;
     public static final int LAUNCH_READ_TIMEOUT_SECONDS = 120;
-    public static final String USER_AGENT = "Nightjar/" + BuildConfig.VERSION_NAME;
     static final int MAX_XML_RESPONSE_BYTES = 256 * 1024;
     static final int MAX_APP_LIST_BYTES = 16 * 1024 * 1024;
 
@@ -201,11 +200,11 @@ public class NvHTTP implements AutoCloseable {
     }
 
     /**
-     * Populates session, LAN/WAN endpoints, capabilities, and host family flags from a
-     * Rust {@code server_info_json} object produced by {@code HostManager}.
+     * Adds the live session and capability fields to a Rust HostManager snapshot.
+     * Its top-level fields already contain the selected endpoints and last usable MAC.
      */
-    public static void applyServerInfoSnapshot(ComputerDetails target, Json.Obj snap, int httpPort) {
-        NvHttpJson.applyServerInfoSnapshot(target, snap, httpPort);
+    public static void applyServerInfoSnapshot(ComputerDetails target, Json.Obj snap) {
+        NvHttpJson.applyServerInfoSnapshot(target, snap);
     }
 
     private Json.Obj parseSnapshot(String serverInfo) throws XmlPullParserException, IOException {

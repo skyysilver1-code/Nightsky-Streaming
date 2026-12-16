@@ -5,6 +5,8 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -109,7 +111,15 @@ public class DesktopControlsPanel extends LinearLayout {
     private String bank;
     private LinearLayout header;
     private HeaderPicker headerPicker = HeaderPicker.NONE;
-    private boolean wide, haptics = true;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private boolean wide, haptics = true, pendingWideRebuild;
+    private final Runnable wideRebuild = () -> {
+        if (!pendingWideRebuild) return;
+        pendingWideRebuild = false;
+        if (mode == Mode.COMBINED) {
+            rebuild();
+        }
+    };
     private DesktopTrackpad trackpad;
     private ThorControlsLayout thorLayout;
     private boolean connectionActive;
@@ -137,6 +147,7 @@ public class DesktopControlsPanel extends LinearLayout {
         config = docked ? DesktopControlsConfig.loadDocked(context) : DesktopControlsConfig.load(context);
         mode = Mode.valueOf(config.mode.toUpperCase(Locale.ROOT));
         bank = config.bank;
+        wide = context.getResources().getDisplayMetrics().widthPixels >= dp(650);
         setOrientation(VERTICAL);
         // Empty space, including cutout padding, belongs to the panel rather than the stream.
         setClickable(true);
@@ -164,10 +175,14 @@ public class DesktopControlsPanel extends LinearLayout {
     }
     public DesktopControlsConfig getConfig() { return config.copy(); }
     public int getPreferredHeightDp() {
+        return preferredHeightDp(wide);
+    }
+
+    private int preferredHeightDp(boolean isWide) {
         if (config.panelHeightCustomized) return config.panelHeightDp;
         // The bank selector now shares the toolbar. Return its former row to the stream,
         // without reducing the space available to the keys or changing custom heights.
-        if (mode == Mode.COMBINED && !wide) return 384;
+        if (mode == Mode.COMBINED && !isWide) return 384;
         return mode == Mode.TRACKPAD ? config.panelHeightDp : config.panelHeightDp - 36;
     }
 
@@ -201,6 +216,8 @@ public class DesktopControlsPanel extends LinearLayout {
     }
 
     void rebuild() {
+        pendingWideRebuild = false;
+        mainHandler.removeCallbacks(wideRebuild);
         releaseInputs();
         removeAllViews();
         modifierButtons.clear();
@@ -720,14 +737,20 @@ public class DesktopControlsPanel extends LinearLayout {
     }
 
     @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        boolean nowWide = MeasureSpec.getSize(widthMeasureSpec) >= dp(650);
+        boolean nowWide = MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED
+                ? wide : MeasureSpec.getSize(widthMeasureSpec) >= dp(650);
         if (wide != nowWide) {
             wide = nowWide;
-            rebuild();
+            if (mode == Mode.COMBINED && !pendingWideRebuild) {
+                pendingWideRebuild = true;
+                mainHandler.post(wideRebuild);
+            }
         }
-        int available = MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED ?
-                dp(getPreferredHeightDp()) : MeasureSpec.getSize(heightMeasureSpec);
-        int height = docked ? available : Math.min(dp(getPreferredHeightDp()), available);
+        int preferredPx = dp(preferredHeightDp(nowWide));
+        int available = MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED
+                ? preferredPx : MeasureSpec.getSize(heightMeasureSpec);
+        // Nightsky: docked under the split screen's video or on the bottom screen, the panel fills its place.
+        int height = docked ? available : Math.min(preferredPx, available);
         super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
     }
 
@@ -742,6 +765,8 @@ public class DesktopControlsPanel extends LinearLayout {
     }
 
     @Override protected void onDetachedFromWindow() {
+        pendingWideRebuild = false;
+        mainHandler.removeCallbacks(wideRebuild);
         releaseInputs();
         dialogs.dismissAll();
         if (resetDialog != null) resetDialog.dismiss();

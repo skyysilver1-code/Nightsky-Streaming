@@ -59,10 +59,10 @@ pub(super) fn debug_listed(s: &Settings, layer: Option<&Overrides>) -> bool {
 pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     &[&["simple_smoothness"], &["simple_picture"], &["simple_hdr"]],
     &[&["width", "height", "native_scale"], &["fps"], &["bitrate_kbps"], &["hdr"], &["hdr_max_brightness"], &["lower_bitrate"], &["mobile_bitrate_kbps"], &["codec"], &["hdr_format"],
-        &["prefer_yuv444"], &["sdr_10bit"], &["frame_warp"], &["adaptive_quality"], &["quality_min_short_edge"], &["quality_min_fps"],
+        &["prefer_yuv444"], &["sdr_10bit"], &["native_decoders"], &["frame_warp"], &["adaptive_quality"], &["quality_min_short_edge"], &["quality_min_fps"],
         &["hdr_desktop_brightness"], &["rtx_hdr"], &["rtx_video"]],
-    &[&["window_mode"], &["video_scaling"], &["stream_orientation"], &["safe_area_fit"], &["flip_screen"], &["vrr"],
-        &["frame_pacing"], &["vsync", "fractional_vsync"],
+    &[&["window_mode"], &["video_scaling"], &["stream_orientation"], &["safe_area_fit"], &["flip_screen"], &["vrr", "vrr_tear_free"],
+        &["frame_pacing"], &["vsync"], &["fractional_vsync"],
         &["upscaling"], &["upscale_sharpness"], &["align_video_top"], &["full_range"],
         &["host_display", "virtual_display"], &["virtual_display_scale"], &["virtual_display_dpi"]],
     // Controller, the controller editor: its main rows, then Controllers, Stream menu and USB.
@@ -85,7 +85,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     &[&["overlay", "overlay_mode"], &["overlay_position"], &["overlay_opacity"], &["auto_reconnect"],
         &["client_roaming", "roaming_metered"], &["network_grace_ms"], &["jumbo_frames"], &["internet_play"], &["wake_on_lan"], &["hide_connection_warnings"],
         &["compact_overlay_device_info"], &["floating_stream_button"], &["dual_screen"], &["second_screen_width", "second_screen_height"], &["input_only_any_host"], &["wake_relay"]],
-    &[&["theme"], &["language"], &["open_on_start", "console_home"], &["quick_resume"], &["ui_sounds"], &["check_updates"], &["windowed_launcher"], &["minimize_to_tray"], &["home_card_size"],
+    &[&["theme"], &["language"], &["open_on_start", "console_home"], &["quick_resume"], &["ui_sounds"], &["check_updates"], &["windowed_launcher"], &["minimize_to_tray"], &["home_card_size"], &["home_artwork"],
         &["show_debug_settings"], &["ui_zoom"], &["high_contrast"], &["reduce_motion"]],
     &[&["graphics_card"], &["renderer"], &["display_output"], &["steamos_dock_vrr_recovery"]],
     &[&["error_correction"],
@@ -127,7 +127,7 @@ const TEST_PC_W: f32 = 150.0;
 
 mod advanced_sections;
 mod choices;
-mod controller_section;
+pub(super) mod controller_section;
 mod controls_sections;
 pub(in crate::ui) mod ios;
 mod rows;
@@ -160,18 +160,20 @@ pub(super) use choices::{
     apply_preset, codec_name, display_choice, display_choice_name, display_scale_gate,
     display_scale_name, emulated_controller_name, enhancement_name, error_correction_name,
     fractional_vsync_applies, fractional_vsync_display_reason, hdr_format_name, host_display_name,
-    preset_current, preset_label, preset_section, preset_value, reset_to_defaults, sharp_color,
-    video_driver, Preview,
+    preset_current, preset_label, preset_section, preset_value, reset_to_defaults, set_vrr_choice,
+    sharp_color, video_driver, vrr_choice, vrr_tear_free_applies, Preview, VrrChoice,
 };
+#[cfg(test)]
+pub(super) use choices::vrr_choice_where;
 use super::settings_previews::{self, Mark, Picture};
 pub(super) use rows::{
     network_test_pc, set_start_screen, set_vibration_choice,
-    set_vsync_choice, start_screen, test_pcs, value_text_for, vibration_choice,
-    vibration_name, vsync_choice, vsync_name, Rows, VIBRATION_CHOICES, VSYNC_CHOICES,
+    start_screen, test_pcs, value_text_for, vibration_choice,
+    vibration_name, Rows, VIBRATION_CHOICES,
 };
 #[cfg(test)]
 pub(super) use rows::{
-    main_row, value_text, Vibration, VsyncChoice, ACTION_ROWS, ANDROID_KEYS, DESKTOP_MAIN, MAIN_KEYS,
+    main_row, value_text, Vibration, ACTION_ROWS, ANDROID_KEYS, DESKTOP_MAIN, MAIN_KEYS,
 };
 pub(super) use view::SettingsView;
 pub(super) use widgets::setting_row;
@@ -181,7 +183,7 @@ use choices::{
     enhancement_choice, lower_bitrate_name, mouse_name, no_results,
     offers_extended_emulated_controllers, picked_keys, preset_key, roaming_name, scrolling_name,
     sharp_color_name, short_edge_name, system_keys_name, unused_with, video_position_name,
-    window_name, EMULATED_CONTROLLER_BASE, EMULATED_CONTROLLER_EXTENDED,
+    vrr_choice_name, window_name, EMULATED_CONTROLLER_BASE, EMULATED_CONTROLLER_EXTENDED,
 };
 use rows::{
     audio_name, drawable_language_name, guide_hold_name, menu_combo_name,
@@ -224,6 +226,8 @@ pub(super) struct SectionsCtx<'a, 'h> {
     pub(super) open_page: Option<Screen>,
     pub(super) open_hdr_calibration: bool,
     pub(super) hdr_calibration_summary: String,
+    pub(super) open_color_lut: bool,
+    pub(super) color_lut_summary: String,
     pub(super) probe_device: usize,
     pub(super) gpu_mode: bool,
     pub(super) ten_bit: bool,
@@ -497,7 +501,7 @@ impl Launcher {
     fn presets_row(&mut self, ui: &mut Ui) {
         /// The least the label keeps beside the chips.
         const LABEL_MIN: f32 = 120.0;
-        let vrr_offered = self.tearing_supported || cfg!(not(windows));
+        let vrr_offered = self.vrr_offered();
         let chosen = presets::chosen(&preset_current(&self.settings, vrr_offered));
         let value = chosen.map_or_else(|| tr("Custom").to_owned(), preset_value);
         let mut asked = None;
@@ -618,7 +622,7 @@ impl Launcher {
         let searching = self.settings_view.searching();
         let open = self.settings_view.section;
         let mut links: Vec<(&str, Response)> = Vec::new();
-        let inherited = self.inherited_settings.clone();
+        let inherited = &self.inherited_settings;
         let overrides = &mut self.edit_overrides;
         let own = match self.screen {
             Screen::HostSettings(_) => en("For this PC"),
@@ -633,7 +637,7 @@ impl Launcher {
         }
         let focus_first = focus_first || self.settings_view.focus_rows;
         let mut rows = Rows {
-            layer: layered.then_some((&inherited, overrides)),
+            layer: layered.then_some((inherited, overrides)),
             sources: &self.inherited_from,
             own,
             words: search_words(&self.settings_view.query),
@@ -671,7 +675,7 @@ impl Launcher {
         let screen = self.screen;
         // Variable refresh rate needs tearing on Windows: where the swap chain can't, the row is not
         // drawn and the rows that apply without VRR are.
-        let vrr_offered = self.tearing_supported || cfg!(not(windows));
+        let vrr_offered = Self::vrr_offered_for(self.tearing_supported);
         // Bitrate on mobile data is the profiles' cap, for every stream: on the main settings, once
         // this device was on mobile data or a cap is set (Android's mobileBitrateShown).
         let mut mobile_limit = self.profiles.mobile_limit_kbps;
@@ -688,8 +692,18 @@ impl Launcher {
         let confirm_reset = &mut self.settings_view.confirm_reset;
         let test_pc = &mut self.settings_view.test_pc;
         let game_info_keys = &mut self.game_info_keys;
-        let s = if layered { &mut self.edit_settings } else { &mut self.settings };
-        let before = s.clone();
+        let s = if layered {
+            &mut self.edit_settings
+        } else {
+            &mut self.settings
+        };
+        let (before_window_mode, before_windowed_launcher, before_wake_relay, before_sharp_color) = (
+            s.window_mode,
+            s.windowed_launcher,
+            s.wake_relay,
+            sharp_color(s),
+        );
+        let before_digest = (!self.settings_dirty).then(|| s.digest());
         let (mut reset_all, mut clear_search) = (false, false);
         // A page the rows open: Controller buttons (with the test on or off), Help, About, the
         // latency benchmark.
@@ -697,6 +711,7 @@ impl Launcher {
         let mut restart = false;
         let mut open_page: Option<Screen> = None;
         let open_hdr_cal;
+        let open_color_lut;
         {
             if searching {
                 ui.label(RichText::new(trf("Results for “{}”", &[&self.settings_view.query.trim()])).font(semibold(text::SECTION)).color(PAPER));
@@ -753,6 +768,11 @@ impl Launcher {
                     &self.hdr_calibration_store,
                     &self.current_display_id,
                 ),
+                open_color_lut: false,
+                color_lut_summary: color_lut::summary_for_display(
+                    &self.color_lut_store,
+                    &self.current_display_id,
+                ),
                 probe_device,
                 gpu_mode,
                 ten_bit,
@@ -779,6 +799,7 @@ impl Launcher {
             restart = ctx.restart;
             open_page = ctx.open_page;
             open_hdr_cal = ctx.open_hdr_calibration;
+            open_color_lut = ctx.open_color_lut;
             self.hdr_display = ctx.hdr_display;
             self.settings_view.hdr_probed = ctx.hdr_probed;
             rows.finish(ui);
@@ -800,17 +821,21 @@ impl Launcher {
                 commands.push(Command::SetSignIn(false));
             }
         }
-        if *s != before {
+        if before_digest.is_some_and(|before| s.digest() != before) {
             self.settings_dirty = true;
         }
         // The Window row moves the launcher's own window at once, as Fullscreen moves a stream's;
         // the other rows wait for the page to close. A PC's, game's or profile's Window value is
         // theirs alone and acts when it streams.
-        if !layered && (s.window_mode != before.window_mode || s.windowed_launcher != before.windowed_launcher || s.wake_relay != before.wake_relay) {
+        if !layered
+            && (s.window_mode != before_window_mode
+                || s.windowed_launcher != before_windowed_launcher
+                || s.wake_relay != before_wake_relay)
+        {
             commands.push(Command::SaveSettings);
         }
         // Switching it is how to ask a PC again that refused it before.
-        if sharp_color(s) != sharp_color(&before) {
+        if sharp_color(s) != before_sharp_color {
             commands.push(Command::AskFullChromaAgain);
         }
         if mobile_limit != self.profiles.mobile_limit_kbps {
@@ -848,6 +873,12 @@ impl Launcher {
         if open_hdr_cal {
             commands.push(Command::SaveSettings);
             self.open_hdr_calibration();
+        }
+        if open_color_lut {
+            commands.push(Command::SaveSettings);
+            self.color_lut_error = None;
+            self.dialog = Dialog::ColorLut;
+            self.focus_dialog = true;
         }
     }
 

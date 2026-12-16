@@ -120,6 +120,7 @@ pub const TILES: &[Tile] = &[
     more("menu_button"),
     more("game_controls"),
     more("picture"),
+    more("color_lut"),
     more("video_scaling"),
     more("picture_position"),
     more("flip_screen"),

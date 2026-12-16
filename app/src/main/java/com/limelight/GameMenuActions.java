@@ -240,7 +240,12 @@ final class GameMenuActions {
 
     // The stream's size or rate changed: a menu left open names the new ones in its header. UI thread.
     void refreshStreamMenu() {
-        if (streamMenuSheet != null) streamMenuSheet.refresh();
+        if (streamMenuSheet == null) return;
+        if (game.streamDvr != null && game.streamDvr.isNotifyingTextOnly()) {
+            streamMenuSheet.refreshDvr(game.streamDvr);
+            return;
+        }
+        streamMenuSheet.refresh();
     }
 
     void onQuickSuspendControl(int requestId, int state, int reason, int suspendedCount, long suspendedSinceUnixMs) {
@@ -318,6 +323,8 @@ final class GameMenuActions {
         options.streamHeight = game.streamHeight;
         options.streamFps = game.streamFps;
         options.videoFormat = game.decoderRenderer == null ? 0 : game.decoderRenderer.getActiveVideoFormat();
+        options.colorLutAvailable = game.decoderRenderer != null && game.decoderRenderer.canToggleColorLut();
+        options.colorLutEnabled = game.decoderRenderer != null && game.decoderRenderer.isColorLutSessionEnabled();
         options.hdr = game.streamHdr;
         options.overlayShown = game.prefConfig.enablePerfOverlay;
         options.overlayMode = game.overlayMode;
@@ -532,6 +539,7 @@ final class GameMenuActions {
         switch (item) {
             // The quick toggles change in place and leave the menu open.
             case OVERLAY: game.overlays.togglePerformanceOverlay(); return;
+            case COLOR_LUT: if (game.decoderRenderer != null) game.decoderRenderer.toggleColorLutSession(); return;
             case MICROPHONE: hostActions.toggleMicrophoneMute(); return;
             case NIGHT_MODE: hostActions.toggleHostAudio(com.limelight.nativeapi.NativeCapabilities.NIGHT_MODE); return;
             case HEADPHONE_SURROUND: hostActions.toggleHostAudio(com.limelight.nativeapi.NativeCapabilities.HEADPHONE_SURROUND); return;
@@ -906,7 +914,7 @@ final class GameMenuActions {
         Context context = game.getApplicationContext();
         final Object actionToken = GameAdaptation.beginHostAction(game);
         game.hostExitRequested = true;
-        Toast.makeText(context, game.getString(R.string.stream_quit_on_leave_progress, name), Toast.LENGTH_SHORT).show();
+        // Quitting on leave is silent progress: the stream ending (or the failure below) is the word.
         new Thread(() -> {
             Exception failure = null;
             try {

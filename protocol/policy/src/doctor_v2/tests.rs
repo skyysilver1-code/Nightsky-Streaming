@@ -360,6 +360,35 @@ fn a_slow_decoder_names_full_chroma_and_steps_down() {
         &CAN,
     );
     assert!(hot.advice.contains(&Advice::CoolDown));
+    // Thermal pressure without decode samples (`worst_decode_ms < 0.0`) emits KeyNumber::None.
+    let hot_no_decode = diagnose(
+        &Report {
+            worst_decode_ms: -1.0,
+            ..report(&[Finding::Heat])
+        },
+        None,
+        &stream(),
+        &device(Platform::Android),
+        &CAN,
+    );
+    assert_eq!(hot_no_decode.cause, RootCause::DecodePressure);
+    assert_eq!(hot_no_decode.key, KeyNumber::None);
+    // Bitrate stepdown is omitted once live_kbps is already at or below TRIAL_FLOOR_KBPS.
+    let at_floor = Abilities {
+        live_kbps: rubylight_native_api::doctor::TRIAL_FLOOR_KBPS,
+        ..CAN
+    };
+    let net_at_floor = diagnose(
+        &Report {
+            worst_loss_percent: 4.0,
+            ..report(&[Finding::Network])
+        },
+        None,
+        &stream(),
+        &device(Platform::Android),
+        &at_floor,
+    );
+    assert!(net_at_floor.remedies.is_empty());
     // A host that cannot change the stream's mode gets the advice alone.
     let fixed = Abilities {
         resize: false,
@@ -411,8 +440,24 @@ fn late_presentation_judges_the_upscaler() {
         UpscalerVerdict::Fine
     );
     let hdr = StreamFacts { hdr: true, ..small };
+    // Desktop shader upscalers (FSR 1 / SGSR 1) support HDR; Android GLES and macOS MetalFX do not.
     assert_eq!(
         judge_upscaler(&hdr, &d, RootCause::Healthy),
+        UpscalerVerdict::Fine
+    );
+    let mut android = device(Platform::Android);
+    android.upscaler = ActiveUpscaler::Sgsr1;
+    assert_eq!(
+        judge_upscaler(&hdr, &android, RootCause::Healthy),
+        UpscalerVerdict::Blocked {
+            blocker: UpscaleBlocker::Hdr
+        }
+    );
+    let mut mac_mfx = device(Platform::MacOs);
+    mac_mfx.metalfx = true;
+    mac_mfx.upscaler = ActiveUpscaler::MetalFx;
+    assert_eq!(
+        judge_upscaler(&hdr, &mac_mfx, RootCause::Healthy),
         UpscalerVerdict::Blocked {
             blocker: UpscaleBlocker::Hdr
         }
@@ -453,10 +498,12 @@ fn upscaler_choices_are_spatial_and_metalfx_only_on_macos() {
                 };
                 let pick = recommend_upscaler(&s, &d, s.width, s.height);
                 if let Ok(RecommendedUpscaler::MetalFx) = pick {
-                    assert!(platform == Platform::MacOs && metalfx);
+                    assert!(platform == Platform::MacOs && metalfx && !hdr && !pyrowave);
                 }
-                if hdr || ten_bit || pyrowave {
+                if platform == Platform::Android && (hdr || ten_bit || pyrowave) {
                     assert!(pick.is_err());
+                } else {
+                    assert!(pick.is_ok(), "{platform:?} {hdr} {ten_bit} {pyrowave}: {pick:?}");
                 }
                 every.push(format!("{pick:?}"));
             }

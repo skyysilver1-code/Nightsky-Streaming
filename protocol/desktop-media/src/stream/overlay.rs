@@ -31,9 +31,6 @@ pub struct Measures {
     pub render_ms: Option<f32>,
     /// Frames dropped because the decode queue overflowed: this device's, never in `loss_percent`.
     pub decoder_drops: Option<u64>,
-    /// Clock-synced end-to-end capture-to-display (or capture-to-submit) latency with conservative
-    /// uncertainty bound.
-    pub capture_latency: Option<CaptureLatencyStats>,
 }
 
 /// The Compact line: the mark's health and the values after it, empty until one is measured.
@@ -217,13 +214,15 @@ pub fn statistics(stream: &str, m: &Measures) -> Vec<(String, String)> {
         lines.push(("Host incl. send".into(), format!("{} ms", value(m.host_to_network_ms, 1))));
     }
     lines.push(("Client".into(), format!("{} ms decode · {} ms render", value(m.decode_ms, 2), value(m.render_ms, 2))));
-    if let Some(latency) = m.capture_latency {
-        lines.push((latency.label().into(), latency.format_hud(false)));
-    }
     if let Some(drops) = m.decoder_drops {
         lines.push(("Decoder drops".into(), decoder_drops_line(drops)));
     }
     lines
+}
+
+/// Keep the capture interval, clock uncertainty and p95 together in Debug and copied diagnostics.
+pub(super) fn debug_capture_latency(latency: CaptureLatencyStats) -> (String, String) {
+    (latency.label().into(), latency.format_hud(true))
 }
 
 /// "12 frames, the decoder fell behind": frames dropped over a full decode queue, apart from the
@@ -253,7 +252,8 @@ pub fn hardware(metrics: &HardwareMetrics, debug: bool) -> Vec<(String, String)>
     if debug {
         lines.push(("PC sample".into(), format!("{} ms since Unix epoch · Interval: {} ms", metrics.sampled_at_unix_ms, metrics.interval_ms)));
     }
-    for gpu in &metrics.gpus {
+    let labels = (!debug).then(|| nightjar_policy::overlay::gpu_labels(metrics.gpus.iter().map(|g| g.name.as_str())));
+    for (index, gpu) in metrics.gpus.iter().enumerate() {
         let r = &gpu.metrics;
         // The encoder load is left out where the host sends none, as older hosts do.
         let encoder = r.get("gpu_encoder_percent").map(|_| reading(r, "gpu_encoder_percent", 1));
@@ -263,7 +263,9 @@ pub fn hardware(metrics: &HardwareMetrics, debug: bool) -> Vec<(String, String)>
             if let Some(encoder) = &encoder {
                 line.push_str(&format!(" · Encoder {encoder}%"));
             }
-            lines.push((format!("PC GPU {}", gpu.id), line));
+            let label = labels.as_ref().and_then(|names| names.get(index)).filter(|s| !s.is_empty())
+                .cloned().unwrap_or_else(|| format!("PC GPU {}", index + 1));
+            lines.push((label, line));
             continue;
         }
         lines.push((format!("GPU {}", gpu.id), if gpu.name.is_empty() { "Unnamed GPU".into() } else { gpu.name.clone() }));
@@ -331,12 +333,11 @@ mod tests {
             decode_ms: Some(1.234),
             render_ms: Some(0.5),
             decoder_drops: None,
-            capture_latency: None,
         }
     }
 
     #[test]
-    fn statistics_surfaces_capture_latency_with_conservative_bound() {
+    fn debug_keeps_capture_endpoint_p95_and_conservative_bound() {
         let stats = CaptureLatencyStats {
             display_confirmed: true,
             median_us: 14_250,
@@ -345,11 +346,15 @@ mod tests {
             eligible: 120,
             displayed: 120,
         };
-        let lines = statistics("s", &Measures { capture_latency: Some(stats), ..measured() });
-        assert!(lines.iter().any(|(k, v)| k == "Latency" && v == "14.3 ms (±1.1 ms) capture to display"), "{lines:?}");
-        let submit = CaptureLatencyStats { display_confirmed: false, ..stats };
-        let submit_lines = statistics("s", &Measures { capture_latency: Some(submit), ..measured() });
-        assert!(submit_lines.iter().any(|(k, v)| k == "Latency" && v == "14.3 ms (±1.1 ms) capture to submit"), "{submit_lines:?}");
+        assert_eq!(
+            debug_capture_latency(stats),
+            ("Latency".to_owned(), "14.3 ms (±1.1 ms) · p95 16.8 ms capture to display".to_owned())
+        );
+        let submit = CaptureLatencyStats { display_confirmed: false, displayed: 0, ..stats };
+        assert_eq!(
+            debug_capture_latency(submit),
+            ("Latency".to_owned(), "14.3 ms (±1.1 ms) · p95 16.8 ms capture to submit".to_owned())
+        );
     }
 
     // Regression (nightjar#80): a decoder that fell behind showed its queue drops as network loss.
@@ -413,6 +418,7 @@ mod tests {
             "1.23 ms decode · 0.50 ms render",
         ]);
         let reported = statistics("s", &Measures { host_to_network_ms: Some(9.5), ..measured() });
+        assert!(!reported.iter().any(|(label, _)| label == "Latency"), "{reported:?}");
         assert_eq!(reported[5], ("Host incl. send".to_owned(), "9.5 ms".to_owned()));
         assert_eq!(reported[4].0, "Host processing", "the report never replaces Host processing");
         let empty = statistics("s", &Measures::default());
@@ -443,8 +449,13 @@ mod tests {
             "gpus":[{"id":0,"name":"","metrics":{"gpu_usage_percent":0,"gpu_temperature_c":61.5,"gpu_clock_mhz":2400}}]}"#).unwrap();
         assert_eq!(hardware(&sample, false), [
             ("PC CPU".to_owned(), "41.6%".to_owned()),
-            ("PC GPU 0".to_owned(), "0.0% · 61.5 °C · — W".to_owned()),
+            ("PC GPU 1".to_owned(), "0.0% · 61.5 °C · — W".to_owned()),
         ]);
+        let mut named = sample.clone();
+        named.gpus[0].name = "AMD Radeon(TM) 780M Graphics".into();
+        named.gpus[0].id = -2147388038;
+        assert_eq!(hardware(&named, false)[1].0, "Radeon 780M");
+        assert_eq!(hardware(&named, true)[2].0, "GPU -2147388038");
         let debug = hardware(&sample, true);
         assert_eq!(debug[1].1, "1791712800000 ms since Unix epoch · Interval: 1000 ms");
         assert_eq!(debug[2], ("GPU 0".to_owned(), "Unnamed GPU".to_owned()));

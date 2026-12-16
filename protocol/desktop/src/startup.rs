@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+mod steam_overlay;
+
 /// Now on the session clock (`nightjar_core::session::now_us`), in nanoseconds, the clock
 /// `stream::phase::timing` reports vblanks on.
 pub(crate) fn session_now_ns() -> i64 {
@@ -506,6 +509,8 @@ pub(crate) fn decode_saved_flatpak_preload(saved: Option<&str>) -> Option<Option
 /// POSIX). Returns diagnostic lines to print once the log pipe is open.
 pub(crate) fn prepare_process_env() -> Vec<String> {
     let mut notes = Vec::new();
+    #[cfg(target_os = "linux")]
+    steam_overlay::prepare(&mut notes);
     // Restore the original LD_PRELOAD if the Flatpak SteamOS Gamescope launcher preloaded the
     // host C++ runtime solely for this process, so child processes never inherit it.
     #[cfg(target_os = "linux")]
@@ -644,6 +649,9 @@ pub(crate) fn init_sdl() -> Result<(), String> {
     // Advertise controller sensor/rumble capabilities without switching Bluetooth pads into
     // high-rate enhanced HID reports until motion or effects actually need them (Nightjar #179).
     sdl::set_hint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, c"auto");
+    if gamepad::should_disable_sdl_steam_hidapi() {
+        sdl::set_hint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, c"0");
+    }
     sdl::set_hint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, c"0"); // Adaptive polling via PadPoll.
     sdl::set_hint(SDL_HINT_MOUSE_RELATIVE_MODE_CENTER, c"1");
     // The second screen's window opens beside the first stream without taking its keyboard and mouse.
@@ -656,7 +664,7 @@ pub(crate) fn init_sdl() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let setting = Store::open().map(|store| store.read_only().settings().display_output).unwrap_or_default();
-        let session = kms::Session::read(|name| std::env::var_os(name), std::path::Path::exists);
+        let session = kms::Session::read(|name| std::env::var_os(name), kms::socket_connectable);
         let driver = std::env::var("SDL_VIDEO_DRIVER").ok();
         let decision = kms::decide(kms::flag(), setting, session, driver.as_deref());
         eprintln!("nightjar: kms: {} ({})", if decision.backend == kms::Backend::Kms { "drawing straight to the display" } else { "drawing through the desktop" }, decision.why);
@@ -695,9 +703,12 @@ pub(crate) fn init_sdl() -> Result<(), String> {
                     let index = std::env::var("SDL_KMSDRM_DEVICE_INDEX").ok().and_then(|i| i.trim().parse().ok());
                     return Err(kms::start_failure(&sdl::error(), kms::drm::connected_displays(index)));
                 }
-                let session = kms::Session::read(|name| std::env::var_os(name), std::path::Path::exists);
+                let session = kms::Session::read(|name| std::env::var_os(name), kms::socket_connectable);
                 if !session.any() {
-                    return Err(kms::desktop_failure(&sdl::error()));
+                    return Err(format!(
+                        "{} Nightjar also needs its desktop runtime libraries, which SDL loads at run time (see LINUX-RUNTIME.txt in the package): libwayland-client, libwayland-cursor, libxkbcommon and libdecor for the window, libpulse or libpipewire for audio, and libudev.",
+                        kms::desktop_failure(&sdl::error())
+                    ));
                 }
             }
             return Err(format!("SDL could not start: {}", sdl::error()));
@@ -726,9 +737,14 @@ pub(crate) fn choose_renderer_gpu(
     let vulkan_video = vulkan_video_possible(any_hardware_decoding(settings, hosts.iter()
         .flat_map(|host| host.settings.iter().chain(host.app_settings.values()))
         .chain(profiles.entries.iter().map(|profile| &profile.settings))), vulkan_choice, vaapi_map_switched_on());
-    // The Renderer setting decides, and at Auto what needs the GPU renderer.
+    // The Renderer setting decides, and at Auto what needs the GPU renderer (or capability-gated
+    // Vulkan Video on Linux desktop compositors, excluding direct KMS video planes).
     #[cfg(target_os = "linux")]
-    let gpu = handheld::starts_on_gpu(settings.renderer, settings.renderer == config::Renderer::Auto && (gpu || gpu_for_vulkan_video(vulkan_video, vulkan_choice)));
+    let gpu = handheld::starts_on_gpu(
+        settings.renderer,
+        settings.renderer == config::Renderer::Auto
+            && (gpu || gpu_for_vulkan_video(vulkan_video, vulkan_choice, !kms::active())),
+    );
     // Straight to the display, OpenGL keeps DRM master where the video planes can share it.
     #[cfg(target_os = "linux")]
     let gpu = match kms::active().then(|| kms::renderer_for(settings.renderer, true)).flatten() {

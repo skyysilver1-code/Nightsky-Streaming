@@ -147,11 +147,11 @@ pub(crate) fn connect(
     let route = crate::network::route(&plan.record.address);
     let toward = route.toward;
     let network = plan.network.toward(toward);
-    let family = plan.info.capabilities.family();
-    let client_wireless = tells_host_wireless(true, family, network.wireless());
+    let supports_wireless_hint = plan.info.capabilities.supports_client_wireless_hint();
+    let client_wireless = tells_host_wireless(true, supports_wireless_hint, network.wireless());
     let routed_link_mbps = network.wired_link_mbps();
     if network.wireless() && !client_wireless {
-        eprintln!("nightjar: not telling the PC the route is wireless: the PC is not a Rubylight host");
+        eprintln!("nightjar: not telling the PC the route is wireless: the PC does not support the wireless-route hint");
     }
     eprintln!(
         "nightjar: route to the PC: {}",
@@ -449,10 +449,12 @@ pub(crate) fn connect(
         Box::new(
             pipeline::Decoder::new(shared.clone(), plan.hardware)
                 .with_early_decode(early)
+                .with_native_decoders(plan.settings.native_decoders)
                 .with_gpu_decoder(plan.gpu_decoder)
                 .with_dmabuf(plan.dmabuf)
                 .with_kms_planes(plan.kms_planes)
                 .with_metal_renderer(plan.metal_renderer)
+                .with_gpu_renderer(plan.gpu_renderer)
                 .with_device(plan.device.clone()),
         ),
         pipeline::audio_renderer(shared.clone(), passthrough, settings.mute_audio, settings.audio_output_device.clone()),
@@ -460,6 +462,9 @@ pub(crate) fn connect(
         interrupt,
     )
     .map_err(|e| {
+        if e.video_abandoned {
+            lock(&shared.teardowns).push(crate::stream::Teardown::abandoned());
+        }
         let host_failure = ((plan.recovery.is_none() || (packed444 && e.code == 400))
             && nightjar_policy::launch::refused_in_handshake(Some(e.stage.name())))
         .then(|| {
@@ -477,7 +482,7 @@ pub(crate) fn connect(
                 host_failure.as_deref(),
             );
         ConnectError {
-            retryable: recovery::transient_start(e.stage, e.code),
+            retryable: !e.video_abandoned && recovery::transient_start(e.stage, e.code),
             cause: start_cause(e.stage),
             message: start_failure_text(format!("Could not start the stream: {e}"), e.stage, || {
                 plan.recovery.is_none().then_some(host_failure).flatten()

@@ -85,7 +85,7 @@ impl Gamepads {
         let used: Vec<u8> = self
             .pads
             .iter()
-            .filter(|p| !super::is_steam_virtual_gamepad(p.usb_id.0, p.usb_id.1))
+            .filter(|p| !p.is_steam_virtual())
             .map(|p| p.index)
             .collect();
         let _ = self.sc26.scan(
@@ -100,7 +100,7 @@ impl Gamepads {
             let virtual_ids: Vec<SDL_JoystickID> = self
                 .pads
                 .iter()
-                .filter(|p| super::is_steam_virtual_gamepad(p.usb_id.0, p.usb_id.1))
+                .filter(|p| p.is_steam_virtual())
                 .map(|p| p.id)
                 .collect();
             for id in virtual_ids {
@@ -168,6 +168,12 @@ impl Gamepads {
         })
     }
 
+    /// Takes a one-time notice when macOS denied raw HID access to a physical SC26 controller
+    /// due to missing Input Monitoring permission (`nightjar#336`).
+    pub fn take_sc26_permission_notice(&mut self) -> Option<String> {
+        self.sc26.take_permission_notice()
+    }
+
     pub(crate) fn poll_sc26_with(
         &mut self,
         send_live: bool,
@@ -179,8 +185,7 @@ impl Gamepads {
         let mut used_buf = [0u8; MAX_PADS];
         let mut used_len = 0;
         for pad in &self.pads {
-            if !super::is_steam_virtual_gamepad(pad.usb_id.0, pad.usb_id.1) && used_len < MAX_PADS
-            {
+            if !pad.is_steam_virtual() && used_len < MAX_PADS {
                 used_buf[used_len] = pad.index;
                 used_len += 1;
             }
@@ -292,7 +297,7 @@ impl Gamepads {
         let virtual_ids: Vec<SDL_JoystickID> = self
             .pads
             .iter()
-            .filter(|p| super::is_steam_virtual_gamepad(p.usb_id.0, p.usb_id.1))
+            .filter(|p| p.is_steam_virtual())
             .map(|p| p.id)
             .collect();
         for id in virtual_ids {

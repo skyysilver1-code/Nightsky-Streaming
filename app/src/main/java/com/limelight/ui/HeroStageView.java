@@ -77,6 +77,7 @@ public class HeroStageView extends View {
     private final Matrix matrix = new Matrix();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final boolean highContrast;
+    private boolean artSuppressed;
     private final long fadeMs;
     private Executor executor = WORKER;
     /** The words over the art are dark: the art is the day's. */
@@ -270,6 +271,18 @@ public class HeroStageView extends View {
         executor = worker;
     }
 
+    /** The Home artwork setting: turned off, the stage draws nothing, without high contrast's other looks. */
+    public void setArtSuppressed(boolean suppressed) {
+        if (artSuppressed == suppressed) return;
+        artSuppressed = suppressed;
+        if (source != null) bake(false);
+        invalidate();
+    }
+
+    private boolean suppressArt() {
+        return highContrast || artSuppressed;
+    }
+
     /**
      * The game's cover, or null for none: a PC, or no game at all. {@code animate} cross-fades from what is shown, once the
      * cover's copy is baked; the caller passes false with reduced motion. The cover itself is never drawn and never changed.
@@ -284,8 +297,8 @@ public class HeroStageView extends View {
     private void bake(boolean animate) {
         int asking = ++asked;
         Bitmap cover = source;
-        if (cover == null || highContrast) {
-            change(null, animate && !highContrast);
+        if (cover == null || suppressArt()) {
+            change(null, animate && !suppressArt());
             return;
         }
         int page = canvasColor;
@@ -412,7 +425,7 @@ public class HeroStageView extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
-        if (highContrast || artRect.isEmpty()) return;
+        if (suppressArt() || artRect.isEmpty()) return;
         if (old != null && outgoing.getShader() != null && fade < 1f) {
             // Under a cover that comes in, the old one stays whole; with nothing coming, it goes.
             outgoing.setAlpha(art != null ? 255 : Math.round(255 * (1f - fade)));

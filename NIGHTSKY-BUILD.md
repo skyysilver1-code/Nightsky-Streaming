@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 390
+# Nightsky Streaming Build 391
 
-Based on Nightjar 7.8.0, tag `v7.8.0`. Android package `com.butterpollo.client.nightskystreaming`, version `7.8.0-nightsky390`, version code 1731. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 7.9.4, tag `v7.9.4`. Android package `com.butterpollo.client.nightskystreaming`, version `7.9.4-nightsky391`, version code 1734. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,16 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 391
+
+- Nightjar 7.9.4 is the base (was 7.8.0). Everything Nightsky added in Builds 303 to 390 is kept, and the app's screens stay the Nightjar 7.3.1 ones: upstream's changes to its own redesign (quick-play strip, hero art, Control Center tab underline, interface sounds) are not taken.
+- Audit of 7.8.0 to 7.9.4: no new permission, no new Android dependency or Rust crate in the app, no new prebuilt binary in the app, no new internet address. New network behaviour: while a PC search runs and multicast finds nothing for 3 s, the app tries port 47989 on the addresses of its own /24 (or smaller) network once. It runs only inside a search here, because Nightsky searches only when asked.
+- 3D LUT (new upstream): runs after CAS and Luma on the MediaCodec path (`sharpen.frag`, `lumasharpen.frag` have the `LUT3D` variant). In the PyroWave renderer an active LUT replaces CAS and the picture filters, which have no LUT variant there.
+- Stats on the bottom screen: 7.9 only builds the overlay's text while the main overlay shows, so the trackpad asks for it itself (`GameOverlays.thorPadStatsText`).
+- Settings switches sections in place since 7.9; the section being left keeps its scroll position and a picked section opens at its top, as before.
+- Cover memory is freed when Android asks for it and when a stream opens (`CoverMemory`); upstream does this from its hero art loader, which Nightsky does not have.
+- The Home artwork switch (new upstream) also clears Nightsky's home stage.
 
 ## Changes in Build 390
 

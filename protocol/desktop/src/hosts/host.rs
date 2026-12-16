@@ -97,6 +97,9 @@ pub struct Host {
     /// starts once it answers instead of queueing behind it.
     pub(super) asked_poll: Option<u64>,
     pub(super) asked_again: bool,
+    /// Latest matching mDNS announcement. Its addresses are only hints until
+    /// serverinfo confirms this PC, and are never saved as a group.
+    pub(super) announced: Vec<String>,
     /// Until then the PC is polled every second (see `RECHECK_WINDOW`).
     pub(super) recheck_until: Option<Instant>,
     /// A plain HTTP answer for this paired PC was taken in for its address only: ask it again over
@@ -382,6 +385,7 @@ impl Host {
             info: self.info.clone(),
             apps: self.apps.clone(),
             art: Arc::clone(&self.art),
+            offline_covers: self.paired() && !self.record.unique_id.is_empty(),
             hero_art: Arc::clone(&self.hero_art),
             ambient: Arc::clone(&self.ambient),
             ambient_glow: Arc::clone(&self.ambient_glow),

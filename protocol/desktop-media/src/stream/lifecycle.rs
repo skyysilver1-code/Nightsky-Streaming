@@ -187,6 +187,9 @@ impl Streaming {
             true,
             crate::sdl::video_driver() == "wayland",
             crate::handheld::gamescope(),
+        ) && !super::wl_scanout::vrr_tearing(
+            settings.vrr_tear_free,
+            super::wl_scanout::env_on(super::wl_scanout::VRR_TEARING_ENV),
         );
         #[cfg(not(target_os = "linux"))]
         let keeps_mailbox = false;
@@ -199,7 +202,7 @@ impl Streaming {
         );
         let sync_env = std::env::var("NIGHTJAR_VRR_SYNC").ok();
         let vrr_sync = if connecting.plan.vrr {
-            present::VrrSync::choose(sync_env.as_deref(), true, cfg!(windows))
+            present::VrrSync::choose(sync_env.as_deref(), settings.vrr_tear_free, cfg!(windows))
         } else {
             present::VrrSync::Off
         };
@@ -277,6 +280,12 @@ impl Streaming {
                     .any(|f| f == nightjar_core::http::native_api::feature::LAUNCH_CURTAIN)
             }),
             Instant::now(),
+        );
+        let color_lut = lut::StreamLut::new(
+            connecting.plan.color_lut_store.clone(),
+            connecting.plan.lut_assets_dir.clone(),
+            connecting.plan.display_id.clone(),
+            connecting.plan.display_name.clone(),
         );
         let mut streaming = Self {
             usb,
@@ -356,7 +365,7 @@ impl Streaming {
             scan_waits: (0, 0),
             scan_tally: scan_sync::Tally::default(),
             scan_query: scan_sync::DrawQuery::new(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             last_output_size: (0, 0),
             scan_settles: env_flag("NIGHTJAR_VRR_SETTLE") != Some(false),
             keeper: None,
@@ -382,6 +391,7 @@ impl Streaming {
             pipeline_rates: None,
             // A PC that set up no microphone gives Microphone only nothing to do.
             exit: mic_refused.then(|| Exit::Ended(Some(trf(MSG_MIC_NOT_ACCEPTED, &[&facts_host])))),
+            render_device_lost: false,
             toast: None,
             network_lost: false,
             network_moved: false,
@@ -396,7 +406,7 @@ impl Streaming {
             cursor_warning: false,
             text_field: text_field::TextField::default(),
             ime_guard: ime_guard::StreamImeGuard::default(),
-            keyboard_layout: None,
+            keyboard_layout: text_field::KeyboardLayoutState::default(),
             clipboard_busy: false,
             clipboard_sync: None,
             clipboard_async_tx: None,
@@ -404,6 +414,8 @@ impl Streaming {
             last_command: None,
             audio_status: ([0; 16], Instant::now() - Duration::from_secs(1)),
             controller_mouse_active: false,
+            controller_mouse_next_tick: None,
+            session_locked: false,
             guide_menu: false,
             guide_waiting: false,
             host_audio: Default::default(),
@@ -478,6 +490,7 @@ impl Streaming {
             last_probe: Instant::now(),
             window: Window::default(),
             last_counters: (0, 0, 0, 0, 0, 0, 0),
+            last_decode_samples: 0,
             last_video_bytes: 0,
             last_wire_bytes: 0,
             last_audio_bytes: 0,
@@ -494,6 +507,7 @@ impl Streaming {
             hdr_output: hdr_stream.then(|| HdrOutput::new(true)),
             timings: VecDeque::new(),
             frame_warp: warp_presenter,
+            lut: color_lut,
         };
         streaming.report_keyboard_layout();
         streaming.query_quick_suspend();
@@ -580,6 +594,7 @@ impl Streaming {
         {
             self.enhancer = None;
         }
+        self.lut.destroy();
         self.texture.destroy();
         if self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
             eprintln!("nightjar: decoder {}", lock(&self.shared.decoder_name));
@@ -663,7 +678,7 @@ impl Streaming {
         let session = self.session;
         (
             self.host_abr_stop.take(),
-            spawn_background(move || session.stop()),
+            reap_session(session),
         )
     }
 

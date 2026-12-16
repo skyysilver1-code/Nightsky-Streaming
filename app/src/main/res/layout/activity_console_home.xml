@@ -19,6 +19,7 @@
             android:focusable="false" android:descendantFocusability="afterDescendants" />
         <TextView android:id="@+id/home_search_none" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:layout_gravity="center" android:gravity="center" android:padding="@dimen/space_xl" android:visibility="gone"
+            android:accessibilityLiveRegion="polite"
             android:text="@string/library_no_matches" android:textAppearance="@style/TextAppearance.Nightjar.Body"
             android:textColor="?attr/colorOnSurfaceVariant" />
         <View android:id="@+id/home_foot_fade" android:layout_width="match_parent" android:layout_height="@dimen/home_foot_fade"
@@ -32,9 +33,13 @@
             <TextView android:id="@+id/console_empty_body" android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/space_m" android:gravity="center" android:text="@string/console_empty_body"
                 android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurfaceVariant" />
+            <com.limelight.ui.GlassButton android:id="@+id/console_empty_wake" style="@style/Widget.Nightjar.Glass.Play"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_xl" android:visibility="gone"
+                android:text="@string/console_empty_wake_pc" app:icon="@drawable/ic_glass_pcs" />
             <com.limelight.ui.GlassButton android:id="@+id/console_empty_hosts" style="@style/Widget.Nightjar.Glass.Play"
                 android:layout_width="wrap_content" android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_xl"
+                android:layout_marginTop="@dimen/space_s"
                 android:text="@string/console_empty_open_hosts" app:icon="@drawable/ic_glass_pcs" />
             <com.limelight.ui.GlassButton android:id="@+id/console_empty_add" style="@style/Widget.Nightjar.Glass.Link"
                 android:layout_width="wrap_content" android:layout_height="wrap_content"

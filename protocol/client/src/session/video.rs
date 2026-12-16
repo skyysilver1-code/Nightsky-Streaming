@@ -17,14 +17,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use queue::{FrameQueue, Item, StagedChunks, Waited, DECODE_UNIT_QUEUE_BOUND};
+pub use queue::{
+    ChunkBatch, DECODE_UNIT_QUEUE_BOUND, FrameQueue, StagedChunks, VideoChunk, Waited,
+};
 #[cfg(test)]
-pub use queue::{decode_queue_bound, Chunk};
-use queue::{Backlog, FrameReturns, RETURN_BATCH};
+pub use queue::decode_queue_bound;
+use queue::{Backlog, FrameReturns, POP_BATCH, RETURNED_CAPACITY};
+#[cfg(test)]
+use queue::RETURN_BATCH;
 use refresh::KeyFrameRequests;
 use sink::{Direct, Sink};
 
 use super::net::{self, NextSocket, PingHandle, Pinger, REBIND_WAIT};
+use super::shared::{join_bounded_outcome, JoinOutcome, TEARDOWN_JOIN_BUDGET};
 use super::trace::{PacketTrace, Stream};
 use super::{error, now_us, DecodeStatus, Shared, VideoDecoder};
 use crate::control::driver::ControlHandle;
@@ -168,7 +173,7 @@ impl VideoShared {
         }
         let holding = gate.is_holding();
         let overdue_backstop = want_idr && gate.arms() == prev_arms && holding;
-        drop(gate);
+        // Publish under the lock so a concurrent decoder lift cannot be overwritten.
         self.reanchor_active.store(holding, Ordering::Release);
         overdue_backstop
     }
@@ -214,10 +219,11 @@ pub struct VideoStart {
 /// The running video stream.
 pub struct VideoStream {
     shared: Arc<VideoShared>,
+    session: Arc<Shared>,
     stop: Arc<AtomicBool>,
     pinger: Option<Pinger>,
     receive: Option<JoinHandle<Option<Box<dyn VideoDecoder>>>>,
-    decode: Option<JoinHandle<Box<dyn VideoDecoder>>>,
+    decode: Option<JoinHandle<Option<Box<dyn VideoDecoder>>>>,
 }
 
 pub(super) type DecoderCleanupGuard = super::shared::CleanupGuard<Box<dyn VideoDecoder>>;
@@ -246,6 +252,7 @@ impl VideoStream {
         };
         let mut stream = Self {
             shared: shared.clone(),
+            session: session.clone(),
             stop: stop.clone(),
             pinger: None,
             receive: None,
@@ -290,9 +297,20 @@ impl VideoStream {
                 std::thread::Builder::new()
                     .name("VideoDec".into())
                     .spawn(move || {
-                        let decoder = queued_guard.take().expect("queued decoder armed");
+                        // Armed above before the spawn; an empty guard hands back no decoder
+                        // instead of panicking the thread (a panic aborts the release build).
+                        let decoder = match queued_guard.take() {
+                            Some(decoder) => decoder,
+                            None => {
+                                decode_session.warn(
+                                    "SEVERE: the decode thread started without a decoder; \
+                                     abandoning this stream's video",
+                                );
+                                return None;
+                            }
+                        };
                         decode_session.prioritize_decode_thread();
-                        decoder_thread(decoder, shared, control, refresh)
+                        Some(decoder_thread(decoder, shared, control, refresh))
                     })?,
             );
         }
@@ -310,28 +328,56 @@ impl VideoStream {
         self.pinger.as_ref().map(Pinger::handle)
     }
 
-    fn shutdown_inner(&mut self) -> Option<Box<dyn VideoDecoder>> {
+    fn shutdown_inner(&mut self, deadline: Instant) -> VideoShutdown {
         self.stop.store(true, Ordering::Release);
         self.shared.queue.shutdown();
         if let Some(mut pinger) = self.pinger.take() {
             pinger.stop();
         }
-        let mut decoder = self.receive.take().and_then(|t| t.join().ok()).flatten();
-        if let Some(thread) = self.decode.take() {
-            decoder = thread.join().ok().or(decoder);
+        let session = self.session.clone();
+        let log = |line: &str| session.warn(line);
+        let mut decoder = None;
+        let mut abandoned = false;
+        if let Some(thread) = self.receive.take() {
+            match join_bounded_outcome(thread, "VideoRecv", deadline, &log) {
+                JoinOutcome::Finished(joined) => decoder = joined,
+                JoinOutcome::Panicked => {}
+                JoinOutcome::Abandoned => abandoned = true,
+            }
         }
-        decoder
+        if let Some(thread) = self.decode.take() {
+            match join_bounded_outcome(thread, "VideoDec", deadline, &log) {
+                JoinOutcome::Finished(Some(joined)) => decoder = Some(joined),
+                JoinOutcome::Finished(None) | JoinOutcome::Panicked => {}
+                JoinOutcome::Abandoned => abandoned = true,
+            }
+        }
+        // A thread abandoned at the deadline hands back nothing here, so the decoder it
+        // still holds is never stopped or cleaned up from this side. Publish abandonment onto
+        // the shared session state immediately so even a partial-startup `Drop` (before
+        // `parts.video` is assigned) propagates to `Parts::teardown` and `StartError`.
+        if abandoned {
+            self.session.video_abandoned.store(true, Ordering::Release);
+        }
+        VideoShutdown { decoder, abandoned }
     }
 
-    /// Stops and joins the threads and returns the decoder for `stop` and `cleanup`.
-    pub fn stop(mut self) -> Option<Box<dyn VideoDecoder>> {
-        self.shutdown_inner()
+    /// Stops and joins the threads under the caller's teardown deadline, returning the
+    /// decoder for `stop` and `cleanup` and whether any video thread had to be abandoned.
+    pub(super) fn stop_until(mut self, deadline: Instant) -> VideoShutdown {
+        self.shutdown_inner(deadline)
     }
+}
+
+pub(super) struct VideoShutdown {
+    pub(super) decoder: Option<Box<dyn VideoDecoder>>,
+    pub(super) abandoned: bool,
 }
 
 impl Drop for VideoStream {
     fn drop(&mut self) {
-        if let Some(mut decoder) = self.shutdown_inner() {
+        let shutdown = self.shutdown_inner(Instant::now() + TEARDOWN_JOIN_BUDGET);
+        if let Some(mut decoder) = shutdown.decoder {
             decoder.stop();
             decoder.cleanup();
         }
@@ -395,10 +441,18 @@ fn receive_thread(
                     session.log("Video moved to the roam's new socket");
                     socket = next;
                 }
-                // A direct decoder's held key frame request, due with no frame to carry it.
-                if let Some(direct) = direct.as_mut()
-                    && direct.send_held(&shared, &mut signals)
-                {
+                // A lost recovery frame can be the last video a still desktop sends.
+                // Keep the network backstop running on the existing receive timeout.
+                let decoder_requested = direct
+                    .as_mut()
+                    .is_some_and(|d| d.send_held(&shared, &mut signals));
+                if shared.reanchor_active.load(Ordering::Acquire) {
+                    let drops = lock(&shared.stats).frame_drops;
+                    if shared.reanchor_poll(drops, false, None) && !decoder_requested {
+                        signals.push(VideoSignal::RequestIdr);
+                    }
+                }
+                if !signals.is_empty() {
                     route(&control, &mut signals);
                 }
                 if first_data.is_none() && waiting_since.elapsed() >= FIRST_FRAME_TIMEOUT {
@@ -543,7 +597,9 @@ fn receive_batch_stamped<'b>(
     loop {
         {
             let mut receiver = lock(&shared.receiver);
-            shared.returns.take_into(&mut receiver);
+            if direct.is_none() {
+                shared.returns.take_into(&mut receiver);
+            }
             if let Some(d) = direct.as_deref_mut() {
                 d.settle(&mut receiver, shared, signals);
             }
@@ -553,6 +609,7 @@ fn receive_batch_stamped<'b>(
                 || !receiver.config().sunshine();
             let mut section_us = None;
             let mut section_ended = signals.iter().any(ends_section);
+            let mut recovery_anchor = None;
             while !section_ended && next < count {
                 let datagram = datagram_at(next);
                 let arrival = arrival_at(next);
@@ -569,16 +626,18 @@ fn receive_batch_stamped<'b>(
                     staged: Some(&mut *staged),
                     signals: &mut *signals,
                     recovery_anchor: None,
+                    frame_completed: false,
                 };
-                receiver.receive(datagram, now, &mut sink);
-                let recovery_anchor = sink.recovery_anchor;
+                receiver.receive_in_batch(datagram, now, next == count, &mut sink);
+                recovery_anchor = sink.recovery_anchor;
+                let frame_completed = sink.frame_completed;
                 let drops_after = receiver.stats().frame_drops;
                 if drops_after != drops_before
                     && shared.reanchor_poll(drops_after, reanchor_disabled, recovery_anchor)
                 {
                     signals.push(VideoSignal::RequestIdr);
                 }
-                section_ended = signals[before..].iter().any(ends_section);
+                section_ended = frame_completed || signals[before..].iter().any(ends_section);
                 if let Some(d) = direct.as_deref_mut() {
                     if !d.rfi_cleared && !d.decoder.recovers_with_rfi() {
                         receiver.recover_with_idr_only();
@@ -590,8 +649,11 @@ fn receive_batch_stamped<'b>(
                 }
             }
             let stats = receiver.stats();
+            // Advance an expired deadline, but don't ask for another IDR when this
+            // section handed off a repair. Decoder admission still controls the lift.
             if shared.reanchor_active.load(Ordering::Acquire)
                 && shared.reanchor_poll(stats.frame_drops, reanchor_disabled, None)
+                && recovery_anchor.is_none()
             {
                 signals.push(VideoSignal::RequestIdr);
             }
@@ -603,14 +665,17 @@ fn receive_batch_stamped<'b>(
         }
         // Outside the lock.
         if let Some(d) = direct.as_deref_mut().filter(|d| !d.ready.is_empty()) {
-            // Flush urgent signals (LTR acks, TransportFeedback, RequestIdr) before decoder
-            // submission can block waiting for an input buffer.
+            // Flush urgent signals (TransportFeedback, RequestIdr, InvalidateFrames) before
+            // decoder submission can block waiting for an input buffer, then flush any decoder-
+            // confirmed LTR acks emitted by `d.submit`.
             if !signals.is_empty() {
                 route_signals(signals);
             }
-            d.submit(shared);
+            d.submit(shared, signals);
+            if !signals.is_empty() {
+                route_signals(signals);
+            }
             if next >= count && !d.needs_settle() {
-                d.hand_back_done(shared);
                 break;
             }
             continue;
@@ -647,8 +712,11 @@ fn decode_loop(
     mut route_signals: impl FnMut(&mut Vec<VideoSignal>),
 ) -> Box<dyn VideoDecoder> {
     let mut signals = Vec::new();
-    // Chunk buffers go back to the queue with the next wait, in one lock.
-    let mut returned: Vec<Vec<u8>> = Vec::with_capacity(RETURN_BATCH);
+    // Chunk batches go back to the queue with the next wait or frame, in one lock. A wait can
+    // leave it one shy of RETURN_BATCH and add a full POP_BATCH run before the next wait.
+    let mut returned: Vec<ChunkBatch> = Vec::with_capacity(RETURNED_CAPACITY);
+    // The consecutive early chunks one wait took under one lock, handed to the decoder as runs.
+    let mut drained: Vec<ChunkBatch> = Vec::with_capacity(POP_BATCH);
     let mut backlog = Backlog::default();
     // A key frame was skipped: the next decoded frame stands in for it.
     let mut skipped_idr = false;
@@ -659,8 +727,42 @@ fn decode_loop(
         let deadline = refresh.held_until_us().map(|due| {
             Instant::now() + Duration::from_micros(due.saturating_sub(now_us()))
         });
-        let (item, behind) = match shared.queue.wait_behind(&mut returned, deadline) {
-            Waited::Item(item, behind) => (item, behind),
+        let (frame, behind) = match shared
+            .queue
+            .wait_batch(&mut returned, &mut drained, POP_BATCH, deadline)
+        {
+            Waited::Chunks {
+                behind,
+                cancel_generation,
+            } => {
+                // No frame is among a run, so every chunk of it shares one count. Fewer than
+                // two frames behind a chunk never make its frame one to skip.
+                let skip =
+                    behind >= 2 && decoder.intra_only() && backlog.skips_chunk(behind, now_us());
+                for batch in drained.drain(..) {
+                    // A flush or shutdown overtook the drained run while the decoder handled an
+                    // earlier batch: stop dispatching it and hand its buffers back untouched.
+                    if shared.queue.cancel_generation() != cancel_generation {
+                        returned.push(batch);
+                        continue;
+                    }
+                    if skip {
+                        shared
+                            .counters
+                            .chunks_skipped
+                            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    } else {
+                        let taken = decoder.chunk_batch(&batch);
+                        let taken = taken.clamp(0, batch.len() as i32) as usize;
+                        if taken < batch.len() {
+                            shared.counters.count_chunks_dropped(batch.len() - taken);
+                        }
+                    }
+                    returned.push(batch);
+                }
+                continue;
+            }
+            Waited::Frame(frame, behind) => (frame, behind),
             Waited::Shutdown => break,
             Waited::TimedOut => {
                 if refresh.request(false, now_us) {
@@ -670,25 +772,13 @@ fn decode_loop(
                         staged: None,
                         signals: &mut signals,
                         recovery_anchor: None,
+                        frame_completed: false,
                     };
                     lock(&shared.receiver).request_decoder_refresh(&mut sink);
                     route_signals(&mut signals);
                 }
                 continue;
             }
-        };
-        let frame = match item {
-            Item::Chunk(chunk) => {
-                // Fewer than two frames behind a chunk never make its frame one to skip.
-                if behind >= 2 && decoder.intra_only() && backlog.skips_chunk(behind, now_us()) {
-                    shared.counters.chunks_skipped.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    decoder.chunk(chunk.first, chunk.flags, &chunk.data);
-                }
-                returned.push(chunk.data);
-                continue;
-            }
-            Item::Frame(frame) => frame,
         };
         // With nothing queued behind the frame this costs one comparison.
         if behind >= 1 && decoder.intra_only() && backlog.skips(behind, now_us()) {
@@ -709,6 +799,12 @@ fn decode_loop(
         let need_idr = status == DecodeStatus::NeedIdr;
         let decoded_idr = status == DecodeStatus::Ok
             && (std::mem::take(&mut skipped_idr) || frame.frame_type == FrameType::Idr);
+        if status == DecodeStatus::Ok && frame.ltr {
+            signals.push(VideoSignal::FrameReceived {
+                frame: frame.number,
+                ltr: true,
+            });
+        }
         if need_idr {
             skipped_idr = false;
             shared.counters.need_idr.fetch_add(1, Ordering::Relaxed);
@@ -729,6 +825,7 @@ fn decode_loop(
                     staged: None,
                     signals: &mut signals,
                     recovery_anchor: None,
+                    frame_completed: false,
                 };
                 receiver.request_decoder_refresh(&mut sink);
             }

@@ -74,6 +74,9 @@ pub struct Settings {
     pub prefer_yuv444: bool,
     /// "10-bit color (SDR)" (Experimental): offers Main10 without asking for HDR.
     pub sdr_10bit: bool,
+    /// "Native decoders": decode with the built-in hardware decoders instead of
+    /// FFmpeg where available (the native rungs in `stream::pipeline`).
+    pub native_decoders: bool,
     pub audio: AudioChannels,
     /// Preferred SDL playback device name; empty uses the OS default audio output.
     pub audio_output_device: String,
@@ -92,9 +95,13 @@ pub struct Settings {
     pub windowed_launcher: bool,
     pub video_scaling: VideoScaling,
     pub align_video_top: bool,
-    /// The display has variable refresh (G-Sync, FreeSync, HDMI VRR); enables Real VRR and
-    /// tear-free pacing automatically.
+    /// The display has variable refresh (G-Sync, FreeSync, HDMI VRR).
     pub vrr: bool,
+    /// Tear-free VRR (Windows and Linux, with `vrr`): On (`true`, default) waits out a scan
+    /// under way on Windows, commits synchronized flips on Linux KMS, and keeps `MAILBOX` on
+    /// Wayland; Fastest (`false`) presents immediately (`IMMEDIATE` on Wayland, async flips on
+    /// KMS, no scan-wait on Windows) for lowest latency and may tear.
+    pub vrr_tear_free: bool,
     /// Without VRR: wait for the display's refresh (no tearing).
     pub vsync: bool,
     /// Without VRR: how pictures wait for the display (Android's `frame_pacing`).
@@ -237,6 +244,9 @@ pub struct Settings {
     /// The USB devices (vendor:product, `usb::auto_key`) attached to the PC whenever they are
     /// plugged in during a stream; ticked per device in the stream controls. Empty by default.
     pub usb_auto: Vec<String>,
+    /// USB devices (vendor:product, `usb::auto_key`) hidden from the stream controls and never
+    /// offered or auto-forwarded (e.g. built-in cameras or network adapters, nightjar#369).
+    pub usb_ignored: Vec<String>,
     /// Clipboard sync: what is copied here goes on the PC's clipboard and the PC's copies come
     /// here, as text, with a Rubylight PC that allows this device its clipboard (0x5508,
     /// stream/clipboard_sync.rs). Off by default.
@@ -327,6 +337,9 @@ pub struct Settings {
     pub control_center_scale: u32,
     /// Brighter text, black surfaces and thicker outlines and focus rings.
     pub high_contrast: bool,
+    /// Show the featured game's hero artwork and ambient backdrop behind Home (Android's
+    /// `checkbox_home_artwork`). Does not affect tile covers or game detail pages.
+    pub home_artwork: bool,
     /// "Show debug settings" (Android's `checkbox_show_debug_settings`): the settings list shows the
     /// Debug section. It shows anyway while a Debug setting is not at its default. Not a per-PC or
     /// per-game override.
@@ -480,6 +493,7 @@ pub fn gpu_need_label(need: &'static str) -> &'static str {
         "upscaling" => en("Upscaling"),
         "4:4:4" => en("4:4:4 full color"),
         "10-bit SDR" => en("10-bit SDR color"),
+        "color LUT" => en("3D LUT color calibration"),
         other => other,
     }
 }

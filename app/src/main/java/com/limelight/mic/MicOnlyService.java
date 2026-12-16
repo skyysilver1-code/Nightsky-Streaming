@@ -82,7 +82,7 @@ public class MicOnlyService extends Service {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private MicOnlySession session;
-    private NvConnection connection;
+    private volatile NvConnection connection;
     // Where GET /session goes; null without the PC's pinned certificate.
     private HostEndpoint endpoint;
     private String pcName = "";
@@ -159,6 +159,7 @@ public class MicOnlyService extends Service {
         }
         // Another PC, or the same again: the old session closes, the service stays.
         teardown(null);
+        lastMessage = null;
         pcName = intent.getStringExtra(EXTRA_PC_NAME);
         if (pcName == null) pcName = "";
         session = new MicOnlySession();
@@ -265,11 +266,19 @@ public class MicOnlyService extends Service {
         teardown(reason);
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
         if (reason != null) {
-            notifications().notify(ENDED_NOTIFICATION, builder()
-                    .setContentTitle(getString(R.string.mic_only_stopped))
-                    .setContentText(reason)
-                    .setAutoCancel(true)
-                    .build());
+            if (androidx.core.app.NotificationManagerCompat.from(this).areNotificationsEnabled()) {
+                notifications().notify(ENDED_NOTIFICATION, builder()
+                        .setContentTitle(getString(R.string.mic_only_stopped))
+                        .setContentText(reason)
+                        .setAutoCancel(true)
+                        .build());
+            } else {
+                // Notifications are off, so the ended notification above would never be seen:
+                // say the reason in-app instead of ending silently.
+                LimeLog.severe("Microphone only ended (" + reason +
+                        ") but notifications are disabled; showing the reason in-app instead");
+                main.post(() -> Toast.makeText(this, reason, Toast.LENGTH_LONG).show());
+            }
         }
         stopSelf();
     }
@@ -289,6 +298,7 @@ public class MicOnlyService extends Service {
         releaseLocks();
         NvConnection closing = connection;
         connection = null;
+        lastMessage = null;
         if (session != null) session.end();
         running = false;
         if (closing != null) {
@@ -560,7 +570,9 @@ public class MicOnlyService extends Service {
 
         @Override
         public void displayMessage(String message) {
-            lastMessage = message;
+            if (connection == owner) {
+                lastMessage = message;
+            }
         }
 
         @Override

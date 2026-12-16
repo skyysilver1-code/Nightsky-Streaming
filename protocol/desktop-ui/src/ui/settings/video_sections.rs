@@ -42,7 +42,7 @@ pub(super) fn draw_video_sections(
         let smoothness_text = if smoothness_custom { tr("Custom") } else { tr(simple_smoothness_name(smoothness)) };
         rows.defer_reset();
         setting_row(ui, s, rows, &["simple_smoothness"], "Stream smoothness",
-            "Auto balances smoothness and latency and uses VRR when available. Smoothest prioritizes even motion with slight extra delay; Lowest delay shows frames immediately.",
+            "Auto uses VRR when available or tear-free V-Sync. Balanced paces to the stream’s rate with the newest frame. Smoothest prioritizes even motion with extra delay; Lowest delay turns V-Sync and VRR off to show frames immediately.",
             |ui, s| {
                 let mut picked = None;
                 let response = Combo::from_id_salt("simple-smoothness").selected_text(smoothness_text).show_ui(ui, |ui| {
@@ -254,7 +254,7 @@ pub(super) fn draw_video_sections(
         if s.fps != before { *custom_fps_on = Some(screen); }
     }
     let (w, h, fps, bitrate) = stream_mode(s, display);
-    let recommended = stream_mode(&Settings { bitrate_kbps: 0, ..s.clone() }, display).3;
+    let recommended = stream_mode_default_bitrate(s, display);
     let mut automatic = s.bitrate_kbps == 0;
     setting_row(ui, s, rows, &["bitrate_kbps"], "Automatic bitrate", "Automatically picks a bitrate matching your resolution, frame rate, and codec. Turn off to set a custom bitrate.", |ui, s| {
         let r = toggle(ui, &mut automatic);
@@ -371,6 +371,24 @@ pub(super) fn draw_video_sections(
             })
             .inner
         });
+        rows.action("color_lut");
+        let lut_summary = ctx.color_lut_summary.clone();
+        setting_row(ui, s, rows, &[], "3D LUT color calibration", "Apply a per-display Adobe .cube 3D LUT for SDR or HDR10 streams without altering Nightjar's menus or overlays.", |ui, _| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&lut_summary)
+                        .font(regular(text::CAPTION))
+                        .color(*ON_SURFACE_VARIANT),
+                );
+                let button = quiet_button(ui, "Configure");
+                if button.clicked() {
+                    ctx.open_color_lut = true;
+                }
+                ctx.links.push(("color-lut-link", button.clone()));
+                button
+            })
+            .inner
+        });
     }
     // PyroWave's 4:4:4 is a codec of its own.
     rows.when(!s.codec.is_pyrowave());
@@ -389,6 +407,7 @@ pub(super) fn draw_video_sections(
     rows.when(!s.hdr);
     setting_row(ui, s, rows, &["sdr_10bit"], "10-bit SDR color", "Streams SDR video in 10-bit to reduce color banding in skies and gradients. Requires HEVC or AV1 and PC support.", |ui, s| toggle(ui, &mut s.sdr_10bit));
     rows.always();
+    setting_row(ui, s, rows, &["native_decoders"], "Native decoders", "Uses the built-in hardware decoders instead of FFmpeg where available, and falls back to FFmpeg automatically when a stream cannot use it. Turn this off if playback glitches on your GPU; the change applies from the next stream.", |ui, s| toggle(ui, &mut s.native_decoders));
     setting_row(ui, s, rows, &["frame_warp"], "Frame Warp",
         "Shifts the latest frame during mouse or right-stick camera turns for instant visual response. Requires PC support.",
         |ui, s| toggle(ui, &mut s.frame_warp));
@@ -536,49 +555,76 @@ pub(super) fn draw_video_sections(
             *ON_SURFACE_VARIANT,
         );
     }
-    setting_row(ui, s, rows, &["vrr"], "Variable refresh rate", "Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing).", |ui, s| {
-        toggle(ui, &mut s.vrr)
+    let vrr_help = if vrr_tear_free_applies() {
+        en("Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.")
+    } else {
+        en("Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing).")
+    };
+    setting_row(ui, s, rows, &["vrr", "vrr_tear_free"], "Variable refresh rate", vrr_help, |ui, s| {
+        if vrr_tear_free_applies() {
+            let current = vrr_choice(s);
+            let mut choice = current;
+            let response = Combo::from_id_salt("vrr")
+                .selected_text(vrr_choice_name(current))
+                .show_ui(ui, |ui| {
+                    for each in VrrChoice::OFFERED {
+                        ui.selectable_value(&mut choice, each, vrr_choice_name(each));
+                    }
+                })
+                .response;
+            if choice != current {
+                set_vrr_choice(s, choice);
+            }
+            response
+        } else {
+            toggle(ui, &mut s.vrr)
+        }
     });
     rows.always();
     let vrr = s.vrr && vrr_offered;
     let vrr_active = vrr && s.window_mode != crate::config::WindowMode::Windowed;
-    rows.when(!vrr);
+    rows.when(!vrr_active);
+    if !vrr_active && !s.vsync && s.frame_pacing.forces_vsync() {
+        rows.note(trf("Not used without {}", &[&tr("V-Sync")]), *ON_SURFACE_VARIANT);
+    }
     // A main row beside Variable refresh rate, as on Android.
     rows.preview(Preview::FramePacing);
-    setting_row(ui, s, rows, &["frame_pacing"], "Frame pacing", "Lowest latency displays frames immediately. Balanced and Smoothest wait for screen refreshes for steadier motion with slightly higher latency.", |ui, s| {
-        Combo::from_id_salt("frame-pacing").selected_text(tr(s.frame_pacing.label())).show_ui(ui, |ui| {
+    setting_row(ui, s, rows, &["frame_pacing"], "Frame pacing", "Lowest latency shows frames immediately with V-Sync off, or at the next refresh with V-Sync on. Balanced paces to the stream’s frame rate using the newest frame. Smoothest queues frames in order for steadier motion with extra delay.", |ui, s| {
+        let before = s.frame_pacing;
+        let response = Combo::from_id_salt("frame-pacing").selected_text(tr(s.frame_pacing.label())).show_ui(ui, |ui| {
             for each in FramePacing::ALL {
                 ui.selectable_value(&mut s.frame_pacing, each, tr(each.label()));
             }
-        }).response
-    });
-    rows.group(en("Refresh rate"));
-    // One row for V-Sync and Fractional V-Sync: Off, On, or On with an even cadence. The even cadence
-    // holds nothing with VRR or where the display says not when the last picture was shown
-    // (`Streaming::held_times`), and says so there (client/AGENTS.md); the row is left out then
-    // unless changed, and while V-Sync is off the even cadence is not in play.
-    let cadence_in_play = s.vsync || s.frame_pacing.forces_vsync() || vrr_active;
-    if cadence_in_play {
-        if vrr_active {
-            unused_with(rows, tr("Variable refresh rate"));
-        } else if !fractional_vsync_applies(&video_driver()) {
-            rows.note(tr("Not used: this desktop doesn’t report when pictures are shown").to_owned(), *ON_SURFACE_VARIANT);
-        } else if let Some(reason) = fractional_vsync_display_reason(s, &display, ctx.fullscreen_modes, cfg!(windows), (crate::platform_hooks::hooks().kms_active)()) {
-            rows.note(reason, *ON_SURFACE_VARIANT);
-        }
-    }
-    setting_row(ui, s, rows, &["vsync", "fractional_vsync"], "V-Sync", &format!("{} {}", tr("Prevents screen tearing by syncing frames to display refreshes, adding slight latency. Turn off for lowest delay if tearing is acceptable."), tr("Holds each frame evenly on fixed-refresh displays running at 2x-4x stream FPS (such as 60 FPS on 120 Hz) to reduce stutter for slight extra delay. Has no effect or delay on 1:1, non-multiple, or VRR displays.")), |ui, s| {
-        let current = vsync_choice(s);
-        let mut choice = current;
-        let response = Combo::from_id_salt("vsync").selected_text(vsync_name(current)).show_ui(ui, |ui| {
-            for each in VSYNC_CHOICES {
-                ui.selectable_value(&mut choice, each, vsync_name(each));
-            }
         }).response;
-        if choice != current {
-            set_vsync_choice(s, choice);
+        // Picking a refresh-paced mode turns V-Sync on as its default; the user can still flip
+        // V-Sync off below to override to immediate presentation.
+        if s.frame_pacing != before && s.frame_pacing.forces_vsync() {
+            s.vsync = true;
         }
         response
+    });
+    rows.always();
+    rows.group(en("Refresh rate"));
+    // Separate switches for V-Sync and Fractional V-Sync so the user can override either one
+    // independently, with notes explaining when VRR, V-Sync off, or the display's refresh rate
+    // leaves a setting unused.
+    if vrr_active {
+        unused_with(rows, tr("Variable refresh rate"));
+    }
+    setting_row(ui, s, rows, &["vsync"], "V-Sync", "Prevents screen tearing by syncing frames to display refreshes, adding slight latency. Turn off for lowest delay if tearing is acceptable.", |ui, s| {
+        toggle(ui, &mut s.vsync)
+    });
+    if vrr_active {
+        unused_with(rows, tr("Variable refresh rate"));
+    } else if !s.vsync {
+        rows.note(trf("Not used without {}", &[&tr("V-Sync")]), *ON_SURFACE_VARIANT);
+    } else if !fractional_vsync_applies(&video_driver()) {
+        rows.note(tr("Not used: this desktop doesn’t report when pictures are shown").to_owned(), *ON_SURFACE_VARIANT);
+    } else if let Some(reason) = fractional_vsync_display_reason(s, &display, ctx.fullscreen_modes, cfg!(windows), (crate::platform_hooks::hooks().kms_active)()) {
+        rows.note(reason, *ON_SURFACE_VARIANT);
+    }
+    setting_row(ui, s, rows, &["fractional_vsync"], "Fractional V-Sync", "Holds each frame evenly on fixed-refresh displays running at 2x-4x stream FPS (such as 60 FPS on 120 Hz) to reduce stutter for slight extra delay. Has no effect or delay on 1:1, non-multiple, or VRR displays.", |ui, s| {
+        toggle(ui, &mut s.fractional_vsync)
     });
     rows.always();
     rows.group(en("Image"));

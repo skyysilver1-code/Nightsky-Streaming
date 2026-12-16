@@ -55,6 +55,9 @@ pub enum Notice {
     DecoderFailed(String),
     /// A D3D11 device reset/removal stopped decoding on the renderer device; Windows recovers it.
     RenderDeviceLost(String),
+    /// HDR peak measurement stopped after repeated histogram read-back failures; the
+    /// stream goes on with the static peak, and the text says so.
+    HistogramFailed(String),
     MicrophoneFailed(String),
     /// The microphone runs, without the echo cancellation its setting asked for; the text says why.
     EchoCancelOff(String),
@@ -68,13 +71,15 @@ pub enum Notice {
     ClipboardImage(Result<Option<crate::clipboard::Prepared>, String>),
     /// Background HTTPS/file-staging result for live automatic clipboard sync.
     ClipboardSyncAsync(super::super::clipboard_sync::AsyncDone),
+    /// Keyboard layout read off the UI thread.
+    KeyboardLayout(Option<rubylight_protocol::keyboard_layout::KeyboardLayout>),
     ServerCommand(Result<Vec<u8>, String>),
     /// The host's answer to opening its menu; the error is the text to show.
     HostMenu(Result<(), String>),
     /// The PC's night mode and headphone surround, read or changed from the stream controls.
     HostAudio(super::super::menu_extras::AudioAnswer),
     /// Couch Party Audio state read or written over the native API.
-    PartyAudio(Result<nightjar_core::http::native_api::party_audio::PartyAudioState, String>),
+    PartyAudio(super::super::party_audio::PartyAudioAnswer),
     /// The guests of this device's game, read or changed.
     Guests(super::super::guests::GuestsAnswer),
     Bitrate { requested: u32, result: Result<u32, String> },
@@ -102,7 +107,11 @@ pub struct Counters {
     pub decode_errors: AtomicU64,
     /// Pictures dropped because a newer one was ready before they were shown.
     pub replaced: AtomicU64,
-    pub decode_us_total: AtomicU64,
+    /// Cumulative decode duration (µs) and sample count (one per decoded picture on
+    /// FFmpeg/PyroWave/VA-API/V4L2/VideoToolbox, one per submitted AU on native Vulkan/D3D12VA),
+    /// updated and snapshotted together under a single lock so reporting windows never split a
+    /// duration from its sample count across decoder transitions or AV1 multi-picture AUs.
+    decode_totals: Mutex<(u64, u64)>,
     /// The header's processing times (100 us units) of the received frames that carried one, and
     /// how many did: the overlay's Host processing, counted like Artemis does, before any decode.
     pub host_latency_total: AtomicU64,
@@ -134,6 +143,20 @@ pub struct Counters {
 }
 
 impl Counters {
+    /// Accumulates one decode duration (µs) and increments the decode sample count together under
+    /// a single lock so reporting windows always snapshot matching `(total_us, samples)` pairs
+    /// across every decoder path and mid-stream fallback.
+    pub fn record_decode_us(&self, us: u64) {
+        let mut totals = self.decode_totals.lock().unwrap_or_else(|e| e.into_inner());
+        totals.0 = totals.0.saturating_add(us);
+        totals.1 = totals.1.saturating_add(1);
+    }
+
+    /// Returns a consistent `(decode_us_total, decode_samples)` snapshot.
+    pub fn decode_totals(&self) -> (u64, u64) {
+        *self.decode_totals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Counts one received frame's header processing time; frames without one are not counted.
     pub fn count_host_latency(&self, units: u16) {
         if units != 0 {
@@ -175,12 +198,20 @@ pub struct Shared {
     pub teardowns: Mutex<Vec<super::super::Teardown>>,
     /// The toast that the microphone runs without the echo cancellation asked for was shown.
     pub echo_cancel_noted: std::sync::atomic::AtomicBool,
+    /// A microphone failure was already told this stream: producers retry a dead microphone and
+    /// must not re-toast the same failure per attempt. Set where the notice is consumed
+    /// (`notices.rs`), reset by construction: a `Shared` is made per stream, like the echo flag.
+    pub mic_failed_noted: std::sync::atomic::AtomicBool,
     /// Deferred USB capability check (`usb_ask`) so slow hosts never delay the first video frame.
     pub usb_pending: std::sync::atomic::AtomicBool,
     pub usb_native: Mutex<Option<Result<nightjar_core::http::NativeCapabilities, String>>>,
     /// When the last of the pictures in a row the presenter could not show was ready (session
     /// clock, us; 0 for none): the decoder that made it gives way (`Decoder::presenter_refused`).
     pub present_refused: AtomicU64,
+    /// Latched true when a decoder thread observes `VK_ERROR_DEVICE_LOST` on the shared GPU
+    /// device, so stream exit or post-exit teardown always triggers renderer recovery even if
+    /// another exit won `Streaming::exit` first.
+    pub render_device_lost: Arc<std::sync::atomic::AtomicBool>,
     /// Monotonic counter incremented on `SDL_EVENT_AUDIO_DEVICE_ADDED`/`REMOVED` so the audio
     /// thread reopens hotplugged or recovered output streams without waiting for restart.
     pub audio_devices_changed: AtomicU64,
@@ -229,9 +260,11 @@ impl Shared {
             roam_watch: Mutex::new(None),
             teardowns: Mutex::new(Vec::new()),
             echo_cancel_noted: std::sync::atomic::AtomicBool::new(false),
+            mic_failed_noted: std::sync::atomic::AtomicBool::new(false),
             usb_pending: std::sync::atomic::AtomicBool::new(false),
             usb_native: Mutex::new(None),
             present_refused: AtomicU64::new(0),
+            render_device_lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio_devices_changed: AtomicU64::new(0),
             keep_decoder: std::sync::atomic::AtomicBool::new(false),
             background_muted: std::sync::atomic::AtomicBool::new(false),
@@ -272,6 +305,9 @@ impl Shared {
     }
 
     pub fn notify(&self, notice: Notice) {
+        if matches!(notice, Notice::RenderDeviceLost(_)) {
+            self.render_device_lost.store(true, Ordering::Release);
+        }
         lock(&self.notices).push(notice);
         self.wake();
     }
@@ -290,6 +326,9 @@ impl Shared {
             let mut notices = lock(&self.notices);
             if self.attempt.load(Ordering::SeqCst) != attempt {
                 return false;
+            }
+            if matches!(notice, Notice::RenderDeviceLost(_)) {
+                self.render_device_lost.store(true, Ordering::Release);
             }
             notices.push(notice);
         }
@@ -402,5 +441,37 @@ impl Listener for Events {
 
     fn log(&self, message: &str) {
         eprintln!("nightjar: {message}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_totals_never_split_duration_from_sample_count() {
+        const US_PER_SAMPLE: u64 = 1_750;
+        const SAMPLES: u64 = 4_000;
+        let counters = Arc::new(Counters::default());
+        let writer = Arc::clone(&counters);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..SAMPLES {
+                writer.record_decode_us(US_PER_SAMPLE);
+            }
+        });
+        loop {
+            let (total_us, samples) = counters.decode_totals();
+            assert_eq!(
+                total_us,
+                samples * US_PER_SAMPLE,
+                "snapshot must never split a recorded duration from its sample count"
+            );
+            if samples == SAMPLES {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        handle.join().unwrap();
+        assert_eq!(counters.decode_totals(), (SAMPLES * US_PER_SAMPLE, SAMPLES));
     }
 }

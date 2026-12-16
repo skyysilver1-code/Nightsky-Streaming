@@ -374,6 +374,7 @@ pub struct UsbDeviceView {
     pub usbipd: bool,
     pub can_auto: bool,
     pub auto_on: bool,
+    pub ignored: bool,
     pub opening: bool,
     pub active: Option<(u32, String)>,
 }
@@ -395,6 +396,10 @@ pub struct UsbPanelView {
     /// The shares Nightjar left in usbipd-win when it stopped, and whether they are being given back.
     pub usbipd_left: usize,
     pub usbipd_giving_back: bool,
+    /// macOS: Nightjar's USB helper is installed, which takes the devices the user allowed it
+    /// without a password, and whether it is being removed.
+    pub helper_installed: bool,
+    pub helper_removing: bool,
 }
 
 /// Action triggered by the stream menu's USB section.
@@ -406,8 +411,12 @@ pub enum UsbUiAction {
     AttachUsbipd(String),
     Detach(u32),
     SetAuto(String, bool),
+    SetIgnored(String, bool),
     /// Give back what Nightjar left shared in usbipd-win (Windows asks for administrator rights).
     GiveBackUsbipd,
+    /// Remove Nightjar's USB helper and the devices it was allowed (macOS asks for an
+    /// administrator's password).
+    RemoveHelper,
 }
 
 /// The stream controls' USB section when the setting is on but the PC offers nothing: why.
@@ -436,10 +445,14 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
     if ui.button(tr("Refresh")).clicked() {
         actions.push(UsbUiAction::Refresh);
     }
+    let visible: Vec<&UsbDeviceView> = view.devices.iter().filter(|d| !d.ignored).collect();
+    let hidden: Vec<&UsbDeviceView> = view.devices.iter().filter(|d| d.ignored).collect();
     if view.devices.is_empty() {
         ui.add(egui::Label::new(egui::RichText::new(tr("No USB devices are plugged in here.")).weak()).wrap());
+    } else if visible.is_empty() {
+        ui.add(egui::Label::new(egui::RichText::new(tr("All plugged-in USB devices are hidden.")).weak()).wrap());
     }
-    for device in &view.devices {
+    for device in visible {
         ui.add_space(6.0);
         ui.add(egui::Label::new(format!("{} ({:04x}:{:04x}, {})", device.name, device.vid, device.pid, device.busid)).wrap());
         ui.horizontal_wrapped(|ui| {
@@ -482,6 +495,13 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
                     }
                 }
             }
+            if ui
+                .button(tr("Hide"))
+                .on_hover_text(tr("Never offer this USB device model for forwarding."))
+                .clicked()
+            {
+                actions.push(UsbUiAction::SetIgnored(device.busid.clone(), true));
+            }
         });
         if let Some(blocked) = &device.blocked_message {
             ui.add(
@@ -493,6 +513,24 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
                 .wrap(),
             );
         }
+    }
+    if !hidden.is_empty() {
+        ui.add_space(8.0);
+        ui.collapsing(trf("Hidden devices ({})", &[&hidden.len()]), |ui| {
+            for device in hidden {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{} ({:04x}:{:04x})", device.name, device.vid, device.pid)).weak(),
+                        )
+                        .wrap(),
+                    );
+                    if ui.button(tr("Show")).clicked() {
+                        actions.push(UsbUiAction::SetIgnored(device.busid.clone(), false));
+                    }
+                });
+            }
+        });
     }
     if usb_leftover_notice(ui, view.usbipd_left, view.usbipd_giving_back) {
         actions.push(UsbUiAction::GiveBackUsbipd);
@@ -516,6 +554,18 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
             )
             .wrap(),
         );
+    }
+    if view.helper_installed {
+        ui.add_space(6.0);
+        if view.helper_removing {
+            ui.add(egui::Label::new(egui::RichText::new(tr("Waiting for your password")).weak()).wrap());
+        } else if ui
+            .add(egui::Button::new(tr("Remove the USB helper")).wrap())
+            .on_hover_text(tr("Nightjar’s USB helper takes the devices you allowed from macOS without asking for your password. Removing it forgets them, and takes your password."))
+            .clicked()
+        {
+            actions.push(UsbUiAction::RemoveHelper);
+        }
     }
     actions
 }
@@ -699,6 +749,7 @@ mod tests {
                     usbipd: false,
                     can_auto: true,
                     auto_on: false,
+                    ignored: false,
                     opening: false,
                     active: None,
                 },
@@ -711,6 +762,7 @@ mod tests {
                     usbipd: true,
                     can_auto: true,
                     auto_on: true,
+                    ignored: false,
                     opening: false,
                     active: None,
                 },
@@ -723,10 +775,13 @@ mod tests {
                     usbipd: false,
                     can_auto: true,
                     auto_on: false,
+                    ignored: false,
                     opening: false,
                     active: Some((7, "Attached".into())),
                 },
             ],
+            // macOS's row that removes the USB helper wraps with the rest.
+            helper_installed: true,
             ..Default::default()
         };
         let drawer_w = 312.0f32;

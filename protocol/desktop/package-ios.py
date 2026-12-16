@@ -275,11 +275,21 @@ def copy_licenses(notices, prefix):
     shutil.copy2(ROOT / "CONTRIBUTORS.md", notices)
     shutil.copy2(DESKTOP / "assets/Figtree-OFL.txt", notices)
     shutil.copy2(DESKTOP / "assets/NOTICE-SONORA.txt", notices)
+    shutil.copy2(DESKTOP / "assets/NOTICE-DECODERS.txt", notices)
     shutil.copy2(ROOT / "app/src/main/assets/pyrowave_notices.txt", notices)
     for notice in ("NOTICE-FSR1.txt", "NOTICE-SGSR1.txt"):
         shutil.copy2(ROOT / "app/src/main/assets" / notice, notices)
     shutil.copytree(prefix / "licenses", notices, dirs_exist_ok=True)
     shutil.copy2(DESKTOP_MEDIA / "ios-deps.sh", notices / "media-sources.sh")
+
+
+def ios_build_env(base, triple, deploy):
+    env = dict(base, IPHONEOS_DEPLOYMENT_TARGET=deploy)
+    if triple == "x86_64-apple-ios":
+        # openh264-sys2 0.9.10 prefixes NASM symbols for macOS but misses Intel
+        # iOS Simulator. Use its portable C++ fallback on this simulator only.
+        env["OPENH264_NO_ASM"] = "1"
+    return env
 
 
 def main():
@@ -329,7 +339,7 @@ def main():
     lock = (target_root / ".ios-package.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX)
 
-    env = dict(os.environ, IPHONEOS_DEPLOYMENT_TARGET=deploy)
+    env = ios_build_env(os.environ, triple, deploy)
     log = target_root / f"ios-deps-{sdk}-{args.arch}.log"
     with log.open("w", encoding="utf-8") as stream:
         result = subprocess.run(

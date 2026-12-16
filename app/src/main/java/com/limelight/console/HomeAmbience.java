@@ -125,6 +125,10 @@ final class HomeAmbience implements ShelfAdapter.FocusListener, Choreographer.Fr
 
     private void askBackdrop(ShelfAdapter.Item item) {
         if (backdrop == null) return;
+        if (!com.limelight.ui.AppTheme.isHomeArtworkEnabled(context)) {
+            backdrop.focus("home:plain", null, true, fast.getAsBoolean());
+            return;
+        }
         if (item.game == null) {
             // A PC and an "All N" tile have no art: the canvas, with no waiting for a cover.
             backdrop.focus(item.host != null ? "host:" + item.host.uuid : item.key, null, true, fast.getAsBoolean());

@@ -1,6 +1,7 @@
 package com.limelight;
 
 import com.limelight.binding.input.touch.TouchMode;
+import com.limelight.binding.video.DecoderCpuWarmup;
 import com.limelight.binding.video.DisplayCapsReporter;
 import com.limelight.binding.video.DisplayFrameRatePolicy;
 import com.limelight.binding.video.HdrPolicy;
@@ -11,6 +12,7 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.HostDisplayChoice;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.preferences.StreamScreen;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.ui.PictureInPicturePolicy;
 import com.limelight.ui.SplitScreenShape;
@@ -49,6 +51,7 @@ final class GameVideoOutput {
     private final Game game;
     final GameVideoReconfigure reconfigure;
     final GameVideoRefresh refresh;
+    private DecoderCpuWarmup decoderWarmup;
 
     GameVideoOutput(Game game) {
         this.game = game;
@@ -61,6 +64,7 @@ final class GameVideoOutput {
     String launchPanel;
 
     boolean orientationNoticeShown;
+    private Boolean television;
     // Keep TV video smooth (manual setting or automatic CompositorWatch probe/lock-on); null otherwise.
     com.limelight.ui.CompositorHeartbeat compositorHeartbeat;
     boolean autoCompositorKeepalive;
@@ -160,8 +164,22 @@ final class GameVideoOutput {
         return HdrBrightness.fromDisplay(maxNits, minNits, maxAverageNits, hdrSdrRatio(display));
     }
 
+    private Display getActivityDisplay() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                Display d = game.getDisplay();
+                if (d != null && d.isValid()) {
+                    return d;
+                }
+            } catch (UnsupportedOperationException ignored) {
+                // Activity context may not yet be associated with a display.
+            }
+        }
+        return game.getWindowManager().getDefaultDisplay();
+    }
+
     void updateInputPollingRate() {
-        Display display = game.getWindowManager().getDefaultDisplay();
+        Display display = getVideoDisplay();
         game.conn.setInputPollingRate(display.getMode().getRefreshRate());
     }
 
@@ -169,7 +187,7 @@ final class GameVideoOutput {
         // The intent describes the next output while a reconnect is in progress. Keep
         // reporting capabilities for the surface that this activity actually renders.
         if (game.renderView != null) {
-            return game.externalPresentation == null ? game.getWindowManager().getDefaultDisplay() :
+            return game.externalPresentation == null ? getActivityDisplay() :
                     game.externalPresentation.getDisplay();
         }
         int requested = game.getIntent().getIntExtra(EXTRA_OUTPUT_DISPLAY, Display.DEFAULT_DISPLAY);
@@ -179,7 +197,7 @@ final class GameVideoOutput {
                 if (display.getDisplayId() == requested && display.isValid()) return display;
             }
         }
-        return game.getWindowManager().getDefaultDisplay();
+        return getActivityDisplay();
     }
 
     android.view.Window getVideoWindow() {
@@ -189,7 +207,7 @@ final class GameVideoOutput {
     void initializeVideoOutput() {
         Display display = getVideoDisplay();
         game.renderView = game.streamView;
-        if (display.getDisplayId() != game.getWindowManager().getDefaultDisplay().getDisplayId()) {
+        if (display.getDisplayId() != getActivityDisplay().getDisplayId()) {
             com.limelight.ui.StreamPresentation presentation = null;
             try {
                 presentation = new com.limelight.ui.StreamPresentation(game, display, false);
@@ -230,6 +248,7 @@ final class GameVideoOutput {
                 }
                 game.externalPresentation = null; game.renderView = game.streamView;
                 game.getIntent().removeExtra(EXTRA_OUTPUT_DISPLAY);
+                StreamScreen.putForOutputDisplay(game, null, game.getIntent());
                 game.messages.alert(R.string.desktop_display_unavailable, Toast.LENGTH_LONG);
             }
         }
@@ -262,11 +281,13 @@ final class GameVideoOutput {
         if (game.outputSwitchPending || game.isFinishing() || game.isDestroyed()) return;
         game.outputSwitchPending = true;
         game.getIntent().removeExtra(EXTRA_OUTPUT_DISPLAY);
+        StreamScreen.putForOutputDisplay(game, null, game.getIntent());
         if (game.foreground && game.conn != null) game.streamRecovery.reconnectStream();
         else {
             game.streamRecovery.rememberStreamForResume(true);
             if (game.stoppedStreamResumeIntent != null) {
                 game.stoppedStreamResumeIntent.removeExtra(EXTRA_OUTPUT_DISPLAY);
+                StreamScreen.putForOutputDisplay(game, null, game.stoppedStreamResumeIntent);
                 game.displayedFailureDialog = true;
                 game.streamConnection.stopConnection();
             } else game.finish();
@@ -282,6 +303,50 @@ final class GameVideoOutput {
     boolean hasPresentationDisplays() {
         return ((android.hardware.display.DisplayManager) game.getSystemService(Context.DISPLAY_SERVICE))
                 .getDisplays(android.hardware.display.DisplayManager.DISPLAY_CATEGORY_PRESENTATION).length > 0;
+    }
+
+    // An external display appearing mid-stream. Registered next to Game's input display
+    // listener (whose onDisplayAdded is empty): if the added display is the output the user
+    // already chose (the intent extra a reconnect carries) and the video is not on an external
+    // display yet, switch to it the same way the output dialog does, by reconnecting.
+    private final android.hardware.display.DisplayManager.DisplayListener externalDisplayListener =
+            new android.hardware.display.DisplayManager.DisplayListener() {
+                @Override public void onDisplayAdded(int displayId) {
+                    onExternalDisplayAdded(displayId);
+                }
+                @Override public void onDisplayRemoved(int displayId) {}
+                @Override public void onDisplayChanged(int displayId) {}
+            };
+    private boolean externalDisplayListenerRegistered;
+
+    void registerExternalDisplayListener() {
+        if (externalDisplayListenerRegistered) return;
+        ((android.hardware.display.DisplayManager) game.getSystemService(Context.DISPLAY_SERVICE))
+                .registerDisplayListener(externalDisplayListener, game.bitrateHandler);
+        externalDisplayListenerRegistered = true;
+    }
+
+    void unregisterExternalDisplayListener() {
+        if (!externalDisplayListenerRegistered) return;
+        ((android.hardware.display.DisplayManager) game.getSystemService(Context.DISPLAY_SERVICE))
+                .unregisterDisplayListener(externalDisplayListener);
+        externalDisplayListenerRegistered = false;
+    }
+
+    private void onExternalDisplayAdded(int displayId) {
+        if (game.externalPresentation != null || game.outputSwitchPending || game.isFinishing()
+                || game.isDestroyed()) return;
+        int requested = game.getIntent().getIntExtra(EXTRA_OUTPUT_DISPLAY, Display.DEFAULT_DISPLAY);
+        if (displayId != requested) return;
+        android.hardware.display.DisplayManager manager =
+                (android.hardware.display.DisplayManager) game.getSystemService(Context.DISPLAY_SERVICE);
+        android.view.Display display = manager.getDisplay(displayId);
+        if (display == null || !display.isValid()
+                || (display.getFlags() & Display.FLAG_PRESENTATION) == 0) return;
+        LimeLog.info("External display " + displayId + " appeared: switching the stream's output to it");
+        game.outputSwitchPending = true;
+        StreamScreen.putForOutputDisplay(game, display, game.getIntent());
+        game.streamRecovery.reconnectStream();
     }
 
     // The view changes its scaling at once. An upscaler or PyroWave sets its own output rectangle
@@ -326,6 +391,38 @@ final class GameVideoOutput {
                 game.prefConfig.enablePip && game.externalPresentation == null &&
                 game.app != null && game.app.getRole() != NvApp.Role.INPUT_ONLY &&
                 game.getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
+    }
+
+    void startDecoderWarmup() {
+        stopDecoderWarmup();
+        if (game.prefConfig != null && !"off".equals(game.prefConfig.decoderCpuWarmup)
+                && game.app != null && game.app.getRole() != NvApp.Role.INPUT_ONLY) {
+            decoderWarmup = new DecoderCpuWarmup(game, game.prefConfig.decoderCpuWarmup);
+        }
+    }
+
+    void stopDecoderWarmup() {
+        if (decoderWarmup != null) {
+            decoderWarmup.close();
+            decoderWarmup = null;
+        }
+    }
+
+    void pauseDecoderWarmup() {
+        if (decoderWarmup != null) decoderWarmup.setActive(false);
+    }
+
+    void updatePlaybackState() {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            game.runOnUiThread(this::updatePlaybackState);
+            return;
+        }
+        if (decoderWarmup != null) {
+            decoderWarmup.setActive(game.connected && game.foreground && game.surfaceCreated
+                    && !game.isInPictureInPictureMode() && !game.isFinishing() && !game.isDestroyed()
+                    && game.isScreenInteractive() && !game.isKeyguardLocked());
+        }
+        updateCompositorHeartbeat();
     }
 
     /**
@@ -440,9 +537,11 @@ final class GameVideoOutput {
                 .setItems(labels, (dialog, which) -> {
                     int id = which == 0 ? Display.DEFAULT_DISPLAY : displays[which - 1].getDisplayId();
                     if (id == game.getIntent().getIntExtra(EXTRA_OUTPUT_DISPLAY, Display.DEFAULT_DISPLAY)) return;
+                    Display chosen = which == 0 ? null : displays[which - 1];
                     game.streamMenuAction = () -> {
                         game.outputSwitchPending = true;
                         game.getIntent().putExtra(EXTRA_OUTPUT_DISPLAY, id);
+                        StreamScreen.putForOutputDisplay(game, chosen, game.getIntent());
                         game.streamRecovery.reconnectStream();
                     };
                 }).setNegativeButton(android.R.string.cancel, null).create());
@@ -455,7 +554,7 @@ final class GameVideoOutput {
         boolean largeScreen = game.getResources().getConfiguration().smallestScreenWidthDp >= 600 ||
                 game.getPackageManager().hasSystemFeature("android.hardware.type.pc");
         boolean squarish = !freeWindow && !largeScreen &&
-                PreferenceConfiguration.isSquarishScreen(game.getWindowManager().getDefaultDisplay());
+                PreferenceConfiguration.isSquarishScreen(getActivityDisplay());
         PreferenceConfiguration config = game.prefConfig != null ? game.prefConfig : new PreferenceConfiguration();
         // Nightsky: the portrait split screen needs the phone to turn upright, so Automatic follows the device.
         int orientation = config.phoneSplitControls && game.streamOrientation == StreamOrientation.AUTO ?
@@ -532,7 +631,7 @@ final class GameVideoOutput {
                 !game.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE)) {
             return null;
         }
-        return PreferenceConfiguration.panelSizes(foldPanels(game.getWindowManager().getDefaultDisplay()));
+        return PreferenceConfiguration.panelSizes(foldPanels(getActivityDisplay()));
     }
 
     // The panel sizes a fold or unfold may move the stream to: the video display's modes and, from
@@ -641,7 +740,7 @@ final class GameVideoOutput {
     }
 
     private boolean shouldIgnoreInsetsForResolution(int width, int height) {
-        Display display = game.getWindowManager().getDefaultDisplay();
+        Display display = getActivityDisplay();
         for (Display.Mode candidate : display.getSupportedModes()) {
             // Ignore insets if this is an exact match for the display resolution
             if ((width == candidate.getPhysicalWidth() && height == candidate.getPhysicalHeight()) ||
@@ -653,7 +752,7 @@ final class GameVideoOutput {
         // The panel as the window manager reports it right now, for devices whose mode list
         // describes a different (or scaled) size than the screen the stream fills.
         android.graphics.Point real = new android.graphics.Point();
-        game.getWindowManager().getDefaultDisplay().getRealSize(real);
+        getActivityDisplay().getRealSize(real);
         if ((width == real.x && height == real.y) || (width == real.y && height == real.x)) {
             return true;
         }
@@ -741,8 +840,12 @@ final class GameVideoOutput {
     }
 
     boolean isTelevision() {
-        return game.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
-                game.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+        if (television == null) {
+            PackageManager pm = game.getPackageManager();
+            television = pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+                    || pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+        }
+        return television;
     }
 
     void hideSystemUi(int delay) {
@@ -795,6 +898,7 @@ final class GameVideoOutput {
     void startRefreshSwitchPolling() { refresh.startRefreshSwitchPolling(); }
     void stopRefreshSwitchPolling() { refresh.stopRefreshSwitchPolling(); }
     void armHdrRecomposition() { refresh.armHdrRecomposition(); }
+    void invalidateHdrCapabilitiesCache(int displayId) { refresh.invalidateHdrCapabilitiesCache(displayId); }
     private void checkHdrStatus() { refresh.checkHdrStatus(); }
     private void voteContentRate() { refresh.voteContentRate(); }
 

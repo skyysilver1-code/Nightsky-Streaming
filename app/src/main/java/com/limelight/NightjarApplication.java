@@ -5,6 +5,10 @@ import android.content.Context;
 
 import com.limelight.utils.CrashCapture;
 
+/**
+ * Application entry point installing crash capture, PIN lock gating, OpenPlay, startup setup
+ * checks, and persistent USB forwarding permissions.
+ */
 public class NightjarApplication extends Application {
     private CrashCapture crashCapture;
 
@@ -22,6 +26,7 @@ public class NightjarApplication extends Application {
         try { com.limelight.utils.NetworkLog.install(this); } catch (RuntimeException ignored) { }
         com.limelight.pin.PinGate.install(this);
         com.limelight.console.OpenPlay.install(this);
-        com.limelight.console.SetupCard.atStart(this);
+        com.limelight.console.SetupCard.atStartAsync(this);
+        com.limelight.binding.usb.UsbForwarding.syncPersistentPermission(this);
     }
 }

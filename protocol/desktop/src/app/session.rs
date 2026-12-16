@@ -2,8 +2,10 @@
 
 use super::*;
 
+mod loop_times;
+pub(crate) use loop_times::LoopTimes;
 mod runtime;
-pub(crate) use runtime::{PendingEnd, TimerResolution};
+pub(crate) use runtime::{PendingEnd, StreamDiskIo, TimerResolution};
 use runtime::{REASON_WAIT, save_stream_settings};
 
 impl App {
@@ -13,6 +15,12 @@ impl App {
         session: nightjar_core::session::Session,
         facts: stream::Facts,
     ) {
+        // Drop the previous stream's handle first: on macOS its observers must be gone
+        // before the new ones install, or the old tokens are overwritten and lost.
+        drop(self.session_lock.take());
+        self.session_lock = Some(stream::session_lock::SessionLock::start());
+        self.session_locked = false;
+        self.lock_mic_was_muted = false;
         self.ui_feedback.suspend_for_stream();
         ui::feedback_hook::set_stream_active(&self.gui.ctx, true);
         self.overlay = StreamOverlay::default();
@@ -39,10 +47,13 @@ impl App {
         );
         // Without V-Sync the GPU renderer tears where it can (`prefers_immediate`); the property
         // holds for the stream, so the VRR pacing's later interval changes follow it too.
-        // A VRR stream without Tear-free VRR accepts tearing (`wl_scanout::vrr_tearing`).
+        // Without V-Sync the GPU renderer tears where it can (`prefers_immediate`); the property
+        // holds for the stream, so the VRR pacing's later interval changes follow it too.
+        // A VRR stream with `vrr_tear_free = false` ("Fastest") presents `IMMEDIATE` on Wayland
+        // unless `NIGHTJAR_WAYLAND_VRR_TEARING=0` overrides it (`wl_scanout::vrr_tearing`).
         #[cfg(target_os = "linux")]
         sdl::set_vrr_tearing(stream::wl_scanout::vrr_tearing(
-            true,
+            settings.vrr_tear_free,
             stream::wl_scanout::env_on(stream::wl_scanout::VRR_TEARING_ENV),
         ));
         // "HDR brightness follows the desktop": an installed description follows it in place.
@@ -80,37 +91,29 @@ impl App {
             };
             match stream_window_mode(wanted, handheld::gamescope(), kms::active()) {
                 WindowMode::Fullscreen => {
-                    let mut mode: SDL_DisplayMode = std::mem::zeroed();
                     let id = SDL_GetDisplayForWindow(self.window);
-                    if SDL_GetClosestFullscreenDisplayMode(
-                        id,
+                    let refresh_hz =
+                        fullscreen_refresh_hz(connecting.vrr(), &mode_refresh_rates(id), facts.fps);
+                    sdl::enter_exclusive_fullscreen(
+                        self.window,
                         facts.width,
                         facts.height,
-                        fullscreen_refresh_hz(connecting.vrr(), &mode_refresh_rates(id), facts.fps),
-                        true,
-                        &mut mode,
-                    ) {
-                        SDL_SetWindowFullscreenMode(self.window, &mode);
-                    } else {
-                        SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    }
-                    SDL_SetWindowFullscreen(self.window, true);
+                        refresh_hz,
+                    );
                 }
                 // Own Space is SDL's fullscreen on the desktop's mode, as Borderless: whether that
                 // goes to a Space was decided at start (`sdl::fullscreen_spaces`).
                 WindowMode::Borderless | WindowMode::Space => {
-                    SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    SDL_SetWindowFullscreen(self.window, true);
+                    sdl::set_window_fullscreen(self.window, true);
                 }
                 // The launcher may be fullscreen from its Window setting: a windowed stream
                 // leaves it (not under gamescope, where there is no desktop to be on).
                 WindowMode::Windowed if !handheld::fills_screen() => {
-                    SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    SDL_SetWindowFullscreen(self.window, false);
+                    sdl::set_window_fullscreen(self.window, false);
                 }
                 WindowMode::Windowed => {}
             }
-            SDL_SyncWindow(self.window);
+            sdl::sync_window(self.window);
         }
         self.remember_recent(&connecting);
         // A stream with full chroma: what its PC offered is kept for the next launch there.
@@ -226,7 +229,17 @@ impl App {
             ),
             None => (None, false),
         };
-        if notices_changed || frame_warp_changed {
+        // Color lines once per PC per kind, like PyroWave above: a reconnect from this PC
+        // does not repeat what its first stream already said.
+        let (color, color_changed) = match self.hosts.get_mut(streaming.host_id) {
+            Some(host) => stream::claimed_color_notice(
+                &mut host.record,
+                streaming.facts.color_notice.as_deref(),
+                streaming.facts.format,
+            ),
+            None => (streaming.facts.color_notice.clone(), false),
+        };
+        if notices_changed || frame_warp_changed || color_changed {
             self.save_hosts();
         }
         let hdr_note = std::mem::take(&mut self.hdr_note).then(|| tr(HDR_OFF_NOTE));
@@ -252,7 +265,7 @@ impl App {
             .chain(streaming.facts.pyrowave_link.as_deref())
             .chain(streaming.facts.pyrowave_minimum.as_deref())
             .chain(streaming.facts.codec_fallback.as_deref())
-            .chain(streaming.facts.color_notice.as_deref())
+            .chain(color.as_deref())
             .chain(streaming.facts.jumbo_fallback.as_deref())
             .chain(frame_warp.as_deref())
             .collect();
@@ -304,6 +317,9 @@ impl App {
         if let Some(off) = streaming.controllers_off_notice(self.pads.connected_count()) {
             streaming.add_toast(off);
         }
+        if let Some(notice) = self.pads.take_sc26_permission_notice() {
+            streaming.add_toast(notice);
+        }
         #[cfg(target_os = "windows")]
         if settings.controllers
             && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor
@@ -343,7 +359,7 @@ impl App {
         {
             let wishes = stream::kms_scanout::Wishes {
                 tearing: pacing != stream::present::PacingMode::Vsync,
-                tear_free: true,
+                tear_free: settings.vrr_tear_free,
                 vrr: settings.vrr,
                 fps: streaming.facts.fps.max(1) as u32,
             };
@@ -354,6 +370,7 @@ impl App {
                 wishes,
             );
         }
+        self.loop_times = LoopTimes::default();
         self.streaming = Some((streaming, TimerResolution::begin()));
         self.start_second_screen(&settings);
     }
@@ -487,6 +504,24 @@ impl App {
         let Some((mut streaming, _timer)) = self.streaming.take() else {
             return;
         };
+        self.overlay.disk_io.flush_and_join(
+            &self.launcher.settings,
+            &self.store,
+            Some(&streaming),
+            &self.waker,
+        );
+        if let Some(err) = self.overlay.disk_io.take_settings_error() {
+            eprintln!("nightjar: saving settings failed: {err}");
+            if first_save_failure(&mut self.save_failed_told) {
+                self.launcher.notify(
+                    tr("Changes could not be saved"),
+                    save_failed_text(self.store.dir()),
+                );
+            }
+        }
+        // The lock watch belongs to the stream: stop it with the stream, so no
+        // observer or poller outlives the stream it was started for.
+        drop(self.session_lock.take());
         // Left for the controller editor: Settings opens at its section, and the game keeps running.
         let settings_after = streaming.settings_after.take();
         let install_host_update = std::mem::take(&mut self.overlay.install_host_update);
@@ -691,6 +726,7 @@ impl App {
     }
 
     pub(crate) fn stream_frame(&mut self) {
+        let turn_start = Instant::now();
         // A second screen that fails during the stream says so on it; the launcher's frames
         // only run again once the stream has ended.
         self.second_screen_step();
@@ -708,7 +744,7 @@ impl App {
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed());
+                .is_some_and(|(s, _)| s.render_device_lost());
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
@@ -728,6 +764,23 @@ impl App {
             unsafe { SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) != 0 };
         let sc26_route_local = streaming.menu_visible || streaming.curtain_down();
         streaming.drain_notices(&mut self.pads, away);
+        // Session locked or unlocked since the last frame: mute and restore once, on
+        // the edge — the microphone through `mute_microphone`, playback through the
+        // background-mute path (`audio_follows_focus`), each restored as it was.
+        let locked_now = stream::session_lock::is_locked();
+        if locked_now != self.session_locked {
+            self.session_locked = locked_now;
+            if locked_now {
+                self.lock_mic_was_muted = streaming.microphone_muted;
+                streaming.mute_microphone(true, &mut self.pads);
+            } else {
+                let was_muted = self.lock_mic_was_muted;
+                streaming.mute_microphone(was_muted, &mut self.pads);
+            }
+            // SAFETY: a live window.
+            let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+            streaming.set_session_locked(locked_now, focused);
+        }
         let sc26_events = self.pads.take_sc26_events();
         let sc26_opened_menu =
             !sc26_route_local && streaming.guide_menu_pending() && self.pads.has_sc26();
@@ -783,10 +836,9 @@ impl App {
                 std::env::consts::ARCH,
                 self.launcher.settings.decoder,
             );
-            match logfile::logs_dir().and_then(|dir| logfile::write_report(&dir, &header)) {
-                Ok(_) => streaming.show_toast(tr("Problem report saved.")),
-                Err(e) => streaming.show_toast(format!("{}: {e}", tr("Could not save the report"))),
-            }
+            self.overlay
+                .disk_io
+                .request_problem_report(header, &self.waker);
         }
         let pad_active = super::controllers_allowed_for(
             streaming,
@@ -801,13 +853,36 @@ impl App {
         } else {
             streaming.wait()
         };
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
         let wait = match wait {
-            stream::Wait::For(d) if self.pads.has_sc26() && (pad_active || menu_visible) => {
-                stream::Wait::For(d.min(Duration::from_millis(16)))
+            stream::Wait::For(d) => {
+                let mut d = d;
+                if self.pads.has_sc26() && (pad_active || menu_visible) {
+                    d = d.min(Duration::from_millis(16));
+                }
+                if let Some(flush_in) = self
+                    .overlay
+                    .disk_io
+                    .next_flush_in(Instant::now(), pointer_dragging)
+                {
+                    d = d.min(flush_in);
+                }
+                stream::Wait::For(d)
             }
             other => other,
         };
+        let request = match wait {
+            stream::Wait::Now => Duration::ZERO,
+            stream::Wait::For(d) => d,
+        };
+        let before_events = Instant::now();
         self.wait_stream_events(wait, menu_frame, menu_visible, pad_active, direct_pad_us);
+        let after_events = Instant::now();
+        // Service due 250 Hz controller-mouse ticks immediately after event waiting, before any
+        // presentation or render pass can delay packet transmission.
+        if let Some((streaming, _)) = self.streaming.as_mut() {
+            streaming.tick_controller_mouse(&mut self.pads);
+        }
         // A held D-pad or stick steps the stream menu again, as in the launcher.
         if self.streaming.as_ref().is_some_and(|(s, _)| s.menu_visible) {
             if self.repeat_navigation()
@@ -822,7 +897,7 @@ impl App {
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed());
+                .is_some_and(|(s, _)| s.render_device_lost());
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
@@ -931,16 +1006,44 @@ impl App {
         if streaming.update_overlay() && streaming.overlay_visible {
             streaming.note_overlay_updated();
         }
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
         save_stream_settings(
             &mut self.launcher.settings,
             &self.store,
-            &mut self.save_failed_told,
+            &mut self.overlay.disk_io,
             streaming,
+            pointer_dragging,
+            self.overlay.osc_editor.active,
+            &self.waker,
         );
-        // macOS asks for the password for a USB device, and its prompt may not say why: the
-        // stream does, again and again for as long as the prompt is up.
+        if let Some(err) = self.overlay.disk_io.take_settings_error() {
+            eprintln!("nightjar: saving settings failed: {err}");
+            if first_save_failure(&mut self.save_failed_told) {
+                streaming.show_toast(save_failed_text(self.store.dir()));
+            }
+        }
+        if let Some(result) = self.overlay.disk_io.take_problem_report_result() {
+            match result {
+                Ok(()) => streaming.show_toast(tr("Problem report saved.")),
+                Err(e) => streaming.show_toast(format!("{}: {e}", tr("Could not save the report"))),
+            }
+        }
+        // macOS asks for the password for a USB device or to remove Nightjar's USB helper, and
+        // its prompt may not say why: the stream does, again and again for as long as the
+        // prompt is up.
         if let Some(why) = streaming.usb.as_mut().and_then(crate::usb::Panel::take_notice) {
             streaming.add_toast(why);
+        }
+        // Background screenshot encodes finishing: surface them here instead of blocking the
+        // present thread on the PNG compression.
+        for result in sdl::take_screenshot_results() {
+            match result {
+                Ok(path) => streaming.show_toast(trf("Saved to {}", &[&path.display()])),
+                Err(error) => {
+                    eprintln!("nightjar: screenshot failed: {error}");
+                    streaming.show_toast(trf("Screenshot failed: {}", &[&error]));
+                }
+            }
         }
         if let Some((_, at)) = &streaming.toast {
             // The lost-network notice stays until a network returns.
@@ -960,10 +1063,12 @@ impl App {
         let screenshot = std::mem::take(&mut self.screenshot_requested);
         sdl::read_back_frames(renderer, screenshot);
         let dir = self.screenshot_dir.clone();
+        let waker = self.waker.clone();
         let main_renderer = self.renderer;
         let gui_overlay = &mut self.gui_overlay;
         let mut released_textures = false;
         let overlay = &mut self.overlay;
+        let before_present = Instant::now();
         streaming.present(renderer, |s, renderer| {
             // The overlay draws into a display plane's own renderer while the planes show the
             // stream (`kms_scanout`): the gui's textures move to the renderer it draws with.
@@ -986,15 +1091,28 @@ impl App {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis());
                 let path = dir.join(format!("nightjar-stream-{stamp}.png"));
-                match sdl::screenshot(renderer, &path) {
-                    Ok(()) => {
-                        eprintln!("nightjar: screenshot {}", path.display());
-                        s.show_toast(trf("Saved to {}", &[&path.display()]));
-                    }
-                    Err(e) => eprintln!("nightjar: screenshot failed: {e}"),
+                // Only the pixels are copied here; the PNG encodes on a background thread and
+                // wakes the main loop via `waker` when the result lands.
+                let wake = waker.clone();
+                if let Err(e) = sdl::screenshot_async_with_waker(renderer, path, move || wake()) {
+                    eprintln!("nightjar: screenshot failed: {e}");
+                    s.show_toast(trf("Screenshot failed: {}", &[&e]));
                 }
             }
         });
+        if let Some(report) = self.loop_times.observe(
+            [
+                turn_start,
+                before_events,
+                after_events,
+                before_present,
+                Instant::now(),
+            ],
+            request,
+            streaming.replaced_pictures(),
+        ) {
+            eprintln!("{report}");
+        }
         if released_textures {
             reset_launcher_textures(&mut self.hosts, &mut self.launcher, &self.gui.ctx);
         }
@@ -1004,14 +1122,24 @@ impl App {
             streaming.show_toast(trf("Could not save shortcuts: {}", &[&e]));
         }
         if std::mem::take(&mut self.overlay.osc_layout_dirty) {
-            let dir = self.store.dir();
-            if let Ok(json) = serde_json::to_vec_pretty(&streaming.mobile.pad_layout_landscape) {
-                let _ = std::fs::write(dir.join("osc_layout_landscape.json"), json);
-            }
-            if let Ok(json) = serde_json::to_vec_pretty(&streaming.mobile.pad_layout_portrait) {
-                let _ = std::fs::write(dir.join("osc_layout_portrait.json"), json);
-            }
+            let pointer_dragging = self.gui.ctx.dragged_id().is_some();
+            self.overlay.disk_io.schedule_osc(
+                Instant::now(),
+                !self.overlay.osc_editor.active,
+                pointer_dragging,
+            );
         }
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
+        self.overlay.disk_io.flush_ready(
+            Instant::now(),
+            pointer_dragging,
+            streaming.menu_visible,
+            self.overlay.osc_editor.active,
+            &self.launcher.settings,
+            &self.store,
+            streaming,
+            &self.waker,
+        );
         // No picture for 12 s after the start means the stream never came up.
         if streaming.facts.role != nightjar_core::http::AppRole::InputOnly
             && !streaming.has_picture()
@@ -1117,7 +1245,7 @@ impl App {
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed())
+                .is_some_and(|(s, _)| s.render_device_lost())
         {
             if crate::render_device::is_exit_event(kind)
                 && let Some((s, _)) = self.streaming.as_mut()
@@ -1129,6 +1257,18 @@ impl App {
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
+        if matches!(
+            kind,
+            SDL_EVENT_WINDOW_RESIZED
+                | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+                | SDL_EVENT_WINDOW_DISPLAY_CHANGED
+                | SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED
+                | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
+                | SDL_EVENT_DISPLAY_ADDED
+                | SDL_EVENT_DISPLAY_REMOVED
+        ) {
+            self.overlay.zoom_dirty = true;
+        }
         if matches!(
             kind,
             SDL_EVENT_WINDOW_HDR_STATE_CHANGED

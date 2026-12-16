@@ -8,6 +8,7 @@ import android.os.SystemClock;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.binding.audio.AvSyncOffset;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -60,6 +61,7 @@ final class MediaCodecFramePresenter {
 
     private volatile PacingPolicyCache pacingPolicyCache;
     private volatile DropQueuedCache dropQueuedCache;
+    private boolean lastResidencyShouldDrop;
 
     // Guarded by synchronized (displayQueue).
     private boolean displayQueueAppliesCached;
@@ -129,6 +131,7 @@ final class MediaCodecFramePresenter {
     }
 
     void resetAccumulators() {
+        lastResidencyShouldDrop = false;
         PacingCadenceGuard.resetAccumulators(r.debt, r.residency, null);
         synchronized (displayQueue) {
             PacingCadenceGuard.resetAccumulators(null, null, displayQueue);
@@ -148,6 +151,12 @@ final class MediaCodecFramePresenter {
 
         if (r.vulkanRenderer != null) {
             r.vulkanOutputs++;
+            // The Vulkan pacer owns all timed output. In Lowest latency avoid sending a
+            // burst through the image reader only to discard all but its last image there.
+            if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY &&
+                    !r.hostFrameTimes && !r.prefs.vrr) {
+                return releaseNewestOutput(outIndex, ptsUs, info, outputDrainStartNs);
+            }
             r.vulkanHelper.handOutputToVulkan(outIndex, ptsUs);
         } else {
             if (cadenceGuard.consumePendingFlush()) {
@@ -220,12 +229,15 @@ final class MediaCodecFramePresenter {
 
     /** Feeds the residency governor with the output at index and logs the queue it saw. */
     void noteResidency(int index) {
-        long excessNs = NightjarPolicyJni.residencyOnOutputAndTrack(
+        int depth = queueDepth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase);
+        long packed = NightjarPolicyJni.residencyOnOutputAndTrack(
                 r.residency.handle(),
                 r.frameLatencyStats.getInputToOutputNs(index),
                 r.nowNs(),
-                r.vsyncPacer.contentIntervalNs());
-        r.frameLatencyStats.onQueueState(index, queueDepth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase), excessNs);
+                r.vsyncPacer.contentIntervalNs(),
+                depth);
+        lastResidencyShouldDrop = (packed & 1L) != 0;
+        r.frameLatencyStats.onQueueState(index, depth, packed >>> 1);
     }
 
     /** Feeds the debt policy with the output at index, logs the queue it saw and an ended recovery. */
@@ -253,6 +265,14 @@ final class MediaCodecFramePresenter {
     private boolean wantsCatchUp(int index, int drained, boolean scheduled) {
         if (drained >= FramePacingPolicy.MAX_OUTPUT_DRAIN) return false;
         int effectiveMode = r.hostFrameTimes ? PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS : r.prefs.framePacing;
+        // Inputs are counted before queueing. With every input accounted for,
+        // probing the synchronous codec again only delays this frame. Keep the
+        // normal poll for async callbacks and for format changes during a drain.
+        if (drained == 0 && effectiveMode == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY &&
+                !r.prefs.vrr && !r.asyncMode.isActive() &&
+                r.numFramesIn - r.numFramesOut == r.decoderDepthBase) {
+            return false;
+        }
         if (cachedDropQueuedFrames(effectiveMode)) {
             if (effectiveMode == PreferenceConfiguration.FRAME_PACING_BALANCED &&
                     r.vsyncPacer.keepsBurstForRefreshSlot(r.nowNs())) {
@@ -261,14 +281,17 @@ final class MediaCodecFramePresenter {
             catchUpReason = "catch_up";
             return true;
         }
-        int reason = NightjarPolicyJni.decoderWantsCatchUp(r.residency.handle(),
-                effectiveMode,
-                r.frameLatencyStats.getEnqueueTimeNsForOutput(index), r.nowNs(),
-                r.streamFrameRateMilliHz, drained, FramePacingPolicy.MAX_OUTPUT_DRAIN,
-                scheduled, r.numFramesIn, r.numFramesOut, r.decoderDepthBase);
-        if (reason == 0) return false;
-        catchUpReason = reason == 1 ? "catch_up" : "governor";
-        return true;
+        long enqueueNs = r.frameLatencyStats.getEnqueueTimeNsForOutput(index);
+        if (FramePacingPolicy.shouldDrainOutput(
+                effectiveMode, enqueueNs, r.nowNs(), r.streamFrameRateMilliHz, drained)) {
+            catchUpReason = "catch_up";
+            return true;
+        }
+        if (scheduled && lastResidencyShouldDrop) {
+            catchUpReason = "governor";
+            return true;
+        }
+        return false;
     }
 
     int releaseNewestOutput(int outIndex, long ptsUs, BufferInfo info, long outputDrainStartNs) {
@@ -280,21 +303,25 @@ final class MediaCodecFramePresenter {
         // All frames have already been decoded, preserving codec references.
         int drained = 0;
         boolean shown = true;
-        boolean exceedsRefresh = r.vsyncPacer.streamExceedsDisplayRefresh();
-        boolean scheduled = cachedSchedulesFrames() && !exceedsRefresh;
-        boolean smooth = cachedRecoversDebt();
-        if (cadenceGuard.consumePendingFlush()) {
-            resetAccumulators();
-        }
-        if (cadenceGuard.consumeDisplayWatchUpgrade()) {
-            String decoderName = r.activeDecoderName;
-            if (decoderName != null) {
-                r.debt.watchDisplay(PacingCadenceGuard.watchesDisplayQueue(decoderName, true));
+        boolean vulkan = r.vulkanRenderer != null;
+        boolean exceedsRefresh = false, scheduled = false, smooth = false, balancedDebt = false;
+        if (!vulkan) {
+            // ReleasePort.timing() disables the vsync grid above the reported display
+            // rate so the host clock can still pace VRR at the stream rate (nightjar#379).
+            exceedsRefresh = r.vsyncPacer.streamExceedsDisplayRefresh();
+            scheduled = cachedSchedulesFrames();
+            smooth = cachedRecoversDebt();
+            if (cadenceGuard.consumePendingFlush()) resetAccumulators();
+            if (cadenceGuard.consumeDisplayWatchUpgrade()) {
+                String decoderName = r.activeDecoderName;
+                if (decoderName != null) {
+                    r.debt.watchDisplay(PacingCadenceGuard.watchesDisplayQueue(decoderName, true));
+                }
             }
+            balancedDebt = !exceedsRefresh && cachedRecoversBalancedDisplayDebt();
+            if (scheduled) noteResidency(lastIndex);
+            else if (smooth || balancedDebt) noteDebt(lastIndex);
         }
-        boolean balancedDebt = !exceedsRefresh && cachedRecoversBalancedDisplayDebt();
-        if (scheduled) noteResidency(lastIndex);
-        else if (smooth || balancedDebt) noteDebt(lastIndex);
         while (!r.stopping && r.codecRecoveryType.get() == MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE &&
                 r.vsyncPacer.hasOutputDrainTimeRemaining(
                         r.elapsedNs() - outputDrainStartNs,
@@ -307,6 +334,7 @@ final class MediaCodecFramePresenter {
             r.frameLatencyStats.onOutputDropped(lastIndex, catchUpReason, nowNs, reportsRenderTimes());
             r.videoDecoder.releaseOutputBuffer(lastIndex, false);
             if (scheduled && "governor".equals(catchUpReason)) {
+                lastResidencyShouldDrop = false;
                 r.residency.onDropped();
                 r.presentScheduler.onGovernorDropped();
             }
@@ -318,6 +346,13 @@ final class MediaCodecFramePresenter {
             drained++;
             if (scheduled) noteResidency(lastIndex);
             else if (smooth || balancedDebt) noteDebt(lastIndex);
+        }
+
+        if (vulkan) {
+            // Keep the decoder PTS for Frame Warp, HDR10+ and present reports. Return
+            // any format-change sentinel to the synchronous loop before polling again.
+            r.vulkanHelper.handOutputToVulkan(lastIndex, lastPtsUs);
+            return outIndex;
         }
 
         boolean recoverEligible = outIndex != MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && !r.stopping &&
@@ -359,15 +394,13 @@ final class MediaCodecFramePresenter {
                     r.frameLatencyStats.onOutputDropped(lastIndex, "debt", r.nowNs(), reportsRenderTimes());
                     r.videoDecoder.releaseOutputBuffer(lastIndex, false);
                     r.debt.onDropped();
-                    if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED) {
-                        r.refreshSlots.reset();
-                    }
+                    resetSlotsAfterDrop();
                     return outIndex;
                 }
                 if (depth >= 1) {
-                    // In async mode, check already-coalesced outputs without blocking callbackThread.
-                    // Never call onNoNewer() on a zero-wait async check, or debt gets falsely baked
-                    // into the baseline instead of waiting for a coalesced recovery window.
+                    // Both paths poll: a newer output already coalesced by the codec is taken for
+                    // the drop, and a timeout only means none is queued yet, so it must not be
+                    // reported as debt pressure (the sync path used to wait 2 ms and report it).
                     boolean async = r.asyncMode.isActive();
                     int newer = async ? r.asyncMode.pollPendingOutput(info) :
                             r.videoDecoder.dequeueOutputBuffer(info, DecoderQueuePolicy.Debt.WAIT_US);
@@ -378,9 +411,7 @@ final class MediaCodecFramePresenter {
                         r.frameLatencyStats.onOutputDropped(lastIndex, "debt", nowNs, reportsRenderTimes());
                         r.videoDecoder.releaseOutputBuffer(lastIndex, false);
                         r.debt.onDropped();
-                        if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED) {
-                            r.refreshSlots.reset();
-                        }
+                        resetSlotsAfterDrop();
                         r.numFramesOut++;
                         lastIndex = newer;
                         lastPtsUs = info.presentationTimeUs;
@@ -388,9 +419,6 @@ final class MediaCodecFramePresenter {
                         noteDebt(lastIndex);
                     } else if (newer == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         outIndex = newer;
-                    } else if (!async) {
-                        r.debt.onNoNewer();
-                        logDebtEvent();
                     }
                 }
             }
@@ -400,10 +428,21 @@ final class MediaCodecFramePresenter {
             lastPtsUs = r.vsyncPacer.releaseScheduled(lastIndex, lastPtsUs, drained > 0);
         } else {
             long releaseNs = r.nowNs();
-            boolean displayQueueDrop = !exceedsRefresh && displayQueueDropDue(releaseNs);
+            // After skipping a burst, keep the one remaining picture. The pacer
+            // still owns timestamp ordering and any explicit fractional holds.
+            boolean caughtUp = drained > 0 && r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY &&
+                    !r.hostFrameTimes && !r.prefs.vrr && r.upscaler == null;
+            boolean displayQueueDrop = !exceedsRefresh && !caughtUp && displayQueueDropDue(releaseNs);
             long displayAtNs;
             long handoffAtNs;
-            if (exceedsRefresh) {
+            if (r.hostFrameTimes && (exceedsRefresh ||
+                    (r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS &&
+                     r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_CAP_FPS))) {
+                // Real VRR / PC frame times: pace on the host frame clock without quantizing to a
+                // lower reported display refresh (e.g. 90/120 fps on a 60 Hz-reporting TV, nightjar#379).
+                displayAtNs = r.hostFrameClock.presentNs(lastPtsUs, releaseNs);
+                handoffAtNs = displayAtNs;
+            } else if (exceedsRefresh) {
                 // Stream runs faster than Android's reported display refresh (e.g. 90/120 fps on a TV
                 // reporting 60 Hz UI mode, nightjar#231): release immediately instead of quantizing to 60 Hz.
                 displayAtNs = releaseNs;
@@ -411,34 +450,27 @@ final class MediaCodecFramePresenter {
             } else if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
                     r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
                 displayAtNs = r.vsyncPacer.smoothDisplayNs(releaseNs);
-                handoffAtNs = displayAtNs;
-            } else if (r.hostFrameTimes) {
-                displayAtNs = r.hostFrameClock.presentNs(lastPtsUs, releaseNs);
-                handoffAtNs = displayAtNs;
+                handoffAtNs = r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
             } else if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED) {
                 displayAtNs = displayQueueDrop ? 0 : r.vsyncPacer.planRefreshSlot(releaseNs);
                 handoffAtNs = displayQueueDrop ? 0 : r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
             } else {
-                displayAtNs = r.vsyncPacer.heldDisplayNs(releaseNs);
-                handoffAtNs = displayAtNs;
+                displayAtNs = displayQueueDrop ? 0 : r.vsyncPacer.latencyDisplayNs(releaseNs, caughtUp);
+                handoffAtNs = displayQueueDrop ? 0 : r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
             }
             if (displayQueueDrop) {
                 dropForDisplayQueue(lastIndex, releaseNs);
                 shown = false;
             } else {
                 presentOutputFrame(lastIndex, releaseNs, handoffAtNs, displayAtNs);
+                // A codec handoff may block past the latch. Report the time the frame was
+                // ready to submit, before that wait, just as on the Choreographer path.
+                if (!exceedsRefresh) r.vsyncPacer.reportPhaseSlack(releaseNs);
             }
         }
         // Artemis counts the frame it presents. Its decode time ended when the
         // decoder returned it; release and pacing waits are not decode time.
         r.frameLatencyStats.onArtemisDecodeCounted(lastPtsUs);
-        // A scheduled frame is only stamped with its due time, never waited for (ScheduledRelease):
-        // now is when it is ready in either mode, not when it is shown. Skip when stream rate
-        // exceeds display refresh (e.g. 240/480/1000 Hz on a 60 Hz TV).
-        if (!exceedsRefresh) {
-            r.vsyncPacer.reportPhaseSlack(r.nowNs());
-        }
-
         if (shown) r.noteFrameRendered();
         return outIndex;
     }
@@ -510,7 +542,14 @@ final class MediaCodecFramePresenter {
     void dropForDisplayQueue(int index, long nowNs) {
         r.frameLatencyStats.onOutputDropped(index, "display_queue", nowNs, reportsRenderTimes());
         r.videoDecoder.releaseOutputBuffer(index, false);
-        if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED) {
+        resetSlotsAfterDrop();
+    }
+
+    private void resetSlotsAfterDrop() {
+        if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY) {
+            r.vsyncPacer.resetLatencyRecovery();
+        } else if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED ||
+                r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS) {
             r.refreshSlots.reset();
         }
     }
@@ -591,9 +630,15 @@ final class MediaCodecFramePresenter {
             // suppresses OnFrameRenderedListener and pacing on Qualcomm C2 (Rubylight #176).
             r.videoDecoder.releaseOutputBuffer(index, true);
         } else {
-            r.videoDecoder.releaseOutputBuffer(index, current == null ? presentationTimeNs :
-                    current.drawsFrameWarp() ? current.releaseFrame(presentationTimeNs, r.vulkanHelper.frameWarpPtsUs(index)) :
-                            current.releaseFrame(presentationTimeNs));
+            // Bluetooth A/V sync: the stream-latched constant shift of the shown frame's presentation
+            // timestamp (0 on wired routes and whenever no latency is measured, so unchanged then).
+            // Every pacing mode's planned time, and the latency/in-flight accounting of it, stays as
+            // computed; only SurfaceFlinger presentation moves, by the same amount for every frame.
+            // The epoch-0 branch above is reached before this, so that fallback is never shifted.
+            long shiftedNs = AvSyncOffset.shiftedPresentationNs(presentationTimeNs);
+            r.videoDecoder.releaseOutputBuffer(index, current == null ? shiftedNs :
+                    current.drawsFrameWarp() ? current.releaseFrame(shiftedNs, r.vulkanHelper.frameWarpPtsUs(index)) :
+                            current.releaseFrame(shiftedNs));
         }
     }
 }

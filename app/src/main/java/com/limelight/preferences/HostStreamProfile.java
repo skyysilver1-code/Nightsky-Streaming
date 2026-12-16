@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 import com.limelight.backup.ClientBackupManager;
 import com.limelight.binding.video.UpscalingPolicy;
 import com.limelight.nvstream.StreamConfiguration;
+import com.limelight.nvstream.jni.MoonBridge;
 
 import java.math.BigDecimal;
 import java.util.Map;
@@ -74,22 +75,40 @@ public final class HostStreamProfile {
     public HdrFormatChoice hdrFormat;
     /** Play audio on the PC too; null follows the layers below. */
     public Boolean playHostAudio;
+    /** Silence this device independently of whether sound also plays on the PC. */
+    public Boolean muteAudio;
     /**
      * Emulated controller override (e.g. "auto", "steam", "vhf_ds4"); null inherits from the
      * layer below, while "auto" explicitly restores automatic / PC's setting over an outer layer.
      */
     public String emulatedController;
+    /** 10-bit SDR override; null follows the layers below. */
+    public Boolean sdr10bit;
+    /** Frame Warp override; null follows the layers below. */
+    public Boolean frameWarp;
+    /** Render through Vulkan override; null follows the layers below. */
+    public Boolean vulkanRender;
+    /** On-screen gamepad overlay override; null follows the layers below. */
+    public Boolean onscreenController;
+    /** Built-in device gyro fallback override; null follows the layers below. */
+    public Boolean gamepadMotionFallback;
+    /** Touch input mode override (0..=5, see {@link com.limelight.binding.input.touch.TouchMode}); null follows the layers below. */
+    public Integer touchMode;
+    /** Audio channel layout override ("2", "51", "71", "714"); null follows the layers below. */
+    public String audioConfig;
 
     /** The values a set can hold; each one falls through on its own. */
     public enum Field {
         RESOLUTION, REFRESH, BITRATE, CODEC, UPSCALING, SHARPNESS, HDR, VRR, YUV444, FULL_RANGE, PACING,
-        VIRTUAL_DISPLAY, RENDER_SCALE, DISPLAY_SCALE, RTX_HDR, RTX_VIDEO, HDR_FORMAT, PLAY_HOST_AUDIO,
+        VIRTUAL_DISPLAY, RENDER_SCALE, DISPLAY_SCALE, RTX_HDR, RTX_VIDEO, HDR_FORMAT, PLAY_HOST_AUDIO, MUTE_AUDIO,
         // Nightsky: CAS's and Luma's own strengths.
         CAS_STRENGTH, LUMA_STRENGTH,
-        EMULATED_CONTROLLER
+        EMULATED_CONTROLLER, SDR_10BIT, FRAME_WARP, VULKAN_RENDER, ONSCREEN_CONTROLLER, GAMEPAD_MOTION_FALLBACK,
+        TOUCH_MODE, AUDIO_CONFIG
     }
 
     static final String[] PACING_VALUES = {"latency", "balanced", "cap-fps", "smoothness"};
+    static final String[] AUDIO_CONFIG_VALUES = {"2", "51", "71", "714"};
 
     public HostStreamProfile() {
     }
@@ -158,7 +177,9 @@ public final class HostStreamProfile {
                 displayScale == null && codec == null && virtualDisplay == null && hdr == null && fullRange == null &&
                 yuv444 == null && vrr == null && upscalingMode == null && upscalingSharpness == null && pacing == null &&
                 rtxHdr == null && rtxVideo == null && hdrFormat == null &&
-                playHostAudio == null && casStrength == null && lumaStrength == null && emulatedController == null;
+                playHostAudio == null && muteAudio == null && casStrength == null && lumaStrength == null && emulatedController == null &&
+                sdr10bit == null && frameWarp == null && vulkanRender == null && onscreenController == null &&
+                gamepadMotionFallback == null && touchMode == null && audioConfig == null;
     }
 
     public boolean has(Field field) {
@@ -182,7 +203,15 @@ public final class HostStreamProfile {
             case RTX_VIDEO: return rtxVideo != null;
             case HDR_FORMAT: return hdrFormat != null;
             case PLAY_HOST_AUDIO: return playHostAudio != null;
+            case MUTE_AUDIO: return muteAudio != null;
             case EMULATED_CONTROLLER: return emulatedController != null;
+            case SDR_10BIT: return sdr10bit != null;
+            case FRAME_WARP: return frameWarp != null;
+            case VULKAN_RENDER: return vulkanRender != null;
+            case ONSCREEN_CONTROLLER: return onscreenController != null;
+            case GAMEPAD_MOTION_FALLBACK: return gamepadMotionFallback != null;
+            case TOUCH_MODE: return touchMode != null;
+            case AUDIO_CONFIG: return audioConfig != null;
             default: return renderScale != null;
         }
     }
@@ -213,7 +242,15 @@ public final class HostStreamProfile {
             case RTX_VIDEO: rtxVideo = from.rtxVideo; break;
             case HDR_FORMAT: hdrFormat = from.hdrFormat; break;
             case PLAY_HOST_AUDIO: playHostAudio = from.playHostAudio; break;
+            case MUTE_AUDIO: muteAudio = from.muteAudio; break;
             case EMULATED_CONTROLLER: emulatedController = from.emulatedController; break;
+            case SDR_10BIT: sdr10bit = from.sdr10bit; break;
+            case FRAME_WARP: frameWarp = from.frameWarp; break;
+            case VULKAN_RENDER: vulkanRender = from.vulkanRender; break;
+            case ONSCREEN_CONTROLLER: onscreenController = from.onscreenController; break;
+            case GAMEPAD_MOTION_FALLBACK: gamepadMotionFallback = from.gamepadMotionFallback; break;
+            case TOUCH_MODE: touchMode = from.touchMode; break;
+            case AUDIO_CONFIG: audioConfig = from.audioConfig; break;
             default: renderScale = from.renderScale; break;
         }
     }
@@ -229,6 +266,28 @@ public final class HostStreamProfile {
 
     private static UpscalingPolicy.Mode decodeUpscaling(String value) {
         return "NV_SHARPEN".equals(value) ? UpscalingPolicy.Mode.OFF : UpscalingPolicy.Mode.fromStoredName(value);
+    }
+
+    static String requireAudioConfig(String value) {
+        for (String known : AUDIO_CONFIG_VALUES) {
+            if (known.equals(value)) return value;
+        }
+        throw new IllegalArgumentException("Invalid audio config");
+    }
+
+    private static MoonBridge.AudioConfiguration toAudioConfiguration(String value) {
+        if ("714".equals(value)) return MoonBridge.AUDIO_CONFIGURATION_714_SURROUND;
+        if ("71".equals(value)) return MoonBridge.AUDIO_CONFIGURATION_71_SURROUND;
+        if ("51".equals(value)) return MoonBridge.AUDIO_CONFIGURATION_51_SURROUND;
+        return MoonBridge.AUDIO_CONFIGURATION_STEREO;
+    }
+
+    private static String fromAudioConfiguration(MoonBridge.AudioConfiguration config) {
+        if (config == null) return "2";
+        if (config.equals(MoonBridge.AUDIO_CONFIGURATION_714_SURROUND)) return "714";
+        if (config.equals(MoonBridge.AUDIO_CONFIGURATION_71_SURROUND)) return "71";
+        if (config.equals(MoonBridge.AUDIO_CONFIGURATION_51_SURROUND)) return "51";
+        return "2";
     }
 
     static String requirePacing(String value) {
@@ -305,7 +364,18 @@ public final class HostStreamProfile {
         if (rtxHdr != null) config.rtxHdr = enhancementToBoolean(rtxHdr);
         if (rtxVideo != null) config.rtxVideo = enhancementToBoolean(rtxVideo);
         if (playHostAudio != null) config.playHostAudio = playHostAudio;
+        if (muteAudio != null) config.muteAudio = muteAudio;
         if (emulatedController != null) config.emulatedController = EmulatedControllerPolicy.normalize(emulatedController);
+        if (sdr10bit != null) config.enableSdr10Bit = sdr10bit;
+        if (frameWarp != null) config.frameWarp = frameWarp;
+        if (vulkanRender != null) config.vulkanRender = vulkanRender;
+        if (onscreenController != null) config.onscreenController = onscreenController;
+        if (gamepadMotionFallback != null) config.gamepadMotionSensorsFallbackToDevice = gamepadMotionFallback;
+        if (touchMode != null) {
+            config.touchMode = touchMode;
+            config.touchscreenTrackpad = com.limelight.binding.input.touch.TouchMode.legacyTrackpad(touchMode);
+        }
+        if (audioConfig != null) config.audioConfiguration = toAudioConfiguration(audioConfig);
     }
 
     /**
@@ -337,9 +407,21 @@ public final class HostStreamProfile {
         if (rtxHdr != null && rtxHdr.equals(enhancementFromBoolean(global.rtxHdr))) rtxHdr = null;
         if (rtxVideo != null && rtxVideo.equals(enhancementFromBoolean(global.rtxVideo))) rtxVideo = null;
         if (playHostAudio != null && playHostAudio == global.playHostAudio) playHostAudio = null;
+        if (muteAudio != null && muteAudio == global.muteAudio) muteAudio = null;
         if (emulatedController != null && EmulatedControllerPolicy.normalize(emulatedController)
                 .equals(EmulatedControllerPolicy.normalize(global.emulatedController))) {
             emulatedController = null;
+        }
+        if (sdr10bit != null && sdr10bit == global.enableSdr10Bit) sdr10bit = null;
+        if (frameWarp != null && frameWarp == global.frameWarp) frameWarp = null;
+        if (vulkanRender != null && vulkanRender == global.vulkanRender) vulkanRender = null;
+        if (onscreenController != null && onscreenController == global.onscreenController) onscreenController = null;
+        if (gamepadMotionFallback != null && gamepadMotionFallback == global.gamepadMotionSensorsFallbackToDevice) {
+            gamepadMotionFallback = null;
+        }
+        if (touchMode != null && touchMode == global.touchMode) touchMode = null;
+        if (audioConfig != null && audioConfig.equals(fromAudioConfiguration(global.audioConfiguration))) {
+            audioConfig = null;
         }
         return this;
     }
@@ -368,12 +450,21 @@ public final class HostStreamProfile {
         if (rtxHdr != null) out.append(";rtx_hdr=").append(rtxHdr);
         if (rtxVideo != null) out.append(";rtx_video=").append(rtxVideo);
         if (playHostAudio != null) out.append(";host_audio=").append(playHostAudio);
+        if (muteAudio != null) out.append(";mute_audio=").append(muteAudio);
         if (emulatedController != null) out.append(";gamepad=").append(EmulatedControllerPolicy.normalize(emulatedController));
+        if (sdr10bit != null) out.append(";sdr10=").append(sdr10bit);
+        if (frameWarp != null) out.append(";frame_warp=").append(frameWarp);
+        if (vulkanRender != null) out.append(";vulkan_render=").append(vulkanRender);
+        if (onscreenController != null) out.append(";osc=").append(onscreenController);
+        if (gamepadMotionFallback != null) out.append(";gyro_fallback=").append(gamepadMotionFallback);
+        if (touchMode != null) out.append(";touch_mode=").append(touchMode);
+        if (audioConfig != null) out.append(";audio=").append(audioConfig);
         return out.toString();
     }
 
     static boolean isLegacy(String value) {
-        return !value.equals(FORMAT) && !value.startsWith(FORMAT + ";");
+        return !value.equals(FORMAT) && !value.startsWith(FORMAT + ";")
+                && !value.equals("v3") && !value.startsWith("v3;");
     }
 
     static HostStreamProfile deserialize(String value) {
@@ -496,8 +587,33 @@ public final class HostStreamProfile {
             case "host_audio":
                 profile.playHostAudio = parseBoolean(field);
                 break;
+            case "mute_audio":
+                profile.muteAudio = parseBoolean(field);
+                break;
             case "gamepad":
                 profile.emulatedController = EmulatedControllerPolicy.requireStored(field);
+                break;
+            case "sdr10":
+                profile.sdr10bit = parseBoolean(field);
+                break;
+            case "frame_warp":
+                profile.frameWarp = parseBoolean(field);
+                break;
+            case "vulkan_render":
+                profile.vulkanRender = parseBoolean(field);
+                break;
+            case "osc":
+                profile.onscreenController = parseBoolean(field);
+                break;
+            case "gyro_fallback":
+                profile.gamepadMotionFallback = parseBoolean(field);
+                break;
+            case "touch_mode":
+                profile.touchMode = requireRange(Integer.parseInt(field), 0,
+                        com.limelight.binding.input.touch.TouchMode.TOUCHPAD);
+                break;
+            case "audio":
+                profile.audioConfig = requireAudioConfig(field);
                 break;
             default:
                 // A value a newer build added; this build leaves it to the global settings.
@@ -538,7 +654,8 @@ public final class HostStreamProfile {
                 || vrr != null
                 || upscalingMode != null || upscalingSharpness != null || casStrength != null || lumaStrength != null
                 || pacing != null
-                || rtxHdr != null || rtxVideo != null || hdrFormat != null;
+                || rtxHdr != null || rtxVideo != null || hdrFormat != null
+                || sdr10bit != null || frameWarp != null || vulkanRender != null;
         nativeResolution = null;
         width = null;
         height = null;
@@ -556,6 +673,9 @@ public final class HostStreamProfile {
         rtxHdr = null;
         rtxVideo = null;
         hdrFormat = null;
+        sdr10bit = null;
+        frameWarp = null;
+        vulkanRender = null;
         return changed;
     }
 

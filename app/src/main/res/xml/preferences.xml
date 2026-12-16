@@ -130,6 +130,11 @@
             android:title="@string/hdr_calibration_title"
             android:summary="@string/hdr_calibration_summary"
             android:persistent="false" />
+        <Preference
+            android:key="color_lut"
+            android:title="@string/color_lut_title"
+            android:summary="@string/color_lut_summary"
+            android:persistent="false" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_hdr_max_brightness"
             android:title="@string/title_hdr_max_brightness"
@@ -864,11 +869,6 @@
             android:dialogMessage="@string/summary_usb_dualsense_haptics"
             android:defaultValue="false" />
         <com.limelight.preferences.MaterialSwitchPreference
-            android:key="checkbox_waveform_rumble_fallback"
-            android:title="@string/title_waveform_rumble_fallback"
-            android:dialogMessage="@string/summary_waveform_rumble_fallback"
-            android:defaultValue="false" />
-        <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_usb_switch_pro"
             android:title="@string/title_usb_switch_pro"
             android:dialogMessage="@string/summary_usb_switch_pro"
@@ -1014,6 +1014,12 @@
             android:max="100"
             android:defaultValue="15"
             android:text="%" />
+        <!-- Plays host waveform haptics (incl. the host's audio-to-haptics) as rumble; grouped with audio-to-haptics (#339). -->
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_waveform_rumble_fallback"
+            android:title="@string/title_waveform_rumble_fallback"
+            android:dialogMessage="@string/summary_waveform_rumble_fallback"
+            android:defaultValue="false" />
     </PreferenceCategory>
 
     <!-- Streaming -->
@@ -1078,6 +1084,14 @@
             android:key="checkbox_internet_play"
             android:title="@string/title_internet_play"
             android:dialogMessage="@string/summary_internet_play"
+            android:defaultValue="true" />
+        <!-- Android only (the desktop test is manual-only): the automatic conntest after a
+             failed start, termination or manual add. The manual Test the network button is
+             not gated by it. Read by PreferenceReader, not the shared settings catalog. -->
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="conntest_auto"
+            android:title="@string/title_conntest_auto"
+            android:dialogMessage="@string/summary_conntest_auto"
             android:defaultValue="true" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_wake_on_lan"
@@ -1175,6 +1189,11 @@
             android:key="checkbox_small_icon_mode"
             android:title="@string/title_checkbox_small_icon_mode"
             android:dialogMessage="@string/summary_checkbox_small_icon_mode" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_home_artwork"
+            android:title="@string/title_home_artwork"
+            android:dialogMessage="@string/summary_home_artwork"
+            android:defaultValue="true" />
         <!-- Lists the Debug section (StreamSettings.debugListed); a changed Debug setting lists it anyway. -->
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_show_debug_settings"
@@ -1221,6 +1240,13 @@
             android:title="@string/title_phone_performance_hints"
             android:dialogMessage="@string/summary_phone_performance_hints"
             android:defaultValue="true" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_decoder_cpu_warmup"
+            android:title="@string/title_decoder_cpu_warmup"
+            android:dialogMessage="@string/summary_decoder_cpu_warmup"
+            android:entries="@array/decoder_cpu_warmup_names"
+            android:entryValues="@array/decoder_cpu_warmup_values"
+            android:defaultValue="off" />
         <!-- Shown on arm64 Adreno devices only, like the driver screen itself (GpuDriverStore.isSupported). -->
         <Preference android:key="gpu_driver" android:title="@string/gpu_driver_title" />
     </PreferenceCategory>
@@ -1302,6 +1328,11 @@
             android:key="nightsky_gpu_max_clocks"
             android:title="@string/nightsky_gpu_max_clocks"
             android:summary="@string/nightsky_gpu_max_clocks_summary"
+            android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_vulkan_front_buffer"
+            android:title="@string/title_vulkan_front_buffer"
+            android:dialogMessage="@string/summary_vulkan_front_buffer"
             android:defaultValue="false" />
     </PreferenceCategory>
 

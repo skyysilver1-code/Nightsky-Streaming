@@ -449,7 +449,8 @@ final class GameRecovery {
         if (PackedFallback.onFailure(unpacked, canReconnect) != PackedFallback.Action.RECONNECT_WITHOUT_PACKED) return false;
         LimeLog.warning(logLine);
         if (!tryAutomaticRecovery(true)) return false;
-        Toast.makeText(game.getApplicationContext(), toast, Toast.LENGTH_LONG).show();
+        if (game.prefConfig != null && game.prefConfig.disableWarnings) game.messages.note(toast);
+        else game.messages.alert(toast, Toast.LENGTH_LONG);
         return true;
     }
 
@@ -473,7 +474,8 @@ final class GameRecovery {
         // Read and cleared when this start was configured; the same press still stands.
         if (joinedRunning) again.putExtra(EXTRA_JOIN_RUNNING, true);
         startReconnect(false, again, false, game.getString(R.string.conn_establishing_msg));
-        Toast.makeText(game.getApplicationContext(), toast, Toast.LENGTH_LONG).show();
+        if (game.prefConfig != null && game.prefConfig.disableWarnings) game.messages.note(toast);
+        else game.messages.alert(toast, Toast.LENGTH_LONG);
         return true;
     }
 
@@ -814,6 +816,7 @@ final class GameRecovery {
                         game.finish();
                     }
                 });
+        if (screen == null) return;
         // After the stream ran only the menu's small copy is held: the panel reads the cover at its own size again.
         game.streamConnection.readCoverInto(screen);
         game.menuActions.showTerminalDialog(screen.dialog());

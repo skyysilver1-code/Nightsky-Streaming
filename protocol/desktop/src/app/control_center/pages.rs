@@ -516,6 +516,18 @@ impl Host<'_> {
                 });
                 if scaling != current.0 { s.set_video_scaling(scaling, top); }
             }
+            "color_lut" => {
+                if let Some((label, enabled)) = s.color_lut_toggle_available() {
+                    let mut on = enabled;
+                    let label = label.to_owned();
+                    if menu_style::switch(ui, Icon::Screen, tr("3D LUT color calibration"), &mut on).changed() {
+                        s.set_color_lut_session_enabled(on);
+                    }
+                    if !label.is_empty() {
+                        menu_style::note(ui, &label);
+                    }
+                }
+            }
             // The PC's night mode and headphone surround, as it answered when the Control Center opened.
             "night_mode" => {
                 for switch in s.host_audio.switches() {
@@ -728,6 +740,7 @@ fn show_usb_section(ui: &mut egui::Ui, panel: &mut usb::Panel) {
             usbipd: d.usbipd.available(),
             can_auto: d.can_auto(panel.is_auto(d)),
             auto_on: panel.is_auto(d),
+            ignored: panel.is_ignored(d),
             opening: panel.is_opening(d),
             active: panel.active(d).map(|a| (a.request_id, usb::phase_label(&a.phase))),
         })
@@ -748,6 +761,7 @@ fn show_usb_section(ui: &mut egui::Ui, panel: &mut usb::Panel) {
             phase_label: usb::phase_label(&attachment.phase),
         });
     }
+    let (helper_installed, helper_removing) = panel.helper_installed();
     let view = UsbPanelView {
         devices,
         failed_attachments,
@@ -755,6 +769,8 @@ fn show_usb_section(ui: &mut egui::Ui, panel: &mut usb::Panel) {
         // Above the fold, where it shows without opening it.
         usbipd_left: 0,
         usbipd_giving_back: false,
+        helper_installed,
+        helper_removing,
     };
     for action in usb_show(ui, &view) {
         match action {
@@ -766,7 +782,9 @@ fn show_usb_section(ui: &mut egui::Ui, panel: &mut usb::Panel) {
             UsbUiAction::AttachUsbipd(busid) => panel.attach_usbipd_busid(&busid),
             UsbUiAction::Detach(id) => panel.detach(id),
             UsbUiAction::SetAuto(busid, on) => panel.set_auto_busid(&busid, on),
+            UsbUiAction::SetIgnored(busid, on) => panel.set_ignored_busid(&busid, on),
             UsbUiAction::GiveBackUsbipd => panel.give_back_usbipd(),
+            UsbUiAction::RemoveHelper => panel.remove_helper(),
         }
     }
 }

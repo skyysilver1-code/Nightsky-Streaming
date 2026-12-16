@@ -503,12 +503,6 @@ reason = "Real VRR is always enabled when Variable refresh rate is on"
 
 [[retired]]
 platform = "desktop"
-key = "vrr_tear_free"
-replacement = "vrr"
-reason = "Tear-free VRR pacing is always enabled when Variable refresh rate is on"
-
-[[retired]]
-platform = "desktop"
 key = "vrr_wait"
 replacement = ""
 reason = "Tear-free VRR wait strategy uses Automatic"
@@ -1560,6 +1554,12 @@ type = "String"
 value = "checkbox_phone_performance_hints"
 
 [[android_const]]
+name = "DECODER_CPU_WARMUP_PREF_STRING"
+vis = "package"
+type = "String"
+value = "list_decoder_cpu_warmup"
+
+[[android_const]]
 name = "FRACTIONAL_VSYNC_PREF_STRING"
 vis = "package"
 type = "String"
@@ -1672,6 +1672,12 @@ name = "VULKAN_RENDER_PREF_STRING"
 vis = "package"
 type = "String"
 value = "checkbox_vulkan_render"
+
+[[android_const]]
+name = "VULKAN_FRONT_BUFFER_PREF_STRING"
+vis = "package"
+type = "String"
+value = "checkbox_vulkan_front_buffer"
 
 [[android_const]]
 name = "DEBUG_HDR_HLG_ONLY_PREF_STRING"
@@ -2108,7 +2114,7 @@ tier = "main"
 kind = "list"
 scope = "global"
 desktop_key = "simple_smoothness"
-advice = "Auto follows the screen and decoder: the newest picture at each refresh, with Variable refresh rate only if it was turned on in Display & image; Smoothest holds every frame for a steady cadence with a little more delay; Lowest delay never waits; Balanced sits between them with VRR. Changing it writes the frame pacing, V-Sync flags and latency switches together (SimpleProfile, nightjar-policy's simple_profile), so the sections below show the same values. Stored as `simple_smoothness` (auto, smoothest, balanced or lowest-delay)."
+advice = "Auto follows the screen and decoder: uses Variable refresh rate where available (or tear-free V-Sync with even cadence on higher-refresh screens); Balanced paces to the stream's frame rate with the newest frame (VRR off); Smoothest holds every frame in order for a steady cadence with extra delay (VRR off); Lowest delay turns VRR, V-Sync, and fractional V-Sync off so frames present immediately. Changing it writes frame pacing, VRR, V-Sync/fractional V-Sync, and latency switches together (SimpleProfile, nightjar-policy's simple_profile), so the sections below show the same values. Stored as `simple_smoothness` (auto, smoothest, balanced or lowest-delay)."
 
 [[android_setting]]
 key = "simple_picture"
@@ -2247,6 +2253,14 @@ tier = "more"
 kind = "action"
 scope = "global"
 advice = "Opens an interactive 3-step HDR display calibration tool (minimum luminance / black floor, 10% window peak brightness, and full-frame sustained luminance). Saves the measured luminance volume per display and sends it to hosts that advertise `HdrCalibrationVersion` (Rubylight 7.4+) to configure virtual display HDR metadata and tone mapping."
+
+[[android_setting]]
+key = "color_lut"
+category = "category_basic_settings"
+tier = "more"
+kind = "action"
+scope = "global"
+advice = "Imports per-display Adobe .cube 3D LUT files (up to 65×65×65) with separate SDR and HDR10 slots for client-side color calibration. Applied once at the display output stage after upscaling, tone mapping, and Frame Warp without modifying overlays; Dolby Vision and HLG bypass automatically."
 
 [[android_setting]]
 key = "checkbox_hdr_max_brightness"
@@ -2393,7 +2407,7 @@ xml_default = "latency"
 scope = "layer"
 desktop_key = "frame_pacing"
 shown_while = { parent = "checkbox_vrr", on = false }
-advice = "Lowest latency by default; a main row of Display & image. Lowest latency for response; Balanced for cadence, showing only the newest frame at each refresh; Balanced with FPS limit to cap pacing; Smoothest video to retain frames at the cost of delay. With a PC that takes phase-lock reports (Rubylight), frames are timed to the screen (the overlay's and problem report's “Timed to your screen”) except with Balanced on the vsync queue, an upscaler, Render through Vulkan, Frame Warp or an adaptive refresh screen. Hidden while Variable refresh rate is on."
+advice = "Lowest latency by default; a main row of Display & image. Lowest latency for response; Balanced for cadence, showing only the newest frame at each refresh; Balanced with FPS limit to cap pacing; Smoothest video to retain frames at the cost of delay. On Android 13 and later, when the stream matches a fixed refresh rate, Lowest latency can delay a frame by one refresh so the previous frame stays visible. At about 120 Hz and above this can happen the first time two frames compete for the same refresh. Slower screens require repeated conflicts. With a PC that takes phase-lock reports (Rubylight), frames are timed to the screen (the overlay's and problem report's “Timed to your screen”) except with Balanced on the vsync queue, an upscaler, Render through Vulkan, Frame Warp or an adaptive refresh screen. Hidden while Variable refresh rate is on."
 
 [[android_setting]]
 key = "more_display"
@@ -3383,12 +3397,12 @@ advice = "Enable alongside the USB DualSense driver for native waveform feedback
 
 [[android_setting]]
 key = "checkbox_waveform_rumble_fallback"
-category = "category_usb_controllers"
+category = "category_audio_settings"
 tier = "more"
 kind = "bool"
 xml_default = "false"
 scope = "global"
-advice = "Off by default. Converts incoming authored DualSense waveform haptics into smooth low- and high-frequency standard gamepad rumble on controllers that do not have a hardware waveform haptics sink (DualSense USB or Razer Kishi Sensa HD)."
+advice = "Off by default. Converts incoming authored DualSense waveform haptics into smooth low- and high-frequency standard gamepad rumble on controllers without a hardware waveform sink (DualSense USB or Razer Kishi Sensa HD). This also plays the host's own audio-to-haptics, which the host sends as waveform frames; while this is on, it outranks Nightjar's own audio-to-haptics on the controller."
 
 [[android_setting]]
 key = "checkbox_usb_switch_pro"
@@ -3577,7 +3591,7 @@ tier = "more"
 kind = "bool"
 xml_default = "false"
 scope = "global"
-advice = "Off by default (zero CPU or battery overhead when off). Converts decoded stream audio into real-time vibration on this Android device, connected rumble-capable controllers, or both. Works with any streaming host; real authored game rumble always takes priority. Toggleable live in the Control Center."
+advice = "Off by default (zero CPU or battery overhead when off). Converts the decoded stream audio into vibration on this device or a connected controller. This runs on this device and is separate from the host's own audio-to-haptics setting; authored game rumble always takes priority. Toggleable live in the Control Center."
 
 [[android_setting]]
 key = "list_audio_haptics_scene"
@@ -3597,7 +3611,7 @@ kind = "list"
 xml_default = "device"
 scope = "global"
 shown_while = { parent = "checkbox_audio_haptics", on = true }
-advice = "Selects where audio-to-haptics plays: this Android device's motor, connected rumble-capable controllers (yielding automatically to authored game rumble), or both simultaneously."
+advice = "Selects where Nightjar's audio-to-haptics plays: this device's motor, connected controllers, or both. On a controller it yields to authored game rumble and to host waveform haptics played through the waveform rumble fallback."
 
 [[android_setting]]
 key = "seekbar_audio_haptics_intensity"
@@ -3724,6 +3738,15 @@ xml_default = "true"
 scope = "global"
 desktop_key = "internet_play"
 advice = "On by default. Away from home, Nightjar reaches a PC that offers Play over the internet (Rubylight with the option on) without port forwarding: it tries the local network, then the PC's IPv6 address, then a forwarded port, and only then a direct internet path that both sides punch through their routers, found through a public peer-to-peer directory that holds only encrypted notes (see Privacy). Connect once on the PC's network so it can give this device its key. At home nothing changes: the local network answers first. The host list shows the path in use. Turn it off to never look up or punch a path."
+
+[[android_setting]]
+key = "conntest_auto"
+category = "category_streaming_connection"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+advice = "On by default, Nightjar runs its network port test automatically after a connection fails and shows the results. Turn it off to stop those automatic tests; the manual Test the network button still works."
 
 [[android_setting]]
 key = "checkbox_wake_on_lan"
@@ -3920,6 +3943,16 @@ desktop_key = "home_card_size"
 advice = "Enable to fit more games in the library grid."
 
 [[android_setting]]
+key = "checkbox_home_artwork"
+category = "category_ui_settings"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+desktop_key = "home_artwork"
+advice = "On by default. Shows the featured game's hero artwork and ambient wash behind Home without affecting tile covers or game detail pages. Turn off for a clean theme background without switching to High contrast. Applies immediately and stays separate from stream profiles."
+
+[[android_setting]]
 key = "checkbox_show_debug_settings"
 category = "category_ui_settings"
 tier = "more"
@@ -3994,6 +4027,15 @@ scope = "global"
 advice = "On by default, independent of Low-latency decoding. On Android 12 and later, reports the decoder thread's work time against the frame time, so Android can raise CPU performance when decoding falls behind. Turn it off only to compare decode times with and without it."
 
 [[android_setting]]
+key = "list_decoder_cpu_warmup"
+category = "category_advanced_settings"
+tier = "main"
+kind = "list"
+xml_default = "off"
+scope = "global"
+advice = "Off by default on Android 10 and later. Try Light if decoding slows when the CPU idles, then Balanced or Strong for longer bursts. Sustained keeps up to three workers running continuously and uses the most battery. Android chooses the cores. Warm-up pauses in Battery Saver, when the device gets hot or when the stream leaves the foreground."
+
+[[android_setting]]
 key = "gpu_driver"
 category = "category_advanced_settings"
 tier = "main"
@@ -4017,7 +4059,16 @@ tier = "more"
 kind = "bool"
 xml_default = "false"
 scope = "global"
-advice = "Presents H.264, HEVC and AV1 through Vulkan with its own frame pacing, for frame-generation overlays that hook Vulkan. It adds a render pass, so some latency, and needs Android 10 and a GPU with Vulkan 1.1. If it cannot be used (PyroWave, Android 9 or older, no Vulkan support, 4:4:4 video, or it fails to start) the stream uses direct output and a message says why. While it is on, client-side upscaling is off. If it stops working during a stream, the stream ends with a message that names it; turn this switch off to go back. Leave it off unless you need such an overlay."
+advice = "Enable Vulkan for compatible overlays or front-buffer rendering with H.264, HEVC and AV1 on Android 10 or later with Vulkan 1.1. It disables upscaling and can add latency."
+
+[[android_setting]]
+key = "checkbox_vulkan_front_buffer"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+advice = "Choose Lowest latency and turn off VRR to draw straight into the displayed image on supported devices. Enable Render through Vulkan unless you use PyroWave. Leave this off if you see tearing or need an overlay that relies on per-frame presents."
 
 [[android_setting]]
 key = "more_advanced"
@@ -4423,6 +4474,13 @@ override_allowed = true
 android_key = "checkbox_vrr"
 
 [[desktop_setting]]
+key = "vrr_tear_free"
+rust_type = "bool"
+default_expr = "true"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
 key = "vsync"
 rust_type = "bool"
 default_expr = "true"
@@ -4740,6 +4798,13 @@ scope = "layer"
 override_allowed = true
 
 [[desktop_setting]]
+key = "native_decoders"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
 key = "renderer"
 rust_type = "Renderer"
 default_expr = "Renderer::Auto"
@@ -4893,6 +4958,13 @@ android_key = "checkbox_usb_forwarding"
 
 [[desktop_setting]]
 key = "usb_auto"
+rust_type = "Vec<String>"
+default_expr = "Vec::new()"
+scope = "ui_state"
+override_allowed = false
+
+[[desktop_setting]]
+key = "usb_ignored"
 rust_type = "Vec<String>"
 default_expr = "Vec::new()"
 scope = "ui_state"
@@ -5168,6 +5240,14 @@ default_expr = "false"
 scope = "global"
 override_allowed = false
 android_key = "checkbox_high_contrast"
+
+[[desktop_setting]]
+key = "home_artwork"
+rust_type = "bool"
+default_expr = "true"
+scope = "global"
+override_allowed = false
+android_key = "checkbox_home_artwork"
 
 [[desktop_setting]]
 key = "show_debug_settings"

@@ -99,12 +99,17 @@ impl App {
         plan.hardware = self.hardware(&plan.settings);
         plan.gpu_decoder = plan.gpu_decoder.and(self.gpu_device());
         plan.metal_renderer = sdl::renderer_is(self.renderer, "metal");
+        plan.gpu_renderer = sdl::renderer_is(self.renderer, "gpu");
         plan.device = media::DeviceRef::of_device(self.renderer_device());
         plan.display_luminance = self
             .current_hdr_calibration()
             .map(nightjar_policy::hdr_calibration::to_display_luminance)
             .or_else(|| sdl::launch_luminance(self.renderer));
         plan.hdr_calibration = self.current_hdr_calibration();
+        plan.color_lut_store = self.launcher.color_lut_store.clone();
+        plan.lut_assets_dir = self.store.color_luts_dir();
+        plan.display_id = self.launcher.current_display_id.clone();
+        plan.display_name = self.launcher.current_display_name.clone();
         let mask = self.pads.launch_mask(&plan.settings);
         if mask != plan.gamepad_mask {
             let pads = self.pads.connected_names();
@@ -395,10 +400,12 @@ impl App {
         {
             self.renderer_device()
         }
+        // Linux (Vulkan) and macOS (Metal) share SDL's GPU device for the decoder probe's plane shader.
         #[cfg(unix)]
         {
             crate::sdl::renderer_pointer(self.renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER)
         }
+        // Platforms other than Windows and Unix have no plane shader probe device.
         #[cfg(not(any(windows, unix)))]
         {
             std::ptr::null_mut()
@@ -551,9 +558,18 @@ impl App {
             );
             return;
         };
-        // A microphone-only session names no app of the PC's list.
+        let cli_app = self
+            .cli
+            .as_ref()
+            .filter(|cli| cli.host == host_id)
+            .and_then(|cli| cli.launch.app.as_deref());
+        // A microphone-only session names no app of the PC's list, and joining a running
+        // stream (`JoinRunning` / `--second-screen-join`) starts directly by `app_id` without
+        // blocking on an app list load if `applist` is not loaded or does not list it.
         let app = if mic_only {
             mic_only_app()
+        } else if kind == LaunchKind::JoinRunning {
+            join_running_target(host, app_id, cli_app)
         } else {
             match launch_target(host, app_id, resume) {
                 LaunchApp::Ready(app) => app,
@@ -725,6 +741,7 @@ impl App {
         // on a decoder without it; anything else that needs the renderer refuses the stream.
         self.kms_notes.clear();
         self.switch_for_stream(&settings);
+        // Linux and macOS (unix): check whether the SDL_GPU renderer is available for requested stream features.
         #[cfg(unix)]
         let packed_without_gpu = {
             // Straight to the display the GPU renderer could not be made: what needs it plays
@@ -765,6 +782,7 @@ impl App {
                 }
             }
         };
+        // Non-Unix platforms (Windows) use D3D11 directly rather than switching to SDL's GPU renderer.
         #[cfg(not(unix))]
         let packed_without_gpu = false;
         self.hdr_note = false;
@@ -1013,6 +1031,12 @@ impl App {
         }
         self.packed_note = chroma.note;
         let packed_modes = chroma.modes;
+        // If `full_chroma::decide` turned off packed 4:4:4 (for example, 1440p240 exceeding
+        // decoder budget), re-evaluate renderer selection so macOS switches back from `"gpu"`
+        // to `"metal"` and keeps zero-copy VideoToolbox (`macos_vt_direct`).
+        if packed_modes == 0 && !settings.prefer_yuv444 {
+            self.switch_for_stream(&settings);
+        }
         // Packed full chroma checks its own formats (`stream::packed444::decode_all`, drawn and
         // read back on this thread) and offers the plain ones whatever the decoder check found.
         let base_decodable = if packed_modes != 0 && hardware != Hardware::None {
@@ -1067,6 +1091,7 @@ impl App {
             dmabuf: self.dmabuf_import(),
             kms_planes: kms_planned(&settings, self.renderer),
             metal_renderer: sdl::renderer_is(self.renderer, "metal"),
+            gpu_renderer: sdl::renderer_is(self.renderer, "gpu"),
             gpu_decoder,
             packed_modes,
             color_decodable,
@@ -1097,6 +1122,10 @@ impl App {
                 .map(nightjar_policy::hdr_calibration::to_display_luminance)
                 .or_else(|| sdl::launch_luminance(self.renderer)),
             hdr_calibration: self.current_hdr_calibration(),
+            color_lut_store: self.launcher.color_lut_store.clone(),
+            lut_assets_dir: self.store.color_luts_dir(),
+            display_id: self.launcher.current_display_id.clone(),
+            display_name: self.launcher.current_display_name.clone(),
             bitrate_before_manual: None,
             resume_bitrate_kbps: None,
             resume_quality: None,
@@ -1118,8 +1147,7 @@ impl App {
         }
         // A stream that just ended may still be stopping: this launch's first request waits for it.
         let stopping = self.take_stopping();
-        self.attempts
-            .begin(Connecting::start(plan, self.waker.clone(), stopping));
+        self.begin_attempt(Connecting::start(plan, self.waker.clone(), stopping));
     }
 }
 
@@ -1134,6 +1162,39 @@ pub(crate) fn mic_only_title(muted: bool, unavailable: bool, busy: bool) -> &'st
         strings::en("Microphone in use on another device")
     } else {
         strings::en("Microphone on")
+    }
+}
+
+/// Resolves the [`nightjar_core::http::App`] for a `JoinRunning` launch without stalling on
+/// or failing when the host's app list has not been loaded yet (such as `--second-screen-join`,
+/// where the PC reports no running game to the second screen process).
+pub(crate) fn join_running_target(
+    host: &hosts::Host,
+    app_id: i32,
+    cli_app: Option<&str>,
+) -> nightjar_core::http::App {
+    if let LaunchApp::Ready(app) = launch_target(host, app_id, true) {
+        return app;
+    }
+    let uuid = host
+        .info
+        .as_ref()
+        .and_then(|info| info.current_game_uuid.clone())
+        .or_else(|| {
+            cli_app
+                .filter(|candidate| host.record.app_settings(candidate, app_id).is_some())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    nightjar_core::http::App {
+        name: ui::at_sentence_start(&ui::running_name(&host.ui_view())),
+        id: app_id,
+        hdr_supported: false,
+        uuid,
+        host_index: None,
+        art_version: String::new(),
+        control: nightjar_core::http::AppControl::None,
+        monitor_resume: false,
     }
 }
 

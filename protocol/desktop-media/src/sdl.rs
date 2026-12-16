@@ -1,7 +1,10 @@
 //! Small helpers over sdl3-sys.
 
+use std::collections::VecDeque;
 use std::ffi::{c_char, CStr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::SystemTime;
 
 use sdl3_sys::everything::*;
 
@@ -168,6 +171,30 @@ pub fn choose_csv_file(window: *mut SDL_Window) -> FileChoice {
     receiver
 }
 
+/// Opens a system file picker filtered to Adobe `.cube` 3D LUT files (`pattern = "cube"`,
+/// matching SDL's extension-only filter syntax without wildcards).
+pub fn choose_cube_file(window: *mut SDL_Window) -> FileChoice {
+    struct Request {
+        sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
+        filter: SDL_DialogFileFilter,
+    }
+    unsafe extern "C" fn chosen(userdata: *mut std::ffi::c_void, files: *const *const c_char, _: i32) {
+        // SDL calls once; the request keeps the filter alive until this callback.
+        let request = unsafe { Box::from_raw(userdata.cast::<Request>()) };
+        let _ = request.sender.send(unsafe { chosen_path(files) });
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let request = Box::into_raw(Box::new(Request {
+        sender,
+        filter: SDL_DialogFileFilter { name: c"3D LUT files".as_ptr(), pattern: c"cube".as_ptr() },
+    }));
+    // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
+    unsafe {
+        SDL_ShowOpenFileDialog(Some(chosen), request.cast(), window, &(*request).filter, 1, std::ptr::null(), false);
+    }
+    receiver
+}
+
 /// A folder (`folder`) or a file of any type, to open.
 pub fn choose_path(window: *mut SDL_Window, folder: bool) -> FileChoice {
     type Sender = std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>;
@@ -254,6 +281,318 @@ pub fn fullscreen_spaces(own_space: bool) {
 /// Whether this run's fullscreen windows go to a Space of their own (macOS, started with Own Space).
 pub fn fullscreen_spaces_on() -> bool {
     FULLSCREEN_SPACES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Candidate display mode for density-aware exclusive fullscreen matching.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FullscreenModeCandidate {
+    pub w: i32,
+    pub h: i32,
+    pub pixel_density: f32,
+    pub refresh_rate: f32,
+}
+
+impl FullscreenModeCandidate {
+    /// Physical backing pixels (`w * pixel_density`, `h * pixel_density`).
+    pub fn backing_pixels(self) -> (i32, i32) {
+        let density = if self.pixel_density.is_finite() && self.pixel_density > 0.0 {
+            self.pixel_density
+        } else {
+            1.0
+        };
+        (
+            (self.w.max(0) as f32 * density).round() as i32,
+            (self.h.max(0) as f32 * density).round() as i32,
+        )
+    }
+}
+
+/// Cocoa positions a fullscreen window using the previous desktop height. A mode
+/// that changes the logical size of a scaled desktop can leave a partial window
+/// or destabilize WindowServer. Still allow refresh-rate changes at the same size.
+fn compatible_fullscreen_geometry(
+    macos: bool,
+    current: Option<(i32, i32, f32)>,
+    candidate: (i32, i32, f32),
+) -> bool {
+    if !macos {
+        return true;
+    }
+    let Some((w, h, scale)) = current else { return true };
+    (scale <= 1.0 && candidate.2 <= 1.0) || (w, h, scale) == candidate
+}
+
+/// Returns whether a fullscreen window's logical position and size cover `display_bounds`
+/// `(x, y, w, h)` within 1 logical point for fractional-scale rounding.
+fn fullscreen_covers_display(
+    win_pos: (i32, i32),
+    win_size: (i32, i32),
+    display_bounds: (i32, i32, i32, i32),
+) -> bool {
+    let (dx, dy, dw, dh) = display_bounds;
+    if dw <= 0 || dh <= 0 || win_size.0 <= 0 || win_size.1 <= 0 {
+        return false;
+    }
+    (win_pos.0 - dx).abs() <= 1
+        && (win_pos.1 - dy).abs() <= 1
+        && (win_size.0 - dw).abs() <= 1
+        && (win_size.1 - dh).abs() <= 1
+}
+
+/// Selects the best exclusive fullscreen mode index for a stream of physical pixel size
+/// `(target_w_px, target_h_px)` at `target_refresh_hz`.
+///
+/// Unlike `SDL_GetClosestFullscreenDisplayMode` — which compares requested dimensions against
+/// logical point dimensions (`mode.w`, `mode.h`) and rejects HiDPI modes like macOS Retina or
+/// BetterDisplay `2240x1260@2x` for a `2560x1440` stream (nightjar#355) — this matches in
+/// physical backing pixels while preferring exact matches, meeting the target refresh rate,
+/// and preserving the current desktop density on ties.
+pub fn pick_exclusive_fullscreen_mode(
+    modes: &[FullscreenModeCandidate],
+    target_w_px: i32,
+    target_h_px: i32,
+    target_refresh_hz: f32,
+    preferred_density: Option<f32>,
+) -> Option<usize> {
+    if target_w_px <= 0 || target_h_px <= 0 {
+        return None;
+    }
+    let want_hz = if target_refresh_hz.is_finite() && target_refresh_hz > 0.0 {
+        target_refresh_hz
+    } else {
+        0.0
+    };
+    let pref_density = preferred_density.filter(|d| d.is_finite() && *d > 0.0);
+
+    modes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, mode)| {
+            let (px_w, px_h) = mode.backing_pixels();
+            if px_w < target_w_px || px_h < target_h_px {
+                return None;
+            }
+            let exact_px = u8::from(px_w != target_w_px || px_h != target_h_px);
+            let excess_px = (px_w - target_w_px) as i64 + (px_h - target_h_px) as i64;
+            let hz = if mode.refresh_rate.is_finite() && mode.refresh_rate > 0.0 {
+                mode.refresh_rate
+            } else {
+                0.0
+            };
+            let below_target_hz = u8::from(want_hz > 0.0 && hz + 0.5 < want_hz);
+            let hz_delta_chz = if want_hz > 0.0 {
+                ((hz - want_hz).abs() * 100.0).round() as i64
+            } else {
+                0
+            };
+            let density = if mode.pixel_density.is_finite() && mode.pixel_density > 0.0 {
+                mode.pixel_density
+            } else {
+                1.0
+            };
+            let density_delta = match pref_density {
+                Some(pref) => ((density - pref).abs() * 100.0).round() as i64,
+                None => ((density - 1.0).abs() * 100.0).round() as i64,
+            };
+            Some((
+                (exact_px, excess_px, below_target_hz, hz_delta_chz, density_delta, idx),
+                idx,
+            ))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, idx)| idx)
+}
+
+unsafe fn window_covers_display(window: *mut SDL_Window) -> Option<bool> {
+    // SAFETY: caller guarantees `window` is live on the main thread.
+    unsafe {
+        let id = SDL_GetDisplayForWindow(window);
+        if id.0 == 0 {
+            return None;
+        }
+        let mut bounds: SDL_Rect = std::mem::zeroed();
+        if !SDL_GetDisplayBounds(id, &mut bounds) {
+            return None;
+        }
+        let (mut wx, mut wy, mut ww, mut wh) = (0, 0, 0, 0);
+        if !SDL_GetWindowPosition(window, &mut wx, &mut wy)
+            || !SDL_GetWindowSize(window, &mut ww, &mut wh)
+        {
+            return None;
+        }
+        let display = (bounds.x, bounds.y, bounds.w, bounds.h);
+        Some(fullscreen_covers_display((wx, wy), (ww, wh), display))
+    }
+}
+
+fn sdl_error_text() -> String {
+    // SAFETY: SDL_GetError returns a valid static/thread-local C string.
+    unsafe {
+        let ptr = SDL_GetError();
+        if ptr.is_null() {
+            "unknown SDL error".to_owned()
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// Applies exclusive fullscreen with density-aware mode selection, falling back to borderless
+/// fullscreen when no compatible mode exists or the transition fails to cover the display.
+///
+/// # Safety
+/// Must be called on the main thread with a live `window`.
+pub unsafe fn enter_exclusive_fullscreen(
+    window: *mut SDL_Window,
+    target_w_px: i32,
+    target_h_px: i32,
+    target_refresh_hz: f32,
+) {
+    // SAFETY: caller guarantees `window` is live on the main thread.
+    unsafe {
+        let id = SDL_GetDisplayForWindow(window);
+        let current = SDL_GetCurrentDisplayMode(id).as_ref().map(|m| (m.w, m.h, m.pixel_density));
+        let preferred_density = current.map(|(_, _, density)| density);
+        let mut count = 0;
+        let list = SDL_GetFullscreenDisplayModes(id, &mut count);
+        let mut applied_exclusive = false;
+        if !list.is_null() && count > 0 {
+            let mut mode_ptrs: Vec<*const SDL_DisplayMode> = Vec::with_capacity(count as usize);
+            let mut candidates: Vec<FullscreenModeCandidate> = Vec::with_capacity(count as usize);
+            for i in 0..count as usize {
+                let ptr = *list.add(i);
+                if let Some(m) = ptr.as_ref() {
+                    if !compatible_fullscreen_geometry(
+                        cfg!(target_os = "macos"), current, (m.w, m.h, m.pixel_density),
+                    ) {
+                        continue;
+                    }
+                    mode_ptrs.push(ptr);
+                    candidates.push(FullscreenModeCandidate {
+                        w: m.w,
+                        h: m.h,
+                        pixel_density: m.pixel_density,
+                        refresh_rate: m.refresh_rate,
+                    });
+                }
+            }
+            if let Some(idx) = pick_exclusive_fullscreen_mode(
+                &candidates,
+                target_w_px,
+                target_h_px,
+                target_refresh_hz,
+                preferred_density,
+            ) {
+                let chosen_ptr = mode_ptrs[idx];
+                let chosen = &candidates[idx];
+                if SDL_SetWindowFullscreenMode(window, chosen_ptr) {
+                    applied_exclusive = true;
+                } else {
+                    eprintln!(
+                        "nightjar: SDL_SetWindowFullscreenMode({}x{}@{:.2}x {:.2}Hz) failed: {}; falling back to borderless",
+                        chosen.w,
+                        chosen.h,
+                        chosen.pixel_density,
+                        chosen.refresh_rate,
+                        sdl_error_text()
+                    );
+                }
+            }
+            SDL_free(list.cast());
+        } else if !list.is_null() {
+            SDL_free(list.cast());
+        }
+        if !applied_exclusive && !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
+            eprintln!(
+                "nightjar: SDL_SetWindowFullscreenMode(borderless) failed: {}",
+                sdl_error_text()
+            );
+        }
+        let entered = SDL_SetWindowFullscreen(window, true);
+        if !entered {
+            eprintln!(
+                "nightjar: SDL_SetWindowFullscreen(true) failed: {}",
+                sdl_error_text()
+            );
+        }
+        let synced = entered && SDL_SyncWindow(window);
+        if entered && !synced {
+            eprintln!(
+                "nightjar: SDL_SyncWindow after exclusive fullscreen failed: {}",
+                sdl_error_text()
+            );
+        }
+        let is_fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+        // A Wayland compositor need not expose the window's screen position.
+        let misplaced = cfg!(target_os = "macos") && window_covers_display(window) == Some(false);
+        if applied_exclusive && (!entered || !synced || !is_fullscreen || misplaced) {
+            eprintln!("nightjar: exclusive fullscreen did not cover the display; retrying borderless fullscreen");
+            if !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
+                eprintln!(
+                    "nightjar: SDL_SetWindowFullscreenMode(borderless) failed: {}",
+                    sdl_error_text()
+                );
+            }
+            if !SDL_SetWindowFullscreen(window, true) {
+                eprintln!(
+                    "nightjar: borderless fallback SDL_SetWindowFullscreen(true) failed: {}",
+                    sdl_error_text()
+                );
+            } else if !SDL_SyncWindow(window) {
+                eprintln!(
+                    "nightjar: borderless fallback SDL_SyncWindow failed: {}",
+                    sdl_error_text()
+                );
+            }
+        }
+    }
+}
+
+/// Applies borderless fullscreen (or exits fullscreen when `fullscreen` is false) and logs any
+/// SDL transition failure instead of ignoring return values. Skips redundant SDL fullscreen
+/// transitions when the window already matches the requested borderless/windowed state and covers
+/// the current display.
+///
+/// # Safety
+/// Must be called on the main thread with a live `window`.
+pub unsafe fn set_window_fullscreen(window: *mut SDL_Window, fullscreen: bool) {
+    // SAFETY: caller guarantees `window` is live on the main thread.
+    unsafe {
+        let is_fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+        let has_exclusive_mode = !SDL_GetWindowFullscreenMode(window).is_null();
+        if fullscreen && is_fullscreen && !has_exclusive_mode {
+            if window_covers_display(window) != Some(false) {
+                return;
+            }
+        } else if !fullscreen && !is_fullscreen && !has_exclusive_mode {
+            return;
+        }
+        if has_exclusive_mode && !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
+            eprintln!(
+                "nightjar: SDL_SetWindowFullscreenMode(null) failed: {}",
+                sdl_error_text()
+            );
+        }
+        if !SDL_SetWindowFullscreen(window, fullscreen) {
+            eprintln!(
+                "nightjar: SDL_SetWindowFullscreen({fullscreen}) failed: {}",
+                sdl_error_text()
+            );
+        }
+    }
+}
+
+/// Synchronizes pending window-state changes, logging if SDL reports failure.
+///
+/// # Safety
+/// Must be called on the main thread with a live `window`.
+pub unsafe fn sync_window(window: *mut SDL_Window) {
+    // SAFETY: caller guarantees `window` is live on the main thread.
+    unsafe {
+        if !SDL_SyncWindow(window) {
+            eprintln!("nightjar: SDL_SyncWindow failed: {}", sdl_error_text());
+        }
+    }
 }
 
 /// While streaming, Alt+F4 goes to the PC's game instead of closing Nightjar, as in Moonlight
@@ -443,8 +782,16 @@ pub fn set_icon(window: *mut SDL_Window, rgba: &[u8], size: i32) {
     }
 }
 
-/// Saves the renderer's current back buffer as a PNG (call before presenting).
-pub fn screenshot(renderer: *mut SDL_Renderer, path: &Path) -> Result<(), String> {
+/// Pixels copied out of the renderer, ready to encode on any thread.
+pub struct CapturedScreenshot {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+/// Copies the renderer's current back buffer out (call before presenting). This is the part
+/// that must stay on the render thread; the PNG encode below is the slow part and does not.
+pub fn capture_screenshot(renderer: *mut SDL_Renderer) -> Result<CapturedScreenshot, String> {
     // SAFETY: SDL surface calls on a live renderer; the surface is freed before returning.
     unsafe {
         let surface = SDL_RenderReadPixels(renderer, std::ptr::null());
@@ -464,13 +811,146 @@ pub fn screenshot(renderer: *mut SDL_Renderer, path: &Path) -> Result<(), String
             pixels.extend_from_slice(row);
         }
         SDL_DestroySurface(rgba);
-        for p in pixels.chunks_mut(4) {
-            p[3] = 255;
+        Ok(CapturedScreenshot {
+            pixels,
+            width: w as u32,
+            height: h as u32,
+        })
+    }
+}
+
+/// Encodes captured pixels as a PNG at `path`, then trims the screenshots folder.
+fn encode_screenshot(captured: CapturedScreenshot, path: &Path) -> Result<PathBuf, String> {
+    let CapturedScreenshot {
+        mut pixels,
+        width,
+        height,
+    } = captured;
+    for p in pixels.chunks_mut(4) {
+        p[3] = 255;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        trim_screenshots(dir);
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Saves the renderer's current back buffer as a PNG (call before presenting), encoding on
+/// the caller's thread. Prefer [`screenshot_async`] so a 4K encode never stalls presenting.
+pub fn screenshot(renderer: *mut SDL_Renderer, path: &Path) -> Result<(), String> {
+    encode_screenshot(capture_screenshot(renderer)?, path).map(|_| ())
+}
+
+/// Finished background screenshot encodes, oldest first, for the UI thread to toast.
+type ScreenshotResults = VecDeque<Result<PathBuf, String>>;
+static SCREENSHOT_RESULTS: OnceLock<Mutex<ScreenshotResults>> = OnceLock::new();
+
+fn screenshot_results() -> &'static Mutex<ScreenshotResults> {
+    SCREENSHOT_RESULTS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn push_screenshot_result(result: Result<PathBuf, String>) {
+    screenshot_results()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push_back(result);
+}
+
+/// Drains the background encodes finished since the last call.
+pub fn take_screenshot_results() -> Vec<Result<PathBuf, String>> {
+    screenshot_results()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .drain(..)
+        .collect()
+}
+
+fn spawn_screenshot_encode(
+    captured: CapturedScreenshot,
+    path: PathBuf,
+    on_done: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("nightjar-screenshot".into())
+        .spawn(move || {
+            push_screenshot_result(encode_screenshot(captured, &path));
+            on_done();
+        })
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Captures the back buffer now and encodes the PNG on a `nightjar-screenshot` thread, so
+/// presenting never waits on compression. The outcome arrives through
+/// [`take_screenshot_results`] for the caller to surface; only the capture itself can fail
+/// synchronously here. Calls `on_done` once the result has been pushed.
+pub fn screenshot_async_with_waker(
+    renderer: *mut SDL_Renderer,
+    path: PathBuf,
+    on_done: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    let captured = capture_screenshot(renderer)?;
+    spawn_screenshot_encode(captured, path, on_done)
+}
+
+/// Captures the back buffer now and encodes the PNG on a `nightjar-screenshot` thread, so
+/// presenting never waits on compression. The outcome arrives through
+/// [`take_screenshot_results`] for the caller to surface; only the capture itself can fail
+/// synchronously here.
+pub fn screenshot_async(renderer: *mut SDL_Renderer, path: PathBuf) -> Result<(), String> {
+    screenshot_async_with_waker(renderer, path, || {})
+}
+
+/// Screenshots kept in the folder: the newest this many, within this total size.
+const MAX_SCREENSHOTS: usize = 30;
+const MAX_SCREENSHOT_BYTES: u64 = 512 << 20;
+
+/// Which of `shots` (path, modified, bytes) the retention cap deletes, oldest first. The
+/// newest screenshot always stays, however large it is.
+fn screenshots_to_trim(mut shots: Vec<(PathBuf, SystemTime, u64)>) -> Vec<PathBuf> {
+    shots.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let mut kept_bytes = 0u64;
+    let mut trim = Vec::new();
+    for (index, (path, _modified, bytes)) in shots.into_iter().enumerate() {
+        if index == 0 {
+            kept_bytes = kept_bytes.saturating_add(bytes);
+        } else if index >= MAX_SCREENSHOTS
+            || kept_bytes.saturating_add(bytes) > MAX_SCREENSHOT_BYTES
+        {
+            trim.push(path);
+        } else {
+            kept_bytes = kept_bytes.saturating_add(bytes);
         }
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        image::save_buffer(path, &pixels, w as u32, h as u32, image::ColorType::Rgba8).map_err(|e| e.to_string())
+    }
+    trim
+}
+
+/// Deletes screenshots past the retention cap in `dir`, oldest first.
+fn trim_screenshots(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let shots: Vec<(PathBuf, SystemTime, u64)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let png = path
+                .extension()
+                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("png"));
+            let meta = entry.metadata().ok()?;
+            if !png || !meta.is_file() {
+                return None;
+            }
+            Some((path, meta.modified().ok()?, meta.len()))
+        })
+        .collect();
+    for path in screenshots_to_trim(shots) {
+        let _ = std::fs::remove_file(path);
     }
 }
 

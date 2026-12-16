@@ -5,6 +5,10 @@ import android.media.MediaFormat;
 
 import com.limelight.R;
 
+/**
+ * GPU video upscaling mode parsing, eligibility and crop-rect calculation, and frame-time
+ * watchdog tracking for FSR 1 and SGSR 1 output.
+ */
 public final class UpscalingPolicy {
     public enum Mode {
         OFF("off"), BILINEAR("bilinear"), FSR1("fsr1"), SGSR1("sgsr1"), SHARPEN("sharpen"),

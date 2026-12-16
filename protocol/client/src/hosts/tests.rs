@@ -35,7 +35,12 @@ pub(super) fn read_http_head(sock: &mut std::net::TcpStream) -> Vec<u8> {
 pub(super) fn reply_http_xml(sock: &mut std::net::TcpStream, body: &str) {
     use std::io::{Read, Write};
     let head = read_http_head(sock);
-    assert!(head.ends_with(b"\r\n\r\n"), "incomplete HTTP request head");
+    if !head.ends_with(b"\r\n\r\n") {
+        // The polling client gave up and closed mid-request — a race the parallel-probe
+        // tests allow by design. Nothing to reply to; the caller's own assertions judge
+        // the outcome, so don't panic in this server thread.
+        return;
+    }
     let reply = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -114,6 +119,7 @@ fn host_store_upsert_preserves_all_desktop_shared_fields_and_pinned_endpoint() {
     desktop.shared.other_http_ports = vec![48000];
     desktop.shared.pinned_address = Some("10.0.0.5".into());
     desktop.shared.remote_address = Some("203.0.113.5".into());
+    desktop.shared.mac = Some("aa:bb:cc:dd:ee:01".into());
     desktop.shared.wake_macs = vec!["aa:bb:cc:dd:ee:02".into()];
     desktop.shared.wake_broadcasts = vec!["10.0.0.255".into()];
     desktop.shared.own_wake_macs = vec!["aa:bb:cc:dd:ee:03".into()];
@@ -134,6 +140,7 @@ fn host_store_upsert_preserves_all_desktop_shared_fields_and_pinned_endpoint() {
     let mut android_update = HostEntry::default();
     android_update.shared.unique_id = "pc-desk".into();
     android_update.shared.name = "Rig-Renamed".into();
+    android_update.shared.mac = Some("00:00:00:00:00:00".into());
     android_update.shared.address = "192.168.1.9".into();
     android_update.shared.http_port = 47989;
     android_update.local_endpoint = EndpointSlot::new("192.168.1.9", 47989);
@@ -143,6 +150,7 @@ fn host_store_upsert_preserves_all_desktop_shared_fields_and_pinned_endpoint() {
 
     let loaded = store.get_by_uuid("pc-desk").unwrap();
     assert_eq!(loaded.shared.name, "Rig-Renamed");
+    assert_eq!(loaded.shared.mac.as_deref(), Some("aa:bb:cc:dd:ee:01"));
     assert_eq!(
         loaded.local_endpoint,
         EndpointSlot::new("192.168.1.9", 47989)
@@ -243,6 +251,7 @@ fn identity_store_protects_corrupt_files_and_imports_legacy_credentials() {
     assert_eq!(loaded.unique_id, "0123456789abcdef");
     assert_eq!(loaded.certificate_der, legacy.certificate_der());
     assert!(loaded.persisted);
+    // POSIX/Unix (Linux, Android, macOS, iOS): verify persisted identity.json has 0o600 mode bits.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

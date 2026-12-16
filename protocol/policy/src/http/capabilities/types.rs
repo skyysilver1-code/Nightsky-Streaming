@@ -114,6 +114,8 @@ pub enum Feature {
     PcRestart,
     /// Shut down PC (`power.shutdown` in native features). Known only after [`super::HostCapabilities::with_native`].
     PcShutdown,
+    /// Hibernate PC (`power.hibernate` in native features, reusing `allow_sleep`). Known only after [`super::HostCapabilities::with_native`].
+    PcHibernate,
     /// Install the host's pending update (`update` in native features, with Host control).
     HostUpdate,
     /// Devices waiting to pair, approved from here (`pairing.approve` in native features).
@@ -143,14 +145,15 @@ pub enum Feature {
     LaunchCurtain,
     /// Host Hub Sync (native `hub.sync`): profiles, input decks, cover ETags, and host override summaries.
     HubSync,
-    /// Couch Party Audio (`PartyAudioVersion >= 1` and native `audio.party`): per-device game/voice
+    /// Couch Party Audio (`PartyAudioVersion` 1, the version this client parses, and native
+    /// `audio.party`): per-device game/voice
     /// balance, ducking, per-guest pan/mute, and owner PC speaker mirroring over `0x554C`.
     PartyAudio,
     /// GF(2^16) Leopard-RS video FEC (`FecGf16Version >= 1`): wider blocks for high-bitrate frames.
     Gf16Fec,
-    /// Lossless 16/24-bit Hi-Res PCM audio (`AudioHiResPcmVersion >= 1`).
+    /// Lossless 16/24-bit Hi-Res PCM audio (`AudioHiResPcmVersion` 1).
     HiResPcm,
-    /// Loss-gated repeated-packet audio redundancy (`AudioHiResPcmVersion >= 1`).
+    /// Loss-gated repeated-packet audio redundancy (`AudioHiResPcmVersion` 1).
     AudioRedundancy,
     /// Certificate-fingerprint-bound SPAKE2 PIN pairing (`PairingPakeVersion >= 1`).
     PakePairing,
@@ -168,7 +171,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 71] = [
+    pub const ALL: [Feature; 72] = [
         Feature::Permissions,
         Feature::OtpPairing,
         Feature::Clipboard,
@@ -222,6 +225,7 @@ impl Feature {
         Feature::InternetPlay,
         Feature::PcRestart,
         Feature::PcShutdown,
+        Feature::PcHibernate,
         Feature::HostUpdate,
         Feature::PairingApprove,
         Feature::QuickSuspend,
@@ -399,10 +403,12 @@ pub struct Evidence {
     /// `session.mic_only` in the native features, with the launch permission.
     pub mic_only_offered: bool,
     pub continue_here_offered: bool,
-    /// `power.restart` and `power.shutdown` in native features, and `restart_shutdown` grant.
+    /// `power.restart`, `power.shutdown`, `power.hibernate` in native features, and their grants.
     pub restart_offered: bool,
     pub shutdown_offered: bool,
+    pub hibernate_offered: bool,
     pub restart_shutdown_permission: bool,
+    pub native_sleep_permission: bool,
     /// `update` in native features, with Host control.
     pub update_offered: bool,
     /// `pairing.approve` in native features, and `pairing_approve` or Host control grant.
