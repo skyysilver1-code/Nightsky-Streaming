@@ -35,6 +35,9 @@ Always, before a new Nightjar release becomes the base: (1) audit the upstream d
 - Settings switches sections in place since 7.9; the section being left keeps its scroll position and a picked section opens at its top, as before.
 - Cover memory is freed when Android asks for it and when a stream opens (`CoverMemory`); upstream does this from its hero art loader, which Nightsky does not have.
 - The Home artwork switch (new upstream) also clears Nightsky's home stage.
+- Phase lock with CAS or Luma: 7.9 reports each frame's readiness after its release, which Nightsky's own release path skipped with PC frame times; it reports there again. Balanced pacing now keeps the phase lock with CAS and Luma too (it was off), less the presenter's lead (`MediaCodecVsyncPacer.displayReadyNs`).
+- Frames sharpened by CAS or Luma count in the capture-to-submit timing again (`FrameLatencyStats.onPresenterHandedOff`).
+- A 3D LUT on its own (no sharpening, no Vulkan) is set up again after a stream resize, as CAS and Luma are, so the portrait split screen does not switch it off.
 
 ## Changes in Build 390
 

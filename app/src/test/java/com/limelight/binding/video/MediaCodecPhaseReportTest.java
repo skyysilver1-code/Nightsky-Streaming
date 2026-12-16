@@ -589,7 +589,8 @@ public class MediaCodecPhaseReportTest {
                 assertFalse("Renderer did not finish its output turn", thread.isAlive());
 
                 assertEquals(0, OneFrameCodec.dropped);
-                assertTrue("released ahead of its due time",
+                // CAS's presenter keeps the due time itself; the codec gets the frame's place in its queue.
+                if (!cas) assertTrue("released ahead of its due time",
                         OneFrameCodec.dueNs - OneFrameCodec.releasedAtNs > deadlineNs / 2);
                 assertEquals(1, SlackBridge.slacks.size());
                 long slackNs = SlackBridge.slacks.get(0);
