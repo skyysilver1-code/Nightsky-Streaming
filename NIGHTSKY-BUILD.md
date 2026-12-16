@@ -28,6 +28,7 @@ Always, before a new Nightjar release becomes the base: (1) audit the upstream d
 
 ## Changes in Build 379
 
+- CAS and Luma no longer switch themselves off to direct output when the portrait split screen's keyboard panel comes up and the stream resizes. The restart that follows the resize was marking the sharpening as failed before it could be set up again.
 - The black line above the split-screen keyboard's top border is gone; the video now meets the border directly.
 
 ## Changes in Build 377

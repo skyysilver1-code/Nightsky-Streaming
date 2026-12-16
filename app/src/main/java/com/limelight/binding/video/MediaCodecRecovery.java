@@ -85,7 +85,9 @@ final class MediaCodecRecovery {
                 boolean unrecordedBefore = r.session.vendorKeyHangUnrecorded.getAndSet(false);
                 if (r.upscaler != null) {
                     // A flush can strand frames in the texture queue. Restart onto direct output.
-                    if (r.packing == null) r.upscalingPolicy.fail(UpscalingPolicy.Reason.GPU_ERROR);
+                    // Nightsky: not for a stream resize, whose restart sets CAS or Luma up again at the new size
+                    // (upscalerNeedsRebuild); failing the policy here switched them off at the portrait split screen.
+                    if (r.packing == null && !r.upscalerNeedsRebuild) r.upscalingPolicy.fail(UpscalingPolicy.Reason.GPU_ERROR);
                     if (r.codecRecoveryType.compareAndSet(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH,
                             MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESTART)) {
                         r.restartReason = "flush with the upscaler";
