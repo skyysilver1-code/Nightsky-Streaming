@@ -18,5 +18,11 @@
     <string name="custom_preset_failed">Could not complete that preset action</string>
     <string name="custom_preset_custom">%1$s · Custom</string>
     <string name="custom_preset_selected">%1$s · Selected</string>
+    <string name="preset_shortcut_add">Add to home screen</string>
+    <string name="preset_shortcut_long_label">%1$s preset</string>
+    <string name="preset_shortcut_unsupported">This launcher cannot add shortcuts</string>
+    <string name="preset_shortcut_missing">%1$s is no longer saved</string>
+    <string name="preset_shortcut_deleted">This preset was deleted</string>
+    <string name="preset_shortcut_renamed">This preset was renamed; add the new name again</string>
     <string name="thor_battery_colors">Battery status colors</string>
 </resources>

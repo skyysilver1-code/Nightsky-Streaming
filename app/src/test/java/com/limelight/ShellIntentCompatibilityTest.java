@@ -117,6 +117,8 @@ public class ShellIntentCompatibilityTest {
         assertTrue(exported(ShortcutTrampoline.class));
         assertFalse(exported(ConsoleHomeActivity.class));
         assertFalse(exported(HostStreamSettings.class));
+        // Nightsky: only the launcher, on this app's behalf, may switch presets.
+        assertFalse(exported(com.limelight.preferences.PresetShortcutActivity.class));
     }
 
     private boolean exported(Class<? extends Activity> screen) {

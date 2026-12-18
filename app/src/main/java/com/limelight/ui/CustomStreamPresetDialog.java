@@ -11,6 +11,7 @@ import androidx.appcompat.app.AlertDialog;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.preferences.CustomStreamPresets;
+import com.limelight.preferences.PresetShortcuts;
 
 import org.json.JSONException;
 
@@ -64,6 +65,9 @@ public final class CustomStreamPresetDialog {
             } else if (renaming) {
                 try {
                     if (CustomStreamPresets.rename(activity, original, name)) {
+                        if (!original.equals(name)) {
+                            PresetShortcuts.customGone(activity, original, activity.getString(R.string.preset_shortcut_renamed));
+                        }
                         dialog.dismiss();
                     } else {
                         input.setError(activity.getString(R.string.custom_preset_name_taken));
@@ -90,6 +94,12 @@ public final class CustomStreamPresetDialog {
         }
     }
 
+    static void pin(Activity activity, String name) {
+        if (!PresetShortcuts.pinCustom(activity, name)) {
+            Toast.makeText(activity, R.string.preset_shortcut_unsupported, Toast.LENGTH_LONG).show();
+        }
+    }
+
     private static boolean save(Activity activity, String name) {
         try {
             CustomStreamPresets.save(activity, name);
@@ -105,15 +115,23 @@ public final class CustomStreamPresetDialog {
         new NavigationDialogBuilder(activity).setTitle(R.string.custom_preset_manage)
                 .setItems(names, (dialog, which) -> {
                     String name = names[which];
-                    String[] actions = {activity.getString(R.string.custom_preset_rename),
+                    // Nightsky: "Add to home screen" pins a shortcut that loads this preset, where the launcher allows it.
+                    boolean pinnable = PresetShortcuts.supported(activity);
+                    String[] actions = pinnable ? new String[] {activity.getString(R.string.custom_preset_rename),
+                            activity.getString(R.string.custom_preset_replace), activity.getString(R.string.custom_preset_delete),
+                            activity.getString(R.string.preset_shortcut_add)}
+                            : new String[] {activity.getString(R.string.custom_preset_rename),
                             activity.getString(R.string.custom_preset_replace), activity.getString(R.string.custom_preset_delete)};
                     new NavigationDialogBuilder(activity).setTitle(name).setItems(actions, (menu, action) -> {
                         if (action == 0) editName(activity, name);
                         else if (action == 1) save(activity, name);
+                        else if (action == 3) pin(activity, name);
                         else new NavigationDialogBuilder(activity).setTitle(R.string.custom_preset_delete)
                                 .setMessage(name).setNegativeButton(android.R.string.cancel, null)
-                                .setPositiveButton(R.string.custom_preset_delete,
-                                        (confirm, button) -> CustomStreamPresets.delete(activity, name)).show();
+                                .setPositiveButton(R.string.custom_preset_delete, (confirm, button) -> {
+                                    CustomStreamPresets.delete(activity, name);
+                                    PresetShortcuts.customGone(activity, name, activity.getString(R.string.preset_shortcut_deleted));
+                                }).show();
                     }).setNegativeButton(android.R.string.cancel, null).show();
                 }).setNegativeButton(android.R.string.cancel, null).show();
     }

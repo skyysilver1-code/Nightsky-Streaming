@@ -159,4 +159,26 @@ public class UpscalingOutputFormatTest {
         assertNull(check(format(1984, 2176), true, 1920, 2176, false, policy));
         assertEquals(SIZE_CHANGED, policy.getReason());
     }
+    @Test
+    public void anOddStreamSizeKeepsCasOnItsEvenPicture() {
+        // 2541x1272 cannot be coded in 4:2:0: the PC sends 2540 columns, or 2542 that hold the stream.
+        UpscalingPolicy policy = new UpscalingPolicy(120);
+        assertArrayEquals(new float[] {1, 1, 0, 0}, check(format(2540, 1272), false, 2541, 1272, false, policy), 0f);
+        assertEquals(NONE, policy.getReason());
+        float[] crop = check(format(2542, 1272), false, 2541, 1272, false, policy);
+        assertArrayEquals(new float[] {2541, 1272}, texel(crop, 1, 0, 2542, 1272), 1e-3f);
+        assertEquals(NONE, policy.getReason());
+        // Rounded down and padded by the encoder's alignment: only the even picture is sampled.
+        crop = check(format(2560, 1280), false, 2541, 1271, false, policy);
+        assertNotNull(crop);
+        assertEquals(NONE, policy.getReason());
+
+        // Two columns short is a different size.
+        assertNull(check(format(2538, 1272), false, 2541, 1272, false, policy));
+        assertEquals(SIZE_CHANGED, policy.getReason());
+        // An even stream size has no rounding to allow for.
+        policy = new UpscalingPolicy(120);
+        assertNull(check(format(2538, 1272), false, 2540, 1272, false, policy));
+        assertEquals(SIZE_CHANGED, policy.getReason());
+    }
 }

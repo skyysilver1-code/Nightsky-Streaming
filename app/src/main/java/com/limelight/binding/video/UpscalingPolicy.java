@@ -200,7 +200,15 @@ public final class UpscalingPolicy {
                                boolean insetEdges) {
         int[] visible = StreamResizePolicy.paddedVisibleSize(decodedWidth, decodedHeight,
                 new int[][] {{streamWidth, streamHeight}});
-        if (visible[0] != streamWidth || visible[1] != streamHeight) return null;
+        if (visible[0] != streamWidth || visible[1] != streamHeight) {
+            // Nightsky: 4:2:0 video has no odd sizes, so a PC asked for an odd one (2541x1272) encodes
+            // it a column or row smaller (2540x1272). That picture is still this stream, not a resize.
+            int evenWidth = streamWidth & ~1, evenHeight = streamHeight & ~1;
+            if (evenWidth == streamWidth && evenHeight == streamHeight) return null;
+            visible = StreamResizePolicy.paddedVisibleSize(decodedWidth, decodedHeight,
+                    new int[][] {{evenWidth, evenHeight}});
+            if (visible[0] != evenWidth || visible[1] != evenHeight) return null;
+        }
         float scaleX = cropScale(visible[0], decodedWidth, insetEdges);
         float scaleY = cropScale(visible[1], decodedHeight, insetEdges);
         return new float[] {scaleX, scaleY, 0f, 1f - scaleY};

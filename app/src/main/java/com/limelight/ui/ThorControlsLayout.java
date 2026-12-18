@@ -306,11 +306,12 @@ final class ThorControlsLayout extends LinearLayout {
             numpad = !numpad; prefs().edit().putBoolean("thor_controls_numpad", numpad).apply();
             if (sink.keyboardOnOtherScreen()) { sink.otherScreenKeyboardChanged(); return; }
             keyboardVisible = true; persist(); buildControls();
-        }); num.setTextColor(TEXT); num.setTextSize(12); ThorStyle.button(num, numpad); num.setSelected(numpad); if(!bindings.topHidden(ThorBindings.TOP_NUMPAD))top.addView(num, topButtonSize(top));
+        }); num.setTextColor(TEXT); num.setTextSize(12); // Nightsky: a toggle on the top row is not lit up when on; the keyboard it switches shows its state.
+        ThorStyle.button(num, false); androidx.core.view.ViewCompat.setStateDescription(num, numpad ? "On" : "Off"); if(!bindings.topHidden(ThorBindings.TOP_NUMPAD))top.addView(num, topButtonSize(top));
         Button bottom=button(new ThorGlyphButton(getContext(),"rows"),"","Show or hide extra bottom buttons",()->{bindings.bottomVisible=!bindings.bottomVisible;bindings.save(getContext());buildControls();});bottom.setTextSize(18);bottom.setTextColor(TEXT);if(!bindings.topHidden(ThorBindings.TOP_ROWS))top.addView(bottom,topButtonSize(top));
         // Nightsky: shows the two-way scroll pad over the left of the trackpad.
         Button scrollPadToggle=button(new ThorGlyphButton(getContext(),"scrollpad"),"","Show or hide the scroll pad",()->{feedback();bindings.padScroll=!bindings.padScroll;bindings.save(getContext());buildControls();});
-        scrollPadToggle.setTextColor(TEXT);ThorStyle.button(scrollPadToggle,bindings.padScroll);scrollPadToggle.setSelected(bindings.padScroll);if(!bindings.topHidden(ThorBindings.TOP_SCROLL))top.addView(scrollPadToggle,topButtonSize(top));
+        scrollPadToggle.setTextColor(TEXT);ThorStyle.button(scrollPadToggle,false);androidx.core.view.ViewCompat.setStateDescription(scrollPadToggle,bindings.padScroll?"On":"Off");if(!bindings.topHidden(ThorBindings.TOP_SCROLL))top.addView(scrollPadToggle,topButtonSize(top));
         Button gear=button(new ThorGlyphButton(getContext(),"settings"),"",getContext().getString(R.string.desktop_controls_customize),this::showSettings);gear.setTextSize(17);
         top.addView(gear,topButtonSize(top));
         Button expand = button(new ThorGlyphButton(getContext(), "fullscreen"), "",

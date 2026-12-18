@@ -26,6 +26,12 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
 
+## Changes in Build 393
+
+- CAS (and Luma) stay on at an odd stream size such as 2541x1272. 4:2:0 video has no odd sizes, so the PC encodes such a stream a column or row smaller (2540x1272), and the upscaler's crop check took that for a resize and switched sharpening off (`UpscalingPolicy.pictureCrop` now also accepts the stream size rounded down to even).
+- The bottom keyboard toolbar's toggles (123 number pad, scroll pad) no longer light up when on; the keyboard or pad they show is the state. Screen readers still hear On or Off.
+- Home screen shortcuts for presets: Manage presets > a preset > Add to home screen, and Settings > Stream presets > a preset > Add to home screen for the built-in ones. The shortcut applies the preset and opens the app (a running stream keeps going; the preset is used from the next stream). A deleted or renamed preset's shortcut is disabled with a note. The shortcut's activity (`PresetShortcutActivity`) is not exported, so other apps cannot switch presets. Needs Android 8 and a launcher that takes pinned shortcuts.
+
 ## Changes in Build 391
 
 - Nightjar 7.9.4 is the base (was 7.8.0). Everything Nightsky added in Builds 303 to 390 is kept, and the app's screens stay the Nightjar 7.3.1 ones: upstream's changes to its own redesign (quick-play strip, hero art, Control Center tab underline, interface sounds) are not taken.

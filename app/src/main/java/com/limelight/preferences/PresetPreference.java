@@ -62,15 +62,26 @@ public class PresetPreference extends Preference {
         android.view.Display display = PreferenceConfiguration.activeDisplay(getContext());
         float refresh = display == null ? 60f : DisplayFrameRatePolicy.maxRefreshRate(display);
         boolean vrrOffered = DisplayFrameRatePolicy.vrrOffered(getContext());
-        UiHelper.showDialog(getContext(), new NavigationDialogBuilder(getContext())
-                .setTitle(getContext().getResources().getStringArray(R.array.stream_preset_names)[preset.ordinal()])
+        NavigationDialogBuilder builder = new NavigationDialogBuilder(getContext());
+        builder.setTitle(getContext().getResources().getStringArray(R.array.stream_preset_names)[preset.ordinal()])
                 .setMessage(R.string.preset_replace_settings)
                 .setPositiveButton(android.R.string.ok, (dialog, which) -> {
                     preset.apply(getSharedPreferences(), nativeResolution, refresh, vrrOffered);
                     notifyChanged();
                 })
                 .setNegativeButton(android.R.string.cancel, (dialog, which) -> notifyChanged())
-                .setOnCancelListener(dialog -> notifyChanged()).create());
+                .setOnCancelListener(dialog -> notifyChanged());
+        // Nightsky: a home screen shortcut applies this preset (and opens the app) without coming here.
+        if (PresetShortcuts.supported(getContext())) {
+            builder.setNeutralButton(R.string.preset_shortcut_add, (dialog, which) -> {
+                if (!PresetShortcuts.pinBuiltIn(getContext(), preset)) {
+                    android.widget.Toast.makeText(getContext(), R.string.preset_shortcut_unsupported,
+                            android.widget.Toast.LENGTH_LONG).show();
+                }
+                notifyChanged();
+            });
+        }
+        UiHelper.showDialog(getContext(), builder.create());
     }
 
     @Override
