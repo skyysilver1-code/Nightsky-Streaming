@@ -26,6 +26,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
 
+## Changes in Build 395
+
+- A preset's home screen shortcut now applies the preset and starts the PC's Desktop app straight away, through `ShortcutTrampoline` like a game's own shortcut (so connecting, the PIN lock and Resume work the same). Adding the shortcut asks which PC when more than one is saved (`PresetShortcutPicker`); with none saved it only opens the app. The Desktop's id and UUID come from the PC's saved game list; without one, the trampoline finds it by the name Desktop. Shortcuts are per preset and PC (`preset:custom:<name>@<pc uuid>`), and deleting or renaming a preset disables all of its shortcuts.
+
 ## Changes in Build 393
 
 - CAS (and Luma) stay on at an odd stream size such as 2541x1272. 4:2:0 video has no odd sizes, so the PC encodes such a stream a column or row smaller (2540x1272), and the upscaler's crop check took that for a resize and switched sharpening off (`UpscalingPolicy.pictureCrop` now also accepts the stream size rounded down to even).

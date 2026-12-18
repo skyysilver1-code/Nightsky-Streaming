@@ -10,22 +10,39 @@ import android.os.Build;
 import android.preference.PreferenceManager;
 import android.view.Display;
 
+import com.limelight.AppView;
+import com.limelight.Game;
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.ShortcutTrampoline;
 import com.limelight.binding.video.DisplayFrameRatePolicy;
+import com.limelight.computers.ComputerDatabaseManager;
+import com.limelight.computers.HostCapabilityCache;
+import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvApp;
+import com.limelight.nvstream.http.NvHTTP;
+import com.limelight.utils.CacheHelper;
 
+import java.io.InputStream;
+import java.io.StringReader;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 
 /**
  * Nightsky: home screen shortcuts that apply a preset, a saved custom one or a built-in one, and
- * open the app. The shortcut starts {@link PresetShortcutActivity}, which is not exported: only the
- * launcher, on this app's behalf, can switch presets this way.
+ * start the Desktop app of a PC straight away (or open Nightsky when no PC is saved). The shortcut
+ * starts {@link PresetShortcutActivity}, which is not exported: only the launcher, on this app's
+ * behalf, can switch presets this way. It hands the stream to {@link ShortcutTrampoline}, as a
+ * game's own shortcut does.
  */
 public final class PresetShortcuts {
     static final String EXTRA_CUSTOM = "com.limelight.preset.CUSTOM";
     static final String EXTRA_BUILT_IN = "com.limelight.preset.BUILT_IN";
     static final String CUSTOM_ID = "preset:custom:";
     static final String BUILT_IN_ID = "preset:builtin:";
+    /** The PC app these shortcuts start: Sunshine's and Apollo's whole-screen stream. */
+    static final String DESKTOP = "Desktop";
 
     private PresetShortcuts() {}
 
@@ -36,24 +53,49 @@ public final class PresetShortcuts {
         return manager != null && manager.isRequestPinShortcutSupported();
     }
 
-    /** Asks the launcher to pin a shortcut that loads the saved preset name. */
-    public static boolean pinCustom(Context context, String name) {
-        return pin(context, CUSTOM_ID + name, name, intent(context).putExtra(EXTRA_CUSTOM, name));
+    /** The saved PCs a shortcut can start the Desktop of, in the order the database lists them. */
+    public static List<ComputerDetails> computers(Context context) {
+        List<ComputerDetails> out = new ArrayList<>();
+        ComputerDatabaseManager db = new ComputerDatabaseManager(context);
+        try {
+            for (ComputerDetails computer : db.getAllComputers()) {
+                if (computer.uuid != null && !computer.uuid.isEmpty()) out.add(computer);
+            }
+        } finally {
+            db.close();
+        }
+        return out;
     }
 
-    /** Asks the launcher to pin a shortcut that applies a built-in preset. */
-    public static boolean pinBuiltIn(Context context, StreamPreset preset) {
-        return pin(context, BUILT_IN_ID + preset.name(), builtInLabel(context, preset),
-                intent(context).putExtra(EXTRA_BUILT_IN, preset.name()));
+    /** Asks the launcher to pin a shortcut that loads the saved preset name and starts computer's Desktop. */
+    public static boolean pinCustom(Context context, String name, ComputerDetails computer) {
+        return pin(context, CUSTOM_ID + name + idSuffix(computer), name, computer,
+                intent(context, computer).putExtra(EXTRA_CUSTOM, name));
     }
 
-    /** A saved preset that was deleted or renamed: its shortcut says so instead of loading nothing. */
+    /** Asks the launcher to pin a shortcut that applies a built-in preset and starts computer's Desktop. */
+    public static boolean pinBuiltIn(Context context, StreamPreset preset, ComputerDetails computer) {
+        return pin(context, BUILT_IN_ID + preset.name() + idSuffix(computer), builtInLabel(context, preset), computer,
+                intent(context, computer).putExtra(EXTRA_BUILT_IN, preset.name()));
+    }
+
+    // One shortcut per preset and PC; a preset pinned for two PCs is two shortcuts.
+    private static String idSuffix(ComputerDetails computer) {
+        return computer == null ? "" : "@" + computer.uuid;
+    }
+
+    /** A saved preset that was deleted or renamed: its shortcuts say so instead of loading nothing. */
     public static void customGone(Context context, String name, CharSequence reason) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return;
         ShortcutManager manager = context.getSystemService(ShortcutManager.class);
         if (manager == null) return;
         try {
-            manager.disableShortcuts(Collections.singletonList(CUSTOM_ID + name), reason);
+            List<String> ids = new ArrayList<>();
+            ids.add(CUSTOM_ID + name);
+            for (ShortcutInfo info : manager.getPinnedShortcuts()) {
+                if (info.getId().startsWith(CUSTOM_ID + name + "@")) ids.add(info.getId());
+            }
+            manager.disableShortcuts(ids, reason);
         } catch (RuntimeException e) {
             LimeLog.warning("Could not disable a preset shortcut: " + e.getClass().getSimpleName());
         }
@@ -70,13 +112,62 @@ public final class PresetShortcuts {
         return new Intent(context, PresetShortcutActivity.class).setAction(Intent.ACTION_VIEW);
     }
 
+    /**
+     * The shortcut's intent: the preset to apply, then computer's Desktop to start, with the
+     * extras a game shortcut gives {@link ShortcutTrampoline}. The Desktop is taken from the PC's
+     * saved game list (its id and UUID survive a rename); without one, the trampoline looks it up
+     * by name when the shortcut is used.
+     */
+    static Intent intent(Context context, ComputerDetails computer) {
+        Intent intent = intent(context);
+        if (computer == null) return intent;
+        intent.putExtra(AppView.UUID_EXTRA, computer.uuid).putExtra(AppView.NAME_EXTRA, computer.displayName());
+        NvApp desktop = desktopApp(context, computer.uuid);
+        if (desktop == null) {
+            intent.putExtra(Game.EXTRA_APP_NAME, DESKTOP);
+        } else {
+            intent.putExtra(Game.EXTRA_APP_NAME, desktop.getAppName())
+                    .putExtra(Game.EXTRA_APP_ID, Integer.toString(desktop.getAppId()))
+                    .putExtra(Game.EXTRA_APP_HDR, desktop.isHdrSupported())
+                    .putExtra(Game.EXTRA_APP_UUID, desktop.getAppUuid());
+        }
+        return intent;
+    }
+
+    /** The PC's Desktop app from its saved game list, or null when the list or the app is missing. */
+    static NvApp desktopApp(Context context, String uuid) {
+        try (InputStream in = CacheHelper.openCacheFileForInput(context.getCacheDir(), "applist", uuid)) {
+            String raw = CacheHelper.readInputStreamToString(in);
+            if (raw.isEmpty()) return null;
+            for (NvApp app : NvHTTP.getAppListByReader(new StringReader(raw), HostCapabilityCache.load(context, uuid))) {
+                if (DESKTOP.equalsIgnoreCase(app.getAppName().trim()) && app.getAppId() >= 0
+                        && app.getRole() == NvApp.Role.STREAM) {
+                    return app;
+                }
+            }
+        } catch (Exception e) {
+            // No saved list yet: the name is enough.
+        }
+        return null;
+    }
+
+    /** The trampoline intent that starts the stream a shortcut names, or null for one that only opens the app. */
+    static Intent streamIntent(Context context, Intent shortcut) {
+        if (shortcut == null || shortcut.getStringExtra(AppView.UUID_EXTRA) == null) return null;
+        Intent stream = new Intent(shortcut).setClass(context, ShortcutTrampoline.class).setAction(Intent.ACTION_DEFAULT);
+        stream.removeExtra(EXTRA_CUSTOM);
+        stream.removeExtra(EXTRA_BUILT_IN);
+        return stream;
+    }
+
     @TargetApi(Build.VERSION_CODES.O)
-    private static boolean pin(Context context, String id, String label, Intent intent) {
+    private static boolean pin(Context context, String id, String label, ComputerDetails computer, Intent intent) {
         if (!supported(context)) return false;
         ShortcutInfo info = new ShortcutInfo.Builder(context, id)
                 .setIntent(intent)
                 .setShortLabel(label)
-                .setLongLabel(context.getString(R.string.preset_shortcut_long_label, label))
+                .setLongLabel(computer == null ? context.getString(R.string.preset_shortcut_long_label, label)
+                        : context.getString(R.string.preset_shortcut_desktop_label, label, computer.displayName()))
                 .setIcon(Icon.createWithResource(context, R.drawable.ic_preset_scut))
                 .build();
         ShortcutManager manager = context.getSystemService(ShortcutManager.class);

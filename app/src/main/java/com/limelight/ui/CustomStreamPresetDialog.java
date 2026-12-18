@@ -95,9 +95,7 @@ public final class CustomStreamPresetDialog {
     }
 
     static void pin(Activity activity, String name) {
-        if (!PresetShortcuts.pinCustom(activity, name)) {
-            Toast.makeText(activity, R.string.preset_shortcut_unsupported, Toast.LENGTH_LONG).show();
-        }
+        PresetShortcutPicker.pick(activity, computer -> PresetShortcuts.pinCustom(activity, name, computer));
     }
 
     private static boolean save(Activity activity, String name) {

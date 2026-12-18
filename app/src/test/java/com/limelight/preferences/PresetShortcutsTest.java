@@ -17,7 +17,7 @@ import org.robolectric.shadows.ShadowToast;
 
 import static org.junit.Assert.*;
 
-/** Nightsky: a preset's home screen shortcut applies that preset and opens the app. */
+/** Nightsky: a preset's home screen shortcut applies that preset and starts the PC's Desktop. */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, application = Application.class, qualifiers = "w640dp-h360dp-land-mdpi",
         shadows = com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
@@ -77,10 +77,58 @@ public class PresetShortcutsTest {
         if (next != null) assertTrue((next.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) != 0);
     }
 
+    private static final String HOST = "11111111-2222-3333-4444-555555555555";
+
+    private static com.limelight.nvstream.http.ComputerDetails pc() {
+        com.limelight.nvstream.http.ComputerDetails pc = new com.limelight.nvstream.http.ComputerDetails();
+        pc.uuid = HOST;
+        pc.name = "Rubylight";
+        return pc;
+    }
+
+    @Test
+    public void aShortcutWithAPcStartsItsDesktopThroughTheTrampoline() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        try (java.io.OutputStream out = com.limelight.utils.CacheHelper.openCacheFileForOutput(
+                context.getCacheDir(), "applist", HOST)) {
+            out.write(("<root status_code=\"200\"><App><AppTitle>Steam</AppTitle><ID>7</ID></App>" +
+                    "<App><AppTitle>Desktop</AppTitle><ID>42</ID><UUID>00000000-0000-0000-0000-000000000042</UUID></App>" +
+                    "</root>").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        CustomStreamPresets.save(context, "Couch");
+        Intent shortcut = PresetShortcuts.intent(context, pc()).putExtra(PresetShortcuts.EXTRA_CUSTOM, "Couch");
+        assertEquals(HOST, shortcut.getStringExtra(com.limelight.AppView.UUID_EXTRA));
+        assertEquals("Desktop", shortcut.getStringExtra(com.limelight.Game.EXTRA_APP_NAME));
+        assertEquals("42", shortcut.getStringExtra(com.limelight.Game.EXTRA_APP_ID));
+        assertEquals("00000000-0000-0000-0000-000000000042", shortcut.getStringExtra(com.limelight.Game.EXTRA_APP_UUID));
+
+        Intent stream = PresetShortcuts.streamIntent(context, shortcut);
+        assertEquals(com.limelight.ShortcutTrampoline.class.getName(), stream.getComponent().getClassName());
+        assertEquals(HOST, stream.getStringExtra(com.limelight.AppView.UUID_EXTRA));
+        assertEquals("42", stream.getStringExtra(com.limelight.Game.EXTRA_APP_ID));
+        assertFalse("the trampoline gets no preset", stream.hasExtra(PresetShortcuts.EXTRA_CUSTOM));
+
+        var controller = Robolectric.buildActivity(PresetShortcutActivity.class, shortcut).create();
+        assertEquals("Loaded Couch", ShadowToast.getTextOfLatestToast());
+        Intent next = Shadows.shadowOf(controller.get()).getNextStartedActivity();
+        assertNotNull(next);
+        assertEquals(com.limelight.ShortcutTrampoline.class.getName(), next.getComponent().getClassName());
+        assertEquals("Desktop", next.getStringExtra(com.limelight.Game.EXTRA_APP_NAME));
+    }
+
+    @Test
+    public void withoutASavedGameListTheDesktopIsFoundByName() {
+        Context context = RuntimeEnvironment.getApplication();
+        Intent shortcut = PresetShortcuts.intent(context, pc());
+        assertEquals("Desktop", shortcut.getStringExtra(com.limelight.Game.EXTRA_APP_NAME));
+        assertNull(shortcut.getStringExtra(com.limelight.Game.EXTRA_APP_ID));
+        assertNull("no PC: the shortcut only opens the app", PresetShortcuts.streamIntent(context, PresetShortcuts.intent(context, null)));
+    }
+
     @Test
     @Config(sdk = 25)
     public void noShortcutBeforeAndroid8() {
         assertFalse(PresetShortcuts.supported(RuntimeEnvironment.getApplication()));
-        assertFalse(PresetShortcuts.pinCustom(RuntimeEnvironment.getApplication(), "Couch"));
+        assertFalse(PresetShortcuts.pinCustom(RuntimeEnvironment.getApplication(), "Couch", null));
     }
 }

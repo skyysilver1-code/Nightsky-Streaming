@@ -71,13 +71,11 @@ public class PresetPreference extends Preference {
                 })
                 .setNegativeButton(android.R.string.cancel, (dialog, which) -> notifyChanged())
                 .setOnCancelListener(dialog -> notifyChanged());
-        // Nightsky: a home screen shortcut applies this preset (and opens the app) without coming here.
+        // Nightsky: a home screen shortcut applies this preset and starts the PC's Desktop without coming here.
         if (PresetShortcuts.supported(getContext())) {
             builder.setNeutralButton(R.string.preset_shortcut_add, (dialog, which) -> {
-                if (!PresetShortcuts.pinBuiltIn(getContext(), preset)) {
-                    android.widget.Toast.makeText(getContext(), R.string.preset_shortcut_unsupported,
-                            android.widget.Toast.LENGTH_LONG).show();
-                }
+                com.limelight.ui.PresetShortcutPicker.pick(getContext(),
+                        computer -> PresetShortcuts.pinBuiltIn(getContext(), preset, computer));
                 notifyChanged();
             });
         }
