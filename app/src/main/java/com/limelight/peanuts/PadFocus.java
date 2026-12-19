@@ -1,3 +1,7 @@
+/*
+ * From Peanuts Native (https://github.com/igawa6/peanuts-native), GPL-3.0, as Nightsky is: the controller focus frame
+ * its sheets use, without its themes.
+ */
 package com.limelight.peanuts;
 
 import android.content.Context;
@@ -26,17 +30,15 @@ public final class PadFocus {
     /** The focus frame: a two-tone ring (white outside, dark inside) over a faint accent fill, rounded. Two tones so it shows on anything, the yellow primary buttons
      *  and the dark and cream pages alike: a single accent ring vanished on a button of the same yellow. The same look in a row, a tile, a tab, a button and a dialog's list */
     public static Drawable frame(Context c) {
-        Drawable theme = dev.peanuts.ui.ThemeParts.focusFrame(c);   // a theme of parts draws its own (a ring of glass); null: this frame
-        if (theme != null) return theme;
         GradientDrawable outer = new GradientDrawable();
         outer.setColor((c.getColor(R.color.bn_accent) & 0x00FFFFFF) | 0x26000000);
-        outer.setStroke(Ui.dp(c, 3), 0xFFFFFFFF);
-        outer.setCornerRadius(Ui.dp(c, 14));
+        outer.setStroke(dp(c, 3), 0xFFFFFFFF);
+        outer.setCornerRadius(dp(c, 14));
         GradientDrawable inner = new GradientDrawable();
-        inner.setStroke(Ui.dp(c, 2), 0xFF1B1208);
-        inner.setCornerRadius(Ui.dp(c, 12));
+        inner.setStroke(dp(c, 2), 0xFF1B1208);
+        inner.setCornerRadius(dp(c, 12));
         android.graphics.drawable.LayerDrawable d = new android.graphics.drawable.LayerDrawable(new Drawable[] {outer, inner});
-        d.setLayerInset(1, Ui.dp(c, 3), Ui.dp(c, 3), Ui.dp(c, 3), Ui.dp(c, 3));
+        d.setLayerInset(1, dp(c, 3), dp(c, 3), dp(c, 3), dp(c, 3));
         return d;
     }
 
@@ -46,22 +48,21 @@ public final class PadFocus {
     /** The step of a tab switch for a shoulder button: -1 (L1), +1 (R1), else 0 */
     static int tabStep(int keyCode) { return keyCode == KeyEvent.KEYCODE_BUTTON_L1 ? -1 : keyCode == KeyEvent.KEYCODE_BUTTON_R1 ? 1 : 0; }
 
-    /** Puts the frame on whatever has the focus in this window, and takes it off the one that lost it */
+    /** Puts the frame on whatever has the focus in this window, and takes it off the one that lost it (Nightsky: without Peanuts' themes, a plain focus listener) */
     public static void watch(Window w) {
         final View[] lit = new View[1];
         final Drawable[] old = new Drawable[1];
-        dev.peanuts.ui.FocusFrame.watch(w.getDecorView(), (was, now) -> {   // PEANUTS: one watcher per window: a relaunch that keeps the window (a chosen theme) left two, which put each other's frames back (dev.peanuts.ui.FocusFrame)
+        w.getDecorView().getViewTreeObserver().addOnGlobalFocusChangeListener((was, now) -> {
             if (lit[0] != null) { lit[0].setForeground(old[0]); lit[0] = null; old[0] = null; }
-            if (dev.peanuts.ui.ThemeParts.glides(w.getContext())) { dev.peanuts.ui.FocusGlide.follow(w.getDecorView(), now); return; }   // one gliding ring for the window
-            dev.peanuts.ui.FocusGlide.follow(w.getDecorView(), null);   // a window kept from a gliding look (Activity.recreate): its ring goes
             if (now == null || now.isInTouchMode() || now instanceof EditText || now instanceof ListView) return;
             lit[0] = now;
             old[0] = now.getForeground();
-            now.setForeground(dev.peanuts.ui.FocusFrame.at(now, frame(now.getContext())));   // PEANUTS: where the view shows, also on a one-line button or tab, whose text scrolls far (dev.peanuts.ui.FocusFrame)
+            now.setForeground(frame(now.getContext()));
         });
     }
 
-    /** Every focusable view under root, in focus order */
+    private static int dp(Context c, float v) { return Math.round(v * c.getResources().getDisplayMetrics().density); }
+
     static ArrayList<View> focusables(View root) { return root.getFocusables(View.FOCUS_FORWARD); }
 
     /** The view a page opens its focus on: the selected one (a tab), else the first */
