@@ -316,16 +316,16 @@ public class Sheet extends AlertDialog.Builder {
      * A slider over named steps: its name at the start and the step's name at the end of one line, the track under them, the words for its two ends (or null)
      * under the track's ends. label null: no line over the track (a dialog whose title says the step). onChange(index) at each step the user makes
      */
-    public static Slider slider(Context c, CharSequence label, String[] names, int index, String left, String right, IntConsumer onChange) {
-        return new Slider(c, label, names, index, left, right, onChange);
+    public static ValueSlider slider(Context c, CharSequence label, String[] names, int index, String left, String right, IntConsumer onChange) {
+        return new ValueSlider(c, label, names, index, left, right, onChange);
     }
 
-    public static final class Slider extends LinearLayout {
+    public static final class ValueSlider extends LinearLayout {
         public final TextView name, value;
         public final SeekBar bar;
         private final String[] names;
 
-        Slider(Context c, CharSequence label, String[] names, int index, String left, String right, IntConsumer onChange) {
+        ValueSlider(Context c, CharSequence label, String[] names, int index, String left, String right, IntConsumer onChange) {
             super(c);
             this.names = names;
             setOrientation(VERTICAL);
