@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Peanuts Native's colours (night theme), used by the on-screen gamepad copied from it. -->
+<resources>
+    <color name="bn_bg">#FF17120C</color>
+    <color name="bn_text">#FFFFF1D2</color>
+    <color name="bn_text_2">#FFCDB48C</color>
+    <color name="bn_accent">#FFFFD43B</color>
+</resources>

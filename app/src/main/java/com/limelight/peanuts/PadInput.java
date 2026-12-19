@@ -1,0 +1,252 @@
+/*
+ * From Peanuts Native (https://github.com/igawa6/peanuts-native), GPL-3.0, as Nightsky is: the on-screen
+ * controls of dm/host/android/input_map.c (nxin_touch_*), ported from C to Java line for line, so a touch
+ * presses what it presses in Peanuts. Nightsky has no native host for it: TouchControls calls this where
+ * Peanuts calls its host (Native.touch2, touchControlsSet, ...), and the state goes to the PC as an Xbox pad.
+ */
+package com.limelight.peanuts;
+
+import com.limelight.nvstream.input.ControllerPacket;
+
+/** The on-screen controls' touch state (nxin_touch): which control each finger drives, and what each control holds. */
+final class PadInput {
+    // MotionEvent actions (masked), as input_map.h repeats them
+    static final int AM_DOWN = 0, AM_UP = 1, AM_MOVE = 2, AM_CANCEL = 3, AM_POINTER_DOWN = 5, AM_POINTER_UP = 6;
+    static final int NXT_BUTTON = 0, NXT_STICK = 1, NXT_DPAD = 2, NXT_MAX = 24;
+    static final int NXT_FINGER_POINT = 0, NXT_CONTACT_AREA = 1, NXT_BOTH = 2;
+    // DM_BTN_* (ControlsDoc.PRESS order)
+    static final long BTN_A = 1L, BTN_B = 1L << 1, BTN_X = 1L << 2, BTN_Y = 1L << 3, BTN_LS = 1L << 4, BTN_RS = 1L << 5,
+            BTN_L = 1L << 6, BTN_R = 1L << 7, BTN_ZL = 1L << 8, BTN_ZR = 1L << 9, BTN_PLUS = 1L << 10, BTN_MINUS = 1L << 11,
+            BTN_LEFT = 1L << 12, BTN_UP = 1L << 13, BTN_RIGHT = 1L << 14, BTN_DOWN = 1L << 15;
+
+    // Reach (GRAB) and hold, as input_map.c
+    private static final float STICK_GRAB = 1.4f, STICK_FULL = 0.8f, STICK_DEAD = 0.1f, DPAD_GRAB = 1.3f, DPAD_HOLD = 1.4f,
+            BUTTON_GRAB = 1.5f, BUTTON_HOLD = 1.5f;
+
+    static final class Control { int kind; long buttons; int stick; float x, y, r; }
+    private static final class Pointer { int id, ctl, slot; float x, y, size; int on; long dir; }
+
+    final Control[] c = new Control[NXT_MAX];
+    int n;
+    boolean enabled = true;
+    float sw = 16, sh = 9;
+    float gx, gy, gw = 1, gh = 1;
+    private final Pointer[] p = new Pointer[16];
+    private int np;
+    final long[] pressed = new long[NXT_MAX];
+    final float[] sx = new float[2], sy = new float[2];
+    int pair = 50, diagonal = 80, method = NXT_FINGER_POINT, contact = 100;
+    boolean dpadSlide = true;
+
+    PadInput() {
+        for (int i = 0; i < NXT_MAX; i++) c[i] = new Control();
+        for (int i = 0; i < p.length; i++) p[i] = new Pointer();
+    }
+
+    // ---- What TouchControls calls (Peanuts' Native.*) ----
+
+    /** Native.touchControlsSet: the controls as {kind, buttons, stick, x, y, r} each; the number kept */
+    int setLayout(float[] f) {
+        int count = Math.min(f.length / 6, NXT_MAX);
+        np = 0;
+        n = count;
+        for (int i = 0; i < count; i++) {
+            Control k = c[i];
+            k.kind = (int) f[6 * i]; k.buttons = (long) f[6 * i + 1]; k.stick = f[6 * i + 2] == 1 ? 1 : 0;
+            k.x = f[6 * i + 3]; k.y = f[6 * i + 4]; k.r = f[6 * i + 5];
+        }
+        java.util.Arrays.fill(pressed, 0); sx[0] = sy[0] = sx[1] = sy[1] = 0;
+        return n;
+    }
+
+    /** Native.touchControlsEnable: off lets go of every finger on the controls */
+    void enable(boolean on) {
+        if (enabled == on) return;
+        enabled = on;
+        if (!on) { np = 0; update(); }
+    }
+
+    /** Native.touchLayout: the view's size and the game's picture in it (normalized) */
+    void layout(float w, float h, float px, float py, float pw, float ph) { sw = w; sh = h; gx = px; gy = py; gw = pw; gh = ph; }
+
+    /** Native.touchTune (nxin_touch_tune) */
+    void tune(int pair, int diagonal, boolean dpadSlide, int method, int contact) {
+        this.pair = clampi(pair, 0, 100); this.diagonal = clampi(diagonal, 0, 100); this.dpadSlide = dpadSlide;
+        this.method = clampi(method, NXT_FINGER_POINT, NXT_BOTH); this.contact = clampi(contact, 50, 300);
+    }
+
+    /** Native.touchControlsState: what each control holds now and the sticks (-1..1, y up) */
+    void state(long[] outPressed, float[] sticks) {
+        System.arraycopy(pressed, 0, outPressed, 0, Math.min(outPressed.length, NXT_MAX));
+        for (int i = NXT_MAX; i < outPressed.length; i++) outPressed[i] = 0;
+        sticks[0] = sx[0]; sticks[1] = sy[0]; sticks[2] = sx[1]; sticks[3] = sy[1];
+    }
+
+    /** All the buttons held now (nxin_touch_pad) */
+    long buttons() { long b = 0; for (int i = 0; i < n; i++) b |= pressed[i]; return b; }
+
+    // ---- input_map.c ----
+
+    private static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+    private float aspect() { return sh > 0 && sw > 0 ? sw / sh : 1; }
+    private float dist(Control k, float x, float y, float[] d) {
+        d[0] = (x - k.x) * aspect(); d[1] = y - k.y;
+        return (float) Math.sqrt(d[0] * d[0] + d[1] * d[1]);
+    }
+    private static float grab(Control k) { return k.kind == NXT_STICK ? STICK_GRAB : k.kind == NXT_DPAD ? DPAD_GRAB : BUTTON_GRAB; }
+
+    private static boolean chordable(Control a, Control b) {
+        final long face = BTN_A | BTN_B | BTN_X | BTN_Y, pad = BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT;
+        long u = a.buttons | b.buttons;
+        if (a.kind != NXT_BUTTON || b.kind != NXT_BUTTON || a.buttons == 0 || b.buttons == 0) return false;
+        if ((u & ~face) == 0) return true;
+        return (u & ~pad) == 0 && !((u & BTN_UP) != 0 && (u & BTN_DOWN) != 0) && !((u & BTN_LEFT) != 0 && (u & BTN_RIGHT) != 0);
+    }
+
+    private void reach(Pointer q, float x, float y, float[] s) {
+        float[] d = new float[2];
+        for (int i = 0; i < n; i++) {
+            Control k = c[i]; s[i] = 1e9f;
+            if (k.kind == NXT_STICK) continue;
+            float v = dist(k, x, y, d) / k.r / (q != null && (q.on >> i & 1) != 0 ? k.kind == NXT_DPAD ? DPAD_HOLD : BUTTON_HOLD : 1);
+            if (v <= grab(k)) s[i] = v;
+        }
+        float[] keep = new float[NXT_MAX];
+        for (int i = 0; i < n; i++) {
+            keep[i] = s[i];
+            if (c[i].kind != NXT_BUTTON || !(s[i] > 1 && s[i] < 1e9f) || (q != null && (q.on >> i & 1) != 0)) continue;
+            boolean pr = false;
+            for (int j = 0; j < n && !pr; j++) pr = j != i && s[j] < 1e9f && chordable(c[i], c[j]);
+            if (!pr) keep[i] = 1e9f;
+        }
+        System.arraycopy(keep, 0, s, 0, n);
+    }
+
+    private int hit(float x, float y) {
+        int best = -1; float bd = 0; float[] s = new float[NXT_MAX], d = new float[2];
+        reach(null, x, y, s);
+        for (int i = 0; i < n; i++) {
+            Control k = c[i]; float v = s[i];
+            if (k.kind == NXT_STICK) { v = dist(k, x, y, d) / k.r; if (!(v <= STICK_GRAB)) continue; }
+            else if (v >= 1e9f) continue;
+            if (best < 0 || v < bd) { best = i; bd = v; }
+        }
+        return best;
+    }
+
+    private static float slope(int pct) { float f = 2 * pct / (100f + pct); return (float) Math.tan((45 - 22.5f * f) * 0.017453292f); }
+
+    private static long dpadDir(float dx, float dy, float r, float k) {
+        if (Math.sqrt(dx * dx + dy * dy) < r * 0.2f) return 0;
+        long b = 0;
+        if (dx > Math.abs(dy) * k) b |= BTN_RIGHT; if (-dx > Math.abs(dy) * k) b |= BTN_LEFT;
+        if (dy > Math.abs(dx) * k) b |= BTN_DOWN; if (-dy > Math.abs(dx) * k) b |= BTN_UP;
+        return b;
+    }
+
+    private int atPoint(Pointer q, float x, float y, float k, float kd, long[] dir) {
+        int best = -1, next = -1; float bs = 0, ns = 0; float[] s = new float[NXT_MAX];
+        reach(q, x, y, s);
+        for (int i = 0; i < n; i++) if (s[i] < 1e9f && (best < 0 || s[i] < bs)) { best = i; bs = s[i]; }
+        if (best < 0) return 0;
+        Control b = c[best];
+        if (b.kind == NXT_DPAD) { float[] d = new float[2]; dist(b, x, y, d); dir[0] |= dpadDir(d[0], d[1], b.r, kd); return 1 << best; }
+        for (int i = 0; i < n; i++) if (i != best && s[i] < 1e9f && chordable(b, c[i]) && (next < 0 || s[i] < ns)) { next = i; ns = s[i]; }
+        return 1 << best | (next >= 0 && k > 0 && bs >= ns * k ? 1 << next : 0);
+    }
+
+    private static final float[][] TIPS = {{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+
+    private void feel(Pointer q) {
+        if (!dpadSlide && q.dir != 0) return;
+        int on = 0; long[] dir = {0};
+        if (method != NXT_CONTACT_AREA) on = atPoint(q, q.x, q.y, pair > 0 ? slope(pair) : 0, slope(diagonal), dir);
+        if (method != NXT_FINGER_POINT) {
+            float r = q.size * (float) contact / 200, a = aspect();
+            for (float[] o : TIPS) on |= atPoint(q, q.x + o[0] * r / a, q.y + o[1] * r, 0, 1, dir);
+        }
+        q.on = on; q.dir = dir[0];
+    }
+
+    private void tilt(Pointer q) {
+        Control k = c[q.ctl]; float[] d = new float[2]; dist(k, q.x, q.y, d);
+        float x = d[0] / (k.r * STICK_FULL), y = -d[1] / (k.r * STICK_FULL), m = (float) Math.sqrt(x * x + y * y);
+        if (m > 1) { x /= m; y /= m; }
+        if (m < STICK_DEAD) x = y = 0;
+        sx[k.stick] = x; sy[k.stick] = y;
+    }
+
+    private void update() {
+        java.util.Arrays.fill(pressed, 0); sx[0] = sy[0] = sx[1] = sy[1] = 0;
+        for (int k = 0; k < np; k++) {
+            Pointer q = p[k]; if (q.ctl < 0) continue;
+            if (c[q.ctl].kind == NXT_STICK) { tilt(q); continue; }
+            for (int i = 0; i < n; i++) if ((q.on >> i & 1) != 0) pressed[i] |= c[i].kind == NXT_DPAD ? q.dir : c[i].buttons;
+        }
+    }
+
+    private boolean inGame(float x, float y) { return x >= gx && y >= gy && x < gx + gw && y < gy + gh; }
+
+    /** Native.touch2 (nxin_touch_event2): bit 1 when the pad changed, bit 2 when the touchscreen did */
+    int event(int action, int id, float x, float y, float size) {
+        size = !(size > 0) ? 0 : Math.min(size, 1);
+        int k = -1; for (int i = 0; i < np; i++) if (p[i].id == id) k = i;
+        if (action == AM_CANCEL) {
+            int r = 0; for (int i = 0; i < np; i++) r |= p[i].ctl >= 0 ? 1 : p[i].ctl == -1 ? 2 : 0;
+            np = 0; update(); return r;
+        }
+        if (action == AM_DOWN || action == AM_POINTER_DOWN) {
+            if (k >= 0 || np >= 16) return 0;
+            Pointer q = p[np++];
+            q.id = id; q.ctl = enabled ? hit(x, y) : -1; q.slot = -1; q.x = x; q.y = y; q.size = size; q.on = 0; q.dir = 0;
+            if (q.ctl >= 0 && c[q.ctl].kind == NXT_STICK) {
+                for (int i = 0; i < np - 1; i++) if (p[i].ctl == q.ctl) { q.ctl = -2; return 0; }
+            }
+            if (q.ctl >= 0) { if (c[q.ctl].kind != NXT_STICK) feel(q); update(); return 1; }
+            if (!inGame(x, y)) { q.ctl = -2; return 0; }
+            q.ctl = -1;
+            int used = 0; for (int i = 0; i < np - 1; i++) if (p[i].ctl == -1) used |= 1 << p[i].slot;
+            for (int s = 0; s < 16; s++) if ((used & 1 << s) == 0) { q.slot = s; break; }
+            return 2;
+        }
+        if (k < 0) return 0;
+        Pointer q = p[k]; q.x = x; q.y = y; q.size = size;
+        int r = q.ctl >= 0 ? 1 : q.ctl == -1 ? 2 : 0;
+        if (action == AM_MOVE) { if ((r & 1) != 0) { if (c[q.ctl].kind != NXT_STICK) feel(q); update(); } return r; }
+        if (action == AM_UP || action == AM_POINTER_UP) {
+            Pointer gone = p[k]; p[k] = p[--np]; p[np] = gone;
+            if ((r & 1) != 0) update();
+            return r;
+        }
+        return 0;
+    }
+
+    // ---- To the PC: an Xbox pad ----
+
+    /**
+     * Peanuts' Switch buttons by place to an Xbox pad's: Peanuts' A is the right face button (Xbox B), its B the bottom
+     * one (Xbox A), X the top (Xbox Y) and Y the left (Xbox X); L / R are LB / RB, ZL / ZR the triggers, + Menu, − View.
+     * The labels follow the button style (ControlsDoc.style), so the button at the bottom is A (or Cross) either way.
+     */
+    static int xboxFlags(long b) {
+        int f = 0;
+        if ((b & BTN_A) != 0) f |= ControllerPacket.B_FLAG;
+        if ((b & BTN_B) != 0) f |= ControllerPacket.A_FLAG;
+        if ((b & BTN_X) != 0) f |= ControllerPacket.Y_FLAG;
+        if ((b & BTN_Y) != 0) f |= ControllerPacket.X_FLAG;
+        if ((b & BTN_LS) != 0) f |= ControllerPacket.LS_CLK_FLAG;
+        if ((b & BTN_RS) != 0) f |= ControllerPacket.RS_CLK_FLAG;
+        if ((b & BTN_L) != 0) f |= ControllerPacket.LB_FLAG;
+        if ((b & BTN_R) != 0) f |= ControllerPacket.RB_FLAG;
+        if ((b & BTN_PLUS) != 0) f |= ControllerPacket.PLAY_FLAG;
+        if ((b & BTN_MINUS) != 0) f |= ControllerPacket.BACK_FLAG;
+        if ((b & BTN_LEFT) != 0) f |= ControllerPacket.LEFT_FLAG;
+        if ((b & BTN_UP) != 0) f |= ControllerPacket.UP_FLAG;
+        if ((b & BTN_RIGHT) != 0) f |= ControllerPacket.RIGHT_FLAG;
+        if ((b & BTN_DOWN) != 0) f |= ControllerPacket.DOWN_FLAG;
+        return f;
+    }
+
+    /** A stick's axis (-1..1, y up) as the PC takes it */
+    static short axis(float v) { return (short) Math.round(Math.max(-1, Math.min(1, v)) * 32767); }
+}

@@ -131,4 +131,13 @@ public class PresetShortcutsTest {
         assertFalse(PresetShortcuts.supported(RuntimeEnvironment.getApplication()));
         assertFalse(PresetShortcuts.pinCustom(RuntimeEnvironment.getApplication(), "Couch", null));
     }
+
+    @Test
+    public void aShortcutsNameIsTrimmedFallsBackAndFitsTheHomeScreen() {
+        assertEquals("Couch", PresetShortcuts.label("  Couch ", "Fallback"));
+        assertEquals("Fallback", PresetShortcuts.label("   ", "Fallback"));
+        assertEquals(PresetShortcuts.NAME_MAX, PresetShortcuts.label("A very long shortcut name for the couch", "x").length());
+        assertTrue(PresetShortcuts.pinned(RuntimeEnvironment.getApplication(), null).isEmpty());
+        assertFalse("nothing to rename", PresetShortcuts.rename(RuntimeEnvironment.getApplication(), "preset:custom:Gone", "  "));
+    }
 }

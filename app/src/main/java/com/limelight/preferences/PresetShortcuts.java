@@ -69,14 +69,76 @@ public final class PresetShortcuts {
 
     /** Asks the launcher to pin a shortcut that loads the saved preset name and starts computer's Desktop. */
     public static boolean pinCustom(Context context, String name, ComputerDetails computer) {
-        return pin(context, CUSTOM_ID + name + idSuffix(computer), name, computer,
+        return pinCustom(context, name, computer, name);
+    }
+
+    /** As {@link #pinCustom(Context, String, ComputerDetails)}, named label on the home screen. */
+    public static boolean pinCustom(Context context, String name, ComputerDetails computer, String label) {
+        return pin(context, CUSTOM_ID + name + idSuffix(computer), label(label, name), computer,
                 intent(context, computer).putExtra(EXTRA_CUSTOM, name));
     }
 
     /** Asks the launcher to pin a shortcut that applies a built-in preset and starts computer's Desktop. */
     public static boolean pinBuiltIn(Context context, StreamPreset preset, ComputerDetails computer) {
-        return pin(context, BUILT_IN_ID + preset.name() + idSuffix(computer), builtInLabel(context, preset), computer,
+        return pinBuiltIn(context, preset, computer, builtInLabel(context, preset));
+    }
+
+    /** As {@link #pinBuiltIn(Context, StreamPreset, ComputerDetails)}, named label on the home screen. */
+    public static boolean pinBuiltIn(Context context, StreamPreset preset, ComputerDetails computer, String label) {
+        return pin(context, BUILT_IN_ID + preset.name() + idSuffix(computer), label(label, builtInLabel(context, preset)), computer,
                 intent(context, computer).putExtra(EXTRA_BUILT_IN, preset.name()));
+    }
+
+    /** The longest name a shortcut takes: launchers show about a dozen characters under an icon. */
+    public static final int NAME_MAX = 25;
+
+    static String label(String label, String fallback) {
+        String t = label == null ? "" : label.trim();
+        if (t.isEmpty()) t = fallback;
+        return t.length() > NAME_MAX ? t.substring(0, NAME_MAX) : t;
+    }
+
+    /** One of this app's pinned preset shortcuts, as the rename list shows it. */
+    public static final class Pinned {
+        public final String id, label;
+        Pinned(String id, String label) { this.id = id; this.label = label; }
+    }
+
+    /** The preset shortcuts on the home screen now (live ones: a deleted preset's are left out), optionally only a saved preset's. */
+    public static List<Pinned> pinned(Context context, String customName) {
+        List<Pinned> out = new ArrayList<>();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return out;
+        ShortcutManager manager = context.getSystemService(ShortcutManager.class);
+        if (manager == null) return out;
+        try {
+            for (ShortcutInfo info : manager.getPinnedShortcuts()) {
+                String id = info.getId();
+                boolean mine = customName == null ? id.startsWith(CUSTOM_ID) || id.startsWith(BUILT_IN_ID)
+                        : id.equals(CUSTOM_ID + customName) || id.startsWith(CUSTOM_ID + customName + "@");
+                if (!mine || !info.isEnabled()) continue;
+                CharSequence label = info.getShortLabel();
+                out.add(new Pinned(id, label == null ? "" : label.toString()));
+            }
+        } catch (RuntimeException e) {
+            LimeLog.warning("Could not list preset shortcuts: " + e.getClass().getSimpleName());
+        }
+        return out;
+    }
+
+    /** Renames a pinned preset shortcut on the home screen; false when the launcher would not. */
+    public static boolean rename(Context context, String id, String label) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return false;
+        ShortcutManager manager = context.getSystemService(ShortcutManager.class);
+        String name = label(label, "");
+        if (manager == null || name.isEmpty()) return false;
+        try {
+            // Only what is set is changed: the shortcut keeps its intent and icon.
+            return manager.updateShortcuts(Collections.singletonList(new ShortcutInfo.Builder(context, id)
+                    .setShortLabel(name).setLongLabel(name).build()));
+        } catch (RuntimeException e) {
+            LimeLog.warning("Could not rename a preset shortcut: " + e.getClass().getSimpleName());
+            return false;
+        }
     }
 
     // One shortcut per preset and PC; a preset pinned for two PCs is two shortcuts.
@@ -101,7 +163,7 @@ public final class PresetShortcuts {
         }
     }
 
-    static String builtInLabel(Context context, StreamPreset preset) {
+    public static String builtInLabel(Context context, StreamPreset preset) {
         // "Native (recommended)" is named "Native" on the home screen.
         return context.getResources().getStringArray(R.array.stream_preset_names)[preset.ordinal()]
                 .replaceFirst(" \\(.*\\)$", "");

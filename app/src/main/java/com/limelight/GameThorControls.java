@@ -431,6 +431,18 @@ final class GameThorControls {
         }
     }
 
+    /**
+     * Nightsky: the game a stream runs, as the 16 hex digits Peanuts' gamepad keys a game's own layout by (it keys Switch
+     * title IDs): the PC and its app, hashed (FNV-1a, 64 bits). Null without a PC.
+     */
+    static String gamepadGameId(String pcUuid, String appUuid, int appId) {
+        if (pcUuid == null || pcUuid.isEmpty()) return null;
+        String key = pcUuid + "/" + (appUuid != null && !appUuid.isEmpty() ? appUuid : Integer.toString(appId));
+        long h = 0xcbf29ce484222325L;
+        for (byte b : key.getBytes(java.nio.charset.StandardCharsets.UTF_8)) { h ^= b & 0xff; h *= 0x100000001b3L; }
+        return String.format(java.util.Locale.ROOT, "%016X", h);
+    }
+
     /** One sink for the bottom screen and for Remote Input's keyboard on the top screen. */
     private DesktopControlsPanel.Sink sink;
 
@@ -455,6 +467,15 @@ final class GameThorControls {
             @Override public void padStatsWanted(boolean wanted){game.thorPadStatsWanted=wanted;if(game.decoderRenderer!=null)game.decoderRenderer.setExtraStatsWanted(wanted);}
             @Override public com.limelight.ui.ThorStreamStats streamStats(){return game.connected&&game.foreground&&game.decoderRenderer!=null?game.decoderRenderer.getThorStreamStats():com.limelight.ui.ThorStreamStats.UNKNOWN;}
             @Override public void gamepad(int control,boolean down){if(game.conn!=null&&(!down||game.touchInput.canSendDesktopInput()))game.conn.setThorGamepad(control,down);}
+            // Nightsky: the panel's on-screen gamepad (Peanuts'), merged into player 1 like the gamepad hotkeys.
+            @Override public void gamepadPad(int buttons,byte lt,byte rt,short lx,short ly,short rx,short ry){
+                boolean any=buttons!=0||lt!=0||rt!=0||lx!=0||ly!=0||rx!=0||ry!=0;
+                if(game.conn!=null&&(!any||game.touchInput.canSendDesktopInput()))game.conn.setThorPad(buttons,lt,rt,lx,ly,rx,ry);
+            }
+            @Override public String gamepadGame(){
+                Intent stream=game.getIntent();
+                return gamepadGameId(stream.getStringExtra(Game.EXTRA_PC_UUID),stream.getStringExtra(Game.EXTRA_APP_UUID),stream.getIntExtra(Game.EXTRA_APP_ID,0));
+            }
             @Override public boolean pictureFiltersAvailable() { return game.decoderRenderer!=null && game.decoderRenderer.pictureFiltersAvailable(); }
             @Override public int pictureFilter(String key) { return game.decoderRenderer==null?0:game.decoderRenderer.pictureFilter(key); }
             @Override public void setPictureFilter(String key,int value) { if(game.decoderRenderer!=null)game.decoderRenderer.setPictureFilter(key,value); }

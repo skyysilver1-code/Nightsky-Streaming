@@ -834,6 +834,26 @@ public class NvConnection {
         }
     }
 
+    /** Nightsky: the controls panel's on-screen gamepad, its whole state, merged into player 1 like {@link #setThorGamepad}. */
+    public void setThorPad(int buttons, byte lt, byte rt, short lx, short ly, short rx, short ry) {
+        boolean any = buttons != 0 || lt != 0 || rt != 0 || lx != 0 || ly != 0 || rx != 0 || ry != 0;
+        if (any && !canSendControllerInput()) return;
+        synchronized (thorGamepad) {
+            boolean arrive = any && !thorGamepad.attached() && !thorGamepad.physicalActive();
+            com.limelight.binding.input.ThorGamepad.Report report = thorGamepad.pad(buttons, lt, rt, lx, ly, rx, ry);
+            if (!canSendControllerInput()) return;
+            if (arrive) {
+                inputBatcher.boundary(() -> {
+                    sendControllerArrivalEvent((byte) 0, report.mask, MoonBridge.LI_CTYPE_XBOX, 0xf7ff | com.limelight.nvstream.input.ControllerPacket.MISC_FLAG,
+                            MoonBridge.LI_CCAP_ANALOG_TRIGGERS);
+                    sendMergedController(report);
+                });
+            } else {
+                sendMergedController(report);
+            }
+        }
+    }
+
     public void sendControllerInput(final short n, final short mask, final int flags, final byte lt,
             final byte rt, final short lx, final short ly, final short rx, final short ry) {
         synchronized (thorGamepad) {

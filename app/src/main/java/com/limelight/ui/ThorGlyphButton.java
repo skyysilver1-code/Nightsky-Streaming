@@ -21,6 +21,8 @@ final class ThorGlyphButton extends Button {
         else if(kind.equals("rows")){c.drawRoundRect(-9,-7,9,7,2,2,p);for(int y=-3;y<=3;y+=6)c.drawLine(-5,y,5,y,p);}
         else if (kind.equals("fullscreen")) drawFullscreen(c, p);
         else if(kind.equals("scrollpad")){c.drawLine(-8,0,8,0,p);c.drawLine(0,-8,0,8,p);for(int sgn=-1;sgn<=1;sgn+=2){c.drawLine(-2.5f,sgn*5.5f,0,sgn*8,p);c.drawLine(2.5f,sgn*5.5f,0,sgn*8,p);c.drawLine(sgn*5.5f,-2.5f,sgn*8,0,p);c.drawLine(sgn*5.5f,2.5f,sgn*8,0,p);}}
+        // Nightsky: the on-screen gamepad: a pad outline, a D-pad cross on the left and two buttons on the right.
+        else if(kind.equals("gamepad")){android.graphics.Path g=new android.graphics.Path();g.moveTo(-6,-6);g.lineTo(6,-6);g.cubicTo(10,-6,11,-2,11.5f,3);g.cubicTo(12,7,9,8.5f,7,6);g.lineTo(4.5f,3.5f);g.lineTo(-4.5f,3.5f);g.lineTo(-7,6);g.cubicTo(-9,8.5f,-12,7,-11.5f,3);g.cubicTo(-11,-2,-10,-6,-6,-6);g.close();c.drawPath(g,p);c.drawLine(-7.5f,-1,-3.5f,-1,p);c.drawLine(-5.5f,-3,-5.5f,1,p);c.drawCircle(4,-2.2f,.9f,p);c.drawCircle(6.6f,.2f,.9f,p);}
         else if(kind.equals("close")){c.drawLine(-6,-6,6,6,p);c.drawLine(-6,6,6,-6,p);}
         else if(kind.equals("settings")){c.drawCircle(0,0,6,p);c.drawCircle(0,0,2,p);for(int i=0;i<8;i++){double a=i*Math.PI/4;c.drawLine((float)Math.cos(a)*6,(float)Math.sin(a)*6,(float)Math.cos(a)*9,(float)Math.sin(a)*9,p);}}
         else {c.drawRoundRect(-10,-7,10,7,2,2,p);p.setStrokeWidth(1.2f);for(int y=-3;y<=1;y+=4)for(int x=-6;x<=6;x+=4)c.drawPoint(x,y,p);c.drawLine(-5,4,5,4,p);}

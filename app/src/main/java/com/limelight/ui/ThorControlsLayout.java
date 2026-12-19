@@ -134,6 +134,7 @@ final class ThorControlsLayout extends LinearLayout {
         keyboardVisible = keyboardOnly || !"trackpad".equals(config.mode);
         extended = prefs().getBoolean("thor_controls_extended_keys", false);
         numpad = prefs().getBoolean("thor_controls_numpad", false);
+        gamepad = prefs().getBoolean("thor_controls_gamepad", false);
         scrollSpeed = prefs().getInt("thor_controls_scroll_speed", 100);
         setOrientation(VERTICAL); setBackground(ThorTheme.backdrop(getContext())); setMotionEventSplittingEnabled(true);
         bindings = ThorBindings.load(context);
@@ -180,6 +181,25 @@ final class ThorControlsLayout extends LinearLayout {
     }
     private LayoutParams topButtonSize(LinearLayout top){LayoutParams size=new LayoutParams(dc(36),dc(36));if(top.getChildCount()>0)size.leftMargin=dp(3);return size;}
     private void persist() { config.mode = keyboardVisible ? "combined" : "trackpad"; save.accept(config.copy()); }
+    // Nightsky: the on-screen gamepad copied from Peanuts Native, in place of the trackpad and keyboard while it is on.
+    private boolean gamepad;
+    private com.limelight.peanuts.TouchControls gamepadView;
+    private boolean gamepadShown() { return gamepad && !fullscreen && !keyboardOnly; }
+    private void toggleGamepad() {
+        feedback();
+        gamepad = !gamepad; prefs().edit().putBoolean("thor_controls_gamepad", gamepad).apply();
+        buildControls();
+    }
+    private View gamepadView() {
+        if (gamepadView != null) {
+            gamepadView.release();
+            if (gamepadView.getParent() instanceof ViewGroup) ((ViewGroup) gamepadView.getParent()).removeView(gamepadView);
+        } else {
+            gamepadView = com.limelight.peanuts.TouchControls.forPanel(getContext(), sink::gamepadPad, sink.gamepadGame());
+            gamepadView.setContentDescription("Gamepad");
+        }
+        return gamepadView;
+    }
     private void buildControls() {
         palette();
         setBackground(ThorTheme.backdrop(getContext()));
@@ -214,7 +234,8 @@ final class ThorControlsLayout extends LinearLayout {
         View padHolder = fullscreen ? fullscreenPad() : padWithStats();
         padRow.addView(padHolder, padSize);
         if(!bindings.scrollLeft)padRow.addView(scrollStrip,strip);
-        if (!fullscreen && !keyboardOnly) addView(padRow, new LayoutParams(-1, 0, 1));
+        if (gamepadShown()) addView(gamepadView(), new LayoutParams(-1, 0, 1));
+        else if (!fullscreen && !keyboardOnly) addView(padRow, new LayoutParams(-1, 0, 1));
 
         keyboard = new ScrollView(getContext());
         keyboard.setFillViewport(true);
@@ -250,6 +271,7 @@ final class ThorControlsLayout extends LinearLayout {
         } else if (fullscreen) {
             addView(keyboard, new LayoutParams(-1, 0, 3));
             addView(padRow, new LayoutParams(-1, 0, 2));
+        } else if(gamepadShown()){keyboard.setVisibility(GONE);
         } else if(keyboardVisible){padHolder.setVisibility(GONE);scrollStrip.setVisibility(GONE);if(scrollPadView!=null)scrollPadView.setVisibility(GONE);padRow.addView(keyboard,new LayoutParams(0,-1,1));}
         else addView(keyboard,new LayoutParams(-1,0));
 
@@ -293,6 +315,8 @@ final class ThorControlsLayout extends LinearLayout {
         header.addView(statusRow(), new LayoutParams(0, -1, 1));
         LinearLayout top = row();
         Button hotkeys = button(new ThorGlyphButton(getContext(),"grid"),"","Show or hide hotkeys",this::toggleHotkeys);hotkeys.setTextSize(20);hotkeys.setTextColor(TEXT);if(!bindings.topHidden(ThorBindings.TOP_HOTKEYS))top.addView(hotkeys,topButtonSize(top));
+        Button gamepadToggle = button(new ThorGlyphButton(getContext(),"gamepad"),"","Show or hide the gamepad",this::toggleGamepad);
+        gamepadToggle.setTextColor(TEXT);ThorStyle.button(gamepadToggle,false);androidx.core.view.ViewCompat.setStateDescription(gamepadToggle,gamepad?"On":"Off");top.addView(gamepadToggle,topButtonSize(top));
         Button fn = button("Fn",getContext().getString(R.string.thor_extended_keys),()->{
             feedback();
             extended = !extended; prefs().edit().putBoolean("thor_controls_extended_keys",extended).apply();
@@ -312,7 +336,7 @@ final class ThorControlsLayout extends LinearLayout {
         // Nightsky: shows the two-way scroll pad over the left of the trackpad.
         Button scrollPadToggle=button(new ThorGlyphButton(getContext(),"scrollpad"),"","Show or hide the scroll pad",()->{feedback();bindings.padScroll=!bindings.padScroll;bindings.save(getContext());buildControls();});
         scrollPadToggle.setTextColor(TEXT);ThorStyle.button(scrollPadToggle,false);androidx.core.view.ViewCompat.setStateDescription(scrollPadToggle,bindings.padScroll?"On":"Off");if(!bindings.topHidden(ThorBindings.TOP_SCROLL))top.addView(scrollPadToggle,topButtonSize(top));
-        Button gear=button(new ThorGlyphButton(getContext(),"settings"),"",getContext().getString(R.string.desktop_controls_customize),this::showSettings);gear.setTextSize(17);
+        Button gear=button(new ThorGlyphButton(getContext(),"settings"),"",getContext().getString(R.string.desktop_controls_customize),()->{if(gamepadShown()&&gamepadView!=null)gamepadView.showSettings();else showSettings();});gear.setTextSize(17);
         top.addView(gear,topButtonSize(top));
         Button expand = button(new ThorGlyphButton(getContext(), "fullscreen"), "",
                 "Enter fullscreen", this::toggleFullscreen);
@@ -507,6 +531,8 @@ final class ThorControlsLayout extends LinearLayout {
                 extra.addView(buttons, new LayoutParams(-1, dc(40)));
             }LayoutParams extraSize=new LayoutParams(-1,-2);extraSize.bottomMargin=dp(6);if(bindings.extraAtTop)addView(extra,2,extraSize);else addView(extra,extraSize);
         }
+        // Nightsky: the gamepad hides the mouse buttons and the keyboard button.
+        if (gamepadShown()) return;
         LinearLayout footer = row(); footer.setPadding(dp(CONTROLS_GUTTER_DP)-dp(1),0,dp(CONTROLS_GUTTER_DP)-dp(1),dp(8));
         if(config.mouseButtons) {
             addBottomButton(footer,bindings.bottomButtons[0],"Bottom left button");
@@ -1000,13 +1026,14 @@ final class ThorControlsLayout extends LinearLayout {
         for(Object owner:new ArrayList<>(heldChords.keySet()))releaseOwner(owner);
         for(Object owner:new ArrayList<>(actionMouse.keySet()))releaseOwner(owner);
         for(Object owner:new ArrayList<>(actionGamepad.keySet()))releaseOwner(owner);
+        if(gamepadView!=null)gamepadView.release();
         if(pad!=null)pad.releaseInputs(); if(scrollStrip!=null)scrollStrip.cancel();if(scrollPadView!=null)scrollPadView.cancel();
         for(int b=1;b<6;b++){boolean held=buttonHeld[b]||padHeld[b];buttonHeld[b]=padHeld[b]=false;if(held)sink.mouseButton(b,false);}
         for(Button v:mouseButtons)v.setPressed(false);modifiers.clear();lockedModifiers.clear();lastModifierTap.clear();refreshModifiers();
     }
     void setConnectionActive(boolean value){active=value;if(performance!=null)performance.active(value&&bindings.performance);updatePadStats();updateLiveIcons();}
     /** Nightsky: the trackpad stats run only while connected, shown, and not covered by the keyboard. */
-    private void updatePadStats(){if(keyboardOnly)return;boolean on=active&&padStats!=null&&!settingsVisible&&(fullscreen||!keyboardVisible);if(padStats!=null)padStats.active(on);sink.padStatsWanted(on&&bindings.padStats);sink.padGpuWanted(on&&bindings.padStats&&bindings.padMode==0);}
+    private void updatePadStats(){if(keyboardOnly)return;boolean on=active&&padStats!=null&&!settingsVisible&&!gamepadShown()&&(fullscreen||!keyboardVisible);if(padStats!=null)padStats.active(on);sink.padStatsWanted(on&&bindings.padStats);sink.padGpuWanted(on&&bindings.padStats&&bindings.padMode==0);}
     private void updateLiveIcons(){if(active&&isAttachedToWindow()&&isShown()&&!settingsVisible&&hotkeysShown()&&getWindowVisibility()==VISIBLE)liveIcons.start();else liveIcons.stop();}
 
     private static final UpscalingPolicy.Mode[] SHARPENING_CHOICES = {UpscalingPolicy.Mode.OFF,

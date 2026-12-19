@@ -74,8 +74,8 @@ public class PresetPreference extends Preference {
         // Nightsky: a home screen shortcut applies this preset and starts the PC's Desktop without coming here.
         if (PresetShortcuts.supported(getContext())) {
             builder.setNeutralButton(R.string.preset_shortcut_add, (dialog, which) -> {
-                com.limelight.ui.PresetShortcutPicker.pick(getContext(),
-                        computer -> PresetShortcuts.pinBuiltIn(getContext(), preset, computer));
+                com.limelight.ui.PresetShortcutPicker.pick(getContext(), PresetShortcuts.builtInLabel(getContext(), preset),
+                        (computer, label) -> PresetShortcuts.pinBuiltIn(getContext(), preset, computer, label));
                 notifyChanged();
             });
         }

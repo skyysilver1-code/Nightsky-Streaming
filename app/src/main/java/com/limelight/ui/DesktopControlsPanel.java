@@ -66,6 +66,10 @@ public class DesktopControlsPanel extends LinearLayout {
         /** Nightsky: Fn changed the keys; the keyboard on the other screen is rebuilt to match. */
         default void otherScreenKeyboardChanged() { }
         default void gamepad(int control,boolean down) { }
+        /** Nightsky: the panel's on-screen gamepad (Peanuts'), its whole state as an Xbox pad's. */
+        default void gamepadPad(int buttons, byte leftTrigger, byte rightTrigger, short leftX, short leftY, short rightX, short rightY) { }
+        /** Nightsky: the game streaming now, as 16 hex digits, for the gamepad's own layouts per game; null for none. */
+        default String gamepadGame() { return null; }
         default boolean pictureFiltersAvailable() { return false; }
         default int pictureFilter(String key) { return 0; }
         default void setPictureFilter(String key,int value) { }

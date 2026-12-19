@@ -22,6 +22,12 @@
     <string name="preset_shortcut_long_label">%1$s preset</string>
     <string name="preset_shortcut_desktop_label">%1$s · %2$s Desktop</string>
     <string name="preset_shortcut_pick_pc">Start Desktop on</string>
+    <string name="preset_shortcut_add_action">Add</string>
+    <string name="preset_shortcut_name">Shortcut name</string>
+    <string name="preset_shortcut_rename">Rename home screen shortcut</string>
+    <string name="preset_shortcut_list">Home screen shortcuts</string>
+    <string name="preset_shortcut_none">No home screen shortcut for this preset</string>
+    <string name="preset_shortcut_rename_failed">This launcher did not rename the shortcut</string>
     <string name="preset_shortcut_unsupported">This launcher cannot add shortcuts</string>
     <string name="preset_shortcut_missing">%1$s is no longer saved</string>
     <string name="preset_shortcut_deleted">This preset was deleted</string>

@@ -22,8 +22,11 @@ public final class CustomStreamPresetDialog {
 
     public static void show(Activity activity) {
         String[] names = CustomStreamPresets.names(activity).toArray(new String[0]);
-        String[] rows = new String[names.length + 1];
+        // Nightsky: with preset shortcuts on the home screen, a last row renames them (built-in presets' too).
+        boolean shortcuts = !PresetShortcuts.pinned(activity, null).isEmpty();
+        String[] rows = new String[names.length + 1 + (shortcuts ? 1 : 0)];
         rows[0] = activity.getString(R.string.custom_preset_save);
+        if (shortcuts) rows[rows.length - 1] = activity.getString(R.string.preset_shortcut_list);
         CustomStreamPresets.Selection selected = CustomStreamPresets.selection(activity);
         for (int i = 0; i < names.length; i++) {
             rows[i + 1] = selected != null && selected.name().equals(names[i])
@@ -34,6 +37,7 @@ public final class CustomStreamPresetDialog {
         chooser.setTitle(R.string.custom_presets);
         chooser.setItems(rows, (dialog, which) -> {
             if (which == 0) editName(activity, null);
+            else if (which > names.length) PresetShortcutPicker.rename(activity, null);
             else apply(activity, names[which - 1]);
         });
         if (names.length != 0) chooser.setNeutralButton(R.string.custom_preset_manage, (dialog, which) -> manage(activity, names));
@@ -95,7 +99,7 @@ public final class CustomStreamPresetDialog {
     }
 
     static void pin(Activity activity, String name) {
-        PresetShortcutPicker.pick(activity, computer -> PresetShortcuts.pinCustom(activity, name, computer));
+        PresetShortcutPicker.pick(activity, name, (computer, label) -> PresetShortcuts.pinCustom(activity, name, computer, label));
     }
 
     private static boolean save(Activity activity, String name) {
@@ -115,15 +119,17 @@ public final class CustomStreamPresetDialog {
                     String name = names[which];
                     // Nightsky: "Add to home screen" pins a shortcut that loads this preset, where the launcher allows it.
                     boolean pinnable = PresetShortcuts.supported(activity);
-                    String[] actions = pinnable ? new String[] {activity.getString(R.string.custom_preset_rename),
-                            activity.getString(R.string.custom_preset_replace), activity.getString(R.string.custom_preset_delete),
-                            activity.getString(R.string.preset_shortcut_add)}
-                            : new String[] {activity.getString(R.string.custom_preset_rename),
-                            activity.getString(R.string.custom_preset_replace), activity.getString(R.string.custom_preset_delete)};
+                    boolean pinned = !PresetShortcuts.pinned(activity, name).isEmpty();
+                    java.util.List<String> list = new java.util.ArrayList<>(java.util.Arrays.asList(activity.getString(R.string.custom_preset_rename),
+                            activity.getString(R.string.custom_preset_replace), activity.getString(R.string.custom_preset_delete)));
+                    if (pinnable) list.add(activity.getString(R.string.preset_shortcut_add));
+                    if (pinned) list.add(activity.getString(R.string.preset_shortcut_rename));
+                    String[] actions = list.toArray(new String[0]);
                     new NavigationDialogBuilder(activity).setTitle(name).setItems(actions, (menu, action) -> {
                         if (action == 0) editName(activity, name);
                         else if (action == 1) save(activity, name);
-                        else if (action == 3) pin(activity, name);
+                        else if (actions[action].equals(activity.getString(R.string.preset_shortcut_add))) pin(activity, name);
+                        else if (actions[action].equals(activity.getString(R.string.preset_shortcut_rename))) PresetShortcutPicker.rename(activity, name);
                         else new NavigationDialogBuilder(activity).setTitle(R.string.custom_preset_delete)
                                 .setMessage(name).setNegativeButton(android.R.string.cancel, null)
                                 .setPositiveButton(R.string.custom_preset_delete, (confirm, button) -> {

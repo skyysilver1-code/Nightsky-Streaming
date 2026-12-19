@@ -1,0 +1,16 @@
+Nightsky's on-screen gamepad (app/src/main/java/com/limelight/peanuts) is copied from
+Peanuts Native, https://github.com/igawa6/peanuts-native
+
+Peanuts Native
+Copyright (C) 2026 igawa6, davdxpx and Peanuts Native contributors
+
+Peanuts Native is licensed under the GNU General Public License, version 3
+or (at your option) any later version (GPL-3.0-or-later). Nightsky is
+distributed under the GNU General Public License, version 3, as well; see
+LICENSE.txt for the full license text.
+
+Nightsky's changes: the on-screen controller fills the controls panel (no game
+picture in its view), its native touch mapping (dm/host/android/input_map.c) is
+ported to Java (PadInput), the buttons are labelled as an Xbox or PlayStation
+pad's and sent to the PC as an Xbox pad, and only the parts the gamepad uses are
+kept (no settings pages, skins import or layout importers).
