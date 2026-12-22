@@ -2,6 +2,11 @@
 <resources>
     <string name="thor_controls_title" translatable="false">Bottom-screen controls</string>
     <string name="thor_controls_show" translatable="false">Bottom controls</string>
+    <string name="panel_gamepad_show" translatable="false">Show gamepad</string>
+    <string name="panel_gamepad_hide" translatable="false">Hide gamepad</string>
+    <string name="panel_gamepad_layout" translatable="false">Edit gamepad layout</string>
+    <string name="stream_tile_gamepad" translatable="false">Gamepad</string>
+    <string name="stream_tile_gamepad_layout" translatable="false">Edit gamepad</string>
     <string name="thor_controls_hide_for_menu" translatable="false">Hide bottom controls while stream menu is open</string>
     <string name="thor_controls_hide" translatable="false">Hide bottom controls</string>
     <string name="thor_controls_both" translatable="false">Both</string>

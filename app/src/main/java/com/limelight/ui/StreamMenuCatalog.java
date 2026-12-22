@@ -62,6 +62,12 @@ final class StreamMenuCatalog {
                 o.floatingKeyboardShown ? R.string.floating_keyboard_hide : R.string.floating_keyboard_title, R.drawable.ic_floating_keyboard));
         if (o.canSendInput && o.thorControlsAvailable) entries.add(action(Section.QUICK, Item.THOR_CONTROLS,
                 o.thorControlsShown ? R.string.thor_controls_hide : R.string.thor_controls_show, R.drawable.ic_keys));
+        // Nightsky: the controls panel's on-screen gamepad (Peanuts'): shown or hidden, and its layout editor to move the controls.
+        if (o.canSendInput && o.thorControlsAvailable) {
+            entries.add(action(Section.QUICK, Item.GAMEPAD, o.gamepadShown ? R.string.panel_gamepad_hide : R.string.panel_gamepad_show,
+                    R.drawable.ic_gamepad));
+            entries.add(action(Section.QUICK, Item.GAMEPAD_LAYOUT, R.string.panel_gamepad_layout, R.drawable.ic_edit));
+        }
         if (o.mediaStream()) {
             entries.add(action(Section.QUICK, Item.CAS, R.string.sharpen_menu, R.drawable.ic_cas));
             entries.add(entry(Section.QUICK, Item.OVERLAY, R.string.stream_overlay_menu, R.drawable.ic_overlay, o.overlayShown));
@@ -349,7 +355,8 @@ final class StreamMenuCatalog {
 
     /** Nightsky entries the shared Rust model does not know (it refuses an unknown tile): placed on the Android side. */
     static boolean androidOnly(Item item) {
-        return item == Item.CONTROLLER_MOUSE_SETTINGS || item == Item.APPLY_PRESET || item == Item.MENU_BUTTONS;
+        return item == Item.CONTROLLER_MOUSE_SETTINGS || item == Item.APPLY_PRESET || item == Item.MENU_BUTTONS
+                || item == Item.GAMEPAD || item == Item.GAMEPAD_LAYOUT;
     }
 
     static List<Item> items(List<Entry> list) {
@@ -395,6 +402,8 @@ final class StreamMenuCatalog {
             case "pc_keyboard": return R.string.stream_tile_pc_keyboard;
             case "floating_keyboard": return R.string.stream_tile_floating_keyboard;
             case "thor_controls": return R.string.stream_tile_thor_controls;
+            case "gamepad": return R.string.stream_tile_gamepad;
+            case "gamepad_layout": return R.string.stream_tile_gamepad_layout;
             case "cas": return R.string.stream_tile_cas;
             case "mouse": return R.string.stream_tile_mouse;
             case "overlay": return R.string.stream_tile_overlay;

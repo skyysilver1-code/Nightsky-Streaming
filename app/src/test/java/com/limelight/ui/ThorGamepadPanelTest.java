@@ -88,4 +88,24 @@ public class ThorGamepadPanelTest {
             assertNotNull("the keyboard button is back", described(p, keyboard));
         }
     }
+
+    @Test
+    public void theStreamMenuShowsTheGamepadAndOpensItsLayoutEditor() {
+        try (var c = Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()) {
+            DesktopControlsPanel p = Thor019Test.panel(c.get(), new Pads());
+            Thor019Test.layout(p, 640, 480);
+            assertNull(described(p, "Gamepad"));
+            p.gamepad(true, true);
+            Thor019Test.layout(p, 640, 480);
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            View pad = described(p, "Gamepad");
+            assertTrue(pad instanceof TouchControls);
+            assertTrue("Show gamepad remembers it", ThorControlsLayout.gamepadOn(c.get()));
+            assertTrue("Edit gamepad layout opens the editor", ((TouchControls) pad).isEditing());
+            p.gamepad(false, false);
+            Thor019Test.layout(p, 640, 480);
+            assertNull(described(p, "Gamepad"));
+            assertFalse(ThorControlsLayout.gamepadOn(c.get()));
+        }
+    }
 }

@@ -190,6 +190,19 @@ final class ThorControlsLayout extends LinearLayout {
         gamepad = !gamepad; prefs().edit().putBoolean("thor_controls_gamepad", gamepad).apply();
         buildControls();
     }
+    /** Nightsky: the stream menu's Show / Hide gamepad and Edit gamepad layout (edit: the layout editor opens once it shows) */
+    public void setGamepad(boolean on, boolean edit) {
+        if (keyboardOnly) return;   // Remote Input's keyboard on the top screen has no gamepad
+        boolean rebuild = false;
+        if (on && fullscreen) { fullscreen = false; fullscreenFn = false; fullscreenSymbols = false; rebuild = true; }
+        if (gamepad != on) { gamepad = on; prefs().edit().putBoolean("thor_controls_gamepad", on).apply(); rebuild = true; }
+        if (rebuild) buildControls();
+        if (on && edit && gamepadView != null) gamepadView.editWhenReady();
+    }
+    /** Whether the panel's gamepad is on (the stream menu's switch) */
+    public static boolean gamepadOn(android.content.Context c) {
+        return PreferenceManager.getDefaultSharedPreferences(c).getBoolean("thor_controls_gamepad", false);
+    }
     private View gamepadView() {
         if (gamepadView != null) {
             gamepadView.release();

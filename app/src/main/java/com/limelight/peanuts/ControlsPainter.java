@@ -36,6 +36,31 @@ final class ControlsPainter {
     /** The skin in use: its pictures by slot (SkinZip.SLOTS), or null for none */
     Map<String, Bitmap> skin;
     private final Paint pic = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    /** Nightsky: the gamepad's Theme (PadSkin, from BananaNative Enhanced) and its pictures; DEFAULT or no art: Peanuts' look (and its skin) */
+    int theme = PadSkin.DEFAULT;
+    PadSkinArt art;
+    private final Paint themePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+
+    private boolean themed() { return theme != PadSkin.DEFAULT && art != null; }
+    /** The pictures follow Opacity as the default fills do (a little stronger: the art is dark); fully solid from 80 % */
+    private int themeAlpha() { return Math.round(255 * Math.max(0, Math.min(1, 1.25f * opacity))); }
+
+    /** Draws a theme picture in the box w x h centred on (x, y); false when there is none (the caller draws the usual look) */
+    private boolean themePicture(Canvas c, String path, float x, float y, float w, float h) {
+        if (path == null) return false;
+        Bitmap b = art.get(path, Math.round(Math.max(w, h)));
+        if (b == null) return false;
+        themePaint.setAlpha(themeAlpha());
+        rect.set(x - w / 2, y - h / 2, x + w / 2, y + h / 2);
+        c.drawBitmap(b, null, rect, themePaint);
+        return true;
+    }
+
+    /** A quarter turn clockwise k times (up, right, down, left) */
+    private static float[] turn(float px, float py, int k) {
+        for (int t = 0; t < k; t++) { float q = px; px = -py; py = q; }
+        return new float[] {px, py};
+    }
     private static final LightingColorFilter LIT = new LightingColorFilter(0xFFFFFF, 0x3C3C3C);   // a pressed control without a picture of its own for it
 
     ControlsPainter(float dp) {
@@ -88,6 +113,10 @@ final class ControlsPainter {
 
     /** A round button, or a shoulder's pill (2r wide, 1.24r high); id the control's (its skin picture), rgb its fill (Colors.fill) */
     void button(Canvas c, String id, float x, float y, float r, String label, boolean shoulder, boolean held, int rgb) {
+        if (themed()) {   // a theme's picture: 2r wide, as high as its shape; its pressed picture glows instead of sinking
+            float a = PadSkin.aspect(theme, id), w = (a > 2 ? 3f : 2f) * r;   // Select / Start: wider than their round touch area, so the words stay readable
+            if (themePicture(c, PadSkin.button(theme, id, held), x, y, w, w / a)) return;
+        }
         Boolean own = skinned(c, id, x, y, r, shoulder, held);
         if (own != null) { if (!own) label(c, x, y, held ? r * 0.94f : r, label, shoulder, held, rgb); return; }
         if (held) r *= 0.94f;   // a pressed button sinks a little
@@ -189,6 +218,19 @@ final class ControlsPainter {
     /** The D-pad: a disc with four bold arrows, or (cross) a "+" of four arms reaching r, an arrow in each; held: up, right, down, left as pressed now (a
      *  diagonal lights two). A skin's pictures go before either */
     void dpad(Canvas c, float x, float y, float r, boolean[] held, int rgb, boolean cross) {
+        if (themed()) {
+            if (cross) {   // the whole cross, one picture per state (diagonals included)
+                if (themePicture(c, PadSkin.dpadFull(held[0], held[1], held[2], held[3]), x, y, 2 * r, 2 * r)) return;
+            } else {       // four separate arms around the middle
+                float s = PadSkin.ARM * r, m = PadSkin.ARM_AT * r;
+                boolean all = true;
+                for (int k = 0; k < 4 && all; k++) all = art.get(PadSkin.dpadArm(k, held[k]), Math.round(s)) != null;
+                if (all) {
+                    for (int k = 0; k < 4; k++) { float[] o = turn(0, -m, k); themePicture(c, PadSkin.dpadArm(k, held[k]), x + o[0], y + o[1], s, s); }
+                    return;
+                }
+            }
+        }
         Bitmap pad = pic("dpad");
         if (pad == null && arrows(c, x, y, r, held)) return;
         if (pad != null) {   // a skin's D-pad, and over it each pressed direction's picture (or the white dot)
@@ -264,6 +306,12 @@ final class ControlsPainter {
     /** A stick: its base and a large knob with light from above, moved by (sx, sy) of -1..1 (up positive), white while held */
     void stick(Canvas c, String id, float x, float y, float r, float sx, float sy, int rgb) {
         boolean held = sx != 0 || sy != 0;
+        if (themed() && art.get(PadSkin.stickBase(), Math.round(2 * r)) != null && art.get(PadSkin.stickCap(held), Math.round(2 * r * PadSkin.CAP)) != null) {
+            themePicture(c, PadSkin.stickBase(), x, y, 2 * r, 2 * r);
+            float k = 2 * r * PadSkin.CAP;
+            themePicture(c, PadSkin.stickCap(held), x + sx * r * PadSkin.TRAVEL, y - sy * r * PadSkin.TRAVEL, k, k);
+            return;
+        }
         Bitmap ring = or(pic(id + "_base"), pic("stick_base")), knob = or(pic(id + "_knob"), pic("stick_knob"));
         float kr = r * 0.52f, kx = x + sx * r * 0.5f, ky = y - sy * r * 0.5f, a = 0.95f * clear();
         if (ring != null) picture(c, ring, x, y, 2 * r, 2 * r, false);
@@ -300,6 +348,7 @@ final class ControlsPainter {
 
     /** Home (a house) or Capture (a rounded square with a dot): a round button of the same look, the sign drawn in its label's colour */
     void icon(Canvas c, float x, float y, float r, boolean home, boolean held, int rgb) {
+        if (themed() && themePicture(c, PadSkin.icon(theme, home, held), x, y, 2 * r, 2 * r)) return;
         Boolean own = skinned(c, home ? "home" : "capture", x, y, r, false, held);
         if (held) r *= 0.94f;
         if (Boolean.TRUE.equals(own)) return;

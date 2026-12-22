@@ -691,6 +691,9 @@ public class DesktopControlsPanel extends LinearLayout {
         if (thorLayout != null) thorLayout.setConnectionActive(active);
     }
 
+    /** Nightsky: the controls panel's gamepad from the stream menu (edit: and its layout editor) */
+    public void gamepad(boolean on, boolean edit) { if (thorLayout != null) thorLayout.setGamepad(on, edit); }
+
     void editShortcuts() {
         dialogs.editShortcuts();
     }

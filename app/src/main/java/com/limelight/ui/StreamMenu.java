@@ -39,7 +39,7 @@ public final class StreamMenu {
         KEYBOARD, PC_KEYBOARD, FLOATING_KEYBOARD, CAS, OVERLAY, MICROPHONE, NIGHT_MODE, HEADPHONE_SURROUND, PARTY_MIX,
         AUDIO_HAPTICS, MIC_INPUT_DEVICE, WAVEFORM_HAPTICS,
         TOUCH_MODE, MOUSE_CURSOR, CONTROLLER_MOUSE, CONTROLLER_MOUSE_SETTINGS, ONSCREEN_CONTROLS, CONTROLS_LAYOUT, MIC_BUTTON, MENU_BUTTON,
-        GAME_CONTROLS, KEYBOARD_KEYS, THOR_CONTROLS,
+        GAME_CONTROLS, KEYBOARD_KEYS, THOR_CONTROLS, GAMEPAD, GAMEPAD_LAYOUT,
         VIDEO_SCALING, COLOR_LUT, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
         BITRATE, RATE_CHANGE, AUTOMATIC_QUALITY, AUTOMATIC_BITRATE,
         HOST_MENU, SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, IMAGE_CLIPBOARD_SEND, IMAGE_CLIPBOARD_RECEIVE,
@@ -135,6 +135,8 @@ public final class StreamMenu {
         public boolean hideFloatingKeyboard, customPresetsAvailable;
         /** Nightsky: the AYN Thor's bottom-screen controls can show, and whether they do. */
         public boolean thorControlsAvailable, thorControlsShown;
+        /** Nightsky: the controls panel's gamepad (Peanuts') shows */
+        public boolean gamepadShown;
         /** Name of the active saved touch layout preset, or null when using a custom/default layout (#302). */
         public String activePadPresetName;
         /** Opens the quick saved-preset switcher when on-screen controls are active and >= 1 preset exists (#302). */
@@ -901,6 +903,7 @@ public final class StreamMenu {
             }
             if (ControlCenterModel.QUICK.equals(page.module)) {
                 placePreset(cards, rows, offered, moved);
+                placeGamepad(cards, offered);
                 if (StreamMenuCatalog.find(offered, StreamMenuCatalog.id(Item.CONTROLLER_MOUSE_SETTINGS)) != null) {
                     rows.add(0, StreamMenuCatalog.id(Item.CONTROLLER_MOUSE_SETTINGS));
                 }
@@ -928,6 +931,14 @@ public final class StreamMenu {
         if (StreamMenuCatalog.find(offered, id) == null) return;
         if (moved.contains(id)) rows.add(id);
         else cards.add(new StreamMenuModel.Cell(StreamMenuModel.Cell.Kind.TILE, id, null, null, -1));
+    }
+
+    // Nightsky: the controls panel's gamepad, shown or hidden, and its layout editor: Quick's cards after Apply preset.
+    private static void placeGamepad(List<StreamMenuModel.Cell> cards, List<Entry> offered) {
+        for (Item item : new Item[] {Item.GAMEPAD, Item.GAMEPAD_LAYOUT}) {
+            Entry entry = StreamMenuCatalog.find(offered, StreamMenuCatalog.id(item));
+            if (entry != null) cards.add(new StreamMenuModel.Cell(StreamMenuModel.Cell.Kind.TILE, StreamMenuCatalog.id(item), entry.checked, null, -1));
+        }
     }
 
     /** Nightsky: Reconnect is a footer button left of Disconnect whenever both are offered. */

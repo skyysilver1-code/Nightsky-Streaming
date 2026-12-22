@@ -408,6 +408,27 @@ final class GameThorControls {
         } else show(preferred(displays));
     }
 
+    // ---- Nightsky: the controls panel's gamepad (Peanuts') from the stream menu ----
+
+    /** Whether the gamepad shows: the panel is open with its gamepad on */
+    boolean gamepadShown() { return com.limelight.ui.ThorControlsLayout.gamepadOn(game) && (hasControlsWindow() || isInline()); }
+
+    /** Show / Hide gamepad: showing it opens the controls panel when it is closed */
+    void toggleGamepad() { setGamepad(!gamepadShown(), false); }
+
+    /** Edit gamepad layout: the gamepad shown, and Peanuts' layout editor open on it */
+    void editGamepadLayout() { setGamepad(true, true); }
+
+    private void setGamepad(boolean on, boolean edit) {
+        android.preference.PreferenceManager.getDefaultSharedPreferences(game).edit().putBoolean("thor_controls_gamepad", on).apply();
+        if (!hasControlsWindow() && !isInline()) {
+            if (!on) return;
+            toggle();   // the panel opens built with the gamepad on
+        }
+        DesktopControlsPanel panel = inlinePanel != null ? inlinePanel : presentation != null ? presentation.panel() : null;
+        if (panel != null) panel.gamepad(on, edit);
+    }
+
     private void show(Display display) {
         if (videoUsesSecondScreen() || !game.foreground || !game.connected || game.isFinishing() || !display.isValid() ||
                 game.conn == null || !game.conn.canSendInput()) return;

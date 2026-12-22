@@ -1,7 +1,7 @@
 User build-number preference: skip any build number whose decimal digits contain 2, 6 or 8, and skip 13.
-Current build: 397 (versionCode 1739, version 7.9.4-nightsky397), on Nightjar 7.9.4 since Build 391 (Builds 303 to 390 were on 7.8.0; Builds 190 to 301 were on 7.3.1, 175 and 177 on 7.3.0, 179 on 7.1.2). Next permitted build: 399.
+Current build: 399 (versionCode 1740, version 7.9.4-nightsky399), on Nightjar 7.9.4 since Build 391 (Builds 303 to 390 were on 7.8.0; Builds 190 to 301 were on 7.3.1, 175 and 177 on 7.3.0, 179 on 7.1.2). Next permitted build: 400.
 Build 154 was the Build 149 source (Nightjar 6.3.1, versionCode 1504); Build 155 returns to the 7.0.1 line.
 Build 149 (installed on the AYN Thor) came from another line of work; 150 and later sit above it.
 When changing the build number, also update archivesName in app/build.gradle and the workflow's default build.
 Android versionCode must stay monotonically increasing; also pick a versionCode without 2, 6 or 8
-(after 1739: 1740, 1741, 1743...).
+(after 1740: 1741, 1743, 1744...).

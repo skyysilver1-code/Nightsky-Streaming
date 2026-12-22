@@ -110,4 +110,25 @@ public class NightskyControlCenterTest {
             assertFalse(controller.get().getString(com.limelight.R.string.stream_buttons_list).isEmpty());
         }
     }
+
+    @Test
+    public void theGamepadAndItsLayoutEditorAreQuickCardsWithTheControlsPanel() throws Exception {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            StreamMenu menu = open(controller.get(), nightsky(), new ArrayList<>(), null);
+            ControlCenterModel.Page quick = menu.dock().page(ControlCenterModel.QUICK);
+            assertTrue("Show gamepad", onCards(quick, "gamepad"));
+            assertTrue("Edit gamepad layout", onCards(quick, "gamepad_layout"));
+            assertEquals("Gamepad", controller.get().getString(StreamMenu.tileLabel("gamepad")));
+            assertEquals("Edit gamepad", controller.get().getString(StreamMenu.tileLabel("gamepad_layout")));
+            menu.sheet().dismiss();
+        }
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            StreamMenu.Options o = nightsky();
+            o.thorControlsAvailable = false;
+            StreamMenu menu = open(controller.get(), o, new ArrayList<>(), null);
+            ControlCenterModel.Page quick = menu.dock().page(ControlCenterModel.QUICK);
+            assertFalse("no controls panel, no gamepad", onCards(quick, "gamepad"));
+            menu.sheet().dismiss();
+        }
+    }
 }

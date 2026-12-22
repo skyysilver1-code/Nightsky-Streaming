@@ -359,6 +359,7 @@ final class GameMenuActions {
         options.keyboardKeysShown = game.keyboardInput.isKeyboardOverlayVisible();
         options.thorControlsAvailable = game.thorControls.isAvailable();
         options.thorControlsShown = game.thorControls.hasControlsWindow() || game.thorControls.isInline();
+        options.gamepadShown = game.thorControls.gamepadShown();
         options.scalingAvailable = game.videoOutput.canScaleLive();
         options.picturePositionAvailable = game.safeArea.applies();
         options.flipAvailable = game.safeArea.canFlip();
@@ -570,6 +571,8 @@ final class GameMenuActions {
             case GAME_CONTROLS: action = game.gameTouchControls == null ? null : game.gameTouchControls::showMenu; break;
             case KEYBOARD_KEYS: action = game.keyboardInput::toggleKeyboardOverlay; break;
             case THOR_CONTROLS: action = game.thorControls::toggle; break;
+            case GAMEPAD: action = game.thorControls::toggleGamepad; break;
+            case GAMEPAD_LAYOUT: action = game.thorControls::editGamepadLayout; break;
             case CAS: action = this::showCasControls; break;
             case VIDEO_SCALING: action = game.videoOutput::showVideoScalingDialog; break;
             case PICTURE_POSITION: action = () -> showStreamDialog(game.safeArea.createPositionDialog()); break;

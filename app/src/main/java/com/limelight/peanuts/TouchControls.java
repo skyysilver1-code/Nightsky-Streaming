@@ -249,6 +249,7 @@ public final class TouchControls extends View {
         beside = p.getBoolean(own(p, "beside"), ControllerSettings.BESIDE);
         swipeSens = p.getFloat(own(p, "swipe"), ControllerSettings.SWIPE);
         ControlsDoc.style = p.getInt("button_style", ControlsDoc.XBOX) == ControlsDoc.PLAYSTATION ? ControlsDoc.PLAYSTATION : ControlsDoc.XBOX;   // Nightsky
+        setTheme(PadSkin.style(p.getInt("button_theme", PadSkin.DEFAULT)));   // Nightsky: the button pictures (PadSkin)
         painter.skin = Skins.load(getContext(), p.getString(own(p, "skin"), ""));   // "": the default look; a skin that cannot be read draws as none
     }
 
@@ -1557,6 +1558,29 @@ public final class TouchControls extends View {
                 .setPositiveButton("Done", null).show();
     }
 
+    /** Nightsky: the theme the painter draws: its pictures read when first drawn */
+    private void setTheme(int theme) {
+        painter.theme = theme;
+        if (theme != PadSkin.DEFAULT && painter.art == null) painter.art = new PadSkinArt(getContext().getAssets());
+    }
+
+    /** Nightsky: whether the layout editor is open */
+    public boolean isEditing() { return editing; }
+
+    /** Nightsky: opens the layout editor once the controls have their size (from the stream menu, the panel may be just shown) */
+    public void editWhenReady() {
+        if (editing) return;
+        if (prof != null && getWidth() > 0 && isAttachedToWindow()) { startEditLayout(); return; }
+        addOnLayoutChangeListener(new OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                if (getWidth() <= 0) return;
+                removeOnLayoutChangeListener(this);
+                post(() -> { if (prof != null && isAttachedToWindow()) startEditLayout(); });
+            }
+        });
+        requestLayout();
+    }
+
     private void settingsRows(Context ctx, LinearLayout box, Runnable close) {
         refreshPrefs();
         TextView st = new TextView(ctx);
@@ -1571,6 +1595,25 @@ public final class TouchControls extends View {
             relayout();
         });
         box.addView(st); box.addView(sg);
+
+        // Nightsky: the button pictures (from BananaNative Enhanced); the Xbox and PlayStation ones name the buttons as they show them
+        TextView tt = new TextView(ctx);
+        tt.setText("Theme");
+        RadioGroup tg = new RadioGroup(ctx);
+        tg.setOrientation(RadioGroup.VERTICAL);
+        for (int i = 0; i < PadSkin.COUNT; i++) { RadioButton b = new RadioButton(ctx); b.setId(4400 + i); b.setText(PadSkin.NAMES[i]); tg.addView(b); }
+        tg.check(4400 + painter.theme);
+        tg.setOnCheckedChangeListener((g, id) -> {
+            int theme = PadSkin.style(id - 4400);
+            android.content.SharedPreferences.Editor e = prefs().edit().putInt("button_theme", theme);
+            int names = theme == PadSkin.PLAYSTATION ? ControlsDoc.PLAYSTATION : theme == PadSkin.XBOX || theme == PadSkin.XBOX_CLASSIC ? ControlsDoc.XBOX : -1;
+            if (names >= 0) { e.putInt("button_style", names); ControlsDoc.style = names; sg.check(4200 + names); }
+            e.commit();
+            setTheme(theme);
+            relayout();
+            invalidate();
+        });
+        box.addView(tt); box.addView(tg);
 
         TextView ol = new TextView(ctx), sl = new TextView(ctx);
         SeekBar os = new SeekBar(ctx), ss = new SeekBar(ctx);
