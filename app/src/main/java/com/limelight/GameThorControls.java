@@ -420,7 +420,7 @@ final class GameThorControls {
     void editGamepadLayout() { setGamepad(true, true); }
 
     private void setGamepad(boolean on, boolean edit) {
-        android.preference.PreferenceManager.getDefaultSharedPreferences(game).edit().putBoolean("thor_controls_gamepad", on).apply();
+        DualScreen.saveSettings(game, editor -> editor.putBoolean("thor_controls_gamepad", on));
         if (!hasControlsWindow() && !isInline()) {
             if (!on) return;
             toggle();   // the panel opens built with the gamepad on
