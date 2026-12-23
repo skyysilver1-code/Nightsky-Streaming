@@ -190,6 +190,14 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Nightsky: the controls panel without a PC, to edit its layouts. -->
+        <activity
+            android:name=".ControlsEditorActivity"
+            android:exported="false"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:windowSoftInputMode="stateHidden|adjustNothing"
+            android:excludeFromRecents="true"
+            android:theme="@style/StreamTheme" />
         <!-- Nightsky: a preset's home screen shortcut. Not exported: the launcher starts it on this app's behalf. -->
         <activity
             android:name="com.limelight.preferences.PresetShortcutActivity"

@@ -136,8 +136,8 @@ public class ThorGamepadPanelTest {
             assertNull("the gamepad page is put away", described(p, "Gamepad"));
             assertNotSame(gamepad, wheel);
 
-            // The wheel: the left of the view (Defaults.wheel, landscape: at 0.25, 0.56); a finger on it turned a quarter right
-            float cx = 0.25f * wheel.getWidth(), cy = 0.56f * wheel.getHeight(), d = 0.1f * wheel.getHeight();
+            // The wheel: the left of the view (Defaults.wheel, landscape: at 0.215, 0.56); a finger on it turned a quarter right
+            float cx = 0.215f * wheel.getWidth(), cy = 0.56f * wheel.getHeight(), d = 0.1f * wheel.getHeight();
             move(wheel, MotionEvent.ACTION_DOWN, cx, cy - d);
             for (int k = 1; k <= 9; k++) {
                 double t = Math.toRadians(10 * k);
@@ -150,7 +150,7 @@ public class ThorGamepadPanelTest {
             assertEquals("let go: back to the middle", 0, pads.reports.get(pads.reports.size() - 1)[3]);
 
             // The gas pedal (RT): half way up it, about half; let go, nothing
-            float gx = 0.945f * wheel.getWidth(), gy = 0.73f * wheel.getHeight();
+            float gx = 0.905f * wheel.getWidth(), gy = 0.535f * wheel.getHeight();
             move(wheel, MotionEvent.ACTION_DOWN, gx, gy);
             int[] gas = pads.reports.get(pads.reports.size() - 1);
             assertTrue("the gas about half: " + gas[2], gas[2] > 90 && gas[2] < 170);

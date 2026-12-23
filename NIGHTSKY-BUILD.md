@@ -26,6 +26,13 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
 
+## Changes in Build 401
+
+- **Wheel page art**: the user's Racing-Controls sheet, cut into a wheel (made exactly round, so it turns true), two pedal tracks (cleared of their caps) and two caps, in `assets/padskin/race/`; drawn by `ControlsPainter.wheel` / `pedal` whatever the theme, with the drawn look of Build 400 left as the fallback. A pedal has the picture's shape (`PadInput.PEDAL_H`), and its cap's centre is under the finger (`PEDAL_TRAVEL`): 0 % where it rests, 100 % at the top.
+- The wheel page's first layout has a larger wheel and pedals (`Defaults.WHEEL`, sizes for each orientation). Reset in its layout editor puts these back; in Build 400 it put the gamepad's defaults there. A pedal can be picked up in the editor anywhere on it.
+- **Edit controls without a PC** (Presets on Home and on the PC list): loads a stream preset or keeps the current settings, asks whose gamepad layout when a game has its own (`ControlsEditorGames`, from the saved game lists), and opens `ControlsEditorActivity`: a black screen with the stream's controls panel under it (or on the AYN Thor's bottom screen), in the size it has in a stream, writing the same settings. Nothing it presses is sent.
+- With the gamepad on, a narrow panel's top bar shows the FPS without the delay, which no longer fits beside the wheel button.
+
 ## Changes in Build 400
 
 - **Wheel mode** for driving games (GTA VI and the like): a Wheel mode button in the controls panel's top bar while the gamepad shows switches to the wheel page, a gamepad page of its own (`TouchControls.forPanel(..., wheel)`: its own preference file `peanuts_touch_controls_wheel`, so its own layout, per-game layouts, size and opacity, edited apart from the gamepad's; the theme and button names stay the gamepad's).

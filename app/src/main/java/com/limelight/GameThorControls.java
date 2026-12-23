@@ -286,7 +286,7 @@ final class GameThorControls {
     }
 
     // The panel's bottom corners follow the phone's own screen corners (Android 12 and newer report their radius).
-    private static int navigationBarHeight(View content) {
+    static int navigationBarHeight(View content) {
         android.view.WindowInsets platform = content.getRootWindowInsets();
         if (platform == null) return 0;
         androidx.core.view.WindowInsetsCompat insets = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(platform, content);
@@ -297,6 +297,12 @@ final class GameThorControls {
     }
 
     private void followScreenCurve(View holder, View content, int navigationBar) {
+        curveRadius = shapeToScreen(holder, content, navigationBar);
+        curveButtons();
+    }
+
+    /** Gives the panel's holder the screen's bottom corners and keeps its keys clear of them; the corners' radius. */
+    static int shapeToScreen(View holder, View content, int navigationBar) {
         int radius = 0;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             android.view.WindowInsets insets = content.getRootWindowInsets();
@@ -306,7 +312,6 @@ final class GameThorControls {
                 radius = Math.max(left == null ? 0 : left.getRadius(), right == null ? 0 : right.getRadius());
             }
         }
-        curveRadius = radius;
         // The panel ends above the navigation bar, so its own corners need only what is left of the curve.
         final int corner = Math.max(0, radius - navigationBar);
         // A rounded rectangle that reaches up past the panel's top rounds only its bottom corners.
@@ -316,9 +321,9 @@ final class GameThorControls {
             }
         });
         holder.setClipToOutline(corner > 0);
-        curveButtons();
         // Keys keep clear of the curve.
         holder.setPadding(0, 0, 0, Math.round(corner * .3f));
+        return radius;
     }
 
     private int curveRadius;
@@ -372,8 +377,10 @@ final class GameThorControls {
         if (!displays.isEmpty()) show(preferred(displays));
     }
 
-    private Display preferred(List<Display> displays) {
-        int remembered = prefs().getInt(DISPLAY, -1);
+    private Display preferred(List<Display> displays) { return preferred(prefs(), displays); }
+
+    static Display preferred(SharedPreferences prefs, List<Display> displays) {
+        int remembered = prefs.getInt(DISPLAY, -1);
         for (Display display : displays) if (display.getDisplayId() == remembered) return display;
         // AYN Thor's bottom panel is normally display 4; discovery remains the source of truth.
         for (Display display : displays) if (display.getDisplayId() == 4) return display;

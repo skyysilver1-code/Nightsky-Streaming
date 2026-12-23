@@ -24,7 +24,9 @@ public final class CustomStreamPresetDialog {
         String[] names = CustomStreamPresets.names(activity).toArray(new String[0]);
         // Nightsky: with preset shortcuts on the home screen, a last row renames them (built-in presets' too).
         boolean shortcuts = !PresetShortcuts.pinned(activity, null).isEmpty();
-        String[] rows = new String[names.length + 1 + (shortcuts ? 1 : 0)];
+        String[] rows = new String[names.length + 2 + (shortcuts ? 1 : 0)];
+        // The controls panel without a PC, to edit its layouts.
+        rows[names.length + 1] = activity.getString(R.string.controls_offline);
         rows[0] = activity.getString(R.string.custom_preset_save);
         if (shortcuts) rows[rows.length - 1] = activity.getString(R.string.preset_shortcut_list);
         CustomStreamPresets.Selection selected = CustomStreamPresets.selection(activity);
@@ -37,6 +39,7 @@ public final class CustomStreamPresetDialog {
         chooser.setTitle(R.string.custom_presets);
         chooser.setItems(rows, (dialog, which) -> {
             if (which == 0) editName(activity, null);
+            else if (which == names.length + 1) editControls(activity, names);
             else if (which > names.length) PresetShortcutPicker.rename(activity, null);
             else apply(activity, names[which - 1]);
         });
@@ -86,6 +89,47 @@ public final class CustomStreamPresetDialog {
             }
         }));
         dialog.show();
+    }
+
+    /** Edit controls without a PC: the preset to load first (or the settings as they are), then whose layout, then the panel. */
+    private static void editControls(Activity activity, String[] names) {
+        if (names.length == 0) {
+            editControlsOf(activity, false);
+            return;
+        }
+        String[] rows = new String[names.length + 1];
+        rows[0] = activity.getString(R.string.controls_offline_current);
+        System.arraycopy(names, 0, rows, 1, names.length);
+        new NavigationDialogBuilder(activity).setTitle(R.string.controls_offline_preset).setItems(rows, (dialog, which) -> {
+            if (which > 0) {
+                try {
+                    CustomStreamPresets.load(activity, names[which - 1]);
+                } catch (IOException | JSONException e) {
+                    failed(activity, e);
+                    return;
+                }
+            }
+            editControlsOf(activity, which > 0);
+        }).setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private static void editControlsOf(Activity activity, boolean loaded) {
+        java.util.List<com.limelight.ControlsEditorGames.Entry> games = com.limelight.ControlsEditorGames.withOwnLayout(activity);
+        if (games.isEmpty()) {
+            openControls(activity, null, loaded);
+            return;
+        }
+        String[] rows = new String[games.size() + 1];
+        rows[0] = activity.getString(R.string.controls_offline_all_games);
+        for (int i = 0; i < games.size(); i++) rows[i + 1] = games.get(i).name();
+        new NavigationDialogBuilder(activity).setTitle(R.string.controls_offline_layout)
+                .setItems(rows, (dialog, which) -> openControls(activity, which == 0 ? null : games.get(which - 1).id(), loaded))
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> { if (loaded) activity.recreate(); }).show();
+    }
+
+    private static void openControls(Activity activity, String gameId, boolean loaded) {
+        activity.startActivity(com.limelight.ControlsEditorActivity.intent(activity, gameId));
+        if (loaded) activity.recreate();   // the screen behind shows the preset's settings
     }
 
     private static void apply(Activity activity, String name) {

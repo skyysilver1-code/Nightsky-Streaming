@@ -18,6 +18,8 @@ public final class EditorModel {
     public boolean grid;
     /** The bottom band of a landscape view the default takes (Defaults.band), 1 = the whole view */
     public float defaultBand = 1f;
+    /** Nightsky: the wheel page's editor: Reset puts its own defaults back, not the gamepad's */
+    public boolean wheel;
 
     public EditorModel(List<ControlsDoc.Control> start, boolean grid) {
         controls = ControlsDoc.copy(start);
@@ -150,14 +152,14 @@ public final class EditorModel {
 
     /** Control i as the default has it (its place, size, presses and mode, shown); an added button keeps its place at size 1 */
     public void reset(int i, boolean landscape) {
-        ControlsDoc.Control c = controls.get(i), d = Defaults.control(c.id, landscape, defaultBand);
+        ControlsDoc.Control c = controls.get(i), d = wheel ? Defaults.wheelControl(c.id, landscape) : Defaults.control(c.id, landscape, defaultBand);
         if (d == null) { c.size = 1; c.shown = true; return; }
         controls.set(i, d);
     }
 
     /** Every control as the default has it */
     public void resetAll(boolean landscape) {
-        controls = Defaults.controls(landscape, defaultBand);
+        controls = wheel ? Defaults.wheel(landscape) : Defaults.controls(landscape, defaultBand);
         selected = -1;
     }
 

@@ -169,7 +169,7 @@ public class PadInputTest {
     @Test
     public void aPedalIsWhereTheFingerIsOnItAndOffWhenItLifts() {
         PadInput p = wheel();
-        float top = 0.60f - 0.08f * PadInput.PEDAL_H, bottom = 0.60f + 0.08f * PadInput.PEDAL_H;
+        float travel = 0.08f * PadInput.PEDAL_TRAVEL, top = 0.60f - travel, bottom = 0.60f + travel;
         p.event(PadInput.AM_DOWN, 0, 0.90f, 0.60f, 0);   // gas, half way
         assertEquals(0.5f, p.pedal[1], 1e-3f);
         assertEquals(0f, p.pedal[0], 0f);
@@ -177,14 +177,33 @@ public class PadInputTest {
         assertEquals(1f, p.pedal[1], 0f);
         p.event(PadInput.AM_MOVE, 0, 0.98f, top - 0.2f, 0);   // off its top and side: still the gas, full
         assertEquals(1f, p.pedal[1], 0f);
-        p.event(PadInput.AM_POINTER_DOWN, 1, 0.70f, bottom - 0.01f, 0);   // the brake, at its bottom: off
+        p.event(PadInput.AM_POINTER_DOWN, 1, 0.70f, bottom, 0);   // the brake, on the cap where it rests: off
         assertEquals(0f, p.pedal[0], 0f);
-        p.event(PadInput.AM_MOVE, 1, 0.70f, 0.60f + 0.08f * PadInput.PEDAL_H * 0.5f, 0);   // a quarter up
-        assertEquals(0.25f, p.pedal[0], 0.03f);
+        p.event(PadInput.AM_MOVE, 1, 0.70f, 0.60f + travel / 2, 0);   // a quarter up
+        assertEquals(0.25f, p.pedal[0], 0.01f);
         p.event(PadInput.AM_POINTER_UP, 0, 0.98f, top, 0);
         assertEquals(0f, p.pedal[1], 0f);
         assertTrue(p.pedal[0] > 0);
         p.event(PadInput.AM_CANCEL, 0, 0, 0, 0);
         assertEquals(0f, p.pedal[0], 0f);
+    }
+
+    @Test
+    public void resetOnTheWheelPagePutsTheWheelPagesOwnDefaultsBack() {
+        for (boolean landscape : new boolean[] {false, true}) {
+            var start = com.limelight.peanuts.touch.Defaults.wheel(landscape);
+            var editor = new com.limelight.peanuts.touch.EditorModel(start, false);
+            editor.wheel = true;
+            int w = editor.index("stick_l");
+            float size = editor.get(w).size;
+            assertTrue(size > 1.2f);
+            editor.get(w).size = 0.7f; editor.get(w).x = 0.9f;
+            editor.reset(w, landscape);
+            assertEquals(size, editor.get(w).size, 0f);
+            editor.get(w).x = 0.9f;
+            editor.resetAll(landscape);
+            assertEquals(start.get(w).x, editor.get(editor.index("stick_l")).x, 0f);
+            assertEquals(size, editor.get(editor.index("stick_l")).size, 0f);
+        }
     }
 }

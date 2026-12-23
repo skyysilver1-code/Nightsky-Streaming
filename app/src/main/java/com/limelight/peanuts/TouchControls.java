@@ -85,6 +85,15 @@ public final class TouchControls extends View {
     /** Nightsky: the controls in the controls panel, sending to sink; titleId names the game for its own layouts (16 hex digits), or null */
     public static TouchControls forPanel(Context c, Sink sink, String titleId) { return forPanel(c, sink, titleId, false); }
 
+    /** The games (forPanel's titleId) with a gamepad or wheel layout of their own */
+    public static java.util.Set<String> gamesWithLayout(Context c) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        String own = GameLayouts.ALL + "@";
+        for (String file : new String[] {"touch_controls", "touch_controls_wheel"})
+            for (String key : Prefs.open(c, file).getAll().keySet()) if (key.startsWith(own)) out.add(key.substring(own.length()));
+        return out;
+    }
+
     /** As forPanel; wheel: the wheel page, a gamepad of its own whose left stick is a steering wheel and LT / RT pedals */
     public static TouchControls forPanel(Context c, Sink sink, String titleId, boolean wheel) {
         TouchControls t = new TouchControls(c, true, true, true, wheel);
@@ -729,7 +738,7 @@ public final class TouchControls extends View {
         if (editing || prof == null) return;
         if (onEditStart != null) onEditStart.run();
         forGame = gameKey != null;   // in a game: This game first
-        editor = new EditorModel(start(), prefs().getBoolean("grid", ControllerSettings.GRID));
+        editor = new EditorModel(start(), prefs().getBoolean("grid", ControllerSettings.GRID)); editor.wheel = wheel;
         editor.defaultBand = defaultBand(getWidth(), getHeight());   // the default's band for this view (Fit to screen included)
         gridDp = prefs().getInt("grid_size", ControllerSettings.GRID_DP);
         editing = true; shown = true; rule.padsGone(); rule.wake(android.os.SystemClock.uptimeMillis());
@@ -805,7 +814,7 @@ public final class TouchControls extends View {
     private void restartEditor() {
         boolean grid = editor.grid;
         editor = null; relayout();
-        editor = new EditorModel(start(), grid);
+        editor = new EditorModel(start(), grid); editor.wheel = wheel;
         relayout();
     }
 
@@ -932,7 +941,8 @@ public final class TouchControls extends View {
                 dragI = -1; moved = false; sliding = false; dragId = id; downX = lastX = x; downY = lastY = y;
                 if (editor.barOpen() && bar.contains(x, y)) { moved = true; barTouch(x, y); return true; }   // moved: its lift is no tap beside the bar, which would close it
                 if (!editor.barOpen()) for (int k = 0; k < tool.length; k++) if (tool[k] != null && tool[k].contains(x, y)) { toolTap(k); return true; }
-                int j = EditorModel.hit(cx, cy, r, n, x, y, 10 * unit());
+                int j = pedalAt(x, y);
+                if (j < 0) j = EditorModel.hit(cx, cy, r, n, x, y, 10 * unit());
                 if (j >= 0) { dragI = src[j]; startX = editor.get(dragI).x; startY = editor.get(dragI).y; }
                 else if (x >= picX * w && x <= (picX + picW) * w && y >= picY * h && y <= (picY + picH) * h) dragI = PICTURE;
                 invalidate();
@@ -1063,7 +1073,7 @@ public final class TouchControls extends View {
     void buttons(Runnable closed) {
         if (prof == null || editor != null) return;
         forGame = gameKey != null;   // a game's page: the switches go into its own layout
-        editor = new EditorModel(start(), false);
+        editor = new EditorModel(start(), false); editor.wheel = wheel;
         buttonsDialog(() -> { editor = null; relayout(); closed.run(); });
     }
 
@@ -1593,7 +1603,7 @@ public final class TouchControls extends View {
     /** Nightsky: the theme the painter draws: its pictures read when first drawn */
     private void setTheme(int theme) {
         painter.theme = theme;
-        if (theme != PadSkin.DEFAULT && painter.art == null) painter.art = new PadSkinArt(getContext().getAssets());
+        if ((wheel || theme != PadSkin.DEFAULT) && painter.art == null) painter.art = new PadSkinArt(getContext().getAssets());
     }
 
     /** Nightsky: the wheel page's steering ratio: degrees of wheel turn lock to lock (half of it each way gives full steering) */
@@ -1601,6 +1611,13 @@ public final class TouchControls extends View {
     int wheelLock() {
         int v = prefs().getInt("wheel_lock", WHEEL_LOCK_DEFAULT);
         return Math.max(WHEEL_LOCK_MIN, Math.min(WHEEL_LOCK_MAX, v));
+    }
+
+    /** Nightsky: the pedal at (x, y), anywhere on its tall shape, or -1 */
+    private int pedalAt(float x, float y) {
+        for (int i = 0; i < n; i++)
+            if (kind[i] == PEDAL && Math.abs(x - cx[i]) <= r[i] && Math.abs(y - cy[i]) <= r[i] * PadInput.PEDAL_H) return i;
+        return -1;
     }
 
     /** Nightsky: whether the layout editor is open */

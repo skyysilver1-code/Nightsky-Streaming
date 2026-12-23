@@ -18,6 +18,12 @@
     <string name="custom_preset_failed">Could not complete that preset action</string>
     <string name="custom_preset_custom">%1$s · Custom</string>
     <string name="custom_preset_selected">%1$s · Selected</string>
+    <string name="controls_offline">Edit controls without a PC</string>
+    <string name="controls_offline_preset">Edit controls with</string>
+    <string name="controls_offline_current">Current settings</string>
+    <string name="controls_offline_layout">Gamepad layout to edit</string>
+    <string name="controls_offline_all_games">All games</string>
+    <string name="controls_offline_help">Not connected: nothing you press is sent. Go back or tap X when done.</string>
     <string name="preset_shortcut_add">Add to home screen</string>
     <string name="preset_shortcut_long_label">%1$s preset</string>
     <string name="preset_shortcut_desktop_label">%1$s · %2$s Desktop</string>

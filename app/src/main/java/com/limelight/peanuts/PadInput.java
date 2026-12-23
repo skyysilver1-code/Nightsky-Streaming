@@ -19,8 +19,10 @@ final class PadInput {
      * LT (brake) and RT (gas), each at the height the finger is on it (bottom 0, top full), off when it lifts.
      */
     static final int NXT_PEDAL = 3, NXT_WHEEL = 4;
-    /** A pedal's half height in radii (its half width is the radius) */
-    static final float PEDAL_H = 3f;
+    /** A pedal's half height in radii (its half width is the radius): the picture's shape, 218 x 738 */
+    static final float PEDAL_H = 738f / 218;
+    /** How far the cap's centre goes from the pedal's middle, in radii: resting in the picture (its bottom) to as far from the top */
+    static final float PEDAL_TRAVEL = (1 - 2 * 97f / 738) * PEDAL_H;
     static final int NXT_FINGER_POINT = 0, NXT_CONTACT_AREA = 1, NXT_BOTH = 2;
     // DM_BTN_* (ControlsDoc.PRESS order)
     static final long BTN_A = 1L, BTN_B = 1L << 1, BTN_X = 1L << 2, BTN_Y = 1L << 3, BTN_LS = 1L << 4, BTN_RS = 1L << 5,
@@ -213,10 +215,10 @@ final class PadInput {
         pedal[0] = pedals[0]; pedal[1] = pedals[1];
     }
 
-    /** A pedal at the finger's height: 0 at its bottom, 1 at its top (the last few % are off and full, so both are easy to hit) */
+    /** A pedal at the finger's height, the cap's centre under the finger: 0 at the cap's rest at the bottom and below, 1 at its top and above */
     private static float press(Control e, float y) {
-        float h = e.r * PEDAL_H, v = (e.y + h - y) / (2 * h);
-        v = (v - 0.04f) / 0.92f;
+        float h = e.r * PEDAL_TRAVEL, v = (e.y + h - y) / (2 * h);
+        v = (v - 0.01f) / 0.98f;   // the very ends are off and full
         return v <= 0 ? 0 : v >= 1 ? 1 : v;
     }
 

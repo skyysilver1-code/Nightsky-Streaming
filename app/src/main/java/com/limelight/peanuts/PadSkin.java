@@ -23,6 +23,11 @@ public final class PadSkin {
     static final String DIR = "padskin/";
 
     /** A stored value, or the default for one this build does not know */
+    /** Nightsky: the wheel page's pictures: the steering wheel, and each pedal's track and the cap that slides on it */
+    static final String WHEEL = "padskin/race/wheel.png";
+    static String pedalTrack(boolean gas) { return "padskin/race/track_" + (gas ? "gas" : "brake") + ".png"; }
+    static String pedalCap(boolean gas) { return "padskin/race/cap_" + (gas ? "gas" : "brake") + ".png"; }
+
     public static int style(int v) { return v >= 0 && v < COUNT ? v : DEFAULT; }
 
     private static String pick(String folder, String name, boolean pressed) { return DIR + folder + "/" + name + (pressed ? "_pressed" : "") + ".png"; }
@@ -124,6 +129,8 @@ public final class PadSkin {
     /** Every picture this class can name (the test checks each is in the assets) */
     static java.util.List<String> all() {
         java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        out.add(WHEEL);
+        for (boolean gas : new boolean[] {false, true}) { out.add(pedalTrack(gas)); out.add(pedalCap(gas)); }
         String[] keys = {"a", "b", "x", "y", "l", "r", "zl", "zr", "l3", "r3", "minus", "plus"};
         for (int s = 0; s < COUNT; s++)
             for (String k : keys)

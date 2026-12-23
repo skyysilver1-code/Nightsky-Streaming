@@ -236,6 +236,7 @@ final class ThorControlsLayout extends LinearLayout {
         settingsVisible = false; settingsReturn=null; settingsExit=this::buildControls; keyboard = null;
         fullscreenShortcuts = null;
         performance = new ThorPerformanceView(getContext(), sink::streamStats);
+        performance.fpsOnly = gamepadShown() && getResources().getConfiguration().screenWidthDp < 500;
         performance.setVisibility(bindings.performance ? VISIBLE : GONE);
         padStats = bindings.padStats && !keyboardOnly ? new ThorPadStatsView(getContext(), () -> sink.padStatsText(bindings.padStats, bindings.padStats && bindings.padMode == 0, bindings.padMode, !bindings.padHideFrameTime)) : null;
         if (!fullscreen && !keyboardOnly) addToolbar();

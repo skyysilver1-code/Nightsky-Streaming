@@ -166,6 +166,7 @@ final class ControlsPainter {
     void wheel(Canvas c, float x, float y, float r, float turnDeg, int rgb) {
         c.save();
         c.rotate(turnDeg, x, y);
+        if (racePicture(c, PadSkin.WHEEL, x, y, 2 * r * 796 / 788, 2 * r * 796 / 788)) { c.restore(); return; }   // else drawn, below
         float rim = r * 0.17f, ring = r - rim / 2;
         wheelPaint.setStyle(Paint.Style.FILL);
         wheelPaint.setShader(null);
@@ -228,6 +229,12 @@ final class ControlsPainter {
      * to the value (orange for the gas, light grey for the brake), a ribbed cap at the value, the percent and its name below.
      */
     void pedal(Canvas c, float x, float y, float r, float value, boolean gas, int rgb) {
+        if (racePicture(c, PadSkin.pedalTrack(gas), x, y, 2 * r, 2 * r * PadInput.PEDAL_H)) {
+            float at = y + r * PadInput.PEDAL_TRAVEL * (1 - 2 * value), cw = 2 * r * 177 / 218;
+            racePicture(c, PadSkin.pedalCap(gas), x, at, cw, cw * 144 / 177);
+            pedalText(c, x, y, r, value, gas);
+            return;
+        }
         float hw = r, hh = r * PadInput.PEDAL_H, cr = r * 0.32f;
         RectF track = new RectF(x - hw, y - hh, x + hw, y + hh);
         wheelPaint.setShader(null);
@@ -268,15 +275,24 @@ final class ControlsPainter {
             float ly = cap.top + cap.height() * k / 5f;
             c.drawLine(cap.left + r * 0.08f, ly, cap.right - r * 0.08f, ly, wheelLine);
         }
-        // percent and name
-        ink.setColor(Color.argb(a(230), 0xE6, 0xE8, 0xEC));
-        ink.setTextAlign(Paint.Align.CENTER);
-        ink.setTextSize(r * 0.42f);
-        ink.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        c.drawText(Math.round(value * 100) + "%", x, y - hh + r * 0.62f, ink);
-        ink.setTextSize(r * 0.5f);
-        c.drawText(gas ? "GAS" : "BRAKE", x, y + hh + r * 0.62f, ink);
+        pedalText(c, x, y, r, value, gas);
     }
+
+    /** How far the pedal is pressed and its name, under it */
+    private void pedalText(Canvas c, float x, float y, float r, float value, boolean gas) {
+        float hh = r * PadInput.PEDAL_H;
+        ink.setTextAlign(Paint.Align.CENTER);
+        ink.setTypeface(Typeface.DEFAULT_BOLD);
+        ink.setTextSize(r * 0.42f);
+        ink.setColor(Color.argb(a(230), 0xE6, 0xE8, 0xEC));
+        c.drawText(gas ? "GAS" : "BRAKE", x, y + hh + r * 0.52f, ink);
+        ink.setTextSize(r * 0.36f);
+        ink.setColor(Color.argb(a(170), 0xE6, 0xE8, 0xEC));
+        c.drawText(Math.round(value * 100) + "%", x, y + hh + r * 0.98f, ink);
+    }
+
+    /** The wheel page's own pictures (the user's Racing-Controls), whatever the theme; they follow the opacity as a theme's do */
+    private boolean racePicture(Canvas c, String path, float x, float y, float w, float h) { return art != null && themePicture(c, path, x, y, w, h); }
 
     private static int blend(int a, int b, float t) {
         return Color.rgb(Math.round(Color.red(a) + (Color.red(b) - Color.red(a)) * t),

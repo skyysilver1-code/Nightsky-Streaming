@@ -119,6 +119,7 @@ public class ShellIntentCompatibilityTest {
         assertFalse(exported(HostStreamSettings.class));
         // Nightsky: only the launcher, on this app's behalf, may switch presets.
         assertFalse(exported(com.limelight.preferences.PresetShortcutActivity.class));
+        assertFalse(exported(ControlsEditorActivity.class));
     }
 
     private boolean exported(Class<? extends Activity> screen) {

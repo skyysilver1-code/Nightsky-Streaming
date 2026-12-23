@@ -60,37 +60,46 @@ public final class Defaults {
     /**
      * Nightsky's wheel page: where its controls start, in the whole view (the controls panel): the wheel (the left stick, made
      * larger) at the left, the brake (LT) and gas (RT) pedals at the bottom right, the face buttons above them, the right stick
-     * for the camera between; the shoulders and small buttons along the top. {id, landscape x, y, portrait x, y, size}
+     * for the camera between; the shoulders and small buttons along the top. {id, landscape x, y, size, portrait x, y, size}
      */
     private static final Object[][] WHEEL = {
-            {"l", 0.050f, 0.090f, 0.080f, 0.060f, 1f},
-            {"r", 0.950f, 0.090f, 0.920f, 0.060f, 1f},
-            {"l3", 0.280f, 0.080f, 0.260f, 0.060f, 1f},
-            {"minus", 0.420f, 0.080f, 0.420f, 0.060f, 1f},
-            {"plus", 0.580f, 0.080f, 0.580f, 0.060f, 1f},
-            {"r3", 0.720f, 0.080f, 0.740f, 0.060f, 1f},
-            {"stick_l", 0.250f, 0.560f, 0.270f, 0.450f, 1.55f},
-            {"dpad", 0.520f, 0.840f, 0.140f, 0.870f, 0.75f},
-            {"stick_r", 0.500f, 0.300f, 0.620f, 0.240f, 0.75f},
-            {"a", 0.785f, 0.330f, 0.930f, 0.390f, 0.9f},
-            {"b", 0.715f, 0.450f, 0.850f, 0.460f, 0.9f},
-            {"x", 0.715f, 0.210f, 0.850f, 0.320f, 0.9f},
-            {"y", 0.645f, 0.330f, 0.770f, 0.390f, 0.9f},
-            {"zl", 0.830f, 0.730f, 0.600f, 0.760f, 0.9f},
-            {"zr", 0.945f, 0.730f, 0.860f, 0.760f, 0.9f},
-            {"home", 0.890f, 0.818f, 0.420f, 0.940f, 1f},
-            {"capture", 0.110f, 0.818f, 0.580f, 0.940f, 1f},
+            {"l", 0.070f, 0.090f, 0.9f, 0.080f, 0.060f, 1f},
+            {"l3", 0.220f, 0.090f, 0.9f, 0.260f, 0.060f, 1f},
+            {"minus", 0.380f, 0.090f, 0.9f, 0.420f, 0.060f, 1f},
+            {"plus", 0.500f, 0.090f, 0.9f, 0.580f, 0.060f, 1f},
+            {"r3", 0.620f, 0.090f, 0.9f, 0.740f, 0.060f, 1f},
+            {"r", 0.930f, 0.090f, 0.9f, 0.920f, 0.060f, 1f},
+            {"stick_l", 0.215f, 0.560f, 1.4f, 0.275f, 0.520f, 2.15f},
+            {"zl", 0.735f, 0.535f, 1.35f, 0.660f, 0.680f, 1.45f},
+            {"zr", 0.905f, 0.535f, 1.35f, 0.880f, 0.680f, 1.45f},
+            {"a", 0.595f, 0.345f, 0.72f, 0.945f, 0.270f, 0.85f},
+            {"b", 0.532f, 0.427f, 0.72f, 0.860f, 0.353f, 0.85f},
+            {"x", 0.532f, 0.263f, 0.72f, 0.860f, 0.187f, 0.85f},
+            {"y", 0.469f, 0.345f, 0.72f, 0.775f, 0.270f, 0.85f},
+            {"stick_r", 0.532f, 0.635f, 0.68f, 0.600f, 0.270f, 0.75f},
+            {"dpad", 0.532f, 0.870f, 0.68f, 0.140f, 0.900f, 0.75f},
+            {"home", 0.340f, 0.930f, 0.9f, 0.330f, 0.940f, 1f},
+            {"capture", 0.070f, 0.930f, 0.9f, 0.450f, 0.940f, 1f},
     };
+
+    private static ControlsDoc.Control makeWheel(Object[] p, boolean landscape) {
+        int at = landscape ? 1 : 4;
+        ControlsDoc.Control c = ControlsDoc.control((String) p[0], (Float) p[at], (Float) p[at + 1]);
+        c.size = (Float) p[at + 2];
+        c.shown = !ControlsDoc.HOME.equals(c.kind) && !ControlsDoc.CAPTURE.equals(c.kind);
+        return c;
+    }
+
+    /** Nightsky: one control of the wheel page as its default has it, or null for a button of the player's own */
+    public static ControlsDoc.Control wheelControl(String id, boolean landscape) {
+        for (Object[] p : WHEEL) if (p[0].equals(id)) return makeWheel(p, landscape);
+        return null;
+    }
 
     /** Nightsky: the wheel page's layout before the player moves anything */
     public static List<ControlsDoc.Control> wheel(boolean landscape) {
         List<ControlsDoc.Control> out = new ArrayList<>();
-        for (Object[] p : WHEEL) {
-            ControlsDoc.Control c = ControlsDoc.control((String) p[0], (Float) p[landscape ? 1 : 3], (Float) p[landscape ? 2 : 4]);
-            c.size = (Float) p[5];
-            c.shown = !ControlsDoc.HOME.equals(c.kind) && !ControlsDoc.CAPTURE.equals(c.kind);
-            out.add(c);
-        }
+        for (Object[] p : WHEEL) out.add(makeWheel(p, landscape));
         return out;
     }
 
