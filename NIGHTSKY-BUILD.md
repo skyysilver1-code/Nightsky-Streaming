@@ -26,6 +26,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
 
+## Changes in Build 403
+
+- **Centred grid** in the gamepad and wheel layout editor: the lines and the places a control snaps to are counted from the middle of the panel (`EditorModel.moveTo`, `TouchControls.drawGrid`) instead of its top left corner, with the two middle lines brighter. Saved layouts are not moved.
+
 ## Changes in Build 401
 
 - **Wheel page art**: the user's Racing-Controls sheet, cut into a wheel (made exactly round, so it turns true), two pedal tracks (cleared of their caps) and two caps, in `assets/padskin/race/`; drawn by `ControlsPainter.wheel` / `pedal` whatever the theme, with the drawn look of Build 400 left as the fallback. A pedal has the picture's shape (`PadInput.PEDAL_H`), and its cap's centre is under the finger (`PEDAL_TRAVEL`): 0 % where it rests, 100 % at the top.

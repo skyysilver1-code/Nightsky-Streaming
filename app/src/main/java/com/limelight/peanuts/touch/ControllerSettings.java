@@ -18,7 +18,7 @@ public final class ControllerSettings {
     public static final boolean BESIDE = true;
     /** Hide after no touch ("hide_after", seconds, AutoHide.AFTER; 0: Off) */
     public static final int HIDE_AFTER = 0;
-    /** Grid size ("grid_size", dp): a dragged centre lands on a multiple of it */
+    /** Grid size ("grid_size", dp): a dragged centre lands on a multiple of it from the middle of the screen */
     public static final int GRID_DP = 16;
     public static final int[] GRID_SIZES = {8, 12, 16, 24, 32};
     /** Swipe sensitivity ("swipe", 0.25 to 3): how far a swipe of the right stick in Swipe mode tilts it (StickFloat.swipe) */

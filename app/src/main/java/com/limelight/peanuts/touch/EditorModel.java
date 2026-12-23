@@ -74,13 +74,16 @@ public final class EditorModel {
     // ---- Changes ----
     /**
      * Puts control i's centre at (x, y), fractions of a w x h view, kept inside it; with Grid on the centre snaps to the nearest grid line, grid pixels apart
+     * (Nightsky: counted from the middle of the view, so there is always a line through it and both sides match)
      */
     public void moveTo(int i, float x, float y, int w, int h, float gridPx) {
         ControlsDoc.Control c = controls.get(i);
         float px = x * w, py = y * h;
-        if (grid && gridPx > 0) { px = Math.round(px / gridPx) * gridPx; py = Math.round(py / gridPx) * gridPx; }
+        if (grid && gridPx > 0) { px = snap(px, w, gridPx); py = snap(py, h, gridPx); }
         c.x = clamp01(px / w); c.y = clamp01(py / h);
     }
+
+    private static float snap(float v, int length, float gridPx) { return length / 2f + Math.round((v - length / 2f) / gridPx) * gridPx; }
 
     /** Control i's size, 0.5 to 4.0 in steps of 0.1 */
     public void setSize(int i, float size) {

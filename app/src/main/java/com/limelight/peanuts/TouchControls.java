@@ -166,7 +166,7 @@ public final class TouchControls extends View {
     private int mode = MODE_AUTO;   // the "On-screen controls" setting (setMode)
     private float opacity, scale;
     private boolean haptics, fit;   // fit: Fit to screen, everything shrinks on a short screen
-    private float gridDp = ControllerSettings.GRID_DP;   // Grid size: a centre dragged with Grid on lands on a multiple of it
+    private float gridDp = ControllerSettings.GRID_DP;   // Grid size: a centre dragged with Grid on lands on a multiple of it from the middle
 
     // The layout in pixels, as the host has it (src: each one's index in the screen's list of controls)
     private int n, nHost;   // drawn; the first nHost go to the host
@@ -1350,11 +1350,7 @@ public final class TouchControls extends View {
         if (sample != null && editing) {   // Settings' full-screen editor: a dark grid of Grid size, and the picture's place outlined (drawEditor)
             c.drawColor(Color.rgb(16, 17, 20));
             if (backdrop != null) drawBackdrop(c);   // the grid over it
-            float g = gridDp * getResources().getDisplayMetrics().density, sw0 = line.getStrokeWidth();
-            line.setColor(Color.argb(40, 255, 255, 255)); line.setStrokeWidth(1);
-            for (float gx = g; gx < getWidth(); gx += g) c.drawLine(gx, 0, gx, getHeight(), line);
-            for (float gy = g; gy < getHeight(); gy += g) c.drawLine(0, gy, getWidth(), gy, line);
-            line.setStrokeWidth(sw0);
+            drawGrid(c, 40);
         } else if (sample != null) {
             c.drawColor(Color.BLACK);
             if (backdrop != null) drawBackdrop(c);
@@ -1401,6 +1397,21 @@ public final class TouchControls extends View {
         }
     }
 
+    /** Nightsky: the grid EditorModel.moveTo snaps to, outwards from the middle; the two lines through the middle stand out */
+    private void drawGrid(Canvas c, int alpha) {
+        float w = getWidth(), h = getHeight(), g = gridDp * getResources().getDisplayMetrics().density, sw = line.getStrokeWidth();
+        line.setStrokeWidth(1);
+        for (int k = 0; k * g < Math.max(w, h) / 2; k++) {
+            line.setColor(Color.argb(k == 0 ? 3 * alpha : alpha, 255, 255, 255));
+            for (int side = k == 0 ? 1 : -1; side <= 1; side += 2) {
+                float x = w / 2 + side * k * g, y = h / 2 + side * k * g;
+                if (x > 0 && x < w) c.drawLine(x, 0, x, h, line);
+                if (y > 0 && y < h) c.drawLine(0, y, w, y, line);
+            }
+        }
+        line.setStrokeWidth(sw);
+    }
+
     /** The editor: the picture's outline, each group's frame (the one held filled), the buttons along the top and what to do */
     private void drawEditor(Canvas c, float dp) {
         int w = getWidth(), h = getHeight();
@@ -1409,13 +1420,7 @@ public final class TouchControls extends View {
         rect.set(picX * w, picY * h, (picX + picW) * w, (picY + picH) * h);
         if (dragI == PICTURE && moved) { fill.setColor(Color.argb(50, 255, 210, 60)); c.drawRect(rect, fill); }
         c.drawRect(rect, line);
-        if (editor.grid && host) {   // the lines a dragged centre snaps to (Settings' editor has them as its background)
-            float g = gridDp * dp;
-            line.setColor(Color.argb(36, 255, 255, 255)); line.setStrokeWidth(1);
-            for (float gx = g; gx < w; gx += g) c.drawLine(gx, 0, gx, h, line);
-            for (float gy = g; gy < h; gy += g) c.drawLine(0, gy, w, gy, line);
-            line.setStrokeWidth(sw);
-        }
+        if (editor.grid && host) drawGrid(c, 36);   // the lines a dragged centre snaps to (Settings' editor has them as its background)
         // The control held or tapped: a yellow ring, and dashed the area a touch reaches it in (the host's: a stick 1.4 times its radius, the D-pad 1.3)
         int s = trying ? -1 : dragI >= 0 ? dragI : editor.selected();
         for (int j = 0; j < n; j++) {

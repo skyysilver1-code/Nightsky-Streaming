@@ -206,4 +206,25 @@ public class PadInputTest {
             assertEquals(size, editor.get(editor.index("stick_l")).size, 0f);
         }
     }
+
+    @Test
+    public void theGridIsCentredSoTheMiddleAndMirroredPlacesAreOnIt() {
+        var editor = new com.limelight.peanuts.touch.EditorModel(com.limelight.peanuts.touch.Defaults.wheel(false), true);
+        int i = editor.index("stick_l"), w = 1271, h = 1003;   // neither a whole number of grid steps
+        float g = 56;
+        editor.moveTo(i, 0.51f, 0.49f, w, h, g);
+        assertEquals(0.5f, editor.get(i).x, 1e-5f);
+        assertEquals(0.5f, editor.get(i).y, 1e-5f);
+        for (float x = 0.05f; x < 0.5f; x += 0.07f) {
+            editor.moveTo(i, x, x, w, h, g);
+            float left = editor.get(i).x, top = editor.get(i).y;
+            assertEquals(0, Math.IEEEremainder((left - 0.5) * w, g), 0.01);
+            editor.moveTo(i, 1 - x, 1 - x, w, h, g);
+            assertEquals(1 - left, editor.get(i).x, 1e-5f);
+            assertEquals(1 - top, editor.get(i).y, 1e-5f);
+        }
+        editor.grid = false;
+        editor.moveTo(i, 0.51f, 0.49f, w, h, g);
+        assertEquals(0.51f, editor.get(i).x, 1e-5f);
+    }
 }
