@@ -50,6 +50,8 @@ final class PadInput {
     /** The wheel's turn now (radians, right positive), the steering lock (lock to lock, radians) and each pedal (LT, RT: 0..1) */
     float wheelTurn;
     float wheelLock = (float) Math.toRadians(180);
+    /** Nightsky: each stick's (left, right) input radius: how far a finger goes for full tilt, as a multiple of Peanuts' STICK_FULL radii */
+    final float[] stickRange = {1, 1};
     final float[] pedal = new float[2];
 
     PadInput() {
@@ -198,7 +200,8 @@ final class PadInput {
      */
     private void tilt(Pointer q) {
         Control k = c[q.ctl];
-        float x = (q.x - q.x0) * aspect() / (k.r * STICK_FULL), y = (q.y0 - q.y) / (k.r * STICK_FULL), m = (float) Math.sqrt(x * x + y * y);
+        float full = k.r * STICK_FULL * stickRange[k.stick];
+        float x = (q.x - q.x0) * aspect() / full, y = (q.y0 - q.y) / full, m = (float) Math.sqrt(x * x + y * y);
         if (m > 1) { x /= m; y /= m; }
         if (m < STICK_DEAD) x = y = 0;
         sx[k.stick] = x; sy[k.stick] = y;

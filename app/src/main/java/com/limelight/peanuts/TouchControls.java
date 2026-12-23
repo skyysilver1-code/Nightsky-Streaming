@@ -280,6 +280,7 @@ public final class TouchControls extends View {
         ControlsDoc.style = mp.getInt("button_style", ControlsDoc.XBOX) == ControlsDoc.PLAYSTATION ? ControlsDoc.PLAYSTATION : ControlsDoc.XBOX;
         setTheme(PadSkin.style(mp.getInt("button_theme", PadSkin.DEFAULT)));   // the button pictures (PadSkin)
         nat.wheelLock = (float) Math.toRadians(wheelLock());
+        for (int s = 0; s < 2; s++) nat.stickRange[s] = stickRange(s) / 100f;
         painter.skin = Skins.load(getContext(), p.getString(own(p, "skin"), ""));   // "": the default look; a skin that cannot be read draws as none
     }
 
@@ -1166,7 +1167,8 @@ public final class TouchControls extends View {
             if (smode[s] == StickFloat.SWIPE) {   // the movement since the last event tilts it, not the place; full tilt at 0.8 radii (input_map.c STICK_FULL)
                 float[] v = up ? new float[2] : StickFloat.swipe(x - swX[s], y - swY[s], floatR[s], swipeSens);
                 swX[s] = x; swY[s] = y;
-                x = waitX[s] + floatDx[s] + v[0] * 0.8f * floatR[s]; y = waitY[s] + floatDy[s] - v[1] * 0.8f * floatR[s];
+                float full = 0.8f * floatR[s] * nat.stickRange[s];   // a swipe has its own sensitivity: the input radius cancels out
+                x = waitX[s] + floatDx[s] + v[0] * full; y = waitY[s] + floatDy[s] - v[1] * full;
                 removeCallbacks(rest[s]);
                 if (!up) postDelayed(rest[s], StickFloat.SWIPE_REST_MS);
             } else { x += floatDx[s]; y += floatDy[s]; }
@@ -1623,6 +1625,11 @@ public final class TouchControls extends View {
 
     /** Nightsky: the wheel page's steering ratio: degrees of wheel turn lock to lock (half of it each way gives full steering) */
     static final int WHEEL_LOCK_MIN = 60, WHEEL_LOCK_MAX = 900, WHEEL_LOCK_STEP = 15, WHEEL_LOCK_DEFAULT = 180;
+    /** Nightsky: a stick's input radius in percent (0 left, 1 right), for the gamepad and the wheel page alike: 100 is Peanuts' */
+    static final int STICK_RANGE_MIN = 50, STICK_RANGE_MAX = 400, STICK_RANGE_STEP = 10, STICK_RANGE_DEFAULT = 100;
+    static String stickRangeKey(int s) { return s == 1 ? "stick_range_r" : "stick_range_l"; }
+    int stickRange(int s) { return Math.max(STICK_RANGE_MIN, Math.min(STICK_RANGE_MAX, mainPrefs().getInt(stickRangeKey(s), STICK_RANGE_DEFAULT))); }
+
     int wheelLock() {
         int v = prefs().getInt("wheel_lock", WHEEL_LOCK_DEFAULT);
         return Math.max(WHEEL_LOCK_MIN, Math.min(WHEEL_LOCK_MAX, v));
@@ -1678,7 +1685,7 @@ public final class TouchControls extends View {
         requestLayout();
     }
 
-    private void settingsRows(Context ctx, LinearLayout box, Runnable close) {
+    void settingsRows(Context ctx, LinearLayout box, Runnable close) {
         refreshPrefs();
         TextView st = new TextView(ctx);
         st.setText("Buttons");
@@ -1776,6 +1783,28 @@ public final class TouchControls extends View {
             g.check(4300 + 10 * side + StickFloat.mode(stickMode(ctx, right)));
             g.setOnCheckedChangeListener((gr, id) -> { stickMode(ctx, right, StickFloat.MODES[id - 4300 - 10 * (right ? 1 : 0)]); prof = null; relayout(); });
             box.addView(t); box.addView(g);
+
+            // Nightsky: how far the finger goes from where it came down for full tilt
+            int s = side;
+            TextView rl = new TextView(ctx);
+            SeekBar rs = new SeekBar(ctx);
+            rs.setContentDescription((right ? "Right" : "Left") + " stick input radius");
+            rs.setMax((STICK_RANGE_MAX - STICK_RANGE_MIN) / STICK_RANGE_STEP);
+            rs.setProgress((stickRange(s) - STICK_RANGE_MIN) / STICK_RANGE_STEP);
+            rs.setKeyProgressIncrement(1);
+            Runnable rlLabel = () -> rl.setText((right ? "Right" : "Left") + " stick input radius " + (STICK_RANGE_MIN + rs.getProgress() * STICK_RANGE_STEP) + " % (higher: slide further for full tilt)");
+            rlLabel.run();
+            rs.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar b, int v, boolean user) {
+                    rlLabel.run();
+                    int percent = STICK_RANGE_MIN + v * STICK_RANGE_STEP;
+                    mainPrefs().edit().putInt(stickRangeKey(s), percent).apply();
+                    nat.stickRange[s] = percent / 100f;
+                }
+                @Override public void onStartTrackingTouch(SeekBar b) {}
+                @Override public void onStopTrackingTouch(SeekBar b) {}
+            });
+            box.addView(rl); box.addView(rs);
         }
 
         LinearLayout tools = new LinearLayout(ctx);

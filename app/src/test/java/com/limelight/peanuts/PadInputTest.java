@@ -257,4 +257,15 @@ public class PadInputTest {
         p.event(PadInput.AM_UP, 0, 0.15f, 0.5f, 0);
         assertEquals(0f, p.sy[0], 0f);
     }
+
+    @Test
+    public void aLargerInputRadiusNeedsALongerSlideForTheSameTilt() {
+        PadInput p = pad();
+        p.stickRange[0] = 2;   // twice as far
+        p.event(PadInput.AM_DOWN, 0, 0.15f, 0.5f, 0);
+        p.event(PadInput.AM_MOVE, 0, 0.15f, 0.5f - 0.08f, 0);   // half way at 100 % (aFixedStickStays...)
+        assertEquals(0.25f, p.sy[0], 1e-3f);
+        p.event(PadInput.AM_MOVE, 0, 0.15f, 0.5f - 0.32f, 0);   // off the stick, still its finger
+        assertEquals(1f, p.sy[0], 1e-3f);
+    }
 }
