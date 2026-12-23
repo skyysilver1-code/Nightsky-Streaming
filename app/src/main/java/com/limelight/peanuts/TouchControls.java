@@ -462,10 +462,10 @@ public final class TouchControls extends View {
      * of A, B, X and Y within 1.5 radii of both (pressed together); Touch beside the buttons decides the rest
      */
     private boolean onControls(float x, float y) {
+        if (tallAt(x, y) >= 0) return true;   // Nightsky: a pedal or shoulder, anywhere on it
         int face = 0;
         for (int i = 0; i < n; i++) {
             float dx = x - cx[i], dy = y - cy[i], d = (float) Math.sqrt(dx * dx + dy * dy) / r[i];
-            if (tall[i] > 0) d = Math.max(Math.abs(dx), Math.abs(dy) / tall[i]) / r[i];
             if (d <= (kind[i] == STICK ? 1.4f : kind[i] == DPAD ? 1.3f : 1f)) return true;
             if (kind[i] == BUTTON && (buttons[i] & 0xF) != 0 && d <= 1.5f && ++face >= 2) return true;   // A B X Y: bits 0 to 3
         }
@@ -1237,7 +1237,7 @@ public final class TouchControls extends View {
                     invalidate();
                     break;
                 }
-                int fs = (smode[0] != StickFloat.FIXED || smode[1] != StickFloat.FIXED) && active()   // inactive: the touchscreen's; Hidden and Swipe: a stick takes its half
+                int fs = (smode[0] != StickFloat.FIXED || smode[1] != StickFloat.FIXED) && active() && tallAt(e.getX(i), e.getY(i)) < 0   // inactive: the touchscreen's; Hidden and Swipe: a stick takes its half
                         ? StickFloat.pick(n, kind, stick, cx, cy, r, floatId, e.getX(i), e.getY(i), smode, getWidth() / 2f) : -1;
                 if (fs >= 0 && onPicture(e.getX(i), e.getY(i)) && StickFloat.hit(n, kind, cx, cy, r, e.getX(i), e.getY(i)) != fs) fs = -1;   // on the picture: only a stick put there (the host has it parked)
                 if (fs >= 0) {

@@ -172,4 +172,29 @@ public class ThorGamepadPanelTest {
             assertNull(described(p, "Wheel"));
         }
     }
+
+    @Test
+    public void aPedalWorksByItselfAllOverItEvenWithAHiddenRightStickThatTakesItsHalf() {
+        android.content.Context context = org.robolectric.RuntimeEnvironment.getApplication();
+        for (String name : new String[] {"peanuts_touch_controls", "peanuts_touch_controls_wheel"})
+            context.getSharedPreferences(name, android.content.Context.MODE_PRIVATE).edit().putString("stick_r", "hidden").commit();
+        try (var c = Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()) {
+            Pads pads = new Pads();
+            DesktopControlsPanel p = Thor019Test.panel(c.get(), pads);
+            Thor019Test.layout(p, 640, 480);
+            described(p, "Show or hide the gamepad").performClick();
+            Thor019Test.layout(p, 640, 480);
+            described(p, "Wheel mode").performClick();
+            Thor019Test.layout(p, 640, 480);
+            View wheel = described(p, "Wheel");
+            float gx = 0.905f * wheel.getWidth(), gy = 0.535f * wheel.getHeight() - 90;   // near its top; no finger on the wheel
+            pads.reports.clear();
+            move(wheel, MotionEvent.ACTION_DOWN, gx, gy);
+            move(wheel, MotionEvent.ACTION_MOVE, gx, gy - 1);
+            assertFalse("the gas is pressed", pads.reports.isEmpty());
+            int[] gas = pads.reports.get(pads.reports.size() - 1);
+            assertTrue("nearly full: " + gas[2], gas[2] > 200);
+            assertEquals("the right stick keeps still", 0, gas[5] | gas[6]);
+        }
+    }
 }

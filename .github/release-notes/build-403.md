@@ -6,4 +6,4 @@
 - **Fixed sticks start from your finger:** touching the edge of a stick no longer tilts it. It stays centred until you move, like a floating stick, but it stays in its place.
 
 ## Fixed
-- **Brake and gas** now move on the screen with your finger, and their percentage counts. Before, the PC got the pedal but the picture stood still.
+- **Brake and gas** now move on the screen with your finger, and their percentage counts. Before, the PC got the pedal but the picture only moved while you were turning the wheel.

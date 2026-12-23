@@ -30,7 +30,7 @@ Always, before a new Nightjar release becomes the base: (1) audit the upstream d
 
 - **Centred grid** in the gamepad and wheel layout editor: the lines and the places a control snaps to are counted from the middle of the panel (`EditorModel.moveTo`, `TouchControls.drawGrid`) instead of its top left corner, with the two middle lines brighter. Saved layouts are not moved.
 - **LB, LT, RB and RT are twice as high**: the themes' pictures were made anew at twice the height (corners, rim and letters keep their shape), Peanuts' own look draws a taller pill, shortened only where another control or the edge is nearer (`TouchControls.shoulders`). A touch counts all over the shape (`PadInput.Control.tall`).
-- **The pedals' pictures move**: `TouchControls.poll` redrew only when a button or stick changed, so in Builds 400 and 401 the PC got the gas and brake but their caps and percentages stood still.
+- **The pedals' pictures move**: `TouchControls.poll` redrew only when a button or stick changed, so in Builds 400 and 401 the PC got the gas and brake but their caps and percentages stood still unless the wheel was turning. A floating right stick no longer takes a touch near a pedal's end.
 - **Fixed sticks tilt from where the finger comes down** (`PadInput.tilt`), as a floating one does, without leaving their place: a touch on their edge no longer throws them there.
 
 ## Changes in Build 401
