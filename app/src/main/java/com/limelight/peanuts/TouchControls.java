@@ -77,10 +77,17 @@ public final class TouchControls extends View {
     private int sentButtons; private byte sentLt, sentRt; private short sentLx, sentLy, sentRx, sentRy;
     /** Nightsky: no game picture in this view (the controls panel): the controls take the whole view, and a touch on none goes nowhere */
     private boolean noPicture;
+    /** Nightsky: the wheel page (its own layout and settings, in their own file; the theme and button names are the gamepad's) */
+    private boolean wheel;
+    private String prefsName = "touch_controls";
+    public boolean isWheel() { return wheel; }
 
     /** Nightsky: the controls in the controls panel, sending to sink; titleId names the game for its own layouts (16 hex digits), or null */
-    public static TouchControls forPanel(Context c, Sink sink, String titleId) {
-        TouchControls t = new TouchControls(c, true, true, true);
+    public static TouchControls forPanel(Context c, Sink sink, String titleId) { return forPanel(c, sink, titleId, false); }
+
+    /** As forPanel; wheel: the wheel page, a gamepad of its own whose left stick is a steering wheel and LT / RT pedals */
+    public static TouchControls forPanel(Context c, Sink sink, String titleId, boolean wheel) {
+        TouchControls t = new TouchControls(c, true, true, true, wheel);
         t.sink = sink;
         t.openSettings = t::showSettings;   // a long press on the show / hide button
         if (titleId != null) t.setGame(titleId);
@@ -94,7 +101,8 @@ public final class TouchControls extends View {
         int flags = PadInput.xboxFlags(b);
         for (int i = nHost; i < n; i++) if (held[i]) flags |= kind[i] == HOME ? com.limelight.nvstream.input.ControllerPacket.SPECIAL_BUTTON_FLAG
                 : com.limelight.nvstream.input.ControllerPacket.MISC_FLAG;
-        byte lt = (b & PadInput.BTN_ZL) != 0 ? (byte) 0xFF : 0, rt = (b & PadInput.BTN_ZR) != 0 ? (byte) 0xFF : 0;
+        byte lt = (b & PadInput.BTN_ZL) != 0 ? (byte) 0xFF : (byte) Math.round(nat.pedal[0] * 255),
+                rt = (b & PadInput.BTN_ZR) != 0 ? (byte) 0xFF : (byte) Math.round(nat.pedal[1] * 255);   // the wheel page's pedals: as far as they are pressed
         short lx = PadInput.axis(nat.sx[0]), ly = PadInput.axis(nat.sy[0]), rx = PadInput.axis(nat.sx[1]), ry = PadInput.axis(nat.sy[1]);
         if (flags == sentButtons && lt == sentLt && rt == sentRt && lx == sentLx && ly == sentLy && rx == sentRx && ry == sentRy) return;
         sentButtons = flags; sentLt = lt; sentRt = rt; sentLx = lx; sentLy = ly; sentRx = rx; sentRy = ry;
@@ -128,12 +136,16 @@ public final class TouchControls extends View {
     // DM_BTN_* of the D-pad (dm/host/dm_input.h, nn::hid::NpadButton order; ControlsDoc.PRESS has them all)
     private static final long LEFT = 1 << 12, UP = 1 << 13, RIGHT = 1 << 14, DOWN = 1 << 15;
     private static final int BUTTON = 0, STICK = 1, DPAD = 2, MAX = 24;   // input_map.h NXT_*, NXT_MAX
-    private static final int HOME = 3, CAPTURE = 4, ALL = MAX + 2;   // Home and Capture: the launcher's own, after the host's controls, never sent to it
+    private static final int HOME = 3, CAPTURE = 4, ALL = MAX + 2;
+    /** Nightsky's wheel page: the left stick drawn and turned as a steering wheel, LT and RT as the brake and gas pedals (PadInput) */
+    private static final int WHEEL = 5, PEDAL = 6;   // Home and Capture: the launcher's own, after the host's controls, never sent to it
     private static final int SHAPE_ROUND = 0, SHAPE_SHOULDER = 1;
 
     private final boolean input;   // the host takes touches (nxhost_input_touch)
     private final boolean host;    // a host is loaded in this process; without one (Settings' preview and editor, withoutHost) touches light the controls in Java
-    private SharedPreferences prefs() { return Prefs.open(getContext(), "touch_controls"); }   // read again when the other process wrote it (Prefs.open)
+    private SharedPreferences prefs() { return Prefs.open(getContext(), prefsName); }
+    /** Nightsky: the gamepad's own file, where the wheel page also reads the theme and the button names */
+    private SharedPreferences mainPrefs() { return Prefs.open(getContext(), "touch_controls"); }   // read again when the other process wrote it (Prefs.open)
     private boolean available;     // the host takes a layout (nxhost_touch_controls_set): the controls can be drawn
     private boolean shown = true;
     // Auto (a real controller used hides them until the last one disconnects) and Hide after no touch (hideAfter s; the touch that brings them back goes nowhere)
@@ -225,9 +237,13 @@ public final class TouchControls extends View {
     /** The controls without a game or host (Settings' preview and its editor): always drawn, over a dark sample picture; a touch lights the control */
     static TouchControls withoutHost(Context c) { return new TouchControls(c, false, false, false); }
 
-    private TouchControls(Context c, boolean input, boolean host, boolean noPicture) {
+    private TouchControls(Context c, boolean input, boolean host, boolean noPicture) { this(c, input, host, noPicture, false); }
+
+    private TouchControls(Context c, boolean input, boolean host, boolean noPicture, boolean wheel) {
         super(c);
         this.noPicture = noPicture;
+        this.wheel = wheel;
+        if (wheel) prefsName = "touch_controls_wheel";
         this.input = input;
         this.host = host;
         readPrefs();
@@ -248,8 +264,10 @@ public final class TouchControls extends View {
         hideAfter = p.getInt(own(p, "hide_after"), ControllerSettings.HIDE_AFTER);
         beside = p.getBoolean(own(p, "beside"), ControllerSettings.BESIDE);
         swipeSens = p.getFloat(own(p, "swipe"), ControllerSettings.SWIPE);
-        ControlsDoc.style = p.getInt("button_style", ControlsDoc.XBOX) == ControlsDoc.PLAYSTATION ? ControlsDoc.PLAYSTATION : ControlsDoc.XBOX;   // Nightsky
-        setTheme(PadSkin.style(p.getInt("button_theme", PadSkin.DEFAULT)));   // Nightsky: the button pictures (PadSkin)
+        SharedPreferences mp = mainPrefs();   // Nightsky: the gamepad's, also on the wheel page
+        ControlsDoc.style = mp.getInt("button_style", ControlsDoc.XBOX) == ControlsDoc.PLAYSTATION ? ControlsDoc.PLAYSTATION : ControlsDoc.XBOX;
+        setTheme(PadSkin.style(mp.getInt("button_theme", PadSkin.DEFAULT)));   // the button pictures (PadSkin)
+        nat.wheelLock = (float) Math.toRadians(wheelLock());
         painter.skin = Skins.load(getContext(), p.getString(own(p, "skin"), ""));   // "": the default look; a skin that cannot be read draws as none
     }
 
@@ -505,6 +523,7 @@ public final class TouchControls extends View {
             String gm = titleId == null ? null : prefs().getString(ControllerSettings.gameKey(right ? "stick_r" : "stick_l", titleId), null);   // the game's own: over any layout's
             smode[right ? 1 : 0] = StickFloat.mode(gm != null ? gm : c.mode);
         }
+        if (wheel) smode[0] = StickFloat.FIXED;   // the wheel stays where it is
         sticksRead = sticksNow();
         float[][] at = ControlsDoc.place(shifted(list, w >= h), w, h, d, !placed);
         n = 0;
@@ -515,7 +534,10 @@ public final class TouchControls extends View {
                 int k = ControlsDoc.STICK.equals(c.kind) ? STICK : ControlsDoc.DPAD.equals(c.kind) ? DPAD : ControlsDoc.HOME.equals(c.kind) ? HOME
                         : ControlsDoc.CAPTURE.equals(c.kind) ? CAPTURE : BUTTON;
                 int sh = c.id.equals("zl") || c.id.equals("l") || c.id.equals("zr") || c.id.equals("r") ? SHAPE_SHOULDER : SHAPE_ROUND;
-                int j = add(k, c.bits(), c.id.equals("stick_r") ? 1 : 0, sh, at[0][i], at[1][i], at[2][i], ControlsDoc.label(c));
+                int si = c.id.equals("stick_r") ? 1 : 0;
+                if (wheel && c.id.equals("stick_l")) k = WHEEL;   // Nightsky's wheel page
+                else if (wheel && (c.id.equals("zl") || c.id.equals("zr"))) { k = PEDAL; si = c.id.equals("zr") ? 1 : 0; }
+                int j = add(k, c.bits(), si, sh, at[0][i], at[1][i], at[2][i], ControlsDoc.label(c));
                 if (j >= 0) src[j] = i;
             }
             if (pass == 0) nHost = n;
@@ -525,7 +547,8 @@ public final class TouchControls extends View {
         // The host's units: centres normalized to the view, radii in units of its height; a stick's grab ring is its own (input_map.c)
         float[] f = new float[nHost * 6];
         for (int i = 0; i < nHost; i++) {
-            f[6 * i] = kind[i]; f[6 * i + 1] = buttons[i]; f[6 * i + 2] = stick[i];
+            f[6 * i] = kind[i] == WHEEL ? PadInput.NXT_WHEEL : kind[i] == PEDAL ? PadInput.NXT_PEDAL : kind[i];
+            f[6 * i + 1] = kind[i] == WHEEL || kind[i] == PEDAL ? 0 : buttons[i]; f[6 * i + 2] = stick[i];
             f[6 * i + 3] = cx[i] / w - (kind[i] == STICK && smode[stick[i]] != StickFloat.FIXED ? PARK : 0); f[6 * i + 4] = cy[i] / h; f[6 * i + 5] = r[i] / h;
         }
         int kept = input ? nat.setLayout(f) : host ? -1 : nHost;
@@ -610,7 +633,7 @@ public final class TouchControls extends View {
         cs = GameLayouts.near(game, doc, prof, gameKey != null && !(editing && !forGame));   // a layout made on a screen of a near shape (another device's)
         if (cs != null) { placed = true; source = "placed for a screen of a near shape"; return ControlsDoc.copy(cs); }
         placed = false; source = "the default";
-        return Defaults.controls(w >= h, defaultBand(w, h));
+        return wheel ? Defaults.wheel(w >= h) : Defaults.controls(w >= h, defaultBand(w, h));
     }
 
     /** The saved layout for all games could not be read the last time it was read: its text is kept in the pref "layout.bak" and nothing writes over it but the
@@ -1352,6 +1375,8 @@ public final class TouchControls extends View {
             ControlsDoc.Control ct = list.get(src[i]);
             int rgb = ct.color != null ? Colors.rgb(ct.color) : Colors.fill(doc.look, ct.id, accent);   // its own look over the layout's
             painter.opacity = Float.isNaN(ct.opacity) ? opacity : ct.opacity;
+            if (kind[i] == WHEEL) { painter.wheel(c, cx[i], cy[i], r[i], (float) Math.toDegrees(nat.wheelTurn), rgb); continue; }
+            if (kind[i] == PEDAL) { painter.pedal(c, cx[i], cy[i], r[i], nat.pedal[stick[i]], stick[i] == 1, rgb); continue; }
             if (kind[i] == STICK) {
                 int s = stick[i];
                 boolean fl = floatId[s] >= 0;   // Floating and Hidden: drawn where the thumb came down from the touch-down on, also while its input waits
@@ -1387,6 +1412,13 @@ public final class TouchControls extends View {
             if (src[j] != s) continue;
             float grab = kind[j] == STICK ? 1.4f : kind[j] == DPAD ? 1.3f : 1f;
             line.setColor(Color.rgb(255, 210, 60));
+            if (kind[j] == PEDAL) {   // Nightsky: a pedal's own shape
+                float ph = r[j] * PadInput.PEDAL_H;
+                line.setStrokeWidth(3 * dp); rect.set(cx[j] - r[j] - 6 * dp, cy[j] - ph - 6 * dp, cx[j] + r[j] + 6 * dp, cy[j] + ph + 6 * dp);
+                c.drawRoundRect(rect, 10 * dp, 10 * dp, line);
+                line.setPathEffect(null); line.setStrokeWidth(sw);
+                continue;
+            }
             line.setStrokeWidth(3 * dp); c.drawCircle(cx[j], cy[j], r[j] + 6 * dp, line);
             line.setStrokeWidth(1.5f * dp); line.setPathEffect(dash); c.drawCircle(cx[j], cy[j], r[j] * grab, line);
             line.setPathEffect(null); line.setStrokeWidth(sw);
@@ -1554,7 +1586,7 @@ public final class TouchControls extends View {
         box.setOrientation(LinearLayout.VERTICAL);
         android.app.AlertDialog[] sheet = new android.app.AlertDialog[1];
         settingsRows(getContext(), box, () -> { if (sheet[0] != null) sheet[0].dismiss(); });
-        sheet[0] = new com.limelight.peanuts.ui.Sheet(getContext()).setTitle("Gamepad").setView(box)
+        sheet[0] = new com.limelight.peanuts.ui.Sheet(getContext()).setTitle(wheel ? "Wheel" : "Gamepad").setView(box)
                 .setPositiveButton("Done", null).show();
     }
 
@@ -1562,6 +1594,13 @@ public final class TouchControls extends View {
     private void setTheme(int theme) {
         painter.theme = theme;
         if (theme != PadSkin.DEFAULT && painter.art == null) painter.art = new PadSkinArt(getContext().getAssets());
+    }
+
+    /** Nightsky: the wheel page's steering ratio: degrees of wheel turn lock to lock (half of it each way gives full steering) */
+    static final int WHEEL_LOCK_MIN = 60, WHEEL_LOCK_MAX = 900, WHEEL_LOCK_STEP = 15, WHEEL_LOCK_DEFAULT = 180;
+    int wheelLock() {
+        int v = prefs().getInt("wheel_lock", WHEEL_LOCK_DEFAULT);
+        return Math.max(WHEEL_LOCK_MIN, Math.min(WHEEL_LOCK_MAX, v));
     }
 
     /** Nightsky: whether the layout editor is open */
@@ -1590,7 +1629,7 @@ public final class TouchControls extends View {
         for (int i = 0; i < ControlsDoc.STYLE_NAMES.length; i++) { RadioButton b = new RadioButton(ctx); b.setId(4200 + i); b.setText(ControlsDoc.STYLE_NAMES[i]); sg.addView(b); }
         sg.check(4200 + ControlsDoc.style);
         sg.setOnCheckedChangeListener((g, id) -> {
-            prefs().edit().putInt("button_style", id - 4200).commit();
+            mainPrefs().edit().putInt("button_style", id - 4200).commit();
             ControlsDoc.style = id - 4200;
             relayout();
         });
@@ -1605,7 +1644,7 @@ public final class TouchControls extends View {
         tg.check(4400 + painter.theme);
         tg.setOnCheckedChangeListener((g, id) -> {
             int theme = PadSkin.style(id - 4400);
-            android.content.SharedPreferences.Editor e = prefs().edit().putInt("button_theme", theme);
+            android.content.SharedPreferences.Editor e = mainPrefs().edit().putInt("button_theme", theme);
             int names = theme == PadSkin.PLAYSTATION ? ControlsDoc.PLAYSTATION : theme == PadSkin.XBOX || theme == PadSkin.XBOX_CLASSIC ? ControlsDoc.XBOX : -1;
             if (names >= 0) { e.putInt("button_style", names); ControlsDoc.style = names; sg.check(4200 + names); }
             e.commit();
@@ -1644,8 +1683,32 @@ public final class TouchControls extends View {
         hp.setOnCheckedChangeListener((b, v) -> { haptics = v; prefs().edit().putBoolean(ControllerSettings.gameKey("haptics", titleId), v).commit(); });
         box.addView(hp);
 
+        if (wheel) {   // Nightsky: the steering ratio: how far the wheel turns for full lock, lock to lock
+            TextView wl = new TextView(ctx);
+            SeekBar ws = new SeekBar(ctx);
+            ws.setMax((WHEEL_LOCK_MAX - WHEEL_LOCK_MIN) / WHEEL_LOCK_STEP);
+            ws.setProgress((wheelLock() - WHEEL_LOCK_MIN) / WHEEL_LOCK_STEP);
+            Runnable wlLabel = () -> {
+                int deg = WHEEL_LOCK_MIN + ws.getProgress() * WHEEL_LOCK_STEP;
+                wl.setText("Steering ratio " + deg + "\u00b0 lock to lock (" + deg / 2 + "\u00b0 each way for full steering)");
+            };
+            wlLabel.run();
+            ws.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar b, int v, boolean user) {
+                    wlLabel.run();
+                    int deg = WHEEL_LOCK_MIN + v * WHEEL_LOCK_STEP;
+                    prefs().edit().putInt("wheel_lock", deg).apply();
+                    nat.wheelLock = (float) Math.toRadians(deg);
+                }
+                @Override public void onStartTrackingTouch(SeekBar b) {}
+                @Override public void onStopTrackingTouch(SeekBar b) {}
+            });
+            box.addView(wl); box.addView(ws);
+        }
+
         for (int side = 0; side < 2; side++) {
             boolean right = side == 1;
+            if (wheel && !right) continue;   // the wheel page's left stick is the wheel
             TextView t = new TextView(ctx);
             t.setText(right ? "Right stick" : "Left stick");
             RadioGroup g = new RadioGroup(ctx);

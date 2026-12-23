@@ -118,4 +118,73 @@ public class PadInputTest {
             com.limelight.peanuts.touch.ControlsDoc.style = before;
         }
     }
+
+    // Wheel mode: a wheel at the left, the brake (LT) and gas (RT) pedals at the right, in a square view
+    private static PadInput wheel() {
+        PadInput p = new PadInput();
+        p.layout(100, 100, 0, 0, 0, 0);
+        p.wheelLock = (float) Math.toRadians(180);   // 90 degrees each way
+        p.setLayout(new float[] {
+                PadInput.NXT_WHEEL, 0, 0, 0.30f, 0.50f, 0.25f,
+                PadInput.NXT_PEDAL, 0, 0, 0.70f, 0.60f, 0.08f,
+                PadInput.NXT_PEDAL, 0, 1, 0.90f, 0.60f, 0.08f,
+        });
+        return p;
+    }
+
+    @Test
+    public void theWheelTurnsWithTheFingerAroundItsCentreAndCentresWhenLetGo() {
+        PadInput p = wheel();
+        p.event(PadInput.AM_DOWN, 0, 0.30f, 0.30f, 0);   // the top of the rim
+        assertEquals(0f, p.sx[0], 1e-4f);
+        p.event(PadInput.AM_MOVE, 0, 0.30f + 0.2f * (float) Math.sin(Math.toRadians(45)), 0.50f - 0.2f * (float) Math.cos(Math.toRadians(45)), 0);
+        assertEquals("45 of 90 degrees right: half right", 0.5f, p.sx[0], 1e-3f);
+        assertEquals("steering only", 0f, p.sy[0], 0f);
+        p.event(PadInput.AM_MOVE, 0, 0.50f, 0.50f, 0);   // a quarter turn: full lock
+        assertEquals(1f, p.sx[0], 1e-3f);
+        p.event(PadInput.AM_MOVE, 0, 0.30f, 0.70f, 0);   // on past the lock: stays at full
+        assertEquals(1f, p.sx[0], 1e-3f);
+        p.event(PadInput.AM_MOVE, 0, 0.50f, 0.50f, 0);   // back a quarter: from the lock, not from where the finger went, so the middle
+        assertEquals(0f, p.sx[0], 1e-3f);
+        p.event(PadInput.AM_MOVE, 0, 0.30f, 0.30f, 0);   // and on round to the top: a quarter left, full lock left
+        assertEquals(-1f, p.sx[0], 1e-3f);
+        p.event(PadInput.AM_UP, 0, 0.30f, 0.30f, 0);
+        assertEquals(0f, p.wheelTurn, 0f);
+        assertEquals(0f, p.sx[0], 0f);
+    }
+
+    @Test
+    public void aLargerLockTurnsLessForTheSameTurnOfTheFinger() {
+        PadInput p = wheel();
+        p.wheelLock = (float) Math.toRadians(360);
+        p.event(PadInput.AM_DOWN, 0, 0.30f, 0.30f, 0);
+        p.event(PadInput.AM_MOVE, 0, 0.50f, 0.50f, 0);   // a quarter turn of 180 each way
+        assertEquals(0.5f, p.sx[0], 1e-3f);
+        p.event(PadInput.AM_MOVE, 0, 0.30f, 0.70f, 0);   // anticlockwise the other way round: left
+        p.event(PadInput.AM_MOVE, 0, 0.10f, 0.50f, 0);
+        p.event(PadInput.AM_MOVE, 0, 0.30f, 0.30f, 0);   // back at the top, a full turn later: on the lock
+        assertEquals(1f, p.sx[0], 1e-3f);
+    }
+
+    @Test
+    public void aPedalIsWhereTheFingerIsOnItAndOffWhenItLifts() {
+        PadInput p = wheel();
+        float top = 0.60f - 0.08f * PadInput.PEDAL_H, bottom = 0.60f + 0.08f * PadInput.PEDAL_H;
+        p.event(PadInput.AM_DOWN, 0, 0.90f, 0.60f, 0);   // gas, half way
+        assertEquals(0.5f, p.pedal[1], 1e-3f);
+        assertEquals(0f, p.pedal[0], 0f);
+        p.event(PadInput.AM_MOVE, 0, 0.90f, top, 0);
+        assertEquals(1f, p.pedal[1], 0f);
+        p.event(PadInput.AM_MOVE, 0, 0.98f, top - 0.2f, 0);   // off its top and side: still the gas, full
+        assertEquals(1f, p.pedal[1], 0f);
+        p.event(PadInput.AM_POINTER_DOWN, 1, 0.70f, bottom - 0.01f, 0);   // the brake, at its bottom: off
+        assertEquals(0f, p.pedal[0], 0f);
+        p.event(PadInput.AM_MOVE, 1, 0.70f, 0.60f + 0.08f * PadInput.PEDAL_H * 0.5f, 0);   // a quarter up
+        assertEquals(0.25f, p.pedal[0], 0.03f);
+        p.event(PadInput.AM_POINTER_UP, 0, 0.98f, top, 0);
+        assertEquals(0f, p.pedal[1], 0f);
+        assertTrue(p.pedal[0] > 0);
+        p.event(PadInput.AM_CANCEL, 0, 0, 0, 0);
+        assertEquals(0f, p.pedal[0], 0f);
+    }
 }

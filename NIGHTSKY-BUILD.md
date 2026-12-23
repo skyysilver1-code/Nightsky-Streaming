@@ -26,6 +26,15 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
 
+## Changes in Build 400
+
+- **Wheel mode** for driving games (GTA VI and the like): a Wheel mode button in the controls panel's top bar while the gamepad shows switches to the wheel page, a gamepad page of its own (`TouchControls.forPanel(..., wheel)`: its own preference file `peanuts_touch_controls_wheel`, so its own layout, per-game layouts, size and opacity, edited apart from the gamepad's; the theme and button names stay the gamepad's).
+  - The left stick is a **steering wheel**: a finger on it turns it with the finger's turn around its centre, as on a real wheel, up to the steering lock; the left stick's X goes from -1 to 1 over the lock (Y stays 0). It returns to the middle when the finger lifts.
+  - **Steering ratio** (the wheel page's settings): the wheel's turn lock to lock, 60 to 900 degrees in 15 degree steps, 180 by default (90 each way for full steering).
+  - LT and RT are the **brake and gas pedals**: tall pedals whose value is the height the finger is on (bottom 0, top full, the last 4 % at each end off and full), following the finger, 0 when it lifts; sent as analog triggers.
+  - In `PadInput` (the ported input_map.c) as two new kinds, NXT_WHEEL and NXT_PEDAL; drawn by `ControlsPainter.wheel` / `pedal` (leather rim with an orange top mark and stitching, three spokes, hub; pedals with ticks, a fill, a ribbed cap, percent and BRAKE / GAS); the editor frames a pedal by its own shape. Its first layout is `Defaults.wheel` (landscape for the Thor's bottom screen, portrait for a phone's panel).
+  - The stream menu's Edit gamepad edits the page showing.
+
 ## Changes in Build 399
 
 - **Gamepad themes**: Gamepad settings > Theme: Default (Peanuts' drawn look), Xbox, Xbox Classic (Back / Start), PlayStation, Switch 2 Graphite. The pictures are the user's (Controller-Buttons and Switch2-Graphite-Buttons), as their BananaNative Enhanced fork ships them, in `app/src/main/assets/padskin/`; its `PadSkin` (which picture a control shows) and `PadSkinArt` (decoded at the size drawn, kept) are ported into `com.limelight.peanuts`, and `ControlsPainter` draws them before Peanuts' own look. New here: Switch 2's Home and Capture pictures. The face buttons follow their place (the right one shows Xbox B / Circle); a button of your own keeps the default look. Choosing the Xbox or PlayStation theme also names the buttons that way (Buttons).

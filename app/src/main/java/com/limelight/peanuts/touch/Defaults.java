@@ -58,6 +58,43 @@ public final class Defaults {
     }
 
     /**
+     * Nightsky's wheel page: where its controls start, in the whole view (the controls panel): the wheel (the left stick, made
+     * larger) at the left, the brake (LT) and gas (RT) pedals at the bottom right, the face buttons above them, the right stick
+     * for the camera between; the shoulders and small buttons along the top. {id, landscape x, y, portrait x, y, size}
+     */
+    private static final Object[][] WHEEL = {
+            {"l", 0.050f, 0.090f, 0.080f, 0.060f, 1f},
+            {"r", 0.950f, 0.090f, 0.920f, 0.060f, 1f},
+            {"l3", 0.280f, 0.080f, 0.260f, 0.060f, 1f},
+            {"minus", 0.420f, 0.080f, 0.420f, 0.060f, 1f},
+            {"plus", 0.580f, 0.080f, 0.580f, 0.060f, 1f},
+            {"r3", 0.720f, 0.080f, 0.740f, 0.060f, 1f},
+            {"stick_l", 0.250f, 0.560f, 0.270f, 0.450f, 1.55f},
+            {"dpad", 0.520f, 0.840f, 0.140f, 0.870f, 0.75f},
+            {"stick_r", 0.500f, 0.300f, 0.620f, 0.240f, 0.75f},
+            {"a", 0.785f, 0.330f, 0.930f, 0.390f, 0.9f},
+            {"b", 0.715f, 0.450f, 0.850f, 0.460f, 0.9f},
+            {"x", 0.715f, 0.210f, 0.850f, 0.320f, 0.9f},
+            {"y", 0.645f, 0.330f, 0.770f, 0.390f, 0.9f},
+            {"zl", 0.830f, 0.730f, 0.600f, 0.760f, 0.9f},
+            {"zr", 0.945f, 0.730f, 0.860f, 0.760f, 0.9f},
+            {"home", 0.890f, 0.818f, 0.420f, 0.940f, 1f},
+            {"capture", 0.110f, 0.818f, 0.580f, 0.940f, 1f},
+    };
+
+    /** Nightsky: the wheel page's layout before the player moves anything */
+    public static List<ControlsDoc.Control> wheel(boolean landscape) {
+        List<ControlsDoc.Control> out = new ArrayList<>();
+        for (Object[] p : WHEEL) {
+            ControlsDoc.Control c = ControlsDoc.control((String) p[0], (Float) p[landscape ? 1 : 3], (Float) p[landscape ? 2 : 4]);
+            c.size = (Float) p[5];
+            c.shown = !ControlsDoc.HOME.equals(c.kind) && !ControlsDoc.CAPTURE.equals(c.kind);
+            out.add(c);
+        }
+        return out;
+    }
+
+    /**
      * Nightsky: the band of a view with no game picture (the controls panel): a portrait view's P2, which Peanuts keeps
      * under the picture (0.43 to 0.89 of the height), spread over the whole height instead
      */

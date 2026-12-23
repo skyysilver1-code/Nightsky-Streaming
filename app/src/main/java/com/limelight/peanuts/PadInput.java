@@ -13,6 +13,14 @@ final class PadInput {
     // MotionEvent actions (masked), as input_map.h repeats them
     static final int AM_DOWN = 0, AM_UP = 1, AM_MOVE = 2, AM_CANCEL = 3, AM_POINTER_DOWN = 5, AM_POINTER_UP = 6;
     static final int NXT_BUTTON = 0, NXT_STICK = 1, NXT_DPAD = 2, NXT_MAX = 24;
+    /**
+     * Nightsky's wheel mode: a steering wheel in the left stick's place, turned by a finger on it as a real wheel is (the
+     * finger's turn around its centre, up to the steering lock), back to the middle when the finger lifts; and two pedals,
+     * LT (brake) and RT (gas), each at the height the finger is on it (bottom 0, top full), off when it lifts.
+     */
+    static final int NXT_PEDAL = 3, NXT_WHEEL = 4;
+    /** A pedal's half height in radii (its half width is the radius) */
+    static final float PEDAL_H = 3f;
     static final int NXT_FINGER_POINT = 0, NXT_CONTACT_AREA = 1, NXT_BOTH = 2;
     // DM_BTN_* (ControlsDoc.PRESS order)
     static final long BTN_A = 1L, BTN_B = 1L << 1, BTN_X = 1L << 2, BTN_Y = 1L << 3, BTN_LS = 1L << 4, BTN_RS = 1L << 5,
@@ -24,7 +32,7 @@ final class PadInput {
             BUTTON_GRAB = 1.5f, BUTTON_HOLD = 1.5f;
 
     static final class Control { int kind; long buttons; int stick; float x, y, r; }
-    private static final class Pointer { int id, ctl, slot; float x, y, size; int on; long dir; }
+    private static final class Pointer { int id, ctl, slot; float x, y, size; int on; long dir; float angle = Float.NaN; }
 
     final Control[] c = new Control[NXT_MAX];
     int n;
@@ -37,6 +45,10 @@ final class PadInput {
     final float[] sx = new float[2], sy = new float[2];
     int pair = 50, diagonal = 80, method = NXT_FINGER_POINT, contact = 100;
     boolean dpadSlide = true;
+    /** The wheel's turn now (radians, right positive), the steering lock (lock to lock, radians) and each pedal (LT, RT: 0..1) */
+    float wheelTurn;
+    float wheelLock = (float) Math.toRadians(180);
+    final float[] pedal = new float[2];
 
     PadInput() {
         for (int i = 0; i < NXT_MAX; i++) c[i] = new Control();
@@ -56,6 +68,7 @@ final class PadInput {
             k.x = f[6 * i + 3]; k.y = f[6 * i + 4]; k.r = f[6 * i + 5];
         }
         java.util.Arrays.fill(pressed, 0); sx[0] = sy[0] = sx[1] = sy[1] = 0;
+        wheelTurn = 0; pedal[0] = pedal[1] = 0;
         return n;
     }
 
@@ -107,7 +120,7 @@ final class PadInput {
         float[] d = new float[2];
         for (int i = 0; i < n; i++) {
             Control k = c[i]; s[i] = 1e9f;
-            if (k.kind == NXT_STICK) continue;
+            if (k.kind == NXT_STICK || k.kind == NXT_WHEEL || k.kind == NXT_PEDAL) continue;
             float v = dist(k, x, y, d) / k.r / (q != null && (q.on >> i & 1) != 0 ? k.kind == NXT_DPAD ? DPAD_HOLD : BUTTON_HOLD : 1);
             if (v <= grab(k)) s[i] = v;
         }
@@ -127,7 +140,12 @@ final class PadInput {
         reach(null, x, y, s);
         for (int i = 0; i < n; i++) {
             Control k = c[i]; float v = s[i];
-            if (k.kind == NXT_STICK) { v = dist(k, x, y, d) / k.r; if (!(v <= STICK_GRAB)) continue; }
+            if (k.kind == NXT_STICK || k.kind == NXT_WHEEL) { v = dist(k, x, y, d) / k.r; if (!(v <= (k.kind == NXT_WHEEL ? 1.1f : STICK_GRAB))) continue; }
+            else if (k.kind == NXT_PEDAL) {   // its rectangle, a little wider and taller for the finger's edge
+                dist(k, x, y, d);
+                if (Math.abs(d[0]) > k.r * 1.2f || Math.abs(d[1]) > k.r * (PEDAL_H + 0.25f)) continue;
+                v = 0;   // on it: no button nearby takes it
+            }
             else if (v >= 1e9f) continue;
             if (best < 0 || v < bd) { best = i; bd = v; }
         }
@@ -178,11 +196,44 @@ final class PadInput {
 
     private void update() {
         java.util.Arrays.fill(pressed, 0); sx[0] = sy[0] = sx[1] = sy[1] = 0;
+        boolean wheelHeld = false; float[] pedals = new float[2];
         for (int k = 0; k < np; k++) {
             Pointer q = p[k]; if (q.ctl < 0) continue;
             if (c[q.ctl].kind == NXT_STICK) { tilt(q); continue; }
+            if (c[q.ctl].kind == NXT_WHEEL) {
+                wheelHeld = true;
+                float half = wheelLock / 2;
+                sx[c[q.ctl].stick] = half > 0 ? Math.max(-1, Math.min(1, wheelTurn / half)) : 0;
+                continue;
+            }
+            if (c[q.ctl].kind == NXT_PEDAL) { Control e = c[q.ctl]; pedals[e.stick] = Math.max(pedals[e.stick], press(e, q.y)); continue; }
             for (int i = 0; i < n; i++) if ((q.on >> i & 1) != 0) pressed[i] |= c[i].kind == NXT_DPAD ? q.dir : c[i].buttons;
         }
+        if (!wheelHeld) wheelTurn = 0;   // let go: back to the middle
+        pedal[0] = pedals[0]; pedal[1] = pedals[1];
+    }
+
+    /** A pedal at the finger's height: 0 at its bottom, 1 at its top (the last few % are off and full, so both are easy to hit) */
+    private static float press(Control e, float y) {
+        float h = e.r * PEDAL_H, v = (e.y + h - y) / (2 * h);
+        v = (v - 0.04f) / 0.92f;
+        return v <= 0 ? 0 : v >= 1 ? 1 : v;
+    }
+
+    /** The wheel follows the finger's turn around its centre (not near the middle, where the angle jumps), up to the lock */
+    private void turn(Pointer q) {
+        Control k = c[q.ctl]; float[] d = new float[2];
+        float m = dist(k, q.x, q.y, d);
+        if (m < k.r * 0.18f) { q.angle = Float.NaN; return; }
+        float a = (float) Math.atan2(d[1], d[0]);   // screen y is down: clockwise is a larger angle, a right turn
+        if (!Float.isNaN(q.angle)) {
+            float delta = a - q.angle;
+            if (delta > Math.PI) delta -= (float) (2 * Math.PI);
+            if (delta < -Math.PI) delta += (float) (2 * Math.PI);
+            float half = wheelLock / 2;
+            wheelTurn = Math.max(-half, Math.min(half, wheelTurn + delta));
+        }
+        q.angle = a;
     }
 
     private boolean inGame(float x, float y) { return x >= gx && y >= gy && x < gx + gw && y < gy + gh; }
@@ -199,10 +250,15 @@ final class PadInput {
             if (k >= 0 || np >= 16) return 0;
             Pointer q = p[np++];
             q.id = id; q.ctl = enabled ? hit(x, y) : -1; q.slot = -1; q.x = x; q.y = y; q.size = size; q.on = 0; q.dir = 0;
-            if (q.ctl >= 0 && c[q.ctl].kind == NXT_STICK) {
+            q.angle = Float.NaN;
+            if (q.ctl >= 0 && (c[q.ctl].kind == NXT_STICK || c[q.ctl].kind == NXT_WHEEL || c[q.ctl].kind == NXT_PEDAL)) {
                 for (int i = 0; i < np - 1; i++) if (p[i].ctl == q.ctl) { q.ctl = -2; return 0; }
             }
-            if (q.ctl >= 0) { if (c[q.ctl].kind != NXT_STICK) feel(q); update(); return 1; }
+            if (q.ctl >= 0) {
+                int kd = c[q.ctl].kind;
+                if (kd == NXT_WHEEL) turn(q); else if (kd != NXT_STICK && kd != NXT_PEDAL) feel(q);
+                update(); return 1;
+            }
             if (!inGame(x, y)) { q.ctl = -2; return 0; }
             q.ctl = -1;
             int used = 0; for (int i = 0; i < np - 1; i++) if (p[i].ctl == -1) used |= 1 << p[i].slot;
@@ -212,7 +268,14 @@ final class PadInput {
         if (k < 0) return 0;
         Pointer q = p[k]; q.x = x; q.y = y; q.size = size;
         int r = q.ctl >= 0 ? 1 : q.ctl == -1 ? 2 : 0;
-        if (action == AM_MOVE) { if ((r & 1) != 0) { if (c[q.ctl].kind != NXT_STICK) feel(q); update(); } return r; }
+        if (action == AM_MOVE) {
+            if ((r & 1) != 0) {
+                int kd = c[q.ctl].kind;
+                if (kd == NXT_WHEEL) turn(q); else if (kd != NXT_STICK && kd != NXT_PEDAL) feel(q);
+                update();
+            }
+            return r;
+        }
         if (action == AM_UP || action == AM_POINTER_UP) {
             Pointer gone = p[k]; p[k] = p[--np]; p[np] = gone;
             if ((r & 1) != 0) update();

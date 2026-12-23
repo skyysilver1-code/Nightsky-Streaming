@@ -151,6 +151,139 @@ final class ControlsPainter {
         c.drawText(label, x, y - (ink.descent() + ink.ascent()) / 2, ink);
     }
 
+    // ---- Nightsky's wheel page ----
+
+    private final Paint wheelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint wheelLine = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path wheelPath = new Path();
+
+    private int a(int alpha) { return Math.round(alpha * Math.max(0.1f, Math.min(1f, opacity * 1.25f))); }
+
+    /**
+     * A steering wheel of radius r at (x, y), turned turnDeg degrees (right positive): a dark leather rim with an orange
+     * mark at the top and stitching inside it, three spokes and a hub; the rim takes rgb's tint when the layout has a colour.
+     */
+    void wheel(Canvas c, float x, float y, float r, float turnDeg, int rgb) {
+        c.save();
+        c.rotate(turnDeg, x, y);
+        float rim = r * 0.17f, ring = r - rim / 2;
+        wheelPaint.setStyle(Paint.Style.FILL);
+        wheelPaint.setShader(null);
+        // shadow
+        wheelPaint.setColor(Color.argb(a(90), 0, 0, 0));
+        c.drawCircle(x, y + r * 0.04f, r * 1.02f, wheelPaint);
+        // spokes: left, right and down, with holes
+        wheelLine.setStyle(Paint.Style.STROKE);
+        wheelLine.setStrokeCap(Paint.Cap.ROUND);
+        wheelLine.setStrokeWidth(r * 0.2f);
+        wheelLine.setColor(Color.argb(a(255), 0x2A, 0x2C, 0x30));
+        c.drawLine(x - ring, y + r * 0.04f, x, y, wheelLine);
+        c.drawLine(x + ring, y + r * 0.04f, x, y, wheelLine);
+        c.drawLine(x, y + ring, x, y, wheelLine);
+        wheelPaint.setColor(Color.argb(a(255), 0x0E, 0x0F, 0x11));
+        for (float k : new float[] {0.45f, 0.62f}) {
+            c.drawCircle(x - ring * k, y + r * 0.02f, r * 0.045f, wheelPaint);
+            c.drawCircle(x + ring * k, y + r * 0.02f, r * 0.045f, wheelPaint);
+            c.drawCircle(x, y + ring * k, r * 0.045f, wheelPaint);
+        }
+        // rim: leather, lighter at its top edge
+        wheelLine.setStrokeCap(Paint.Cap.BUTT);
+        wheelLine.setStrokeWidth(rim);
+        int leather = Color.rgb(0x1C, 0x1D, 0x20);
+        if (Color.alpha(rgb) != 0 && rgb != 0 && (rgb & 0xFFFFFF) != 0) leather = blend(leather, rgb, 0.18f);
+        wheelLine.setShader(new android.graphics.LinearGradient(x, y - r, x, y + r,
+                Color.argb(a(255), Math.min(255, Color.red(leather) + 40), Math.min(255, Color.green(leather) + 40), Math.min(255, Color.blue(leather) + 40)),
+                Color.argb(a(255), Color.red(leather), Color.green(leather), Color.blue(leather)), android.graphics.Shader.TileMode.CLAMP));
+        c.drawCircle(x, y, ring, wheelLine);
+        wheelLine.setShader(null);
+        // stitching just inside the rim
+        wheelLine.setStrokeWidth(Math.max(1f, r * 0.012f));
+        wheelLine.setColor(Color.argb(a(170), 0xE0, 0x6A, 0x1E));
+        wheelLine.setPathEffect(new android.graphics.DashPathEffect(new float[] {r * 0.035f, r * 0.025f}, 0));
+        c.drawCircle(x, y, ring - rim * 0.42f, wheelLine);
+        wheelLine.setPathEffect(null);
+        // the top mark
+        wheelLine.setStrokeWidth(rim * 1.02f);
+        wheelLine.setColor(Color.argb(a(255), 0xF0, 0x6E, 0x1A));
+        rect.set(x - ring, y - ring, x + ring, y + ring);
+        c.drawArc(rect, -95, 10, false, wheelLine);
+        // hub
+        wheelPaint.setShader(new android.graphics.RadialGradient(x, y - r * 0.06f, r * 0.3f, Color.argb(a(255), 0x4A, 0x4C, 0x52),
+                Color.argb(a(255), 0x16, 0x17, 0x1A), android.graphics.Shader.TileMode.CLAMP));
+        c.drawCircle(x, y, r * 0.27f, wheelPaint);
+        wheelPaint.setShader(null);
+        wheelLine.setStrokeWidth(Math.max(1f, r * 0.02f));
+        wheelLine.setColor(Color.argb(a(140), 0x8A, 0x8C, 0x92));
+        c.drawCircle(x, y, r * 0.27f, wheelLine);
+        wheelPaint.setColor(Color.argb(a(200), 0x6A, 0x6C, 0x72));
+        for (int k = 0; k < 5; k++) {
+            double t = Math.toRadians(-90 + 72 * k);
+            c.drawCircle(x + (float) Math.cos(t) * r * 0.2f, y + (float) Math.sin(t) * r * 0.2f, r * 0.022f, wheelPaint);
+        }
+        c.restore();
+    }
+
+    /**
+     * A pedal of half width r and half height PEDAL_H r at (x, y), pressed value (0..1): a dark track with ticks, the fill up
+     * to the value (orange for the gas, light grey for the brake), a ribbed cap at the value, the percent and its name below.
+     */
+    void pedal(Canvas c, float x, float y, float r, float value, boolean gas, int rgb) {
+        float hw = r, hh = r * PadInput.PEDAL_H, cr = r * 0.32f;
+        RectF track = new RectF(x - hw, y - hh, x + hw, y + hh);
+        wheelPaint.setShader(null);
+        wheelPaint.setStyle(Paint.Style.FILL);
+        wheelPaint.setColor(Color.argb(a(235), 0x15, 0x16, 0x19));
+        c.drawRoundRect(track, cr, cr, wheelPaint);
+        wheelLine.setStyle(Paint.Style.STROKE);
+        wheelLine.setShader(null);
+        wheelLine.setStrokeWidth(Math.max(1f, r * 0.05f));
+        wheelLine.setColor(Color.argb(a(170), 0x4A, 0x4C, 0x52));
+        c.drawRoundRect(track, cr, cr, wheelLine);
+        // ticks
+        wheelLine.setStrokeWidth(Math.max(1f, r * 0.04f));
+        wheelLine.setColor(Color.argb(a(110), 0x8A, 0x8C, 0x92));
+        for (int k = 1; k < 10; k++) {
+            float ty = y + hh - 2 * hh * k / 10f, len = k == 5 ? r * 0.45f : r * 0.22f;
+            c.drawLine(x - len / 2, ty, x + len / 2, ty, wheelLine);
+        }
+        int tint = gas ? Color.rgb(0xF0, 0x6E, 0x1A) : Color.rgb(0xC8, 0xCB, 0xD0);
+        if ((rgb & 0xFFFFFF) != 0 && !gas) tint = blend(tint, rgb, 0.25f);
+        // the fill up to the value
+        float top = y + hh - 2 * hh * value;
+        if (value > 0) {
+            wheelPaint.setColor(Color.argb(a(gas ? 120 : 90), Color.red(tint), Color.green(tint), Color.blue(tint)));
+            c.save();
+            c.clipRect(x - hw, top, x + hw, y + hh);
+            c.drawRoundRect(track, cr, cr, wheelPaint);
+            c.restore();
+        }
+        // the cap: ribbed, at the value (resting at the bottom)
+        float capH = r * 0.62f, capY = Math.max(y - hh + capH / 2 + r * 0.06f, Math.min(y + hh - capH / 2 - r * 0.06f, top));
+        RectF cap = new RectF(x - hw + r * 0.1f, capY - capH / 2, x + hw - r * 0.1f, capY + capH / 2);
+        wheelPaint.setColor(Color.argb(a(255), Color.red(tint), Color.green(tint), Color.blue(tint)));
+        c.drawRoundRect(cap, r * 0.12f, r * 0.12f, wheelPaint);
+        wheelLine.setStrokeWidth(Math.max(1f, r * 0.035f));
+        wheelLine.setColor(Color.argb(a(120), 0, 0, 0));
+        for (int k = 1; k < 5; k++) {
+            float ly = cap.top + cap.height() * k / 5f;
+            c.drawLine(cap.left + r * 0.08f, ly, cap.right - r * 0.08f, ly, wheelLine);
+        }
+        // percent and name
+        ink.setColor(Color.argb(a(230), 0xE6, 0xE8, 0xEC));
+        ink.setTextAlign(Paint.Align.CENTER);
+        ink.setTextSize(r * 0.42f);
+        ink.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        c.drawText(Math.round(value * 100) + "%", x, y - hh + r * 0.62f, ink);
+        ink.setTextSize(r * 0.5f);
+        c.drawText(gas ? "GAS" : "BRAKE", x, y + hh + r * 0.62f, ink);
+    }
+
+    private static int blend(int a, int b, float t) {
+        return Color.rgb(Math.round(Color.red(a) + (Color.red(b) - Color.red(a)) * t),
+                Math.round(Color.green(a) + (Color.green(b) - Color.green(a)) * t),
+                Math.round(Color.blue(a) + (Color.blue(b) - Color.blue(a)) * t));
+    }
+
     /**
      * Nightsky: Menu (Options) as three bars, View (Create) as two overlapping squares, and PlayStation's Cross, Circle,
      * Triangle and Square, drawn as − and + are; false for a label that is text

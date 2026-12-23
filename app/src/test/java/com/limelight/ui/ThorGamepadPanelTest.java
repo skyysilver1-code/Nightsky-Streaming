@@ -108,4 +108,60 @@ public class ThorGamepadPanelTest {
             assertFalse(ThorControlsLayout.gamepadOn(c.get()));
         }
     }
+
+    private static void move(View v, int action, float x, float y) {
+        long now = SystemClock.uptimeMillis();
+        MotionEvent e = MotionEvent.obtain(now, now, action, x, y, 0);
+        v.dispatchTouchEvent(e);
+        e.recycle();
+    }
+
+    @Test
+    public void wheelModeIsAPageOfItsOwnWithASteeringWheelAndPedals() {
+        try (var c = Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()) {
+            Pads pads = new Pads();
+            DesktopControlsPanel p = Thor019Test.panel(c.get(), pads);
+            Thor019Test.layout(p, 640, 480);
+            assertNull("no wheel button without the gamepad", described(p, "Wheel mode"));
+            described(p, "Show or hide the gamepad").performClick();
+            Thor019Test.layout(p, 640, 480);
+            View gamepad = described(p, "Gamepad");
+            assertNotNull(gamepad);
+
+            described(p, "Wheel mode").performClick();
+            Thor019Test.layout(p, 640, 480);
+            View wheel = described(p, "Wheel");
+            assertTrue(wheel instanceof TouchControls);
+            assertTrue(((TouchControls) wheel).isWheel());
+            assertNull("the gamepad page is put away", described(p, "Gamepad"));
+            assertNotSame(gamepad, wheel);
+
+            // The wheel: the left of the view (Defaults.wheel, landscape: at 0.25, 0.56); a finger on it turned a quarter right
+            float cx = 0.25f * wheel.getWidth(), cy = 0.56f * wheel.getHeight(), d = 0.1f * wheel.getHeight();
+            move(wheel, MotionEvent.ACTION_DOWN, cx, cy - d);
+            for (int k = 1; k <= 9; k++) {
+                double t = Math.toRadians(10 * k);
+                move(wheel, MotionEvent.ACTION_MOVE, cx + (float) Math.sin(t) * d, cy - (float) Math.cos(t) * d);
+            }
+            int[] turned = pads.reports.get(pads.reports.size() - 1);
+            assertEquals("a quarter turn right: full right at the 180 degree lock", 32767, turned[3]);
+            assertEquals("steering only", 0, turned[4]);
+            move(wheel, MotionEvent.ACTION_UP, cx + d, cy);
+            assertEquals("let go: back to the middle", 0, pads.reports.get(pads.reports.size() - 1)[3]);
+
+            // The gas pedal (RT): half way up it, about half; let go, nothing
+            float gx = 0.945f * wheel.getWidth(), gy = 0.73f * wheel.getHeight();
+            move(wheel, MotionEvent.ACTION_DOWN, gx, gy);
+            int[] gas = pads.reports.get(pads.reports.size() - 1);
+            assertTrue("the gas about half: " + gas[2], gas[2] > 90 && gas[2] < 170);
+            assertEquals(0, gas[1]);
+            move(wheel, MotionEvent.ACTION_UP, gx, gy);
+            assertEquals(0, pads.reports.get(pads.reports.size() - 1)[2]);
+
+            described(p, "Wheel mode").performClick();
+            Thor019Test.layout(p, 640, 480);
+            assertNotNull("back to the gamepad page", described(p, "Gamepad"));
+            assertNull(described(p, "Wheel"));
+        }
+    }
 }
