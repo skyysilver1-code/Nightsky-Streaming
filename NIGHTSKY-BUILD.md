@@ -26,6 +26,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
 
+## Changes in Build 405
+
+- **The input radius shows in the stick**: above 100 % the knob goes further by as much as the finger does (`ControlsPainter.knobTravel`), kept in the view, and above 100 % a ring marks full tilt while the stick is tilted. A tilted stick is drawn over the other controls.
+
 ## Changes in Build 404
 
 - **Input radius** sliders in the on-screen gamepad's settings, one for each stick (50 to 400 %, 100 % as before): how far the finger goes from where it came down for full tilt (`PadInput.stickRange`). Kept in `stick_range_l` / `stick_range_r`, shared by the gamepad and the wheel page; Swipe keeps its own sensitivity.

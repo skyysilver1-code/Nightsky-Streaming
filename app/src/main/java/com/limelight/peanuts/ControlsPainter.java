@@ -454,17 +454,28 @@ final class ControlsPainter {
         return new float[] {px, py};
     }
 
-    /** A stick: its base and a large knob with light from above, moved by (sx, sy) of -1..1 (up positive), white while held */
-    void stick(Canvas c, String id, float x, float y, float r, float sx, float sy, int rgb) {
-        boolean held = sx != 0 || sy != 0;
-        if (themed() && art.get(PadSkin.stickBase(), Math.round(2 * r)) != null && art.get(PadSkin.stickCap(held), Math.round(2 * r * PadSkin.CAP)) != null) {
+    /** A stick: its base and a large knob with light from above, moved by (sx, sy) of -1..1 (up positive), white while held.
+     *  Nightsky: range, its input radius (1: as Peanuts): the knob goes that much further (or less far), and while a larger one is held a ring shows where full tilt is. The knob stays in the view (w x h) */
+    void stick(Canvas c, String id, float x, float y, float r, float sx, float sy, int rgb, float range, int w, int h) {
+        boolean held = sx != 0 || sy != 0, pictures = themed() && art.get(PadSkin.stickBase(), Math.round(2 * r)) != null
+                && art.get(PadSkin.stickCap(held), Math.round(2 * r * PadSkin.CAP)) != null;
+        float half = r * (pictures ? PadSkin.CAP : 0.52f), far = knobTravel(pictures, r, range);
+        float kx = inside(x + sx * far, half, w), ky = inside(y - sy * far, half, h);
+        if (held && range > 1) {
+            wheelLine.setStyle(Paint.Style.STROKE);
+            wheelLine.setShader(null);
+            wheelLine.setStrokeWidth(Math.max(2f, r * 0.03f));
+            wheelLine.setColor(Color.argb(a(110), 255, 255, 255));
+            c.drawCircle(x, y, far + half, wheelLine);
+        }
+        if (pictures) {
             themePicture(c, PadSkin.stickBase(), x, y, 2 * r, 2 * r);
             float k = 2 * r * PadSkin.CAP;
-            themePicture(c, PadSkin.stickCap(held), x + sx * r * PadSkin.TRAVEL, y - sy * r * PadSkin.TRAVEL, k, k);
+            themePicture(c, PadSkin.stickCap(held), kx, ky, k, k);
             return;
         }
         Bitmap ring = or(pic(id + "_base"), pic("stick_base")), knob = or(pic(id + "_knob"), pic("stick_knob"));
-        float kr = r * 0.52f, kx = x + sx * r * 0.5f, ky = y - sy * r * 0.5f, a = 0.95f * clear();
+        float kr = half, a = 0.95f * clear();
         if (ring != null) picture(c, ring, x, y, 2 * r, 2 * r, false);
         else {
             base(rgb, false);
@@ -488,6 +499,15 @@ final class ControlsPainter {
         fill.setShadowLayer(0, 0, 0, 0);
         c.drawCircle(kx, ky, kr, edge);
     }
+
+    /** How far the knob's centre goes at full tilt: its look's own travel, and what a larger input radius adds to the finger's way (all of it) */
+    static float knobTravel(boolean pictures, float r, float range) {
+        float own = pictures ? PadSkin.TRAVEL : 0.5f;
+        return r * (range <= 1 ? own * range : own + PadInput.STICK_FULL * (range - 1));
+    }
+
+    /** v, moved so that half to each side of it is within 0..length (where that fits) */
+    static float inside(float v, float half, int length) { return length < 2 * half ? v : Math.max(half, Math.min(length - half, v)); }
 
     private static Bitmap or(Bitmap a, Bitmap b) { return a != null ? a : b; }
 

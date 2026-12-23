@@ -47,4 +47,35 @@ public class StickRangeTest {
             assertEquals(same.getMax(), same.getProgress());
         }
     }
+
+    /** Where the drawn knob is: the brightest pixels' middle on the line up from the stick's centre, the held knob being white */
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void theKnobGoesAsFarAsTheInputRadiusSays() {
+        assertTrue(ControlsPainter.knobTravel(true, 100, 1) > 0);
+        for (boolean pictures : new boolean[] {false, true}) {
+            float usual = ControlsPainter.knobTravel(pictures, 100, 1);
+            assertEquals("as much further as the finger goes", usual + 2 * 80, ControlsPainter.knobTravel(pictures, 100, 3), 0.01f);
+            assertEquals(usual / 2, ControlsPainter.knobTravel(pictures, 100, 0.5f), 0.01f);
+        }
+        assertEquals("kept in the view", 52, ControlsPainter.inside(-40, 52, 1000), 0f);
+        assertEquals(948, ControlsPainter.inside(1200, 52, 1000), 0f);
+        assertEquals(300, ControlsPainter.inside(300, 52, 1000), 0f);
+
+        ControlsPainter painter = new ControlsPainter(1);
+        painter.opacity = 1;
+        int[] top = new int[2];
+        for (int k = 0; k < 2; k++) {
+            var bitmap = android.graphics.Bitmap.createBitmap(800, 800, android.graphics.Bitmap.Config.ARGB_8888);
+            var canvas = new android.graphics.Canvas(bitmap);
+            canvas.drawColor(0xFF000000);
+            painter.stick(canvas, "stick_l", 400, 600, 100, 0, 1, com.limelight.peanuts.touch.Colors.NONE, k == 0 ? 1 : 3, 800, 800);
+            int bright = 0, sum = 0;
+            for (int y = 0; y < 800; y++) if ((bitmap.getPixel(400, y) & 0xFF) > 170) { bright++; sum += y; }
+            assertTrue("a knob is drawn", bright > 40);
+            top[k] = sum / bright;
+        }
+        assertEquals(550, top[0], 12);
+        assertEquals(390, top[1], 12);
+    }
 }

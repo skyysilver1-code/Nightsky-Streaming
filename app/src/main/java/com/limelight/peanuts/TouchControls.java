@@ -1389,7 +1389,9 @@ public final class TouchControls extends View {
         int accent = getContext().getColor(R.color.bn_accent);
         boolean[] dir = new boolean[4];
         long[] dirs = {UP, RIGHT, DOWN, LEFT};
-        for (int i = 0; i < n; i++) {
+        for (int k0 = 0; k0 < 2 * n; k0++) {   // Nightsky: a tilted stick after all the others: its knob may reach over them
+            int i = k0 % n;
+            if ((k0 >= n) != (kind[i] == STICK && (sticks[2 * stick[i]] != 0 || sticks[2 * stick[i] + 1] != 0))) continue;
             ControlsDoc.Control ct = list.get(src[i]);
             int rgb = ct.color != null ? Colors.rgb(ct.color) : Colors.fill(doc.look, ct.id, accent);   // its own look over the layout's
             painter.opacity = Float.isNaN(ct.opacity) ? opacity : ct.opacity;
@@ -1399,7 +1401,7 @@ public final class TouchControls extends View {
                 int s = stick[i];
                 boolean fl = floatId[s] >= 0;   // Floating and Hidden: drawn where the thumb came down from the touch-down on, also while its input waits
                 if (!editing && (smode[s] == StickFloat.SWIPE || smode[s] == StickFloat.HIDDEN && !fl)) continue;   // Hidden: only under the thumb; Swipe: never (the editor shows both)
-                painter.stick(c, list.get(src[i]).id, fl ? waitX[s] : cx[i], fl ? waitY[s] : cy[i], r[i], sticks[2 * s], sticks[2 * s + 1], rgb);
+                painter.stick(c, list.get(src[i]).id, fl ? waitX[s] : cx[i], fl ? waitY[s] : cy[i], r[i], sticks[2 * s], sticks[2 * s + 1], rgb, nat.stickRange[s], getWidth(), getHeight());
             }
             else if (kind[i] == DPAD) {
                 for (int k = 0; k < 4; k++) dir[k] = (pressed[i] & dirs[k]) != 0;

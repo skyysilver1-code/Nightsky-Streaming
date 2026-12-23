@@ -30,7 +30,8 @@ final class PadInput {
             BTN_LEFT = 1L << 12, BTN_UP = 1L << 13, BTN_RIGHT = 1L << 14, BTN_DOWN = 1L << 15;
 
     // Reach (GRAB) and hold, as input_map.c
-    private static final float STICK_GRAB = 1.4f, STICK_FULL = 0.8f, STICK_DEAD = 0.1f, DPAD_GRAB = 1.3f, DPAD_HOLD = 1.4f,
+    static final float STICK_FULL = 0.8f;
+    private static final float STICK_GRAB = 1.4f, STICK_DEAD = 0.1f, DPAD_GRAB = 1.3f, DPAD_HOLD = 1.4f,
             BUTTON_GRAB = 1.5f, BUTTON_HOLD = 1.5f;
 
     static final class Control { int kind; long buttons; int stick; float x, y, r, tall; }   // tall: a shoulder's half height in radii (0: round)
