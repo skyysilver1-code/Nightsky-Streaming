@@ -149,6 +149,9 @@ public final class TouchControls extends View {
     /** Nightsky's wheel page: the left stick drawn and turned as a steering wheel, LT and RT as the brake and gas pedals (PadInput) */
     private static final int WHEEL = 5, PEDAL = 6;   // Home and Capture: the launcher's own, after the host's controls, never sent to it
     private static final int SHAPE_ROUND = 0, SHAPE_SHOULDER = 1;
+    /** Nightsky: a shoulder's half height in radii: twice Peanuts' pill (0.62), and the pictures' (as high as wide) */
+    static final float SHOULDER_PILL = 0.62f, SHOULDER_TALL = 2 * SHOULDER_PILL;
+    private final float[] tall = new float[ALL];   // 0: round
 
     private final boolean input;   // the host takes touches (nxhost_input_touch)
     private final boolean host;    // a host is loaded in this process; without one (Settings' preview and editor, withoutHost) touches light the controls in Java
@@ -462,6 +465,7 @@ public final class TouchControls extends View {
         int face = 0;
         for (int i = 0; i < n; i++) {
             float dx = x - cx[i], dy = y - cy[i], d = (float) Math.sqrt(dx * dx + dy * dy) / r[i];
+            if (tall[i] > 0) d = Math.max(Math.abs(dx), Math.abs(dy) / tall[i]) / r[i];
             if (d <= (kind[i] == STICK ? 1.4f : kind[i] == DPAD ? 1.3f : 1f)) return true;
             if (kind[i] == BUTTON && (buttons[i] & 0xF) != 0 && d <= 1.5f && ++face >= 2) return true;   // A B X Y: bits 0 to 3
         }
@@ -551,13 +555,14 @@ public final class TouchControls extends View {
             }
             if (pass == 0) nHost = n;
         }
+        shoulders(h);
         Arrays.fill(held, false); ownPtr.clear();
         tr = 10 * u; tx = w / 2f; ty = m + tr;   // small and faint (onDraw); its touch area is larger (onToggle)
         // The host's units: centres normalized to the view, radii in units of its height; a stick's grab ring is its own (input_map.c)
         float[] f = new float[nHost * 6];
         for (int i = 0; i < nHost; i++) {
             f[6 * i] = kind[i] == WHEEL ? PadInput.NXT_WHEEL : kind[i] == PEDAL ? PadInput.NXT_PEDAL : kind[i];
-            f[6 * i + 1] = kind[i] == WHEEL || kind[i] == PEDAL ? 0 : buttons[i]; f[6 * i + 2] = stick[i];
+            f[6 * i + 1] = kind[i] == WHEEL || kind[i] == PEDAL ? 0 : buttons[i]; f[6 * i + 2] = kind[i] == BUTTON ? tall[i] : stick[i];
             f[6 * i + 3] = cx[i] / w - (kind[i] == STICK && smode[stick[i]] != StickFloat.FIXED ? PARK : 0); f[6 * i + 4] = cy[i] / h; f[6 * i + 5] = r[i] / h;
         }
         int kept = input ? nat.setLayout(f) : host ? -1 : nHost;
@@ -941,7 +946,7 @@ public final class TouchControls extends View {
                 dragI = -1; moved = false; sliding = false; dragId = id; downX = lastX = x; downY = lastY = y;
                 if (editor.barOpen() && bar.contains(x, y)) { moved = true; barTouch(x, y); return true; }   // moved: its lift is no tap beside the bar, which would close it
                 if (!editor.barOpen()) for (int k = 0; k < tool.length; k++) if (tool[k] != null && tool[k].contains(x, y)) { toolTap(k); return true; }
-                int j = pedalAt(x, y);
+                int j = tallAt(x, y);
                 if (j < 0) j = EditorModel.hit(cx, cy, r, n, x, y, 10 * unit());
                 if (j >= 0) { dragI = src[j]; startX = editor.get(dragI).x; startY = editor.get(dragI).y; }
                 else if (x >= picX * w && x <= (picX + picW) * w && y >= picY * h && y <= (picY + picH) * h) dragI = PICTURE;
@@ -1393,7 +1398,7 @@ public final class TouchControls extends View {
                 for (int k = 0; k < 4; k++) dir[k] = (pressed[i] & dirs[k]) != 0;
                 painter.dpad(c, cx[i], cy[i], r[i], dir, rgb, ControlsDoc.CROSS.equals(list.get(src[i]).style));
             } else if (kind[i] == HOME || kind[i] == CAPTURE) painter.icon(c, cx[i], cy[i], r[i], kind[i] == HOME, held[i], rgb);
-            else painter.button(c, list.get(src[i]).id, cx[i], cy[i], r[i], label[i], shape[i] == SHAPE_SHOULDER, pressed[i] != 0, rgb);
+            else painter.button(c, list.get(src[i]).id, cx[i], cy[i], r[i], label[i], tall[i], pressed[i] != 0, rgb);
         }
     }
 
@@ -1618,10 +1623,36 @@ public final class TouchControls extends View {
         return Math.max(WHEEL_LOCK_MIN, Math.min(WHEEL_LOCK_MAX, v));
     }
 
-    /** Nightsky: the pedal at (x, y), anywhere on its tall shape, or -1 */
-    private int pedalAt(float x, float y) {
-        for (int i = 0; i < n; i++)
-            if (kind[i] == PEDAL && Math.abs(x - cx[i]) <= r[i] && Math.abs(y - cy[i]) <= r[i] * PadInput.PEDAL_H) return i;
+    /**
+     * Nightsky: how high each shoulder is: a theme's picture as high as wide, Peanuts' look twice its pill; less where the
+     * view's edge or a control above or below it is nearer, but never less than they were before they were made higher
+     */
+    private void shoulders(int h) {
+        boolean pictures = painter.themed();
+        for (int i = 0; i < n; i++) {
+            tall[i] = 0;
+            if (kind[i] != BUTTON || shape[i] != SHAPE_SHOULDER) continue;
+            float half = Math.min((pictures ? 1 : SHOULDER_TALL) * r[i], Math.min(cy[i], h - cy[i]));
+            for (int j = 0; j < n; j++) {
+                if (j == i) continue;
+                float dx = Math.abs(cx[j] - cx[i]), dy = Math.abs(cy[j] - cy[i]);
+                if (kind[j] == BUTTON && shape[j] == SHAPE_SHOULDER) {   // the two share the way between them
+                    if (dx < r[i] + r[j]) half = Math.min(half, dy * r[i] / (r[i] + r[j]));
+                } else {
+                    float beside = Math.max(0, dx - r[i]);
+                    if (beside < r[j]) half = Math.min(half, dy - (kind[j] == PEDAL ? r[j] * PadInput.PEDAL_H : (float) Math.sqrt(r[j] * r[j] - beside * beside)));
+                }
+            }
+            tall[i] = Math.max(pictures ? 0.5f : SHOULDER_PILL, half / r[i]);
+        }
+    }
+
+    /** Nightsky: the pedal or shoulder at (x, y), anywhere on its tall shape, or -1 */
+    private int tallAt(float x, float y) {
+        for (int i = 0; i < n; i++) {
+            float t = kind[i] == PEDAL ? PadInput.PEDAL_H : tall[i];
+            if (t > 0 && Math.abs(x - cx[i]) <= r[i] && Math.abs(y - cy[i]) <= r[i] * t) return i;
+        }
         return -1;
     }
 

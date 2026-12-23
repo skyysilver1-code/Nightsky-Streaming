@@ -227,4 +227,20 @@ public class PadInputTest {
         editor.moveTo(i, 0.51f, 0.49f, w, h, g);
         assertEquals(0.51f, editor.get(i).x, 1e-5f);
     }
+
+    @Test
+    public void aTallShoulderIsPressedAllOverItsShapeAndARoundButtonOnlyInItsCircle() {
+        PadInput p = new PadInput();
+        p.layout(1000, 1000, 0, 0, 0, 0);
+        long lb = 1L << 6;
+        p.setLayout(new float[] {PadInput.NXT_BUTTON, lb, 1.24f, 0.2f, 0.2f, 0.1f, PadInput.NXT_BUTTON, PadInput.BTN_A, 0, 0.7f, 0.2f, 0.1f});
+        p.event(PadInput.AM_DOWN, 0, 0.29f, 0.31f, 0);   // its bottom right corner
+        assertEquals(lb, p.buttons());
+        p.event(PadInput.AM_UP, 0, 0.29f, 0.31f, 0);
+        p.event(PadInput.AM_DOWN, 0, 0.2f, 0.34f, 0);   // under it
+        assertEquals(0, p.buttons());
+        p.event(PadInput.AM_UP, 0, 0.2f, 0.34f, 0);
+        p.event(PadInput.AM_DOWN, 0, 0.79f, 0.29f, 0);   // a round button's corner
+        assertEquals(0, p.buttons());
+    }
 }

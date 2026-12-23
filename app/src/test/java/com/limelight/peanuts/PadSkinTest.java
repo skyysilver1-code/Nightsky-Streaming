@@ -45,4 +45,17 @@ public class PadSkinTest {
         assertEquals("padskin/dpad_full/up_left.png", PadSkin.dpadFull(true, false, false, true));
         assertEquals("padskin/dpad_full/neutral.png", PadSkin.dpadFull(true, false, true, false));
     }
+
+    /** The shoulders' pictures are as high as wide (their first ones were half as high), pressed ones too */
+    @Test
+    public void theShouldersPicturesHaveTheirShape() throws Exception {
+        for (int theme = 1; theme < PadSkin.COUNT; theme++) for (String key : new String[] {"l", "r", "zl", "zr"}) for (boolean held : new boolean[] {false, true}) {
+            assertEquals(1f, PadSkin.aspect(theme, key), 0f);
+            String path = PadSkin.button(theme, key, held);
+            try (var in = new java.io.DataInputStream(new java.io.FileInputStream(asset(path)))) {
+                in.skipBytes(16);   // PNG: signature, IHDR's length and name
+                assertEquals(path, in.readInt(), in.readInt());
+            }
+        }
+    }
 }

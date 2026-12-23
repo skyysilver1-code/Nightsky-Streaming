@@ -29,6 +29,7 @@ Always, before a new Nightjar release becomes the base: (1) audit the upstream d
 ## Changes in Build 403
 
 - **Centred grid** in the gamepad and wheel layout editor: the lines and the places a control snaps to are counted from the middle of the panel (`EditorModel.moveTo`, `TouchControls.drawGrid`) instead of its top left corner, with the two middle lines brighter. Saved layouts are not moved.
+- **LB, LT, RB and RT are twice as high**: the themes' pictures were made anew at twice the height (corners, rim and letters keep their shape), Peanuts' own look draws a taller pill, shortened only where another control or the edge is nearer (`TouchControls.shoulders`). A touch counts all over the shape (`PadInput.Control.tall`).
 
 ## Changes in Build 401
 

@@ -33,7 +33,7 @@ final class PadInput {
     private static final float STICK_GRAB = 1.4f, STICK_FULL = 0.8f, STICK_DEAD = 0.1f, DPAD_GRAB = 1.3f, DPAD_HOLD = 1.4f,
             BUTTON_GRAB = 1.5f, BUTTON_HOLD = 1.5f;
 
-    static final class Control { int kind; long buttons; int stick; float x, y, r; }
+    static final class Control { int kind; long buttons; int stick; float x, y, r, tall; }   // tall: a shoulder's half height in radii (0: round)
     private static final class Pointer { int id, ctl, slot; float x, y, size; int on; long dir; float angle = Float.NaN; }
 
     final Control[] c = new Control[NXT_MAX];
@@ -67,6 +67,7 @@ final class PadInput {
         for (int i = 0; i < count; i++) {
             Control k = c[i];
             k.kind = (int) f[6 * i]; k.buttons = (long) f[6 * i + 1]; k.stick = f[6 * i + 2] == 1 ? 1 : 0;
+            k.tall = k.kind == NXT_BUTTON ? f[6 * i + 2] : 0;   // Nightsky: a button has no stick, so its place carries this
             k.x = f[6 * i + 3]; k.y = f[6 * i + 4]; k.r = f[6 * i + 5];
         }
         java.util.Arrays.fill(pressed, 0); sx[0] = sy[0] = sx[1] = sy[1] = 0;
@@ -123,7 +124,9 @@ final class PadInput {
         for (int i = 0; i < n; i++) {
             Control k = c[i]; s[i] = 1e9f;
             if (k.kind == NXT_STICK || k.kind == NXT_WHEEL || k.kind == NXT_PEDAL) continue;
-            float v = dist(k, x, y, d) / k.r / (q != null && (q.on >> i & 1) != 0 ? k.kind == NXT_DPAD ? DPAD_HOLD : BUTTON_HOLD : 1);
+            float at = dist(k, x, y, d);
+            if (k.tall > 0) at = Math.max(Math.abs(d[0]), Math.abs(d[1]) / k.tall);   // Nightsky: a tall shoulder is touched all over its shape
+            float v = at / k.r / (q != null && (q.on >> i & 1) != 0 ? k.kind == NXT_DPAD ? DPAD_HOLD : BUTTON_HOLD : 1);
             if (v <= grab(k)) s[i] = v;
         }
         float[] keep = new float[NXT_MAX];

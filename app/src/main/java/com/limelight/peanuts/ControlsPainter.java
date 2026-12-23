@@ -41,7 +41,7 @@ final class ControlsPainter {
     PadSkinArt art;
     private final Paint themePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
 
-    private boolean themed() { return theme != PadSkin.DEFAULT && art != null; }
+    boolean themed() { return theme != PadSkin.DEFAULT && art != null; }
     /** The pictures follow Opacity as the default fills do (a little stronger: the art is dark); fully solid from 80 % */
     private int themeAlpha() { return Math.round(255 * Math.max(0, Math.min(1, 1.25f * opacity))); }
 
@@ -99,33 +99,35 @@ final class ControlsPainter {
     }
 
     /** A button's picture from the skin when it has one: its own (true: nothing more to draw), else the shared one as its fill (false: the label goes on it); null: none */
-    private Boolean skinned(Canvas c, String id, float x, float y, float r, boolean shoulder, boolean held) {
+    private Boolean skinned(Canvas c, String id, float x, float y, float r, float tall, boolean held) {
+        boolean shoulder = tall > 0;
         Bitmap own = pic(id), shared = own == null ? pic(shoulder ? "shoulder" : "button") : null;
         if (own == null && shared == null) return null;
         Bitmap down = held ? pic(id + "_pressed") : null;
         if (down == null && held && own == null) down = pic((shoulder ? "shoulder" : "button") + "_pressed");
         if (held && down == null) r *= 0.94f;   // sinks a little, as without a skin
-        picture(c, down != null ? down : own != null ? own : shared, x, y, 2 * r, shoulder ? 1.24f * r : 2 * r, held && down == null);
+        picture(c, down != null ? down : own != null ? own : shared, x, y, 2 * r, shoulder ? 2 * tall * r : 2 * r, held && down == null);
         return own != null;
     }
 
     private int inkFor(int rgb, boolean held) { return held || Colors.darkInk(rgb) ? argb(0.95f * clear(), DARK_INK) : argb(0.95f * clear(), 0xFFFFFF); }
 
-    /** A round button, or a shoulder's pill (2r wide, 1.24r high); id the control's (its skin picture), rgb its fill (Colors.fill) */
-    void button(Canvas c, String id, float x, float y, float r, String label, boolean shoulder, boolean held, int rgb) {
+    /** A round button, or a shoulder's (2r wide, 2 tall r high: Nightsky's are twice as high as Peanuts', TouchControls.SHOULDER_TALL); id the control's (its skin picture), rgb its fill (Colors.fill) */
+    void button(Canvas c, String id, float x, float y, float r, String label, float tall, boolean held, int rgb) {
+        boolean shoulder = tall > 0;
         if (themed()) {   // a theme's picture: 2r wide, as high as its shape; its pressed picture glows instead of sinking
             float a = PadSkin.aspect(theme, id), w = (a > 2 ? 3f : 2f) * r;   // Select / Start: wider than their round touch area, so the words stay readable
-            if (themePicture(c, PadSkin.button(theme, id, held), x, y, w, w / a)) return;
+            if (themePicture(c, PadSkin.button(theme, id, held), x, y, w, shoulder ? 2 * tall * r : w / a)) return;
         }
-        Boolean own = skinned(c, id, x, y, r, shoulder, held);
+        Boolean own = skinned(c, id, x, y, r, tall, held);
         if (own != null) { if (!own) label(c, x, y, held ? r * 0.94f : r, label, shoulder, held, rgb); return; }
         if (held) r *= 0.94f;   // a pressed button sinks a little
         base(rgb, held);
         if (shoulder) {
-            float hh = r * 0.62f;
+            float hh = r * tall, round = Math.min(hh, r * 0.62f);
             rect.set(x - r, y - hh, x + r, y + hh);
-            c.drawRoundRect(rect, hh, hh, fill);
-            c.drawRoundRect(rect, hh, hh, edge);
+            c.drawRoundRect(rect, round, round, fill);
+            c.drawRoundRect(rect, round, round, edge);
         } else {
             c.drawCircle(x, y, r, fill);
             c.drawCircle(x, y, r, edge);

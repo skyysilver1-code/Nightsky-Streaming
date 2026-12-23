@@ -96,10 +96,9 @@ public final class PadSkin {
         }
     }
 
-    /** Width over height of a button's picture: shoulders 2, PlayStation's Select / Start 2.5, the rest round (1) */
+    /** Width over height of a button's picture: the shoulders as high as wide (Nightsky: twice their first height), PlayStation's Select / Start 2.5, the rest round (1) */
     static float aspect(int style, String key) {
         if (style(style) == DEFAULT) return 1f;
-        if (key.equals("l") || key.equals("r") || key.equals("zl") || key.equals("zr")) return 2f;
         if (style == PLAYSTATION && (key.equals("minus") || key.equals("plus"))) return 2.5f;
         return 1f;
     }
