@@ -53,6 +53,10 @@ final class PadInput {
     float wheelLock = (float) Math.toRadians(180);
     /** Nightsky: each stick's (left, right) input radius: how far a finger goes for full tilt, as a multiple of Peanuts' STICK_FULL radii */
     final float[] stickRange = {1, 1};
+    /** Nightsky: each stick's deadzone, as a part of full tilt */
+    final float[] stickDead = {STICK_DEAD, STICK_DEAD};
+    /** Nightsky: the wheel's deadzone, as a part of its turn to full steering, and how strong the steering is as it starts (over a game's own deadzone) */
+    float wheelDead = 0, wheelStart = 0;
     final float[] pedal = new float[2];
 
     PadInput() {
@@ -204,7 +208,10 @@ final class PadInput {
         float full = k.r * STICK_FULL * stickRange[k.stick];
         float x = (q.x - q.x0) * aspect() / full, y = (q.y0 - q.y) / full, m = (float) Math.sqrt(x * x + y * y);
         if (m > 1) { x /= m; y /= m; }
-        if (m < STICK_DEAD) x = y = 0;
+        if (m > 1) m = 1;
+        float dead = stickDead[k.stick], start = Math.min(dead, STICK_DEAD);   // at Peanuts' own deadzone as Peanuts: cut off, not stretched; past a larger one it starts no stronger
+        float to = m == 0 || m < dead ? 0 : (start + (1 - start) * (m - dead) / (1 - dead)) / m;
+        x *= to; y *= to;
         sx[k.stick] = x; sy[k.stick] = y;
     }
 
@@ -217,7 +224,7 @@ final class PadInput {
             if (c[q.ctl].kind == NXT_WHEEL) {
                 wheelHeld = true;
                 float half = wheelLock / 2;
-                sx[c[q.ctl].stick] = half > 0 ? Math.max(-1, Math.min(1, wheelTurn / half)) : 0;
+                sx[c[q.ctl].stick] = half > 0 ? steer(Math.max(-1, Math.min(1, wheelTurn / half)), wheelDead, wheelStart) : 0;
                 continue;
             }
             if (c[q.ctl].kind == NXT_PEDAL) { Control e = c[q.ctl]; pedals[e.stick] = Math.max(pedals[e.stick], press(e, q.y)); continue; }
@@ -225,6 +232,13 @@ final class PadInput {
         }
         if (!wheelHeld) wheelTurn = 0;   // let go: back to the middle
         pedal[0] = pedals[0]; pedal[1] = pedals[1];
+    }
+
+    /** Nightsky: the steering for the wheel's turn (-1..1): none in the deadzone, from there evenly from start to full */
+    static float steer(float turn, float dead, float start) {
+        float t = Math.abs(turn);
+        if (t <= dead || t == 0) return 0;
+        return Math.copySign(start + (1 - start) * (t - dead) / (1 - dead), turn);
     }
 
     /** A pedal at the finger's height, the cap's centre under the finger: 0 at the cap's rest at the bottom and below, 1 at its top and above */

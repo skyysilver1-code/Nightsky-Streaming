@@ -29,6 +29,7 @@ Always, before a new Nightjar release becomes the base: (1) audit the upstream d
 ## Changes in Build 405
 
 - **The input radius shows in the stick**: above 100 % the knob goes further by as much as the finger does (`ControlsPainter.knobTravel`), kept in the view, and above 100 % a ring marks full tilt while the stick is tilted. A tilted stick is drawn over the other controls.
+- **Deadzones** in the on-screen gamepad's settings, 0 to 50 %: each stick's (`stick_deadzone_l` / `_r`, 10 % as before; `PadInput.stickDead`) and the wheel's centre (`wheel_deadzone`, 0 as before). **Cancel the game's deadzone** (`wheel_start`, 0 as before) is the strength the steering starts at (`PadInput.steer`).
 
 ## Changes in Build 404
 

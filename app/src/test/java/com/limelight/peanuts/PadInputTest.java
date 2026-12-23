@@ -268,4 +268,29 @@ public class PadInputTest {
         p.event(PadInput.AM_MOVE, 0, 0.15f, 0.5f - 0.32f, 0);   // off the stick, still its finger
         assertEquals(1f, p.sy[0], 1e-3f);
     }
+
+    @Test
+    public void aSticksDeadzoneCanBeNoneOrLarger() {
+        PadInput p = pad();   // full tilt is 0.16 of the height away
+        float[][] at = {{0.1f, 0.05f, 0}, {0.1f, 0.2f, 0.2f}, {0f, 0.05f, 0.05f}, {0f, 1f, 1f}, {0.4f, 0.35f, 0}, {0.4f, 0.7f, 0.55f}, {0.4f, 1f, 1f}};   // deadzone, slide, tilt
+        for (float[] a : at) {
+            p.stickDead[0] = a[0];
+            p.event(PadInput.AM_DOWN, 0, 0.15f, 0.5f, 0);
+            assertEquals("no tilt without a slide", 0f, p.sy[0], 0f);
+            p.event(PadInput.AM_MOVE, 0, 0.15f, 0.5f - 0.16f * a[1], 0);
+            assertEquals(a[0] + " at " + a[1], a[2], p.sy[0], 1e-3f);
+            p.event(PadInput.AM_UP, 0, 0.15f, 0.5f, 0);
+        }
+    }
+
+    @Test
+    public void theWheelsDeadzoneCanBeNoneAndAGamesOwnCanBeMadeUpFor() {
+        assertEquals(0.01f, PadInput.steer(0.01f, 0, 0), 1e-6f);
+        assertEquals(0f, PadInput.steer(0, 0, 0.25f), 0f);   // straight stays straight
+        assertEquals(0.2575f, PadInput.steer(0.01f, 0, 0.25f), 1e-6f);
+        assertEquals(-0.2575f, PadInput.steer(-0.01f, 0, 0.25f), 1e-6f);
+        assertEquals(0f, PadInput.steer(0.2f, 0.2f, 0.25f), 0f);
+        assertEquals(0.5f, PadInput.steer(0.6f, 0.2f, 0), 1e-6f);
+        for (float dead : new float[] {0, 0.3f}) for (float start : new float[] {0, 0.3f}) assertEquals(-1f, PadInput.steer(-1, dead, start), 1e-6f);
+    }
 }

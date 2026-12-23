@@ -280,7 +280,9 @@ public final class TouchControls extends View {
         ControlsDoc.style = mp.getInt("button_style", ControlsDoc.XBOX) == ControlsDoc.PLAYSTATION ? ControlsDoc.PLAYSTATION : ControlsDoc.XBOX;
         setTheme(PadSkin.style(mp.getInt("button_theme", PadSkin.DEFAULT)));   // the button pictures (PadSkin)
         nat.wheelLock = (float) Math.toRadians(wheelLock());
-        for (int s = 0; s < 2; s++) nat.stickRange[s] = stickRange(s) / 100f;
+        for (int s = 0; s < 2; s++) { nat.stickRange[s] = stickRange(s) / 100f; nat.stickDead[s] = percent(mp, stickDeadKey(s), STICK_DEAD_DEFAULT, DEAD_MAX) / 100f; }
+        nat.wheelDead = percent(p, "wheel_deadzone", 0, DEAD_MAX) / 100f;
+        nat.wheelStart = percent(p, "wheel_start", 0, DEAD_MAX) / 100f;
         painter.skin = Skins.load(getContext(), p.getString(own(p, "skin"), ""));   // "": the default look; a skin that cannot be read draws as none
     }
 
@@ -1632,6 +1634,29 @@ public final class TouchControls extends View {
     static String stickRangeKey(int s) { return s == 1 ? "stick_range_r" : "stick_range_l"; }
     int stickRange(int s) { return Math.max(STICK_RANGE_MIN, Math.min(STICK_RANGE_MAX, mainPrefs().getInt(stickRangeKey(s), STICK_RANGE_DEFAULT))); }
 
+    /** Nightsky: the deadzones in percent: each stick's (for both pages), the wheel's, and the wheel's start strength, which makes up for a game's own */
+    static final int DEAD_MAX = 50, STICK_DEAD_DEFAULT = 10;
+    static String stickDeadKey(int s) { return s == 1 ? "stick_deadzone_r" : "stick_deadzone_l"; }
+    private static int percent(SharedPreferences p, String key, int usual, int max) { return Math.max(0, Math.min(max, p.getInt(key, usual))); }
+
+    /** Nightsky: a 0..DEAD_MAX % slider with its label (name, percent, what it does), kept under key as it moves */
+    private static void percentRow(Context ctx, LinearLayout box, String name, String what, SharedPreferences p, String key, int usual, java.util.function.IntConsumer use) {
+        TextView label = new TextView(ctx);
+        SeekBar bar = new SeekBar(ctx);
+        bar.setContentDescription(name);
+        bar.setMax(DEAD_MAX);
+        bar.setProgress(percent(p, key, usual, DEAD_MAX));
+        bar.setKeyProgressIncrement(1);
+        Runnable text = () -> label.setText(name + " " + bar.getProgress() + " % (" + what + ")");
+        text.run();
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar b, int v, boolean user) { text.run(); p.edit().putInt(key, v).apply(); use.accept(v); }
+            @Override public void onStartTrackingTouch(SeekBar b) {}
+            @Override public void onStopTrackingTouch(SeekBar b) {}
+        });
+        box.addView(label); box.addView(bar);
+    }
+
     int wheelLock() {
         int v = prefs().getInt("wheel_lock", WHEEL_LOCK_DEFAULT);
         return Math.max(WHEEL_LOCK_MIN, Math.min(WHEEL_LOCK_MAX, v));
@@ -1771,6 +1796,8 @@ public final class TouchControls extends View {
                 @Override public void onStopTrackingTouch(SeekBar b) {}
             });
             box.addView(wl); box.addView(ws);
+            percentRow(ctx, box, "Wheel center deadzone", "0: steers from the smallest turn", prefs(), "wheel_deadzone", 0, v -> nat.wheelDead = v / 100f);
+            percentRow(ctx, box, "Cancel the game's deadzone", "raise it until the smallest turn steers", prefs(), "wheel_start", 0, v -> nat.wheelStart = v / 100f);
         }
 
         for (int side = 0; side < 2; side++) {
@@ -1807,6 +1834,7 @@ public final class TouchControls extends View {
                 @Override public void onStopTrackingTouch(SeekBar b) {}
             });
             box.addView(rl); box.addView(rs);
+            percentRow(ctx, box, (right ? "Right" : "Left") + " stick deadzone", "0: the smallest slide counts", mainPrefs(), stickDeadKey(s), STICK_DEAD_DEFAULT, v -> nat.stickDead[s] = v / 100f);
         }
 
         LinearLayout tools = new LinearLayout(ctx);

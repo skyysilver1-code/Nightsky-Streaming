@@ -43,6 +43,13 @@ public class StickRangeTest {
 
             TouchControls wheel = TouchControls.forPanel(context, (b, lt, rt, lx, ly, rx, ry) -> { }, null, true);
             assertNull("the wheel page has no left stick", slider(wheel, context, "Left stick input radius"));
+            assertEquals(10, slider(pad, context, "Left stick deadzone").getProgress());
+            slider(pad, context, "Right stick deadzone").setProgress(0);
+            assertEquals("kept, for the wheel page too", 0, slider(wheel, context, "Right stick deadzone").getProgress());
+            assertNull(slider(pad, context, "Wheel center deadzone"));
+            assertEquals(0, slider(wheel, context, "Wheel center deadzone").getProgress());
+            slider(wheel, context, "Cancel the game's deadzone").setProgress(25);
+            assertEquals(25, slider(wheel, context, "Cancel the game's deadzone").getProgress());
             SeekBar same = slider(wheel, context, "Right stick input radius");
             assertEquals(same.getMax(), same.getProgress());
         }
