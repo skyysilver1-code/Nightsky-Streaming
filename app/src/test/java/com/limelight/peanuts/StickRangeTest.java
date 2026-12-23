@@ -82,7 +82,7 @@ public class StickRangeTest {
             assertTrue("a knob is drawn", bright > 40);
             top[k] = sum / bright;
         }
-        assertEquals(550, top[0], 12);
-        assertEquals(390, top[1], 12);
+        assertEquals("above the stick's middle, by about the usual 50", 550, top[0], 20);   // the knob is lit from above: its bright part's middle is a little higher
+        assertEquals("as much further as the finger goes", 160, top[0] - top[1], 3);
     }
 }
