@@ -53,7 +53,7 @@ import com.limelight.peanuts.touch.Presets;
  * giving it to the game's touchscreen.
  * Without a game (withoutHost: Settings' preview, TouchPage, and its editor, TouchEditor) nothing reaches a host: the controls are drawn over a dark sample
  * picture, and a touch lights the control it is on.
- * Sticks (Settings › On-screen controller; for every game): Fixed (the default) tilts a stick from its drawn centre; Floating takes a touch near a stick
+ * Sticks (Settings › On-screen controller; for every game): Fixed (the default) keeps a stick where it is and tilts it by the finger's way from where it came down (Nightsky, PadInput.tilt); Floating takes a touch near a stick
  * (StickFloat.ZONE) as the stick's centre, draws the stick there while it is held and back home after; Hidden draws no sticks, and a touch anywhere on a stick's half
  * of the view that is on no other control becomes that stick's centre (L3 / R3 stay drawn). In both, the stick is drawn under the thumb from the touch-down on (its
  * knob in the middle until it moves), and goes back home if the touch turns out a tap. The input of a floated touch waits for its first move
@@ -1292,13 +1292,18 @@ public final class TouchControls extends View {
         return true;
     }
 
+    private final float[] drawnPedal = new float[2];
+    private float drawnTurn;
+
     /** What the controls hold after a touch: a tick for each new press, a redraw when anything changed */
     private void poll(MotionEvent e) {
         if (!active()) return;
         float s0 = sticks[0], s1 = sticks[1], s2 = sticks[2], s3 = sticks[3];
         if (host) nat.state(pressed, sticks);
         else light(e);
-        boolean changed = s0 != sticks[0] || s1 != sticks[1] || s2 != sticks[2] || s3 != sticks[3], tick = false;
+        boolean raced = nat.pedal[0] != drawnPedal[0] || nat.pedal[1] != drawnPedal[1] || nat.wheelTurn != drawnTurn;   // Nightsky: the wheel page's pictures move too
+        drawnPedal[0] = nat.pedal[0]; drawnPedal[1] = nat.pedal[1]; drawnTurn = nat.wheelTurn;
+        boolean changed = raced || s0 != sticks[0] || s1 != sticks[1] || s2 != sticks[2] || s3 != sticks[3], tick = false;
         for (int s = 0; s < 2; s++) {   // a floated stick's first tilt past 0.3, as the host has it: the log says each mode works
             if (floatId[s] < 0) { tiltSaid[s] = false; continue; }
             if (tiltSaid[s] || Math.hypot(sticks[2 * s], sticks[2 * s + 1]) <= 0.3) continue;

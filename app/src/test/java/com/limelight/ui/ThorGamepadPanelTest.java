@@ -155,8 +155,16 @@ public class ThorGamepadPanelTest {
             int[] gas = pads.reports.get(pads.reports.size() - 1);
             assertTrue("the gas about half: " + gas[2], gas[2] > 90 && gas[2] < 170);
             assertEquals(0, gas[1]);
+            // Its picture follows: each step of the finger draws the page anew, and so does letting go
+            for (int k = 1; k <= 3; k++) {
+                org.robolectric.Shadows.shadowOf(wheel).clearWasInvalidated();
+                move(wheel, MotionEvent.ACTION_MOVE, gx, gy - 8 * k);
+                assertTrue("the cap moves with the finger", org.robolectric.Shadows.shadowOf(wheel).wasInvalidated());
+            }
+            org.robolectric.Shadows.shadowOf(wheel).clearWasInvalidated();
             move(wheel, MotionEvent.ACTION_UP, gx, gy);
             assertEquals(0, pads.reports.get(pads.reports.size() - 1)[2]);
+            assertTrue("the cap goes back", org.robolectric.Shadows.shadowOf(wheel).wasInvalidated());
 
             described(p, "Wheel mode").performClick();
             Thor019Test.layout(p, 640, 480);

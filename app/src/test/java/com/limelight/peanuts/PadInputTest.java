@@ -243,4 +243,18 @@ public class PadInputTest {
         p.event(PadInput.AM_DOWN, 0, 0.79f, 0.29f, 0);   // a round button's corner
         assertEquals(0, p.buttons());
     }
+
+    @Test
+    public void aFixedStickStaysWhereItIsUntilTheFingerMoves() {
+        PadInput p = pad();
+        p.event(PadInput.AM_DOWN, 0, 0.15f, 0.5f - 0.15f, 0);   // its top
+        assertEquals("a tap does not tilt it", 0f, p.sy[0], 0f);
+        assertEquals(0f, p.sx[0], 0f);
+        p.event(PadInput.AM_MOVE, 0, 0.15f, 0.5f - 0.15f - 0.08f, 0);   // half its way up from there
+        assertEquals(0.5f, p.sy[0], 1e-3f);
+        p.event(PadInput.AM_MOVE, 0, 0.15f, 0.5f - 0.15f + 0.08f, 0);   // down past where it came down, still above the centre
+        assertEquals(-0.5f, p.sy[0], 1e-3f);
+        p.event(PadInput.AM_UP, 0, 0.15f, 0.5f, 0);
+        assertEquals(0f, p.sy[0], 0f);
+    }
 }

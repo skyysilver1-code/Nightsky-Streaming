@@ -500,7 +500,7 @@ final class ControlsPainter {
     /** Home (a house) or Capture (a rounded square with a dot): a round button of the same look, the sign drawn in its label's colour */
     void icon(Canvas c, float x, float y, float r, boolean home, boolean held, int rgb) {
         if (themed() && themePicture(c, PadSkin.icon(theme, home, held), x, y, 2 * r, 2 * r)) return;
-        Boolean own = skinned(c, home ? "home" : "capture", x, y, r, false, held);
+        Boolean own = skinned(c, home ? "home" : "capture", x, y, r, 0, held);
         if (held) r *= 0.94f;
         if (Boolean.TRUE.equals(own)) return;
         if (own == null) {

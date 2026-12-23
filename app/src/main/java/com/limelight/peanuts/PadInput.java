@@ -34,7 +34,7 @@ final class PadInput {
             BUTTON_GRAB = 1.5f, BUTTON_HOLD = 1.5f;
 
     static final class Control { int kind; long buttons; int stick; float x, y, r, tall; }   // tall: a shoulder's half height in radii (0: round)
-    private static final class Pointer { int id, ctl, slot; float x, y, size; int on; long dir; float angle = Float.NaN; }
+    private static final class Pointer { int id, ctl, slot; float x, y, size, x0, y0; int on; long dir; float angle = Float.NaN; }
 
     final Control[] c = new Control[NXT_MAX];
     int n;
@@ -191,9 +191,14 @@ final class PadInput {
         q.on = on; q.dir = dir[0];
     }
 
+    /**
+     * Nightsky: a stick tilts by how far its finger has moved from where it came down, wherever on the stick that was, so a
+     * touch alone does not move it (Peanuts tilts a fixed stick towards the finger at once; a floating one, whose finger
+     * TouchControls sends down on its centre, is the same either way)
+     */
     private void tilt(Pointer q) {
-        Control k = c[q.ctl]; float[] d = new float[2]; dist(k, q.x, q.y, d);
-        float x = d[0] / (k.r * STICK_FULL), y = -d[1] / (k.r * STICK_FULL), m = (float) Math.sqrt(x * x + y * y);
+        Control k = c[q.ctl];
+        float x = (q.x - q.x0) * aspect() / (k.r * STICK_FULL), y = (q.y0 - q.y) / (k.r * STICK_FULL), m = (float) Math.sqrt(x * x + y * y);
         if (m > 1) { x /= m; y /= m; }
         if (m < STICK_DEAD) x = y = 0;
         sx[k.stick] = x; sy[k.stick] = y;
@@ -255,7 +260,7 @@ final class PadInput {
             if (k >= 0 || np >= 16) return 0;
             Pointer q = p[np++];
             q.id = id; q.ctl = enabled ? hit(x, y) : -1; q.slot = -1; q.x = x; q.y = y; q.size = size; q.on = 0; q.dir = 0;
-            q.angle = Float.NaN;
+            q.angle = Float.NaN; q.x0 = x; q.y0 = y;
             if (q.ctl >= 0 && (c[q.ctl].kind == NXT_STICK || c[q.ctl].kind == NXT_WHEEL || c[q.ctl].kind == NXT_PEDAL)) {
                 for (int i = 0; i < np - 1; i++) if (p[i].ctl == q.ctl) { q.ctl = -2; return 0; }
             }
