@@ -142,7 +142,7 @@ def find(label, scroll=False):
                 if not (label.startswith(f"{PACKAGE}:id/shell_")
                         or label in (f"{PACKAGE}:id/settings_search_button", f"{PACKAGE}:id/pc_options_hint")):
                     bar_ids.update({
-                        f"{PACKAGE}:id/settings_bottom_row",
+                        f"{PACKAGE}:id/shell_bottom",
                         f"{PACKAGE}:id/home_bottom_row",
                         f"{PACKAGE}:id/pc_bottom_row",
                         f"{PACKAGE}:id/app_bottom_row",
@@ -197,7 +197,7 @@ def find_text(pattern, scroll=False):
     for _ in range(24 if scroll else 8):
         root = tree()
         bottom_bars = [bounds(b)[1] for b in root.iter("node")
-                       if b.get("resource-id") in ("android:id/navigationBarBackground", f"{PACKAGE}:id/settings_bottom_row")
+                       if b.get("resource-id") in ("android:id/navigationBarBackground", f"{PACKAGE}:id/shell_bottom")
                        and bounds(b)[1] > 0]
         bottom_limit = min(bottom_bars) if bottom_bars else None
         for node in root.iter("node"):
@@ -875,8 +875,8 @@ def capture_debug_checks():
         time.sleep(1)
         node = find(f"{PACKAGE}:id/performanceOverlay")
         text = node.get("text", "")
-        assert "Rendered: 119.9 FPS" in text and "Video payload: 14.2 Mbps" in text, node.attrib
-        assert "Host processing: 2.1 ms" in text and "Display wait: 1.20 ms" in text, node.attrib
+        assert "FPS: 119.9 shown" in text and "Video: 14.2 Mbps" in text, node.attrib
+        assert "Host: 2.1 ms" in text and "Display wait: 1.20 ms" in text, node.attrib
         assert "PC CPU: 41.6%" in text and "AMD Radeon (preview): 42.0%" in text, node.attrib
         width, height = screenshot("overlay-statistics" + suffix)
         if not TV:
@@ -922,7 +922,7 @@ def stream_health_checks():
         set_rotation(rotation)
         time.sleep(1)
         find("Why did my stream stutter?")
-        node = find_text(r"Repeating stalls: 5 network stalls in the last 20 minutes started about every 2 min")
+        node = find_text(r"Repeating stalls: 5 network stalls in the last 35 minutes started about every 2 min")
         text = node.get("text", "")
         assert "Wi-Fi scan throttling" in text and "low-latency Wi-Fi lock" in text, node.attrib
         assert re.search(r"Connection\n(Wi-Fi band|Connection|Wi-Fi details): ", text), node.attrib
@@ -1366,11 +1366,10 @@ def main():
             find("Connect to your PC")
             screenshot("01-launch")
             native = native_resolution()
-            latency_switches = ("checkbox_phone_performance_hints",)
             prefs(f"{PACKAGE}_preferences", lambda root: pref_value(root, "prefs_version") == "4" and
-                  pref_value(root, "list_resolution") == native and pref_value(root, "frame_pacing") == "latency" and
-                  all(pref_value(root, key) == "true" for key in latency_switches),
-                  f"Fresh install is not at native {native} with every latency setting on")
+                  pref_value(root, "list_resolution") == native and pref_value(root, "frame_pacing") == "balanced" and
+                  pref_value(root, "checkbox_phone_performance_hints") != "true",
+                  f"Fresh install is not at native {native} with Phone performance hints off")
             tap("android:id/button1")
             # Settings, App, Help opens the bundled help, which needs no network.
             open_help()
@@ -1500,13 +1499,9 @@ def main():
             hints = "Phone performance hints"
             tap(hints, scroll=True)
             prefs(f"{PACKAGE}_preferences", lambda root: any(
-                n.get("name") == "checkbox_phone_performance_hints" and n.get("value") == "false" for n in root),
-                "Phone performance hints were not on by default or could not be disabled")
-            screenshot("22-advanced-diagnostics")
-            tap(hints)
-            prefs(f"{PACKAGE}_preferences", lambda root: any(
                 n.get("name") == "checkbox_phone_performance_hints" and n.get("value") == "true" for n in root),
-                "Phone performance hints could not be enabled")
+                "Phone performance hints were not off by default or could not be enabled")
+            screenshot("22-advanced-diagnostics")
             # Returning to the overview and reopening Advanced keeps the saved value.
             navigate_up()
             expand_more_settings()
@@ -1567,8 +1562,8 @@ def main():
             expand_more_settings()
             find_text(r"^(\d+×\d+|\d+p) · \d+ FPS · \d+ Mbps · Automatic", scroll=True)
             prefs(f"{PACKAGE}_preferences", lambda root: pref_value(root, "list_resolution") == native and
-                  pref_value(root, "checkbox_phone_performance_hints") == "true",
-                  "Reset did not return to native resolution with latency settings on")
+                  pref_value(root, "checkbox_phone_performance_hints") != "true",
+                  "Reset did not return to native resolution with Phone performance hints off")
             prefs(f"{PACKAGE}_preferences", lambda root: not any(
                 n.get("name") == "checkbox_enable_perf_overlay" and n.get("value") == "true" for n in root),
                 "Reset kept the overlay setting")

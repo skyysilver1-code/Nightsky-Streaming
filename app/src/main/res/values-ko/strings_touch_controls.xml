@@ -6,7 +6,7 @@
     <string name="touch_layout_kind_trigger">아날로그 트리거</string>
     <string name="touch_layout_kind_dpad">방향 패드</string>
     <string name="touch_layout_kind_wasd">WASD 스틱(키 전송)</string>
-    <string name="touch_layout_side">방향</string>
+    <string name="touch_layout_side">좌우</string>
     <string name="touch_layout_side_left">왼쪽</string>
     <string name="touch_layout_side_right">오른쪽</string>
     <string name="touch_layout_floating">플로팅: 엄지가 닿은 곳을 중심으로</string>
@@ -41,6 +41,5 @@
     <string name="library_import_controls_note">Nightsky 레이아웃 또는 Artemis 키보드 레이아웃과 사용자 지정 키 파일</string>
     <string name="library_import_controls_title">%1$s 컨트롤</string>
     <string name="library_import_controls_replace">이 PC에서 이 게임의 화면 컨트롤을 바꿀까요?</string>
-    <string name="library_import_controls_saved">컨트롤을 저장했습니다. 이 게임의 다음 스트림에 표시됩니다.</string>
     <string name="library_import_controls_error">파일을 읽을 수 없습니다.</string>
 </resources>

@@ -9,9 +9,9 @@ use std::ops::Range;
 
 use super::queue::RtpTimestampUnwrapper;
 use super::{
-    is_before24, is_before32, le32, BufferType, Codec, Frame, FrameBuffer, FrameType, Io, Packet,
-    VideoConfig, VideoSignal, VideoSink, COLORSPACE_REC_2020, FLAG_CONTAINS_PIC_DATA, FLAG_EOF,
-    FLAG_SOF, NV_VIDEO_PACKET_SIZE,
+    BufferType, COLORSPACE_REC_2020, Codec, FLAG_CONTAINS_PIC_DATA, FLAG_EOF, FLAG_SOF, Frame,
+    FrameBuffer, FrameType, Io, NV_VIDEO_PACKET_SIZE, Packet, VideoConfig, VideoSignal, VideoSink,
+    is_before24, is_before32, le32,
 };
 
 const CONSECUTIVE_DROP_LIMIT: u32 = 120;
@@ -68,6 +68,9 @@ pub(super) struct Depacketizer {
     first_packet_rtp_timestamp: u32,
     gf16_rtp_unwrap: RtpTimestampUnwrapper,
     frame_capture_start_host_us: u64,
+    /// The frame number (`start_frame_number`) at the moment `io.stats.frame_drops` last
+    /// incremented. Every intact frame already queued before that loss has `frame.number <` this.
+    last_drop_boundary: Option<u32>,
     drop_state_pending: bool,
     idr_frame_processed: bool,
     consecutive_frame_drops: u32,
@@ -162,6 +165,7 @@ impl Depacketizer {
             first_packet_rtp_timestamp: 0,
             gf16_rtp_unwrap: RtpTimestampUnwrapper::default(),
             frame_capture_start_host_us: 0,
+            last_drop_boundary: None,
             drop_state_pending: false,
             idr_frame_processed: false,
             consecutive_frame_drops: 0,
@@ -216,6 +220,11 @@ impl Depacketizer {
         self.idr_frame_processed
     }
 
+    /// The first lost/unconfirmed frame number recorded when `frame_drops` last incremented.
+    pub(super) fn last_drop_boundary(&self) -> Option<u32> {
+        self.last_drop_boundary
+    }
+
     fn cleanup_frame_state(&mut self) {
         self.data.clear();
         self.buffers.clear();
@@ -225,6 +234,7 @@ impl Depacketizer {
     /// Drops the frame in progress and decides whether recovery needs a key frame or RFI.
     fn drop_frame_state<S: VideoSink>(&mut self, io: &mut Io<S>) {
         self.decoder_overflow = false;
+        self.last_drop_boundary = Some(self.start_frame_number);
         io.stats.frame_drops += 1;
         self.reset_dropped_frame(io);
     }
@@ -314,6 +324,11 @@ impl Depacketizer {
             data,
             buffers,
         };
+        let took_us = frame.enqueue_time_us.saturating_sub(frame.receive_time_us);
+        if took_us > 0 && frame.data().len() >= super::LARGE_FRAME_BYTES {
+            io.stats.large_frame_bytes += frame.data().len() as u64;
+            io.stats.large_frame_us += took_us;
+        }
         if let Err(frame) = io.sink.frame(frame) {
             // The decode queue overflowed: recover with a key frame. This frame, the flushed
             // ones and every whole frame dropped until the key frame are decoder drops.
@@ -423,6 +438,25 @@ impl Depacketizer {
         let mut frame_header_size = 0;
         // The first packet's prefix SEI after the AUD, which the decoder gets (HDR10+ among it).
         let mut sei = cur.offset..cur.offset;
+        if first_packet && self.codec == Codec::Opaque {
+            // Always clear stale previous-frame length before checking the incoming header.
+            self.last_packet_payload_length = 0;
+            let base_header = if cur.length > 0 {
+                (self.header_size)(data[0])
+            } else {
+                0
+            };
+            let needed = if self.capture_timing && cur.length > 0 && data[0] == 0x01 {
+                base_header + rubylight_protocol::capture_latency::CAPTURE_TIMING_BYTES as u32
+            } else {
+                base_header
+            }
+            .max(6) as usize;
+            if cur.length < needed {
+                self.abandon_frame(frame_index, io);
+                return;
+            }
+        }
         if first_packet && cur.length > 0 {
             if cur.length >= 4 {
                 match data[cur.offset + 3] {
@@ -575,39 +609,33 @@ impl Depacketizer {
         }
     }
 
+    /// Ask for recovery without rewinding queued blocks, skipping the frame, or
+    /// arming the post-loss freeze. Late shards can still complete this picture.
+    pub(super) fn predict_frame_loss<S: VideoSink>(&self, frame: u32, io: &mut Io<S>) -> bool {
+        if self.strict_idr_frame_wait || !self.idr_frame_processed || self.waiting_for_idr_frame {
+            return false;
+        }
+        self.detected_frame_loss(io, frame);
+        true
+    }
+
     /// The RTP queue found a frame unrecoverable (`notifyFrameLost`).
     pub(super) fn notify_frame_lost<S: VideoSink>(
         &mut self,
         frame_number: u32,
-        _speculative: bool,
+        already_reported: bool,
         io: &mut Io<S>,
     ) {
         self.rewind();
         self.drop_frame_state(io);
-        if !self.waiting_for_idr_frame {
-            self.next_frame_number = frame_number.wrapping_add(1);
+        // The queue already counted this loss. The first complete frame after it
+        // must not count the same gap again, even while waiting for an IDR.
+        self.next_frame_number = frame_number.wrapping_add(1);
+        if self.waiting_for_idr_frame {
+            self.waiting_for_next_successful_frame = true;
+        } else if !already_reported {
             self.detected_frame_loss(io, frame_number);
         }
-    }
-
-    /// Processes a whole frame reassembled from GF(2^16) FEC blocks.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn process_gf16_frame<S: VideoSink>(
-        &mut self,
-        gf: &mut crate::fec_gf16::Gf16Frame,
-        extra_flags: u8,
-        receive_time_us: u64,
-        rtp_timestamp: u32,
-        io: &mut Io<S>,
-    ) {
-        self.process_gf16_frame_with_envelope(
-            gf,
-            extra_flags,
-            receive_time_us,
-            rtp_timestamp,
-            false,
-            io,
-        );
     }
 
     /// Processes a whole frame reassembled from GF(2^16) FEC blocks, swapping `gf.data` directly
@@ -733,7 +761,10 @@ impl Depacketizer {
                     cur.length += cur.offset - sei.start;
                     cur.offset = sei.start;
                 }
-                if !had_pps && cur.offset == 0 && cur.length == gf.data.len() && self.data.is_empty()
+                if !had_pps
+                    && cur.offset == 0
+                    && cur.length == gf.data.len()
+                    && self.data.is_empty()
                 {
                     self.queue_owned_fragment(&mut gf.data);
                 } else {
@@ -968,7 +999,7 @@ mod tests {
                 stats: &mut stats,
                 now_us: recv_us,
             };
-            depacketizer.process_gf16_frame(&mut gf, 0, recv_us, rtp, &mut io);
+            depacketizer.process_gf16_frame_with_envelope(&mut gf, 0, recv_us, rtp, false, &mut io);
             let frames = emitted_frames(&events);
             assert_eq!(frames.len(), idx + 1);
         }
@@ -1013,7 +1044,7 @@ mod tests {
                 stats: &mut stats,
                 now_us: recv_us,
             };
-            depacketizer.process_gf16_frame(&mut gf, 0, recv_us, 0, &mut io);
+            depacketizer.process_gf16_frame_with_envelope(&mut gf, 0, recv_us, 0, false, &mut io);
         }
 
         let frames = emitted_frames(&events);
@@ -1051,7 +1082,14 @@ mod tests {
             stats: &mut stats,
             now_us: 10_000,
         };
-        depacketizer.process_gf16_frame(&mut oversized, 0, 10_000, 900, &mut io);
+        depacketizer.process_gf16_frame_with_envelope(
+            &mut oversized,
+            0,
+            10_000,
+            900,
+            false,
+            &mut io,
+        );
         assert!(!depacketizer.decoding_frame);
         assert!(emitted_frames(&events).is_empty());
 

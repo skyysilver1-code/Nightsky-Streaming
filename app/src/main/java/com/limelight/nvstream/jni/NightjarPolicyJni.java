@@ -31,6 +31,28 @@ public final class NightjarPolicyJni {
     public static native int abrCeilingKbps(long handle);
     public static native int abrFloorKbps(long handle);
 
+    // Battery and heat (nightjar_policy::power); -1 stands for unknown
+    public static native long powerCreate();
+    public static native void powerDestroy(long handle);
+    public static native void powerAdd(long handle, long nowMs, boolean onBattery, int drawMw, int leftMwh);
+    public static native int powerDrawMw(long handle);
+    public static native int powerMinutesLeft(long handle);
+    public static native boolean powerHeatNotice(long handle, long nowMs, int thermalLevel);
+
+    // The word about a network that may charge for data (nightjar_policy::metered): 0 none, 1 plain, 2 naming the limit,
+    // 3 that the bitrate is lower for it
+    public static native int meteredNotice(boolean metered, boolean onMobileData, int capKbps, boolean capShown,
+                                           boolean lowered, long toldAtMs, long nowMs, long utcOffsetMs);
+    // The bitrate a stream starts at on such a network when nobody chose one, from its default for the size and frame rate
+    public static native int meteredAutomaticKbps(int kbps, boolean pyroWave);
+
+    // Who places a game's surround around the player (nightjar_policy::spatial_sound), for binding.audio.SpatialSound,
+    // whose bits these are.
+    public static native int spatialSoundPlan(boolean on, int device, boolean pcSurround, boolean pc714);
+    public static native int spatialSoundState(boolean on, int channels, int device, boolean pcSurround, boolean pc714,
+                                               boolean pcOn, String reason);
+    public static native int spatialSoundFollow(int by, int was, int device, boolean pcOn, boolean endsWithStream);
+
     // ClientHintBitrateController
     public static native int[] clientHintRange(int initialKbps);
     public static native long clientHintCreate(int initialKbps, int limitKbps, long nowMs);
@@ -64,6 +86,24 @@ public final class NightjarPolicyJni {
     public static native void pyroAbrSuspend(long handle);
     /** Nightsky: "Steadier PyroWave bitrate recovery". */
     public static native void pyroAbrSetSteady(long handle, boolean steady);
+
+    // LossWindow, the overlay's mark and its size
+    public static native long lossWindowCreate();
+    public static native void lossWindowDestroy(long handle);
+    public static native float lossWindowJudge(long handle, int sent, int lost, float percent);
+    public static native int overlayUnshownTicks(int before, float shownFps, float receivedFps);
+    /** Text of {@code sp} at an Overlay size in percent, 0 for Automatic. */
+    public static native float overlayTextSp(float sp, int size);
+    public static native int overlayHealth(float shownFps, float receivedFps, float refreshHz,
+                                           float networkMs, float lossPercent, float decodeMs,
+                                           int unshownTicks);
+
+    // ChannelScan
+    public static native long channelScanCreate();
+    public static native void channelScanDestroy(long handle);
+    public static native void channelScanStall(long handle, long dueUs, long lateUs);
+    /** Returns, apart and pause in milliseconds, or null without a beat. */
+    public static native int[] channelScanTick(long handle, long nowUs);
 
     // AdaptiveQualityController
     public static native double qualityDecodeBudgetMs(int fps);
@@ -116,8 +156,6 @@ public final class NightjarPolicyJni {
                                               int fps, long groupPackets);
     public static native boolean paceMeasured(String measurementJson);
     public static native boolean paceQualified(String measurementJson);
-    public static native int paceJumboProbeSize(int configured);
-    public static native boolean paceJumboPasses(String jumboJson, String controlJson);
     public static native long paceSearchCreate(int linkKbps, int floorKbps);
     public static native void paceSearchDestroy(long handle);
     public static native int paceSearchNextPace(long handle);
@@ -131,15 +169,12 @@ public final class NightjarPolicyJni {
     public static native String semVerNormalize(String text);
     public static native String releaseInfoParse(String json);
     public static native boolean releaseInfoIsUpdateFor(String releaseJson, String currentVersion);
-    public static native String releaseInfoApkAsset(String releaseJson, boolean root);
-    public static native String releaseInfoChecksumAsset(String releaseJson);
     public static native String checksumFileFind(String sums, String fileName);
     public static native String checksumFileHex(byte[] bytes);
     public static native String releaseNotesPlain(String markdown, int maxChars);
     public static native boolean updatePolicyIsCheckDue(boolean autoCheck, long lastCheckMs, long nowMs);
     public static native boolean updatePolicyShouldOffer(String releaseJson, String currentVersion,
                                                          String skippedVersion);
-    public static native boolean updatePolicyIsManagedByStore(String installerPackage);
     public static native boolean updatePolicyIsSelfUpdateAvailable(String installerPackage,
                                                                    boolean githubDistribution);
 
@@ -163,6 +198,12 @@ public final class NightjarPolicyJni {
             int stateOrdinal, boolean fromLink, boolean oneTime, boolean inGame);
     public static native int classifyPairingHttpRefusal(boolean fromLink, boolean oneTime);
     public static native int classifyInviteError(String msg);
+
+    // Playing away from home (nightjar-policy away.rs, protocol/android/src/internet.rs)
+    public static native int awayReadiness(boolean ownWay, boolean onHere, int hostVersion, boolean key,
+                                           boolean pinned);
+    public static native int awayAdvice(boolean away, boolean ownWay, boolean onHere, int hostVersion, boolean key,
+                                        String words);
     public static native boolean isTunnelAddress(String ip);
 
     // Recovery, Exit, ContinueHere, InputOnly, Roaming (`protocol/android/src/policy_recovery.rs`)
@@ -201,8 +242,11 @@ public final class NightjarPolicyJni {
     public static native long recoveryTripConnectedBefore(int attempts, long connectedForMs);
     public static native boolean recoveryRecoversTermination(int code, boolean videoStarted);
     public static native boolean recoveryTransientTermination(int code);
+    /** The recovery after a stream that ended with {@code code} may start its game again (a Windows session switch). */
+    public static native boolean recoveryRelaunchesAfter(int code);
     public static native boolean recoveryTransportTermination(int code);
     public static native boolean recoveryTransientStartup(String stage, int portFlags, int error);
+    public static native boolean recoveryHostStillClosing(int code, String message);
     public static native boolean recoveryReconnectsAtOnce(boolean cannotContinue, boolean metered, boolean mobileAllowed,
                                                           boolean autoReconnect, int networkGraceMs);
     public static native String recoveryGaveUpCause(String lastFailure, String unreachable);
@@ -233,6 +277,7 @@ public final class NightjarPolicyJni {
     public static native boolean exitTerminationNeedsAction(int errorCode, boolean portTestBlocked,
                                                               boolean networkGraceGaveUp, boolean recoveryExhausted);
     public static native boolean exitHostEndedStream(int errorCode);
+    public static native int exitCodeAfterSilence(String reason);
     public static native boolean exitRefusedInHandshake(String stage);
 
     public static native int inputOnlyMode(boolean anyHostEnabled, boolean remoteSessionTiles, boolean hostListsInputOnly);
@@ -252,6 +297,9 @@ public final class NightjarPolicyJni {
     public static final int PACING_SLAB_REFRESH_SLOTS = 1;
     public static final int PACING_SLAB_ARR_HALF_RATE = 2;
     public static final int PACING_SLAB_CONTENT_RATE_VOTE = 3;
+    public static final int PACING_SLAB_EXTERNAL_HOLD = 4;
+    public static final int PACING_SLAB_SOURCE_BEAT = 5;
+    public static final int PACING_SLAB_BUNCHES = 6;
 
     public static native long pacingSlabCreate(int kind);
     public static native void pacingSlabDestroy(int kind, long handle);
@@ -273,9 +321,18 @@ public final class NightjarPolicyJni {
 
     public static native long refreshSlotsOp(int op, long handle, long a, long b);
     public static native boolean refreshSlotsPlan(long handle, long releaseNs, long vsyncNs, long intervalNs,
-                                                  long leadNs, long[] out);
+                                                  long leadNs, int reserve, long[] out);
     public static native boolean refreshSlotsEarliestClaimed(long handle, long releaseNs, long vsyncNs,
                                                              long intervalNs, long leadNs);
+
+    public static native boolean externalHoldRelease(long handle, long ptsUs, long nowNs, long intervalNs,
+                                                     long frameNs, long[] out);
+    public static native long externalHoldOp(int op, long handle, long a, long b);
+
+    public static native boolean sourceBeatPlan(long handle, long slotsHandle, long sourceNs, long readyNs, long frameNs,
+                                                long vsyncNs, long intervalNs, long leadNs, boolean gentle, long[] out);
+    public static native long sourceBeatOp(int op, long handle);
+    public static native long bunchesOp(int op, long handle, long a, long b);
 
     public static native int displayIntGate(int op, int a, int b, int c, int d, int e, int f, boolean flag, float hz);
     public static native boolean displayBoolGate(int op, int sdk, boolean a, boolean b, boolean c,
@@ -461,6 +518,8 @@ public final class NightjarPolicyJni {
     public static native String videoHostTenBitDrop(
             boolean tenBitOffered, String dropAtLaunch, int negotiatedFormat, int hostModes);
     public static native String videoTenBitOutputIssue(boolean displayHdr10, boolean gpuTenBitOutput);
+    public static native String videoPictureReport(
+            int format, boolean packed, boolean offered444, String without444, String hdr);
     public static native int videoCapabilitiesFor(
             int format, boolean sdr10, boolean hasRunner, byte runnerSlices, boolean runnerDirectSubmit,
             byte slices8, byte slices10, boolean directSubmit8, boolean rfiAvc, boolean rfiHevc,
@@ -470,6 +529,26 @@ public final class NightjarPolicyJni {
     public static native long videoRecordFrameGap(int gap, long newDecoderDrops);
     public static native int videoThermalState(int level, boolean holdsBitrate, boolean easesLoad);
 
+    // A foldable's screens during a stream (protocol/android/src/policy_screen.rs, nightjar_policy::screen_change).
+    // Bounds and mode are the display's real size and its active mode. The calls that return int[] answer what to do
+    // now, five values each: kind (SCREEN_*), sequence, panel, width, height.
+    public static final int SCREEN_ACTION_VALUES = 5;
+    public static final int SCREEN_CANCEL = 1, SCREEN_PICTURE = 2, SCREEN_SELECT = 3, SCREEN_NOTICE = 4;
+    /** {width, height} of the screen in use and of the other one, null without exactly two certain screens. */
+    public static native int[] screenPair(int[] modeSizes, int boundsWidth, int boundsHeight,
+                                          int modeWidth, int modeHeight, boolean landscape);
+    public static native long screenFollowCreate(int firstWidth, int firstHeight, int otherWidth, int otherHeight);
+    public static native void screenFollowDestroy(long handle);
+    public static native int[] screenFollowSample(long handle, long nowMs, int boundsWidth, int boundsHeight,
+                                                  int modeWidth, int modeHeight, boolean inFront);
+    public static native int[] screenFollowShown(long handle, long nowMs, int boundsWidth, int boundsHeight,
+                                                 int modeWidth, int modeHeight, boolean inFront,
+                                                 int width, int height);
+    public static native int[] screenFollowResult(long handle, int sequence, int reason, int panel);
+    public static native int[] screenFollowNotSent(long handle);
+    public static native long screenFollowHeldMs(long handle, long nowMs);
+    public static native long screenFollowWaitMs(long handle, long nowMs);
+
     /**
      * The profile kept for a screen (`protocol/android/src/display_profile.rs`): {@code {"rules":[{"profile":"3",
      * "display":{"id":"builtin","name":""}}],"screen":{"id":"builtin","name":""}}} answers {@code {"profile":"3"}},
@@ -478,9 +557,27 @@ public final class NightjarPolicyJni {
     public static native String displayProfile(String request);
 
     /**
+     * Split screen's shared rules ({@code protocol/android/src/split_screen.rs},
+     * {@code nightjar_policy::split_screen::json}): {@code {"op":"rects","window":[2400,1080],
+     * "layout":"side_by_side"}} answers each side's rectangle, {@code "side"} one side's stream size
+     * and bitrate, {@code "survivor"} the size and bitrate of the side left alone, {@code "pair"}
+     * whether two PCs may share the screen, {@code "direction"} the side a selector push moves toward
+     * and {@code "assign"} who plays where. A request that can't be read answers {@code {"error":…}}.
+     */
+    public static native String splitScreen(String request);
+
+    /**
      * Stream Doctor 2.0's verdict ({@code protocol/android/src/doctor_v2.rs}, {@code nightjar_policy::doctor_v2}): a request
      * {@code {"report", "host", "stream", "device", "abilities"}} answers {@code {"ok": <Diagnosis>}} or
      * {@code {"error": "invalid", "detail"}}.
      */
     public static native String doctorDiagnose(String request);
+
+    /**
+     * What the PC says is wrong with the stream right now ({@code nightjar_policy::stream_problems}), of the parts this
+     * device uses: {@code snapshot} is the PC's {@code GET /stream/doctor} answer, and the answer is
+     * {@code {"problems": ["sound_stopped", ...], "reconnect": true, "colour": [{"name", "display", "remedy", "undo",
+     * "trial_id"}]}} in the order to show them, the lines about the picture's colours with what their button sends.
+     */
+    public static native String streamProblems(String snapshot, boolean picture, boolean sound, boolean input, boolean controller);
 }

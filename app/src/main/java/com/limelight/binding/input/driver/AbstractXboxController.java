@@ -5,6 +5,7 @@ import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbEndpoint;
 import android.hardware.usb.UsbInterface;
+import android.os.Process;
 import android.os.SystemClock;
 
 import com.limelight.LimeLog;
@@ -22,6 +23,9 @@ public abstract class AbstractXboxController extends AbstractController {
     protected final UsbDevice device;
     protected final UsbDeviceConnection connection;
 
+    /** How long one read waits for input, and so how long letting go of an idle controller can take. */
+    private static final int READ_TIMEOUT_MS = 3000, QUICK_READ_TIMEOUT_MS = 600;
+    private volatile int readTimeoutMs = READ_TIMEOUT_MS;
     private volatile Thread inputThread;
     private volatile boolean stopped;
     private final Object stopLock = new Object();
@@ -43,9 +47,15 @@ public abstract class AbstractXboxController extends AbstractController {
                         ControllerPacket.BACK_FLAG | ControllerPacket.PLAY_FLAG | ControllerPacket.SPECIAL_BUTTON_FLAG;
     }
 
+    /** For a controller Android gets back when the stream ends: it lets go within a moment, not within three seconds. */
+    void letGoQuickly() {
+        readTimeoutMs = QUICK_READ_TIMEOUT_MS;
+    }
+
     private Thread createInputThread() {
         return new Thread() {
             public void run() {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
                 try {
                     // Delay for a moment before reporting the new gamepad and
                     // accepting new input. This allows time for the old InputDevice
@@ -79,7 +89,8 @@ public abstract class AbstractXboxController extends AbstractController {
                     do {
                         // Read the next input state packet
                         long lastMillis = SystemClock.uptimeMillis();
-                        res = connection.bulkTransfer(inEndpt, buffer, buffer.length, 3000);
+                        int timeoutMs = readTimeoutMs;
+                        res = connection.bulkTransfer(inEndpt, buffer, buffer.length, timeoutMs);
 
                         // A zero-length USB packet (ZLP) is valid on high-rate dongles; keep polling,
                         // but back off briefly if a stalled/unplugging endpoint floods ZLPs.
@@ -92,7 +103,7 @@ public abstract class AbstractXboxController extends AbstractController {
                         }
                         consecutiveZlps = 0;
 
-                        if (res == -1 && SystemClock.uptimeMillis() - lastMillis < 1000) {
+                        if (res == -1 && SystemClock.uptimeMillis() - lastMillis < timeoutMs / 3) {
                             LimeLog.warning("Detected device I/O error");
                             AbstractXboxController.this.stop();
                             break;

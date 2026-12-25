@@ -53,7 +53,7 @@ public final class LinkGate {
         }
     }
 
-    static synchronized boolean held() {
+    public static synchronized boolean held() {
         return !holders.isEmpty() || confirmed != null;
     }
 
@@ -74,6 +74,10 @@ public final class LinkGate {
     /** The user chose Pair: {@link AddComputerManually} picks the link up as it opens. */
     static synchronized void confirm(String link) {
         confirmed = link;
+    }
+
+    static synchronized boolean hasConfirmed() {
+        return confirmed != null;
     }
 
     static synchronized String takeConfirmed() {

@@ -4,10 +4,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nightjar_desktop_config::strings::notice_shown;
 use nightjar_desktop_ui::hosts_model::Art;
-use nightjar_desktop_ui::ui::{Dialog, View};
+use nightjar_desktop_ui::ui::{Dialog, View, WakingView};
+use nightjar_policy::http::AppRole;
 
-use super::{App, MAX_COVER_TEXTURES};
+use super::{App, MAX_COVER_TEXTURES, MAX_WIDE_TEXTURES};
 
 impl<'a> App<'a> {
     fn wait_schedule(&self) -> WaitSchedule {
@@ -16,7 +18,11 @@ impl<'a> App<'a> {
             has_input: !self.input.is_empty(),
             has_waker: crate::sdl::has_waker(),
             repaint_at: self.repaint_at,
-            toast_at: self.overlay.toast.as_ref().map(|(_, at)| *at),
+            toast_until: self
+                .overlay
+                .toast
+                .as_ref()
+                .map(|(text, at)| *at + notice_shown(text)),
             shortcut_at: self.overlay.shortcut_held.as_ref().map(|(_, at)| *at),
             streaming: self.streaming(),
             launcher_awake_until: self.launcher_awake_until,
@@ -25,7 +31,9 @@ impl<'a> App<'a> {
             streaming_input: self.streaming_input(),
             mouse_active: self.pads.mouse_active(),
             guide_check_until: self.guide_check_until,
-            overlay_sampling: self.launcher.settings.overlay || self.overlay.open,
+            nav_repeat_in: self.nav_repeat.next(Instant::now()),
+            hold_ok_until: self.held_ok.until(),
+            overlay_sampling: self.stream_shows.overlay || self.overlay.open,
             overlay_sample_at: self.overlay.sample.map(|(at, ..)| at),
         }
     }
@@ -50,8 +58,11 @@ impl<'a> App<'a> {
         )
     }
 
+    /// Whether the TV's video shows through the window. Remote Input has none.
     pub fn transparent(&self) -> bool {
-        self.streaming()
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.role != AppRole::InputOnly)
     }
 
     /// The input gathered since the last frame.
@@ -72,8 +83,12 @@ impl<'a> App<'a> {
             hosts: &self.model,
             pads: &self.pads_view,
             connecting: self.connecting.as_ref().map(|c| c.view.clone()),
-            waking: None,
+            waking: self
+                .waking
+                .host()
+                .map(|id| WakingView::new(self.host_name(id))),
         };
+        self.launcher.reconnecting = self.connecting.as_ref().is_some_and(|c| c.recovering);
         let commands = self.launcher.ui(ui, view);
         self.commands.extend(commands);
     }
@@ -111,7 +126,7 @@ impl<'a> App<'a> {
     }
 
     /// Drops distant `Art::Ready` textures back to `Art::Dropped` when the TV holds more than
-    /// [`MAX_COVER_TEXTURES`], and prunes unreferenced entries from `ambient`.
+    /// [`MAX_COVER_TEXTURES`] covers or [`MAX_WIDE_TEXTURES`] wide pictures.
     fn evict_covers(&mut self) {
         let mut covers = Vec::new();
         for (at, host) in self.model.list.iter().enumerate() {
@@ -122,8 +137,30 @@ impl<'a> App<'a> {
                 }
             }
         }
-        let live_art: std::collections::HashSet<egui::TextureId> = covers.iter().map(|c| c.3).collect();
+        let mut wide = Vec::new();
+        for (at, host) in self.model.list.iter().enumerate() {
+            for (&app, art) in host.hero_art.iter() {
+                if let Art::Ready(texture) = art {
+                    let used = self.art_used.get(&texture.id()).copied().unwrap_or(0);
+                    wide.push((used, at, app, texture.id()));
+                }
+            }
+        }
+        let live_art: std::collections::HashSet<egui::TextureId> =
+            covers.iter().chain(&wide).map(|c| c.3).collect();
         self.art_used.retain(|id, _| live_art.contains(id));
+        if wide.len() > MAX_WIDE_TEXTURES {
+            wide.sort_unstable_by_key(|&(used, at, app, _)| (used, at, app));
+            let most = wide.len() - MAX_WIDE_TEXTURES;
+            for (used, at, app, texture) in wide.into_iter().take(most) {
+                if used >= self.art_frame {
+                    break;
+                }
+                let host = &mut self.model.list[at];
+                Arc::make_mut(&mut host.hero_art).insert(app, Art::Dropped);
+                self.art_used.remove(&texture);
+            }
+        }
         if covers.len() > MAX_COVER_TEXTURES {
             covers.sort_unstable_by_key(|&(used, at, app, _)| (used, at, app));
             let mut count = covers.len();
@@ -133,18 +170,13 @@ impl<'a> App<'a> {
                 }
                 let host = &mut self.model.list[at];
                 Arc::make_mut(&mut host.art).insert(app, Art::Dropped);
-                Arc::make_mut(&mut host.ambient).remove(&app);
-                Arc::make_mut(&mut host.ambient_glow).remove(&app);
                 self.art_used.remove(&texture);
                 count -= 1;
             }
         }
         let mut live = std::collections::HashSet::new();
         for host in &self.model.list {
-            for handle in host.ambient.values() {
-                live.insert(handle.id());
-            }
-            for art in host.art.values() {
+            for art in host.art.values().chain(host.hero_art.values()) {
                 if let Art::Ready(texture) = art {
                     live.insert(texture.id());
                 }
@@ -161,7 +193,7 @@ pub(super) struct WaitSchedule {
     pub(super) has_input: bool,
     pub(super) has_waker: bool,
     pub(super) repaint_at: Option<Instant>,
-    pub(super) toast_at: Option<Instant>,
+    pub(super) toast_until: Option<Instant>,
     pub(super) shortcut_at: Option<Instant>,
     pub(super) streaming: bool,
     pub(super) launcher_awake_until: Option<Instant>,
@@ -170,6 +202,9 @@ pub(super) struct WaitSchedule {
     pub(super) streaming_input: bool,
     pub(super) mouse_active: bool,
     pub(super) guide_check_until: Option<Instant>,
+    /// Until a held direction steps again.
+    pub(super) nav_repeat_in: Option<Duration>,
+    pub(super) hold_ok_until: Option<Instant>,
     pub(super) overlay_sampling: bool,
     pub(super) overlay_sample_at: Option<Instant>,
 }
@@ -188,8 +223,11 @@ impl WaitSchedule {
         if let Some(at) = self.repaint_at {
             cap(at.saturating_duration_since(now));
         }
-        if let Some(at) = self.toast_at {
-            cap(Duration::from_secs(4).saturating_sub(now.saturating_duration_since(at)));
+        if let Some(until) = self.toast_until {
+            cap(until.saturating_duration_since(now));
+        }
+        if let Some(until) = self.hold_ok_until {
+            cap(until.saturating_duration_since(now));
         }
         if let Some(at) = self.shortcut_at {
             cap(Duration::from_millis(80).saturating_sub(now.saturating_duration_since(at)));
@@ -198,6 +236,9 @@ impl WaitSchedule {
             && let Some(until) = self.launcher_awake_until
         {
             cap(until.saturating_duration_since(now));
+        }
+        if let Some(next) = self.nav_repeat_in {
+            cap(next);
         }
         if self.in_controller_test {
             cap(Duration::from_millis(16));

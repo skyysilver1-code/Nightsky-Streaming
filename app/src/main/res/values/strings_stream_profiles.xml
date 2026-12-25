@@ -29,7 +29,6 @@
     <string name="profiles_copy_name">%1$s copy</string>
     <string name="profiles_delete_title">Delete %1$s?</string>
     <string name="profiles_delete_message">Streams that used this profile use the main settings instead. This can’t be undone.</string>
-    <string name="profiles_deleted">Profile deleted</string>
     <string name="profiles_in_use">Profile in use</string>
     <string name="profiles_none">None (main settings)</string>
     <string name="profiles_main_settings">main settings</string>
@@ -67,7 +66,7 @@
 
     <!-- Bitrate on mobile data (Settings → Video) -->
     <string name="title_mobile_bitrate">Mobile data bitrate cap</string>
-    <string name="summary_mobile_bitrate">Maximum bitrate used on mobile data or metered hotspots to save data. Off uses your normal bitrate on all networks.</string>
+    <string name="summary_mobile_bitrate">Maximum bitrate used on mobile data or metered hotspots to save data. Off sets no limit.</string>
     <string name="mobile_bitrate_off">Off</string>
 
     <!-- Stream values of a profile or a game (the PC settings screen in another mode) -->
@@ -85,19 +84,17 @@
     <string name="layers_saved_context">Changes apply to the next stream after you save.</string>
     <string name="layers_unsaved_context">Unsaved changes</string>
     <string name="layers_unsaved_message">Your changes to these stream settings have not been saved.</string>
-    <string name="layers_reset">Clear every value</string>
     <string name="layers_reset_message">Every value goes back to Not set. Save to apply.</string>
     <string name="layers_status_empty">Nothing is set here: every value comes from below.</string>
     <string name="layers_status_custom">Sets every value back to Not set.</string>
     <string name="layers_footer">Save before leaving. Changes apply to the next stream, never to one already running.</string>
-    <string name="layers_not_set_value">Not set (%1$s)</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">from the main settings</string>
     <string name="layers_from_profile">from profile %1$s</string>
     <string name="layers_from_pc">set for this PC</string>
     <string name="layers_from_game">set for this game</string>
     <string name="layers_from_mobile_limit">mobile data limit</string>
-    <string name="layers_pacing_vrr">Variable refresh rate is on, so the stream uses Lowest latency.</string>
+    <string name="layers_pacing_vrr">Variable refresh rate is on, so the stream uses Low latency.</string>
 
     <!-- In the stream -->
     <string name="layers_applied">Settings: %1$s</string>
@@ -115,7 +112,7 @@
     <!-- Presets for one game's stream settings -->
     <string name="game_preset_title">Preset</string>
     <string name="game_preset_competitive">Competitive</string>
-    <string name="game_preset_competitive_summary">Sets frame pacing to lowest latency. Nothing else changes.</string>
+    <string name="game_preset_competitive_summary">Sets frame pacing to Low latency. Nothing else changes.</string>
     <string name="game_preset_smoothness">Smoothness</string>
     <string name="game_preset_smoothness_summary">Sets the smoothest frame pacing, which holds frames back and adds delay, and turns adaptive refresh off for this game. Bitrate is unchanged.</string>
     <string name="game_preset_quality">Quality</string>

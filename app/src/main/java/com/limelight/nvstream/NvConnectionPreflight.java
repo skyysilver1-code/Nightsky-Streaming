@@ -16,12 +16,18 @@ import android.os.Build;
 import com.limelight.BuildConfig;
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.binding.audio.AndroidAudioRenderer;
+import com.limelight.binding.audio.AudioPassthrough;
+import com.limelight.binding.audio.SpatialSound;
 import com.limelight.binding.audio.Surround714;
 import com.limelight.binding.video.PyroWaveDecoderRenderer;
 import com.limelight.computers.HostNotices;
 import com.limelight.computers.HostPackedModes;
 import com.limelight.computers.InternetPlay;
 import com.limelight.nativeapi.KnownCapabilities;
+import com.limelight.nativeapi.NativeApiClient;
+import com.limelight.nativeapi.NativeApiException;
+import com.limelight.nativeapi.NativeGuests;
 import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -33,6 +39,7 @@ import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.jni.CurtainBridge;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.nvstream.jni.NightjarSessionJni;
 import com.limelight.preferences.HostDisplayChoice;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -319,9 +326,11 @@ final class NvConnectionPreflight {
             }
         };
 
+        boolean movesPicture = context.streamConfig.movesPicture(
+                details.caps.has(HostCapabilities.Feature.FRAME_WARP), details.caps.has(HostCapabilities.Feature.MOTION_COVER));
         String reply = NightjarSessionJni.negotiateTwoStep(
                 context.streamConfig.getSupportedVideoFormats(), context.serverCodecModeSupport,
-                details.caps.hdrFormats(), details.caps.has(HostCapabilities.Feature.FRAME_WARP),
+                details.caps.hdrFormats(), movesPicture,
                 sharpColor, sdr10, context.streamConfig.isPyroWaveChosen(), packedEngine,
                 hostPacked, refusedBefore, cb);
         try {
@@ -341,6 +350,7 @@ final class NvConnectionPreflight {
                         + ", decodable=0x" + Integer.toHexString(out.optInt("sharp_decodable", 0)) + ")");
                 renderer.setPacked444(packed444);
                 renderer.setNative444(native444);
+                renderer.setWithout444(out.isNull("without_444") ? null : out.getString("without_444"));
                 context.streamConfig.applySharpColor(packed444, offeredFormats, keepSdr10);
             }
             String packedHdrDrop = renderer.packedHdrDropReason();
@@ -358,20 +368,56 @@ final class NvConnectionPreflight {
         }
     }
 
-    static boolean startApp(NvConnection conn, VideoDecoderRenderer renderer)
-            throws XmlPullParserException, IOException {
-        Context appContext = conn.appContext;
+    /** The stream's own client for its PC, which {@link NvConnection#stop} cancels. `ahead`: before the start. */
+    static NvHTTP openHost(NvConnection conn, boolean ahead) throws IOException {
         ConnectionContext context = conn.context;
         NvHTTP h = new NvHTTP(context.serverAddress, context.httpsPort, conn.uniqueId,
                 context.serverCert, conn.cryptoProvider);
+        h.expectPairedHost(context.streamConfig.hostKey, context.streamConfig.serverId);
         synchronized (conn) {
-            conn.http = h;
+            // One asked for ahead that comes late never replaces the start's own.
+            if (!ahead || conn.http == null) conn.http = h;
             if (conn.stopRequested) h.cancelPendingRequests();
         }
-        String serverInfo = h.getServerInfo(true);
+        return h;
+    }
+
+    // Only the PC's native listing says whether it renders for headphones; no screen has read it before a cold start.
+    private static void readAudioOffer(NvConnection conn, ComputerDetails details) {
+        if (KnownCapabilities.of(details.uuid) != null || !details.caps.has(HostCapabilities.Feature.NATIVE_API)) return;
+        NativeApiClient client = NvConnectionActions.nativeClient(conn);
+        if (client == null) return;
+        try {
+            client.capabilities();
+            details.caps = details.caps.withNativeCapabilities(KnownCapabilities.of(details.uuid));
+            conn.context.hostCaps = details.caps;
+            conn.context.streamConfig.getApp().setHostCapabilities(details.caps);
+        } catch (NativeApiException | JSONException e) {
+            LimeLog.warning("Spatial sound: the PC's sound settings could not be read: " + e.getMessage());
+        }
+    }
+
+    /**
+     * The text of a reconnect that ends before it asks the PC to resume, or 0: the PC says
+     * ({@code RustHostLastFailure}) that the player or the game ended this guest's place while the
+     * connection was lost. A person who presses may ask to join again, as the PC's settings say.
+     */
+    static int guestStaysOut(StreamConfiguration config, String hostLastFailure) {
+        return config.isAutomaticReconnect() && NativeGuests.ended(hostLastFailure)
+                ? NativeGuests.noticeText(hostLastFailure) : 0;
+    }
+
+    static boolean startApp(NvConnection conn, VideoDecoderRenderer renderer)
+            throws XmlPullParserException, IOException, InterruptedException {
+        Context appContext = conn.appContext;
+        ConnectionContext context = conn.context;
+        NightjarSessionJni.beginLaunchTiming();
+        NvConnectionPrefetch.Answer asked = conn.takePrefetched();
+        NvHTTP h = asked != null ? asked.http : openHost(conn, false);
+        String serverInfo = asked != null ? asked.serverInfo : h.getServerInfo(true);
         context.serverAppVersion = h.getServerVersion(serverInfo);
         if (context.serverAppVersion == null) {
-            context.connListener.displayMessage(appContext.getString(R.string.startup_invalid_host));
+            conn.reportStartupFailure(R.string.startup_invalid_host);
             return false;
         }
         ComputerDetails details = h.getComputerDetails(serverInfo);
@@ -390,6 +436,13 @@ final class NvConnectionPreflight {
         context.streamConfig.getApp().setHostCapabilities(details.caps);
         context.streamConfig.setHostAudioConfiguration(
                 Surround714.forHost(context.streamConfig.getAudioConfiguration(), details.caps));
+        if (context.streamConfig.getSpatialSound() && context.streamConfig.getApp().getRole() == NvApp.Role.STREAM) {
+            readAudioOffer(conn, details);
+            context.spatialSound = new SpatialSound(appContext, context.streamConfig.getAudioOutputDevice(),
+                    context.streamConfig.getSoundAsMedia());
+            context.streamConfig.setHostAudioConfiguration(
+                    context.spatialSound.plan(context.streamConfig.getAudioConfiguration(), details.caps));
+        }
         if (conn.canSendControllerInput()
                 && details.caps.has(HostCapabilities.Feature.CONTROLLER_PREPARATION)
                 && conn.controllerPreparation != null) {
@@ -406,7 +459,12 @@ final class NvConnectionPreflight {
             context.connListener.displayTransientMessage(appContext.getString(R.string.startup_virtual_display_unavailable));
         }
         if (h.getPairState(serverInfo) != PairingManager.PairState.PAIRED) {
-            context.connListener.displayMessage(appContext.getString(R.string.startup_not_paired));
+            conn.reportStartupFailure(R.string.startup_not_paired);
+            return false;
+        }
+        int stayOut = guestStaysOut(context.streamConfig, details.hostLastFailure);
+        if (stayOut != 0) {
+            conn.reportStartupFailure(stayOut);
             return false;
         }
         NvApp app = context.streamConfig.getApp();
@@ -425,7 +483,7 @@ final class NvConnectionPreflight {
                     && NvConnectionActions.hasEndedSession(conn, h)) {
                 throw new NvConnection.SessionEndedException();
             }
-            context.connListener.displayMessage(appContext.getString(R.string.stream_recovery_session_changed));
+            conn.reportStartupFailure(R.string.stream_recovery_session_changed);
             return false;
         }
         if (!join && !app.getAppUuid().isEmpty()) {
@@ -444,7 +502,7 @@ final class NvConnectionPreflight {
         if (!app.isInitialized()) {
             currentApp = h.getAppByName(app.getAppName());
             if (currentApp == null) {
-                context.connListener.displayMessage(appContext.getString(R.string.startup_app_missing));
+                conn.reportStartupFailure(R.string.startup_app_missing);
                 return false;
             }
             app.setAppId(currentApp.getAppId());
@@ -456,7 +514,7 @@ final class NvConnectionPreflight {
                 currentApp = app.getAppUuid().isEmpty() ? h.getAppById(app.getAppId()) : h.getAppByUuid(app.getAppUuid());
             }
             if (currentApp == null) {
-                context.connListener.displayMessage(appContext.getString(R.string.startup_resume_missing));
+                conn.reportStartupFailure(R.string.startup_resume_missing);
                 return false;
             }
             app.setMonitorResume(currentApp.getRole() == NvApp.Role.REMOTE_MONITOR);
@@ -475,11 +533,11 @@ final class NvConnectionPreflight {
         } else {
             if ((context.streamConfig.getWidth() > 4096 || context.streamConfig.getHeight() > 4096)
                     && (h.getServerCodecModeSupport(serverInfo) & 0x200) == 0 && context.isNvidiaServerSoftware) {
-                context.connListener.displayMessage(appContext.getString(R.string.startup_host_resolution_unsupported));
+                conn.reportStartupFailure(R.string.startup_host_resolution_unsupported);
                 return false;
             } else if ((context.streamConfig.getWidth() > 4096 || context.streamConfig.getHeight() > 4096)
                     && (context.streamConfig.getSupportedVideoFormats() & ~MoonBridge.VIDEO_FORMAT_MASK_H264) == 0) {
-                context.connListener.displayMessage(appContext.getString(R.string.startup_device_resolution_unsupported));
+                conn.reportStartupFailure(R.string.startup_device_resolution_unsupported);
                 return false;
             } else {
                 context.negotiatedWidth = context.streamConfig.getWidth();
@@ -561,13 +619,17 @@ final class NvConnectionPreflight {
                 vpnOrTunnel,
                 context.hostCaps.maxVideoPacket(), details.supportsPyroWavePaceCalibration(),
                 context.streamConfig.getMaxPacketSize(), jumboFrames, keepsPacketSize,
-                context.streamConfig.getResumePacketSize(), paceProbe);
+                context.streamConfig.getResumePacketSize(),
+                // Where a jumbo test this wired path passed is remembered.
+                appContext.getNoBackupFilesDir().getPath(), details.uuid, context.serverAddress.address,
+                context.linkHints.wireless ? 0 : context.linkHints.mbps, paceProbe);
         context.negotiatedPacketSize = pktRes != null && pktRes.length >= 1
                 ? pktRes[0] : context.streamConfig.getMaxPacketSize();
         context.jumboFallback = pktRes != null && pktRes.length >= 2 && pktRes[1] != 0;
+        context.jumboUntested = pktRes != null && pktRes.length >= 3 && pktRes[2] != 0;
 
         if (!details.hasPermission(ComputerDetails.PERMISSION_VIEW | ComputerDetails.PERMISSION_LAUNCH)) {
-            context.connListener.displayMessage(appContext.getString(R.string.startup_permission_denied));
+            conn.reportStartupFailure(R.string.startup_permission_denied);
             return false;
         }
         return conn.launchOrResume(h, context, details, app, serverInfo);
@@ -585,14 +647,17 @@ final class NvConnectionPreflight {
             if (conn.stopRequested) return;
             context.videoCapabilities = videoDecoderRenderer.getCapabilities();
             context.connListener.stageStarting(appName);
+            boolean waits = NvConnection.anotherConnects();
             if (!NvConnection.acquireConnection()) {
                 if (!conn.stopRequested) {
-                    context.connListener.displayMessage(appContext.getString(R.string.stream_stop_timeout));
+                    conn.reportStartupFailure(R.string.stream_stop_timeout);
                     context.connListener.stageFailed(appName, 0, 0);
                 }
                 return;
             }
             acquired = true;
+            // Asked for before the last stream ended, the PC's state may still name its game.
+            if (waits) conn.dropPrefetched();
             if (!startApp(conn, videoDecoderRenderer)) {
                 if (!conn.stopRequested && !context.launchActionCompleted) {
                     context.connListener.stageFailed(appName, 0, 0);
@@ -600,6 +665,7 @@ final class NvConnectionPreflight {
                 return;
             }
             if (conn.stopRequested) return;
+            if (audioRenderer instanceof AndroidAudioRenderer output) output.setSpatialSound(context.spatialSound);
             context.connListener.stageComplete(appName);
             if (!context.launchActionCompleted) {
                 boolean pyroWave = (context.negotiatedVideoFormats & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0;
@@ -631,6 +697,8 @@ final class NvConnectionPreflight {
                     conn.readMicrophoneSettings(hintPrefs);
                     if (conn.micEnabled && !conn.micPermitted) {
                         LimeLog.warning("Microphone: on in settings but the permission is not granted; not sending");
+                    } else if (!conn.micEnabled && NvConnectionAudio.hasMicrophonePermission(appContext)) {
+                        LimeLog.info("Microphone: off; Android's permission is granted");
                     }
                     MoonBridge.setNetworkGracePeriodMs(NetworkGrace.nativeMilliseconds(hintPrefs.networkGraceSeconds));
                     MoonBridge.requestPacked444(context.streamConfig.isPacked444());
@@ -644,10 +712,18 @@ final class NvConnectionPreflight {
                     MoonBridge.requestReceiveCoalescing(hintPrefs.nightskyReceiveCoalescing);
                     MoonBridge.setDecodeQueueBound(hintPrefs.nightskyDecodeQueueFrames);
                     MoonBridge.requestRoaming(hintPrefs.clientRoaming, hintPrefs.roamingMetered);
-                    MoonBridge.requestAudioPassthrough(NvConnectionAudio.audioPassthroughCodecs(
-                            hintPrefs.audioPassthrough, hintPrefs.muteAudio,
-                            context.streamConfig.getAudioConfiguration().channelCount));
+                    NvConnectionAudio.Passthrough passthrough = NvConnectionAudio.passthrough(
+                            hintPrefs, context.streamConfig.getApp(), audioRenderer,
+                            context.streamConfig.getAudioConfiguration().channelCount, AudioPassthrough::playableCodecs);
+                    MoonBridge.requestAudioPassthrough(passthrough.codecs());
                     MoonBridge.requestFrameWarp(hintPrefs.frameWarp, frameWarp.isSupported(), frameWarpHostTooOld);
+                    MoonBridge.requestMotionCover(context.streamConfig.getMotionCover() &&
+                            conn.hostDetails.caps.has(HostCapabilities.Feature.MOTION_COVER));
+                    boolean wifiRoute = linkHints != null && linkHints.wifi;
+                    MoonBridge.requestGyroButton(hintPrefs.gyroButton);
+                    MoonBridge.tellScreenRate(context.streamConfig.getScreenRateX100());
+                    MoonBridge.requestWifiKeepAwake(hintPrefs.wifiKeepAwake && wifiRoute
+                            && context.streamConfig.getApp().getRole() != NvApp.Role.INPUT_ONLY);
                     // Before the handshake, whose DESCRIBE says whether the host keeps the curtain.
                     CurtainBridge.begin(NvHTTP.asksLaunchCurtain(context));
                     Network streamNetwork = RoamingNetworkWatch.defaultNetwork(appContext);
@@ -685,15 +761,17 @@ final class NvConnectionPreflight {
                                 context.negotiatedHdr, conn.packedHdrDropAtLaunch, videoDecoderRenderer.packedHdrDropReason());
                     }
                     conn.nativeConnected = true;
-        started = true;
+                    started = true;
+                    if (!conn.stopRequested) {
+                        passthrough.afterStart(appContext, context.connListener, audioRenderer,
+                                context.streamConfig.getAudioConfiguration().channelCount);
+                    }
                     if (context.jumboFallback) {
                         context.connListener.displayTransientMessage(appContext.getString(R.string.jumbo_frames_fallback));
                     }
                     conn.roamingWatch = RoamingNetworkWatch.start(appContext, streamNetwork, context.connListener,
                             () -> conn.networkMoved = true);
-                    conn.startInputPolling(true);
                     NvConnectionAudio.startMicrophone(conn, false);
-                    started = true;
                 }
             }
         } catch (InterruptedException e) {
@@ -706,16 +784,27 @@ final class NvConnectionPreflight {
                 context.connListener.displayMessage(appContext.getResources().getQuantityString(R.plurals.startup_launch_timeout, e.seconds, e.seconds));
                 context.connListener.stageFailed(appName, 0, 0);
             }
+        } catch (NvHTTP.NotPairedException e) {
+            if (!conn.stopRequested) {
+                LimeLog.warning(e.getMessage());
+                conn.reportStartupFailure(R.string.startup_not_paired);
+                context.connListener.stageFailed(appName, 0, 0);
+            }
         } catch (HostHttpResponseException e) {
             if (!conn.stopRequested) {
                 e.printStackTrace();
-                context.connListener.displayMessage(NvConnectionLaunch.launchFailureMessage(appContext, e));
+                NvConnectionLaunch.LaunchFailure failure = NvConnectionLaunch.launchFailure(appContext, e);
+                conn.reportStartupFailure(failure.messageId, failure.text);
+                conn.refusedWhileClosing = NightjarPolicyJni.recoveryHostStillClosing(e.getErrorCode(), e.getErrorMessage());
                 context.connListener.stageFailed(appName, 0, e.getErrorCode());
             }
         } catch (XmlPullParserException | IOException | RuntimeException e) {
             if (!conn.stopRequested) {
                 e.printStackTrace();
-                context.connListener.displayMessage(appContext.getString(R.string.startup_connection_failed));
+                // It answered, but it may not be this PC: never lead to pairing with it. A reconnect still goes on,
+                // as for a PC that did not answer.
+                conn.reportStartupFailure(e instanceof NvHTTP.AnotherPcException
+                        ? R.string.pc_another_answers : R.string.startup_connection_failed);
                 int retryPorts = e instanceof IOException && !(e instanceof SSLException)
                         ? MoonBridge.ML_PORT_FLAG_TCP_47984 | MoonBridge.ML_PORT_FLAG_TCP_47989 : 0;
                 context.connListener.stageFailed(appName, retryPorts, 0);

@@ -1,7 +1,5 @@
-//! The Video size picture: a 16:9 screen (neutral) and a wider video on it (amber), with a circle
-//! in the video that shows whether its shape is kept. Fit leaves bars above and below, Fill runs
-//! past the screen's sides (dashed, cut off), Stretch squeezes the circle, 1:1 pixels shows the
-//! video at its own size.
+//! Video scaling and position: the video, wider than the screen, on the screen. The circle stays round
+//! until Stretch squeezes it, and what Fill cuts off is dashed. A click shows the screen's safe area.
 
 use super::*;
 
@@ -26,33 +24,90 @@ pub(super) fn pose(scaling: VideoScaling, top: bool) -> Pose {
         VideoScaling::Native => (OWN, OWN * FIT_H, 1.0),
     };
     // Only a video with room above it can sit at the top.
-    let up = if top && h < 1.0 { -(1.0 - h) / 2.0 } else { 0.0 };
+    let up = if top && h < 1.0 {
+        -(1.0 - h) / 2.0
+    } else {
+        0.0
+    };
     let mut pose = [0.0; POSE];
     pose[..5].copy_from_slice(&[w, h, up, CIRCLE * h * squeeze, CIRCLE * h]);
     pose
 }
 
-pub(super) fn paint(pose: &Pose, rect: Rect, ink: &Ink, out: &mut Vec<Shape>) {
+pub(super) fn paint_interactive(
+    pose: &Pose,
+    rect: Rect,
+    ink: &Ink,
+    interaction: Interaction,
+    out: &mut Vec<Shape>,
+) {
+    let room = rect.shrink2(vec2(14.0, 14.0));
     // Room at the sides for what Fill cuts off.
-    let width = (rect.width() / (FILL_W + 0.06)).min((rect.height() - 6.0) * SCREEN);
-    let screen = Rect::from_center_size(rect.center(), vec2(width, width / SCREEN));
+    let width = (room.width() / (FILL_W + 0.02)).min(room.height() * SCREEN);
+    let screen = Rect::from_center_size(room.center(), vec2(width, width / SCREEN));
     let middle = screen.center() + vec2(0.0, pose[2] * screen.height());
-    let video = Rect::from_center_size(middle, vec2(pose[0] * screen.width(), pose[1] * screen.height()));
+    let video = Rect::from_center_size(
+        middle,
+        vec2(pose[0] * screen.width(), pose[1] * screen.height()),
+    );
     let seen = video.intersect(screen);
-    // What runs past the screen is cut off.
-    let cut = Stroke::new(1.5, if ink.high { ink.get } else { ink.get.gamma_multiply(0.6) });
+
+    let cut = Stroke::new(1.5, ink.get);
     if video.left() < screen.left() - 1.0 {
-        out.extend(Shape::dashed_line(&[pos2(screen.left(), video.top()), video.left_top(), video.left_bottom(), pos2(screen.left(), video.bottom())], cut, 4.0, 3.0));
+        let corners = [
+            pos2(screen.left(), video.top()),
+            video.left_top(),
+            video.left_bottom(),
+            pos2(screen.left(), video.bottom()),
+        ];
+        out.extend(Shape::dashed_line(&corners, cut, 4.0, 4.0));
     }
     if video.right() > screen.right() + 1.0 {
-        out.extend(Shape::dashed_line(&[pos2(screen.right(), video.top()), video.right_top(), video.right_bottom(), pos2(screen.right(), video.bottom())], cut, 4.0, 3.0));
+        let corners = [
+            pos2(screen.right(), video.top()),
+            video.right_top(),
+            video.right_bottom(),
+            pos2(screen.right(), video.bottom()),
+        ];
+        out.extend(Shape::dashed_line(&corners, cut, 4.0, 4.0));
     }
+
     if seen.is_positive() {
+        let round = CornerRadius::same(2);
         if !ink.high {
-            out.push(Shape::rect_filled(seen, CornerRadius::same(2), ink.wash));
+            out.push(Shape::rect_filled(seen, round, ink.wash));
         }
-        out.push(Shape::rect_stroke(seen, CornerRadius::same(2), Stroke::new(2.0, ink.get), StrokeKind::Inside));
-        out.push(Shape::ellipse_stroke(middle, vec2(pose[3], pose[4]) * screen.height(), Stroke::new(1.5, ink.get)));
+        out.push(Shape::rect_stroke(
+            seen,
+            round,
+            Stroke::new(2.0, ink.get),
+            StrokeKind::Inside,
+        ));
+        out.push(Shape::ellipse_stroke(
+            middle,
+            vec2(pose[3], pose[4]) * screen.height(),
+            Stroke::new(2.0, ink.get),
+        ));
     }
-    out.push(Shape::rect_stroke(screen, CornerRadius::same(4), Stroke::new(2.0, ink.reference), StrokeKind::Outside));
+    if interaction.guide {
+        let safe = screen.shrink2(vec2(screen.width() * 0.06, screen.height() * 0.07));
+        out.extend(Shape::dashed_line(
+            &[
+                safe.left_top(),
+                safe.right_top(),
+                safe.right_bottom(),
+                safe.left_bottom(),
+                safe.left_top(),
+            ],
+            Stroke::new(1.0, ink.reference),
+            3.0,
+            3.0,
+        ));
+    }
+    out.push(Shape::rect_stroke(
+        screen,
+        CornerRadius::same(4),
+        Stroke::new(2.0, ink.reference),
+        StrokeKind::Outside,
+    ));
 }

@@ -4,9 +4,11 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use nightjar_core::roaming::RoamEvent;
+use nightjar_core::control::driver::{INPUT_CONTACT_LOST_AFTER, SILENT_REBIND_AFTER};
+use nightjar_core::roaming::{RoamEvent, RoamTrigger};
 use nightjar_core::session::{NetworkChange, NetworkHint, SessionConfig};
 use nightjar_core::video::FrameType;
 use rubylight_protocol::roaming::Payload;
@@ -112,6 +114,72 @@ fn a_session_roams_control_and_media_to_a_new_address() {
     assert_eq!(r.frames, [(1, FrameType::Idr), (2, FrameType::Idr)]);
     assert!(r.audio.iter().all(Option::is_some));
     assert_eq!(r.terminated, None);
+}
+
+/// Some networks drop marked packets, and a dropped ping leaves the PC without an address to send
+/// to: a stream from outside marks none, before a roam and after it. At home the marks stay.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_stream_at_home_marks_its_media_packets() {
+    use nightjar_core::session::Location;
+
+    let Some((_, new)) = loopback_addresses() else {
+        return;
+    };
+    // Loopback is not private, so Auto is remote.
+    for (location, video, audio) in [(Location::Auto, 0, 0), (Location::Local, 0x88, 0xB8)] {
+        let host = start_host_with(None, true);
+        let record = Arc::new(Mutex::new(Record::default()));
+        let config = SessionConfig {
+            location,
+            ..roaming_config()
+        };
+        let session = start_session(&host, config, &record);
+        let marked = |when: &str| {
+            until(when, || {
+                let marks = &host.media.lock().unwrap().marks;
+                [Media::Video, Media::Audio]
+                    .iter()
+                    .all(|media| marks.iter().any(|(of, _)| of == media))
+            });
+            for (media, mark) in std::mem::take(&mut host.media.lock().unwrap().marks) {
+                let expected = if media == Media::Video { video } else { audio };
+                assert_eq!(mark, expected, "{location:?}, {when}: {media:?}");
+            }
+        };
+        marked("the first pings");
+        session.roam_to(Some(new)).unwrap();
+        until("the roam", || {
+            roam_events(&record)
+                .iter()
+                .any(|e| matches!(e, RoamEvent::Roamed { .. }))
+        });
+        host.media.lock().unwrap().marks.clear();
+        marked("pings after the roam");
+        session.stop();
+    }
+}
+
+/// Mobile data and tunnels may lose ENet's usual 1392 bytes; at home nothing changes.
+#[test]
+fn only_a_stream_from_outside_keeps_to_small_control_datagrams() {
+    use nightjar_core::session::Location;
+
+    // Loopback is not private, so Auto is remote.
+    for (location, size) in [(Location::Auto, 1200), (Location::Local, 1392)] {
+        let host = start_host_with(None, false);
+        let record = Arc::new(Mutex::new(Record::default()));
+        let config = SessionConfig {
+            location,
+            ..roaming_config()
+        };
+        let session = start_session(&host, config, &record);
+        until("the control connection", || {
+            host.control_datagram.load(Ordering::SeqCst) != 0
+        });
+        assert_eq!(host.control_datagram.load(Ordering::SeqCst), size, "{location:?}");
+        session.stop();
+    }
 }
 
 /// The host drops media pings from the new address until MIGRATED, so on Roamed video and
@@ -295,6 +363,130 @@ fn on_a_metered_network_without_the_opt_in_the_grace_period_decides() {
         host.video.send_to(&packet, client).unwrap();
     }
     until("a frame", || record.lock().unwrap().frames.len() == 1);
+    session.stop();
+    until("the disconnect", || {
+        host.control_disconnected.load(Ordering::SeqCst)
+    });
+    assert_eq!(record.lock().unwrap().terminated, None);
+}
+
+/// A stream that rides out a silence longer than these tests make.
+fn patient_config() -> SessionConfig {
+    SessionConfig {
+        network_grace: Duration::from_secs(20),
+        ..roaming_config()
+    }
+}
+
+fn moved_to_new_ports(record: &Mutex<Record>) -> bool {
+    let r = record.lock().unwrap();
+    r.logs.iter().any(|l| l.contains("moved to new ports"))
+}
+
+/// A firewall on the PC blocks the control stream's connection while the picture still arrives,
+/// as Windows Firewall does when the PC's network changes from Public to Private after waking:
+/// the stream moves to new ports, which the firewall lets through, and carries on.
+#[test]
+fn a_blocked_control_port_moves_the_stream_to_new_ports_while_video_arrives() {
+    let host = start_host_with(None, true);
+    let record = Arc::new(Mutex::new(Record::default()));
+    let session = start_session(&host, patient_config(), &record);
+    let (video, audio) = (host.peer(Media::Video), host.peer(Media::Audio));
+    let mut packetizer = Packetizer {
+        seq: 100,
+        spi: 0,
+        frame: 1,
+    };
+    input_arrives(&session, &host);
+
+    host.block.store(true, Ordering::SeqCst);
+    until("the roam", || {
+        for packet in packetizer.frame(&h264_idr(), 2) {
+            host.video.send_to(&packet, video).unwrap();
+        }
+        roam_events(&record)
+            .iter()
+            .any(|e| matches!(e, RoamEvent::Roamed { .. }))
+    });
+    assert!(moved_to_new_ports(&record));
+    // Everything moved: the control stream, video and audio.
+    let roaming = host.roaming.lock().unwrap().clone();
+    assert!(
+        matches!(roaming[0].1, Payload::Probe { flags: 1, .. }),
+        "a PROBE with the media rebound flag first: {roaming:?}"
+    );
+    input_arrives(&session, &host);
+    host.peer_where(Media::Audio, |peer| peer != audio);
+    let client = host.peer_where(Media::Video, |peer| peer != video);
+    assert_eq!(client.ip(), video.ip());
+    let first = packetizer.frame;
+    until("a frame after the roam", || {
+        for packet in packetizer.frame(&h264_idr(), 2) {
+            host.video.send_to(&packet, client).unwrap();
+        }
+        let r = record.lock().unwrap();
+        r.frames.iter().any(|&(number, _)| number >= first)
+    });
+
+    session.stop();
+    until("the disconnect", || {
+        host.control_disconnected.load(Ordering::SeqCst)
+    });
+    assert_eq!(record.lock().unwrap().terminated, None);
+}
+
+/// A dropout in which nothing arrives, neither the control stream nor the picture: the old
+/// ports are the quickest way back, so nothing moves however long the PC leaves the probes
+/// unanswered, and the stream carries on where it was.
+#[test]
+fn a_dropout_of_everything_moves_nothing() {
+    let host = start_host_with(None, true);
+    let record = Arc::new(Mutex::new(Record::default()));
+    let session = start_session(&host, patient_config(), &record);
+    let peers = [host.peer(Media::Video), host.peer(Media::Audio)];
+    let mut packetizer = Packetizer {
+        seq: 100,
+        spi: 0,
+        frame: 1,
+    };
+    let mut picture = |until: Instant| {
+        while Instant::now() < until {
+            for packet in packetizer.frame(&h264_idr(), 2) {
+                host.video.send_to(&packet, peers[0]).unwrap();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // The picture runs through one of the roamer's looks, a second apart.
+    picture(Instant::now() + Duration::from_millis(1100));
+
+    // Past the request for new ports, 2.5 seconds after the PC was last heard, and the look
+    // that follows it.
+    host.silent.store(true, Ordering::SeqCst);
+    thread::sleep(INPUT_CONTACT_LOST_AFTER + SILENT_REBIND_AFTER + Duration::from_millis(1500));
+    assert!(session.stats().input_contact_lost);
+    let frames = record.lock().unwrap().frames.len();
+    host.silent.store(false, Ordering::SeqCst);
+    input_arrives(&session, &host);
+    // Through two more looks with the picture back: nothing is left of the request.
+    picture(Instant::now() + Duration::from_millis(2100));
+    assert!(record.lock().unwrap().frames.len() > frames);
+    assert!(!moved_to_new_ports(&record));
+    assert_eq!([host.peer(Media::Video), host.peer(Media::Audio)], peers);
+    let events = roam_events(&record);
+    assert!(
+        matches!(
+            events[..],
+            [
+                RoamEvent::Started {
+                    trigger: RoamTrigger::HostSilent
+                },
+                RoamEvent::Unneeded { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+
     session.stop();
     until("the disconnect", || {
         host.control_disconnected.load(Ordering::SeqCst)

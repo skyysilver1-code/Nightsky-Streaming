@@ -331,8 +331,11 @@ void VulkanRenderer::stop() {
     renderStopped_ = true;
     alignedDraws_.clear();
     if (device_) {
+        drawPictureBelow();  // Stays on screen when the layer goes
         waitIdle();
     }
+    // Even with a GPU that never finished: what draws on the window next is below the layer
+    detachLinearLayer();
     // A GPU that never finished is left alone; destroying what it is using would be worse. The
     // destructor waits for it up to kWedgedWaitSeconds and then releases these, or leaks them if
     // it still has not finished.
@@ -380,6 +383,9 @@ void VulkanRenderer::setHdrMode(bool enabled, const uint8_t* metadata, size_t me
             // missing light level falls back to the display's peak.
             parsed.vk.maxContentLightLevel = v[10] != 0 ? v[10] : v[8];
             parsed.vk.maxFrameAverageLightLevel = v[11] != 0 ? v[11] : v[8];
+            parsed.state = v[8] != 0 ? HdrMetadataState::kGiven : HdrMetadataState::kNone;
+            parsed.ownMaxCll = v[10] == 0;
+            parsed.ownMaxFall = v[11] == 0;
 
             if (v[10] != 0) {
                 parsed.contentPeakNits = v[10];
@@ -387,6 +393,9 @@ void VulkanRenderer::setHdrMode(bool enabled, const uint8_t* metadata, size_t me
             else if (v[8] != 0) {
                 parsed.contentPeakNits = v[8];
             }
+        }
+        else {
+            parsed.state = HdrMetadataState::kPlaceholder;
         }
     }
 
@@ -411,6 +420,8 @@ void VulkanRenderer::setHdrMode(bool enabled, const uint8_t* metadata, size_t me
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (enabled == hdrEnabled_ && metadataEqual(hdrMetadata_, parsed)) {
+            // The same picture; only what the report says about it can differ
+            hdrMetadata_ = parsed;
             return;
         }
         hdrEnabled_ = enabled;
@@ -443,6 +454,11 @@ void VulkanRenderer::setAdaptiveRefresh(bool adaptive) {
     pacer_.setAdaptiveRefresh(adaptive);
 }
 
+void VulkanRenderer::setStreamFrameRateMilliHz(int fpsMilliHz) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pacer_.setStreamFrameRateMilliHz(fpsMilliHz);
+}
+
 std::string VulkanRenderer::rendererText() {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -457,7 +473,17 @@ std::string VulkanRenderer::diagnosticsText() {
     char text[96];
     snprintf(text, sizeof(text), "; waits over half a refresh since the start: image %u, GPU %u",
              slowAcquires_.load(std::memory_order_relaxed), slowFenceWaits_.load(std::memory_order_relaxed));
-    return "Vulkan output " + swapchainDescription_ + text;
+    const int hdr10Plus = hdr10PlusState();
+    const bool hdr10 = outputHdr() && config_.hdrTransfer == kHdrTransferPq;
+    const HdrMetadata& given = hdrMetadata_;
+    return "Vulkan output " + swapchainDescription_ +
+            hdr10PlusReport(hdr10, hdr10Plus == kHdr10PlusPassed, hdr10Plus == kHdr10PlusRefused) +
+            text + conversionDescription_ +
+            (hdr10 && !conversionDescription_.empty() ?
+                     hdrMetadataReport(hasHdrMetadataExt_ ? given.state : HdrMetadataState::kUnsupported,
+                                       given.vk.maxLuminance, given.vk.minLuminance, given.vk.maxContentLightLevel,
+                                       given.ownMaxCll, given.vk.maxFrameAverageLightLevel, given.ownMaxFall) :
+                     std::string());
 }
 
 std::string VulkanRenderer::pacingText() {

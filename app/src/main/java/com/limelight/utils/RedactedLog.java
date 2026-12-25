@@ -15,6 +15,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.function.LongSupplier;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -43,8 +44,6 @@ public final class RedactedLog {
     private static final Set<String> SECRETS = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final Object SECRETS_LOCK = new Object();
     private static volatile SecretsSnapshot secretsSnapshot = new SecretsSnapshot(Collections.emptySet(), null);
-    // Stands for [PC] while they are replaced: a private use character, which PC names do not hold.
-    private static final String PC_PLACEHOLDER = "";
 
     private static final class SecretsSnapshot {
         final Set<String> secrets;
@@ -57,6 +56,8 @@ public final class RedactedLog {
     }
     static final int MAX_MESSAGE_CHARS = 300;
     private static final java.util.regex.Pattern[] SENSITIVE = {
+            // Keys and certificates in PEM, whole or cut off.
+            java.util.regex.Pattern.compile("(?s)-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\\z)"),
             // URLs, e-mail addresses, IPv4/IPv6 and MAC addresses, UUIDs, keys and paths.
             java.util.regex.Pattern.compile("[a-zA-Z][a-zA-Z0-9+.-]*://\\S+"),
             // Any character past ASCII too: Android's \w is Unicode, the JVM's (and Rust's copy) not.
@@ -71,24 +72,28 @@ public final class RedactedLog {
             java.util.regex.Pattern.compile("[A-Za-z0-9+/=_-]{32,}"),
             java.util.regex.Pattern.compile("(?:/storage|/sdcard|/data/user|/data/data|content:)\\S*"),
     };
+    private static final String[] MARKS = {
+            "[data]", "[url]", "[email]", "[address]", "[address]", "[address]", "[id]", "[hex]", "[data]", "[path]"};
     private static final java.util.regex.Pattern PIN = java.util.regex.Pattern.compile("(?i)\\b(pin|otp|pass|password|passphrase|passcode|secret|token|key)\\b(\\W{0,3})\\S+");
     private static final java.util.regex.Pattern SHORT_NUMBER = java.util.regex.Pattern.compile("\\b\\d{4,8}\\b");
     // A user's home folder in a path, up to the name, which becomes [user]: C:\Users\ (any case,
     // either separator, doubled when escaped), Documents and Settings, /Users/ and /home/. A name
     // with spaces counts up to the separator after it; at the end of the path its first word goes.
     // The lookbehind is Rust's ASCII \b: Android's \b counts letters past ASCII as word characters.
-    private static final String PATH_NAME = "[^\\\\/ \\t\\n\\x0B\\f\\r\"'<>|:*?]+";
+    // An apostrophe belongs to the name before a letter (O'Brien), else it ends a quoted path.
+    private static final String PATH_NAME = "[^\\\\/ \\t\\n\\x0B\\f\\r\"'<>|:*?]+"
+            + "(?:'[A-Za-z\\x{80}-\\x{10FFFF}][^\\\\/ \\t\\n\\x0B\\f\\r\"'<>|:*?]*)*";
     private static final java.util.regex.Pattern USER_PATH = java.util.regex.Pattern.compile(
             "((?<![A-Za-z0-9_])[A-Za-z]:[\\\\/]+(?i:users|documents and settings)[\\\\/]+|/(?:Users|home)/+)(?:"
                     + PATH_NAME + "(?: +" + PATH_NAME + ")*([\\\\/])|" + PATH_NAME + ")");
     // Informational lines worth keeping; the rest is too frequent and would push out a session.
     private static final String[] INFO_PREFIXES = {
-            "Stream request", "Connection terminated", "Selected ", "Decoder", "Reconfigure", "Stream now",
+            "Start: ", "Stream request", "Connection terminated", "Selected ", "Decoder", "Reconfigure", "Stream now",
             "Display luminance", "Display modes changed", "Display refresh policy:", "Refresh drop recovery:",
             "Compositor keepalive", "CompositorWatch:", "Dolby Vision decoder ", "Microphone", "PC stream profiles", "Present mode",
             "PyroWave", "Phase lock", "Low latency", "Automatic codec", "Streaming engine", "Device controls bitrate",
             "DualSense USB ", "USB controller announcement ", "USB: ", "Controller rumble:", "Audio output:", "Audio track configuration:",
-            "Video receive buffer", "Stream summary", "System keys capture", "HDR screen brightness override"};
+            "Video receive buffer", "Stream summary", "System keys capture", "HDR screen brightness override", "Work: "};
 
     public RedactedLog() {
         this(null);
@@ -191,14 +196,11 @@ public final class RedactedLog {
         String text = message.replace('\n', ' ').replace('\r', ' ');
         Pattern secrets = secretsPattern();
         if (secrets != null) {
-            // A placeholder no PC name holds, so a PC named "PC" does not mark the marks again.
-            text = secrets.matcher(text).replaceAll(java.util.regex.Matcher.quoteReplacement(PC_PLACEHOLDER));
-            text = text.replace(PC_PLACEHOLDER, "[PC]");
+            text = markPcs(text, secrets);
         }
         text = userPaths(text);
-        String[] marks = {"[url]", "[email]", "[address]", "[address]", "[address]", "[id]", "[hex]", "[data]", "[path]"};
         for (int i = 0; i < SENSITIVE.length; i++) {
-            text = SENSITIVE[i].matcher(text).replaceAll(java.util.regex.Matcher.quoteReplacement(marks[i]));
+            text = SENSITIVE[i].matcher(text).replaceAll(Matcher.quoteReplacement(MARKS[i]));
         }
         text = PIN.matcher(text).replaceAll("$1$2[omitted]");
         if (text.toLowerCase(java.util.Locale.ROOT).contains("pair")) {
@@ -206,6 +208,56 @@ public final class RedactedLog {
             text = SHORT_NUMBER.matcher(text).replaceAll("[omitted]");
         }
         return text.length() > MAX_MESSAGE_CHARS ? text.substring(0, MAX_MESSAGE_CHARS) + "…" : text;
+    }
+
+    private static final class Span {
+        final int start, end;
+        final boolean pc;
+
+        Span(Matcher match, boolean pc) {
+            start = match.start();
+            end = match.end();
+            this.pc = pc;
+        }
+    }
+
+    // As in report/redact.rs, match the original text so a saved ::1 cannot split fe80::1.
+    // Merge overlapping names and addresses before writing marks, including for a PC named PC.
+    private static String markPcs(String text, Pattern secrets) {
+        Matcher names = secrets.matcher(text);
+        if (!names.find()) return text;
+        ArrayList<Span> spans = new ArrayList<>();
+        do {
+            spans.add(new Span(names, true));
+        } while (names.find(names.start() + 1));
+        for (int i = 0; i < SENSITIVE.length; i++) {
+            if (!MARKS[i].equals("[address]")) continue;
+            Matcher addresses = SENSITIVE[i].matcher(text);
+            while (addresses.find()) spans.add(new Span(addresses, false));
+        }
+        spans.sort(Comparator.comparingInt(span -> span.start));
+        StringBuilder out = new StringBuilder(text.length());
+        int copied = 0;
+        for (int i = 0; i < spans.size();) {
+            int start = spans.get(i).start;
+            int end = spans.get(i).end;
+            boolean known = false;
+            boolean address = false;
+            int knownEnd = 0;
+            while (i < spans.size() && spans.get(i).start < end) {
+                Span span = spans.get(i++);
+                end = Math.max(end, span.end);
+                known |= span.pc;
+                address |= !span.pc;
+                if (span.pc && span.start == start) knownEnd = Math.max(knownEnd, span.end);
+            }
+            // Unrelated addresses still follow the normal URL, e-mail and address rules.
+            if (known) {
+                out.append(text, copied, start).append(address && knownEnd < end ? "[address]" : "[PC]");
+                copied = end;
+            }
+        }
+        return out.append(text, copied, text.length()).toString();
     }
 
     // USER_PATH's name becomes [user]. Built by hand: an unmatched group (no separator after the
@@ -237,7 +289,7 @@ public final class RedactedLog {
 
     // The app's and the runtime's own fixed thread names; ANR traces show which of them held the main thread.
     private static final Set<String> FIXED_THREADS = Set.of("Crash history", "Stop stream", "Vulkan stop",
-            "Microphone", "Microphone only stop", "Microphone only busy", "Input - Poll", "ControllerHandler",
+            "Microphone", "Microphone only stop", "Microphone only busy", "ControllerHandler",
             "Stream health", "Host metrics", "Video - clock sync", "Video - Renderer (MediaCodec)", "RenderThread",
             "Signal Catcher", "HeapTaskDaemon", "Jit thread pool");
 

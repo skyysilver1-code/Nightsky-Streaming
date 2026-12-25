@@ -268,6 +268,7 @@ impl ServerInfo {
             cursor_shape_version: -1,
             frame_warp_version: -1,
             frame_warp_protocol: -1,
+            motion_cover_version: -1,
             native_api_version: -1,
             power_action_version: -1,
             hdr_formats: -1,
@@ -284,6 +285,7 @@ impl ServerInfo {
             second_screen_version: -1,
             internet_play_version: -1,
             current_game_uuid: true,
+            pairing_guide_version: -1,
             ..Default::default()
         };
         Self {
@@ -351,8 +353,12 @@ fn depth_two_fields(root: &Element) -> (Option<u32>, Vec<String>, Option<u32>, O
     let mut commands = Vec::new();
     let mut encoder = None;
     let mut initial = None;
-    let bitrate =
-        |text: String| unsigned(Some(text.trim()), u64::from(crate::pyrowave::MAX_RUNTIME_KBPS)) as u32;
+    let bitrate = |text: String| {
+        unsigned(
+            Some(text.trim()),
+            u64::from(crate::pyrowave::MAX_RUNTIME_KBPS),
+        ) as u32
+    };
     for field in root.elements() {
         match field.name.as_str() {
             "Permission" => {

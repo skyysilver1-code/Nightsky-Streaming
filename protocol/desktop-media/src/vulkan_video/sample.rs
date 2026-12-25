@@ -22,16 +22,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use smallvec::SmallVec;
+
 use crate::native_decode::vk_decode::{OutputLease, PictureSlot};
 
 use super::device::plane_format;
 use super::imports::{ImportRef, import_of};
 use super::sample_state::{
-    SamplingMode, WRAPPED_LIMIT, acquire_stage, import_plane_view_aspects, is_external_queue_family,
-    native_cache_has_room, native_eviction_keys, native_sampled_acquire_barrier,
-    native_sampled_release_barrier, native_vk_barrier_families, native_vk_family_sampleable,
-    native_vk_sampleable, other_sampling_held, plane_view_aspects, should_evict_native_generation,
-    vk_video_family_sampleable, vk_video_sources,
+    SamplingMode, WRAPPED_LIMIT, acquire_stage, import_plane_view_aspects,
+    is_external_queue_family, native_cache_has_room, native_eviction_keys,
+    native_sampled_acquire_barrier, native_sampled_release_barrier, native_vk_barrier_families,
+    native_vk_family_sampleable, native_vk_sampleable, other_sampling_held, plane_view_aspects,
+    should_evict_native_generation, vk_video_family_sampleable, vk_video_sources,
 };
 use super::*;
 
@@ -103,6 +105,13 @@ struct Slot {
     native_picture: Option<NativePicture>,
 }
 
+/// Whether `vk_wrapped` should evict its cached entries to return pinned frames to FFmpeg's pool
+/// before falling back permanently to plane copies.
+const MAX_VK_EVICTIONS: u32 = 2;
+const fn should_evict_vk_wrapped(entries: usize, limit: usize, evictions: u32) -> bool {
+    entries >= limit && evictions < MAX_VK_EVICTIONS
+}
+
 /// What `Planes` keeps to sample pictures in place.
 pub(super) struct Sampling {
     switched_on: bool,
@@ -131,6 +140,8 @@ pub(super) struct Sampling {
     /// is probed once, not per picture).
     vk_wrapped: HashMap<(usize, usize), VkWrapped>,
     vk_probe: HashMap<(usize, usize), bool>,
+    /// Number of times `vk_wrapped` was evicted to return pinned frames to FFmpeg's pool.
+    vk_evictions: u32,
     /// Sampling a Vulkan-video picture failed on the device: such pictures are copied from now on.
     vk_off: bool,
     said_vk_sample: bool,
@@ -179,6 +190,7 @@ impl Sampling {
             vk_locks: None,
             vk_wrapped: HashMap::new(),
             vk_probe: HashMap::new(),
+            vk_evictions: 0,
             vk_off: false,
             said_vk_sample: false,
             said_vk_copy: false,
@@ -408,7 +420,9 @@ impl SampleGpu for Queue<'_> {
             // One barrier and semaphore for a combined import's one image (slot 0), as for a
             // multiplanar Vulkan-video picture; two only for a split per-plane frame.
             let sources = vk_video_sources(source.img[1] != vk::Image::null());
-            let barriers: Vec<_> = (0..sources).map(|index| sampled_acquire(source, index, self.family)).collect();
+            let barriers: SmallVec<[_; 4]> = (0..sources)
+                .map(|index| sampled_acquire(source, index, self.family))
+                .collect();
             // Presenter trace (test builds): the bound source image and the acquire
             // barrier the sampled draw actually submits — against the import's stored
             // state its diagnostic copy reads, so the NUC log can tell a sampler bound
@@ -430,7 +444,7 @@ impl SampleGpu for Queue<'_> {
                     barrier.subresource_range.aspect_mask.as_raw(),
                 );
             }
-            let waits: Vec<_> = (0..sources)
+            let waits: SmallVec<[_; 2]> = (0..sources)
                 .map(|index| {
                     // `sampled_acquire` uses `src_stage_mask = ALL_COMMANDS` for the external QFOT
                     // barrier, so the wait scope must cover `ALL_COMMANDS` (matching the release signal).
@@ -465,7 +479,7 @@ impl SampleGpu for Queue<'_> {
             (self.lock_frame)(self.frames, frame);
             let mut source = frame_fields(frame);
             let sources = vk_video_sources(source.img[1] != vk::Image::null());
-            let ext_families: Vec<_> = (0..sources)
+            let ext_families: SmallVec<[_; 2]> = (0..sources)
                 .map(|index| {
                     let qf = source.queue_family[index];
                     if is_external_queue_family(qf) {
@@ -475,10 +489,10 @@ impl SampleGpu for Queue<'_> {
                     }
                 })
                 .collect();
-            let barriers: Vec<_> = (0..sources)
+            let barriers: SmallVec<[_; 4]> = (0..sources)
                 .map(|index| sampled_release(source.img[index], self.family, ext_families[index]))
                 .collect();
-            let signals: Vec<_> = (0..sources)
+            let signals: SmallVec<[_; 2]> = (0..sources)
                 .map(|index| {
                     // `sampled_release` uses `dst_stage_mask = NONE` for the QFOT/layout release;
                     // signal at `ALL_COMMANDS` so the release transition finishes before VA-API unblocks.
@@ -534,7 +548,7 @@ impl SampleGpu for Queue<'_> {
             // on the same image.
             let incoming_sources = vk_video_sources(incoming.img[1] != vk::Image::null());
             let old_sources = vk_video_sources(old.img[1] != vk::Image::null());
-            let old_ext_families: Vec<_> = (0..old_sources)
+            let old_ext_families: SmallVec<[_; 2]> = (0..old_sources)
                 .map(|index| {
                     let qf = old.queue_family[index];
                     if is_external_queue_family(qf) {
@@ -544,14 +558,13 @@ impl SampleGpu for Queue<'_> {
                     }
                 })
                 .collect();
-            let barriers: Vec<_> = (0..incoming_sources)
+            let barriers: SmallVec<[_; 4]> = (0..incoming_sources)
                 .map(|index| sampled_acquire(&incoming, index, self.family))
-                .chain(
-                    (0..old_sources)
-                        .map(|index| sampled_release(old.img[index], self.family, old_ext_families[index])),
-                )
+                .chain((0..old_sources).map(|index| {
+                    sampled_release(old.img[index], self.family, old_ext_families[index])
+                }))
                 .collect();
-            let waits: Vec<_> = (0..incoming_sources)
+            let waits: SmallVec<[_; 2]> = (0..incoming_sources)
                 .map(|index| {
                     // `sampled_acquire` uses `src_stage_mask = ALL_COMMANDS` for the external QFOT
                     // barrier, so the wait scope must cover `ALL_COMMANDS`.
@@ -561,7 +574,7 @@ impl SampleGpu for Queue<'_> {
                         .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 })
                 .collect();
-            let signals: Vec<_> = (0..old_sources)
+            let signals: SmallVec<[_; 2]> = (0..old_sources)
                 .map(|index| {
                     // `sampled_release` uses `dst_stage_mask = NONE` for the QFOT/layout release;
                     // signal at `ALL_COMMANDS` so the release transition finishes before VA-API unblocks.
@@ -698,10 +711,10 @@ impl SampleGpu for VkQueue<'_> {
             (self.lock_frame)(self.frames, self.incoming);
             let source = frame_now(self.incoming);
             let sources = vk_video_sources(source.img[1] != vk::Image::null());
-            let barriers: Vec<_> = (0..sources)
+            let barriers: SmallVec<[_; 4]> = (0..sources)
                 .map(|index| vk_sampled_acquire(&source, index, self.family))
                 .collect();
-            let waits: Vec<_> = (0..sources)
+            let waits: SmallVec<[_; 2]> = (0..sources)
                 .map(|index| {
                     // `sampled_acquire` uses `src_stage_mask = ALL_COMMANDS` for the external QFOT
                     // barrier, so the wait scope must cover `ALL_COMMANDS` (matching the release signal).
@@ -744,10 +757,10 @@ impl SampleGpu for VkQueue<'_> {
             let now = frame_now(frame);
             let sources = vk_video_sources(now.img[1] != vk::Image::null());
             let mut source = frame_fields(frame);
-            let barriers: Vec<_> = (0..sources)
+            let barriers: SmallVec<[_; 4]> = (0..sources)
                 .map(|index| vk_sampled_release(now.img[index]))
                 .collect();
-            let signals: Vec<_> = (0..sources)
+            let signals: SmallVec<[_; 2]> = (0..sources)
                 .map(|index| {
                     // `vk_sampled_release` uses `dst_stage_mask = NONE`; signal at `ALL_COMMANDS`
                     // so the layout release finishes before the decoder unblocks.
@@ -806,15 +819,10 @@ impl SampleGpu for VkQueue<'_> {
             let incoming_sources = vk_video_sources(incoming.img[1] != vk::Image::null());
             let old_sources = vk_video_sources(old_snapshot.img[1] != vk::Image::null());
             let barriers = vk_swap_barriers(&incoming, self.family, &old_snapshot);
-            let waits: Vec<_> = (0..incoming_sources)
-                .map(|index| {
-                    vk::SemaphoreSubmitInfo::default()
-                        .semaphore(incoming.sem[index])
-                        .value(incoming.sem_value[index])
-                        .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                })
+            let waits: SmallVec<[_; 2]> = (0..incoming_sources)
+                .map(|index| incoming_acquire_wait(incoming.sem[index], incoming.sem_value[index]))
                 .collect();
-            let signals: Vec<_> = (0..old_sources)
+            let signals: SmallVec<[_; 2]> = (0..old_sources)
                 .map(|index| {
                     vk::SemaphoreSubmitInfo::default()
                         .semaphore(old_snapshot.sem[index])
@@ -855,7 +863,7 @@ fn vk_swap_barriers(
     incoming: &FrameNow,
     family: u32,
     old: &FrameNow,
-) -> Vec<vk::ImageMemoryBarrier2<'static>> {
+) -> SmallVec<[vk::ImageMemoryBarrier2<'static>; 4]> {
     let incoming_sources = vk_video_sources(incoming.img[1] != vk::Image::null());
     let old_sources = vk_video_sources(old.img[1] != vk::Image::null());
     (0..incoming_sources)
@@ -1013,8 +1021,12 @@ impl SampleGpu for NativeQueue<'_> {
             native_vk_barrier_families(incoming.sharing_mode, incoming.queue_family, self.family);
         let rel_families =
             native_vk_barrier_families(old.sharing_mode, old.queue_family, self.family);
-        let barriers =
-            sample_state::native_swap_barriers(incoming.image, acq_families, old.image, rel_families);
+        let barriers = sample_state::native_swap_barriers(
+            incoming.image,
+            acq_families,
+            old.image,
+            rel_families,
+        );
         let waits = [vk::SemaphoreSubmitInfo::default()
             .semaphore(incoming.semaphore)
             .value(incoming.value)
@@ -1275,6 +1287,24 @@ impl Planes {
                 return Ok(None);
             }
             let Some(textures) = self.wrap_vk_video(frame, images, separate) else {
+                // Release any previously sampled Vulkan-video picture before falling back to copy
+                // so the last wrapped frame is not kept pinned until `Planes::drop` (`nightjar#414`).
+                let held_vk = self
+                    .sampling
+                    .as_ref()
+                    .is_some_and(|s| s.vk_state.held() > 0);
+                if held_vk && !self.end_sampling() {
+                    if let Some(s) = self.sampling.as_mut() {
+                        s.vk_off = true;
+                    }
+                    return Err(
+                        "earlier sampled Vulkan-video pictures could not be released before falling back to copy"
+                            .into(),
+                    );
+                }
+                if let Some(s) = self.sampling.as_mut() {
+                    s.vk_off = true;
+                }
                 return Ok(None);
             };
             let held = av_frame_clone(frame);
@@ -1740,13 +1770,24 @@ impl Planes {
             return Some(wrapped.textures);
         }
         if sampling.vk_wrapped.len() >= WRAPPED_LIMIT {
-            if !sampling.said_vk_copy {
-                sampling.said_vk_copy = true;
-                note(
-                    "Vulkan-video pictures are copied into the presenter's planes: too many decoder pictures are wrapped",
-                );
+            if should_evict_vk_wrapped(
+                sampling.vk_wrapped.len(),
+                WRAPPED_LIMIT,
+                sampling.vk_evictions,
+            ) {
+                // SAFETY: Caller guarantees `self.gpu` and `self.device` are live on the presenting thread.
+                if !unsafe { self.evict_vk_wrapped() } {
+                    return None;
+                }
+            } else {
+                if !sampling.said_vk_copy {
+                    sampling.said_vk_copy = true;
+                    note(
+                        "Vulkan-video pictures are copied into the presenter's planes: too many decoder pictures are wrapped",
+                    );
+                }
+                return None;
             }
-            return None;
         }
         // SAFETY: Caller guarantees `self.gpu` is live and `images` belong to `self.gpu`'s Vulkan device.
         unsafe {
@@ -1838,8 +1879,18 @@ impl Planes {
             let mut views = [vk::ImageView::null(); 2];
             let mut ok = true;
             for (plane, view) in views.iter_mut().enumerate() {
-                let aspect = if plane == 0 { vk::ImageAspectFlags::PLANE_0 } else { vk::ImageAspectFlags::PLANE_1 };
-                let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+                let aspect = if plane == 0 {
+                    vk::ImageAspectFlags::PLANE_0
+                } else {
+                    vk::ImageAspectFlags::PLANE_1
+                };
+                let range = vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
                 match self.device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
@@ -1855,7 +1906,10 @@ impl Planes {
                     }
                 }
             }
-            for view in views.into_iter().filter(|view| *view != vk::ImageView::null()) {
+            for view in views
+                .into_iter()
+                .filter(|view| *view != vk::ImageView::null())
+            {
                 self.device.destroy_image_view(view, None);
             }
             ok
@@ -1890,7 +1944,9 @@ impl Planes {
                 let sampling = self.sampling.as_mut()?;
                 if !sampling.said_copy {
                     sampling.said_copy = true;
-                    note("VA-API pictures are copied into the presenter's planes: the combined import's planes cannot be viewed directly");
+                    note(
+                        "VA-API pictures are copied into the presenter's planes: the combined import's planes cannot be viewed directly",
+                    );
                 }
                 return None;
             }
@@ -1954,6 +2010,47 @@ impl Planes {
         self.sampling
             .as_mut()
             .is_some_and(|s| std::mem::take(&mut s.wrapped_evicted))
+    }
+
+    /// Evicts FFmpeg Vulkan-video wrapped textures after `vk_wrapped` reaches `WRAPPED_LIMIT`
+    /// so pinned `AVFrame` clones return to FFmpeg's dynamic `AVBufferPool` instead of forcing
+    /// permanent plane-copy fallback (`nightjar#414`). Mirrors `evict_wrapped`.
+    unsafe fn evict_vk_wrapped(&mut self) -> bool {
+        // SAFETY: Caller guarantees `self.gpu` and `self.device` are live on the presenting thread.
+        unsafe {
+            if !self.end_sampling() {
+                if let Some(sampling) = self.sampling.as_mut() {
+                    sampling.vk_off = true;
+                }
+                return false;
+            }
+            let old = match self.sampling.as_mut() {
+                Some(sampling) => std::mem::take(&mut sampling.vk_wrapped),
+                None => return false,
+            };
+            for wrapped in old.values() {
+                for texture in wrapped.textures {
+                    SDL_ReleaseGPUTexture(self.gpu, texture);
+                }
+            }
+            let idle = SDL_WaitForGPUIdle(self.gpu);
+            if let Some(sampling) = self.sampling.as_mut() {
+                sampling.wrapped_evicted = true;
+                sampling.vk_evictions = sampling.vk_evictions.saturating_add(1);
+                if !idle {
+                    sampling.vk_off = true;
+                }
+            }
+            if !idle {
+                note(
+                    "the GPU did not go idle while retiring Vulkan-video wrapped textures; keeping their frames allocated",
+                );
+                std::mem::forget(old);
+                return false;
+            }
+            drop(old);
+            true
+        }
     }
 
     /// Evicts wrapped textures belonging to a retired VA-API surface pool after releasing any
@@ -2278,6 +2375,13 @@ impl Planes {
     }
 }
 
+fn incoming_acquire_wait(semaphore: vk::Semaphore, value: u64) -> vk::SemaphoreSubmitInfo<'static> {
+    vk::SemaphoreSubmitInfo::default()
+        .semaphore(semaphore)
+        .value(value)
+        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+}
+
 #[cfg(test)]
 mod swap_tests {
     use super::*;
@@ -2322,5 +2426,32 @@ mod swap_tests {
             barriers[1].new_layout.as_raw(),
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw()
         );
+    }
+
+    #[test]
+    fn incoming_acquire_wait_uses_all_commands_stage() {
+        let info = incoming_acquire_wait(vk::Semaphore::from_raw(0x333), 9);
+        assert_eq!(info.semaphore, vk::Semaphore::from_raw(0x333));
+        assert_eq!(info.value, 9);
+        assert_eq!(
+            info.stage_mask.as_raw(),
+            vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()
+        );
+    }
+
+    #[test]
+    fn vk_wrapped_evicts_at_limit_up_to_cap() {
+        assert!(!should_evict_vk_wrapped(
+            WRAPPED_LIMIT - 1,
+            WRAPPED_LIMIT,
+            0
+        ));
+        assert!(should_evict_vk_wrapped(WRAPPED_LIMIT, WRAPPED_LIMIT, 0));
+        assert!(should_evict_vk_wrapped(WRAPPED_LIMIT, WRAPPED_LIMIT, 1));
+        assert!(!should_evict_vk_wrapped(
+            WRAPPED_LIMIT,
+            WRAPPED_LIMIT,
+            MAX_VK_EVICTIONS
+        ));
     }
 }

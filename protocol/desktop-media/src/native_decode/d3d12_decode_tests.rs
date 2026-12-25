@@ -1,8 +1,8 @@
 //! Cross-platform unit tests for the native D3D12VA decoder (`native_decode/d3d12_decode.rs`).
 
-use super::*;
 use super::super::hevc::{HEVC_DEFAULT_SCALING_LIST_INTER, HEVC_DEFAULT_SCALING_LIST_INTRA};
 use super::super::types::HevcScalingLists;
+use super::*;
 use crate::latency_bench::H264_CLIP;
 use crate::native_decode::Parser;
 
@@ -30,22 +30,33 @@ fn staging_reuse_waits_nothing_until_a_submit_is_outstanding() {
 }
 
 #[test]
-fn shared_fence_orders_decode_copy_and_show_existing_in_both_directions() {
+fn separate_fences_only_order_overlapping_dpb_slots() {
     use Queue::{Copy, Decode};
     let mut timeline = Timeline::default();
-    for (engine, expected_wait, signal) in [
-        (Decode, None, 1),
-        (Copy, Some(1), 2),
-        (Decode, Some(2), 3), // hidden picture, no copy
-        (Decode, None, 4),
-        (Copy, Some(4), 5),
-        (Copy, None, 6), // AV1 show-existing
-        (Decode, Some(6), 7),
+    let mut copies = [0; 4];
+    // Output 0 -> copy 0. Output 1 can decode while that copy is stalled.
+    // Output 2 reads 0 and 1, so wait on the later of their copies. Replaying
+    // slot 0 updates its hazard even though no decode is submitted for it.
+    for (queue, slot, refs, wait, signal) in [
+        (Decode, 0, &[][..], None, 1),
+        (Copy, 0, &[], Some(1), 1),
+        (Decode, 1, &[], None, 2),
+        (Copy, 1, &[], Some(2), 2),
+        (Decode, 2, &[1, 0], Some(2), 3),
+        (Decode, 3, &[0], None, 4),
+        (Copy, 0, &[], Some(4), 3),
+        (Copy, 0, &[], None, 4),
+        (Decode, 0, &[], Some(4), 5),
     ] {
+        let dependency = match queue {
+            Decode => copy_dependency(&copies, slot, refs),
+            Copy => timeline.decode.submitted,
+        };
         let mut waited = None;
         let submitted = timeline
             .submit(
-                engine,
+                queue,
+                dependency,
                 |target| {
                     waited = Some(target);
                     Ok(())
@@ -56,36 +67,62 @@ fn shared_fence_orders_decode_copy_and_show_existing_in_both_directions() {
                 },
             )
             .unwrap();
-        assert_eq!(waited, expected_wait);
+        if queue == Copy {
+            copies[slot] = submitted;
+        }
+        assert_eq!(waited, wait);
         assert_eq!(submitted, signal);
     }
+    let mut slots = Vec::new();
+    pool_reference_barrier_slots(&[0, 1], 3, true, &mut slots);
+    assert_eq!(
+        copy_dependency(&copies, 3, &slots),
+        0,
+        "shadows do not alias the display surfaces"
+    );
 }
 
 #[test]
 fn queue_failures_keep_the_correct_drain_target_and_block_unfenced_reuse() {
     let mut timeline = Timeline::default();
     timeline
-        .submit(Queue::Decode, |_| unreachable!(), |_| Ok(()))
+        .submit(Queue::Decode, 0, |_| unreachable!(), |_| Ok(()))
         .unwrap();
     assert!(
         timeline
             .submit(
                 Queue::Copy,
+                1,
                 |_| Err(D3d12DecodeError::Timeout),
                 |_| unreachable!()
             )
             .is_err()
     );
-    assert_eq!((timeline.last, timeline.value), (Some(Queue::Decode), 1));
+    assert_eq!(
+        (
+            timeline.decode.submitted,
+            timeline.copy.submitted,
+            timeline.copy.waited
+        ),
+        (1, 0, 0)
+    );
     assert!(
         timeline
-            .submit(Queue::Copy, |_| Ok(()), |_| Err(D3d12DecodeError::Timeout))
+            .submit(
+                Queue::Copy,
+                1,
+                |_| Ok(()),
+                |_| Err(D3d12DecodeError::Timeout)
+            )
             .is_err()
     );
-    assert_eq!((timeline.last, timeline.value), (Some(Queue::Copy), 2));
+    assert_eq!(
+        (timeline.failed, timeline.copy.submitted),
+        (Some(Queue::Copy), 1)
+    );
     assert!(
         timeline
-            .submit(Queue::Decode, |_| unreachable!(), |_| unreachable!())
+            .submit(Queue::Decode, 0, |_| unreachable!(), |_| unreachable!())
             .is_err()
     );
 }
@@ -102,18 +139,22 @@ fn picture_tracker_confirms_in_order_by_final_fence_value() {
     // not-for-output one at its decode signal; confirmation advances only
     // over the prefix the completed fence value covers, in submit order.
     let mut tracker = PictureTracker::default();
-    tracker.record(2); // picture 1: decode signal 1, copy signal 2
-    tracker.record(3); // picture 2 (not-for-output): decode signal 3
-    tracker.record(5); // picture 3: decode signal 4, copy signal 5
-    assert_eq!(tracker.poll_completed(0), 0, "nothing completed yet");
-    assert_eq!(tracker.poll_completed(2), 1, "picture 1's copy landed");
-    assert_eq!(tracker.poll_completed(2), 1, "polls are idempotent");
+    tracker.record(Queue::Copy, 1);
+    tracker.record(Queue::Decode, 2);
+    tracker.record(Queue::Copy, 2);
     assert_eq!(
-        tracker.poll_completed(4),
-        2,
-        "picture 2 landed; 3 waits its copy"
+        tracker.poll_completed(2, 0),
+        0,
+        "later decode cannot overtake the first copy"
     );
-    assert_eq!(tracker.poll_completed(5), 3);
+    assert_eq!(
+        tracker.poll_completed(2, 1),
+        2,
+        "one shown and one hidden picture"
+    );
+    assert_eq!(tracker.poll_completed(3, 1), 2, "picture 3 needs its copy");
+    assert_eq!(tracker.poll_completed(3, 2), 3);
+    assert_eq!(tracker.poll_completed(3, 2), 3, "polls are idempotent");
 }
 
 #[test]
@@ -124,11 +165,34 @@ fn transient_ring_is_sized_slots_plus_two() {
 }
 
 #[test]
+fn transient_ring_has_an_output_for_every_picture_the_pacer_holds() {
+    // An H.264 or HEVC session with one reference starts with four outputs. Pacing by the PC's
+    // frame times holds 50 ms of pictures after a network hiccup, and the queue takes eight more
+    // (`pipeline::pool_waiting` at 60, 120, 240 and 360 FPS).
+    for waiting in [13, 16, 22, 28] {
+        assert_eq!(
+            transient_output_limit(2, waiting),
+            waiting + crate::media::HELD_BEYOND_WAITING + 1,
+            "and one to decode into while they are all held"
+        );
+    }
+    assert_eq!(
+        transient_output_limit(2, usize::MAX),
+        MAX_TRANSIENT_OUTPUTS,
+        "bounded by what the presenter caches"
+    );
+    assert_eq!(
+        transient_output_limit(17, 3),
+        transient_output_count(17),
+        "never below what the session opens with"
+    );
+}
+
+#[test]
 fn transient_pick_skips_leased_takes_returned_and_reports_full() {
     use std::sync::atomic::Ordering as AtomicOrdering;
     // Two DPB-slot counters in front of a 3-entry transient ring (base 2).
-    let counters: Vec<Arc<AtomicUsize>> =
-        (0..5).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+    let counters: Vec<Arc<AtomicUsize>> = (0..5).map(|_| Arc::new(AtomicUsize::new(0))).collect();
     let pick = |next: usize| pick_transient_from(&counters, 2, 3, next);
     assert_eq!(pick(0), Some(2), "first free transient");
     assert_eq!(pick(1), Some(3), "round-robin hint honoured");
@@ -159,6 +223,7 @@ fn dxva_struct_sizes_match_the_packed_sdk_layout() {
     // HEVC mirrors (dxva.h lines 1177-1332): the local structs must be the SDK's
     // packed bytes, or the driver reads past/through every following field.
     assert_eq!(std::mem::size_of::<PicParamsHevc>(), 232);
+    assert_eq!(std::mem::size_of::<PicParamsHevcRangeExt>(), 253);
     assert_eq!(std::mem::size_of::<QmatrixHevc>(), 1000);
     assert_eq!(std::mem::size_of::<SliceHevcShort>(), 10);
     assert_eq!(std::mem::align_of::<PicParamsHevc>(), 1);
@@ -243,7 +308,7 @@ fn h264_session_keeps_the_previous_surface_through_frame_number_wrap() {
     assert!(idr.is_idr);
     assert_eq!(idr.params.max_num_ref_frames, 1);
     let (_, _, mut dpb) = h264_open_params(&idr.params).unwrap();
-    let surfaces = reference_texture_slots(dpb.capacity());
+    let surfaces: Vec<_> = reference_texture_slots(dpb.capacity()).collect();
     let mut previous = None;
     let mut wrapped = false;
     for info in std::iter::once(idr).chain(pictures) {
@@ -447,6 +512,53 @@ fn pic_params_core_dxva_fields_match_the_sdk_conventions() {
     assert_eq!(pp_31.w_bit_fields & (1 << 14), 1 << 14);
 }
 
+/// Slices of one picture may have different types and reference counts, so the picture
+/// parameters describe none of them in particular.
+#[test]
+fn h264_pic_params_describe_every_slice_of_the_picture() {
+    let clip = crate::mp4::read(H264_CLIP).unwrap();
+    let mut parser = Parser::new();
+    let mut parse = |au: &[u8]| parser.parse_access_unit(Codec::H264, au).unwrap();
+    let intra_flag = |info: &PictureInfo| {
+        let pp = build_h264_pic_params(info, &[], 0, 4, &[], 1).unwrap();
+        pp.w_bit_fields & (1 << 15) != 0
+    };
+    let intra = parse(&clip.samples[0]);
+    assert!(
+        intra
+            .slices
+            .iter()
+            .all(|slice| slice.slice_type == SliceKind::I)
+    );
+    assert!(intra_flag(&intra));
+    let mut mixed = parse(&clip.samples[1]);
+    assert!(
+        mixed
+            .slices
+            .iter()
+            .all(|slice| slice.slice_type == SliceKind::P)
+    );
+    assert!(!intra_flag(&mixed));
+
+    // An intra slice first, then the picture's own P slices.
+    mixed.slice_type = SliceKind::I;
+    mixed.slices.insert(0, intra.slices[0].clone());
+    assert!(!intra_flag(&mixed), "the P slices predict from a reference");
+
+    // The first slice's own counts are not the picture's.
+    mixed.num_ref_idx_l0_active = 1;
+    mixed.num_ref_idx_l1_active = 1;
+    let params = mixed.params.h264.as_mut().unwrap();
+    params.num_ref_idx_l0_default_active_minus1 = 3;
+    params.num_ref_idx_l1_default_active_minus1 = 2;
+    let pp = build_h264_pic_params(&mixed, &[], 0, 4, &[], 1).unwrap();
+    let counts = (
+        pp.num_ref_idx_l0_active_minus1,
+        pp.num_ref_idx_l1_active_minus1,
+    );
+    assert_eq!(counts, (3, 2));
+}
+
 /// A synthetic reference picture cloned from the clip's shape for the DPB
 /// eviction tests (identity and marking overridden; params are the clip's).
 fn synthetic_picture(frame_num: u32, poc: i32) -> PictureInfo {
@@ -564,7 +676,7 @@ fn submitted_ref_frame_list_reflects_the_spec_b_list_order() {
         vec![2, 1, 0, 4, 5, 3],
         "full submitted set keeps spec B list-0 order"
     );
-    let texture_slots = reference_texture_slots(dpb.capacity());
+    let texture_slots: Vec<_> = reference_texture_slots(dpb.capacity()).collect();
     assert_eq!(texture_slots, (0..7).collect::<Vec<_>>());
     let pp = build_h264_pic_params(&current, &refs, slot, dpb.capacity(), &[], 1).unwrap();
     let ref_frame_list = pp.ref_frame_list;
@@ -594,7 +706,7 @@ fn reference_texture_array_is_indexed_by_dpb_slot() {
     // with NumTexture2Ds = capacity — never a compacted reference list.
     let slots = reference_texture_slots(6);
     assert_eq!(slots.len(), 6);
-    for (slot, &indexed) in slots.iter().enumerate() {
+    for (slot, indexed) in slots.enumerate() {
         assert_eq!(indexed, slot, "texture index {slot} is DPB slot {slot}");
     }
     assert!(reference_texture_slots(0).is_empty());
@@ -726,15 +838,32 @@ fn poison_clears_only_when_a_recovery_picture_submits() {
 
 #[test]
 fn presenter_reuse_waits_only_a_signalled_copy() {
-    // A lease the presenter copied signalled its allocated value: reuse waits
-    // exactly that (next - 1). A lease dropped without a copy signalled
-    // nothing: reuse waits nothing, or the decoder would stall on a fence
-    // nobody will ever signal.
-    assert_eq!(presenter_copy_wait_target(true, 1), None);
-    assert_eq!(presenter_copy_wait_target(true, 2), Some(1));
-    assert_eq!(presenter_copy_wait_target(true, 7), Some(6));
-    assert_eq!(presenter_copy_wait_target(false, 1), None);
-    assert_eq!(presenter_copy_wait_target(false, 7), None);
+    let signal = PresenterSignal::default();
+    assert_eq!(signal.wait_target().unwrap(), None);
+    signal.record(1);
+    assert_eq!(signal.wait_target().unwrap(), Some(1));
+    signal.record(0); // queue dropped the next lease without any read
+    assert_eq!(signal.wait_target().unwrap(), None);
+    signal.record(7); // other transients use the intervening values
+    assert_eq!(signal.wait_target().unwrap(), Some(7));
+    // Signal failed after a read. No reuse attempt may submit a GPU wait
+    // for a promise the presenter never made.
+    signal.record(u64::MAX);
+    for _ in 0..2 {
+        assert!(matches!(
+            signal.wait_target(),
+            Err(D3d12DecodeError::Windows(_))
+        ));
+    }
+}
+
+#[test]
+fn queue_never_submits_the_device_removed_sentinel() {
+    let mut timeline = Timeline::default();
+    timeline.copy.submitted = u64::MAX - 1;
+    let result = timeline.submit(Queue::Copy, 1, |_| panic!("wait"), |_| panic!("submit"));
+    assert!(matches!(result, Err(D3d12DecodeError::Overflow)));
+    assert_eq!(timeline.copy.submitted, u64::MAX - 1);
 }
 
 #[test]
@@ -756,18 +885,18 @@ fn slice_packing_and_control_match_phase1_ranges() {
         assert_eq!(location, expect_offset);
         assert_eq!(
             bytes,
-            (4 + (slice.nal_range.end - slice.nal_range.start)) as u32
+            (3 + (slice.nal_range.end - slice.nal_range.start)) as u32
         );
         assert_eq!(bad, 0);
         let at = location as usize;
-        assert_eq!(&packed[at..at + 4], &[0, 0, 0, 1], "start code per slice");
+        assert_eq!(&packed[at..at + 3], &[0, 0, 1], "FFmpeg's start code");
         assert_eq!(
-            packed[at + 4],
+            packed[at + 3],
             0x65,
             "first slice is an IDR slice (nal_ref_idc=3, type 5)"
         );
         assert_eq!(
-            &packed[at + 4..at + bytes as usize],
+            &packed[at + 3..at + bytes as usize],
             &au[slice.nal_range.clone()],
             "packed bytes are the Phase-1 NAL range verbatim"
         );
@@ -938,6 +1067,138 @@ fn hevc_pic_params_mirror_the_clip_sps_pps_and_dpb_lists() {
         assert_eq!(*entry, 0xFF, "entries past the references are sentinels");
     }
     let _ = (au0, au1);
+}
+
+/// The set keeps the place of a lost picture no slice reads (`HevcPocDpb::resolve`), and the
+/// picture standing in for it is in `RefPicList` once.
+#[test]
+fn hevc_pic_params_list_a_stand_in_once() {
+    let (_, mut info) = hevc_clip_pictures().swap_remove(1);
+    let set = &mut info.short_term_ref_pic_set;
+    set.delta_poc_s0 = vec![-1, -3, -4];
+    set.used_by_curr_pic_s0 = vec![true; 3];
+    let kept = |slot, poc| PocRef {
+        slot,
+        poc,
+        long_term: false,
+    };
+    let refs = [kept(2, 5), kept(2, 5), kept(1, 4)];
+    let mut pp = build_hevc_pic_params(&info, &refs, 0, 4, 1).unwrap();
+    let (list, pocs, before) = (
+        pp.ref_pic_list,
+        pp.pic_order_cnt_val_list,
+        pp.ref_pic_set_st_curr_before,
+    );
+    assert_eq!(list[..3], [2, 1, 0xFF]);
+    assert_eq!(pocs[..2], [5, 4]);
+    assert_eq!(before[..4], [0, 0, 1, 0xFF]);
+    // A picture kept for later ones follows without a gap.
+    list_kept_hevc_references(&mut pp, &[kept(3, 1)]).unwrap();
+    let list = pp.ref_pic_list;
+    assert_eq!(list[..4], [2, 1, 3, 0xFF]);
+    // Every picture of the set lost, and none of them read.
+    let pp = build_hevc_pic_params(&info, &[], 0, 4, 1).unwrap();
+    let (list, before) = (pp.ref_pic_list, pp.ref_pic_set_st_curr_before);
+    assert_eq!((list, before), ([0xFF; 15], [0xFF; 8]));
+}
+
+#[test]
+fn hevc_ref_pic_list_names_pictures_kept_for_later_frames() {
+    // Three temporal layers: picture 3 predicts from 2 and only keeps 0, which 4 then
+    // predicts from. A driver that saw 0 leave the list may have dropped its motion vectors.
+    let clip = crate::mp4::read(crate::latency_bench::HEVC_CLIP).expect("bundled HEVC clip");
+    let mut parser = crate::native_decode::HevcParser::new();
+    let idr = parser.parse_access_unit(&clip.samples[0]).unwrap();
+    let predicted = parser.parse_access_unit(&clip.samples[1]).unwrap();
+    let picture = |poc: i32, references: &[(i32, bool)]| {
+        let mut info = predicted.clone();
+        info.poc = poc;
+        let set = &mut info.short_term_ref_pic_set;
+        set.delta_poc_s0 = references.iter().map(|&(held, _)| held - poc).collect();
+        set.used_by_curr_pic_s0 = references.iter().map(|&(_, used)| used).collect();
+        set.delta_poc_s1.clear();
+        set.used_by_curr_pic_s1.clear();
+        info
+    };
+    let mut dpb = HevcPocDpb::new(4);
+    let anchor = dpb.apply(&idr, &[]).unwrap();
+    let mut decode = |info: &HevcPictureInfo| {
+        let refs = dpb.resolve(info).unwrap();
+        let slot = dpb.apply(info, &refs).unwrap();
+        let mut pp = build_hevc_pic_params(info, &refs, slot, dpb.capacity(), 1).unwrap();
+        let kept = dpb.kept_unused(slot, &refs);
+        list_kept_hevc_references(&mut pp, &kept).unwrap();
+        (slot, pp)
+    };
+    let base = idr.poc;
+    let (middle, _) = decode(&picture(base + 2, &[(base, true)]));
+    let (top, pp) = decode(&picture(base + 3, &[(base + 2, true), (base, false)]));
+    let (list, pocs, before) = (
+        pp.ref_pic_list,
+        pp.pic_order_cnt_val_list,
+        pp.ref_pic_set_st_curr_before,
+    );
+    assert_eq!(list[0], middle as u8, "the used reference stays first");
+    assert_eq!(list[1], anchor as u8, "the kept picture is listed");
+    assert_eq!(list[2..], [0xFF; 13], "the current picture is not");
+    assert_eq!(pocs[..2], [base + 2, base]);
+    assert_eq!(before, [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    assert!(![middle, anchor].contains(&top));
+    let (_, pp) = decode(&picture(base + 4, &[(base, true)]));
+    let list = pp.ref_pic_list;
+    assert_eq!(list[0], anchor as u8);
+    assert_eq!(list[1..], [0xFF; 14], "dropped pictures leave the list");
+}
+
+#[test]
+fn hevc_range_extensions_reach_the_driver_in_the_sdk_layout() {
+    use crate::native_decode::types::{HevcPpsRangeExtension, HevcSpsRangeExtension};
+    let (_, info) = hevc_clip_pictures().swap_remove(0);
+    let mut params = info.params.clone();
+    params.chroma_format_idc = 3;
+    params.range_extension = Some(HevcSpsRangeExtension {
+        transform_skip_rotation_enabled_flag: true,
+        transform_skip_context_enabled_flag: false,
+        implicit_rdpcm_enabled_flag: true,
+        explicit_rdpcm_enabled_flag: false,
+        extended_precision_processing_flag: false,
+        intra_smoothing_disabled_flag: true,
+        high_precision_offsets_enabled_flag: false,
+        persistent_rice_adaptation_enabled_flag: true,
+        cabac_bypass_alignment_enabled_flag: true,
+    });
+    params.pps_range_extension = Some(HevcPpsRangeExtension {
+        log2_max_transform_skip_block_size_minus2: 3,
+        cross_component_prediction_enabled_flag: true,
+        chroma_qp_offset_list_enabled_flag: true,
+        diff_cu_chroma_qp_offset_depth: 1,
+        chroma_qp_offset_list_len_minus1: 1,
+        cb_qp_offset_list: [-12, 12, 7, 7, 7, 7],
+        cr_qp_offset_list: [5, -5, 7, 7, 7, 7],
+        log2_sao_offset_scale_luma: 2,
+        log2_sao_offset_scale_chroma: 4,
+    });
+    let main = build_hevc_pic_params(&info, &[], 0, 4, 9).unwrap();
+    let ext = build_hevc_range_ext(main, &params).unwrap();
+    // SAFETY: a packed structure of plain integers has no padding.
+    let bytes = unsafe { std::mem::transmute::<PicParamsHevcRangeExt, [u8; 253]>(ext) };
+    // SAFETY: as above.
+    let main = unsafe { std::mem::transmute::<PicParamsHevc, [u8; 232]>(main) };
+    assert_eq!(bytes[..232], main);
+    let flags: u16 = 1 | 1 << 2 | 1 << 5 | 1 << 6 | 1 << 8 | 1 << 9 | 1 << 10;
+    assert_eq!(bytes[232..234], flags.to_le_bytes());
+    assert_eq!(bytes[234..238], [1, 2, 4, 3]);
+    assert_eq!(bytes[238..244], [-12i8 as u8, 12, 0, 0, 0, 0]);
+    assert_eq!(bytes[244..250], [5, -5i8 as u8, 0, 0, 0, 0]);
+    assert_eq!(bytes[250..], [1, 0, 0]);
+
+    refuse_untold_hevc_tools(&params).unwrap();
+    params.chroma_format_idc = 1;
+    assert!(
+        refuse_untold_hevc_tools(&params).is_err(),
+        "4:2:0 profiles have no such fields"
+    );
+    refuse_untold_hevc_tools(&info.params).unwrap();
 }
 
 #[test]
@@ -1318,6 +1579,69 @@ fn av1_pic_params_mirror_the_clip_sequence_and_frame() {
         );
     }
     let _ = info1;
+}
+
+#[test]
+fn av1_pictures_may_be_smaller_than_the_sequence_allows_but_not_larger() {
+    let (_, mut info) = av1_clip_pictures().swap_remove(0);
+    let (width, height) = (info.params.max_frame_width, info.params.max_frame_height);
+    let mirror = Av1SlotMirror::new(9);
+    let mut sizes = |upscaled, frame_width, frame_height| {
+        info.frame.upscaled_width = upscaled;
+        info.frame.frame_width = frame_width;
+        info.frame.frame_height = frame_height;
+        build_av1_pic_params(&info, &mirror, &[(0, 0); 9], 0)
+            .map(|pp| ((pp.width, pp.height), (pp.max_width, pp.max_height)))
+    };
+    let largest = (width, height);
+    let half = (width / 2, height / 2);
+    assert_eq!(sizes(half.0, half.0, half.1).unwrap(), (half, largest));
+    // Superres codes half the width and the driver gets the whole.
+    assert_eq!(sizes(width, half.0, height).unwrap(), (largest, largest));
+    for (wide, high) in [(width + 1, height), (width, height + 1)] {
+        assert!(matches!(
+            sizes(wide, wide, high),
+            Err(D3d12DecodeError::BadParams(reason)) if reason.contains("larger")
+        ));
+    }
+}
+
+/// The expected values are FFmpeg's `get_shear_params_valid` for the same matrices.
+#[test]
+fn av1_global_motion_the_warp_filter_cannot_follow_is_marked_invalid() {
+    const ONE: i32 = 1 << 16;
+    for (matrix, valid) in [
+        ([0, 0, ONE, 0, 0, ONE], true),
+        ([0, 0, 66_000, 500, -500, 66_000], true),
+        ([0, 0, ONE, 9_280, 0, ONE], true),
+        ([0, 0, ONE, 9_408, 0, ONE], false),
+        ([0, 0, ONE, 0, 16_000, ONE], true),
+        ([0, 0, ONE, 0, 16_384, ONE], false),
+        ([0, 0, ONE, 8_000, -8_191, ONE], true),
+        ([0, 0, 81_920, 0, 0, ONE], false),
+        ([0, 0, 0, 0, 0, ONE], false),
+        ([0, 0, i32::MAX, i32::MIN, i32::MIN, i32::MAX], false),
+    ] {
+        assert_eq!(
+            Av1GlobalMotionInfo::warp_valid(&matrix),
+            valid,
+            "{matrix:?}"
+        );
+    }
+
+    let (_, mut info) = av1_clip_pictures().swap_remove(1);
+    let last = 1;
+    let mut flags = |gm_type, matrix| {
+        info.frame.global_motion.gm_type[last] = gm_type;
+        info.frame.global_motion.gm_params[last] = matrix;
+        let mirror = Av1SlotMirror::new(9);
+        let pp = build_av1_pic_params(&info, &mirror, &[(0, 0); 9], 0).unwrap();
+        pp.frame_refs[0].global_motion_flags
+    };
+    let turn = |sine| [0, 0, ONE, sine, -sine, ONE];
+    assert_eq!(flags(2, turn(500)), 0b100);
+    assert_eq!(flags(2, turn(9_408)), 0b101, "too strong a turn");
+    assert_eq!(flags(0, turn(0)), 1, "no motion");
 }
 
 /// The `RefFrameMapTextureIndex` table for the mirror's current state.
@@ -1713,12 +2037,20 @@ fn av1_poison_recovery_is_key_frames_only() {
     frame.frame_type = Av1FrameType::KeyFrame;
     frame.refresh_frame_flags = 0xFF;
     assert!(
-        av1_is_key_frame(&frame),
+        frame.is_recovery_point(),
         "a key frame is the poison recovery point"
     );
+    frame.show_frame = false;
+    frame.refresh_frame_flags = 1 << 2;
+    assert!(!frame.is_recovery_point(), "hidden key leaves stale slots");
+    frame.refresh_frame_flags = 0xff;
+    assert!(frame.is_recovery_point());
+    frame.show_existing_frame = true;
+    assert!(!frame.is_recovery_point(), "replay depends on the old slot");
+    frame.show_existing_frame = false;
     frame.frame_type = Av1FrameType::InterFrame;
     assert!(
-        !av1_is_key_frame(&frame),
+        !frame.is_recovery_point(),
         "an inter frame refreshing every slot still predicts from the holed DPB \
          and must not clear poison"
     );
@@ -1951,7 +2283,7 @@ fn h264_references_without_info_clone_matches_full_clone_lists() {
     probe_b.slice_type = SliceKind::B;
     probe_b.poc = 1;
     probe_b.frame_num = 2;
-    assert_eq!(h264_references(&dpb, &idr), Vec::new());
+    assert!(h264_references(&dpb, &idr).is_empty());
     let expected_slots: Vec<usize> = {
         let mut full = probe_b.clone();
         let active = u8::try_from(dpb.capacity()).unwrap_or(u8::MAX);

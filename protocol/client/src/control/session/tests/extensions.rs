@@ -183,6 +183,8 @@ fn pipeline_rates_are_requested_and_heard() {
         submit_mhz: 120_000,
         output_mhz: 120_000,
         repeat_mhz: 0,
+        drawing_p50_us: 7_400,
+        drawing_p95_us: 13_100,
     };
     let mut seq = 0;
     let mut feed = |s: &mut ControlSession, payload: &[u8]| {
@@ -316,6 +318,93 @@ fn rate_changes_are_asked_and_answered_only_where_announced() {
 }
 
 #[test]
+fn screen_changes_are_asked_and_answered_only_where_announced() {
+    use rubylight_protocol::screen_change::{Outcome, Panel, Reason, Request};
+    let mut s = ControlSession::new(
+        HostCapabilities {
+            control_messages: vec![0x5532, 0x555E],
+            ..rubylight()
+        },
+        &KEY,
+        SessionOptions::default(),
+    );
+    let t0 = Instant::now();
+    s.start(t0);
+    host_reads(&mut s);
+    let select = Request::Select {
+        sequence: 1,
+        panel: Panel::B,
+        width: 2448,
+        height: 1848,
+    };
+    let cancel = Request::Cancel { sequence: 2 };
+    for request in [select, cancel] {
+        s.send(ClientMessage::ScreenChange(request)).unwrap();
+    }
+    // Reliable, on one channel and in the order asked.
+    let sent = host_reads(&mut s);
+    assert_eq!(sent.len(), 2);
+    for (message, request) in sent.iter().zip([select, cancel]) {
+        assert_eq!(
+            (message.0, message.1, message.2),
+            (0, Delivery::Reliable, 0x555E)
+        );
+        assert_eq!(Request::decode(&message.3), Some(request));
+    }
+    // What the host would drop does not go out.
+    for bad in [
+        Request::Cancel { sequence: 0 },
+        Request::Select {
+            sequence: 3,
+            panel: Panel::A,
+            width: 0,
+            height: 1248,
+        },
+    ] {
+        assert_eq!(
+            s.send(ClientMessage::ScreenChange(bad)),
+            Err(SendError::Invalid)
+        );
+    }
+
+    let outcome = Outcome {
+        sequence: 1,
+        reason: Reason::Applied,
+        display: Some((Panel::B, 2448, 1848)),
+    };
+    let mut seq = 0;
+    let mut feed = |s: &mut ControlSession, payload: &[u8]| {
+        seq += 1;
+        s.handle_datagram(t0, &from_host(seq, 0x555E, payload))
+            .unwrap();
+    };
+    feed(&mut s, &outcome.encode());
+    // The client's own kind, a runt and a longer message are no results.
+    feed(&mut s, &select.encode());
+    feed(&mut s, &outcome.encode()[..11]);
+    let mut longer = outcome.encode().to_vec();
+    longer.push(0);
+    feed(&mut s, &longer);
+    assert_eq!(s.take_events(), [ControlEvent::ScreenChange(outcome)]);
+
+    // A host that did not announce it, as for a launch that did not ask, is neither asked nor
+    // heard, whatever else it takes.
+    let mut bare = session(SessionOptions::default());
+    bare.start(t0);
+    host_reads(&mut bare);
+    for request in [select, cancel] {
+        assert_eq!(
+            bare.send(ClientMessage::ScreenChange(request)),
+            Err(SendError::Unsupported)
+        );
+    }
+    assert!(host_reads(&mut bare).is_empty());
+    bare.handle_datagram(t0, &from_host(1, 0x555E, &outcome.encode()))
+        .unwrap();
+    assert!(bare.take_events().is_empty());
+}
+
+#[test]
 fn text_input_is_requested_and_heard_and_the_layout_reported() {
     use rubylight_protocol::keyboard_layout::{KeyboardLayout, LayoutSource};
     use rubylight_protocol::text_input::{
@@ -336,6 +425,7 @@ fn text_input_is_requested_and_heard_and_the_layout_reported() {
         notices: true,
         surrounding_text: false,
         element_ids: false,
+        field_rect: false,
         max_text: 0,
     };
     let layout = KeyboardLayout {
@@ -374,6 +464,7 @@ fn text_input_is_requested_and_heard_and_the_layout_reported() {
         selection_end: 0,
         text: String::new(),
         element: 0,
+        rect: None,
     };
     let lower = TextInputNotice {
         kind: NoticeKind::Lower,
@@ -480,7 +571,9 @@ fn clipboard_frames_go_both_ways_only_once_announced() {
 
 #[test]
 fn quick_suspend_goes_both_ways_only_once_announced() {
-    use rubylight_protocol::quick_suspend::{ClientRequest, HostState, Message, Op, Reason, State};
+    use rubylight_protocol::quick_suspend::{
+        ClientRequest, HostState, Message, Name, Op, Reason, State,
+    };
     let mut s = ControlSession::new(
         HostCapabilities {
             control_messages: vec![0x5530, 0x554B],
@@ -510,17 +603,20 @@ fn quick_suspend_goes_both_ways_only_once_announced() {
         reason: Reason::AntiCheatDetected,
         suspended_count: 0,
         suspended_since_unix_ms: 0,
+        anti_cheat: Name::new("Easy Anti-Cheat"),
     };
     let resumed_elsewhere = HostState {
         request_id: 0,
         state: State::Ready,
         reason: Reason::None,
+        anti_cheat: Name::default(),
         ..refused
     };
-    s.handle_datagram(t0, &from_host(1, 0x554B, &refused.encode()))
-        .unwrap();
-    s.handle_datagram(t0, &from_host(2, 0x554B, &resumed_elsewhere.encode()))
-        .unwrap();
+    for (n, state) in [(1, refused), (2, resumed_elsewhere)] {
+        let (frame, len) = state.encode();
+        s.handle_datagram(t0, &from_host(n, 0x554B, &frame[..len]))
+            .unwrap();
+    }
     // A request echoed back and a short frame are no state.
     s.handle_datagram(t0, &from_host(3, 0x554B, &request.encode()))
         .unwrap();
@@ -540,7 +636,8 @@ fn quick_suspend_goes_both_ways_only_once_announced() {
         bare.send(ClientMessage::QuickSuspend(request)),
         Err(SendError::Unsupported)
     );
-    bare.handle_datagram(t0, &from_host(1, 0x554B, &refused.encode()))
+    let (frame, len) = refused.encode();
+    bare.handle_datagram(t0, &from_host(1, 0x554B, &frame[..len]))
         .unwrap();
     assert_eq!(bare.take_events(), []);
 }
@@ -868,4 +965,124 @@ fn cursor_position_needs_0x5542_and_drops_stale_sequences() {
     };
     feed(&mut v2_host, 0x5542, &pos8.encode());
     assert_eq!(v2_host.take_events(), [ControlEvent::CursorPosition(pos8)]);
+}
+
+#[test]
+fn cursor_state_request_fails_closed_when_host_lacks_cursor_state_capability() {
+    use rubylight_protocol::cursor_shape::CursorState;
+
+    // A host with CursorShapeVersion 2 (0x5540 + 0x5542) but without CursorShapeVersion 3
+    // (`cursor_state: false`) must reject a `want_state: true` request instead of silently
+    // downgrading it to v1 positions and leaving automatic mouse mode stuck in Fallback
+    // while `idd-push` strips the cursor from video (#222).
+    let mut v2_only = ControlSession::new(
+        HostCapabilities {
+            control_messages: vec![0x5540, 0x5542],
+            cursor_shape_large: true,
+            cursor_state: false,
+            ..rubylight()
+        },
+        &KEY,
+        SessionOptions::default(),
+    );
+    assert_eq!(
+        v2_only.send(ClientMessage::CursorShapeRequest {
+            enabled: true,
+            want_position: true,
+            want_state: true,
+        }),
+        Err(SendError::Unsupported)
+    );
+    assert!(
+        host_reads(&mut v2_only).is_empty(),
+        "rejected cursor-state request must not send 0x5540 to strip the host cursor"
+    );
+
+    // When the host advertises CursorShapeVersion 3 (`cursor_state: true`), the same
+    // request succeeds, asks for state on the wire, and delivers v2 CursorState events.
+    let mut v3 = ControlSession::new(
+        HostCapabilities {
+            control_messages: vec![0x5540, 0x5542],
+            cursor_shape_large: true,
+            cursor_state: true,
+            ..rubylight()
+        },
+        &KEY,
+        SessionOptions::default(),
+    );
+    v3.send(ClientMessage::CursorShapeRequest {
+        enabled: true,
+        want_position: true,
+        want_state: true,
+    })
+    .unwrap();
+    let sent = host_reads(&mut v3);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].2, 0x5540);
+    assert_eq!(
+        rubylight_protocol::cursor_shape::CursorShapeRequest::decode(&sent[0].3),
+        Some(rubylight_protocol::cursor_shape::CursorShapeRequest {
+            enabled: true,
+            max_edge: 127,
+            want_position: true,
+            want_state: true,
+        })
+    );
+    let state = CursorState {
+        visible: true,
+        composited: false,
+        x_norm: 32000,
+        y_norm: 16000,
+        clip: None,
+        seq: 1,
+    };
+    v3.handle_datagram(Instant::now(), &from_host(1, 0x5542, &state.encode()))
+        .unwrap();
+    assert_eq!(v3.take_events(), [ControlEvent::CursorState(state)]);
+}
+
+/// Motion cover's request goes only to a host that announced it, and its moves are heard from the
+/// request on.
+#[test]
+fn motion_cover_is_asked_of_a_host_that_announced_it_and_heard_after_that() {
+    use rubylight_protocol::motion_cover::{Move, Moves, Request, Step};
+    let request = |enabled| ClientMessage::MotionCoverRequest(Request { enabled });
+    let with = |ids: &[u16]| {
+        ControlSession::new(
+            HostCapabilities {
+                control_messages: ids.to_vec(),
+                ..rubylight()
+            },
+            &KEY,
+            SessionOptions::default(),
+        )
+    };
+    let mut older = with(&[0x5543, 0x5549]);
+    assert_eq!(older.send(request(true)), Err(SendError::Unsupported));
+    assert!(older.poll_transmit().is_none());
+
+    let mut session = with(&[0x5559]);
+    let warp = crate::frame_warp::FrameWarp::asking(None, 0, false, true);
+    session.set_frame_warp(Some(warp.clone()));
+    let turn = Step::Moved(Move([1.0, 0.0, 0.01, 0.0, 1.0, 0.0, 0.0, 0.0]));
+    let moves = |frame| {
+        Moves {
+            frame,
+            skip: 0,
+            steps: vec![turn; 3],
+        }
+        .encode()
+        .unwrap()
+    };
+    session
+        .handle_datagram(Instant::now(), &from_host(0, 0x5559, &moves(6)))
+        .unwrap();
+    assert_eq!(warp.status().cover.unwrap().heard, 0, "not asked yet");
+    session.send(request(true)).unwrap();
+    let sent = host_reads(&mut session);
+    assert_eq!((sent[0].2, &sent[0].3[..]), (0x5559, &[1, 1, 1, 0][..]));
+    session
+        .handle_datagram(Instant::now(), &from_host(1, 0x5559, &moves(6)))
+        .unwrap();
+    assert_eq!(warp.status().cover.unwrap().heard, 1);
 }

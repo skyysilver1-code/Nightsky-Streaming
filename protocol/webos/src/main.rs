@@ -7,6 +7,10 @@
 #[cfg(target_os = "linux")]
 mod app;
 #[cfg(target_os = "linux")]
+mod decoder_limit;
+#[cfg(target_os = "linux")]
+mod doctor;
+#[cfg(target_os = "linux")]
 mod extras;
 #[cfg(target_os = "linux")]
 mod gfx;
@@ -18,6 +22,11 @@ mod hosts;
 mod input;
 #[cfg(target_os = "linux")]
 mod keyboard;
+// Knows nothing of the TV, so its tests run on every system.
+#[cfg(any(target_os = "linux", test))]
+mod load_watch;
+#[cfg(target_os = "linux")]
+mod locale;
 #[cfg(target_os = "linux")]
 mod log;
 #[cfg(target_os = "linux")]
@@ -25,19 +34,35 @@ mod media;
 #[cfg(target_os = "linux")]
 mod ndl;
 #[cfg(target_os = "linux")]
+mod net_test;
+#[cfg(target_os = "linux")]
 mod opus;
 #[cfg(target_os = "linux")]
 mod pads;
 #[cfg(target_os = "linux")]
+mod pages;
+#[cfg(target_os = "linux")]
+mod pairing;
+#[cfg(target_os = "linux")]
 mod paths;
 #[cfg(target_os = "linux")]
 mod power;
+#[cfg(target_os = "linux")]
+mod quit;
 #[cfg(target_os = "linux")]
 mod sdl;
 #[cfg(target_os = "linux")]
 mod settings;
 #[cfg(target_os = "linux")]
 mod stream;
+// As above.
+#[cfg(any(target_os = "linux", test))]
+mod ten_bit;
+// As above.
+#[cfg(any(target_os = "linux", test))]
+mod text_follow;
+#[cfg(target_os = "linux")]
+mod trouble;
 
 /// The app id in `appinfo.json`; webOS also passes it to the process as `APPID`.
 #[cfg(target_os = "linux")]
@@ -71,17 +96,24 @@ fn local_day(secs: u64) -> i64 {
 #[cfg(target_os = "linux")]
 fn register_platform_hooks() {
     nightjar_desktop_config::register_internet_hook(nightjar_core::internet::set_enabled);
-    nightjar_desktop_ui::platform_hooks::register(
-        nightjar_desktop_ui::platform_hooks::PlatformHooks {
-            pyrowave_probe: |_, _, _| {
-                Some(Err("PyroWave is not supported on webOS TV".to_owned()))
-            },
-            local_day,
-            copy_text: |_| false,
-            font_loader: Some((gfx::webos_system_fonts, gfx::is_usable_outline_face)),
-            ..nightjar_desktop_ui::platform_hooks::PlatformHooks::default()
+    nightjar_desktop_ui::platform_hooks::register(platform_hooks());
+}
+
+#[cfg(target_os = "linux")]
+fn platform_hooks() -> nightjar_desktop_ui::platform_hooks::PlatformHooks {
+    nightjar_desktop_ui::platform_hooks::PlatformHooks {
+        pyrowave_probe: |_, _, _| {
+            let why = nightjar_desktop_config::strings::tr("PyroWave isn’t available on a TV");
+            Some(Err(why.to_owned()))
         },
-    );
+        local_day,
+        copy_text: |_| false,
+        font_loader: Some((gfx::webos_system_fonts, gfx::is_usable_outline_face)),
+        // Homebrew Channel updates the app, from the repository added on the TV.
+        self_update_checks: || false,
+        conn_test_start: net_test::start,
+        ..nightjar_desktop_ui::platform_hooks::PlatformHooks::default()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -91,15 +123,20 @@ fn run() -> i32 {
         "Nightjar {} for webOS starting, data in {}{}",
         nightjar_desktop_config::VERSION,
         paths::data_dir().display(),
-        if paths::data_dir_persistent() { "" } else { " (lost when the TV restarts)" }
+        if paths::data_dir_persistent() {
+            ""
+        } else {
+            " (lost when the TV restarts)"
+        }
     );
+    log::keep_panics();
     for refused in paths::data_dir_refused() {
         logf!("data folder not writable: {refused}");
     }
     let sdl = match sdl::Sdl::load() {
         Ok(sdl) => sdl,
         Err(e) => {
-            logf!("{e}");
+            trouble::without_a_window(&e);
             return 1;
         }
     };
@@ -113,6 +150,8 @@ fn run() -> i32 {
         ("SDL_WEBOS_CURSOR_SLEEP_TIME", "5000"),
         ("SDL_WEBOS_CURSOR_FREQUENCY", "120"),
         ("SDL_WEBOS_CURSOR_CALIBRATION_DISABLE", "true"),
+        // webOS lists its own remote as a controller, which the PC would get as a player.
+        ("SDL_GAMECONTROLLER_IGNORE_DEVICES", sdl::SMART_REMOTE),
         ("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1"),
         ("SDL_VIDEO_ALLOW_SCREENSAVER", "1"),
         ("SDL_VIDEO_EGL_ALLOW_TRANSPARENCY", "1"),
@@ -121,28 +160,44 @@ fn run() -> i32 {
     }
     // SAFETY: SDL_Init on the main thread before any other SDL call.
     let rc = unsafe {
-        (sdl.init)(sdl::INIT_VIDEO | sdl::INIT_EVENTS | sdl::INIT_JOYSTICK | sdl::INIT_GAMECONTROLLER)
+        (sdl.init)(
+            sdl::INIT_VIDEO | sdl::INIT_EVENTS | sdl::INIT_JOYSTICK | sdl::INIT_GAMECONTROLLER,
+        )
     };
     if rc != 0 {
-        logf!("SDL_Init failed: {}", sdl.error());
-        log::flush();
+        trouble::without_a_window(&format!("video did not start: {}", sdl.error()));
         return 1;
     }
+    sdl::enable_audio();
     sdl.enable_wake();
     // NDL starts once SDL's video is up and before the window, in moonlight-tv's order with this
     // same SDL-webOS: NDL drives the video plane through the SDL it links, and started before
     // SDL_Init it refuses every load later ("player is not loaded").
-    let multichannel = match ndl::ndl().and_then(|n| n.init(APP_ID).map(|()| n)) {
-        Ok(n) => n.multichannel(),
-        Err(e) => {
-            logf!("{e}");
+    let multichannel = match ndl::media_path() {
+        ndl::MediaPath::DirectMedia => match ndl::ndl().and_then(|n| n.init(APP_ID).map(|()| n)) {
+            Ok(n) => n.multichannel(),
+            Err(e) => {
+                logf!("{e}");
+                false
+            }
+        },
+        // Legacy TVs start NDL v1 per stream, in the decoder; stereo only.
+        ndl::MediaPath::Legacy => {
+            logf!("legacy NDL v1 TV: H.264 up to the decoder's limit, stereo audio");
+            decoder_limit::ask_the_tv();
+            false
+        }
+        ndl::MediaPath::Unavailable => {
+            if let Err(e) = ndl::ndl() {
+                logf!("{e}");
+            }
             false
         }
     };
     let mut gfx = match gfx::Gfx::new(&sdl) {
         Ok(gfx) => gfx,
         Err(e) => {
-            logf!("{e}");
+            trouble::without_a_window(&e);
             logf!(
                 "On webOS 24 and later a failed window usually means Developer Mode's jail lost its settings after a firmware update: turn Developer Mode off, restart the TV and turn it on again."
             );
@@ -154,22 +209,48 @@ fn run() -> i32 {
             return 1;
         }
     };
-    let mut app = match app::App::new(&sdl, multichannel, gfx.egui.clone()) {
-        Ok(app) => app,
-        Err(e) => {
-            logf!("the PC list could not open: {e}");
-            ndl::shutdown();
-            gfx.destroy(&sdl);
-            sdl.disable_wake();
-            // SAFETY: as above.
-            unsafe { (sdl.quit)() };
-            log::flush();
-            return 1;
+    let mut controllers = Vec::new();
+    let mut app = loop {
+        let mut error = match app::App::new(&sdl, multichannel, gfx.egui.clone()) {
+            Ok(app) => break app,
+            Err(e) => e,
+        };
+        logf!("the PC list could not open: {error}");
+        locale::speak();
+        let dir = paths::data_dir();
+        loop {
+            let trouble = trouble::of(&dir, &error);
+            match trouble::ask(&sdl, &mut gfx, &trouble, &mut controllers) {
+                trouble::Choice::TryAgain => break,
+                trouble::Choice::PairAgain => match trouble::put_key_aside(&dir) {
+                    Ok(()) => break,
+                    Err(e) => {
+                        logf!("the old pairing key could not be moved: {e}");
+                        error = e.to_string();
+                    }
+                },
+                trouble::Choice::Close => {
+                    ndl::shutdown();
+                    gfx.destroy(&sdl);
+                    sdl.disable_wake();
+                    // SAFETY: as above.
+                    unsafe { (sdl.quit)() };
+                    log::flush();
+                    return 1;
+                }
+            }
         }
     };
+    for event in &controllers {
+        app.sdl_event(event);
+    }
     while !app.quit {
         let wait = app.wait_ms();
-        let first = if wait == 0 { sdl.poll() } else { sdl.wait(wait) };
+        let first = if wait == 0 {
+            sdl.poll()
+        } else {
+            sdl.wait(wait)
+        };
         if let Some(event) = first {
             app.sdl_event(&event);
             while let Some(event) = sdl.poll() {
@@ -193,8 +274,17 @@ fn run() -> i32 {
     ndl::shutdown();
     gfx.destroy(&sdl);
     sdl.disable_wake();
-    // SAFETY: last SDL call.
+    sdl::disable_audio();
+    // SAFETY: last SDL call; both wake and legacy audio guards are closed above.
     unsafe { (sdl.quit)() };
     log::flush();
     0
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn the_tv_app_offers_no_package_of_its_own() {
+        assert!(!(super::platform_hooks().self_update_checks)());
+    }
 }

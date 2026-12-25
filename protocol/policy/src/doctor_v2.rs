@@ -21,12 +21,19 @@ pub const HOST_LATE_PER_MILLE: u64 = 20;
 /// Below this frame loss a short receive buffer is not what the player sees.
 pub const RECEIVE_LOSS_PERCENT: f32 = 0.5;
 
+/// A picture that stands still this long is frozen: PCs send even a still desktop several times a
+/// second, and a lost frame is replaced much sooner.
+pub const FROZEN_MS: u64 = 3_000;
+
 /// What cost the stream its smoothness, in the order the doctor checks them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RootCause {
     /// Too little recent video to judge: the first seconds, or a menu held open.
     Gathering,
+    /// No new picture for [`FROZEN_MS`] ([`frozen`]): there is nothing to measure, and the player
+    /// sees it stand still.
+    Frozen,
     /// Nothing repeated on either side.
     Healthy,
     /// The system granted the video socket less receive buffer than asked, and video was lost.
@@ -60,6 +67,10 @@ pub enum Stage {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KeyNumber {
     None,
+    /// How long no new picture came.
+    NoPicture {
+        seconds: u64,
+    },
     /// The worst frame loss of the window.
     LossPercent {
         percent: f32,
@@ -155,7 +166,8 @@ pub enum UpscalerVerdict {
 }
 
 /// The client platform, for upscaler choices and platform advice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Platform {
     Android,
     Windows,
@@ -171,6 +183,9 @@ pub enum Remedy {
     /// The live bitrate a fifth lower: through the host's doctor when it offers it, else the
     /// classic trial (`health::BitrateTrial`).
     BitrateStepdown { target_kbps: u32, on_host: bool },
+    /// Ask the host to fill idle video-socket gaps with tiny keep-awake packets so aggressive
+    /// Wi-Fi power saving does not batch the stream into choppy bursts.
+    WifiKeepAwake,
     /// The stream's resolution one step down (`resolution_scale`), through the host's mode
     /// change; `upscaler` is what to turn on for the next stream to keep it sharp.
     ResolutionStepdown {
@@ -189,6 +204,14 @@ pub enum Advice {
     WiredOrQuieterWifi,
     /// Stalls on a beat of `period_ms`: background Wi-Fi scans.
     PeriodicScans { period_ms: u64, stalls: u32 },
+    /// The access point leaves its Wi-Fi channel every `returns_ms`, for about `pause_ms` at a time
+    /// (`crate::channel_scan`): a fixed channel in its settings may stop that.
+    RouterScan { returns_ms: u32, pause_ms: u32 },
+    /// What makes this device look for other networks less often.
+    StopScans { platform: Platform },
+    /// Turn on Keep Wi-Fi awake in Settings if aggressive Wi-Fi power saving batches frames. It also
+    /// stands beside [`Remedy::WifiKeepAwake`] and its trial, which last for this stream only.
+    WifiKeepAwake,
     /// Raise the system's receive buffer limit; Linux gets the command.
     RaiseReceiveBuffer {
         asked_bytes: u32,
@@ -236,6 +259,10 @@ pub struct DeviceFacts {
     pub upscaler: ActiveUpscaler,
     /// The system granted and asked receive buffer, in bytes, when known.
     pub receive_buffer: Option<(u32, u32)>,
+    /// True when the stream runs over Wi-Fi or cellular.
+    pub wireless: bool,
+    /// True when Wi-Fi keep-awake is already active on this stream (from Settings or an active trial).
+    pub wifi_keepawake_active: bool,
 }
 
 /// What the stream can change now.
@@ -248,6 +275,8 @@ pub struct Abilities {
     pub live_kbps: u32,
     /// The host takes a mode change (0x5532) for this stream.
     pub resize: bool,
+    /// The host offers the live `wifi_keep_awake` remedy now.
+    pub wifi_keepawake: bool,
 }
 
 /// The doctor's verdict for one look.
@@ -389,6 +418,24 @@ pub fn step_down(stream: &StreamFacts) -> Option<(u32, u32)> {
         .filter(|&(w, h)| (w, h) != (stream.width, stream.height))
 }
 
+/// The verdict while the picture stands still, `still_ms` after the last one; None while pictures
+/// come, or before the first. It goes before [`diagnose`], which has no samples then and could only
+/// ask the player to go on playing.
+pub fn frozen(still_ms: Option<u64>) -> Option<Diagnosis> {
+    let still_ms = still_ms.filter(|&ms| ms >= FROZEN_MS)?;
+    Some(Diagnosis {
+        cause: RootCause::Frozen,
+        stage: Stage::None,
+        key: KeyNumber::NoPicture {
+            seconds: still_ms / 1000,
+        },
+        remedies: Vec::new(),
+        advice: Vec::new(),
+        upscaler: UpscalerVerdict::Fine,
+        host_measured: false,
+    })
+}
+
 /// The doctor's verdict. `host` is the host's snapshot while it offers `stream.doctor_v2`.
 pub fn diagnose(
     report: &Report,
@@ -506,8 +553,7 @@ pub fn diagnose(
             .iter()
             .any(|r| r.id == RemedyId::BitrateStepdown && r.configurable)
     });
-    let bitrate = (can.bitrate
-        && can.live_kbps > rubylight_native_api::doctor::TRIAL_FLOOR_KBPS)
+    let bitrate = (can.bitrate && can.live_kbps > rubylight_native_api::doctor::TRIAL_FLOOR_KBPS)
         .then(|| Remedy::BitrateStepdown {
             target_kbps: rubylight_native_api::doctor::TRIAL_FLOOR_KBPS
                 .max((u64::from(can.live_kbps) * 4 / 5) as u32),
@@ -528,7 +574,7 @@ pub fn diagnose(
             .unwrap_or(RecommendedUpscaler::None)
     };
     match cause {
-        RootCause::Gathering | RootCause::Healthy => {}
+        RootCause::Gathering | RootCause::Frozen | RootCause::Healthy => {}
         RootCause::ReceiveBufferShort => {
             remedies.extend(bitrate);
             if let Some((_, asked)) = short_buffer {
@@ -540,12 +586,38 @@ pub fn diagnose(
             }
         }
         RootCause::NetworkJitter => {
-            remedies.extend(bitrate);
+            // Keeping this device's Wi-Fi awake does not stop a router that leaves its channel.
+            let asleep =
+                stage == Stage::Network && device.wireless && report.channel_scan.is_none();
+            let keepawake = (asleep && can.wifi_keepawake).then_some(Remedy::WifiKeepAwake);
+            // When frames arrive bunched on Wi-Fi, offer Keep Wi-Fi awake first: lowering bitrate
+            // does not stop Wi-Fi radio sleep batching and can worsen low-bitrate bursts.
+            if has(Finding::Bursts) {
+                remedies.extend(keepawake);
+                remedies.extend(bitrate);
+            } else {
+                remedies.extend(bitrate);
+                remedies.extend(keepawake);
+            }
+            if let Some(beat) = report.channel_scan {
+                advice.push(Advice::RouterScan {
+                    returns_ms: beat.returns_ms,
+                    pause_ms: beat.pause_ms,
+                });
+            }
             if report.stall_period_ms > 0 {
                 advice.push(Advice::PeriodicScans {
                     period_ms: report.stall_period_ms,
                     stalls: report.stalls as u32,
                 });
+                if device.wireless {
+                    advice.push(Advice::StopScans {
+                        platform: device.platform,
+                    });
+                }
+            }
+            if asleep && has(Finding::Bursts) && !device.wifi_keepawake_active {
+                advice.push(Advice::WifiKeepAwake);
             }
             advice.push(if stage == Stage::HostSend {
                 Advice::EaseThePc
@@ -572,6 +644,15 @@ pub fn diagnose(
             }
         }
         RootCause::DisplayPacing => advice.push(Advice::FramePacing),
+    }
+    // A trial that helped leaves nothing to find: this is where it says how to keep it.
+    let keepawake_trial = host.is_some_and(|host| {
+        host.active_trials
+            .iter()
+            .any(|trial| trial.remedy == RemedyId::WifiKeepAwake && trial.can_undo)
+    });
+    if keepawake_trial && !advice.contains(&Advice::WifiKeepAwake) {
+        advice.push(Advice::WifiKeepAwake);
     }
     let upscaler = judge_upscaler(stream, device, cause);
     Diagnosis {

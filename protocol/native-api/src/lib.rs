@@ -7,6 +7,7 @@
 //! Changes within v1 are additive: response types ignore unknown fields,
 //! enums decode values they don't know as `Unknown`, and request types reject
 //! unknown fields so typos fail loudly.
+pub mod advice;
 pub mod audio;
 pub mod capabilities;
 pub mod coop;
@@ -16,10 +17,12 @@ pub mod dvr;
 pub mod error;
 pub mod files;
 pub mod folders;
+pub mod frame_generation;
 pub mod guests;
 pub mod hub;
 pub mod library;
-pub mod neural;
+pub mod mcp_ipc;
+pub mod monitor_switch;
 pub mod pairing;
 pub mod party_audio;
 pub mod power;
@@ -30,6 +33,11 @@ pub mod session;
 pub mod usb;
 pub mod wake;
 pub mod wake_relay;
+pub mod workspace;
+pub mod workstation;
+pub mod workstation_agent;
+pub mod workstation_refusals;
+pub mod workstation_workspaces;
 
 /// The version this crate describes. It is also the `NativeApiVersion` value
 /// a paired client sees in `/serverinfo`.
@@ -42,17 +50,19 @@ pub const SERVERINFO_FIELD: &str = "NativeApiVersion";
 /// Feature strings in `Capabilities::features`. Clients ignore unknown ones.
 pub mod feature {
     pub const LIBRARY: &str = "library";
+    /// [`crate::library::Game::update`] is filled in where a store's files say it, and
+    /// `POST /library/update` asks the store to update a game without starting a stream.
+    pub const LIBRARY_UPDATES: &str = "library.updates";
     pub const SESSION: &str = "session";
     pub const CLOSE_GAME: &str = "session.close_game";
     pub const RADEON_READ: &str = "radeon.read";
     pub const RADEON_WRITE: &str = "radeon.write";
     /// `Session::launcher` is filled in.
     pub const SESSION_LAUNCHER: &str = "session.launcher";
+    /// `Session::launch_step` is filled in while a launch waits.
+    pub const SESSION_LAUNCH_STEP: &str = "session.launch_step";
     /// `Session::radeon_profile` is filled in, and apps carry a Radeon profile.
     pub const RADEON_PROFILE: &str = "radeon.profile";
-    /// [`crate::neural`]: `GET /neural` and `POST /neural/settings` turn a
-    /// game's frame generation on and off.
-    pub const NEURAL_FRAME_GENERATION: &str = "neural.frame_generation";
     /// `POST /session/couch-menu` opens and closes the menu the host draws into
     /// the stream (since 1.1.0).
     pub const COUCH_MENU: &str = "session.couch_menu";
@@ -127,6 +137,12 @@ pub mod feature {
     /// [`crate::curtain`]: `GET /session/curtain` and `POST /session/curtain/dismiss` answer,
     /// while the host follows a game's start for a launch curtain (`launch_curtain`).
     pub const LAUNCH_CURTAIN: &str = "session.launch_curtain";
+    /// [`crate::workstation_workspaces`] is available to an attached Work controller.
+    pub const WORKSTATION_WORKSPACES: &str = "workstation.workspaces.v1";
+    /// [`crate::workstation`]: the seven `/workstation/*` routes answer, only
+    /// while a verified Work provider is registered and the caller holds a
+    /// live Work grant (view or control) on its access path.
+    pub const WORKSTATION_CONTROL: &str = "workstation.control.v1";
     /// [`crate::hub`]: `GET /hub/snapshot`, `PUT`/`DELETE /hub/profiles/{id}`, and
     /// `GET /hub/covers/{app_id}` sync covers, stream profiles, and override visibility.
     pub const HUB_SYNC: &str = "hub.sync";
@@ -136,4 +152,18 @@ pub mod feature {
     /// [`crate::privacy_curtain`]: `GET` and `POST /session/privacy-curtain` read and toggle
     /// the host's physical monitor privacy curtain (`off` / `blank` / `poster`).
     pub const PRIVACY_CURTAIN: &str = "session.privacy_curtain";
+    /// [`crate::frame_generation`]: `GET` and `POST /session/frame-generation` read and switch
+    /// the frames Lossless Scaling generates for the caller's game. Only where it is installed.
+    pub const FRAME_GENERATION: &str = "session.frame_generation";
+    /// [`crate::monitor_switch`]: `GET /session/displays` lists active displays for live
+    /// mid-stream monitor switching and `POST /session/displays/switch` moves the caller's
+    /// eligible stream to a chosen display.
+    pub const MONITOR_SWITCH: &str = "session.monitor_switch";
+    /// [`crate::dvr`]: `GET /dvr/clips/{id}/content` streams a saved MP4 clip with RFC-9110
+    /// byte-range support (`Accept-Ranges: bytes`, `200`/`206`/`416`).
+    pub const DVR_DOWNLOAD: &str = "stream.dvr.download";
+    /// [`crate::workstation_agent`]: `GET` and `POST /workstation/agent` expose the host AI
+    /// agent safety HUD and remote human-supervision controls (`approve`, `deny`, `pause`,
+    /// `takeover`, `reset`).
+    pub const WORKSTATION_AGENT: &str = "workstation_agent";
 }

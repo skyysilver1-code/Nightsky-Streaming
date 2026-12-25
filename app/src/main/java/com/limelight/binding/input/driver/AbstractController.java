@@ -1,6 +1,10 @@
 package com.limelight.binding.input.driver;
 
+import android.os.Process;
+
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -15,7 +19,8 @@ public abstract class AbstractController {
     // run in order on that device's own worker, never on the caller's (often the main) thread,
     // so a new driver for the same device starts only after the previous one let it go.
     private static final Map<String, ThreadPoolExecutor> usbWorkers = new HashMap<>();
-    private static final Map<String, java.util.concurrent.CountDownLatch> pendingReleases = new HashMap<>();
+    // One latch per driver that has claimed the device; a wireless puck has a driver per interface.
+    private static final Map<String, List<java.util.concurrent.CountDownLatch>> pendingReleases = new HashMap<>();
     private final ThreadPoolExecutor usbWork;
 
     private final int deviceId;
@@ -87,6 +92,17 @@ public abstract class AbstractController {
         this.usbWork = usbDeviceName == null ? newUsbWorker() : usbWorkerFor(usbDeviceName);
     }
 
+    /**
+     * A thread that reads or writes this controller's reports. Input runs ahead of background work, as the motion
+     * sensors' thread does, and behind the decoder's.
+     */
+    static Thread reportThread(Runnable work, String name) {
+        return new Thread(() -> {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+            work.run();
+        }, name);
+    }
+
     private static ThreadPoolExecutor newUsbWorker() {
         // No thread exists until there is work, and an idle one ends after a second.
         ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS,
@@ -106,16 +122,31 @@ public abstract class AbstractController {
     protected final void registerPendingRelease(String usbDeviceName, java.util.concurrent.CountDownLatch latch) {
         if (usbDeviceName == null || latch == null) return;
         synchronized (AbstractController.class) {
-            pendingReleases.put(usbDeviceName, latch);
+            pendingReleases.computeIfAbsent(usbDeviceName, name -> new ArrayList<>()).add(latch);
         }
     }
 
     protected final void clearPendingRelease(String usbDeviceName, java.util.concurrent.CountDownLatch latch) {
         if (usbDeviceName == null) return;
         synchronized (AbstractController.class) {
-            if (pendingReleases.get(usbDeviceName) == latch) {
+            List<java.util.concurrent.CountDownLatch> latches = pendingReleases.get(usbDeviceName);
+            if (latches != null && latches.remove(latch) && latches.isEmpty()) {
                 pendingReleases.remove(usbDeviceName);
             }
+        }
+    }
+
+    /**
+     * Runs {@code work} on the worker of {@code usbDeviceName}, so behind what a driver still does there and before what the
+     * next one starts, and waits for it on a background thread. False if it failed or didn't end in time.
+     */
+    static boolean runOnUsbWorkerOf(String usbDeviceName, Runnable work, long timeoutMs) throws InterruptedException {
+        try {
+            usbWorkerFor(usbDeviceName).submit(work).get(timeoutMs, TimeUnit.MILLISECONDS);
+            return true;
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+            com.limelight.LimeLog.warning("USB work on a controller failed: " + e);
+            return false;
         }
     }
 
@@ -139,14 +170,16 @@ public abstract class AbstractController {
                 return false;
             }
         }
-        java.util.concurrent.CountDownLatch latch;
+        List<java.util.concurrent.CountDownLatch> latches;
         synchronized (AbstractController.class) {
-            latch = pendingReleases.get(usbDeviceName);
+            latches = new ArrayList<>(pendingReleases.getOrDefault(usbDeviceName, new ArrayList<>()));
         }
-        if (latch != null) {
+        for (java.util.concurrent.CountDownLatch latch : latches) {
             long remainingNs = deadlineNs - System.nanoTime();
             try {
-                return latch.await(Math.max(0L, remainingNs), TimeUnit.NANOSECONDS);
+                if (!latch.await(Math.max(0L, remainingNs), TimeUnit.NANOSECONDS)) {
+                    return false;
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return false;

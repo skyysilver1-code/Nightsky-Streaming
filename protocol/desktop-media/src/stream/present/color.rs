@@ -159,6 +159,47 @@ pub(in crate::stream) const SDL_COLORSPACE_BT2020_SDR_LIMITED: SDL_Colorspace =
 pub(in crate::stream) const SDL_COLORSPACE_BT2020_SDR_FULL: SDL_Colorspace =
     SDL_Colorspace(0x2210_25C9);
 
+/// Fills unspecified FFmpeg frame colour metadata (`AVCOL_RANGE_UNSPECIFIED = 0`,
+/// `AVCOL_SPC_UNSPECIFIED = 2`) from the negotiated stream `setup`, while preserving any
+/// range or matrix explicitly signalled by the bitstream (including identity `AVCOL_SPC_RGB = 0`).
+pub(super) fn apply_setup_color_defaults(
+    info: &mut FrameInfo,
+    setup: &nightjar_core::session::VideoSetup,
+) {
+    if info.color_range == 0 {
+        info.color_range = if setup.color_range == nightjar_core::sdp::COLOR_RANGE_FULL {
+            2
+        } else {
+            1
+        };
+    }
+    if info.color_space == 2 {
+        info.color_space = match setup.color_space {
+            nightjar_core::sdp::COLORSPACE_REC_601 => 5,
+            nightjar_core::sdp::COLORSPACE_REC_2020 => 9,
+            _ => 1,
+        };
+    }
+}
+
+/// Preserves already-resolved colour metadata from `resolved` when a mapped hardware frame
+/// (`VAAPI` / `VideoToolbox`) reports unspecified range (`0`), matrix (`2`), or transfer
+/// (internal `0` or FFmpeg `AVCOL_TRC_UNSPECIFIED = 2`).
+// Linux (VAAPI) and macOS/iOS (VideoToolbox) HLG plane-shader mapping; tested everywhere.
+#[cfg(any(unix, test))]
+pub(super) fn merge_mapped_color_info(mut mapped: FrameInfo, resolved: &FrameInfo) -> FrameInfo {
+    if mapped.color_range == 0 {
+        mapped.color_range = resolved.color_range;
+    }
+    if mapped.color_space == 2 {
+        mapped.color_space = resolved.color_space;
+    }
+    if matches!(mapped.color_trc, 0 | 2) {
+        mapped.color_trc = resolved.color_trc;
+    }
+    mapped
+}
+
 /// FFmpeg's colour description as an SDL colorspace, using the presenter's `hdr` decision so
 /// 10-bit SDR BT.2020 frames never receive SDL's PQ-carrying `SDL_COLORSPACE_BT2020_*` spaces.
 pub(super) fn colorspace_for(info: &FrameInfo, hdr: bool) -> SDL_Colorspace {
@@ -172,7 +213,10 @@ pub(super) fn colorspace_for(info: &FrameInfo, hdr: bool) -> SDL_Colorspace {
     // with no transfer signaled in an HDR session. An explicit transfer (HLG, or an SDR
     // transfer in an HDR-negotiated session, e.g. before the host's HDR mode arrives or
     // after it toggles back) keeps its own space below instead of being PQ-decoded.
-    if hdr && (info.color_trc == TRC_PQ || (info.color_trc == 0 && matches!(info.color_space, 9 | 10))) {
+    if hdr
+        && (info.color_trc == TRC_PQ
+            || (matches!(info.color_trc, 0 | 2) && matches!(info.color_space, 9 | 10)))
+    {
         return if full {
             SDL_COLORSPACE_BT2020_FULL
         } else {
@@ -194,7 +238,7 @@ pub(super) fn colorspace_for(info: &FrameInfo, hdr: bool) -> SDL_Colorspace {
 /// because the session negotiated HDR). An explicit HLG or SDR transfer is never PQ, even
 /// in an HDR session.
 pub(super) fn hdr_pq_frame(hdr: bool, info: &FrameInfo) -> bool {
-    hdr && (info.color_trc == TRC_PQ || (info.color_trc == 0 && info.ten_bit != 0))
+    hdr && (info.color_trc == TRC_PQ || (matches!(info.color_trc, 0 | 2) && info.ten_bit != 0))
 }
 
 /// FFmpeg's colour description as an SDL colorspace, inferring HDR from the frame's VUI transfer.
@@ -202,7 +246,7 @@ pub(super) fn hdr_pq_frame(hdr: bool, info: &FrameInfo) -> bool {
 pub(super) fn colorspace(info: &FrameInfo) -> SDL_Colorspace {
     let hdr = info.color_trc == TRC_PQ
         || info.color_trc == TRC_HLG
-        || (info.color_trc == 0 && matches!(info.color_space, 9 | 10));
+        || (matches!(info.color_trc, 0 | 2) && matches!(info.color_space, 9 | 10));
     colorspace_for(info, hdr)
 }
 
@@ -307,7 +351,24 @@ pub(in crate::stream) unsafe fn hdr_white_level(renderer: *mut SDL_Renderer) -> 
             1.0,
         )
     };
-    hdr_white_level_for(reported, cfg!(any(target_os = "macos", target_os = "ios")))
+    hdr_white_level_for(
+        reported,
+        cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )),
+    )
+}
+
+/// The peak in nits the static HDR10 metadata names: the content's, else the mastering display's.
+pub(super) fn static_peak(metadata: nightjar_core::control::HdrMetadata) -> Option<f32> {
+    let peak = if metadata.max_content_light_level != 0 {
+        metadata.max_content_light_level
+    } else {
+        metadata.max_display_luminance
+    };
+    (peak > 0).then(|| f32::from(peak))
 }
 
 /// The white point and headroom a texture is created with. `white_level` is the renderer's SDR
@@ -324,18 +385,83 @@ pub(super) fn hdr_properties(
             headroom: None,
         };
     }
-    let headroom = metadata.and_then(|metadata| {
-        let peak = if metadata.max_content_light_level != 0 {
-            metadata.max_content_light_level
-        } else {
-            metadata.max_display_luminance
-        };
-        (peak > 0).then(|| f32::from(peak) / white_nits)
-    });
+    let headroom = metadata.and_then(static_peak).map(|peak| peak / white_nits);
     HdrProperties {
         white_point: hdr10.then_some(white_nits),
         headroom,
     }
+}
+
+/// The peak taken for a PQ picture whose stream names none: what most HDR10 is mastered for.
+const UNNAMED_PEAK_NITS: f32 = 1000.0;
+
+/// The headroom of a PQ picture on an output without HDR whose stream names no peak
+/// (`metadata`). Without one SDL has nothing to tone map from and cuts off all that is brighter
+/// than SDR white. None where the stream names a peak ([`hdr_properties`]) and on HDR output,
+/// which shows the picture as it is.
+pub(super) fn unnamed_headroom(
+    output_hdr: bool,
+    white_level: f32,
+    metadata: Option<nightjar_core::control::HdrMetadata>,
+) -> Option<f32> {
+    let named = hdr_properties(true, white_level, metadata);
+    named
+        .white_point
+        .filter(|_| !output_hdr && named.headroom.is_none())
+        .map(|white_nits| UNNAMED_PEAK_NITS / white_nits)
+}
+
+/// The peak in nits a PQ picture without one of its own is tone mapped from: the one the stream
+/// names, else on an output without HDR the one [`unnamed_headroom`] takes. For the packed 4:4:4
+/// shader, which gets a peak where SDL gets a headroom.
+pub(super) fn stream_peak(
+    output_hdr: bool,
+    white_level: f32,
+    metadata: Option<nightjar_core::control::HdrMetadata>,
+) -> Option<f32> {
+    metadata
+        .and_then(static_peak)
+        .or_else(|| unnamed_headroom(output_hdr, white_level, metadata).map(|_| UNNAMED_PEAK_NITS))
+}
+
+/// The headroom of a VideoToolbox picture's own texture where SDL does not follow the picture's
+/// peak (`followed_headroom`): from the peak the stream names, else from the picture's
+/// (`dynamic_peak_nits`, HDR10+ or Dolby Vision), else a PQ picture's [`unnamed_headroom`].
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
+pub(super) fn videotoolbox_headroom(
+    pq: bool,
+    output_hdr: bool,
+    white_level: f32,
+    metadata: Option<nightjar_core::control::HdrMetadata>,
+    dynamic_peak_nits: Option<f32>,
+) -> Option<f32> {
+    let named = hdr_properties(pq, white_level, metadata).headroom;
+    if !pq {
+        return named;
+    }
+    named
+        .or_else(|| {
+            dynamic_peak_nits
+                .filter(|peak| white_level > 0.0 && peak.is_finite() && *peak > 0.0)
+                .map(|peak| peak / (80.0 * white_level))
+        })
+        .or_else(|| unnamed_headroom(output_hdr, white_level, metadata))
+}
+
+/// Whether a packed 4:4:4 PQ picture can be drawn straight into an output of `headroom`: its
+/// peak, named by the stream or not ([`unnamed_headroom`]), fits. Else SDL's texture path tone
+/// maps it.
+#[cfg(any(windows, test))]
+pub(super) fn packed_peak_fits(
+    output_hdr: bool,
+    headroom: f32,
+    white_level: f32,
+    metadata: Option<nightjar_core::control::HdrMetadata>,
+) -> bool {
+    hdr_properties(true, white_level, metadata)
+        .headroom
+        .or_else(|| unnamed_headroom(output_hdr, white_level, metadata))
+        .is_none_or(|peak| peak <= headroom)
 }
 
 pub(super) fn pixel_format_name(format: SDL_PixelFormat) -> String {
@@ -382,12 +508,25 @@ mod tests {
             "HLG headroom/white changes must update uniforms without destroying VideoTexture"
         );
 
-        let pq_info = FrameInfo { color_trc: TRC_PQ, ..info };
+        let pq_info = FrameInfo {
+            color_trc: TRC_PQ,
+            ..info
+        };
         let pq = planar_parameters(&pq_info, layout, true, 1.0, 2.5);
-        assert!(planar_format_changed(p_low, pq), "transfer change is structural");
+        assert!(
+            planar_format_changed(p_low, pq),
+            "transfer change is structural"
+        );
 
-        let resized = media::PlanarLayout { width: 1920, height: 1080, ..layout };
+        let resized = media::PlanarLayout {
+            width: 1920,
+            height: 1080,
+            ..layout
+        };
         let p_small = planar_parameters(&info, resized, true, 1.0, 2.5);
-        assert!(planar_format_changed(p_low, p_small), "dimensions change is structural");
+        assert!(
+            planar_format_changed(p_low, p_small),
+            "dimensions change is structural"
+        );
     }
 }

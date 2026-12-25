@@ -2,8 +2,8 @@
     <item name="resolution_width" type="id" />
     <item name="resolution_height" type="id" />
     <item name="controller_mapping_capture" type="id" />
+    <item name="controller_studio_rumble_test" type="id" />
     <item name="adaptive_layout" type="id" />
-    <item name="screen_curve_state" type="id" />
     <item name="pad_safe_insets_observer" type="id" />
     <!-- Navigation buttons and bodies created by com.limelight.ui.TopAppBar -->
     <item name="page_navigate_up" type="id" />
@@ -17,8 +17,30 @@
     <item name="color_lut_back" type="id" />
     <item name="spring_scale_x" type="id" />
     <item name="spring_scale_y" type="id" />
-    <item name="stream_menu_cover" type="id" />
-    <item name="stream_menu_preset" type="id" />
+    <item name="spring_translation_y" type="id" />
     <item name="stream_menu_close" type="id" />
     <item name="cover_bound_tuple" type="id" />
+    <item name="glass_filter_popover_overlay" type="id" />
+    <item name="glass_filter_popover_card" type="id" />
+    <!-- Home's stage, its More button and the button for Home's view, which only code creates. -->
+    <item name="page_title" type="id" />
+    <item name="page_count" type="id" />
+    <item name="page_name" type="id" />
+    <item name="home_stage" type="id" />
+    <item name="hero_more" type="id" />
+    <item name="console_view" type="id" />
+    <!-- A game's page: the stage's quiet actions and the rows under it, which only code creates. -->
+    <item name="detail_check" type="id" />
+    <item name="detail_update" type="id" />
+    <item name="detail_copy_link" type="id" />
+    <item name="detail_favourite" type="id" />
+    <item name="detail_options" type="id" />
+    <item name="detail_end" type="id" />
+    <item name="detail_profile" type="id" />
+    <item name="detail_controller" type="id" />
+    <item name="detail_profile_choose" type="id" />
+    <item name="detail_quit_on_leave" type="id" />
+    <item name="detail_hide" type="id" />
+    <item name="stream_menu_preset" type="id" />
+    <item name="screen_curve_state" type="id" />
 </resources>

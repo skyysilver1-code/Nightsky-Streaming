@@ -12,7 +12,7 @@ use rubylight_protocol::control::{ClockSyncReply, Reconfigure};
 use rubylight_wire::input::{decode, Input};
 use rusty_enet::{PacketReceived, MTU_MAX};
 
-use crate::host::{caps, config, connect_to, TestHost, CONNECT_DATA, KEY};
+use crate::host::{caps, config, connect_to, Measured, TestHost, CONNECT_DATA, KEY};
 
 #[test]
 fn messages_flow_both_ways_and_stop_disconnects_gracefully() {
@@ -109,6 +109,53 @@ fn messages_flow_both_ways_and_stop_disconnects_gracefully() {
     assert!(handle.send(ClientMessage::RequestIdrFrame).is_err());
 }
 
+/// Mobile data and tunnels may lose ENet's usual 1392 bytes: from outside neither side sends more
+/// than 1200 at once, long messages included.
+#[test]
+fn a_stream_from_outside_keeps_to_small_datagrams_both_ways() {
+    for outside in [true, false] {
+        let mut host = TestHost::on(Measured {
+            socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            sent: 0,
+            received: 0,
+        });
+        let config = DriverConfig {
+            connect_data: CONNECT_DATA,
+            outside,
+            ..DriverConfig::new(host.host.socket().socket.local_addr().unwrap())
+        };
+        let connecting =
+            thread::spawn(move || connect(config, caps(), &KEY, SessionOptions::default()).unwrap());
+        while !connecting.is_finished() {
+            host.pump();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (client, handle) = connecting.join().unwrap();
+        for _ in 0..200 {
+            let size = Reconfigure {
+                width: 1920,
+                height: 1080,
+                fps_millihz: 120_000,
+            };
+            handle.send(ClientMessage::Reconfigure(size)).unwrap();
+        }
+        let running = thread::spawn(move || client.run(|_| {}));
+        // A type nobody knows, longer than two datagrams.
+        host.until("the connection", |h| h.peer.is_some());
+        host.send(0x7777, &[0; 4000]);
+        host.until("every message", |h| {
+            h.received.iter().filter(|m| m.1 == 0x5532).count() == 200
+        });
+        handle.stop();
+        host.until("disconnect", |h| h.disconnected);
+        assert_eq!(running.join().unwrap(), Outcome::Stopped);
+        let Measured { sent, received, .. } = host.host.socket();
+        for (side, size) in [("the PC", *sent), ("Nightjar", *received)] {
+            assert_eq!(size <= 1200, outside, "{side} sent {size} bytes at once");
+        }
+    }
+}
+
 #[test]
 fn a_remote_monitor_connection_sends_no_input_at_all() {
     let mut host = TestHost::new();
@@ -166,6 +213,72 @@ fn termination_followed_by_disconnect_now_keeps_the_reason() {
     assert_eq!(running.join().unwrap(), Outcome::Terminated(0));
     let all: Vec<ControlEvent> = events.try_iter().collect();
     assert_eq!(all, [ControlEvent::Terminated { error: 0 }]);
+}
+
+/// How a stream ends when the host says `reason` after it was away for `away`, then back for
+/// `back`, and whether the host counts as having given the device up.
+fn ended_after_a_dropout(reason: u32, away: Duration, back: Duration) -> (Outcome, bool) {
+    let mut host = TestHost::new();
+    let (client, handle) = connect_to(&mut host);
+    handle.with_session(|session| session.frame_seen(1, Instant::now()));
+    let running = thread::spawn(move || client.run(|_| {}));
+    host.until("start and ping", |h| h.has(0x0307) && h.has(0x0200));
+    let peer = host.peer.unwrap();
+    host.host.peer_mut(peer).set_timeout(1000, 60_000, 60_000);
+
+    thread::sleep(away);
+    let until = Instant::now() + back;
+    while Instant::now() < until {
+        host.pump();
+        thread::sleep(Duration::from_millis(1));
+    }
+    host.send(0x0109, &reason.to_be_bytes());
+    host.host.peer_mut(peer).disconnect_later(0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_finished() {
+        assert!(Instant::now() < deadline, "client did not end");
+        host.pump();
+        thread::sleep(Duration::from_millis(1));
+    }
+    (running.join().unwrap(), handle.gave_up())
+}
+
+/// A dropout a little longer than the host waits for a device: its message that it gave the device
+/// up (`0x80004005`, sent by Rubylight since 6.0.0 at the latest) comes before this side has given
+/// up itself.
+#[test]
+fn a_host_that_gave_the_device_up_in_a_dropout_is_a_lost_connection() {
+    const LOST: u32 = 0x8000_4005;
+    let (none, long, short) = (
+        Duration::ZERO,
+        Duration::from_millis(5_500),
+        Duration::from_millis(2_000),
+    );
+    let cases = [
+        // The message comes with the network, or up to a few resends later.
+        (LOST, long, none, -1),
+        (LOST, long, Duration::from_secs(2), -1),
+        // Failures and ends of the host's own.
+        (LOST, none, none, LOST as i32),
+        (LOST, short, none, LOST as i32),
+        (LOST, long, Duration::from_secs(6), LOST as i32),
+        (0x8003_0023, long, none, 0),
+        (0x800e_9302, long, none, -103),
+        (0x800e_9403, long, none, -104),
+    ];
+    thread::scope(|scope| {
+        let runs = cases.map(|(reason, away, back, expected)| {
+            let run = scope.spawn(move || ended_after_a_dropout(reason, away, back));
+            (run, reason, away, back, expected)
+        });
+        for (run, reason, away, back, expected) in runs {
+            assert_eq!(
+                run.join().unwrap(),
+                (Outcome::Terminated(expected), expected == -1),
+                "{reason:#x} after {away:?} away and {back:?} back"
+            );
+        }
+    });
 }
 
 #[test]
@@ -247,6 +360,53 @@ fn input_is_held_while_the_host_is_silent_during_a_grace_period() {
     handle.stop();
     host.until("disconnect", |h| h.disconnected);
     assert_eq!(running.join().unwrap(), Outcome::Stopped);
+}
+
+/// nightjar#346: a connection that is lost takes the last count of missed input with it, unless it
+/// is told before the control thread ends.
+#[test]
+fn input_missed_before_the_connection_was_lost_is_all_told() {
+    let mut host = TestHost::new();
+    let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let told = warnings.clone();
+    let config = DriverConfig {
+        network_grace: Duration::from_millis(10_500),
+        warn: Warn::new(move |line| told.lock().unwrap().push(line.to_owned())),
+        ..config(&host)
+    };
+    let connecting =
+        thread::spawn(move || connect(config, caps(), &KEY, SessionOptions::default()).unwrap());
+    while !connecting.is_finished() {
+        host.pump();
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (client, handle) = connecting.join().unwrap();
+    let running = thread::spawn(move || client.run(|_| {}));
+    host.until("start", |h| h.has(0x0200));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle.contact_lost() {
+        assert!(Instant::now() < deadline, "contact never lost");
+        thread::sleep(Duration::from_millis(20));
+    }
+    // The first is told at once, the others wait for the space between two lines.
+    for _ in 0..3 {
+        handle.with_input(|input| input.send_keyboard(0x42, true, 0, 0).unwrap());
+        thread::sleep(Duration::from_millis(100));
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !running.is_finished() {
+        assert!(Instant::now() < deadline, "the silent host never times out");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(matches!(running.join().unwrap(), Outcome::Terminated(_)));
+    let missed: u32 = warnings
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|line| line.strip_prefix("Input: 0 late, ")?.split(' ').next()?.parse::<u32>().ok())
+        .sum();
+    assert_eq!(missed, 3, "{:?}", warnings.lock().unwrap());
 }
 
 /// nightjar#97: while ENet's reliable window is full, controller states merge in the input

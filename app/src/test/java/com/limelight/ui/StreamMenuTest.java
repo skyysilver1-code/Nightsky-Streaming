@@ -1,14 +1,17 @@
 package com.limelight.ui;
 
+import android.app.Activity;
 import android.app.Application;
 
 import com.limelight.R;
 import com.limelight.nativeapi.NativeApiFixtures;
+import com.limelight.nativeapi.NativePrivacyCurtain;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 
@@ -31,6 +34,78 @@ import static org.junit.Assert.*;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 29, application = Application.class)
 public class StreamMenuTest {
+    @Test public void curtainShowsExplicitFailedStateUntilAtLeastOneMonitorIsCovered() throws Exception {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            String off = activity.getString(R.string.stream_privacy_curtain_off);
+            String blank = activity.getString(R.string.stream_privacy_curtain_blank);
+            String poster = activity.getString(R.string.stream_privacy_curtain_poster);
+            String failed = activity.getString(R.string.ws_files_state_failed);
+
+            StreamMenu.Options state = ControlCenterTest.everything(NvApp.Role.STREAM);
+            state.privacyCurtainOffered = true;
+            // Confirmed Off displays plain Off (never Failed) and unchecked.
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.OFF, false, false, true, 0);
+            StreamMenu menu = ControlCenterTest.open(activity, state, new ArrayList<>(), null);
+            ControlCenterTest.layOut(activity, menu);
+            var tile = menu.reveal(PRIVACY_CURTAIN);
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + off));
+            assertFalse(tile.getText().toString().contains(failed));
+
+            // Failed Blank (active=false, monitorsCovered=0) displays explicit Blank · Failed (never plain Off).
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.BLANK, false, false, true, 0);
+            menu.refresh();
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + blank + " · " + failed));
+
+            // Uncovered Blank (active=true, monitorsCovered=0) also displays Blank · Failed.
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.BLANK, true, false, true, 0);
+            menu.refresh();
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + blank + " · " + failed));
+
+            // Confirmed Blank (active=true, monitorsCovered=1) is checked and displays Blank.
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.BLANK, true, false, true, 1);
+            menu.refresh();
+            assertTrue(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + blank));
+
+            // Confirmed Poster (active=true, monitorsCovered=1) is checked and displays Poster.
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.POSTER, true, false, true, 1);
+            menu.refresh();
+            assertTrue(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + poster));
+
+            // Failed Poster (active=false or monitorsCovered=0) displays explicit Poster · Failed (never plain Off).
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.POSTER, false, false, true, 0);
+            menu.refresh();
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + poster + " · " + failed));
+
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.POSTER, true, false, true, 0);
+            menu.refresh();
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + poster + " · " + failed));
+
+            // Inconsistent active Off never masquerades as plain Off or checked active.
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.OFF, true, false, true, 1);
+            menu.refresh();
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + off + " · " + failed));
+
+            menu.sheet().dismiss();
+        }
+    }
+
     @Test
     public void theFloatingMenuButtonIsASwitchOnTheMorePage() {
         StreamMenu.Options options = options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
@@ -50,7 +125,7 @@ public class StreamMenuTest {
         // Nightsky: the floating keyboard and sharpening sit in Quick.
         assertEquals(Arrays.asList(KEYBOARD, PC_KEYBOARD, FLOATING_KEYBOARD, CAS, OVERLAY), menu.get(StreamMenu.Section.QUICK));
         assertEquals(Arrays.asList(TOUCH_MODE, ONSCREEN_CONTROLS, KEYBOARD_KEYS, CONTROLLER_SETTINGS), menu.get(StreamMenu.Section.INPUT));
-        assertEquals(Arrays.asList(ZOOM, OVERLAY_PAGE), menu.get(StreamMenu.Section.DISPLAY));
+        assertEquals(Arrays.asList(ZOOM, MAGNIFIER, OVERLAY_PAGE), menu.get(StreamMenu.Section.DISPLAY));
         // Resolution and frame rate (automatic quality) are Quality, not "Bitrate".
         assertEquals(Arrays.asList(BITRATE, AUTOMATIC_QUALITY, AUTOMATIC_BITRATE), menu.get(StreamMenu.Section.QUALITY));
         assertEquals(Arrays.asList(SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, HOST_WEB_UI, HOST_STATUS),
@@ -220,7 +295,7 @@ public class StreamMenuTest {
             if (entry.section != StreamMenu.Section.OVERLAY_STYLE && entry.section != StreamMenu.Section.OVERLAY_POSITION) entries.add(entry);
         }
         assertTrue(items(entries).containsAll(Arrays.asList(TOUCH_MODE, MOUSE_CURSOR, ONSCREEN_CONTROLS, CONTROLS_LAYOUT,
-                MIC_BUTTON, GAME_CONTROLS, KEYBOARD_KEYS, VIDEO_SCALING, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
+                MIC_BUTTON, GAME_CONTROLS, KEYBOARD_KEYS, VIDEO_SCALING, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, MAGNIFIER, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
                 OVERLAY_COPY, STREAM_HEALTH, LATENCY_TEST, USB_DEVICES, IMAGE_CLIPBOARD_SEND, IMAGE_CLIPBOARD_RECEIVE)));
         Map<Integer, StreamMenu.Item> seen = new LinkedHashMap<>();
         for (StreamMenu.Entry entry : entries) {
@@ -390,7 +465,7 @@ public class StreamMenuTest {
         Map<StreamMenu.Section, List<StreamMenu.Item>> menu = sections(StreamMenu.mainPage(options));
         assertEquals(Arrays.asList(TOUCH_MODE, MOUSE_CURSOR, ONSCREEN_CONTROLS, CONTROLS_LAYOUT, GAME_CONTROLS, KEYBOARD_KEYS, CONTROLLER_SETTINGS),
                 menu.get(StreamMenu.Section.INPUT));
-        assertEquals(Arrays.asList(VIDEO_SCALING, ZOOM, ZOOM_RESET, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT),
+        assertEquals(Arrays.asList(VIDEO_SCALING, ZOOM, ZOOM_RESET, MAGNIFIER, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT),
                 menu.get(StreamMenu.Section.DISPLAY));
         // Video on an external display: this device is a touchpad, so its own display items go.
         options.localOutput = false;
@@ -449,6 +524,9 @@ public class StreamMenuTest {
             withControl.quickSuspendOffered = true;
             withControl.partyAudioOffered = true;
             withControl.dvr = new StreamMenuDvrSection(null, (id, op, secs) -> true, text -> { }, () -> 0);
+            withControl.frameGeneration = StreamMenuFrameGenerationTest.running();
+            // The Picture page draws the game's own frame rate as a row under its tiles.
+            reachable.add(withControl.frameGeneration.baseRow().item);
             reachable.addAll(items(StreamMenu.mainPage(withControl)));
             reachable.addAll(items(StreamMenu.nativePage(withControl)));
             // Resume game replaces Suspend game while the game is paused.
@@ -463,14 +541,22 @@ public class StreamMenuTest {
             options.picturePositionAvailable = options.flipAvailable = true;
             options.thorControlsAvailable = options.customPresetsAvailable = true;
             options.audioHapticsAvailable = options.micInputSwitcherAvailable = options.waveformHapticsAvailable = true;
+            options.splitScreenOffered = true;
+            // A keyboard is attached.
+            options.systemKeys = true;
             reachable.addAll(items(StreamMenu.mainPage(options)));
             reachable.addAll(items(StreamMenu.overlayPage(options)));
             options.rateChange = true;
             reachable.addAll(items(StreamMenu.mainPage(options)));
         }
-        // The menu adds the Shortcuts card, Return to stream, and the Quick host-update banner itself
-        // (see the grid test and HostUpdateUxTest), and asks before Disconnect run from a controller button.
-        reachable.addAll(EnumSet.of(SHORTCUTS, CLOSE, StreamMenu.Item.CONFIRM_DISCONNECT, StreamMenu.Item.UPDATE_HOST));
+        // The menu adds the Shortcuts card, Return to stream, the Quick host-update banner, and the 8.0
+        // module-level controls (see the grid test, HostUpdateUxTest, and ControlCenter80FeaturesTest),
+        // and asks before Disconnect run from a controller button.
+        reachable.addAll(EnumSet.of(SHORTCUTS, CLOSE, StreamMenu.Item.CONFIRM_DISCONNECT,
+                StreamMenu.Item.UPDATE_HOST, StreamMenu.Item.PRIVACY_CURTAIN,
+                StreamMenu.Item.STREAM_MUTE, StreamMenu.Item.SWITCH_DISPLAY, StreamMenu.Item.SCREENSHOT,
+                StreamMenu.Item.KEEP_PLAYING, StreamMenu.Item.SPLIT_SELECTOR, StreamMenu.Item.SPLIT_LAYOUT,
+                StreamMenu.Item.SPLIT_OUTPUT, StreamMenu.Item.SPLIT_MICROPHONE, StreamMenu.Item.SPLIT_END));
         // Nightsky: Controller mouse settings and Customize buttons are Android rows the menu adds itself.
         reachable.addAll(EnumSet.of(CONTROLLER_MOUSE_SETTINGS, MENU_BUTTONS));
         assertEquals(EnumSet.allOf(StreamMenu.Item.class), reachable);
@@ -605,26 +691,25 @@ public class StreamMenuTest {
             com.google.android.material.button.MaterialButton autoBitrate = menu.reveal(AUTOMATIC_BITRATE);
             assertNotNull("Automatic bitrate row shown on its module", autoBitrate);
             assertEquals(ControlCenterModel.PICTURE, menu.module());
-            assertFalse("starts unselected", autoBitrate.isSelected());
-            android.content.res.ColorStateList tint = autoBitrate.getIconTint();
-            assertNotEquals("feature icon must not be tinted transparent when OFF",
-                    android.graphics.Color.TRANSPARENT, tint == null ? -1 : tint.getDefaultColor());
+            String on = activity.getString(com.limelight.R.string.native_on), off = activity.getString(com.limelight.R.string.native_off);
+            assertTrue("a switch, said as one", autoBitrate.isCheckable());
+            assertFalse("starts off", autoBitrate.isChecked());
+            assertTrue(autoBitrate.getText().toString().endsWith("\n" + off));
+            assertNotNull("its icon stays while it is off", autoBitrate.getIcon());
             opts.automaticBitrateOn = true;
             menu.refresh();
-            assertTrue("refresh() updates the switch to ON in place", autoBitrate.isSelected());
-            assertEquals(activity.getString(com.limelight.R.string.stream_choice_selected),
-                    androidx.core.view.ViewCompat.getStateDescription(autoBitrate));
+            assertTrue("refresh() updates the switch to ON in place", autoBitrate.isChecked());
+            assertTrue(autoBitrate.getText().toString().endsWith("\n" + on));
             opts.automaticBitrateOn = false;
             menu.refresh();
-            assertFalse("refresh() updates the switch back to OFF in place", autoBitrate.isSelected());
-            assertEquals(activity.getString(com.limelight.R.string.stream_choice_not_selected),
-                    androidx.core.view.ViewCompat.getStateDescription(autoBitrate));
+            assertFalse("refresh() updates the switch back to OFF in place", autoBitrate.isChecked());
+            assertTrue(autoBitrate.getText().toString().endsWith("\n" + off));
             android.app.Dialog shown = org.robolectric.shadows.ShadowDialog.getLatestDialog();
             if (shown != null) shown.dismiss();
         }
     }
 
-    /** Party Audio sits on the Audio tab of the 4-tab Control Center strictly behind its capability gate. */
+    /** Party Audio sits on the Control Center's Audio module strictly behind its capability gate. */
     @Test
     public void partyMixAppearsOnAudioTabOnlyWhenGatedAndOffered() {
         try (var controller = org.robolectric.Robolectric.buildActivity(StreamGlassTest.Stream.class).setup().visible()) {

@@ -53,7 +53,9 @@ public class FrameLatencyStatsLifecycleTest {
         FrameLatencyStats stats = new FrameLatencyStats();
         stats.onDecoderInput(1, 123, 1000000, 15000000, 20000000, (char) 0);
         stats.onDecoderQueued(123, 20000000);
-        stats.onDecoderOutput(0, 123, 22750000);
+        assertEquals(2750000L, stats.onDecoderOutput(0, 123, 22750000));
+        assertEquals(2750000L, stats.getInputToOutputNs(0));
+        assertEquals(0, stats.onDecoderOutput(1, 999, 22900000));
         stats.onOutputReleased(0, 23000000, true, true);
         stats.onFrameRendered(123, 27250000);
 
@@ -327,6 +329,27 @@ public class FrameLatencyStatsLifecycleTest {
         assertTrue(csv.toString().contains("1,10,100,200,300,450,400,rendered,"));
         assertTrue(csv.toString().contains("2,20,500,600,700,900,800,rendered,"));
         assertEquals(2, stats.summarize()[3][0], 0);
+    }
+
+    @Test
+    public void recoveryIdrOnlyFinishesOlderInputsWithoutAnOutput() throws Exception {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        stats.onDecoderInput(1, 10, 100, 100, 200, (char) 0);
+        stats.onDecoderOutput(0, 10, 300);
+        stats.onOutputReleased(0, 400, true, true);
+        stats.onDecoderInput(2, 20, 500, 500, 600, (char) 0);
+        stats.onDecoderInput(3, 30, 600, 600, 700, (char) 0, -1, 2);
+        stats.onDecoderInput(4, 40, 700, 700, 800, (char) 0);
+        assertEquals(-1, stats.discardStalledInputsBefore(40));
+        assertEquals(2, stats.discardStalledInputsBefore(30));
+        stats.onFrameRendered(10, 450);
+        stats.discardPending("stream_ended");
+        StringWriter csv = new StringWriter();
+        stats.writeCsv(csv);
+        assertTrue(csv.toString().contains("1,10,100,200,300,450,400,rendered,"));
+        assertTrue(csv.toString().contains("2,20,500,600,,,,decoder_stall,"));
+        assertTrue(csv.toString().contains("3,30,600,700,,,,stream_ended,"));
+        assertTrue(csv.toString().contains("4,40,700,800,,,,stream_ended,"));
     }
 
     @Test

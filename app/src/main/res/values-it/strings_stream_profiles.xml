@@ -26,10 +26,9 @@
     <string name="profiles_rename">Rinomina</string>
     <string name="profiles_duplicate">Duplica</string>
     <string name="profiles_delete">Elimina</string>
-    <string name="profiles_copy_name">%1$s (copia)</string>
+    <string name="profiles_copy_name">Copia di %1$s</string>
     <string name="profiles_delete_title">Eliminare %1$s?</string>
     <string name="profiles_delete_message">Gli stream che usavano questo profilo useranno le impostazioni principali. L’operazione non può essere annullata.</string>
-    <string name="profiles_deleted">Profilo eliminato</string>
     <string name="profiles_in_use">Profilo in uso</string>
     <string name="profiles_none">Nessuno (impostazioni principali)</string>
     <string name="profiles_main_settings">impostazioni principali</string>
@@ -67,7 +66,7 @@
 
     <!-- Bitrate on mobile data (Settings → Video) -->
     <string name="title_mobile_bitrate">Limite bitrate su rete mobile</string>
-    <string name="summary_mobile_bitrate">Bitrate massimo su dati mobili o hotspot a consumo per risparmiare traffico. Disattivato usa il bitrate normale su tutte le reti.</string>
+    <string name="summary_mobile_bitrate">Bitrate massimo su dati mobili o hotspot a consumo per risparmiare traffico. Disattivato non pone limiti.</string>
     <string name="mobile_bitrate_off">Disattivato</string>
 
     <!-- Stream values of a profile or a game (the PC settings screen in another mode) -->
@@ -85,19 +84,17 @@
     <string name="layers_saved_context">Le modifiche si applicano al prossimo stream dopo il salvataggio.</string>
     <string name="layers_unsaved_context">Modifiche non salvate</string>
     <string name="layers_unsaved_message">Le modifiche a queste impostazioni dello stream non sono state salvate.</string>
-    <string name="layers_reset">Cancella tutti i valori</string>
     <string name="layers_reset_message">Ogni valore torna a Non impostato. Salva per applicare.</string>
     <string name="layers_status_empty">Qui non è impostato nulla: ogni valore viene dai livelli sottostanti.</string>
     <string name="layers_status_custom">Riporta ogni valore a Non impostato.</string>
     <string name="layers_footer">Salva prima di uscire. Le modifiche si applicano al prossimo stream, mai a uno già in corso.</string>
-    <string name="layers_not_set_value">Non impostato (%1$s)</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">dalle impostazioni principali</string>
     <string name="layers_from_profile">dal profilo %1$s</string>
     <string name="layers_from_pc">impostato per questo PC</string>
     <string name="layers_from_game">impostato per questo gioco</string>
     <string name="layers_from_mobile_limit">limite dati mobili</string>
-    <string name="layers_pacing_vrr">La frequenza di aggiornamento variabile è attiva, quindi lo stream usa Latenza minima.</string>
+    <string name="layers_pacing_vrr">La frequenza di aggiornamento variabile è attiva, quindi lo stream usa Bassa latenza.</string>
 
     <!-- In the stream -->
     <string name="layers_applied">Impostazioni: %1$s</string>
@@ -115,16 +112,16 @@
     <!-- Presets for one game's stream settings -->
     <string name="game_preset_title">Preset</string>
     <string name="game_preset_competitive">Competitivo</string>
-    <string name="game_preset_competitive_summary">Imposta il frame pacing sulla latenza più bassa. Nient’altro cambia.</string>
+    <string name="game_preset_competitive_summary">Imposta il frame pacing su Bassa latenza. Nient’altro cambia.</string>
     <string name="game_preset_smoothness">Fluidità</string>
-    <string name="game_preset_smoothness_summary">Imposta il frame pacing più fluido, che trattiene i fotogrammi e aggiunge ritardo, e disattiva la frequenza adattiva per questo gioco. Il bitrate non cambia.</string>
+    <string name="game_preset_smoothness_summary">Imposta il frame pacing più fluido, che trattiene i fotogrammi e aggiunge ritardo, e disattiva la frequenza di aggiornamento variabile per questo gioco. Il bitrate non cambia.</string>
     <string name="game_preset_quality">Qualità</string>
-    <string name="game_preset_quality_summary" formatted="false">Imposta il bitrate al 150% di quello del PC, o delle impostazioni principali se il PC non ne ha uno, fino al limite del PC. Il frame pacing e la frequenza adattiva non cambiano; con una connessione debole i fotogrammi più grandi possono aggiungere ritardo.</string>
+    <string name="game_preset_quality_summary" formatted="false">Imposta il bitrate al 150% di quello del PC, o delle impostazioni principali se il PC non ne ha uno, fino al limite del PC. Il frame pacing e la frequenza di aggiornamento variabile non cambiano; con una connessione debole i fotogrammi più grandi possono aggiungere ritardo.</string>
     <string name="game_preset_custom">Personalizzato</string>
     <string name="game_preset_custom_summary">I tuoi valori, impostati qui sotto.</string>
     <string name="profiles_screen">Profilo per questo schermo</string>
     <string name="profiles_screen_none">Nessun profilo per questo schermo</string>
-    <string name="profiles_screen_summary">Nightsky è su %1$s. Uno stream avviato lì usa questo profilo, prima della rete e del profilo in uso.</string>
+    <string name="profiles_screen_summary">Nightsky è su %1$s. Uno stream avviato lì usa questo profilo, con la precedenza sulla rete e sul profilo in uso.</string>
     <string name="profiles_screen_built_in">Schermo di questo dispositivo</string>
     <string name="profiles_marker_screen">Tenuto per %1$s</string>
     <string name="profiles_screen_forget">Dimentica schermo</string>

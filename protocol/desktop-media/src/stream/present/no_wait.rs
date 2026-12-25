@@ -1,11 +1,12 @@
 //! Non-blocking V-Sync presents (`DXGI_PRESENT_DO_NOT_WAIT` on Windows, `EGL_CHROMIUM_sync_control`
-//! SBC tracking on Linux X11) with targeted VBlank sleeps.
+//! SBC tracking on Linux X11) with targeted VBlank sleeps. Apple's judges by the display link instead
+//! (`stream::macos_metal_present`).
 
+#[cfg(any(windows, target_os = "linux"))]
 use sdl3_sys::everything::*;
 
 /// What a present that never waits behind the last picture did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub enum NoWait {
     Shown,
     /// The last picture has not reached the display: this one was not presented, and the back
@@ -169,7 +170,7 @@ pub unsafe fn present_without_waiting(
                 freq,
             );
             if sleep_ns > 0 {
-                SDL_DelayNS(sleep_ns);
+                crate::stream::direct_motion::delay_ns(sleep_ns);
             }
         };
         // A present unbinds the back buffer's view: this makes SDL's next draw bind it again.
@@ -239,17 +240,60 @@ pub unsafe fn present_without_waiting(
     }
 }
 
-/// Only Windows and Linux X11 EGL have this present: SDL's own takes over elsewhere.
+/// Presents that have to wait and read this thread's input meanwhile (`direct_motion::reads_input`):
+/// tries of [`present_without_waiting`] with `direct_motion::delay_ns` between them, where DXGI's own
+/// wait would hold the input back. Both end at the refresh that shows the last picture.
+#[derive(Debug, Default)]
+pub struct ReadingWait {
+    /// Presents in a row the swap chain refused however long they tried.
+    refused: u32,
+}
+
+impl ReadingWait {
+    /// Refreshes one present tries for: DXGI's own wait ends within one or two.
+    const REFRESHES: f64 = 3.0;
+    /// Refused presents in a row before this stream leaves the wait to DXGI.
+    const GIVES_UP: u32 = 3;
+
+    /// How long the next present may try; None once the stream leaves the wait to DXGI.
+    pub fn limit(&self, refresh_hz: f32) -> Option<std::time::Duration> {
+        (self.refused < Self::GIVES_UP && refresh_hz.is_finite() && refresh_hz > 1.0)
+            .then(|| std::time::Duration::from_secs_f64(Self::REFRESHES / f64::from(refresh_hz)))
+    }
+
+    /// What such a present did, for the caller: a refused one is DXGI's to wait for after all
+    /// ([`NoWait::Failed`]), so its picture is never skipped.
+    pub fn done(&mut self, done: NoWait) -> NoWait {
+        match done {
+            NoWait::Refused => {
+                self.refused += 1;
+                if self.refused == Self::GIVES_UP {
+                    eprintln!(
+                        "nightjar: keys and clicks through the window wait out V-Sync: the swap chain keeps refusing presents that try again"
+                    );
+                }
+                NoWait::Failed
+            }
+            NoWait::Shown => {
+                self.refused = 0;
+                done
+            }
+            NoWait::Failed | NoWait::PresentFailed => done,
+        }
+    }
+}
+
+/// Whether the renderer's own present waits for the next refresh (sync interval 1) and nothing
+/// else, which [`present_without_waiting`] can do in its place.
 ///
 /// # Safety
-/// Nothing to uphold here; the signature is the Windows one's.
-#[cfg(not(any(windows, target_os = "linux")))]
-pub unsafe fn present_without_waiting(
-    _renderer: *mut SDL_Renderer,
-    _hold: std::time::Duration,
-    _refresh_hz: f32,
-) -> NoWait {
-    NoWait::Failed
+/// `renderer` is a live renderer of this thread.
+#[cfg(any(windows, target_os = "linux"))]
+pub unsafe fn presents_at_vsync(renderer: *mut SDL_Renderer) -> bool {
+    let mut interval = 0;
+    // SAFETY: the caller's.
+    let known = unsafe { SDL_GetRenderVSync(renderer, &mut interval) };
+    known && interval == 1
 }
 
 #[cfg(test)]
@@ -456,6 +500,26 @@ mod tests {
             egl_no_wait_sleep_ns(Duration::ZERO, hz, last_ust, 1_012_800),
             0
         );
+    }
+
+    /// A present that reads input while it waits never skips its picture, and a swap chain that
+    /// refuses every try costs three such waits, not one a picture.
+    #[test]
+    fn a_present_that_reads_input_leaves_a_refused_wait_to_dxgi() {
+        let mut wait = ReadingWait::default();
+        assert_eq!(wait.limit(60.0), Some(Duration::from_millis(50)));
+        assert_eq!(wait.limit(0.0), None);
+        assert_eq!(wait.limit(f32::NAN), None);
+        for _ in 0..2 {
+            assert_eq!(wait.done(NoWait::Refused), NoWait::Failed);
+        }
+        assert_eq!(wait.done(NoWait::Shown), NoWait::Shown);
+        for _ in 0..3 {
+            assert!(wait.limit(60.0).is_some(), "only refusals in a row count");
+            assert_eq!(wait.done(NoWait::Refused), NoWait::Failed);
+        }
+        assert_eq!(wait.limit(60.0), None);
+        assert_eq!(wait.done(NoWait::Failed), NoWait::Failed);
     }
 
     /// Alternating refused and shown frames never hit `REFUSED_IN_A_ROW`: once refusals keep

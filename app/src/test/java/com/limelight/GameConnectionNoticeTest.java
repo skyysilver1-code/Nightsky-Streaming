@@ -1,10 +1,6 @@
 package com.limelight;
 
 import android.app.Application;
-import android.app.Dialog;
-import android.content.Context;
-import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -23,11 +19,9 @@ import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
-import org.robolectric.shadows.ShadowDialog;
 import org.robolectric.util.ReflectionHelpers;
 
 import static org.junit.Assert.*;
-import static org.robolectric.Shadows.shadowOf;
 
 @RunWith(RobolectricTestRunner.class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -42,51 +36,48 @@ public class GameConnectionNoticeTest {
         ReflectionHelpers.setField(game, "prefConfig", new PreferenceConfiguration());
         ReflectionHelpers.setField(game, "connected", true);
         ReflectionHelpers.setField(game, "notificationOverlayView", game.findViewById(R.id.notificationOverlay));
+        // As GameStreamUiSetup dresses it.
+        com.limelight.ui.StreamGlass.dressHud(game.notificationOverlayView);
         return game;
     }
 
     @Test
-    public void firstStreamOnTvOrLeanbackDoesNotPromptForBatteryExemption() {
-        for (String feature : new String[] {PackageManager.FEATURE_TELEVISION, PackageManager.FEATURE_LEANBACK}) {
-            Game game = streamingGame();
-            shadowOf(game.getPackageManager()).setSystemFeature(feature, true);
-            GameStreamUiSetup.maybeShowBatteryHint(game);
-            assertNull(feature, ShadowDialog.getLatestDialog());
-            assertFalse(feature, game.getSharedPreferences("stream_hints", Context.MODE_PRIVATE)
-                    .contains("battery_hint_shown"));
-            shadowOf(game.getPackageManager()).setSystemFeature(feature, false);
-        }
+    public void defaultSettingsSuppressPoorConnectionBanner() {
+        Game game = streamingGame();
+        assertTrue(game.prefConfig.disableWarnings);
+        TextView notice = game.findViewById(R.id.notificationOverlay);
+        assertEquals(View.GONE, notice.getVisibility());
+
+        game.connectionStatusUpdate(MoonBridge.CONN_STATUS_POOR);
+        assertEquals("default disableWarnings suppresses poor connection banner",
+                View.GONE, notice.getVisibility());
     }
 
     @Test
-    public void phoneStillGetsTheBatteryHintOnceOnItsMainScreen() {
+    public void loweringTheBitrateIsOnlyAdvisedWhileThePlayerSetsIt() {
         Game game = streamingGame();
-        game.setIntent(new Intent().putExtra(DualScreen.EXTRA_SECOND_SCREEN, true));
-        GameStreamUiSetup.maybeShowBatteryHint(game);
-        assertNull(ShadowDialog.getLatestDialog());
-
-        game.setIntent(new Intent());
-        GameStreamUiSetup.maybeShowBatteryHint(game);
-        Dialog hint = ShadowDialog.getLatestDialog();
-        assertNotNull(hint);
-        assertTrue(hint.isShowing());
-        hint.dismiss();
-        ShadowDialog.reset();
-
-        GameStreamUiSetup.maybeShowBatteryHint(game);
-        assertNull(ShadowDialog.getLatestDialog());
+        game.prefConfig.disableWarnings = false;
+        game.prefConfig.bitrate = 20000;
+        TextView notice = game.findViewById(R.id.notificationOverlay);
+        game.prefConfig.automaticBitrate = false;
+        game.connectionStatusUpdate(MoonBridge.CONN_STATUS_POOR);
+        assertEquals(game.getString(R.string.slow_connection_msg), notice.getText().toString());
+        game.prefConfig.automaticBitrate = true;
+        game.connectionStatusUpdate(MoonBridge.CONN_STATUS_POOR);
+        assertEquals(game.getString(R.string.poor_connection_msg), notice.getText().toString());
     }
 
     @Test
     public void aPoorConnectionShowsTheWordWithTheWarnTriangleOnTheStreamScrim() {
         Game game = streamingGame();
+        game.prefConfig.disableWarnings = false;
         TextView notice = game.findViewById(R.id.notificationOverlay);
         assertEquals(View.GONE, notice.getVisibility());
 
         game.connectionStatusUpdate(MoonBridge.CONN_STATUS_POOR);
         assertEquals(View.VISIBLE, notice.getVisibility());
         assertEquals(game.getString(R.string.poor_connection_msg), notice.getText().toString());
-        assertEquals(0xffffffff, notice.getCurrentTextColor());
+        assertEquals("the ink of what lies over the stream", ContextCompat.getColor(game, R.color.nj_surface_hud_label), notice.getCurrentTextColor());
 
         // The state is a word plus an icon, never colour alone: the triangle leads and draws in warn.
         Drawable icon = notice.getCompoundDrawablesRelative()[0];
@@ -101,7 +92,7 @@ public class GameConnectionNoticeTest {
             if (Color.alpha(pixel) == 255 && (pixel & 0xffffff) == (warn & 0xffffff)) { drawsWarn = true; break; }
         }
         assertTrue("triangle in status_warn", drawsWarn);
-        assertNotNull("sits on the stream scrim", notice.getBackground());
+        assertTrue("sits on the stream's glass", notice.getBackground() instanceof com.limelight.ui.GlassPanelDrawable);
 
         game.connectionStatusUpdate(MoonBridge.CONN_STATUS_OKAY);
         assertEquals(View.GONE, notice.getVisibility());

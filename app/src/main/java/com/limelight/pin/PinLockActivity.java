@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -155,13 +156,17 @@ public class PinLockActivity extends NightjarActivity {
     private byte[] first;
     private boolean busy;
     private int dotCount;
+    private int row;
+    private boolean ringVisible;
     private boolean confirmReady;
     private long lockedUntilElapsed;
 
     private TextView title;
     private TextView subtitle;
     private TextView status;
+    private View hint;
     private com.limelight.ui.PinSlots dots;
+    private final View[] rows = new View[PinKeys.ROWS.length];
     private final MaterialButton[] keys = new MaterialButton[12];
     private ExecutorService worker;
     private final AtomicInteger activeStoreTasks = new AtomicInteger();
@@ -184,10 +189,21 @@ public class PinLockActivity extends NightjarActivity {
         if (purpose == Purpose.APP) PinGate.setScreen(this);
         worker = Executors.newSingleThreadExecutor();
         setContentView(R.layout.activity_pin_lock);
+        // Its keys take no focus, the row does the work. Left focusable, the scroller around them took the first press of a pad.
+        findViewById(R.id.pin_scroll).setFocusable(false);
         title = findViewById(R.id.pin_title);
         subtitle = findViewById(R.id.pin_subtitle);
         status = findViewById(R.id.pin_status);
+        hint = findViewById(R.id.pin_hint);
         dots = findViewById(R.id.pin_dots);
+        rows[0] = findViewById(R.id.pin_row_0);
+        rows[1] = findViewById(R.id.pin_row_1);
+        rows[2] = findViewById(R.id.pin_row_2);
+        rows[3] = findViewById(R.id.pin_row_3);
+        int[] rowDescriptions = {R.string.pin_row_1, R.string.pin_row_2, R.string.pin_row_3, R.string.pin_row_4};
+        for (int i = 0; i < rows.length; i++) {
+            rows[i].setContentDescription(getString(rowDescriptions[i]));
+        }
         dotCount = purpose == Purpose.SET || !store.hasPin() ? PinStore.MAX_DIGITS : store.pinLength();
         dots.setRange(Math.min(PinStore.MIN_DIGITS, dotCount), dotCount);
         placePanel();
@@ -202,8 +218,10 @@ public class PinLockActivity extends NightjarActivity {
             }
         });
 
+        ringVisible = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK)
+                == Configuration.UI_MODE_TYPE_TELEVISION;
         render();
-        keys[1].requestFocus();
+        updateRows();
         UiHelper.notifyNewRootView(this);
         if (purpose != Purpose.SET && !store.hasPin()) {
             // The PIN went away since this screen was asked for: nothing is left to check.
@@ -283,7 +301,7 @@ public class PinLockActivity extends NightjarActivity {
             if (i < 10) {
                 final int digit = i;
                 key.setText(String.format(Locale.getDefault(), "%d", digit));
-                key.setOnClickListener(v -> type(digit));
+                key.setOnClickListener(v -> touched(() -> type(digit)));
             } else {
                 boolean delete = i == 10;
                 key.setIcon(getDrawable(delete ? R.drawable.ic_backspace : R.drawable.ic_check));
@@ -291,11 +309,31 @@ public class PinLockActivity extends NightjarActivity {
                 key.setIconPadding(0);
                 key.setIconGravity(MaterialButton.ICON_GRAVITY_TEXT_START);
                 key.setContentDescription(getString(delete ? R.string.pin_key_delete : R.string.pin_key_confirm));
-                key.setOnClickListener(v -> {
-                    if (delete) delete();
-                    else submit();
-                });
+                key.setOnClickListener(v -> touched(delete ? this::delete : this::submit));
             }
+        }
+    }
+
+    /** A touch on the pad: the row highlight is for remotes, so it goes away. */
+    private void touched(Runnable action) {
+        if (ringVisible) {
+            ringVisible = false;
+            updateRows();
+        }
+        action.run();
+    }
+
+    private void updateRows() {
+        for (int i = 0; i < rows.length; i++) rows[i].setActivated(ringVisible && i == row);
+        hint.setVisibility(ringVisible ? View.VISIBLE : View.GONE);
+        if (ringVisible) {
+            View selected = rows[row];
+            selected.post(() -> {
+                if (selected.isActivated()) {
+                    selected.requestRectangleOnScreen(
+                            new Rect(0, 0, selected.getWidth(), selected.getHeight()), false);
+                }
+            });
         }
     }
 
@@ -307,7 +345,7 @@ public class PinLockActivity extends NightjarActivity {
         if (ready != confirmReady) {
             confirmReady = ready;
             MaterialButton confirm = keys[11];
-            confirm.setBackgroundResource(ready ? R.drawable.dialog_button_moon : R.drawable.dialog_button_control);
+            confirm.setBackgroundResource(ready ? R.drawable.button_moon : R.drawable.button_control);
             confirm.setIconTint(android.content.res.ColorStateList.valueOf(ready
                     ? androidx.core.content.ContextCompat.getColor(this, R.color.nj_color_on_moon)
                     : MaterialColors.getColor(confirm, com.google.android.material.R.attr.colorOnSurface)));
@@ -579,7 +617,7 @@ public class PinLockActivity extends NightjarActivity {
 
     /** Back and the pad's B button take back the last digit if a remote is typing, and leave otherwise. */
     private void back() {
-        if (!getWindow().getDecorView().isInTouchMode() && count > 0 && inputAllowed()) {
+        if (ringVisible && count > 0 && inputAllowed()) {
             delete();
         } else {
             leave();
@@ -597,12 +635,30 @@ public class PinLockActivity extends NightjarActivity {
         }
         PinKeys.Action action = PinKeys.of(event.getKeyCode(), keyboard);
         if (action.kind == PinKeys.Kind.NONE) return super.dispatchKeyEvent(event);
-        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) perform(action);
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            boolean moves = action.kind == PinKeys.Kind.ROW_UP || action.kind == PinKeys.Kind.ROW_DOWN;
+            if (event.getRepeatCount() == 0 || moves) perform(action);
+        }
         return true;
     }
 
     private void perform(PinKeys.Action action) {
         switch (action.kind) {
+            case ROW_UP:
+            case ROW_DOWN:
+                ringVisible = true;
+                row = PinKeys.moveRow(row, action.kind == PinKeys.Kind.ROW_DOWN);
+                updateRows();
+                rows[row].announceForAccessibility(rows[row].getContentDescription());
+                break;
+            case CELL:
+                ringVisible = true;
+                updateRows();
+                int cell = PinKeys.cell(row, action.value);
+                if (cell == PinKeys.DELETE) delete();
+                else if (cell == PinKeys.CONFIRM) submit();
+                else type(cell);
+                break;
             case DIGIT:
                 type(action.value);
                 break;

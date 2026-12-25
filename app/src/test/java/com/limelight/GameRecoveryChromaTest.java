@@ -57,13 +57,16 @@ public class GameRecoveryChromaTest {
     @Test
     @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
     public void packedChromaFailureThatCannotReconnectEndsTheStreamOffTheUiThread() throws Exception {
-        Game game = recoveryGame();
+        // It showed video: a stream that waits for its first picture stays open with Reconnect (nightjar#366).
+        Game game = establishedGame();
+        // Nor does it reconnect as after a lost connection.
+        game.prefConfig.autoReconnect = false;
         // This session already runs without packed chroma, so a failure has nothing left to turn off.
         game.setIntent(new Intent().putExtra("PackedChromaOff", true));
         java.util.concurrent.CountDownLatch ended = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.atomic.AtomicReference<Thread> endedOn = new java.util.concurrent.atomic.AtomicReference<>();
         ReflectionHelpers.setField(game, "conn", new MuteConnection() {
-            @Override public boolean hasEndedSession() {
+            @Override public boolean hasEndedSession(boolean recoveryFollows) {
                 endedOn.set(Thread.currentThread());
                 ended.countDown();
                 return false;
@@ -184,6 +187,9 @@ public class GameRecoveryChromaTest {
             setBudget(game, attempts, started);
             PreferenceConfiguration config = ReflectionHelpers.getField(game, "prefConfig");
             config.autoReconnect = false;
+            // Verify opt-in (attempts == 0) shows the toast and default disableWarnings == true
+            // (attempts == 1) still restarts silently while keeping the status note.
+            config.disableWarnings = (attempts == 1);
             RecoveryBridge.connectivityTests = 0;
             org.robolectric.shadows.ShadowToast.reset();
             try {
@@ -196,8 +202,11 @@ public class GameRecoveryChromaTest {
                 assertTrue(again.getBooleanExtra("PackedChromaOff", false));
                 assertEquals(73, again.getIntExtra(Game.EXTRA_APP_ID, 0));
                 assertEquals("not counted as a recovery", attempts, again.getIntExtra("RecoveryAttempts", 0));
-                // Said every time: this restart is slower than one decided before the launch.
-                assertEquals(1, org.robolectric.shadows.ShadowToast.shownToastCount());
+                assertEquals(config.disableWarnings ? 0 : 1,
+                        org.robolectric.shadows.ShadowToast.shownToastCount());
+                if (config.disableWarnings) {
+                    assertFalse("status line still records fallback note", game.messages.notes().isEmpty());
+                }
             } finally {
                 cleanupRecovery(game);
             }

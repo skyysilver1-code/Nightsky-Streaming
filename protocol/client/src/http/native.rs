@@ -7,11 +7,21 @@ use super::native_api::PREFIX;
 use super::native_api::audio::{Audio, AudioWrite};
 use super::native_api::capabilities::Capabilities;
 use super::native_api::error::ErrorBody;
+use super::native_api::frame_generation::{
+    BASE_FPS, FrameGenerationRequest, FrameGenerationStatus,
+};
+use super::native_api::library::{UpdateReply, UpdateRequest};
+use super::native_api::monitor_switch::{StreamDisplaysResponse, SwitchDisplayRequest};
+use super::native_api::privacy_curtain::{
+    PrivacyCurtainMode, PrivacyCurtainStatus, PrivacyCurtainToggleRequest,
+};
 use super::native_api::radeon::{Radeon, SettingsWrite};
 use super::native_api::session::{ActionId, CouchMenu, CouchMenuRequest, Session};
 use super::native_api::wake::Wake;
 use super::native_api::wake_relay::{RelayEnroll, RelayEnrolled, WakeRelayInfo};
-use super::neural::{Neural, NeuralWrite};
+use super::native_api::workstation_agent::{
+    self, WorkstationAgentAction, WorkstationAgentActionRequest, WorkstationAgentStatus,
+};
 use super::pc_power::{HostUpdate, PcPower, PcPowerOffer, PowerRequest};
 use super::session_guests::{GuestAction, InviteCreate, InviteCreated, SessionGuests};
 use super::transport::{self, Body, Request, Timeouts};
@@ -22,6 +32,7 @@ pub use nightjar_policy::http::{
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[path = "native_dvr.rs"]
@@ -34,8 +45,18 @@ struct MicrophoneBusy {
     microphone_busy: bool,
 }
 
-/// A library of a few hundred games is well under this.
-const MAX_LIBRARY_BYTES: usize = 4 * 1024 * 1024;
+/// A game takes about 450 bytes: this is a library of tens of thousands.
+const MAX_LIBRARY_BYTES: usize = 16 * 1024 * 1024;
+/// The longest `ETag` that is kept and sent back.
+const MAX_ETAG_BYTES: usize = 256;
+
+/// A library as a PC sent it, with the path it was asked at and the `ETag` that names it.
+#[derive(Clone)]
+pub(super) struct KeptLibrary {
+    path: &'static str,
+    etag: String,
+    library: Arc<NativeLibrary>,
+}
 pub(super) const MAX_JSON_BYTES: usize = 1024 * 1024;
 /// Ending a session or a driver write waits for the host to finish; the host's own
 /// `session_busy` and `temporarily_unavailable` answer sooner.
@@ -73,6 +94,19 @@ impl HostClient {
         limit: usize,
         read: Duration,
     ) -> Result<T, Error> {
+        let (response, path) = self.native_response(path, &[], body, limit, read)?;
+        decode(response, &path)
+    }
+
+    /// The answer as it came, with the path it was asked at.
+    fn native_response(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        limit: usize,
+        read: Duration,
+    ) -> Result<(transport::Response, String), Error> {
         // A query of the call's own goes before the identity's: one `?` in all.
         let (path, query) = split_query(path);
         let path = format!("{}/{path}", PREFIX.trim_start_matches('/'));
@@ -88,8 +122,10 @@ impl HostClient {
             },
             body_limit: limit,
         };
-        let response = transport::send(&request, &self.cancel, body.map(Body::json))?;
-        decode(response, &path)
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let body = body.map(Body::json);
+        let response = transport::send_request(method, &request, &self.cancel, headers, body)?;
+        Ok((response, path))
     }
 
     /// What the host's native API offers this device. 404 means the host has none.
@@ -110,14 +146,38 @@ impl HostClient {
     }
 
     /// The host's library, optionally including unadded store games when `include_unadded` is true
-    /// (`GET /api/native/v1/library?include=unadded`).
+    /// (`GET /api/native/v1/library?include=unadded`). A PC that names its answers (`ETag`) sends
+    /// one this client holds only once.
     pub fn library_with_unadded(&self, include_unadded: bool) -> Result<NativeLibrary, Error> {
         let path = if include_unadded {
             "library?include=unadded"
         } else {
             "library"
         };
-        self.native(path, None, MAX_LIBRARY_BYTES, READ_TIMEOUT)
+        let kept = self.state.lock().unwrap().library.clone();
+        let kept = kept.filter(|kept| kept.path == path);
+        let known = kept.as_ref().map(|kept| ("If-None-Match", &*kept.etag));
+        let (response, url) = self.native_response(
+            path,
+            known.as_slice(),
+            None,
+            MAX_LIBRARY_BYTES,
+            READ_TIMEOUT,
+        )?;
+        if let (304, Some(kept)) = (response.status, &kept) {
+            return Ok(NativeLibrary::clone(&kept.library));
+        }
+        let etag = response
+            .header("ETag")
+            .filter(|etag| !etag.is_empty() && etag.len() <= MAX_ETAG_BYTES)
+            .map(str::to_owned);
+        let library: NativeLibrary = decode(response, &url)?;
+        self.state.lock().unwrap().library = etag.map(|etag| KeptLibrary {
+            path,
+            etag,
+            library: Arc::new(library.clone()),
+        });
+        Ok(library)
     }
 
     /// Adds an unadded store game (`game_id`, e.g. `"gog:c"`) to the host's library
@@ -132,6 +192,22 @@ impl HostClient {
             ACTION_READ_TIMEOUT,
         )?;
         parse_added(&value, game_id).map_err(Error::Malformed)
+    }
+
+    /// Asks the game's store on the PC to update it, without a stream
+    /// (`POST /api/native/v1/library/update`). Only with `Feature::GameUpdates`. The library says
+    /// when the store has taken it up.
+    pub fn update_game(&self, install_id: &str) -> Result<UpdateReply, Error> {
+        let body = serde_json::to_vec(&UpdateRequest {
+            install_id: install_id.to_owned(),
+        })
+        .map_err(|e| Error::InvalidArgument(format!("game update: {e}")))?;
+        self.native(
+            "library/update",
+            Some(&body),
+            MAX_JSON_BYTES,
+            ACTION_READ_TIMEOUT,
+        )
     }
 
     /// The session and the actions this device may run.
@@ -194,6 +270,151 @@ impl HostClient {
             Some(&body),
             MAX_JSON_BYTES,
             READ_TIMEOUT,
+        )
+    }
+
+    /// Reads the host's physical monitor privacy curtain state (`GET /session/privacy-curtain`).
+    /// Only when the capabilities list `session.privacy_curtain`.
+    pub fn privacy_curtain(&self) -> Result<PrivacyCurtainStatus, Error> {
+        self.native(
+            "session/privacy-curtain",
+            None,
+            MAX_JSON_BYTES,
+            READ_TIMEOUT,
+        )
+    }
+
+    /// Sets the host's physical monitor privacy curtain mode (`POST /session/privacy-curtain`).
+    /// Only when the capabilities list `session.privacy_curtain`; requires Launch applications
+    /// and either session ownership or Host control.
+    pub fn set_privacy_curtain(
+        &self,
+        mode: PrivacyCurtainMode,
+    ) -> Result<PrivacyCurtainStatus, Error> {
+        if mode == PrivacyCurtainMode::Unknown {
+            return Err(Error::InvalidArgument(
+                "privacy curtain mode must be off, blank, or poster".into(),
+            ));
+        }
+        let body = serde_json::to_vec(&PrivacyCurtainToggleRequest { mode })
+            .map_err(|e| Error::InvalidArgument(format!("privacy curtain: {e}")))?;
+        self.native(
+            "session/privacy-curtain",
+            Some(&body),
+            MAX_JSON_BYTES,
+            ACTION_READ_TIMEOUT,
+        )
+    }
+
+    /// Reads the generated frames of the game this device streams
+    /// (`GET /session/frame-generation`). Only when the capabilities list
+    /// `session.frame_generation`.
+    pub fn frame_generation(&self) -> Result<FrameGenerationStatus, Error> {
+        self.native(
+            "session/frame-generation",
+            None,
+            MAX_JSON_BYTES,
+            READ_TIMEOUT,
+        )
+    }
+
+    /// Turns the game's generated frames on or off and sets the frame rate the PC holds the game
+    /// at, none for half (`POST /session/frame-generation`). Only when the capabilities list
+    /// `session.frame_generation`; requires Launch applications and Host control.
+    pub fn set_frame_generation(
+        &self,
+        request: &FrameGenerationRequest,
+    ) -> Result<FrameGenerationStatus, Error> {
+        if request.base_fps.is_some_and(|fps| !BASE_FPS.contains(&fps)) {
+            return Err(Error::InvalidArgument(format!(
+                "the game's frame rate must be {} to {}",
+                BASE_FPS.start(),
+                BASE_FPS.end()
+            )));
+        }
+        let body = serde_json::to_vec(request)
+            .map_err(|e| Error::InvalidArgument(format!("frame generation: {e}")))?;
+        self.native(
+            "session/frame-generation",
+            Some(&body),
+            MAX_JSON_BYTES,
+            ACTION_READ_TIMEOUT,
+        )
+    }
+
+    /// Lists active host displays eligible for live mid-stream monitor switching
+    /// (`GET /session/displays`). Only when the capabilities list `session.monitor_switch`.
+    pub fn session_displays(&self) -> Result<StreamDisplaysResponse, Error> {
+        self.native("session/displays", None, MAX_JSON_BYTES, READ_TIMEOUT)
+    }
+
+    /// Switches the caller's eligible active stream to the display named `name`
+    /// (`POST /session/displays/switch`). Only when the capabilities list
+    /// `session.monitor_switch`; requires Launch applications and an eligible owned stream.
+    pub fn switch_session_display(&self, name: &str) -> Result<StreamDisplaysResponse, Error> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::InvalidArgument(
+                "display name must not be empty".into(),
+            ));
+        }
+        let body = serde_json::to_vec(&SwitchDisplayRequest {
+            name: name.to_owned(),
+        })
+        .map_err(|e| Error::InvalidArgument(format!("monitor switch: {e}")))?;
+        self.native(
+            "session/displays/switch",
+            Some(&body),
+            MAX_JSON_BYTES,
+            ACTION_READ_TIMEOUT,
+        )
+    }
+
+    /// Reads the host's AI agent safety HUD state (`GET /workstation/agent`).
+    /// Only when the capabilities list `workstation_agent`.
+    pub fn workstation_agent_status(&self) -> Result<WorkstationAgentStatus, Error> {
+        self.native(
+            workstation_agent::PATH.trim_start_matches('/'),
+            None,
+            MAX_JSON_BYTES,
+            READ_TIMEOUT,
+        )
+    }
+
+    /// Runs a host AI agent human-supervision control (`POST /workstation/agent`) and returns
+    /// the host's updated agent status. Only when the capabilities list `workstation_agent`;
+    /// requires Launch applications and Host control.
+    ///
+    /// Pass `request_id: Some(...)` for [`WorkstationAgentAction::Approve`] (copied from
+    /// [`WorkstationAgentStatus::pending_request_id`]); for other actions pass `None`.
+    pub fn workstation_agent_action(
+        &self,
+        action: WorkstationAgentAction,
+        request_id: Option<&str>,
+    ) -> Result<WorkstationAgentStatus, Error> {
+        let normalized_id = request_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if action == WorkstationAgentAction::Approve && normalized_id.is_none() {
+            return Err(Error::InvalidArgument(
+                "workstation agent approve requires a non-empty pending request_id".into(),
+            ));
+        }
+        let body = serde_json::to_vec(&WorkstationAgentActionRequest {
+            action,
+            request_id: if action == WorkstationAgentAction::Approve {
+                normalized_id
+            } else {
+                None
+            },
+        })
+        .map_err(|e| Error::InvalidArgument(format!("workstation agent: {e}")))?;
+        self.native(
+            workstation_agent::PATH.trim_start_matches('/'),
+            Some(&body),
+            MAX_JSON_BYTES,
+            ACTION_READ_TIMEOUT,
         )
     }
 
@@ -340,31 +561,6 @@ impl HostClient {
         )
     }
 
-    /// A game's Neural Rendering switches. Only when the capabilities list
-    /// `neural.frame_generation`; reading needs View streams.
-    pub fn neural(&self, app: &str) -> Result<Neural, Error> {
-        let app: String = url_component(app);
-        self.native(
-            &format!("neural?app={app}"),
-            None,
-            MAX_JSON_BYTES,
-            READ_TIMEOUT,
-        )
-    }
-
-    /// Turns a game's switch on or off; the host then downloads, installs or removes on its own.
-    /// Needs View streams and Host control, and no stream running on the PC.
-    pub fn write_neural(&self, write: &NeuralWrite) -> Result<Neural, Error> {
-        let body = serde_json::to_vec(write)
-            .map_err(|e| Error::InvalidArgument(format!("Neural Rendering write: {e}")))?;
-        self.native(
-            "neural/settings",
-            Some(&body),
-            MAX_JSON_BYTES,
-            ACTION_READ_TIMEOUT,
-        )
-    }
-
     /// The encode GPU's Radeon settings.
     pub fn radeon(&self) -> Result<Radeon, Error> {
         self.native("radeon", None, MAX_JSON_BYTES, READ_TIMEOUT)
@@ -447,18 +643,20 @@ mod tests {
         }
     }
 
-    /// A native call's own query joins the identity's parameters with one `?`: `neural?app=`
-    /// once reached the host as `app=<id>?uniqueid=...`, a game it didn't have.
+    /// A native call's own query joins the identity's parameters with one `?`: `dvr/clips?cursor=`
+    /// must not reach the host with a second `?` before `uniqueid=...`.
     #[test]
     fn a_native_query_and_the_identity_share_one_question_mark() {
         let identity = std::sync::Arc::new(super::super::identity::tests::fixture());
         let client = HostClient::new("127.0.0.1", 47989, identity).unwrap();
-        let app = url_component("1F2E3D4C-0000-4000-8000-00000000F011");
-        let call = format!("neural?app={app}");
+        let cursor = url_component("1F2E3D4C-0000-4000-8000-00000000F011");
+        let call = format!("dvr/clips?cursor={cursor}");
         let (path, query) = split_query(&call);
         let target = client.url_target(&format!("api/v1/{path}"), query);
         assert!(
-            target.starts_with("api/v1/neural?app=1F2E3D4C-0000-4000-8000-00000000F011&uniqueid="),
+            target.starts_with(
+                "api/v1/dvr/clips?cursor=1F2E3D4C-0000-4000-8000-00000000F011&uniqueid="
+            ),
             "{target}"
         );
         assert_eq!(target.matches('?').count(), 1, "{target}");

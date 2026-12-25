@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::full_chroma::PACKED_444_REFUSED;
 use crate::launch::CLIENT_ERROR_DECODER;
+use crate::recovery::transport_termination;
 
 /// Connection stage label key, unifying Desktop's `stage_text` and Android's
 /// `GameConnection.stageText`.
@@ -66,6 +67,8 @@ pub const FRAME_CONVERSION: i32 = -104;
 pub const DISCONNECTED: i32 = -105;
 pub const VULKAN_RENDERER_FAILED: i32 = -106;
 pub const HOST_GONE: i32 = -108;
+/// A start code: the PC answered, but with something the engine cannot use.
+pub const UNUSABLE_ANSWER: i32 = -110;
 
 /// Typed key for stream termination messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,7 +120,8 @@ pub const fn classify_termination(code: i32) -> TerminationTextKey {
         VULKAN_RENDERER_FAILED => TerminationTextKey::VulkanRenderer,
         CLIENT_ERROR_DECODER => TerminationTextKey::Decoder,
         HOST_GONE => TerminationTextKey::HostGone,
-        DISCONNECTED => TerminationTextKey::Disconnected,
+        // The reconnect that follows a session switch gave up: the PC is simply not there any more.
+        DISCONNECTED | crate::recovery::SESSION_SWITCH => TerminationTextKey::Disconnected,
         other => TerminationTextKey::Unexpected(other),
     }
 }
@@ -147,11 +151,24 @@ pub fn is_decoder_stage_failure(has_decoder_failure: bool, stage: Option<&str>) 
 pub enum StartupFailureKind {
     DecoderFailure,
     ConnectionMessage,
+    /// The PC could not be reached at all.
     ConnectionFailed,
     HostError(i32),
+    /// The PC answered the launch, but the stream's own connection to it timed out or was cut:
+    /// most often a firewall.
+    StreamBlocked,
+    /// This device could not start its video, and recorded no decoder failure that says why.
+    VideoStart,
+    /// This device could not start its audio.
+    AudioStart,
+    /// Neither the PC's error nor a blocked connection: an answer the engine cannot use, or an
+    /// error of this device's own.
+    NotStarted(i32),
 }
 
-/// Classifies a stage failure into [`StartupFailureKind`].
+/// Classifies a stage failure into [`StartupFailureKind`]. A timeout or socket error is this
+/// device's own finding, never an answer from the PC: only a refused launch (`stage` is no stage
+/// of the engine then) and a status in the RTSP handshake are the PC's errors.
 pub fn classify_startup_failure(
     has_decoder_failure: bool,
     stage: Option<&str>,
@@ -165,7 +182,17 @@ pub fn classify_startup_failure(
     } else if error_code == 0 {
         StartupFailureKind::ConnectionFailed
     } else {
-        StartupFailureKind::HostError(error_code)
+        match stage_key_from_name(stage) {
+            StageKey::StartingApp => StartupFailureKind::HostError(error_code),
+            StageKey::FindingPc => StartupFailureKind::ConnectionFailed,
+            StageKey::StartingVideo => StartupFailureKind::VideoStart,
+            StageKey::StartingAudio => StartupFailureKind::AudioStart,
+            _ if transport_termination(error_code) => StartupFailureKind::StreamBlocked,
+            StageKey::SettingUpStream if (200..1000).contains(&error_code) => {
+                StartupFailureKind::HostError(error_code)
+            }
+            _ => StartupFailureKind::NotStarted(error_code),
+        }
     }
 }
 
@@ -349,6 +376,78 @@ mod tests {
             classify_startup_failure(false, Some("RTSP handshake"), false, 400),
             StartupFailureKind::HostError(400)
         );
+    }
+
+    #[test]
+    fn a_timeout_or_socket_error_is_not_called_the_pcs_error() {
+        // A lost connection without an errno, and Linux's and Windows' timeouts and refusals.
+        for code in [-1, 110, 111, 113, 10060, 10061] {
+            for stage in ["RTSP handshake", "control stream establishment"] {
+                assert_eq!(
+                    classify_startup_failure(false, Some(stage), false, code),
+                    StartupFailureKind::StreamBlocked,
+                    "{stage} {code}"
+                );
+            }
+            assert_eq!(
+                classify_startup_failure(false, Some("name resolution"), false, code),
+                StartupFailureKind::ConnectionFailed
+            );
+            assert_eq!(
+                classify_startup_failure(false, Some("video stream establishment"), false, code),
+                StartupFailureKind::VideoStart
+            );
+        }
+        assert_eq!(
+            classify_startup_failure(false, Some("RTSP handshake"), false, 503),
+            StartupFailureKind::HostError(503)
+        );
+        // A refused launch has the game's name for a stage, whatever the game is called.
+        assert_eq!(
+            classify_startup_failure(false, Some("Video Game"), false, 503),
+            StartupFailureKind::HostError(503)
+        );
+    }
+
+    #[test]
+    fn a_session_switch_has_a_code_of_its_own_and_reads_as_a_lost_connection() {
+        use crate::recovery::SESSION_SWITCH;
+        for taken in [
+            CLIENT_ERROR_DECODER,
+            HOST_GONE,
+            PACKED_444_REFUSED,
+            UNUSABLE_ANSWER,
+        ] {
+            assert_ne!(SESSION_SWITCH, taken);
+        }
+        assert_eq!(
+            classify_termination(SESSION_SWITCH),
+            TerminationTextKey::Disconnected
+        );
+        assert_eq!(
+            classify_termination(UNUSABLE_ANSWER),
+            TerminationTextKey::Unexpected(UNUSABLE_ANSWER)
+        );
+    }
+
+    #[test]
+    fn an_unusable_answer_and_this_devices_own_errors_blame_neither_the_pc_nor_a_firewall() {
+        for code in [UNUSABLE_ANSWER, PACKED_444_REFUSED, 13, 10013] {
+            assert_eq!(
+                classify_startup_failure(false, Some("RTSP handshake"), false, code),
+                StartupFailureKind::NotStarted(code)
+            );
+        }
+        assert_eq!(
+            classify_startup_failure(false, Some("input stream establishment"), false, 98),
+            StartupFailureKind::NotStarted(98)
+        );
+        for code in [-1, 13] {
+            assert_eq!(
+                classify_startup_failure(false, Some("audio stream establishment"), false, code),
+                StartupFailureKind::AudioStart
+            );
+        }
     }
 
     #[test]

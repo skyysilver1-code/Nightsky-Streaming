@@ -75,8 +75,6 @@ public class ControlCenterSurfaceTest {
             return next;
         };
         MenuBlurWindow.enabledForTest = true;
-        // These tests cover the blur window itself, which Nightsky keeps but does not open.
-        ControlCenterSurface.nightskyNoBlur = false;
         GlassSpec.menuWindowBlurForTest = 40f;
     }
 
@@ -84,7 +82,6 @@ public class ControlCenterSurfaceTest {
     public void forget() {
         ControlCenterSurface.signalsForTest = null;
         MenuBlurWindow.enabledForTest = null;
-        ControlCenterSurface.nightskyNoBlur = true;
         GlassSpec.menuWindowBlurForTest = null;
         highContrast(false);
     }
@@ -97,33 +94,6 @@ public class ControlCenterSurfaceTest {
             GlassTier.force(activity, GlassTier.LIVE);
             try {
                 assertEquals("Obsidian Ruby 7.0 ships zero menu window blur", 0, GlassSpec.menuWindowBlurPx(activity));
-                int windows = windows();
-                StreamMenu menu = build(activity);
-                menu.show();
-                settle();
-                ControlCenterSurface surface = menu.sheet().surface();
-                assertNull("radius 0 never opens a second dialog window", surface.blurWindow());
-                assertEquals(ControlCenterModel.BAKED, surface.kind());
-                assertFalse("no blur means no system listeners", surface.listening());
-                assertEquals(0, next.listens);
-                assertEquals("only the Control Center window itself", windows + 1, windows());
-                menu.sheet().dismiss();
-                settle();
-            } finally {
-                GlassTier.force(activity, null);
-            }
-        }
-    }
-
-    @Test
-    public void nightskyOpensTheBakedPanelWithoutABlurWindow() {
-        // Nightsky: where the system would allow a blur, the Control Center still opens on the baked panel with no window.
-        GlassSpec.menuWindowBlurForTest = 40f;
-        ControlCenterSurface.nightskyNoBlur = true;
-        try (var controller = Robolectric.buildActivity(StreamGlassTest.Stream.class).setup().visible()) {
-            Activity activity = controller.get();
-            GlassTier.force(activity, GlassTier.LIVE);
-            try {
                 int windows = windows();
                 StreamMenu menu = build(activity);
                 menu.show();

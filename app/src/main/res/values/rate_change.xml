@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <string name="stream_bitrate_slider_applies_automatically" tools:ignore="MissingTranslation">The slider applies bitrate automatically when you stop moving it.</string>
     <string name="stream_rate_change">Change bitrate / frame rate</string>
-    <string name="stream_rate_change_help">The PC changes the running stream. A value left as it is stays.</string>
+    <string name="stream_rate_change_help">Bitrate and frame rate are for this session only. A value left as it is stays.</string>
     <string name="stream_rate_change_fps">Frame rate (fps)</string>
     <string name="stream_rate_change_fps_invalid">Enter a frame rate from 10 to 500 fps</string>
     <string name="stream_rate_change_nothing">Change the bitrate or the frame rate first</string>
@@ -27,4 +26,5 @@
     <string name="stream_rate_change_no_answer">The PC did not answer the change.</string>
     <string name="stream_rate_change_auto_no_answer">Loss-based bitrate stopped for this stream: the PC did not answer a change.</string>
     <string name="summary_rate_change_bitrate">Lowers bitrate as soon as frames drop and raises it once the network clears, replacing Adaptive bitrate. Requires PC support.</string>
+    <string name="stream_bitrate_slider_applies_automatically" tools:ignore="MissingTranslation">The slider applies bitrate automatically when you stop moving it.</string>
 </resources>

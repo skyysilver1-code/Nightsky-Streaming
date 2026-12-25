@@ -1,6 +1,7 @@
 //! Unit tests for FEC reporting, FEC summaries and transport feedback on [`ControlSession`].
 
 use super::*;
+use crate::control::FrameFecStatus;
 use rubylight_protocol::fec_report::FecReport;
 
 #[test]
@@ -8,7 +9,7 @@ fn fec_reports_ride_with_the_ping_and_are_bounded() {
     let mut s = session(SessionOptions::default());
     let t0 = Instant::now();
     s.start(t0);
-    for frame in 0..10 {
+    for frame in 0..FEC_STATUS_QUEUE_BOUND as u32 + 2 {
         s.frame_fec_status(FrameFecStatus {
             frame_index: frame,
             multi_fec_block_count: 1,
@@ -19,8 +20,210 @@ fn fec_reports_ride_with_the_ping_and_are_bounded() {
     let sent = host_reads(&mut s);
     let fec: Vec<_> = sent.iter().filter(|m| m.2 == 0x5502).collect();
     assert_eq!(fec.len(), FEC_STATUS_QUEUE_BOUND);
+    assert_eq!(s.fec_status_overflow(), (2, 0));
     assert!(fec.iter().all(|m| m.1 == Delivery::Unsequenced));
     assert_eq!(sent.last().unwrap().2, 0x0200);
+}
+
+/// The connection statuses of a stream that sends a frame every `interval`. Those `lost` names
+/// never arrive, and the one after them, which needs them, never completes.
+fn statuses(
+    interval: Duration,
+    frames: u32,
+    lost: impl Fn(u32) -> bool,
+) -> Vec<(u32, ConnectionStatus)> {
+    let mut s = session(SessionOptions::default());
+    let start = Instant::now();
+    let mut statuses = Vec::new();
+    for frame in (1..=frames).filter(|&frame| !lost(frame)) {
+        s.frame_seen(frame, start + interval * frame);
+        if !lost(frame - 1) {
+            s.frame_complete(frame, false);
+        }
+        statuses.extend(s.take_events().into_iter().filter_map(|event| match event {
+            ControlEvent::ConnectionStatus(status) => Some((frame, status)),
+            _ => None,
+        }));
+    }
+    statuses
+}
+
+/// A host may send a picture that stands still only twice a second, six frames in an interval.
+#[test]
+fn two_frames_missing_from_a_still_picture_are_no_slow_connection() {
+    let half = Duration::from_millis(500);
+    // Anywhere in an interval.
+    for first in 10..20 {
+        for gap in 1..=3 {
+            let lost = |frame| (first..first + gap).contains(&frame);
+            assert!(
+                statuses(half, 60, lost).is_empty(),
+                "{gap} lost from frame {first}"
+            );
+        }
+        // Two seconds without a frame and the one that needs them: five.
+        let lost = |frame| (first..first + 4).contains(&frame);
+        let got: Vec<_> = statuses(half, 60, lost)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(
+            got,
+            [ConnectionStatus::Poor, ConnectionStatus::Okay],
+            "four lost from frame {first}"
+        );
+    }
+    // A 30 fps stream that misses a third is judged at the end of its first interval, after the
+    // three seconds it settles in.
+    let (frame, status) = statuses(Duration::from_secs(1) / 30, 300, |frame| frame % 6 == 0)[0];
+    assert_eq!(status, ConnectionStatus::Poor);
+    assert!((181..=184).contains(&frame), "judged at frame {frame}");
+}
+
+/// Four of every six frames missing is no hiccup, however few they are.
+#[test]
+fn a_still_picture_that_keeps_losing_frames_is_a_slow_connection() {
+    let half = Duration::from_millis(500);
+    for shift in 0..3 {
+        // Every third frame and the one that needs it, for half a minute.
+        let got = statuses(half, 120, |frame| frame <= 60 && frame % 3 == shift);
+        let [
+            (poor, ConnectionStatus::Poor),
+            (okay, ConnectionStatus::Okay),
+        ] = got[..]
+        else {
+            panic!("{got:?}");
+        };
+        // After the three seconds it settles in and two intervals, until one clean interval.
+        assert!((19..=20).contains(&poor), "poor at frame {poor}");
+        assert!((67..=73).contains(&okay), "okay at frame {okay}");
+    }
+}
+
+/// While the connection counts as slow, a frame lost from the still picture does not add up with
+/// the next interval, which would hold back the way out by another two.
+#[test]
+fn the_first_clean_interval_ends_a_slow_connection() {
+    // Two seconds without a frame, and one more lost in the interval after they were judged.
+    let lost = |frame: u32| (10..14).contains(&frame) || frame == 22;
+    assert_eq!(
+        statuses(Duration::from_millis(500), 60, lost),
+        [(20, ConnectionStatus::Poor), (32, ConnectionStatus::Okay)]
+    );
+}
+
+/// From 30 frames an interval on (10 fps) no verdict changes: a poor share of them is always at
+/// least `CONN_POOR_MIN_LOST_FRAMES`.
+#[test]
+fn the_least_number_of_lost_frames_never_changes_a_running_games_verdict() {
+    let mut s = session(SessionOptions::default());
+    for total in 1..=1000 {
+        for good in 0..=total + 1 {
+            (s.interval_total_frames, s.interval_good_frames) = (total, good);
+            let share = 100 - good.min(total) * 100 / total;
+            let judged = s.interval_loss();
+            if total >= 30 || share < 15 || total.saturating_sub(good) >= 5 {
+                assert_eq!(judged, Some(share), "{good} of {total}");
+            } else {
+                assert_eq!(judged, None, "{good} of {total}");
+            }
+        }
+    }
+    (s.interval_total_frames, s.interval_good_frames) = (0, 0);
+    assert_eq!(s.interval_loss(), None);
+}
+
+fn loss_status(frame: u32, failed: bool) -> FrameFecStatus {
+    FrameFecStatus {
+        total_parity_packets: 2,
+        received_parity_packets: 1,
+        missing_before_highest_received: if failed { 3 } else { 1 },
+        fec_percentage: 20,
+        multi_fec_block_count: 1,
+        ..final_status(frame, 0, 10, if failed { 7 } else { 9 })
+    }
+}
+
+#[test]
+fn high_refresh_repairs_and_failures_reach_the_host_between_pings() {
+    for hz in [120, 144, 240] {
+        let mut s = session(SessionOptions::default());
+        let start = Instant::now();
+        s.start(start);
+        s.poll(start);
+        host_reads(&mut s);
+        let mut frames = Vec::new();
+        for frame in 1..=hz {
+            let failed = frame % 11 == 0;
+            s.frame_fec_status(loss_status(frame, failed));
+            s.poll(start + Duration::from_secs_f64(f64::from(frame) / f64::from(hz)));
+            let sent = host_reads(&mut s);
+            let mut statuses = sent
+                .iter()
+                .filter(|m| m.2 == 0x5502)
+                .map(|m| rubylight_wire::fec_status::Status::parse(&m.3).unwrap());
+            if failed {
+                let first = statuses.next().unwrap();
+                assert_eq!(first.frame, frame);
+                assert!(first.received_data + first.received_parity < first.data);
+                frames.push(first.frame);
+            }
+            frames.extend(statuses.map(|status| status.frame));
+            if frame == 8 {
+                assert_eq!(frames.len(), 8);
+            }
+        }
+        s.poll(start + Duration::from_millis(1100));
+        frames.extend(
+            host_reads(&mut s)
+                .iter()
+                .filter(|m| m.2 == 0x5502)
+                .map(|m| {
+                    rubylight_wire::fec_status::Status::parse(&m.3)
+                        .unwrap()
+                        .frame
+                }),
+        );
+        frames.sort_unstable();
+        assert_eq!(frames, (1..=hz).collect::<Vec<_>>());
+        assert_eq!(s.fec_status_overflow(), (0, 0));
+    }
+}
+
+#[test]
+fn a_stalled_poll_keeps_failures_and_all_repairs_in_the_aggregate() {
+    let mut s = fec_reporting();
+    let t = Instant::now();
+    s.start(t);
+    s.poll(t);
+    host_reads(&mut s);
+    let count = FEC_STATUS_QUEUE_BOUND as u32 + 10;
+    for frame in 1..=count {
+        s.frame_fec_status(loss_status(frame, false));
+        s.fec_block(
+            FecBlock {
+                frame,
+                ..block(1, false)
+            },
+            t,
+        );
+    }
+    s.frame_fec_status(loss_status(count + 1, true));
+    s.poll(t + Duration::from_secs(1));
+    let sent = host_reads(&mut s);
+    assert_eq!(sent[0].2, 0x5502);
+    assert_eq!(sent[0].3, loss_status(count + 1, true).encode());
+    assert_eq!(s.fec_status_overflow(), (11, 0));
+    let aggregate = sent.iter().find(|m| m.2 == 0x5539).unwrap();
+    assert_eq!(
+        FecReport::decode(&aggregate.3).unwrap().missing_shards,
+        count
+    );
+    for frame in 1..=count {
+        s.frame_fec_status(loss_status(frame, true));
+    }
+    s.frame_fec_status(loss_status(count + 1, false));
+    assert_eq!(s.fec_status_overflow(), (12, 10));
 }
 
 /// Ten data and two parity shards of one frame, `missing` of them lost.

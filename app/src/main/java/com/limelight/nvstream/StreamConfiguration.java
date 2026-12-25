@@ -34,6 +34,7 @@ public class StreamConfiguration {
     private int launchRefreshRate;
     private int launchRefreshRateX100;
     private int clientRefreshRateX100;
+    private int screenRateX100;
     private boolean virtualDisplay;
     private int virtualDisplayScale = 100;
     // The virtual display's Windows scale (rlDisplayScale); 0 keeps the PC's own.
@@ -48,10 +49,19 @@ public class StreamConfiguration {
     private boolean clipboardSync;
     // The PC's display choice as saved for the PC the stream was started from; null: look it up.
     private HostDisplayChoice hostDisplay;
+    String hostKey;
+    String serverId;
     // The video FEC to ask a PC that lets the client choose; null sends nothing.
     private FecChoice fecChoice;
     private boolean hdrStaticOnly;
+    private boolean frameWarp;
+    private boolean motionCover;
+    private boolean spatialSound;
+    private String audioOutputDevice;
+    private boolean soundAsMedia;
     private boolean rateChange;
+    // A foldable's screen that is not in use, {width, height} in the stream's orientation; null for none.
+    private int[] otherScreen;
     private HdrBrightness displayLuminance;
     private HdrCalibrationStore.Volume hdrCalibration;
     private int bitrate;
@@ -86,6 +96,8 @@ public class StreamConfiguration {
     private boolean resumeOnly;
     private boolean joinRunning;
     private boolean allowIdleSessionEnd = true;
+    private boolean automaticReconnect;
+    private boolean returnsAfterSessionSwitch;
     private boolean neverReplace;
 
     public static class Builder {
@@ -122,6 +134,18 @@ public class StreamConfiguration {
         /** Joins whatever game the PC runs, also another device's: {@code /resume} starts nothing, and fails when no game runs. */
         public StreamConfiguration.Builder setJoinRunning(boolean joinRunning) {
             config.joinRunning = joinRunning;
+            return this;
+        }
+
+        /** Nobody pressed anything: a lost stream comes back by itself. */
+        public StreamConfiguration.Builder setAutomaticReconnect(boolean automaticReconnect) {
+            config.automaticReconnect = automaticReconnect;
+            return this;
+        }
+
+        /** This stream reconnects by itself, so a Windows session switch on the PC may bring it back with its game. */
+        public StreamConfiguration.Builder setReturnsAfterSessionSwitch(boolean returns) {
+            config.returnsAfterSessionSwitch = returns;
             return this;
         }
 
@@ -186,6 +210,21 @@ public class StreamConfiguration {
             return this;
         }
 
+        /** Place this stream's sound around the player ({@code binding.audio.SpatialSound}), who listens on the preferred output. */
+        public StreamConfiguration.Builder setSpatialSound(boolean spatialSound, String audioOutputDevice, boolean soundAsMedia) {
+            config.spatialSound = spatialSound;
+            config.audioOutputDevice = audioOutputDevice;
+            config.soundAsMedia = soundAsMedia;
+            return this;
+        }
+
+        /** Frame Warp and "Smooth over lost frames": what draws the picture moved, with a PC that offers it. */
+        public StreamConfiguration.Builder setMovedPicture(boolean frameWarp, boolean motionCover) {
+            config.frameWarp = frameWarp;
+            config.motionCover = motionCover;
+            return this;
+        }
+
         public StreamConfiguration.Builder setFecChoice(FecChoice choice) {
             config.fecChoice = choice;
             return this;
@@ -194,6 +233,15 @@ public class StreamConfiguration {
         /** Asks for mid-stream rate changes (0x553C), which only the Rust engine sends. */
         public StreamConfiguration.Builder setRateChange(boolean rateChange) {
             config.rateChange = rateChange;
+            return this;
+        }
+
+        /**
+         * A foldable's other screen, {width, height} in the stream's orientation, for a PC whose
+         * virtual display can take that size during the stream (0x555E); null asks for nothing.
+         */
+        public StreamConfiguration.Builder setOtherScreen(int[] size) {
+            config.otherScreen = size == null ? null : size.clone();
             return this;
         }
 
@@ -245,6 +293,12 @@ public class StreamConfiguration {
             return this;
         }
 
+        /** The rate x 100 the screen shows the stream at, apart from the stream's own; 0 when it shows none. */
+        public StreamConfiguration.Builder setScreenRateX100(int screenRateX100) {
+            config.screenRateX100 = screenRateX100;
+            return this;
+        }
+
         public StreamConfiguration.Builder setVirtualDisplay(boolean enabled, int scale) {
             config.virtualDisplay = enabled;
             config.virtualDisplayScale = scale;
@@ -274,6 +328,12 @@ public class StreamConfiguration {
 
         public StreamConfiguration.Builder setClipboardSync(boolean enabled) {
             config.clipboardSync = enabled;
+            return this;
+        }
+
+        public StreamConfiguration.Builder setHostIdentity(String hostKey, String serverId) {
+            config.hostKey = hostKey;
+            config.serverId = serverId;
             return this;
         }
 
@@ -382,12 +442,37 @@ public class StreamConfiguration {
         return hdrStaticOnly;
     }
 
+    public boolean getSpatialSound() {
+        return spatialSound;
+    }
+
+    public String getAudioOutputDevice() {
+        return audioOutputDevice;
+    }
+
+    public boolean getSoundAsMedia() {
+        return soundAsMedia;
+    }
+
+    public boolean getMotionCover() {
+        return motionCover;
+    }
+
+    /** Whether the picture will be drawn moved, by a PC that offers Frame Warp and motion cover as given. */
+    public boolean movesPicture(boolean frameWarpOffered, boolean motionCoverOffered) {
+        return (frameWarp && frameWarpOffered) || (motionCover && motionCoverOffered);
+    }
+
     public FecChoice getFecChoice() {
         return fecChoice;
     }
 
     public boolean getRateChange() {
         return rateChange;
+    }
+
+    public int[] getOtherScreen() {
+        return otherScreen == null ? null : otherScreen.clone();
     }
 
     public HdrBrightness getDisplayLuminance() {
@@ -424,6 +509,14 @@ public class StreamConfiguration {
 
     public boolean isJoinRunning() {
         return joinRunning;
+    }
+
+    public boolean isAutomaticReconnect() {
+        return automaticReconnect;
+    }
+
+    public boolean getReturnsAfterSessionSwitch() {
+        return returnsAfterSessionSwitch;
     }
 
     public boolean isIdleSessionEndAllowed() {
@@ -492,6 +585,10 @@ public class StreamConfiguration {
 
     public int getClientRefreshRateX100() {
         return clientRefreshRateX100;
+    }
+
+    public int getScreenRateX100() {
+        return screenRateX100;
     }
 
     public boolean getVirtualDisplay() {

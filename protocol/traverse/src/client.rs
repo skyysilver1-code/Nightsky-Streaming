@@ -1,20 +1,21 @@
-//! The device's side: find the host's record in the DHT, publish its own, punch, and bind the
-//! host's ports on a loopback address once the path is through.
+//! The device's side: find the host's record in the DHT, publish its own, punch, and stand in for
+//! the host's ports on a loopback address ([`tunnel::local_end`]).
 
 use crate::{
+    Millis,
     crypto::Key,
-    node::{any_dual_stack, unix_now, Node, LOOKUP_DEADLINE, STUN_WAIT},
+    node::{LOOKUP_DEADLINE, Node, STUN_WAIT, any_dual_stack, unix_now},
     punch,
     record::{self, Keys, Nat, Ports, Record, Role},
     stun,
     tunnel::{self, Bridge, State, Tunnel},
-    Millis,
 };
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -30,14 +31,37 @@ pub struct HostInfo {
     pub ports: Ports,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClientConfig {
-    /// The host's unique id: names the loopback address the tunnel binds.
+    /// Local tunnel slot (normally the host ID). Only names the loopback
+    /// address. The rendezvous uses the secret, including during an invite.
     pub host_id: String,
     pub secret: Key,
     pub known: Option<HostInfo>,
     pub stun_servers: Vec<String>,
     pub bootstrap: Vec<String>,
+    /// How long the tunnel stays silent first, asking no server and sending nothing. Stopped
+    /// within it, it never was.
+    pub head_start: Duration,
+}
+
+impl ClientConfig {
+    /// Preferred local address before any platform-specific bind fallback.
+    pub fn loopback_for(slot: &str) -> IpAddr {
+        tunnel::loopback_for(78, slot)
+    }
+}
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("host_id", &self.host_id)
+            .field("known", &self.known)
+            .field("stun_servers", &self.stun_servers)
+            .field("bootstrap", &self.bootstrap)
+            .field("head_start", &self.head_start)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +70,8 @@ pub enum Status {
     LookingUp,
     /// Both sides are punching.
     Punching,
-    /// Through: the client connects to `address`, the host's ports at a loopback address.
+    /// Through: the client connects to `address`, a loopback address, with the host's port
+    /// numbers ([`tunnel::local_end`]).
     Connected {
         address: IpAddr,
         peer: SocketAddr,
@@ -54,6 +79,17 @@ pub enum Status {
     Failed(String),
     Stopped,
 }
+
+/// Why no direct path came up, as [`Status::Failed`] says it. The apps read from these what the
+/// player can do about it.
+pub const UDP_BLOCKED: &str = "this device's network blocks UDP to the internet";
+pub const RECORD_NOT_FOUND: &str = "the PC's record was not found: the PC may be off or asleep, or Play over the internet is off on it";
+pub const BOTH_SYMMETRIC: &str = "both networks give each destination another port (symmetric NAT), so no direct path opens; forward the ports on the PC's router, or use IPv6";
+pub const RECORD_NOT_STORED: &str =
+    "this device's record could not be stored in the DHT, so the PC could not answer";
+pub const PORTS_TAKEN: &str = "this device could not open the ports a direct path needs: close other game streaming programs on it and try again, or use a VPN";
+pub const PC_SILENT: &str =
+    "the PC did not answer: it may be off or asleep, or its network blocks the path";
 
 /// How long an old path's sockets take to close: its threads wake at least twice a second.
 const REPLACE_WAIT: Millis = 2_000;
@@ -64,11 +100,7 @@ const COLD_START_RETRY_DELAY: Millis = 3_000;
 const COLD_START_RETRY_WAIT: Millis = 10_000;
 
 const fn max(a: Millis, b: Millis) -> Millis {
-    if a > b {
-        a
-    } else {
-        b
-    }
+    if a > b { a } else { b }
 }
 
 /// The longest [`ClientTunnel`] takes to connect or fail: STUN beside the PC's record in two
@@ -196,6 +228,14 @@ pub struct ClientTunnel {
 impl ClientTunnel {
     /// Starts connecting in the background; [`ClientTunnel::status`] tells how it goes.
     pub fn start(config: ClientConfig) -> Self {
+        let (tunnel, launch) = Self::prepare();
+        launch(config);
+        tunnel
+    }
+
+    /// Register the handle before the worker can bind ports. Stopping it
+    /// between registration and launch prevents a cancelled start.
+    pub fn prepare() -> (Self, impl FnOnce(ClientConfig)) {
         let shared = Arc::new(Shared {
             status: Mutex::new(Status::LookingUp),
             tunnel: Mutex::new(None),
@@ -204,7 +244,14 @@ impl ClientTunnel {
             stop: AtomicBool::new(false),
         });
         let tunnel = Self { shared };
-        let working = tunnel.clone();
+        (tunnel.clone(), move |config| tunnel.launch(config))
+    }
+
+    fn launch(self, config: ClientConfig) {
+        if self.stopped() {
+            return;
+        }
+        let working = self.clone();
         let spawned = thread::Builder::new()
             .name("internet play connect".into())
             .spawn(move || {
@@ -218,9 +265,8 @@ impl ClientTunnel {
                 }
             });
         if let Err(error) = spawned {
-            tunnel.set(Status::Failed(format!("could not start: {error}")));
+            self.set(Status::Failed(format!("could not start: {error}")));
         }
-        tunnel
     }
 
     pub fn status(&self) -> Status {
@@ -230,11 +276,14 @@ impl ClientTunnel {
             && let Some(tunnel) = self.shared.tunnel.lock().unwrap().as_ref()
             && let State::Closed(reason) = tunnel.state()
         {
-            return Status::Failed(format!(
-                "the connection over the internet ended: {reason}"
-            ));
+            return Status::Failed(format!("the connection over the internet ended: {reason}"));
         }
         status
+    }
+
+    /// True for handles to the same connection attempt, including while it starts.
+    pub fn same_attempt(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
     }
 
     pub fn is_active(&self) -> bool {
@@ -282,11 +331,21 @@ impl ClientTunnel {
     }
 
     fn connect(&self, config: ClientConfig) -> Result<(), String> {
+        let begins = Instant::now() + config.head_start;
+        while Instant::now() < begins {
+            if self.stopped() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(25).min(begins - Instant::now()));
+        }
+        if self.stopped() {
+            return Ok(());
+        }
         let node = Node::bind(any_dual_stack(), config.bootstrap.clone())
             .map_err(|error| format!("no UDP socket for the internet path: {error}"))?;
         *self.shared.node.lock().unwrap() = Some(node.clone());
         let keys = Keys::new(config.secret);
-        let local = tunnel::bindable_loopback(tunnel::loopback_for(78, &config.host_id));
+        let local = tunnel::bindable_loopback(ClientConfig::loopback_for(&config.host_id));
         let client_session: [u8; 16] = crate::crypto::random();
         let mut lookup = Some(look_up(&node, &keys));
         // What the LAN told is punched at once, while STUN and the DHT are asked: the punches
@@ -294,11 +353,17 @@ impl ClientTunnel {
         // session, replaces it.
         let known = match config.known.as_ref().and_then(Target::known) {
             Some(target) => {
+                if self.stopped() {
+                    return Ok(());
+                }
                 Some(self.open_path_retrying(&node, &keys, client_session, local, target)?)
             }
             None => None,
         };
 
+        if self.stopped() {
+            return Ok(());
+        }
         let answers = node.stun(&config.stun_servers);
         let mut own: Vec<SocketAddr> = Vec::new();
         for answer in &answers {
@@ -366,10 +431,9 @@ impl ClientTunnel {
                 }
                 let Some(record) = found else {
                     return Err(if answers.is_empty() {
-                        "this device's network blocks UDP to the internet".to_owned()
+                        UDP_BLOCKED.to_owned()
                     } else {
-                        "the PC's record was not found: the PC may be off or asleep, or Play over the internet is off on it"
-                            .to_owned()
+                        RECORD_NOT_FOUND.to_owned()
                     });
                 };
                 self.open_path_retrying(
@@ -381,6 +445,9 @@ impl ClientTunnel {
                 )?
             }
         };
+        if self.stopped() {
+            return Ok(());
+        }
         let mut publication = self.publish(&node, &keys, &path, client_session, nat, &own, 0);
 
         let mut closed_reason = None;
@@ -437,21 +504,16 @@ impl ClientTunnel {
         Err(match closed_reason.as_deref() {
             Some(reason) if reason != "no punch got through" => reason.to_owned(),
             _ if nat == Nat::Symmetric && path.target.nat == Nat::Symmetric => {
-                "both networks give each destination another port (symmetric NAT), so no direct path opens; forward the ports on the PC's router, or use IPv6".to_owned()
+                BOTH_SYMMETRIC.to_owned()
             }
-            _ if publication.confirmed == Some(0) => {
-                "this device's record could not be stored in the DHT, so the PC could not answer"
-                    .to_owned()
-            }
-            _ => {
-                "the PC did not answer: it may be off or asleep, or its network blocks the path"
-                    .to_owned()
-            }
+            _ if publication.confirmed == Some(0) => RECORD_NOT_STORED.to_owned(),
+            _ => PC_SILENT.to_owned(),
         })
     }
 
     /// Starts punching `target`, retrying briefly on `AddrInUse` while a previous tunnel's
-    /// local TCP/UDP sockets finish closing.
+    /// local TCP/UDP sockets finish closing. Another program's ports cost no wait
+    /// ([`tunnel::local_end`]).
     fn open_path_retrying(
         &self,
         node: &Node,
@@ -497,10 +559,15 @@ impl ClientTunnel {
             },
         )
         .map_err(|error| {
-            (
-                error.kind() == std::io::ErrorKind::AddrInUse,
-                format!("the PC's ports could not be opened on this device ({local}): {error}"),
-            )
+            let busy = error.kind() == std::io::ErrorKind::AddrInUse;
+            let message = if busy {
+                format!(
+                    "the PC's ports are already in use on {local}. Two connections cannot share the same local address and ports. Close the other connection and try again"
+                )
+            } else {
+                format!("{PORTS_TAKEN} ({error})")
+            };
+            (busy, message)
         })?;
         let receiving = tunnel.clone();
         node.set_handler(Box::new(move |datagram, from| {
@@ -583,3 +650,6 @@ impl ClientTunnel {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

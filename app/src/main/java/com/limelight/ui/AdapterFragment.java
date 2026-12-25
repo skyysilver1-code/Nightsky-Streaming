@@ -9,7 +9,7 @@ import android.view.View;
 import android.view.ViewGroup;
 
 import com.limelight.R;
-import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.grid.LibraryView;
 
 /**
  * Reusable {@link Fragment} inflating an {@link AdaptiveGridView}, configuring its column
@@ -35,9 +35,7 @@ public class AdapterFragment extends Fragment {
     public void onActivityCreated(Bundle savedInstanceState) {
         super.onActivityCreated(savedInstanceState);
         AdaptiveGridView grid = getView().findViewById(R.id.fragmentView);
-        int layout = callbacks.getAdapterFragmentLayoutId();
-        grid.setColumnPolicy(layout == R.layout.pc_grid_view || layout == R.layout.pc_grid_cards,
-                PreferenceConfiguration.readPreferences(getActivity()).smallIconMode);
+        if (!(grid instanceof PcGrid)) grid.setColumnPolicy(false, LibraryView.read(getActivity()).size);
         callbacks.receiveAbsListView(grid);
         UiNavigation.bindGrid(grid);
     }

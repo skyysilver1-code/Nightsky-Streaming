@@ -37,6 +37,7 @@ public class GameHostExitConfirmTest {
     @Test
     public void everyHostExitConfirmIsTheRedOfHomesConfirms() {
         int[][] confirms = {
+                {R.string.stream_leave_and_quit, R.string.stream_leave_and_quit_confirm},
                 {R.string.stream_quit_game, R.string.stream_quit_game_confirm},
                 {R.string.stream_close_game, R.string.stream_close_game_confirm},
                 {R.string.stream_end_session, R.string.stream_end_session_confirm},
@@ -46,7 +47,7 @@ public class GameHostExitConfirmTest {
             dialog.show();
             Button action = dialog.getButton(DialogInterface.BUTTON_POSITIVE);
             String name = activity.getString(confirm[0]);
-            assertEquals(name + ": soft-danger capsule, not the moon", R.drawable.dialog_button_danger,
+            assertEquals(name + ": soft-danger capsule, not the moon", R.drawable.button_danger,
                     Shadows.shadowOf(action.getBackground()).getCreatedFromResId());
             assertEquals(name + ": outlined soft-danger label ink",
                     com.google.android.material.color.MaterialColors.getColor(action, R.attr.nightjarDangerText, 0),

@@ -6,7 +6,9 @@
 use super::message::strtol;
 use super::RtspError;
 use crate::sdp::*;
-use rubylight_protocol::{audio_ext, fec_gf16, fec_report, hdr, pen, session_cipher};
+use rubylight_protocol::{
+    audio_ext, fec_gf16, fec_report, hdr, pen, session_cipher, wifi_keepawake,
+};
 
 /// The PyroWave bitstream revision this client decodes; a future revision falls back to the
 /// ordinary codecs.
@@ -26,6 +28,8 @@ pub struct DescribeInfo {
     pub hevc: bool,
     pub packed444_modes: u8,
     pub packed444_layered_modes: u8,
+    /// `a=x-rl-video.packed444Hdr10Plus:1`: a 10-bit packed stream can carry HDR10+.
+    pub packed_hdr10_plus: bool,
     /// A `PYROWAVE/90000` rtpmap and the supported bitstream revision.
     pub pyrowave: bool,
     pub reference_frame_invalidation: bool,
@@ -64,11 +68,15 @@ pub struct DescribeInfo {
     pub capture_timing: bool,
     /// `a=x-rl-video.fecGf16:1`: the stream accepts GF(2^16) Leopard-RS video FEC framing.
     pub fec_gf16: bool,
+    /// `a=x-rl-video.wifiKeepAwake:1`: the stream accepts opt-in Wi-Fi radio keep-awake.
+    pub wifi_keepawake: bool,
     /// `a=x-rl-audio.pcmFormats:<maxHz>,<maxBits>`: highest Hi-Res PCM format offered (and
     /// loss-gated audio redundancy support).
     pub hires_pcm: Option<audio_ext::PcmFormat>,
     /// `a=x-rl-cipher:<mask>`: session cipher capabilities (`1` AES-GCM, `2` ChaCha20, `4` AEAD audio/mic).
     pub cipher_mask: u8,
+    /// `a=x-rl-rtsp-parallel:1`: the host takes the SETUP requests together.
+    pub parallel_setup: bool,
 }
 
 /// moonlight-common-c's parseSdpAttributeToUInt: the first occurrence of `name` anywhere,
@@ -230,6 +238,10 @@ impl DescribeInfo {
                 })
                 .unwrap_or(0)
                 & rubylight_protocol::packed444::ALL_MODES,
+            packed_hdr10_plus: attribute(
+                sdp,
+                rubylight_protocol::packed444::HDR10_PLUS_DESCRIBE_ATTRIBUTE,
+            ) == Some("1"),
             reference_frame_invalidation: sdp.contains("x-nv-video[0].refPicInvalidation"),
             sunshine_feature_flags: sdp_attribute_u32(sdp, "x-ss-general.featureFlags")
                 .unwrap_or(0),
@@ -266,9 +278,13 @@ impl DescribeInfo {
             ) == Some("1"),
             fec_gf16: attribute(sdp, fec_gf16::DESCRIBE_ATTRIBUTE)
                 .is_some_and(|value| value == "1"),
+            wifi_keepawake: attribute(sdp, wifi_keepawake::DESCRIBE_ATTRIBUTE)
+                .is_some_and(wifi_keepawake::parse_describe),
             hires_pcm: attribute(sdp, audio_ext::HIRES_PCM_DESCRIBE_ATTRIBUTE)
                 .and_then(audio_ext::PcmFormat::parse),
             cipher_mask: attribute_bits(sdp, session_cipher::DESCRIBE_ATTRIBUTE, session_cipher::MASK_ALL),
+            parallel_setup: attribute(sdp, rubylight_protocol::rtsp_parallel::DESCRIBE_ATTRIBUTE)
+                .is_some_and(rubylight_protocol::rtsp_parallel::offered),
         }
     }
 

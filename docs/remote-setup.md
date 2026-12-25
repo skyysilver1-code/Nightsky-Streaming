@@ -6,19 +6,19 @@ Nightjar streams from outside the home network over a private VPN such as Tailsc
 
 ## Set up on Android
 
-Long-press a saved PC, choose **PC settings…**, then **Play away from home**. The guide has three steps:
+Long-press a saved PC, choose **PC settings…**, then **Play away from home**. The first step says whether this PC is ready to be played from other networks, or which step is left: turning on Play over the internet on the PC or on this device, or opening Nightjar once at home. Desktop says the same in the PC's **View details**. A PC that is ready needs no VPN, so the guide goes straight to the test. Otherwise it has three steps:
 
 1. **Prepare at home.** Pair on the home network, check that a normal stream works, and keep the PC awake. Waking a sleeping PC from outside needs an always-on device on the home network, such as a [wake relay](#wake-the-pc-from-away); the guide does not set one up.
 2. **Connect your devices.** **Open Tailscale setup** opens the official installation guide. Install Tailscale on the PC and on this device, sign in to your own account on both, and enable the connection. An existing VPN works as well. If Nightjar does not find the PC on the VPN, save its VPN address with **Add address**.
 3. **Test this PC.** Switch this device to another network, such as mobile data, and run the test. It sends five small HTTPS requests that verify the paired PC's certificate. It does not start a game or a stream, measure bandwidth or change the host, and leaving the screen cancels it.
 
 <p align="center">
-  <img src="assets/shots/tv-away-from-home.png" width="720" alt="Play away from home on a TV, step 2 of 3, Connect your devices: a private VPN such as Tailscale connects this device and the PC, with an Open Tailscale setup button and Previous and Next">
+  <img src="assets/shots/tv-away-from-home.webp" width="720" alt="Play away from home on a TV, step 2 of 3: connect both devices with a private VPN such as Tailscale">
 </p>
 
 ## Without a VPN
 
-**Settings → Streaming → Play over the internet** (on by default) reaches a PC without a VPN or port forwarding when its host offers it (Rubylight with Play over the internet on). Away from home, Nightjar tries the local network, then the PC's IPv6 address, then a forwarded port, and only then a direct path that both sides punch through their routers, found through a public peer-to-peer directory that holds only encrypted notes ([Privacy](PRIVACY.md)). Connect once on the PC's network first, so the PC can give this device its key. The PC's line names the path in use, and when none works it lists each path and why it failed.
+**Settings → Streaming → Play over the internet** (on by default) reaches a PC without a VPN or port forwarding when its host offers it (Rubylight with Play over the internet on). Away from home, Nightjar tries the local network, the PC's IPv6 address and a forwarded port, and, if none of them answers within a second, also a direct path that both sides punch through their routers, found through public servers and a public peer-to-peer directory that holds only encrypted notes ([Privacy](PRIVACY.md)). Connect once at home or through a VPN such as Tailscale first, so the PC can give this device its key. While Nightjar still looks, the PC's line says so. The PC's line names the path in use. When none works, Nightjar says what to do from where you are: set the PC up once you're home, check your VPN, turn on **Play over the internet**, wake the PC, or try another network. The paths it tried and why each failed are in **View details** on desktop and in the message you get when you open the PC on Android.
 
 A VPN still works where this cannot: two routers that both change ports per destination can't be punched through. Turn the setting off to never look up or punch a path.
 
@@ -27,7 +27,7 @@ A VPN still works where this cannot: two routers that both change ports per dest
 Wake-on-LAN's magic packets don't cross the internet, so a sleeping PC can't be woken from away on its own. With a Rubylight PC that offers it, a wake relay does it for you: an always-on computer on the PC's network, such as a Linux mini PC, that runs desktop Nightjar's `nightjar wake-relay` ([how to run one](../protocol/desktop/README.md#away-wake-relay)). Set it up once:
 
 1. Pair the relay computer with the PC in Nightjar, on the PC's network.
-2. In the Rubylight console, turn on **Host control** for the relay and **Away wake relay** with Play over the internet ([the PC's side](https://github.com/RamazanKara/Rubylight/blob/main/docs/internet-play.md#away-wake-relay)).
+2. In the Rubylight console, turn on **Host control** for the relay (**Devices**, **Settings** beside it, **Custom permissions**), and **Play over the internet** and **Remote wake relay** under **Settings → Network → Discovery and internet** ([the PC's side](https://github.com/RamazanKara/Rubylight/blob/main/docs/internet-play.md#away-wake-relay)).
 3. Keep `nightjar wake-relay` running on it.
 4. Connect this device once on the home network, so the PC gives it its wake access.
 
@@ -41,7 +41,7 @@ Nightjar distinguishes three kinds of address when polling a PC and choosing str
 - **Private overlay VPN (Tailscale / CGNAT):** `100.64.0.0/10` (RFC 6598 Shared Address Space) and Tailscale's `fd7a:115c:a1e0::/48` IPv6 prefix. These are **not** treated as public WAN addresses and **not** treated as LAN; Nightjar keeps conservative VPN packet sizing (`1024` bytes) and skips LAN-only probes.
 - **Public Internet (WAN):** publicly routable IPv4/IPv6 addresses (port forwarding) and punched **Play over the internet** paths.
 
-When a PC has multiple addresses (for example a home LAN IP, a Tailscale `100.x.y.z` IP, and an IPv6 or forwarded WAN address), Nightjar keeps the extra addresses alongside the primary slots and probes them in precedence order (**local LAN → manual/VPN → IPv6 → remote WAN → extra saved addresses**, then **Play over the internet** punch only when direct paths fail). Adding a third address preserves earlier endpoints instead of overwriting them, and pinning an address restricts polling to that single endpoint.
+When a PC has multiple addresses (for example a home LAN IP, a Tailscale `100.x.y.z` IP, and an IPv6 or forwarded WAN address), Nightjar keeps the extra addresses alongside the primary slots and probes them in precedence order (**local LAN → manual/VPN → IPv6 → remote WAN → extra saved addresses**, and away from home the **Play over the internet** path beside them, ended by the first address that answers). Adding a third address preserves earlier endpoints instead of overwriting them, and pinning an address restricts polling to that single endpoint.
 
 ## Test from Windows and Linux
 

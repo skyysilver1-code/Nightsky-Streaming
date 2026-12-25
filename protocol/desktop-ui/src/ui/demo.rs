@@ -7,11 +7,11 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use rubylight_native_api::library::{Artwork, Game, Library, Store};
 use nightjar_policy::http::{
     App, AppControl, Error, FileError, FileList, NativeCapabilities, RemoteFile, ServerInfo,
     TransferCancel, Uploaded,
 };
+use rubylight_native_api::library::{Artwork, Game, Library, Store};
 
 use super::files::FileHost;
 use super::{Launcher, Screen};
@@ -71,11 +71,21 @@ pub(crate) const COVERS: [&[u8]; 36] = covers!(
     "34", "35", "36",
 );
 
+macro_rules! wide {
+    ($($n:literal),* $(,)?) => {
+        [$(($n - 1, include_bytes!(concat!("../../../../app/src/debug/assets/demo/wide/", $n, ".jpg")) as &[u8])),*]
+    };
+}
+
+/// Wide art, drawn by `client/scripts/demo/covers_wide.mjs`.
+const WIDE: [(usize, &[u8]); 4] = wide!(2, 3, 4, 9);
+
 const RUNNING: usize = 1;
 /// What Continue holds, as in the design's Home: a game's place and the days since it was played.
-const RECENTS: [(usize, u64); 3] = [(2, 1), (8, 3), (3, 8)];
-const PLAYED_GAME: u32 = 1002;
-const FIRST_APP: u32 = 1000;
+const RECENTS: [(usize, u64); 6] = [(2, 1), (8, 3), (3, 8), (11, 12), (29, 20), (32, 45)];
+/// The first of [`RECENTS`]: what Home continues when nothing runs, and whose page the demo opens.
+pub(super) const PLAYED_GAME: u32 = 1002;
+pub(super) const FIRST_APP: u32 = 1000;
 const PROFILE: u64 = 1;
 pub const PAD: &str = "054c:0ce6";
 
@@ -135,6 +145,7 @@ pub fn fill(hosts: &mut Hosts, launcher: &mut Launcher, ctx: &egui::Context) {
             last_played: None,
             playtime_minutes: None,
             collections: Vec::new(),
+            update: None,
         })
         .collect();
     let apps: Vec<App> = games
@@ -171,7 +182,7 @@ pub fn fill(hosts: &mut Hosts, launcher: &mut Launcher, ctx: &egui::Context) {
         (crate::strings::en("Close window"), "Alt+F4"),
         (crate::strings::en("Fullscreen"), "F11"),
         (crate::strings::en("Desktop"), "Win+D"),
-        ("Screenshot", "Win+PrintScreen"),
+        (crate::strings::en("Screenshot"), "Win+PrintScreen"),
     ] {
         if let Err(why) = crate::shortcuts::save(&mut launcher.shortcuts, None, name, chord) {
             eprintln!("nightjar: demo shortcut {name}: {why}");
@@ -217,46 +228,92 @@ pub fn fill(hosts: &mut Hosts, launcher: &mut Launcher, ctx: &egui::Context) {
     launcher.go(Screen::Home);
 }
 
-/// The demo covers and their ambients on the library PC: at the start, and again on a new renderer
+/// The demo covers on the library PC: at the start, and again on a new renderer
 /// (Linux's switch to the GPU renderer), as the art cache does for a real PC.
 pub fn covers(hosts: &mut Hosts, ctx: &egui::Context) {
     let pc = &mut hosts.list[0];
     let Apps::Loaded(apps) = &pc.apps else { return };
     let ids: Vec<i32> = apps.iter().map(|app| app.id).collect();
     for (n, app) in ids.into_iter().enumerate() {
-        let image = image::load_from_memory(COVERS[n])
-            .expect("a demo cover")
-            .to_rgba8();
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [image.width() as usize, image.height() as usize],
-            &image,
-        );
-        let ambient = crate::ambient::bake(&image);
-        Arc::make_mut(&mut pc.ambient_glow)
-            .insert(app, crate::ambient::glow_of(&ambient));
-        let ambient_tex = ctx.load_texture(
-            format!("demo-ambient-{n}"),
-            ambient,
-            egui::TextureOptions::LINEAR,
-        );
+        let (image, hero_img, hero_soft) = pictures(n);
         let art_tex = ctx.load_texture(
             format!("demo-cover-{n}"),
             image.clone(),
             egui::TextureOptions::LINEAR,
         );
-        let hero_img = hero_art::flagship_hero(n)
-            .cloned()
-            .unwrap_or_else(|| synthesize_hero_banner(&image));
         let hero_tex = ctx.load_texture(
             format!("demo-hero-{n}"),
             hero_img,
             egui::TextureOptions::LINEAR,
         );
-        crate::ambient::register_cover(ctx, Some(art_tex.id()), Some(ambient_tex.id()), &image);
-        Arc::make_mut(&mut pc.ambient).insert(app, ambient_tex);
+        crate::ambient::register_cover(ctx, art_tex.id(), &image);
+        crate::ambient::register_prepared(ctx, hero_tex.id(), hero_soft);
         Arc::make_mut(&mut pc.art).insert(app, Art::Ready(art_tex));
         Arc::make_mut(&mut pc.hero_art).insert(app, Art::Ready(hero_tex));
     }
+}
+
+/// A demo cover, its wide art and the backdrop made from that.
+type Pictures = (
+    egui::ColorImage,
+    egui::ColorImage,
+    crate::ambient::PreparedCover,
+);
+
+fn made_pictures(n: usize) -> Pictures {
+    let image = decoded(COVERS[n]);
+    let hero = wide_art(n).unwrap_or_else(|| synthesize_hero_banner(&image));
+    let soft = crate::ambient::PreparedCover::from_wide(&hero);
+    (image, hero, soft)
+}
+
+#[cfg(not(test))]
+fn pictures(n: usize) -> Pictures {
+    made_pictures(n)
+}
+
+/// Kept for the next window: decoding and resampling them was most of the time it takes to make
+/// one, and some tests make dozens.
+#[cfg(test)]
+fn pictures(n: usize) -> Pictures {
+    static KEPT: [std::sync::OnceLock<Pictures>; COVERS.len()] =
+        [const { std::sync::OnceLock::new() }; COVERS.len()];
+    KEPT[n].get_or_init(|| made_pictures(n)).clone()
+}
+
+pub(super) fn decoded(jpeg: &[u8]) -> egui::ColorImage {
+    let image = image::load_from_memory(jpeg)
+        .expect("a demo picture")
+        .to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    egui::ColorImage::from_rgba_unmultiplied(size, &image)
+}
+
+/// The wide art of a game Home continues with, by its place in [`GAMES`].
+fn wide_art(n: usize) -> Option<egui::ColorImage> {
+    let (_, jpeg) = WIDE.iter().find(|(at, _)| *at == n)?;
+    Some(decoded(jpeg))
+}
+
+/// The running game's wide art, standing in for a stream's video.
+pub(crate) fn video_still(ctx: &egui::Context) -> egui::TextureHandle {
+    let art = wide_art(RUNNING).expect("the running game has wide art");
+    ctx.load_texture("demo-video", art, egui::TextureOptions::LINEAR)
+}
+
+/// Fills the window with `still`, cut to its shape as a game fills it.
+pub(crate) fn paint_still(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    still: &egui::TextureHandle,
+) {
+    let full = ctx.content_rect();
+    let fill = full.aspect_ratio() / still.aspect_ratio();
+    let uv = egui::Rect::from_center_size(
+        egui::pos2(0.5, 0.5),
+        egui::vec2(fill.min(1.0), (1.0 / fill).min(1.0)),
+    );
+    painter.image(still.id(), full, uv, egui::Color32::WHITE);
 }
 
 /// Builds a crisp 16:9 widescreen hero banner (`640x360`) from a demo cover's upper-middle
@@ -486,8 +543,7 @@ impl FileHost for DemoFiles {
 }
 
 mod driver;
-mod hero_art;
-pub use driver::{parse, DemoDialog, DemoMenu, Page, Step};
+pub use driver::{DemoDialog, DemoMenu, Page, Step, parse};
 
 #[cfg(test)]
 mod tests {
@@ -547,9 +603,8 @@ mod tests {
             "no default features"
         );
         assert!(
-            manifest
-                .lines()
-                .any(|line| line.trim() == r#"demo-library = ["nightjar-desktop-config/demo-library", "dep:image"]"#),
+            manifest.lines().any(|line| line.trim()
+                == r#"demo-library = ["nightjar-desktop-config/demo-library", "dep:image"]"#),
             "the feature adds only desktop-config's demo-library and image"
         );
         let workflow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -593,12 +648,18 @@ mod tests {
             })
         );
         assert_eq!(parse("contrast on"), Ok(Step::Contrast(true)));
+        assert_eq!(parse("work-offer on"), Ok(Step::WorkOffer(true)));
+        assert_eq!(parse("work-offer off"), Ok(Step::WorkOffer(false)));
+        assert!(parse("work-offer start").is_err());
         assert_eq!(
             parse("stats C:\\s.txt"),
             Ok(Step::Stats("C:\\s.txt".into()))
         );
         assert_eq!(parse("quit"), Ok(Step::Quit));
-        assert_eq!(parse("setting renderer \"Gpu\""), Ok(Step::Setting("renderer".into(), serde_json::json!("Gpu"))));
+        assert_eq!(
+            parse("setting renderer \"Gpu\""),
+            Ok(Step::Setting("renderer".into(), serde_json::json!("Gpu")))
+        );
         assert_eq!(parse("launch"), Ok(Step::Launch));
         for bad in [
             "setting hdr",

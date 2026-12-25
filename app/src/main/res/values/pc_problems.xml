@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pc_problem_picture_stopped">The picture stopped on the PC, and the PC is starting it again. If it stays still for half a minute, reconnect.</string>
+    <string name="pc_problem_display_lost">The screen this stream shows disappeared on the PC. The PC waits for it to come back. If it doesn’t, reconnect.</string>
+    <string name="pc_problem_sound_stopped">The PC stopped sending sound. Reconnect to get it back.</string>
+    <string name="pc_problem_sound_unavailable">The PC can’t pick up its sound right now, so the stream is silent. It keeps trying. If the sound stays away, check the sound output on the PC and reconnect.</string>
+    <string name="pc_problem_sound_not_connected">This device’s sound connection didn’t reach the PC. Reconnect. If it stays silent, a firewall or VPN may be blocking it.</string>
+    <string name="pc_problem_controller_driver">The PC’s virtual controller driver isn’t working, so games can’t see your controller. Reconnect. If that doesn’t help, run the setup of the streaming app on the PC again and select the gamepad driver.</string>
+    <string name="pc_problem_input_not_ready">The PC isn’t ready for all of your controls yet. If that doesn’t change in a few seconds, reconnect.</string>
+    <string name="pc_problem_input_blocked">Windows on the PC refused some of your input. This can happen while the PC is locked or asks for permission. If so, sign in or answer the question on the PC.</string>
+    <string name="pc_problem_input_not_allowed">The PC ignores some of this device’s input because its permissions don’t allow it. On the PC, open the streaming app’s console, select this device under “Devices” and allow the keyboard, mouse or controllers. Then reconnect.</string>
+    <string name="pc_problem_games_on_monitor">Games open on the PC’s own monitor instead of in this stream. On the PC, open the streaming app’s console, select this device under “Devices” and set “Monitor layout while streaming” to “Exclusive”. Then reconnect.</string>
+    <string name="stream_problem_sound_off">The stream’s sound is turned off on this device. Turn it back on under Audio.</string>
+    <string name="stream_problem_device_volume">This device’s volume is at zero. Turn it up to hear the stream.</string>
+    <string name="pc_problem_xbox_controllers_full">Windows shows games at most four Xbox controllers, and four are in use. So one of yours plays as a DualShock 4. Many games know it too, but not all.</string>
+    <string name="pc_problem_hdr_picture_unlabelled">This game’s picture looks like HDR10, but Windows doesn’t say so. If colors look washed out, turn HDR off in the game.</string>
+    <string name="pc_problem_hdr_needs_real_display">This game only offers HDR on a real HDR display. Connect an HDR monitor or TV, or a dummy plug that reports HDR, to the PC’s graphics card.</string>
+    <string name="pc_colour_looks_like_hdr10">This game’s picture looks like HDR10, but Windows doesn’t say so. If colors look washed out, read it as HDR10. If they look wrong afterwards, undo it.</string>
+    <string name="pc_colour_read_as_hdr10">The PC reads this game’s picture as HDR10 for this stream. If colors look wrong now, undo it.</string>
+    <string name="pc_colour_can_play_on">This game only offers HDR on a real HDR display, not on the virtual one you see now. The PC can play it on %1$s from its next start.</string>
+    <string name="pc_colour_play_on_needs_host_control">This game only offers HDR on a real HDR display, not on the virtual one you see now. To play it on %1$s, turn on Host control for this device in the PC’s web UI.</string>
+    <string name="pc_colour_play_on_is_the_owners">This game only offers HDR on a real HDR display, not on the virtual one you see now. The device that started the stream can have the PC play it on %1$s from its next start.</string>
+    <string name="pc_colour_plays_on_hdr_display">From its next start, the PC plays this game on its HDR display. This is saved for the game.</string>
+    <string name="pc_colour_button_read_as_hdr10">Read as HDR10</string>
+    <string name="pc_colour_button_play_on">Play on %1$s next time</string>
+</resources>

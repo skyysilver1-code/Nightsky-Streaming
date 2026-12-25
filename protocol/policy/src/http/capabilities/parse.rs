@@ -88,6 +88,7 @@ impl Evidence {
             cursor_shape_version: -1,
             frame_warp_version: -1,
             frame_warp_protocol: -1,
+            motion_cover_version: -1,
             native_api_version: -1,
             power_action_version: -1,
             hdr_formats: -1,
@@ -114,8 +115,12 @@ impl Evidence {
             pairing_pake_version: -1,
             session_ciphers: -1,
             ltr_ack_version: -1,
+            input_repeat_version: -1,
             hdr_calibration_version: -1,
             gamepad_override_version: -1,
+            pairing_guide_version: -1,
+            wifi_keepawake_version: -1,
+            screen_change_version: -1,
             ..Default::default()
         };
         let (mut encoder, mut initial_encoder) = (false, false);
@@ -149,9 +154,23 @@ impl Evidence {
                 }
                 "NetworkPathVersion" => e.network_path_version = i32::from(text.trim() == "1"),
                 "ControllerPreparation" => e.controller_preparation = text.trim() == "1",
+                "PairingGuide" => {
+                    // This hint is shown before pairing. Conflicting or malformed
+                    // hints leave the user with the host-independent directions.
+                    let version = unsigned(&text, 0xFFFF) as i32;
+                    e.pairing_guide_version = if e.pairing_guide_version == -1
+                        && field.elements().next().is_none()
+                        && text.trim() == version.to_string()
+                    {
+                        version
+                    } else {
+                        0
+                    };
+                }
                 "CursorShapeVersion" => e.cursor_shape_version = unsigned(&text, 0xFFFF) as i32,
                 "FrameWarpVersion" => e.frame_warp_version = unsigned(&text, 0xFFFF) as i32,
                 "FrameWarpProtocol" => e.frame_warp_protocol = unsigned(&text, 0xFFFF) as i32,
+                "MotionCoverVersion" => e.motion_cover_version = unsigned(&text, 0xFFFF) as i32,
                 "HdrFormats" => e.hdr_formats = unsigned(&text, 0xFF) as i32,
                 "FecControlVersion" => e.fec_control_version = unsigned(&text, 0xFFFF) as i32,
                 "BandwidthProbeVersion" => {
@@ -211,11 +230,20 @@ impl Evidence {
                 rubylight_protocol::session_cipher::LTR_ACK_SERVERINFO_FIELD => {
                     e.ltr_ack_version = unsigned(&text, 0xFFFF) as i32
                 }
+                rubylight_protocol::input_repeat::SERVERINFO_FIELD => {
+                    e.input_repeat_version = unsigned(&text, 0xFFFF) as i32
+                }
                 rubylight_protocol::hdr_calibration::SERVERINFO_FIELD => {
                     e.hdr_calibration_version = unsigned(&text, 0xFFFF) as i32
                 }
                 rubylight_protocol::gamepad_override::GAMEPAD_OVERRIDE_SERVERINFO_FIELD => {
                     e.gamepad_override_version = unsigned(&text, 0xFFFF) as i32
+                }
+                rubylight_protocol::wifi_keepawake::SERVERINFO_FIELD => {
+                    e.wifi_keepawake_version = unsigned(&text, 0xFFFF) as i32
+                }
+                rubylight_protocol::screen_change::SERVERINFO_FIELD => {
+                    e.screen_change_version = unsigned(&text, 0xFFFF) as i32
                 }
                 "NativeApiVersion" => e.native_api_version = unsigned(&text, 0xFFFF) as i32,
                 "PowerActionVersion" => e.power_action_version = unsigned(&text, 0xFFFF) as i32,

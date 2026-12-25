@@ -10,6 +10,7 @@
 //! - [`session`]: active stream controls, Control Center actions, host audio/guests, and shortcuts.
 //! - [`events`]: worker event pump, screensaver policy, launch curtain tracking, and stream stats.
 //! - [`overlay`]: stream HUD, launch curtain, and Control Center overlay UI.
+//! - [`tips`]: what a stream leaves for the stream tips, and Home's card.
 //! - [`render`]: main-loop sleep scheduling, egui frame dispatch, and cover texture LRU eviction.
 
 use std::collections::{BTreeSet, HashMap};
@@ -18,12 +19,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use nightjar_core::session::Interrupt;
+use nightjar_core::wol::Wakes;
 use nightjar_desktop_config::config::{MouseMode, Settings, Store};
 use nightjar_desktop_config::stream_types::Display;
 use nightjar_desktop_ui::hosts_model::{
     Apps, Host as UiHost, Hosts as UiHosts, Reach, merge_native,
 };
 use nightjar_desktop_ui::input_source::InputSource;
+use nightjar_desktop_ui::nav_repeat::NavRepeat;
 use nightjar_desktop_ui::pads_view::PadsView;
 use nightjar_desktop_ui::ui::{Command, ConnectingView, Launcher};
 use nightjar_policy::hosts::HostReachState;
@@ -44,12 +47,16 @@ mod render;
 mod session;
 #[cfg(test)]
 mod tests;
+mod tips;
 
 use input::StreamInputMode;
+pub(crate) use input::background_after;
 use overlay::Overlay;
 
 /// Maximum number of ready box-art GPU textures retained in VRAM on the TV before LRU eviction.
 const MAX_COVER_TEXTURES: usize = 56;
+/// The same for wide art, which only the game on the stage shows.
+const MAX_WIDE_TEXTURES: usize = 5;
 /// Wait before retrying a cover whose fetch failed transiently (offline PC or network error).
 const ART_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// Keep the TV screen awake for 5 minutes after controller input or stream end (matching desktop).
@@ -64,60 +71,230 @@ pub fn send_event(tx: &Sender<Event>, event: Event) -> bool {
     ok
 }
 
+/// A PC found at an address the player typed.
+pub struct AddedPc {
+    pub uuid: String,
+    pub name: String,
+}
+
 /// What worker threads report to the main thread.
 pub enum Event {
     HostsChanged,
     /// What the TV says of its panel, which "native" streams follow.
     Panel(Display),
-    Added { result: Result<String, String> },
-    Paired { uuid: String, result: Result<(), String> },
+    /// The TV's menu language, which "System default" follows.
+    SystemLanguage(String),
+    /// The answer to a PC added by hand, with the address as it was typed.
+    Added {
+        address: String,
+        result: Result<AddedPc, String>,
+    },
+    /// Pairing `attempt` with a PC ended (`crate::pairing::Attempts`).
+    Paired {
+        uuid: String,
+        attempt: u64,
+        result: Result<(), String>,
+    },
     /// The PC's games and its server info (boxed: the info is large beside the other events).
-    Apps { uuid: String, result: Result<(Vec<HostApp>, Box<ServerInfo>), String> },
+    Apps {
+        uuid: String,
+        result: Result<(Vec<HostApp>, Box<ServerInfo>), String>,
+    },
     Cover {
         uuid: String,
         app_id: i32,
         version: String,
         image: egui::ColorImage,
-        ambient: egui::ColorImage,
         prepared: nightjar_desktop_ui::ambient::PreparedCover,
     },
-    CoverMissing { uuid: String, app_id: i32, version: String },
-    CoverFailed { uuid: String, app_id: i32, version: String },
+    CoverMissing {
+        uuid: String,
+        app_id: i32,
+        version: String,
+    },
+    CoverFailed {
+        uuid: String,
+        app_id: i32,
+        version: String,
+    },
+    /// A game's wide art with the soft copy a stage puts behind it; None when the PC has none.
+    WideArt {
+        uuid: String,
+        app_id: i32,
+        version: String,
+        art: Option<(
+            egui::ColorImage,
+            nightjar_desktop_ui::ambient::PreparedCover,
+        )>,
+    },
+    WideArtFailed {
+        uuid: String,
+        app_id: i32,
+        version: String,
+    },
     /// A host's native API read (Rubylight): its capabilities, library, session and more.
-    Native { uuid: String, result: Result<Box<crate::hosts::NativeRead>, String> },
-    Quit { uuid: String, result: Result<(), String> },
+    Native {
+        uuid: String,
+        result: Result<Box<crate::hosts::NativeRead>, String>,
+    },
+    Quit {
+        uuid: String,
+        result: Result<(), String>,
+    },
+    /// The PC's answer to a Disconnect or Terminate tile.
+    ControlAction {
+        uuid: String,
+        result: Result<(), String>,
+    },
+    /// Update now was sent for the game `title`; true when its `store` was asked.
+    GameUpdate {
+        uuid: String,
+        store: String,
+        title: String,
+        result: Result<bool, String>,
+    },
     /// A detached native session action completed on the PC; refresh host state and game list.
-    RefreshHost { uuid: String },
-    Woke { result: Result<(), String> },
-    Stage { session_id: u64, stage: String },
-    StreamStarted { session_id: u64, running: Box<Running> },
+    RefreshHost {
+        uuid: String,
+    },
+    /// The wake packets of wake `run` for the PC `host` went out, or none could.
+    Woke {
+        host: u64,
+        run: u64,
+        result: Result<(), String>,
+    },
+    Stage {
+        session_id: u64,
+        stage: String,
+    },
+    StreamStarted {
+        session_id: u64,
+        running: Box<Running>,
+    },
     /// The PC asks to confirm closing the running game before starting this one.
-    ConfirmReplace { session_id: u64 },
-    StreamFailed { session_id: u64, message: String },
-    StreamEnded { session_id: u64, message: String },
-    Rumble { session_id: u64, controller: u16, low: u16, high: u16 },
-    ConnectionPoor { session_id: u64, poor: bool },
+    /// `played`: the game that would close, when another device plays it.
+    ConfirmReplace {
+        session_id: u64,
+        played: Option<nightjar_policy::http::PlayingOn>,
+    },
+    StreamFailed {
+        session_id: u64,
+        message: String,
+    },
+    /// The game to resume is another device's now.
+    StreamMoved {
+        session_id: u64,
+        device: String,
+    },
+    /// Another device plays on the PC: whether to ask before the start goes on.
+    PlayedElsewhere {
+        session_id: u64,
+        read: Box<nightjar_policy::http::StreamMove>,
+    },
+    /// The stream is over, with the reason when it was not ended as asked.
+    StreamEnded {
+        session_id: u64,
+        code: i32,
+        reason: Option<String>,
+    },
+    Rumble {
+        session_id: u64,
+        controller: u16,
+        low: u16,
+        high: u16,
+    },
+    /// The same for the motors in the triggers.
+    TriggerRumble {
+        session_id: u64,
+        controller: u16,
+        left: u16,
+        right: u16,
+    },
+    /// The colour a game gives a controller's light.
+    Led {
+        session_id: u64,
+        controller: u16,
+        rgb: [u8; 3],
+    },
+    ConnectionPoor {
+        session_id: u64,
+        poor: bool,
+    },
     /// The PC's answer to a bitrate change: the rate it now streams at.
-    Bitrate { session_id: u64, result: Result<u32, String> },
+    Bitrate {
+        session_id: u64,
+        result: Result<u32, String>,
+    },
+    /// The same over the control stream (0x553C), or the answer to the question at its start.
+    RateChange {
+        session_id: u64,
+        result: rubylight_protocol::rate_change::RateChangeResult,
+    },
     /// The host's launch curtain state (control message 0x5548).
-    Curtain { session_id: u64, state: rubylight_protocol::launch_curtain::CurtainState },
+    Curtain {
+        session_id: u64,
+        state: rubylight_protocol::launch_curtain::CurtainState,
+    },
+    /// A PC page's worker has an answer (`pages`), which the page takes in when it is drawn.
+    PageAnswered,
     /// A line to show from a worker.
     Toast(String),
+    /// A change to the PC list that a worker or the host manager could not save.
+    SaveFailed {
+        what: &'static str,
+        error: std::io::Error,
+    },
     /// The PC asks for a controller's motion sensor at `rate_hz` (0 stops it).
-    Motion { session_id: u64, controller: u16, kind: u8, rate_hz: u16 },
+    Motion {
+        session_id: u64,
+        controller: u16,
+        kind: u8,
+        rate_hz: u16,
+    },
     /// The PC's guests on this game, read or changed.
-    Guests { session_id: u64, answer: crate::guests::GuestsAnswer },
+    Guests {
+        session_id: u64,
+        answer: crate::guests::GuestsAnswer,
+    },
+    /// What the PC knows of the stream, read for the Control Center or after a Doctor's step.
+    Doctor {
+        session_id: u64,
+        answer: crate::doctor::DoctorAnswer,
+    },
     /// The PC's night mode and headphone surround, read or changed.
-    HostAudio { session_id: u64, answer: crate::extras::AudioAnswer },
+    HostAudio {
+        session_id: u64,
+        answer: crate::extras::AudioAnswer,
+    },
     /// A sleep, restart, shut down or host update worker's answer.
     Power(crate::power::Answer),
     /// The PC's answer to approving or denying a device waiting to pair.
-    PairingAnswer { uuid: String, request: String, name: String, denied: bool, result: Result<(), String> },
+    PairingAnswer {
+        uuid: String,
+        request: String,
+        name: String,
+        denied: bool,
+        result: Result<(), String>,
+    },
     /// Quick Suspend's state or refusal (0x554B).
-    Suspend { session_id: u64, report: rubylight_protocol::quick_suspend::HostState },
+    Suspend {
+        session_id: u64,
+        report: rubylight_protocol::quick_suspend::HostState,
+    },
+    /// A text field on the PC got or lost the focus (0x553B).
+    TextField {
+        session_id: u64,
+        kind: rubylight_protocol::text_input::NoticeKind,
+    },
     /// Instant Replay's state, and a clip the PC saved (0x554A).
-    ReplayState { session_id: u64, report: rubylight_protocol::stream_dvr::HostState },
-    ReplayClip { session_id: u64, clip: rubylight_protocol::stream_dvr::ClipResult },
+    ReplayState {
+        session_id: u64,
+        report: rubylight_protocol::stream_dvr::HostState,
+    },
+    ReplayClip {
+        session_id: u64,
+        clip: rubylight_protocol::stream_dvr::ClipResult,
+    },
 }
 
 impl Event {
@@ -128,13 +305,18 @@ impl Event {
         match self {
             Event::StreamEnded { session_id, .. }
             | Event::Rumble { session_id, .. }
+            | Event::TriggerRumble { session_id, .. }
+            | Event::Led { session_id, .. }
             | Event::Motion { session_id, .. }
             | Event::ConnectionPoor { session_id, .. }
             | Event::Bitrate { session_id, .. }
+            | Event::RateChange { session_id, .. }
             | Event::Curtain { session_id, .. }
             | Event::Guests { session_id, .. }
+            | Event::Doctor { session_id, .. }
             | Event::HostAudio { session_id, .. }
             | Event::Suspend { session_id, .. }
+            | Event::TextField { session_id, .. }
             | Event::ReplayState { session_id, .. }
             | Event::ReplayClip { session_id, .. } => Some(*session_id),
             _ => None,
@@ -150,12 +332,42 @@ struct LaunchSpec {
     intent: LaunchIntent,
 }
 
+impl LaunchSpec {
+    /// The way back to this stream: it resumes the game, beside another device's stream if it was
+    /// so before, and never starts or replaces one. A control tile starts again beside the game.
+    fn again(self) -> Self {
+        if self.intent.control_tile {
+            return Self {
+                intent: LaunchIntent {
+                    control_tile: true,
+                    ..Default::default()
+                },
+                ..self
+            };
+        }
+        Self {
+            intent: LaunchIntent {
+                resume_only: true,
+                join_running: self.intent.join_running,
+                ..Default::default()
+            },
+            ..self
+        }
+    }
+}
+
 /// A start in progress: what the launcher's connecting scene shows, and how to stop it.
 struct Connecting {
     session_id: u64,
     view: ConnectingView,
     interrupt: Interrupt,
     launch: LaunchSpec,
+    /// Brings back a stream that dropped, on its own.
+    recovering: bool,
+    /// The connecting screen says so while no controller is connected.
+    wants_controller: bool,
+    /// The size, rate and bitrate asked for, on the card of a start that fails.
+    mode: String,
     /// Session-scoped events received while `Session::start` was finishing, replayed right after
     /// `Event::StreamStarted`.
     pending_events: Vec<Event>,
@@ -176,15 +388,35 @@ pub struct App<'a> {
     next_id: u64,
     pads_view: PadsView,
     multichannel: bool,
+    legacy_panel_limits: bool,
     pads: Pads,
     /// The TV's on-screen keyboard for text fields.
     keyboard: Keyboard,
-    /// The TV's keyboard is up during a stream, its text going to the PC (the Keyboard tile).
+    /// The TV's keyboard is up during a stream, its text going to the PC (the Keyboard tile, or a
+    /// text field on the PC).
     stream_keyboard: bool,
+    /// Whether a text field on the PC opened it.
+    text_follow: crate::text_follow::TextFollow,
+    /// "Auto-open keyboard for text fields", snapshotted for the active stream.
+    stream_follows_text: bool,
+    /// This stream has said what the keyboard is for.
+    keyboard_explained: bool,
     /// Mouse mode snapshotted for the active stream (honouring PC/game overrides).
     stream_mouse_mode: MouseMode,
+    /// Mouse speed and the side buttons snapshotted for the active stream, as above.
+    stream_mouse_speed: crate::input::MouseSpeed,
+    stream_mouse_nav_buttons: bool,
+    /// Controllers is Off for the stream: what the Control Center says to a connected controller.
+    stream_controllers_off: Option<String>,
     /// Send system keys snapshotted for the active stream (honouring PC/game overrides).
     stream_capture_system_keys: bool,
+    /// Auto-reconnect snapshotted for the active stream (honouring PC/game overrides).
+    stream_auto_reconnect: bool,
+    /// What the running stream shows over its picture, from its own effective settings.
+    stream_shows: overlay::StreamShows,
+    /// Nothing was pressed since the start, so Home may still take the place of the PC list once a
+    /// PC's library is there to show ([`events::opens_home`]).
+    just_started: bool,
     /// Currently applied SDL pointer/relative/Meta-key state so transitions stay idempotent.
     applied_input_mode: StreamInputMode,
     tx: Sender<Event>,
@@ -195,6 +427,12 @@ pub struct App<'a> {
     next_session_id: u64,
     connecting: Option<Connecting>,
     failed: Option<LaunchSpec>,
+    /// When Home looks for its stream tip again (`tip_step`).
+    tip_due: tips::Due,
+    /// The PC being woken: packets go out again until it answers, as on the desktop.
+    waking: Wakes,
+    /// When the PC being woken was last asked whether it is there.
+    wake_checked: Option<Instant>,
     /// A launch waiting on `Dialog::ConfirmReplace` before replacing another running game.
     pending_replace: Option<LaunchSpec>,
     running: Option<Running>,
@@ -210,12 +448,22 @@ pub struct App<'a> {
     /// Points per pixel of the last frame, to place the pointer.
     points_per_pixel: f32,
     input_source: InputSource,
+    /// The remote or a USB keyboard, whichever pressed a key of its own last (`input::key_device`).
+    key_device: InputSource,
+    /// OK held on something with options (Hold OK).
+    held_ok: crate::input::HeldOk,
+    /// Another app covers Nightjar. SDL still reads the controllers then, for the app in front.
+    background: bool,
     pub quit: bool,
+    /// The player was told that a change could not be saved (`save_failed`).
+    save_failed_told: bool,
     dirty: bool,
     /// Next egui repaint deadline (`None` when egui reported `Duration::MAX`).
     repaint_at: Option<Instant>,
     /// Short window after Guide/Back press during streaming where `guide_tick` needs timely wakes.
     guide_check_until: Option<Instant>,
+    /// The D-pad and stick directions held in the interface, which step again.
+    nav_repeat: NavRepeat,
     /// Monotonic launcher frame counter and per-texture last-used frame for VRAM cover LRU eviction.
     art_frame: u64,
     art_used: HashMap<egui::TextureId, u64>,
@@ -226,18 +474,25 @@ pub struct App<'a> {
     was_streaming: bool,
     /// Last applied screensaver-inhibit state so `SDL_DisableScreenSaver`/`Enable` stays idempotent.
     screen_awake_applied: Option<bool>,
+    /// Last applied host-polling pause state, reconciled in `pump` (see `sync_host_polling`).
+    polling_paused: bool,
 }
 
 impl<'a> App<'a> {
     pub fn new(sdl: &'a Sdl, multichannel: bool, egui: egui::Context) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
-        let hosts = Hosts::open(tx.clone())?;
-        // The panel's size and rate arrive from a thread (`Event::Panel`); 4K60 until then.
+        // The panel's size and rate arrive from a thread (`Event::Panel`); 4K60 until then,
+        // or 1080p60 on a TV older than webOS 5, which its NDL tells where the version can't be
+        // read.
+        let webos_major = match crate::ndl::media_path() {
+            crate::ndl::MediaPath::Legacy => Some(4),
+            _ => crate::settings::webos_major(),
+        };
         let probe = sdl.panel_probe();
         let panel_tx = tx.clone();
         let _ = std::thread::Builder::new().name("panel".into()).spawn(move || {
             let (panel, refresh_hz) = probe();
-            let display = crate::settings::tv_display(panel, refresh_hz);
+            let display = crate::settings::tv_display(panel, refresh_hz, webos_major);
             logf!(
                 "panel {panel:?} at {refresh_hz:?} Hz: native streams {}x{}, automatic frame rate {}",
                 display.width,
@@ -246,20 +501,26 @@ impl<'a> App<'a> {
             );
             send_event(&panel_tx, Event::Panel(display));
         });
-        let display = crate::settings::tv_display(None, None);
+        crate::locale::ask(&tx);
+        let display = crate::settings::tv_display(None, None, webos_major);
         let dir = crate::paths::data_dir();
         // The TV app's own settings before the shared catalog: cleared, not carried over.
         let _ = std::fs::remove_file(dir.join("webos_settings.json"));
         let first_start = !dir.join("settings.json").exists();
-        let store = Store::at(dir).map_err(|e| format!("The settings folder could not open: {e}"))?;
+        let store = Store::at(dir).map_err(|e| e.to_string())?;
+        // Last of what can fail: it starts polling the PCs.
+        let hosts = Hosts::open(tx.clone())?;
         let mut settings: Settings = store.settings();
+        let mut first_save = Ok(());
         if first_start {
             settings.ui_zoom = crate::settings::tv_zoom_percent();
-            let _ = store.save_settings(&settings);
+            first_save = store.save_settings(&settings);
         }
         let mut launcher = Launcher::new(settings, store.profiles(), store.shortcuts(), display);
         // Settings leaves out what only the desktop app does with a stream.
         launcher.tv = true;
+        // Interface scale's Auto, which Reset all settings goes back to, is the size of a first start.
+        launcher.auto_zoom = Some(crate::settings::tv_zoom_percent());
         // Favourite and hidden games, as the desktop keeps them (favourites.json, hidden_games.json).
         launcher.favourites = store.favourites();
         launcher.hidden_games = store.hidden_games();
@@ -267,7 +528,7 @@ impl<'a> App<'a> {
         // monitor.
         launcher.hdr_display = true;
         launcher.hdr_display_probe = Some(|| true);
-        launcher.input_source = InputSource::Keyboard;
+        launcher.input_source = InputSource::Remote;
         egui.options_mut(|o| o.zoom_with_keyboard = false);
         let waker: nightjar_desktop_config::hosts_types::Waker = Arc::new(|| {});
         let mut app = Self {
@@ -282,11 +543,21 @@ impl<'a> App<'a> {
             next_id: 0,
             pads_view: PadsView::default(),
             multichannel,
+            legacy_panel_limits: crate::settings::legacy_panel_limits(webos_major),
             pads: Pads::default(),
             keyboard: Keyboard::default(),
             stream_keyboard: false,
+            text_follow: Default::default(),
+            stream_follows_text: true,
+            keyboard_explained: false,
             stream_mouse_mode: MouseMode::Capture,
+            stream_mouse_speed: crate::input::MouseSpeed::default(),
+            stream_mouse_nav_buttons: true,
+            stream_controllers_off: None,
             stream_capture_system_keys: true,
+            stream_auto_reconnect: true,
+            stream_shows: overlay::StreamShows::default(),
+            just_started: true,
             applied_input_mode: StreamInputMode::default(),
             tx,
             rx,
@@ -295,6 +566,9 @@ impl<'a> App<'a> {
             next_session_id: 0,
             connecting: None,
             failed: None,
+            tip_due: tips::Due::default(),
+            waking: Wakes::default(),
+            wake_checked: None,
             pending_replace: None,
             running: None,
             running_launch: None,
@@ -303,24 +577,33 @@ impl<'a> App<'a> {
             overlay: Overlay::default(),
             window: (1920, 1080),
             points_per_pixel: 1.0,
-            input_source: InputSource::Keyboard,
+            input_source: InputSource::Remote,
+            key_device: InputSource::Remote,
+            held_ok: crate::input::HeldOk::default(),
+            background: false,
             quit: false,
+            save_failed_told: false,
             dirty: true,
             repaint_at: None,
             guide_check_until: None,
+            nav_repeat: NavRepeat::default(),
             art_frame: 0,
             art_used: HashMap::new(),
             art_landed: false,
             launcher_awake_until: None,
             was_streaming: false,
             screen_awake_applied: None,
+            polling_paused: false,
         };
         app.pads.configure(&app.launcher.settings);
         app.pads.set_mappings(app.store.controller_mappings());
-        app.model.discovering = true;
+        app.model.discovering = app.hosts.searching();
         app.model.has_identity = true;
         app.seed_initial_hosts();
         app.sync_model();
+        if let Err(e) = first_save {
+            app.save_failed("the first settings", &e);
+        }
         Ok(app)
     }
 
@@ -336,11 +619,15 @@ impl<'a> App<'a> {
     }
 
     fn is_connecting_session(&self, session_id: u64) -> bool {
-        self.connecting.as_ref().is_some_and(|c| c.session_id == session_id)
+        self.connecting
+            .as_ref()
+            .is_some_and(|c| c.session_id == session_id)
     }
 
     fn is_running_session(&self, session_id: u64) -> bool {
-        self.running.as_ref().is_some_and(|r| r.session_id == session_id)
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.session_id == session_id)
     }
 
     /// Input goes to the game: a stream with its Control Center closed and no launch curtain.
@@ -420,7 +707,10 @@ impl<'a> App<'a> {
                 HostReachState::Offline => Reach::Offline,
                 HostReachState::Unknown => Reach::Unknown,
             };
-            if was_reach != Reach::Online && host.reach == Reach::Online && !host.art_retry.is_empty() {
+            if was_reach != Reach::Online
+                && host.reach == Reach::Online
+                && !host.art_retry.is_empty()
+            {
                 let now = Instant::now();
                 for at in Arc::make_mut(&mut host.art_retry).values_mut() {
                     *at = now;
@@ -464,9 +754,13 @@ impl<'a> App<'a> {
             .filter(|h| {
                 h.reach == Reach::Online
                     && h.record.server_certificate.is_some()
-                    && h.info.as_ref().is_some_and(|i| i.capabilities.has(Feature::NativeApi))
+                    && h.info
+                        .as_ref()
+                        .is_some_and(|i| i.capabilities.has(Feature::NativeApi))
                     && !h.native.loading
-                    && h.native.full_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+                    && h.native
+                        .full_at
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
             })
             .map(|h| {
                 h.native.loading = true;
@@ -514,7 +808,9 @@ impl<'a> App<'a> {
         }
         self.pads.stop_rumble(self.sdl);
         self.pads.close_all(self.sdl);
-        let _ = self.store.save_settings(&self.launcher.settings);
+        if let Err(e) = self.store.save_settings(&self.launcher.settings) {
+            logf!("saving settings failed: {e}");
+        }
         self.hosts.shutdown();
     }
 }

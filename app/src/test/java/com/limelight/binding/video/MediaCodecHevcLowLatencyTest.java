@@ -476,7 +476,8 @@ public class MediaCodecHevcLowLatencyTest {
                 RecordingCodec.runtimeParameterCalls = 0;
                 try {
                     assertEquals(0, renderer.initializeDecoder(true));
-                    assertEquals(1, (int) ReflectionHelpers.getField(renderer, "outputBufferQueueLimit"));
+                    // Balanced may keep a second output only from a decoder that runs in its low-latency mode.
+                    assertEquals(disable ? 1 : 2, (int) ReflectionHelpers.getField(renderer, "outputBufferQueueLimit"));
                     assertEquals(!disable, (boolean) ReflectionHelpers.getField(renderer, "refFrameInvalidationActive"));
                     assertEquals(expectedToast ? 1 : 0, ShadowToast.shownToastCount());
                     if (expectedToast) {
@@ -503,6 +504,33 @@ public class MediaCodecHevcLowLatencyTest {
                     renderer.cleanup();
                 }
             }
+        }
+    }
+
+    // A decoder started without any low-latency key after a hang (VendorKeyHangs) is in the state HEVC Off
+    // sets up, so RFI goes the same way; a record of vendor keys only changes nothing.
+    @Test
+    @Config(shadows = com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
+            instrumentedPackages = "com.limelight.nvstream.jni")
+    public void aDecoderRecordedWithoutAndroidsFlagGetsNoHevcRfiFromLowLatencySupport() {
+        String key = VendorKeyHangs.key(OTHER_HEVC, HEVC);
+        String vendor = AML_LOW_LATENCY + "=1";
+        ShadowMediaCodecList.addCodec(decoder(OTHER_HEVC, HEVC));
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            for (List<String> hung : Arrays.asList(null, Arrays.asList(vendor), Arrays.asList(VendorKeyHangs.ANDROID_FLAG, vendor))) {
+                VendorKeyHangs.clear(activity.get());
+                MediaCodecHelper.forgetCodecList();
+                if (hung != null) VendorKeyHangs.record(activity.get(), key, hung);
+                PreferenceConfiguration prefs = new PreferenceConfiguration();
+                prefs.videoFormat = PreferenceConfiguration.FormatOption.FORCE_HEVC;
+                MediaCodecDecoderRenderer renderer = new MediaCodecDecoderRenderer(activity.get(), prefs,
+                        null, 0, false, false, "", null);
+                assertNotNull(ReflectionHelpers.getField(renderer, "hevcDecoder"));
+                assertEquals(String.valueOf(hung), hung == null || !hung.contains(VendorKeyHangs.ANDROID_FLAG),
+                        renderer.refFrameInvalidationHevc);
+            }
+        } finally {
+            VendorKeyHangs.clear(RuntimeEnvironment.getApplication());
         }
     }
 

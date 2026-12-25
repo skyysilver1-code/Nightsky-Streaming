@@ -123,9 +123,9 @@ public class FileTransferActivity extends NightjarActivity implements FileTransf
     protected void onCreate(Bundle state) {
         UiHelper.setLocale(this);
         super.onCreate(state);
-        FrameLayout content = TopAppBar.setUpPage(this, R.string.files_title, this::finish);
+        FrameLayout content = com.limelight.preferences.SubPage.alone(this, R.string.files_title, this::finish);
         views = new FileTransferViews(this);
-        content.addView(views.buildPage(
+        TopAppBar.addScrollingBody(content, views.buildPage(
                 this::launchPicker,
                 this::loadAccess,
                 () -> {
@@ -517,7 +517,7 @@ public class FileTransferActivity extends NightjarActivity implements FileTransf
         boolean listed = open && (uploadAccess == FileProblems.Access.READY || downloadAccess == FileProblems.Access.READY);
         views.filesHeading.setVisibility(listed ? View.VISIBLE : View.GONE);
         views.folder.setVisibility(listed ? View.VISIBLE : View.GONE);
-        views.files.setVisibility(listed ? View.VISIBLE : View.GONE);
+        views.files.setVisibility(listed && views.files.getChildCount() > 0 ? View.VISIBLE : View.GONE);
         showTransfers(open ? work.controller.rows() : Collections.emptyList());
         // The chosen PC's button is gone: Send files, or Check again while sending is not allowed, takes the
         // focus once shown, instead of the Up button.
@@ -791,7 +791,12 @@ public class FileTransferActivity extends NightjarActivity implements FileTransf
     public static final class Keeper extends ViewModel {
         TransferWork work;
 
+        public Keeper() {
+            RunningTransfers.attach(this);
+        }
+
         @Override protected void onCleared() {
+            RunningTransfers.detach(this);
             if (work != null) work.screenGone();
         }
     }

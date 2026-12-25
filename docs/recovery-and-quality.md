@@ -6,14 +6,16 @@ Nightjar keeps a stream running through transient failures and adapts its qualit
 
 ## Recovering a connection
 
-**Settings → Streaming → Recover interrupted streams** is on by default. After a temporary transport failure, a game stream reconnects to the same running game:
+**Settings → Streaming → Auto-reconnect** is on by default. After a temporary transport failure, a game stream reconnects to the same running game:
 
 | Rule | Value |
 | --- | --- |
-| Attempts | Up to five, after 1, 2, 4, 8 and 12 seconds |
+| Attempts | Up to five: the first at once, the next after 2, 4, 8 and 13 seconds. Each also waits until the network has a route to the PC, and for a PC that answered before on this network and is silent now. An attempt that finds the PC still closing the previous stream, or an older Sunshine (0.20 to 0.23.1) still counting it, counts as one of the five, and the next one follows. |
 | Budget | One minute, including connection startup |
 | Fresh budget | After the connection has stayed up for 30 seconds |
 | Cancel | Back in the progress dialog, or leaving the stream |
+
+A game stream that had shown a picture also reconnects when it gets none after a drop, or after you come back from another app. One that loses the PC before its first picture stays open with the reason and **Reconnect** instead of closing itself.
 
 Recovery only resumes the game that was running. It never sends a launch or quit request, never confirms replacing a game, and never takes over another device's session; it stops if the game is no longer running, its identity has changed, access is denied or the pairing is gone. Normal streams and a Resume tile recover. Remote Monitor, Input-only and host actions keep the manual **Reconnect**. These rules hold with every Moonlight-compatible host.
 
@@ -27,9 +29,9 @@ When the network disappears (Wi-Fi turned off or dropped), the stream shows "Net
 
 When a network returns, the stream continues in place where it can: after a [client roam](protocol/client-roaming.md), on the same address, or while there is no route yet, in which case the connection's own timeout decides. If the route to the PC now leaves from a different address that the connection cannot continue on, Nightjar reconnects to the same game immediately rather than waiting for the timeout; the immediate attempt still counts toward the budget. A network whose address arrives late, such as IPv6 before DHCP, is checked again each time its addresses change, up to the 10-second timeout.
 
-Immediate reconnects do not happen on mobile data unless **Keep streaming when the network changes** is on **Any network**, or when **Wait through network dropouts** is set above the 10-second timeout, since the tolerance then decides. Every attempt first waits while the PC has no route, checking every half second, instead of failing and backing off. If the minute ends without a route, the reconnect dialog says so.
+Immediate reconnects do not happen on mobile data unless **Seamless network roaming** is on **Any network**, or when **Network dropout timeout** is set above the 10-second timeout, since the tolerance then decides. Every attempt first waits while the PC has no route, checking every half second, instead of failing and backing off. The link can also be up and pass nothing. If the PC answered such a check when the stream started, or at a reconnect since, on the network the device is on now, the attempt waits until the PC answers again. It therefore starts within half a second of the link's return, instead of failing and leaving the next one to its delay. A PC that blocks its HTTP port is asked at its HTTPS port. Meanwhile the screen says **Waiting for the PC…**, or **Waiting for the network…** without a route, and **Stop reconnecting** (**Cancel** on Android) ends it. A controller's buttons and a keyboard's keys count there once you have pressed none for a second; sticks and triggers don't hold that up, so a button pressed now and then while you steer can still end it. One that never answered is not waited for. Nightjar forgets this when you start a stream yourself and when it closes. While the PC's line says **Internet (direct path)**, attempts start at once too: the check there reaches only Nightjar's own end of that path, which always answers. If the minute ends without a route, the reconnect dialog says so.
 
-Nightjar for Windows and Linux follows the same rules, checking the route to the PC once a second. With **Wait through network dropouts** at its default, Off, it also reconnects immediately, while its window is not minimized.
+Nightjar for Windows and Linux follows the same rules, checking the route to the PC once a second. With **Network dropout timeout** at its default, Off, it also reconnects immediately, while its window is not minimized.
 
 ### Leaving and returning
 
@@ -38,13 +40,13 @@ When the screen locks or Nightjar leaves the foreground, the stream stops; retur
 - A return after your own trip away (Home, another app, a task switch, a lock, or unplugging an external display while away) is not a retry: it uses no attempt, starts after one second and has its own minute to connect.
 - A connection lost while away, or a failure while resuming, counts as a retry and uses the budget.
 - Time away does not count toward the 30 seconds that earn a fresh budget, and does not refresh an exhausted one.
-- With **Recover interrupted streams** off, leaving the stream ends it.
+- With **Auto-reconnect** off, leaving the stream ends it.
 
 The microphone's mute state carries over automatic recovery, screen-lock resume, manual **Reconnect** and [video output changes](controls.md#tablet-zoom-and-external-displays) within a session, including a USB controller microphone muted by the host. It does not change the microphone setting and is not kept for a new session.
 
 ## Choosing automatic quality
 
-**Settings → Video → Automatic quality** is off by default, on Android and on Windows and Linux. When it is on, choose a mode, **Minimum resolution** (the short edge) and **Minimum frame rate**. The stream's resolution and frame rate are the upper bounds; a minimum above them is clamped. Aspect ratio and decoder alignment are preserved, and a stream that follows the native display follows fold, window and panel changes.
+**Settings → Video → Adaptive quality** is off by default, on Android and on Windows and Linux. When it is on, choose a mode, **Minimum resolution** (the short edge) and **Minimum frame rate**. The stream's resolution and frame rate are the upper bounds; a minimum above them is clamped. Aspect ratio and decoder alignment are preserved, and a stream that follows the native display follows fold, window and panel changes.
 
 | Mode | Behavior |
 | --- | --- |

@@ -219,6 +219,108 @@ public class PadEditorStudioTest extends ModernControllerHarness {
         controller.finishEditing(false);
     }
 
+    /** The sliders of a zone and of a custom button say what they set, and its value. */
+    @Test public void talkBackReadsWhatASliderSets() {
+        open();
+        editor.addTouchZone();
+        editor.addCustomButton();
+        java.util.List<android.widget.SeekBar> bars = new java.util.ArrayList<>();
+        collect(editor.panel(), bars);
+        assertTrue(bars.size() >= 5);
+        java.util.Set<String> names = new java.util.HashSet<>();
+        for (android.widget.SeekBar bar : bars) {
+            assertTrue("a slider without a name", bar.getContentDescription() != null);
+            names.add(bar.getContentDescription().toString());
+        }
+        assertTrue(names.contains(frame.getContext().getString(com.limelight.R.string.pad_zone_sensitivity)));
+        editor.selectZone(editor.draft().touchZones().get(0).id);
+        editor.selectedZone().setSensitivityPercent(150);
+        editor.changed();
+        boolean read = false;
+        for (android.widget.SeekBar bar : bars) {
+            read |= "150%".contentEquals(String.valueOf(androidx.core.view.ViewCompat.getStateDescription(bar)));
+        }
+        assertTrue("the value as shown", read);
+        controller.finishEditing(false);
+    }
+
+    /** Held upright with large text, "Nur für dieses Spiel" takes two lines: the switch grows with them. */
+    @Test
+    @Config(qualifiers = "de-w360dp-h740dp-port-xhdpi", fontScale = 2f)
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void theGameSwitchShowsItsWholeText() {
+        open();
+        assertTrue(editor.findViewById(com.limelight.R.id.pad_studio_more).performClick());
+        settle();
+        android.widget.TextView game = editor.findViewById(com.limelight.R.id.pad_editor_this_game);
+        assertTrue(game.isShown());
+        assertTrue(game.getLayout().getHeight() + " in " + game.getHeight(),
+                game.getLayout().getHeight() <= game.getHeight());
+        controller.finishEditing(false);
+    }
+
+    /** Side by side "Umsehen (Maus)" and "Umsehen (Stick)" were both cut to "Umsehen (…". */
+    @Test
+    @Config(qualifiers = "de-w800dp-h360dp-land-xhdpi")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void aZonesKindsCanBeToldApart() {
+        open();
+        editor.addTouchZone();
+        settle();
+        for (int name : new int[] {com.limelight.R.string.pad_edit_zone_look_mouse,
+                com.limelight.R.string.pad_edit_zone_look_stick}) {
+            java.util.ArrayList<View> found = new java.util.ArrayList<>();
+            editor.panel().findViewsWithText(found, frame.getContext().getString(name), View.FIND_VIEWS_WITH_TEXT);
+            boolean chip = false;
+            for (View view : found) {
+                if (!view.isClickable()) continue;
+                android.text.Layout text = ((android.widget.TextView) view).getLayout();
+                chip = true;
+                for (int line = 0; line < text.getLineCount(); line++) assertEquals(0, text.getEllipsisCount(line));
+            }
+            assertTrue(chip);
+        }
+        controller.finishEditing(false);
+    }
+
+    private static void collect(View view, java.util.List<android.widget.SeekBar> bars) {
+        if (view instanceof android.widget.SeekBar) bars.add((android.widget.SeekBar) view);
+        if (!(view instanceof android.view.ViewGroup)) return;
+        android.view.ViewGroup group = (android.view.ViewGroup) view;
+        for (int i = 0; i < group.getChildCount(); i++) collect(group.getChildAt(i), bars);
+    }
+
+    /** Undo keeps the last steps only: taking all of those back does not bring the saved layout back. */
+    @Test public void changesOlderThanUndoRemembersAreStillUnsaved() {
+        open();
+        editor.select(PadLayout.Control.LB);
+        editor.scaleBy(PadEditor.SCALE_STEP);
+        editor.select(PadLayout.Control.RB);
+        for (int i = 0; i < PadEditor.UNDO_STEPS; i++) editor.toggleHidden();
+        while (editor.canUndo()) editor.undo();
+        assertEquals(1.1f, editor.draft().spec(PadLayout.Control.LB).scale(), 1e-3);
+        assertTrue(editor.hasUnsavedChanges());
+        controller.finishEditing(false);
+    }
+
+    /** Plus after an opacity drag on a touch zone: Undo takes back the size alone, then the opacity. */
+    @Test public void aZonesSizeAndOpacityAreStepsOfTheirOwn() {
+        open();
+        editor.addTouchZone();
+        int opacity = editor.selectedZone().opacity;
+        float width = editor.selectedZone().right - editor.selectedZone().left;
+        editor.setOpacity(opacity + 10);
+        editor.setOpacity(opacity + 20);
+        editor.scaleBy(-PadEditor.SCALE_STEP);
+        assertTrue(editor.selectedZone().right - editor.selectedZone().left < width);
+        editor.undo();
+        assertEquals(width, editor.selectedZone().right - editor.selectedZone().left, 1e-4);
+        assertEquals(opacity + 20, editor.selectedZone().opacity);
+        editor.undo();
+        assertEquals(opacity, editor.selectedZone().opacity);
+        controller.finishEditing(false);
+    }
+
     @Test public void takingHoldOfALineIsOneLightTick() throws Exception {
         // Whatever ticked before in this process is forgotten: the interface's limiter is the process's.
         Method forget = Haptics.class.getDeclaredMethod("resetForTests");
@@ -287,6 +389,84 @@ public class PadEditorStudioTest extends ModernControllerHarness {
         surface.draw(canvas);
         surface.draw(canvas);
         assertTrue(editor.canUndo());
+        controller.finishEditing(false);
+    }
+
+    @Test public void redoReappliesUndoneEditsAndClearsOnNewEdit() {
+        open();
+        assertFalse(editor.canUndo());
+        assertFalse(editor.canRedo());
+        editor.select(PadLayout.Control.RB);
+        editor.scaleBy(.2f);
+        assertEquals(1.2f, editor.draft().spec(PadLayout.Control.RB).scale(), 1e-3);
+        assertTrue(editor.canUndo());
+        assertFalse(editor.canRedo());
+
+        editor.undo();
+        assertEquals(1.0f, editor.draft().spec(PadLayout.Control.RB).scale(), 1e-3);
+        assertFalse(editor.canUndo());
+        assertTrue(editor.canRedo());
+
+        editor.redo();
+        assertEquals(1.2f, editor.draft().spec(PadLayout.Control.RB).scale(), 1e-3);
+        assertTrue(editor.canUndo());
+        assertFalse(editor.canRedo());
+
+        // Undoing again and applying a fresh edit drops the stale redo branch.
+        editor.undo();
+        assertTrue(editor.canRedo());
+        editor.setOpacity(55);
+        assertFalse(editor.canRedo());
+        assertEquals(55, editor.draft().spec(PadLayout.Control.RB).opacity);
+        controller.finishEditing(false);
+    }
+
+    @Test public void liveTestModeSimulatesMultiTouchSticksAndButtonsLocallyWithoutEditingDraft() {
+        open();
+        assertFalse(editor.isTestMode());
+        float stickX = centreX(PadLayout.Control.LEFT_STICK);
+        float stickY = centreY(PadLayout.Control.LEFT_STICK);
+        float rtX = centreX(PadLayout.Control.RT);
+        float rtY = centreY(PadLayout.Control.RT);
+        int sentBefore = reports.size() + keys.size();
+
+        editor.setTestMode(true);
+        assertTrue(editor.isTestMode());
+        assertNull("entering test mode clears selection", editor.selected());
+
+        // Drag Left Stick right and upward in Live Test Mode.
+        touch(MotionEvent.ACTION_DOWN, stickX, stickY);
+        touch(MotionEvent.ACTION_MOVE, stickX + 80, stickY - 40);
+        assertTrue("stick should be active in Live Test Mode", editor.isTestPressed(PadLayout.Control.LEFT_STICK));
+        float[] defl = editor.testStickDeflection(PadLayout.Control.LEFT_STICK);
+        assertTrue("deflected right and up: " + defl[0] + "," + defl[1], defl[0] > 0.4f && defl[1] > 0.2f);
+
+        // Layout coordinates must NOT move while testing.
+        assertEquals(stickX, centreX(PadLayout.Control.LEFT_STICK), 0.01f);
+        assertEquals(stickY, centreY(PadLayout.Control.LEFT_STICK), 0.01f);
+        assertFalse("testing never creates undo edits", editor.canUndo());
+        assertEquals("live test mode never sends input packets to the stream", sentBefore, reports.size() + keys.size());
+
+        // Render a frame of Live Test Mode to exercise halos, stick arcs, and live HUD pill.
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                Math.max(1, surface.getWidth()), Math.max(1, surface.getHeight()),
+                android.graphics.Bitmap.Config.ARGB_8888);
+        try {
+            surface.draw(new android.graphics.Canvas(bmp));
+        } finally {
+            bmp.recycle();
+        }
+        touch(MotionEvent.ACTION_UP, stickX + 80, stickY - 40);
+
+        // Press RT button in Live Test Mode.
+        touch(MotionEvent.ACTION_DOWN, rtX, rtY);
+        assertTrue(editor.isTestPressed(PadLayout.Control.RT));
+        touch(MotionEvent.ACTION_UP, rtX, rtY);
+        assertFalse(editor.isTestPressed(PadLayout.Control.RT));
+
+        // Flip back to Edit Mode cleanly.
+        editor.setTestMode(false);
+        assertFalse(editor.isTestMode());
         controller.finishEditing(false);
     }
 }

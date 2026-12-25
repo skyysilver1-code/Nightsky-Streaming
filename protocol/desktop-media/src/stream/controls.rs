@@ -15,15 +15,29 @@ impl Streaming {
         )));
     }
 
+    #[cfg(windows)]
+    fn refresh_wlan_streaming(&mut self) {
+        if !self.facts.wlan_streaming {
+            return;
+        }
+        if let Some(wlan) = self.wlan.as_ref() {
+            wlan.rearm();
+        } else {
+            self.wlan = wlan::StreamingMode::begin(self.session.remote_address());
+        }
+        self.doctor.wlan_status = self
+            .wlan
+            .as_ref()
+            .map_or(wlan::Status::Inactive, wlan::StreamingMode::status);
+    }
+
     /// Notes a network change that moved the stream's route, whether or not the network was lost
     /// first: [`carried_packet_size`] reads it.
     pub(super) fn network_changed(&mut self, change: NetworkChange) {
         if change != NetworkChange::CarriesOn {
             self.network_moved = true;
             #[cfg(windows)]
-            if self.facts.wlan_streaming {
-                self._wlan = wlan::StreamingMode::begin();
-            }
+            self.refresh_wlan_streaming();
         }
     }
 
@@ -34,9 +48,7 @@ impl Streaming {
             return;
         }
         #[cfg(windows)]
-        if self.facts.wlan_streaming {
-            self._wlan = wlan::StreamingMode::begin();
-        }
+        self.refresh_wlan_streaming();
         if self.toast.as_ref().is_some_and(|(text, _)| {
             *text == tr(NETWORK_LOST) || *text == tr(NETWORK_LOST_RECONNECTING)
         }) {
@@ -90,6 +102,12 @@ impl Streaming {
         nightjar_policy::recovery::video_started(self.first_frame, self.plan.video_shown)
     }
 
+    /// Low latency really paced this stream's pictures: they waited for a refresh, and VRR and
+    /// V-Sync off left the pacing in charge.
+    pub fn paced_by_lowest_latency(&self) -> bool {
+        self.video_started() && self.pacer.paced(crate::config::FramePacing::Latency)
+    }
+
     fn connected_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
@@ -104,7 +122,14 @@ impl Streaming {
                 self.settings.auto_reconnect,
                 away,
                 self.connected_ms(),
-                self.retry_now,
+                // Only shorten the wait for an already retryable exit. A host refusal
+                // after resuming must still show its reason (Exit::retryable).
+                self.retry_now
+                    || (crate::ios_bridge::known_foldable()
+                        && self
+                            .mobile
+                            .resumed_at
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(10))),
                 self.video_started(),
             )?
         } else {
@@ -113,7 +138,10 @@ impl Streaming {
             plan.video_shown = false;
             plan
         };
-        plan.microphone_muted = self.microphone_muted;
+        plan.microphone_muted =
+            input::muted_by_player(self.muted_before_lock, self.microphone_muted);
+        // What the player picked in the stream menu holds after a reconnect.
+        MenuSettings::of(&self.settings).apply(&mut plan.settings);
         // The packets the running session negotiated: a resume of it asks for the same size and
         // probes nothing while the old one may still be live.
         plan.negotiated_packet_size =
@@ -144,6 +172,7 @@ impl Streaming {
                     .as_ref()
                     .and_then(|auto| auto.policy.locked()),
             );
+            system_keys::carry(self.host_id, self.plan.app.id, self.system_keys_toggled);
         }
         Some(plan)
     }
@@ -157,6 +186,37 @@ impl Streaming {
             .get_or_insert(self.settings.bitrate_kbps);
         self.settings.bitrate_kbps = kbps;
         self.plan.settings = self.settings.clone();
+    }
+
+    /// [`LaunchPlan::start_bitrate`] of this stream; None too where the PC takes the number for
+    /// its encoder's own (over HTTP, or an older one), as a start with it would look worse, and in
+    /// split screen, where it is a side's share of the whole screen's.
+    pub fn start_bitrate(&self) -> Option<StartBitrate> {
+        if self.split.is_some() {
+            return None;
+        }
+        self.rate_change
+            .as_ref()
+            .filter(|rates| rates.counts_as_start())?;
+        let pyrowave = self.facts.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_PYROWAVE != 0;
+        self.plan
+            .start_bitrate(self.facts.bitrate_kbps, pyrowave)
+            .filter(|_| !crate::second_screen::this_process())
+    }
+
+    /// The player keeps the bitrate set in this stream for the next ones.
+    pub fn keep_start_bitrate(&mut self) {
+        if self.start_bitrate() == Some(StartBitrate::Offered) {
+            let kbps = self.plan.settings.bitrate_kbps;
+            self.plan.bitrate_before_manual = Some(kbps);
+            self.start_bitrate_change = Some(kbps);
+        }
+    }
+
+    /// The bitrate the settings are to keep for the next streams, once
+    /// (`config::keep_start_bitrate`).
+    pub fn take_start_bitrate(&mut self) -> Option<u32> {
+        self.start_bitrate_change.take()
     }
 
     /// Automatic bitrate is on again: a reconnect starts from the settings' own bitrate with it.
@@ -189,7 +249,9 @@ impl Streaming {
     }
 
     pub fn controller_audio_available(&self) -> bool {
-        !cfg!(target_os = "ios") && self.sends_controllers() && self.settings.controller_audio
+        !cfg!(any(target_os = "ios", target_os = "tvos"))
+            && self.sends_controllers()
+            && self.settings.controller_audio
     }
 
     /// Whether this session tells the host about controllers: not with Controllers off, and never
@@ -246,7 +308,7 @@ impl Streaming {
         {
             self.microphone = None;
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let want_mic = permitted
                 && !self.microphone_muted
@@ -254,8 +316,8 @@ impl Streaming {
                 && self.session.microphone_available();
             let target = (want_mic, self.settings.mic_allow_bluetooth);
             if self.mobile.ios_audio_mic_state != Some(target) {
-                let enabling = want_mic
-                    && !self.mobile.ios_audio_mic_state.is_some_and(|(was, _)| was);
+                let enabling =
+                    want_mic && !self.mobile.ios_audio_mic_state.is_some_and(|(was, _)| was);
                 if enabling {
                     crate::ios_bridge::request_mic_permission();
                 }
@@ -355,6 +417,31 @@ impl Streaming {
         self.captured = self.takes_input();
     }
 
+    /// Whether the controllers are this window's. Steam's overlays in Game Mode take them without
+    /// taking its focus (`nightjar#429`).
+    pub(super) fn pads_focused(&self) -> bool {
+        crate::handheld::overlay::controllers_here(self.focused)
+    }
+
+    /// The controllers went to another window or a Steam overlay: the PC sees what they hold let
+    /// go, unless they play on in the background.
+    pub fn controllers_lost(&mut self, pads: &mut Gamepads) {
+        self.guide_menu = false;
+        if !self.settings.background_controllers {
+            pads.stop_rumble();
+            self.session.input(|q| pads.release(q));
+        } else {
+            pads.clear_local_chords(self.curtain_down());
+        }
+        self.guide_waiting = pads.guide_waiting();
+    }
+
+    /// Records the window's input-focus state when the stream starts before any SDL focus event
+    /// arrives (including while the Launch Curtain defers `set_capture`).
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
     /// Once per pass: the hook keeps the Tab of a stream hotkey Windows would take, while that
     /// hotkey can act and the grab does not have the keyboard.
     #[cfg(windows)]
@@ -375,11 +462,59 @@ impl Streaming {
     /// "Send system keys" as it holds now: with "System keys only in full screen", only while
     /// the window is full screen, which the Fullscreen and the Borderless window mode both are.
     pub(super) fn system_keys(&self) -> bool {
-        system_keys::sent(
+        system_keys::sent_now(
+            self.system_keys_toggled,
             self.settings.capture_system_keys,
             self.settings.system_keys_fullscreen_only,
             self.fullscreen,
         )
+    }
+
+    /// Whether there is anything to keep here: not where the stream takes no keys, and not in
+    /// gamescope, on a bare display or on an iPhone, iPad or Apple TV.
+    pub fn system_keys_offered(&self) -> bool {
+        self.takes_input()
+            && !crate::handheld::gamescope()
+            && !crate::kms::active()
+            && !cfg!(any(target_os = "ios", target_os = "tvos"))
+    }
+
+    /// The hotkey and the Control Center row: system keys to the PC, or kept here.
+    pub fn toggle_system_keys(&mut self, window: *mut SDL_Window) {
+        let to_pc = !self.system_keys();
+        // What is held goes up, an Alt or Win without opening anything on the PC.
+        self.mask_lone_modifier();
+        self.raise_all_keys();
+        self.system_keys_toggled = Some(to_pc);
+        if self.focused {
+            self.set_capture(window, self.captured);
+        }
+        self.show_toast(if to_pc {
+            tr("System keys such as Alt+Tab now go to the PC.")
+        } else {
+            tr("System keys such as Alt+Tab now stay on this computer.")
+        });
+    }
+
+    /// Where the system keys go now, for the Control Center's row.
+    pub fn system_keys_go_out(&self) -> bool {
+        self.system_keys()
+    }
+
+    /// Before a lone Alt or Win goes up on the PC: the key it ignores, so no menu opens.
+    pub(super) fn mask_lone_modifier(&mut self) {
+        let Some((code, _)) = self.lone_modifier.take() else {
+            return;
+        };
+        let held = if matches!(code, 0xA4 | 0xA5) {
+            modifier::ALT
+        } else {
+            modifier::META
+        };
+        self.session.input(|q| {
+            let _ = q.send_keyboard(0x8000 | system_keys::NEUTRAL_VK, true, held, 0);
+            let _ = q.send_keyboard(0x8000 | system_keys::NEUTRAL_VK, false, held, 0);
+        });
     }
 
     /// Once per pass: with "System keys only in full screen", the window going full screen or
@@ -406,7 +541,10 @@ impl Streaming {
 
     /// What the cursor request (`0x5540`) depends on now.
     pub(super) fn cursor_ask(&self, window: *mut SDL_Window) -> mouse_mode::CursorAsk {
-        let sdl_cursor_shows = if crate::kms::active() {
+        // iOS draws its pointer on the device, never on the monitor that has the picture.
+        let sdl_cursor_shows = if self.mobile.on_monitor {
+            false
+        } else if crate::kms::active() {
             // SAFETY: a live window; its renderer, if any, lives as long.
             let renderer = unsafe { SDL_GetRenderer(window) };
             renderer.is_null()
@@ -491,11 +629,69 @@ impl Streaming {
         }
     }
 
+    /// Whether the stream shows more pictures than iOS may leave the screen refreshes for: the
+    /// stream's own display link accepts 60 a second, SDL's 80.
+    #[cfg(target_os = "ios")]
+    pub fn needs_full_rate(&self) -> bool {
+        // A monitor's pictures follow its own display link.
+        self.facts.fps > 60 && !self.on_monitor()
+    }
+
+    /// Whether the stream's own display link runs, which asks iOS for the full refresh rate.
+    #[cfg(target_os = "ios")]
+    pub fn asks_for_full_rate(&self) -> bool {
+        self.macos_display_link.is_some()
+    }
+
+    /// iPhone Duo, once a pass: moving to its other screen takes the focus for a moment, and the
+    /// stream drops every touch until it is back. Where the app stands in front and the focus did not
+    /// return by itself, the stream takes it again.
+    pub fn keep_focus_on_duo(&mut self, window: *mut SDL_Window) {
+        const PATIENCE: Duration = Duration::from_millis(300);
+        if !crate::ios_bridge::known_foldable() {
+            return;
+        }
+        // SAFETY: a live window.
+        let has = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+        if has && self.focused {
+            self.mobile.unfocused_since = None;
+            return;
+        }
+        let since = *self.mobile.unfocused_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < PATIENCE {
+            return;
+        }
+        self.mobile.unfocused_since = None;
+        if !has {
+            // SDL answers with the window's focus event, which the stream takes as any other.
+            if crate::ios_bridge::regain_key(crate::ios_bridge::uikit_window(window)) {
+                eprintln!("nightjar: the focus did not come back after a fold, taking it");
+            }
+            return;
+        }
+        eprintln!("nightjar: the stream missed the focus coming back, taking input again");
+        self.focused = true;
+        self.audio_follows_focus(true);
+        if self.captured && !self.overlay_capture.any_open() && !self.agent_approval_holds_cursor {
+            self.set_capture(window, true);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// iPhone Duo: the fingers held as the app moved to its other screen are gone, whether or not
+    /// UIKit said so. One kept would make every later tap a second finger's.
+    pub fn forget_fingers(&mut self, pads: &Gamepads) {
+        self.raise_all_keys_with_pad_mask(pads.active_mask());
+    }
+
     /// Mouse capture: relative motion with a hidden, confined pointer.
     pub fn set_capture(&mut self, window: *mut SDL_Window, on: bool) {
         self.focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
-        let on = on && self.takes_input();
+        let on = on && self.takes_input() && !self.agent_approval_holds_cursor;
         self.captured = on;
+        if !on {
+            *self.direct_motion.stick() = None;
+        }
         // Automatic mouse mode: motion held for a click from before is stale now.
         if let Some(auto) = self.mouse_auto.as_mut() {
             auto.after_clicks.clear();
@@ -531,10 +727,15 @@ impl Streaming {
             system_keys::log_keyboard_grab_result(SDL_SetWindowKeyboardGrab(window, sdl_grab));
             // The Mac's shortcuts are the session's: only while this window is in front.
             #[cfg(target_os = "macos")]
-            self.direct_motion.set_mac_system_keys(window, grab && self.focused);
+            self.direct_motion
+                .set_mac_system_keys(window, grab && self.focused);
         }
         self.direct_motion.set_active(
-            on && !self.absolute && self.focused,
+            on && !self.absolute
+                && self.focused
+                && !self.radial_wheel_visible
+                && !self.agent_banner_pointer_active
+                && !self.agent_approval_holds_cursor,
             self.settings.mouse_speed,
         );
         // Automatic mouse mode & pointer region lock: confinement and Windows IME follow capture.
@@ -554,6 +755,7 @@ impl Streaming {
 
     pub(super) fn raise_all_keys_with_pad_mask(&mut self, active_pads_mask: u16) {
         self.release_shortcut();
+        self.lone_modifier = None;
         let (direct_keys, direct_buttons) = self.direct_motion.take_sent_down();
         let ref_size = (
             self.facts.width.clamp(1, i32::from(i16::MAX)) as i16,
@@ -562,6 +764,8 @@ impl Streaming {
         let mut mobile_actions = std::mem::take(&mut self.mobile.touch_actions_scratch);
         mobile_actions.clear();
         self.mobile.touch_sm.reset_contacts(&mut mobile_actions);
+        #[cfg(target_os = "ios")]
+        self.text_field.cancel_tap();
         let flush_pad = self.mobile.pad_runtime.state
             != nightjar_policy::onscreen_pad::VirtualGamepadState::default()
             || self.mobile.last_pad_sent;
@@ -573,14 +777,7 @@ impl Streaming {
         let mouse_down = &mut self.mouse_down;
         let touch = &mut self.touch;
         self.session.input(|q| {
-            release_held_inputs(
-                keys_down,
-                mouse_down,
-                direct_keys,
-                direct_buttons,
-                touch,
-                q,
-            );
+            release_held_inputs(keys_down, mouse_down, direct_keys, direct_buttons, touch, q);
             if !mobile_actions.is_empty() {
                 mobile.apply_touch_actions(&mobile_actions, ref_size, q);
             }
@@ -595,6 +792,26 @@ impl Streaming {
         if let Some(auto) = self.mouse_auto.as_mut() {
             auto.policy.set_buttons_held(recovery::now_ms(), false);
         }
+    }
+
+    /// Drawing and hit testing use the same controller settings on both screens.
+    pub fn onscreen_pad_shown(&self, pads: &Gamepads) -> bool {
+        nightjar_policy::onscreen_pad::should_show_onscreen_pad(
+            self.settings.show_onscreen_controls,
+            self.settings.osc_auto_hide,
+            self.settings.osc_only_l3_r3,
+            pads.connected_count() > 0,
+        ) && self.sends_controllers()
+    }
+
+    pub fn toggle_onscreen_controls(&mut self, pads: &Gamepads) {
+        let on = !self.settings.show_onscreen_controls;
+        self.settings.show_onscreen_controls = on;
+        if !on {
+            self.release_virtual_pad(pads);
+            self.mobile.osc_was_active = false;
+        }
+        self.needs_redraw = true;
     }
 
     /// Clears and flushes the virtual on-screen gamepad while preserving any physical controller
@@ -644,6 +861,478 @@ impl Streaming {
         let direct_win = self.direct_motion.take_sent_win_keys();
         self.session.input(|q| {
             release_held_win_keys(&mut self.keys_down, direct_win, q);
+        });
+    }
+
+    /// Current lock-free physical human-input preemption epoch.
+    pub fn human_input_epoch(&self) -> u64 {
+        self.direct_motion.human_input_epoch()
+    }
+
+    /// The part of [`Self::human_input_epoch`] that wasn't mouse movement. Read it second.
+    pub fn human_press_epoch(&self) -> u64 {
+        self.direct_motion.human_press_epoch()
+    }
+
+    /// Returns whether the physical `Ctrl+Alt+Esc` panic kill-switch was triggered (without clearing).
+    pub fn panic_kill_triggered(&self) -> bool {
+        self.direct_motion.panic_kill_triggered()
+    }
+
+    /// Atomically reads and clears the physical `Ctrl+Alt+Esc` panic kill-switch latch.
+    pub fn take_panic_kill_triggered(&self) -> bool {
+        self.direct_motion.take_panic_kill()
+    }
+
+    /// Immediately releases all locally held keys/buttons and latches the panic kill-switch flag.
+    pub fn trigger_panic_kill(&mut self) {
+        self.raise_all_keys();
+        self.direct_motion.trigger_panic_kill();
+    }
+
+    /// Moves this device's pointer to `(x, y)` in window units. The motion events that makes are
+    /// dropped before they reach the remote PC — even after relative capture is restored
+    /// (`nightjar#418`, [`direct_motion::PendingWarps`]).
+    pub fn warp_pointer(&self, window: *mut SDL_Window, x: f32, y: f32) {
+        self.direct_motion.warp(x, y, || {
+            // SAFETY: a live window, on the main thread.
+            unsafe { SDL_WarpMouseInWindow(window, x, y) }
+        });
+    }
+
+    /// Consumes a matching pending warp echo on the main-loop path (shared with
+    /// `DirectMotion`'s event filter so whichever path sees the echo first consumes it once).
+    pub fn consume_warp_echo(&self, event: &SDL_Event) -> bool {
+        self.direct_motion.consume_warp_echo(event)
+    }
+
+    /// Clears any pending in-stream warp-echo targets (called on stream begin/end).
+    pub fn clear_pending_warps(&self) {
+        self.direct_motion.clear_pending_warps();
+    }
+
+    /// Returns the active display geometry mapping logical window units to stream pixels.
+    pub fn display_geometry(
+        &self,
+        window: *mut SDL_Window,
+    ) -> rubylight_native_api::mcp_ipc::DisplayGeometry {
+        let stream_w = self.facts.width.max(1) as u32;
+        let stream_h = self.facts.height.max(1) as u32;
+        let (mut logical_w, mut logical_h, mut dpi_scale) = (stream_w, stream_h, 1.0_f32);
+        if !window.is_null() {
+            let (mut ww, mut wh) = (0_i32, 0_i32);
+            // SAFETY: `window` is a live SDL window on the main thread.
+            unsafe {
+                SDL_GetWindowSize(window, &mut ww, &mut wh);
+                let scale = SDL_GetWindowDisplayScale(window);
+                if scale.is_finite() && scale > 0.0 {
+                    dpi_scale = scale;
+                }
+            }
+            if ww > 0 && wh > 0 {
+                logical_w = ww as u32;
+                logical_h = wh as u32;
+            }
+        }
+        rubylight_native_api::mcp_ipc::DisplayGeometry {
+            stream_width: stream_w,
+            stream_height: stream_h,
+            logical_width: logical_w,
+            logical_height: logical_h,
+            dpi_scale,
+            display_id: None,
+            spectator_isolated: false,
+        }
+    }
+
+    /// Returns `(held_keys, held_buttons)` currently tracked by the stream.
+    pub fn mcp_held_counts(&self) -> (usize, usize) {
+        (self.keys_down.len(), self.mouse_down.len())
+    }
+
+    /// Builds a lightweight telemetry snapshot for `DevTelemetry`.
+    pub fn mcp_telemetry(
+        &self,
+        mcp_idle_overhead_us: u64,
+    ) -> rubylight_native_api::mcp_ipc::TelemetrySnapshot {
+        let stats = self.session.stats();
+        let (network_ms, jitter_buffer_ms) = stats
+            .rtt
+            .map(|(rtt, var)| (rtt.as_secs_f64() * 1000.0, var.as_secs_f64() * 1000.0))
+            .unwrap_or((0.0, 0.0));
+        let bytes = stats
+            .video
+            .packets_received
+            .saturating_mul(self.facts.packet_size.max(0) as u64);
+        let chroma_444 = self.facts.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_YUV444 != 0;
+        let hdr = present::hdr_negotiated(self.settings.hdr, self.facts.format);
+        rubylight_native_api::mcp_ipc::TelemetrySnapshot {
+            frames: stats.video.frames_completed,
+            packets: stats.video.packets_received,
+            bytes,
+            idr_requests: stats.frames_need_idr,
+            frames_lost_on_send: stats.video.frame_drops,
+            frames_replaced: self.replaced_pictures(),
+            fps: self.facts.fps.max(0) as f64,
+            capture_ms: 0.0,
+            encode_ms: 0.0,
+            network_ms,
+            decode_ms: 0.0,
+            present_ms: 0.0,
+            pacing_variance_ms: jitter_buffer_ms,
+            jitter_buffer_ms,
+            packet_loss_pct: if stats.video.frames_completed > 0 {
+                (stats.video.frame_drops as f64
+                    / (stats.video.frames_completed + stats.video.frame_drops) as f64)
+                    * 100.0
+            } else {
+                0.0
+            },
+            bitrate_kbps: self.bitrate_kbps.max(self.facts.bitrate_kbps.max(0) as u32),
+            codec: codec_name(self.facts.format).to_ascii_lowercase(),
+            chroma_444,
+            hdr,
+            mcp_idle_overhead_us,
+        }
+    }
+
+    /// Injects an authorized agent mouse action through `self.session.input(...)`.
+    /// Never bumps the physical human-input preemption epoch.
+    pub fn apply_agent_mouse(
+        &mut self,
+        req: &rubylight_native_api::mcp_ipc::MouseActionReq,
+        geom: &rubylight_native_api::mcp_ipc::DisplayGeometry,
+    ) -> Result<(), String> {
+        use rubylight_native_api::mcp_ipc::{MouseActionKind, MouseButton};
+        let ref_w = geom.stream_width.clamp(1, i16::MAX as u32) as i16;
+        let ref_h = geom.stream_height.clamp(1, i16::MAX as u32) as i16;
+        let map_pt = |x: f64, y: f64| -> Result<(i16, i16), String> {
+            let (px, py) = geom.logical_to_stream(x, y).map_err(str::to_owned)?;
+            let sx = ((px as u64 * ref_w as u64) / geom.stream_width.max(1) as u64)
+                .min((ref_w - 1) as u64) as i16;
+            let sy = ((py as u64 * ref_h as u64) / geom.stream_height.max(1) as u64)
+                .min((ref_h - 1) as u64) as i16;
+            Ok((sx, sy))
+        };
+        let start_pt = match (req.x, req.y) {
+            (Some(x), Some(y)) => Some(map_pt(x, y)?),
+            (None, None) => None,
+            _ => return Err("both x and y must be provided together".to_owned()),
+        };
+        let btn = agent_mouse_button(req.button.unwrap_or(MouseButton::Left));
+        let mut send_err: Option<String> = None;
+
+        match req.kind {
+            MouseActionKind::Move => {
+                let (x, y) = start_pt.ok_or_else(|| "move requires x and y".to_owned())?;
+                self.session.input(|q| {
+                    if let Err(e) = q.send_mouse_position(x, y, ref_w, ref_h) {
+                        send_err = Some(e.to_string());
+                    }
+                });
+            }
+            MouseActionKind::Click => {
+                self.session.input(|q| {
+                    if let Some((x, y)) = start_pt
+                        && let Err(e) = q.send_mouse_position(x, y, ref_w, ref_h)
+                    {
+                        send_err = Some(e.to_string());
+                        return;
+                    }
+                    if let Err(e) = execute_agent_click_once(q, &mut self.mouse_down, btn) {
+                        send_err = Some(e);
+                    }
+                });
+                if send_err.is_some() && self.mouse_down.contains(&btn) {
+                    self.raise_all_keys();
+                }
+            }
+            MouseActionKind::DoubleClick => {
+                self.session.input(|q| {
+                    if let Some((x, y)) = start_pt
+                        && let Err(e) = q.send_mouse_position(x, y, ref_w, ref_h)
+                    {
+                        send_err = Some(e.to_string());
+                        return;
+                    }
+                    for _ in 0..2 {
+                        if let Err(e) = execute_agent_click_once(q, &mut self.mouse_down, btn) {
+                            send_err = Some(e);
+                            return;
+                        }
+                    }
+                });
+                if send_err.is_some() && self.mouse_down.contains(&btn) {
+                    self.raise_all_keys();
+                }
+            }
+            MouseActionKind::RightClick => {
+                let right = agent_mouse_button(MouseButton::Right);
+                self.session.input(|q| {
+                    if let Some((x, y)) = start_pt
+                        && let Err(e) = q.send_mouse_position(x, y, ref_w, ref_h)
+                    {
+                        send_err = Some(e.to_string());
+                        return;
+                    }
+                    if let Err(e) = execute_agent_click_once(q, &mut self.mouse_down, right) {
+                        send_err = Some(e);
+                    }
+                });
+                if send_err.is_some() && self.mouse_down.contains(&right) {
+                    self.raise_all_keys();
+                }
+            }
+            MouseActionKind::Down => {
+                self.session.input(|q| {
+                    if let Err(e) = execute_agent_mouse_down(
+                        q,
+                        &mut self.mouse_down,
+                        btn,
+                        start_pt,
+                        ref_w,
+                        ref_h,
+                    ) {
+                        send_err = Some(e);
+                    }
+                });
+            }
+            MouseActionKind::Up => {
+                self.session.input(|q| {
+                    if let Err(e) =
+                        execute_agent_mouse_up(q, &mut self.mouse_down, btn, start_pt, ref_w, ref_h)
+                    {
+                        send_err = Some(e);
+                    }
+                });
+            }
+            MouseActionKind::Drag => {
+                let (x, y) = start_pt.ok_or_else(|| "drag requires x and y".to_owned())?;
+                let (to_x, to_y) = match (req.to_x, req.to_y) {
+                    (Some(tx), Some(ty)) => map_pt(tx, ty)?,
+                    _ => return Err("drag requires to_x and to_y".to_owned()),
+                };
+                self.session.input(|q| {
+                    if let Err(e) = execute_agent_drag(
+                        q,
+                        &mut self.mouse_down,
+                        btn,
+                        (x, y),
+                        (to_x, to_y),
+                        ref_w,
+                        ref_h,
+                    ) {
+                        send_err = Some(e);
+                    }
+                });
+                if send_err.is_some() {
+                    self.raise_all_keys();
+                }
+            }
+            MouseActionKind::Scroll => {
+                self.session.input(|q| {
+                    if let Some((x, y)) = start_pt
+                        && let Err(e) = q.send_mouse_position(x, y, ref_w, ref_h)
+                    {
+                        send_err = Some(e.to_string());
+                        return;
+                    }
+                    if let Err(e) =
+                        q.send_wheel_turn(f64::from(req.scroll_x), f64::from(req.scroll_y))
+                    {
+                        send_err = Some(e.to_string());
+                    }
+                });
+            }
+        }
+        match send_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Injects authorized agent UTF-8 text through `self.session.input(...)`.
+    /// Never bumps the physical human-input preemption epoch.
+    pub fn apply_agent_text(&mut self, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut send_err: Option<String> = None;
+        self.session.input(|q| {
+            if let Err(e) = q.send_text(text) {
+                send_err = Some(e.to_string());
+            }
+        });
+        match send_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Injects an authorized agent hotkey chord (press in order, release in reverse order)
+    /// through `self.session.input(...)`. Rejects `Ctrl+Alt+Esc` and any configured
+    /// `panic_hotkey`. Never bumps the physical human-input preemption epoch.
+    pub fn apply_agent_hotkey(
+        &mut self,
+        keys: &[String],
+        configured_panic_hotkey: Option<&str>,
+    ) -> Result<(), String> {
+        let resolved =
+            resolve_agent_hotkey_keys(keys, self.system_keys(), configured_panic_hotkey)?;
+        let mut send_err: Option<String> = None;
+        self.session.input(|q| {
+            if let Err(e) = execute_agent_hotkey(q, &mut self.keys_down, &resolved) {
+                send_err = Some(e);
+            }
+        });
+        if send_err.is_some() {
+            self.raise_all_keys();
+        }
+        match send_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Routes an authorized MCP `ClipboardSet` through host clipboard sync without mutating
+    /// the local desktop clipboard, returning `Unsupported` when host clipboard sync is disabled.
+    /// The PC is asked what it allows first, which can take a while: `allowed` tells right
+    /// before the text goes out whether the agent is still in control.
+    pub fn spawn_agent_clipboard_set(
+        &self,
+        text: String,
+        allowed: impl Fn() -> Result<(), (rubylight_native_api::mcp_ipc::McpErrorCode, String)>
+        + Send
+        + 'static,
+        on_done: impl FnOnce(Result<(), (rubylight_native_api::mcp_ipc::McpErrorCode, String)>)
+        + Send
+        + 'static,
+    ) {
+        use rubylight_native_api::mcp_ipc::McpErrorCode;
+        if !self.facts.clipboard {
+            on_done(Err((
+                McpErrorCode::Unsupported,
+                "host clipboard sync is disabled or unsupported".to_owned(),
+            )));
+            return;
+        }
+        let Some(client) = lock(&self.shared.host_client).clone() else {
+            on_done(Err((
+                McpErrorCode::NoSession,
+                "host clipboard client is unavailable".to_owned(),
+            )));
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("nightjar-mcp-clip-set".into())
+            .spawn(move || {
+                let res = client
+                    .server_info_https()
+                    .map_err(|e| (McpErrorCode::Internal, e.to_string()))
+                    .and_then(|info| {
+                        if !info.capabilities.has(Feature::Clipboard)
+                            || info.permission.is_some_and(|p| {
+                                p & nightjar_core::http::PERMISSION_CLIPBOARD_SET == 0
+                            })
+                        {
+                            return Err((
+                                McpErrorCode::Unsupported,
+                                "host clipboard sync is disabled or denied by the PC".to_owned(),
+                            ));
+                        }
+                        allowed()?;
+                        client
+                            .send_clipboard(&text)
+                            .map_err(|e| (McpErrorCode::Internal, e.to_string()))
+                    });
+                on_done(res);
+            });
+        if let Err(e) = spawned {
+            eprintln!("nightjar: failed to spawn MCP clipboard-set worker: {e}");
+        }
+    }
+
+    /// Routes an authorized MCP `ClipboardGet` through host clipboard sync instead of leaking
+    /// the local desktop clipboard, returning `Unsupported` when host clipboard sync is disabled.
+    pub fn spawn_agent_clipboard_get(
+        &self,
+        on_done: impl FnOnce(Result<String, (rubylight_native_api::mcp_ipc::McpErrorCode, String)>)
+        + Send
+        + 'static,
+    ) {
+        use rubylight_native_api::mcp_ipc::McpErrorCode;
+        if !self.facts.clipboard {
+            on_done(Err((
+                McpErrorCode::Unsupported,
+                "host clipboard sync is disabled or unsupported".to_owned(),
+            )));
+            return;
+        }
+        let Some(client) = lock(&self.shared.host_client).clone() else {
+            on_done(Err((
+                McpErrorCode::NoSession,
+                "host clipboard client is unavailable".to_owned(),
+            )));
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("nightjar-mcp-clip-get".into())
+            .spawn(move || {
+                let res = client
+                    .server_info_https()
+                    .map_err(|e| (McpErrorCode::Internal, e.to_string()))
+                    .and_then(|info| {
+                        if !info.capabilities.has(Feature::Clipboard)
+                            || info.permission.is_some_and(|p| {
+                                p & nightjar_core::http::PERMISSION_CLIPBOARD_READ == 0
+                            })
+                        {
+                            return Err((
+                                McpErrorCode::Unsupported,
+                                "host clipboard sync is disabled or denied by the PC".to_owned(),
+                            ));
+                        }
+                        client
+                            .clipboard()
+                            .map_err(|e| (McpErrorCode::Internal, e.to_string()))
+                    });
+                on_done(res);
+            });
+        if let Err(e) = spawned {
+            eprintln!("nightjar: failed to spawn MCP clipboard-get worker: {e}");
+        }
+    }
+
+    /// Releases any agent-held keyboard keys and mouse buttons reported by `AgentGuard`.
+    /// Never bumps the physical human-input preemption epoch.
+    pub fn release_agent_held(&mut self, release: &rubylight_native_api::mcp_ipc::HeldRelease) {
+        if release.is_empty() {
+            return;
+        }
+        let vks: Vec<u16> = release
+            .keys
+            .iter()
+            .filter_map(|name| agent_vk_for_name(name).map(|(vk, _, _)| vk))
+            .collect();
+        let btns: Vec<u8> = release
+            .buttons
+            .iter()
+            .copied()
+            .map(agent_mouse_button)
+            .collect();
+        for vk in &vks {
+            self.keys_down.remove(vk);
+        }
+        for btn in &btns {
+            self.mouse_down.remove(btn);
+        }
+        self.session.input(|q| {
+            for vk in vks {
+                let _ = q.send_keyboard(0x8000 | vk, false, 0, 0);
+            }
+            for btn in btns {
+                let _ = q.send_mouse_button(btn, false);
+            }
         });
     }
 
@@ -770,7 +1459,10 @@ impl Streaming {
         window: *mut SDL_Window,
         pads: &mut Gamepads,
     ) -> Option<String> {
-        if std::mem::take(&mut self.guide_menu) && !self.menu_visible {
+        if std::mem::take(&mut self.guide_menu)
+            && !self.menu_visible
+            && local_controller_action_allowed(self.pads_focused())
+        {
             self.toggle_menu(window, pads);
         }
         self.guests.take_prompt()
@@ -778,10 +1470,27 @@ impl Streaming {
 
     /// Whether incoming host rumble/haptic feedback should drive local motors right now.
     pub(super) fn rumble_allowed(&self) -> bool {
-        !self.menu_visible
+        (!self.menu_visible || self.split_pads_play())
+            && !self.split_input_held()
             && !self.quick_suspend.paused()
             && !self.network_lost
-            && (self.focused || self.settings.background_controllers)
+            && (self.pads_focused() || self.settings.background_controllers)
+    }
+
+    /// What the menu had open ends with it.
+    pub(super) fn end_menu_pages(&mut self, window: *mut SDL_Window) {
+        self.flush_party_audio();
+        self.session_page_open = false;
+        self.session_page_busy = false;
+        self.close_session_page_requested = false;
+        self.shortcut_sheet = None;
+        // The menu's own text field takes no more text once it closes.
+        // SAFETY: a live window on the main thread.
+        unsafe {
+            if SDL_TextInputActive(window) && !SDL_StopTextInput(window) {
+                eprintln!("nightjar: could not stop the menu's text input");
+            }
+        }
     }
 
     pub fn toggle_menu(&mut self, window: *mut SDL_Window, pads: &mut Gamepads) {
@@ -791,27 +1500,30 @@ impl Streaming {
         }
         self.menu_visible = !self.menu_visible;
         if self.menu_visible {
+            // Keep the keyboard closed until the next tap, even if Start keeps focus.
+            if cfg!(target_os = "ios") {
+                self.text_field.put_away();
+            }
             pads.stop_rumble();
             self.refresh_host_audio();
+            self.look_at_output();
         } else {
-            self.flush_party_audio();
-            self.session_page_open = false;
-            self.session_page_busy = false;
-            self.close_session_page_requested = false;
-            self.shortcut_sheet = None;
-            // The menu's own text field takes no more text once it closes.
-            // SAFETY: a live window on the main thread.
-            unsafe {
-                if SDL_TextInputActive(window) && !SDL_StopTextInput(window) {
-                    eprintln!("nightjar: could not stop the menu's text input");
-                }
-            }
+            self.end_menu_pages(window);
         }
         self.text_field.apply(window, self.menu_visible);
         self.raise_all_keys_with_pad_mask(pads.active_mask());
-        self.session.input(|q| pads.release(q));
-        // The launch curtain's buttons keep the pointer until it lifts (`follow_curtain`).
-        self.set_capture(window, !self.menu_visible && !self.curtain_down());
+        // Split screen: these controllers played on under a menu the other side's drove.
+        if !self.split_pads_play() {
+            self.session.input(|q| pads.release(q));
+        }
+        // The launch curtain's buttons keep the pointer until it lifts (`follow_curtain`), and
+        // nested overlays (built-in PC virtual keyboard, MCP agent banner, or pre-menu released
+        // input) keep capture off until all overlays close and restore the saved pre-overlay state.
+        let target = self
+            .overlay_capture
+            .set_menu(self.menu_visible, self.captured, self.curtain_down())
+            .unwrap_or(false);
+        self.set_capture(window, target);
         self.needs_redraw = true;
     }
 
@@ -854,7 +1566,7 @@ impl Streaming {
         )
     }
 
-    /// Ctrl+Alt+Shift+H, or Shortcuts & help in the stream controls: the shortcut sheet opens over
+    /// Ctrl+Alt+Shift+H, or Help in the stream controls: the shortcut sheet opens over
     /// the stream (from the controls when they or the Session page are open), and the chord again
     /// closes it and the controls. It draws only while shown, like the controls.
     pub fn toggle_shortcut_sheet(&mut self, window: *mut SDL_Window, pads: &mut Gamepads) {
@@ -890,9 +1602,10 @@ impl Streaming {
 
     pub fn send_shortcut(&mut self, shortcut: &crate::shortcuts::Shortcut) {
         let ready = self.focused && self.captured && self.facts.role != AppRole::RemoteMonitor;
-        if let Some(why) =
-            shortcut_refusal(ready, self.settings.capture_system_keys, &shortcut.keys)
-        {
+        let system_keys = self
+            .system_keys_toggled
+            .unwrap_or(self.settings.capture_system_keys);
+        if let Some(why) = shortcut_refusal(ready, system_keys, &shortcut.keys) {
             self.show_toast(tr(why));
             return;
         }
@@ -916,6 +1629,17 @@ impl Streaming {
                 ));
             }
             Err(error) => self.show_toast(trf(MSG_SHORTCUT_NOT_SENT, &[&error])),
+        }
+    }
+
+    /// The saved shortcut of a controller combo, unless it was deleted since the button was pressed.
+    pub(super) fn send_pad_shortcut(
+        &mut self,
+        pads: &Gamepads,
+        combo: nightjar_policy::controller::pad_shortcut::Combo,
+    ) {
+        if let Some(shortcut) = pads.shortcut_of(combo) {
+            self.send_shortcut(&shortcut);
         }
     }
 
@@ -964,6 +1688,18 @@ impl Streaming {
         Some(change)
     }
 
+    /// Writes what the user changed in the stream menu since the settings last kept it (touch input,
+    /// on-screen controls, audio haptics, video scaling) into `settings`; whether anything was.
+    pub fn keep_menu_changes(&mut self, settings: &mut config::Settings) -> bool {
+        let now = MenuSettings::of(&self.settings);
+        if now == self.menu_kept {
+            return false;
+        }
+        now.store_changes(self.menu_kept, settings);
+        self.menu_kept = now;
+        true
+    }
+
     /// The overlay opacity the user chose in the Control Center since the settings last kept it.
     pub fn take_overlay_opacity_change(&mut self) -> Option<u32> {
         (self.overlay_opacity != self.overlay_opacity_kept).then(|| {
@@ -972,9 +1708,27 @@ impl Streaming {
         })
     }
 
+    /// The overlay size the user chose in the Control Center since the settings last kept it.
+    pub fn take_overlay_size_change(&mut self) -> Option<u32> {
+        (self.overlay_size != self.overlay_size_kept).then(|| {
+            self.overlay_size_kept = self.overlay_size;
+            self.overlay_size
+        })
+    }
+
     /// Whether the stream has shown its first picture.
     pub fn has_picture(&self) -> bool {
         self.first_frame
+    }
+
+    /// [`LaunchPlan::http_port`] of this stream's PC.
+    pub fn http_port(&self) -> u16 {
+        self.plan.http_port()
+    }
+
+    /// Why the PC ended this stream, when the session asked it after a silence.
+    pub fn host_reason(&self) -> Option<String> {
+        lock(&self.shared.host_reason).clone()
     }
 
     /// The app this stream started or joined.
@@ -982,9 +1736,10 @@ impl Streaming {
         &self.plan.app
     }
 
-    /// Whether this stream joined the game the PC runs, another device's too (`LaunchPlan::join`).
+    /// Whether this stream began by joining the game the PC runs, another device's too. A reconnect
+    /// keeps it (`LaunchPlan::joined`).
     pub fn joined(&self) -> bool {
-        self.plan.join
+        self.plan.joined
     }
 
     /// Input-only through a small ordinary stream: video and audio arrive and are discarded.
@@ -1092,6 +1847,286 @@ fn non_empty_clipboard_text(read: Result<String, ()>) -> Result<String, &'static
         Ok(value) if value.is_empty() => Err(MSG_LOCAL_CLIPBOARD_NO_TEXT),
         Ok(value) => Ok(value),
     }
+}
+
+fn modifier_bit_for_vk(vk: u16) -> u8 {
+    match vk {
+        0xA0 | 0xA1 => modifier::SHIFT,
+        0xA2 | 0xA3 => modifier::CTRL,
+        0xA4 | 0xA5 => modifier::ALT,
+        0x5B | 0x5C => modifier::META,
+        _ => 0,
+    }
+}
+
+fn execute_agent_click_once(
+    q: &mut nightjar_core::input::InputQueue,
+    mouse_down: &mut HashSet<u8>,
+    btn: u8,
+) -> Result<(), String> {
+    if let Err(e) = q.send_mouse_button(btn, true) {
+        return Err(e.to_string());
+    }
+    mouse_down.insert(btn);
+    if let Err(e) = q.send_mouse_button(btn, false) {
+        eprintln!("nightjar: agent click release failed for button {btn}: {e}");
+        return Err(format!("click release failed: {e}"));
+    }
+    mouse_down.remove(&btn);
+    Ok(())
+}
+
+fn execute_agent_mouse_down(
+    q: &mut nightjar_core::input::InputQueue,
+    mouse_down: &mut HashSet<u8>,
+    btn: u8,
+    start_pt: Option<(i16, i16)>,
+    ref_w: i16,
+    ref_h: i16,
+) -> Result<(), String> {
+    if let Some((x, y)) = start_pt
+        && let Err(e) = q.send_mouse_position(x, y, ref_w, ref_h)
+    {
+        return Err(e.to_string());
+    }
+    if let Err(e) = q.send_mouse_button(btn, true) {
+        return Err(e.to_string());
+    }
+    mouse_down.insert(btn);
+    Ok(())
+}
+
+fn execute_agent_mouse_up(
+    q: &mut nightjar_core::input::InputQueue,
+    mouse_down: &mut HashSet<u8>,
+    btn: u8,
+    start_pt: Option<(i16, i16)>,
+    ref_w: i16,
+    ref_h: i16,
+) -> Result<(), String> {
+    if let Some((x, y)) = start_pt
+        && let Err(e) = q.send_mouse_position(x, y, ref_w, ref_h)
+    {
+        return Err(e.to_string());
+    }
+    if let Err(e) = q.send_mouse_button(btn, false) {
+        eprintln!("nightjar: agent mouse up failed for button {btn}: {e}");
+        return Err(e.to_string());
+    }
+    mouse_down.remove(&btn);
+    Ok(())
+}
+
+fn execute_agent_drag(
+    q: &mut nightjar_core::input::InputQueue,
+    mouse_down: &mut HashSet<u8>,
+    btn: u8,
+    from: (i16, i16),
+    to: (i16, i16),
+    ref_w: i16,
+    ref_h: i16,
+) -> Result<(), String> {
+    execute_agent_drag_with(
+        q,
+        mouse_down,
+        btn,
+        from,
+        to,
+        (ref_w, ref_h),
+        |q, x, y, w, h| q.send_mouse_position(x, y, w, h),
+    )
+}
+
+fn execute_agent_drag_with(
+    q: &mut nightjar_core::input::InputQueue,
+    mouse_down: &mut HashSet<u8>,
+    btn: u8,
+    from: (i16, i16),
+    to: (i16, i16),
+    (ref_w, ref_h): (i16, i16),
+    mut send_pos: impl FnMut(
+        &mut nightjar_core::input::InputQueue,
+        i16,
+        i16,
+        i16,
+        i16,
+    ) -> Result<(), nightjar_core::input::InputError>,
+) -> Result<(), String> {
+    send_pos(q, from.0, from.1, ref_w, ref_h).map_err(|e| e.to_string())?;
+    q.send_mouse_button(btn, true).map_err(|e| e.to_string())?;
+    mouse_down.insert(btn);
+    let move_err = send_pos(q, to.0, to.1, ref_w, ref_h)
+        .err()
+        .map(|e| e.to_string());
+    let release_err = match q.send_mouse_button(btn, false) {
+        Ok(()) => {
+            mouse_down.remove(&btn);
+            None
+        }
+        Err(e) => {
+            eprintln!("nightjar: agent drag release failed for button {btn}: {e}");
+            Some(format!("drag release failed: {e}"))
+        }
+    };
+    match (move_err, release_err) {
+        (None, None) => Ok(()),
+        (Some(m), None) => Err(m),
+        (None, Some(r)) => Err(r),
+        (Some(m), Some(r)) => Err(format!("{m}; {r}")),
+    }
+}
+
+fn resolve_agent_hotkey_keys(
+    keys: &[String],
+    system_keys: bool,
+    configured_panic_hotkey: Option<&str>,
+) -> Result<Vec<(u16, u8, u8)>, String> {
+    if keys.is_empty() {
+        return Err("hotkey requires at least one key".to_owned());
+    }
+    if rubylight_native_api::mcp_ipc::guard::hotkey_matches_panic(keys, configured_panic_hotkey) {
+        return Err("agent cannot invoke the panic kill-switch chord".to_owned());
+    }
+    let mut resolved = Vec::with_capacity(keys.len());
+    let mut combined_mods = 0u8;
+    let mut has_esc = false;
+    for name in keys {
+        let (vk, mod_bit, flags) =
+            agent_vk_for_name(name).ok_or_else(|| format!("unknown hotkey key: {name}"))?;
+        if mod_bit == modifier::META && !system_keys {
+            return Err(tr(MSG_SHORTCUT_NEEDS_SYSTEM_KEYS).to_owned());
+        }
+        if vk == 0x1B {
+            has_esc = true;
+        }
+        combined_mods |= mod_bit;
+        resolved.push((vk, mod_bit, flags));
+    }
+    if has_esc && (combined_mods & modifier::CTRL) != 0 && (combined_mods & modifier::ALT) != 0 {
+        return Err("agent cannot invoke the panic kill-switch chord".to_owned());
+    }
+    Ok(resolved)
+}
+
+fn execute_agent_hotkey(
+    q: &mut nightjar_core::input::InputQueue,
+    keys_down: &mut HashSet<u16>,
+    resolved: &[(u16, u8, u8)],
+) -> Result<(), String> {
+    let mut active_mods = 0u8;
+    let mut pressed: Vec<(u16, u8, u8)> = Vec::with_capacity(resolved.len());
+    let mut first_err: Option<String> = None;
+    for &(vk, mod_bit, flags) in resolved {
+        active_mods |= mod_bit;
+        if let Err(e) = q.send_keyboard(0x8000 | vk, true, active_mods, flags) {
+            first_err = Some(e.to_string());
+            break;
+        }
+        keys_down.insert(vk);
+        pressed.push((vk, active_mods, flags));
+    }
+    let mut release_errs: Vec<String> = Vec::new();
+    for (vk, mods, flags) in pressed.into_iter().rev() {
+        match q.send_keyboard(0x8000 | vk, false, mods & !modifier_bit_for_vk(vk), flags) {
+            Ok(()) => {
+                keys_down.remove(&vk);
+            }
+            Err(e) => {
+                eprintln!("nightjar: agent hotkey release failed for vk {vk:#x}: {e}");
+                release_errs.push(format!("vk {vk:#x}: {e}"));
+            }
+        }
+    }
+    match (first_err, release_errs.is_empty()) {
+        (None, true) => Ok(()),
+        (Some(e), true) => Err(e),
+        (None, false) => Err(format!(
+            "hotkey release failed: {}",
+            release_errs.join(", ")
+        )),
+        (Some(e), false) => Err(format!(
+            "{e}; hotkey release failed: {}",
+            release_errs.join(", ")
+        )),
+    }
+}
+
+fn agent_mouse_button(btn: rubylight_native_api::mcp_ipc::MouseButton) -> u8 {
+    use rubylight_native_api::mcp_ipc::MouseButton;
+    match btn {
+        MouseButton::Left => mouse_button::LEFT,
+        MouseButton::Right => mouse_button::RIGHT,
+        MouseButton::Middle => mouse_button::MIDDLE,
+        MouseButton::X1 => mouse_button::X1,
+        MouseButton::X2 => mouse_button::X2,
+    }
+}
+
+fn agent_vk_for_name(name: &str) -> Option<(u16, u8, u8)> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let hit = match lower.as_str() {
+        "ctrl" | "control" | "lctrl" => (0xA2, modifier::CTRL, 0),
+        "rctrl" => (0xA3, modifier::CTRL, 0),
+        "shift" | "lshift" => (0xA0, modifier::SHIFT, 0),
+        "rshift" => (0xA1, modifier::SHIFT, 0),
+        "alt" | "option" | "lalt" => (0xA4, modifier::ALT, 0),
+        "ralt" | "altgr" => (0xA5, modifier::ALT, 0),
+        "win" | "meta" | "super" | "cmd" | "command" | "lwin" => (0x5B, modifier::META, 0),
+        "rwin" => (0x5C, modifier::META, 0),
+        "esc" | "escape" => (0x1B, 0, 0),
+        "enter" | "return" => (0x0D, 0, 0),
+        "tab" => (0x09, 0, 0),
+        "space" => (0x20, 0, 0),
+        "backspace" | "bs" => (0x08, 0, 0),
+        "delete" | "del" => (0x2E, 0, 0),
+        "insert" | "ins" => (0x2D, 0, 0),
+        "home" => (0x24, 0, 0),
+        "end" => (0x23, 0, 0),
+        "pageup" | "pgup" => (0x21, 0, 0),
+        "pagedown" | "pgdn" => (0x22, 0, 0),
+        "up" | "arrowup" => (0x26, 0, 0),
+        "down" | "arrowdown" => (0x28, 0, 0),
+        "left" | "arrowleft" => (0x25, 0, 0),
+        "right" | "arrowright" => (0x27, 0, 0),
+        "capslock" => (0x14, 0, 0),
+        "printscreen" | "prtsc" => (0x2C, 0, 0),
+        "pause" => (0x13, 0, 0),
+        ";" | "semicolon" => (0xBA, 0, 0),
+        "=" | "equals" | "plus" => (0xBB, 0, 0),
+        "," | "comma" => (0xBC, 0, 0),
+        "-" | "minus" => (0xBD, 0, 0),
+        "." | "period" => (0xBE, 0, 0),
+        "/" | "slash" => (0xBF, 0, 0),
+        "`" | "grave" | "backtick" => (0xC0, 0, 0),
+        "[" | "leftbracket" => (0xDB, 0, 0),
+        "\\" | "backslash" => (0xDC, 0, 0),
+        "]" | "rightbracket" => (0xDD, 0, 0),
+        "'" | "apostrophe" | "quote" => (0xDE, 0, 0),
+        s if s.starts_with('f') && s.len() <= 3 => {
+            let n: u16 = s[1..].parse().ok()?;
+            if !(1..=24).contains(&n) {
+                return None;
+            }
+            (0x70 + (n - 1), 0, 0)
+        }
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_lowercase() {
+                (u16::from(b.to_ascii_uppercase()), 0, 0)
+            } else if b.is_ascii_digit() {
+                (u16::from(b), 0, 0)
+            } else if b == b' ' {
+                (0x20, 0, 0)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some(hit)
 }
 
 const VK_LWIN: u16 = 0x5B;
@@ -1239,7 +2274,10 @@ mod direct_motion_raise_keys_tests {
         queue.drain(Instant::now(), false, &mut packets);
         packets
             .iter()
-            .filter(|p| p.data.len() >= 11 && u32::from_le_bytes(p.data[4..8].try_into().unwrap()) == magic::KEY_UP)
+            .filter(|p| {
+                p.data.len() >= 11
+                    && u32::from_le_bytes(p.data[4..8].try_into().unwrap()) == magic::KEY_UP
+            })
             .map(|p| u16::from_le_bytes(p.data[9..11].try_into().unwrap()) & 0x00FF)
             .collect()
     }
@@ -1269,7 +2307,10 @@ mod direct_motion_raise_keys_tests {
             "VK_LWIN and VK_RWIN must be released before Ctrl/Shift/Alt: {vks:#x?}"
         );
         for other in [0xA0u16, 0xA1, 0xA2, 0xA3, 0xA4] {
-            assert!(vks[2..].contains(&other), "expected {other:#x} released after Win keys: {vks:#x?}");
+            assert!(
+                vks[2..].contains(&other),
+                "expected {other:#x} released after Win keys: {vks:#x?}"
+            );
         }
     }
 
@@ -1291,7 +2332,10 @@ mod direct_motion_raise_keys_tests {
 
         record_render_device_lost(&mut lost, &mut retry_now, &mut exit, "device lost".into());
 
-        assert!(lost, "render_device_lost must latch even if exit was already set");
+        assert!(
+            lost,
+            "render_device_lost must latch even if exit was already set"
+        );
         assert!(retry_now);
         assert!(
             matches!(exit, Some(Exit::Terminated(-1))),
@@ -1304,5 +2348,199 @@ mod direct_motion_raise_keys_tests {
         assert!(!shared.render_device_lost.load(Ordering::Acquire));
         shared.notify(Notice::RenderDeviceLost("VK_ERROR_DEVICE_LOST".into()));
         assert!(shared.render_device_lost.load(Ordering::Acquire));
+    }
+
+    fn fill_queue_reliable(q: &mut InputQueue, count: usize) {
+        // Fill with non-unreliable keyboard presses so `drop_unreliable()` cannot evict them.
+        // `InputQueue::new` pre-queues GFE's haptics enable packet, so fill by target `len()`.
+        let mut i = 0usize;
+        while q.len() < count {
+            let vk = 0x41u16 + (i % 26) as u16;
+            q.send_keyboard(0x8000 | vk, true, 0, 0)
+                .expect("pre-fill reliable queue slot");
+            i += 1;
+        }
+    }
+
+    fn mouse_button_events(q: &mut InputQueue) -> Vec<(u8, bool)> {
+        let mut packets = Vec::new();
+        q.drain(Instant::now(), false, &mut packets);
+        packets
+            .iter()
+            .filter_map(|p| {
+                if p.data.len() < 9 {
+                    return None;
+                }
+                let kind = u32::from_le_bytes(p.data[4..8].try_into().unwrap());
+                if kind == magic::MOUSE_BUTTON_DOWN {
+                    Some((p.data[8], true))
+                } else if kind == magic::MOUSE_BUTTON_UP {
+                    Some((p.data[8], false))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn keyboard_events(q: &mut InputQueue) -> Vec<(u16, bool)> {
+        let mut packets = Vec::new();
+        q.drain(Instant::now(), false, &mut packets);
+        packets
+            .iter()
+            .filter_map(|p| {
+                if p.data.len() < 11 {
+                    return None;
+                }
+                let kind = u32::from_le_bytes(p.data[4..8].try_into().unwrap());
+                let vk = u16::from_le_bytes(p.data[9..11].try_into().unwrap()) & 0x00FF;
+                if kind == magic::KEY_DOWN {
+                    Some((vk, true))
+                } else if kind == magic::KEY_UP {
+                    Some((vk, false))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn agent_mouse_down_does_not_record_button_when_queue_full() {
+        let mut queue = InputQueue::new(&HostCapabilities::default());
+        fill_queue_reliable(&mut queue, nightjar_core::input::queue::MAX_QUEUED);
+        let mut mouse_down = HashSet::new();
+        let err = execute_agent_mouse_down(&mut queue, &mut mouse_down, 1, None, 1920, 1080);
+        assert!(err.is_err());
+        assert!(
+            mouse_down.is_empty(),
+            "mouse_down must stay empty when down send fails"
+        );
+    }
+
+    #[test]
+    fn agent_mouse_up_retains_button_when_release_fails() {
+        let mut queue = InputQueue::new(&HostCapabilities::default());
+        queue.stop();
+        let mut mouse_down = HashSet::from([1u8]);
+        let err = execute_agent_mouse_up(&mut queue, &mut mouse_down, 1, None, 1920, 1080);
+        assert!(err.is_err());
+        assert!(
+            mouse_down.contains(&1),
+            "mouse_down must keep button until release succeeds"
+        );
+    }
+
+    #[test]
+    fn agent_drag_releases_button_when_move_fails_after_down() {
+        let mut queue = InputQueue::new(&HostCapabilities::default());
+        // `InputQueue::send_mouse_position` coalesces back-to-back moves into the same
+        // `absolute_dirty` slot, so simulate the second move failing (e.g. post-drain QueueFull)
+        // while verifying `button_up` still runs via the release reserve.
+        fill_queue_reliable(&mut queue, nightjar_core::input::queue::MAX_QUEUED - 2);
+        let mut mouse_down = HashSet::new();
+        let mut move_calls = 0usize;
+        let err = execute_agent_drag_with(
+            &mut queue,
+            &mut mouse_down,
+            1,
+            (10, 10),
+            (200, 200),
+            (1920, 1080),
+            |q, x, y, w, h| {
+                move_calls += 1;
+                if move_calls == 2 {
+                    Err(nightjar_core::input::InputError::QueueFull)
+                } else {
+                    q.send_mouse_position(x, y, w, h)
+                }
+            },
+        );
+        assert!(err.is_err(), "move_to failure must propagate error");
+        assert!(
+            mouse_down.is_empty(),
+            "button must be released and cleared after partial drag failure"
+        );
+        assert_eq!(
+            mouse_button_events(&mut queue),
+            vec![(1, true), (1, false)],
+            "drag cleanup must pair every button press with a release"
+        );
+    }
+
+    #[test]
+    fn agent_drag_does_not_press_or_record_when_down_fails() {
+        let mut queue = InputQueue::new(&HostCapabilities::default());
+        // Only 1 slot: move(from) succeeds, button_down hits QueueFull.
+        fill_queue_reliable(&mut queue, nightjar_core::input::queue::MAX_QUEUED - 1);
+        let mut mouse_down = HashSet::new();
+        let err = execute_agent_drag(
+            &mut queue,
+            &mut mouse_down,
+            1,
+            (10, 10),
+            (200, 200),
+            1920,
+            1080,
+        );
+        assert!(err.is_err());
+        assert!(mouse_down.is_empty());
+        assert!(mouse_button_events(&mut queue).is_empty());
+    }
+
+    #[test]
+    fn agent_hotkey_releases_pressed_modifiers_when_later_key_fails() {
+        let mut queue = InputQueue::new(&HostCapabilities::default());
+        // Leave exactly 1 slot: Ctrl down succeeds, 'C' down fails, Ctrl up uses release reserve.
+        fill_queue_reliable(&mut queue, nightjar_core::input::queue::MAX_QUEUED - 1);
+        let mut keys_down = HashSet::new();
+        let chord = [(0xA2u16, modifier::CTRL, 0), (0x43u16, 0, 0)];
+        let err = execute_agent_hotkey(&mut queue, &mut keys_down, &chord);
+        assert!(err.is_err(), "partial hotkey press must return error");
+        assert!(
+            keys_down.is_empty(),
+            "pressed modifier must be released and cleared on partial failure"
+        );
+        let events = keyboard_events(&mut queue);
+        assert!(events.contains(&(0xA2, true)));
+        assert!(events.contains(&(0xA2, false)));
+    }
+
+    #[test]
+    fn agent_hotkey_does_not_record_keys_when_stopped() {
+        let mut queue = InputQueue::new(&HostCapabilities::default());
+        queue.stop();
+        let mut keys_down = HashSet::new();
+        let err = execute_agent_hotkey(&mut queue, &mut keys_down, &[(0xA2u16, modifier::CTRL, 0)]);
+        assert!(err.is_err());
+        assert!(keys_down.is_empty());
+    }
+
+    #[test]
+    fn resolve_agent_hotkey_rejects_default_and_configured_panic_hotkeys() {
+        assert!(
+            resolve_agent_hotkey_keys(
+                &["Ctrl".to_owned(), "Alt".to_owned(), "Esc".to_owned()],
+                true,
+                Some("Ctrl+Shift+F12"),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_agent_hotkey_keys(
+                &["Shift".to_owned(), "Ctrl".to_owned(), "F12".to_owned()],
+                true,
+                Some("Ctrl+Shift+F12"),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_agent_hotkey_keys(
+                &["Ctrl".to_owned(), "C".to_owned()],
+                true,
+                Some("Ctrl+Shift+F12"),
+            )
+            .is_ok()
+        );
     }
 }

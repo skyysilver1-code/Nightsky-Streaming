@@ -11,7 +11,6 @@ import android.app.Activity;
 import android.app.Application;
 import android.content.Context;
 import android.widget.ImageView;
-import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.recyclerview.widget.GridLayoutManager;
@@ -47,13 +46,7 @@ public class ConsoleRegressionTest {
     private final Context context = RuntimeEnvironment.getApplication();
 
     @Test
-    public void homeListAndTopFadeRecyclerViewExtendTopFadeIntoTopPadding() {
-        HomeList homeList = new HomeList(context);
-        homeList.setPadding(0, 96, 0, 48);
-        assertTrue(homeList.isPaddingOffsetRequired());
-        assertEquals(-96, homeList.getTopPaddingOffset());
-        assertEquals(0f, homeList.getBottomFadingEdgeStrength(), 0f);
-
+    public void aTelevisionsListsExtendTheirTopFadeIntoTheTopPadding() {
         TopFadeRecyclerView allGames = new TopFadeRecyclerView(context);
         allGames.setPadding(0, 72, 0, 24);
         assertTrue(allGames.isPaddingOffsetRequired());
@@ -106,7 +99,7 @@ public class ConsoleRegressionTest {
             Activity activity = controller.get();
             RecyclerView list = new RecyclerView(activity);
             GridLayoutManager grid = new GridLayoutManager(activity, 2);
-            ConsoleHomeListAdapter adapter = new ConsoleHomeListAdapter(activity, null, uuid -> null, null, false);
+            ConsoleHomeListAdapter adapter = new ConsoleHomeListAdapter(activity, null, uuid -> null, null);
             list.setLayoutManager(grid);
             list.setAdapter(adapter);
             HomeFocusManager focus = new HomeFocusManager(new HomeFocusManager.Host() {
@@ -165,8 +158,7 @@ public class ConsoleRegressionTest {
                 Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup();
         try {
             Activity activity = controller.get();
-            AllGamesFactFilter filter = new AllGamesFactFilter(activity, new LinearLayout(activity),
-                    HomeModel::empty, () -> HomeModel.FILTER_ALL, reset -> { });
+            AllGamesFactFilter filter = new AllGamesFactFilter(activity, HomeModel::empty, () -> HomeModel.FILTER_ALL, reset -> { });
             ReflectionHelpers.callInstanceMethod(filter, "factsArrived");
             Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
             filter.destroy();
@@ -206,5 +198,51 @@ public class ConsoleRegressionTest {
         assertTrue("first invalidateRecentStreams handles ended host", HostFeed.invalidateRecentStreams(recorder));
         assertEquals(Collections.singletonList("host-a"), invalidated);
         assertFalse("subsequent call does not re-invalidate once drained", HostFeed.invalidateRecentStreams(recorder));
+    }
+
+    @Test
+    public void coverLoadersReleaseDropsHeroCallbacksAndSuppressesPendingDelivery() {
+        CoverLoaders covers = new CoverLoaders(context, "uid", 140);
+        java.util.List<Runnable> queued = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger delivered = new java.util.concurrent.atomic.AtomicInteger();
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(8, 4, android.graphics.Bitmap.Config.ARGB_8888);
+        java.io.ByteArrayOutputStream png = new java.io.ByteArrayOutputStream();
+        bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, png);
+        covers.heroArt().setTestHooks(queued::add, (host, app) -> png.toByteArray());
+
+        ComputerDetails host = nativeHost("pc", "PC", true);
+        com.limelight.nativeapi.ConsoleSnapshot.Source src = ReflectionHelpers.callConstructor(
+                com.limelight.nativeapi.ConsoleSnapshot.Source.class,
+                ReflectionHelpers.ClassParameter.from(String.class, "pc"),
+                ReflectionHelpers.ClassParameter.from(String.class, "PC"),
+                ReflectionHelpers.ClassParameter.from(int.class, 1),
+                ReflectionHelpers.ClassParameter.from(String.class, "inst"),
+                ReflectionHelpers.ClassParameter.from(String.class, "Game"),
+                ReflectionHelpers.ClassParameter.from(String.class, "g1"),
+                ReflectionHelpers.ClassParameter.from(boolean.class, false),
+                ReflectionHelpers.ClassParameter.from(String.class, "/c"),
+                ReflectionHelpers.ClassParameter.from(String.class, "1"),
+                ReflectionHelpers.ClassParameter.from(Boolean.class, Boolean.TRUE),
+                ReflectionHelpers.ClassParameter.from(String.class, "u1"),
+                ReflectionHelpers.ClassParameter.from(boolean.class, false),
+                ReflectionHelpers.ClassParameter.from(String.class, null),
+                ReflectionHelpers.ClassParameter.from(String.class, null),
+                ReflectionHelpers.ClassParameter.from(String.class, null),
+                ReflectionHelpers.ClassParameter.from(boolean.class, false),
+                ReflectionHelpers.ClassParameter.from(Long.class, null),
+                ReflectionHelpers.ClassParameter.from(Integer.class, null),
+                ReflectionHelpers.ClassParameter.from(Boolean.class, null),
+                ReflectionHelpers.ClassParameter.from(java.util.List.class, Collections.emptyList()),
+                ReflectionHelpers.ClassParameter.from(boolean.class, false),
+                ReflectionHelpers.ClassParameter.from(String.class, "/hero/1"),
+                ReflectionHelpers.ClassParameter.from(String.class, null),
+                ReflectionHelpers.ClassParameter.from(String.class, null));
+        covers.heroArt().load(host, new NvApp("Game", 1, false), src, b -> delivered.incrementAndGet());
+        assertEquals(1, queued.size());
+
+        covers.release();
+        queued.get(0).run();
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+        assertEquals("released CoverLoaders must suppress pending hero callbacks", 0, delivered.get());
     }
 }

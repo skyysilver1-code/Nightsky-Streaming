@@ -43,7 +43,7 @@ use rand_core::{OsRng, RngCore};
 use rubylight_protocol::roaming::PROBE_FLAG_MEDIA_REBOUND;
 #[cfg(test)]
 use rusty_enet::{PacketReceived, MTU_MAX};
-use rusty_enet::{Event, Host, HostSettings, Packet, PacketKind, PeerID, PeerState};
+use rusty_enet::{Event, Host, HostSettings, Packet, PacketKind, Peer, PeerID, PeerState};
 
 use super::events::ControlEvent;
 use super::messages::FrameFecStatus;
@@ -71,6 +71,17 @@ const DISCONNECT_PROCESS_WAIT: Duration = Duration::from_secs(1);
 /// A host silent this long at the stop gets no linger: it will not acknowledge the disconnect. A
 /// short blip toward a live host stays below it, so a clean stop still reaches it.
 const SILENT_STOP_AFTER: Duration = Duration::from_secs(2);
+/// A PC gives a silent device up after ten seconds and says so with its general failure code. After
+/// a silence this long that code is the silence's, not a failure of the PC's own
+/// ([`speaks_of_silence`]).
+const LOST_AFTER_SILENCE: Duration = Duration::from_secs(5);
+/// How long after such a silence the message may still come: ENet waits longer between its resends
+/// the longer they stay unanswered.
+const SILENCE_NEWS_WAIT: Duration = Duration::from_secs(5);
+/// The largest control datagram of a stream from outside, ENet's header included: with the IP and
+/// UDP headers it stays under the 1280 bytes that IPv6 asks of every route, where mobile data and
+/// tunnels may lose ENet's usual 1392. A full arrival report still goes in one piece.
+const OUTSIDE_DATAGRAM: u16 = 1200;
 /// Longest sleep between control-thread services. A datagram ends the wait at once and ENet's own
 /// resend and ping deadlines end it when sooner; this cap only bounds what neither reports, such
 /// as a timer that moved after the wait began.
@@ -78,6 +89,13 @@ const MAX_IDLE_WAIT: Duration = Duration::from_millis(50);
 /// After a failed roaming attempt, the next silence starts another this long later at the
 /// earliest.
 const ROAM_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// A host silence's roaming attempt that the host has not answered for this long moves the
+/// stream to new ports on the same address and starts over from there. Windows Firewall, when
+/// the PC's network changes from Public to Private (a few seconds after it wakes from sleep),
+/// rebuilds its filters and keeps blocking every connection it caught in between, while a new
+/// one from another port is let through. The host's roaming then moves the session to the new
+/// ports, before its own timeout ends it.
+pub const SILENT_REBIND_AFTER: Duration = Duration::from_millis(1500);
 
 /// How long the control thread may sleep before its next service: the earliest of ENet's next
 /// resend or ping (`enet`) and the session, roaming, and held-disconnect timers, capped at
@@ -97,6 +115,12 @@ fn service_wait(now: Instant, enet: Option<Duration>, timers: [Option<Instant>; 
 /// (ENet's pings go out several times a second) will not acknowledge the disconnect either.
 fn lingers_for_nothing(last_receive: Option<Instant>, now: Instant) -> bool {
     last_receive.is_some_and(|at| now.saturating_duration_since(at) >= SILENT_STOP_AFTER)
+}
+
+/// Whether a failure the PC reports at `now` may only be that it lost this device: the network was
+/// away for longer than [`LOST_AFTER_SILENCE`] and is just back.
+fn speaks_of_silence(back_from_silence: Option<Instant>, now: Instant) -> bool {
+    back_from_silence.is_some_and(|at| now.saturating_duration_since(at) < SILENCE_NEWS_WAIT)
 }
 
 /// Whether an [`Event::Disconnect`] at `now` is the host's goodbye: a host disconnect went to ENet
@@ -140,6 +164,8 @@ struct RoamTriggers {
     retry_at: Option<Instant>,
     /// Roaming is held ([`ControlHandle::hold_roaming`]).
     held: bool,
+    /// The running silence's attempt already asked for new ports ([`SILENT_REBIND_AFTER`]).
+    rebind_asked: bool,
 }
 
 impl RoamTriggers {
@@ -176,8 +202,23 @@ impl RoamTriggers {
             && !self.retry_at.is_some_and(|at| now < at)
         {
             self.contact = contact;
+            self.rebind_asked = false;
             roaming.start(now, RoamTrigger::HostSilent, 0, OsRng.next_u64());
         }
+    }
+
+    /// Whether the running silence's attempt should move the stream to new ports now: once
+    /// per attempt, after [`SILENT_REBIND_AFTER`] without an answer.
+    fn rebind_due(&mut self, roaming: &Roaming, now: Instant) -> bool {
+        let due = !self.held
+            && !self.rebind_asked
+            && roaming
+                .unanswered_silence(now)
+                .is_some_and(|silent| silent >= SILENT_REBIND_AFTER);
+        if due {
+            self.rebind_asked = true;
+        }
+        due
     }
 
     /// After a failed attempt the peer may live on through a long grace period: the next
@@ -191,6 +232,32 @@ impl RoamTriggers {
             self.retry_at = Some(now + ROAM_RETRY_AFTER);
         }
     }
+}
+
+/// Sets up a connected host peer: how long ENet waits before it gives up and how it resends.
+/// Public for the outage test (tests/enet_outage.rs).
+#[doc(hidden)]
+pub fn configure_peer<S: rusty_enet::Socket>(peer: &mut Peer<S>, timeout: Duration) {
+    let timeout = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
+    // Give up after the (grace) timeout. The limit only decides when ENet may give up, not how
+    // long it waits between resends.
+    peer.set_timeout(2, timeout, timeout);
+    // ENet's packet throttle shrinks the reliable window toward one MTU (and drops unreliable
+    // packets) for every acknowledgement slower than the last round trip plus twice its
+    // variance: jitter on a mobile or VPN link, not congestion. Control traffic is a few kB/s,
+    // so it keeps the full window and input leaves at once instead of after the next
+    // acknowledgement (nightjar#97).
+    peer.set_throttle(
+        rusty_enet::consts::PEER_PACKET_THROTTLE_INTERVAL,
+        rusty_enet::consts::PEER_PACKET_THROTTLE_ACCELERATION,
+        0,
+    );
+    // ENet doubles the wait before each resend, up to two seconds, so a button pressed in a
+    // short dropout could wait about as long again after it. Resend at least every two round
+    // trips plus variance, and no more often than every 30 ms on a fast link.
+    peer.set_resend_cap(2, 30);
+    // After a second or more of silence, resend with the host's first datagram.
+    peer.set_resend_after_silence(true);
 }
 
 /// Connects the control stream and queues Start A and B. Blocks up to the connect timeout.
@@ -231,6 +298,7 @@ pub fn connect(
         held_unsequenced: false,
         reinject: None,
         last_receive: None,
+        back_from_silence: None,
         disconnect_handed: None,
         marking: Some(marking),
         marked: true,
@@ -251,6 +319,11 @@ pub fn connect(
             ConnectError::Io(io::ErrorKind::InvalidInput.into())
         }
     })?;
+    if config.outside {
+        // The PC takes the smaller of its size and this one, so it counts in both directions.
+        host.set_mtu(OUTSIDE_DATAGRAM)
+            .map_err(|_| ConnectError::Io(io::ErrorKind::InvalidInput.into()))?;
+    }
     let peer = host
         .connect(config.remote, channel::COUNT, config.connect_data)
         .map_err(|_| ConnectError::Io(io::ErrorKind::AddrNotAvailable.into()))?
@@ -266,6 +339,7 @@ pub fn connect(
         .then(|| Arc::new(super::ps_speaker::Owners::default()));
     input.set_ps_speaker(speaker_owners.clone());
     let shared = Arc::new(Shared {
+        input_pending: AtomicBool::new(!input.is_empty()),
         input: Mutex::new(input),
         video_signals: Mutex::new(Vec::new()),
         session: Mutex::new({
@@ -281,9 +355,11 @@ pub fn connect(
         contact_lost: Arc::new(AtomicBool::new(false)),
         rtt: Mutex::new(None),
         goodbye: AtomicBool::new(false),
+        gave_up: AtomicBool::new(false),
         roaming,
         roam_request: Mutex::new(None),
         roam_held: AtomicBool::new(false),
+        rebind_wanted: AtomicBool::new(false),
         next_socket: Mutex::new(None),
         local: Mutex::new(bound),
         waker,
@@ -346,19 +422,7 @@ pub fn connect(
     }
     // Send the verify acknowledgement now.
     host.flush();
-    let timeout = config.peer_timeout().as_millis().min(u128::from(u32::MAX)) as u32;
-    // Back off at most to twice the round trip, and give up after the (grace) timeout.
-    host.peer_mut(peer).set_timeout(2, timeout, timeout);
-    // ENet's packet throttle shrinks the reliable window toward one MTU (and drops unreliable
-    // packets) for every acknowledgement slower than the last round trip plus twice its
-    // variance: jitter on a mobile or VPN link, not congestion. Control traffic is a few kB/s,
-    // so it keeps the full window and input leaves at once instead of after the next
-    // acknowledgement (nightjar#97).
-    host.peer_mut(peer).set_throttle(
-        rusty_enet::consts::PEER_PACKET_THROTTLE_INTERVAL,
-        rusty_enet::consts::PEER_PACKET_THROTTLE_ACCELERATION,
-        0,
-    );
+    configure_peer(host.peer_mut(peer), config.peer_timeout());
     lock(&shared.session).start(Instant::now());
     let direct_input = if direct_input_enabled {
         host.socket().socket.try_clone().ok().map(|cloned| {
@@ -462,23 +526,31 @@ impl ControlClient {
         // and sent them all late (nightjar#97). Leave input in the queue instead, where a newer
         // controller state replaces the queued one, as moonlight-common-c waits for its packet to
         // leave and merges the newer state meanwhile.
-        let window_full = self.host.peer(self.peer).has_unsent_reliable();
-        let input_wake = {
-            let mut queue = lock(&self.shared.input);
-            self.input_waits_for_window = false;
-            if drain_input {
+        self.input_waits_for_window = false;
+        let mut watch_line = None;
+        let input_wake = if let Some(mut input) = self.shared.input_for_transmit(drain_input) {
+            let queue = &mut *input.queue;
+            let wake = if drain_input {
                 queue.drain_batch(now, contact_lost, &mut self.input);
                 None
             } else {
-                let hold_reliable =
-                    window_full && !contact_lost && queue.len() < INPUT_HOLD_LIMIT;
+                let hold_reliable = !contact_lost
+                    && queue.len() < INPUT_HOLD_LIMIT
+                    && self.host.peer(self.peer).has_unsent_reliable();
                 let (wake, waited) =
                     queue.poll_batch_with_window(now, contact_lost, hold_reliable, &mut self.input);
                 // The acknowledgement that opens the window wakes the loop (see `run`).
                 self.input_waits_for_window = waited;
                 wake
-            }
+            };
+            watch_line = queue.watch_line(now, drain_input);
+            wake
+        } else {
+            None
         };
+        if let Some(line) = watch_line {
+            self.config.warn.say(&line);
+        }
         self.video_signals.clear();
         {
             let mut pending = lock(&self.shared.video_signals);
@@ -492,9 +564,10 @@ impl ControlClient {
             for (at, signal) in self.video_signals.drain(..) {
                 apply_video_signal(&mut session, signal, at);
             }
-            self.input.for_each(|data, channel, delivery| {
-                let _ = session.send_input(data, channel, delivery);
-            });
+            self.input
+                .for_each(|message_type, data, channel, delivery| {
+                    let _ = session.send_input_as(message_type, data, channel, delivery);
+                });
             let wake = session.poll(now);
             self.outgoing
                 .extend(std::iter::from_fn(|| session.poll_transmit()));
@@ -519,22 +592,39 @@ impl ControlClient {
             // incoming events so outgoing packets leave in the same turn.
             self.host.flush();
         }
-        match (input_wake, session_wake) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        // After ENet's datagram, so events that travel over ENet alone keep their place.
+        let messages_left = !self.host.peer(self.peer).has_unsent_reliable();
+        let repeat_wake = self
+            .shared
+            .input_for_transmit(false)
+            .and_then(|mut input| input.queue.poll_repeat(Instant::now(), messages_left));
+        [input_wake, session_wake, repeat_wake]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Services ENet until it has no event. Returns whether any arrived, or an error.
     fn service(&mut self) -> io::Result<bool> {
         let mut any = false;
+        let mut confirmed = None;
         while let Some(event) = self.host.service()? {
             any = true;
             let now = Instant::now();
             let mut session = lock(&self.shared.session);
             match event {
                 Event::Receive { packet, .. } => {
+                    let back = self.host.socket().back_from_silence;
+                    session.set_after_silence(speaks_of_silence(back, now));
                     let _ = session.handle_datagram(now, packet.data());
+                    if session.gave_up() {
+                        // Before the termination it brings, as for a goodbye below.
+                        self.shared.gave_up.store(true, Ordering::SeqCst);
+                        self.config.warn.say(
+                            "The PC ended the stream while the network was away: it counts as a lost connection unless the PC names another reason",
+                        );
+                    }
+                    confirmed = confirmed.max(session.take_input_confirmed());
                 }
                 Event::Disconnect { .. } => {
                     // Before the termination it brings, so whoever reports it can tell.
@@ -547,6 +637,9 @@ impl ControlClient {
             if session.terminated().is_some() {
                 break;
             }
+        }
+        if let Some(seq) = confirmed {
+            self.shared.edit_input().queue.repeat_confirmed(seq);
         }
         Ok(any)
     }
@@ -581,6 +674,14 @@ impl ControlClient {
         let held = self.shared.roam_held.load(Ordering::Acquire);
         self.roam_triggers
             .update(roaming, now, contact, request, held);
+        if self.roam_triggers.rebind_due(roaming, now) {
+            // The session's roamer binds the new sockets and restarts the attempt from them.
+            self.shared.rebind_wanted.store(true, Ordering::Release);
+        } else if roaming.unanswered_silence(now).is_none() {
+            // The host was heard again (or roaming is held) before the roamer looked: the
+            // ports work, and a move now would only disturb a stream that is back.
+            self.shared.rebind_wanted.store(false, Ordering::Release);
+        }
         let timer = roaming.poll(now);
         // The host's control port, from whichever address it answers.
         let to = self
@@ -686,7 +787,8 @@ impl ControlClient {
                 self.teardown(&mut on_event);
                 return Outcome::Stopped;
             }
-            self.shared.wake_pending.store(false, Ordering::Release);
+            // Acquire the producer's publication before checking input_pending.
+            self.shared.wake_pending.swap(false, Ordering::AcqRel);
             // Swap to any newly bound roam socket before transmit/service so sends and receives
             // do not run on a dead interface's socket.
             self.install_next_socket();
@@ -707,6 +809,10 @@ impl ControlClient {
                 self.host.peer_mut(self.peer).disconnect_now(0);
                 self.host.flush();
                 *lock(&self.shared.rtt) = None;
+                let line = lock(&self.shared.input).lost_line(Instant::now());
+                if let Some(line) = line {
+                    self.config.warn.say(&line);
+                }
                 return Outcome::Terminated(error);
             }
             self.update_rtt();

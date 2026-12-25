@@ -2,7 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,8 +35,63 @@ pub(crate) struct MediaState {
     pub(crate) peers: [Option<SocketAddr>; 2],
     /// The pings taken: stream, sender, sequence number.
     pub(crate) pings: Vec<(Media, SocketAddr, u32)>,
+    /// The DSCP marks of those pings, where the system tells (Linux).
+    pub(crate) marks: Vec<(Media, u8)>,
+    /// Padded Wi-Fi returns on each socket, counted separately from media pings.
+    pub(crate) keepawake: [usize; 2],
     /// Receive errors that ended a media socket's thread.
     pub(crate) errors: Vec<String>,
+}
+
+/// A datagram, its sender and its IPv4 type-of-service byte.
+#[cfg(target_os = "linux")]
+fn receive_marked(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+) -> io::Result<(usize, SocketAddr, Option<u8>)> {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut control = [0u64; 8];
+    let mut part = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: buffer.len(),
+    };
+    // SAFETY: every pointer is to a live local or to `buffer`, with its own length.
+    unsafe {
+        let result = libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_RECVTOS,
+            (&raw const on).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        assert_eq!(result, 0, "IP_RECVTOS: {}", io::Error::last_os_error());
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_name = (&raw mut from).cast();
+        message.msg_namelen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        message.msg_iov = &mut part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = size_of_val(&control) as _;
+        let n = libc::recvmsg(socket.as_raw_fd(), &mut message, 0);
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let header = libc::CMSG_FIRSTHDR(&message);
+        let mark = (!header.is_null() && (*header).cmsg_type == libc::IP_TOS)
+            .then(|| *libc::CMSG_DATA(header));
+        let ip = std::net::Ipv4Addr::from(from.sin_addr.s_addr.to_ne_bytes());
+        Ok((n as usize, (ip, u16::from_be(from.sin_port)).into(), mark))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn receive_marked(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+) -> io::Result<(usize, SocketAddr, Option<u8>)> {
+    socket.recv_from(buffer).map(|(n, from)| (n, from, None))
 }
 
 /// Takes the pings that reach `socket`: 20 bytes, the RTSP payload and a sequence number.
@@ -44,7 +99,7 @@ fn serve_media(socket: UdpSocket, media: Media, state: Arc<Mutex<MediaState>>) {
     thread::spawn(move || {
         let mut buffer = [0u8; 2048];
         loop {
-            let (n, from) = match socket.recv_from(&mut buffer) {
+            let (n, from, mark) = match receive_marked(&socket, &mut buffer) {
                 Ok(received) => received,
                 // A send to a port the client has closed since (Windows reports it here).
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
@@ -53,6 +108,10 @@ fn serve_media(socket: UdpSocket, media: Media, state: Arc<Mutex<MediaState>>) {
                     return;
                 }
             };
+            if buffer[..n] == rubylight_protocol::wifi_keepawake::UPLINK_DATAGRAM {
+                state.lock().unwrap().keepawake[media as usize] += 1;
+                continue;
+            }
             if n != 20 || &buffer[..16] != PING {
                 continue;
             }
@@ -63,6 +122,7 @@ fn serve_media(socket: UdpSocket, media: Media, state: Arc<Mutex<MediaState>>) {
             state.peers[media as usize] = Some(from);
             let sequence = u32::from_be_bytes(buffer[16..20].try_into().unwrap());
             state.pings.push((media, from, sequence));
+            state.marks.extend(mark.map(|mark| (media, mark)));
         }
     });
 }
@@ -75,6 +135,9 @@ struct Roamable {
     direct_inputs: Vec<(Instant, Vec<u8>)>,
     /// (new, old): where a roamed client is now, and the address ENet knows it by.
     moved: Option<(SocketAddr, SocketAddr)>,
+    /// The client's address whose connection a firewall on the PC blocked: nothing from it
+    /// arrives here, and nothing sent there reaches it.
+    blocked: Option<SocketAddr>,
 }
 
 impl rusty_enet::Socket for Roamable {
@@ -90,6 +153,9 @@ impl rusty_enet::Socket for Roamable {
             Some((new, old)) if address == old => new,
             _ => address,
         };
+        if self.blocked == Some(to) {
+            return Ok(buffer.len());
+        }
         // A full send buffer drops the datagram, as rusty_enet's own UdpSocket does.
         rusty_enet::Socket::send(&mut self.socket, to, buffer)
     }
@@ -100,6 +166,7 @@ impl rusty_enet::Socket for Roamable {
     ) -> io::Result<Option<(SocketAddr, PacketReceived)>> {
         loop {
             match self.socket.recv_from(buffer) {
+                Ok((_, from)) if self.blocked == Some(from) => {}
                 Ok((length, from)) if is_roaming(&buffer[..length]) => {
                     self.roaming.push((from, buffer[..length].to_vec()));
                 }
@@ -171,16 +238,24 @@ pub(crate) struct FakeHost {
     pub(crate) audio: UdpSocket,
     /// The microphone port, offered with roaming.
     pub(crate) mic: UdpSocket,
+    pub(crate) control_port: u16,
     /// Message types the control stream received, in order.
     pub(crate) control_messages: Arc<Mutex<Vec<u16>>>,
     /// When each input packet arrived.
     pub(crate) input_arrivals: Arc<Mutex<Vec<Instant>>>,
     pub(crate) control_disconnected: Arc<AtomicBool>,
+    /// The largest control datagram the two sides agreed on; 0 before the connection.
+    pub(crate) control_datagram: Arc<AtomicU32>,
     pub(crate) terminate: Arc<AtomicBool>,
+    /// The reason `terminate` ends the stream with; 0x80030023 ends gracefully.
+    pub(crate) reason: Arc<AtomicU32>,
     /// The roaming payloads the control port received, opened, with their senders.
     pub(crate) roaming: Arc<Mutex<Vec<(SocketAddr, Payload)>>>,
     /// The control stream stops servicing ENet while set.
     pub(crate) silent: Arc<AtomicBool>,
+    /// Set, it blocks the control stream's connection with the port the client has now, as a
+    /// firewall on the PC does. Other ports, and the media, go on.
+    pub(crate) block: Arc<AtomicBool>,
     pub(crate) media: Arc<Mutex<MediaState>>,
     /// Raw payloads of `0x5547` transport feedback messages the control stream received.
     pub(crate) feedback_reports: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -199,7 +274,12 @@ impl FakeHost {
         self.peer_where(media, |peer| peer.ip() == ip)
     }
 
-    fn peer_where(&self, media: Media, wanted: impl Fn(SocketAddr) -> bool) -> SocketAddr {
+    /// [`Self::peer`], once the stream's pings come from a sender that is `wanted`.
+    pub(crate) fn peer_where(
+        &self,
+        media: Media,
+        wanted: impl Fn(SocketAddr) -> bool,
+    ) -> SocketAddr {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             {
@@ -223,25 +303,31 @@ impl FakeHost {
 }
 
 pub(crate) fn start_host(packed_format: Option<u32>) -> FakeHost {
-    start_host_options(packed_format, false, false, false, None)
+    start_host_options(packed_format, false, false, false, None, None)
 }
 
 /// A host without Rubylight's audio codecs that offers AC3 with `a=x-ss-audio-codec-offer` and,
 /// when the ANNOUNCE accepts exactly that token, answers `X-SS-Audio-Codec: <confirm>`; else
 /// `Opus`, as such hosts do.
 pub(crate) fn start_dolby_ss_host(confirm: &'static str) -> FakeHost {
-    start_host_options(None, false, false, false, Some(confirm))
+    start_host_options(None, false, false, false, Some(confirm), None)
 }
 
 /// With `roaming`, the host advertises client roaming, answers PROBE and CONFIRM, and offers
 /// the microphone.
 pub(crate) fn start_host_with(packed_format: Option<u32>, roaming: bool) -> FakeHost {
-    start_host_options(packed_format, roaming, false, false, None)
+    start_host_options(packed_format, roaming, false, false, None, None)
+}
+
+/// A host with roaming and the microphone that a device reaches through a path: its replies name
+/// `video, audio, control, mic` in place of the ports it listens on.
+pub(crate) fn start_host_behind_a_path(named: [u16; 4]) -> FakeHost {
+    start_host_options(None, true, false, false, None, Some(named))
 }
 
 /// A host that negotiates encrypted video (`SS_ENC_VIDEO`) and per-packet transport feedback (`0x5547`).
 pub(crate) fn start_encrypted_feedback_host() -> FakeHost {
-    start_host_options(None, false, true, true, None)
+    start_host_options(None, false, true, true, None, None)
 }
 
 fn start_host_options(
@@ -250,17 +336,22 @@ fn start_host_options(
     video_encrypted: bool,
     transport_feedback: bool,
     dolby_ss: Option<&'static str>,
+    named: Option<[u16; 4]>,
 ) -> FakeHost {
     let video = UdpSocket::bind("127.0.0.1:0").unwrap();
     let audio = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mic = UdpSocket::bind("127.0.0.1:0").unwrap();
     let control_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let ports = (
-        video.local_addr().unwrap().port(),
-        audio.local_addr().unwrap().port(),
-        control_socket.local_addr().unwrap().port(),
-        mic.local_addr().unwrap().port(),
-    );
+    let control_port = control_socket.local_addr().unwrap().port();
+    let ports = match named {
+        Some([video, audio, control, mic]) => (video, audio, control, mic),
+        None => (
+            video.local_addr().unwrap().port(),
+            audio.local_addr().unwrap().port(),
+            control_port,
+            mic.local_addr().unwrap().port(),
+        ),
+    };
 
     let media = Arc::new(Mutex::new(MediaState::default()));
     serve_media(video.try_clone().unwrap(), Media::Video, media.clone());
@@ -303,6 +394,7 @@ fn start_host_options(
                         roaming,
                         roaming,
                     );
+                    describe.push_str("a=x-rl-video.wifiKeepAwake:1\r\n");
                     if transport_feedback {
                         describe.push_str("a=x-rl-control:0x5547\r\n");
                     }
@@ -360,9 +452,15 @@ fn start_host_options(
     let input_arrivals = Arc::new(Mutex::new(Vec::new()));
     let arrivals = input_arrivals.clone();
     let control_disconnected = Arc::new(AtomicBool::new(false));
+    let control_datagram = Arc::new(AtomicU32::new(0));
+    let agreed = control_datagram.clone();
     let terminate = Arc::new(AtomicBool::new(false));
+    let reason = Arc::new(AtomicU32::new(0x8003_0023));
+    let ends_with = reason.clone();
     let roamed = Arc::new(Mutex::new(Vec::new()));
     let silent = Arc::new(AtomicBool::new(false));
+    let block = Arc::new(AtomicBool::new(false));
+    let blocking = block.clone();
     let feedback_reports = Arc::new(Mutex::new(Vec::new()));
     let (messages, disconnected, terminating, roam_log, silenced, control_media, feedback) = (
         control_messages.clone(),
@@ -384,6 +482,7 @@ fn start_host_options(
             roaming: Vec::new(),
             direct_inputs: Vec::new(),
             moved: None,
+            blocked: None,
         };
         let mut host = Host::new(socket, settings).unwrap();
         let mut peer = None;
@@ -405,12 +504,16 @@ fn start_host_options(
                 thread::sleep(Duration::from_millis(1));
                 continue;
             }
+            if blocking.swap(false, Ordering::SeqCst) {
+                host.socket_mut().blocked = current;
+            }
             while let Some(event) = host.service().unwrap() {
                 match event {
                     Event::Connect { peer: p, data } => {
                         assert_eq!(data, 305419896);
                         peer = Some(p.id());
                         current = p.address();
+                        agreed.store(p.mtu().into(), Ordering::SeqCst);
                     }
                     Event::Receive { packet, .. } => {
                         let (_, kind, payload) = decrypt_control(&KEY, packet.data(), true).unwrap();
@@ -452,12 +555,12 @@ fn start_host_options(
                 && terminating.swap(false, Ordering::SeqCst)
             {
                 sequence += 1;
-                // 0x0109 with a four-byte reason: 0x80030023 ends gracefully.
+                // 0x0109 with a four-byte reason.
                 let datagram = encrypted_control(
                     &KEY,
                     sequence,
                     0x0109,
-                    &0x8003_0023u32.to_be_bytes(),
+                    &ends_with.load(Ordering::SeqCst).to_be_bytes(),
                     true,
                 )
                 .unwrap();
@@ -541,14 +644,18 @@ fn start_host_options(
         video,
         audio,
         mic,
+        control_port,
         control_messages,
         input_arrivals,
         control_disconnected,
         terminate,
+        reason,
         roaming: roamed,
         silent,
+        block,
         media,
         feedback_reports,
+        control_datagram,
         announce_sdp,
     }
 }

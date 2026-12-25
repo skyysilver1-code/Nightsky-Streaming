@@ -1,14 +1,9 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import com.limelight.nvstream.jni.Json;
 import com.limelight.nvstream.jni.NightjarHttpJni;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.StringReader;
 import java.util.LinkedList;
@@ -18,9 +13,22 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NvHTTPTest {
+    @Test
+    public void aRefusalKeepsTheReasonThePcNames() throws Exception {
+        for (String named : new String[] {"", ",\"refusal\":\"other_account\""}) {
+            try {
+                NvHttpJson.unwrapOkObj("{\"error\":{\"kind\":\"status\",\"message\":\"host error 503: No\","
+                        + "\"http_status\":503,\"error_code\":503,\"error_message\":\"No\"" + named + "}}", true);
+                org.junit.Assert.fail();
+            } catch (HostHttpResponseException refused) {
+                assertEquals(503, refused.getErrorCode());
+                assertEquals("No", refused.getErrorMessage());
+                assertEquals(!named.isEmpty(), refused.isOtherAccount());
+            }
+        }
+    }
+
     @Test
     public void liveServerInfoAddsMetadataWithoutReplacingTheManagersConfirmedEndpoint() throws Exception {
         String xml = "<root status_code=\"200\"><uniqueid>stable</uniqueid>"

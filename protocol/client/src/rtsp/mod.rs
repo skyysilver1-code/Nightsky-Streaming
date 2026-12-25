@@ -20,7 +20,7 @@ pub use describe::{
 };
 pub use handshake::Handshake;
 pub use message::{parse_response, RtspRequest, RtspResponse};
-pub use transport::transact;
+pub use transport::{transact, transact_together};
 
 use crate::sdp::{self, StreamConfig};
 use std::net::IpAddr;
@@ -203,6 +203,9 @@ pub struct RtspOutcome {
     /// Rubylight's `x-rl-audio.codec`, or the AC3 or E-AC3 the host confirmed in the
     /// `x-ss-audio` dialect ([`dolby_ss`]); 0 for stock Opus.
     pub audio_codec: u8,
+    /// The Dolby codecs the host would have sent for this layout ([`dolby_ss::offered`]), asked
+    /// for or not.
+    pub host_dolby: u8,
     /// The AC3 or E-AC3 frames of `audio_codec` come unchunked, one whole frame per datagram,
     /// as hosts of the `x-ss-audio` dialect send them; false for Rubylight's chunked frames.
     pub audio_unchunked: bool,
@@ -229,6 +232,8 @@ pub struct RtspOutcome {
     pub hdr_format: u8,
     /// The ANNOUNCE asked for that Dolby Vision 8.1 stream full range.
     pub dolby_vision_full_range: bool,
+    /// The ANNOUNCE asked for HDR10+ in its packed 4:4:4 stream.
+    pub packed_hdr10_plus: bool,
     /// Foundation Sunshine's client FEC control is on (V+'s `VideoFecControlSupported`): the
     /// ANNOUNCE carried `x-ml-video.fecPercentage`, and the control stream sends 0x5510
     /// summaries. Never with PyroWave, nor for a host that takes Rubylight's 0x5539 reports.
@@ -239,6 +244,8 @@ pub struct RtspOutcome {
     pub capture_timing: bool,
     /// Negotiated GF(2^16) Leopard-RS video FEC (`x-rl-video[0].fecGf16:1`).
     pub fec_gf16: bool,
+    /// Negotiated Wi-Fi radio keep-awake interval in ms (`x-rl-video[0].wifiKeepAwake`), 0 when off.
+    pub wifi_keepawake_ms: u16,
     /// Negotiated Hi-Res PCM format (`x-rl-audio.pcmFormat`), or `None` for legacy 48 kHz s16le.
     pub audio_pcm_format: Option<rubylight_protocol::audio_ext::PcmFormat>,
     /// Negotiated loss-gated repeated-packet audio redundancy (`x-rl-audio.redundancy:1`).

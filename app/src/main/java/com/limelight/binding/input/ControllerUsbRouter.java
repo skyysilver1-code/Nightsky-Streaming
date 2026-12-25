@@ -44,7 +44,7 @@ final class ControllerUsbRouter {
             return null;
         }
         List<AbstractController> pads = Collections.emptyList();
-        for (ControllerHandler.UsbDeviceContext deviceContext : handler.usbDeviceContexts.values()) {
+        for (ControllerHandler.UsbDeviceContext deviceContext : handler.usbDeviceContexts.valuesSnapshot()) {
             if (deviceContext.assignedControllerNumber && deviceContext.controllerNumber == controllerNumber) {
                 AbstractController device = deviceContext.device;
                 if (device == null) {
@@ -62,7 +62,7 @@ final class ControllerUsbRouter {
     void handleControllerAudio(int kind, byte[] payload) {
         if (handler.stopped || !handler.conn.canSendControllerInput() || payload == null || payload.length < 4) return;
         short id = (short) ((payload[2] & 255) | ((payload[3] & 255) << 8));
-        AbstractController controller = handler.waveformControllers.get(id);
+        AbstractController controller = handler.waveformControllers.getSlot(id);
         if (controller != null) controller.controllerAudio(kind, payload);
     }
 
@@ -75,7 +75,7 @@ final class ControllerUsbRouter {
             }
 
             @Override public boolean active() {
-                AbstractController[] controllers = handler.waveformControllerSnapshot;
+                AbstractController[] controllers = handler.waveformControllers.valuesSnapshot();
                 if (handler.stopped || controllers.length == 0 || !handler.conn.canSendControllerInput()) {
                     return false;
                 }
@@ -90,10 +90,13 @@ final class ControllerUsbRouter {
     }
 
     boolean routeHeadphoneAudio(short[] samples, int length, float volume) {
-        if (handler.stopped || !handler.conn.canSendControllerInput()) return false;
+        if (handler.stopped || handler.waveformControllers.isEmpty() || !handler.conn.canSendControllerInput()) {
+            return false;
+        }
         // A single headset owns normal game sound; controller-specific effects remain per-pad.
-        for (short id = 0; id < 16; id++) {
-            AbstractController controller = handler.waveformControllers.get(id);
+        AbstractController[] bySlot = handler.waveformControllers.bySlotSnapshot();
+        for (int id = 0; id < bySlot.length; id++) {
+            AbstractController controller = bySlot[id];
             if (controller != null && controller.headphoneAudio(samples, length, volume)) return true;
         }
         return false;
@@ -102,7 +105,7 @@ final class ControllerUsbRouter {
     void handleControllerHaptics(short controllerNumber, int sequence, byte[] pcm) {
         if (handler.stopped || !handler.rumbleAllowed || !handler.conn.canSendControllerInput()) return;
         // Avoid the input monitor and HID transfers on the control receive thread.
-        AbstractController controller = handler.waveformControllers.get(controllerNumber);
+        AbstractController controller = handler.waveformControllers.getSlot(controllerNumber);
         if (controller != null) {
             controller.controllerHaptics(sequence, pcm);
             return;
@@ -135,7 +138,7 @@ final class ControllerUsbRouter {
         if (handler.stopped) {
             return;
         }
-        for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.values()) {
+        for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.valuesSnapshot()) {
             if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
                 context.device.setAdaptiveTriggers(eventFlags, typeLeft, typeRight, left, right);
             }
@@ -153,7 +156,7 @@ final class ControllerUsbRouter {
         if (handler.stopped) {
             return;
         }
-        for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.values()) {
+        for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.valuesSnapshot()) {
             if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
                 context.device.steamSettings(command, triples);
             }
@@ -165,14 +168,14 @@ final class ControllerUsbRouter {
             return;
         }
 
-        for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.values()) {
+        for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.valuesSnapshot()) {
             if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
                 context.device.setLed(r, g, b);
             }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            for (ControllerHandler.InputDeviceContext deviceContext : handler.inputDeviceContexts.values()) {
+            for (ControllerHandler.InputDeviceContext deviceContext : handler.inputDeviceContexts.valuesSnapshot()) {
 
                 // Ignore input devices without an RGB LED
                 if (deviceContext.assignedControllerNumber && deviceContext.controllerNumber == controllerNumber && deviceContext.hasRgbLed) {
@@ -198,8 +201,7 @@ final class ControllerUsbRouter {
      * a flag: Guide stays out of them while held back, and a short press goes out as a tap. Not while
      * the stream menu or a capture has the pad: there Guide does what it always did.
      */
-    private int guideHoldButtons(ControllerHandler.UsbDeviceContext context, int buttonFlags) {
-        int chordButtons = chordButtonMask(context, buttonFlags);
+    private int guideHoldButtonsLocked(ControllerHandler.UsbDeviceContext context, int buttonFlags, int chordButtons) {
         int touchOnlyButtons = buttonFlags & ~chordButtons;
         int outButtons = chordButtons | touchOnlyButtons;
         int actionBits = 0;
@@ -207,17 +209,15 @@ final class ControllerUsbRouter {
                 || context.guideDown
                 || context.guideHold.stateBits() != 0
                 || context.guideTapping) {
-            synchronized (context) {
-                NightjarInputJni.usbGuideHoldStep(
-                        context.guideDown, context.guideHold.stateBits(), context.guideTapping,
-                        chordButtons, handler.prefConfig.guideMenuHoldMs, handler.inputEnabled && handler.padCapture == null,
-                        context.guideHoldOut);
-                context.guideDown = context.guideHoldOut[0] != 0;
-                context.guideHold.setStateBits(context.guideHoldOut[1]);
-                context.guideTapping = context.guideHoldOut[2] != 0;
-                outButtons = context.guideHoldOut[3] | touchOnlyButtons;
-                actionBits = context.guideHoldOut[4];
-            }
+            NightjarInputJni.usbGuideHoldStep(
+                    context.guideDown, context.guideHold.stateBits(), context.guideTapping,
+                    chordButtons, handler.prefConfig.guideMenuHoldMs, handler.inputEnabled && handler.padCapture == null,
+                    context.guideHoldOut);
+            context.guideDown = context.guideHoldOut[0] != 0;
+            context.guideHold.setStateBits(context.guideHoldOut[1]);
+            context.guideTapping = context.guideHoldOut[2] != 0;
+            outButtons = context.guideHoldOut[3] | touchOnlyButtons;
+            actionBits = context.guideHoldOut[4];
         }
         if ((actionBits & 2) != 0) {
             handler.mainThreadHandler.removeCallbacks(context.guideHoldRunnable);
@@ -233,46 +233,103 @@ final class ControllerUsbRouter {
                                float leftStickX, float leftStickY,
                                float rightStickX, float rightStickY,
                                float leftTrigger, float rightTrigger) {
-        ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.get(controllerId);
+        ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.getInt(controllerId);
         if (context == null) {
             return;
         }
-        int chordButtons = chordButtonMask(context, buttonFlags);
+        if (!handler.padShortcuts.watches(context)) {
+            sendControllerState(context, controllerId, buttonFlags, leftStickX, leftStickY, rightStickX, rightStickY,
+                    leftTrigger, rightTrigger);
+            return;
+        }
+        synchronized (context.usbSendLock) {
+            int buttons = chordButtonMask(context, buttonFlags);
+            int count = handler.padShortcuts.report(context, buttons, buttonFlags & ~buttons,
+                    triggerByte(context, leftTrigger), triggerByte(context, rightTrigger), context.shortcutReports);
+            float oldLeft, oldRight;
+            synchronized (context) {
+                oldLeft = context.lastRawLeftTrigger;
+                oldRight = context.lastRawRightTrigger;
+            }
+            for (int i = 0; i < count; i++) {
+                boolean last = i == count - 1;
+                sendControllerState(context, controllerId, context.shortcutReports[i], leftStickX, leftStickY,
+                        rightStickX, rightStickY, last ? leftTrigger : oldLeft, last ? rightTrigger : oldRight);
+            }
+        }
+    }
+
+    /** A raw trigger as the PC gets it, 0 to 255. */
+    private static int triggerByte(ControllerHandler.UsbDeviceContext context, float raw) {
+        return (int) (Math.min(ControllerHandler.applyTriggerDeadzone(raw, context.triggerDeadzone), 1f) * 255f);
+    }
+
+    /** A Select a combo held back is due, or its tap ends: the last report again, with the buttons the PC may see now. */
+    void resendWithShortcuts(ControllerHandler.UsbDeviceContext context) {
+        int controllerId = context.device.getControllerId();
+        synchronized (context.usbSendLock) {
+            ControllerPadShortcuts.Gate gate = context.shortcutGate;
+            if (handler.stopped || gate == null
+                    || handler.usbDeviceContexts.getInt(controllerId) != context) {
+                return;
+            }
+            float lsX, lsY, rsX, rsY, lt, rt;
+            synchronized (context) {
+                lsX = context.lastRawLeftStickX;
+                lsY = context.lastRawLeftStickY;
+                rsX = context.lastRawRightStickX;
+                rsY = context.lastRawRightStickY;
+                lt = context.lastRawLeftTrigger;
+                rt = context.lastRawRightTrigger;
+            }
+            sendControllerState(context, controllerId, handler.padShortcuts.tickReport(context, gate), lsX, lsY, rsX, rsY, lt, rt);
+        }
+    }
+
+    private void sendControllerState(ControllerHandler.UsbDeviceContext context, int controllerId, int buttonFlags,
+                                     float leftStickX, float leftStickY,
+                                     float rightStickX, float rightStickY,
+                                     float leftTrigger, float rightTrigger) {
         synchronized (context.usbSendLock) {
             boolean sendCancelPreviousTap = false;
             boolean sendChordGuide = false;
             int chordQuitButtons = 0;
             Runnable canceledTapEnd = null;
             boolean cancelHoldRunnable = false;
-            synchronized (context) {
-                if (context.guideTapping && (buttonFlags & ControllerPacket.SPECIAL_BUTTON_FLAG) != 0) {
-                    canceledTapEnd = context.guideTapEnd;
-                    context.guideTapEnd = null;
-                    context.guideTapping = false;
-                    sendCancelPreviousTap = true;
-                }
-                if (context.guideDown && (buttonFlags & ControllerPacket.SPECIAL_BUTTON_FLAG) != 0 &&
-                        (chordButtons & ~ControllerPacket.SPECIAL_BUTTON_FLAG) != 0 && context.guideHold.chord()) {
-                    cancelHoldRunnable = true;
-                    sendChordGuide = true;
-                    chordQuitButtons = context.quitButtons;
+            // Only a new Guide press or Guide chord can need an extra report
+            // before this one. Ordinary stick reports skip the extra monitor.
+            if ((buttonFlags & ControllerPacket.SPECIAL_BUTTON_FLAG) != 0) {
+                synchronized (context) {
+                    if (context.guideTapping) {
+                        canceledTapEnd = context.guideTapEnd;
+                        context.guideTapEnd = null;
+                        context.guideTapping = false;
+                        sendCancelPreviousTap = true;
+                    }
+                    if (context.guideDown &&
+                            (chordButtonMask(context, buttonFlags) & ~ControllerPacket.SPECIAL_BUTTON_FLAG) != 0 &&
+                            context.guideHold.chord()) {
+                        cancelHoldRunnable = true;
+                        sendChordGuide = true;
+                        chordQuitButtons = context.quitButtons;
+                    }
                 }
             }
             if (canceledTapEnd != null) {
                 handler.mainThreadHandler.removeCallbacks(canceledTapEnd);
             }
             if (sendCancelPreviousTap) {
-                reportUsbControllerState(controllerId, buttonFlags & ~ControllerPacket.SPECIAL_BUTTON_FLAG,
+                reportUsbControllerState(context, controllerId, buttonFlags & ~ControllerPacket.SPECIAL_BUTTON_FLAG,
                         leftStickX, leftStickY, rightStickX, rightStickY, leftTrigger, rightTrigger);
             }
             if (cancelHoldRunnable) {
                 handler.mainThreadHandler.removeCallbacks(context.guideHoldRunnable);
             }
             if (sendChordGuide) {
-                reportUsbControllerState(controllerId, chordQuitButtons, leftStickX, leftStickY,
+                reportUsbControllerState(context, controllerId, chordQuitButtons, leftStickX, leftStickY,
                         rightStickX, rightStickY, leftTrigger, rightTrigger);
             }
-            reportUsbControllerState(controllerId, buttonFlags, leftStickX, leftStickY, rightStickX, rightStickY,
+            reportUsbControllerState(context, controllerId, buttonFlags, leftStickX, leftStickY, rightStickX, rightStickY,
                     leftTrigger, rightTrigger);
             Runnable scheduleEnd = null;
             synchronized (context) {
@@ -289,7 +346,7 @@ final class ControllerUsbRouter {
                                     }
                                     context.guideTapEnd = null;
                                     context.guideTapping = false;
-                                    if (handler.stopped || handler.usbDeviceContexts.get(controllerId) != context) {
+                                    if (handler.stopped || handler.usbDeviceContexts.getInt(controllerId) != context) {
                                         return;
                                     }
                                     rawButtons = context.lastRawButtons;
@@ -300,7 +357,7 @@ final class ControllerUsbRouter {
                                     lt = context.lastRawLeftTrigger;
                                     rt = context.lastRawRightTrigger;
                                 }
-                                reportUsbControllerState(controllerId, rawButtons, lsX, lsY, rsX, rsY, lt, rt);
+                                reportUsbControllerState(context, controllerId, rawButtons, lsX, lsY, rsX, rsY, lt, rt);
                             }
                         }
                     };
@@ -313,11 +370,10 @@ final class ControllerUsbRouter {
         }
     }
 
-    private void reportUsbControllerState(int controllerId, int buttonFlags,
+    private void reportUsbControllerState(ControllerHandler.UsbDeviceContext context, int controllerId, int buttonFlags,
                                           float leftStickX, float leftStickY,
                                           float rightStickX, float rightStickY,
                                           float leftTrigger, float rightTrigger) {
-        ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.get(controllerId);
         if (handler.stopped || context == null) {
             return;
         }
@@ -341,8 +397,8 @@ final class ControllerUsbRouter {
             context.lastRawRightTrigger = rightTrigger;
             quitChanged = chordQuitFlags != context.quitButtons;
             context.quitButtons = chordQuitFlags;
-            buttonFlags = guideHoldButtons(context, buttonFlags);
-            chordQuitFlags = chordButtonMask(context, buttonFlags);
+            buttonFlags = guideHoldButtonsLocked(context, buttonFlags, chordQuitFlags);
+            if (buttonFlags != context.lastRawButtons) chordQuitFlags = chordButtonMask(context, buttonFlags);
             int buttons = context.buttonMap.mapButtonFlags(buttonFlags, handler.prefConfig.flipFaceButtons);
             ControllerHandler.RadialWheelHost wheel = handler.radialWheelHost;
             if (wheel != null && handler.inputEnabled && handler.padCapture == null) {
@@ -433,7 +489,7 @@ final class ControllerUsbRouter {
                                         }
                                         context.usbStartTapEnd = null;
                                         context.usbStartTapping = false;
-                                        if (handler.stopped || handler.usbDeviceContexts.get(controllerId) != context) {
+                                        if (handler.stopped || handler.usbDeviceContexts.getInt(controllerId) != context) {
                                             return;
                                         }
                                         rawButtons = context.lastRawButtons;
@@ -444,7 +500,7 @@ final class ControllerUsbRouter {
                                         lt = context.lastRawLeftTrigger;
                                         rt = context.lastRawRightTrigger;
                                     }
-                                    reportUsbControllerState(controllerId, rawButtons, lsX, lsY, rsX, rsY, lt, rt);
+                                    reportUsbControllerState(context, controllerId, rawButtons, lsX, lsY, rsX, rsY, lt, rt);
                                 }
                             }
                         };
@@ -485,10 +541,12 @@ final class ControllerUsbRouter {
                     }
                     context.inputMap = context.clickpadButtons(buttons);
                     int chordMappedButtons = chordButtonMask(context, buttons);
-                    if (chordMappedButtons != 0 && ControllerHandler.shouldArmMenuComboWith(chordMappedButtons, handler.effectiveMenuComboMask())) {
+                    // A Select that was let go and still shows on the PC completes none of the app's combos.
+                    boolean tapping = handler.padShortcuts.tapping(context);
+                    if (!tapping && chordMappedButtons != 0 && ControllerHandler.shouldArmMenuComboWith(chordMappedButtons, handler.effectiveMenuComboMask())) {
                         context.menuComboPending = true;
                     }
-                    if (quitChanged) handler.buttons.holdQuitCombo(context, chordQuitFlags);
+                    if (quitChanged && !tapping) handler.buttons.holdQuitCombo(context, chordQuitFlags);
                     if (context.menuComboPending && chordMappedButtons == 0) {
                         context.menuComboPending = false;
                         openMenuNow = true;
@@ -595,9 +653,12 @@ final class ControllerUsbRouter {
     }
 
     void reportControllerTouch(int controllerId, byte eventType, byte touchpad, int pointerId, float x, float y, float pressure) {
-        ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.get(controllerId);
-        if (!handler.stopped && handler.inputEnabled && handler.prefConfig.sendControllers && context != null && context.assignedControllerNumber &&
-                (handler.lifecycle.usbCapabilities(context) & MoonBridge.LI_CCAP_TOUCHPAD) != 0) {
+        ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.getInt(controllerId);
+        if (!handler.stopped && handler.inputEnabled && handler.prefConfig.sendControllers && context != null
+                && context.assignedControllerNumber
+                && handler.lifecycle.ensureUsbControllerArrival(context)
+                && !handler.stopped && handler.inputEnabled
+                && (handler.lifecycle.usbCapabilities(context) & MoonBridge.LI_CCAP_TOUCHPAD) != 0) {
             if (touchpad == 0) {
                 handler.conn.sendControllerTouchEvent((byte) context.controllerNumber, eventType, pointerId, x, y, pressure);
             } else {
@@ -607,9 +668,13 @@ final class ControllerUsbRouter {
     }
 
     void reportControllerMotion(int controllerId, byte motionType, float x, float y, float z) {
-        ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.get(controllerId);
-        if (!handler.stopped && handler.inputEnabled && handler.sensorsEnabled && handler.prefConfig.sendControllers && handler.prefConfig.gamepadMotionSensors && context != null &&
-                context.assignedControllerNumber && !handler.lifecycle.usbDropsMotionAndTouchpad(context)) {
+        ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.getInt(controllerId);
+        if (!handler.stopped && handler.inputEnabled && handler.sensorsEnabled && handler.prefConfig.sendControllers
+                && handler.prefConfig.gamepadMotionSensors && context != null
+                && context.assignedControllerNumber
+                && handler.lifecycle.ensureUsbControllerArrival(context)
+                && !handler.stopped && handler.inputEnabled && handler.sensorsEnabled
+                && !handler.lifecycle.usbDropsMotionAndTouchpad(context)) {
             if (motionType == MoonBridge.LI_MOTION_TYPE_GYRO) {
                 GyroAxisTransformer mapping = GyroDiagnosticOverlay.isFlydigiForced()
                         ? GyroMappingPreferences.FLYDIGI_TRANSFORM : context.gyroMapping;
@@ -629,11 +694,7 @@ final class ControllerUsbRouter {
     }
 
     void reportControllerBattery(int controllerId, byte state, byte percentage) {
-        ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.get(controllerId);
-        if (!handler.stopped && handler.prefConfig.sendControllers && context != null && context.assignedControllerNumber) {
-            context.reportedOwnBattery = true;
-            handler.conn.sendControllerBatteryEvent((byte) context.controllerNumber, state, percentage);
-        }
+        handler.lifecycle.reportUsbBattery(controllerId, state, percentage);
     }
 
     void reportSteamAttributes(int controllerId, byte[] packet) {
@@ -642,8 +703,9 @@ final class ControllerUsbRouter {
                 || !handler.conn.canSendControllerInput()) {
             return;
         }
-        ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.get(controllerId);
-        if (context == null || !context.assignedControllerNumber) {
+        ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.getInt(controllerId);
+        if (context == null || !context.assignedControllerNumber
+                || !handler.lifecycle.ensureUsbControllerArrival(context)) {
             return;
         }
         ControllerContextLifecycle.UsbContextCache cache = handler.lifecycle.usbContextCache(context);
@@ -678,7 +740,7 @@ final class ControllerUsbRouter {
                     capture.stick(context.id, 0f, 0f);
                 }
             }
-            if (handler.prefConfig.sendControllers && context.assignedControllerNumber &&
+            if (handler.prefConfig.sendControllers && context.assignedControllerNumber && !context.arrivalPending &&
                     (context.capabilities() & MoonBridge.LI_CCAP_TOUCHPAD) != 0) {
                 handler.conn.sendControllerTouchEvent((byte) context.controllerNumber, MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL,
                         0, 0, 0, 0);
@@ -691,7 +753,7 @@ final class ControllerUsbRouter {
             // disconnecting device's own pending arrival as still active on the slot.
             handler.usbDeviceContexts.remove(controller.getControllerId(), context);
             handler.waveformControllers.remove((short) context.controllerNumber, context.device);
-            handler.waveformControllers.values().removeIf(c -> c == context.device);
+            handler.waveformControllers.removeValue(context.device);
             handler.refreshWaveformControllerSnapshot();
             if (context.device instanceof com.limelight.binding.input.driver.DualSenseController) {
                 com.limelight.binding.input.driver.DualSenseController ds =
@@ -706,7 +768,10 @@ final class ControllerUsbRouter {
             handler.slots.releaseControllerNumber(context);
             handler.lifecycle.clearUsbContextCache(context);
             context.destroy();
+            handler.motion.resumeOnscreenMotion();
             if (context.assignedControllerNumber) handler.slots.announceBuiltInControls(context.controllerNumber);
+        } else {
+            handler.lifecycle.clearPendingUsbBattery(controller.getControllerId());
         }
         handler.slots.announcePresence();
     }

@@ -62,7 +62,7 @@ final class GameStreamLoops {
         if (game.connecting && game.foreground && !game.isFinishing() && game.streamRecovery.isRecoveryAttempt()) {
             game.displayedFailureDialog = true;
             game.streamConnection.stopConnection();
-            if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+            game.streamConnection.dismissConnecting();
             game.streamRecovery.showReconnectDialog(R.string.conn_terminated_title,
                     game.getString(R.string.stream_recovery_exhausted));
         }
@@ -203,11 +203,11 @@ final class GameStreamLoops {
             }
             @Override public void onDisplayChanged(int displayId) {
                 game.thorControls.updateStatus();
+                if (game.modernController != null) game.modernController.refreshGyro();
                 game.videoOutput.invalidateHdrCapabilitiesCache(displayId);
                 Display display = game.videoOutput.getVideoDisplay();
                 if (display.getDisplayId() == displayId) game.streamConnection.noteVideoDisplay(display, false);
                 if (game.conn != null && display.getDisplayId() == displayId) {
-                    game.videoOutput.updateInputPollingRate();
                     // Also fires when a foldable moves the stream to its other screen.
                     game.videoOutput.reportDisplayCaps();
                     game.videoOutput.onDisplayModesChanged();
@@ -256,6 +256,8 @@ final class GameStreamLoops {
                 game.usbDriverBinder = binder;
                 binder.setListener(game.controllerHandler);
                 binder.setStateListener(game);
+                binder.pauseRumble(game.isInPictureInPictureMode());
+                if (game.xboxRumbleQuestion.allowed()) binder.takeForRumble(game.xboxRumbleQuestion);
                 binder.start();
             }
 

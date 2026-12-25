@@ -1,7 +1,7 @@
 //! Display queue watch (Nightjar issue 7) and deadline present scheduler lateness window /
 //! counters.
 
-/// Lowest latency, Balanced, and Smoothest (relative-only): detects a buffer too many in the
+/// Low latency, Balanced, and Smoothest (relative-only): detects a buffer too many in the
 /// display's queue (Nightjar issue 7) from render callback waits and drops one frame so the
 /// display gives the buffer back.
 #[derive(Debug, Clone)]
@@ -17,8 +17,11 @@ pub struct DisplayQueueWatch {
     median_count: usize,
 
     floor_ns: i64,
+    /// The lowest level really measured; [`Self::floor_ns`] rises above it by little.
+    lowest_ns: i64,
     floor_known: bool,
     over_seconds: i32,
+    over_from_ns: i64,
     steady_seconds: i32,
     steady_level_ns: i64,
 
@@ -29,6 +32,8 @@ pub struct DisplayQueueWatch {
     checking_probe: bool,
     check_from_ns: i64,
     last_drop_ns: i64,
+    /// The level after the newest drop, while it helped and has not yet lasted.
+    helped_level_ns: Option<i64>,
     drop_times: [i64; Self::DROP_WINDOW_MAX],
     drop_time_next: usize,
     drop_time_count: usize,
@@ -64,6 +69,15 @@ impl DisplayQueueWatch {
     pub const MAX_MISSES: u32 = 2;
     pub const MAX_WAIT_NS: i64 = 500_000_000;
     pub const REPLACED_LOG_NS: i64 = 10 * Self::SECOND_NS;
+    /// Part of a refresh, 0.2 ms at 60 Hz: twice the drift seen, and slow against a growing queue.
+    const FLOOR_RISE_PER_SECOND: i64 = 80;
+    /// The part of a refresh it may rise in all. With the 3/4 a longer wait has to reach, that is the
+    /// one refresh a drop takes back.
+    const FLOOR_RISE_MOST: i64 = 4;
+    /// In relative-only mode a longer wait has to last this long: enough to see whether it falls.
+    const RELATIVE_SUSTAIN_SECONDS: i32 = 4;
+    /// A wait that fell by this part of a refresh meanwhile is falling, and needs no drop.
+    const FALLING: i64 = 16;
 
     pub fn new() -> Self {
         Self {
@@ -76,8 +90,10 @@ impl DisplayQueueWatch {
             medians: [0; Self::LEVEL_SECONDS],
             median_count: 0,
             floor_ns: i64::MAX,
+            lowest_ns: i64::MAX,
             floor_known: false,
             over_seconds: 0,
+            over_from_ns: 0,
             steady_seconds: 0,
             steady_level_ns: 0,
             drop_due: false,
@@ -87,6 +103,7 @@ impl DisplayQueueWatch {
             checking_probe: false,
             check_from_ns: 0,
             last_drop_ns: 0,
+            helped_level_ns: None,
             drop_times: [0; Self::DROP_WINDOW_MAX],
             drop_time_next: 0,
             drop_time_count: 0,
@@ -131,6 +148,14 @@ impl DisplayQueueWatch {
 
     /// Configures the watch; `relative_only` skips the blind startup probe so Smoothest mode
     /// incurs zero drops when healthy while still catching sustained +1 buffer buildup above floor.
+    ///
+    /// Its waits run from each picture's plan, so the app's own hold is not in them, and on a screen
+    /// that reports times before the plan they are below 0. The clock of the plan and the screen's
+    /// can differ a little (nightjar#450, a Fire TV): the floor rises by
+    /// [`Self::FLOOR_RISE_PER_SECOND`] up to [`Self::FLOOR_RISE_MOST`], and a wait that is falling by
+    /// itself is left alone. A drop after which the wait stayed down for [`Self::MIN_GAP_NS`] does
+    /// not count against [`Self::DROP_WINDOW_MAX`]: that Fire TV shows every thousandth picture twice
+    /// and so needs one every 17 seconds for the whole stream.
     pub fn configure_mode(&mut self, enabled: bool, refresh_ns: i64, relative_only: bool) {
         if enabled == self.enabled
             && refresh_ns == self.refresh_ns
@@ -164,7 +189,7 @@ impl DisplayQueueWatch {
             {
                 self.replaced_logged_ns = render_ns;
                 self.event = Some(format!(
-                    "Display queue: a frame reported {:.1} ms before the previous one (wait {:.1} ms) was replaced in the display's queue ({} this stream)",
+                    "Display queue: ignored non-increasing render timestamp ({:.1} ms behind last accepted timestamp, wait {:.1} ms) ({} this stream)",
                     (i128::from(self.last_render_ns) - i128::from(render_ns)) as f64 / 1e6,
                     wait_ns as f64 / 1e6,
                     self.replaced
@@ -173,7 +198,12 @@ impl DisplayQueueWatch {
             return;
         }
         self.last_render_ns = render_ns;
-        if !(0..=Self::MAX_WAIT_NS).contains(&wait_ns) {
+        let least_ns = if self.relative_only {
+            -Self::MAX_WAIT_NS
+        } else {
+            0
+        };
+        if !(least_ns..=Self::MAX_WAIT_NS).contains(&wait_ns) {
             return;
         }
         if self.count == 0 {
@@ -205,6 +235,7 @@ impl DisplayQueueWatch {
         self.drop_time_next = (self.drop_time_next + 1) % Self::DROP_WINDOW_MAX;
         self.drop_time_count = (self.drop_time_count + 1).min(Self::DROP_WINDOW_MAX);
         self.last_drop_ns = now_ns;
+        self.helped_level_ns = None;
         self.checking = true;
         self.checking_probe = self.probe;
         self.check_from_ns = self.drop_level_ns;
@@ -221,6 +252,7 @@ impl DisplayQueueWatch {
         self.count = 0;
         self.median_count = 0;
         self.floor_ns = i64::MAX;
+        self.lowest_ns = i64::MAX;
         self.floor_known = false;
         self.over_seconds = 0;
         self.steady_seconds = 0;
@@ -228,6 +260,7 @@ impl DisplayQueueWatch {
         self.drop_due = false;
         self.checking = false;
         self.last_drop_ns = 0;
+        self.helped_level_ns = None;
         self.drop_times = [0; Self::DROP_WINDOW_MAX];
         self.drop_time_next = 0;
         self.drop_time_count = 0;
@@ -259,6 +292,36 @@ impl DisplayQueueWatch {
         false
     }
 
+    /// The newest drop leaves the ten-minute window once the wait stayed down until
+    /// [`Self::MIN_GAP_NS`] after it. A wait that goes up and down by itself seems to answer to
+    /// every drop, and would otherwise cost one every ten seconds without end.
+    fn forget_drop_that_lasted(&mut self, level: i64, now_ns: i64) {
+        let Some(helped_level_ns) = self.helped_level_ns else {
+            return;
+        };
+        if level > helped_level_ns + self.refresh_ns / 2 {
+            self.helped_level_ns = None;
+        } else if i128::from(now_ns) - i128::from(self.last_drop_ns) >= i128::from(Self::MIN_GAP_NS)
+        {
+            self.helped_level_ns = None;
+            self.drop_time_count -= 1;
+            self.drop_time_next =
+                (self.drop_time_next + Self::DROP_WINDOW_MAX - 1) % Self::DROP_WINDOW_MAX;
+        }
+    }
+
+    /// A level really measured: the lowest one is never above it.
+    fn note_level(&mut self, level: i64) {
+        self.floor_ns = self.floor_ns.min(level);
+        self.lowest_ns = self.lowest_ns.min(level);
+    }
+
+    /// This level counts as the lowest from here on.
+    fn start_from_level(&mut self, level: i64) {
+        self.floor_ns = level;
+        self.lowest_ns = level;
+    }
+
     fn on_second(&mut self, second_median_ns: i64, now_ns: i64) {
         self.medians[self.median_count % Self::LEVEL_SECONDS] = second_median_ns;
         self.median_count += 1;
@@ -268,6 +331,11 @@ impl DisplayQueueWatch {
         let mut sorted = self.medians;
         sorted.sort_unstable();
         let level = sorted[Self::LEVEL_SECONDS / 2];
+        if self.relative_only && self.floor_ns != i64::MAX {
+            self.floor_ns = (self.floor_ns + self.refresh_ns / Self::FLOOR_RISE_PER_SECOND)
+                .min(self.lowest_ns + self.refresh_ns / Self::FLOOR_RISE_MOST);
+        }
+        self.forget_drop_that_lasted(level, now_ns);
         if self.checking {
             self.checking = false;
             if i128::from(level) <= i128::from(self.check_from_ns) - i128::from(self.refresh_ns / 2)
@@ -276,20 +344,23 @@ impl DisplayQueueWatch {
                 self.consecutive_misses = 0;
                 self.backoff_step = 0;
                 self.rearm_at_ns = 0;
+                if self.relative_only {
+                    self.helped_level_ns = Some(level);
+                }
                 self.event = Some(format!(
-                    "Display queue: wait {:.1} -> {:.1} ms after one dropped frame: the display held a buffer too many",
+                    "Display queue: three-window median wait {:.1} -> {:.1} ms after one dropped frame, down by at least half a refresh",
                     self.check_from_ns as f64 / 1e6,
                     level as f64 / 1e6
                 ));
                 if self.checking_probe {
-                    self.floor_ns = level;
+                    self.start_from_level(level);
                     self.floor_known = false;
                 } else {
-                    self.floor_ns = self.floor_ns.min(level);
+                    self.note_level(level);
                 }
             } else {
                 if self.checking_probe || self.recoveries == 0 {
-                    self.floor_ns = level;
+                    self.start_from_level(level);
                     self.floor_known = true;
                 }
                 let mut backoff_secs = None;
@@ -308,15 +379,14 @@ impl DisplayQueueWatch {
                     }
                 }
                 let suffix = if self.off {
-                    "; this display's wait does not follow its queue, no more drops this stream"
-                        .to_string()
+                    "; no more drops this stream".to_string()
                 } else if let Some(secs) = backoff_secs {
                     format!("; backing off for {secs} s")
                 } else {
                     String::new()
                 };
                 self.event = Some(format!(
-                    "Display queue: wait {:.1} -> {:.1} ms after one dropped frame: no buffer too many{}",
+                    "Display queue: three-window median wait {:.1} -> {:.1} ms after one dropped frame, did not fall by half a refresh{}",
                     self.check_from_ns as f64 / 1e6,
                     level as f64 / 1e6,
                     suffix
@@ -327,7 +397,7 @@ impl DisplayQueueWatch {
             self.steady_level_ns = level;
             return;
         }
-        self.floor_ns = self.floor_ns.min(level);
+        self.note_level(level);
         if self.recoveries > 0
             && i128::from(level) < i128::from(self.floor_ns) + i128::from(self.refresh_ns / 4)
         {
@@ -345,6 +415,20 @@ impl DisplayQueueWatch {
         } else {
             0
         };
+        let sustain = if self.relative_only {
+            Self::RELATIVE_SUSTAIN_SECONDS
+        } else {
+            Self::SUSTAIN_SECONDS
+        };
+        if self.over_seconds == 1 {
+            self.over_from_ns = level;
+        } else if self.relative_only
+            && self.over_seconds >= sustain
+            && level < self.over_from_ns - self.refresh_ns / Self::FALLING
+        {
+            self.over_seconds = 1;
+            self.over_from_ns = level;
+        }
         if (i128::from(level) - i128::from(self.steady_level_ns)).abs()
             <= i128::from(self.refresh_ns / 4)
         {
@@ -354,7 +438,7 @@ impl DisplayQueueWatch {
             self.steady_level_ns = level;
         }
 
-        let (why, as_probe) = if self.over_seconds >= Self::SUSTAIN_SECONDS {
+        let (why, as_probe) = if self.over_seconds >= sustain {
             (
                 format!(
                     "{:.1} ms over its lowest level, {:.1} ms",
@@ -386,7 +470,7 @@ impl DisplayQueueWatch {
         self.probe = as_probe;
         self.drop_level_ns = level;
         self.event = Some(format!(
-            "Display queue: wait {:.1} ms ({}; refresh {:.2} ms): dropping one frame so the display gives back a buffer",
+            "Display queue: wait {:.1} ms ({}; refresh {:.2} ms): dropping one frame to test whether wait decreases",
             level as f64 / 1e6,
             why,
             self.refresh_ns as f64 / 1e6
@@ -479,7 +563,8 @@ impl PresentSchedulerState {
             let remove_at = self.sorted[..self.count]
                 .binary_search(&evicted)
                 .unwrap_or_else(|i| i.min(self.count - 1));
-            self.sorted.copy_within(remove_at + 1..self.count, remove_at);
+            self.sorted
+                .copy_within(remove_at + 1..self.count, remove_at);
             let live = self.count - 1;
             let insert_at = self.sorted[..live]
                 .binary_search(&behind_us)
@@ -490,7 +575,8 @@ impl PresentSchedulerState {
             let insert_at = self.sorted[..self.count]
                 .binary_search(&behind_us)
                 .unwrap_or_else(|i| i);
-            self.sorted.copy_within(insert_at..self.count, insert_at + 1);
+            self.sorted
+                .copy_within(insert_at..self.count, insert_at + 1);
             self.sorted[insert_at] = behind_us;
         }
         self.lateness[self.next] = behind_us;
@@ -632,6 +718,32 @@ mod tests {
     }
 
     #[test]
+    fn wait_reduction_after_drop_uses_the_median_of_three_windows() {
+        for (samples, expected, verdict) in [
+            ([37, 53, 53], 53, "did not fall by half a refresh"),
+            ([37, 53, 37], 37, "down by at least half a refresh"),
+        ] {
+            let mut watch = DisplayQueueWatch::new();
+            watch.configure(true, REFRESH_NS);
+            let mut t = 100_000 * MS;
+            assert!(step_until_drop(&mut watch, 20, 54 * MS, &mut t));
+            let _ = watch.take_event();
+
+            // A brief improvement on Shield (#7), and an improvement interrupted by a rebound.
+            for wait_ms in samples {
+                t += DisplayQueueWatch::SECOND_NS;
+                watch.on_second(wait_ms * MS, t);
+            }
+            let event = watch.take_event().unwrap();
+            assert!(
+                event.contains(&format!("54.0 -> {expected}.0 ms")),
+                "{event}"
+            );
+            assert!(event.contains(verdict), "{event}");
+        }
+    }
+
+    #[test]
     fn proven_display_resets_consecutive_misses_and_backs_off_instead_of_disabling() {
         let mut watch = DisplayQueueWatch::new();
         watch.configure(true, REFRESH_NS);
@@ -642,28 +754,41 @@ mod tests {
         assert!(step_until_drop(&mut watch, 10, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 5, 30 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("down by at least half a refresh")
+        );
 
         // Miss 1 followed by an effective recovery resets consecutive_misses to 0.
         assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 4, 48 * MS, &mut t), 0);
         let miss1 = watch.take_event().unwrap();
-        assert!(miss1.contains("no buffer too many"), "{miss1}");
+        assert!(miss1.contains("did not fall by half a refresh"), "{miss1}");
         assert!(!miss1.contains("backing off"), "{miss1}");
         assert!(!miss1.contains("no more drops"), "{miss1}");
 
         assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 5, 30 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("down by at least half a refresh")
+        );
 
         // Two consecutive misses enter 60 s backoff instead of disabling permanently.
         assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 4, 48 * MS, &mut t), 0);
         let after_reset_miss1 = watch.take_event().unwrap();
-        assert!(!after_reset_miss1.contains("backing off"), "{after_reset_miss1}");
+        assert!(
+            !after_reset_miss1.contains("backing off"),
+            "{after_reset_miss1}"
+        );
 
         assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
         let _ = watch.take_event();
@@ -677,7 +802,12 @@ mod tests {
         assert!(step_until_drop(&mut watch, 20, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 5, 30 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("down by at least half a refresh")
+        );
     }
 
     #[test]
@@ -691,7 +821,12 @@ mod tests {
         assert!(step_until_drop(&mut watch, 10, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 5, 30 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("down by at least half a refresh")
+        );
 
         // Miss 1 (drop 2) and Miss 2 (drop 3) -> 60 s backoff.
         assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
@@ -709,7 +844,12 @@ mod tests {
         assert!(step_until_drop(&mut watch, 20, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 4, 48 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("backing off for 120 s"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("backing off for 120 s")
+        );
         assert_eq!(step_count_drops(&mut watch, 50, 48 * MS, &mut t), 0);
 
         // Wait naturally returns below floor + refresh/4 -> resets backoff immediately.
@@ -728,7 +868,12 @@ mod tests {
             assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
             let _ = watch.take_event();
             assert_eq!(step_count_drops(&mut watch, 12, 30 * MS, &mut t), 0);
-            assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+            assert!(
+                watch
+                    .take_event()
+                    .unwrap()
+                    .contains("down by at least half a refresh")
+            );
         }
 
         // 7th drop inside the 10-minute window is suppressed.
@@ -757,12 +902,174 @@ mod tests {
 
         // Sustained +1 FIFO buffer buildup (+15 ms >= 0.75 * 16.683 ms) sheds 1 frame.
         assert!(step_until_drop(&mut watch, 12, 75 * MS, &mut t));
-        assert!(watch.take_event().unwrap().contains("over its lowest level"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("over its lowest level")
+        );
         assert_eq!(step_count_drops(&mut watch, 5, 60 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("down by at least half a refresh")
+        );
 
         // Healthy again -> zero drops.
         assert_eq!(step_count_drops(&mut watch, 120, 60 * MS, &mut t), 0);
         assert!(watch.take_event().is_none());
+    }
+
+    /// A screen with a queue: every picture stands one refresh, `held` says which ones stand two.
+    /// Returns the drops and the longest wait in refreshes above the first one.
+    fn screen_with_a_queue(
+        watch: &mut DisplayQueueWatch,
+        pictures: i64,
+        held: impl Fn(i64) -> bool,
+    ) -> (usize, f64) {
+        const WAY_NS: i64 = 30 * MS;
+        let (mut plan, mut queued, mut drops, mut worst) = (100_000 * MS, 0_i64, 0, 0_i64);
+        for n in 0..pictures {
+            plan += REFRESH_NS;
+            if watch.take_drop(plan) {
+                drops += 1;
+                queued = (queued - 1).max(0);
+                continue;
+            }
+            queued += i64::from(held(n));
+            let wait = WAY_NS + queued * REFRESH_NS;
+            watch.on_rendered(wait, plan + wait);
+            worst = worst.max(queued);
+        }
+        (drops, worst as f64)
+    }
+
+    #[test]
+    fn smoothest_keeps_up_with_a_screen_that_falls_behind_for_the_whole_stream() {
+        // nightjar#450: a Fire TV shows every thousandth picture twice. Twenty minutes of it.
+        let mut watch = DisplayQueueWatch::new();
+        watch.configure_mode(true, REFRESH_NS, true);
+        let (drops, worst) = screen_with_a_queue(&mut watch, 72_000, |n| n % 1000 == 999);
+        assert!(worst < 1.5, "the queue grew to {worst:.1} refreshes");
+        assert!(
+            (68..=72).contains(&drops),
+            "{drops} drops for 72 held pictures"
+        );
+    }
+
+    #[test]
+    fn a_screen_a_little_slower_than_the_plan_does_not_fill_up() {
+        // 0.1 ms a second, as measured on that Fire TV, for an hour. The screen shows every picture,
+        // so the wait grows by a refresh in under three minutes and only a drop takes it back.
+        const WAY_NS: i64 = 30 * MS;
+        let slower_refresh = REFRESH_NS + REFRESH_NS / 10_000;
+        let mut watch = DisplayQueueWatch::new();
+        watch.configure_mode(true, REFRESH_NS, true);
+        let (mut plan, mut shown, mut drops) = (100_000 * MS, 0_i64, 0);
+        let (mut first, mut worst) = (None, 0_i64);
+        for _ in 0..216_000 {
+            plan += REFRESH_NS;
+            if watch.take_drop(plan) {
+                drops += 1;
+                continue;
+            }
+            let earliest = (plan + WAY_NS + slower_refresh - 1) / slower_refresh;
+            shown = earliest.max(shown / slower_refresh + 1) * slower_refresh;
+            worst = worst.max(shown - plan - *first.get_or_insert(shown - plan));
+            watch.on_rendered(shown - plan, shown);
+            if let Some(event) = watch.take_event() {
+                assert!(!event.contains("did not fall"), "{event}");
+            }
+        }
+        assert!(
+            worst < REFRESH_NS * 3 / 2,
+            "the wait grew by {} ms",
+            worst / MS
+        );
+        assert!((20..=23).contains(&drops), "{drops} drops in an hour");
+    }
+
+    #[test]
+    fn a_wait_that_goes_up_and_down_by_itself_stays_limited() {
+        // Five seconds a refresh longer, five seconds not, for an hour: each fall looks like help.
+        let mut watch = DisplayQueueWatch::new();
+        watch.configure_mode(true, REFRESH_NS, true);
+        let mut t = 100_000 * MS;
+        let mut drops = 0;
+        for n in 0..216_000_i64 {
+            t += REFRESH_NS;
+            drops += usize::from(watch.take_drop(t));
+            let longer = n / 300 % 2 * REFRESH_NS;
+            watch.on_rendered(30 * MS + longer, t + longer);
+        }
+        assert!(drops <= 36, "{drops} drops in an hour");
+    }
+
+    #[test]
+    fn a_screen_that_reports_times_before_the_plan_has_a_lowest_level_too() {
+        let mut watch = DisplayQueueWatch::new();
+        watch.configure_mode(true, REFRESH_NS, true);
+        let mut t = 100_000 * MS;
+        assert_eq!(step_count_drops(&mut watch, 12, -8 * MS, &mut t), 0);
+        assert!(step_until_drop(
+            &mut watch,
+            10,
+            -8 * MS + REFRESH_NS,
+            &mut t
+        ));
+
+        // From the hand-over on there is no such thing: the timestamp is wrong.
+        let mut watch = DisplayQueueWatch::new();
+        watch.configure(true, REFRESH_NS);
+        assert_eq!(step_count_drops(&mut watch, 12, 30 * MS, &mut t), 0);
+        assert_eq!(step_count_drops(&mut watch, 12, -8 * MS, &mut t), 0);
+        assert_eq!(step_count_drops(&mut watch, 12, 30 * MS, &mut t), 0);
+    }
+
+    #[test]
+    fn a_wait_that_falls_by_itself_is_left_alone() {
+        // The same Fire TV with the plan at 59.94 Hz: the wait falls by 1 ms a second, and the
+        // picture held every 17 seconds only brings it back. Nothing is queued.
+        let mut watch = DisplayQueueWatch::new();
+        watch.configure_mode(true, REFRESH_NS, true);
+        let mut t = 100_000 * MS;
+        for n in 0..36_000_i64 {
+            t += REFRESH_NS;
+            assert!(!watch.take_drop(t), "a drop at picture {n}");
+            watch.on_rendered(47 * MS - n % 1000 * REFRESH_NS / 1000, t);
+        }
+    }
+
+    #[test]
+    fn drops_that_do_not_help_stay_limited_in_smoothest() {
+        // Shown times that only ever grow, whatever is left out.
+        let mut watch = DisplayQueueWatch::new();
+        watch.configure_mode(true, REFRESH_NS, true);
+        let mut t = 100_000 * MS;
+        let mut drops = 0;
+        for n in 0..60_000_i64 {
+            t += REFRESH_NS;
+            drops += usize::from(watch.take_drop(t));
+            watch.on_rendered((30 + n / 150) * MS, t);
+        }
+        assert_eq!(drops, 2, "two without effect are the end of it");
+
+        // A screen that answered once and then no more: never over six in ten minutes.
+        let mut watch = DisplayQueueWatch::new();
+        watch.configure_mode(true, REFRESH_NS, true);
+        assert_eq!(step_count_drops(&mut watch, 12, 30 * MS, &mut t), 0);
+        assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
+        assert_eq!(step_count_drops(&mut watch, 12, 30 * MS, &mut t), 0);
+        let drops = step_count_drops(&mut watch, 600, 48 * MS, &mut t);
+        assert!((2..=6).contains(&drops), "{drops} drops without effect");
+    }
+
+    #[test]
+    fn a_queue_that_grows_at_once_loses_one_picture_in_ten_seconds() {
+        let mut watch = DisplayQueueWatch::new();
+        watch.configure_mode(true, REFRESH_NS, true);
+        let (drops, _) = screen_with_a_queue(&mut watch, 7_200, |n| n % 100 == 99);
+        assert!(drops <= 12, "{drops} drops in two minutes");
     }
 }

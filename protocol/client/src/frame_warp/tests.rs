@@ -489,7 +489,10 @@ fn locked_tagged_still_frame_stays_armed_for_inter_frame_reprojection() {
     );
     let still = p.warp(5, SETTLED + 1000);
     assert!(!still.active, "zero shift draws as identity");
-    assert!(still.armed, "locked tagged frame keeps inter-frame redraw armed");
+    assert!(
+        still.armed,
+        "locked tagged frame keeps inter-frame redraw armed"
+    );
 }
 
 #[test]
@@ -743,4 +746,225 @@ fn update_weight_stays_monotonic_when_queried_with_earlier_timestamp() {
         (slightly_later.pixels[0] - at_half.pixels[0]).abs() < 1.0,
         "must advance by ~1 ms, not rewind to 20 ms: {slightly_later:?} vs {at_half:?}"
     );
+}
+
+#[test]
+fn extrapolated_tags_advance_stick_held_time_and_do_not_overshoot_stopped_mouse() {
+    // 1) Stick extrapolation advances controller_held_us by ahead * frame_period_us so a dropped
+    //    or late tag does not overshoot by a full frame of stick turn.
+    let mut p = Predictor::new(Some(0));
+    p.set_fps(60.0);
+    p.on_model(model(false, true));
+    p.warp(0, SETTLED - 200_000);
+    p.note_controller(0, (32767, 0), SETTLED);
+    // Tag for frame 10 reflects packet 1 held 10 ms; frame 11 tag is missing.
+    p.on_tags(
+        &tags(&[Tag {
+            frame: 10,
+            controller_seq: 1,
+            controller_held_us: 10_000,
+            ..Tag::default()
+        }]),
+        SETTLED + 20_000,
+    );
+    // Drawn at SETTLED + 50 ms: frame 10 had 40 ms unreflected, frame 11 (1 frame later = 16.667 ms)
+    // has ~23.333 ms unreflected (-23.33 px), NOT 40 ms (-40 px).
+    let warp = p.warp(11, SETTLED + 50_000);
+    assert!(
+        (warp.pixels[0] - (-23.333)).abs() < 0.2,
+        "extrapolated stick must advance held_us by 1 frame: {warp:?}"
+    );
+
+    // 2) Mouse flick-and-stop: extrapolated tag must not overshoot client's sent mouse sum and
+    //    produce a backwards warp snap.
+    let mut pm = Predictor::new(None);
+    pm.on_model(model(true, false));
+    pm.warp(0, SETTLED - 200_000);
+    pm.note_mouse(220, 0, SETTLED);
+    pm.on_tags(
+        &tags(&[
+            Tag {
+                frame: 10,
+                mouse_x: 100,
+                ..Tag::default()
+            },
+            Tag {
+                frame: 11,
+                mouse_x: 200,
+                ..Tag::default()
+            },
+        ]),
+        SETTLED,
+    );
+    // Unclamped extrapolation would predict mouse_x = 300 -> unreflected = -80 -> +40 px backwards!
+    let flick_stop = pm.warp(12, SETTLED + 1);
+    assert_eq!(
+        flick_stop.pixels,
+        [0.0, 0.0],
+        "stopped flick must not snap backwards: {flick_stop:?}"
+    );
+    assert!(!flick_stop.active);
+}
+
+#[test]
+fn late_out_of_order_tags_do_not_clobber_active_ring_slots() {
+    let mut p = Predictor::new(None);
+    p.on_model(model(true, false));
+    p.warp(0, SETTLED - 200_000);
+    p.note_mouse(500, 0, SETTLED);
+    // Current frame 100 lands in slot 100 % 64 = 36.
+    p.on_tags(
+        &tags(&[Tag {
+            frame: 100,
+            mouse_x: 400,
+            ..Tag::default()
+        }]),
+        SETTLED,
+    );
+    // Very late UDP packet for frame 36 (same slot 36 % 64 = 36) arrives out of order.
+    p.on_tags(
+        &tags(&[Tag {
+            frame: 36,
+            mouse_x: 10,
+            ..Tag::default()
+        }]),
+        SETTLED + 1,
+    );
+    // Frame 100's tag must still be intact (unreflected = 100 -> -50 px).
+    let warp = p.warp(100, SETTLED + 2);
+    assert_eq!(warp.pixels, [-50.0, 0.0]);
+    assert_eq!(p.status(SETTLED + 2).extrapolated, 0);
+}
+
+#[test]
+fn sub_threshold_inactive_shift_zeroes_pixels_and_uv() {
+    let mut p = Predictor::new(None);
+    p.on_model(Model {
+        mouse_gain: [-0.005, 0.0],
+        ..model(true, false)
+    });
+    p.warp(0, SETTLED - 200_000);
+    p.note_mouse(1, 0, SETTLED);
+    p.on_tags(
+        &tags(&[Tag {
+            frame: 1,
+            mouse_x: 0,
+            ..Tag::default()
+        }]),
+        SETTLED,
+    );
+    // 1 * -0.005 = -0.005 px (< 0.01 active floor): must report zero pixels and uv so presenters
+    // do not wake every refresh thinking a non-zero shift is on screen.
+    let warp = p.warp(1, SETTLED + 1);
+    assert!(!warp.active && warp.armed);
+    assert_eq!(warp.pixels, [0.0, 0.0]);
+    assert_eq!(warp.uv, [0.0, 0.0]);
+}
+
+/// A missing picture's place: the held one is drawn where the host's moves lead, joined with the
+/// input the missing one does not show yet, through the homography every shader draws.
+#[test]
+fn a_picture_that_stands_in_for_a_later_one_joins_the_moves_with_the_input() {
+    use rubylight_protocol::motion_cover::Step;
+    let step = Move([1.004, 0.001, 0.012, -0.001, 1.003, -0.002, 0.02, 0.01]);
+    let period = Duration::from_micros(16_667);
+    let delay = Duration::from_millis(12);
+    for warps in [false, true] {
+        let warp = FrameWarp::asking(None, 0, warps, true);
+        assert_eq!((warp.warps(), warp.covers()), (warps, true));
+        warp.set_fps(60.0);
+        warp.set_picture(1000, 500);
+        let epoch = Instant::now();
+        let at = |frame: u32| epoch + period * frame;
+        if warps {
+            warp.request(true);
+            warp.on_model(model(true, false));
+        }
+        for frame in 1..=34u32 {
+            let moves = Moves {
+                frame,
+                skip: 0,
+                steps: vec![Step::Moved(step); 6],
+            };
+            warp.on_moves_at(&moves, at(frame));
+            if warps {
+                warp.on_tags(&tags(&[Tag {
+                    frame,
+                    mouse_x: 0,
+                    ..Tag::default()
+                }]));
+            }
+            if frame <= 30 {
+                let drawn = warp.warp_at(frame, at(frame) + delay);
+                assert!(!drawn.active, "frame {frame}");
+                assert!(drawn.armed, "a renderer keeps looking");
+            }
+        }
+        // 40 counts the pictures do not show yet, half a pixel each against the hand.
+        warp.note_mouse(40, 0);
+        let late = at(33) + delay + period * 9 / 10;
+        assert!(warp.peek_at(30, late).active);
+        assert_eq!(
+            warp.status().cover.unwrap().pictures,
+            0,
+            "a peek counts nothing"
+        );
+        let drawn = warp.warp_at(30, late);
+        assert!(drawn.active);
+        assert_eq!(warp.status().cover.unwrap().pictures, 3);
+        let input = if warps { -0.02 } else { 0.0 };
+        for p in [[0.5f32, 0.5], [0.1, 0.9], [0.95, 0.2]] {
+            // Undo the input's shift, then follow the three moves back.
+            let mut from = [p[0] - 0.5 - input, p[1] - 0.5];
+            for _ in 0..3 {
+                from = step.apply(from);
+            }
+            let found = source_homography(p, drawn.uv, drawn.lens, [drawn.v2[2], drawn.v2[3]]);
+            for (found, wanted) in found.iter().zip(from) {
+                assert!(
+                    (found - 0.5 - wanted).abs() < 1e-3,
+                    "{p:?}: {found} for {wanted}, with Frame Warp: {warps}"
+                );
+            }
+        }
+        // What it is drawn again by is where it moves most: a corner, farther than its centre.
+        assert!(drawn.pixels[0].hypot(drawn.pixels[1]) > (drawn.uv[0] * 1000.0).abs());
+    }
+}
+
+#[test]
+fn a_picture_that_only_grows_is_not_taken_for_one_that_stands_still() {
+    let grown = Move([0.99, 0.0, 0.0, 0.0, 0.99, 0.0, 0.0, 0.0]);
+    let placed = Placed {
+        target: 8,
+        by: grown,
+    };
+    let warp = Warp::default().on(&placed, DEFAULT_ROW, (1000, 500));
+    assert!(warp.active && warp.uv != [0.0, 0.0], "{warp:?}");
+    let [x, y] = warp.pixels.map(f32::abs);
+    assert!(
+        (x - 5.0).abs() < 1e-3 && (y - 2.5).abs() < 1e-3,
+        "a corner's"
+    );
+    let still = Placed {
+        by: Move::STILL,
+        ..placed
+    };
+    let warp = Warp::default().on(&still, DEFAULT_ROW, (1000, 500));
+    assert!(!warp.active);
+}
+
+#[test]
+fn a_host_keeps_only_what_it_offers() {
+    let both = FrameWarp::asking(None, 0, true, true);
+    assert!(both.keep_offered(&[0x5559]));
+    assert_eq!((both.warps(), both.covers()), (false, true));
+    assert_eq!(both.status().cover, Some(Default::default()));
+    let both = FrameWarp::asking(None, 0, true, true);
+    assert!(both.keep_offered(&[0x5543, 0x5549]));
+    assert_eq!((both.warps(), both.covers()), (true, false));
+    assert!(both.status().warps && both.status().cover.is_none());
+    assert!(!FrameWarp::asking(None, 0, false, true).keep_offered(&[0x5543]));
+    let plain = FrameWarp::new(None, 0);
+    assert!(plain.warps() && !plain.covers() && !plain.cover_watches());
 }

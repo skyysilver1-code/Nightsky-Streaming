@@ -51,6 +51,8 @@ public final class StreamLayers {
         public int mobileLimitKbps;
         /** The bitrate of the main settings, for the mobile data limit. */
         public int mainBitrate;
+        /** The main settings' codec is PyroWave. */
+        public boolean mainPyroWave;
         /** The screen the stream starts on ({@link StreamScreen#of}); null when unknown. */
         public StreamScreen screen;
     }
@@ -70,8 +72,12 @@ public final class StreamLayers {
         /** The name of a profile that was picked but can't be read. */
         public String invalidProfileName;
         public boolean pcApplied, gameApplied, bitrateLimited;
+        /** Nobody chose a bitrate, and the network is metered: the stream starts below its default. */
+        public boolean bitrateLowered;
         /** A profile, this PC or this game set the bitrate (the mobile data limit does not count). */
         public boolean bitrateLayered;
+        /** Where a bitrate the player keeps goes ({@link StreamLayers#bitrateLayer}). */
+        public Source bitrateLayer = Source.MAIN;
 
         public Source source(HostStreamProfile.Field field) {
             Source source = sources.get(field);
@@ -173,6 +179,7 @@ public final class StreamLayers {
         result.pcApplied = result.sources.containsValue(Source.PC);
         result.gameApplied = result.sources.containsValue(Source.GAME);
         result.bitrateLayered = result.values.bitrate != null;
+        result.bitrateLayer = bitrateLayer(in.mainPyroWave, profile, pc, game);
 
         if (in.network == Network.MOBILE && in.mobileLimitKbps > 0) {
             int bitrate = result.values.bitrate != null ? result.values.bitrate : in.mainBitrate;
@@ -183,6 +190,25 @@ public final class StreamLayers {
             }
         }
         return result;
+    }
+
+    /**
+     * The highest layer that sets a bitrate, or that moves the stream between PyroWave and the other codecs. PyroWave
+     * takes several times their bitrate, so a number set under one says nothing to the layers below, which start the
+     * other. As desktop's {@code config::keep_start_bitrate}.
+     */
+    private static Source bitrateLayer(boolean pyroWave, HostStreamProfile profile, HostStreamProfile pc, HostStreamProfile game) {
+        HostStreamProfile[] layers = {profile, pc, game};
+        Source[] sources = {Source.PROFILE, Source.PC, Source.GAME};
+        Source layer = Source.MAIN;
+        for (int i = 0; i < layers.length; i++) {
+            if (layers[i] == null) continue;
+            boolean own = layers[i].codec == null ? pyroWave
+                    : layers[i].codec == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE;
+            if (layers[i].bitrate != null || own != pyroWave) layer = sources[i];
+            pyroWave = own;
+        }
+        return layer;
     }
 
     /**
@@ -252,6 +278,7 @@ public final class StreamLayers {
         if (result.pcApplied) out.append(", PC values");
         if (result.gameApplied) out.append(", game values");
         if (result.bitrateLimited) out.append(", mobile data bitrate limit");
+        if (result.bitrateLowered) out.append(", lower automatic bitrate for a metered network");
         for (Problem problem : result.problems) out.append(", ").append(problem.name());
         return out.toString();
     }

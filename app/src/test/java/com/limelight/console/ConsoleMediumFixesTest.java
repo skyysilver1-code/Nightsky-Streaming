@@ -1,11 +1,12 @@
 /**
- * Regression tests for AAU-31 ({@link CoverLoaders}),
+ * Regression tests for AAU-31 ({@link HeroArtLoader}, {@link CoverLoaders}),
  * AAU-34 ({@link HomeViewSheet}, {@link HostCapsule}, {@link GameDetailView}),
  * AAU-39 ({@link HostSheet}), and AAU-40 ({@link GameDetailActivity}, {@link GameDetailView}).
  */
 package com.limelight.console;
 
 import android.app.Application;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -23,7 +24,9 @@ import com.limelight.computers.ComputerManagerService;
 import com.limelight.computers.HostActions;
 import com.limelight.grid.assets.CachedAppAssetLoader;
 import com.limelight.grid.assets.MemoryAssetLoader;
+import com.limelight.nativeapi.ConsoleSnapshot;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvApp;
 import com.limelight.ui.ActionSheet;
 import com.limelight.ui.GlassHost;
 
@@ -41,6 +44,7 @@ import org.robolectric.util.ReflectionHelpers;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
 
@@ -66,21 +70,28 @@ public class ConsoleMediumFixesTest {
 
     @After
     public void cleanupCaches() {
+        HeroArtLoader.clearMemoryCache();
         CoverLoaders.clearMemoryCache();
-        MemoryAssetLoader.trimMemory(true);
+        new MemoryAssetLoader().clearCache();
     }
 
     @Test
-    public void coverLoadersEvictAndReleasePools() {
+    public void heroArtAndCoverLoadersTrimAndEvictOnMemoryTrimAndReleasePools() {
         Context app = RuntimeEnvironment.getApplication();
         CoverLoaders loaders = new CoverLoaders(app, "u", 160);
         ComputerDetails pc = new ComputerDetails();
-        pc.uuid = "cover-pc";
+        pc.uuid = "hero-pc";
+        NvApp nvApp = new NvApp("Game", 7, false);
 
+        LruCache<String, Bitmap> heroMem = ReflectionHelpers.getStaticField(HeroArtLoader.class, "MEMORY");
         LruCache<String, Bitmap> infoMem = ReflectionHelpers.getStaticField(CoverLoaders.class, "INFO_COVER_CACHE");
+        heroMem.put("hero-key", Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888));
         infoMem.put("info-key", Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888));
+        assertTrue(HeroArtLoader.memoryCacheSizeForTest() > 0);
         assertTrue(infoMem.size() > 0);
-        CoverMemory.trim(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
+
+        com.limelight.grid.assets.ArtMemory.trim(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
+        assertEquals(0, HeroArtLoader.memoryCacheSizeForTest());
         assertEquals(0, infoMem.size());
 
         // Populate loader and verify release() shuts down its per-host CachedAppAssetLoader pools.

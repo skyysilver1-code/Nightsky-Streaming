@@ -3,8 +3,9 @@
 //!
 //! Android's `LaunchPolicy.java`, `StreamExitPolicy.java` and `InputOnlyPolicy.java`. [`Role`] and
 //! [`Control`] mirror Android's `NvApp` enums (the desktop client's `AppRole` and `AppControl`), so
-//! this crate stays free of the protocol crates.
+//! those stay out of here.
 
+use rubylight_protocol::control::DEVICE_LOST;
 use serde_json::Value;
 
 use crate::trace::{Args, Subject};
@@ -64,12 +65,12 @@ pub fn quits_on_leave(
 }
 
 /// Whether a stream that ended with `error_code` stops on a dialog the player has to read. That is
-/// only an error that comes with advice: the port test says the network blocks the stream, no
-/// video ever arrived, no complete frame, the PC could not start or encode the stream, or this
-/// device's video decoder failed. The host ending the stream or going away, a lost connection, a
-/// timeout and a reason only the PC knows close the stream with a message instead. A network grace
-/// period that may have run out and used up automatic reconnecting also keep the dialog, for its
-/// advice and its Reconnect button.
+/// an error that comes with advice: the port test says the network blocks the stream, no video
+/// ever arrived, no complete frame, the PC failed to start, encode or keep up the stream
+/// ([`host_ended_stream`]), or this device's video decoder failed. The host ending the stream as
+/// asked or going away, a lost connection and a timeout close the stream with a message instead.
+/// A network grace period that may have run out and used up automatic reconnecting also keep the
+/// dialog, for its advice and its Reconnect button.
 pub fn termination_needs_action(
     error_code: i32,
     port_test_blocked: bool,
@@ -82,14 +83,10 @@ pub fn termination_needs_action(
     port_test_blocked
         || network_grace_gave_up
         || recovery_exhausted
+        || host_ended_stream(error_code)
         || matches!(
             error_code,
-            NO_VIDEO_TRAFFIC
-                | NO_VIDEO_FRAME
-                | UNEXPECTED_EARLY_TERMINATION
-                | PROTECTED_CONTENT
-                | FRAME_CONVERSION
-                | CLIENT_ERROR_DECODER
+            NO_VIDEO_TRAFFIC | NO_VIDEO_FRAME | CLIENT_ERROR_DECODER
         )
 }
 
@@ -102,6 +99,20 @@ pub fn host_ended_stream(error_code: i32) -> bool {
         error_code,
         UNEXPECTED_EARLY_TERMINATION | PROTECTED_CONTENT | FRAME_CONVERSION
     ) || error_code < -0xFFFF
+}
+
+const HOST_FAILED: i32 = 0x8000_4005_u32 as i32;
+const DISCONNECTED: i32 = -1;
+
+/// The code of a stream whose PC, just back from a long silence, said that it failed: a lost
+/// connection, which reconnects, unless `reason` (`RustHostLastFailure`) names something else that
+/// ended it meanwhile, such as the player removing a guest. A PC that gives no reason, or no answer
+/// in time, only lost this device.
+pub fn code_after_silence(reason: Option<&str>) -> i32 {
+    match reason.map(str::trim) {
+        None | Some("" | DEVICE_LOST) => DISCONNECTED,
+        Some(_) => HOST_FAILED,
+    }
 }
 
 /// Whether a start failed in the RTSP handshake, where a PC that refuses the stream keeps why for
@@ -330,6 +341,35 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn after_a_silence_only_a_reason_of_the_pcs_own_ends_the_stream() {
+        use crate::http::guest_ended;
+        use crate::recovery::recovers_termination;
+        for lost in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("the client's control stream timed out"),
+        ] {
+            let code = code_after_silence(lost);
+            assert!(recovers_termination(code, true), "{lost:?}");
+        }
+        // A guest who was removed or whose time is up.
+        let removed = "The player removed you from the game";
+        let expired = "Your time as a guest in this game ended";
+        assert!(guest_ended(removed) && guest_ended(expired));
+        // And failures of the PC's own.
+        let (capture, window) = (
+            "the capture failed: device removed",
+            "the streamed window closed",
+        );
+        for ended in [removed, expired, capture, window] {
+            let code = code_after_silence(Some(ended));
+            assert!(!recovers_termination(code, true), "{ended}");
+            assert!(host_ended_stream(code), "{ended}: its text is shown");
+        }
     }
 
     #[test]

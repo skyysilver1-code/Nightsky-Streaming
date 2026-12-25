@@ -36,6 +36,8 @@ pub(crate) struct Record {
     /// The DESCRIBE's packed modes as the listener got them, and whether the decoder was set up.
     pub(crate) packed_modes: Option<(u8, bool)>,
     pub(crate) logs: Vec<String>,
+    /// What the PC answers when asked why it ended the stream.
+    pub(crate) host_failure: Option<&'static str>,
 }
 
 pub(crate) struct Recorder {
@@ -126,6 +128,10 @@ impl Listener for Recorder {
 
     fn connection_terminated(&self, error: i32) {
         self.record.lock().unwrap().terminated = Some(error);
+    }
+
+    fn host_failure(&self) -> Option<String> {
+        self.record.lock().unwrap().host_failure.map(str::to_owned)
     }
 
     fn control_event(&self, event: ControlEvent) {
@@ -265,6 +271,16 @@ pub(crate) fn start_session(
     config: SessionConfig,
     record: &Arc<Mutex<Record>>,
 ) -> Session {
+    let rtsp = (Ipv4Addr::LOCALHOST, host.rtsp_port).into();
+    start_session_at(rtsp, config, record)
+}
+
+/// A session with the PC whose RTSP port is at `rtsp`.
+pub(crate) fn start_session_at(
+    rtsp: SocketAddr,
+    config: SessionConfig,
+    record: &Arc<Mutex<Record>>,
+) -> Session {
     let recorder = || {
         Box::new(Recorder {
             record: record.clone(),
@@ -273,9 +289,9 @@ pub(crate) fn start_session(
     };
     Session::start(
         &HostInfo {
-            address: "127.0.0.1".into(),
+            address: rtsp.ip().to_string(),
             app_version: "7.1.431.-1".into(),
-            rtsp_session_url: Some(format!("rtsp://127.0.0.1:{}", host.rtsp_port)),
+            rtsp_session_url: Some(format!("rtsp://{rtsp}")),
             server_codec_mode_support: SCM_H264,
         },
         config,

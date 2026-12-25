@@ -155,12 +155,14 @@
 
     <!-- Frame pacing's row: stored in frame_pacing. -->
     <string-array name="frame_pacing_choice_names">
+        <item>@string/pacing_ultra</item>
         <item>@string/pacing_latency</item>
         <item>@string/pacing_balanced</item>
         <item>@string/pacing_balanced_alt</item>
         <item>@string/pacing_smoothness</item>
     </string-array>
     <string-array name="frame_pacing_choice_values" translatable="false">
+        <item>ultra</item>
         <item>latency</item>
         <item>balanced</item>
         <item>cap-fps</item>
@@ -293,5 +295,39 @@
         <item>auto</item>
         <item>on</item>
         <item>off</item>
+    </string-array>
+    <string-array name="mtk_low_latency_mode_names">
+        <item>@string/mtk_low_latency_auto</item>
+        <item>@string/mtk_low_latency_boost</item>
+        <item>@string/mtk_low_latency_off</item>
+        <item>@string/mtk_low_latency_tv_full_rate</item>
+    </string-array>
+    <string-array name="mtk_low_latency_mode_values" translatable="false">
+        <item>auto</item>
+        <item>boost</item>
+        <item>off</item>
+        <item>tv_full_rate</item>
+    </string-array>
+    <string-array name="low_latency_release_mode_names">
+        <item>@string/low_latency_release_standard</item>
+        <item>@string/low_latency_release_host_timing</item>
+        <item>@string/low_latency_release_fast_vsync</item>
+        <item>@string/low_latency_release_immediate</item>
+    </string-array>
+    <string-array name="low_latency_release_mode_values" translatable="false">
+        <item>standard</item>
+        <item>host_timing</item>
+        <item>fast_vsync</item>
+        <item>immediate</item>
+    </string-array>
+    <string-array name="work_shortcut_mode_names">
+        <item>@string/work_shortcut_mode_smart</item>
+        <item>@string/work_shortcut_mode_local</item>
+        <item>@string/work_shortcut_mode_remote</item>
+    </string-array>
+    <string-array name="work_shortcut_mode_values" translatable="false">
+        <item>smart</item>
+        <item>local</item>
+        <item>remote</item>
     </string-array>
 </resources>

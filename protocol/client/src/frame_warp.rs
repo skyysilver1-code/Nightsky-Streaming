@@ -13,6 +13,10 @@
 //! silent and then dropped) would leave them apart for good. So whenever the client has sent
 //! no mouse motion (or no controller packet) for [`REBASE_IDLE`], everything it sent has
 //! reached the picture, and the next tag sets the difference to zero again.
+//!
+//! The same object draws motion cover ([`crate::motion_cover`]), with Frame Warp or alone
+//! ([`FrameWarp::asking`]): a picture that stands in for a later one is moved there and, with
+//! Frame Warp on, shifted by the input the later one does not show yet.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -20,11 +24,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::frame_warp_v2::{DEFAULT_ROW, FrameWarpV2Meta, GyroAxes, RequestV2, V2, YawSource};
+use crate::motion_cover::{Cover, Placed};
 pub use rubylight_protocol::frame_warp::{
     FRAME_WARP_MASK_MESSAGE_TYPE, FRAME_WARP_MODEL_MESSAGE_TYPE, FRAME_WARP_REQUEST_MESSAGE_TYPE,
     FRAME_WARP_TAGS_MESSAGE_TYPE, FrameWarpRequest, Mask, Model, Tag, Tags,
 };
 use rubylight_protocol::frame_warp::{HELD_NONE, stick_curve};
+use rubylight_protocol::motion_cover::{MOTION_COVER_MESSAGE_TYPE, Move, Moves};
 
 /// Input idle this long has reached the picture: the next tag rebases the sums.
 pub const REBASE_IDLE: Duration = Duration::from_millis(600);
@@ -128,7 +134,12 @@ pub fn field_of_view(model: &Model) -> Option<f32> {
 ///
 /// Every renderer's shader draws the same (`frame_warp.hlsl`, `video_warp.frag`, `warp.frag`,
 /// `frame_warp.glsl`).
-pub fn source_homography(p: [f32; 2], shift: [f32; 2], lens: [f32; 4], cross: [f32; 2]) -> [f32; 2] {
+pub fn source_homography(
+    p: [f32; 2],
+    shift: [f32; 2],
+    lens: [f32; 4],
+    cross: [f32; 2],
+) -> [f32; 2] {
     let q = [p[0] - 0.5, p[1] - 0.5];
     let depth = (1.0 + q[0] * lens[0] + q[1] * lens[1]).max(MIN_DEPTH);
     [
@@ -161,6 +172,8 @@ pub fn destination(at: [f32; 2], shift: [f32; 2], lens: [f32; 4]) -> Option<[f32
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Warp {
     /// How far to move the content at the picture's centre, in picture pixels (x right, y down).
+    /// For a picture that stands in for a later one, how far it moves where it moves most: it can
+    /// grow around a still centre, and this is what a presenter draws it again by.
     pub pixels: [f32; 2],
     /// The same as fractions of the picture's width and height.
     pub uv: [f32; 2],
@@ -176,9 +189,9 @@ pub struct Warp {
     pub armed: bool,
     /// The HUD mask to keep unshifted, by generation; `None` for none.
     pub mask_generation: Option<u16>,
-    /// The shader row ([`crate::frame_warp_v2::V2::row`]): the edge fill's strength, the HUD
-    /// probe's reach in mask cells, the confidence and the meta's flags; [`DEFAULT_ROW`] without a
-    /// shift.
+    /// The shader row ([`crate::frame_warp_v2::V2::row_with_cross`]): the edge fill's strength,
+    /// the HUD probe's reach in mask cells, and the off-diagonal 3x3 rotational homography cross
+    /// terms `[h01, h10]`; [`DEFAULT_ROW`] without a shift.
     pub v2: [f32; 4],
 }
 
@@ -192,6 +205,60 @@ impl Default for Warp {
             armed: false,
             mask_generation: None,
             v2: DEFAULT_ROW,
+        }
+    }
+}
+
+impl Warp {
+    /// The homography the shaders draw this shift with, as motion cover writes one.
+    fn as_move(&self) -> Move {
+        if !self.active {
+            return Move::STILL;
+        }
+        let ([kx, ky, h00, h11], [_, _, h01, h10]) = (self.lens, self.v2);
+        Move([h00, h01, -self.uv[0], h10, h11, -self.uv[1], kx, ky])
+    }
+
+    /// This shift of a later picture, drawn with one that is moved on to it (`placed`). `row` is
+    /// the shader row and `size` the picture's.
+    fn on(self, placed: &Placed, row: [f32; 4], size: (u16, u16)) -> Self {
+        // Too far together: the cover alone.
+        let whole = self.as_move().then(&placed.by).unwrap_or(placed.by);
+        if whole == Move::STILL {
+            return Self {
+                armed: self.armed,
+                ..Self::default()
+            };
+        }
+        let [h00, h01, x, h10, h11, y, kx, ky] = whole.0;
+        // The shaders skip a picture whose centre does not move, but one can grow around it.
+        let x = if (x, y, h01, h10) == (0.0, 0.0, 0.0, 0.0) {
+            1e-6
+        } else {
+            x
+        };
+        let size = [f32::from(size.0), f32::from(size.1)];
+        let pixels = [
+            [0.0, 0.0],
+            [-0.5, -0.5],
+            [0.5, -0.5],
+            [-0.5, 0.5],
+            [0.5, 0.5],
+        ]
+        .map(|p| {
+            let from = whole.apply(p);
+            [(p[0] - from[0]) * size[0], (p[1] - from[1]) * size[1]]
+        })
+        .into_iter()
+        .max_by(|a, b| a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1])))
+        .unwrap_or_default();
+        Self {
+            pixels,
+            uv: [-x, -y],
+            lens: [kx, ky, h00, h11],
+            active: true,
+            v2: [row[0], row[1], h01, h10],
+            ..self
         }
     }
 }
@@ -213,6 +280,10 @@ pub struct Status {
     pub mask_cells: usize,
     /// The confidence envelope, the host's latest meta and the gyro packets counted.
     pub v2: crate::frame_warp_v2::Status,
+    /// Whether the stream runs Frame Warp: with motion cover alone, all of the above is empty.
+    pub warps: bool,
+    /// Motion cover's counts, while the stream runs it.
+    pub cover: Option<crate::motion_cover::Status>,
 }
 
 /// Frame Warp for one stream (see the module documentation).
@@ -238,6 +309,12 @@ pub struct FrameWarp {
     stick_deadzone: AtomicU32,
     /// Configured stream frame rate in Hz (`f32` bits; 0 when unknown), preserved across resets.
     fps: AtomicU32,
+    /// Whether the stream asks for Frame Warp, and for motion cover.
+    warps: AtomicBool,
+    covers: AtomicBool,
+    cover: Mutex<Cover>,
+    /// The stream's picture, width in the high half and height in the low.
+    picture: AtomicU32,
 }
 
 impl FrameWarp {
@@ -245,6 +322,17 @@ impl FrameWarp {
     /// masks up to `mask_max_width` cells wide (0 for none, as a presenter that cannot draw
     /// them asks).
     pub fn new(controller: Option<u8>, mask_max_width: u16) -> Arc<Self> {
+        Self::asking(controller, mask_max_width, true, false)
+    }
+
+    /// [`Self::new`] for a stream that asks for Frame Warp (`warps`), motion cover (`covers`) or
+    /// both.
+    pub fn asking(
+        controller: Option<u8>,
+        mask_max_width: u16,
+        warps: bool,
+        covers: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             epoch: Instant::now(),
             controller: std::sync::atomic::AtomicU8::new(controller.unwrap_or(u8::MAX)),
@@ -258,7 +346,100 @@ impl FrameWarp {
             stick: AtomicU32::new(0),
             stick_deadzone: AtomicU32::new(0.0f32.to_bits()),
             fps: AtomicU32::new(0),
+            warps: AtomicBool::new(warps),
+            covers: AtomicBool::new(covers),
+            cover: Mutex::new(Cover::default()),
+            picture: AtomicU32::new(0),
         })
+    }
+
+    /// Whether the stream asks for Frame Warp.
+    pub fn warps(&self) -> bool {
+        self.warps.load(Ordering::Acquire)
+    }
+
+    /// Whether the stream asks for motion cover.
+    pub fn covers(&self) -> bool {
+        self.covers.load(Ordering::Acquire)
+    }
+
+    /// Gives up what a host that lists the control messages `ids` does not offer; whether
+    /// anything is left.
+    pub fn keep_offered(&self, ids: &[u16]) -> bool {
+        for (asks, id) in [
+            (&self.warps, FRAME_WARP_REQUEST_MESSAGE_TYPE),
+            (&self.covers, MOTION_COVER_MESSAGE_TYPE),
+        ] {
+            if !ids.contains(&id) {
+                asks.store(false, Ordering::Release);
+            }
+        }
+        self.warps() || self.covers()
+    }
+
+    /// The time from one picture to the next.
+    pub fn period_us(&self) -> u64 {
+        self.cover().period_us()
+    }
+
+    /// The size of the stream's picture.
+    pub fn set_picture(&self, width: u16, height: u16) {
+        self.picture.store(
+            (u32::from(width) << 16) | u32::from(height),
+            Ordering::Release,
+        );
+    }
+
+    fn cover(&self) -> MutexGuard<'_, Cover> {
+        self.cover.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The host's message about how the pictures moved (0x5559).
+    pub fn on_moves(&self, moves: &Moves) {
+        self.on_moves_at(moves, Instant::now());
+    }
+
+    /// [`Self::on_moves`] for a message that arrived at `at`.
+    pub fn on_moves_at(&self, moves: &Moves, at: Instant) {
+        self.cover().on_moves(moves, self.us(at));
+    }
+
+    /// Whether the picture on the screen may still have to stand in for a later one: worth a look
+    /// ([`Self::peek_at`]) at every refresh.
+    pub fn cover_watches(&self) -> bool {
+        self.covers() && self.cover().watches(self.us(Instant::now()))
+    }
+
+    /// How long after a picture motion cover can move it on ([`Cover::longest_us`]).
+    pub fn longest_cover_us(&self) -> u64 {
+        self.cover().longest_us()
+    }
+
+    /// The shift of `frame` at `now`: its own, or for a picture that is overdue the one of the
+    /// picture it stands in for.
+    fn look(&self, frame: u32, now: u64, drawn: bool) -> Warp {
+        let covers = self.covers();
+        let placed = covers
+            .then(|| self.cover().place(frame, now, drawn))
+            .flatten();
+        let target = placed.map_or(frame, |placed| placed.target);
+        let mut predictor = self.predictor();
+        let mut warp = if drawn {
+            predictor.warp(target, now)
+        } else {
+            predictor.peek(target, now)
+        };
+        warp.armed |= covers;
+        let Some(placed) = placed else { return warp };
+        warp.mask_generation = predictor.mask_generation;
+        let row = predictor.v2.row_with_cross(target, [0.0, 0.0]);
+        let packed = self.picture.load(Ordering::Acquire);
+        let size = match predictor.model {
+            _ if packed != 0 => ((packed >> 16) as u16, packed as u16),
+            Some(model) => (model.picture_width, model.picture_height),
+            None => (1920, 1080),
+        };
+        warp.on(&placed, row, size)
     }
 
     fn tracked_controller(&self) -> Option<u8> {
@@ -284,6 +465,7 @@ impl FrameWarp {
         if fps.is_finite() && fps > 0.0 {
             self.fps.store(fps.to_bits(), Ordering::Release);
             self.predictor().set_fps(fps);
+            self.cover().set_fps(fps);
         }
     }
 
@@ -365,7 +547,7 @@ impl FrameWarp {
             self.gyro_locked.store(false, Ordering::Release);
             tracked = Some(slot);
             let req = pad_request(Some(slot), self.mask_max_width, true);
-            predictor.set_request(req);
+            predictor.rebind_request(req);
             *self
                 .pending_rebind
                 .lock()
@@ -453,8 +635,7 @@ impl FrameWarp {
 
     /// The shift for picture `frame` drawn at `at`.
     pub fn warp_at(&self, frame: u32, at: Instant) -> Warp {
-        let now = self.us(at);
-        self.predictor().warp(frame, now)
+        self.look(frame, self.us(at), true)
     }
 
     /// The shift picture `frame` would get if drawn now, without counting it in the
@@ -470,8 +651,7 @@ impl FrameWarp {
 
     /// [`FrameWarp::peek`] at `at`.
     pub fn peek_at(&self, frame: u32, at: Instant) -> Warp {
-        let now = self.us(at);
-        self.predictor().peek(frame, now)
+        self.look(frame, self.us(at), false)
     }
 
     /// The HUD mask when its generation is not `known` (`None` asks for whatever there is).
@@ -484,7 +664,11 @@ impl FrameWarp {
 
     pub fn status(&self) -> Status {
         let now = self.us(Instant::now());
-        self.predictor().status(now)
+        Status {
+            warps: self.warps(),
+            cover: self.covers().then(|| self.cover().status()),
+            ..self.predictor().status(now)
+        }
     }
 }
 
@@ -560,6 +744,20 @@ pub struct Predictor {
 /// `a` comes after `b` in wrapping frame order.
 fn after(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < u32::MAX / 2
+}
+
+/// Prevents an extrapolated mouse tag from advancing past what the client has actually sent in the
+/// same direction (eliminating backward warp snaps when a player stops after a fast flick, and
+/// stopping stick/gyro camera motion from creating phantom mouse extrapolation when the mouse is
+/// still).
+fn clamp_extrapolated_delta(delta: i64, remaining: i64) -> i32 {
+    let clamped = if (remaining >= 0 && delta > remaining) || (remaining <= 0 && delta < remaining)
+    {
+        remaining
+    } else {
+        delta
+    };
+    clamped.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 impl Predictor {
@@ -638,6 +836,15 @@ impl Predictor {
         self.seq_offset = 0;
         self.last_controller_us = None;
         self.stick.clear();
+        // Old buffered tags carry sequence numbers from the previous pad slot.
+        for tag in self.tags.iter_mut().flatten() {
+            tag.controller_seq = 0;
+            tag.controller_held_us = HELD_NONE;
+        }
+    }
+
+    pub fn rebind_request(&mut self, request: RequestV2) {
+        self.v2.rebind_request(request);
     }
 
     pub fn is_locked(&self) -> bool {
@@ -689,7 +896,16 @@ impl Predictor {
     pub fn on_tags(&mut self, tags: &Tags, now_us: u64) {
         let mut newest: Option<Tag> = None;
         for tag in &tags.tags {
-            self.tags[tag.frame as usize % TAG_SLOTS] = Some(*tag);
+            if let Some(current_newest) = self.newest
+                && after(current_newest, tag.frame)
+                && current_newest.wrapping_sub(tag.frame) >= TAG_SLOTS as u32
+            {
+                continue;
+            }
+            let slot = &mut self.tags[tag.frame as usize % TAG_SLOTS];
+            if slot.is_none_or(|old| old.frame == tag.frame || after(tag.frame, old.frame)) {
+                *slot = Some(*tag);
+            }
             if newest.is_none_or(|n| after(tag.frame, n.frame)) {
                 newest = Some(*tag);
             }
@@ -728,8 +944,9 @@ impl Predictor {
     }
 
     /// The tag of `frame`: its own, or extrapolated from the two before it within
-    /// [`MAX_EXTRAPOLATION`] frames (mouse sums continue at their last rate; the stick keeps
-    /// the last tag's packet). The flag says whether it was extrapolated.
+    /// [`MAX_EXTRAPOLATION`] frames (mouse sums continue at their last rate without overshooting
+    /// what the client sent in the same direction; the stick reflection time advances by the
+    /// missing frames' period). The flag says whether it was extrapolated.
     fn tag(&self, frame: u32) -> Option<(Tag, bool)> {
         let slot = |f: u32| self.tags[f as usize % TAG_SLOTS].filter(|t| t.frame == f);
         if let Some(tag) = slot(frame) {
@@ -739,39 +956,70 @@ impl Predictor {
             (1..=within).find_map(|back| slot(before.wrapping_sub(back)))
         };
         let a = previous(frame, MAX_EXTRAPOLATION)?;
+        let ahead_frames = frame.wrapping_sub(a.frame);
+        let period_s = self.frame_period_s();
+        let advance_us = (f64::from(ahead_frames) * f64::from(period_s) * 1e6).round() as u64;
+        let controller_held_us = if a.controller_seq != 0 && a.controller_held_us != HELD_NONE {
+            a.controller_held_us
+                .saturating_add(advance_us.min(u64::from(HELD_NONE - 1)) as u32)
+                .min(HELD_NONE - 1)
+        } else {
+            a.controller_held_us
+        };
+        let remaining_x = i64::from(
+            self.mouse
+                .0
+                .wrapping_sub(self.mouse_offset.0)
+                .wrapping_sub(a.mouse_x),
+        );
+        let remaining_y = i64::from(
+            self.mouse
+                .1
+                .wrapping_sub(self.mouse_offset.1)
+                .wrapping_sub(a.mouse_y),
+        );
         let Some(b) = previous(a.frame, MAX_EXTRAPOLATION) else {
             // Only one prior tag exists: estimate the mouse counts reflected between `a.frame`
             // and `frame` from the host's measured camera angular velocity (`omega_mrad_s`) when
             // available so a single dropped tag doesn't stall or jump.
-            let mut extrapolated = Tag { frame, ..a };
+            let mut extrapolated = Tag {
+                frame,
+                controller_held_us,
+                ..a
+            };
             if let Some(model) = self.model.filter(|m| m.mouse_locked) {
                 let focal = model.lens().unwrap_or(f32::from(model.picture_width) * 0.5);
                 if let Some(rate_px_s) = self.v2.omega_px_per_sec(frame, focal) {
-                    let ahead = frame.wrapping_sub(a.frame) as f32;
-                    let dt = ahead * self.frame_period_s();
+                    let dt = ahead_frames as f32 * period_s;
                     if model.mouse_gain[0].abs() > 1e-3 {
-                        let dx = (rate_px_s[0] * dt / model.mouse_gain[0]).round() as i32;
-                        extrapolated.mouse_x = a.mouse_x.wrapping_add(dx);
+                        let dx = (rate_px_s[0] * dt / model.mouse_gain[0]).round() as i64;
+                        extrapolated.mouse_x = a
+                            .mouse_x
+                            .wrapping_add(clamp_extrapolated_delta(dx, remaining_x));
                     }
                     if model.mouse_gain[1].abs() > 1e-3 {
-                        let dy = (rate_px_s[1] * dt / model.mouse_gain[1]).round() as i32;
-                        extrapolated.mouse_y = a.mouse_y.wrapping_add(dy);
+                        let dy = (rate_px_s[1] * dt / model.mouse_gain[1]).round() as i64;
+                        extrapolated.mouse_y = a
+                            .mouse_y
+                            .wrapping_add(clamp_extrapolated_delta(dy, remaining_y));
                     }
                 }
             }
             return Some((extrapolated, true));
         };
-        let ahead = frame.wrapping_sub(a.frame) as i64;
-        let span = a.frame.wrapping_sub(b.frame) as i64;
-        let step = |a: i32, b: i32| {
+        let ahead = i64::from(ahead_frames);
+        let span = i64::from(a.frame.wrapping_sub(b.frame));
+        let step = |a: i32, b: i32, remaining: i64| {
             let rate = i64::from(a.wrapping_sub(b));
-            a.wrapping_add((rate * ahead / span) as i32)
+            let delta = rate * ahead / span;
+            a.wrapping_add(clamp_extrapolated_delta(delta, remaining))
         };
         Some((
             Tag {
                 frame,
-                mouse_x: step(a.mouse_x, b.mouse_x),
-                mouse_y: step(a.mouse_y, b.mouse_y),
+                mouse_x: step(a.mouse_x, b.mouse_x, remaining_x),
+                mouse_y: step(a.mouse_y, b.mouse_y, remaining_y),
+                controller_held_us,
                 ..a
             },
             true,
@@ -864,6 +1112,10 @@ impl Predictor {
     }
 
     fn shift(&mut self, frame: u32, now_us: u64, drawn: bool) -> Warp {
+        // Keep confidence envelopes advancing even while unlocked or untagged so status stays
+        // accurate and locking while gated never flashes a 100%-confidence warp frame.
+        let confidence = self.v2.confidence(now_us);
+        let pitch_confidence = self.v2.pitch_confidence(now_us);
         // The gyro alone locks a stream too: a player who aims by it may not touch the mouse.
         let gyro = self.v2.gyro_locked() && self.model.is_some();
         let locked = gyro || self.model.is_some_and(|m| m.locked());
@@ -912,10 +1164,11 @@ impl Predictor {
             shift[0] += model.stick_gain[0] * seconds[0];
             shift[1] += model.stick_gain[1] * seconds[1];
         }
-        let turn = self.v2.gyro_shift_fading(frame, now_us, !locked);
+        let frame_period_us = (f64::from(self.frame_period_s()) * 1e6).round() as u64;
+        let turn = self
+            .v2
+            .gyro_shift_fading(frame, now_us, frame_period_us, !locked);
         shift = [shift[0] + turn[0], shift[1] + turn[1]];
-        let confidence = self.v2.confidence(now_us);
-        let pitch_confidence = self.v2.pitch_confidence(now_us);
         let scale = [
             self.weight * confidence,
             self.weight * confidence * pitch_confidence,
@@ -935,17 +1188,22 @@ impl Predictor {
             None => (shift, FLAT, [0.0, 0.0]),
         };
         let row = self.v2.row_with_cross(frame, cross);
+        let active = shift.iter().any(|s| s.abs() >= 0.01) || cross.iter().any(|c| c.abs() >= 1e-4);
+        let pixels = if active { shift } else { [0.0; 2] };
         if drawn {
             self.warped += 1;
-            self.record(shift, now_us);
+            self.record(pixels, now_us);
         }
-        let active = shift.iter().any(|s| s.abs() >= 0.01) || cross.iter().any(|c| c.abs() >= 1e-4);
         Warp {
-            pixels: shift,
-            uv: [
-                shift[0] / f32::from(model.picture_width),
-                shift[1] / f32::from(model.picture_height),
-            ],
+            pixels,
+            uv: if active {
+                [
+                    pixels[0] / f32::from(model.picture_width.max(1)),
+                    pixels[1] / f32::from(model.picture_height.max(1)),
+                ]
+            } else {
+                [0.0; 2]
+            },
             lens: if active { lens } else { FLAT },
             active,
             armed: true,
@@ -988,6 +1246,8 @@ impl Predictor {
             untagged: self.untagged,
             mask_cells: self.mask_cells,
             v2: self.v2.status(),
+            warps: true,
+            cover: None,
         }
     }
 }

@@ -30,6 +30,7 @@
     "cursor_shape": "unsupported",
     "automatic_mouse": "unsupported",
     "frame_warp": "unsupported",
+    "motion_cover": "unsupported",
     "native_api": "unsupported:update_host",
     "sleep": "unsupported:update_host",
     "file_upload": "unsupported:update_host",
@@ -51,7 +52,6 @@
     "image_clipboard": "unsupported:update_host",
     "shared_folders": "unsupported:update_host",
     "coop": "unsupported:update_host",
-    "neural_frame_generation": "unsupported:update_host",
     "mic_only": "unsupported:update_host",
     "continue_here": "unsupported:update_host",
     "pc_restart": "unsupported:update_host",
@@ -73,7 +73,20 @@
     "chacha_cipher": "unsupported",
     "aead_audio": "unsupported",
     "acked_ltr": "unsupported",
+    "input_repeat": "unsupported",
     "hdr_calibration": "unsupported",
-    "gamepad_override": "unsupported"
+    "gamepad_override": "unsupported",
+    "workstation_workspaces": "unsupported:update_host",
+    "workstation_control": "unsupported:update_host",
+    "pairing_guide": "unsupported",
+    "wifi_keep_awake": "unsupported",
+    "privacy_curtain": "unsupported:update_host",
+    "monitor_switch": "unsupported:update_host",
+    "frame_generation": "unsupported:update_host",
+    "dvr_download": "unsupported:update_host",
+    "workstation_agent": "unsupported:update_host",
+    "game_updates": "unsupported:update_host",
+    "screen_change": "unsupported",
+    "headphone_surround": "unsupported:update_host"
   }
 }

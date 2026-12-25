@@ -27,6 +27,8 @@ pub(super) fn frame_kind(
     dmabuf: bool,
 ) -> (c_int, c_int) {
     match format {
+        #[cfg(target_os = "linux")]
+        AV_PIX_FMT_DRM_PRIME if dmabuf => (FRAME_DMABUF, 0),
         AV_PIX_FMT_NV12 => (FRAME_NV12, 0),
         AV_PIX_FMT_P010LE => (FRAME_P010, 1),
         AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => (FRAME_YUV420P, 0),
@@ -81,6 +83,118 @@ pub(super) fn frame_kind(
     }
 }
 
+/// Software H.264 and HEVC copy the picture before the next decoder call.
+/// Keep a bounded set of pixel buffers. Each private header becomes writable
+/// again once the presenter releases all references to the same planes.
+pub(super) struct PlanarFrames {
+    frames: std::sync::Arc<FramePool>,
+    pixels: Vec<Frame>,
+    limit: usize,
+    shape: (c_int, c_int, c_int),
+}
+
+impl PlanarFrames {
+    pub(super) fn new(frames: std::sync::Arc<FramePool>) -> Self {
+        Self {
+            frames,
+            pixels: Vec::new(),
+            limit: 0,
+            shape: (0, 0, 0),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.pixels.clear();
+    }
+
+    /// Cap the private cache at both the header pool depth and 128 MiB of
+    /// backing buffers. A large picture still decodes when it exceeds this
+    /// budget, and presenter references keep their own lifetimes.
+    fn limit_for(bytes: usize) -> usize {
+        (128usize * 1024 * 1024)
+            .checked_div(bytes)
+            .unwrap_or(0)
+            .min(POOLED_FRAMES)
+    }
+
+    /// The caller fills every visible row and supplies the current metadata.
+    /// A failed copy releases its storage without publishing a partial picture.
+    pub(super) fn picture(
+        &mut self,
+        width: c_int,
+        height: c_int,
+        format: c_int,
+        fill: impl FnOnce(&mut AVFrame) -> Option<()>,
+    ) -> Option<Frame> {
+        if width <= 0
+            || height <= 0
+            || !matches!(
+                format,
+                AV_PIX_FMT_YUV420P
+                    | AV_PIX_FMT_YUV420P10LE
+                    | AV_PIX_FMT_YUV444P
+                    | AV_PIX_FMT_YUV444P10LE
+            )
+        {
+            return None;
+        }
+        let shape = (width, height, format);
+        if shape != self.shape {
+            self.pixels.clear();
+            self.shape = shape;
+        }
+        let free = self.pixels.iter().rposition(|picture| {
+            // SAFETY: the decoder alone owns this header. Other threads can
+            // release their references but cannot acquire one from this cache.
+            picture
+                .raw_ptr()
+                .is_some_and(|p| unsafe { av_frame_is_writable(p) != 0 })
+        });
+        let frame = if let Some(i) = free {
+            self.pixels.swap_remove(i)
+        } else {
+            let frame = Frame::pooled(&self.frames)?;
+            // SAFETY: a pooled header is empty and exclusively owned.
+            unsafe {
+                let raw = &mut *frame.raw_ptr()?;
+                (raw.width, raw.height, raw.format) = shape;
+                if av_frame_get_buffer(raw, 32) < 0 {
+                    return None;
+                }
+                // FFmpeg allocates the same layout for this shape and alignment.
+                // These video formats have at most three planes, all backed
+                // by live buffer references in buf, including stride padding.
+                if self.pixels.is_empty() {
+                    let bytes = raw
+                        .buf
+                        .iter()
+                        .take_while(|p| !p.is_null())
+                        .fold(0usize, |total, &p| total.saturating_add((*p).size));
+                    self.limit = Self::limit_for(bytes);
+                }
+            }
+            frame
+        };
+        // SAFETY: both paths give us exclusive access until the copy completes.
+        fill(unsafe { &mut *frame.raw_ptr()? })?;
+        if self.pixels.len() < self.limit
+            && let Some(spare) = frame.reference()
+        {
+            self.pixels.push(spare);
+        }
+        Some(frame)
+    }
+}
+
+#[test]
+fn planar_cache_budget_counts_padded_storage_and_permits_uncached_pictures() {
+    assert_eq!(PlanarFrames::limit_for(1), POOLED_FRAMES);
+    assert_eq!(PlanarFrames::limit_for(3840 * 2160 * 6), 2);
+    assert_eq!(PlanarFrames::limit_for(64 * 1024 * 1024 + 1), 1);
+    assert_eq!(PlanarFrames::limit_for(7680 * 4320 * 6), 0);
+    assert_eq!(PlanarFrames::limit_for(usize::MAX), 0);
+}
+
 /// The empty `AVFrame` structures a decoder and its presenter pass back and forth: the decoder
 /// makes its pictures from them, and the presenter gives each back when it lets the picture go
 /// instead of freeing it. Bounded, so a presenter that stops taking pictures cannot keep more
@@ -98,7 +212,8 @@ pub(super) struct FramePool {
 
 /// The empty frame structures a decoder keeps for its stream's pictures: the one being decoded,
 /// the presenter's queue (8 pictures at most, host times keeps every one) and the pacer's share,
-/// with room for a stray one. Each structure is a few hundred bytes, none of them a surface.
+/// with room for a stray one. Each structure is a few hundred bytes. `PlanarFrames`
+/// separately caps the pixels it retains at this count and a byte budget.
 pub(super) const POOLED_FRAMES: usize = 16;
 
 // SAFETY: An `AVFrame` structure is allocated and freed by whichever thread FFmpeg's frame API is
@@ -359,6 +474,14 @@ impl Frame {
         unsafe {
             let memory = self.empty_like()?;
             let dst = memory.raw?;
+            // SAND storage is tiled. Mapping it directly would expose stripes to SDL.
+            #[cfg(target_os = "linux")]
+            if src.as_ref().format == AV_PIX_FMT_DRM_PRIME {
+                (*dst.as_ptr()).format = AV_PIX_FMT_NV12;
+                return (av_hwframe_transfer_data(dst.as_ptr(), src.as_ptr(), 0) >= 0
+                    && av_frame_copy_props(dst.as_ptr(), src.as_ptr()) >= 0)
+                    .then_some(memory);
+            }
             (av_hwframe_map(dst.as_ptr(), src.as_ptr(), AV_HWFRAME_MAP_READ as c_int) >= 0
                 && av_frame_copy_props(dst.as_ptr(), src.as_ptr()) >= 0)
                 .then_some(memory)
@@ -476,6 +599,38 @@ impl Frame {
 }
 
 impl Frame {
+    /// The frame's HDR10+ (SMPTE ST 2094-40) scene peak in nits: the largest MaxSCL of its first
+    /// processing window, as libplacebo maps it (`10000 * maxscl`). None without HDR10+ or when
+    /// the peak is 0.
+    pub fn hdr10_plus_peak(&self) -> Option<f32> {
+        #[cfg(windows)]
+        if let Some(meta) = &self.exported {
+            return meta.hdr10_plus;
+        }
+        let raw = self.raw?;
+        // SAFETY: Side data of the live AVFrame, sized as FFmpeg made it.
+        unsafe {
+            if raw.as_ref().nb_side_data == 0 {
+                return None;
+            }
+            let side = av_frame_get_side_data(raw.as_ptr(), AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+            if side.is_null() || (*side).size < std::mem::size_of::<AVDynamicHDRPlus>() {
+                return None;
+            }
+            let metadata = &*(*side).data.cast::<AVDynamicHDRPlus>();
+            if metadata.num_windows == 0 {
+                return None;
+            }
+            let peak = metadata.params[0]
+                .maxscl
+                .iter()
+                .filter(|r| r.den != 0)
+                .map(|r| 10000.0 * f64::from(r.num) / f64::from(r.den))
+                .fold(0.0, f64::max);
+            (peak > 0.0).then_some(peak as f32)
+        }
+    }
+
     /// Whether the picture's 4:2:0 chroma sits midway between its luma columns, as the stream
     /// says (`AVFrame::chroma_location`), rather than on the left one.
     pub fn centred_chroma(&self) -> bool {
@@ -549,38 +704,6 @@ impl Frame {
         // SAFETY: `self.raw`, when present, is a live `AVFrame`.
         unsafe {
             d3d11::with_shared_device_lock(self.raw.map(|r| r.as_ref()), self.shared.as_ref(), f)
-        }
-    }
-
-    /// The frame's HDR10+ (SMPTE ST 2094-40) scene peak in nits: the largest MaxSCL of its first
-    /// processing window, as libplacebo maps it (`10000 * maxscl`). None without HDR10+ or when
-    /// the peak is 0.
-    pub fn hdr10_plus_peak(&self) -> Option<f32> {
-        #[cfg(windows)]
-        if let Some(meta) = &self.exported {
-            return meta.hdr10_plus;
-        }
-        let raw = self.raw?;
-        // SAFETY: Side data of the live AVFrame, sized as FFmpeg made it.
-        unsafe {
-            if raw.as_ref().nb_side_data == 0 {
-                return None;
-            }
-            let side = av_frame_get_side_data(raw.as_ptr(), AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
-            if side.is_null() || (*side).size < std::mem::size_of::<AVDynamicHDRPlus>() {
-                return None;
-            }
-            let metadata = &*(*side).data.cast::<AVDynamicHDRPlus>();
-            if metadata.num_windows == 0 {
-                return None;
-            }
-            let peak = metadata.params[0]
-                .maxscl
-                .iter()
-                .filter(|r| r.den != 0)
-                .map(|r| 10000.0 * f64::from(r.num) / f64::from(r.den))
-                .fold(0.0, f64::max);
-            (peak > 0.0).then_some(peak as f32)
         }
     }
 
@@ -711,6 +834,7 @@ pub struct VkMeta {
     /// `FrameInfo` carries): 18 for HLG, 16 for PQ, 0 when the bitstream describes no
     /// colour. The presenter routes transfer 18 to its HLG plane-shader draw.
     pub color_trc: i32,
+    pub centred_chroma: bool,
     /// HDR10+ first-window peak in nits, from the AU's SEI (`native_decode::hdr`).
     pub hdr10_plus_peak: Option<f32>,
     /// Dolby Vision RPU summary, from the AU's RPU (`native_decode::hdr`).
@@ -735,6 +859,7 @@ impl std::fmt::Debug for VkMeta {
             .field("color_space", &self.color_space)
             .field("color_range", &self.color_range)
             .field("color_trc", &self.color_trc)
+            .field("centred_chroma", &self.centred_chroma)
             .field("hdr10_plus_peak", &self.hdr10_plus_peak)
             .field("dolby_vision", &self.dolby_vision)
             .field("session_generation", &self.session_generation)
@@ -814,7 +939,7 @@ pub struct V4l2Meta {
 /// timeline/fence value that says when they are final (0 when already final).
 pub enum Picture {
     Frame(Frame),
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     VtPixelBuffer {
         buffer: crate::stream::macos_vt::native::RetainedPixelBuffer,
         meta: crate::stream::macos_vt::VtFrameMeta,
@@ -845,13 +970,12 @@ pub enum Picture {
         lease: crate::native_decode::v4l2_decode::OutputLease,
         meta: V4l2Meta,
     },
-    /// A picture decoded by the native VA-API session into a leased pool surface:
-    /// the presenter syncs + exports it as DMA-BUFs through the same EGL importer a
-    /// VA-API picture's use (`upload_vaapi`, from the lease's descriptor); the lease
+    /// A picture decoded by the native VA-API session into a leased pool surface, which
+    /// the presenter imports as an FFmpeg VA-API picture's (`upload_vaapi`); the lease
     /// keeps the surface out of the pool until the picture goes. Carries the same
     /// [`V4l2Meta`] shape (both rungs present NV12 through the DMA-BUF importer). The
-    /// lease is boxed: inline it is 416 bytes (clippy's large-enum-variant), while boxed
-    /// the variant is pointer-sized like the others.
+    /// lease holds the export's descriptor, so it is boxed to keep the variant as small
+    /// as the others.
     #[cfg(target_os = "linux")]
     VaapiVideo {
         lease: Box<crate::native_decode::vaapi_decode::OutputLease>,
@@ -874,23 +998,24 @@ impl Picture {
         }
     }
 
-    /// Coded picture dimensions for plain video surfaces (FFmpeg, direct VideoToolbox,
-    /// native Vulkan Video, or native D3D12VA).
-    pub fn coded_size(&self) -> Option<(i32, i32)> {
+    /// The size of a plain video picture (FFmpeg's, direct VideoToolbox's or a native decoder's) after
+    /// the bitstream's own cropping, as FFmpeg has it. The alignment padding an encoder does not
+    /// mark as such is still in it (`crop::visible_size`), the decoder's own is not.
+    pub fn size(&self) -> Option<(i32, i32)> {
         match self {
             Self::Frame(frame) => {
                 let info = frame.info();
                 Some((info.width, info.height))
             }
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             Self::VtPixelBuffer { meta, .. } => Some((meta.width, meta.height)),
-            Self::VkVideo { meta, .. } => Some((meta.coded_width, meta.coded_height)),
+            Self::VkVideo { meta, .. } => Some((meta.width, meta.height)),
             #[cfg(windows)]
-            Self::D3d12Video { meta, .. } => Some((meta.coded_width, meta.coded_height)),
+            Self::D3d12Video { meta, .. } => Some((meta.width, meta.height)),
             #[cfg(target_os = "linux")]
-            Self::V4l2Video { meta, .. } => Some((meta.coded_width, meta.coded_height)),
-            #[cfg(target_os = "linux")]
-            Self::VaapiVideo { meta, .. } => Some((meta.coded_width, meta.coded_height)),
+            Self::V4l2Video { meta, .. } | Self::VaapiVideo { meta, .. } => {
+                Some((meta.width, meta.height))
+            }
             _ => None,
         }
     }
@@ -900,7 +1025,7 @@ impl Picture {
     pub fn is_plain_video(&self) -> bool {
         match self {
             Self::Frame(_) => true,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             Self::VtPixelBuffer { .. } => true,
             Self::VkVideo { .. } => true,
             #[cfg(windows)]
@@ -922,7 +1047,7 @@ impl Picture {
     }
 
     /// Moves a direct VideoToolbox `CVPixelBufferRef` and its metadata out of `self`.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     pub fn take_vt(
         &mut self,
     ) -> Option<(
@@ -1029,13 +1154,19 @@ impl Picture {
     }
 
     pub fn is_taken(&self) -> bool {
-        matches!(self, Self::Taken)
+        // A refused present may be retried after a texture reset. A plane
+        // set handed to the pass or released after a copy is no longer ours.
+        match self {
+            Self::Taken => true,
+            Self::GpuPlanes { lease, .. } => lease.is_taken(),
+            _ => false,
+        }
     }
 
     pub fn format_name(&self) -> String {
         match self {
             Self::Frame(frame) => frame.format_name(),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             Self::VtPixelBuffer { .. } => "videotoolbox (direct)".into(),
             Self::VkVideo { .. } => "native vulkan video (direct)".into(),
             #[cfg(windows)]

@@ -2,6 +2,7 @@ package com.limelight;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -13,6 +14,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 
+import com.limelight.binding.video.CrashAccounting;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import org.junit.Test;
@@ -118,6 +120,38 @@ public class DualScreenTest {
         assertEquals("a", sent.get(0).getStringExtra(DualScreen.EXTRA_FIRST_STREAM));
     }
 
+    /** The second starts in a process of its own while the first's marker says that it is streaming. */
+    @Test
+    public void theFirstStreamIsNoCrashToTheSecond() {
+        SharedPreferences first = DualScreen.crashRecord(Robolectric.buildActivity(Game.class).get());
+        SharedPreferences second = DualScreen.crashRecord(Robolectric.buildActivity(Game.class,
+                new Intent().putExtra(DualScreen.EXTRA_SECOND_SCREEN, true)).get());
+        CrashAccounting.markStreamActive(first, "pc", 100);
+        assertFalse(CrashAccounting.promoteUncleanStreamExit(second, 200));
+        assertEquals("its decoder keeps every feature", 0, second.getInt("CrashCount", 0));
+        CrashAccounting.markStreamActive(second, "pc", 200);
+        CrashAccounting.clearStreamActive(second);
+        assertTrue("a crash of the first still counts", CrashAccounting.promoteUncleanStreamExit(first, 300));
+
+        CrashAccounting.markStreamActive(second, "pc", 200);
+        assertTrue("and so does one of the second", CrashAccounting.promoteUncleanStreamExit(second, 400));
+    }
+
+    /** Home and a side that starts look at a record while the other side streams from its own process. */
+    @Test
+    public void aRunningSplitSideIsNoCrashToTheOtherSideOrToHome() {
+        SharedPreferences first = DualScreen.crashRecord(Robolectric.buildActivity(Game.class,
+                new Intent().putExtra(SplitScreen.EXTRA_SIDE, 0)).get());
+        SharedPreferences second = DualScreen.crashRecord(Robolectric.buildActivity(Game.class,
+                new Intent().putExtra(SplitScreen.EXTRA_SIDE, 1)).get());
+        SharedPreferences home = RuntimeEnvironment.getApplication().getSharedPreferences("DecoderTombstone", 0);
+        CrashAccounting.markStreamActive(first, "pc", 100);
+        assertFalse(CrashAccounting.promoteUncleanStreamExit(second, 200));
+        assertFalse(CrashAccounting.promoteUncleanStreamExit(home, 300));
+        assertEquals("its decoder keeps every feature", 0, second.getInt("CrashCount", 0));
+        assertTrue("a crash of the side itself still counts", CrashAccounting.promoteUncleanStreamExit(first, 400));
+    }
+
     @Test
     public void theSecondEndsNothingWhenItGoes() {
         Game game = Robolectric.buildActivity(Game.class,
@@ -125,6 +159,41 @@ public class DualScreenTest {
         game.dualScreenStarted = true;
         DualScreen.end(game);
         assertTrue(Shadows.shadowOf(RuntimeEnvironment.getApplication()).getBroadcastIntents().isEmpty());
+    }
+
+    /** The magnifier is open on the screen it was opened on, also after that screen's stream reconnected. */
+    @Test
+    public void theSecondScreenTakesNeitherTheFirstOnesMagnifierNorItsLeaveToStartTheGame() {
+        Application app = RuntimeEnvironment.getApplication();
+        String uuid = "dual-host";
+        com.limelight.computers.HostCapabilityCache.save(app, uuid,
+                com.limelight.nvstream.http.TestHosts.fixture("rubylight-30-serverinfo.xml"));
+        int displayId = org.robolectric.shadows.ShadowDisplayManager.addDisplay("w1920dp-h1080dp");
+        Intent intent = new Intent(app, Game.class).putExtra(Game.EXTRA_PC_UUID, uuid)
+                .putExtra(Game.EXTRA_APP_ID, 73).putExtra(Game.EXTRA_MAGNIFIER_OPEN, true)
+                .putExtra(GameRecovery.EXTRA_RECOVERY_RELAUNCH, true);
+        try {
+            Game game = Robolectric.buildActivity(Game.class, intent).get();
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            prefs.dualScreen = true;
+            ReflectionHelpers.setField(game, "prefConfig", prefs);
+            ReflectionHelpers.setField(game, "app", new com.limelight.nvstream.http.NvApp("Game", 73, false));
+            // Android gives an app its own permission, Robolectric does not.
+            Shadows.shadowOf(app).grantPermissions(game.getPackageName() + ".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION");
+
+            game.stageComplete("launch");
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+
+            Intent second = Shadows.shadowOf(game).getNextStartedActivity();
+            assertNotNull("the second stream starts", second);
+            assertTrue(DualScreen.isSecond(second));
+            assertFalse(second.hasExtra(Game.EXTRA_MAGNIFIER_OPEN));
+            assertFalse(second.hasExtra(GameRecovery.EXTRA_RECOVERY_RELAUNCH));
+            assertTrue("the first keeps its own", game.getIntent().hasExtra(Game.EXTRA_MAGNIFIER_OPEN));
+            assertTrue(game.getIntent().hasExtra(GameRecovery.EXTRA_RECOVERY_RELAUNCH));
+        } finally {
+            org.robolectric.shadows.ShadowDisplayManager.removeDisplay(displayId);
+        }
     }
 
     @Test

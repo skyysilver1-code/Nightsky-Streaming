@@ -1,6 +1,9 @@
 //! Rust decoder for PyroWave's 186f0393 bitstream.
 //! Coefficient ordering and CDF 9/7 lifting follow Themaister/pyrowave a0d2e71 (MIT,
 //! Copyright (c) 2026 Hans-Kristian Arntzen; app/src/main/assets/pyrowave_notices.txt).
+//! Modified 2026-12-21 for chunk batching in RamazanKara's
+//! Rubylight (<https://github.com/RamazanKara/Rubylight>).
+//! Modified 2026-12-24 to finish early GPU frames without a second block index.
 
 use rubylight_protocol::pyrowave::Records;
 
@@ -15,19 +18,19 @@ mod cpu;
 mod gpu;
 mod pack;
 
-pub use cpu::{dump_name, Decoder};
+pub use cpu::{Decoder, dump_name};
 pub use gpu::GpuStream;
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+use super::pyrowave_sdk::{GpuConfig, GpuDecoder};
 #[cfg(test)]
 use cpu::{decode_block, parse_dump_name};
 #[cfg(test)]
-use gpu::{submit_split, BlockSet};
+use gpu::submit_split;
 #[cfg(test)]
 use pack::half;
 #[cfg(all(test, target_arch = "x86_64"))]
 use pack::pack_half_row;
-#[cfg(all(test, any(windows, target_os = "linux")))]
-use super::pyrowave_sdk::{GpuConfig, GpuDecoder};
 
 /// Where early decoding of the frame in flight stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +114,14 @@ impl Pyrowave {
         }
     }
 
+    pub fn chunks(&mut self, chunks: &[nightjar_core::session::VideoChunk<'_>]) {
+        let packets = chunks.iter().map(|c| (c.first, c.flags, c.data));
+        match self {
+            Self::Cpu(decoder) => decoder.chunks(packets),
+            Self::Gpu(stream) => stream.chunks(packets),
+        }
+    }
+
     /// Where the picture of the last `frame` came from, also after a frame that failed (the
     /// early and fallback counters count those too).
     pub fn source(&self) -> Source {
@@ -122,12 +133,22 @@ impl Pyrowave {
 
     /// Reconstructs the frame. `evict` drops the oldest picture still queued for the presenter
     /// and says whether there was one; the GPU decoder calls it while no plane set is free.
-    pub fn frame(&mut self, data: &[u8], evict: &mut dyn FnMut() -> bool) -> Result<Output, Failure> {
+    pub fn frame(
+        &mut self,
+        data: &[u8],
+        evict: &mut dyn FnMut() -> bool,
+    ) -> Result<Output, Failure> {
         match self {
             Self::Cpu(decoder) => {
-                decoder.coefficients(data).map_err(|e| Failure::Frame(e.into()))?;
+                decoder
+                    .coefficients(data)
+                    .map_err(|e| Failure::Frame(e.into()))?;
                 let frame = decoder.coefficient_frame().map_err(Failure::Frame)?;
-                Ok(Output { picture: Picture::Frame(frame), loss_percent: decoder.loss_percent, first_block_us: decoder.first_block_us })
+                Ok(Output {
+                    picture: Picture::Frame(frame),
+                    loss_percent: decoder.loss_percent,
+                    first_block_us: decoder.first_block_us,
+                })
             }
             Self::Gpu(stream) => stream.frame(data, evict),
         }
@@ -164,10 +185,9 @@ impl Pyrowave {
             Self::Cpu(_) => true,
             // Unix (Linux and macOS): a GPU decoder whose watchdog timed out is never reused.
             #[cfg(unix)]
-            Self::Gpu(stream) => !stream.gpu.stalled(),
-            // Non-Unix (Windows): D3D11 fence deadlines detect stalls per draw.
-            #[cfg(not(unix))]
-            Self::Gpu(_) => true,
+            Self::Gpu(stream) => !stream.gpu.stalled() && stream.planes.reusable(),
+            #[cfg(windows)]
+            Self::Gpu(stream) => stream.planes.reusable(),
         }
     }
 
@@ -184,9 +204,16 @@ impl Pyrowave {
         match self {
             Self::Cpu(_) => Vec::new(),
             Self::Gpu(stream) => [
-                stream.pass_summary().map(|passes| format!("PyroWave GPU passes {passes}")),
-                stream.clock_summary().map(|clocks| format!("GPU during the stream: {clocks}")),
-            ].into_iter().flatten().collect(),
+                stream
+                    .pass_summary()
+                    .map(|passes| format!("PyroWave GPU passes {passes}")),
+                stream
+                    .clock_summary()
+                    .map(|clocks| format!("GPU during the stream: {clocks}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         }
     }
 }

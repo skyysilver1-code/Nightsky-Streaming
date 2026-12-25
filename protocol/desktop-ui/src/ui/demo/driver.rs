@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use super::*;
 use super::super::files::Page as FilesPage;
 use super::super::{Command, Dialog};
+use super::*;
 use crate::hosts::Waker;
 
 /// A page of the stream menu the demo shows, and over what.
@@ -73,7 +73,14 @@ impl Page {
     /// A dialog or the PIN screen: what's under it doesn't scroll.
     #[cfg(test)]
     pub(crate) fn covers_the_page(self) -> bool {
-        matches!(self, Page::Dialog(_) | Page::PinStream | Page::PinChoose | Page::PinLock(_) | Page::StreamMenu(_))
+        matches!(
+            self,
+            Page::Dialog(_)
+                | Page::PinStream
+                | Page::PinChoose
+                | Page::PinLock(_)
+                | Page::StreamMenu(_)
+        )
     }
 
     pub const ALL: [(&'static str, Page); 40] = [
@@ -110,7 +117,10 @@ impl Page {
         ("pin-choose", Page::PinChoose),
         ("pin-page-empty", Page::PinLock(None)),
         ("pin-page", Page::PinLock(Some(crate::pin_lock::Mode::App))),
-        ("pin-page-selected", Page::PinLock(Some(crate::pin_lock::Mode::Selected))),
+        (
+            "pin-page-selected",
+            Page::PinLock(Some(crate::pin_lock::Mode::Selected)),
+        ),
         ("stream-menu", Page::StreamMenu(DemoMenu::Grid)),
         ("stream-menu-white", Page::StreamMenu(DemoMenu::White)),
         ("stream-menu-quality", Page::StreamMenu(DemoMenu::Quality)),
@@ -143,6 +153,8 @@ pub enum Step {
         path: PathBuf,
     },
     Contrast(bool),
+    /// Advertise or withdraw workspace support on the demo library PC, without attaching.
+    WorkOffer(bool),
     Input(crate::input_source::InputSource),
     /// Writes the frames presented so far.
     Stats(PathBuf),
@@ -218,6 +230,11 @@ pub fn parse(line: &str) -> Result<Step, String> {
             },
         },
         "contrast" => Step::Contrast(rest == "on"),
+        "work-offer" => Step::WorkOffer(match rest {
+            "on" => true,
+            "off" => false,
+            _ => return Err(format!("{line:?}: expected on or off")),
+        }),
         "input" => Step::Input(match rest {
             "keyboard" => crate::input_source::InputSource::Keyboard,
             "pad" => crate::input_source::InputSource::Pad(crate::glyphs::Style::Xbox),
@@ -228,7 +245,10 @@ pub fn parse(line: &str) -> Result<Step, String> {
         "stats" => Step::Stats(path()?),
         "setting" => {
             let (key, value) = pair()?;
-            Step::Setting(key.to_owned(), serde_json::from_str(value).map_err(|e| format!("{line:?}: {e}"))?)
+            Step::Setting(
+                key.to_owned(),
+                serde_json::from_str(value).map_err(|e| format!("{line:?}: {e}"))?,
+            )
         }
         "launch" => Step::Launch,
         "quit" => Step::Quit,
@@ -303,11 +323,26 @@ impl Launcher {
             Page::Dialog(dialog) => {
                 self.go(Screen::Hosts);
                 self.dialog = match dialog {
-                    DemoDialog::Remove => Dialog::ConfirmRemove { host: id, name: pc.display_name().to_owned() },
-                    DemoDialog::Unpair => Dialog::ConfirmUnpair { host: id, name: pc.display_name().to_owned() },
-                    DemoDialog::Rename => Dialog::Rename { host: id, text: pc.display_name().to_owned() },
-                    DemoDialog::Add => Dialog::AddHost { text: String::new(), error: None },
-                    DemoDialog::Pairing => Dialog::Pairing { host: id, pin: "4821".to_owned() },
+                    DemoDialog::Remove => Dialog::ConfirmRemove {
+                        host: id,
+                        name: pc.display_name().to_owned(),
+                    },
+                    DemoDialog::Unpair => Dialog::ConfirmUnpair {
+                        host: id,
+                        name: pc.display_name().to_owned(),
+                    },
+                    DemoDialog::Rename => Dialog::Rename {
+                        host: id,
+                        text: pc.display_name().to_owned(),
+                    },
+                    DemoDialog::Add => Dialog::AddHost {
+                        text: String::new(),
+                        error: None,
+                    },
+                    DemoDialog::Pairing => Dialog::Pairing {
+                        host: id,
+                        pin: "4821".to_owned(),
+                    },
                     DemoDialog::Approve => Dialog::ApprovePairing {
                         host: id,
                         request: String::new(),
@@ -317,15 +352,25 @@ impl Launcher {
                         pin: "48".to_owned(),
                         busy: false,
                     },
-                    DemoDialog::QuitGame => Dialog::ConfirmClose { host: id, name: "Racing Game".to_owned() },
-                    DemoDialog::Message => Dialog::Message { title: "Can’t reach this PC".to_owned(), body: "It didn’t answer on the network.".to_owned() },
+                    DemoDialog::QuitGame => Dialog::ConfirmClose {
+                        host: id,
+                        name: "Racing Game".to_owned(),
+                    },
+                    DemoDialog::Message => Dialog::Message {
+                        title: "Can’t reach this PC".to_owned(),
+                        body: "It didn’t answer on the network.".to_owned(),
+                    },
                     DemoDialog::PcMenu => Dialog::HostOptions { host: id },
                 };
             }
             Page::PinStream | Page::PinChoose => {
                 self.go(Screen::Hosts);
                 let dir = std::env::temp_dir().join("nightjar-demo-pin");
-                self.pin = Some(crate::pin_ui::PinLock::demo(&dir, page == Page::PinChoose, pc.display_name()));
+                self.pin = Some(crate::pin_ui::PinLock::demo(
+                    &dir,
+                    page == Page::PinChoose,
+                    pc.display_name(),
+                ));
             }
             Page::StreamMenu(menu) => {
                 self.go(Screen::Hosts);
@@ -338,7 +383,10 @@ impl Launcher {
             }
             Page::Toast => {
                 self.go(Screen::Home);
-                self.toast(crate::strings::trf("Quitting {} on the PC…", &[&"Racing Game"]));
+                self.toast(crate::strings::trf(
+                    "Quitting {} on the PC…",
+                    &[&"Racing Game"],
+                ));
             }
             Page::Search => {
                 self.go(Screen::Home);
@@ -355,28 +403,20 @@ impl Launcher {
     /// cards and footer, with what a stream offers as a literal.
     pub fn demo_stream_menu(&mut self, ui: &mut egui::Ui, menu: DemoMenu) {
         use crate::glyphs::Icon as Glyph;
-        use crate::ui::control_center as center;
-        use crate::ui::control_center_cards as cards;
-        use nightjar_policy::control_center::{Gates, Surface};
+        use crate::menu_style;
         use crate::session_page::HostExit;
         use crate::stream_menu;
         use crate::strings::tr;
+        use crate::ui::control_center as center;
+        use crate::ui::control_center_cards as cards;
+        use nightjar_policy::control_center::{Gates, Module, Surface};
         let ctx = ui.ctx().clone();
         let full = ctx.content_rect();
         if menu == DemoMenu::White {
             ui.painter().rect_filled(full, 0.0, egui::Color32::WHITE);
         } else {
-            let texture = self.demo_video.get_or_insert_with(|| {
-                let at = GAMES.iter().position(|g| g.0 == "Racing Game").expect("the demo's racing game");
-                let image = image::load_from_memory(COVERS[at]).expect("a JPEG").to_rgba8();
-                let size = [image.width() as usize, image.height() as usize];
-                ctx.load_texture("demo-video", egui::ColorImage::from_rgba_unmultiplied(size, &image), egui::TextureOptions::LINEAR)
-            });
-            // Cut to the window's shape, as the game fills it.
-            let [w, h] = texture.size().map(|v| v as f32);
-            let shown = (full.height() / full.width() * w / h).min(1.0);
-            let uv = egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - shown) * 0.62), egui::pos2(1.0, (1.0 - shown) * 0.62 + shown));
-            ui.painter().image(texture.id(), full, uv, egui::Color32::WHITE);
+            let still = self.demo_video.get_or_insert_with(|| video_still(&ctx));
+            paint_still(&ctx, ui.painter(), still);
         }
         let available = stream_menu::Available {
             keyboard: false,
@@ -390,47 +430,121 @@ impl Launcher {
             host_audio: true,
             commands: true,
             session: true,
+            usb: true,
+            controller_settings: true,
+            guests: true,
+            suspend: Some(false),
+            dvr: Some(false),
             // Disconnect and Quit game in the footer; End session is More's last row.
             exits: vec![HostExit::End, HostExit::QuitApp],
             ..Default::default()
         };
-        let dock = stream_menu::dock(&available, self.shortcuts.data.len(), &Default::default(), &Gates::default());
-        // The 6.x pages map onto the 4-tab Obsidian Ruby drawer: Quality -> Picture, More -> Controls & PC.
+        let dock = stream_menu::dock(
+            &available,
+            self.shortcuts.data.len(),
+            &Default::default(),
+            &Gates {
+                stream_dvr: true,
+                ..Gates::default()
+            },
+        );
         let tab = match menu {
-            DemoMenu::Quality => center::DrawerTab::Picture,
-            DemoMenu::More => center::DrawerTab::ControlsPc,
-            DemoMenu::Grid | DemoMenu::White | DemoMenu::Confirm => center::DrawerTab::Quick,
+            DemoMenu::Quality => Module::Picture,
+            DemoMenu::More => Module::Pc,
+            DemoMenu::Grid | DemoMenu::White | DemoMenu::Confirm => Module::Quick,
         };
         let question = menu == DemoMenu::Confirm;
         let mut state = center::State::default();
         state.tab = tab;
         let frame = center::Frame {
-            title: if question { tr(HostExit::QuitApp.label()) } else { "Racing Game" },
-            line: if question { "Racing Game · Living Room PC" } else { "120 FPS · 4 ms · 1080p HEVC HDR" },
+            title: if question {
+                tr(HostExit::QuitApp.label())
+            } else {
+                "Racing Game"
+            },
+            line: if question {
+                "Racing Game · Living Room PC"
+            } else {
+                "120 FPS · 4 ms · 1080p HEVC HDR"
+            },
             telemetry_dot: (!question).then_some([0x45, 0xE0, 0xA0]),
             surface: Surface::Baked,
             input: crate::input_source::InputSource::Pad(crate::glyphs::Style::Xbox),
             sub_page: question,
+            side: None,
+            sides: None,
         };
         let saved = &self.shortcuts;
         let focus_first = ctx.memory(|m| m.focused().is_none());
-        center::show(&ctx, &mut state, &dock, &frame, |ui, tab| {
-            if question {
-                stream_menu::confirm(ui, HostExit::QuitApp, focus_first);
-                return;
-            }
-            stream_menu::tab_cards(ui, &dock, tab, saved, None, focus_first);
-            if matches!(tab, center::DrawerTab::Quick | center::DrawerTab::Picture) {
-                ui.add_space(cards::GAP);
-                let mut kbps = 80_000;
-                cards::wide(ui, Glyph::Gauge, tr("Bitrate"), None, |ui| crate::stream_overlay_widgets::bitrate_slider_bar(ui, &mut kbps, true));
-            }
-        }, |ui| {
-            if question {
-                crate::menu_style::primary(ui, tr("Return to stream"), None);
-            } else {
-                stream_menu::dock_footer(ui, &dock, Some(crate::shortcuts::Key::Escape.cap().as_ref()));
-            }
-        });
+        center::show(
+            &ctx,
+            &mut state,
+            &dock,
+            &frame,
+            |ui, tab| {
+                if question {
+                    stream_menu::confirm(ui, HostExit::QuitApp, focus_first);
+                    return;
+                }
+                let screenshot = stream_menu::AppTile {
+                    id: "screenshot",
+                    icon: Glyph::Image,
+                    label: tr("Screenshot"),
+                    state: None,
+                    on: None,
+                    enabled: true,
+                };
+                let own = if tab == Module::Quick {
+                    std::slice::from_ref(&screenshot)
+                } else {
+                    &[]
+                };
+                stream_menu::tab_cards_for_platform(
+                    ui,
+                    &dock,
+                    tab,
+                    saved,
+                    None,
+                    focus_first,
+                    nightjar_policy::http::HostPlatform::Windows,
+                    own,
+                );
+                if tab == Module::Picture {
+                    let mut kbps = 80_000;
+                    cards::wide(ui, Glyph::Gauge, tr("Bitrate"), None, |ui| {
+                        crate::stream_overlay_widgets::bitrate_slider_bar(ui, &mut kbps, true)
+                    });
+                    let mut adaptive = true;
+                    menu_style::switch(ui, Glyph::Gauge, tr("Adaptive bitrate"), &mut adaptive);
+                    let rate = tr("Change bitrate / frame rate");
+                    menu_style::fold(ui, "rate-change", rate, |_| {});
+                    let stutter = tr("Why did my stream stutter?");
+                    menu_style::fold(ui, "stream-health", stutter, |_| {});
+                    menu_style::caption(ui, tr("Active monitor"));
+                    for (n, size) in ["2560×1440", "3840×2160"].into_iter().enumerate() {
+                        let state = (n == 0).then(|| tr("Active"));
+                        let id = egui::Id::unique(("demo-monitor", n));
+                        cards::option(
+                            ui,
+                            id,
+                            &format!("Monitor {} · {size}", n + 1),
+                            state,
+                            n == 0,
+                        );
+                    }
+                }
+            },
+            |ui| {
+                if question {
+                    menu_style::primary(ui, tr("Return to stream"), None);
+                } else {
+                    stream_menu::dock_footer(
+                        ui,
+                        &dock,
+                        Some(crate::shortcuts::Key::Escape.cap().as_ref()),
+                    );
+                }
+            },
+        );
     }
 }

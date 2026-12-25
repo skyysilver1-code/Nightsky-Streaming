@@ -1,5 +1,6 @@
 //! Control-stream FEC reporting, frame-loss accounting, and Frame Warp dispatch helpers for [`ControlSession`].
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use rubylight_protocol::fec_report::{FecSummaryTally, FecTally, MIN_INTERVAL_MS};
@@ -11,10 +12,52 @@ use crate::control::wire::ptype;
 use crate::video::FecBlock;
 
 pub(super) const REFERENCE_FRAME_QUEUE_BOUND: usize = 64;
-pub(super) const FEC_STATUS_QUEUE_BOUND: usize = 8;
+// A full ping interval at 240 Hz, even with four blocks per frame. Normally
+// the control driver polls between frames and sends much smaller batches.
+pub(super) const FEC_STATUS_QUEUE_BOUND: usize = 24 * 4;
+const FEC_STATUS_BATCH: usize = 8;
+
+#[derive(Default)]
+pub(super) struct FecStatuses {
+    failed: VecDeque<FrameFecStatus>,
+    repaired: VecDeque<FrameFecStatus>,
+    dropped_failed: u64,
+    dropped_repaired: u64,
+}
+
+impl FecStatuses {
+    fn push(&mut self, status: FrameFecStatus) {
+        let failed = status
+            .received_data_packets
+            .saturating_add(status.received_parity_packets)
+            < status.total_data_packets;
+        if self.failed.len() + self.repaired.len() == FEC_STATUS_QUEUE_BOUND {
+            // Evict repairs first. Within a class, keep the freshest evidence.
+            if self.repaired.pop_front().is_some() {
+                self.dropped_repaired = self.dropped_repaired.saturating_add(1);
+            } else if failed {
+                self.failed.pop_front();
+                self.dropped_failed = self.dropped_failed.saturating_add(1);
+            } else {
+                self.dropped_repaired = self.dropped_repaired.saturating_add(1);
+                return;
+            }
+        }
+        if failed {
+            self.failed.push_back(status);
+        } else {
+            self.repaired.push_back(status);
+        }
+    }
+}
+
 const CONN_IMMEDIATE_POOR_LOSS_RATE: u32 = 30;
 const CONN_CONSECUTIVE_POOR_LOSS_RATE: u32 = 15;
 const CONN_OKAY_LOSS_RATE: u32 = 5;
+/// The least number of lost frames for a poor interval. A host may send a picture that stands
+/// still only twice a second, where two lost frames are a third of an interval but say little
+/// about the network. From 30 frames an interval on, 15 % is always at least this many.
+const CONN_POOR_MIN_LOST_FRAMES: u32 = 5;
 const CONN_STATUS_SAMPLE_PERIOD: Duration = Duration::from_millis(3000);
 const FEC_SUMMARY_INTERVAL: Duration = Duration::from_millis(1000);
 
@@ -119,9 +162,8 @@ impl ControlSession {
             None => true,
         };
         if interval_over {
-            if self.interval_total_frames != 0 {
-                let good = self.interval_good_frames.min(self.interval_total_frames);
-                let loss = 100 - good * 100 / self.interval_total_frames;
+            let loss = self.interval_loss();
+            if let Some(loss) = loss {
                 if self.connection_status != ConnectionStatus::Poor
                     && (loss >= CONN_IMMEDIATE_POOR_LOSS_RATE
                         || (loss >= CONN_CONSECUTIVE_POOR_LOSS_RATE
@@ -140,8 +182,16 @@ impl ControlSession {
                 self.last_interval_loss = loss;
             }
             self.interval_start = Some(now);
-            self.interval_good_frames = 0;
-            self.interval_total_frames = 0;
+            // Lost frames too few to judge add up with those of the next interval, so loss that
+            // goes on is not missed. Once the status is poor each interval stands alone again: the
+            // first clean one ends it.
+            let adds_up = loss.is_none()
+                && self.interval_total_frames > 0
+                && self.connection_status != ConnectionStatus::Poor;
+            if !adds_up {
+                self.interval_good_frames = 0;
+                self.interval_total_frames = 0;
+            }
         }
         self.interval_total_frames = self
             .interval_total_frames
@@ -149,7 +199,19 @@ impl ControlSession {
         self.last_seen_frame = frame;
     }
 
-    /// Queues a per-frame FEC report for the next ping (Sunshine only, best effort).
+    /// The share of the interval's frames that did not complete, in percent. `None` without a frame,
+    /// and for a poor share of fewer than [`CONN_POOR_MIN_LOST_FRAMES`] lost ones, which neither
+    /// changes the status nor counts as one of two poor intervals in a row.
+    pub(super) fn interval_loss(&self) -> Option<u32> {
+        let total = self.interval_total_frames;
+        let good = self.interval_good_frames.min(total);
+        let loss = 100 - (good * 100).checked_div(total)?;
+        (loss < CONN_CONSECUTIVE_POOR_LOSS_RATE || total - good >= CONN_POOR_MIN_LOST_FRAMES)
+            .then_some(loss)
+    }
+
+    /// Queues a per-block FEC status (Sunshine only, best effort). The independent
+    /// 0x5510 and 0x5539 tallies still count blocks when this queue overflows.
     pub fn frame_fec_status(&mut self, status: FrameFecStatus) {
         // V+ counts the block toward its 0x5510 summary from the same final status.
         if self.options.fec_summaries {
@@ -160,8 +222,35 @@ impl ControlSession {
                 status.received_data_packets,
             );
         }
-        if self.caps.is_sunshine() && self.fec_statuses.len() < FEC_STATUS_QUEUE_BOUND {
-            self.fec_statuses.push_back(status);
+        if self.caps.is_sunshine() {
+            self.fec_statuses.push(status);
+        }
+    }
+
+    /// Counts of repaired and unrecoverable statuses dropped since stream start.
+    pub fn fec_status_overflow(&self) -> (u64, u64) {
+        (
+            self.fec_statuses.dropped_repaired,
+            self.fec_statuses.dropped_failed,
+        )
+    }
+
+    /// The driver drains transmit after each poll. Send failures on this poll
+    /// and batch repairs only until the next ping or a full batch.
+    pub(super) fn flush_fec_statuses(&mut self, ping: bool) {
+        if !ping
+            && self.fec_statuses.failed.is_empty()
+            && self.fec_statuses.repaired.len() < FEC_STATUS_BATCH
+        {
+            return;
+        }
+        while let Some(status) = self
+            .fec_statuses
+            .failed
+            .pop_front()
+            .or_else(|| self.fec_statuses.repaired.pop_front())
+        {
+            self.queue(&ClientMessage::FrameFecStatus(status));
         }
     }
 

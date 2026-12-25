@@ -81,7 +81,7 @@ public class GameRecoveryMoveTest {
         ReflectionHelpers.setField(game, "conn", new MuteConnection() {
             @Override public boolean offersContinueHere() { return true; }
             @Override public String streamMovedTo(boolean recoveryFollows) { return null; }
-            @Override public boolean hasEndedSession() { return false; }
+            @Override public boolean hasEndedSession(boolean recoveryFollows) { return false; }
         });
         long now = SystemClock.elapsedRealtime();
         setBudget(game, NightjarPolicyJni.RECOVERY_MAX_ATTEMPTS, now);
@@ -203,9 +203,10 @@ public class GameRecoveryMoveTest {
             assertFalse(ReflectionHelpers.<Boolean>getField(game, "recoveryHandoffInProgress"));
             assertTrue(ReflectionHelpers.<Boolean>getField(game, "recoveryCancelledOnPause"));
             game.onResume();
-            assertEquals(game.getString(R.string.stream_recovery_paused), promptMessage(game));
+            assertEquals(game.getString(R.string.stream_recovery_paused),
+                    game.streamMenu.<android.widget.TextView>findViewById(R.id.conn_error_message).getText().toString());
             // Its Reconnect stands in for the press it replaced, which could not start a closed game.
-            promptButton(game, android.content.DialogInterface.BUTTON_POSITIVE).performClick();
+            game.streamMenu.findViewById(R.id.conn_retry).performClick();
             awaitOnUi(() -> game.isFinishing());
             assertResumesOnly(org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
         } finally {
@@ -240,14 +241,29 @@ public class GameRecoveryMoveTest {
             assertFalse(ReflectionHelpers.<Boolean>getField(game, "recoveryHandoffInProgress"));
             assertTrue(ReflectionHelpers.<Boolean>getField(game, "recoveryCancelledOnPause"));
             game.onResume();
-            assertEquals(game.getString(R.string.stream_recovery_paused), promptMessage(game));
-            promptButton(game, android.content.DialogInterface.BUTTON_POSITIVE).performClick();
+            assertEquals(game.getString(R.string.stream_recovery_paused),
+                    game.streamMenu.<android.widget.TextView>findViewById(R.id.conn_error_message).getText().toString());
+            game.streamMenu.findViewById(R.id.conn_retry).performClick();
             awaitOnUi(() -> game.isFinishing());
             assertResumesOnly(org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
         } finally {
             answer.countDown();
             cleanupRecovery(game);
         }
+    }
+
+    @Test
+    public void closingAnotherDevicesGameNamesThatDevice() {
+        Game game = recoveryGame();
+        game.appName = "Celeste";
+        com.limelight.nvstream.http.LaunchConfirmation asked = new com.limelight.nvstream.http.LaunchConfirmation(false, 0);
+        String named = GameMoveFlow.launchConfirmationMessage(game, asked,
+                com.limelight.nativeapi.StreamMoveFixtures.playing("Living room TV", 7));
+        assertTrue(named, named.startsWith("Game is playing on Living room TV."));
+        assertTrue(named, named.endsWith(game.getString(R.string.launch_confirm_replace_named, "Game", "Celeste")));
+        // Nobody else plays: the question as it was.
+        assertEquals(game.getString(R.string.launch_confirm_replace),
+                GameMoveFlow.launchConfirmationMessage(game, asked, null));
     }
 
     @Test
@@ -268,7 +284,8 @@ public class GameRecoveryMoveTest {
         try {
             awaitReads(reads, 1);
             promptButton(game, android.content.DialogInterface.BUTTON_POSITIVE).performClick();
-            String asked = game.getString(R.string.continue_here_playing_on, "Game", "TV");
+            String asked = com.limelight.utils.ContinueHereGate.question(game,
+                    com.limelight.nativeapi.StreamMoveFixtures.playing("TV", 73), false);
             awaitOnUi(() -> asked.equals(promptMessage(game)) || game.isFinishing());
             assertFalse("it asks instead of starting", game.isFinishing());
         } finally {
@@ -316,7 +333,8 @@ public class GameRecoveryMoveTest {
             awaitReads(reads, 1);
             assertEquals(game.getString(R.string.continue_here_came_back), promptTitle(game));
             promptButton(game, android.content.DialogInterface.BUTTON_POSITIVE).performClick();
-            String asked = game.getString(R.string.continue_here_playing_on, "Game", "TV");
+            String asked = com.limelight.utils.ContinueHereGate.question(game,
+                    com.limelight.nativeapi.StreamMoveFixtures.playing("TV", 73), false);
             awaitOnUi(() -> asked.equals(promptMessage(game)));
             assertFalse("nothing started without an answer", game.isFinishing());
             assertNull(org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
@@ -337,7 +355,8 @@ public class GameRecoveryMoveTest {
         try {
             awaitReads(reads, 1);
             promptButton(game, android.content.DialogInterface.BUTTON_POSITIVE).performClick();
-            String asked = game.getString(R.string.continue_here_playing_on, "Game", "TV");
+            String asked = com.limelight.utils.ContinueHereGate.question(game,
+                    com.limelight.nativeapi.StreamMoveFixtures.playing("TV", 73), false);
             awaitOnUi(() -> asked.equals(promptMessage(game)));
             promptButton(game, android.content.DialogInterface.BUTTON_NEGATIVE).performClick();
             org.robolectric.shadows.ShadowLooper.idleMainLooper();

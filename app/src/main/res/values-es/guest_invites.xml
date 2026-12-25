@@ -13,9 +13,7 @@
     <string name="invite_connecting_hint">Puede tardar hasta un minuto.</string>
     <string name="invite_accepted_title">Invitación aceptada</string>
     <string name="invite_accepted">%1$s ya está en tu lista. Únete a una partida que alguien juegue allí; esa persona te dejará entrar.</string>
-    <string name="invite_make_failed">No se pudo crear una invitación: %1$s</string>
     <string name="invite_title">Invitar a un amigo por internet</string>
-    <string name="invite_making">Creando una invitación…</string>
     <string name="invite_made">Envía esta invitación a una sola persona. Vincula su Nightsky como invitado una vez y sirve durante un día.</string>
     <string name="invite_copy">Copiar invitación</string>
     <string name="invite_copied">Invitación copiada</string>
@@ -23,4 +21,6 @@
     <string name="invite_share">Compartir invitación</string>
     <string name="invite_this_pc">el PC</string>
     <string name="invite_make_failed_generic">No se pudo crear una invitación. Comprueba que el PC está encendido y en línea y vuelve a intentarlo.</string>
+    <string name="invite_pc_silent">El PC de esta invitación no respondió. Pide a tu amigo que compruebe que está encendido, activo y conectado a internet, y vuelve a abrir la invitación. Aún no se ha gastado.</string>
+    <string name="invite_network_blocks">Desde esta red no es posible conectarse directamente al PC de tu amigo. Prueba con otra red o con el punto de acceso de un teléfono y vuelve a abrir la invitación. Sigue siendo válida.</string>
 </resources>

@@ -11,10 +11,10 @@ import com.limelight.binding.video.MediaCodecHelper;
  * {@code nightjar_policy::presets::Preset::ALL} so matching takes the first preset that fits.
  */
 public enum StreamPreset {
-    // The phone's own resolution at the panel's top refresh rate, with every latency switch on.
+    // The phone's own resolution at the panel's top refresh rate, with the Low latency pacing.
     NATIVE,
     // Ultra-low-latency enthusiast profile: native resolution & top refresh rate, VRR enabled where
-    // offered, lowest-latency pacing, and every latency switch on.
+    // offered and Low latency pacing.
     ENTHUSIAST,
     // The phone's own resolution at the panel's top refresh rate, paced for the smoothest picture.
     SMOOTH_TV,
@@ -25,15 +25,6 @@ public enum StreamPreset {
 
     // Wi-Fi / Away's frame rate, never above the panel's top rate.
     static final int WIFI_AWAY_FPS = 60;
-
-    // Switches that cut latency. On by default, and Native turns it back on; the other presets leave it as is.
-    static final String[] LATENCY_SWITCHES = {
-            "checkbox_phone_performance_hints",
-    };
-
-    static boolean setsLatencySwitch(String key) {
-        return true;
-    }
 
     int fps(float panelMaxHz) {
         int screen = DisplayFrameRatePolicy.streamFrameRate(panelMaxHz);
@@ -49,8 +40,13 @@ public enum StreamPreset {
             case SMOOTH_TV: return FramePacingChoice.SMOOTHNESS;
             case WIFI_AWAY: return FramePacingChoice.BALANCED;
             case BATTERY_SAVER: return FramePacingChoice.CAP_FPS;
-            default: return PreferenceConfiguration.DEFAULT_FRAME_PACING;
+            default: return FramePacingChoice.LATENCY;
         }
+    }
+
+    // Native sets Low latency, and settings nobody changed still read as Native (nightjar-policy's presets).
+    private boolean readsAsOwnPacing(String stored) {
+        return pacing().equals(stored) || this == NATIVE && PreferenceConfiguration.DEFAULT_FRAME_PACING.equals(stored);
     }
 
     // The resolution it streams at: the screen's own, or two thirds of it for Wi-Fi / Away.
@@ -71,8 +67,8 @@ public enum StreamPreset {
     }
 
     // A VRR choice saved where it isn't offered reads as off (SettingRules.vrrOn), so it doesn't make a preset custom.
-    // Balanced reads as Balanced whichever newest-frame switch is on: that switch is a latency switch, which only
-    // Native sets.
+    // Balanced reads as Balanced whichever newest-frame switch is on, and Phone performance hints are the player's own
+    // choice, off until it is made (nightjar#416): no preset sets either.
     boolean matches(SharedPreferences preferences, String nativeResolution, float panelMaxHz, boolean vrrOffered) {
         String resolution = resolution(nativeResolution);
         String fps = Integer.toString(fps(panelMaxHz));
@@ -90,17 +86,10 @@ public enum StreamPreset {
                 !fps.equals(preferences.getString(PreferenceConfiguration.FPS_PREF_STRING, PreferenceConfiguration.DEFAULT_FPS)) ||
                 preferences.getInt(PreferenceConfiguration.BITRATE_PREF_STRING, bitrate) != bitrate ||
                 vrrMismatch ||
-                !pacing().equals(FramePacingChoice.read(preferences)) ||
+                !readsAsOwnPacing(FramePacingChoice.read(preferences)) ||
                 !"off".equals(preferences.getString(PreferenceConfiguration.UPSCALING_PREF_STRING, "off")) ||
                 preferences.getBoolean("checkbox_reduce_refresh_rate", false) != (this == BATTERY_SAVER)) {
             return false;
-        }
-        if (this == NATIVE || this == ENTHUSIAST) {
-            for (String key : LATENCY_SWITCHES) {
-                if (setsLatencySwitch(key) && !preferences.getBoolean(key, true)) {
-                    return false;
-                }
-            }
         }
         if (this == ENTHUSIAST && !vrrOffered) {
             return false;
@@ -128,11 +117,6 @@ public enum StreamPreset {
                 .putString(PreferenceConfiguration.UPSCALING_PREF_STRING, "off")
                 .putString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, pacing())
                 .putBoolean("checkbox_reduce_refresh_rate", this == BATTERY_SAVER);
-        if (this == NATIVE || this == ENTHUSIAST) {
-            for (String key : LATENCY_SWITCHES) {
-                if (setsLatencySwitch(key)) editor.putBoolean(key, true);
-            }
-        }
         editor.apply();
     }
 }

@@ -24,6 +24,10 @@
 //! when ready without jerking later frames back. Nothing is held more than `max_spread_us` beyond
 //! the typical frame.
 //!
+//! A frame more than [`STILL_STEP_US`] after the one before it is a still picture sent again. It
+//! is shown when it is ready and teaches the clock nothing: how late the repeats of a still
+//! picture are says little about the moving ones that follow.
+//!
 //! Scheduling needs no shared clock: the delay is measured against the frames' own
 //! timestamps, so any offset between the two clocks cancels and slow drift is followed
 //! by the window. [`ClockOffset`] (fed by clock sync, control message 0x5537) adds the
@@ -101,11 +105,36 @@ pub const KNEE_REACH_US: i64 = 2_000;
 /// evenly over 6 ms the floor then covers all but a few frames (0.1% off the cadence where the
 /// 2 ms bound left 4%); behind a long tail it stays near the typical frame.
 pub const KNEE_SHARE_PERCENT: usize = 7;
+/// Latency vs jitter-absorption tuning profile for [`PresentClock`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkProfile {
+    /// Preserves default tuning (`margin_us: 250`, adaptive `max_spread_us: 6_000`,
+    /// `release_tau_us: 100_000`).
+    #[default]
+    Default,
+    /// Tight wired/LAN pacing: minimal margin, tight spread ceiling, and fast burst release
+    /// (`margin_us: 100`, `max_spread_us: 2_000`, `release_tau_us: 30_000`).
+    Lan,
+    /// Smooth WAN/Wi-Fi pacing: wider spread ceiling and gentler burst release
+    /// (`max_spread_us: 10_000`, `release_tau_us: 150_000`).
+    WanWifi,
+}
+
 /// Time constant of the fall after a late frame raised the delay, in host microseconds. In the
 /// recorded Wi-Fi legs a frame more than 2 ms late was followed by another one 33 to 43% of the
 /// time (11 to 17% of all frames were), back to the average three frames on; 50 ms gave the
 /// burst away too early and 200 ms held 0.3 ms longer for 0.7 points fewer frames off.
 pub const RELEASE_TAU_US: i64 = 100_000;
+/// Delay margin on [`LinkProfile::Lan`], in microseconds.
+pub const LAN_MARGIN_US: i64 = 100;
+/// Adaptive spread ceiling on [`LinkProfile::Lan`], in microseconds.
+pub const LAN_SPREAD_US: i64 = 2_000;
+/// Adaptive burst release time constant on [`LinkProfile::Lan`], in microseconds.
+pub const LAN_RELEASE_TAU_US: i64 = 30_000;
+/// Adaptive spread ceiling on [`LinkProfile::WanWifi`], in microseconds.
+pub const WAN_WIFI_SPREAD_US: i64 = 10_000;
+/// Adaptive burst release time constant on [`LinkProfile::WanWifi`], in microseconds.
+pub const WAN_WIFI_RELEASE_TAU_US: i64 = 150_000;
 /// Recent frames checked before a late frame raises [`Settings::adaptive`]'s delay: one isolated
 /// outlier (such as a periodic keyframe) is ignored while two or more late frames in this window
 /// raise the delay at once.
@@ -116,7 +145,11 @@ impl Settings {
     /// interval is `min_interval_us`: the delay follows the link, and a frame later than the
     /// typical one by more than [`ADAPTIVE_SPREAD_US`] is shown when it is ready.
     pub fn adaptive(min_interval_us: i64) -> Self {
-        Self { min_interval_us, max_spread_us: Some(ADAPTIVE_SPREAD_US), ..Self::default() }
+        Self {
+            min_interval_us,
+            max_spread_us: Some(ADAPTIVE_SPREAD_US),
+            ..Self::default()
+        }
     }
 }
 
@@ -194,16 +227,10 @@ fn ceil_div(a: i64, b: i64) -> i64 {
 fn knee(sorted: &[i64]) -> i64 {
     let n = sorted.len();
     let top = (n - 1) * 97 / 100;
+    let step = KNEE_SHARE_PERCENT * n / 100 + 1;
+    let limit = top.min(n.saturating_sub(step));
     let mut k = (n - 1) / 2;
-    // The last value within reach of `sorted[k]`; it only moves up as `k` does.
-    let mut within = k;
-    while k < top {
-        while within + 1 < n && sorted[within + 1] <= sorted[k] + KNEE_REACH_US {
-            within += 1;
-        }
-        if (within - k) * 100 <= KNEE_SHARE_PERCENT * n {
-            break;
-        }
+    while k < limit && sorted[k + step] <= sorted[k] + KNEE_REACH_US {
         k += 1;
     }
     sorted[k]
@@ -216,8 +243,18 @@ pub struct PresentClock {
     pub settings: Settings,
     /// Ready time minus host time, per frame (an arbitrary offset plus the lateness).
     window: [i64; MAX_WINDOW],
+    /// Ascending view of `window[..len]`, updated incrementally on each insert/eviction.
+    sorted: [i64; MAX_WINDOW],
     len: usize,
     next: usize,
+    /// Active ring capacity matching `window[..window_cap]`; any resize rebuilds cleanly.
+    window_cap: usize,
+    /// Active latency vs jitter-absorption tuning profile.
+    link_profile: LinkProfile,
+    /// Time constant of the adaptive burst-hold fall, in host microseconds.
+    release_tau_us: i64,
+    /// The share of frames, in percent, the delay covers on a refresh grid.
+    grid_percentile: u8,
     /// The last RTP timestamp and its unwrapped tick count.
     unwrap: Option<(u32, i64)>,
     delay_us: Option<i64>,
@@ -225,6 +262,8 @@ pub struct PresentClock {
     /// Host time of the first frame and of the previous one, in microseconds.
     start_us: Option<i64>,
     last_host_us: Option<i64>,
+    /// Host time of the last frame that was no still picture ([`STILL_STEP_US`]).
+    moved_us: i64,
     /// Frames shown late since the clock started.
     pub late_frames: u64,
     pub frames: u64,
@@ -235,9 +274,11 @@ pub struct PresentClock {
     /// Average host time between frames, in microseconds (an exponential average, 1/16 per
     /// frame); 0 until the second frame.
     step_us: i64,
-    /// A grid schedule was asked for: the delay covers [`GRID_PERCENTILE`], also for the frames
+    /// A grid schedule was asked for: the delay covers `grid_percentile`, also for the frames
     /// that are only scheduled (a dropped frame teaches the clock its lateness that way).
     on_grid: bool,
+    /// The last frame was scheduled by its host time ([`Self::on_cadence`]).
+    on_cadence: bool,
     rate: ContentRate,
     rate_unwrap: Option<(u32, i64)>,
     /// Frames in a row scheduled while others waited in the decode queue.
@@ -264,6 +305,15 @@ const WARMUP_US: i64 = 250_000;
 const FALL_TAU_US: i64 = 500_000;
 /// The longest host time step that counts towards the fall.
 const FALL_STEP_MAX_US: i64 = 100_000;
+/// A frame this much host time after the one before it is a still picture sent again (Rubylight
+/// sends two a second) or a screen that changes now and then: there is no cadence to keep.
+/// Learnt, a minute of repeats 3 and 8 ms slower than moving pictures held the next moving ones
+/// 3.4 and 8.4 ms for two seconds.
+const STILL_STEP_US: i64 = 100_000;
+/// Host time without a moving frame after which the lateness learnt before is forgotten, as after
+/// a gap of [`DISCONTINUITY_TICKS`]. The two clocks drift apart meanwhile (12 ms in ten minutes at
+/// 20 ppm), and a window from before would hold the next moving frames for as long.
+const STILL_FORGET_US: i64 = 10_000_000;
 /// The share of frames, in percent, that should be ready before their present time when frames
 /// go onto a vsync grid. The grid already holds a frame to the next vsync, and a frame ready
 /// after its present time still takes the first vsync it can make, so covering the worst
@@ -282,19 +332,26 @@ impl PresentClock {
             offset: ClockOffset::default(),
             settings,
             window: [0; MAX_WINDOW],
+            sorted: [0; MAX_WINDOW],
             len: 0,
             next: 0,
+            window_cap: 0,
+            link_profile: LinkProfile::Default,
+            release_tau_us: RELEASE_TAU_US,
+            grid_percentile: GRID_PERCENTILE,
             unwrap: None,
             delay_us: None,
             last_present: None,
             start_us: None,
             last_host_us: None,
+            moved_us: 0,
             late_frames: 0,
             frames: 0,
             last_vsync_us: None,
             last_bumped: false,
             step_us: 0,
             on_grid: false,
+            on_cadence: false,
             rate: ContentRate::new(),
             rate_unwrap: None,
             queued_streak: 0,
@@ -304,12 +361,9 @@ impl PresentClock {
     /// Forgets the frames seen so far, for example after the stream was reconfigured. The
     /// clock sync samples stay.
     pub fn reset(&mut self) {
-        self.len = 0;
-        self.next = 0;
+        self.forget_lateness();
         self.unwrap = None;
-        self.delay_us = None;
         self.last_present = None;
-        self.start_us = None;
         self.last_host_us = None;
         self.last_vsync_us = None;
         self.last_bumped = false;
@@ -317,13 +371,77 @@ impl PresentClock {
         self.rate.reset();
         self.rate_unwrap = None;
         self.queued_streak = 0;
+        self.on_cadence = false;
         // The next grid schedule says so again.
         self.on_grid = false;
+    }
+
+    /// Learns the delay again, from the start of the next moving frames.
+    fn forget_lateness(&mut self) {
+        self.len = 0;
+        self.next = 0;
+        self.window_cap = 0;
+        self.delay_us = None;
+        self.start_us = None;
     }
 
     /// The current delay from host present to client present, beyond the clocks' offset.
     pub fn delay_us(&self) -> Option<i64> {
         self.delay_us
+    }
+
+    /// Whether the last frame was scheduled by its host time. Until the delay is learnt, after a
+    /// still picture and with the decoder behind, a frame is shown as soon as it is ready instead.
+    pub fn on_cadence(&self) -> bool {
+        self.on_cadence
+    }
+
+    /// Applies a [`LinkProfile`] (`margin_us`, `max_spread_us`, and `release_tau_us`).
+    pub fn with_link_profile(mut self, profile: LinkProfile) -> Self {
+        self.set_link_profile(profile);
+        self
+    }
+
+    /// Updates the active [`LinkProfile`] (`margin_us`, `max_spread_us`, and `release_tau_us`).
+    pub fn set_link_profile(&mut self, profile: LinkProfile) {
+        match profile {
+            LinkProfile::Default => {
+                self.settings.margin_us = Settings::default().margin_us;
+                if self.settings.max_spread_us.is_some() {
+                    self.settings.max_spread_us = Some(ADAPTIVE_SPREAD_US);
+                }
+                self.release_tau_us = RELEASE_TAU_US;
+            }
+            LinkProfile::Lan => {
+                self.settings.margin_us = LAN_MARGIN_US;
+                self.settings.max_spread_us = Some(LAN_SPREAD_US);
+                self.release_tau_us = LAN_RELEASE_TAU_US;
+            }
+            LinkProfile::WanWifi => {
+                self.settings.margin_us = Settings::default().margin_us;
+                self.settings.max_spread_us = Some(WAN_WIFI_SPREAD_US);
+                self.release_tau_us = WAN_WIFI_RELEASE_TAU_US;
+            }
+        }
+        self.link_profile = profile;
+    }
+
+    /// Active [`LinkProfile`].
+    pub fn link_profile(&self) -> LinkProfile {
+        self.link_profile
+    }
+
+    /// Overrides the adaptive burst-release time constant, in microseconds (clamped to `>= 1`).
+    pub fn with_release_tau_us(mut self, tau_us: i64) -> Self {
+        self.release_tau_us = tau_us.max(1);
+        self
+    }
+
+    /// Covers `percentile` percent of the frames on a refresh grid instead of [`GRID_PERCENTILE`],
+    /// at most `Settings::percentile`.
+    pub fn with_grid_percentile(mut self, percentile: u8) -> Self {
+        self.grid_percentile = percentile;
+        self
     }
 
     /// Updates the display's shortest refresh interval (µs) after a display or mode change.
@@ -349,12 +467,52 @@ impl PresentClock {
         ticks * 100 / 9
     }
 
+    fn latency_us(&self, host: i64, target: i64) -> Option<i64> {
+        self.offset
+            .offset_at(target)
+            .and_then(|offset| host.checked_add(offset).and_then(|h| target.checked_sub(h)))
+    }
+
+    fn record_lateness(&mut self, lateness: i64, window: usize) {
+        if self.window_cap != window || self.len > window || self.next >= window {
+            // The window size changed (grown or shrunk): discard old samples and rebuild cleanly.
+            self.len = 0;
+            self.next = 0;
+            self.window_cap = window;
+        }
+        if self.len == window {
+            let evicted = self.window[self.next];
+            if evicted != lateness {
+                let n = self.len;
+                let rm = self.sorted[..n]
+                    .binary_search(&evicted)
+                    .expect("evicted sample present in sorted window");
+                let ins = self.sorted[..n].partition_point(|&v| v < lateness);
+                if lateness > evicted {
+                    self.sorted.copy_within(rm + 1..ins, rm);
+                    self.sorted[ins - 1] = lateness;
+                } else {
+                    self.sorted.copy_within(ins..rm, ins + 1);
+                    self.sorted[ins] = lateness;
+                }
+            }
+        } else {
+            let n = self.len;
+            let ins = self.sorted[..n].partition_point(|&v| v < lateness);
+            self.sorted.copy_within(ins..n, ins + 1);
+            self.sorted[ins] = lateness;
+            self.len += 1;
+        }
+        self.window[self.next] = lateness;
+        self.next += 1;
+        if self.next == window {
+            self.next = 0;
+        }
+    }
+
     fn quantile(&self, percentile: u8) -> i64 {
-        let mut sorted = [0i64; MAX_WINDOW];
-        let values = &mut sorted[..self.len];
-        values.copy_from_slice(&self.window[..self.len]);
         let rank = (self.len - 1) * usize::from(percentile.min(100)) / 100;
-        *values.select_nth_unstable(rank).1
+        self.sorted[rank]
     }
 
     /// When to show the frame stamped `rtp` that was ready to present at `ready_us`.
@@ -408,7 +566,13 @@ impl PresentClock {
 
     /// [`schedule_on_grid`](Self::schedule_on_grid) given the decode queue, as
     /// [`schedule_queued`](Self::schedule_queued).
-    pub fn schedule_on_grid_queued(&mut self, rtp: u32, ready_us: u64, grid: Grid, queued: usize) -> GridSchedule {
+    pub fn schedule_on_grid_queued(
+        &mut self,
+        rtp: u32,
+        ready_us: u64,
+        grid: Grid,
+        queued: usize,
+    ) -> GridSchedule {
         let behind = self.decoder_behind(queued);
         self.schedule_on_grid_with_behind(rtp, ready_us, grid, behind)
     }
@@ -416,7 +580,11 @@ impl PresentClock {
     /// Notes the decode queue's length at a frame: the decoder is behind once it stayed non-empty
     /// for [`BEHIND_AFTER_FRAMES`] frames in a row, until it empties.
     fn decoder_behind(&mut self, queued: usize) -> bool {
-        self.queued_streak = if queued > 0 { self.queued_streak.saturating_add(1) } else { 0 };
+        self.queued_streak = if queued > 0 {
+            self.queued_streak.saturating_add(1)
+        } else {
+            0
+        };
         self.queued_streak >= BEHIND_AFTER_FRAMES
     }
 
@@ -428,6 +596,7 @@ impl PresentClock {
     pub fn schedule_behind(&mut self, rtp: u32, ready_us: u64) -> Schedule {
         let ready = ready_us as i64;
         let host = self.host_us(rtp);
+        self.on_cadence = false;
         self.start_us.get_or_insert(host);
         self.advance(host);
         let present = self.last_present.map_or(ready, |last| ready.max(last));
@@ -439,7 +608,7 @@ impl PresentClock {
             present_us: present as u64,
             late,
             hold_us: present - ready,
-            latency_us: self.offset.offset_at(present).map(|offset| present - (host + offset)),
+            latency_us: self.latency_us(host, present),
         }
     }
 
@@ -449,7 +618,9 @@ impl PresentClock {
     pub fn schedule_on_grid_behind(&mut self, rtp: u32, ready_us: u64, grid: Grid) -> GridSchedule {
         let base = self.schedule_behind(rtp, ready_us);
         let host = self.unwrap.map_or(0, |(_, ticks)| ticks * 100 / 9);
-        let late_by_us = self.delay_us.map_or(0, |delay| (ready_us as i64 - (host + delay)).max(0));
+        let late_by_us = self
+            .delay_us
+            .map_or(0, |delay| (ready_us as i64 - (host + delay)).max(0));
         let release = base.present_us as i64;
         if grid.interval_us <= 0 {
             return GridSchedule {
@@ -478,16 +649,26 @@ impl PresentClock {
             late_by_us,
             shares_vsync: shares,
             hold_us: base.hold_us,
-            latency_us: self.offset.offset_at(vsync).map(|offset| vsync - (host + offset)),
+            latency_us: self.latency_us(host, vsync),
         }
     }
 
     /// Moves the host clock on to `host`: the step since the previous frame, also into the
     /// average frame step.
     fn advance(&mut self, host: i64) -> i64 {
-        let step = self.last_host_us.replace(host).map_or(0, |last| host - last);
+        let step = self
+            .last_host_us
+            .replace(host)
+            .map_or(0, |last| host - last);
+        if step <= STILL_STEP_US {
+            self.moved_us = host;
+        }
         if step > 0 && step <= FALL_STEP_MAX_US {
-            self.step_us = if self.step_us == 0 { step } else { self.step_us + (step - self.step_us) / 16 };
+            self.step_us = if self.step_us == 0 {
+                step
+            } else {
+                self.step_us + (step - self.step_us) / 16
+            };
         }
         step
     }
@@ -529,8 +710,9 @@ impl PresentClock {
     ///   otherwise it shares and says so;
     /// - release is `lead_us` before the vsync, and at once for a frame ready later than that.
     ///
-    /// Once a grid was given the delay covers [`GRID_PERCENTILE`] of the window, not
-    /// `Settings::percentile`, for [`schedule`](Self::schedule) too.
+    /// Once a grid was given the delay covers [`GRID_PERCENTILE`] of the window (or
+    /// [`with_grid_percentile`](Self::with_grid_percentile)'s), not `Settings::percentile`, for
+    /// [`schedule`](Self::schedule) too.
     ///
     /// Without an interval this is [`schedule`](Self::schedule) with the extra fields.
     pub fn schedule_on_grid(&mut self, rtp: u32, ready_us: u64, grid: Grid) -> GridSchedule {
@@ -557,7 +739,10 @@ impl PresentClock {
         }
         let interval = grid.interval_us;
         let first = ceil_div(ready - grid.anchor_us, interval);
-        let mut index = first.max(ceil_div(present - grid.slack_us.max(0) - grid.anchor_us, interval));
+        let mut index = first.max(ceil_div(
+            present - grid.slack_us.max(0) - grid.anchor_us,
+            interval,
+        ));
         let mut shares = false;
         let mut bumped = false;
         if let Some(last) = self.last_vsync_us {
@@ -597,7 +782,7 @@ impl PresentClock {
             late_by_us,
             shares_vsync: shares,
             hold_us: release - ready,
-            latency_us: self.offset.offset_at(vsync).map(|offset| vsync - (host + offset)),
+            latency_us: self.latency_us(host, vsync),
         }
     }
 
@@ -606,7 +791,7 @@ impl PresentClock {
     /// median.
     fn percentile_delay(&self, step: i64) -> i64 {
         let percentile = if self.on_grid {
-            GRID_PERCENTILE.min(self.settings.percentile)
+            self.grid_percentile.min(self.settings.percentile)
         } else {
             self.settings.percentile
         };
@@ -622,7 +807,11 @@ impl PresentClock {
         };
         // However long the frames were late, a frame is held at most `max_hold_us` beyond
         // the typical one, or `max_spread_us` when set.
-        let spread = self.settings.max_spread_us.unwrap_or(self.settings.max_hold_us).max(0);
+        let spread = self
+            .settings
+            .max_spread_us
+            .unwrap_or(self.settings.max_hold_us)
+            .max(0);
         delay.min(self.quantile(50) + spread)
     }
 
@@ -632,24 +821,39 @@ impl PresentClock {
     fn second_recent_lateness(&self, lateness: i64) -> i64 {
         let window = self.settings.window.clamp(1, MAX_WINDOW);
         let recent = self.len.min(ADAPTIVE_OUTLIER_WINDOW);
-        if recent < 2 {
+        if recent < 2 || self.window_cap != window {
             return lateness;
         }
         let (mut highest, mut second) = (i64::MIN, i64::MIN);
-        for k in 0..recent {
-            let v = self.window[(self.next + window - 1 - k) % window];
-            if v >= highest {
-                second = highest;
-                highest = v;
-            } else if v > second {
-                second = v;
+        let mut scan = |slice: &[i64]| {
+            for &v in slice {
+                if v >= highest {
+                    second = highest;
+                    highest = v;
+                } else if v > second {
+                    second = v;
+                }
             }
+        };
+        let tail = recent.min(self.next);
+        scan(&self.window[self.next - tail..self.next]);
+        let wrap = recent - tail;
+        if wrap > 0 {
+            scan(&self.window[window - wrap..window]);
         }
         second
     }
 
-    /// The delay for a display that refreshes when a frame comes, for the frame `lateness` late
-    /// (it is in the window already), and how far that frame itself raised it.
+    /// The delay `step` after the frame before, and how far this frame's `lateness` raised it (it is
+    /// in the window already). A still picture has none to learn: it only lets the delay fall.
+    fn next_delay(&self, lateness: Option<i64>, step: i64) -> (i64, i64) {
+        match self.settings.max_spread_us {
+            Some(ceiling) if !self.on_grid => self.follow_link(lateness, step, ceiling.max(0)),
+            _ => (self.percentile_delay(step), 0),
+        }
+    }
+
+    /// [`next_delay`](Self::next_delay) for a display that refreshes when a frame comes.
     ///
     /// The floor is the knee of the window ([`knee`]) plus the margin, at most `ceiling` above
     /// the median. A delay above the floor falls towards it by a share of the gap for each step
@@ -658,20 +862,21 @@ impl PresentClock {
     /// second-highest recent lateness (at most to the ceiling): an isolated late keyframe is
     /// shown when ready without stepping the delay up for the frames after it, while genuine link
     /// jitter bursts keep their cadence.
-    fn follow_link(&self, lateness: i64, step: i64, ceiling: i64) -> (i64, i64) {
-        let mut sorted = [0i64; MAX_WINDOW];
-        let values = &mut sorted[..self.len];
-        values.copy_from_slice(&self.window[..self.len]);
-        values.sort_unstable();
+    fn follow_link(&self, lateness: Option<i64>, step: i64, ceiling: i64) -> (i64, i64) {
+        let values = &self.sorted[..self.len];
         let top = values[(values.len() - 1) / 2] + ceiling + self.settings.margin_us;
         let floor = (knee(values) + self.settings.margin_us).min(top);
         let delay = match self.delay_us {
             Some(held) if held > floor => {
                 let dt = step.clamp(0, FALL_STEP_MAX_US);
-                let fall = ((held - floor) * dt / RELEASE_TAU_US).max(self.settings.decay_us.max(0));
+                let fall = ((held - floor) * dt / self.release_tau_us.max(1))
+                    .max(self.settings.decay_us.max(0));
                 (held - fall).max(floor)
             }
             _ => floor,
+        };
+        let Some(lateness) = lateness.filter(|lateness| *lateness > delay && delay < top) else {
+            return (delay, 0);
         };
         let burst = lateness.min(self.second_recent_lateness(lateness));
         let raised = (burst.min(top) - delay).max(0);
@@ -684,31 +889,26 @@ impl PresentClock {
         let ready = ready_us as i64;
         let host = self.host_us(rtp);
         let lateness = ready - host;
-        let start = *self.start_us.get_or_insert(host);
         let step = self.advance(host);
         // How far this frame's own lateness raised the delay (`follow_link`).
         let mut raised = 0;
-        let mut present = if host - start < WARMUP_US {
+        self.on_cadence = false;
+        let mut present = if step > STILL_STEP_US {
+            if host - self.moved_us > STILL_FORGET_US {
+                self.forget_lateness();
+            } else if self.delay_us.is_some() {
+                self.delay_us = Some(self.next_delay(None, step).0);
+            }
+            ready
+        } else if host - *self.start_us.get_or_insert(host) < WARMUP_US {
             ready + self.settings.margin_us
         } else {
             let window = self.settings.window.clamp(1, MAX_WINDOW);
-            if self.len > window || self.next >= window {
-                // The window was made smaller: keep the newest frames.
-                self.len = 0;
-                self.next = 0;
-            }
-            self.window[self.next] = lateness;
-            self.next = (self.next + 1) % window;
-            self.len = (self.len + 1).min(window);
-            let delay = match self.settings.max_spread_us {
-                Some(ceiling) if !self.on_grid => {
-                    let (delay, by) = self.follow_link(lateness, step, ceiling.max(0));
-                    raised = by;
-                    delay
-                }
-                _ => self.percentile_delay(step),
-            };
+            self.record_lateness(lateness, window);
+            let (delay, by) = self.next_delay(Some(lateness), step);
+            raised = by;
             self.delay_us = Some(delay);
+            self.on_cadence = true;
             host + delay
         };
         if let Some(last) = self.last_present {
@@ -716,7 +916,11 @@ impl PresentClock {
             // shortest interval, but never more than one interval past the frame's own time
             // (see `Settings::min_interval_us`). No interval at all (a display that reported no
             // refresh rate) spaces nothing, and a bad one cannot overflow the sum below.
-            let min = if spaced { self.settings.min_interval_us.clamp(0, 1_000_000) } else { 0 };
+            let min = if spaced {
+                self.settings.min_interval_us.clamp(0, 1_000_000)
+            } else {
+                0
+            };
             present = present.max((last + min).min(present + min)).max(last);
         }
         // A frame that raised the delay was due before it did.
@@ -731,7 +935,7 @@ impl PresentClock {
             present_us: present as u64,
             late,
             hold_us: present - ready,
-            latency_us: self.offset.offset_at(present).map(|offset| present - (host + offset)),
+            latency_us: self.latency_us(host, present),
         };
         (schedule, late_by, host)
     }
@@ -742,3 +946,136 @@ mod tests;
 
 #[cfg(test)]
 mod grid_tests;
+
+#[cfg(test)]
+mod w4b_tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    fn rtp(host_us: i64) -> u32 {
+        (host_us * 9 / 100) as u64 as u32
+    }
+
+    #[test]
+    fn incremental_sorted_window_matches_sort_unstable_exactly() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_sample = |range: i64| -> i64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) % range as u64) as i64 - range / 2
+        };
+
+        for window in [1usize, 7, 64, MAX_WINDOW] {
+            let mut clock = PresentClock::new(Settings {
+                window,
+                ..Settings::default()
+            });
+            let total = window * 3 + 25;
+            for step in 0..total {
+                // Mix duplicates, evict-equals-insert, negative values, and wide jumps.
+                let sample = match step % 11 {
+                    0 => 0,
+                    3 => 42,
+                    7 => -17,
+                    _ => next_sample(50_000),
+                };
+                clock.record_lateness(sample, window);
+                let mut expected: Vec<i64> = clock.window[..clock.len].to_vec();
+                expected.sort_unstable();
+                assert_eq!(
+                    &clock.sorted[..clock.len],
+                    expected.as_slice(),
+                    "window={window}, step={step}"
+                );
+                for p in [0u8, 1, 50, 60, 97, 100] {
+                    let rank = (expected.len() - 1) * usize::from(p) / 100;
+                    assert_eq!(clock.quantile(p), expected[rank], "p={p}, step={step}");
+                }
+            }
+            // Verify window shrink resets cleanly and stays sorted.
+            let smaller = (window / 2).max(1);
+            clock.record_lateness(123, smaller);
+            assert_eq!(clock.len, 1);
+            assert_eq!(clock.sorted[0], 123);
+        }
+    }
+
+    #[test]
+    fn link_profiles_configure_tight_lan_and_smooth_wan_wifi() {
+        let lan = PresentClock::new(Settings::adaptive(8_333)).with_link_profile(LinkProfile::Lan);
+        assert_eq!(lan.link_profile(), LinkProfile::Lan);
+        assert_eq!(lan.settings.margin_us, LAN_MARGIN_US);
+        assert_eq!(lan.settings.max_spread_us, Some(LAN_SPREAD_US));
+        assert_eq!(lan.release_tau_us, LAN_RELEASE_TAU_US);
+
+        let wan =
+            PresentClock::new(Settings::adaptive(8_333)).with_link_profile(LinkProfile::WanWifi);
+        assert_eq!(wan.link_profile(), LinkProfile::WanWifi);
+        assert_eq!(wan.settings.margin_us, Settings::default().margin_us);
+        assert_eq!(wan.settings.max_spread_us, Some(WAN_WIFI_SPREAD_US));
+        assert_eq!(wan.release_tau_us, WAN_WIFI_RELEASE_TAU_US);
+
+        let mut restored = wan.clone();
+        restored.set_link_profile(LinkProfile::Default);
+        assert_eq!(restored.link_profile(), LinkProfile::Default);
+        assert_eq!(restored.settings.margin_us, Settings::default().margin_us);
+        assert_eq!(restored.settings.max_spread_us, Some(ADAPTIVE_SPREAD_US));
+        assert_eq!(restored.release_tau_us, RELEASE_TAU_US);
+
+        // Drive both clocks through steady baseline + a 6 ms jitter burst (two late frames).
+        // Use 10 ms (900 RTP ticks at 90 kHz) so host timestamps round-trip exactly.
+        let base = 1_000_000i64;
+        let mut lan = lan;
+        let mut wan = wan;
+        let mut host = 0i64;
+        for _ in 0..80 {
+            host += 10_000;
+            let ready = (host + base) as u64;
+            lan.schedule(rtp(host), ready);
+            wan.schedule(rtp(host), ready);
+        }
+        // Baseline LAN delay is strictly lower than WAN by the tighter margin (100 vs 250 us).
+        assert_eq!(lan.delay_us().unwrap(), base + LAN_MARGIN_US);
+        assert_eq!(
+            wan.delay_us().unwrap(),
+            base + Settings::default().margin_us
+        );
+
+        // Two +6 ms late frames raise delay: LAN clamps to LAN_SPREAD_US (2 ms), WAN absorbs full 6 ms.
+        for _ in 0..2 {
+            host += 10_000;
+            let ready = (host + base + 6_000) as u64;
+            lan.schedule(rtp(host), ready);
+            wan.schedule(rtp(host), ready);
+        }
+        assert_eq!(
+            lan.delay_us().unwrap(),
+            base + LAN_MARGIN_US + LAN_SPREAD_US,
+            "LAN clamps hold to tight ceiling"
+        );
+        assert!(
+            wan.delay_us().unwrap() >= base + 6_000,
+            "WAN absorbs the full 6 ms burst"
+        );
+
+        // After 10 clean frames (100 ms), LAN has released far more of its burst than WAN.
+        let lan_peak = lan.delay_us().unwrap();
+        let wan_peak = wan.delay_us().unwrap();
+        for _ in 0..10 {
+            host += 10_000;
+            let ready = (host + base) as u64;
+            lan.schedule(rtp(host), ready);
+            wan.schedule(rtp(host), ready);
+        }
+        let lan_frac_left = (lan.delay_us().unwrap() - (base + LAN_MARGIN_US)) as f64
+            / (lan_peak - (base + LAN_MARGIN_US)) as f64;
+        let wan_frac_left = (wan.delay_us().unwrap() - (base + Settings::default().margin_us))
+            as f64
+            / (wan_peak - (base + Settings::default().margin_us)) as f64;
+        assert!(
+            lan_frac_left < wan_frac_left,
+            "LAN ({lan_frac_left:.3}) releases faster than WAN ({wan_frac_left:.3})"
+        );
+    }
+}

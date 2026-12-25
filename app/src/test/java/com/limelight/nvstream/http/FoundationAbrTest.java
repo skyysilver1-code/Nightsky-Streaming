@@ -1,12 +1,7 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -16,8 +11,6 @@ import static org.junit.Assert.*;
 
 // Foundation Sunshine's /api/abr shapes (src/nvhttp/abr_api.cpp), as Moonlight V+ sends them;
 // the same as protocol/client/src/http/foundation.rs on desktop.
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class FoundationAbrTest {
     @Test
     public void requestsAreVPlusBodies() throws Exception {
@@ -36,11 +29,6 @@ public class FoundationAbrTest {
     public void answersReadAsFoundationWritesThem() throws Exception {
         assertTrue(FoundationAbr.supported("{\"supported\":true,\"version\":1,\"features\":[\"llm_ai\"],\"llmEnabled\":false,\"hostMaxBitrate\":80000}"));
         assertFalse(FoundationAbr.supported("{\"supported\":false}"));
-        assertEquals(35000, FoundationAbr.initialBitrate("{\"success\":true,\"enabled\":true,\"mode\":\"balanced\",\"minBitrate\":0," +
-                "\"maxBitrate\":40000,\"initialBitrate\":35000,\"bitrateApplied\":true}"));
-        IOException refused = assertThrows(IOException.class, () ->
-                FoundationAbr.initialBitrate("{\"success\":false,\"error\":\"No active streaming session for this client\"}"));
-        assertEquals("No active streaming session for this client", refused.getMessage());
         assertThrows(IOException.class, () -> FoundationAbr.supported("not json"));
     }
 

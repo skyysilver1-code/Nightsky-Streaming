@@ -85,6 +85,7 @@ public final class Haptics {
      * touch feedback setting still decides whether anything is felt.
      */
     public static void feedback(View view, Event event) {
+        if (view == null || event == null) return;
         String haptic = haptic(event, streamOnScreen(view.getContext()), SystemClock.uptimeMillis());
         if (haptic != null) view.performHapticFeedback(constant(haptic, Build.VERSION.SDK_INT));
     }

@@ -2,12 +2,11 @@
 <resources>
     <string name="title_checkbox_mouse_emulation_fixed_step">Schrittweise Controller-Maus</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">Im Controller-Mausmodus X halten, um den Cursor in festen Pixelschritten für kleine UI-Ziele zu bewegen. Y wechselt die Schrittgröße (1–128 px).</string>
-    <string name="stream_mouse_step">Mausschritt: %1$d px</string>
     <string name="title_checkbox_capture_system_keys">Systemtasten senden</string>
     <string name="title_checkbox_back_as_meta">Tastatur-Zurück sendet Windows-Taste</string>
-    <string name="summary_checkbox_back_as_meta">Belegt die Zurück-Taste einer physischen Tastatur mit der Windows-Taste statt Esc. Androids Zurück-Geste und Kontrollzentrum-Kürzel funktionieren weiter.</string>
+    <string name="summary_checkbox_back_as_meta">Belegt die Zurück-Taste einer physischen Tastatur mit der Windows-Taste statt mit Esc. Die Zurück-Geste von Android und das Tastenkürzel für das Kontrollzentrum funktionieren weiter.</string>
     <string name="title_checkbox_right_alt_as_meta">Rechte Alt-Taste als Windows-Taste</string>
-    <string name="summary_checkbox_right_alt_as_meta">Belegt Rechte Alt-Taste als Windows-/Command-Taste. Aus lassen, wenn du AltGr für Sonderzeichen brauchst.</string>
+    <string name="summary_checkbox_right_alt_as_meta">Belegt die rechte Alt-Taste mit der Windows-/Command-Taste. Aus lassen, wenn du AltGr für Sonderzeichen brauchst.</string>
     <string name="title_checkbox_keyboard_follows_text_fields">Tastatur bei Textfeldern automatisch öffnen</string>
     <string name="summary_checkbox_keyboard_follows_text_fields">Öffnet die Bildschirmtastatur automatisch, wenn auf dem PC ein Textfeld fokussiert ist, und schließt sie danach. Erfordert PC-Unterstützung.</string>
 
@@ -31,7 +30,7 @@
     <string name="controller_test_rumble_left_trigger">Linker Trigger</string>
     <string name="controller_test_rumble_right_trigger">Rechter Trigger</string>
     <string name="controller_test_rumble_stop">Stopp</string>
-    <string name="controller_test_rumble_disabled_note">„Vibration ausschalten“ ist an, Streams vibrieren also nicht. Diese Tests schon.</string>
+    <string name="controller_test_rumble_disabled_note">„Vibration“ steht auf „Aus“, Streams vibrieren also nicht. Diese Tests schon.</string>
     <string name="controller_test_lights">Leuchten</string>
     <string name="controller_test_light_red">Rot</string>
     <string name="controller_test_light_green">Grün</string>
@@ -50,8 +49,29 @@
 
     <!-- USB Switch Pro driver -->
     <string name="title_usb_switch_pro">Switch Pro per USB</string>
-    <string name="summary_usb_switch_pro">Nutzt den Nightsky-USB-Treiber für Gyro, Vibration, Home- und Aufnahmetaste beim kabelgebundenen Switch Pro. Bluetooth nutzt Standard-Android-Eingabe.</string>
-    <string name="usb_switch_pro_denied">Kein USB-Zugriff; der Switch Pro Controller nutzt weiter Androids Eingabe.\nVerbinde das Kabel erneut.</string>
+    <string name="summary_usb_switch_pro">Nutzt den USB-Treiber von Nightsky für Gyro, Vibration sowie Home- und Aufnahmetaste eines per Kabel verbundenen Switch Pro Controllers. Über Bluetooth läuft die normale Android-Eingabe.</string>
+    <string name="usb_switch_pro_denied">Kein USB-Zugriff; der Switch Pro Controller nutzt weiter die Android-Eingabe.\nStecke das Kabel neu ein, um es noch einmal zu versuchen.</string>
     <string name="title_seekbar_mouse_emulation_sensitivity">Empfindlichkeit der Controller-Maus</string>
-    <string name="summary_seekbar_mouse_emulation_sensitivity">Cursortempo im Controller-Mausmodus. Niedrigere Werte erleichtern präzises Zielen.</string>
+    <string name="summary_seekbar_mouse_emulation_sensitivity">Zeigergeschwindigkeit im Controller-Mausmodus. Niedrigere Werte erleichtern präzises Zielen.</string>
+    <string name="controller_test_rumble_try">Vibration ausprobieren</string>
+    <string name="controller_test_rumble_try_note">Nightsky kennt die Vibration dieses Controllers noch nicht. Beim Ausprobieren vibriert er eine halbe Sekunde lang. Danach fragt Nightsky, ob du es gespürt hast.</string>
+    <string name="controller_test_rumble_try_question">Hat der Controller vibriert?</string>
+    <string name="controller_test_rumble_try_message">Mit „Ja“ vibrieren Controller dieses Modells auch in Streams. Auf dieser Seite kannst du das wieder ausschalten.</string>
+    <string name="controller_test_rumble_try_no">Nein</string>
+    <string name="controller_test_rumble_try_refused">Um die Vibration dieses Controllers auszuprobieren, braucht Nightsky den USB-Zugriff von Android.</string>
+    <string name="controller_test_rumble_try_failed">Nightsky hat keinen Weg gefunden, diesen Controller vibrieren zu lassen. Seine Vibration bleibt aus.</string>
+    <string name="controller_test_rumble_try_not_felt">Die Vibration dieses Controllers bleibt aus. Wenn seine eigene Vibrationsstärke auf 0 steht, erhöhe sie und versuche es noch einmal.</string>
+    <string name="controller_test_rumble_forget">Vibration wieder ausschalten</string>
+    <string name="controller_test_rumble_try_left">Der Controller hat die Verbindung getrennt, während Nightsky seine Vibration ausprobiert hat. Wenn er nicht von selbst zurückkommt, schließe ihn neu an. Wähle dann noch einmal „Vibration ausprobieren“.</string>
+    <string name="controller_test_rumble_try_not_asked">Android hat seine Frage nach dem USB-Zugriff nicht gezeigt. Ohne diesen Zugriff kann Nightsky die Vibration nicht ausprobieren. Schließe den Controller neu an und wähle noch einmal „Vibration ausprobieren“.</string>
+    <string name="wired_xbox_rumble_title">Vibration für diesen Controller</string>
+    <string name="wired_xbox_rumble_question">Android kann diesen Controller nicht vibrieren lassen. Nightsky kann es vielleicht. Soll Nightsky es versuchen, während du spielst?\n\nNightjar steuert den Controller dann während des Streams selbst und gibt ihn danach an Android zurück. Die Verbindung zum Controller bricht dabei kurz ab. Android fragt eventuell nach dem USB-Zugriff. Das kannst du später unter %1$s ändern.</string>
+    <string name="wired_xbox_rumble_yes">Nightsky übernimmt das</string>
+    <string name="wired_xbox_rumble_no">Bei Android lassen</string>
+    <string name="wired_xbox_rumble_denied">Ohne USB-Zugriff kann Nightsky diesen Controller nicht vibrieren lassen. Den Zugriff kannst du später unter %1$s erlauben.</string>
+    <string name="wired_xbox_rumble_not_returned">Android hat den Controller nicht wieder übernommen. Zieh ihn ab und schließe ihn neu an.</string>
+    <string name="wired_xbox_rumble_left_to_android">Nightsky lässt diesen Controller nicht mehr vibrieren. Das kannst du unter %1$s ändern.</string>
+    <string name="wired_xbox_rumble_note_on">Android kann diesen Controller nicht vibrieren lassen. Nightsky versucht es, während du spielst.</string>
+    <string name="wired_xbox_rumble_note_off">Android kann diesen Controller nicht vibrieren lassen. Nightsky kann es vielleicht, während du spielst.</string>
+    <string name="wired_xbox_rumble_note_always">Android kann diesen Controller nicht vibrieren lassen. Damit Nightsky das übernimmt, schalte in den Einstellungen „%1$s“ ein und schließe den Controller neu an.</string>
 </resources>

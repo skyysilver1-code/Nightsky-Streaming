@@ -64,11 +64,20 @@ fn parse_launch_request(v: &Value) -> Result<LaunchRequest, Error> {
             max_full_frame_nits: d["max_full_frame_nits"].as_f64().unwrap_or(0.0) as f32,
             estimated_from_ratio: d["estimated_from_ratio"].as_bool().unwrap_or(false),
         });
+    let other_screen = v["other_screen"]
+        .as_str()
+        .and_then(rubylight_protocol::screen_change::parse_size);
     let hdr_calibration = v["hdr_calibration"].as_object().map(|c| {
         HdrCalibrationVolume {
-            min_millinits: c["min_millinits"].as_u64().unwrap_or(5).min(u16::MAX as u64) as u16,
+            min_millinits: c["min_millinits"]
+                .as_u64()
+                .unwrap_or(5)
+                .min(u16::MAX as u64) as u16,
             peak_nits: c["peak_nits"].as_u64().unwrap_or(1000).min(u16::MAX as u64) as u16,
-            max_fall_nits: c["max_fall_nits"].as_u64().unwrap_or(400).min(u16::MAX as u64) as u16,
+            max_fall_nits: c["max_fall_nits"]
+                .as_u64()
+                .unwrap_or(400)
+                .min(u16::MAX as u64) as u16,
         }
         .normalized()
     });
@@ -105,9 +114,13 @@ fn parse_launch_request(v: &Value) -> Result<LaunchRequest, Error> {
         fec,
         rate_change: v["rate_change"].as_bool().unwrap_or(false),
         confirm_replace: v["confirm_replace"].as_bool().unwrap_or(false),
+        session_switch: v["session_switch"].as_bool().unwrap_or(false),
         clipboard_sync: v["clipboard_sync"].as_bool().unwrap_or(false),
         launch_curtain: v["launch_curtain"].as_bool().unwrap_or(false),
         party_audio: v["party_audio"].as_bool().unwrap_or(false),
+        motion_cover: v["motion_cover"].as_bool().unwrap_or(false),
+        headphone_surround: v["headphone_surround"].as_bool(),
+        other_screen,
         display_luminance,
         hdr_calibration,
         rtx_hdr: v["rtx_hdr"].as_bool(),
@@ -275,6 +288,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn java_hears_the_reason_the_host_names_and_the_hosts_answer_as_before() {
+        let (code, message) = (503, "Somebody else is signed in".to_owned());
+        let read = |error: &Error| serde_json::from_str::<Value>(&error_json(error)).unwrap();
+        let mut named = read(&Error::OtherAccount {
+            code,
+            message: message.clone(),
+        });
+        let plain = read(&Error::Status { code, message });
+        assert_eq!(plain["error"]["error_code"], 503);
+        assert_eq!(plain["error"].get("refusal"), None);
+        let reason = named["error"].as_object_mut().unwrap().remove("refusal");
+        assert_eq!(reason, Some(json!("other_account")));
+        assert_eq!(named, plain);
+    }
+
+    #[test]
     fn the_launch_json_asks_for_the_curtain_only_when_it_says_so() {
         let key = "00112233445566778899AABBCCDDEEFF";
         let asked = json!({"ri_key_hex": key, "launch_curtain": true});
@@ -284,6 +313,33 @@ mod tests {
         assert!(!parse_launch_request(&older).unwrap().party_audio);
         let party = json!({"ri_key_hex": key, "party_audio": true});
         assert!(parse_launch_request(&party).unwrap().party_audio);
+        assert!(!parse_launch_request(&older).unwrap().session_switch);
+        let switch = json!({"ri_key_hex": key, "session_switch": true});
+        assert!(parse_launch_request(&switch).unwrap().session_switch);
+        assert!(!parse_launch_request(&older).unwrap().motion_cover);
+        let cover = json!({"ri_key_hex": key, "motion_cover": true});
+        assert!(parse_launch_request(&cover).unwrap().motion_cover);
+        assert_eq!(
+            parse_launch_request(&older).unwrap().headphone_surround,
+            None
+        );
+        for on in [true, false] {
+            let surround = json!({"ri_key_hex": key, "headphone_surround": on});
+            assert_eq!(
+                parse_launch_request(&surround).unwrap().headphone_surround,
+                Some(on)
+            );
+        }
+        assert_eq!(parse_launch_request(&older).unwrap().other_screen, None);
+        for (size, read) in [
+            ("2448x1848", Some((2448, 1848))),
+            ("2448", None),
+            ("", None),
+        ] {
+            let fold = json!({"ri_key_hex": key, "other_screen": size});
+            let request = parse_launch_request(&fold).unwrap();
+            assert_eq!(request.other_screen, read, "{size:?}");
+        }
         assert_eq!(parse_launch_request(&older).unwrap().gamepad, None);
         let gamepad = json!({"ri_key_hex": key, "gamepad": "vhf_steam"});
         assert_eq!(

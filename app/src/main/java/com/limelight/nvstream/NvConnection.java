@@ -7,6 +7,7 @@ package com.limelight.nvstream;
 
 import android.app.ActivityManager;
 import android.content.Context;
+import android.os.SystemClock;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
@@ -14,7 +15,6 @@ import com.limelight.binding.audio.MicProcessing;
 import com.limelight.binding.audio.MicRoute;
 import com.limelight.binding.audio.MicrophoneCapture;
 import com.limelight.binding.audio.MicrophoneStatus;
-import com.limelight.binding.input.InputBatcher;
 import com.limelight.binding.input.MouseButtonOwnership;
 import com.limelight.binding.video.SharpColor;
 import com.limelight.computers.HostNotices;
@@ -57,7 +57,6 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -84,13 +83,20 @@ public class NvConnection {
     static long connectionWaitMs = 15_000;
     // stop()'s bounded wait for the native-stop helper before it may be abandoned (once entered).
     static long nativeStopWaitMs = 10_000;
+    // The helper of a stop that was still running after that wait. Guarded by the connection permit.
+    private static Thread unfinishedStop;
 
     final boolean isMonkey;
     final Context appContext;
     volatile ComputerDetails hostDetails = new ComputerDetails();
+    // Keep the reason alongside its localized text. Several preflight refusals share code zero.
+    private volatile int startupFailureMessage;
+    // The PC refused this start only because the stream before it is still closing.
+    volatile boolean refusedWhileClosing;
     private volatile PermissionCache permissionCache;
     NvHTTP http;
     NvHTTP foundationAbrHttp;
+    private NvConnectionPrefetch prefetch;
     private Thread connectionThread;
     volatile boolean stopRequested;
     boolean nativeStarted;
@@ -101,15 +107,16 @@ public class NvConnection {
     String packedHdrDropAtLaunch;
     long lastServerCommandTime;
 
-    volatile ScheduledExecutorService inputPoller;
-    private ScheduledFuture<?> inputPoll;
     private ScheduledExecutorService hardwareMetricsPoller;
     private NvHTTP hardwareMetricsHttp;
     private boolean hardwareMetricsUnavailable;
     private long hardwareMetricsPollerHandle;
-    private long inputIntervalNs = InputBatcher.intervalNs(60);
 
     volatile boolean micEnabled, micPermitted, micMuted;
+    // A controller left while the PC held its microphone muted, and nobody unmuted since. Guarded by this.
+    boolean controllerLeftMuted;
+    // Guarded by this.
+    private int microphoneMutes;
     MicrophoneCapture microphone;
     volatile MicRoute.InputMode micInputMode = MicRoute.InputMode.AUTO;
     volatile boolean micAllowBluetooth;
@@ -134,12 +141,8 @@ public class NvConnection {
     boolean microphoneAccess;
     Supplier<String> controllerPreparation;
 
-    final InputBatcher inputBatcher = new InputBatcher(motion -> {
-        if (!canSendInput()) return;
-        if (motion.kind == 0) MoonBridge.sendMouseMove((short) motion.x, (short) motion.y);
-        else if (motion.kind == 1) MoonBridge.sendMousePosition((short) motion.x, (short) motion.y, motion.width, motion.height);
-        else MoonBridge.sendMouseMoveAsMousePosition((short) motion.x, (short) motion.y, motion.width, motion.height);
-    });
+    /** Buttons, keys, wheel and text go to the PC one after another. */
+    final Object inputLock = new Object();
 
     final MouseButtonOwnership mouseButtonOwnership = new MouseButtonOwnership();
 
@@ -176,8 +179,27 @@ public class NvConnection {
         return new SecureRandom().nextInt();
     }
 
+    // False when the connection before this one has not closed. A stop that ran out of its wait gave
+    // the permit back but still holds MoonBridge.class, perhaps for good: wait for it here, with a
+    // limit, because the start's own wait for that lock has none and comes after the PC's launch.
     static boolean acquireConnection() throws InterruptedException {
-        return connectionAllowed.tryAcquire(connectionWaitMs, TimeUnit.MILLISECONDS);
+        if (!connectionAllowed.tryAcquire(connectionWaitMs, TimeUnit.MILLISECONDS)) return false;
+        boolean closed = unfinishedStop == null;
+        try {
+            if (!closed) {
+                unfinishedStop.join(connectionWaitMs);
+                closed = !unfinishedStop.isAlive();
+                if (closed) unfinishedStop = null;
+            }
+        } finally {
+            if (!closed) connectionAllowed.release();
+        }
+        return closed;
+    }
+
+    /** Whether another connection still runs or ends, so that a start has to wait for it. */
+    static boolean anotherConnects() {
+        return connectionAllowed.availablePermits() == 0;
     }
 
     static void releaseConnection() {
@@ -205,6 +227,32 @@ public class NvConnection {
         return interrupted;
     }
 
+    /**
+     * Asks the PC for its state now, while the app still waits for its video surface, so that {@link #start} need not.
+     * Not while another stream runs or ends: the answer could name a game that is gone when this one starts.
+     */
+    public synchronized void prefetch() {
+        if (connectionThread != null || stopRequested || prefetch != null || anotherConnects()) return;
+        prefetch = new NvConnectionPrefetch(() -> {
+            NvHTTP h = NvConnectionPreflight.openHost(this, true);
+            return new NvConnectionPrefetch.Answer(h, h.getServerInfo(true));
+        }, SystemClock::elapsedRealtime);
+    }
+
+    /** What {@link #prefetch} got, once; null when the start has to ask itself. */
+    NvConnectionPrefetch.Answer takePrefetched() throws IOException, XmlPullParserException, InterruptedException {
+        NvConnectionPrefetch asked;
+        synchronized (this) {
+            asked = prefetch;
+            prefetch = null;
+        }
+        return asked != null ? asked.take() : null;
+    }
+
+    synchronized void dropPrefetched() {
+        prefetch = null;
+    }
+
     public synchronized void start(final AudioRenderer audioRenderer,
             final VideoDecoderRenderer videoDecoderRenderer, final NvConnectionListener connectionListener) {
         if (connectionThread != null || stopRequested) return;
@@ -223,11 +271,6 @@ public class NvConnection {
             stopHardwareMetricsPolling();
             metricsHandle = hardwareMetricsPollerHandle;
             hardwareMetricsPollerHandle = 0;
-            if (inputPoller != null) {
-                inputPoller.shutdownNow();
-                inputPoller = null;
-            }
-            inputBatcher.clear();
             if (connectionThread != null && !nativeStarted) connectionThread.interrupt();
             if (http != null) http.cancelPendingRequests();
             if (nativeStarted) MoonBridge.interruptConnection();
@@ -290,6 +333,7 @@ public class NvConnection {
                 if (helperStarted) {
                     boolean interrupted = awaitNativeStop(nativeStop, enteredClassLock, nativeStopWaitMs);
                     if (nativeStop.isAlive()) {
+                        unfinishedStop = nativeStop;
                         LimeLog.severe("Native connection stop still running after " + nativeStopWaitMs +
                                 " ms; releasing the connection");
                     } else if (interrupted) {
@@ -305,6 +349,22 @@ public class NvConnection {
     }
 
     public ComputerDetails getHostDetails() { return hostDetails; }
+    public int getStartupFailureMessage() { return startupFailureMessage; }
+
+    /** Whether the PC refused this start only because the previous stream is still closing: a recovery tries again. */
+    public boolean wasRefusedWhileClosing() { return refusedWhileClosing; }
+
+    void reportStartupFailure(@androidx.annotation.StringRes int messageId) {
+        reportStartupFailure(messageId, appContext.getString(messageId));
+    }
+
+    void reportStartupFailure(@androidx.annotation.StringRes int messageId, String message) {
+        startupFailureMessage = messageId;
+        context.connListener.displayMessage(message);
+    }
+
+    /** Whether this stream's route toward the PC was detected as Wi-Fi (not Ethernet or cellular-only). */
+    public boolean isWifiRoute() { return context.linkHints != null && context.linkHints.wifi; }
     public int getStartBitrateKbps() { return context.startBitrateKbps; }
     public String getLaunchWarningCode() { return context.launchWarningCode; }
     public String getLaunchWarningMessage() { return context.launchWarningMessage; }
@@ -318,6 +378,11 @@ public class NvConnection {
     public int resumePacketSize() {
         if (networkMoved) return 0;
         return context.negotiatedPacketSize > 0 ? context.negotiatedPacketSize : context.streamConfig.getResumePacketSize();
+    }
+
+    /** Whether this start sent jumbo packets without a test, because they passed on this network before. */
+    public boolean sentJumboUntested() {
+        return context.jumboUntested;
     }
 
     /** The network {@link #resumePacketSize} was negotiated on (Network.getNetworkHandle; 0: none). */
@@ -550,7 +615,7 @@ public class NvConnection {
     }
 
     static String launchFailureMessage(Context context, HostHttpResponseException e) {
-        return NvConnectionLaunch.launchFailureMessage(context, e);
+        return NvConnectionLaunch.launchFailure(context, e).text;
     }
 
     // --- Microphone & Controller Audio ---
@@ -558,9 +623,6 @@ public class NvConnection {
     boolean controllerMicrophoneOwnsRoute() { return NvConnectionAudio.controllerMicrophoneOwnsRoute(this); }
     synchronized boolean microphoneCapturePermitted() { return NvConnectionAudio.microphoneCapturePermitted(this); }
     void startMicrophone() { NvConnectionAudio.startMicrophone(this, false); }
-    static int audioPassthroughCodecs(boolean enabled, boolean muted, int channels) {
-        return NvConnectionAudio.audioPassthroughCodecs(enabled, muted, channels);
-    }
 
     public boolean controllerMicrophonePermitted() {
         return canSendControllerInput() && microphoneCapturePermitted();
@@ -609,14 +671,6 @@ public class NvConnection {
         }
     }
 
-    public MicRoute.InputMode getMicrophoneInputMode() {
-        return micInputMode;
-    }
-
-    public boolean isMicrophoneBluetoothAllowed() {
-        return micAllowBluetooth;
-    }
-
     /** Returns a snapshot MicRoute configured with this stream's current selection. */
     public MicRoute createMicrophoneRouteSnapshot() {
         return new MicRoute(appContext, micInputMode, micAllowBluetooth);
@@ -656,6 +710,8 @@ public class NvConnection {
         synchronized (this) {
             changed = micMuted != muted;
             micMuted = muted;
+            if (changed && muted) microphoneMutes++;
+            if (!muted) controllerLeftMuted = false;
             if (microphone != null) microphone.setMuted(muted);
         }
         if (!muted && nativeConnected) NvConnectionAudio.startMicrophone(this, true);
@@ -663,28 +719,16 @@ public class NvConnection {
     }
 
     public boolean isMicrophoneMuted() { return micMuted; }
+    /** How often a live microphone was muted on request, not by a failure: tells the mute of a call from a later one. */
+    public synchronized int microphoneMutes() { return microphoneMutes; }
     public synchronized boolean isMicrophoneCapturing() { return microphone != null && microphone.isCapturing(); }
     public synchronized boolean isMicrophoneMutedForReconnect() { return NvConnectionAudio.isMicrophoneMutedForReconnect(this); }
+    /** Whether the PC muted a controller's microphone, that of one that left since included, whatever the session's own mute is. */
+    public synchronized boolean isMicrophoneMutedByController() { return NvConnectionAudio.isMicrophoneMutedByController(this); }
+    /** A controller the PC had muted left: the session took its mute over until someone unmutes. */
+    public synchronized boolean controllerLeftMuted() { return controllerLeftMuted; }
 
-    // --- Input Polling & Permissions ---
-
-    public synchronized void setInputPollingRate(float panelHz) {
-        long interval = InputBatcher.intervalNs(panelHz);
-        if (interval == inputIntervalNs) return;
-        inputIntervalNs = interval;
-        if (inputPoller != null) {
-            inputPoll.cancel(false);
-            inputPoll = inputPoller.scheduleWithFixedDelay(
-                    inputBatcher::flush, 0, inputIntervalNs, TimeUnit.NANOSECONDS);
-        }
-    }
-
-    synchronized void startInputPolling(boolean unbatched) {
-        if (stopRequested || unbatched) return;
-        inputPoller = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "Input - Poll"));
-        inputPoll = inputPoller.scheduleWithFixedDelay(
-                inputBatcher::flush, 0, inputIntervalNs, TimeUnit.NANOSECONDS);
-    }
+    // --- Permissions ---
 
     private static final class PermissionCache {
         final ComputerDetails details;
@@ -739,7 +783,17 @@ public class NvConnection {
     }
 
     public int hostHttpsPort() { return context.httpsPort; }
-    public boolean hasEndedSession() { return NvConnectionActions.hasEndedSession(this); }
+    // How long hasEndedSession holds a reconnect back for the PC's answer (tests shorten it).
+    long endedSessionWaitMs = NvConnectionActions.ENDED_SESSION_WAIT_MS;
+
+    /**
+     * Whether the PC confirms that it ended the session. Blocks for up to a second when a reconnect
+     * waits for it and asks again itself ({@code recoveryFollows}), else until the question's own
+     * limit of three seconds: nothing asks later.
+     */
+    public boolean hasEndedSession(boolean recoveryFollows) {
+        return NvConnectionActions.hasEndedSession(this, recoveryFollows ? endedSessionWaitMs : 0);
+    }
     public String hostFailureReason() { return NvConnectionActions.hostFailureReason(this); }
     public int startFoundationAbr(int maxKbps) throws IOException { return NvConnectionActions.startFoundationAbr(this, maxKbps); }
     public void stopFoundationAbr() throws IOException { NvConnectionActions.stopFoundationAbr(this); }
@@ -759,7 +813,12 @@ public class NvConnection {
         return false;
     }
 
+    /** Who places this stream's sound around the player; null with Spatial sound off. */
+    public com.limelight.binding.audio.SpatialSound spatialSound() { return context.spatialSound; }
+
     public boolean offersUsbForwarding() { return nativeUsbForwarding; }
+    /** Whether the launch named a foldable's other screen (0x555E). */
+    public boolean askedForScreenChange() { return NvHTTP.asksScreenChange(context); }
     public boolean askedForClipboardSync() { return context.hostCaps != null && NvHTTP.asksClipboardSync(context); }
     public boolean hasImageClipboard() { return nativeImageClipboard; }
     public boolean offersSessionGuests() { return nativeSessionGuests; }
@@ -823,11 +882,11 @@ public class NvConnection {
             com.limelight.binding.input.ThorGamepad.Report report = thorGamepad.control(control, down);
             if (!canSendControllerInput()) return;
             if (arrive) {
-                inputBatcher.boundary(() -> {
+                synchronized (inputLock) {
                     sendControllerArrivalEvent((byte) 0, report.mask, MoonBridge.LI_CTYPE_XBOX, 0xf7ff,
                             MoonBridge.LI_CCAP_ANALOG_TRIGGERS);
                     sendMergedController(report);
-                });
+                }
             } else {
                 sendMergedController(report);
             }
@@ -843,11 +902,11 @@ public class NvConnection {
             com.limelight.binding.input.ThorGamepad.Report report = thorGamepad.pad(buttons, lt, rt, lx, ly, rx, ry);
             if (!canSendControllerInput()) return;
             if (arrive) {
-                inputBatcher.boundary(() -> {
+                synchronized (inputLock) {
                     sendControllerArrivalEvent((byte) 0, report.mask, MoonBridge.LI_CTYPE_XBOX, 0xf7ff | com.limelight.nvstream.input.ControllerPacket.MISC_FLAG,
                             MoonBridge.LI_CCAP_ANALOG_TRIGGERS);
                     sendMergedController(report);
-                });
+                }
             } else {
                 sendMergedController(report);
             }
@@ -922,15 +981,19 @@ public class NvConnection {
     /** Position and press share a batch boundary; an already-held left button rejects the tap. */
     public boolean beginScreenTap(float x,float y){
         if(!Float.isFinite(x)||!Float.isFinite(y)||x<0||x>1||y<0||y>1||!canSendInput())return false;
-        boolean[] accepted={false};
-        inputBatcher.boundary(()->{synchronized(mouseButtonOwnership){
-            if(!canSendInput()||mouseButtonOwnership.isHeld(1))return;
+        synchronized(inputLock){synchronized(mouseButtonOwnership){
+            if(!canSendInput()||mouseButtonOwnership.isHeld(1))return false;
             MoonBridge.sendMousePosition((short)Math.round(x*32767),(short)Math.round(y*32767),(short)32767,(short)32767);
             mouseButtonOwnership.update(1,true,com.limelight.binding.input.MouseButtonOwnership.SCREEN_TAP);
-            MoonBridge.sendMouseButton(com.limelight.nvstream.input.MouseButtonPacket.PRESS_EVENT,(byte)1);accepted[0]=true;
-        }});return accepted[0];
+            MoonBridge.sendMouseButton(com.limelight.nvstream.input.MouseButtonPacket.PRESS_EVENT,(byte)1);return true;
+        }}
     }
     public void endScreenTap(){NvConnectionInput.sendOwnedMouseButton(this,(byte)1,false,com.limelight.binding.input.MouseButtonOwnership.SCREEN_TAP);}
+
+    /** Input Android handed over late, for the log ({@code InputArrival}). Sends nothing. */
+    public void noteInputArrival(byte kind, int ageMs) {
+        MoonBridge.noteInputArrival(kind, ageMs);
+    }
 
     public void sendControllerBatteryEvent(byte n, byte state, byte pct) {
         if (canSendControllerInput()) MoonBridge.sendControllerBatteryEvent(n, state, pct);

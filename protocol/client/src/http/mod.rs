@@ -26,8 +26,9 @@ mod native_curtain;
 mod native_doctor;
 mod native_party_audio;
 mod native_suspend;
+mod native_workstation;
+mod native_workstation_workspaces;
 mod network_path;
-mod neural;
 pub mod pace;
 mod pairing;
 mod pc_power;
@@ -81,10 +82,6 @@ pub use native::{
     StreamMove,
 };
 pub use network_path::{MAX_NETWORK_PATH_BYTES, NetworkPath};
-pub use neural::{
-    FRAME_GENERATION, Neural, NeuralAction, NeuralJob, NeuralMode, NeuralPhase, NeuralSwitch,
-    NeuralWhy, NeuralWrite,
-};
 pub use pairing::{PairFailure, PairResult, PairStep};
 pub use pc_power::{
     FEATURE_RESTART, FEATURE_SHUTDOWN, FEATURE_UPDATE, HostUpdate, LateRefusal,
@@ -98,8 +95,9 @@ pub use probe::{
 pub use remote_check::{ConnectionTestStats, REMOTE_CHECK_PROBES, RemoteCheck, RemoteOutcome};
 pub use session_guests::{
     FEATURE_GUEST_INVITES, FEATURE_SESSION_GUESTS, GUEST_CONTROLLER, GUEST_KEYBOARD_MOUSE,
-    GUEST_PERMISSIONS, GUEST_VIEW, GUESTS_POLL_MS, GuestAction, GuestRequest, INVITED_JOINS_ONLY,
-    InviteCreate, InviteCreated, SessionGuest, SessionGuests, guest_ended, join_refused,
+    GUEST_PERMISSIONS, GUEST_VIEW, GUESTS_POLL_MS, GuestAction, GuestNotice, GuestRequest,
+    INVITED_JOINS_ONLY, InviteCreate, InviteCreated, SessionGuest, SessionGuests, guest_ended,
+    guest_notice,
 };
 pub use transport::{HostClientCanceller, set_app_version};
 pub use usb::{
@@ -120,10 +118,10 @@ pub use rubylight_native_api as native_api;
 
 pub(crate) mod capabilities {
     #[cfg(test)]
-    pub use nightjar_policy::http::{Availability, Evidence, Family, Reason, parse_rubylight_version};
     pub use nightjar_policy::http::{
-        Feature, HostCapabilities, PYROWAVE_BANDWIDTH_PROBE_BYTES,
+        Availability, Evidence, Family, Reason, parse_rubylight_version,
     };
+    pub use nightjar_policy::http::{Feature, HostCapabilities, PYROWAVE_BANDWIDTH_PROBE_BYTES};
 }
 pub(crate) mod apps {
     pub use nightjar_policy::http::AppRole;
@@ -144,10 +142,10 @@ pub(crate) mod serverinfo {
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use transport::{Cancel, Host, Request, Timeouts};
+use transport::{After, Cancel, Host, Kept, Request, Timeouts};
 
 const SHORT_CONNECT_TIMEOUT: Duration = Duration::from_millis(3000);
-const LONG_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
+pub(crate) const LONG_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
 const READ_TIMEOUT: Duration = Duration::from_millis(7000);
 /// The longest a PC may take to answer a launch or resume: it prepares the session first (its
 /// preparation commands, a display, the game), which can take a while, but a PC that never
@@ -165,31 +163,16 @@ pub fn certificate_sha256(pem: &str) -> Result<[u8; 32], Error> {
     Ok(hash)
 }
 
-/// The `box.png` hosts send from `/appasset` for an app with no cover of its own, by length and SHA-256:
-/// Rubylight's and Sunshine-family hosts' since Sunshine 0.21, and Sunshine 0.20 and older. Android's
-/// `PlaceholderArt` knows the same two.
-const PLACEHOLDER_BOX_ART: [(usize, &str); 2] = [
-    (
-        680,
-        "d9164ebd069b5f735eb8efc557801778498da37f572ef70e3d35604739e6c613",
-    ),
-    (
-        998,
-        "f5992b68a72ef6f74c6e4970d0eb081fd7c51e8b5556c6a3f87dc414fda0473b",
-    ),
-];
-
-/// True when box art is a host's grey placeholder rather than the app's own cover: hosts answer
-/// `/appasset` with it instead of a 404, and the app's title stands in for it.
+/// True when box art is one of the pictures a PC brings itself (its grey box, its desktop, Steam's
+/// mark) rather than the app's own cover: hosts answer `/appasset` with it instead of a 404, and the
+/// app's title stands in for it. The list is [`nightjar_policy::game_info::built_in`].
 pub fn is_placeholder_box_art(bytes: &[u8]) -> bool {
-    PLACEHOLDER_BOX_ART.iter().any(|(len, sha256)| {
-        bytes.len() == *len
-            && ring::digest::digest(&ring::digest::SHA256, bytes)
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-                == *sha256
+    nightjar_policy::game_info::built_in::is_built_in(bytes.len() as u64, || {
+        ring::digest::digest(&ring::digest::SHA256, bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     })
 }
 
@@ -202,6 +185,10 @@ pub enum InfoPath {
     /// The pinned certificate's host refused this client (401) and answered over HTTP: it no
     /// longer knows this client.
     Refused,
+    /// A 401 under the pinned certificate without the GameStream refusal. Sunshine's web UI has
+    /// the same certificate and answers that to everybody, so on its own it neither moves a PC
+    /// nor ends its pairing. Only a pairing link for the certificate makes it usable.
+    Unauthorized,
     /// Another certificate was presented at this address and the client fell back to HTTP
     /// (`server_info_with_cert_check`); `PairStatus` says nothing about our pairing.
     CertificateMismatch,
@@ -232,6 +219,10 @@ struct State {
     https_port: u16,
     server_certificate: Option<Vec<u8>>,
     tls: Option<Arc<rustls::ClientConfig>>,
+    /// [`HostClient::take_pairing_refusal`].
+    pairing_refusal: Option<String>,
+    /// The library this PC sent last, for a request that only asks whether it changed.
+    library: Option<native::KeptLibrary>,
 }
 
 /// One host, reached at one address. Methods block; the client may be shared across threads.
@@ -243,6 +234,8 @@ pub struct HostClient {
     device_name: String,
     second_screen: bool,
     state: Mutex<State>,
+    /// The connection a launch's requests share, with a host that keeps it open.
+    kept: Kept,
     pub(super) cancel: Arc<Cancel>,
 }
 
@@ -253,7 +246,7 @@ pub(super) enum Scheme {
 }
 
 impl HostClient {
-    /// `address` is an IP literal (IPv6 may carry a numeric scope) or a host name.
+    /// `address` is an IP literal (IPv6 may carry a scope) or a host name.
     pub fn new(
         address: &str,
         http_port: u16,
@@ -268,6 +261,7 @@ impl HostClient {
             device_name: "Nightjar".into(),
             second_screen: false,
             state: Mutex::new(State::default()),
+            kept: Kept::default(),
             cancel: Arc::new(Cancel::default()),
         })
     }
@@ -286,6 +280,7 @@ impl HostClient {
             device_name: "Nightjar".into(),
             second_screen: false,
             state: Mutex::new(State::default()),
+            kept: Kept::default(),
             cancel: Arc::new(Cancel::default()),
         })
     }
@@ -385,7 +380,10 @@ impl HostClient {
                 https_port: state.https_port,
                 server_certificate: state.server_certificate.clone(),
                 tls: state.tls.clone(),
+                pairing_refusal: None,
+                library: None,
             }),
+            kept: Kept::default(),
             cancel: Arc::new(Cancel::default()),
         }
     }
@@ -394,6 +392,7 @@ impl HostClient {
         let mut state = self.state.lock().unwrap();
         state.server_certificate = der;
         state.tls = None;
+        state.library = None;
     }
 
     fn url_target(&self, path: &str, query: Option<&str>) -> String {
@@ -481,25 +480,57 @@ impl HostClient {
         let timeouts = Timeouts { connect, read };
         #[cfg(test)]
         tests::SENT.with_borrow_mut(|sent| sent.push((path.to_owned(), timeouts)));
-        let response = transport::get(
-            &Request {
-                host: &self.host,
-                port,
-                target: &target,
-                tls,
-                timeouts,
-                body_limit,
-            },
-            &self.cancel,
-        )?;
+        let request = Request {
+            host: &self.host,
+            port,
+            target: &target,
+            tls: tls.clone(),
+            timeouts,
+            body_limit,
+        };
+        let response = match tls {
+            None => transport::get(&request, &self.cancel)?,
+            Some(tls) => self.get_kept(&request, &tls, path)?,
+        };
         match response.status {
             200..=299 => Ok(response.body),
+            // Wolf sends the GameStream refusal with this HTTP status, Sunshine with 200.
+            401 if path == "serverinfo" && is_client_refusal(&response.body) => Ok(response.body),
             404 => Err(Error::NotFound(format!("/{path}"))),
             code => Err(Error::Status {
                 code: code as i32,
                 message: response.reason,
             }),
         }
+    }
+
+    /// A GET over the client's kept connection where the host keeps them.
+    fn get_kept(
+        &self,
+        request: &Request<'_>,
+        tls: &Arc<rustls::ClientConfig>,
+        path: &str,
+    ) -> Result<transport::Response, Error> {
+        let certificate = self.server_certificate_der().unwrap_or_default();
+        // Only requests that read keep it. A launch goes over the same connection, but once,
+        // and closes it like every launch did.
+        let after = match path {
+            "serverinfo" | "applist" => {
+                transport::idle_time(request.host, request.port, &certificate)
+                    .map_or(After::Close, After::Keep)
+            }
+            _ => After::Close,
+        };
+        let response = self.kept.get(request, tls, &self.cancel, after)?;
+        if path == "serverinfo" {
+            transport::learn(request.host, request.port, &certificate, &response);
+        }
+        Ok(response)
+    }
+
+    /// Closes the connection kept for the next request, for a client that is put away.
+    pub(crate) fn close_kept(&self) {
+        self.kept.clear();
     }
 
     pub(super) fn request_text(
@@ -518,6 +549,11 @@ impl HostClient {
         let body = self.request(scheme, path, query, connect, read, limit)?;
         String::from_utf8(body).map_err(|_| Error::Malformed("host reply is not UTF-8".into()))
     }
+}
+
+fn is_client_refusal(body: &[u8]) -> bool {
+    std::str::from_utf8(body)
+        .is_ok_and(|text| matches!(xml::parse_reply(text), Err(Error::Status { code: 401, .. })))
 }
 
 #[cfg(test)]

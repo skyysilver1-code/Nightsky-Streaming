@@ -80,6 +80,45 @@ fn sent_counts_keep_both_signed_axes() {
 }
 
 #[test]
+fn a_frame_warp_row_carries_the_hosts_confidence_and_the_envelope() {
+    use nightjar_core::frame_warp_v2::{FrameWarpV2Meta, meta_flags};
+
+    let path = std::env::temp_dir().join(format!("nightjar-cli-warp-{}.csv", std::process::id()));
+    let warp = FrameWarp::new(None, 0);
+    let mut log = WarpLog {
+        warp: warp.clone(),
+        sent: Arc::new(SentMouse::default()),
+        csv: BufWriter::new(File::create(&path).unwrap()),
+    };
+    log.row(1, 0).unwrap();
+    warp.on_meta(FrameWarpV2Meta {
+        flags: meta_flags::SCENE_CUT | meta_flags::PITCH_CLAMPED,
+        frame: 2,
+        camera_confidence: 0,
+        ..Default::default()
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    log.row(2, 7).unwrap();
+    drop(log);
+    let rows = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let names: Vec<&str> = FRAME_WARP_HEADER.split(',').collect();
+    let rows: Vec<Vec<&str>> = rows.lines().map(|row| row.split(',').collect()).collect();
+    let value = |row: usize, name: &str| rows[row][names.iter().position(|n| *n == name).unwrap()];
+    assert!(rows.iter().all(|row| row.len() == names.len()), "{rows:?}");
+    // Before the host's first meta: the envelope is open and the host has said nothing.
+    assert_eq!(value(0, "confidence"), "1.0000");
+    assert_eq!(value(0, "camera_confidence"), "");
+    assert_eq!(value(0, "meta_flags"), "");
+    // A cut: the host's confidence is 0 at once, and the envelope is on its way there.
+    assert_eq!(value(1, "camera_confidence"), "0.0000");
+    assert_eq!(value(1, "meta_flags"), "130");
+    let envelope: f32 = value(1, "confidence").parse().unwrap();
+    assert!(envelope < 0.9, "{envelope}");
+}
+
+#[test]
 fn the_look_pattern_follows_its_segments_exactly_and_keeps_y_bounded() {
     let mut pattern = LookPattern::new(7);
     let mut sums = (0i64, 0i64);
@@ -154,4 +193,15 @@ fn the_look_pattern_is_the_seeds() {
     assert!(steps(0x9E37_79B9_7F4A_7C15)
         .iter()
         .any(|&step| step != (0, 0)));
+}
+
+#[test]
+fn atoi_saturates_instead_of_returning_zero_or_wrapping_i32() {
+    assert_eq!(atoi("  -42px"), -42);
+    assert_eq!(atoi("+123"), 123);
+    assert_eq!(atoi("abc"), 0);
+    assert_eq!(atoi("99999999999999999999999"), i64::MAX);
+    assert_eq!(atoi("-99999999999999999999999"), i64::MIN);
+    assert_eq!(atoi_i32("4294967936"), i32::MAX);
+    assert_eq!(atoi_i32("-4294967936"), i32::MIN);
 }

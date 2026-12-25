@@ -21,6 +21,11 @@ pub struct HostEntry<'a> {
     pub paired: bool,
 }
 
+/// Whether two names are one, ignoring case in every alphabet.
+fn same_name(a: &str, b: &str) -> bool {
+    a == b || a.to_lowercase() == b.to_lowercase()
+}
+
 /// The saved PC with this unique id, or else the one with this name (its own or the one given
 /// on this device), ignoring case. Unknown, ambiguous and unpaired PCs are errors.
 pub fn find_host<'a>(
@@ -28,17 +33,18 @@ pub fn find_host<'a>(
     wanted: &str,
 ) -> Result<u64, String> {
     let hosts: Vec<HostEntry> = hosts.into_iter().collect();
-    let found = match hosts
+    // A literal registry key wins. Keep case-insensitive UUID lookup only when unambiguous.
+    let keys: Vec<_> = hosts
         .iter()
-        .find(|h| !h.unique_id.is_empty() && h.unique_id.eq_ignore_ascii_case(wanted))
-    {
-        Some(host) => host,
-        None => {
+        .filter(|h| !h.unique_id.is_empty() && h.unique_id.eq_ignore_ascii_case(wanted))
+        .collect();
+    let found = match keys.as_slice() {
+        [host] => *host,
+        [] => {
             let named: Vec<&HostEntry> = hosts
                 .iter()
                 .filter(|h| {
-                    h.name.eq_ignore_ascii_case(wanted)
-                        || h.alias.is_some_and(|a| a.eq_ignore_ascii_case(wanted))
+                    same_name(h.name, wanted) || h.alias.is_some_and(|a| same_name(a, wanted))
                 })
                 .collect();
             match named.as_slice() {
@@ -47,10 +53,14 @@ pub fn find_host<'a>(
                 _ => {
                     return Err(format!(
                         "several saved PCs are named {wanted}; give its UUID instead"
-                    ))
+                    ));
                 }
             }
         }
+        _ => keys
+            .into_iter()
+            .find(|h| h.unique_id == wanted)
+            .ok_or_else(|| format!("several saved PCs match {wanted}; give its exact UUID"))?,
     };
     if !found.paired {
         return Err(format!(
@@ -74,20 +84,20 @@ pub fn find_app<'a>(apps: &'a [App], wanted: &str) -> Result<&'a App, String> {
                 .filter(|a| {
                     // A list read before the client stripped `legacy_ordering`'s prefix.
                     let bare = |s: &str| s.trim_start_matches(['\u{200b}', '\u{200c}']).to_owned();
-                    bare(&a.name).eq_ignore_ascii_case(&bare(wanted))
+                    same_name(&bare(&a.name), &bare(wanted))
                 })
                 .collect();
             match named.as_slice() {
                 [] => {
                     return Err(format!(
                         "the PC has no app named {wanted} or with that UUID"
-                    ))
+                    ));
                 }
                 [app] => *app,
                 _ => {
                     return Err(format!(
                         "the PC has several apps named {wanted}; give its UUID instead"
-                    ))
+                    ));
                 }
             }
         }
@@ -138,6 +148,8 @@ pub struct HostSeen {
     pub paired: bool,
     /// Why the PC could not be reached, when its last check failed.
     pub offline: Option<String>,
+    /// Nightjar may wake the PC and knows an address to wake it at.
+    pub can_wake: bool,
     /// The app the PC runs, as it reports it: its id and UUID.
     pub running: Option<(i32, Option<String>)>,
     pub confirms_replacement: bool,
@@ -150,6 +162,8 @@ pub struct Seen {
     pub host: Option<HostSeen>,
     /// The launcher's error message, if one is up.
     pub message: Option<String>,
+    /// The PC is being woken ("Waking <PC>…").
+    pub waking: bool,
     /// A launch is under way: the network check, the connection or the stream.
     pub busy: bool,
     /// The launcher asks the user to confirm closing the app the PC runs.
@@ -161,8 +175,12 @@ pub enum Step {
     Wait,
     OpenApps(u64),
     LoadApps(u64),
+    /// The PC sleeps: wake it, and go on once it answers.
+    Wake(u64),
     /// Host, app, and whether to resume it.
     Launch(u64, i32, bool),
+    /// Host and app of a `--keep-open` start: Play in the window takes over from here.
+    Play(u64, i32),
     Fail(String),
     /// The user cancelled the start: close without an error.
     Close,
@@ -185,12 +203,18 @@ pub struct CliLaunch {
     phase: Phase,
     /// The app list was asked for and has not started loading since.
     apps_asked: bool,
+    /// The PC was asked to wake up. Once is enough: the wake sends again by itself.
+    wake_asked: bool,
     /// When the current phase began.
     pub(super) started: Instant,
-    /// The user cancelled the launch.
+    /// The user cancelled the launch, or the wake before it.
     cancelled: bool,
     /// Why the start failed; the process then exits with an error.
     pub failed: Option<String>,
+    /// Split screen (`--split-host`): the second side's PC and game, found as this launch's are.
+    pub split_second: Option<Box<CliLaunch>>,
+    /// Split screen: this launch's PC and game, found, waiting for the second side's.
+    pub split_first: Option<(u64, i32)>,
 }
 
 impl CliLaunch {
@@ -202,8 +226,26 @@ impl CliLaunch {
             alias: h.record.alias.as_deref().filter(|a| !a.is_empty()),
             paired: h.record.server_certificate.is_some(),
         });
-        let host = find_host(entries, &launch.host)?;
-        Ok(Self::resolved(launch, host))
+        let host = find_host(entries.clone(), &launch.host)?;
+        let second = match &launch.split {
+            Some(split) => {
+                let second = Launch {
+                    host: split.host.clone(),
+                    app: Some(split.app.clone()),
+                    quit_on_exit: false,
+                    keep_open: false,
+                    join: None,
+                    options: launch.options.clone(),
+                    split: None,
+                };
+                let id = find_host(entries, &second.host)?;
+                Some(Box::new(Self::resolved(second, id)))
+            }
+            None => None,
+        };
+        let mut cli = Self::resolved(launch, host);
+        cli.split_second = second;
+        Ok(cli)
     }
 
     pub(super) fn resolved(launch: Launch, host: u64) -> Self {
@@ -212,9 +254,12 @@ impl CliLaunch {
             host,
             phase: Phase::Starting,
             apps_asked: false,
+            wake_asked: false,
             started: Instant::now(),
             cancelled: false,
             failed: None,
+            split_second: None,
+            split_first: None,
         }
     }
 
@@ -227,6 +272,7 @@ impl CliLaunch {
             answered: host.info.is_some(),
             paired: host.paired(),
             offline: (host.reach == Reach::Offline).then(|| host.error.clone().unwrap_or_default()),
+            can_wake: host.record.can_wake() && hosts.wake_on_lan_allowed(&host.record),
             running: if need_apps {
                 host.running_app().map(|id| {
                     let uuid = host.info.as_ref().and_then(|i| i.current_game_uuid.clone());
@@ -256,6 +302,9 @@ impl CliLaunch {
             Phase::Launched => return self.launched(seen),
             Phase::Starting => {}
         }
+        if self.cancelled {
+            return Step::Close;
+        }
         // An error up now stops the start. None is up when the launch goes out, so every
         // message in `Launched` is about the launch.
         if let Some(message) = &seen.message {
@@ -271,7 +320,17 @@ impl CliLaunch {
             self.phase = Phase::Idle;
             return Step::OpenApps(self.host);
         }
+        if seen.waking {
+            // The wake has its own limit and its own message; the PC then gets the full time to answer.
+            self.started = Instant::now();
+            return Step::Wait;
+        }
         if let Some(why) = &host.offline {
+            // A second screen joins a stream that runs, so its PC is not asleep.
+            if host.can_wake && !self.wake_asked && self.launch.join.is_none() {
+                self.wake_asked = true;
+                return Step::Wake(self.host);
+            }
             return Step::Fail(format!(
                 "the PC {} cannot be reached: {why}",
                 self.launch.host
@@ -307,8 +366,13 @@ impl CliLaunch {
                 self.in_time(Step::Wait)
             }
             AppsSeen::Failed(e) => Step::Fail(format!("could not load the apps: {e}")),
+            AppsSeen::Loaded(apps) if self.launch.keep_open => match find_app(apps, &wanted) {
+                Ok(app) => Step::Play(self.host, app.id),
+                Err(why) => Step::Fail(why),
+            },
             AppsSeen::Loaded(apps) => {
-                let found = find_app(apps, &wanted).and_then(|app| Ok((app.id, resume(host, apps, app)?)));
+                let found =
+                    find_app(apps, &wanted).and_then(|app| Ok((app.id, resume(host, apps, app)?)));
                 match found {
                     Ok((id, resume)) => {
                         self.phase = Phase::Launched;
@@ -360,11 +424,23 @@ impl CliLaunch {
         self.phase = Phase::Streaming;
     }
 
-    /// The user cancelled the launch: Nightjar closes once it has stopped.
+    /// The user cancelled the launch, or the wake before it: Nightjar closes once it has stopped.
     pub fn cancel(&mut self) {
-        if self.phase == Phase::Launched {
+        if self.phase == Phase::Launched || self.phase == Phase::Starting && self.wake_asked {
             self.cancelled = true;
         }
+    }
+
+    /// The start is under way and has no stream yet, whatever it waits for.
+    pub fn waits(&self) -> bool {
+        matches!(self.phase, Phase::Starting | Phase::Launched)
+            && !self.cancelled
+            && self.failed.is_none()
+    }
+
+    /// Stops a start that [`waits`](Self::waits), however early: Nightjar closes.
+    pub fn give_up(&mut self) {
+        self.cancelled |= self.waits();
     }
 
     /// The stream is over (no reconnect follows). True when Nightjar should close now;

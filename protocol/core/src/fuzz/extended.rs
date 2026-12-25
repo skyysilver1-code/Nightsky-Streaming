@@ -160,11 +160,12 @@ round_trip!(
 );
 round_trip!(
     text_input_request,
-    (any::<[bool; 3]>(), 0u16..5000).prop_map(|(flags, max_text)| {
+    (any::<[bool; 4]>(), 0u16..5000).prop_map(|(flags, max_text)| {
         text_input::TextInputRequest {
             notices: flags[0],
             surrounding_text: flags[1],
             element_ids: flags[2],
+            field_rect: flags[3],
             max_text,
         }
         .encode()
@@ -193,8 +194,29 @@ round_trip!(
             text_input::InputType::Multiline,
         ]),
         any::<[bool; 4]>(),
-        // The element id: 0 keeps the notice at version 1.
+        // The element id: 0 keeps the notice at version 1 when rect is None.
         (any::<u32>(), prop_oneof![Just(0u32), any::<u32>()]),
+        prop_oneof![
+            Just(None),
+            (0u16..65535, 0u16..65535, 1u16..=65535, 1u16..=65535).prop_map(|(l, t, r, b)| {
+                let (left, right) = if l < r {
+                    (l, r)
+                } else {
+                    (r.min(l), l.max(r).saturating_add(1))
+                };
+                let (top, bottom) = if t < b {
+                    (t, b)
+                } else {
+                    (b.min(t), t.max(b).saturating_add(1))
+                };
+                (left < right && top < bottom).then_some(text_input::FieldRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                })
+            })
+        ],
         (0u16..40, 0u16..40),
         "\\PC{0,24}",
     )
@@ -204,6 +226,7 @@ round_trip!(
                 input_type,
                 flags,
                 (serial, element),
+                rect,
                 (selection_start, selection_end),
                 text,
             )| {
@@ -219,6 +242,7 @@ round_trip!(
                     selection_end,
                     text,
                     element,
+                    rect,
                 }
                 .encode()
                 .unwrap_or_default()
@@ -409,6 +433,10 @@ proptest! {
         let _ = fec_report::FecChoice::parse(&text);
         let _ = pairing_uri::PairingUri::parse(&text);
         let _ = pairing_uri::PairingUri::parse(&[pairing_uri::PREFIX, &text].concat());
+        let _ = play_uri::PlayUri::is_link(&text);
+        let _ = play_uri::PlayUri::parse(&text);
+        let _ = play_uri::PlayUri::parse(&[play_uri::PREFIX, &text].concat());
+        let _ = play_uri::PlayUri::parse(&[play_uri::PREFIX, "v=1&", &text].concat());
     }
 
     /// A pairing link reads back as the invitation it was written from.
@@ -440,6 +468,29 @@ proptest! {
         let text = [pairing_uri::PREFIX, &query.join("&")].concat();
         if let Some(uri) = pairing_uri::PairingUri::parse(&text) {
             prop_assert_eq!(pairing_uri::PairingUri::parse(&uri.to_uri()), Some(uri));
+        }
+    }
+
+    /// A link to a game reads back as it was written.
+    #[test]
+    fn play_uri_round_trip(
+        pc in "[^\\p{Cc}]{1,40}",
+        app in "[^\\p{Cc}]{1,40}",
+        name in "\\PC{0,24}",
+    ) {
+        let link = play_uri::PlayUri { pc, app, name };
+        prop_assert_eq!(play_uri::PlayUri::parse(&link.to_uri()), Ok(link));
+    }
+
+    /// Whatever a link to a game carries, writing it out and reading it again changes nothing.
+    #[test]
+    fn play_uri_reparse(query in vec(prop_oneof![
+        Just(String::from("v=1")), Just(String::from("pc=a")), Just(String::from("app=7")),
+        "[a-z]{1,4}=[%0-9a-fA-F\\PC]{0,12}",
+    ], 0..10)) {
+        let text = [play_uri::PREFIX, &query.join("&")].concat();
+        if let Ok(link) = play_uri::PlayUri::parse(&text) {
+            prop_assert_eq!(play_uri::PlayUri::parse(&link.to_uri()), Ok(link));
         }
     }
 

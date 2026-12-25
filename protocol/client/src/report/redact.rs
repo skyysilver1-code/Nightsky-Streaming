@@ -47,10 +47,15 @@ const MAIL_WORD: &str = r"A-Za-z0-9_\x{80}-\x{10FFFF}";
 /// runs such as the chroma format `4:4:4` or a time `00:01:23` are no address and stay readable.
 const IPV6_OR_MAC: &str = r"(?:[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){0,6}::[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){0,6}|(?:[0-9a-fA-F]{1,4}:){4,7}[0-9a-fA-F]{1,4})(?:%[A-Za-z0-9_]+)?";
 
-/// In order: URLs, e-mail addresses, IPv4, IPv6 and MAC addresses (colons, then dashes), UUIDs,
+/// In order: keys and certificates in PEM, whole or cut off, URLs, e-mail addresses, IPv4, IPv6
+/// and MAC addresses (colons, then dashes), UUIDs,
 /// long hex, keys and other long tokens, Android paths. Each with the mark that replaces it.
 static SENSITIVE: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     [
+        (
+            r"(?s)-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\z)".into(),
+            "[data]",
+        ),
         (format!("[a-zA-Z][a-zA-Z0-9+.-]*://{NOT_SPACE}+"), "[url]"),
         (
             format!(r"[{MAIL_WORD}.+-]+@[{MAIL_WORD}-]+(?:\.[{MAIL_WORD}-]+)+"),
@@ -73,8 +78,9 @@ static SENSITIVE: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     .collect()
 });
 
-/// A folder or file name in a path: no separator, space or character Windows forbids in names.
-const PATH_NAME: &str = r#"[^\\/ \t\n\x0B\x0C\r"'<>|:*?]+"#;
+/// A folder or file name in a path: no separator, space or character Windows forbids in names. An
+/// apostrophe belongs to it before a letter (`O'Brien`), else it ends a quoted path.
+const PATH_NAME: &str = r#"[^\\/ \t\n\x0B\x0C\r"'<>|:*?]+(?:'[A-Za-z\x{80}-\x{10FFFF}][^\\/ \t\n\x0B\x0C\r"'<>|:*?]*)*"#;
 
 /// A user's home folder in a path, up to the user's name, which becomes `[user]`: `C:\Users\`
 /// (any case, either separator, doubled in escaped text) and `Documents and Settings` on
@@ -120,15 +126,33 @@ const KEYWORD_END_WINDOW: usize = 24;
 static SHORT_NUMBER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?-u:\b)[0-9]{4,8}(?-u:\b)").expect("number pattern"));
 
-/// Stands for `[PC]` while the PC names are replaced (`RedactedLog.PC_PLACEHOLDER`): a private
-/// use character, which PC names do not hold. One that did would only take more text out.
-const PC_PLACEHOLDER: &str = "\u{E000}";
+/// Whether two characters are one letter in any case, as Java's `CASE_INSENSITIVE | UNICODE_CASE`
+/// compares them. (`regex` is built without its Unicode case tables, so it cannot do this.)
+fn same_letter(a: char, b: char) -> bool {
+    a == b
+        || a.eq_ignore_ascii_case(&b)
+        || (!a.is_ascii() || !b.is_ascii())
+            && (a.to_lowercase().eq(b.to_lowercase()) || a.to_uppercase().eq(b.to_uppercase()))
+}
+
+/// How many bytes at the start of `text` are `secret` in any case. That may be more or fewer than
+/// `secret` has: letters differ in length between cases.
+fn starts_with_secret(text: &str, secret: &str) -> Option<usize> {
+    let mut rest = text.chars();
+    for letter in secret.chars() {
+        if !same_letter(rest.next()?, letter) {
+            return None;
+        }
+    }
+    Some(text.len() - rest.as_str().len())
+}
 
 /// Names and addresses known to belong to the user's PCs, replaced by `[PC]` wherever they
-/// appear (`RedactedLog.SECRETS`).
+/// appear (`RedactedLog.SECRETS`), in any case: Windows and mDNS names have none, and resolvers
+/// print them in lower case.
 #[derive(Debug, Default, Clone)]
 pub struct Secrets {
-    /// Longest first, so a name inside a longer one does not leave the rest behind.
+    /// Longest first, matching the order in Android's compiled pattern.
     list: Vec<String>,
 }
 
@@ -164,21 +188,62 @@ impl Secrets {
         }
     }
 
+    /// Match the original text so a saved `::1` cannot split `fe80::1` and leave its prefix
+    /// visible. Merge overlapping matches before writing any marks, including for a PC named PC.
+    fn mark_pcs(&self, text: &str) -> String {
+        let mut spans = Vec::new();
+        for secret in &self.list {
+            // At every letter: the next occurrence can overlap this one.
+            for (start, _) in text.char_indices() {
+                if let Some(len) = starts_with_secret(&text[start..], secret) {
+                    spans.push((start, start + len, true));
+                }
+            }
+        }
+        if spans.is_empty() {
+            return text.to_owned();
+        }
+        for (pattern, mark) in SENSITIVE.iter() {
+            if *mark == "[address]" {
+                spans.extend(pattern.find_iter(text).map(|m| (m.start(), m.end(), false)));
+            }
+        }
+        spans.sort_unstable_by_key(|&(start, _, _)| start);
+        let mut out = String::with_capacity(text.len());
+        let mut copied = 0;
+        let mut spans = spans.into_iter().peekable();
+        while let Some(&(start, mut end, _)) = spans.peek() {
+            let mut known = false;
+            let mut address = false;
+            let mut known_end = 0;
+            while let Some((left, right, pc)) = spans.next_if(|&(left, _, _)| left < end) {
+                end = end.max(right);
+                known |= pc;
+                address |= !pc;
+                if pc && left == start {
+                    known_end = known_end.max(right);
+                }
+            }
+            // Unrelated addresses still follow the normal URL, e-mail and address rules below.
+            if known {
+                out.push_str(&text[copied..start]);
+                let mark = if address && known_end < end {
+                    "[address]"
+                } else {
+                    "[PC]"
+                };
+                out.push_str(mark);
+                copied = end;
+            }
+        }
+        out.push_str(&text[copied..]);
+        out
+    }
+
     /// The replacements of [`Secrets::redact`] alone, for a line of a log file: line breaks and
     /// the length stay as they are.
     pub fn scrub(&self, text: &str) -> String {
-        let mut text = text.to_owned();
-        // A placeholder no PC name holds, so a PC named "PC" does not mark the marks again.
-        let mut marked = false;
-        for secret in &self.list {
-            if text.contains(secret.as_str()) {
-                text = text.replace(secret.as_str(), PC_PLACEHOLDER);
-                marked = true;
-            }
-        }
-        if marked {
-            text = text.replace(PC_PLACEHOLDER, "[PC]");
-        }
+        let mut text = self.mark_pcs(text);
         if let std::borrow::Cow::Owned(replaced) = USER_PATH.replace_all(&text, "${1}[user]${2}") {
             text = replaced;
         }
@@ -218,9 +283,22 @@ impl Secrets {
             return false;
         }
         self.list.iter().all(|secret| {
-            let secret = secret.as_bytes();
-            let window = &text[(at + 1).saturating_sub(secret.len())..(at + secret.len() - 1).min(text.len())];
-            !window.windows(secret.len()).any(|w| w == secret)
+            // The most bytes the name can have here: four for each of its letters.
+            let reach = 4 * secret.chars().count();
+            let mut offset = (at + 1).saturating_sub(reach);
+            let window = &text[offset..(at + reach - 1).min(text.len())];
+            // The window's ends may cut a letter in two; a name across `at` lies between them.
+            !window.utf8_chunks().any(|chunk| {
+                let (valid, start) = (chunk.valid(), offset);
+                offset += valid.len() + chunk.invalid().len();
+                valid
+                    .char_indices()
+                    .take_while(|(i, _)| start + i < at)
+                    .any(|(i, _)| {
+                        starts_with_secret(&valid[i..], secret)
+                            .is_some_and(|len| start + i + len > at)
+                    })
+            })
         })
     }
 }
@@ -319,7 +397,35 @@ mod tests {
         }
         assert!(secrets.can_cut(b"Token", 5));
         assert!(!secrets.can_cut(b"a key=", 6 - 1));
-        assert!(secrets.can_cut(b"monkey value", 7), "a keyword inside a word is none");
+        assert!(
+            secrets.can_cut(b"monkey value", 7),
+            "a keyword inside a word is none"
+        );
+    }
+
+    #[test]
+    fn a_pc_name_goes_in_any_case() {
+        let mut secrets = Secrets::new();
+        secrets.add("DESKTOP-AB12");
+        secrets.add("Büro-PC");
+        // The Kelvin sign is a k of three bytes.
+        secrets.add("kino");
+        assert_eq!(
+            secrets.scrub("desktop-ab12.local, BÜRO-PC and \u{212A}INO\n"),
+            "[PC].local, [PC] and [PC]\n"
+        );
+        assert_eq!(secrets.scrub("desktop-ab1 Buro-PC"), "desktop-ab1 Buro-PC");
+    }
+
+    #[test]
+    fn a_cut_keeps_a_pc_name_in_another_case_whole() {
+        let mut secrets = Secrets::new();
+        secrets.add("büro-kino");
+        let text = "é BÜRO-\u{212A}INO é".as_bytes();
+        let (start, end) = ("é ".len(), text.len() - " é".len());
+        for at in 1..text.len() {
+            assert_eq!(secrets.can_cut(text, at), at <= start || at >= end, "{at}");
+        }
     }
 
     #[test]

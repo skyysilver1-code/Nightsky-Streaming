@@ -1,14 +1,28 @@
 //! Network-grace state holding: captures the latest key, button, controller and contact state
 //! while the host is silent, then replays it once contact returns.
 
-use super::poll::note_sent;
-use super::{InputQueue, InputSink, MAX_MOTION_TYPES, Pending};
+use std::time::Instant;
+
+use super::{InputKind, InputQueue, InputSink, MAX_MOTION_TYPES, Miss, Pending};
 use crate::control::negotiation::feature;
 use crate::control::wire::Delivery;
-use crate::input::packets::{InputEvent, MAX_CONTROLLERS, TouchpadContact, touch_event, touchpad};
+use crate::input::packets::{
+    InputEvent, MAX_CONTROLLERS, TouchpadContact, modifier, touch_event, touchpad,
+};
 
-const HELD_KEYS: usize = 256;
+/// 256 slots for standard keys and 256 slots for keys with `modifier::EXTENDED` set so pairs
+/// sharing the same low virtual-key byte (e.g. main Enter vs keypad Enter) never collide.
+const HELD_KEYS: usize = 512;
 const HELD_MOUSE_BUTTONS: usize = 8;
+
+fn held_key_slot(key_code: u16, modifiers: u8) -> usize {
+    let base = usize::from(key_code & 0xFF);
+    if (modifiers & modifier::EXTENDED) != 0 {
+        base + 256
+    } else {
+        base
+    }
+}
 
 /// The latest state of what the host must not lose while it is silent.
 pub(super) struct Held {
@@ -67,19 +81,23 @@ impl InputQueue {
         self.held.dropped
     }
 
-    pub(super) fn note_held(&mut self) {
+    pub(super) fn note_held(&mut self, kind: Option<InputKind>) {
+        self.watch.missed(kind, Miss::PcSilent, Instant::now());
         self.holding = true;
         self.held.dropped = self.held.dropped.wrapping_add(1);
     }
 
-    pub(super) fn hold(&mut self, mut pending: Pending) {
-        self.note_held();
+    /// `kind`: what the player did, for the log.
+    pub(super) fn hold(&mut self, mut pending: Pending, kind: Option<InputKind>) {
+        self.note_held(kind);
         let touchpad_single = self.feature_flags & feature::TOUCHPAD_EVENTS != 0;
         let held = &mut self.held;
         match pending.event {
-            InputEvent::Keyboard { key_code, .. } => {
-                held.keyboard[usize::from(key_code & 0xFF)] = Some(pending)
-            }
+            InputEvent::Keyboard {
+                key_code,
+                modifiers,
+                ..
+            } => held.keyboard[held_key_slot(key_code, modifiers)] = Some(pending),
             InputEvent::MouseButton { button, .. } => {
                 if let Some(slot) = held.mouse_buttons.get_mut(usize::from(button)) {
                     *slot = Some(pending);
@@ -231,12 +249,9 @@ impl InputQueue {
     pub(super) fn release_held<S: InputSink>(&mut self, out: &mut S) {
         let held = std::mem::take(&mut self.held);
         self.holding = false;
-        let frame_warp = self.frame_warp.clone();
-        let sunshine = self.sunshine;
-        let send = |pending: &Option<Pending>, out: &mut S| {
+        let mut send = |pending: &Option<Pending>, out: &mut S| {
             if let Some(p) = pending {
-                note_sent(frame_warp.as_deref(), &p.event);
-                out.push_event(&p.event, sunshine, p.channel, p.delivery);
+                self.put(&p.event, p.channel, p.delivery, out);
             }
         };
         let is_down = |p: &Option<Pending>| {
@@ -284,9 +299,76 @@ impl InputQueue {
         }
         send(&held.touch, out);
         send(&held.pen, out);
+        send(&held.touchpad, out);
         if held.touchpad.is_some() {
             self.touchpad_buttons = 0;
         }
-        send(&held.touchpad, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::negotiation::HostCapabilities;
+
+    #[test]
+    fn extended_and_standard_keys_do_not_collide_in_held_table() {
+        let caps = HostCapabilities {
+            app_version: [7, 1, 431, -1],
+            ..Default::default()
+        };
+        let mut queue = InputQueue::new(&caps);
+        let now = Instant::now();
+        let mut out = Vec::new();
+        queue.drain(now, false, &mut out);
+        out.clear();
+
+        // Main Enter (VK_RETURN = 0x0D, non-extended) pressed down, then keypad Enter
+        // (same low byte 0x0D, modifier::EXTENDED) released during host silence.
+        queue.hold(
+            Pending::new(InputEvent::Keyboard {
+                key_code: 0x800D,
+                down: true,
+                modifiers: 0,
+                flags: 0,
+            }),
+            Some(InputKind::Key),
+        );
+        queue.hold(
+            Pending::new(InputEvent::Keyboard {
+                key_code: 0x800D,
+                down: false,
+                modifiers: modifier::EXTENDED,
+                flags: 0,
+            }),
+            Some(InputKind::Key),
+        );
+
+        assert!(queue.held.keyboard[0x0D].is_some());
+        assert!(queue.held.keyboard[0x0D + 256].is_some());
+
+        queue.poll(now, false, &mut out);
+        assert_eq!(out.len(), 2, "both main and keypad Enter must replay");
+        // Release replays before press.
+        assert_eq!(
+            out[0].data,
+            InputEvent::Keyboard {
+                key_code: 0x800D,
+                down: false,
+                modifiers: modifier::EXTENDED,
+                flags: 0,
+            }
+            .encode(true)
+        );
+        assert_eq!(
+            out[1].data,
+            InputEvent::Keyboard {
+                key_code: 0x800D,
+                down: true,
+                modifiers: 0,
+                flags: 0,
+            }
+            .encode(true)
+        );
     }
 }

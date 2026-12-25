@@ -3,16 +3,8 @@ package com.limelight.console;
 import android.app.Activity;
 import android.os.Handler;
 import android.os.Looper;
-import android.view.LayoutInflater;
-import android.view.View;
-import android.widget.LinearLayout;
 
-import androidx.appcompat.app.AlertDialog;
-
-import com.google.android.material.button.MaterialButton;
 import com.limelight.R;
-import com.limelight.ui.NavigationDialogBuilder;
-import com.limelight.utils.UiHelper;
 
 import org.json.JSONObject;
 
@@ -24,19 +16,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
-import java.util.function.IntConsumer;
 import java.util.function.Supplier;
 
 /**
- * IGDB Genre and Length fact loading, prefetching, filtering and chip UI for {@link AllGamesActivity}.
- * Chips appear only while at least one game has cached facts and GameInfo facts are enabled.
+ * What is known of the games' genres and lengths, for {@link AllGamesActivity}'s two filters: read, fetched ahead and applied.
+ * The filters are there only while at least one game has cached facts and GameInfo facts are enabled.
  */
 final class AllGamesFactFilter {
-    private static final String TAG_GENRE = "game_info:genre";
-    private static final String TAG_LENGTH = "game_info:length";
-
     private final Activity activity;
-    private final LinearLayout filterRow;
     private final Supplier<HomeModel> model;
     private final Supplier<String> filter;
     private final Consumer<Boolean> bindGrid;
@@ -49,14 +36,87 @@ final class AllGamesFactFilter {
     private String factsLoadedFor;
     private boolean factsReloadPending;
     private boolean destroyed;
+    private Runnable onFactsBound;
 
-    AllGamesFactFilter(Activity activity, LinearLayout filterRow, Supplier<HomeModel> model,
-                       Supplier<String> filter, Consumer<Boolean> bindGrid) {
+    AllGamesFactFilter(Activity activity, Supplier<HomeModel> model, Supplier<String> filter, Consumer<Boolean> bindGrid) {
         this.activity = activity;
-        this.filterRow = filterRow;
         this.model = model;
         this.filter = filter;
         this.bindGrid = bindGrid;
+    }
+
+    /** Called whenever the facts there are to choose from, or the choices, changed. */
+    void setOnFactsBound(Runnable listener) {
+        this.onFactsBound = listener;
+    }
+
+    /** Directly injects cached facts (for tests verifying Phone/Handheld IGDB Genre/Length dropdowns). */
+    void putFactsForTest(Map<String, JSONObject> injected) {
+        facts.clear();
+        if (injected != null) facts.putAll(injected);
+        bindGrid.accept(false);
+    }
+
+    /** True when IGDB genre facets are available for the active filter. */
+    boolean hasGenres() {
+        return factsLibrary != null && !factsLibrary.genres.isEmpty();
+    }
+
+    /** True when IGDB length facets are available for the active filter. */
+    boolean hasLengths() {
+        return factsLibrary != null && !factsLibrary.lengths.isEmpty();
+    }
+
+    /** Label shown on the Genre dropdown trigger. */
+    CharSequence genreTriggerLabel() {
+        return genreChoice == null ? activity.getString(R.string.game_info_genre) : genreChoice;
+    }
+
+    /** Label shown on the Length dropdown trigger. */
+    CharSequence lengthTriggerLabel() {
+        return lengthChoice == null ? activity.getString(R.string.game_info_length)
+                : activity.getString(GameInfoFilter.lengthLabel(lengthChoice));
+    }
+
+    /** Builds {@link com.limelight.ui.GlassFilterPopover.Option} rows for the Genre dropdown. */
+    List<com.limelight.ui.GlassFilterPopover.Option> genreOptions() {
+        List<com.limelight.ui.GlassFilterPopover.Option> out = new ArrayList<>();
+        out.add(new com.limelight.ui.GlassFilterPopover.Option("",
+                activity.getString(R.string.game_info_any_genre), "", 0, genreChoice == null));
+        if (factsLibrary != null) {
+            for (GameInfoModel.Count c : factsLibrary.genres) {
+                out.add(new com.limelight.ui.GlassFilterPopover.Option(c.value, c.value,
+                        String.valueOf(c.count), 0, c.value.equals(genreChoice)));
+            }
+        }
+        return out;
+    }
+
+    /** Builds {@link com.limelight.ui.GlassFilterPopover.Option} rows for the Length dropdown. */
+    List<com.limelight.ui.GlassFilterPopover.Option> lengthOptions() {
+        List<com.limelight.ui.GlassFilterPopover.Option> out = new ArrayList<>();
+        out.add(new com.limelight.ui.GlassFilterPopover.Option("",
+                activity.getString(R.string.game_info_any_length), "", 0, lengthChoice == null));
+        if (factsLibrary != null) {
+            for (GameInfoModel.Count c : factsLibrary.lengths) {
+                out.add(new com.limelight.ui.GlassFilterPopover.Option(c.value,
+                        activity.getString(GameInfoFilter.lengthLabel(c.value)),
+                        String.valueOf(c.count), 0, c.value.equals(lengthChoice)));
+            }
+        }
+        return out;
+    }
+
+    /** Applies a Genre choice from the dropdown popover (empty/null clears it). */
+    void selectGenre(String choice) {
+        genreChoice = choice == null || choice.isEmpty() ? null : choice;
+        bindGrid.accept(true);
+    }
+
+    /** Applies a Length choice from the dropdown popover (empty/null clears it). */
+    void selectLength(String choice) {
+        lengthChoice = choice == null || choice.isEmpty() ? null : choice;
+        bindGrid.accept(true);
     }
 
     /** Stops pending callbacks and lets queued background prefetch tasks drop their reference to this filter. */
@@ -126,18 +186,18 @@ final class AllGamesFactFilter {
         });
     }
 
-    /** The cards the Genre and Length choices leave; every card when no game has facts. Draws the chips. */
+    /** The cards the Genre and Length choices leave; every card when no game has facts. */
     List<HomeModel.GameCard> withFacts(List<HomeModel.GameCard> cards) {
         factsLibrary = null;
         if (facts.isEmpty() || !GameInfo.factsWanted(activity)) {
-            bindFactChips();
+            factsBound();
             return cards;
         }
         List<HomeModel.GameCard> sourceCards = AllGamesActivity.cardsOf(model.get(), filter.get());
         GameInfoFilter.Result<HomeModel.GameCard> result = GameInfoFilter.apply(sourceCards,
                 card -> facts.get(card.key), genreChoice, lengthChoice);
         if (result == null) {
-            bindFactChips();
+            factsBound();
             return cards;
         }
         // A choice the library no longer has (the last game of a genre went) falls back to Any.
@@ -153,12 +213,12 @@ final class AllGamesFactFilter {
         if (stale) {
             result = GameInfoFilter.apply(sourceCards, card -> facts.get(card.key), genreChoice, lengthChoice);
             if (result == null) {
-                bindFactChips();
+                factsBound();
                 return cards;
             }
         }
         factsLibrary = result.library;
-        bindFactChips();
+        factsBound();
         if (genreChoice == null && lengthChoice == null) return cards;
         Set<String> keep = new HashSet<>();
         for (HomeModel.GameCard card : result.shown) keep.add(card.key);
@@ -176,70 +236,7 @@ final class AllGamesFactFilter {
         return false;
     }
 
-    /** The Genre and Length chips after the source chips, present while some game has facts. */
-    void bindFactChips() {
-        View genre = filterRow.findViewWithTag(TAG_GENRE);
-        View length = filterRow.findViewWithTag(TAG_LENGTH);
-        boolean show = factsLibrary != null && factsLibrary.any();
-        if (!show) {
-            if (genre != null) filterRow.removeView(genre);
-            if (length != null) filterRow.removeView(length);
-            return;
-        }
-        if (genre == null) genre = addFactChip(TAG_GENRE, this::chooseGenre);
-        if (length == null) length = addFactChip(TAG_LENGTH, this::chooseLength);
-        ((MaterialButton) genre).setText(genreChoice == null ? activity.getString(R.string.game_info_genre) : genreChoice);
-        genre.setSelected(genreChoice != null);
-        ((MaterialButton) length).setText(lengthChoice == null ? activity.getString(R.string.game_info_length)
-                : activity.getString(GameInfoFilter.lengthLabel(lengthChoice)));
-        length.setSelected(lengthChoice != null);
-    }
-
-    private View addFactChip(String tag, Runnable open) {
-        MaterialButton chip = (MaterialButton) LayoutInflater.from(activity)
-                .inflate(R.layout.view_filter_chip, filterRow, false);
-        chip.setTag(tag);
-        chip.setOnClickListener(v -> open.run());
-        filterRow.addView(chip);
-        return chip;
-    }
-
-    private void chooseGenre() {
-        if (factsLibrary == null) return;
-        List<GameInfoModel.Count> counts = factsLibrary.genres;
-        CharSequence[] names = new CharSequence[counts.size() + 1];
-        names[0] = activity.getString(R.string.game_info_any_genre);
-        int checked = 0;
-        for (int i = 0; i < counts.size(); i++) {
-            names[i + 1] = counts.get(i).value + "  " + counts.get(i).count;
-            if (counts.get(i).value.equals(genreChoice)) checked = i + 1;
-        }
-        showFactChoices(R.string.game_info_genre, names, checked,
-                which -> genreChoice = which == 0 ? null : counts.get(which - 1).value);
-    }
-
-    private void chooseLength() {
-        if (factsLibrary == null) return;
-        List<GameInfoModel.Count> counts = factsLibrary.lengths;
-        CharSequence[] names = new CharSequence[counts.size() + 1];
-        names[0] = activity.getString(R.string.game_info_any_length);
-        int checked = 0;
-        for (int i = 0; i < counts.size(); i++) {
-            names[i + 1] = activity.getString(GameInfoFilter.lengthLabel(counts.get(i).value)) + "  " + counts.get(i).count;
-            if (counts.get(i).value.equals(lengthChoice)) checked = i + 1;
-        }
-        showFactChoices(R.string.game_info_length, names, checked,
-                which -> lengthChoice = which == 0 ? null : counts.get(which - 1).value);
-    }
-
-    /** A list dialog a controller or the D-pad reaches; the choice combines with the source filter. */
-    private void showFactChoices(int title, CharSequence[] names, int checked, IntConsumer pick) {
-        AlertDialog dialog = new NavigationDialogBuilder(activity).setTitle(title)
-                .setSingleChoiceItems(names, checked, (d, which) -> {
-                    pick.accept(which);
-                    d.dismiss();
-                    bindGrid.accept(true);
-                }).setNegativeButton(android.R.string.cancel, null).create();
-        UiHelper.showDialog(activity, dialog);
+    private void factsBound() {
+        if (onFactsBound != null) onFactsBound.run();
     }
 }

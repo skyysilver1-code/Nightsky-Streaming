@@ -49,11 +49,15 @@ pub fn notice_text(notice: HdrCalibrationNotice) -> Option<&'static str> {
     }
 }
 
+/// The words over the test pattern, in every look.
+const HUD_INK: Color32 = design_tokens::SURFACE_HUD_LABEL;
+
 impl Launcher {
     /// Initializes an interactive calibration session for the current display and opens the
     /// full-screen calibration page.
     pub fn open_hdr_calibration(&mut self) {
-        if self.tv {
+        // A webOS TV has no HDR output of its own to calibrate; an Apple TV draws HDR as an iPhone.
+        if self.tv && !cfg!(target_os = "tvos") {
             return;
         }
         let existing = self.hdr_calibration_store.get(&self.current_display_id);
@@ -86,9 +90,7 @@ impl Launcher {
             let shift = i.modifiers.shift;
             i.events.retain(|event| {
                 let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    ..
+                    key, pressed: true, ..
                 } = event
                 else {
                     return true;
@@ -134,6 +136,10 @@ impl Launcher {
                 }
             });
         });
+        if fine_delta != 0 || coarse_delta != 0 {
+            // egui has read the arrows already: they change the value, not which button Enter presses.
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
         if fine_delta != 0 {
             self.hdr_calibration.step_fine(fine_delta);
             ctx.request_repaint();
@@ -173,7 +179,9 @@ impl Launcher {
         let (step_title, instruction, readout, pq10) = match step {
             CalibrationStep::MinLuminance => (
                 tr("Step 1 of 3 — Minimum luminance"),
-                tr("Adjust until the inner dark pattern barely disappears into the black background (0.000 nits on OLED)."),
+                tr(
+                    "Adjust until the inner dark pattern barely disappears into the black background (0.000 nits on OLED).",
+                ),
                 trf("{} nits", &[&format!("{:.3}", volume.min_nits())]),
                 pattern.outer_patch.pq10,
             ),
@@ -191,8 +199,27 @@ impl Launcher {
             ),
         };
 
-        let hud_bg = Color32::from_rgba_unmultiplied(12, 14, 20, 215);
-        let hud_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36));
+        // As everything that stays over a picture: flat, translucent and readable on any of it.
+        let hud = |pad: Margin| {
+            Frame::NONE
+                .fill(design_tokens::SURFACE_HUD_FILL)
+                .stroke(if high_contrast() {
+                    Stroke::new(2.0, HUD_INK)
+                } else {
+                    Stroke::new(1.0, design_tokens::SURFACE_HUD_RIM)
+                })
+                .corner_radius(CornerRadius::same(radius::PANEL))
+                .inner_margin(pad)
+        };
+        let muted = |words: &str| {
+            RichText::new(words)
+                .font(regular(text::LABEL))
+                .color(if high_contrast() {
+                    HUD_INK
+                } else {
+                    HUD_INK.gamma_multiply(0.78)
+                })
+        };
         let display_label = if self.current_display_name.is_empty() {
             tr("Current display").to_owned()
         } else {
@@ -203,83 +230,57 @@ impl Launcher {
         egui::Area::new(Id::unique("hdr-cal-top"))
             .anchor(Align2::LEFT_TOP, vec2(20.0, 20.0))
             .show(ctx, |ui| {
-                Frame::NONE
-                    .fill(hud_bg)
-                    .stroke(hud_stroke)
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(16, 10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr("HDR display calibration"))
-                                    .font(semibold(text::BODY))
-                                    .color(Color32::WHITE),
-                            );
-                            ui.label(
-                                RichText::new("•")
-                                    .font(regular(text::CAPTION))
-                                    .color(Color32::from_gray(160)),
-                            );
-                            ui.label(
-                                RichText::new(&display_label)
-                                    .font(regular(text::CAPTION))
-                                    .color(Color32::from_gray(210)),
-                            );
-                        });
-                        let notice = if self.hdr_calibration_output_hdr {
-                            HdrCalibrationNotice::None
-                        } else if self.hdr_calibration_notice != HdrCalibrationNotice::None {
-                            self.hdr_calibration_notice
-                        } else {
-                            HdrCalibrationNotice::OsHdrOff
-                        };
-                        if let Some(text) = notice_text(notice) {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(text)
-                                    .font(regular(text::CAPTION))
-                                    .color(*WARN),
-                            );
-                        }
+                hud(Margin::symmetric(18, 12)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr("HDR display calibration"))
+                                .font(semibold(text::BODY))
+                                .color(HUD_INK),
+                        );
+                        ui.label(muted(&display_label));
                     });
+                    let notice = if self.hdr_calibration_output_hdr {
+                        HdrCalibrationNotice::None
+                    } else if self.hdr_calibration_notice != HdrCalibrationNotice::None {
+                        self.hdr_calibration_notice
+                    } else {
+                        HdrCalibrationNotice::OsHdrOff
+                    };
+                    if let Some(text) = notice_text(notice) {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(text).font(regular(text::LABEL)).color(*WARN));
+                    }
+                });
             });
 
         // Bottom floating control bar leaving the central pattern completely unobstructed.
         egui::Area::new(Id::unique("hdr-cal-bottom"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -24.0))
             .show(ctx, |ui| {
-                Frame::NONE
-                    .fill(hud_bg)
-                    .stroke(hud_stroke)
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(20, 14))
+                hud(Margin::symmetric(20, 16))
                     .show(ui, |ui| {
                         ui.set_max_width(780.0);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(step_title)
                                     .font(semibold(text::CARD_TITLE))
-                                    .color(Color32::WHITE),
+                                    .color(HUD_INK),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new(trf("PQ 10-bit: {}", &[&pq10]))
-                                        .font(regular(text::CAPTION))
-                                        .color(Color32::from_gray(175)),
+                                    muted(&trf("PQ 10-bit: {}", &[&pq10])),
                                 );
                                 ui.add_space(10.0);
                                 ui.label(
                                     RichText::new(&readout)
                                         .font(semibold(text::CARD_TITLE))
-                                        .color(Color32::WHITE),
+                                        .color(HUD_INK),
                                 );
                             });
                         });
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(instruction)
-                                .font(regular(text::CAPTION))
-                                .color(Color32::from_gray(220)),
+                            muted(instruction),
                         );
                         ui.add_space(10.0);
                         let (lo, hi) = self.hdr_calibration.current_bounds();
@@ -349,19 +350,13 @@ impl Launcher {
                                 }
                                 ui.add_space(12.0);
                                 ui.label(
-                                    RichText::new(format_volume_summary(volume))
-                                        .font(regular(text::CAPTION))
-                                        .color(Color32::from_gray(185)),
+                                    muted(&format_volume_summary(volume)),
                                 );
                             });
                         });
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(tr(
-                                "Left/Right: fine adjust • Up/Down or LB/RB: coarse adjust • Enter/A: next or save • Esc/B: back • R/X: reset",
-                            ))
-                            .font(regular(text::CAPTION))
-                            .color(Color32::from_gray(155)),
+                            muted(tr("Left/Right: fine adjust • Up/Down or LB/RB: coarse adjust • Enter/A: next or save • Esc/B: back • R/X: reset")),
                         );
                     });
             });
@@ -533,7 +528,10 @@ mod tests {
         let cmds = run_overlay_frame(&ctx, &mut launcher, key_press(Key::Enter));
         assert_eq!(launcher.hdr_calibration.step, CalibrationStep::MaxFullFrame);
         assert_eq!(launcher.screen, Screen::HdrCalibration);
-        assert!(cmds.is_empty(), "must not double-fire into SaveHdrCalibration");
+        assert!(
+            cmds.is_empty(),
+            "must not double-fire into SaveHdrCalibration"
+        );
 
         // Raise MaxFullFrame (400 -> 410), focus "Reset step", and press Enter: must reset
         // MaxFullFrame back to 400 WITHOUT saving or closing calibration.
@@ -566,6 +564,52 @@ mod tests {
     }
 
     #[test]
+    fn a_controller_adjusts_and_advances_as_the_page_says() {
+        let ctx = egui::Context::default();
+        let mut launcher = Launcher::new(
+            Settings::default(),
+            Profiles::default(),
+            crate::shortcuts::Shortcuts::default(),
+            Display {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60.0,
+                refresh_reported: true,
+            },
+        );
+        launcher.open_hdr_calibration();
+        run_overlay_frame(&ctx, &mut launcher, vec![]);
+        let press = |launcher: &mut Launcher, key| {
+            let events = launcher.controller_key(&ctx, key);
+            run_overlay_frame(&ctx, launcher, events)
+        };
+        // A goes on to the next step, not to the first button of the strip.
+        press(&mut launcher, Key::Enter);
+        assert_eq!(
+            launcher.hdr_calibration.step,
+            CalibrationStep::PeakLuminance
+        );
+        press(&mut launcher, Key::ArrowRight);
+        press(&mut launcher, Key::ArrowRight);
+        assert_eq!(launcher.hdr_calibration.volume().peak_nits, 1020);
+        press(&mut launcher, Key::Enter);
+        assert_eq!(launcher.hdr_calibration.step, CalibrationStep::MaxFullFrame);
+        press(&mut launcher, Key::Escape);
+        assert_eq!(
+            launcher.hdr_calibration.step,
+            CalibrationStep::PeakLuminance
+        );
+        // With a button focused by Tab, the arrows leave Enter on that button.
+        let next = ctx
+            .data(|d| d.get_temp::<Id>(Id::unique("hdr-cal-next-id")))
+            .expect("next button id recorded");
+        ctx.memory_mut(|m| m.request_focus(next));
+        run_overlay_frame(&ctx, &mut launcher, vec![]);
+        run_overlay_frame(&ctx, &mut launcher, key_press(Key::ArrowLeft));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(next));
+    }
+
+    #[test]
     fn kms_fallback_notice_distinguishes_tty_kms_from_os_display_settings() {
         assert_eq!(calibration_notice(true, false), HdrCalibrationNotice::None);
         assert_eq!(calibration_notice(true, true), HdrCalibrationNotice::None);
@@ -582,8 +626,7 @@ mod tests {
         let os_copy = notice_text(HdrCalibrationNotice::OsHdrOff).expect("OS notice");
         assert!(os_copy.contains("OS display settings"));
 
-        let kms_copy =
-            notice_text(HdrCalibrationNotice::KmsHdrUnavailable).expect("KMS notice");
+        let kms_copy = notice_text(HdrCalibrationNotice::KmsHdrUnavailable).expect("KMS notice");
         assert!(
             !kms_copy.contains("OS display settings"),
             "tty/KMS fallback must not tell users to toggle OS display settings: {kms_copy}"

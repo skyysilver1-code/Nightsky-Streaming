@@ -91,13 +91,10 @@ public class LinkToKnownPcTest {
     }
 
     private static X509Certificate certificate(long serial) throws Exception {
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(2048);
-        KeyPair keys = generator.generateKeyPair();
-        X500Name name = new X500Name("CN=Known PC");
-        return new JcaX509CertificateConverter().getCertificate(new JcaX509v3CertificateBuilder(
-                name, BigInteger.valueOf(serial), new Date(0), new Date(4102444800000L), name, keys.getPublic())
-                .build(new JcaContentSignerBuilder("SHA256withRSA").build(keys.getPrivate())));
+        com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
+        return serial == 1L
+                ? com.limelight.nvstream.http.TestHttpServer.hostCert()
+                : com.limelight.nvstream.http.TestHttpServer.otherCert();
     }
 
     private static PairingLink linkNaming(X509Certificate certificate, int port) throws Exception {
@@ -247,5 +244,37 @@ public class LinkToKnownPcTest {
                     service.addComputerForLink(linkDetails(server.port), linkNaming(certificate(2), server.port)));
             controller.destroy();
         }
+    }
+
+    /** The PC forgot this device and moved to another port, which only removing it here can settle. */
+    @Test
+    public void aTypedAddressTellsARefusingSavedPcFromNoAnswer() throws Exception {
+        com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
+        X509Certificate pinned = com.limelight.nvstream.http.TestHttpServer.hostCert();
+        seedKnownPc(knownPc(pinned));
+        final int[] httpsPort = {0};
+        var controller = Robolectric.buildService(Manager.class).create();
+        Manager service = controller.get();
+        int port;
+        try (com.limelight.nvstream.http.TestHttpServer server = new com.limelight.nvstream.http.TestHttpServer(req ->
+                com.limelight.nvstream.http.TestHttpServer.Response.xml(200, "https".equals(req.scheme)
+                        ? "<root status_code=\"401\" status_message=\"The client is not authorized\"/>"
+                        : "<root status_code=\"200\"><hostname>Desk</hostname>"
+                                + "<uniqueid>known-pc</uniqueid><state>MJ_SERVER_FREE</state>"
+                                + "<PairStatus>0</PairStatus><HttpsPort>" + httpsPort[0] + "</HttpsPort></root>"))) {
+            httpsPort[0] = server.httpsPort();
+            port = server.httpPort();
+            assertEquals(ComputerManagerService.LinkAdd.CERTIFICATE_MISMATCH,
+                    service.addTypedComputer(linkDetails(port)));
+        }
+        assertEquals(ComputerManagerService.LinkAdd.UNREACHABLE, service.addTypedComputer(linkDetails(port)));
+        ComputerDatabaseManager database = new ComputerDatabaseManager(service);
+        try {
+            assertEquals(pinned, database.getComputerByUUID("known-pc").serverCert);
+            assertEquals(KNOWN_ADDRESS, database.getComputerByUUID("known-pc").manualAddress);
+        } finally {
+            database.close();
+        }
+        controller.destroy();
     }
 }

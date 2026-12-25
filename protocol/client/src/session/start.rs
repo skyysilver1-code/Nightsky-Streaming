@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use aes::cipher::KeyInit;
+use rubylight_traverse::tunnel::{self, local_end};
 
 use super::shared::{io_code, rtsp_error_code, Microphone, Parts};
 use super::{
@@ -84,10 +85,13 @@ pub(super) fn ping_audio_after_play(audio_pinger: Option<&net::Pinger>) {
 /// The microphone's socket; a failure costs only the microphone, and the listener hears why.
 pub(super) fn open_microphone_socket(
     local: SocketAddr,
+    location: StreamLocation,
     network_priority: bool,
     listener: &dyn Listener,
 ) -> Option<UdpSocket> {
-    match net::bind_udp(local, 0, Qos::Audio, network_priority, |m| listener.warn(m)) {
+    match net::bind_udp(local, 0, Qos::Audio, location, network_priority, |m| {
+        listener.warn(m)
+    }) {
         Ok(socket) => Some(socket),
         Err(e) => {
             listener.warn(&format!("Microphone: could not open the socket: {e}"));
@@ -137,14 +141,15 @@ pub(super) fn start(
     } else {
         &[47984, 47989, 48010]
     };
-    // The addresses are probed at once (`net::probe`). Only an alternate RTSP port is tried a
-    // second time, a second later, as the C core does: the host may not listen on it yet,
-    // while the standard ports always listen.
-    let remote = net::resolve(&host.address, test_ports)
-        .or_else(|e| {
-            if rtsp_port == rtsp::DEFAULT_RTSP_PORT {
-                return Err(e);
-            }
+    // The addresses are probed at once (`net::probe`), and a second time a second later when none
+    // answers: the network may have dropped the first round, or the host may not listen on an
+    // alternate RTSP port yet.
+    let timeline = config.timeline.clone();
+    let began = Instant::now();
+    let remote = net::resolve_in_two_rounds(
+        rtsp_port != rtsp::DEFAULT_RTSP_PORT,
+        || net::resolve(&host.address, test_ports),
+        || {
             let until = Instant::now() + Duration::from_secs(1);
             loop {
                 if interrupt.is_interrupted() {
@@ -155,16 +160,17 @@ pub(super) fn start(
                 }
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    break;
+                    return Ok(());
                 }
                 std::thread::sleep(left.min(Duration::from_millis(50)));
             }
-            net::resolve(&host.address, test_ports)
-        })
-        .map_err(|e| fail(Stage::NameResolution, io_code(&e), e.to_string()))?;
+        },
+    )
+    .map_err(|e| fail(Stage::NameResolution, io_code(&e), e.to_string()))?;
     check_interrupt(Stage::NameResolution)?;
     let local = net::local_address_toward(net::with_port(remote, rtsp_port))
         .map_err(|e| fail(Stage::NameResolution, io_code(&e), e.to_string()))?;
+    timeline.took("address", began, began.elapsed());
     parts.remote = Some(remote);
     parts.local = Some(local);
     listener.stage_complete(Stage::NameResolution);
@@ -194,26 +200,42 @@ pub(super) fn start(
     .map_err(rtsp_fail)?;
     let mut rtsp_address = remote;
     rtsp_address.set_port(handshake.rtsp_port());
+    let here = local_end(rtsp_address, tunnel::Protocol::Tcp).port();
+    if here != rtsp_address.port() {
+        listener.log(&format!(
+            "The PC's ports have other numbers on this device, where another program holds them: \
+             {here} for its RTSP port {}",
+            rtsp_address.port()
+        ));
+    }
     let interrupted = interrupt.flag.clone();
-    while let Some(request) = handshake.next_request().map_err(rtsp_fail)? {
-        let response = rtsp::transact(
-            rtsp_address,
-            &request,
-            &interrupted,
-            config.network_priority,
-            |m| listener.warn(m),
-        )
-        .map_err(rtsp_fail)?;
-        handshake.handle_response(&response).map_err(rtsp_fail)?;
+    loop {
+        let requests = handshake.next_requests().map_err(rtsp_fail)?;
+        if requests.is_empty() {
+            break;
+        }
+        let responses = timeline
+            .step("rtsp", || {
+                rtsp::transact_together(
+                    rtsp_address,
+                    &requests,
+                    &interrupted,
+                    config.network_priority,
+                    |m| listener.warn(m),
+                )
+            })
+            .map_err(rtsp_fail)?;
+        handshake.handle_responses(&responses).map_err(rtsp_fail)?;
         if parts.audio_socket.is_none()
             && let Some(port) = handshake.audio_port()
         {
             // notifyAudioPortNegotiationComplete: ping before PLAY.
-            let audio_target = net::with_port(remote, port);
+            let audio_target = net::media_target(remote, port);
             let socket = net::bind_udp(
                 local,
                 AUDIO_RECV_BUFFER,
                 Qos::Audio,
+                config.stream.location,
                 config.network_priority,
                 |m| listener.warn(m),
             )
@@ -241,11 +263,15 @@ pub(super) fn start(
     listener.host_control_messages(&outcome.host_control_messages);
     listener.capture_timing(outcome.capture_timing);
     listener.host_packed444_modes(outcome.host_packed444_modes);
-    listener.announced_hdr_format(if outcome.dolby_vision_full_range {
-        outcome.hdr_format | rubylight_protocol::hdr::DV_81_FULL_RANGE
-    } else {
-        outcome.hdr_format
-    });
+    listener.host_dolby(outcome.host_dolby);
+    let mut hdr_format = outcome.hdr_format;
+    if outcome.dolby_vision_full_range {
+        hdr_format |= rubylight_protocol::hdr::DV_81_FULL_RANGE;
+    }
+    if outcome.packed_hdr10_plus {
+        hdr_format |= rubylight_protocol::hdr::PACKED_HDR10_PLUS;
+    }
+    listener.announced_hdr_format(hdr_format);
     listener.stage_complete(Stage::RtspHandshake);
     check_interrupt(Stage::RtspHandshake)?;
     ping_audio_after_play(parts.audio_pinger.as_ref());
@@ -264,14 +290,15 @@ pub(super) fn start(
     if !caps.encrypted_control() {
         return Err(fail(
             Stage::ControlStreamInit,
-            error::FAILED,
+            error::UNUSABLE_ANSWER,
             "the host's control stream generation is not supported (GFE before 3.22)".into(),
         ));
     }
-    let mut driver_config = DriverConfig::new(net::with_port(remote, outcome.control_port));
+    let mut driver_config = DriverConfig::new(net::media_target(remote, outcome.control_port));
     // Bound where the media are: a roam moves them all together (`roam::Roamer`).
     let roaming = config.roaming.enabled && outcome.host_roaming;
     driver_config.local = Some(local);
+    driver_config.outside = outcome.config.location == StreamLocation::Remote;
     driver_config.roaming = config.roaming.enabled;
     driver_config.interrupt = Some(interrupt.clone());
     if roaming {
@@ -335,10 +362,10 @@ pub(super) fn start(
             .shared
             .log("Video arrival feedback is on: the host adapts to the network from it");
     }
-    let video_shared = Arc::new(video::VideoShared::with_queue_bound(
-        receiver,
-        config.decode_queue_bound,
-    ));
+    let video_shared = Arc::new(
+        video::VideoShared::with_queue_bound(receiver, config.decode_queue_bound)
+            .with_launch(timeline.clone(), parts.shared.clone()),
+    );
     if video_shared.queue.bound() != DECODE_UNIT_QUEUE_BOUND {
         parts.shared.log(&format!(
             "Decode queue holds up to {} frames (setting); a decoder that takes frames directly has none",
@@ -358,29 +385,46 @@ pub(super) fn start(
         capture_timing: outcome.capture_timing,
         chacha20_key: chacha_session_key,
     };
-    let (client, control) =
-        driver::connect(driver_config, caps, &stream.remote_input_aes_key, options).map_err(
-            |e| {
-                let code = match &e {
-                    driver::ConnectError::Io(io) => io_code(io),
-                    _ => error::FAILED,
-                };
-                fail(Stage::ControlStreamStart, code, e.to_string())
-            },
-        )?;
+    let (client, control) = timeline
+        .step("control", || {
+            driver::connect(driver_config, caps, &stream.remote_input_aes_key, options)
+        })
+        .map_err(|e| {
+            let code = match &e {
+                driver::ConnectError::Io(io) => io_code(io),
+                _ => error::FAILED,
+            };
+            fail(Stage::ControlStreamStart, code, e.to_string())
+        })?;
     parts.control = Some(control.clone());
     if let Some(warp) = config.frame_warp.as_ref().filter(|_| !config.remote_monitor) {
         if stream.fps > 0 {
             warp.set_fps(stream.fps as f32);
         }
+        if let (Ok(width), Ok(height)) = (u16::try_from(stream.width), u16::try_from(stream.height))
+        {
+            warp.set_picture(width, height);
+        }
+        let (warps, covers) = (warp.warps(), warp.covers());
+        warp.keep_offered(&outcome.host_control_messages);
         // A host that did not announce the meta (0x5549) refuses the request here: nothing goes
         // out, and the stream runs without Frame Warp.
-        match control.send(ClientMessage::FrameWarpRequest(warp.request(true))) {
-            Ok(()) => listener.log("Frame Warp: asked the host for its model, tags, HUD mask and meta"),
-            Err(error) => listener.log(&format!("Frame Warp: the host does not offer it ({error:?})")),
+        if warps {
+            match control.send(ClientMessage::FrameWarpRequest(warp.request(true))) {
+                Ok(()) => listener.log("Frame Warp: asked the host for its model, tags, HUD mask and meta"),
+                Err(error) => listener.log(&format!("Frame Warp: the host does not offer it ({error:?})")),
+            }
+        }
+        if covers {
+            let request = rubylight_protocol::motion_cover::Request { enabled: true };
+            match control.send(ClientMessage::MotionCoverRequest(request)) {
+                Ok(()) => listener.log("Motion cover: asked the host how the pictures move"),
+                Err(error) => listener.log(&format!("Motion cover: the host does not offer it ({error:?})")),
+            }
         }
     }
     let events = parts.shared.clone();
+    let ended = control.clone();
     let hdr_video = video_shared.clone();
     // Set once the streams run. Only the roamer moves sockets, so a roam that commits before
     // it exists left nothing behind.
@@ -392,6 +436,9 @@ pub(super) fn start(
             .spawn(move || {
                 events.prioritize_thread();
                 client.run(|event| match event {
+                    ControlEvent::Terminated { error } if ended.gave_up() => {
+                        events.host_gave_up(error)
+                    }
                     ControlEvent::Terminated { error } => events.terminate(error),
                     event => {
                         if let ControlEvent::HdrMode { enabled, .. } = event {
@@ -423,12 +470,17 @@ pub(super) fn start(
         stream.bitrate_kbps.max(0) as u32,
         stream.packet_size as usize,
     );
-    let video_target = net::with_port(remote, outcome.video_port);
+    let video_target = net::media_target(remote, outcome.video_port);
     if config.input_only {
         // Pings are best effort: a refused or failed send is ignored, nothing reads replies.
-        match net::bind_udp(local, 0, Qos::Video, config.network_priority, |m| {
-            listener.warn(m)
-        })
+        match net::bind_udp(
+            local,
+            0,
+            Qos::Video,
+            stream.location,
+            config.network_priority,
+            |m| listener.warn(m),
+        )
         .and_then(|socket| {
             socket.connect(video_target)?;
             net::Pinger::start(
@@ -466,12 +518,17 @@ pub(super) fn start(
             color_range: stream.color_range,
         };
         let video_fail = |code: i32, message: String| fail(Stage::VideoStreamStart, code, message);
-        if let Err(code) = decoder.setup(&setup) {
+        if let Err(code) = timeline.step("decoder", || decoder.setup(&setup)) {
             return Err(video_fail(code, "the video decoder setup failed".into()));
         }
-        let socket = match net::bind_udp_sized(local, video_buffer, Qos::Video, config.network_priority, |m| {
-            listener.warn(m)
-        })
+        let socket = match net::bind_udp_sized(
+            local,
+            video_buffer,
+            Qos::Video,
+            stream.location,
+            config.network_priority,
+            |m| listener.warn(m),
+        )
         .and_then(|(socket, buffer)| {
             socket.connect(video_target)?;
             Ok((socket, buffer))
@@ -489,7 +546,7 @@ pub(super) fn start(
                 return Err(video_fail(io_code(&e), e.to_string()));
             }
         };
-        decoder.start();
+        timeline.step("decoder start", || decoder.start());
         let start = video::VideoStart {
             socket,
             target: video_target,
@@ -498,6 +555,9 @@ pub(super) fn start(
             receive_coalescing: config.receive_coalescing,
             next_socket: parts.video_next_socket.clone(),
             fps: stream.fps,
+            uplink_keepawake: (outcome.wifi_keepawake_ms > 0).then_some(Duration::from_millis(
+                u64::from(rubylight_protocol::wifi_keepawake::UPLINK_INTERVAL_MS),
+            )),
         };
         parts.video = Some(
             video::VideoStream::start(
@@ -564,7 +624,7 @@ pub(super) fn start(
             pcm_format,
         };
         let audio_fail = |code: i32, message: String| fail(Stage::AudioStreamStart, code, message);
-        if let Err(code) = renderer.init(&setup) {
+        if let Err(code) = timeline.step("audio", || renderer.init(&setup)) {
             return Err(audio_fail(code, "the audio renderer init failed".into()));
         }
         renderer.start();
@@ -638,7 +698,9 @@ pub(super) fn start(
         Ok(false) => {}
         Err(why) => listener.log(why),
         Ok(true) => {
-            if let Some(socket) = open_microphone_socket(local, config.network_priority, listener) {
+            if let Some(socket) =
+                open_microphone_socket(local, stream.location, config.network_priority, listener)
+            {
                 let mic_suite = if outcome.cipher_choice
                     == rubylight_protocol::session_cipher::MASK_CHACHA20_POLY1305
                 {
@@ -648,7 +710,7 @@ pub(super) fn start(
                 };
                 *parts.microphone.lock().unwrap_or_else(|p| p.into_inner()) = Some(Microphone {
                     socket,
-                    target: net::with_port(remote, outcome.mic_port),
+                    target: net::media_target(remote, outcome.mic_port),
                     cipher: aes::Aes128::new(&stream.remote_input_aes_key.into()),
                     key_id,
                     sequence: 0,
@@ -684,7 +746,7 @@ pub(super) fn start(
             roam::MediaPath {
                 qos: Qos::Audio,
                 buffer: AUDIO_RECV_BUFFER,
-                target: net::with_port(remote, outcome.audio_port),
+                target: net::media_target(remote, outcome.audio_port),
                 ping: parts.audio_pinger.as_ref().map(net::Pinger::handle),
                 receive: parts.audio.is_some().then(|| parts.audio_next_socket.clone()),
             },
@@ -692,8 +754,11 @@ pub(super) fn start(
         let roamer = roam::Roamer::new(
             parts.shared.clone(),
             control.clone(),
-            net::with_port(remote, rtsp_port),
-            local,
+            roam::Start {
+                remote: net::with_port(remote, rtsp_port),
+                local,
+                location: stream.location,
+            },
             config.roaming,
             paths,
             parts.microphone.clone(),

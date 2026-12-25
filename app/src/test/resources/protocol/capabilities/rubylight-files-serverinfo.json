@@ -36,6 +36,7 @@
     "cursor_shape": "supported",
     "automatic_mouse": "unsupported",
     "frame_warp": "unsupported",
+    "motion_cover": "unsupported",
     "native_api": "supported",
     "sleep": "supported",
     "file_upload": "supported",
@@ -57,7 +58,6 @@
     "image_clipboard": "unsupported",
     "shared_folders": "unsupported",
     "coop": "unsupported",
-    "neural_frame_generation": "unsupported",
     "mic_only": "unsupported",
     "continue_here": "unsupported",
     "pc_restart": "unsupported",
@@ -79,7 +79,20 @@
     "chacha_cipher": "unsupported",
     "aead_audio": "unsupported",
     "acked_ltr": "unsupported",
+    "input_repeat": "unsupported",
     "hdr_calibration": "unsupported",
-    "gamepad_override": "unsupported"
+    "gamepad_override": "unsupported",
+    "workstation_workspaces": "unsupported",
+    "workstation_control": "unsupported",
+    "pairing_guide": "unsupported",
+    "wifi_keep_awake": "unsupported",
+    "privacy_curtain": "unsupported",
+    "monitor_switch": "unsupported",
+    "frame_generation": "unsupported",
+    "dvr_download": "unsupported",
+    "workstation_agent": "unsupported",
+    "game_updates": "unsupported",
+    "screen_change": "unsupported",
+    "headphone_surround": "unsupported"
   }
 }

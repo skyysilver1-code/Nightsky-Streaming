@@ -7,6 +7,7 @@ import com.limelight.binding.video.HdrFormatPolicy;
 import com.limelight.binding.video.HdrPolicy;
 import com.limelight.nvstream.RateChangeResult;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.nvstream.jni.NightjarSessionJni;
 import com.limelight.utils.StreamHealth;
 import com.limelight.utils.WifiDiagnostics;
 
@@ -29,10 +30,18 @@ final class GameStatusText {
         int[] descriptions = {R.string.health_network, R.string.health_decoder, R.string.health_host,
                 R.string.health_presentation, R.string.health_heat};
         for (StreamHealth.Finding finding : report.findings) {
-            text.append("\n\n").append(finding == StreamHealth.Finding.PERIODIC ?
-                    context.getString(R.string.health_periodic,
-                            WifiDiagnostics.period(context, report.stallPeriodMs), report.stalls) :
-                    finding == StreamHealth.Finding.BURSTS ?
+            if (finding == StreamHealth.Finding.PERIODIC) {
+                if (report.channelScan != null) {
+                    text.append("\n\n").append(WifiDiagnostics.routerScan(context, report.channelScan.returnsMs,
+                            report.channelScan.pauseMs));
+                }
+                if (report.stallPeriodMs > 0) {
+                    text.append("\n\n").append(context.getString(R.string.health_periodic,
+                            WifiDiagnostics.period(context, report.stallPeriodMs), report.stalls));
+                }
+                continue;
+            }
+            text.append("\n\n").append(finding == StreamHealth.Finding.BURSTS ?
                     context.getResources().getQuantityString(R.plurals.health_bursts, report.samples, report.lateSamples, report.samples) :
                     context.getString(descriptions[finding.ordinal()]));
         }
@@ -115,8 +124,17 @@ final class GameStatusText {
         if (connectionErrorMessage != null) {
             return connectionErrorMessage;
         }
-        return context.getString(errorCode == 0 ? R.string.startup_connection_failed :
-                R.string.startup_host_error, errorCode);
+        switch (NightjarSessionJni.classifyStartupFailure(false, stage, false, errorCode)) {
+            case NightjarSessionJni.STARTUP_CONNECTION_FAILED: return context.getString(R.string.startup_connection_failed);
+            case NightjarSessionJni.STARTUP_STREAM_BLOCKED: return context.getString(R.string.startup_stream_blocked);
+            case NightjarSessionJni.STARTUP_VIDEO_START: return context.getString(R.string.video_decoder_init_failed);
+            case NightjarSessionJni.STARTUP_AUDIO_START: return context.getString(R.string.startup_audio_failed);
+            case NightjarSessionJni.STARTUP_NOT_STARTED:
+                return errorCode == MoonBridge.CLIENT_ERROR_PACKED_444_REFUSED
+                        ? context.getString(R.string.sharp_color_unavailable_pc)
+                        : context.getString(R.string.startup_not_started, errorCodeText(errorCode));
+            default: return context.getString(R.string.startup_host_error, errorCode);
+        }
     }
 
     static String terminationDescription(int errorCode) {
@@ -131,7 +149,9 @@ final class GameStatusText {
             case MoonBridge.CLIENT_ERROR_PACKED_444_REFUSED: return code + " (full chroma not available with this PC)";
             case MoonBridge.CLIENT_ERROR_HOST_GONE: return code + " (the PC is gone)";
             case MoonBridge.CLIENT_ERROR_ENGINE_UNAVAILABLE: return code + " (the streaming engine could not start this stream)";
+            case MoonBridge.CLIENT_ERROR_UNUSABLE_ANSWER: return code + " (the PC's answer could not be used)";
             case MoonBridge.CLIENT_ERROR_DECODER: return code + " (video decoder failed on this device)";
+            case MoonBridge.CLIENT_ERROR_SESSION_SWITCH: return code + " (the PC switched to another Windows session)";
             // This device's own code for a connection that ended without any reason from the PC.
             case -1: return code + " (connection lost, no reason from the PC)";
             default: return code + " (reported by the PC)";
@@ -140,7 +160,7 @@ final class GameStatusText {
 
     /** Large codes are hex values, small ones decimal. */
     static String errorCodeText(int errorCode) {
-        return Math.abs(errorCode) > 1000 ? Integer.toHexString(errorCode) : Integer.toString(errorCode);
+        return Math.abs(errorCode) > 1000 ? "0x" + Integer.toHexString(errorCode) : Integer.toString(errorCode);
     }
 
     static int hdrStatusText(HdrPolicy.Status status, boolean pyroWaveHostUpdate, boolean pyroWaveHlgRefused) {

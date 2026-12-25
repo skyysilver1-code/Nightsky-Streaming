@@ -2,7 +2,7 @@
 <resources>
     <string name="gpu_driver_title">Controlador de GPU personalizado</string>
     <string name="gpu_driver_system">Controlador de GPU del sistema</string>
-    <string name="gpu_driver_explanation">Carga un ZIP de controlador Vulkan personalizado para Adreno o Mali (MediaTek) (con meta.json y bibliotecas arm64) para PyroWave y renderizado Vulkan. Usa solo paquetes de confianza compatibles con tu GPU y versión de Android. Se aplica en la próxima transmisión solo a Nightjar y vuelve al controlador del sistema tras un error de carga o cierre inesperado.</string>
+    <string name="gpu_driver_explanation">Carga un ZIP de controlador Vulkan personalizado para Adreno o Mali (MediaTek) (con meta.json y bibliotecas arm64) para PyroWave y renderizado Vulkan. Usa solo paquetes de confianza compatibles con tu GPU y versión de Android. Se aplica en la próxima transmisión solo a Nightsky y vuelve al controlador del sistema tras un error de carga o cierre inesperado.</string>
     <string name="gpu_driver_unsupported">Los controladores personalizados requieren Android 10 o posterior, una aplicación arm64 de 64 bits y una GPU Adreno o Mali (MediaTek). Este dispositivo usa el controlador de GPU del sistema.</string>
     <string name="gpu_driver_system_fallback">Usando el controlador de GPU del sistema tras un fallo del controlador personalizado.</string>
     <string name="gpu_driver_import">Importar ZIP de controlador</string>

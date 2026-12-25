@@ -37,7 +37,7 @@ import static org.junit.Assert.*;
 @Config(sdk = 29, application = Application.class)
 public class StreamMenuModelAndShortcutsTest {
     /** A remote has no face buttons: the ways out and the status rows show and say their caps only with a controller there. */
-    @Test
+    @Test @Config(qualifiers = "w853dp-h480dp-land")
     public void theWaysOutAndStatusRowsShowTheirCapsOnlyWithAController() {
         try (var controller = Robolectric.buildActivity(Activity.class).setup()) {
             Activity activity = controller.get();
@@ -56,6 +56,11 @@ public class StreamMenuModelAndShortcutsTest {
                 TileGrid.Tile out = (TileGrid.Tile) menu.row(DISCONNECT);
                 assertEquals("Y", row.hotkey());
                 assertEquals("X", out.hotkey());
+                // A tile's key stands at its end, so its words end earlier than on one without.
+                TileGrid.Tile keyed = (TileGrid.Tile) menu.reveal(OVERLAY), plain = (TileGrid.Tile) menu.reveal(PC_KEYBOARD);
+                assertEquals("RB", keyed.hotkey());
+                assertNull(plain.hotkey());
+                assertEquals("pad " + pad, pad, keyed.getPaddingEnd() > plain.getPaddingEnd());
                 assertEquals("pad " + pad, pad, row.capShown());
                 assertEquals("pad " + pad, pad, out.capShown());
                 assertEquals("pad " + pad, pad, row.getContentDescription().toString().endsWith(", Y"));
@@ -131,7 +136,7 @@ public class StreamMenuModelAndShortcutsTest {
             assertEquals(Arrays.asList(OVERLAY), chosen);
             chosen.clear();
             // LB was turned off, so Shortcuts keeps no cap and LB does nothing; RB defaulted to Overlay and still runs it.
-            assertNull(((TileGrid.Tile) menu.reveal(SHORTCUTS)).hotkey());
+            assertNull(((MenuRow) menu.reveal(SHORTCUTS)).hotkey());
             press(menu, KeyEvent.KEYCODE_BUTTON_L1);
             assertEquals(ControlCenterModel.QUICK, menu.module());
             assertTrue(chosen.isEmpty());
@@ -139,7 +144,7 @@ public class StreamMenuModelAndShortcutsTest {
             assertEquals(ControlCenterModel.QUICK, menu.module());
             assertEquals(Arrays.asList(OVERLAY), chosen);
             chosen.clear();
-            // LT/RT step the 4-pill top tab bar directly without firing tile hotkeys.
+            // LT/RT step through the modules without firing tile hotkeys.
             press(menu, KeyEvent.KEYCODE_BUTTON_R2);
             assertEquals(ControlCenterModel.PICTURE, menu.module());
             assertTrue(chosen.isEmpty());
@@ -189,24 +194,19 @@ public class StreamMenuModelAndShortcutsTest {
                     assertTrue("the cards scroll", inScroll(view));
                 }
             }
-            // Y, X, LB and RB are all card hotkeys (issue #245); LT/RT step the 4-pill top tab bar.
+            // Y, X, LB and RB are all card hotkeys (issue #245); LT/RT step through the modules.
             assertEquals("Y", ((TileGrid.Tile) menu.reveal(KEYBOARD)).hotkey());
             assertFalse("An action carries no state", menu.row(KEYBOARD).isCheckable());
             assertEquals("X", ((TileGrid.Tile) menu.reveal(CONTROLLER_MOUSE)).hotkey());
             assertTrue("A switch carries its state", menu.row(CONTROLLER_MOUSE).isCheckable());
             assertEquals("RB", ((TileGrid.Tile) menu.reveal(OVERLAY)).hotkey());
             assertNull(((TileGrid.Tile) menu.reveal(PC_KEYBOARD)).hotkey());
-            assertEquals("LB", ((TileGrid.Tile) menu.reveal(SHORTCUTS)).hotkey());
-            // The user's shortcuts with their keys, then Add, stay on Quick.
+            assertEquals("LB", ((MenuRow) menu.reveal(SHORTCUTS)).hotkey());
+            // Quick has one entry for the library regardless of how many chords are saved.
             assertEquals(ControlCenterModel.QUICK, menu.module());
-            List<android.view.View> own = cards(menu, StreamMenuModel.Cell.Kind.SHORTCUT);
-            assertEquals(2, own.size());
-            assertEquals("Snip\nWin + Shift + S", text(own.get(0)));
-            assertEquals("Steam overlay\nShift + Tab", text(own.get(1)));
-            List<android.view.View> add = cards(menu, StreamMenuModel.Cell.Kind.ADD);
-            assertEquals(1, add.size());
-            assertEquals(activity.getString(R.string.keyboard_shortcuts_add), text(add.get(0)));
-            assertSame("Add closes the page's cards", add.get(0), menu.grid().getChildAt(menu.grid().getChildCount() - 1));
+            assertTrue(cards(menu, StreamMenuModel.Cell.Kind.SHORTCUT).isEmpty());
+            assertTrue(cards(menu, StreamMenuModel.Cell.Kind.ADD).isEmpty());
+            assertNotNull(menu.row(SHORTCUTS));
             assertTrue(items(menu.entries()).containsAll(Arrays.asList(KEYBOARD, DISCONNECT)));
             // Return to stream and the ways out stand under the page, outside the part that scrolls.
             assertSame(menu.sheet().primary(), menu.row(CLOSE));
@@ -224,12 +224,16 @@ public class StreamMenuModelAndShortcutsTest {
             assertTrue(menu.sheet().isShowing());
             // Return to Quick via LB/RB tab stepping.
             menu.select(ControlCenterModel.QUICK);
-            // A shortcut card sends its keys.
-            cards(menu, StreamMenuModel.Cell.Kind.SHORTCUT).get(0).performClick();
-            assertArrayEquals(KeyboardShortcuts.parseChord("WIN+SHIFT+S"), saved.sent.get(0));
-            // Shortcuts subpage opens from its card, where Y does nothing; B returns; Y runs the keyboard.
             menu.reveal(SHORTCUTS).performClick();
             assertEquals(StreamMenu.Page.SHORTCUTS, menu.page());
+            TileGrid library = findGrid(menu.sheet().getWindow().getDecorView());
+            assertEquals("Snip\nWin + Shift + S", text(library.getChildAt(0)));
+            assertEquals("Steam overlay\nShift + Tab", text(library.getChildAt(1)));
+            assertEquals(activity.getString(R.string.keyboard_shortcuts_add), text(library.getChildAt(library.getChildCount() - 1)));
+            assertTrue(saved.sent.isEmpty());
+            library.getChildAt(0).performClick();
+            assertArrayEquals(KeyboardShortcuts.parseChord("WIN+SHIFT+S"), saved.sent.get(0));
+            // In the subpage Y does nothing. B returns to Quick where Y opens the keyboard.
             press(menu, KeyEvent.KEYCODE_BUTTON_Y);
             assertEquals(StreamMenu.Page.SHORTCUTS, menu.page());
             press(menu, KeyEvent.KEYCODE_BUTTON_B);
@@ -264,7 +268,39 @@ public class StreamMenuModelAndShortcutsTest {
         for (String id : Arrays.asList("disconnect", "quit_game", "close_game")) assertTrue(id + " in footer", dock.footer.contains(id));
     }
 
-    /** Two ways out under every page, Disconnect and Quit game, the one red control; End session is a row on Power, and asks first there. */
+    /** Every line says what it is: a switch or something done at once is a tile with its icon, and a row always leads on. */
+    @Test
+    public void whatActsIsATileWithItsIconAndWhatLeadsOnIsARow() throws Exception {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            StreamMenu.Options state = options(nativeApiHost(), NvApp.Role.STREAM);
+            state.mouseConnected = state.imageClipboard = state.hostMenu = state.usbForwarding = true;
+            state.microphoneOffered = state.micButtonAvailable = state.menuButtonAvailable = true;
+            state.zoomEnabled = state.pictureInPicture = state.scalingAvailable = true;
+            StreamMenu menu = new StreamMenu(activity, () -> state, item -> { }, null, new SavedShortcuts());
+            menu.show();
+            for (StreamMenu.Item item : new StreamMenu.Item[] {MOUSE_CURSOR, KEYBOARD_KEYS, MIC_BUTTON, MENU_BUTTON, ZOOM_RESET, PICTURE_IN_PICTURE,
+                    HOST_MENU, IMAGE_CLIPBOARD_SEND, IMAGE_CLIPBOARD_RECEIVE, RECONNECT, END_HOST_SESSION}) {
+                com.google.android.material.button.MaterialButton view = menu.reveal(item);
+                assertTrue(item + " is a tile", view instanceof TileGrid.Tile);
+                assertSame(item + " stands with the others", menu.grid(), view.getParent());
+                assertNotNull(item + " has its icon", view.getIcon());
+                assertFalse(item + " carries no state", view.isCheckable());
+            }
+            for (StreamMenu.Item item : new StreamMenu.Item[] {SHORTCUTS, OVERLAY_PAGE, NATIVE_PAGE, VIDEO_SCALING, USB_DEVICES, CONTROLLER_SETTINGS}) {
+                assertTrue(item + " leads on", menu.reveal(item) instanceof MenuRow);
+            }
+            // The page of the overlay: one of several to choose from is a row with a check, copying its numbers a tile.
+            menu.reveal(OVERLAY_PAGE).performClick();
+            assertTrue(menu.row(OVERLAY_COPY) instanceof TileGrid.Tile);
+            assertTrue(menu.row(OVERLAY_DEBUG) instanceof MenuRow);
+            assertTrue(menu.row(STREAM_DIAGNOSTICS) instanceof MenuRow);
+            menu.sheet().dismiss();
+        }
+    }
+
+    /** Two ways out under every page, Disconnect and Quit game, the one red control; End session is a tile on Power, and asks first there. */
     @Test
     public void theFooterHoldsDisconnectAndQuitGameAndEndSessionIsOnPower() {
         try (var controller = Robolectric.buildActivity(Activity.class).setup()) {
@@ -290,14 +326,14 @@ public class StreamMenuModelAndShortcutsTest {
                 assertEquals(activity.getString(R.string.stream_tile_return), menu.sheet().primary().getText().toString());
 
                 com.google.android.material.button.MaterialButton end = menu.reveal(END_HOST_SESSION);
-                assertEquals(ControlCenterModel.CONTROLS_PC, menu.module());
+                assertEquals(ControlCenterModel.POWER, menu.module());
                 assertEquals(StreamMenu.Page.MAIN, menu.page());
-                assertNotSame("a row of the page, not a way out", footer, end.getParent());
+                assertNotSame("a tile of the page, not a way out", footer, end.getParent());
                 assertTrue("it scrolls with its page", inScroll(end));
                 assertEquals(activity.getString(R.string.stream_end_session), end.getText().toString());
                 assertTrue("Quit game is the one red control", menu.row(quit).getBackground() instanceof GlassControlDrawable
                         && ((GlassControlDrawable) menu.row(quit).getBackground()).kind() == GlassControlDrawable.Kind.DANGER);
-                assertFalse("End session is a plain row", end.getBackground() instanceof GlassControlDrawable
+                assertFalse("End session is a plain tile", end.getBackground() instanceof GlassControlDrawable
                         && ((GlassControlDrawable) end.getBackground()).kind() == GlassControlDrawable.Kind.DANGER);
                 // The same ways out stand under Power too, and Quit game stays the one red control.
                 assertSame(footer, menu.row(quit).getParent());
@@ -319,9 +355,7 @@ public class StreamMenuModelAndShortcutsTest {
             SavedShortcuts saved = new SavedShortcuts().add("Caps Lock", "CAPS_LOCK").add("Snip", "WIN+SHIFT+S");
             StreamMenu menu = new StreamMenu(activity, () -> state, item -> { }, null, saved);
             menu.show();
-            List<android.view.View> own = cards(menu, StreamMenuModel.Cell.Kind.SHORTCUT);
-            assertEquals("Caps Lock", text(own.get(0)));
-            assertEquals("Snip\nWin + Shift + S", text(own.get(1)));
+            assertTrue(cards(menu, StreamMenuModel.Cell.Kind.SHORTCUT).isEmpty());
             menu.reveal(SHORTCUTS).performClick();
             TileGrid tiles = findGrid(menu.sheet().getWindow().getDecorView());
             List<String> texts = new ArrayList<>();

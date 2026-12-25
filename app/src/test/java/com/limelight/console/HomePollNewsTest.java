@@ -28,6 +28,7 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowChoreographer;
 import org.robolectric.util.ReflectionHelpers;
 
 import java.time.Duration;
@@ -203,5 +204,38 @@ public class HomePollNewsTest {
         HomeModel updated = ReflectionHelpers.getField(home, "model");
         assertEquals("running badge cleared after disconnect", HomeModel.Badge.NONE, updated.library.get(0).badge);
         assertTrue("running game removed from Continue Playing when idle", updated.continuePlaying.isEmpty());
+    }
+
+    /** Every PC is known (Home came back, or Android made it again): there is nothing to wait for before the games are read. */
+    @Test
+    public void withEveryPcKnownTheFirstLoadStartsAtOnce() {
+        // Every frame would move the clock on, and Home draws them for as long as its worker reads.
+        ShadowChoreographer.setPaused(true);
+        long asked = android.os.SystemClock.uptimeMillis();
+        HomeEmptyStateTest.Home home = open(nativeHost("tower", "Tower", true));
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("the clock stands still", asked, android.os.SystemClock.uptimeMillis());
+        assertTrue("no wait", loads(home) > 0);
+    }
+
+    /** Several saved PCs answer one after the other: each answer used to start the wait for the first games over. */
+    @Test
+    public void lateReportsDoNotPutOffTheFirstLoad() {
+        HomeEmptyStateTest.Home home = open(saved("tower", 0), saved("den", 0));
+        for (int i = 1; i <= 3; i++) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
+            feed.update(saved("den", i));
+        }
+        assertTrue("still waiting for the PCs' first answers", feed.waiting());
+        assertTrue(loads(home) > 0);
+    }
+
+    /** As the manager reads a PC back from its list: paired once, not asked yet. */
+    private static ComputerDetails saved(String uuid, int bitrate) {
+        ComputerDetails saved = nativeHost(uuid, uuid, false);
+        saved.state = null;
+        saved.pairState = null;
+        saved.encoderBitrateKbps = bitrate;
+        return saved;
     }
 }

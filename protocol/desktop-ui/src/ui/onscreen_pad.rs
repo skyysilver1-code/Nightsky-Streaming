@@ -8,16 +8,18 @@
 //! per-control scale slider, symmetric pair mirroring, Reset to default, and Done/Save.
 
 use egui::{
-    Align2, Color32, Context, CornerRadius, FontId, Id, Order, Pos2, Rect, Sense, Stroke,
-    StrokeKind, pos2, vec2,
+    Align2, Context, CornerRadius, FontId, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, pos2,
+    vec2,
 };
 use nightjar_policy::gamepad_constants::button as btn;
 use nightjar_policy::onscreen_pad::{
     ControlId, ControlPlacement, OnScreenPadRuntime, PadBounds, PadLayout, StickVisual,
 };
 
+use crate::menu_style;
 use crate::strings::tr;
-use crate::theme::{obsidian_ruby as ob, regular, semibold, text};
+use crate::theme::{obsidian_ruby as ob, semibold, space, text};
+use crate::ui::Tone;
 
 /// Brand style for face button labels on the virtual on-screen pad.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,7 +78,10 @@ fn control_label(id: ControlId) -> &'static str {
     }
 }
 
-fn face_labels(style: FaceGlyphStyle, swap_face: bool) -> (&'static str, &'static str, &'static str, &'static str) {
+fn face_labels(
+    style: FaceGlyphStyle,
+    swap_face: bool,
+) -> (&'static str, &'static str, &'static str, &'static str) {
     let eff = if swap_face && style == FaceGlyphStyle::Xbox {
         FaceGlyphStyle::Nintendo
     } else {
@@ -159,8 +164,18 @@ fn paint_control(
             let cr = CornerRadius::same(8);
             painter.rect_filled(h_rect, cr, fill_for(pressed));
             painter.rect_filled(v_rect, cr, fill_for(pressed));
-            painter.rect_stroke(h_rect, cr, Stroke::new(rim_width, rim_color), StrokeKind::Inside);
-            painter.rect_stroke(v_rect, cr, Stroke::new(rim_width, rim_color), StrokeKind::Inside);
+            painter.rect_stroke(
+                h_rect,
+                cr,
+                Stroke::new(rim_width, rim_color),
+                StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                v_rect,
+                cr,
+                Stroke::new(rim_width, rim_color),
+                StrokeKind::Inside,
+            );
             let arrow_font = FontId::proportional((radius * 0.30).clamp(10.0, 16.0));
             let d = radius * 0.60;
             for (offset, glyph, flag) in [
@@ -169,8 +184,18 @@ fn paint_control(
                 (vec2(-d, 0.0), "◀", btn::LEFT),
                 (vec2(d, 0.0), "▶", btn::RIGHT),
             ] {
-                let col = if buttons_mask & flag != 0 { ob::RUBY_TEXT } else { ink };
-                painter.text(center + offset, Align2::CENTER_CENTER, glyph, arrow_font.clone(), col);
+                let col = if buttons_mask & flag != 0 {
+                    ob::RUBY_TEXT
+                } else {
+                    ink
+                };
+                painter.text(
+                    center + offset,
+                    Align2::CENTER_CENTER,
+                    glyph,
+                    arrow_font.clone(),
+                    col,
+                );
             }
         }
         ControlId::FaceCluster => {
@@ -193,7 +218,10 @@ fn paint_control(
                 painter.circle_stroke(
                     c,
                     btn_r,
-                    Stroke::new(if down { 1.8 } else { 1.3 }, if down { ob::RUBY_TEXT } else { rim_color }),
+                    Stroke::new(
+                        if down { 1.8 } else { 1.3 },
+                        if down { ob::RUBY_TEXT } else { rim_color },
+                    ),
                 );
                 painter.text(c, Align2::CENTER_CENTER, label, font.clone(), ink);
             }
@@ -201,7 +229,12 @@ fn paint_control(
         other if other.is_pill() => {
             let cr = CornerRadius::same((rect.height() * 0.45).round().clamp(6.0, 18.0) as u8);
             painter.rect_filled(rect, cr, fill_for(pressed));
-            painter.rect_stroke(rect, cr, Stroke::new(rim_width, rim_color), StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                cr,
+                Stroke::new(rim_width, rim_color),
+                StrokeKind::Inside,
+            );
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
@@ -224,9 +257,24 @@ fn paint_control(
     }
 }
 
-fn rect_of(bounds: PadBounds, id: ControlId, placement: ControlPlacement, global_scale: f32) -> Rect {
+fn rect_of(
+    bounds: PadBounds,
+    id: ControlId,
+    placement: ControlPlacement,
+    global_scale: f32,
+) -> Rect {
     let (cx, cy, w, h) = bounds.control_rect(id, placement, global_scale);
     Rect::from_center_size(pos2(cx, cy), vec2(w, h))
+}
+
+/// What the controls stand on in the pane below iPhone Duo's fold, lighter than they are: on the bare
+/// black there their dark faces could not be told from it.
+pub fn draw_deck(ctx: &Context, pane: Rect) {
+    ctx.layer_painter(egui::LayerId::background()).rect_filled(
+        pane,
+        0.0,
+        ob::NIGHT_SURFACE_HIGHEST,
+    );
 }
 
 /// Paints the live non-interactive virtual on-screen gamepad over the stream video.
@@ -308,16 +356,22 @@ pub fn draw_editor(
         .show(ctx, |ui| {
             ui.set_min_size(screen.size());
             let painter = ui.painter();
-            painter.rect_filled(screen, 0.0, Color32::from_black_alpha(115));
+            painter.rect_filled(screen, 0.0, ob::DRAWER_SCRIM);
 
             if editor.snap_to_grid {
-                let grid_stroke = Stroke::new(1.0, Color32::from_white_alpha(20));
+                let grid_stroke = Stroke::new(1.0, ob::SURFACE_HUD_LABEL.gamma_multiply(0.1));
                 for step in 1..20 {
                     let t = step as f32 * 0.05;
                     let gx = bounds.x + t * bounds.w;
                     let gy = bounds.y + t * bounds.h;
-                    painter.line_segment([pos2(gx, bounds.y), pos2(gx, bounds.y + bounds.h)], grid_stroke);
-                    painter.line_segment([pos2(bounds.x, gy), pos2(bounds.x + bounds.w, gy)], grid_stroke);
+                    painter.line_segment(
+                        [pos2(gx, bounds.y), pos2(gx, bounds.y + bounds.h)],
+                        grid_stroke,
+                    );
+                    painter.line_segment(
+                        [pos2(bounds.x, gy), pos2(bounds.x + bounds.w, gy)],
+                        grid_stroke,
+                    );
                 }
             }
 
@@ -329,7 +383,11 @@ pub fn draw_editor(
                     continue;
                 }
                 let rect = rect_of(bounds, id, placement, global_scale);
-                let resp = ui.interact(rect, Id::unique(("osc-edit", id as u8)), Sense::click_and_drag());
+                let resp = ui.interact(
+                    rect,
+                    Id::unique(("osc-edit", id as u8)),
+                    Sense::click_and_drag(),
+                );
                 if resp.clicked() || resp.drag_started() {
                     editor.selected = Some(id);
                 }
@@ -364,61 +422,79 @@ pub fn draw_editor(
         .fade_in(false)
         .anchor(Align2::CENTER_TOP, vec2(0.0, top_y))
         .show(ctx, |ui| {
+            ui.set_max_width((screen.width() - 2.0 * space::M).max(200.0));
             super::stream_hud::capsule(
                 ui,
-                egui::Margin::symmetric(12, 8),
-                super::stream_hud::CAPSULE_RADIUS,
-                |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(tr("Controls layout"))
-                                .font(semibold(text::LABEL))
-                                .color(ob::SURFACE_HUD_LABEL),
-                        );
-                        if let Some(sel) = editor.selected
-                            && let Some(placed) = layout.controls.get(&sel).copied()
-                        {
-                            let mut sc = placed.scale;
-                            let slider = ui.add(
-                                egui::Slider::new(&mut sc, 0.6..=1.8)
-                                    .step_by(0.05)
-                                    .show_value(false),
-                            );
-                            if slider.changed() {
-                                layout.scale_control(sel, sc, editor.mirror);
-                                action = EditorAction::Changed;
-                            }
-                        }
-                        if ui
-                            .selectable_label(
-                                editor.snap_to_grid,
-                                egui::RichText::new(tr("Snap to grid")).font(regular(text::CAPTION)),
-                            )
-                            .clicked()
-                        {
-                            editor.snap_to_grid = !editor.snap_to_grid;
-                        }
-                        if ui
-                            .selectable_label(
-                                editor.mirror,
-                                egui::RichText::new(tr("Mirror pairs")).font(regular(text::CAPTION)),
-                            )
-                            .clicked()
-                        {
-                            editor.mirror = !editor.mirror;
-                        }
-                        if ui.button(tr("Reset")).clicked() {
-                            action = EditorAction::Reset;
-                        }
-                        if ui.button(tr("Done")).clicked() {
-                            editor.active = false;
-                            action = EditorAction::Done;
-                        }
-                    });
-                },
+                egui::Margin::same(space::S as i8),
+                f32::from(crate::theme::radius::PANEL),
+                |ui| action = toolbar(ui, layout, editor).unwrap_or(action),
             );
         });
 
+    action
+}
+
+/// The editor's tools: the size of the control that is chosen, how controls move, and the way out.
+fn toolbar(
+    ui: &mut egui::Ui,
+    layout: &mut PadLayout,
+    editor: &mut EditorState,
+) -> Option<EditorAction> {
+    let mut action = None;
+    // The words and the slider stand on the buttons' middle.
+    ui.spacing_mut().interact_size.y = crate::ui::Size::CONTROL.height;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::splat(space::S);
+        ui.add_space(space::S);
+        ui.label(
+            egui::RichText::new(tr("Controls layout"))
+                .font(semibold(text::CONTROL))
+                .color(super::stream_hud::inks().0),
+        );
+        if let Some(chosen) = editor.selected
+            && let Some(placed) = layout.controls.get(&chosen).copied()
+        {
+            let mut percent = (placed.scale * 100.0).round();
+            let changed = ui
+                .scope(|ui| {
+                    ui.set_max_width(260.0);
+                    crate::theme::slider(
+                        ui,
+                        &mut percent,
+                        60.0..=180.0,
+                        5.0,
+                        crate::theme::percent,
+                        |rail| rail.step_by(5.0),
+                        |field| field.suffix("%").max_decimals(0),
+                    )
+                })
+                .inner
+                .changed();
+            if changed {
+                layout.scale_control(chosen, percent / 100.0, editor.mirror);
+                action = Some(EditorAction::Changed);
+            }
+        }
+        for (label, on) in [
+            (tr("Snap to grid"), &mut editor.snap_to_grid),
+            (tr("Mirror pairs"), &mut editor.mirror),
+        ] {
+            let tone = if *on { Tone::Selected } else { Tone::Plain };
+            let response = menu_style::small_button(ui, label, tone);
+            if response.clicked() {
+                *on = !*on;
+            }
+            response
+                .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, label));
+        }
+        if menu_style::button(ui, tr("Reset")).clicked() {
+            action = Some(EditorAction::Reset);
+        }
+        if menu_style::small_button(ui, tr("Done"), Tone::Primary).clicked() {
+            editor.active = false;
+            action = Some(EditorAction::Done);
+        }
+    });
     action
 }
 

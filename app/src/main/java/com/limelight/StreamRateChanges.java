@@ -20,6 +20,16 @@ final class StreamRateChanges {
     // A request the host has not answered in this long is given up on, loudly.
     static final long ANSWER_MS = 5000;
 
+    /**
+     * Whether the PC counts a bitrate change as it counts a start's bitrate: it answered the query with the bitrate the
+     * stream started with, but for rounding. Rubylight 6.0.1 and older, and any PC over HTTP, set the encoder's own
+     * number, which leaves out error correction and sound: kept for the next start, it would give a worse picture.
+     * As desktop's {@code RateChangeResult::counts_as_start}.
+     */
+    static boolean countsAsStart(int answeredKbps, int startKbps) {
+        return answeredKbps > 0 && answeredKbps * 20L >= startKbps * 19L;
+    }
+
     interface Sender {
         // MoonBridge.sendRateChange: false when it could not be sent.
         boolean send(int serial, int bitrateKbps, int fpsMillihz);
@@ -59,10 +69,17 @@ final class StreamRateChanges {
         // answers a request with a rate once its switch ran, with the bitrate it set then, so a
         // bitrate-only request sent after it is answered first and has the newer bitrate.
         final boolean takesBitrate;
+        // The menu's request came through, but a bitrate set another way before its answer is the stream's.
+        final boolean overtaken;
 
         Outcome(Answer answer, boolean takesBitrate) {
+            this(answer, takesBitrate, false);
+        }
+
+        Outcome(Answer answer, boolean takesBitrate, boolean overtaken) {
             this.answer = answer;
             this.takesBitrate = takesBitrate;
+            this.overtaken = overtaken;
         }
     }
 
@@ -102,6 +119,8 @@ final class StreamRateChanges {
     private long lastOrder;
     // The order of the newest request whose answer set the bitrate; 0 for none yet.
     private long bitrateOrder;
+    // The order of the newest request sent when the bitrate was last set another way (bitrateSet).
+    private long setAfterOrder;
     private int manualOutstanding;
     private int automaticSerial;
     private ClientHintBitrateController automatic;
@@ -205,10 +224,20 @@ final class StreamRateChanges {
         return true;
     }
 
+    // A bitrate the PC set without a request of this class (GameAdaptation.bitrateOverHttp).
+    void bitrateSet() {
+        setAfterOrder = lastOrder;
+    }
+
     Outcome onResult(RateChangeResult result, long nowMs) {
         Request request = outstanding.remove(result.serial);
         if (request == null) return new Outcome(Answer.UNKNOWN, false);
-        boolean takesBitrate = result.bitrateKbps > 0 && request.order > bitrateOrder;
+        // Only a new bitrate asked for alone is answered at once. With a frame rate the answer waits for the switch and
+        // names the bitrate from when the request came, and a refused bitrate set none: one set since stays.
+        boolean setAtOnce = result.bitrateChanged() && result.fpsStatus == RateChangeResult.STATUS_UNCHANGED;
+        boolean counts = result.bitrateKbps > 0 && request.order > bitrateOrder;
+        boolean overtaken = counts && request.manual && !setAtOnce && request.order <= setAfterOrder;
+        boolean takesBitrate = counts && !overtaken;
         if (takesBitrate) bitrateOrder = request.order;
         if (request.query) return new Outcome(Answer.QUERY, takesBitrate);
         if (request.takeover) return new Outcome(Answer.TAKEOVER, takesBitrate);
@@ -217,7 +246,7 @@ final class StreamRateChanges {
             if (automatic != null && takesBitrate && result.bitrateChanged()) {
                 automatic.overridden(result.bitrateKbps, nowMs);
             }
-            return new Outcome(Answer.MANUAL, takesBitrate);
+            return new Outcome(Answer.MANUAL, takesBitrate, overtaken);
         }
         if (automatic == null || result.serial != automaticSerial || !automatic.pending()) {
             return new Outcome(Answer.STALE, takesBitrate);

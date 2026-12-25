@@ -10,7 +10,6 @@ import com.google.android.material.button.MaterialButton;
 import com.limelight.R;
 import com.limelight.ui.ActionSheet;
 import com.limelight.ui.GlassForm;
-import com.limelight.ui.ShellBar;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -20,7 +19,7 @@ import java.util.function.IntConsumer;
 import java.util.function.Supplier;
 
 /**
- * The View button and sheet on Home: grid, list or rows, grouping, sort order and card size. Changes apply once the
+ * The View sheet on Home: grid, list or rows, grouping, sort order and card size. Changes apply once the
  * sheet closes so trying several choices costs a single rebuild.
  */
 public final class HomeViewSheet {
@@ -29,36 +28,6 @@ public final class HomeViewSheet {
 
     HomeViewSheet(Activity activity) {
         this.activity = activity;
-    }
-
-    /** Wires the View button in the top row or phone bottom bar, including D-pad links beside it. */
-    static void setUpButton(Activity activity, Runnable onOpen) {
-        View button = activity.findViewById(R.id.console_view);
-        button.setOnClickListener(v -> onOpen.run());
-        // Nightsky: Search for PCs opens the PC list and starts the search there.
-        View findPcs = activity.findViewById(R.id.find_network_pcs);
-        androidx.appcompat.widget.TooltipCompat.setTooltipText(findPcs, activity.getString(R.string.pc_search_start));
-        findPcs.setOnClickListener(v -> activity.startActivity(HomeSettings.pcList(activity)
-                .putExtra(com.limelight.PcView.EXTRA_SEARCH_NETWORK, true)));
-        GlassForm form = GlassForm.of(activity);
-        if (form != GlassForm.PHONE) {
-            // A TV's layout has one search; the other forms' top row shows its own and hides the foot's.
-            View top = activity.findViewById(R.id.home_search_top);
-            ShellBar.linkTopRow(activity, R.id.home_pc, R.id.custom_presets_button, R.id.find_network_pcs, R.id.console_view,
-                    top != null && top.getVisibility() == View.VISIBLE ? R.id.home_search_top : R.id.home_search);
-            return;
-        }
-        // Keep the phone's host name and top actions readable by putting PC search beside game search.
-        ((ViewGroup) findPcs.getParent()).removeView(findPcs);
-        ((ViewGroup) activity.findViewById(R.id.home_bottom_row)).addView(findPcs);
-        // A phone's bar is at the foot: View is past its last tab.
-        ViewGroup tabs = activity.findViewById(R.id.shell_bar_items);
-        if (tabs != null && tabs.getChildCount() > 0) {
-            View last = tabs.getChildAt(tabs.getChildCount() - 1);
-            last.setNextFocusRightId(R.id.console_view);
-            button.setNextFocusLeftId(last.getId());
-        }
-        button.setNextFocusRightId(R.id.console_view);
     }
 
     /** Opens the View sheet if not already showing; saves and recreates the activity on close when changed. */
@@ -71,7 +40,7 @@ public final class HomeViewSheet {
             setView.accept(updated);
             updated.save(PreferenceManager.getDefaultSharedPreferences(activity));
         };
-        // Off a phone View sits in the top row: its panel hangs under it, as the PC sheet hangs under the capsule.
+        // Off a phone the panel hangs under its button, at the end of the first heading.
         ActionSheet sheet = GlassForm.of(activity) == GlassForm.PHONE
                 ? new ActionSheet(activity, activity.getString(R.string.home_view))
                 : ActionSheet.under(activity, activity.getString(R.string.home_view),
@@ -82,6 +51,12 @@ public final class HomeViewSheet {
         LinearLayout[] columns = television ? sheet.addColumns(2) : null;
         LinearLayout left = columns == null ? null : columns[0];
         LinearLayout right = columns == null ? null : columns[1];
+        if (GlassForm.of(activity) == GlassForm.PHONE && activity instanceof ConsoleHomeActivity) {
+            sheet.addAction(R.drawable.ic_library, activity.getString(R.string.console_all_games_title)).setOnClickListener(v -> {
+                sheet.dismiss();
+                activity.startActivity(new android.content.Intent(activity, ((ConsoleHomeActivity) activity).allGamesActivity()));
+            });
+        }
         addSection(sheet, left, R.string.home_view_layout);
         // A list's lines have one size, so Size shows only for the covers' layouts.
         View[] sizeSection = new View[2];
@@ -108,10 +83,7 @@ public final class HomeViewSheet {
         addSection(sheet, right, R.string.home_view_sort);
         addSortChoices(activity, sheet, right, current, persist, model.hasPlaytime());
         sizeSection[0] = addSection(sheet, right, R.string.home_view_size);
-        sizeSection[1] = addChoices(sheet, right,
-                new int[] {R.drawable.ic_view_size_small, R.drawable.ic_view_size_medium, R.drawable.ic_view_size_large},
-                new int[] {R.string.home_view_size_small, R.string.home_view_size_medium, R.string.home_view_size_large},
-                current.get().size.ordinal(), at -> persist.accept(current.get().with(HomeView.Size.values()[at])));
+        sizeSection[1] = addSizes(sheet, right, current.get().size, size -> persist.accept(current.get().with(size)));
         for (View part : sizeSection) {
             part.setVisibility(current.get().layout == HomeView.Layout.LIST ? View.GONE : View.VISIBLE);
         }
@@ -134,6 +106,32 @@ public final class HomeViewSheet {
             sheet.setOnClosed(null);
             if (sheet.isShowing()) sheet.dismiss();
         }
+    }
+
+    /**
+     * Layout and Card size for a PC's own list, in the sheet itself: the same words and pictures as Home's, without Rows,
+     * which are Home's shelves. {@code lines} says whether the list stands as lines now; {@code choose} saves and shows a choice.
+     */
+    public static void addLibraryChoices(ActionSheet sheet, boolean lines, HomeView.Size size,
+                                         Consumer<HomeView.Layout> chooseLayout, Consumer<HomeView.Size> chooseSize) {
+        sheet.addSection(R.string.home_view_layout);
+        View[] sizeSection = new View[2];
+        addChoices(sheet, null, new int[] {R.drawable.ic_library, R.drawable.ic_view_list},
+                new int[] {R.string.home_view_layout_grid, R.string.home_view_layout_list}, lines ? 1 : 0, at -> {
+                    chooseLayout.accept(at == 0 ? HomeView.Layout.GRID : HomeView.Layout.LIST);
+                    for (View part : sizeSection) part.setVisibility(at == 0 ? View.VISIBLE : View.GONE);
+                });
+        // As on Home: a list's lines have one size.
+        sizeSection[0] = sheet.addSection(R.string.home_view_size);
+        sizeSection[1] = addSizes(sheet, null, size, chooseSize);
+        for (View part : sizeSection) part.setVisibility(lines ? View.GONE : View.VISIBLE);
+    }
+
+    private static LinearLayout addSizes(ActionSheet sheet, ViewGroup column, HomeView.Size size, Consumer<HomeView.Size> choose) {
+        return addChoices(sheet, column,
+                new int[] {R.drawable.ic_view_size_small, R.drawable.ic_view_size_medium, R.drawable.ic_view_size_large},
+                new int[] {R.string.home_view_size_small, R.string.home_view_size_medium, R.string.home_view_size_large},
+                size.ordinal(), at -> choose.accept(HomeView.Size.values()[at]));
     }
 
     private static int groupIcon(HomeView.Group group) {

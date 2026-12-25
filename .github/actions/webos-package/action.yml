@@ -1,0 +1,52 @@
+name: LG TV package
+description: >-
+  Compiles Nightjar for LG TVs (32-bit ARM, linked with zig), packs the one .ipk for all of them and
+  checks what is in it.
+  The release and Rubylight's CI both build with this. The caller installs Rust (RUSTUP_TOOLCHAIN).
+
+inputs:
+  version:
+    description: The version the package must have. Left out, any version passes.
+    default: ''
+
+outputs:
+  package:
+    description: The .ipk, relative to Nightjar's folder
+    value: ${{ steps.build.outputs.package }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Zig
+      id: zig
+      shell: bash
+      run: |
+        version=0.15.2 sha256=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+        # A caller may cache this folder. The checksum is checked either way.
+        downloads="$HOME/.cache/nightjar-webos"
+        archive="$downloads/zig-x86_64-linux-$version.tar.xz"
+        mkdir -p "$downloads"
+        [ -f "$archive" ] || curl -sSLf --retry 10 --retry-delay 30 --retry-all-errors -o "$archive" \
+          "https://ziglang.org/download/$version/zig-x86_64-linux-$version.tar.xz"
+        echo "$sha256  $archive" | sha256sum -c -
+        mkdir -p "$RUNNER_TEMP/zig"
+        tar -xf "$archive" -C "$RUNNER_TEMP/zig"
+        echo "folder=$RUNNER_TEMP/zig/zig-x86_64-linux-$version" >> "$GITHUB_OUTPUT"
+    - name: Build and check the package
+      id: build
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        ZIG: ${{ steps.zig.outputs.folder }}
+      run: |
+        # Nightjar's folder: the repository in nightjar, client/ in Rubylight.
+        cd "$GITHUB_ACTION_PATH/../../.."
+        export PATH="$ZIG:$PATH"
+        zig version
+        {
+          bash protocol/build-webos.sh
+          package=$(ls protocol/target/webos/com.butterpollo.nightjar_*_arm.ipk)
+          ls -lh "$package"
+          python3 scripts/check_webos_package.py "$package" --max-glibc 2.24 ${VERSION:+--version "$VERSION"}
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+        } 2>&1 | tee "$RUNNER_TEMP/webos-package.log"

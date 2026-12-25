@@ -34,13 +34,8 @@ import java.util.Date;
 @Config(sdk = 29, application = Application.class)
 public class InvitesTest {
     private static X509Certificate certificate() throws Exception {
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(2048);
-        KeyPair keys = generator.generateKeyPair();
-        X500Name name = new X500Name("CN=Invited PC");
-        return new JcaX509CertificateConverter().getCertificate(new JcaX509v3CertificateBuilder(
-                name, BigInteger.ONE, new Date(0), new Date(4102444800000L), name, keys.getPublic())
-                .build(new JcaContentSignerBuilder("SHA256withRSA").build(keys.getPrivate())));
+        com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
+        return com.limelight.nvstream.http.TestHttpServer.hostCert();
     }
 
     private static JSONObject redeemed(String address, X509Certificate certificate) throws Exception {
@@ -65,6 +60,14 @@ public class InvitesTest {
         assertEquals(context.getString(R.string.invite_expired), Invites.errorText(context, Invites.EXPIRED));
         assertEquals(context.getString(R.string.invite_not_a_link), Invites.errorText(context, Invites.NOT_AN_INVITE));
         assertEquals(context.getString(R.string.invite_known_pc), Invites.errorText(context, Invites.KNOWN_PC));
+        assertEquals("the words for every path stay out of a friend's way", context.getString(R.string.invite_pc_silent),
+                Invites.errorText(context, "The PC could not be reached. Tried the local network: no address known; "
+                        + "a direct internet path: the PC did not answer in time."));
+        assertEquals(context.getString(R.string.invite_network_blocks), Invites.errorText(context,
+                "a direct internet path: this device's network blocks UDP to the internet"));
+        String off = "Pairing is turned off on this PC. In the Rubylight console, open Devices and choose Allow pairing.";
+        assertEquals("the PC's own reason, quoted in the app's language", context.getString(R.string.pair_pc_says, off),
+                Invites.errorText(context, "The PC says: “" + off + "”"));
         assertEquals("No path reached the PC", Invites.errorText(context, "No path reached the PC"));
     }
 

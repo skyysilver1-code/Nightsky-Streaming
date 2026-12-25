@@ -4,6 +4,7 @@
 
 mod ime;
 mod overlay_bounds;
+mod screen;
 mod stage;
 
 use std::collections::HashMap;
@@ -13,9 +14,31 @@ use std::time::{Duration, Instant};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, TextureId, Vec2};
 use sdl3_sys::everything::*;
 
-#[cfg(test)]
-use crate::live_glass::{Stage, LIVE_BACKDROP};
 use crate::live_glass::{self, Chain, Glass, Tier};
+#[cfg(test)]
+use crate::live_glass::{LIVE_BACKDROP, Stage};
+
+/// A text field's keyboard on tvOS (`Gui::text_field`).
+#[derive(Clone, Copy, Debug, Default)]
+struct TextField {
+    focused: bool,
+    open: bool,
+    /// The Select that opened it is still down: its release belongs to it.
+    arming: bool,
+    /// The keyboard was asked for last frame: SDL's state then says whether it is still up.
+    shown: bool,
+    /// A paired keyboard, not the remote, was the last to press a key: a focused field takes its
+    /// typing at once, as on any computer.
+    keyboard: bool,
+    /// When the remote's select went down, while it is held: let go before [`HOLD_OK`] it is Go,
+    /// held that long it is More (Hold Select; a remote has no Y).
+    held: Option<std::time::Instant>,
+    /// The hold became More: its release is not Go too.
+    long: bool,
+}
+
+/// How long the remote's select is held to be More.
+const HOLD_OK: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub struct Gui {
     pub ctx: egui::Context,
@@ -23,15 +46,21 @@ pub struct Gui {
     /// Queried once per renderer, including when switching between the launcher and a stream.
     max_texture_side: Option<usize>,
     events: Vec<Event>,
+    /// Insert controller taps in SDL order only once the launcher is about to draw.
+    launcher_nav: Vec<(usize, Key)>,
     modifiers: Modifiers,
     start: Instant,
-    xy: Vec<f32>,
-    colors: Vec<SDL_FColor>,
+    mesh_scratch: stage::MeshGeometry,
     cursor: Option<egui::CursorIcon>,
     cursors: HashMap<i32, *mut SDL_Cursor>,
     focused: bool,
     ime_composing: bool,
     ime_area: Option<([i32; 4], i32)>,
+    /// tvOS: a text field with focus asks for no keyboard until it is opened with Select, so moving
+    /// focus across one (the remote passes Settings' search on the way up) does not bring up the
+    /// full-screen keyboard. `focused` is whether a field had focus last frame, `open` whether the
+    /// player opened it.
+    text_field: TextField,
     /// Screen readers, once attached to the window (a11y.rs).
     a11y: Option<crate::a11y::Accessibility>,
     /// Whether the coming passes are worth a screen reader's tree (see [`Self::set_readable`]).
@@ -71,13 +100,27 @@ pub struct Gui {
     deferred_events: Vec<Event>,
     /// True while routing the current touch-down batch into `deferred_events`.
     deferring_touch_frame: bool,
+    /// Where and when the finger SDL makes its virtual mouse of went down; again from where it last moved to.
+    resting: Option<(Pos2, Instant)>,
+    /// iPhone Duo: the finger that taps while another only rests on the glass (`take_over`).
+    tapping: Option<u64>,
+    /// H3: When true (Work toolbar overlay), ignore SDL's synthetic pen-to-mouse events
+    /// (`SDL_PEN_MOUSEID`) so one pen interaction never drives BOTH local GUI and remote pen input.
+    ignore_synthetic_pen_mouse: bool,
 }
+
+/// How long the first finger has to have rested, and how little it may have moved meanwhile in
+/// points, before another finger's tap counts beside it: past egui's longest click, so that letting
+/// go of the first never clicks.
+const RESTED: Duration = Duration::from_millis(850);
+const REST_SLOP: f32 = 10.0;
 
 /// What a stream overlay pass drew: the digest of its inputs, and the shapes themselves.
 #[derive(Default)]
 struct OverlayShown {
     digest: Option<u64>,
     primitives: Vec<egui::epaint::ClippedPrimitive>,
+    geometry: stage::OverlayGeometry,
     ppp: f32,
     bounds: Option<[i32; 4]>,
     /// `live_glass::frame_print` of the shapes, kept only by [`Gui::overlay_paint_unchanged`].
@@ -87,13 +130,24 @@ struct OverlayShown {
 /// Whether an overlay pass runs egui, or repaints the shapes the last pass drew. Egui runs when a
 /// screen that takes input is up (`live`), when input reached egui, when egui asked for another
 /// pass, or when what the pass draws (`digest`, against `shown`) differs from the last one's.
-pub fn overlay_must_run(shown: Option<u64>, digest: u64, live: bool, input: bool, animating: bool) -> bool {
+pub fn overlay_must_run(
+    shown: Option<u64>,
+    digest: u64,
+    live: bool,
+    input: bool,
+    animating: bool,
+) -> bool {
     live || input || animating || shown != Some(digest)
 }
 
 /// Whether a pass that ran egui can skip painting because the KMS overlay plane already shows
 /// exactly these shapes: the plane keeps its frame, the shapes print as before, no texture changed.
-pub fn overlay_paint_skippable(keeps_frame: bool, shown: Option<u64>, print: u64, textures: bool) -> bool {
+pub fn overlay_paint_skippable(
+    keeps_frame: bool,
+    shown: Option<u64>,
+    print: u64,
+    textures: bool,
+) -> bool {
     keeps_frame && !textures && shown == Some(print)
 }
 
@@ -105,7 +159,9 @@ pub fn clipboard_text() -> Option<String> {
         if text.is_null() {
             return None;
         }
-        let pasted = std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned();
+        let pasted = std::ffi::CStr::from_ptr(text)
+            .to_string_lossy()
+            .into_owned();
         SDL_free(text.cast());
         Some(pasted).filter(|t| !t.is_empty())
     }
@@ -125,16 +181,28 @@ impl Scale {
     pub fn of(window: *mut SDL_Window) -> Self {
         let (mut w, mut h) = (0, 0);
         // SAFETY: a live window.
-        let (display, density) = unsafe {
+        let density = unsafe {
             SDL_GetWindowSize(window, &mut w, &mut h);
-            (SDL_GetWindowDisplayScale(window), SDL_GetWindowPixelDensity(window))
+            SDL_GetWindowPixelDensity(window)
         };
         let density = if density > 0.0 { density } else { 1.0 };
-        let pixels_per_point = if display > 0.0 { display } else { density };
         Self {
-            pixels_per_point,
+            pixels_per_point: screen::system_scale(window) / screen::enlarged(window),
             density,
             size: Vec2::new(w.max(0) as f32, h.max(0) as f32),
+        }
+    }
+
+    /// egui's points to pixels for a pass that draws `output_w` pixels across. On Apple TV that
+    /// is the drawable's width over the window's width in points: UIKit sizes the Metal drawable
+    /// from its layer's scale, set when the view was made, while SDL's display scale follows the
+    /// screen's scale now. After the TV woke the two once differed, and the launcher and the
+    /// Control Center drew at twice their size until Nightjar was opened again.
+    pub fn for_output(&self, output_w: i32) -> f32 {
+        if cfg!(target_os = "tvos") && self.size.x > 0.0 && output_w > 0 {
+            output_w as f32 / self.size.x
+        } else {
+            self.pixels_per_point
         }
     }
 
@@ -142,22 +210,6 @@ impl Scale {
     pub fn point(&self, x: f32, y: f32) -> Pos2 {
         let f = self.density / self.pixels_per_point;
         Pos2::new(x * f, y * f)
-    }
-}
-
-/// The monitor's size in egui points (the OS scale divided out): Auto's zoom follows it, and it
-/// is read every frame, so docking or undocking changes the zoom without a restart.
-fn monitor_size(window: *mut SDL_Window, scale: &Scale) -> Option<Vec2> {
-    // SAFETY: a live window; the mode pointer is owned by SDL.
-    unsafe {
-        let mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
-        if mode.is_null() {
-            return None;
-        }
-        let mode = &*mode;
-        let density = if mode.pixel_density > 0.0 { mode.pixel_density } else { 1.0 };
-        let points = if scale.pixels_per_point > 0.0 { scale.pixels_per_point } else { 1.0 };
-        Some(Vec2::new(mode.w.max(0) as f32 * density / points, mode.h.max(0) as f32 * density / points))
     }
 }
 
@@ -191,6 +243,7 @@ fn key_of(code: SDL_Keycode) -> Option<Key> {
         SDLK_INSERT => Key::Insert,
         SDLK_F1 => Key::F1,
         SDLK_F2 => Key::F2,
+        SDLK_F6 => Key::F6,
         SDLK_F10 => Key::F10,
         SDLK_F11 => Key::F11,
         SDLK_EQUALS => Key::Equals,
@@ -228,8 +281,20 @@ fn modifiers_of(m: SDL_Keymod) -> Modifiers {
         alt: has(SDL_KMOD_ALT),
         ctrl,
         shift: has(SDL_KMOD_SHIFT),
-        mac_cmd: cfg!(any(target_os = "macos", target_os = "ios")) && has(SDL_KMOD_GUI),
-        command: if cfg!(any(target_os = "macos", target_os = "ios")) { has(SDL_KMOD_GUI) } else { ctrl },
+        mac_cmd: cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )) && has(SDL_KMOD_GUI),
+        command: if cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )) {
+            has(SDL_KMOD_GUI)
+        } else {
+            ctrl
+        },
     }
 }
 
@@ -261,9 +326,13 @@ fn follow_focus_inset(ui: &mut egui::Ui, last: &mut Option<egui::Id>, top_inset:
     }
     *last = focused;
     if let Some(response) = focused.and_then(|id| ui.ctx().read_response(id))
-        && holds(ui, &response) {
-            ui.scroll_to_rect(response.rect.with_min_y(response.rect.top() - top_inset), None);
-        }
+        && holds(ui, &response)
+    {
+        ui.scroll_to_rect(
+            response.rect.with_min_y(response.rect.top() - top_inset),
+            None,
+        );
+    }
 }
 
 /// Whether the scroll area whose content `ui` is holds the widget: not a header or a side list
@@ -283,47 +352,61 @@ fn holds(ui: &egui::Ui, response: &egui::Response) -> bool {
 }
 
 impl Gui {
-    /// Sizes the stream overlay pass for the current window and Control Center scale: while the
-    /// Control Center is open with its own scale (`control_center_scale != 0`), that scale applies
-    /// without resizing the stream or launcher; otherwise `ui_zoom` (including Auto for the active
-    /// display mode) applies.
+    /// Sizes the stream overlay pass for the current window: at `center` percent while the Control
+    /// Center is open, which has a size of its own and scales neither the stream nor the launcher,
+    /// otherwise at `ui_zoom` (including Auto for the active display mode).
     pub(crate) fn follow_overlay_zoom(
         &self,
         window: *mut SDL_Window,
-        menu_visible: bool,
         ui_zoom: u32,
-        control_center_scale: u32,
+        center: Option<f32>,
     ) -> f32 {
-        let zoom = if (menu_visible && control_center_scale != 0) || ui_zoom != 0 {
-            nightjar_desktop_ui::ui::viewport_scale::overlay_zoom_percent(
-                menu_visible,
-                ui_zoom,
-                control_center_scale,
-                None,
-                1.0,
-            ) as f32
-                / 100.0
-        } else {
-            let scale = Scale::of(window);
-            let height = monitor_size(window, &scale).map(|size| size.y);
-            nightjar_desktop_ui::ui::viewport_scale::overlay_zoom_percent(
-                menu_visible,
-                ui_zoom,
-                control_center_scale,
-                height,
-                scale.pixels_per_point,
-            ) as f32
-                / 100.0
-        };
+        use nightjar_desktop_ui::ui::viewport_scale;
+        let percent = center.unwrap_or_else(|| {
+            let percent = if ui_zoom != 0 {
+                viewport_scale::zoom_percent(ui_zoom, None, 1.0)
+            } else {
+                let height = screen::monitor_size(window).map(|size| size.y);
+                viewport_scale::zoom_percent(ui_zoom, height, screen::system_scale(window))
+            };
+            viewport_scale::fitted(percent, || {
+                let scale = Scale::of(window);
+                Some(scale.point(scale.size.x, scale.size.y).to_vec2())
+            }) as f32
+        });
+        let zoom = percent / 100.0;
         if (self.ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
             self.ctx.set_zoom_factor(zoom);
         }
         zoom
     }
 
+    /// What the sizes of the performance overlay and the Control Center follow on this window's screen.
+    pub(crate) fn overlay_size_on(
+        &self,
+        window: *mut SDL_Window,
+        ui_zoom: u32,
+    ) -> nightjar_policy::overlay::SizeOn {
+        use nightjar_desktop_ui::ui::viewport_scale;
+        let scale = Scale::of(window);
+        let screen = viewport_scale::Screen {
+            height_points: screen::monitor_size(window).map(|size| size.y),
+            os_scale: screen::system_scale(window),
+            pixels_per_point: scale.pixels_per_point,
+            inches: screen::diagonal(window),
+            touch: crate::startup::has_touch_screen(),
+            game_mode: crate::handheld::gamescope(),
+        };
+        let percent = viewport_scale::zoom_percent(ui_zoom, screen.height_points, screen.os_scale);
+        let interface = viewport_scale::fitted(percent, || {
+            Some(scale.point(scale.size.x, scale.size.y).to_vec2())
+        });
+        viewport_scale::overlay_size_on(interface as f32, &screen)
+    }
+
     pub fn new() -> Self {
         let ctx = egui::Context::default();
-        // The UI zoom is ours (85-250 % steps, saved in the settings); egui's own Ctrl+=/-/0 would
+        // The UI zoom is ours (85-400 % steps, saved in the settings); egui's own Ctrl+=/-/0 would
         // zoom outside those steps and never be saved.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         Self {
@@ -331,26 +414,22 @@ impl Gui {
             textures: HashMap::new(),
             max_texture_side: None,
             events: Vec::new(),
+            launcher_nav: Vec::new(),
             modifiers: Modifiers::NONE,
             start: Instant::now(),
-            xy: Vec::new(),
-            colors: Vec::new(),
+            mesh_scratch: stage::MeshGeometry::default(),
             cursor: None,
             cursors: HashMap::new(),
             focused: true,
             ime_composing: false,
             ime_area: None,
+            text_field: TextField::default(),
             a11y: None,
             readable: true,
             ran: Instant::now(),
             repaint_delay: Duration::MAX,
-            glass: {
-                let glass = Glass::new(live_glass::forced_by(std::env::var("NIGHTJAR_GLASS").ok().as_deref()));
-                // The probe's result and crash guard live beside the settings; tests keep theirs in memory.
-                #[cfg(not(test))]
-                let glass = glass.remembering(nightjar_desktop_ui::live_glass::Memory::in_config_dir());
-                glass
-            },
+            // Opaque desktop surfaces need no live blur probe, GPU readback or crash guard.
+            glass: Glass::new(Some(Tier::Baked)),
             chain: Chain::default(),
             over_video_set: None,
             tier_set: None,
@@ -364,6 +443,172 @@ impl Gui {
             touch_release_pending: false,
             deferred_events: Vec::new(),
             deferring_touch_frame: false,
+            resting: None,
+            tapping: None,
+            ignore_synthetic_pen_mouse: false,
+        }
+    }
+
+    /// H3: Configures whether this `Gui` rejects SDL's pen-synthesized mouse events
+    /// (`SDL_PEN_MOUSEID`), used by Work overlay toolbars to guarantee mutual exclusion
+    /// between local modal/toolbar UI and remote pen input.
+    pub fn set_ignore_synthetic_pen_mouse(&mut self, ignore: bool) {
+        self.ignore_synthetic_pen_mouse = ignore;
+    }
+
+    pub(crate) fn window_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub(crate) fn queue_launcher_nav(&mut self, key: Key) {
+        self.launcher_nav.push((self.events.len(), key));
+    }
+
+    pub(crate) fn cancel_launcher_nav(&mut self) {
+        self.launcher_nav.clear();
+    }
+
+    pub(crate) fn apply_launcher_nav(&mut self, launcher: &mut crate::ui::Launcher) {
+        // controller_key may also request focus or mark Escape as a pad press.
+        // Work backwards so inserting each tap preserves the earlier positions.
+        for (at, key) in self.launcher_nav.drain(..).rev() {
+            self.events
+                .splice(at..at, launcher.controller_key(&self.ctx, key));
+        }
+    }
+
+    pub(crate) fn set_launcher_focus(&mut self, focused: bool) {
+        self.set_window_focus(focused);
+        if focused {
+            return;
+        }
+        // Keep earlier focus transitions and any SC26 cancellation in the same SDL batch.
+        self.cancel_launcher_nav();
+        self.events.retain(|e| !matches!(e, Event::Key { .. }));
+        self.text_field.held = None;
+
+        // SDL can lose the release outside the window. Include presses and releases
+        // queued since egui last ran, including any buttons already cancelled above.
+        let mut held = self
+            .ctx
+            .input(|i| Self::MOUSE_BUTTONS.map(|b| i.pointer.button_down(b)));
+        for event in &self.events {
+            if let Event::PointerButton {
+                button, pressed, ..
+            } = event
+                && let Some(index) = Self::MOUSE_BUTTONS.iter().position(|b| b == button)
+            {
+                held[index] = *pressed;
+            }
+        }
+        self.cancel_pointer_buttons(held, None);
+    }
+
+    /// The launcher after a stream. The game took the release of what was pressed over it, such as
+    /// the Enter that closed the Control Center: egui must not go on taking that key as held.
+    pub(crate) fn launcher_after_stream(&mut self, focused: bool) {
+        self.set_launcher_focus(false);
+        if focused {
+            self.set_launcher_focus(true);
+        }
+    }
+
+    const MOUSE_BUTTONS: [PointerButton; 3] = [
+        PointerButton::Primary,
+        PointerButton::Secondary,
+        PointerButton::Middle,
+    ];
+
+    pub(crate) fn cancel_pointer_buttons(&mut self, held: [bool; 3], fallback: Option<Pos2>) {
+        if !held.contains(&true) {
+            return;
+        }
+        // Invalidate clicks before releasing. End a drag at its real position so
+        // a slider never jumps to the off-screen cancellation point.
+        const AWAY: Pos2 = Pos2::new(-1.0e5, -1.0e5);
+        let pos = if self.ctx.dragged_id().is_some() {
+            self.ctx
+                .input(|i| i.pointer.latest_pos())
+                .or(fallback)
+                .unwrap_or(AWAY)
+        } else {
+            AWAY
+        };
+        self.push(Event::PointerMoved(AWAY));
+        for (button, down) in Self::MOUSE_BUTTONS.into_iter().zip(held) {
+            if down {
+                self.push(Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        }
+        self.pointer_gone();
+    }
+
+    /// B2: Discards all queued/deferred input, modifiers, and touch state (called when a
+    /// Workstation attachment is invalidated or replaced so stale input can never confirm a
+    /// dialog or fire against the replacement attachment).
+    pub fn clear_pending_input(&mut self) {
+        self.events.clear();
+        self.launcher_nav.clear();
+        self.deferred_events.clear();
+        self.clear_touch_state();
+        self.modifiers = Modifiers::NONE;
+        self.text_field = TextField::default();
+        self.ime_composing = false;
+        self.ime_area = None;
+    }
+
+    /// H3: Converts SDL window coordinates `(x, y)` into the exact egui logical point space
+    /// used by `WorkToolbar` and `handle_pen_as_pointer` (accounting for both display scale
+    /// density and egui `zoom_factor`).
+    pub fn sdl_point_to_egui(&self, x: f32, y: f32, scale: Scale) -> Pos2 {
+        let zoom = self.ctx.zoom_factor().max(f32::EPSILON);
+        let p = scale.point(x, y);
+        Pos2::new(p.x / zoom, p.y / zoom)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ctx(&self) -> &egui::Context {
+        &self.ctx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_events_len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// H3: Routes a native SDL3 pen event (`SDL_EVENT_PEN_MOTION`, `SDL_EVENT_PEN_DOWN`,
+    /// `SDL_EVENT_PEN_UP`) to local egui UI when a modal dialog or toolbar explicitly
+    /// captures stylus input instead of forwarding it remotely.
+    pub fn handle_pen_as_pointer(&mut self, event: &SDL_Event, scale: Scale) -> bool {
+        // SAFETY: union member accessed matches `event.r#type`.
+        unsafe {
+            match SDL_EventType(event.r#type) {
+                SDL_EVENT_PEN_MOTION => {
+                    self.clear_touch_state();
+                    let pos = self.sdl_point_to_egui(event.pmotion.x, event.pmotion.y, scale);
+                    self.push_event(Event::PointerMoved(pos));
+                    true
+                }
+                SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP => {
+                    self.clear_touch_state();
+                    let pos = self.sdl_point_to_egui(event.ptouch.x, event.ptouch.y, scale);
+                    let pressed = SDL_EventType(event.r#type) == SDL_EVENT_PEN_DOWN;
+                    self.push_event(Event::PointerMoved(pos));
+                    self.push_event(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: self.modifiers,
+                    });
+                    true
+                }
+                _ => false,
+            }
         }
     }
 
@@ -372,6 +617,7 @@ impl Gui {
     pub fn release_renderer(&mut self) {
         self.chain.release();
         self.overlay.digest = None;
+        self.overlay.geometry = stage::OverlayGeometry::default();
         for (_, texture) in self.textures.drain() {
             // SAFETY: textures we created, on the renderer still alive.
             unsafe { SDL_DestroyTexture(texture) };
@@ -383,6 +629,7 @@ impl Gui {
     pub fn renderer_changed(&mut self) {
         self.max_texture_side = None;
         self.overlay.digest = None;
+        self.overlay.geometry = stage::OverlayGeometry::default();
         resend_fonts(&self.ctx);
         self.glass.renderer_changed();
         self.on_screen = None;
@@ -427,19 +674,40 @@ impl Gui {
 
     /// How long until egui wants its next pass, at most one per `frame` after the last: hover
     /// fades, smooth scrolling, an opening list or a layout settling after a click ask for frames
-    /// of their own, without any input arriving. None while nothing animates.
+    /// of their own, without any input arriving. None while nothing animates and no remote select
+    /// is held: a held one wakes the loop when it becomes More, with no input arriving then either.
     pub fn repaint_in(&self, frame: Duration) -> Option<Duration> {
-        if self.repaint_delay == Duration::MAX {
-            return None;
+        let now = Instant::now();
+        let hold = self
+            .text_field
+            .held
+            .filter(|_| !self.text_field.long)
+            .map(|since| (since + HOLD_OK).saturating_duration_since(now));
+        let egui = (self.repaint_delay != Duration::MAX)
+            .then(|| (self.ran + self.repaint_delay.max(frame)).saturating_duration_since(now));
+        match (egui, hold) {
+            (Some(egui), Some(hold)) => Some(egui.min(hold)),
+            (egui, hold) => egui.or(hold),
         }
-        let due = self.ran + self.repaint_delay.max(frame);
-        Some(due.saturating_duration_since(Instant::now()))
     }
 
     /// Gives screen readers the launcher and the stream menu. Call before the window is shown.
-    pub fn attach_accessibility(&mut self, window: *mut SDL_Window, wake: crate::hosts::Waker) -> Result<(), String> {
+    pub fn attach_accessibility(
+        &mut self,
+        window: *mut SDL_Window,
+        wake: crate::hosts::Waker,
+    ) -> Result<(), String> {
         self.a11y = Some(crate::a11y::Accessibility::attach(window, wake)?);
         Ok(())
+    }
+
+    /// iPhone and iPad, once a turn of the main loop (`Accessibility::follow`).
+    #[cfg(target_os = "ios")]
+    pub fn follow_screen_reader(&mut self, window: *mut SDL_Window) {
+        let readable = self.readable;
+        if let Some(a11y) = &mut self.a11y {
+            a11y.follow(window, readable);
+        }
     }
 
     /// The launcher and a stream's menu are read to screen readers; a stream's frames without its
@@ -479,11 +747,81 @@ impl Gui {
         self.touch_button_down = false;
         self.touch_cleared_this_release = false;
         self.touch_release_pending = false;
+        self.resting = None;
+        self.tapping = None;
+    }
+
+    /// iPhone Duo: SDL's virtual mouse follows the first finger alone, so one that only holds the
+    /// phone, as a hand does while it folds it, made every other finger's taps do nothing. A finger
+    /// that comes down while the first has rested becomes the pointer until it lifts. Returns
+    /// whether it did.
+    ///
+    /// Folding can also lose a finger's release with the screen it was on. SDL then holds its
+    /// virtual mouse for that finger for good and no later one gets a press: a finger that comes
+    /// down without one (SDL sends it first) is the pointer itself.
+    fn take_over(&mut self, finger: u64, at: Pos2) -> bool {
+        if self.tapping.is_none()
+            && !self.touch_button_down
+            && nightjar_desktop_ui::ui::safe_area::duo(&self.ctx).is_some()
+        {
+            self.tapping = Some(finger);
+            self.begin_touch_clear_if_needed();
+            self.push_event(Event::PointerMoved(at));
+            self.push_primary(at, true);
+            return true;
+        }
+        let Some((held, since)) = self.resting else {
+            return false;
+        };
+        if self.tapping.is_some()
+            || !self.touch_button_down
+            || since.elapsed() < RESTED
+            || nightjar_desktop_ui::ui::safe_area::duo(&self.ctx).is_none()
+        {
+            return false;
+        }
+        self.tapping = Some(finger);
+        // The resting finger lets go of what it is on: held this long, that is no click.
+        self.push_primary(held, false);
+        self.begin_touch_clear_if_needed();
+        self.push_event(Event::PointerMoved(at));
+        self.push_primary(at, true);
+        true
+    }
+
+    fn push_primary(&mut self, pos: Pos2, pressed: bool) {
+        self.push_event(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: self.modifiers,
+        });
+    }
+
+    /// A press and release of `key`, as a key the launcher binds would send them.
+    fn push_key(&mut self, key: Key) {
+        for pressed in [true, false] {
+            self.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: self.modifiers,
+            });
+        }
     }
 
     /// Drains queued events for one egui pass, appending `PointerGone` if a touch ended without
     /// a matching `SDL_TOUCH_MOUSEID` button release.
     pub(crate) fn take_events(&mut self) -> Vec<Event> {
+        // The remote's select held long enough is More (the launcher's F), once.
+        if let Some(since) = self.text_field.held.filter(|_| !self.text_field.long)
+            && since.elapsed() >= HOLD_OK
+        {
+            self.text_field.long = true;
+            self.push_key(Key::F);
+        }
+        self.launcher_nav.clear();
         let mut events = std::mem::take(&mut self.events);
         if self.touch_release_pending && !self.deferring_touch_frame {
             events.push(Event::PointerGone);
@@ -545,7 +883,19 @@ impl Gui {
             match kind {
                 SDL_EVENT_MOUSE_MOTION => {
                     let m = event.motion;
+                    if self.ignore_synthetic_pen_mouse && m.which == SDL_PEN_MOUSEID {
+                        return false;
+                    }
                     if m.which == SDL_TOUCH_MOUSEID {
+                        if self.tapping.is_some() {
+                            return true;
+                        }
+                        if self
+                            .resting
+                            .is_some_and(|(from, _)| from.distance(point(m.x, m.y)) > REST_SLOP)
+                        {
+                            self.resting = Some((point(m.x, m.y), Instant::now()));
+                        }
                         // In real SDL3 (`SDL_touch.c`), touch-down emits `MOUSE_MOTION(TOUCH)`
                         // right BEFORE `MOUSE_BUTTON_DOWN(TOUCH)` and `FINGER_DOWN`, while
                         // touch-up emits `MOUSE_BUTTON_UP(TOUCH)` BEFORE `FINGER_UP`. Drop only
@@ -572,14 +922,27 @@ impl Gui {
                 }
                 SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
                     let b = event.button;
+                    if self.ignore_synthetic_pen_mouse && b.which == SDL_PEN_MOUSEID {
+                        return false;
+                    }
                     let button = match i32::from(b.button) {
                         SDL_BUTTON_LEFT => PointerButton::Primary,
                         SDL_BUTTON_RIGHT => PointerButton::Secondary,
                         SDL_BUTTON_MIDDLE => PointerButton::Middle,
                         _ => return false,
                     };
+                    if b.which == SDL_TOUCH_MOUSEID && self.tapping.is_some() {
+                        // The resting finger lifts, or another comes down, while one taps.
+                        self.touch_button_down = b.down;
+                        self.resting = None;
+                        return true;
+                    }
                     if b.which == SDL_TOUCH_MOUSEID {
+                        if !b.down {
+                            self.resting = None;
+                        }
                         if b.down {
+                            self.resting = Some((point(b.x, b.y), Instant::now()));
                             self.touch_button_down = true;
                             self.touch_cleared_this_release = false;
                             self.touch_release_pending = false;
@@ -607,6 +970,9 @@ impl Gui {
                 }
                 SDL_EVENT_MOUSE_WHEEL => {
                     let w = event.wheel;
+                    if self.ignore_synthetic_pen_mouse && w.which == SDL_PEN_MOUSEID {
+                        return false;
+                    }
                     let (x, y) = crate::sdl::wheel_turn(&w);
                     // egui scrolls what is under the pointer it last heard of: a turn with no
                     // motion before it (the window just opened, a stream just ended, a touchpad's
@@ -625,8 +991,25 @@ impl Gui {
                 // is what egui's pointer sees, as a mouse's would: a tap clicks and a drag scrolls
                 // a scroll area, whose drag-to-scroll egui turns on once a touch has been seen.
                 // The finger itself is the touch egui tracks for that, never a second pointer.
-                SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_MOTION | SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_CANCELED => {
+                SDL_EVENT_FINGER_DOWN
+                | SDL_EVENT_FINGER_MOTION
+                | SDL_EVENT_FINGER_UP
+                | SDL_EVENT_FINGER_CANCELED => {
                     let f = event.tfinger;
+                    let at = point(f.x * scale.size.x, f.y * scale.size.y);
+                    if self.tapping == Some(f.fingerID.0) {
+                        match kind {
+                            SDL_EVENT_FINGER_MOTION => self.push_event(Event::PointerMoved(at)),
+                            SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_CANCELED => {
+                                self.push_primary(at, false);
+                                self.push_event(Event::PointerGone);
+                                self.tapping = None;
+                            }
+                            _ => {}
+                        }
+                    } else if kind == SDL_EVENT_FINGER_DOWN {
+                        self.take_over(f.fingerID.0, at);
+                    }
                     let phase = match kind {
                         SDL_EVENT_FINGER_DOWN => {
                             let id = f.fingerID.0;
@@ -648,7 +1031,7 @@ impl Gui {
                         device_id: egui::TouchDeviceId(f.touchID.0),
                         id: egui::TouchId(f.fingerID.0),
                         phase,
-                        pos: point(f.x * scale.size.x, f.y * scale.size.y),
+                        pos: at,
                         force: Some(f.pressure.clamp(0.0, 1.0)),
                     });
                     if matches!(kind, SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_CANCELED) {
@@ -669,6 +1052,48 @@ impl Gui {
                 SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
                     let k = event.key;
                     self.sync_modifiers(modifiers_of(k.r#mod));
+                    // tvOS: the remote's presses are SDL's global keyboard's (id 0), a paired
+                    // keyboard's its own.
+                    let remote = k.which == SDL_KeyboardID(0);
+                    if cfg!(target_os = "tvos") && k.down {
+                        self.text_field.keyboard = !remote;
+                    }
+                    // tvOS: Select on a field opens its keyboard and stops there; the keyboard's
+                    // own Return (Done) goes on to the field and closes it.
+                    if cfg!(target_os = "tvos")
+                        && remote
+                        && key_of(k.key) == Some(Key::Enter)
+                        && self.text_field.focused
+                    {
+                        if !self.text_field.open {
+                            if k.down {
+                                self.text_field.open = true;
+                                self.text_field.arming = true;
+                            }
+                            return true;
+                        }
+                        if self.text_field.arming {
+                            self.text_field.arming = k.down;
+                            return true;
+                        }
+                        if !k.down {
+                            self.text_field.open = false;
+                        }
+                    }
+                    // tvOS: the remote's select is Go when let go of, More once held (Hold Select).
+                    if cfg!(target_os = "tvos") && remote && key_of(k.key) == Some(Key::Enter) {
+                        if k.down {
+                            if !k.repeat {
+                                self.text_field.held = Some(std::time::Instant::now());
+                                self.text_field.long = false;
+                            }
+                        } else if self.text_field.held.take().is_some()
+                            && !std::mem::take(&mut self.text_field.long)
+                        {
+                            self.push_key(Key::Enter);
+                        }
+                        return true;
+                    }
                     if let Some(key) = key_of(k.key) {
                         if k.down {
                             let paste = (key == Key::V && self.modifiers.command)
@@ -696,37 +1121,33 @@ impl Gui {
                                 self.events.push(Event::Copy);
                             }
                         }
-                        self.events.push(Event::Key {
-                            key,
-                            physical_key: None,
-                            pressed: k.down,
-                            repeat: k.repeat,
-                            modifiers: self.modifiers,
-                        });
+                        // A key held since the game presses nothing that comes up under it.
+                        // Typed spaces arrive as text.
+                        if !(k.repeat && matches!(key, Key::Enter | Key::Space | Key::Escape)) {
+                            self.events.push(Event::Key {
+                                key,
+                                physical_key: None,
+                                pressed: k.down,
+                                repeat: k.repeat,
+                                modifiers: self.modifiers,
+                            });
+                        }
                     }
                 }
-                SDL_EVENT_TEXT_EDITING => ime::handle_text_editing(&mut self.ime_composing, &mut self.events, &event.edit),
+                SDL_EVENT_TEXT_EDITING => {
+                    ime::handle_text_editing(&mut self.ime_composing, &mut self.events, &event.edit)
+                }
                 SDL_EVENT_TEXT_INPUT => {
-                    if !ime::handle_text_input(&mut self.ime_composing, &mut self.events, &event.text) {
+                    if !ime::handle_text_input(
+                        &mut self.ime_composing,
+                        &mut self.events,
+                        &event.text,
+                    ) {
                         return false;
                     }
                 }
-                SDL_EVENT_WINDOW_FOCUS_GAINED => {
-                    self.focused = true;
-                    if let Some(a11y) = &mut self.a11y { a11y.focus(true); }
-                    self.sync_modifiers(modifiers_of(SDL_GetModState()));
-                    self.events.push(Event::WindowFocused(true));
-                }
-                SDL_EVENT_WINDOW_FOCUS_LOST => {
-                    self.focused = false;
-                    self.clear_touch_state();
-                    self.deferred_events.clear();
-                    self.deferring_touch_frame = false;
-                    if let Some(a11y) = &mut self.a11y { a11y.focus(false); }
-                    self.sync_modifiers(Modifiers::NONE);
-                    ime::clear_composition(&mut self.ime_composing, &mut self.events);
-                    self.events.push(Event::WindowFocused(false));
-                }
+                SDL_EVENT_WINDOW_FOCUS_GAINED => self.set_window_focus(true),
+                SDL_EVENT_WINDOW_FOCUS_LOST => self.set_window_focus(false),
                 SDL_EVENT_RENDER_TARGETS_RESET => {
                     self.glass.invalidate();
                     return false;
@@ -740,6 +1161,24 @@ impl Gui {
             }
         }
         true
+    }
+
+    fn set_window_focus(&mut self, focused: bool) {
+        self.focused = focused;
+        if let Some(a11y) = &mut self.a11y {
+            a11y.focus(focused);
+        }
+        if focused {
+            // SAFETY: SDL modifier query on the main thread.
+            self.sync_modifiers(modifiers_of(unsafe { SDL_GetModState() }));
+        } else {
+            self.clear_touch_state();
+            self.deferred_events.clear();
+            self.deferring_touch_frame = false;
+            self.sync_modifiers(Modifiers::NONE);
+            ime::clear_composition(&mut self.ime_composing, &mut self.events);
+        }
+        self.events.push(Event::WindowFocused(focused));
     }
 
     fn sync_modifiers(&mut self, modifiers: Modifiers) {
@@ -757,12 +1196,13 @@ impl Gui {
         ui: impl FnMut(&mut egui::Ui),
     ) -> egui::FullOutput {
         let scale = Scale::of(window);
-        let monitor = monitor_size(window, &scale);
+        let monitor = screen::monitor_size(window);
         let (mut w, mut h) = (0, 0);
         // SAFETY: a live renderer.
         unsafe { SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h) };
+        let native = scale.for_output(w);
         // The UI zoom multiplies the display scale; egui lays out in points of the product.
-        let ppp = scale.pixels_per_point * self.ctx.zoom_factor();
+        let ppp = native * self.ctx.zoom_factor();
         if let Some(a11y) = &mut self.a11y {
             a11y.begin_pass(&self.ctx, &mut self.events, self.readable);
         }
@@ -792,15 +1232,19 @@ impl Gui {
             max_texture_side: Some(max_texture_side),
             ..Default::default()
         };
+        // At 100 %: the size a larger Interface size step is measured against.
+        let inner = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32) / native);
         if let Some(viewport) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
-            viewport.native_pixels_per_point = Some(scale.pixels_per_point);
+            viewport.native_pixels_per_point = Some(native);
             viewport.monitor_size = monitor;
+            viewport.inner_rect = Some(inner);
         } else {
             input.viewports.insert(
                 egui::ViewportId::ROOT,
                 egui::ViewportInfo {
-                    native_pixels_per_point: Some(scale.pixels_per_point),
+                    native_pixels_per_point: Some(native),
                     monitor_size: monitor,
+                    inner_rect: Some(inner),
                     focused: Some(self.focused),
                     ..Default::default()
                 },
@@ -844,7 +1288,9 @@ impl Gui {
 
     fn note_repaint(&mut self, output: &egui::FullOutput) {
         // egui says "never" with Duration::MAX; anything past a minute is the same here.
-        self.repaint_delay = output.viewport_output.get(&egui::ViewportId::ROOT)
+        self.repaint_delay = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
             .map(|v| v.repaint_delay)
             .filter(|d| *d < Duration::from_secs(60))
             .unwrap_or(Duration::MAX);
@@ -861,14 +1307,38 @@ impl Gui {
         // pixels_per_point` inverted); the zoom alone put it at the wrong place on HiDPI.
         let scale = Scale::of(window);
         let factor = self.ctx.zoom_factor() * scale.pixels_per_point / scale.density;
+        let ime = if cfg!(target_os = "tvos") {
+            // A keyboard put away without Done (Menu) closes the field too, or it would come back.
+            // SAFETY: a live window.
+            if self.text_field.open
+                && self.text_field.shown
+                && !unsafe { SDL_TextInputActive(window) }
+            {
+                self.text_field.open = false;
+            }
+            self.text_field.focused = output.ime.is_some();
+            if !self.text_field.focused {
+                self.text_field.open = false;
+            }
+            if !self.text_field.open {
+                self.text_field.arming = false;
+            }
+            self.text_field.shown = self.text_field.open;
+            output
+                .ime
+                .filter(|_| self.text_field.open || self.text_field.keyboard)
+        } else {
+            output.ime
+        };
         // SAFETY: a live window.
-        unsafe { ime::sync_platform_text_input(window, &mut self.ime_area, output.ime, factor) };
+        unsafe { ime::sync_platform_text_input(window, &mut self.ime_area, ime, factor) };
         for command in &output.commands {
             if let egui::OutputCommand::CopyText(text) = command
-                && let Ok(text) = CString::new(text.as_str()) {
-                    // SAFETY: a NUL-terminated string.
-                    unsafe { SDL_SetClipboardText(text.as_ptr()) };
-                }
+                && let Ok(text) = CString::new(text.as_str())
+            {
+                // SAFETY: a NUL-terminated string.
+                unsafe { SDL_SetClipboardText(text.as_ptr()) };
+            }
         }
         if self.cursor != Some(output.cursor_icon) {
             self.cursor = Some(output.cursor_icon);
@@ -901,11 +1371,16 @@ impl Gui {
 
     /// The window's size in pixels and egui's points per pixel: what an overlay pass depends on
     /// besides its content.
-    pub fn surface(&self, window: *mut SDL_Window, renderer: *mut SDL_Renderer) -> ((i32, i32), f32) {
+    pub fn surface(
+        &self,
+        window: *mut SDL_Window,
+        renderer: *mut SDL_Renderer,
+    ) -> ((i32, i32), f32) {
         let (mut w, mut h) = (0, 0);
         // SAFETY: a live renderer and two live integers.
         unsafe { SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h) };
-        ((w, h), Scale::of(window).pixels_per_point * self.ctx.zoom_factor())
+        let scale = Scale::of(window).for_output(w);
+        ((w, h), scale * self.ctx.zoom_factor())
     }
 
     /// The digest of the overlay pass that drew last, if any.
@@ -920,7 +1395,10 @@ impl Gui {
 
     /// Whether input reached egui since its last pass.
     pub fn input_pending(&self) -> bool {
-        !self.events.is_empty() || !self.deferred_events.is_empty() || self.touch_release_pending
+        !self.launcher_nav.is_empty()
+            || !self.events.is_empty()
+            || !self.deferred_events.is_empty()
+            || self.touch_release_pending
     }
 
     /// Whether egui asked for another pass after its last one (an animation, a settling layout).
@@ -936,9 +1414,14 @@ impl Gui {
         self.window_state = state;
     }
 
-    fn paint_stored_overlay(&mut self, renderer: *mut SDL_Renderer, output: egui::FullOutput) {
+    fn paint_stored_overlay(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        output: egui::FullOutput,
+        repaint: bool,
+    ) {
         let primitives = std::mem::take(&mut self.overlay.primitives);
-        self.paint_tessellated(renderer, output, &primitives);
+        self.paint_tessellated(renderer, output, &primitives, repaint);
         self.overlay.primitives = primitives;
     }
 
@@ -946,19 +1429,34 @@ impl Gui {
     /// [`Self::overlay_shown`] is the digest of the frame being drawn.
     pub fn overlay_repaint(&mut self, renderer: *mut SDL_Renderer) {
         self.on_screen = None;
-        let output = egui::FullOutput { pixels_per_point: self.overlay.ppp, ..Default::default() };
-        self.paint_stored_overlay(renderer, output);
+        let output = egui::FullOutput {
+            pixels_per_point: self.overlay.ppp,
+            ..Default::default()
+        };
+        self.paint_stored_overlay(renderer, output, true);
     }
 
     /// Draws a stream overlay pass that ran egui for `digest`, and keeps its shapes for
     /// [`Self::overlay_repaint`].
-    pub fn overlay_paint(&mut self, renderer: *mut SDL_Renderer, mut output: egui::FullOutput, digest: u64) {
+    pub fn overlay_paint(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        mut output: egui::FullOutput,
+        digest: u64,
+    ) {
         self.on_screen = None;
         let ppp = output.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut output.shapes), ppp);
         let bounds = overlay_bounds::primitive_bounds(&primitives, ppp);
-        self.overlay = OverlayShown { digest: Some(digest), primitives, ppp, bounds, print: None };
-        self.paint_stored_overlay(renderer, output);
+        self.overlay = OverlayShown {
+            digest: Some(digest),
+            primitives,
+            geometry: stage::OverlayGeometry::default(),
+            ppp,
+            bounds,
+            print: None,
+        };
+        self.paint_stored_overlay(renderer, output, false);
     }
 
     /// Like [`Self::overlay_paint`] for the KMS software canvas, where a repaint costs a full
@@ -979,21 +1477,41 @@ impl Gui {
         // SAFETY: a live renderer and two live integers.
         unsafe { SDL_GetCurrentRenderOutputSize(renderer, &mut w, &mut h) };
         let print = live_glass::frame_print(&primitives, ppp, (w, h));
-        let skip = overlay_paint_skippable(keeps_frame, self.overlay.print, print, !output.textures_delta.is_empty());
-        let bounds = if skip { self.overlay.bounds } else { overlay_bounds::primitive_bounds(&primitives, ppp) };
-        self.overlay = OverlayShown { digest: Some(digest), primitives, ppp, bounds, print: Some(print) };
+        let skip = overlay_paint_skippable(
+            keeps_frame,
+            self.overlay.print,
+            print,
+            !output.textures_delta.is_empty(),
+        );
+        let bounds = if skip {
+            self.overlay.bounds
+        } else {
+            overlay_bounds::primitive_bounds(&primitives, ppp)
+        };
+        self.overlay = OverlayShown {
+            digest: Some(digest),
+            primitives,
+            geometry: stage::OverlayGeometry::default(),
+            ppp,
+            bounds,
+            print: Some(print),
+        };
         if skip {
             return false;
         }
         self.on_screen = None;
         clear();
-        let primitives = std::mem::take(&mut self.overlay.primitives);
-        self.paint_tessellated(renderer, output, &primitives);
-        self.overlay.primitives = primitives;
+        self.paint_stored_overlay(renderer, output, false);
         true
     }
 
-    pub fn paint_if_changed(&mut self, renderer: *mut SDL_Renderer, mut output: egui::FullOutput, must_draw: bool, clear: impl FnOnce()) -> bool {
+    pub fn paint_if_changed(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        mut output: egui::FullOutput,
+        must_draw: bool,
+        clear: impl FnOnce(),
+    ) -> bool {
         let ppp = output.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut output.shapes), ppp);
         let (mut w, mut h) = (0, 0);
@@ -1006,7 +1524,7 @@ impl Gui {
         }
         self.on_screen = Some(print);
         clear();
-        self.paint_tessellated(renderer, output, &primitives);
+        self.paint_tessellated(renderer, output, &primitives, false);
         true
     }
 
@@ -1016,6 +1534,7 @@ impl Gui {
         self.a11y = None;
         self.chain.release();
         self.overlay.digest = None;
+        self.overlay.geometry = stage::OverlayGeometry::default();
         for (_, texture) in self.textures.drain() {
             // SAFETY: textures we created.
             unsafe { SDL_DestroyTexture(texture) };
@@ -1030,7 +1549,11 @@ impl Gui {
 /// egui allocates the full width immediately and requires at least 1024 pixels. Keep the
 /// usual 8192 on large and unbounded renderers, but fit smaller ones (Rubylight #274).
 fn font_atlas_side(limit: i64) -> usize {
-    if limit <= 0 { 8192 } else { limit.clamp(1024, 8192) as usize }
+    if limit <= 0 {
+        8192
+    } else {
+        limit.clamp(1024, 8192) as usize
+    }
 }
 
 /// Makes egui build its fonts again, so the next frame sends the font atlas whole instead of only
@@ -1051,7 +1574,8 @@ mod overlay_rerun_tests;
 /// `SDL_CursorVisible` and the window is not in relative mouse mode, which hides it without
 /// changing that flag (a stream's Captured mouse mode).
 fn software_pointer(renderer: *mut SDL_Renderer) -> bool {
-    if !crate::kms::active() || !crate::kms::sdl_cursor_hidden(&crate::sdl::renderer_name(renderer)) {
+    if !crate::kms::active() || !crate::kms::sdl_cursor_hidden(&crate::sdl::renderer_name(renderer))
+    {
         return false;
     }
     // SAFETY: SDL's mouse state, on the main thread; a live renderer and its window.
@@ -1063,20 +1587,50 @@ fn software_pointer(renderer: *mut SDL_Renderer) -> bool {
 
 /// An arrow at egui's pointer, over everything else, in points: white with a black outline.
 fn paint_pointer(ctx: &egui::Context) {
-    let Some(at) = ctx.input(|input| input.pointer.latest_pos()) else { return };
+    let Some(at) = ctx.input(|input| input.pointer.latest_pos()) else {
+        return;
+    };
     if ctx.input(|input| input.pointer.is_moving()) {
         ctx.request_repaint();
     }
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::unique("nightjar-kms-pointer")));
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Debug,
+        egui::Id::unique("nightjar-kms-pointer"),
+    ));
     let p = |x: f32, y: f32| at + Vec2::new(x, y);
     let white = egui::Color32::WHITE;
     let black = egui::Stroke::new(1.2, egui::Color32::BLACK);
     // The arrow is concave, so it is filled as convex pieces that stay inside its outline:
     // three triangles fanned from the tip, then the tail.
-    let outline = [p(0.0, 0.0), p(0.0, 17.0), p(4.0, 12.5), p(7.5, 20.0), p(10.0, 19.0), p(6.5, 11.5), p(12.0, 12.0)];
-    let [tip, left, notch_left, tail_left, tail_right, notch_right, right] = outline;
-    for piece in [vec![tip, left, notch_left], vec![tip, notch_left, notch_right], vec![tip, notch_right, right], vec![notch_left, tail_left, tail_right, notch_right]] {
-        painter.add(egui::Shape::convex_polygon(piece, white, egui::Stroke::NONE));
+    let outline = [
+        p(0.0, 0.0),
+        p(0.0, 17.0),
+        p(4.0, 12.5),
+        p(7.5, 20.0),
+        p(10.0, 19.0),
+        p(6.5, 11.5),
+        p(12.0, 12.0),
+    ];
+    let [
+        tip,
+        left,
+        notch_left,
+        tail_left,
+        tail_right,
+        notch_right,
+        right,
+    ] = outline;
+    for piece in [
+        vec![tip, left, notch_left],
+        vec![tip, notch_left, notch_right],
+        vec![tip, notch_right, right],
+        vec![notch_left, tail_left, tail_right, notch_right],
+    ] {
+        painter.add(egui::Shape::convex_polygon(
+            piece,
+            white,
+            egui::Stroke::NONE,
+        ));
     }
     painter.add(egui::Shape::closed_line(outline.to_vec(), black));
 }
@@ -1113,7 +1667,7 @@ mod dda37_cache_tests {
         assert_eq!(theme::look(), theme::Look::Night);
 
         // Fixed Control Center scale (130%) or UI zoom (150%) never queries a window/display.
-        let cc_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), true, 0, 130);
+        let cc_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), 0, Some(130.0));
         assert!((cc_zoom - 1.30).abs() < 1e-4);
         gui.ctx
             .run_ui(egui::RawInput::default(), |_| {})
@@ -1121,7 +1675,7 @@ mod dda37_cache_tests {
             .clear();
         assert!((gui.ctx.zoom_factor() - 1.30).abs() < 1e-4);
 
-        let fixed_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), false, 150, 0);
+        let fixed_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), 150, None);
         assert!((fixed_zoom - 1.50).abs() < 1e-4);
         gui.ctx
             .run_ui(egui::RawInput::default(), |_| {})

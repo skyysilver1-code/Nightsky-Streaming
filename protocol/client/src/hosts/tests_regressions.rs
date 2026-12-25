@@ -7,8 +7,8 @@ use super::pairing::{PairSecret, execute_pair_checked};
 use super::poll::PollCancel;
 use super::tests::{read_http_head, reply_http_xml};
 use super::*;
+use crate::http::HostClient;
 use crate::http::identity::tests::fixture;
-use crate::http::{ClientIdentity, HostClient};
 use nightjar_policy::hosts::HostReachState;
 use std::net::TcpListener;
 use std::sync::{Arc, mpsc};
@@ -222,7 +222,7 @@ fn execute_pair_checked_does_not_trust_unauthenticated_http_pair_status() {
 
     // Start an HTTPS server presenting a DIFFERENT certificate than the one pinned on `client`,
     // forcing `server_info_with_cert_check` to fall back to HTTP with `InfoPath::CertificateMismatch`.
-    let other_host = ClientIdentity::generate().unwrap();
+    let other_host = crate::http::identity::tests::fixture_other();
     let tls_cfg = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -445,6 +445,32 @@ fn three_plus_endpoints_preserved_in_other_addresses_and_probed() {
 }
 
 #[test]
+fn a_new_internet_address_of_the_router_replaces_the_former_one() {
+    let dir = temp_dir("wan-changes");
+    let mgr = HostManager::open(&dir, Some(Arc::new(fixture()))).unwrap();
+    let seen = |remote: &str| {
+        let mut entry = HostEntry::default();
+        entry.shared.unique_id = "pc".into();
+        entry.local_endpoint = EndpointSlot::new("192.168.1.10", 47989);
+        entry.remote_endpoint = EndpointSlot::new(remote, 47989);
+        mgr.upsert_tuple(entry).entry
+    };
+    seen("203.0.113.1");
+    let entry = seen("203.0.113.2");
+    assert_eq!(
+        entry.remote_endpoint,
+        EndpointSlot::new("203.0.113.2", 47989)
+    );
+    // Whoever has the former one now would be asked at every poll.
+    assert!(
+        entry.shared.other_addresses.is_empty(),
+        "{:?}",
+        entry.shared.other_addresses
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn meta_and_wake_stores_refuse_corrupt_overwrite_and_clear_guard_after_good_read() {
     let dir = temp_dir("store-guard-clear");
 
@@ -515,6 +541,9 @@ fn add_invited_computer_preserves_internet_play_and_path_on_existing_host() {
 
     let saved = mgr.store().get_by_uuid("pc-inv").unwrap();
     assert_eq!(saved.shared.internet_play.as_deref(), Some(reply));
+    // Its home address too, which would otherwise be gone after a restart.
+    assert_eq!(saved.shared.address, "192.168.1.50");
+    assert_eq!(saved.local_endpoint, snap.entry.local_endpoint);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -540,7 +569,7 @@ fn pinned_add_refuses_unpinned_impostor_when_https_verification_fails() {
     mgr.upsert_tuple(known);
 
     let srv = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..3 {
             let (mut sock, _) = listener.accept().unwrap();
             reply_http_xml(
                 &mut sock,
@@ -558,6 +587,13 @@ fn pinned_add_refuses_unpinned_impostor_when_https_verification_fails() {
     assert!(mgr.add_computer_blocking(cand.clone()).is_none());
 
     let cert_sha = crate::http::certificate_sha256_der(fixture().certificate_der());
+    let wrong = crate::http::certificate_sha256_der(
+        crate::http::identity::tests::fixture_other().certificate_der(),
+    );
+    assert_eq!(
+        mgr.add_computer_for_link(cand.clone(), wrong),
+        (super::manager::LinkAddOutcome::CertificateMismatch, None)
+    );
     let (outcome, snap) = mgr.add_computer_for_link(cand, cert_sha);
     assert_eq!(outcome, super::manager::LinkAddOutcome::Unreachable);
     assert!(snap.is_none());

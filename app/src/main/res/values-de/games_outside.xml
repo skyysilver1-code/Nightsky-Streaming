@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_games_outside">Spiele außerhalb von Nightsky zeigen</string>
+    <string name="summary_games_outside">Die Suche und der Startbildschirm eines Fernsehers und das Nightsky-Symbol auf dem Smartphone dürfen Spiele deiner PCs mit Namen zeigen. Nicht jeder Fernseher oder Launcher zeigt sie. Nightsky sendet die Namen sonst nirgendwohin. Eine PIN-Sperre schaltet das aus.</string>
+    <string name="games_outside_locked">Aus, solange die PIN-Sperre an ist</string>
+    <string name="games_outside_search">Spiele auf deinen PCs</string>
+</resources>

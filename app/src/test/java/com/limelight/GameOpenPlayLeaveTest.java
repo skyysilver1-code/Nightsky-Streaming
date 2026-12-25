@@ -90,6 +90,16 @@ public class GameOpenPlayLeaveTest {
         assertFalse(configOf(LaunchSource.CONSOLE_PLAY).isNeverReplace());
     }
 
+    /** Beside the other settings read by the real screen: with Auto-reconnect off, a session switch ends as before. */
+    @Test
+    public void onlyAutoReconnectAsksAboutASessionSwitch() {
+        android.content.SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(context);
+        for (boolean on : new boolean[] {true, false}) {
+            settings.edit().putBoolean("checkbox_auto_reconnect", on).commit();
+            assertEquals(on, configOf(LaunchSource.CONSOLE_PLAY).getReturnsAfterSessionSwitch());
+        }
+    }
+
     @Test
     public void cancellingTheSpinnerOrAnyOtherFinishIsThePlayersChoice() {
         stream(LaunchSource.OPEN_PLAY).finish();
@@ -134,6 +144,25 @@ public class GameOpenPlayLeaveTest {
         game.finishNow();
         game.onStop();
         assertTrue(armed());
+    }
+
+    /** Home's start has no UUID, only what the library calls the game, and the PC may have renumbered it since. */
+    @Test
+    public void aGameSetToQuitIsKnownByItsStableIdWhenHomeStartedIt() {
+        com.limelight.preferences.AppQuitOnLeave.setEnabled(context, "tower", "t-portal", 99, true);
+        try {
+            Game game = stream(LaunchSource.CONSOLE_PLAY);
+            game.getIntent().putExtra(Game.EXTRA_PC_UUID, "tower");
+            game.connected = true;
+            for (String stableId : new String[] {"t-portal", "t-zelda"}) {
+                game.app = new com.limelight.nvstream.http.NvApp("Portal", 11, false);
+                game.app.setStableId(stableId);
+                assertEquals(stableId, stableId.equals("t-portal"),
+                        ReflectionHelpers.<Boolean>callInstanceMethod(game.menuActions, "quitsOnLeave"));
+            }
+        } finally {
+            com.limelight.preferences.AppQuitOnLeave.forget(context, "tower");
+        }
     }
 
     @Test

@@ -39,6 +39,9 @@ public abstract class VideoDecoderRenderer {
     /** Sharper colored text's pick before the launch: whether this stream offers native 4:4:4. */
     public void setNative444(boolean native444) {}
 
+    /** Why Sharper colored text starts this stream without 4:4:4, in the problem report's words; null with it. */
+    public void setWithout444(String why) {}
+
     /**
      * The one HdrFormatPolicy bit an HDR stream asks for among the PC's HdrFormats (0 when it
      * lists none), or 0 for stock HDR10. Called after prepareVideoFormats with the negotiated
@@ -54,13 +57,14 @@ public abstract class VideoDecoderRenderer {
 
     /**
      * {@code hdrFormat} as the engine is asked for it: with HdrFormatPolicy.DV_81_FULL_RANGE
-     * beside it when this renderer takes that Dolby Vision stream full range.
+     * beside it when this renderer takes that Dolby Vision stream full range, and with
+     * PACKED_HDR10_PLUS when it takes HDR10+ with packed 4:4:4.
      */
     public int hdrFormatRequest(int hdrFormat) { return hdrFormat; }
 
     /**
      * What this stream's ANNOUNCE asked for (0 for stock HDR10), DV_81_FULL_RANGE beside a full-range
-     * Dolby Vision stream, set right before setup.
+     * Dolby Vision stream and PACKED_HDR10_PLUS beside packed 4:4:4 with HDR10+, set right before setup.
      */
     public void setAnnouncedHdrFormat(int format) {}
 

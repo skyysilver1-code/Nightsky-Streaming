@@ -2,4 +2,13 @@
 <resources>
     <string name="title_checkbox_audio_passthrough">오디오 패스스루</string>
     <string name="summary_checkbox_audio_passthrough">호환되는 TV, 사운드바, 리시버로 네이티브 Dolby 또는 멀티채널 PCM을 직접 전송합니다. Dolby는 최대 약 30 ms 지연이 추가되며 PC 지원이 필요합니다.</string>
+    <string name="title_list_audio_passthrough_format">패스스루 형식</string>
+    <string name="summary_list_audio_passthrough_format">‘자동’은 PCM을 우선합니다. 다음 스트림부터 스테레오나 5.1채널을 Dolby로 들으려면 Dolby를 선택하세요. 사용할 수 없으면 Opus를 사용합니다.</string>
+    <string name="audio_passthrough_auto">자동</string>
+    <string name="audio_passthrough_ac3">Dolby Digital (AC3)만 사용</string>
+    <string name="audio_passthrough_eac3">Dolby Digital Plus (E-AC3)만 사용</string>
+    <string name="audio_passthrough_output_fallback">이 출력 장치 또는 스피커 구성이 %1$s 형식을 지원하지 않아 Opus를 사용합니다.</string>
+    <string name="audio_passthrough_host_fallback">PC에서 %1$s 형식을 확인하지 못해 Opus를 사용합니다.</string>
+    <string name="audio_output_stereo_only">이 출력은 스테레오만 재생하므로 서라운드 소리를 2채널로 합쳐 재생합니다.</string>
+    <string name="audio_output_dolby_only">이 출력은 서라운드를 Dolby로만 받습니다. 5.1로 들으려면 설정 › 오디오에서 ‘%1$s’을(를) 켜세요.</string>
 </resources>

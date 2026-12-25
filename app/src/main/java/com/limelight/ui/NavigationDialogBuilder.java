@@ -14,7 +14,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.limelight.R;
 
 /**
- * The app's dialogs: the glass panel, one moon action, and the same Back/B/Escape navigation as the action sheets. All of them
+ * The app's dialogs: the floating panel, one ruby action, and the same Back/B/Escape navigation as the action sheets. All of them
  * come from here, so they are one look on every form.
  */
 public final class NavigationDialogBuilder extends MaterialAlertDialogBuilder {
@@ -58,6 +58,14 @@ public final class NavigationDialogBuilder extends MaterialAlertDialogBuilder {
         ListView list = dialog.getListView();
         if (list != null) {
             list.setSelector(R.drawable.dialog_row_focus);
+            // The ring stands around a row: the first and the last one's was cut off at the list's edge (nightjar#445).
+            int ring = PageMetrics.ringReach(getContext());
+            list.setPadding(list.getPaddingLeft(), Math.max(list.getPaddingTop(), ring),
+                    list.getPaddingRight(), Math.max(list.getPaddingBottom(), ring));
+            list.setClipToPadding(false);
+            // The dialog scrolls to the chosen entry as it opens. A list only learns its padding by being measured, so without
+            // this that entry stood flush with the list's edge.
+            list.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
             if (list.getParent() instanceof ViewGroup) {
                 ViewGroup contentPanel = (ViewGroup) list.getParent();
                 contentPanel.setClipChildren(true);
@@ -66,6 +74,9 @@ public final class NavigationDialogBuilder extends MaterialAlertDialogBuilder {
         }
         boolean onStage = ownSurface && !overStream;
         if (dialog.getWindow() != null) {
+            if (!overStream) {
+                dialog.getWindow().setWindowAnimations(Motion.canAnimate(getContext()) ? R.style.TvSheetAnimation : 0);
+            }
             // Over a stream the game stays in view around the glass, as around the stream menu; on its own surface the stage
             // is all there is behind it, as around the PIN lock.
             if (overStream || onStage) dialog.getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
@@ -105,9 +116,9 @@ public final class NavigationDialogBuilder extends MaterialAlertDialogBuilder {
         boolean hasList = dialog.getListView() != null;
         ViewGroup bar = (ViewGroup) positive.getParent();
         bar.setPaddingRelative(edge, res.getDimensionPixelSize(R.dimen.space_m), edge, edge);
-        // Focused buttons scale to 1.025x with a 3dp focus ring; disabling clipping along the bar and its
-        // ScrollView keeps the right-hand button's focus border intact on TV (nightjar#7). List dialogs keep
-        // buttonPanel clipped so stacked or scrolled buttons can never bleed over the list rows (nightjar#211).
+        // The focus ring stands outside a button: the bar and its ScrollView let it out, so the right-hand button's is
+        // whole on a TV too (nightjar#7). List dialogs keep buttonPanel clipped so stacked or scrolled buttons can never
+        // bleed over the list rows (nightjar#211).
         bar.setClipChildren(false);
         bar.setClipToPadding(false);
         final ViewGroup panel = bar.getParent() instanceof ViewGroup ? (ViewGroup) bar.getParent() : null;
@@ -124,10 +135,12 @@ public final class NavigationDialogBuilder extends MaterialAlertDialogBuilder {
                 ((ViewGroup) panel.getParent()).setClipChildren(false);
             }
         }
-        // A pad or a remote starts on the moon, the dialog's one way on. A list keeps its first focus on its rows.
+        // A pad or a remote starts on the moon, the dialog's one way on. A list keeps its first focus on its rows, and a view that
+        // brings its own actions says itself where it starts: the hidden bar's button would take that from it.
         Button negative = dialog.getButton(DialogInterface.BUTTON_NEGATIVE);
         boolean cancelFirst = startOnCancel && negative != null && negative.getVisibility() == View.VISIBLE;
-        if (android.os.Build.VERSION.SDK_INT >= 26 && !hasList) (cancelFirst ? negative : positive).setFocusedByDefault(true);
+        boolean hasBar = panel == null || panel.getVisibility() == View.VISIBLE;
+        if (android.os.Build.VERSION.SDK_INT >= 26 && !hasList && hasBar) (cancelFirst ? negative : positive).setFocusedByDefault(true);
         // Labels too long to share a row stack: as full-width capsules, not a staircase along the right edge. A row the
         // dialog's button scroller cannot scroll sideways is stacked too, so its last capsule is not cut at the panel.
         final int[] stackedAtWidth = {0};

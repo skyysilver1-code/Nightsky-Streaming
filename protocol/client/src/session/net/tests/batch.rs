@@ -459,7 +459,15 @@ fn a_lost_size_says_what_the_adapter_did_and_whether_coalescing_went_off() {
 #[ignore = "reports whether loopback coalesces on this Windows"]
 fn coalescing_on_loopback_splits_back_into_the_sent_datagrams() {
     let local = (Ipv4Addr::LOCALHOST, 0).into();
-    let socket = bind_udp(local, 8 << 20, Qos::Video, false, |_| {}).unwrap();
+    let socket = bind_udp(
+        local,
+        8 << 20,
+        Qos::Video,
+        StreamLocation::Local,
+        false,
+        |_| {},
+    )
+    .unwrap();
     let mut batch = BatchReceiver::new(&socket, 1408, true);
     if let Some(e) = batch.take_fallback() {
         println!("coalescing refused: {e}");
@@ -485,4 +493,30 @@ fn coalescing_on_loopback_splits_back_into_the_sent_datagrams() {
             "loopback does not coalesce here"
         }
     );
+}
+
+#[test]
+fn writable_slots_remain_independent_across_short_and_full_batches() {
+    for coalescing in [false, true] {
+        let socket = media_socket();
+        let mut batch = BatchReceiver::new(&socket, 1500, coalescing);
+        for size in [1, 64, 3, 64] {
+            let sent = send_numbered(&socket, size, 1392, 77);
+            let mut seen = 0;
+            while seen < sent.len() {
+                let count = batch.receive(&socket).unwrap();
+                assert_ne!(count, 0);
+                for i in 0..count {
+                    assert_eq!(batch.datagram(i), sent[seen]);
+                    let len = batch.length(i);
+                    let stamp = batch.arrival_us(i);
+                    batch.datagram_mut(i).fill(0xd2);
+                    assert!(batch.datagram(i).iter().all(|&b| b == 0xd2));
+                    assert_eq!(batch.length(i), len);
+                    assert_eq!(batch.arrival_us(i), stamp);
+                    seen += 1;
+                }
+            }
+        }
+    }
 }

@@ -6,6 +6,8 @@ use jni::objects::{JByteArray, JClass, JLongArray, JShortArray, JString};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong};
 
 use nightjar_core::control::ClientMessage;
+use nightjar_policy::slower_games::{PicturePath, slower_games};
+use nightjar_policy::video_pacing::FramePacingMode;
 use rubylight_protocol::control::{HostTimingRequest, LinkNoticeRequest, Reconfigure};
 
 use crate::{bridge, engine, extras, jbool, platform, renderers, string};
@@ -116,6 +118,22 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_flushPhaseLoc
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_resetPhaseLock(
+    _: JNIEnv,
+    _: JClass,
+) {
+    engine::reset_phase_lock();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_releasePhaseLock(
+    _: JNIEnv,
+    _: JClass,
+) {
+    engine::release_phase_lock();
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_getPhaseLockLeadUs(
     _: JNIEnv,
     _: JClass,
@@ -175,6 +193,14 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_getHostPacked
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_getHostDolby(
+    _: JNIEnv,
+    _: JClass,
+) -> jint {
+    engine::host_dolby()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_getAnnouncedHdrFormat(
     _: JNIEnv,
     _: JClass,
@@ -226,10 +252,16 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendHostTimin
     _: JNIEnv,
     _: JClass,
     enabled: jboolean,
+    frame_pacing: jint,
+    left_to_pc: jboolean,
 ) -> jboolean {
+    let slower_games = FramePacingMode::from_ordinal(frame_pacing)
+        .map(|mode| slower_games(PicturePath::Android, mode, left_to_pc == JNI_TRUE))
+        .unwrap_or_default();
     jbool(engine::send(ClientMessage::HostTimingRequest(
         HostTimingRequest {
             enabled: enabled == JNI_TRUE,
+            slower_games,
         },
     )))
 }
@@ -312,7 +344,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_captureLatenc
         stats.p95_us as i64,
         stats.uncertainty_us as i64,
     ];
-    jbool(bridge::write_longs(&env, &out, &values))
+    jbool(bridge::write_longs_unchecked(&env, &out, &values))
 }
 
 #[unsafe(no_mangle)]
@@ -372,7 +404,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_presentClockS
         s.latency_us.unwrap_or(-1),
         i64::from(s.late),
     ];
-    jbool(bridge::write_longs(&env, &out, &values))
+    jbool(bridge::write_longs_unchecked(&env, &out, &values))
 }
 
 /// out: release time (ns), vsync (ns), vsync index, flags (1 late, 2 shares the previous frame's
@@ -406,7 +438,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_presentClockS
         return JNI_FALSE;
     };
     let values = extras::grid_schedule_to_ns(&s, ready_ns, anchor_ns, interval_ns, lead_ns);
-    jbool(bridge::write_longs(&env, &out, &values))
+    jbool(bridge::write_longs_unchecked(&env, &out, &values))
 }
 
 /// A frame's host time (us) for the content rate.
@@ -443,7 +475,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_presentClockS
     let Some((frames, late, rtt)) = engine::present_clock_stats() else {
         return JNI_FALSE;
     };
-    jbool(bridge::write_longs(
+    jbool(bridge::write_longs_unchecked(
         &env,
         &out,
         &[frames as i64, late as i64, rtt],
@@ -464,7 +496,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_presentClockO
     let Some((offset, rtt)) = engine::present_clock_offset(platform::monotonic_us()) else {
         return JNI_FALSE;
     };
-    jbool(bridge::write_longs(&env, &out, &[offset, rtt]))
+    jbool(bridge::write_longs_unchecked(&env, &out, &[offset, rtt]))
 }
 
 #[unsafe(no_mangle)]
@@ -529,6 +561,22 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendRateChang
     fps_millihz: jint,
 ) -> jboolean {
     jbool(extras::rate_change_message(serial, bitrate_kbps, fps_millihz).is_some_and(engine::send))
+}
+
+/// A foldable's screen in use (0x555E): `panel` 0 is the one the stream started on, 1 the other,
+/// with the size of the picture shown on it; 255 takes the request before it back. The host
+/// answers with `bridgeClScreenChange` and the same sequence. False for a bad value, or without
+/// a host that announced it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendScreenChange(
+    _: JNIEnv,
+    _: JClass,
+    sequence: jint,
+    panel: jint,
+    width: jint,
+    height: jint,
+) -> jboolean {
+    jbool(extras::screen_change_message(sequence, panel, width, height).is_some_and(engine::send))
 }
 
 /// A Stream DVR request (0x554A): `op` 1 asks for the state, 2 saves a clip of `duration_secs`
@@ -657,7 +705,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendControlle
     let Some(bytes) = bridge::byte_array_vec(&env, &payload) else {
         return JNI_FALSE;
     };
-    match extras::controller_audio_message(kind, &bytes) {
+    match extras::controller_audio_message_owned(kind, bytes) {
         Some(message) => jbool(engine::send(message)),
         None => JNI_FALSE,
     }

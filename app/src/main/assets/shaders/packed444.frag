@@ -6,7 +6,11 @@ uniform highp __samplerExternal2DY2YEXT source;
 uniform mat4 textureTransform;
 uniform ivec4 picture; // logical width/height, padded width/height
 uniform ivec4 colorimetry; // ten bit, full range, matrix, HDR
-uniform int packingVersion;
+#ifdef PACKED_V2
+const bool residualPacking = true;
+#else
+const bool residualPacking = false;
+#endif
 uniform int nativeResolution;
 #ifdef LUT3D
 uniform highp sampler3D colorLut;
@@ -43,7 +47,7 @@ vec3 reconstructRgb(ivec2 pixel) {
     float maximum = colorimetry.x != 0 ? 1023.0 : 255.0;
     float y = raw(vec2(pixel) + 0.5).x * maximum;
     vec2 chroma;
-    if (packingVersion == 2) {
+    if (residualPacking) {
         vec2 base = raw(vec2((pixel / 2) * 2 + 1)).yz * maximum;
         if ((pixel.x & 1) != 0) {
             chroma = vec2(raw(vec2(pixel.x / 2, picture.w + pixel.y) + 0.5).x,
@@ -73,7 +77,12 @@ vec3 reconstructRgb(ivec2 pixel) {
     float r = y + 2.0 * (1.0 - krkb.x) * chroma.y;
     float b = y + 2.0 * (1.0 - krkb.y) * chroma.x;
     float g = (y - krkb.x * r - krkb.y * b) / (1.0 - krkb.x - krkb.y);
-    return max(vec3(r, g, b), 0.0);
+    return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+
+vec3 srgb709ToLinear2020(vec3 rgb) {
+    rgb = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), rgb));
+    return 80.0 * mat3(0.627404, 0.069097, 0.016391, 0.329283, 0.919540, 0.088013, 0.043313, 0.011362, 0.895595) * rgb;
 }
 
 vec3 toLinear(vec3 rgb) {
@@ -81,14 +90,29 @@ vec3 toLinear(vec3 rgb) {
         vec3 p = pow(clamp(rgb, 0.0, 1.0), vec3(1.0 / 78.84375));
         return 10000.0 * pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 0.000001), vec3(1.0 / 0.1593017578125));
     }
-    rgb = mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), rgb));
-    return 80.0 * mat3(0.627404, 0.069097, 0.016391, 0.329283, 0.919540, 0.088013, 0.043313, 0.011362, 0.895595) * rgb;
+    if (colorimetry.z == 2) {
+        vec3 c = clamp(rgb, 0.0, 1.0);
+        rgb = mix(c / 4.5, pow((c + 0.0992968268) / 1.0992968268, vec3(1.0 / 0.45)), step(vec3(0.081242858), c));
+        return 80.0 * rgb;
+    }
+    return srgb709ToLinear2020(rgb);
 }
 
 vec3 toPq(vec3 rgb) {
     vec3 p = pow(max(rgb / 10000.0, 0.0), vec3(0.1593017578125));
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3(78.84375));
 }
+
+#ifdef LUT3D
+// Shared SDR 3D LUT calibration for linear BT.2020 (80-nit reference):
+// converts BT.2020 -> BT.709 sRGB -> 3D LUT -> linear BT.2020 before PQ encoding.
+vec3 calibrateLinear2020SdrLut(vec3 linear2020) {
+    vec3 sdrLin = clamp(mat3(1.660490, -0.124550, -0.018150,
+                             -0.587641, 1.132900, -0.100579,
+                             -0.072850, -0.008349, 1.118730) * (linear2020 / 80.0), 0.0, 1.0);
+    return srgb709ToLinear2020(applyLut3D(linearToSrgb(sdrLin)));
+}
+#endif
 
 void main() {
     if (nativeResolution != 0) {
@@ -102,11 +126,20 @@ void main() {
                 if (lutEnabled != 0 && lutForHdr != 0) rgb = applyLut3D(rgb);
 #endif
             } else {
-                // 10-bit SDR carried over a PQ surface: apply SDR LUT in SDR domain before PQ conversion.
+                // 10-bit SDR carried over a PQ surface: apply SDR LUT in sRGB/BT.709 domain before PQ conversion.
 #ifdef LUT3D
-                if (lutEnabled != 0 && lutForHdr == 0) rgb = applyLut3D(rgb);
-#endif
+                if (lutEnabled != 0 && lutForHdr == 0) {
+                    if (colorimetry.z == 2) {
+                        rgb = toPq(calibrateLinear2020SdrLut(toLinear(rgb)));
+                    } else {
+                        rgb = toPq(toLinear(applyLut3D(rgb)));
+                    }
+                } else {
+                    rgb = toPq(toLinear(rgb));
+                }
+#else
                 rgb = toPq(toLinear(rgb));
+#endif
             }
         }
 #ifdef LUT3D
@@ -139,10 +172,7 @@ void main() {
                   mix(toLinear(c01), toLinear(c11), weight.x), weight.y);
 #ifdef LUT3D
         if (lutEnabled != 0 && lutForHdr == 0) {
-            vec3 sdrLin = clamp(mat3(1.660490, -0.124550, -0.018150,
-                                     -0.587641, 1.132900, -0.100579,
-                                     -0.072850, -0.008349, 1.118730) * (rgb / 80.0), 0.0, 1.0);
-            rgb = toLinear(applyLut3D(linearToSrgb(sdrLin)));
+            rgb = calibrateLinear2020SdrLut(rgb);
         }
 #endif
         rgb = toPq(rgb);

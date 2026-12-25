@@ -181,7 +181,7 @@ pub enum Hardware {
     /// device), and on Windows without a Direct3D 11 renderer.
     Auto(*mut c_void, Option<u32>),
     Vaapi,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     VideoToolbox,
     /// FFmpeg's Vulkan video on the GPU renderer's own Vulkan device, this SDL GPU device (or
     /// null, which does not open), its pictures drawn without a copy to memory. Linux only.
@@ -189,7 +189,10 @@ pub enum Hardware {
     Vulkan(*mut c_void),
     /// NVDEC, with CUDA frames copied into the GPU renderer's Vulkan images (`map_to_vulkan`), else
     /// to memory for the presenter.
-    #[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "ios", target_os = "tvos"),
+        allow(dead_code)
+    )]
     Cuda,
     /// The V4L2 memory-to-memory decoders of ARM handhelds and boards (H.264 and HEVC).
     V4l2m2m,
@@ -242,9 +245,14 @@ impl Hardware {
                 order
             }
             // Vulkan video is Linux's; Apple platforms decode with VideoToolbox.
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             Self::Auto(..) => vec![Self::VideoToolbox],
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos"
+            )))]
             Self::Auto(..) => vec![Self::Vaapi, Self::V4l2m2m, Self::Cuda],
             other => vec![other],
         }
@@ -288,7 +296,7 @@ impl Hardware {
             Self::D3d11(_) => "D3D11VA",
             Self::Auto(..) => "hardware",
             Self::Vaapi => "VAAPI",
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             Self::VideoToolbox => "VideoToolbox",
             Self::Vulkan(_) => "Vulkan",
             Self::Cuda => "NVDEC",
@@ -353,10 +361,18 @@ pub const EXTRA_HW_FRAMES: i32 = 6;
 /// (`skipped_picture`).
 pub const HELD_BEYOND_WAITING: usize = 3;
 
+/// The most pictures waiting to be shown that a pool gets surfaces for.
+const MAX_WAITING: usize = 64;
+
+/// The most textures a ring of decoded pictures grows to: one for every picture that may wait,
+/// the [`HELD_BEYOND_WAITING`] ones and the one being decoded. Pictures held for 50 ms and a full
+/// queue need 38 at 480 FPS and 63 at 1000.
+pub const MAX_RING_TEXTURES: usize = MAX_WAITING + HELD_BEYOND_WAITING + 1;
+
 /// The pool's surfaces beyond FFmpeg's minimum for `waiting` pictures waiting to be shown, plus
 /// the [`HELD_BEYOND_WAITING`] ones.
 pub fn pool_extra(waiting: usize) -> i32 {
-    (waiting.min(64) as i32 + HELD_BEYOND_WAITING as i32).max(EXTRA_HW_FRAMES)
+    (waiting.min(MAX_WAITING) as i32 + HELD_BEYOND_WAITING as i32).max(EXTRA_HW_FRAMES)
 }
 
 /// The device VAAPI opens on for `hardware` (`Pictures::vaapi_node`): the GPU renderer's render

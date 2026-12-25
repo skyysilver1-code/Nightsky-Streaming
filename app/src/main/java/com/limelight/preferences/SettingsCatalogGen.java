@@ -60,7 +60,7 @@ public class SettingsCatalogGen {
     public static final int MAX_TRIGGER_DEADZONE = 30;
     static final String OSC_OPACITY_PREF_STRING = "seekbar_osc_opacity";
     static final String LANGUAGE_PREF_STRING = "list_languages";
-    static final String SMALL_ICONS_PREF_STRING = "checkbox_small_icon_mode";
+    public static final String SMALL_ICONS_PREF_STRING = "checkbox_small_icon_mode";
     static final String MULTI_CONTROLLER_PREF_STRING = "checkbox_multi_controller";
     static final String SEND_CONTROLLERS_PREF_STRING = "checkbox_send_controllers";
     static final String AUDIO_CONFIG_PREF_STRING = "list_audio_config";
@@ -73,6 +73,8 @@ public class SettingsCatalogGen {
     static final String USB_DRIVER_PREF_SRING = "checkbox_usb_driver";
     static final String USB_DUALSENSE_PREF_STRING = "checkbox_usb_dualsense";
     static final String USB_SWITCH_PRO_PREF_STRING = "checkbox_usb_switch_pro";
+    static final String SPATIAL_SOUND_PREF_STRING = "checkbox_spatial_sound";
+    static final String SOUND_AS_MEDIA_PREF_STRING = "checkbox_sound_as_media";
     static final String USB_FORWARDING_PREF_STRING = "checkbox_usb_forwarding";
     static final String VIDEO_FORMAT_PREF_STRING = "video_format";
     static final String ONSCREEN_CONTROLLER_PREF_STRING = "checkbox_show_onscreen_controls";
@@ -136,6 +138,9 @@ public class SettingsCatalogGen {
     static final String PC_KEYBOARD_LAYOUT_PREF_STRING = "list_pc_keyboard_layout";
     static final String PC_KEYBOARD_SIZE_PREF_STRING = "seekbar_pc_keyboard_size";
     static final String PC_KEYBOARD_OPACITY_PREF_STRING = "seekbar_pc_keyboard_opacity";
+    static final String PC_KEYBOARD_FUNCTION_PREF_STRING = "checkbox_pc_keyboard_function_keys";
+    static final String PC_KEYBOARD_NUMBERS_PREF_STRING = "checkbox_pc_keyboard_number_row";
+    static final String PC_KEYBOARD_NAVIGATION_PREF_STRING = "checkbox_pc_keyboard_navigation_keys";
     static final String MOUSE_SPEED_PREF_STRING = "seekbar_mouse_speed";
     static final String TRACKPAD_SENSITIVITY_X_PREF_STRING = "seekbar_trackpad_sensitivity_x";
     static final String TRACKPAD_SENSITIVITY_Y_PREF_STRING = "seekbar_trackpad_sensitivity_y";
@@ -146,6 +151,7 @@ public class SettingsCatalogGen {
     static final String RETIRED_RUST_ENGINE_DEFAULT_ON_PREF_STRING = "rust_engine_default_on";
     static final String PACKED_444_PREF_STRING = "experimental_packed_444";
     static final String FRAME_WARP_PREF_STRING = "checkbox_frame_warp";
+    static final String MOTION_COVER_PREF_STRING = "checkbox_motion_cover";
     static final String RTX_HDR_PREF_STRING = "list_rtx_hdr";
     static final String RTX_VIDEO_PREF_STRING = "list_rtx_video";
     static final String RETIRED_CHIPSET_TUNING_PREF_STRING = "checkbox_experimental_chipset_tuning";
@@ -153,8 +159,10 @@ public class SettingsCatalogGen {
     static final String ABSOLUTE_MOUSE_MODE_PREF_STRING = "checkbox_absolute_mouse_mode";
     static final String ENABLE_AUDIO_FX_PREF_STRING = "checkbox_enable_audiofx";
     static final String AUDIO_PASSTHROUGH_PREF_STRING = "checkbox_audio_passthrough";
+    static final String AUDIO_PASSTHROUGH_FORMAT_PREF_STRING = "list_audio_passthrough_format";
     static final String MUTE_AUDIO_PREF_STRING = "checkbox_mute_audio";
     static final String MUTE_ON_FOCUS_LOSS_PREF_STRING = "checkbox_mute_on_focus_loss";
+    static final String DURING_CALLS_PREF_STRING = "list_during_calls";
     static final String DUAL_SCREEN_PREF_STRING = "checkbox_dual_screen";
     static final String SECOND_SCREEN_RESOLUTION_PREF_STRING = "list_resolution_screen2";
     public static final String SECOND_SCREEN_NATIVE = "native";
@@ -163,6 +171,7 @@ public class SettingsCatalogGen {
     static final String GAMEPAD_TOUCHPAD_AS_MOUSE_PREF_STRING = "checkbox_gamepad_touchpad_as_mouse";
     static final String GAMEPAD_MOTION_SENSORS_PREF_STRING = "checkbox_gamepad_motion_sensors";
     static final String GAMEPAD_MOTION_FALLBACK_PREF_STRING = "checkbox_gamepad_motion_fallback";
+    static final String GYRO_BUTTON_PREF_STRING = "list_gyro_button";
     static final String REPORT_DEVICE_BATTERY_PREF_STRING = "checkbox_report_device_battery";
     public static final String DISABLE_HEVC_LOW_LATENCY_PREF_STRING = "checkbox_disable_hevc_low_latency";
     public static final String HEVC_LOW_LATENCY_MODE_PREF_STRING = "list_hevc_low_latency_mode";
@@ -173,10 +182,13 @@ public class SettingsCatalogGen {
     static final String DECODER_CPU_WARMUP_PREF_STRING = "list_decoder_cpu_warmup";
     static final String FRACTIONAL_VSYNC_PREF_STRING = "checkbox_fractional_vsync";
     static final boolean DEFAULT_FRACTIONAL_VSYNC = true;
+    static final String PHASE_LOCK_PREF_STRING = "checkbox_phase_lock";
+    static final boolean DEFAULT_PHASE_LOCK = true;
     static final String RETIRED_PYROWAVE_PREACQUIRE_PREF_STRING = "checkbox_pyrowave_preacquire";
     static final String CLIENT_ROAMING_PREF_STRING = "checkbox_client_roaming";
     static final String ROAMING_METERED_PREF_STRING = "checkbox_roaming_metered";
     static final String JUMBO_FRAMES_PREF_STRING = "jumbo_frames";
+    static final String WIFI_KEEPAWAKE_PREF_STRING = "checkbox_wifi_keepawake";
     static final int DEFAULT_DECODE_QUEUE_FRAMES = 15;
     public static final String INTERNET_PLAY_PREF_STRING = "checkbox_internet_play";
     public static final String WAKE_ON_LAN_PREF_STRING = "checkbox_wake_on_lan";
@@ -195,7 +207,7 @@ public class SettingsCatalogGen {
     static final String DEFAULT_RESOLUTION = "1280x720";
     static final String DEFAULT_FPS = "60";
     static final boolean DEFAULT_STRETCH = false;
-    static final boolean DEFAULT_DISABLE_TOASTS = false;
+    static final boolean DEFAULT_DISABLE_TOASTS = true;
     static final boolean DEFAULT_HOST_AUDIO = false;
     static final boolean DEFAULT_ENABLE_MIC = false;
     static final int DEFAULT_DEADZONE = 7;
@@ -243,6 +255,7 @@ public class SettingsCatalogGen {
     static final boolean DEFAULT_GAMEPAD_TOUCHPAD_AS_MOUSE = false;
     static final boolean DEFAULT_GAMEPAD_MOTION_SENSORS = true;
     static final boolean DEFAULT_GAMEPAD_MOTION_FALLBACK = false;
+    public static final String DEFAULT_GYRO_BUTTON = "always";
     static final boolean DEFAULT_REPORT_DEVICE_BATTERY = false;
     public static final int FRAME_PACING_MIN_LATENCY = 0;
     public static final int FRAME_PACING_BALANCED = 1;
@@ -257,9 +270,12 @@ public class SettingsCatalogGen {
     public static final String RES_NATIVE = "Native";
     static final String PC_PROFILES_OVERRIDES_PREF_STRING = "pc_profiles_overrides";
     static final String AUTO_RECONNECT_DEFAULT_ON_PREF_STRING = "auto_reconnect_default_on";
+    static final String DISABLE_WARNINGS_DEFAULT_ON_PREF_STRING = "disable_warnings_default_on";
+    static final String WIFI_KEEPAWAKE_DEFAULT_OFF_PREF_STRING = "wifi_keepawake_default_off";
     static final String OVERLAY_MODE_PREF_STRING = "performance_overlay_mode";
     static final String OVERLAY_POSITION_PREF_STRING = "performance_overlay_position";
-    static final String OVERLAY_OPACITY_PREF_STRING = "performance_overlay_opacity";
+    static final String OVERLAY_SIZE_PREF_STRING = "performance_overlay_size";
+    static final String OVERLAY_OPACITY_PREF_STRING = "performance_overlay_panel_opacity";
     static final String COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING = "checkbox_compact_overlay_device_info";
     static final String OVERLAY_COMPACT_DEFAULT_PREF_STRING = "performance_overlay_compact_default";
 
@@ -268,10 +284,12 @@ public class SettingsCatalogGen {
     static final int[] QUALITY_MIN_SHORT_EDGES = {360, 540, 720, 1080, 1440};
     static final int[] QUALITY_MIN_FPS = {30, 45, 60, 90, 120};
     static final String[][] RENAMED_PREFS = {
+            {"performance_overlay_opacity", "performance_overlay_panel_opacity"},
             {"checkbox_auto_bitrate", "adaptive_bitrate"},
     };
     static final String[] RETIRED_KEYS = {
             "checkbox_gl_render",
+            "performance_overlay_opacity",
             "checkbox_auto_bitrate",
             "adaptive_bitrate",
             "checkbox_rate_change_bitrate",
@@ -299,6 +317,8 @@ public class SettingsCatalogGen {
             "checkbox_enable_post_stream_toast",
             "checkbox_drop_late_frames",
             "checkbox_host_frame_times",
+            "checkbox_immediate_release",
+            "checkbox_fast_vsync",
             "checkbox_real_vrr",
             "checkbox_codec_low_latency",
             "checkbox_vendor_low_latency",
@@ -318,5 +338,141 @@ public class SettingsCatalogGen {
             "nightsky_hevc_low_latency",
             "checkbox_ui_sounds",
             "nightsky_look",
+    };
+    /** Words a settings search ignores as long as another word is left. */
+    static final String[] SEARCH_FILLER = {
+            "a",
+            "an",
+            "and",
+            "are",
+            "at",
+            "be",
+            "can",
+            "change",
+            "do",
+            "does",
+            "for",
+            "from",
+            "get",
+            "how",
+            "i",
+            "in",
+            "into",
+            "is",
+            "it",
+            "make",
+            "me",
+            "my",
+            "no",
+            "not",
+            "of",
+            "off",
+            "on",
+            "or",
+            "please",
+            "set",
+            "setting",
+            "settings",
+            "so",
+            "that",
+            "the",
+            "to",
+            "too",
+            "turn",
+            "use",
+            "when",
+            "why",
+            "with",
+            "without",
+    };
+    /** What people type for a setting: its key, then the words. */
+    static final String[][] SEARCH_WORDS = {
+            {"simple_smoothness", "stutter", "judder", "input lag", "latency", "vsync"},
+            {"simple_picture", "blurry", "blocky picture", "compression"},
+            {"list_resolution", "4k", "1440p", "1080p", "ultrawide", "wrong resolution", "aspect ratio"},
+            {"list_fps", "120 fps", "60 fps", "120 hz", "144 hz"},
+            {"seekbar_bitrate_kbps", "blocky picture", "blurry", "compression", "bandwidth", "mbps"},
+            {"lower_bitrate", "dynamic bitrate", "unstable wifi", "lag spikes"},
+            {"list_mobile_bitrate_kbps", "data usage", "5g", "lte", "cellular", "roaming"},
+            {"video_format", "h265", "h264", "hevc", "av1", "pyrowave"},
+            {"hdr_calibration", "hdr too dark", "washed out colors", "nits", "brightness", "tone mapping"},
+            {"checkbox_hdr_max_brightness", "hdr too dark", "dim screen"},
+            {"sharp_color", "blurry text", "chroma", "yuv444", "remote desktop", "text clarity"},
+            {"checkbox_enable_sdr_10bit", "banding", "gradient", "stripes in the sky", "10 bit"},
+            {"checkbox_thermal_protection", "overheating", "hot phone", "throttling"},
+            {"video_scaling", "black bars", "stretch", "letterbox", "crop", "aspect ratio", "fill screen"},
+            {"stream_orientation", "portrait", "landscape", "rotate screen"},
+            {"checkbox_vrr", "gsync", "freesync", "screen tearing", "adaptive sync"},
+            {"frame_pacing", "vsync", "input lag", "stutter", "screen tearing", "judder", "lowest latency"},
+            {"checkbox_reduce_refresh_rate", "battery life", "power saving", "60 hz"},
+            {"upscaling_mode", "fsr", "sharpen image", "super resolution", "sgsr"},
+            {"upscaling_sharpness", "sharpen image", "cas", "soft picture"},
+            {"checkbox_full_range", "washed out colors", "crushed blacks", "grey blacks", "limited range"},
+            {"host_display_location", "turn off monitor", "black screen on pc", "virtual display", "headless", "dummy plug", "privacy"},
+            {"seekbar_virtual_display_scale", "supersampling", "downscaling", "render scale"},
+            {"list_virtual_display_dpi", "small text", "dpi", "windows scaling", "text size"},
+            {"touch_mode", "touchscreen", "direct touch", "trackpad"},
+            {"checkbox_absolute_mouse_mode", "relative mouse", "captured mouse", "mouse stuck", "camera spins", "remote desktop"},
+            {"controllers", "gamepad", "multiplayer", "second player", "local coop"},
+            {"controller_button_mapping", "remap", "rebind", "back buttons", "paddles", "swap buttons"},
+            {"controller_test", "controller not working", "button test"},
+            {"checkbox_show_onscreen_controls", "virtual gamepad", "touch controls", "virtual controller", "onscreen buttons"},
+            {"checkbox_keyboard_follows_text_fields", "soft keyboard", "virtual keyboard", "typing"},
+            {"checkbox_clipboard_sync", "copy paste", "shared clipboard", "ctrl v"},
+            {"checkbox_flip_face_buttons", "swap a and b", "wrong buttons", "xy swapped", "switch controller"},
+            {"list_gamepad_quit_combo", "quit stream", "leave game", "disconnect", "close stream", "button combo"},
+            {"seekbar_deadzone", "stick drift", "deadzone", "joystick"},
+            {"controller_stick_calibration", "stick drift", "joystick"},
+            {"checkbox_gamepad_motion_sensors", "gyro", "motion aim", "gyroscope", "tilt"},
+            {"checkbox_gamepad_motion_fallback", "phone gyro", "tilt", "motion aim", "gyroscope"},
+            {"gyro_mapping_profiles", "gyro", "motion aim"},
+            {"list_rumble_feel", "rumble", "haptics", "force feedback"},
+            {"checkbox_mouse_emulation", "controller as mouse", "mouse with stick", "virtual mouse"},
+            {"checkbox_gamepad_touchpad_as_mouse", "controller as mouse", "ps5 touchpad"},
+            {"list_emulated_controller", "ps5 controller", "ps4 controller", "xinput", "controller type", "vigem"},
+            {"list_gamepad_menu_combo", "button combo"},
+            {"controller_shortcut_combos", "button combo", "key combo", "windows key"},
+            {"list_guide_menu_hold", "button combo", "ps button"},
+            {"seekbar_mouse_speed", "mouse sensitivity", "cursor speed", "pointer speed", "dpi"},
+            {"checkbox_local_mouse_cursor", "mouse lag", "invisible cursor", "two cursors"},
+            {"checkbox_pinch_to_zoom", "magnify", "small text", "zoom in"},
+            {"stream_hotkeys", "quit stream", "shortcuts", "key combo"},
+            {"checkbox_capture_system_keys", "alt tab", "windows key", "super key", "keyboard grab"},
+            {"list_work_shortcut_mode", "alt tab", "ctrl c"},
+            {"checkbox_usb_dualsense", "ps5 controller", "adaptive triggers", "wired controller"},
+            {"checkbox_usb_dualsense_haptics", "ps5 controller", "adaptive triggers", "controller speaker"},
+            {"checkbox_usb_forwarding", "steering wheel", "racing wheel", "flight stick", "usb passthrough"},
+            {"list_audio_config", "surround sound", "5.1", "7.1", "stereo", "home theater"},
+            {"checkbox_spatial_sound", "3d sound", "3d audio", "head tracking", "virtual surround", "airpods", "galaxy buds"},
+            {"checkbox_host_audio", "no sound on pc", "mute pc", "pc speakers", "sound on both"},
+            {"checkbox_enable_mic", "voice chat", "headset", "discord", "talk"},
+            {"checkbox_sound_as_media", "bluetooth", "earbuds", "sound quality", "le audio"},
+            {"list_mic_echo_cancel", "hear myself", "feedback"},
+            {"checkbox_mic_noise_suppression", "background noise", "fan noise", "keyboard noise"},
+            {"audio_output_device", "headphones", "speakers", "wrong speaker", "bluetooth audio"},
+            {"checkbox_audio_passthrough", "dolby", "dts", "atmos", "av receiver", "soundbar"},
+            {"checkbox_enable_perf_overlay", "fps counter", "ping", "stats", "latency", "frame time"},
+            {"performance_overlay_size", "smaller overlay", "overlay too large", "text size"},
+            {"performance_overlay_panel_opacity", "solid overlay", "transparent overlay", "game shines through"},
+            {"checkbox_auto_reconnect", "wifi drops", "connection lost", "disconnects"},
+            {"network_tests", "speed test", "wifi speed", "ping", "lag"},
+            {"checkbox_client_roaming", "mesh wifi", "switch wifi", "access point"},
+            {"list_network_grace", "wifi drops", "connection lost", "disconnects"},
+            {"jumbo_frames", "mtu", "packet size"},
+            {"checkbox_wifi_keepawake", "wifi drops", "lag spikes", "power saving"},
+            {"checkbox_internet_play", "away from home", "remote access", "vpn", "port forwarding", "outside network"},
+            {"checkbox_wake_on_lan", "wake up pc", "turn on pc", "magic packet", "start computer", "sleeping pc"},
+            {"checkbox_dual_screen", "second monitor", "multi monitor", "two displays", "extended desktop"},
+            {"checkbox_enable_pip", "small window", "pip", "multitasking"},
+            {"checkbox_input_only_any_host", "controller only", "no video", "remote control"},
+            {"theme", "dark mode", "light mode", "oled black", "colors"},
+            {"list_open_on_start", "autostart", "skip home", "open game directly"},
+            {"pin_lock", "password", "parental control", "kids", "child lock"},
+            {"backup_and_sync", "export settings", "new phone", "import"},
+            {"list_ui_scale", "small text", "font size", "text size", "bigger"},
+            {"list_reduce_motion", "animations", "motion sickness"},
+            {"gpu_driver", "turnip", "adreno", "mesa"},
+            {"list_fec_choice", "packet loss", "glitches", "artifacts", "lost packets"},
+            {"latency_benchmark", "input lag", "measure delay"},
     };
 }

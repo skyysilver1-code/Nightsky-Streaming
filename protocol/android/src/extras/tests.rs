@@ -71,6 +71,7 @@ fn text_input_and_layout_messages_reach_the_wire() {
             notices: true,
             surrounding_text: false,
             element_ids: true,
+            field_rect: true,
             max_text: 0,
         })
     );
@@ -93,6 +94,44 @@ fn text_input_and_layout_messages_reach_the_wire() {
     assert_eq!(keyboard_layout_message(""), None);
     assert_eq!(keyboard_layout_message(&"a".repeat(65)), None);
     assert_eq!(keyboard_layout_message("de DE"), None);
+}
+
+#[test]
+fn a_screen_change_keeps_its_wire_values_both_ways() {
+    use rubylight_protocol::screen_change::Reason;
+    let select = screen_change_message(1, 1, 2448, 1848).unwrap();
+    assert_eq!(
+        select.payload(),
+        [1, 1, 1, 0, 1, 0, 0, 0, 0x90, 0x09, 0x38, 0x07]
+    );
+    let cancel = screen_change_message(-1, NO_PANEL, 0, 0).unwrap();
+    assert_eq!(
+        cancel.payload(),
+        [1, 2, 255, 0, 255, 255, 255, 255, 0, 0, 0, 0]
+    );
+    for (sequence, panel, width, height) in [
+        (0, 1, 2448, 1848),
+        (0, NO_PANEL, 0, 0),
+        (1, 2, 2448, 1848),
+        (1, -1, 2448, 1848),
+        (1, 0, 0, 1848),
+        (1, 0, 70_000, 1848),
+        (1, 0, 2448, -1),
+    ] {
+        assert_eq!(screen_change_message(sequence, panel, width, height), None);
+    }
+    let applied = Outcome {
+        sequence: 7,
+        reason: Reason::Applied,
+        display: Some((Panel::A, 1972, 1248)),
+    };
+    assert_eq!(screen_change_args(&applied), [7, 0, 0]);
+    let lost = Outcome {
+        sequence: u32::MAX,
+        reason: Reason::RollbackUnverified,
+        display: None,
+    };
+    assert_eq!(screen_change_args(&lost), [-1, 12, NO_PANEL]);
 }
 
 #[test]
@@ -165,7 +204,9 @@ fn stream_dvr_requests_reach_the_wire_and_answers_reach_java() {
 
 #[test]
 fn quick_suspend_query_and_host_state_reach_the_wire_and_java() {
-    use rubylight_protocol::quick_suspend::{ClientRequest, HostState, Message, Op, Reason, State};
+    use rubylight_protocol::quick_suspend::{
+        ClientRequest, HostState, Message, Name, Op, Reason, State,
+    };
     let query = quick_suspend_query();
     assert!(query.is_valid());
     assert_eq!(
@@ -184,6 +225,7 @@ fn quick_suspend_query_and_host_state_reach_the_wire_and_java() {
         reason: Reason::AntiCheatDetected,
         suspended_count: 4,
         suspended_since_unix_ms: u64::MAX,
+        anti_cheat: Name::default(),
     };
     assert_eq!(quick_suspend_args(&state), ([-1, 2, 3, 4], i64::MAX));
 }
@@ -379,6 +421,50 @@ fn phase_lock_asks_for_more_room_at_one_frame_per_refresh() {
     let half = lead(16, 8_333_333);
     assert_eq!(half, 2_000, "the 10th percentile");
     assert!(sixty < half, "{sixty} us at 60 Hz, {half} us at 120 Hz");
+}
+
+#[test]
+fn phase_lock_reports_reset_after_gap_period_change_and_tolerate_jitter_and_15fps() {
+    // 1) A >250 ms gap resets accumulated samples, pending report, and lead_us so a single
+    // post-stall frame never resurrects an expired lock with pre-stall samples.
+    let mut reports = PhaseLockReports::default();
+    for frame in 0..25u64 {
+        let _ = reports.push(2_000_000, 16_666_667, 1000 + frame * 16);
+    }
+    // 400 ms stall (> 250 ms): must reset and NOT emit a report on the first post-stall frame.
+    assert!(!reports.push(2_000_000, 16_666_667, 1000 + 25 * 16 + 400));
+    assert_eq!(reports.lead_us(), i32::MIN);
+    assert!(reports.take(2000).is_none());
+
+    // 2) Sub-microsecond jitter (<= 500 ns) keeps the window alive, while a real refresh change
+    // clears any unsent pending report from the old mode.
+    let mut jitter = PhaseLockReports::default();
+    let mut emitted = false;
+    for frame in 0..40u64 {
+        let period = if frame % 2 == 0 { 8_333_333 } else { 8_333_500 };
+        emitted |= jitter.push(2_000_000, period, 1000 + frame * 16);
+    }
+    assert!(
+        emitted,
+        "sub-microsecond period jitter must not prevent reporting"
+    );
+    // Real refresh switch to 60 Hz clears pending 120 Hz report.
+    assert!(!jitter.push(2_000_000, 16_666_667, 1000 + 40 * 16));
+    assert!(jitter.take(1000 + 40 * 16).is_none());
+
+    // 3) 15 fps sparse stream (~67 ms/frame) accumulates 10 frames (~670 ms <= 1500 ms) and emits.
+    let mut sparse = PhaseLockReports::default();
+    let mut got = false;
+    for frame in 0..12u64 {
+        got |= sparse.push(2_000_000, 16_666_667, 1000 + frame * 67);
+    }
+    assert!(
+        got,
+        "15 fps stream must emit once 10 frames arrive within 1.5 s"
+    );
+    assert!(sparse.take(2000).is_some());
+    sparse.reset();
+    assert_eq!(sparse.lead_us(), i32::MIN);
 }
 
 #[test]

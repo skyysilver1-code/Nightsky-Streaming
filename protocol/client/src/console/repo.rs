@@ -6,9 +6,8 @@
 use super::store::{FavouritesStore, HiddenStore, LibraryCacheStore, RecentsStore};
 pub use super::transport::HostClientTransport;
 use nightjar_policy::console::{
-    build_hidden_listings, classic_library, continue_playing, hide_keys_by_id,
-    merge_rich_library, split_hidden, ClassicApps, Continue, Entry, Favourite,
-    HiddenListing, HomeProjection, LibraryFilter, Recent, RichSource, Sort, Source,
+    classic_library, continue_playing, merge_rich_library, split_hidden, ClassicApps, Continue,
+    Entry, Favourite, HomeProjection, LibraryFilter, Recent, RichSource, Sort, Source,
 };
 use nightjar_policy::http::native_api::library::Library;
 use nightjar_policy::http::native_api::session::Session;
@@ -95,6 +94,9 @@ struct RepoState {
     cached_features: HashMap<String, Vec<String>>,
     features_retry_at: HashMap<String, Instant>,
     libraries: HashMap<String, Arc<NativeLibrary>>,
+    /// The library and features each PC's file holds, as loaded or last written: a read that
+    /// brings the same is not written again.
+    saved: HashMap<String, (Arc<NativeLibrary>, Vec<String>)>,
     fetched_at_ms: HashMap<String, u64>,
     errors: HashMap<String, String>,
     live: HashMap<String, bool>,
@@ -291,13 +293,27 @@ impl ConsoleRepository {
                     }
                     match result.library {
                         Ok(l) => {
-                            let _ = self.libraries.save_entry(
-                                &uuid,
-                                &l,
-                                now_unix_ms,
-                                &result.features,
-                            );
-                            guard.libraries.insert(uuid.clone(), Arc::new(l));
+                            let library = Arc::new(l);
+                            let same = guard.saved.get(&uuid).is_some_and(|(saved, features)| {
+                                *saved == library && *features == result.features
+                            });
+                            // The file is looked for as well: forgetting the PC elsewhere in the
+                            // app removes it.
+                            if !(same && self.libraries.has_host(&uuid)) {
+                                let written = self.libraries.save_entry(
+                                    &uuid,
+                                    &library,
+                                    now_unix_ms,
+                                    &result.features,
+                                );
+                                if written.is_ok() {
+                                    let entry = (library.clone(), result.features);
+                                    guard.saved.insert(uuid.clone(), entry);
+                                } else {
+                                    guard.saved.remove(&uuid);
+                                }
+                            }
+                            guard.libraries.insert(uuid.clone(), library);
                             guard.fetched_at_ms.insert(uuid.clone(), now_unix_ms);
                             guard.errors.remove(&uuid);
                             guard.live.insert(uuid.clone(), true);
@@ -346,13 +362,6 @@ impl ConsoleRepository {
         self.hidden.set_hidden(keys, hidden)
     }
 
-    pub fn hide_game(&self, hosts: &[HostDescriptor], host_id: &str, app_id: u32, hidden: bool) -> Result<bool, String> {
-        let owned = self.prepare_sources(hosts);
-        let sources: Vec<Source<'_>> = owned.iter().map(HostSource::as_source).collect();
-        let keys = hide_keys_by_id(&sources, host_id, app_id);
-        self.hidden.set_hidden(keys, hidden)
-    }
-
     pub fn forget_host(&self, host_id: &str) {
         if host_id.is_empty() {
             return;
@@ -368,6 +377,7 @@ impl ConsoleRepository {
             guard.cached_features.remove(host_id);
             guard.features_retry_at.remove(host_id);
             guard.libraries.remove(host_id);
+            guard.saved.remove(host_id);
             guard.fetched_at_ms.remove(host_id);
             guard.errors.remove(host_id);
             guard.live.remove(host_id);
@@ -379,14 +389,8 @@ impl ConsoleRepository {
         let _ = self.recents.forget_host(host_id);
         let _ = self.favourites.forget_host(host_id);
         let _ = self.hidden.forget_host(host_id);
+        let _ = super::pictures::ChosenPictures::open(&self.base_dir).forget_host(host_id);
         let _ = crate::hosts::HostMetaStore::open(&self.base_dir).forget(host_id);
-    }
-
-    pub fn hidden_listings(&self, hosts: &[HostDescriptor]) -> Vec<HiddenListing> {
-        let owned = self.prepare_sources(hosts);
-        let sources: Vec<Source<'_>> = owned.iter().map(HostSource::as_source).collect();
-        let hidden = self.hidden.list();
-        build_hidden_listings(&hidden, &sources)
     }
 
     pub fn project_home(
@@ -422,7 +426,9 @@ impl ConsoleRepository {
                 continue;
             }
             if let Some((library, fetched_ms, features)) = self.libraries.load_entry(id) {
-                state.libraries.insert(id.clone(), Arc::new(library));
+                let library = Arc::new(library);
+                state.saved.insert(id.clone(), (library.clone(), features.clone()));
+                state.libraries.insert(id.clone(), library);
                 if fetched_ms > 0 {
                     state.fetched_at_ms.entry(id.clone()).or_insert(fetched_ms);
                 }

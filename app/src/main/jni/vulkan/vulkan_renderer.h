@@ -1,4 +1,5 @@
 #pragma once
+// Moonlight-X (see SOURCE), modified 2026-12-21 for RamazanKara/Rubylight to share HDR10+ metadata.
 
 #include <android/native_window.h>
 #include <android/hardware_buffer.h>
@@ -7,26 +8,30 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <map>
 #include <unordered_map>
 #include <vector>
 
 #include "../frame_warp_api.h"
 #include "../frame_warp_mask.h"
+#include "../lens_draw.h"
 #include "../window-dataspace/window_dataspace.h"
 #include "decoder_fence.h"
 #include "fixed_rings.h"
 #include "frame_pacer.h"
 #include "hdr10plus_window.h"
 #include "ndk_api.h"
+#include "output_format.h"
 #include "pacer_trace.h"
 #include "perf_hint.h"
 #include "present_scheduler.h"
 #include "vk_api.h"
+#include "front_buffer_compression.h"
+#include "linear_front_buffer.h"
 
 namespace vkr {
 
@@ -46,6 +51,8 @@ struct RendererConfig {
     std::string codec;           // h264, hevc or av1, for pacer traces
     std::string decoderName;     // The MediaCodec decoder, for pacer traces
     std::string traceDirectory;  // Where pacer traces go when enabled (see PacerTrace)
+    std::string linearMark;      // The file for LinearSetUpMark
+    int appVersion = 0;
     // Optional custom Vulkan driver from GpuDriverStore (empty = system libvulkan.so)
     std::string customDriverHooksDir;
     std::string customDriverDir;
@@ -129,6 +136,10 @@ public:
     // (FramePacer::setAdaptiveRefresh)
     void setAdaptiveRefresh(bool adaptive);
 
+    // Live stream frame-rate update (0x553C) so Balanced turns, held multiples and phase slots
+    // follow the new cadence immediately without restarting the Vulkan renderer.
+    void setStreamFrameRateMilliHz(int fpsMilliHz);
+
     // How long after the display's vsync Choreographer's frame times are (Display's app vsync
     // offset), which a front buffer has to allow for to know when the scan starts
     void setVsyncOffsetNs(int64_t offsetNs) { vsyncOffsetNs_ = offsetNs; }
@@ -166,10 +177,23 @@ public:
     bool frontBufferUnavailable() const { return frontBufferUnavailable_; }
     // The swapchain is a front buffer
     bool frontBufferActive() const { return frontBuffer_; }
+    // Whether the output window itself holds the picture on screen, for Android's PixelCopy. Draws it
+    // there if it is only in the layer above; false if that didn't work out in time.
+    bool pictureInWindow();
+    // The swapchain is a front buffer, compression disable was requested, and the driver did not
+    // confirm framebuffer compression is disabled (e.g. Adreno UBWC stayed active), nor is there a
+    // linear layer to draw into instead.
+    bool frontBufferCompressionUnconfirmed() const {
+        return frontBufferCompressionUnconfirmed_.load(std::memory_order_acquire);
+    }
     // The PC sends HDR, but the surface took no HDR format or dataspace, so it is tone mapped to SDR
     bool hdrToneMapped() const { return hdrToneMapped_; }
     // Frame Warp is drawn: the stream asked for it and its pass was set up (init())
     bool drawsFrameWarp() const { return warpApi_ != nullptr; }
+
+    // The magnifier (lens_draw.h), a zoom of 0 to close it: drawn with every picture from the next
+    // on, and with the one on screen again when none is coming. Never into a front buffer.
+    void setLens(const LensDraw& lens);
 
     // Client-side 3D color LUT (RGBA16F, R-fastest). Uploads happen on the render thread.
     static constexpr int kLutStatusNone = 0;
@@ -265,6 +289,9 @@ private:
         VkChromaLocation xChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
         VkChromaLocation yChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
         VkFilter filter = VK_FILTER_NEAREST;
+        // What the driver suggested, for the problem report only: not used, and not compared
+        VkSamplerYcbcrModelConversion suggestedModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
+        VkSamplerYcbcrRange suggestedRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
 
         bool operator==(const ConversionKey& other) const;
     };
@@ -280,6 +307,7 @@ private:
         VkDeviceQueueCreateInfo queue {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         std::vector<const char*> extensions;
         VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
+        FrontBufferCompression compression;
         VkDeviceCreateInfo info {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         // Chained to `queue` when the queues are created at a higher global priority
         VkDeviceQueueGlobalPriorityCreateInfoKHR globalPriority {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
@@ -287,11 +315,15 @@ private:
 
     static VkInstance createVkInstance(VkApi& vk, bool* hasColorspaceExt, InstanceSetup& setup,
                                        bool frontBuffer = false);
-    static void prepareDevice(uint32_t queueFamily, bool hdrMetadata, bool displayTiming, DeviceSetup& setup);
+    VkResult tryCreateDevice(bool highPriority, VkDevice& device);
 
     struct HdrMetadata {
         VkHdrMetadataEXT vk {VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
         float contentPeakNits = 1000.0f;
+        // For the problem report only (hdrMetadataReport()), and not compared
+        HdrMetadataState state = HdrMetadataState::kNone;
+        bool ownMaxCll = false;
+        bool ownMaxFall = false;
     };
 
     VulkanRenderer(const NdkApi* ndk, const RendererConfig& config);
@@ -315,7 +347,8 @@ private:
     // draw that finishes as the next scan it can make starts
     void scheduleAlignedDraw();
     int64_t alignedLeadNs() const;
-    void trackVsyncPeriod(int64_t frameTimeNanos);
+    void refreshRateChanged();
+    uint64_t nextPresentId();
 
     static void onImageAvailableThunk(void* context, AImageReader* reader);
     void onImageAvailable();
@@ -346,6 +379,26 @@ private:
     void reportPresent(int64_t hostPtsNs, int64_t queuedNs, int64_t presentNs);
     bool ensureSwapchain();
     bool createSwapchain(bool& triedShared);
+    // A render pass over the whole image, left in the layout to present from, or for a front buffer
+    // staying in inPlace throughout
+    VkRenderPass createRenderPass(VkFormat format, VkImageLayout inPlace);
+    // The linear front buffer (vulkan_renderer_linear.cpp), at the end of creating a shared
+    // swapchain. Returns why there is none, or nullptr with linear_ ready to draw into.
+    const char* setUpLinearLayer(bool confirmedUncompressed);
+    const char* createLinearBuffer();
+    bool linearBufferIsLinear();
+    bool showLinearLayer();
+    // Draws the picture on screen into the window's own image below the layer and waits for it, for
+    // what reads the window itself and for when the layer goes. True without a layer. Under renderMutex_.
+    bool drawPictureBelow();
+    void detachLinearLayer();
+    void destroyLinearLayer();
+    // Takes the buffer from the display for a draw, or gives it back (toDisplay)
+    void linearBarrier(VkCommandBuffer cmd, VkImageLayout from, bool toDisplay);
+    void clearRect(VkCommandBuffer cmd, const VkClearColorValue& color, VkRect2D area);
+    void beginWholePass(VkCommandBuffer cmd, VkRenderPass renderPass, VkFramebuffer framebuffer);
+    void noteLinearSetupLost();
+    bool submitAndWait(const std::function<void(VkCommandBuffer)>& record);
     // Draws nothing while the output window has no size (during a rotation or a window change)
     bool outputWindowEmpty_ = false;
     void destroySwapchain();
@@ -373,7 +426,7 @@ private:
     // Replaces only decodeDone_[slot] when an imported temporary sync-FD payload was never
     // consumed by a vkQueueSubmit (e.g. acquireImage timed out or swapchain rebuild returned false).
     void resetDecodeSemaphore(int slot);
-    bool syncFdImportable(VkPhysicalDevice device) const;
+    VkExternalSemaphoreFeatureFlags syncFdFeatures(VkPhysicalDevice device) const;
     // The wait for the frame's decoder before its draw: on the GPU through decodeDone_[slot]
     // (true in gpuWait), or here. False when the decoder never finished the frame.
     bool waitForDecoder(VideoFrame& frame, int slot, bool* gpuWait);
@@ -424,12 +477,32 @@ private:
     // VK_KHR_external_semaphore_fd with sync fd import, used unless debug.nightjar.vk_sync_fd is 0:
     // presenting on arrival, the GPU waits for the decoder instead of the image reader thread
     bool hasSyncFdImport_ = false;
+    bool hasSyncFdExport_ = false;  // For the linear front buffer's draws
     std::atomic<bool> gpuDecodeWait_ {false};
     std::atomic<bool> frontBuffer_ {false};
     std::atomic<bool> frontBufferUnavailable_ {false};
+    std::atomic<bool> frontBufferCompressionUnconfirmed_ {false};
     // The continuous-refresh image stays acquired until the swapchain is retired.
     VkImage sharedImage_ = VK_NULL_HANDLE;
     bool sharedImagePresented_ = false;
+    // Drawn into instead of sharedImage_ when it is ready
+    struct LinearLayer {
+        ASurfaceControl* control = nullptr;
+        AHardwareBuffer* buffer = nullptr;
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkRenderPass renderPass = VK_NULL_HANDLE;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+        VkSemaphore drawn = VK_NULL_HANDLE;
+        bool ready = false;
+        bool shown = false;
+        bool busy = false;  // Its setup failed with work unfinished: freed with the swapchain
+    } linear_;
+    bool linearLayerFailed_ = false;        // Not tried again in this stream
+    std::string driverId_;                  // Tells this driver from another one or another version
+    bool drawBelow_ = false;                // renderFrame() draws into the window's own image
+    int64_t belowDrawnNs_ = 0;
     VkImageLayout renderPassFinalLayout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     // VK_KHR_global_priority or VK_EXT_global_priority if the device has either, and whether
     // our queues got high priority with it (createDevice())
@@ -441,12 +514,15 @@ private:
     PresentScheduler presentScheduler_;
     int64_t currentVsyncNs_ = 0;
     int64_t currentPeriodNs_ = 0;
+    uint64_t displayGen_ = 0;  // Incremented under renderMutex_ on confirmed refresh-rate changes
     struct PendingPresent {
         int64_t vsyncNs;     // Hardware-aligned vsync used for desiredPresentTime and PresentScheduler
         int delayVsyncs;
         bool ahead;
         int64_t slackNs;     // How long before its Choreographer vsync a frame presented ahead was committed
         int64_t rawVsyncNs = 0;  // Choreographer frameTimeNanos / showVsyncNs, for tracking hardware phase
+        int64_t periodNs = 0;    // Display period active when this present was queued
+        uint64_t displayGen = 0; // Refresh-rate generation active when this present was queued
         bool replaced = false;  // Another frame was presented for the same vsync
         int64_t originNs = 0;   // For the capture to present statistic, if it's counted at this present
         bool originSynced = false;
@@ -535,6 +611,17 @@ private:
     static constexpr int64_t kParkAfterPresentNs = 100'000'000;
     void keepAlive();
 
+    // The magnifier: what to draw, the version the picture on screen was drawn with (under
+    // renderMutex_), and the largest viewport side the device takes.
+    LensState lens_;
+    uint32_t lensDrawn_ = 0;
+    float maxViewport_ = 4096.0f;
+    // The picture on screen shows the lens as it was
+    bool lensPending() const;
+    // Between pictures, at a vsync: presents the one on screen again if its lens changed and no
+    // new picture has come for kLensStillNs; true if it did
+    bool lensRefresh();
+
     // Frame Warp (docs/frame-warp.md): each picture is drawn by video_warp.frag, shifted by the
     // turn the host has not drawn yet, with the host's HUD mask left in place. Null without it,
     // and then none of this runs. The mask is an R8 image per frame in flight, written from a
@@ -613,7 +700,8 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
     };
     PendingColorLut pendingLut_;  // Under mutex_
-    std::vector<AbandonedLutUpload> abandonedLutUploads_;  // Under renderMutex_
+    // Under renderMutex_. Also the linear front buffer's setup work, a fence and command buffer only
+    std::vector<AbandonedLutUpload> abandonedLutUploads_;
     VkSampler lutSampler_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout lutSetLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool lutPool_ = VK_NULL_HANDLE;
@@ -679,8 +767,6 @@ private:
     std::mutex renderMutex_;
     bool renderStopped_ = false;  // Under renderMutex_: the swapchain and window are gone
     int64_t lastVsyncNs_ = 0;
-    std::deque<int64_t> vsyncDeltas_;
-    std::vector<int64_t> sortScratch_;  // trackVsyncPeriod()'s reused median buffer, render thread only
 
     // Render thread, aligned front buffer: the timer for the next draw, the scan it's for, and
     // how long recent draws took from starting to being submitted to the GPU
@@ -751,6 +837,8 @@ private:
     std::string outputDescription_;
     // The output, format, colour space, image count, present mode and delay cap of the swapchain
     std::string swapchainDescription_;
+    // How the decoder's buffers become RGB (conversionReport()), empty before the first one
+    std::string conversionDescription_;
     // Renders that waited over half a refresh for a swapchain image, or for their slot's fence
     // (which waits on the compositor giving the image back): written by the render thread only
     std::atomic<uint32_t> slowAcquires_ {0};
@@ -770,8 +858,7 @@ private:
     std::atomic<int> hdr10PlusState_ {kHdr10PlusNone};
     // Decoder side, under latencyMutex_: metadata by the timestamp it starts at, and the latest
     // a decoded frame took
-    std::map<int64_t, std::shared_ptr<const std::vector<uint8_t>>> hdr10PlusQueued_;
-    std::shared_ptr<const std::vector<uint8_t>> hdr10PlusDecoded_;
+    Hdr10PlusQueue hdr10PlusQueue_;
 
     std::atomic<uint32_t> presentedFrames_ {0};
     struct PresentReport {

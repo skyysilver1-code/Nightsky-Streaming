@@ -54,6 +54,8 @@ pub struct DriverConfig {
     /// host is silent. Up to [`CONTROL_PEER_TIMEOUT`] changes nothing.
     pub network_grace: Duration,
     pub connect_timeout: Duration,
+    /// The stream comes from outside the home network: keep to [`OUTSIDE_DATAGRAM`].
+    pub outside: bool,
     pub linger: Duration,
     /// Send mouse and pen motion at once ([`InputQueue::set_unbatched`]).
     pub unbatched_input: bool,
@@ -83,6 +85,7 @@ impl DriverConfig {
             connect_data: 0,
             network_grace: Duration::ZERO,
             connect_timeout: Duration::from_secs(10),
+            outside: false,
             linger: Duration::from_secs(2),
             unbatched_input: false,
             input_disabled: false,
@@ -147,6 +150,9 @@ pub enum Outcome {
 pub(super) struct Shared {
     pub(super) session: Mutex<ControlSession>,
     pub(super) input: Mutex<InputQueue>,
+    /// True for queued entries and input held during network grace. A direct
+    /// sender can be busy on the socket without leaving any work for ENet.
+    pub(super) input_pending: AtomicBool,
     /// Lightweight queue for [`crate::video::VideoSignal`]s from `VideoRecv`/`VideoDec`,
     /// drained by `ControlClient` before `session.poll()` so video threads never contend on
     /// `session` during AES-GCM crypto.
@@ -159,12 +165,16 @@ pub(super) struct Shared {
     pub(super) rtt: Mutex<Option<(Duration, Duration)>>,
     /// The connection ended with the host's disconnect ([`ControlHandle::said_goodbye`]).
     pub(super) goodbye: AtomicBool,
+    /// The host gave this device up in a silence ([`ControlHandle::gave_up`]).
+    pub(super) gave_up: AtomicBool,
     /// Both sides have roaming on.
     pub(super) roaming: bool,
     /// PROBE flags of a [`ControlHandle::network_changed`] the control thread has not taken.
     pub(super) roam_request: Mutex<Option<u32>>,
     /// [`ControlHandle::hold_roaming`]: no attempts.
     pub(super) roam_held: AtomicBool,
+    /// [`ControlHandle::take_rebind_wanted`]: a host silence's attempt went unanswered.
+    pub(super) rebind_wanted: AtomicBool,
     /// A socket from [`ControlHandle::move_to`] the control thread has not moved to.
     pub(super) next_socket: Mutex<Option<UdpSocket>>,
     /// Where the control socket is bound, or moving to.
@@ -176,6 +186,35 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Publish the queue state before unlocking, including on unwind from a
+/// producer callback. Only holders of the input mutex change this flag.
+pub(super) struct InputAccess<'a> {
+    pub(super) queue: MutexGuard<'a, InputQueue>,
+    pending: &'a AtomicBool,
+}
+
+impl Drop for InputAccess<'_> {
+    fn drop(&mut self) {
+        let pending = self.queue.has_work();
+        if self.pending.load(Ordering::Relaxed) != pending {
+            self.pending.store(pending, Ordering::Release);
+        }
+    }
+}
+
+impl Shared {
+    pub(super) fn edit_input(&self) -> InputAccess<'_> {
+        InputAccess {
+            queue: lock(&self.input),
+            pending: &self.input_pending,
+        }
+    }
+
+    pub(super) fn input_for_transmit(&self, draining: bool) -> Option<InputAccess<'_>> {
+        (draining || self.input_pending.load(Ordering::Acquire)).then(|| self.edit_input())
+    }
 }
 
 /// Thread-safe access to a running control stream.
@@ -234,9 +273,9 @@ impl ControlHandle {
     /// transmission.
     pub fn with_input<R>(&self, f: impl FnOnce(&mut InputQueue) -> R) -> R {
         let (result, should_wake) = {
-            let mut input = lock(&self.shared.input);
-            let result = f(&mut input);
-            let should_wake = input.needs_wake();
+            let mut input = self.shared.edit_input();
+            let result = f(&mut input.queue);
+            let should_wake = input.queue.needs_wake();
             (result, should_wake)
         };
         if should_wake {
@@ -254,6 +293,13 @@ impl ControlHandle {
     /// reason), rather than going silent past the timeout.
     pub fn said_goodbye(&self) -> bool {
         self.shared.goodbye.load(Ordering::SeqCst)
+    }
+
+    /// Whether the host said, just back from a long silence, that the stream failed. That is
+    /// reported as a lost connection; the host knows whether it ended for another reason
+    /// ([`nightjar_policy::launch::code_after_silence`]).
+    pub fn gave_up(&self) -> bool {
+        self.shared.gave_up.load(Ordering::SeqCst)
     }
 
     /// Whether input is held back because the host has been silent through a grace period.
@@ -278,6 +324,14 @@ impl ControlHandle {
         drop(request);
         self.wake();
         true
+    }
+
+    /// Whether a host silence's roaming attempt went unanswered from the stream's ports
+    /// ([`super::SILENT_REBIND_AFTER`]): the session should move every socket to new ports on
+    /// the same address and call [`ControlHandle::network_changed`]. Taking it clears it, and so
+    /// does the host when it is heard again first.
+    pub fn take_rebind_wanted(&self) -> bool {
+        self.shared.rebind_wanted.swap(false, Ordering::AcqRel)
     }
 
     /// Whether both the host and the client have roaming on.
@@ -312,13 +366,8 @@ impl ControlHandle {
         self.move_to_socket(socket)
     }
 
-    /// Binds the socket [`ControlHandle::move_to`] moves to, so a caller moving other sockets
-    /// too can bind them all before anything moves.
-    pub fn bind_move(&self, local: IpAddr) -> io::Result<UdpSocket> {
-        self.bind_move_addr(SocketAddr::new(local, 0))
-    }
-
-    /// Binds the socket [`ControlHandle::move_to_addr`] moves to while preserving IPv6 `scope_id`.
+    /// Binds the socket [`ControlHandle::move_to_addr`] moves to, so a caller moving other sockets
+    /// too can bind them all before anything moves. Preserves IPv6 `scope_id`.
     pub fn bind_move_addr(&self, local: SocketAddr) -> io::Result<UdpSocket> {
         if !self.shared.roaming {
             return Err(io::Error::new(
@@ -341,7 +390,7 @@ impl ControlHandle {
         Ok(socket)
     }
 
-    /// Moves the control socket to `socket`, from [`ControlHandle::bind_move`].
+    /// Moves the control socket to `socket`, from [`ControlHandle::bind_move_addr`].
     pub fn move_to_socket(&self, socket: UdpSocket) -> io::Result<()> {
         let address = socket.local_addr()?;
         if self.local_addr().is_ipv4() != address.is_ipv4() {
@@ -391,6 +440,7 @@ mod tests {
         Ok(ControlHandle {
             shared: Arc::new(Shared {
                 session: Mutex::new(session),
+                input_pending: AtomicBool::new(!input.is_empty()),
                 input: Mutex::new(input),
                 video_signals: Mutex::new(Vec::new()),
                 stop: AtomicBool::new(false),
@@ -398,14 +448,66 @@ mod tests {
                 contact_lost: Arc::new(AtomicBool::new(false)),
                 rtt: Mutex::new(None),
                 goodbye: AtomicBool::new(false),
+                gave_up: AtomicBool::new(false),
                 roaming: true,
                 roam_request: Mutex::new(None),
                 roam_held: AtomicBool::new(false),
+                rebind_wanted: AtomicBool::new(false),
                 next_socket: Mutex::new(None),
                 local: Mutex::new(bound),
                 waker,
             }),
         })
+    }
+
+    #[test]
+    fn idle_transmit_skips_a_busy_producer_and_observes_its_fallback() {
+        let handle = test_handle("127.0.0.1:0").unwrap();
+        let now = Instant::now();
+        let mut packets = Vec::new();
+        // Drain the initial haptics enable.
+        handle
+            .shared
+            .input_for_transmit(false)
+            .unwrap()
+            .queue
+            .drain(now, false, &mut packets);
+        packets.clear();
+        let producer = handle.clone();
+        let (entered, busy) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let worker = std::thread::spawn(move || {
+            producer.with_input(|queue| {
+                entered.send(()).unwrap();
+                proceed.recv_timeout(timeout).unwrap();
+                queue.send_mouse_move(7, -3).unwrap();
+                queue.send_mouse_button(1, true).unwrap();
+            });
+        });
+        busy.recv_timeout(timeout).unwrap();
+        assert!(handle.shared.input_for_transmit(false).is_none());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(handle.shared.wake_pending.load(Ordering::Acquire));
+        // During network grace, the queue can have no entries but still owe
+        // the recovered connection its held state.
+        handle
+            .shared
+            .input_for_transmit(false)
+            .unwrap()
+            .queue
+            .drain(now, true, &mut packets);
+        assert!(packets.is_empty());
+        handle
+            .shared
+            .input_for_transmit(false)
+            .unwrap()
+            .queue
+            .drain(now, false, &mut packets);
+        assert!(!packets.is_empty());
+        assert!(handle.shared.input_for_transmit(false).is_none());
+        assert!(handle.shared.input_for_transmit(true).is_some());
     }
 
     #[test]

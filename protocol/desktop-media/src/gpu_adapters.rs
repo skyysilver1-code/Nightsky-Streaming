@@ -12,16 +12,20 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::{w, Interface, GUID, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HMODULE, LUID, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HMODULE, HWND, LUID, WIN32_ERROR};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11VideoDevice, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_Y410};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
-    DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_Y410,
 };
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, IDXGIOutput6,
+    IDXGISwapChain, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
 
 use crate::config::GraphicsCard;
@@ -76,9 +80,100 @@ fn renderer_adapter(device: *mut c_void) -> Option<Adapter> {
     }
 }
 
+/// The adapter of a test's device, and whether it draws in software: by its flag, or as Microsoft's
+/// Basic Render Driver, which a device's own adapter can be without the flag (as in rust/setup's gpu.rs).
+#[cfg(test)]
+pub(crate) fn software_adapter(device: &ID3D11Device) -> (String, bool) {
+    const BASIC_RENDER_DRIVER: (u32, u32) = (0x1414, 0x8c);
+    // SAFETY: Plain DXGI queries on a live device.
+    let desc = unsafe {
+        let adapter = device.cast::<IDXGIDevice>().unwrap().GetAdapter().unwrap();
+        adapter.cast::<IDXGIAdapter1>().unwrap().GetDesc1().unwrap()
+    };
+    let model = (desc.VendorId, desc.DeviceId);
+    let name = format!("{} ({:04x}:{:04x}, flags {:#x})", name_of(&desc.Description), model.0, model.1, desc.Flags);
+    (name, Gpu::of(&desc).is_none() || model == BASIC_RENDER_DRIVER)
+}
+
+/// Whether a test that needs a graphics card must skip, which it prints: without one, as on
+/// GitHub's runners, Windows gives a software adapter for the hardware one, without a video decoder.
+#[cfg(test)]
+pub(crate) fn skips_without_a_gpu(device: &ID3D11Device) -> bool {
+    let (name, software) = software_adapter(device);
+    if software {
+        eprintln!("SKIPPED, no graphics card here: {name} is a software adapter");
+    } else {
+        eprintln!("on the graphics card {name}");
+    }
+    software
+}
+
 /// The name of the GPU the renderer draws and D3D11VA decodes on, for the log.
 pub fn renderer_gpu(device: *mut c_void) -> Option<String> {
     renderer_adapter(device).map(|adapter| adapter.name)
+}
+
+/// DXGI adapter topology and output color capabilities for the window's swapchain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputCaps {
+    pub renderer_adapter: String,
+    pub output_adapter: String,
+    /// True when the rendering adapter differs from the adapter driving the display output
+    /// (hybrid / no-MUX Optimus routing across PCIe).
+    pub hybrid_optimus: bool,
+    pub color_space: i32,
+    pub bits_per_color: u32,
+    pub min_luminance: f32,
+    pub max_luminance: f32,
+}
+
+/// Queries DXGI output capabilities and hybrid Optimus routing for `device` (`ID3D11Device`) and
+/// `swapchain` (`IDXGISwapChain`).
+pub fn swapchain_output_caps(device: *mut c_void, swapchain: *mut c_void) -> Option<OutputCaps> {
+    let renderer = renderer_adapter(device)?;
+    // SAFETY: `swapchain` is a live `IDXGISwapChain` borrowed from the renderer on this thread.
+    let chain = unsafe { IDXGISwapChain::from_raw_borrowed(&swapchain) }?;
+    // SAFETY: Plain DXGI queries on the live swapchain, output, and parent adapter.
+    unsafe {
+        let output = chain.GetContainingOutput().ok()?;
+        let output_adapter_desc = output.GetParent::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
+        let output_luid = (
+            output_adapter_desc.AdapterLuid.LowPart,
+            output_adapter_desc.AdapterLuid.HighPart,
+        );
+        let output_adapter = name_of(&output_adapter_desc.Description);
+        let desc1 = output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok()?;
+        Some(OutputCaps {
+            renderer_adapter: renderer.name,
+            output_adapter,
+            hybrid_optimus: renderer.luid != output_luid,
+            color_space: desc1.ColorSpace.0,
+            bits_per_color: desc1.BitsPerColor,
+            min_luminance: desc1.MinLuminance,
+            max_luminance: desc1.MaxLuminance,
+        })
+    }
+}
+
+/// Whether the monitor that `window` (an `HWND`) is on shows HDR now, and whether another one does.
+/// DXGI's outputs, a swap chain's too, keep the state from when their factory was made, so this
+/// makes a new one, as SDL does.
+pub fn hdr_monitors(window: *mut c_void) -> (bool, bool) {
+    // SAFETY: Plain DXGI calls, and a query on a window of this process.
+    unsafe {
+        let own = MonitorFromWindow(HWND(window), MONITOR_DEFAULTTONEAREST);
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return (false, false) };
+        own_and_another((0..).map_while(|index| factory.EnumAdapters1(index).ok())
+            .flat_map(|adapter| (0..).map_while(move |index| adapter.EnumOutputs(index).ok()))
+            .filter_map(|output| output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok())
+            .map(|desc| (desc.Monitor == own, desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)))
+    }
+}
+
+/// Of `monitors`, each with whether it is the window's own and whether it shows HDR: whether the
+/// window's own does, and whether another one does.
+fn own_and_another(monitors: impl IntoIterator<Item = (bool, bool)>) -> (bool, bool) {
+    monitors.into_iter().fold((false, false), |(own, another), (is_own, hdr)| (own || (is_own && hdr), another || (!is_own && hdr)))
 }
 
 /// The renderer's GPU by its PCI ids and revision, and the version of its user-mode driver (as
@@ -482,6 +577,17 @@ mod tests {
     fn hevc_444_profiles_are_ffmpegs() {
         assert_eq!(format!("{:?}", super::HEVC_MAIN_444).to_ascii_lowercase(), "4008018f-f537-4b36-98cf-61af8a2c1a33");
         assert_eq!(format!("{:?}", super::HEVC_MAIN10_444).to_ascii_lowercase(), "0dabeffa-4458-4602-bc03-0795659d617c");
+    }
+
+    #[test]
+    fn the_windows_own_monitor_is_told_from_the_others() {
+        for own in [false, true] {
+            for another in [false, true] {
+                let monitors = [(false, another), (true, own), (false, false)];
+                assert_eq!(super::own_and_another(monitors), (own, another));
+            }
+        }
+        assert_eq!(super::own_and_another([]), (false, false), "no monitor");
     }
 
     /// DXGI packs a driver version as dxdiag shows it, four 16-bit parts from the highest.

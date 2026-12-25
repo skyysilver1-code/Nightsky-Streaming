@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="stream_hotkeys_title">Горячие клавиши трансляции</string>
-    <string name="stream_hotkeys_summary">Локальные горячие клавиши Nightsky во время потока (например, открытие Центра управления). Измените при конфликте с игрой.</string>
+    <string name="stream_hotkeys_summary">Сочетания клавиш самого Nightsky во время трансляции (например, для открытия Центра управления). Измените те, что мешают игре.</string>
     <string name="stream_hotkey_change">Изменить</string>
     <string name="stream_hotkey_off">Выкл.</string>
     <string name="stream_hotkey_reset">Сбросить</string>
@@ -28,4 +28,5 @@
     <string name="stream_hotkey_action_mouse_mode_lock">Закрепить или открепить режим мыши</string>
     <string name="stream_hotkey_moved">%1$s теперь %2$s</string>
     <string name="stream_hotkeys_unavailable">Горячие клавиши трансляции недоступны: %1$s</string>
+    <string name="stream_hotkey_action_system_keys">Системные клавиши: здесь или на ПК</string>
 </resources>

@@ -4,24 +4,10 @@ import com.limelight.nvstream.jni.HandleReaper;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 
 /**
- * Lowest latency, Balanced, and Smoothest (relative-only): a buffer too many in the display's
+ * Low latency, Balanced, and Smoothest (relative-only): a buffer too many in the display's
  * queue (nightjar#7), backed by {@code nightjar_policy::video_queue::DisplayQueueWatch}.
  */
 final class DisplayQueueWatch implements AutoCloseable {
-    static final long SECOND_NS = 1_000_000_000L;
-    static final int MIN_FRAMES = 10;
-    static final int LEVEL_SECONDS = 3;
-    static final int SUSTAIN_SECONDS = 3;
-    static final long MARGIN_NS = 1_000_000;
-    static final int STEADY_SECONDS = 5;
-    static final double PROBE_REFRESHES = 2.5;
-    static final long MIN_GAP_NS = 10 * SECOND_NS;
-    static final int DROP_WINDOW_MAX = 6;
-    static final long DROP_WINDOW_NS = 10 * 60 * SECOND_NS;
-    static final int MAX_MISSES = 2;
-    static final long MAX_WAIT_NS = 500_000_000L;
-    static final long REPLACED_LOG_NS = 10 * SECOND_NS;
-
     private final long handle = NightjarPolicyJni.queueSlabCreate(NightjarPolicyJni.QUEUE_SLAB_DISPLAY_WATCH);
     private final HandleReaper.Token reaper = HandleReaper.register(
             this,
@@ -45,9 +31,11 @@ final class DisplayQueueWatch implements AutoCloseable {
     }
 
     private boolean pendingEvent;
+    private boolean relativeOnly;
 
     /** Called with each frame's state; {@code relativeOnly} skips the startup probe (Smoothest mode). */
     synchronized void configure(boolean enabled, long refreshNs, boolean relativeOnly) {
+        this.relativeOnly = relativeOnly;
         if (NightjarPolicyJni.displayQueueOp(0, handle, refreshNs, relativeOnly ? 1L : 0L, enabled) != 0) {
             pendingEvent = true;
         }
@@ -61,6 +49,15 @@ final class DisplayQueueWatch implements AutoCloseable {
         if (NightjarPolicyJni.displayQueueOp(1, handle, waitNs, renderNs, false) != 0) {
             pendingEvent = true;
         }
+    }
+
+    /**
+     * The same from what the app knows of a frame. Smoothest holds a frame for its turn, and for how long changes with
+     * its reserve: there the wait runs from the time the frame was planned for, so that hold is not taken for a queue
+     * (nightjar#450). {@code plannedNs} is 0 for a frame without a plan.
+     */
+    synchronized void onShown(long handoffNs, long plannedNs, long renderNs) {
+        onRendered(renderNs - (relativeOnly && plannedNs > 0 ? plannedNs : handoffNs), renderNs);
     }
 
     /** Whether the frame about to be shown is dropped instead; true once per decision. */

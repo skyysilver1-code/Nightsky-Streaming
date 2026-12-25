@@ -107,7 +107,7 @@ public final class HostStreamProfile {
         TOUCH_MODE, AUDIO_CONFIG
     }
 
-    static final String[] PACING_VALUES = {"latency", "balanced", "cap-fps", "smoothness"};
+    static final String[] PACING_VALUES = {"ultra", "latency", "balanced", "cap-fps", "smoothness"};
     static final String[] AUDIO_CONFIG_VALUES = {"2", "51", "71", "714"};
 
     public HostStreamProfile() {
@@ -154,11 +154,11 @@ public final class HostStreamProfile {
         }
     }
 
-    /** Parses Mbps with up to three decimals into kbps. */
-    static int parseBitrateMbps(String text) {
+    /** Parses Mbps with up to three decimals into kbps, at most {@code maxKbps}. */
+    static int parseBitrateMbps(String text, int maxKbps) {
         try {
             return requireRange(new BigDecimal(text.trim().replace(',', '.'))
-                    .movePointRight(3).intValueExact(), 500, PYROWAVE_MAX_BITRATE_KBPS);
+                    .movePointRight(3).intValueExact(), 500, maxKbps);
         } catch (ArithmeticException e) {
             throw new IllegalArgumentException("Bitrate needs at most three decimal places", e);
         }
@@ -323,10 +323,6 @@ public final class HostStreamProfile {
         return RTX_ENHANCE_HOST;
     }
 
-    public boolean setsResolution() {
-        return nativeResolution != null;
-    }
-
     /** Puts this PC's own values over the global settings in {@code config}. */
     void applyTo(PreferenceConfiguration config) {
         if (nativeResolution != null) {
@@ -360,7 +356,7 @@ public final class HostStreamProfile {
         }
         Integer strength = sharpeningStrength(config.upscalingMode);
         if (strength != null) config.upscalingSharpness = strength;
-        if (pacing != null) config.framePacing = PreferenceConfiguration.framePacingValue(pacing);
+        if (pacing != null) config.setFramePacing(pacing);
         if (rtxHdr != null) config.rtxHdr = enhancementToBoolean(rtxHdr);
         if (rtxVideo != null) config.rtxVideo = enhancementToBoolean(rtxVideo);
         if (playHostAudio != null) config.playHostAudio = playHostAudio;
@@ -446,7 +442,13 @@ public final class HostStreamProfile {
         if (upscalingSharpness != null) out.append(";sharpness=").append(upscalingSharpness);
         if (casStrength != null) out.append(";cas_strength=").append(casStrength);
         if (lumaStrength != null) out.append(";luma_strength=").append(lumaStrength);
-        if (pacing != null) out.append(";pacing=").append(pacing);
+        // Before 8.1.3 a whole layer with an unknown pacing was refused where streams read it. An unknown
+        // key was not, so there Ultra low latency is Low latency and the other values stay.
+        if (FramePacingChoice.isUltra(pacing)) {
+            out.append(";pacing=").append(FramePacingChoice.LATENCY).append(";pacing_ultra=true");
+        } else if (pacing != null) {
+            out.append(";pacing=").append(pacing);
+        }
         if (rtxHdr != null) out.append(";rtx_hdr=").append(rtxHdr);
         if (rtxVideo != null) out.append(";rtx_video=").append(rtxVideo);
         if (playHostAudio != null) out.append(";host_audio=").append(playHostAudio);
@@ -571,6 +573,11 @@ public final class HostStreamProfile {
                 break;
             case "pacing":
                 profile.pacing = requirePacing(field);
+                break;
+            case "pacing_ultra":
+                if (parseBoolean(field) && FramePacingChoice.LATENCY.equals(profile.pacing)) {
+                    profile.pacing = FramePacingChoice.ULTRA;
+                }
                 break;
             case "real_vrr":
             case "host_times":
@@ -706,6 +713,18 @@ public final class HostStreamProfile {
         context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
                 .edit().putString(hostUuid, serialize()).apply();
         ClientBackupManager.scheduleAutoSyncIfEnabled(context);
+    }
+
+    /** As {@link #save}, but waits for the storage. False when it did not take the values; the PC then keeps those it had. */
+    boolean saveNow(Context context, String hostUuid) {
+        SharedPreferences prefs = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
+        String before = prefs.getString(hostUuid, null);
+        if (!prefs.edit().putString(hostUuid, isEmpty() ? null : serialize()).commit()) {
+            prefs.edit().putString(hostUuid, before).apply();
+            return false;
+        }
+        ClientBackupManager.scheduleAutoSyncIfEnabled(context);
+        return true;
     }
 
     public static void reset(Context context, String hostUuid) {

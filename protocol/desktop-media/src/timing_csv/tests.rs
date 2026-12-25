@@ -92,6 +92,60 @@ fn a_row_fills_the_columns_the_report_reads() {
 }
 
 #[test]
+fn a_reused_line_has_no_stale_fields_and_consumes_each_report_once() {
+    let mut record = Record::default();
+    let mut line = String::with_capacity(640);
+    let initial = line.as_ptr();
+    let timing = HostTiming {
+        frame: 7,
+        host_us: 900,
+        queue_us: 300,
+        encode_us: 200,
+        send_us: 100,
+    };
+    let extra = HostTimingExtra {
+        presented_at_us: 2_000_000,
+        capture_us: 100,
+        convert_us: 150,
+    };
+    record.add_reports(vec![(timing, Some(extra))]);
+    for (row, report) in [
+        (row(), Some((timing, Some(extra)))),
+        (
+            Row {
+                number: 7,
+                ..Row::default()
+            },
+            None,
+        ),
+    ] {
+        let queued = QueuedRow {
+            row,
+            lost: 3,
+            previous_output: 999_100,
+            fps: Some(60.0),
+            due_us: 0,
+        };
+        queued.write_line(&mut line, &mut record);
+        assert_eq!(line.as_ptr(), initial);
+        assert_eq!(
+            line,
+            format!(
+                "{},{},{},{}",
+                own_fields(&row, 3, 999_100, Some(60.0)),
+                record::columns(row.rtp, report.as_ref(), row.clock),
+                scheduler_fields(&row),
+                extra_fields(&row)
+            )
+        );
+        assert_eq!(
+            line.split(',').count(),
+            header().trim_end().split(',').count()
+        );
+    }
+}
+
+#[test]
 fn the_file_has_the_host_columns_from_the_report_and_the_offset() {
     let dir = std::env::temp_dir().join(format!("nightjar-timing-{}", std::process::id()));
     let path = resolve(&dir);
@@ -188,6 +242,7 @@ fn the_glass_columns_carry_the_newest_presentation_answer() {
     // belongs to a later present, so neither issue time can date this picture.
     let answer = |to_glass_ns| Shown {
         frame: 5,
+        rtp: 0,
         ready_us: 950_000,
         requested_us: 960_000,
         refresh_ns: 8_333_333,

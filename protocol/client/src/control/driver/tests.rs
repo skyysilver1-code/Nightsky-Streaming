@@ -11,6 +11,7 @@ const UNREACHABLE: i32 = if cfg!(windows) {
 } else if cfg!(any(
     target_os = "macos",
     target_os = "ios",
+    target_os = "tvos",
     target_os = "freebsd"
 )) {
     51
@@ -53,6 +54,7 @@ fn control_socket(
         held_unsequenced: false,
         reinject: None,
         last_receive: None,
+        back_from_silence: None,
         disconnect_handed: None,
         marked: marking.is_some(),
         marking,
@@ -312,10 +314,12 @@ fn waker_interrupts_sub_ms_and_rebound_waits_immediately() {
             waker.wake();
         })
     };
+    // Far enough that returning before it can only be the waker's doing.
+    let long = Duration::from_secs(30);
     let start = Instant::now();
-    control.wait(Duration::from_secs(2));
+    control.wait(long);
     assert!(
-        start.elapsed() < Duration::from_millis(500),
+        start.elapsed() < long,
         "waker did not interrupt wait: {:?}",
         start.elapsed()
     );
@@ -336,9 +340,9 @@ fn waker_interrupts_sub_ms_and_rebound_waits_immediately() {
         })
     };
     let start = Instant::now();
-    control.wait(Duration::from_secs(2));
+    control.wait(long);
     assert!(
-        start.elapsed() < Duration::from_millis(500),
+        start.elapsed() < long,
         "waker did not interrupt wait after socket replace: {:?}",
         start.elapsed()
     );
@@ -534,6 +538,48 @@ fn a_failed_attempt_rearms_the_silence_trigger_after_a_backoff() {
     // Heard again, then silent again: one attempt for the new silence.
     assert!(step(at(22_399), at(21_400), None).is_empty());
     assert_eq!(step(at(22_400), at(21_400), None), [SILENT]);
+}
+
+#[test]
+fn an_unanswered_silence_asks_once_for_new_ports() {
+    let heard = Instant::now();
+    let at = |ms| heard + Duration::from_millis(ms);
+    let mut roaming = Roaming::new(&[7; 16], MAX_ATTEMPT);
+    let mut triggers = RoamTriggers::default();
+    assert_eq!(
+        roam_step(&mut triggers, &mut roaming, at(1000), heard, None),
+        [SILENT]
+    );
+    assert!(!triggers.rebind_due(&roaming, at(2499)), "not yet");
+    assert!(triggers.rebind_due(&roaming, at(2500)));
+    assert!(!triggers.rebind_due(&roaming, at(2600)), "once per attempt");
+    // The session moved the sockets and asked for the roam: a network change's attempt,
+    // which never asks again.
+    assert_eq!(
+        roam_step(&mut triggers, &mut roaming, at(2600), heard, Some(1)),
+        [RoamEvent::Started {
+            trigger: RoamTrigger::NetworkChanged
+        }]
+    );
+    assert!(!triggers.rebind_due(&roaming, at(5000)));
+}
+
+#[test]
+fn a_new_silence_may_ask_for_new_ports_again() {
+    let heard = Instant::now();
+    let at = |ms| heard + Duration::from_millis(ms);
+    let mut roaming = Roaming::new(&[7; 16], MAX_ATTEMPT);
+    let mut triggers = RoamTriggers::default();
+    roam_step(&mut triggers, &mut roaming, at(1000), heard, None);
+    assert!(triggers.rebind_due(&roaming, at(2500)));
+    // The host is heard again on the old path, then goes silent once more.
+    roam_step(&mut triggers, &mut roaming, at(3000), at(2900), None);
+    assert_eq!(roaming.trigger(), None);
+    assert_eq!(
+        roam_step(&mut triggers, &mut roaming, at(3900), at(2900), None),
+        [SILENT]
+    );
+    assert!(triggers.rebind_due(&roaming, at(5400)));
 }
 
 #[test]

@@ -30,6 +30,116 @@ public class HostKeyboardTest {
         assertFalse("the field lost the focus", keyboard.mayOpen(1_000));
     }
 
+    // The PC tells of the field again and again while its window is dragged or its page scrolls.
+    @Test
+    public void aFieldThatOnlyMovedNeedsATapOnIt() {
+        keyboard.onFocus(7);
+        keyboard.onFieldRect(6554, 13107, 32768, 19661); // 0.1 to 0.5 across, 0.2 to 0.3 down
+        assertFalse("it just got the focus", keyboard.onlyMoved(1_000));
+        keyboard.onFocus(7);
+        assertTrue("nobody tapped", keyboard.onlyMoved(1_000));
+
+        keyboard.tapped(0.3f, 0.25f, 1_000);
+        assertFalse(keyboard.onlyMoved(1_000 + HostKeyboard.INPUT_WINDOW_MS));
+        assertTrue("long ago", keyboard.onlyMoved(1_001 + HostKeyboard.INPUT_WINDOW_MS));
+        keyboard.tapped(0.3f, 0.35f, 1_000);
+        assertTrue("beside it", keyboard.onlyMoved(1_000));
+        keyboard.tapped(Float.NaN, Float.NaN, 1_000);
+        assertFalse("the PC's pointer can be on it", keyboard.onlyMoved(1_000));
+        keyboard.forgetTap();
+        assertTrue(keyboard.onlyMoved(1_000));
+
+        keyboard.onFieldRect(-1, -1, -1, -1);
+        assertFalse("a host that sends no place", keyboard.onlyMoved(1_000));
+        keyboard.onFieldRect(6554, 13107, 32768, 19661);
+        keyboard.onLower();
+        keyboard.onFocus(7);
+        keyboard.onFieldRect(6554, 13107, 32768, 19661);
+        assertFalse("it was gone meanwhile", keyboard.onlyMoved(1_000));
+        keyboard.onFocus(8);
+        assertFalse("another field", keyboard.onlyMoved(1_000));
+        keyboard.onFocus(0);
+        keyboard.onFocus(0);
+        assertFalse("a host that names no field", keyboard.onlyMoved(1_000));
+    }
+
+    // A window behind, taken by its title bar: its field is heard of only in mid-drag.
+    @Test
+    public void aFieldHeardOfAfterADragStaysClosedUnlessTheDragStayedOnIt() {
+        keyboard.onPress(0.15f, 1_000);
+        keyboard.onDrag(0.3f, 0.15f, 0.3f, 0.5f);
+        heardOf(7);
+        assertTrue("dragged down from above it", keyboard.onlyMoved(1_100));
+        keyboard.onDrag(0.3f, 0.25f, 0.3f, 0.1f);
+        heardOf(8);
+        assertTrue("dragged up: the field came to where the finger pressed", keyboard.onlyMoved(1_100));
+        keyboard.onDrag(0.2f, 0.25f, 0.4f, 0.25f);
+        heardOf(9);
+        assertFalse("text selected in it", keyboard.onlyMoved(1_100));
+        keyboard.onDrag(Float.NaN, Float.NaN, Float.NaN, Float.NaN);
+        heardOf(10);
+        assertTrue("on the trackpad", keyboard.onlyMoved(1_100));
+        keyboard.onFieldRect(-1, -1, -1, -1);
+        assertFalse("a host that sends no place", keyboard.onlyMoved(1_100));
+        keyboard.onPress(0.5f, 2_000);
+        heardOf(11);
+        assertFalse("a new press that is no drag", keyboard.onlyMoved(2_100));
+        keyboard.onDrag(0.3f, 0.15f, 0.3f, 0.5f);
+        keyboard.onInput(3_000);
+        heardOf(12);
+        assertFalse("a key since the drag", keyboard.onlyMoved(3_100));
+    }
+
+    @Test
+    public void onlyANewFieldBesideTheFingerWaitsForItToLift() {
+        heardOf(7);
+        assertTrue("on the title bar", keyboard.waitsForLift(0.3f, 0.15f, false));
+        assertFalse("on the field", keyboard.waitsForLift(0.3f, 0.25f, false));
+        assertTrue("on the trackpad", keyboard.waitsForLift(Float.NaN, Float.NaN, false));
+        heardOf(7);
+        assertFalse("it had the focus before", keyboard.waitsForLift(0.3f, 0.15f, false));
+        assertTrue("told of twice under one finger", keyboard.waitsForLift(0.3f, 0.15f, true));
+        heardOf(8);
+        assertFalse("another field, under the finger", keyboard.waitsForLift(0.3f, 0.25f, true));
+        keyboard.onFieldRect(-1, -1, -1, -1);
+        assertFalse("a host that sends no place", keyboard.waitsForLift(0.3f, 0.15f, false));
+    }
+
+    private void heardOf(int element) {
+        keyboard.onFocus(element);
+        keyboard.onFieldRect(6554, 13107, 32768, 19661); // 0.1 to 0.5 across, 0.2 to 0.3 down
+    }
+
+    @Test
+    public void aTapFindsTheFocusedFieldOnlyInsideItAndNotOnceTheUserClosedIt() {
+        assertEquals("no field", 0, keyboard.tapped(0.5f, 0.5f, 1_000));
+        keyboard.onFocus(7);
+        assertEquals("a host that sends no place", 0, keyboard.tapped(0.5f, 0.5f, 1_000));
+        keyboard.onFieldRect(-1, -1, -1, -1);
+        assertEquals(0, keyboard.tapped(0f, 0f, 1_000));
+        keyboard.onFieldRect(6554, 13107, 32768, 19661); // 0.1 to 0.5 across, 0.2 to 0.3 down
+        assertEquals(7, keyboard.tapped(0.3f, 0.25f, 1_000));
+        assertTrue(keyboard.isFocused(7));
+        for (float[] beside : new float[][] {{0.05f, 0.25f}, {0.55f, 0.25f}, {0.3f, 0.15f}, {0.3f, 0.35f}}) {
+            assertEquals(0, keyboard.tapped(beside[0], beside[1], 1_000));
+        }
+
+        keyboard.onVisibility(true, 1_000);
+        assertEquals("its keyboard is open", 0, keyboard.tapped(0.3f, 0.25f, 1_000));
+        keyboard.onVisibility(false, 2_000);
+        assertEquals("the user closed it here", 0, keyboard.tapped(0.3f, 0.25f, 1_000));
+
+        keyboard.onFocus(8);
+        keyboard.onFieldRect(6554, 13107, 32768, 19661);
+        assertEquals(8, keyboard.tapped(0.3f, 0.25f, 1_000));
+        assertFalse(keyboard.isFocused(7));
+        keyboard.onLower();
+        assertFalse(keyboard.isFocused(8));
+        assertEquals(0, keyboard.tapped(0.3f, 0.25f, 1_000));
+        keyboard.onFocus(9);
+        assertEquals("the place went with the field", 0, keyboard.tapped(0.3f, 0.25f, 1_000));
+    }
+
     @Test
     public void aKeyboardTheUserClosedStaysClosedForThatFieldOnly() {
         keyboard.onPress(0.5f, 1_000);
@@ -222,5 +332,89 @@ public class HostKeyboardTest {
         keyboard.onFocus(0);
         keyboard.onVisibility(true, 3_100);
         assertEquals(0, keyboard.pan(2000, 900, 400, 1200, 24), 0);
+    }
+
+    @Test
+    public void hostFieldRectTakesPrecedenceOverPressAndUpdatesWhileKeyboardIsOpen() {
+        assertTrue(Float.isNaN(HostKeyboard.fieldTopFraction(-1, -1, -1, -1)));
+        assertTrue(Float.isNaN(HostKeyboard.fieldBottomFraction(-1, -1, -1, -1)));
+        assertTrue(Float.isNaN(HostKeyboard.fieldBottomFraction(100, 100, 100, 200)));
+        assertTrue(Float.isNaN(HostKeyboard.fieldBottomFraction(100, 200, 200, 200)));
+        assertTrue(Float.isNaN(HostKeyboard.fieldBottomFraction(0, 0, 65536, 1000)));
+        assertEquals(0.61f, HostKeyboard.fieldTopFraction(1000, 40000, 30000, 52428), 0.002f);
+        assertEquals(0.8f, HostKeyboard.fieldBottomFraction(1000, 40000, 30000, 52428), 0.001f);
+
+        // User tapped near the top (0.10) to open a dialog whose compact input sits near the bottom (0.80..0.85).
+        keyboard.onPress(0.10f, 1_000);
+        keyboard.onFocus(42, 0.80f, 0.85f);
+        keyboard.onVisibility(true, 1_100);
+        // focus = 0.85 * 2400 = 2040, visibleBottom = 1400, margin = 24 -> pan = -664.
+        assertEquals(-664, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // Moving focus to another compact field higher up while the keyboard stays open updates the pan.
+        keyboard.onFocus(43, 0.60f, 0.65f);
+        // focus = 0.65 * 2400 = 1560, visibleBottom = 1400, margin = 24 -> pan = -184.
+        assertEquals(-184, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // An update without a rect keeps the current pan instead of snapping mid-typing.
+        keyboard.onFocus(43, Float.NaN, Float.NaN);
+        assertEquals(-184, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // After closing and lowering, a manually opened keyboard on an auto-focused compact field (no tap)
+        // still pans using the host field's bottom edge.
+        keyboard.onVisibility(false, 2_000);
+        keyboard.onLower();
+        keyboard.onFocus(99, 0.70f, 0.75f);
+        keyboard.onVisibility(true, 20_000);
+        assertEquals(-424, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // Lowering clears fieldTop/fieldBottom so a later focus without a rect falls back to pressY.
+        keyboard.onVisibility(false, 21_000);
+        keyboard.onLower();
+        keyboard.onPress(0.70f, 22_000);
+        keyboard.onFocus(100, Float.NaN, Float.NaN);
+        keyboard.onVisibility(true, 22_100);
+        // focus = 0.70 * 2400 = 1680 -> pan = 1400 - 24 - 1680 = -304.
+        assertEquals(-304, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+    }
+
+    @Test
+    public void tallEditableDocumentPrefersRecentTapSoCaretIsNotPannedOffscreen() {
+        // Full-height editor spanning 0.05..0.95 (2160 px tall, taller than 1400 px above keyboard).
+        // Tapping near the top (0.15 -> 360 px) must NOT pan by -904 px and push the tap offscreen.
+        keyboard.onPress(0.15f, 1_000);
+        keyboard.onFocus(50, 0.05f, 0.95f);
+        keyboard.onVisibility(true, 1_100);
+        assertEquals(0, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // Tapping near the bottom of the same tall editor (0.75 -> 1800 px) pans to keep the tap visible.
+        keyboard.onVisibility(false, 2_000);
+        keyboard.onPress(0.75f, 3_000);
+        keyboard.onFocus(50, 0.05f, 0.95f);
+        keyboard.onVisibility(true, 3_100);
+        assertEquals(-424, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // Without a recent tap inside the tall editor, clamp so the top edge stays onscreen (-120 px).
+        keyboard.onVisibility(false, 4_000);
+        keyboard.onLower();
+        keyboard.onFocus(51, 0.05f, 0.95f, 20_000);
+        keyboard.onVisibility(true, 20_000);
+        assertEquals(-120, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // Switching while the keyboard remains open from a compact bottom field to a newly tapped
+        // line inside a tall editor captures the fresh press and keeps that caret above the IME.
+        keyboard.onVisibility(false, 21_000);
+        keyboard.onLower();
+        keyboard.onPress(0.82f, 22_000);
+        keyboard.onFocus(60, 0.80f, 0.85f, 22_050);
+        keyboard.onVisibility(true, 22_100);
+        assertEquals(-664, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+        // Now tap at 0.75 (1800 px) inside a tall editor (0.05..0.95) without closing the IME.
+        keyboard.onPress(0.75f, 23_000);
+        keyboard.onFocus(61, 0.05f, 0.95f, 23_050);
+        assertEquals(-424, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+        // Switching to a tall editor via Tab much later (stale press) clamps to the field top.
+        keyboard.onFocus(62, 0.05f, 0.95f, 40_000);
+        assertEquals(-120, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
     }
 }

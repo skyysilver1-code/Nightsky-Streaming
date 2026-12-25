@@ -7,7 +7,7 @@ import java.util.List;
 
 import static org.junit.Assert.*;
 
-// Nightjar #7: a display that keeps a frame too many waiting for minutes in Lowest latency and Balanced.
+// Nightjar #7: a display that keeps a frame too many waiting for minutes in Low latency and Balanced.
 public class DisplayQueueWatchTest {
     private static final long REFRESH_NS = 16_683_000L;
     private static final long MS = 1_000_000L;
@@ -80,7 +80,7 @@ public class DisplayQueueWatchTest {
         assertTrue(display.events.toString(), display.said("over its lowest level"));
         // The display gave the buffer back.
         display.show(5, 30 * MS);
-        assertTrue(display.events.toString(), display.said("held a buffer too many"));
+        assertTrue(display.events.toString(), display.said("down by at least half a refresh"));
         display.show(60, 30 * MS);
         assertEquals(1, display.drops);
     }
@@ -94,7 +94,7 @@ public class DisplayQueueWatchTest {
         // It was not: the wait stays, and that is this display's own level from now on.
         display.show(60, 60 * MS);
         assertEquals(1, display.drops);
-        assertTrue(display.events.toString(), display.said("no buffer too many"));
+        assertTrue(display.events.toString(), display.said("did not fall by half a refresh"));
         assertFalse("a probe is no miss", display.said("no more drops"));
     }
 
@@ -104,11 +104,11 @@ public class DisplayQueueWatchTest {
         // Two frames too many, given back one at a time (the Shield's capture: 72, 57, then 44 ms).
         assertTrue(display.showUntilDrop(15, 74 * MS));
         assertTrue(display.showUntilDrop(15, 58 * MS));
-        assertTrue(display.said("held a buffer too many"));
+        assertTrue(display.said("down by at least half a refresh"));
         assertTrue("a third probe finds the display's own level", display.showUntilDrop(15, 44 * MS));
         display.show(60, 44 * MS);
         assertEquals(3, display.drops);
-        assertTrue(display.said("no buffer too many"));
+        assertTrue(display.said("did not fall by half a refresh"));
     }
 
     @Test
@@ -121,7 +121,7 @@ public class DisplayQueueWatchTest {
 
     @Test
     public void theWaitThatClockDriftAddsWithinOneRefreshNeverDrops() {
-        // Lowest latency with the host 45 ppm faster than the display: drift staying under the
+        // Low latency with the host 45 ppm faster than the display: drift staying under the
         // 3/4-refresh over-floor threshold never triggers a spurious over-floor drop.
         Display display = new Display();
         for (int cycle = 0; cycle < 2; cycle++) {
@@ -131,7 +131,7 @@ public class DisplayQueueWatchTest {
         }
         // Only the one probe of a deep wait whose level is not known yet; it finds none too many.
         assertEquals(1, display.drops);
-        assertTrue(display.said("no buffer too many"));
+        assertTrue(display.said("did not fall by half a refresh"));
         assertFalse(display.said("over its lowest level"));
     }
 
@@ -143,12 +143,12 @@ public class DisplayQueueWatchTest {
         assertTrue(display.showUntilDrop(20, 42_200_000L));
         assertTrue(display.said("not known yet"));
         display.show(5, 42_200_000L);
-        assertTrue(display.said("no buffer too many"));
+        assertTrue(display.said("did not fall by half a refresh"));
         display.show(12, 39_900_000L);
         assertTrue(display.showUntilDrop(10, 56_300_000L));
         assertTrue(display.events.toString(), display.said("over its lowest level"));
         display.show(5, 39_900_000L);
-        assertTrue(display.events.toString(), display.said("held a buffer too many"));
+        assertTrue(display.events.toString(), display.said("down by at least half a refresh"));
         display.show(60, 39_900_000L);
         assertEquals(2, display.drops);
     }
@@ -160,7 +160,7 @@ public class DisplayQueueWatchTest {
         // The wait rises for good (a longer composition path, not a queue): a drop does not change it.
         assertTrue(display.showUntilDrop(10, 50 * MS));
         display.show(4, 50 * MS);
-        assertTrue(display.said("no buffer too many"));
+        assertTrue(display.said("did not fall by half a refresh"));
         // The new level is the display's own; a second rise is tried once more, then the watch stops.
         assertTrue(display.showUntilDrop(12, 69 * MS));
         display.show(4, 69 * MS);
@@ -172,13 +172,13 @@ public class DisplayQueueWatchTest {
     }
 
     @Test
-    public void aFrameReportedBeforeThePreviousOneIsLoggedAsReplacedAndLeftOut() {
+    public void anEarlierRenderTimestampIsLoggedAndLeftOut() {
         Display display = new Display();
         display.show(5, 30 * MS);
         long previous = display.renderNs;
         display.watch.onRendered(8 * MS, previous - 47 * MS);
         display.take();
-        assertTrue(display.events.toString(), display.said("replaced in the display's queue"));
+        assertTrue(display.events.toString(), display.said("ignored non-increasing render timestamp"));
         display.show(30, 30 * MS);
         assertEquals(0, display.drops);
     }
@@ -206,7 +206,7 @@ public class DisplayQueueWatchTest {
         // Take back display queue delay off: nothing else matters.
         assertFalse(DisplayQueueWatch.applies(false, true, false, true, false, 60_000, REFRESH_NS));
         // The decoder configures the watch with that answer: a frame too many waiting for minutes
-        // and a frame replaced in the queue are neither dropped nor logged.
+        // and an out-of-order callback are neither dropped nor logged.
         Display display = new Display(false);
         display.show(12, 30 * MS);
         display.show(120, 48 * MS);
@@ -241,7 +241,7 @@ public class DisplayQueueWatchTest {
         Display display = new Display();
         assertTrue(display.showUntilDrop(20, 43 * MS));
         display.show(5, 43 * MS);
-        assertTrue(display.events.toString(), display.said("no buffer too many"));
+        assertTrue(display.events.toString(), display.said("did not fall by half a refresh"));
         assertEquals(1, display.drops);
 
         assertTrue(display.showUntilDrop(12, 61 * MS));
@@ -249,7 +249,7 @@ public class DisplayQueueWatchTest {
         assertEquals(2, display.drops);
 
         display.show(95, 44 * MS);
-        assertTrue(display.events.toString(), display.said("held a buffer too many"));
+        assertTrue(display.events.toString(), display.said("down by at least half a refresh"));
         assertEquals("must not run a blind probe after recovering to known floor", 2, display.drops);
     }
 
@@ -265,8 +265,38 @@ public class DisplayQueueWatchTest {
         assertTrue(display.showUntilDrop(12, 76 * MS));
         assertTrue(display.events.toString(), display.said("over its lowest level"));
         display.show(5, 60 * MS);
-        assertTrue(display.events.toString(), display.said("held a buffer too many"));
+        assertTrue(display.events.toString(), display.said("down by at least half a refresh"));
         display.show(60, 60 * MS);
         assertEquals(1, display.drops);
+    }
+
+    /**
+     * nightjar#450: frames planned for their refresh and shown a fixed way later, through the statistics as the
+     * decoder's callback brings them. {@code hold} is how long each frame waits in the app before its hand-off.
+     */
+    private static int dropsWithAHold(boolean relativeOnly, java.util.function.IntToLongFunction hold) {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        DisplayQueueWatch watch = new DisplayQueueWatch();
+        watch.configure(true, REFRESH_NS, relativeOnly);
+        stats.setDisplayQueueWatch(watch);
+        int drops = 0;
+        for (int i = 0; i < 60 * 60; i++) {
+            long planNs = 100_000 * MS + i * REFRESH_NS, readyNs = planNs - 40 * MS, shownNs = planNs + 30 * MS;
+            stats.onFrameReceived(readyNs - 3 * MS);
+            stats.onDecoderInput(i + 1, i + 1, readyNs - 3 * MS, readyNs - 2 * MS, readyNs - MS, (char) 0);
+            stats.onDecoderOutput(0, i + 1, readyNs);
+            stats.onOutputHandedOff(0, readyNs, readyNs + hold.applyAsLong(i), planNs, true);
+            stats.onFrameRendered(i + 1, shownNs, shownNs + MS);
+            if (watch.takeDrop(shownNs)) drops++;
+        }
+        return drops;
+    }
+
+    @Test
+    public void inSmoothestTheAppsOwnHoldIsNoQueue() {
+        // The reserve goes after 20 seconds: from then on frames are handed over a refresh sooner before their turn.
+        java.util.function.IntToLongFunction reserveGoes = i -> i < 20 * 60 ? REFRESH_NS + 5 * MS : 5 * MS;
+        assertEquals("Smoothest", 0, dropsWithAHold(true, reserveGoes));
+        assertTrue("Balanced measures from the hand-off as before", dropsWithAHold(false, reserveGoes) > 0);
     }
 }

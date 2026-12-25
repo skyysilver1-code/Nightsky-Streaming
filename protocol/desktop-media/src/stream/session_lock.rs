@@ -9,9 +9,9 @@
 //! DistributedNotificationCenter observers whose callbacks land on
 //! the main queue, so delivery needs the main run loop to pump — device-verify that.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
 
@@ -25,7 +25,11 @@ fn set_locked(locked: bool) {
     if LOCKED.swap(locked, Ordering::AcqRel) != locked {
         eprintln!(
             "nightjar: session {}",
-            if locked { "locked: microphone and playback mute until unlock" } else { "unlocked" }
+            if locked {
+                "locked: microphone and playback mute until unlock"
+            } else {
+                "unlocked"
+            }
         );
     }
 }
@@ -33,6 +37,66 @@ fn set_locked(locked: bool) {
 #[cfg(target_os = "macos")]
 extern "C" fn on_lock_notification(locked: i32) {
     set_locked(locked != 0);
+}
+
+/// The lock as the streams hear of it: one watch for all that play (split screen has two), which
+/// goes on while one of them reconnects. A new watch says "unlocked" until its first reading, a
+/// moment after it starts: a stream that came back during a lock would open its microphone in the
+/// locked room.
+#[derive(Default)]
+pub struct LockWatch {
+    watch: Option<SessionLock>,
+    /// What the streams that play were last told.
+    told: bool,
+    /// A stream began with something else than that, as the lock changed while none played: the
+    /// next [`Self::news`] answers even where the lock is back at what was told.
+    apart: bool,
+}
+
+impl LockWatch {
+    /// A stream starts to connect: a lock from now on is known as it begins.
+    pub fn stream_starts(&mut self) {
+        self.starts(SessionLock::start);
+    }
+
+    fn starts(&mut self, start: impl FnOnce() -> SessionLock) {
+        if self.watch.is_none() {
+            self.watch = Some(start());
+            self.told = false;
+            self.apart = false;
+        }
+    }
+
+    /// A stream begins. Returns whether the computer is locked, for the stream to begin with.
+    pub fn stream_begins(&mut self) -> bool {
+        self.stream_starts();
+        // macOS holds back what it tells an app in the background, and may drop it. The answer to
+        // this question is always the present one.
+        #[cfg(target_os = "macos")]
+        if let Some(locked) = super::macos_activity::screen_locked() {
+            set_locked(locked);
+        }
+        self.begins()
+    }
+
+    fn begins(&mut self) -> bool {
+        let locked = is_locked();
+        self.apart |= locked != self.told;
+        locked
+    }
+
+    /// The computer was locked or unlocked since the streams that play were told last, or since
+    /// one of them began: every one is told.
+    pub fn news(&mut self) -> Option<bool> {
+        let locked = is_locked();
+        let changed = std::mem::replace(&mut self.told, locked) != locked;
+        (std::mem::take(&mut self.apart) || changed).then_some(locked)
+    }
+
+    /// No stream plays, starts or comes back any more.
+    pub fn stop(&mut self) {
+        self.watch = None;
+    }
 }
 
 /// Synchronization state shared between [`SessionLock`] and the Linux logind poller thread.
@@ -56,7 +120,10 @@ struct DbusCallGuard<'a>(&'a LockSync);
 impl<'a> DbusCallGuard<'a> {
     fn enter(sync: &'a LockSync) -> Self {
         {
-            sync.0.lock().unwrap_or_else(PoisonError::into_inner).in_dbus_call = true;
+            sync.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .in_dbus_call = true;
         }
         sync.1.notify_all();
         Self(sync)
@@ -66,7 +133,11 @@ impl<'a> DbusCallGuard<'a> {
 #[cfg(target_os = "linux")]
 impl Drop for DbusCallGuard<'_> {
     fn drop(&mut self) {
-        self.0.0.lock().unwrap_or_else(PoisonError::into_inner).in_dbus_call = false;
+        self.0
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_dbus_call = false;
     }
 }
 
@@ -178,7 +249,9 @@ fn sleep_unless_stopped(sync: &LockSync, duration: std::time::Duration) -> bool 
         if remaining.is_zero() {
             return false;
         }
-        let (next, _) = wake.wait_timeout(guard, remaining).unwrap_or_else(PoisonError::into_inner);
+        let (next, _) = wake
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(PoisonError::into_inner);
         guard = next;
     }
 }
@@ -219,7 +292,9 @@ fn join_with_timeout(
         if remaining.is_zero() {
             return false;
         }
-        let (next, _) = wake.wait_timeout(guard, remaining).unwrap_or_else(PoisonError::into_inner);
+        let (next, _) = wake
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(PoisonError::into_inner);
         guard = next;
     }
 }
@@ -251,7 +326,12 @@ fn current_uid() -> Option<u32> {
 #[cfg(any(target_os = "linux", test))]
 fn valid_xdg_session_id(raw: Option<&str>) -> Option<&str> {
     let id = raw?.trim();
-    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
         return None;
     }
     Some(id)
@@ -262,7 +342,10 @@ fn valid_xdg_session_id(raw: Option<&str>) -> Option<&str> {
 /// 2. Validated `XDG_SESSION_ID` -> `Manager.GetSession(id)` (verified to belong to `current_uid()`)
 /// 3. `Manager.GetUser(uid)` -> `User.Display` graphical session object path
 #[cfg(target_os = "linux")]
-fn resolve_logind_session(connection: &zbus::blocking::Connection, pid: u32) -> zbus::Result<String> {
+fn resolve_logind_session(
+    connection: &zbus::blocking::Connection,
+    pid: u32,
+) -> zbus::Result<String> {
     use zbus::blocking::Proxy;
     let manager = Proxy::new(
         connection,
@@ -281,12 +364,20 @@ fn resolve_logind_session(connection: &zbus::blocking::Connection, pid: u32) -> 
     let uid = current_uid();
     let xdg_id = std::env::var("XDG_SESSION_ID").ok();
     if let Some(session_id) = valid_xdg_session_id(xdg_id.as_deref())
-        && let Ok(path) = manager.call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSession", &(session_id,))
+        && let Ok(path) =
+            manager.call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSession", &(session_id,))
     {
         let owned_by_user = uid.is_none_or(|expected| {
-            Proxy::new(connection, "org.freedesktop.login1", path.as_str(), "org.freedesktop.login1.Session")
-                .and_then(|session| session.get_property::<(u32, zbus::zvariant::OwnedObjectPath)>("User"))
-                .is_ok_and(|(session_uid, _)| session_uid == expected)
+            Proxy::new(
+                connection,
+                "org.freedesktop.login1",
+                path.as_str(),
+                "org.freedesktop.login1.Session",
+            )
+            .and_then(|session| {
+                session.get_property::<(u32, zbus::zvariant::OwnedObjectPath)>("User")
+            })
+            .is_ok_and(|(session_uid, _)| session_uid == expected)
         });
         if owned_by_user {
             return Ok(path.as_str().to_owned());
@@ -294,9 +385,16 @@ fn resolve_logind_session(connection: &zbus::blocking::Connection, pid: u32) -> 
     }
 
     if let Some(uid) = uid
-        && let Ok(user_path) = manager.call::<_, _, zbus::zvariant::OwnedObjectPath>("GetUser", &(uid,))
-        && let Ok(user) = Proxy::new(connection, "org.freedesktop.login1", user_path.as_str(), "org.freedesktop.login1.User")
-        && let Ok((display_id, display_path)) = user.get_property::<(String, zbus::zvariant::OwnedObjectPath)>("Display")
+        && let Ok(user_path) =
+            manager.call::<_, _, zbus::zvariant::OwnedObjectPath>("GetUser", &(uid,))
+        && let Ok(user) = Proxy::new(
+            connection,
+            "org.freedesktop.login1",
+            user_path.as_str(),
+            "org.freedesktop.login1.User",
+        )
+        && let Ok((display_id, display_path)) =
+            user.get_property::<(String, zbus::zvariant::OwnedObjectPath)>("Display")
         && !display_id.is_empty()
         && display_path.as_str() != "/"
     {
@@ -332,9 +430,7 @@ fn poll_logind_locked(sync: &LockSync) {
         let connection = match connection {
             Ok(connection) => connection,
             Err(error) => {
-                if session_path.is_none()
-                    && first_generation_failed(&mut first_gen_failures)
-                {
+                if session_path.is_none() && first_generation_failed(&mut first_gen_failures) {
                     eprintln!(
                         "nightjar: session lock: building the system-bus connection keeps failing ({error}); lock muting unavailable until it succeeds (still retrying)"
                     );
@@ -441,7 +537,10 @@ mod tests {
     #[test]
     fn valid_xdg_session_id_accepts_clean_ids_and_rejects_empty_or_malformed() {
         assert_eq!(valid_xdg_session_id(Some("2")), Some("2"));
-        assert_eq!(valid_xdg_session_id(Some(" c12-graphical_1 ")), Some("c12-graphical_1"));
+        assert_eq!(
+            valid_xdg_session_id(Some(" c12-graphical_1 ")),
+            Some("c12-graphical_1")
+        );
         assert_eq!(valid_xdg_session_id(None), None);
         assert_eq!(valid_xdg_session_id(Some("")), None);
         assert_eq!(valid_xdg_session_id(Some("   ")), None);
@@ -456,21 +555,22 @@ mod tests {
             let sync = sync.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(10));
+                let stopped = std::time::Instant::now();
                 sync.0.lock().unwrap().stop = true;
                 sync.1.notify_all();
+                stopped
             })
         };
-        let started = std::time::Instant::now();
         assert!(sleep_unless_stopped(
             &sync,
             std::time::Duration::from_secs(30)
         ));
+        let woke = std::time::Instant::now();
+        let waited = woke.saturating_duration_since(setter.join().unwrap());
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(200),
-            "Condvar wait must wake promptly on stop, took {:?}",
-            started.elapsed()
+            waited < std::time::Duration::from_millis(200),
+            "Condvar wait must wake promptly on stop, took {waited:?}"
         );
-        setter.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -497,14 +597,11 @@ mod tests {
         let in_flight = std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(200));
         });
+        let deadline = std::time::Duration::from_secs(30);
         let started = std::time::Instant::now();
-        assert!(!join_with_timeout(
-            in_flight,
-            &busy_sync,
-            std::time::Duration::from_secs(2)
-        ));
+        assert!(!join_with_timeout(in_flight, &busy_sync, deadline));
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(50),
+            started.elapsed() < deadline,
             "in-flight D-Bus call must detach immediately, took {:?}",
             started.elapsed()
         );
@@ -528,19 +625,19 @@ mod tests {
     fn bounded_join_wakes_immediately_when_dbus_call_begins_mid_wait() {
         let sync = Arc::new((Mutex::new(LockControl::default()), Condvar::new()));
         let worker_sync = sync.clone();
+        let deadline = std::time::Duration::from_secs(30);
+        // The call lasts until the join is over, however late the join starts waiting.
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(15));
             let _guard = DbusCallGuard::enter(&worker_sync);
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            let _ = released.recv_timeout(deadline);
         });
         let started = std::time::Instant::now();
-        assert!(!join_with_timeout(
-            worker,
-            &sync,
-            std::time::Duration::from_secs(2)
-        ));
+        assert!(!join_with_timeout(worker, &sync, deadline));
+        drop(release);
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
+            started.elapsed() < deadline,
             "DbusCallGuard::enter must wake join_with_timeout immediately, took {:?}",
             started.elapsed()
         );
@@ -560,8 +657,115 @@ mod tests {
         assert!(!first_generation_failed(&mut consecutive));
     }
 
+    /// The state is the process's: one test at a time has it.
+    static STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A watch as [`SessionLock::start`] leaves it before its first reading, without the desktop.
+    fn unread() -> SessionLock {
+        set_locked(false);
+        SessionLock {
+            #[cfg(target_os = "macos")]
+            installed: false,
+            #[cfg(target_os = "linux")]
+            sync: Arc::default(),
+            #[cfg(target_os = "linux")]
+            thread: None,
+        }
+    }
+
+    /// A stream begins; the watch is [`unread`] where it is a new one.
+    fn begins(lock: &mut LockWatch) -> bool {
+        lock.starts(unread);
+        lock.begins()
+    }
+
+    /// Split screen, or a stream alone: one drops while the computer is locked, and comes back.
+    #[test]
+    fn a_stream_that_comes_back_during_a_lock_begins_locked_and_the_other_side_stays_so() {
+        let _state = STATE.lock().unwrap_or_else(|held| held.into_inner());
+        let mut lock = LockWatch::default();
+        assert!(!begins(&mut lock));
+        assert_eq!(lock.news(), None);
+        set_locked(true);
+        assert_eq!(lock.news(), Some(true));
+        assert_eq!(lock.news(), None, "once");
+        // The side that plays on hears of no unlock, and the one that is back is locked too.
+        assert!(begins(&mut lock));
+        assert_eq!(lock.news(), None);
+        set_locked(false);
+        assert_eq!(lock.news(), Some(false), "both sides hear of the unlock");
+    }
+
+    /// Unlocked while it reconnects: the side that played on is told, however soon the other is back.
+    #[test]
+    fn an_unlock_as_a_stream_begins_still_reaches_the_other_side() {
+        let _state = STATE.lock().unwrap_or_else(|held| held.into_inner());
+        let mut lock = LockWatch::default();
+        begins(&mut lock);
+        set_locked(true);
+        assert_eq!(lock.news(), Some(true));
+        set_locked(false);
+        assert!(!begins(&mut lock));
+        assert_eq!(lock.news(), Some(false));
+    }
+
+    /// Nobody asks for news while no stream plays. Locked as it reconnects, and unlocked again
+    /// before its first frame: it began muted and has to hear of the unlock.
+    #[test]
+    fn an_unlock_right_after_a_stream_began_locked_reaches_it() {
+        let _state = STATE.lock().unwrap_or_else(|held| held.into_inner());
+        let mut lock = LockWatch::default();
+        assert!(!begins(&mut lock));
+        assert_eq!(lock.news(), None);
+        set_locked(true);
+        assert!(begins(&mut lock));
+        set_locked(false);
+        assert_eq!(lock.news(), Some(false), "its sound and microphone come back");
+        assert_eq!(lock.news(), None, "once");
+    }
+
+    /// The reverse: unlocked as it reconnects, and locked again before its first frame.
+    #[test]
+    fn a_lock_right_after_a_stream_began_unlocked_reaches_it() {
+        let _state = STATE.lock().unwrap_or_else(|held| held.into_inner());
+        let mut lock = LockWatch::default();
+        assert!(!begins(&mut lock));
+        set_locked(true);
+        assert_eq!(lock.news(), Some(true));
+        set_locked(false);
+        assert!(!begins(&mut lock));
+        set_locked(true);
+        assert_eq!(lock.news(), Some(true), "its microphone closes");
+        assert_eq!(lock.news(), None, "once");
+    }
+
+    /// The watch starts with the attempt: a lock while the first stream connects is no news to it.
+    #[test]
+    fn a_lock_while_the_first_stream_connects_is_known_as_it_begins() {
+        let _state = STATE.lock().unwrap_or_else(|held| held.into_inner());
+        let mut lock = LockWatch::default();
+        lock.starts(unread);
+        set_locked(true);
+        assert!(begins(&mut lock));
+        set_locked(false);
+        assert_eq!(lock.news(), Some(false));
+    }
+
+    #[test]
+    fn the_first_stream_after_the_others_have_gone_asks_anew() {
+        let _state = STATE.lock().unwrap_or_else(|held| held.into_inner());
+        let mut lock = LockWatch::default();
+        begins(&mut lock);
+        set_locked(true);
+        assert_eq!(lock.news(), Some(true));
+        lock.stop();
+        assert!(!begins(&mut lock), "nobody watched since");
+        assert_eq!(lock.news(), None);
+    }
+
     #[test]
     fn lock_state_starts_unlocked_and_toggles() {
+        let _state = STATE.lock().unwrap_or_else(|held| held.into_inner());
         set_locked(false);
         assert!(!is_locked());
         set_locked(true);

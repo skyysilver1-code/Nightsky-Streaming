@@ -41,7 +41,63 @@ pub enum HostStage {
 pub enum RemedyId {
     /// The live encoder bitrate a fifth lower, not below [`TRIAL_FLOOR_KBPS`].
     BitrateStepdown,
+    /// Fill idle video-socket gaps with tiny 4-byte keep-awake datagrams so aggressive
+    /// Wi-Fi power saving does not batch the stream into choppy bursts.
+    WifiKeepAwake,
+    /// Read the game's picture as HDR10 (PQ, BT.2020) although Windows reports an ordinary one:
+    /// the way out of washed-out colours in games that switch HDR on through the graphics
+    /// card's own interface. For this stream; the PC's `hdr_picture` setting keeps it per game.
+    Hdr10Picture,
+    /// Play the running game on the PC's real HDR display from its next start on. The one remedy
+    /// that is saved, as the game's own settings, so it needs the Host control permission; undo
+    /// puts the game's previous settings back.
+    HdrDisplay,
     /// A remedy from a newer host; a request naming it is refused.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Something the host knows is wrong with the caller's stream right now, beyond late pictures:
+/// no sound, a controller games do not see, a picture that stopped. It is listed while it lasts
+/// and names only the kind, never the host's error text; the client says it in its own language.
+/// In the order a client shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostProblem {
+    /// The capture or the encoder failed and is being restarted; the picture stands still.
+    PictureStopped,
+    /// The display the stream shows went away; the host waits for it.
+    DisplayLost,
+    /// The game window the stream shows went away; the host waits for it.
+    WindowLost,
+    /// The audio worker ended: silence until the device reconnects.
+    SoundStopped,
+    /// The host cannot capture its sound, sends silence and retries.
+    SoundUnavailable,
+    /// The host sends one app's sound only and has not found the app, or cannot capture it.
+    AppSoundMissing,
+    /// The client's audio path never reached the host.
+    SoundNotConnected,
+    /// The virtual gamepad driver is missing or refuses the host.
+    ControllerDriver,
+    /// The host has no input path for this stream yet, or not for its controllers.
+    InputNotReady,
+    /// Windows refuses the injected input, mostly at the lock screen or a permission prompt.
+    InputBlocked,
+    /// The device sends input its permissions on the host do not allow.
+    InputNotAllowed,
+    /// Windows keeps another display as the main one, so games open there.
+    GamesOnMonitor,
+    /// Windows' four Xbox controllers are taken, so one of this device's plays as a DualShock 4.
+    XboxControllersFull,
+    /// The game's picture looks like HDR10, but Windows reports an ordinary one, so its colours
+    /// are washed out. A guess from the picture: [`RemedyId::Hdr10Picture`] is the player's call.
+    HdrPictureUnlabelled,
+    /// The running game offers HDR only on a display connected to the graphics card, and this
+    /// stream shows a virtual one: its HDR switch stays grey. [`RemedyId::HdrDisplay`] is on
+    /// offer while the PC has a real HDR display.
+    HdrNeedsRealDisplay,
+    /// A problem from a newer host.
     #[serde(other)]
     Unknown,
 }
@@ -63,6 +119,10 @@ pub struct DoctorSnapshot {
     pub active_trials: Vec<ActiveTrial>,
     #[serde(default)]
     pub eligible_remedies: Vec<EligibleRemedy>,
+    /// What the host knows is wrong now, the most disruptive first; empty from a host that
+    /// predates the field.
+    #[serde(default)]
+    pub problems: Vec<HostProblem>,
 }
 
 /// The stream's encoder as it runs now.
@@ -141,6 +201,9 @@ pub struct EligibleRemedy {
     /// The bitrate a [`RemedyId::BitrateStepdown`] asks for.
     #[serde(default)]
     pub target_kbps: Option<u32>,
+    /// The display a [`RemedyId::HdrDisplay`] plays the game on, by its name for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
     /// Why not, by a stable name (`not_owner`, `permission_required`,
     /// `at_minimum`, `trial_active`, `bitrate_unknown`, or one from a newer
     /// host); null when configurable.
@@ -181,13 +244,57 @@ mod tests {
             "window_seconds":30,"encoder":null,"host_stages":{"pictures":5,"late_pictures":1,
             "dominant_stage":"scanout","lost_us":{"capture":0,"convert":0,"encode":0,
             "packetize":0,"send":0},"pipeline_rates":null},
-            "eligible_remedies":[{"id":"fec_auto","configurable":true}],"extra":1}"#,
+            "eligible_remedies":[{"id":"fec_auto","configurable":true}],
+            "problems":["sound_stopped","fan_noise"],"extra":1}"#,
         )
         .unwrap();
+        assert_eq!(snapshot.eligible_remedies[0].display, None);
         let stages = snapshot.host_stages.unwrap();
         assert_eq!(stages.dominant_stage, Some(HostStage::Unknown));
         assert_eq!(snapshot.eligible_remedies[0].id, RemedyId::Unknown);
         assert!(snapshot.active_trials.is_empty());
+        assert_eq!(
+            snapshot.problems,
+            [HostProblem::SoundStopped, HostProblem::Unknown]
+        );
+    }
+
+    #[test]
+    fn a_host_without_problems_in_its_answer_reports_none() {
+        let snapshot: DoctorSnapshot = serde_json::from_str(
+            r#"{"schema_version":1,"session_active":true,"caller_is_owner":true,
+            "window_seconds":30,"encoder":null,"host_stages":null}"#,
+        )
+        .unwrap();
+        assert!(snapshot.problems.is_empty());
+    }
+
+    #[test]
+    fn the_hdr_names_are_the_documented_ones() {
+        let snapshot: DoctorSnapshot = serde_json::from_str(
+            r#"{"schema_version":1,"session_active":true,"caller_is_owner":true,
+            "window_seconds":30,"encoder":null,"host_stages":null,
+            "eligible_remedies":[{"id":"hdr10_picture","configurable":true},
+            {"id":"hdr_display","configurable":true,"display":"Living room TV"}],
+            "problems":["hdr_picture_unlabelled","hdr_needs_real_display"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot.problems,
+            [
+                HostProblem::HdrPictureUnlabelled,
+                HostProblem::HdrNeedsRealDisplay
+            ]
+        );
+        assert_eq!(snapshot.eligible_remedies[0].id, RemedyId::Hdr10Picture);
+        assert_eq!(snapshot.eligible_remedies[1].id, RemedyId::HdrDisplay);
+        assert_eq!(
+            snapshot.eligible_remedies[1].display.as_deref(),
+            Some("Living room TV")
+        );
+        // Without a display the field stays off the wire, as older hosts send it.
+        let plain = serde_json::to_string(&snapshot.eligible_remedies[0]).unwrap();
+        assert!(!plain.contains("display"), "{plain}");
     }
 
     #[test]

@@ -5,11 +5,13 @@
 //! the language's decimal comma and digit grouping. Upscalers are named by their product names,
 //! the same in every language.
 
+use nightjar_desktop_config::failure_text;
 use nightjar_policy::doctor_v2::{
     ActiveUpscaler, Advice, Diagnosis, HostStageName, KeyNumber, RecommendedUpscaler, Remedy,
     RootCause, Stage, UpscaleBlocker, UpscalerVerdict,
 };
-use rubylight_native_api::doctor::DoctorSnapshot;
+use nightjar_policy::stream_problems::Colour;
+use rubylight_native_api::doctor::{DoctorSnapshot, HostProblem};
 
 use crate::strings::{Lang, current, tr, trf};
 
@@ -58,6 +60,7 @@ pub fn mbps(kbps: u32) -> String {
 pub fn title(diagnosis: &Diagnosis) -> &'static str {
     match (diagnosis.cause, diagnosis.stage) {
         (RootCause::Gathering, _) => tr("Gathering a few seconds of video…"),
+        (RootCause::Frozen, _) => tr("The picture stands still"),
         (RootCause::Healthy, _) | (_, Stage::None) => tr("Your stream is running smoothly"),
         (_, Stage::Network) => tr("Wi-Fi or network"),
         (_, Stage::HostEncode) => tr("The PC’s encoder"),
@@ -73,6 +76,9 @@ pub fn explanation(diagnosis: &Diagnosis) -> &'static str {
         RootCause::Gathering => {
             tr("Play for a few seconds with this menu closed, then come back just after a stutter.")
         }
+        RootCause::Frozen => tr(
+            "No new picture is being shown. If it doesn’t move again within half a minute, reconnect. If this happens often, connect the PC by cable and check that neither the PC nor this device is overloaded.",
+        ),
         RootCause::Healthy => tr(
             "Nothing repeated in the last 30 seconds. A single short spike can still cause a stutter now and then.",
         ),
@@ -102,6 +108,7 @@ pub fn key_line(key: &KeyNumber) -> Option<String> {
     let ms = |value: f32| decimal(value, 1);
     Some(match *key {
         KeyNumber::None => return None,
+        KeyNumber::NoPicture { seconds } => trf("No new picture for {} s", &[&seconds]),
         KeyNumber::LossPercent { percent } => {
             if !percent.is_finite() || percent < 0.0 {
                 return None;
@@ -197,11 +204,106 @@ pub fn remedy(remedy: &Remedy) -> String {
             "Lower bitrate to {} Mbps (this stream)",
             &[&mbps(target_kbps)],
         ),
+        Remedy::WifiKeepAwake => tr("Keep Wi-Fi awake (this stream)").to_owned(),
         Remedy::ResolutionStepdown { width, height, .. } => trf(
             "Lower resolution to {}×{} (this stream)",
             &[&width, &height],
         ),
     }
+}
+
+/// What the PC says is wrong with the stream right now, and what to do about it; None for a
+/// problem this version does not know.
+pub fn problem(problem: HostProblem) -> Option<&'static str> {
+    Some(match problem {
+        HostProblem::PictureStopped => tr(
+            "The picture stopped on the PC, and the PC is starting it again. If it stays still for half a minute, reconnect.",
+        ),
+        HostProblem::DisplayLost => tr(
+            "The screen this stream shows disappeared on the PC. The PC waits for it to come back. If it doesn’t, reconnect.",
+        ),
+        HostProblem::WindowLost => tr(
+            "The game window this stream shows disappeared on the PC. The PC waits for it to come back. If it doesn’t, start the game again on the PC and reconnect.",
+        ),
+        HostProblem::SoundStopped => tr("The PC stopped sending sound. Reconnect to get it back."),
+        HostProblem::SoundUnavailable => tr(
+            "The PC can’t pick up its sound right now, so the stream is silent. It keeps trying. If the sound stays away, check the sound output on the PC and reconnect.",
+        ),
+        HostProblem::AppSoundMissing => tr(
+            "The PC is set to send only one app’s sound and can’t pick it up right now, so the stream is silent. It keeps trying. If the sound stays away, open the streaming app’s console on the PC, set “Audio source” to “System audio” and reconnect.",
+        ),
+        HostProblem::SoundNotConnected => tr(
+            "This device’s sound connection didn’t reach the PC. Reconnect. If it stays silent, a firewall or VPN may be blocking it.",
+        ),
+        HostProblem::ControllerDriver => tr(
+            "The PC’s virtual controller driver isn’t working, so games can’t see your controller. Reconnect. If that doesn’t help, run the setup of the streaming app on the PC again and select the gamepad driver.",
+        ),
+        HostProblem::InputNotReady => tr(
+            "The PC isn’t ready for all of your controls yet. If that doesn’t change in a few seconds, reconnect.",
+        ),
+        HostProblem::InputBlocked => tr(
+            "Windows on the PC refused some of your input. This can happen while the PC is locked or asks for permission. If so, sign in or answer the question on the PC.",
+        ),
+        HostProblem::InputNotAllowed => tr(
+            "The PC ignores some of this device’s input because its permissions don’t allow it. On the PC, open the streaming app’s console, select this device under “Devices” and allow the keyboard, mouse or controllers. Then reconnect.",
+        ),
+        HostProblem::GamesOnMonitor => tr(
+            "Games open on the PC’s own monitor instead of in this stream. On the PC, open the streaming app’s console, select this device under “Devices” and set “Monitor layout while streaming” to “Exclusive”. Then reconnect.",
+        ),
+        HostProblem::XboxControllersFull => tr(
+            "Windows shows games at most four Xbox controllers, and four are in use. So one of yours plays as a DualShock 4. Many games know it too, but not all.",
+        ),
+        HostProblem::HdrPictureUnlabelled => tr(
+            "This game’s picture looks like HDR10, but Windows doesn’t say so. If colors look washed out, turn HDR off in the game.",
+        ),
+        HostProblem::HdrNeedsRealDisplay => tr(
+            "This game only offers HDR on a real HDR display. Connect an HDR monitor or TV, or a dummy plug that reports HDR, to the PC’s graphics card.",
+        ),
+        HostProblem::Unknown => return None,
+    })
+}
+
+/// A line about the picture's colours, as its button ([`colour_button`]) or the player acts on it.
+pub fn colour(line: &Colour) -> String {
+    match line {
+        Colour::Plain(reported) => problem(*reported).unwrap_or_default().to_owned(),
+        Colour::LooksLikeHdr10 => tr(
+            "This game’s picture looks like HDR10, but Windows doesn’t say so. If colors look washed out, read it as HDR10. If they look wrong afterwards, undo it.",
+        )
+        .to_owned(),
+        Colour::ReadAsHdr10 => tr(
+            "The PC reads this game’s picture as HDR10 for this stream. If colors look wrong now, undo it.",
+        )
+        .to_owned(),
+        Colour::CanPlayOn(display) => trf(
+            "This game only offers HDR on a real HDR display, not on the virtual one you see now. The PC can play it on {} from its next start.",
+            &[display],
+        ),
+        Colour::PlayOnNeedsHostControl(display) => trf(
+            "This game only offers HDR on a real HDR display, not on the virtual one you see now. To play it on {}, turn on Host control for this device in the PC’s web UI.",
+            &[display],
+        ),
+        Colour::PlayOnIsTheOwners(display) => trf(
+            "This game only offers HDR on a real HDR display, not on the virtual one you see now. The device that started the stream can have the PC play it on {} from its next start.",
+            &[display],
+        ),
+        Colour::PlaysOnHdrDisplay => tr(
+            "From its next start, the PC plays this game on its HDR display. This is saved for the game.",
+        )
+        .to_owned(),
+    }
+}
+
+/// The button right at [`colour`]'s text; None for a line without one.
+pub fn colour_button(line: &Colour) -> Option<String> {
+    Some(match line {
+        Colour::LooksLikeHdr10 => tr("Read as HDR10").to_owned(),
+        Colour::CanPlayOn(display) => trf("Play on {} next time", &[display]),
+        Colour::ReadAsHdr10 | Colour::PlaysOnHdrDisplay => tr("Undo").to_owned(),
+        Colour::Plain(_) | Colour::PlayOnNeedsHostControl(_) | Colour::PlayOnIsTheOwners(_) => {
+            return None;
+        }
+    })
 }
 
 /// A stall rhythm: seconds below 90 s, else minutes to the half minute.
@@ -225,10 +327,19 @@ pub fn advice(advice: &Advice) -> String {
         Advice::WiredOrQuieterWifi => {
             tr("Use a cable, or a less busy 5 or 6 GHz Wi-Fi channel.").to_owned()
         }
+        Advice::WifiKeepAwake => tr(
+            "Turn on Keep Wi-Fi awake in Settings if Wi-Fi power saving keeps batching frames.",
+        )
+        .to_owned(),
         Advice::PeriodicScans { period_ms, stalls } => trf(
             "{} stalls came about every {}: background Wi-Fi scans on this device or the PC cause a rhythm like this.",
             &[&stalls, &period(period_ms)],
         ),
+        Advice::RouterScan {
+            returns_ms,
+            pause_ms,
+        } => failure_text::router_scan(returns_ms, pause_ms),
+        Advice::StopScans { platform } => failure_text::stop_scans(platform).to_owned(),
         Advice::RaiseReceiveBuffer {
             asked_bytes,
             linux_command: true,

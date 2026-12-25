@@ -9,6 +9,7 @@ import java.util.regex.Pattern;
 import android.app.ActivityManager;
 import android.content.Context;
 import android.content.pm.ConfigurationInfo;
+import android.content.pm.PackageManager;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecInfo.CodecCapabilities;
 import android.media.MediaFormat;
@@ -263,8 +264,16 @@ final class MediaCodecCapabilities {
         return list;
     }
 
+    private static boolean mediaTekHevcRfiHangs;
+
     private static boolean isPowerVR(String glRenderer) {
         return glRenderer != null && glRenderer.toLowerCase(java.util.Locale.ROOT).contains("powervr");
+    }
+
+    /** The PowerVR GPUs of the MediaTek chips whose HEVC decoder hangs on reference frame invalidation. */
+    static boolean isPowerVrGe8(String glRenderer) {
+        return isPowerVR(glRenderer) && (glRenderer.contains("GE8100") || glRenderer.contains("GE8300") ||
+                glRenderer.contains("GE8320"));
     }
 
     private static String getAdrenoVersionString(String glRenderer) {
@@ -349,6 +358,10 @@ final class MediaCodecCapabilities {
         // We still have to check Build.MANUFACTURER to catch Amazon Fire tablets.
         boolean fireTv = context.getPackageManager().hasSystemFeature("amazon.hardware.fire_tv");
         MediaCodecHelper.setFireTv(fireTv);
+        MediaCodecHelper.setTelevision(fireTv ||
+                context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK));
+        // Amazon's PowerVR devices are confirmed below; elsewhere HEVC RFI hangs these MediaTek decoders.
+        mediaTekHevcRfiHangs = !fireTv && !Build.MANUFACTURER.equalsIgnoreCase("Amazon") && isPowerVrGe8(glRenderer);
         if (fireTv ||
                 Build.MANUFACTURER.equalsIgnoreCase("Amazon")) {
             // HEVC and RFI have been confirmed working on Fire TV 2, Fire TV Stick 2, Fire TV 4K Max,
@@ -462,15 +475,87 @@ final class MediaCodecCapabilities {
     }
 
     /**
+     * Whether these decoders would start on a picture before all of it has arrived, for the log and the problem report.
+     * Nothing decodes that way: people's reports are to say first which chips could.
+     */
+    static String describePartialFrames(MediaCodecInfo avc, MediaCodecInfo hevc, MediaCodecInfo av1) {
+        return "Decoders that take a picture in parts (partial-frame): H.264 " + takesPartialFrames(avc, "video/avc") +
+                ", HEVC " + takesPartialFrames(hevc, "video/hevc") + ", AV1 " + takesPartialFrames(av1, "video/av01");
+    }
+
+    private static String takesPartialFrames(MediaCodecInfo decoder, String mimeType) {
+        if (decoder == null) return "none chosen";
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return "unknown before Android 8";
+        try {
+            return (decoder.getCapabilitiesForType(mimeType).isFeatureSupported(CodecCapabilities.FEATURE_PartialFrame) ?
+                    "yes" : "no") + " (" + decoder.getName() + ")";
+        } catch (RuntimeException e) {
+            // Tolerate buggy codecs
+            return "unknown (" + decoder.getName() + ": " + e.getClass().getSimpleName() + ")";
+        }
+    }
+
+    private static volatile Boolean cachedHasMediaTekDecoder;
+
+    /** Whether this device exposes a MediaTek hardware video decoder ({@code c2.mtk.*} or {@code omx.mtk.*}). */
+    static boolean hasMediaTekDecoder() {
+        Boolean cached = cachedHasMediaTekDecoder;
+        if (cached != null) return cached;
+        boolean found = false;
+        for (MediaCodecInfo codec : MediaCodecDiscovery.getMediaCodecList()) {
+            if (!codec.isEncoder() && isMediaTekDecoder(codec.getName()) && supportsVideoMime(codec)) {
+                found = true;
+                break;
+            }
+        }
+        cachedHasMediaTekDecoder = found;
+        return found;
+    }
+
+    static void forgetHasMediaTekDecoderCache() {
+        cachedHasMediaTekDecoder = null;
+    }
+
+    /** Whether this device has an AV1 hardware decoder; streams use one from Android 10 (isDecoderWhitelistedForAv1). */
+    static boolean hasAv1Decoder() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
+        for (MediaCodecInfo codec : MediaCodecDiscovery.getMediaCodecList()) {
+            if (codec.isEncoder() || codec.isSoftwareOnly() || !codec.isHardwareAccelerated()) continue;
+            String[] types = codec.getSupportedTypes();
+            if (types == null) continue;
+            for (String type : types) {
+                if ("video/av01".equalsIgnoreCase(type)) return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean supportsVideoMime(MediaCodecInfo codec) {
+        String[] types = codec.getSupportedTypes();
+        if (types == null) return false;
+        for (String type : types) {
+            if (type != null && type.regionMatches(true, 0, "video/", 0, 6)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isMediaTekDecoder(String decoderName) {
+        if (decoderName == null) return false;
+        for (String prefix : mediaTekDecoderPrefixes) {
+            if (decoderName.regionMatches(true, 0, prefix, 0, prefix.length())) return true;
+        }
+        return false;
+    }
+
+    /**
      * Whether this decoder is one of those of erratum 23. Other models return false without looking
      * at the name. Needs no {@link MediaCodecHelper#initialize}: preferences ask before the first stream.
      */
     static boolean corruptsInLowLatency(String decoderName) {
         if (!MediaCodecHelper.LOW_LATENCY_CORRUPTION_MODEL.equals(Build.MODEL)) return false;
-        for (String prefix : mediaTekDecoderPrefixes) {
-            if (decoderName.regionMatches(true, 0, prefix, 0, prefix.length())) return true;
-        }
-        return false;
+        return isMediaTekDecoder(decoderName);
     }
 
     /**
@@ -550,6 +635,25 @@ final class MediaCodecCapabilities {
             }
             GET = method;
             ERROR = error;
+        }
+    }
+
+    /**
+     * Reads a trimmed lowercase {@code debug.nightjar.<name>} property for A/B runs, or {@code ""}
+     * when unset or unreadable.
+     */
+    static String debugProperty(String name) {
+        String property = "debug.nightjar." + name;
+        Method get = SystemPropertiesHolder.GET;
+        if (get == null) {
+            return "";
+        }
+        try {
+            Object raw = get.invoke(null, property, "");
+            return raw == null ? "" : raw.toString().trim().toLowerCase(java.util.Locale.ROOT);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            LimeLog.warning("Cannot read " + property + ": " + e);
+            return "";
         }
     }
 
@@ -642,6 +746,8 @@ final class MediaCodecCapabilities {
         // latency check, which would otherwise enable RFI on these decoders from Android 11.
         // Amlogic on other devices has shown no such hang and keeps the rule below.
         if (MediaCodecHelper.isFireTv() && MediaCodecHelper.isDecoderInList(amlogicDecoderPrefixes, decoderInfo.getName())) return false;
+        // The GE8xxx exclusion of initializeDeviceRules holds for a decoder that lists low latency too.
+        if (mediaTekHevcRfiHangs && isMediaTekDecoder(decoderInfo.getName())) return false;
         // HEVC decoders seem to universally support RFI, but it can have huge latency penalties
         // for some decoders due to the number of references frames being > 1. Old Amlogic
         // decoders are known to have this problem.

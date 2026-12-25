@@ -115,6 +115,9 @@ public class SimpleProfileTest {
         assertFalse("pacing override must not mark Picture quality Custom",
                 SimpleProfile.custom(context, SimpleProfile.PICTURE));
         assertFalse("HDR row never reads Custom", SimpleProfile.custom(context, SimpleProfile.HDR));
+        // No Stream smoothness sets Ultra low latency, not even Low delay.
+        prefs.edit().putString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, "ultra").commit();
+        assertTrue(SimpleProfile.custom(context, SimpleProfile.SMOOTHNESS));
 
         prefs.edit()
                 .putInt(PreferenceConfiguration.BITRATE_PREF_STRING, 12_345)
@@ -125,7 +128,17 @@ public class SimpleProfileTest {
         assertTrue(SimpleProfile.applyRecommended(context));
         assertFalse(SimpleProfile.custom(context, SimpleProfile.SMOOTHNESS));
         assertFalse(SimpleProfile.custom(context, SimpleProfile.PICTURE));
-        assertEquals("latency", prefs.getString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, null));
+        assertEquals("balanced", prefs.getString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, null));
+    }
+
+    /** An install from before Balanced was the default keeps Low latency, and its row still reads Auto. */
+    @Test
+    public void aLowestLatencyKeptFromBeforeReadsAsAuto() {
+        assertTrue(SimpleProfile.applyRecommended(context));
+        prefs.edit().putString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, "latency").commit();
+        assertEquals("auto", SimpleProfile.rowChoice(context, SimpleProfile.SMOOTHNESS));
+        prefs.edit().putString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, "smoothness").commit();
+        assertTrue(SimpleProfile.custom(context, SimpleProfile.SMOOTHNESS));
     }
 
     @Test
@@ -163,7 +176,7 @@ public class SimpleProfileTest {
         row.setValue("auto");
 
         // The framework skips persisting a value equal to the remembered one; the pick must apply anyway.
-        assertEquals("latency", prefs.getString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, null));
+        assertEquals("balanced", prefs.getString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, null));
         assertFalse(SimpleProfile.custom(context, SimpleProfile.SMOOTHNESS));
     }
 
@@ -185,7 +198,7 @@ public class SimpleProfileTest {
         SimpleProfileModel.Current current = SimpleProfile.current(context);
         assertTrue(current.nativeResolution);
         assertNull("the screen's rate is the unstored default", current.fps);
-        assertEquals("latency", current.pacing);
+        assertEquals("balanced", current.pacing);
         assertFalse(current.vrr);
         assertNull(current.bitrateMilli);
         assertEquals("auto", current.codec);
@@ -195,6 +208,10 @@ public class SimpleProfileTest {
 
     /** An HDR10 screen and 10-bit HEVC decoder, as an HDR TV or phone reports. */
     private void hdrDisplay() {
+        hdrDisplay(context);
+    }
+
+    static void hdrDisplay(android.content.Context context) {
         android.view.Display display = PreferenceConfiguration.defaultDisplay(context);
         assertNotNull(display);
         org.robolectric.Shadows.shadowOf(display).setDisplayHdrCapabilities(display.getDisplayId(),
@@ -324,6 +341,21 @@ public class SimpleProfileTest {
         assertEquals(Integer.valueOf(1500), SimpleProfile.current(context).bitrateMilli);
         assertFalse(SimpleProfile.custom(context, SimpleProfile.PICTURE));
         assertEquals("Best", pictureRow.getEntry().toString());
+    }
+
+    @Test
+    public void defaultOffPhonePerformanceHintsDoesNotMarkSmoothnessCustomOrFlipOnApply() {
+        prefs.edit()
+                .putBoolean("checkbox_phone_performance_hints", false)
+                .putInt(PreferenceConfiguration.PREFS_VERSION_PREF_STRING,
+                        PreferenceConfiguration.FOLLOW_SCREEN_VERSION)
+                .commit();
+
+        assertFalse("Default-off phone performance hints must keep Smoothness on Auto",
+                SimpleProfile.custom(context, SimpleProfile.SMOOTHNESS));
+        assertTrue(SimpleProfile.applyRecommended(context));
+        assertFalse("Applying Recommended must leave opt-in phone performance hints off",
+                prefs.getBoolean("checkbox_phone_performance_hints", true));
     }
 
     @Test
@@ -494,27 +526,32 @@ public class SimpleProfileTest {
 
     @Test
     public void autoRestoresTheVrrBalancedSmoothestAndLowestDelayTurnedOff() {
-        prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
-        assertTrue(SimpleProfile.apply(context, SimpleProfile.SMOOTHNESS, "smoothest"));
-        assertFalse(prefs.getBoolean(PreferenceConfiguration.VRR_PREF_STRING, true));
-        assertTrue(prefs.getBoolean(PreferenceConfiguration.FRACTIONAL_VSYNC_PREF_STRING, false));
-        assertTrue("the player's opt-in is kept", prefs.getBoolean(SimpleProfile.VRR_OPT_IN, false));
+        com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = true;
+        try {
+            prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
+            assertTrue(SimpleProfile.apply(context, SimpleProfile.SMOOTHNESS, "smoothest"));
+            assertFalse(prefs.getBoolean(PreferenceConfiguration.VRR_PREF_STRING, true));
+            assertTrue(prefs.getBoolean(PreferenceConfiguration.FRACTIONAL_VSYNC_PREF_STRING, false));
+            assertTrue("the player's opt-in is kept", prefs.getBoolean(SimpleProfile.VRR_OPT_IN, false));
 
-        // Balanced turns VRR off so Balanced pacing actually runs instead of being overridden by VRR.
-        assertTrue(SimpleProfile.apply(context, SimpleProfile.SMOOTHNESS, "balanced"));
-        assertFalse("Balanced keeps VRR off", prefs.getBoolean(PreferenceConfiguration.VRR_PREF_STRING, true));
-        assertTrue(prefs.getBoolean(PreferenceConfiguration.FRACTIONAL_VSYNC_PREF_STRING, false));
+            // Balanced turns VRR off so Balanced pacing actually runs instead of being overridden by VRR.
+            assertTrue(SimpleProfile.apply(context, SimpleProfile.SMOOTHNESS, "balanced"));
+            assertFalse("Balanced keeps VRR off", prefs.getBoolean(PreferenceConfiguration.VRR_PREF_STRING, true));
+            assertTrue(prefs.getBoolean(PreferenceConfiguration.FRACTIONAL_VSYNC_PREF_STRING, false));
 
-        // Lowest delay turns both VRR and fractional V-Sync off so frames present immediately.
-        assertTrue(SimpleProfile.apply(context, SimpleProfile.SMOOTHNESS, "lowest-delay"));
-        assertFalse(prefs.getBoolean(PreferenceConfiguration.VRR_PREF_STRING, true));
-        assertFalse("Lowest delay disables fractional V-Sync holds",
-                prefs.getBoolean(PreferenceConfiguration.FRACTIONAL_VSYNC_PREF_STRING, true));
+            // Low delay turns both VRR and fractional V-Sync off so frames present immediately.
+            assertTrue(SimpleProfile.apply(context, SimpleProfile.SMOOTHNESS, "lowest-delay"));
+            assertFalse(prefs.getBoolean(PreferenceConfiguration.VRR_PREF_STRING, true));
+            assertFalse("Low delay disables fractional V-Sync holds",
+                    prefs.getBoolean(PreferenceConfiguration.FRACTIONAL_VSYNC_PREF_STRING, true));
 
-        // Auto restores the player's opted-in VRR and fractional V-Sync.
-        assertTrue(SimpleProfile.apply(context, SimpleProfile.SMOOTHNESS, "auto"));
-        assertTrue("Auto restores VRR", prefs.getBoolean(PreferenceConfiguration.VRR_PREF_STRING, false));
-        assertTrue(prefs.getBoolean(PreferenceConfiguration.FRACTIONAL_VSYNC_PREF_STRING, false));
+            // Auto restores the player's opted-in VRR and fractional V-Sync.
+            assertTrue(SimpleProfile.apply(context, SimpleProfile.SMOOTHNESS, "auto"));
+            assertTrue("Auto restores VRR", prefs.getBoolean(PreferenceConfiguration.VRR_PREF_STRING, false));
+            assertTrue(prefs.getBoolean(PreferenceConfiguration.FRACTIONAL_VSYNC_PREF_STRING, false));
+        } finally {
+            com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = null;
+        }
     }
 
     @Test

@@ -2,8 +2,10 @@ package com.limelight.binding.video;
 
 import android.app.Activity;
 import android.app.Application;
+import android.hardware.display.DisplayManager;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
+import android.view.Display;
 
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -17,6 +19,7 @@ import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
+import org.robolectric.shadows.ShadowDisplayManager;
 import org.robolectric.shadows.ShadowMediaCodec;
 import org.robolectric.shadows.ShadowSystemClock;
 import org.robolectric.util.ReflectionHelpers;
@@ -46,6 +49,8 @@ public class MediaCodecPhaseReportTest {
         SlackBridge.gridSchedules = 0;
         SlackBridge.hostClockOffsetNs = 0;
         SlackBridge.lastScheduledPresentNs = 0;
+        SlackBridge.phaseResets = 0;
+        SlackBridge.phaseReleases = 0;
         OneFrameCodec.onHandoff = null;
     }
 
@@ -241,6 +246,100 @@ public class MediaCodecPhaseReportTest {
         }
     }
 
+    @Test public void highRefreshLongLeadKeepsNextTurnSeparateFromPendingHeldTurn() {
+        // Reproduces Retroid Pocket 6 (120 Hz, 8.33 ms refresh, 10.42 ms presentation lead > 1 refresh):
+        // after a burst frame is held onto V+3, the next on-time frame targeting V+4 arrives while
+        // previousTargetNs (V+2.5) is still in the future. It must keep its own V+4 target (V+3.5)
+        // instead of clamping to previousTargetNs + 1 (which would overwrite V+3 in SurfaceFlinger).
+        long period = 8_333_333L;
+        long leadNs = 10_420_000L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(120_000);
+            renderer.vsyncIntervalNs = period;
+            renderer.refreshSlotsEnabled = true;
+            long present = VSYNC_NS + 2 * period;
+            renderer.onFrameTimeline(VSYNC_NS, present, present - leadNs);
+
+            // Frame 1 at V+0.0p -> earliest V+2p, immediate.
+            long f1 = VSYNC_NS + 100_000L;
+            assertEquals(f1, renderer.vsyncPacer.latencyDisplayNs(f1));
+
+            // Frame 2 (burst) at V+0.4p -> collides with V+2p, held to V+3p (target = V+2.5p).
+            long f2 = VSYNC_NS + 3_300_000L;
+            long stamp2 = renderer.vsyncPacer.latencyDisplayNs(f2);
+            long expected2 = VSYNC_NS + 3 * period - period / 2;
+            assertEquals(expected2, stamp2);
+            assertEquals(f2 + period, renderer.vsyncPacer.refreshSlotHandoffNs(f2, stamp2));
+
+            // Frame 3 (normal) at V+1.8p -> earliest V+4p (hold = 0), while stamp2 (V+2.5p) > f3!
+            long sync2 = VSYNC_NS + period;
+            long present2 = sync2 + 2 * period;
+            renderer.onFrameTimeline(sync2, present2, present2 - leadNs);
+            long f3 = VSYNC_NS + period + 6_700_000L;
+            assertTrue("previousTargetNs is still ahead of f3", stamp2 > f3);
+            long stamp3 = renderer.vsyncPacer.latencyDisplayNs(f3);
+            long expected3 = VSYNC_NS + 4 * period - period / 2;
+            assertEquals("must target V+4p, never stamp2 + 1 ns", expected3, stamp3);
+            assertEquals("no extra hold beyond earliest reachable V+4p",
+                    f3, renderer.vsyncPacer.refreshSlotHandoffNs(f3, stamp3));
+
+            // Subsequent on-time turns whose previous planned target is still ahead of releaseNs
+            // (because presentation deadline > one refresh) must keep stamping distinct vsync
+            // turns instead of clamping to previousTargetNs + 1 and colliding in SurfaceFlinger.
+            long sync3 = VSYNC_NS + 2 * period;
+            renderer.onFrameTimeline(sync3, sync3 + 2 * period, sync3 + 2 * period - leadNs);
+            long f4 = sync3 + 6_700_000L;
+            assertTrue("expected3 is still ahead of f4", expected3 > f4);
+            long stamp4 = renderer.vsyncPacer.latencyDisplayNs(f4);
+            long expected4 = VSYNC_NS + 5 * period - period / 2;
+            assertEquals("must keep distinct V+5p turn instead of colliding with V+4p", expected4, stamp4);
+            assertEquals("no extra hold beyond earliest reachable V+5p",
+                    f4, renderer.vsyncPacer.refreshSlotHandoffNs(f4, stamp4));
+
+            long sync4 = VSYNC_NS + 3 * period;
+            renderer.onFrameTimeline(sync4, sync4 + 2 * period, sync4 + 2 * period - leadNs);
+            long f5 = sync4 + 6_700_000L;
+            assertTrue("expected4 is still ahead of f5", expected4 > f5);
+            long stamp5 = renderer.vsyncPacer.latencyDisplayNs(f5);
+            long expected5 = VSYNC_NS + 6 * period - period / 2;
+            assertEquals("must keep distinct V+6p turn instead of colliding with V+5p", expected5, stamp5);
+            assertTrue("stamped turns stay strictly spaced by one refresh",
+                    stamp4 - stamp3 == period && stamp5 - stamp4 == period);
+        }
+    }
+
+    @Test public void liveDeadlineDropAfterProtectedTurnNeverReversesHeldTimestamp() {
+        // Reproduces H11 counterexample: after Frame 3 keeps V+4p on a 10.42 ms lead,
+        // a live presentation-deadline drop to 5.30 ms resets latency history while
+        // Frame 4 retains the timestamp floor and Frame 5 enters a held turn.
+        // Every emitted timestamp must remain strictly monotonic.
+        long period = 8_333_333L;
+        long longLeadNs = 10_420_000L;
+        long shortLeadNs = 5_300_000L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(120_000);
+            renderer.vsyncIntervalNs = period;
+            renderer.refreshSlotsEnabled = true;
+
+            renderer.onFrameTimeline(VSYNC_NS, VSYNC_NS + 2 * period, VSYNC_NS + 2 * period - longLeadNs);
+            long s1 = renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + 100_000L);
+            long s2 = renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + 3_300_000L);
+            long s3 = renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + 15_033_333L);
+
+            long sync2 = VSYNC_NS + 2 * period;
+            renderer.onFrameTimeline(sync2, sync2 + 2 * period, sync2 + 2 * period - shortLeadNs);
+            long s4 = renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + 17_200_000L);
+            long s5 = renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + 19_400_000L);
+
+            assertTrue("s2 must follow s1", s2 > s1);
+            assertTrue("s3 must follow s2", s3 > s2);
+            assertTrue("s4 must follow s3", s4 > s3);
+            assertTrue("s5 (" + s5 + ") must not reverse behind s4 (" + s4 + ")", s5 > s4);
+        }
+    }
+
     @Test public void fastPanelBurstRestartAfterAHeldTurnDoesNotReverseTimestamp() {
         try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
             for (int rate : new int[] {120_000, 144_000}) {
@@ -428,6 +527,126 @@ public class MediaCodecPhaseReportTest {
                 renderer.videoDecoder.release();
             }
         }
+    }
+
+    /**
+     * The PC aims only nine in ten outputs safely ahead of the time it is told, and with one refresh for each
+     * picture every late one shows, so Balanced and Smoothest report an earlier one, on every screen (#291). Lowest
+     * latency reports the real one, and in no mode does the output itself get another refresh for it.
+     */
+    @Test public void balancedAndSmoothestAskThePcForRoomBeforeTheLatchAndTimeNothingByIt() throws Exception {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            for (int hz : new int[] {60, 90, 120, 144, 480}) {
+                long period = 1_000_000_000L / hz;
+                for (int pacing : new int[] {PreferenceConfiguration.FRAME_PACING_MIN_LATENCY,
+                        PreferenceConfiguration.FRAME_PACING_BALANCED, PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS}) {
+                    String what = "pacing " + pacing + " at " + hz + " Hz";
+                    SlackBridge.slacks.clear();
+                    MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+                    renderer.prefs.framePacing = pacing;
+                    renderer.prefs.fractionalVsync = false;
+                    renderer.setStreamFrameRateMilliHz(hz * 1000);
+                    renderer.refreshSlotsEnabled = true;
+                    renderer.vsyncIntervalNs = period;
+                    renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
+                    try {
+                        renderer.onFrameTimeline(VSYNC_NS, VSYNC_NS + period, VSYNC_NS + period - DEADLINE_NS / 2);
+                        long latch = VSYNC_NS + period - DEADLINE_NS / 2;
+                        // 0.7 ms before the latch: with a real deadline 2 ms earlier it would wait for the next refresh.
+                        long stamp = releaseOutput(renderer, 0, latch - 700_000L);
+                        // The half millisecond on top is for the way to the compositor; Balanced counts it from 120 Hz on.
+                        long room = pacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY ? 0 : Math.min(period / 2,
+                                pacing == PreferenceConfiguration.FRAME_PACING_BALANCED && hz < 120 ? 2_000_000L : 2_500_000L);
+                        long slack = Math.floorMod(700_000L - room, period);
+                        assertEquals(what, 1, SlackBridge.slacks.size());
+                        assertEquals(what, slack, SlackBridge.slacks.get(0), 2);
+                        assertEquals(what, room, renderer.vsyncPacer.reportedRoomNs());
+                        if (pacing != PreferenceConfiguration.FRAME_PACING_MIN_LATENCY) {
+                            assertEquals(what, VSYNC_NS + period - period / 2, stamp, 2);
+                        }
+                    } finally {
+                        renderer.videoDecoder.release();
+                    }
+                }
+            }
+        }
+        assertEquals("Timed to your screen: ready 3.50 ms before its refresh",
+                MediaCodecOverlayReport.formatReadyLine(1500, MediaCodecVsyncPacer.TURN_ROOM_NS));
+        assertEquals("Timed to your screen: ready 1.50 ms before its refresh", MediaCodecOverlayReport.formatReadyLine(1500, 0));
+    }
+
+    /**
+     * The reserve stays: in Smoothest on every screen by its uses, in Balanced while outputs need it, without a limit from
+     * 120 Hz on. On a slower one Balanced has used up what it may add after about 17 seconds here and goes by the clock until
+     * half of that is made up for. What the reserve cost on a faster screen counts too: from 120 to 90 Hz under a running
+     * stream, Balanced goes by the clock for about 2,500 outputs first. The PC is told the earlier deadline on all of them.
+     */
+    @Test public void onlyBalancedBelow120HzLimitsTheDelayOfTheReserveItKeeps() throws Exception {
+        for (int pacing : new int[] {PreferenceConfiguration.FRAME_PACING_BALANCED, PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS}) {
+            try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create();
+                 RefreshSlots expected = new RefreshSlots()) {
+                MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+                renderer.prefs.framePacing = pacing;
+                renderer.prefs.fractionalVsync = false;
+                renderer.refreshSlotsEnabled = true;
+                renderer.streamDisplay = controller.get().getWindowManager().getDefaultDisplay();
+                renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
+                int index = 0;
+                long tick = VSYNC_NS;
+                for (float hz : new float[] {60f, 120f, 90f, 119.88f, 120.00001f}) {
+                    String what = "pacing " + pacing + " at " + hz + " Hz, output ";
+                    boolean limited = pacing == PreferenceConfiguration.FRAME_PACING_BALANCED && hz < 119;
+                    int outputs = hz <= 90 || hz == 120f ? 3_000 : 640, reserved = 0;
+                    List<Integer> changes = new ArrayList<>();
+                    showAt(renderer, hz);
+                    long period = renderer.vsyncIntervalNs;
+                    assertEquals(1e9 / hz, period, 1);
+                    SlackBridge.slacks.clear();
+                    try (RefreshSlots clock = new RefreshSlots()) {
+                        RefreshSlots.Slot slot = new RefreshSlots.Slot(), byClock = new RefreshSlots.Slot();
+                        boolean keeps = !limited || expected.affordsReserve();
+                        for (int i = 0; i < outputs; i++) {
+                            tick += period;
+                            renderer.onFrameTimeline(tick, tick + period, tick + period - DEADLINE_NS);
+                            // A millisecond before the latch, but one every 2.5 s that misses it by one.
+                            long ahead = i % Math.round(hz * 2.5f) == 20 ? -1_000_000L : 1_000_000L;
+                            long ready = tick + period - DEADLINE_NS - ahead;
+                            long stamp = releaseOutput(renderer, index++, ready);
+                            long handoff = limited ? 0 : MediaCodecVsyncPacer.TURN_HANDOFF_NS;
+                            long deadline = renderer.vsyncPresentationDeadlineNs + handoff;
+                            if (keeps != (!limited || expected.affordsReserve())) {
+                                keeps = !keeps;
+                                changes.add(i);
+                            }
+                            expected.plan(ready, renderer.vsyncTimeNs, period, deadline,
+                                    pacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ? RefreshSlots.AFTER_USE :
+                                            keeps ? RefreshSlots.WHILE_NEEDED : RefreshSlots.BY_CLOCK, slot);
+                            clock.plan(ready, renderer.vsyncTimeNs, period, deadline, RefreshSlots.BY_CLOCK, byClock);
+                            assertEquals(what + i, slot.targetNs, stamp);
+                            if (stamp != byClock.targetNs) reserved++;
+                            assertEquals(what + i, Math.floorMod(ahead - MediaCodecVsyncPacer.TURN_ROOM_NS - handoff, period),
+                                    SlackBridge.slacks.get(i), 2);
+                        }
+                    }
+                    assertTrue(what + "reserved " + reserved, reserved > 150);
+                    assertEquals(what + changes, limited ? 1 : 0, changes.size());
+                    if (limited) assertEquals(what + "changes the rule", hz == 60f ? 17 * 60 : 2_570, changes.get(0), 120);
+                }
+                renderer.videoDecoder.release();
+            }
+        }
+    }
+
+    /** The screen changes its mode, as Android tells it, and the stream follows. */
+    private static void showAt(MediaCodecDecoderRenderer renderer, float hz) {
+        Display display = renderer.streamDisplay;
+        ShadowDisplayManager.setSupportedModes(display.getDisplayId(), ReflectionHelpers.callConstructor(Display.Mode.class,
+                ReflectionHelpers.ClassParameter.from(int.class, display.getMode().getModeId()),
+                ReflectionHelpers.ClassParameter.from(int.class, 1080), ReflectionHelpers.ClassParameter.from(int.class, 1920),
+                ReflectionHelpers.ClassParameter.from(float.class, hz)));
+        DisplayManager.DisplayListener listener = ReflectionHelpers.getField(renderer, "displayListener");
+        listener.onDisplayChanged(display.getDisplayId());
+        renderer.setStreamFrameRateMilliHz(Math.round(hz * 1000));
     }
 
     @Test public void pcFrameTimesReportsThePhaseWithRoomBeforeTheLatch() {
@@ -657,7 +876,7 @@ public class MediaCodecPhaseReportTest {
     /**
      * Smoothest video and Balanced with FPS limit at 60 fps on 120 Hz, Fractional V-Sync off: each frame is
      * stamped half a refresh ahead of its own turn, up to a stream frame past the first refresh it can make,
-     * while Lowest latency's hold follows the setting and releases at once. A disabled refresh grid,
+     * while Low latency's hold follows the setting and releases at once. A disabled refresh grid,
      * VRR or a missing vsync keeps the untimed release at the stream's rate.
      */
     @Test public void smoothPacingHoldsAnEarlyFrameForItsTurnWhateverFractionalVsyncSays() {
@@ -686,7 +905,7 @@ public class MediaCodecPhaseReportTest {
                         ReflectionHelpers.<Integer>getField(renderer, "heldAnchorRefreshes").intValue());
                 long lowest = ReflectionHelpers.callInstanceMethod(renderer, "heldDisplayNs",
                         ReflectionHelpers.ClassParameter.from(long.class, release));
-                assertEquals(name + ": Lowest latency's hold follows the setting", release, lowest);
+                assertEquals(name + ": Low latency's hold follows the setting", release, lowest);
 
                 renderer.vsyncIntervalNs = 16_666_667L;
                 renderer.refreshSlotsEnabled = false;
@@ -762,6 +981,139 @@ public class MediaCodecPhaseReportTest {
                 }
             }
         }
+    }
+
+    /**
+     * At the screen's own rate no output of Ultra low latency waits: neither when every other one just misses the
+     * latch, nor behind a late one, nor in a burst, on a fixed screen or an adaptive one with VRR off. The
+     * PC goes on hearing when each was ready, and the ones the next output replaced are counted.
+     */
+    @Test public void ultraLowLatencyHandsEveryOutputOverAtOnce() throws Exception {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            for (int rate : new int[] {60_000, 90_000, 119_880, 120_000, 144_000, 240_000}) {
+                for (boolean hostTakesReports : new boolean[] {false, true}) {
+                    SlackBridge.slacks.clear();
+                    long period = 1_000_000_000_000L / rate;
+                    long lead = period / 4;
+                    MediaCodecDecoderRenderer renderer = ultraRenderer(controller.get(), rate, period);
+                    renderer.hostPhaseLock = hostTakesReports;
+                    renderer.outputHasArrSupport = rate == 144_000;
+                    renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
+                    try {
+                        for (int i = 0; i < 120; i++) {
+                            long sync = VSYNC_NS + i * period;
+                            renderer.onFrameTimeline(sync, sync + period, sync + period - lead);
+                            // Frames 40 to 43 come behind a late one, in the last quarter of the refresh.
+                            long ready = sync + (i >= 40 && i < 44 ? 3 * period / 4 + (i - 40) * period / 32 + 1 :
+                                    period - lead - (i % 2 == 0 ? -period / 80 : period / 12));
+                            assertEquals("frame " + i + " at " + rate, ready, releaseOutput(renderer, i, ready));
+                            assertEquals(ready, renderer.frameLatencyStats.lastCaptureSubmitNs);
+                        }
+                        assertEquals(hostTakesReports ? 120 : 0, SlackBridge.slacks.size());
+                        if (hostTakesReports) {
+                            assertEquals("just missed", period - period / 80, SlackBridge.slacks.get(0), 1);
+                            assertEquals("just in time", period / 12, SlackBridge.slacks.get(1), 1);
+                        }
+                        assertEquals(120, renderer.shownAtOnce.pictures());
+                        // Every other output meets the one before it, but 41 and 43 have a refresh to themselves.
+                        assertEquals(58, renderer.shownAtOnce.unseen());
+                        assertEquals("nothing is planned", 0, renderer.refreshSlots.planned());
+                    } finally {
+                        renderer.videoDecoder.release();
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 60 fps on 120 Hz with Fractional V-Sync on, also with the Retroid's lead of more than a refresh: Low latency
+     * holds each picture for its turn and tells the PC the time to that. Ultra low latency holds none, and tells
+     * it the time to the next refresh a picture can make.
+     */
+    @Test public void ultraLowLatencyReportsTheNextRefreshWhereLowLatencyHoldsForTheTurn() throws Exception {
+        long period = 8_333_333L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            for (long lead : new long[] {2_000_000L, 10_420_000L}) {
+                for (boolean ultra : new boolean[] {false, true}) {
+                    SlackBridge.slacks.clear();
+                    SlackBridge.intervals.clear();
+                    MediaCodecDecoderRenderer renderer = ultraRenderer(controller.get(), 60_000, period);
+                    renderer.prefs.ultraLowLatency = ultra;
+                    renderer.prefs.fractionalVsync = true;
+                    renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
+                    int held = 0;
+                    try {
+                        for (int i = 0; i < 60; i++) {
+                            long sync = VSYNC_NS + 2 * i * period;
+                            renderer.onFrameTimeline(sync, sync + 2 * period, sync + 2 * period - lead);
+                            // Every third comes a refresh late.
+                            long ready = sync + 1_000_000L + (i % 3 == 2 ? period : 0);
+                            long shown = releaseOutput(renderer, i, ready);
+                            if (shown > ready) held++;
+                            if (!ultra) continue;
+                            assertEquals("frame " + i, ready, shown);
+                            assertEquals(period, SlackBridge.intervals.get(i).longValue());
+                            long due = ready + lead - VSYNC_NS;
+                            assertEquals((due / period + 1) * period - due, SlackBridge.slacks.get(i), 1);
+                        }
+                    } finally {
+                        renderer.videoDecoder.release();
+                    }
+                    if (ultra) {
+                        assertEquals(1, renderer.heldAnchorRefreshes);
+                        assertEquals("every third shows the one before again", 20, renderer.shownAtOnce.late());
+                        assertEquals(0, renderer.shownAtOnce.unseen());
+                    } else {
+                        assertTrue("Low latency waits as before: " + held, held > 0);
+                        assertEquals(2 * period, SlackBridge.intervals.get(59), 1);
+                        assertEquals("only Ultra low latency counts so", 0, renderer.shownAtOnce.pictures());
+                    }
+                }
+            }
+        }
+    }
+
+    /** With Variable refresh rate on the screen follows the pictures, whatever pacing is chosen. */
+    @Test public void ultraLowLatencyAddsNothingUnderVariableRefreshRate() throws Exception {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = ultraRenderer(controller.get(), 60_000, 8_333_333L);
+            renderer.prefs.vrr = true;
+            renderer.outputHasArrSupport = true;
+            renderer.vsyncTimeNs = VSYNC_NS;
+            for (int i = 0; i < 20; i++) {
+                long ready = VSYNC_NS + i * 9_000_000L;
+                assertEquals(ready, renderer.vsyncPacer.latencyDisplayNs(ready));
+            }
+            assertEquals("no fixed refresh to count by", 0, renderer.shownAtOnce.pictures());
+        }
+    }
+
+    /** 120 fps on a TV that reports 60 Hz: nothing waits for the refreshes it reports. */
+    @Test public void ultraLowLatencyHandsOutputsOverAtOnceAboveTheReportedRefresh() throws Exception {
+        long frame = 8_333_333L, reported = 16_666_667L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = ultraRenderer(controller.get(), 120_000, reported);
+            renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
+            try {
+                for (int i = 0; i < 60; i++) {
+                    long ready = VSYNC_NS + i * frame + 1_000_000L;
+                    assertEquals("frame " + i, ready, releaseOutput(renderer, i, ready));
+                }
+                assertEquals("nobody can count by refreshes the TV doesn't report", 0, renderer.shownAtOnce.pictures());
+            } finally {
+                renderer.videoDecoder.release();
+            }
+        }
+    }
+
+    private static MediaCodecDecoderRenderer ultraRenderer(Activity activity, int rateMilliHz, long periodNs) {
+        MediaCodecDecoderRenderer renderer = renderer(activity, false);
+        renderer.prefs.ultraLowLatency = true;
+        renderer.setStreamFrameRateMilliHz(rateMilliHz);
+        renderer.refreshSlotsEnabled = true;
+        renderer.vsyncIntervalNs = periodNs;
+        return renderer;
     }
 
     private static long releaseOutput(MediaCodecDecoderRenderer renderer, int index, long nowNs) {
@@ -880,6 +1232,191 @@ public class MediaCodecPhaseReportTest {
         }
     }
 
+    /** A picture that waited behind another was ready a frame early: reported, it would make the host send later. */
+    @Test public void balancedReportsNoSlackForAPictureThatWaitedBehindAnother() throws Exception {
+        long iv120 = 8_333_333L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.prefs.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+            renderer.setStreamFrameRateMilliHz(60_000);
+            ReflectionHelpers.setField(renderer, "outputVsyncAvailable", true);
+            ReflectionHelpers.setField(renderer, "outputHasArrSupport", false);
+            ReflectionHelpers.setField(renderer, "vsyncIntervalNs", iv120);
+            ReflectionHelpers.setField(renderer, "appVsyncOffsetNs", 1_000_000L);
+            MediaCodec codec = MediaCodec.createDecoderByType("video/avc");
+            try {
+                ReflectionHelpers.setField(renderer, "videoDecoder", codec);
+                long cbNs = 1_000_000_000L;
+                for (int index = 10; index < 13; index++) {
+                    long readyNs = cbNs + (index == 12 ? 4 * iv120 : 0) - 2_500_000L;
+                    renderer.frameLatencyStats.onDecoderInput(index, index, readyNs, readyNs, readyNs, (char) 0);
+                    renderer.frameLatencyStats.onDecoderOutput(index, index, readyNs);
+                }
+                renderer.outputBufferQueue.add(10);
+                renderer.outputBufferQueue.add(11);
+                renderer.onFrameTimeline(cbNs, cbNs + 11_333_333L, cbNs + 1_000_000L);
+                assertEquals("the first of two", 1, SlackBridge.slacks.size());
+                renderer.onFrameTimeline(cbNs + 2 * iv120, cbNs + 2 * iv120 + 11_333_333L, cbNs + 2 * iv120 + 1_000_000L);
+                assertTrue(renderer.outputBufferQueue.isEmpty());
+                assertEquals("the one behind it", 1, SlackBridge.slacks.size());
+                renderer.outputBufferQueue.add(12);
+                renderer.onFrameTimeline(cbNs + 4 * iv120, cbNs + 4 * iv120 + 11_333_333L, cbNs + 4 * iv120 + 1_000_000L);
+                assertEquals("one that waited for the vsync alone", 2, SlackBridge.slacks.size());
+            } finally {
+                ReflectionHelpers.setField(renderer, "stopping", true);
+                codec.release();
+            }
+        }
+    }
+
+    @Test public void invalidFrameTimelineKeepsLastGoodDeadlineWhileModeChangeRestoresFixed() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            long fixedDeadlineNs = 3_500_000L;
+            ReflectionHelpers.setField(renderer, "vsyncIntervalNs", INTERVAL_NS);
+            ReflectionHelpers.setField(renderer, "vsyncPresentationDeadlineNs", fixedDeadlineNs);
+            ReflectionHelpers.setField(renderer.vsyncPacer, "reportedPresentationDeadlineNs", fixedDeadlineNs);
+
+            // Valid timeline replaces deadline with live 6 ms lead.
+            renderer.onFrameTimeline(VSYNC_NS, VSYNC_NS + 2 * INTERVAL_NS, VSYNC_NS + 2 * INTERVAL_NS - 6_000_000L);
+            assertEquals(6_000_000L, renderer.vsyncPresentationDeadlineNs);
+
+            // A single invalid timeline sample keeps the last good live deadline (MediaCodecArrTimingTest).
+            renderer.onFrameTimeline(VSYNC_NS + INTERVAL_NS, VSYNC_NS - INTERVAL_NS, VSYNC_NS);
+            assertEquals(6_000_000L, renderer.vsyncPresentationDeadlineNs);
+
+            // A real display timing update restores the display's fixed deadline and resets vsyncTimeNs.
+            ReflectionHelpers.setField(renderer, "streamDisplay", controller.get().getWindowManager().getDefaultDisplay());
+            ReflectionHelpers.callInstanceMethod(renderer, "updateDisplayTiming");
+            assertEquals(0L, renderer.vsyncTimeNs);
+            assertEquals(controller.get().getWindowManager().getDefaultDisplay().getPresentationDeadlineNanos(),
+                    renderer.vsyncPresentationDeadlineNs);
+        }
+    }
+
+    @Test public void vulkanPublishSyncsConcurrentStreamFrameRateUpdates() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            List<Integer> appliedRates = new ArrayList<>();
+            VulkanRendererBridge stubVulkan = new VulkanRendererBridge(0L) {
+                @Override public void setStreamFrameRateMilliHz(int fpsMilliHz) {
+                    appliedRates.add(fpsMilliHz);
+                }
+            };
+            // Interleaving 1: UI changes rate from 60,000 -> 120,000 mHz BEFORE renderer publishes.
+            renderer.streamFrameRateMilliHz = 60_000;
+            renderer.reconfigure.setStreamFrameRateMilliHz(120_000);
+            assertTrue("unpublished Vulkan must not receive rate yet", appliedRates.isEmpty());
+            renderer.reconfigure.publishVulkanRenderer(stubVulkan);
+            assertEquals(Collections.singletonList(120_000), appliedRates);
+            // Interleaving 2: UI updates rate to 90,000 mHz AFTER Vulkan is published.
+            renderer.reconfigure.setStreamFrameRateMilliHz(90_000);
+            assertEquals(java.util.Arrays.asList(120_000, 90_000), appliedRates);
+        }
+    }
+
+    @Test public void displayTimingResetRejectsZeroVsyncAndClearsStaleHeldAnchor() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            samplePhase(renderer);
+            ReflectionHelpers.setField(renderer.vsyncPacer, "heldAnchorNs", VSYNC_NS);
+            renderer.heldAnchorRefreshes = 2;
+
+            // Even if heldAnchorNs was populated, vsyncTimeNs == 0 must not enter heldReportGrid or emit slack.
+            renderer.vsyncTimeNs = 0;
+            report(renderer, VSYNC_NS - 2_000_000L);
+            assertTrue("zero vsyncTimeNs must never report slack even with held anchor", SlackBridge.slacks.isEmpty());
+
+            // updateDisplayTiming clears heldAnchorNs/heldAnchorRefreshes and resets native phase lock.
+            ReflectionHelpers.setField(renderer, "streamDisplay",
+                    controller.get().getWindowManager().getDefaultDisplay());
+            ReflectionHelpers.setField(renderer.vsyncPacer, "heldAnchorNs", VSYNC_NS);
+            renderer.heldAnchorRefreshes = 2;
+            renderer.vsyncPacer.updateDisplayTiming();
+            assertEquals(0L, (long) ReflectionHelpers.getField(renderer.vsyncPacer, "heldAnchorNs"));
+            assertEquals(1, renderer.heldAnchorRefreshes);
+            assertEquals(0L, renderer.vsyncTimeNs);
+            assertEquals(1, SlackBridge.phaseResets);
+        }
+    }
+
+    @Test public void theReportsRowCountsPicturesInTheRefreshTheyWereShownWith() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            long before = 8_333_333L;
+            renderer.vsyncIntervalNs = before;
+            for (int i = 0; i < 5; i++) shown(renderer, i, VSYNC_NS + i * before);
+            // From 120 Hz to the display's 60, where a refresh of before is half a one.
+            renderer.streamDisplay = controller.get().getWindowManager().getDefaultDisplay();
+            renderer.vsyncPacer.updateDisplayTiming();
+            long interval = renderer.vsyncIntervalNs;
+            assertEquals(2 * before, interval, 10_000);
+            for (int i = 1; i < 5; i++) shown(renderer, 5 + i, VSYNC_NS + 4 * before + i * interval);
+            String row = renderer.frameLatencyStats.describeScreen(interval);
+            assertTrue(row, row.startsWith("on the screen 9: stood 1 refresh 7, 2 0, 3 or more 0, a refresh"));
+        }
+    }
+
+    private static void shown(MediaCodecDecoderRenderer renderer, int i, long presentedNs) {
+        long output = presentedNs - 2 * INTERVAL_NS;
+        renderer.frameLatencyStats.onDecoderInput(900 + i, 900L + i, output - 3, output - 2, output - 1, (char) 0);
+        renderer.frameLatencyStats.onDecoderOutput(i, 900L + i, output);
+        renderer.frameLatencyStats.onOutputHandedOff(i, output, presentedNs - INTERVAL_NS, true);
+        renderer.frameLatencyStats.onFrameRendered(900L + i, presentedNs, presentedNs + 1);
+    }
+
+    @Test public void rateChangeDropsHeldTurnsAndInFlightBalancedReportButKeepsVsync() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            long interval = 8_333_333L;
+            MediaCodecDecoderRenderer renderer = smoothRenderer(controller.get(), interval);
+            assertTrue(smoothDisplayNs(renderer, VSYNC_NS + 1_000_000L) > 0);
+            assertEquals(2, renderer.heldAnchorRefreshes);
+            int before = ReflectionHelpers.getField(renderer.vsyncPacer, "displayTimingGen");
+            int resets = SlackBridge.phaseResets;
+            renderer.setStreamFrameRateMilliHz(60_000);
+            assertEquals(2, renderer.heldAnchorRefreshes);
+            assertEquals(resets, SlackBridge.phaseResets);
+
+            renderer.setStreamFrameRateMilliHz(40_000);
+            assertEquals(1, renderer.heldAnchorRefreshes);
+            assertEquals(0L, (long) ReflectionHelpers.getField(renderer.vsyncPacer, "heldAnchorNs"));
+            assertEquals(VSYNC_NS, renderer.vsyncTimeNs);
+            assertEquals(resets + 1, SlackBridge.phaseResets);
+            for (int gen : new int[]{before, before + 1}) {
+                ReflectionHelpers.callInstanceMethod(renderer.vsyncPacer, "reportBalancedPhaseSlack",
+                        ReflectionHelpers.ClassParameter.from(long.class, VSYNC_NS - 2_500_000L),
+                        ReflectionHelpers.ClassParameter.from(long.class, VSYNC_NS),
+                        ReflectionHelpers.ClassParameter.from(int.class, gen));
+            }
+            assertEquals(Collections.singletonList(3 * interval), SlackBridge.intervals);
+        }
+    }
+
+    @Test public void adaptiveDisplayReleasesLockAndFixedDisplayWaitsForFreshSample() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), true);
+            renderer.streamDisplay = controller.get().getWindowManager().getDefaultDisplay();
+            renderer.prefs.vrr = true;
+            samplePhase(renderer);
+            DisplayFrameRatePolicy.arrScreenOverride = true;
+            renderer.vsyncPacer.updateDisplayTiming();
+            assertEquals(1, SlackBridge.phaseReleases);
+            samplePhase(renderer);
+            report(renderer, VSYNC_NS + 5_000_000L);
+            assertTrue(SlackBridge.slacks.isEmpty());
+            DisplayFrameRatePolicy.arrScreenOverride = false;
+            renderer.vsyncPacer.updateDisplayTiming();
+            assertEquals(1, SlackBridge.phaseResets);
+            report(renderer, VSYNC_NS + 5_000_000L);
+            assertTrue(SlackBridge.slacks.isEmpty());
+            samplePhase(renderer);
+            report(renderer, VSYNC_NS + 5_000_000L);
+            assertEquals(Collections.singletonList(INTERVAL_NS), SlackBridge.intervals);
+        } finally {
+            DisplayFrameRatePolicy.arrScreenOverride = null;
+        }
+    }
+
     private static MediaCodecDecoderRenderer smoothRenderer(Activity activity, long interval) {
         MediaCodecDecoderRenderer renderer = renderer(activity, false);
         PreferenceConfiguration prefs = ReflectionHelpers.getField(renderer, "prefs");
@@ -937,8 +1474,87 @@ public class MediaCodecPhaseReportTest {
                 ReflectionHelpers.ClassParameter.from(long.class, readyNs));
     }
 
+    /** A picture given out 2 ms before it is written makes its refresh only when the PC sends it that much earlier. */
+    @Test public void thePcIsToldWhenAPictureIsStillBeingWritten() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            samplePhase(renderer);
+            report(renderer, VSYNC_NS - 5_000_000L);
+            renderer.writtenTimes.start(2_000_000L, null, renderer.vsyncPacer);
+            report(renderer, VSYNC_NS - 5_000_000L);
+            assertEquals("Debug still says when it came out", 2_000_000L, renderer.vsyncPacer.reportedRoomNs());
+            // One that waited here for 1.5 ms was written meanwhile, but for the rest.
+            renderer.vsyncPacer.reportPhaseSlack(VSYNC_NS - 5_000_000L, 1_500_000L);
+            assertEquals(java.util.Arrays.asList(3_000_000L, 1_000_000L, 2_500_000L), SlackBridge.slacks);
+
+            // On top of the room a mode asks for anyway: none with Low latency, 2 ms where pictures have turns.
+            renderer.setStreamFrameRateMilliHz(60_000);
+            renderer.vsyncIntervalNs = 1_000_000_000L / 60;
+            SlackBridge.slacks.clear();
+            report(renderer, VSYNC_NS - 7_000_000L);
+            assertEquals(2_000_000L, renderer.vsyncPacer.reportedRoomNs());
+            renderer.prefs.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+            ReflectionHelpers.setField(renderer.vsyncPacer, "refreshSlotsActive", true);
+            report(renderer, VSYNC_NS - 7_000_000L);
+            assertEquals(4_000_000L, renderer.vsyncPacer.reportedRoomNs());
+            assertEquals(java.util.Arrays.asList(3_000_000L, 1_000_000L), SlackBridge.slacks);
+
+            // Where every picture stays for two refreshes it is the writing alone.
+            ReflectionHelpers.setField(renderer.vsyncPacer, "heldAnchorNs", VSYNC_NS);
+            ReflectionHelpers.setField(renderer.vsyncPacer, "heldAnchorGen",
+                    ReflectionHelpers.<Integer>getField(renderer.vsyncPacer, "displayTimingGen"));
+            renderer.heldAnchorRefreshes = 2;
+            report(renderer, VSYNC_NS - 7_000_000L);
+            assertEquals(2_000_000L, renderer.vsyncPacer.reportedRoomNs());
+        }
+    }
+
+    /** On the way from the decoder to the screen: the stream's own figure counts from the output, whatever the pacing. */
+    @Test public void theOutputPathMeasuresWhenPicturesAreWritten() throws Exception {
+        for (int pacing : new int[] {PreferenceConfiguration.FRAME_PACING_MIN_LATENCY,
+                PreferenceConfiguration.FRAME_PACING_BALANCED, PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS}) {
+            try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+                MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+                renderer.prefs.framePacing = pacing;
+                renderer.setStreamFrameRateMilliHz((int) (1_000_000_000_000L / INTERVAL_NS));
+                samplePhase(renderer);
+                long[] answer = new long[3];
+                boolean[] answered = {true};
+                renderer.writtenTimes.start(0, new WrittenTimes.Probe() {
+                    @Override public boolean ask(int id) {
+                        answer[0] = id;
+                        return true;
+                    }
+
+                    @Override public boolean poll(long[] out) {
+                        if (answered[0]) return false;
+                        answered[0] = true;
+                        System.arraycopy(answer, 0, out, 0, 3);
+                        return true;
+                    }
+                }, renderer.vsyncPacer);
+                renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
+                try {
+                    for (int i = 0; i < 8; i++) {
+                        long outNs = VSYNC_NS + i * INTERVAL_NS;
+                        renderer.framePresenter.noteDecoderOutput(i, i + 1L, outNs);
+                        // It is handed over a millisecond after it came out.
+                        releaseOutput(renderer, i, outNs + 1_000_000L);
+                        answer[1] = outNs + 4_000_000L;
+                        answer[2] = outNs + 6_000_000L;
+                        answered[0] = i == 0;
+                        renderer.writtenTimes.tick(outNs + 7_000_000L);
+                    }
+                } finally {
+                    renderer.videoDecoder.release();
+                }
+                assertEquals("pacing " + pacing, 4_000_000L, renderer.writtenTimes.lagNs());
+            }
+        }
+    }
+
     /** An instance whose constructor never ran (no GL thread): only its presence is read. */
-    private static <T> T unconstructed(Class<T> type) throws Exception {
+    static <T> T unconstructed(Class<T> type) throws Exception {
         Field theUnsafe = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
         theUnsafe.setAccessible(true);
         Object unsafe = theUnsafe.get(null);
@@ -953,11 +1569,19 @@ public class MediaCodecPhaseReportTest {
         static int gridSchedules;
         static long hostClockOffsetNs;
         static long lastScheduledPresentNs;
+        static int phaseResets;
+        static int phaseReleases;
         @Implementation protected static void __staticInitializer__() { }
         @Implementation protected static boolean reportFrameSlack(long slackNs, long intervalNs) {
             slacks.add(slackNs);
             intervals.add(intervalNs);
             return false;
+        }
+        @Implementation protected static void resetPhaseLock() {
+            phaseResets++;
+        }
+        @Implementation protected static void releasePhaseLock() {
+            phaseReleases++;
         }
         @Implementation protected static boolean presentClockSchedule(long hostUs, long readyNs, long[] out) {
             hostClockSchedules++;

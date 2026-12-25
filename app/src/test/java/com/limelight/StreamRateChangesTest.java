@@ -275,6 +275,43 @@ public class StreamRateChangesTest {
     }
 
     @Test
+    public void aFrameRatesLateAnswerLeavesTheBitrateSetMeanwhile() {
+        assertTrue(changes.sendManual(0, 120_000, 0));
+        changes.bitrateSet();
+        StreamRateChanges.Outcome late = changes.onResult(new RateChangeResult(sent.get(0)[0], 20_000, 120_000,
+                STATUS_UNCHANGED, REASON_NONE, STATUS_APPLIED, REASON_NONE), 900);
+        assertEquals("still said, as the menu asked", StreamRateChanges.Answer.MANUAL, late.answer);
+        assertFalse("its bitrate is from before the switch", late.takesBitrate);
+
+        // One asked for afterwards counts, and so does the player's own bitrate that was on its way.
+        assertTrue(changes.sendManual(0, 60_000, 1000));
+        assertTrue(changes.onResult(new RateChangeResult(sent.get(1)[0], 14_999, 60_000,
+                STATUS_UNCHANGED, REASON_NONE, STATUS_APPLIED, REASON_NONE), 1900).takesBitrate);
+        assertTrue(changes.sendManual(30_000, 0, 2000));
+        changes.bitrateSet();
+        assertTrue(changes.onResult(bitrate(sent.get(2)[0], 30_000, STATUS_APPLIED, REASON_NONE), 2020).takesBitrate);
+    }
+
+    /** With a frame rate the bitrate is set at once too, but the answer waits for the switch. */
+    @Test
+    public void aBitrateAskedForWithAFrameRateLeavesTheOneSetMeanwhile() {
+        assertTrue(changes.sendManual(30_000, 120_000, 0));
+        changes.bitrateSet();
+        StreamRateChanges.Outcome late = changes.onResult(new RateChangeResult(sent.get(0)[0], 30_000, 120_000,
+                STATUS_APPLIED, REASON_NONE, STATUS_APPLIED, REASON_NONE), 900);
+        assertEquals(StreamRateChanges.Answer.MANUAL, late.answer);
+        assertFalse("the stream runs at the other one", late.takesBitrate);
+        assertTrue("the player's own all the same", late.overtaken);
+
+        // Nothing set since: it is the stream's.
+        assertTrue(changes.sendManual(40_000, 60_000, 1000));
+        StreamRateChanges.Outcome next = changes.onResult(new RateChangeResult(sent.get(1)[0], 40_000, 60_000,
+                STATUS_CLAMPED, REASON_HOST_LIMIT, STATUS_APPLIED, REASON_NONE), 1900);
+        assertTrue(next.takesBitrate);
+        assertFalse(next.overtaken);
+    }
+
+    @Test
     public void aMenuRequestTheHostNeverAnswersIsGivenUpOnLoudly() {
         assertEquals(0, changes.nextExpiryMs());
         assertTrue(changes.sendManual(30_000, 0, 1000));
@@ -322,6 +359,15 @@ public class StreamRateChangesTest {
         }
         assertTrue(failed);
         assertFalse(changes.automaticOn());
+    }
+
+    @Test
+    public void onlyAPcThatAnswersWithTheStartsBitrateCountsAsAStartDoes() {
+        assertTrue(StreamRateChanges.countsAsStart(20_000, 20_000));
+        assertTrue("rounding", StreamRateChanges.countsAsStart(19_990, 20_000));
+        assertFalse("Rubylight 6.0.1 names its encoder's", StreamRateChanges.countsAsStart(14_988, 20_000));
+        assertFalse("none named", StreamRateChanges.countsAsStart(0, 20_000));
+        assertTrue("PyroWave at its highest", StreamRateChanges.countsAsStart(8_000_000, 8_000_000));
     }
 
     @Test

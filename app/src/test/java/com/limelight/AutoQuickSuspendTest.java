@@ -39,6 +39,7 @@ import static com.limelight.GameRecoveryTestSupport.awaitRecoveryLaunch;
 import static com.limelight.GameRecoveryTestSupport.cleanupRecovery;
 import static com.limelight.GameRecoveryTestSupport.establishedGame;
 import static com.limelight.GameRecoveryTestSupport.join;
+import static com.limelight.GameRecoveryTestSupport.settleHandoff;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -64,7 +65,7 @@ public class AutoQuickSuspendTest {
 
     private static final String SUSPENDED = statusReply("suspended", "none");
     private static final String READY = statusReply("ready", "none");
-    private static final String REFUSED_ANTI_CHEAT = statusReply("refused", "anti_cheat_detected");
+    private static final String REFUSED_ANTI_CHEAT = statusReply("refused", "anti_cheat_detected\",\"anti_cheat\":\"PunkBuster");
 
     private static NativeApiClient nativeClient(com.limelight.nativeapi.NativeApiTransport transport) {
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
@@ -213,7 +214,11 @@ public class AutoQuickSuspendTest {
             allowSuspendFinish.countDown();
             game.lifecycle.unregisterScreenStateReceiver();
             if (game.nativeMenuThread != null) game.nativeMenuThread.shutdownNow();
+            com.limelight.ui.ConnectingScreen pending = game.spinner;
             cleanupRecovery(game);
+            if (pending != null) {
+                assertFalse("a pending reconnect must release its artwork view", pending.dialog().isShowing());
+            }
         }
     }
 
@@ -296,6 +301,179 @@ public class AutoQuickSuspendTest {
         } finally {
             if (game.nativeMenuThread != null) game.nativeMenuThread.shutdownNow();
             cleanupRecovery(game);
+        }
+    }
+
+    /** The PC's no arrives while the stream already ends; whoever unlocks the device then reads which anti-cheat it was. */
+    @Test
+    public void aRefusalWhileFallingAsleepIsSaidAfterTheUnlock() throws Exception {
+        NotPausedForSleep.install(org.robolectric.RuntimeEnvironment.getApplication());
+        Game game = establishedGame();
+        PreferenceConfiguration prefs = ReflectionHelpers.getField(game, "prefConfig");
+        prefs.autoQuickSuspend = true;
+        prefs.autoReconnect = true;
+        CountDownLatch asked = new CountDownLatch(1);
+        CountDownLatch answer = new CountDownLatch(1);
+        NativeApiClient client = nativeClient((host, op, argument) -> {
+            asked.countDown();
+            try {
+                assertTrue(answer.await(HANG_GUARD_MS, TimeUnit.MILLISECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return REFUSED_ANTI_CHEAT;
+        });
+        ReflectionHelpers.setField(game, "conn", new MuteConnection() {
+            @Override public boolean offersQuickSuspend() { return true; }
+            @Override public NativeApiClient nativeApiClient() { return client; }
+        });
+        try {
+            setInteractive(game, false);
+            setKeyguardLocked(game, true);
+            game.screenStateReceiver.onReceive(game, new Intent(Intent.ACTION_SCREEN_OFF));
+            assertTrue(asked.await(HANG_GUARD_MS, TimeUnit.MILLISECONDS));
+            game.onPause();
+            game.onStop();
+            answer.countDown();
+            join(ReflectionHelpers.getField(game, "connectionStopThread"));
+            ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
+            assertNull("nobody looks at a sleeping device", ShadowToast.getTextOfLatestToast());
+
+            setInteractive(game, true);
+            setKeyguardLocked(game, false);
+            game.onResume();
+            assertEquals("Game not paused: anti-cheat (PunkBuster) runs on the PC.", ShadowToast.getTextOfLatestToast());
+        } finally {
+            answer.countDown();
+            end(game);
+        }
+    }
+
+    /** A stream the power button sent to sleep, stopped, with the device awake again on its lock screen. */
+    private static Game stoppedOnTheLockScreen(List<String> calls) throws Exception {
+        Game game = sleepsByPowerButton(calls);
+        game.onPause();
+        game.onStop();
+        join(ReflectionHelpers.getField(game, "connectionStopThread"));
+        assertNotNull(game.stoppedStreamResumeIntent);
+        setKeyguardLocked(game, true);
+        setInteractive(game, true);
+        return game;
+    }
+
+    private static Game sleepsByPowerButton(List<String> calls) throws Exception {
+        Game game = establishedGame();
+        PreferenceConfiguration prefs = ReflectionHelpers.getField(game, "prefConfig");
+        prefs.autoQuickSuspend = true;
+        prefs.autoReconnect = false;
+        NativeApiClient client = nativeClient((host, op, argument) -> {
+            calls.add(op);
+            return op.endsWith("resume") ? READY : SUSPENDED;
+        });
+        ReflectionHelpers.setField(game, "conn", new MuteConnection() {
+            @Override public boolean offersQuickSuspend() { return true; }
+            @Override public NativeApiClient nativeApiClient() { return client; }
+        });
+        setInteractive(game, false);
+        game.screenStateReceiver.onReceive(game, new Intent(Intent.ACTION_SCREEN_OFF));
+        awaitOnUi(() -> calls.size() == 1);
+        return game;
+    }
+
+    private static void end(Game game) {
+        if (game.nativeMenuThread != null) game.nativeMenuThread.shutdownNow();
+        cleanupRecovery(game);
+    }
+
+    private static void assertStillWaiting(Game game) {
+        ShadowLooper.idleMainLooper(3, TimeUnit.SECONDS);
+        assertNull("no reconnect", game.pendingRecovery);
+        assertNotNull("the stream is still there to resume", game.stoppedStreamResumeIntent);
+        assertNull(Shadows.shadowOf(game).getNextStartedActivity());
+    }
+
+    /** nightjar#444: Android reported the unlock before the screen was in front, where the lock screen still counted as shown. */
+    @Test
+    public void anUnlockReportedBeforeTheScreenIsInFrontStillReconnects() throws Exception {
+        Game game = stoppedOnTheLockScreen(Collections.synchronizedList(new ArrayList<>()));
+        try {
+            game.screenStateReceiver.onReceive(game, new Intent(Intent.ACTION_USER_PRESENT));
+            assertStillWaiting(game);
+            game.onResume();
+            assertTrue(awaitRecoveryLaunch(game, 1).hasExtra(Game.EXTRA_TRIP_RESUME_STARTED));
+            assertFalse(game.autoSuspendedForSleep);
+        } finally {
+            end(game);
+        }
+    }
+
+    /** The same black screen when the report never comes: the lock screen itself is asked, and only its end counts. */
+    @Test
+    public void anUnlockThatIsNeverReportedStillReconnectsAndNotUnderTheLockScreen() throws Exception {
+        Game game = stoppedOnTheLockScreen(Collections.synchronizedList(new ArrayList<>()));
+        try {
+            game.onResume();
+            assertStillWaiting(game);
+            setKeyguardLocked(game, false);
+            ShadowLooper.idleMainLooper(2 * AutoQuickSuspendPolicy.UNLOCK_CHECK_MS, TimeUnit.MILLISECONDS);
+            assertNull("the check took the stream to resume", game.stoppedStreamResumeIntent);
+            // The report comes after all, during the reconnect and once more behind it: still one reconnect.
+            game.screenStateReceiver.onReceive(game, new Intent(Intent.ACTION_USER_PRESENT));
+            assertTrue(awaitRecoveryLaunch(game, 2).hasExtra(Game.EXTRA_TRIP_RESUME_STARTED));
+            game.screenStateReceiver.onReceive(game, new Intent(Intent.ACTION_USER_PRESENT));
+            ShadowLooper.idleMainLooper(3, TimeUnit.SECONDS);
+            settleHandoff(game);
+            assertNull("one reconnect only", Shadows.shadowOf(game).getNextStartedActivity());
+        } finally {
+            end(game);
+        }
+    }
+
+    @Test
+    public void aStreamStillConnectedResumesTheGameWithoutAReportedUnlock() throws Exception {
+        List<String> calls = Collections.synchronizedList(new ArrayList<>());
+        Game game = sleepsByPowerButton(calls);
+        try {
+            game.onPause();
+            setKeyguardLocked(game, true);
+            setInteractive(game, true);
+            game.onResume();
+            ShadowLooper.idleMainLooper(3, TimeUnit.SECONDS);
+            assertEquals(Collections.singletonList("quick_suspend.suspend"), calls);
+            setKeyguardLocked(game, false);
+            ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
+            awaitOnUi(() -> calls.contains("quick_suspend.resume"));
+            assertFalse(game.autoSuspendedForSleep);
+            // The report comes after all: the game is not resumed twice. Requests run one by one on this thread.
+            game.screenStateReceiver.onReceive(game, new Intent(Intent.ACTION_USER_PRESENT));
+            ShadowLooper.idleMainLooper(3, TimeUnit.SECONDS);
+            game.nativeMenuThread.submit(() -> { }).get(HANG_GUARD_MS, TimeUnit.MILLISECONDS);
+            assertEquals(java.util.Arrays.asList("quick_suspend.suspend", "quick_suspend.resume"), calls);
+            assertNull(Shadows.shadowOf(game).getNextStartedActivity());
+        } finally {
+            end(game);
+        }
+    }
+
+    /** Another app is in front after the unlock, or the device went to sleep once more: neither starts the stream. */
+    @Test
+    public void theWaitForTheUnlockEndsWithTheScreenAndWithTheNextSleep() throws Exception {
+        Game game = stoppedOnTheLockScreen(Collections.synchronizedList(new ArrayList<>()));
+        try {
+            game.onResume();
+            game.onPause();
+            setKeyguardLocked(game, false);
+            assertStillWaiting(game);
+
+            game.screenStateReceiver.onReceive(game, new Intent(Intent.ACTION_USER_PRESENT));
+            setInteractive(game, false);
+            game.screenStateReceiver.onReceive(game, new Intent(Intent.ACTION_SCREEN_OFF));
+            setKeyguardLocked(game, true);
+            setInteractive(game, true);
+            game.onResume();
+            assertStillWaiting(game);
+        } finally {
+            end(game);
         }
     }
 

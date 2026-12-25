@@ -1,6 +1,5 @@
 package com.limelight.ui;
 
-import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -10,6 +9,7 @@ import android.app.Application;
 import android.os.Looper;
 import android.preference.PreferenceManager;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.widget.TextView;
 
@@ -28,8 +28,8 @@ import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
 
 /**
- * The pairing panel: the PIN in four large cells of tabular digits that fit a small phone, the PC and where to type it, the
- * wait, Cancel; at the foot of an upright phone and in the middle elsewhere; and a failure in the danger colour.
+ * The pairing panel: the PIN in four large tabular digits that fit a small phone, the PC and where to type it, the wait beside
+ * Cancel; at the foot of an upright phone and in the middle elsewhere; and a failure in the danger colour.
  */
 @RunWith(RobolectricTestRunner.class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -37,6 +37,10 @@ import org.robolectric.annotation.GraphicsMode;
 public class PairingCinemaSheetTest {
     private static void idle() {
         Shadows.shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    private static View cancel(AlertDialog dialog) {
+        return dialog.findViewById(R.id.pairing_cinema_cancel);
     }
 
     private static String text(AlertDialog dialog, int id) {
@@ -53,20 +57,7 @@ public class PairingCinemaSheetTest {
     }
 
     @Test
-    public void aCellIsLargeLargerAwayFromAPhoneAndGrowsWithTheFont() {
-        assertArrayEquals(new int[] {128, 160, 80}, PairingCinemaSheet.cell(GlassForm.PHONE, 2f, 2f));
-        assertArrayEquals(new int[] {144, 176, 96}, PairingCinemaSheet.cell(GlassForm.TELEVISION, 2f, 2f));
-        assertArrayEquals(PairingCinemaSheet.cell(GlassForm.TELEVISION, 2f, 2f), PairingCinemaSheet.cell(GlassForm.HANDHELD, 2f, 2f));
-        for (float font : new float[] {.85f, 1f, 1.3f, 2f}) {
-            int[] cell = PairingCinemaSheet.cell(GlassForm.PHONE, 2f, 2f * font);
-            assertTrue("a digit's line fits its cell at font scale " + font, cell[1] >= cell[2] * 1.5f);
-            assertTrue("and its width", cell[0] >= cell[2] * 1.2f);
-            assertTrue("never under a touch target's size", cell[0] >= 96 && cell[1] >= 96);
-        }
-    }
-
-    @Test
-    public void fourCellsShareTheRoomOfASmallPhone() {
+    public void slotsShareTheRoomOfASmallPhone() {
         assertEquals("room to spare: the cell's own width", 64, PinSlots.cellWidth(332, 4, 64, 8));
         assertEquals("a 320 dp phone: narrower cells, the same gaps", 54, PinSlots.cellWidth(240, 4, 64, 8));
         assertEquals(0, PinSlots.cellWidth(10, 4, 64, 8));
@@ -81,34 +72,30 @@ public class PairingCinemaSheetTest {
     }
 
     @Test
-    public void thePinStandsInFourEqualCellsOfTabularDigitsInsideItsRow() {
+    public void thePinIsFourEvenlySpreadTabularDigitsWithNothingAroundThem() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup()) {
-            PinSlots cells = new PinSlots(controller.get());
-            int[] cell = PairingCinemaSheet.cell(GlassForm.PHONE, 2f, 2f);
-            cells.setCells(cell[0], cell[1], cell[2]);
-            cells.setRange(4, 4);
-            cells.show("0417");
-            // A 320 dp phone leaves the row 240 dp.
-            cells.measure(View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            cells.layout(0, 0, 480, cells.getMeasuredHeight());
-            assertEquals(4, cells.getChildCount());
-            int gap = controller.get().getResources().getDimensionPixelSize(R.dimen.space_s);
-            int width = PinSlots.cellWidth(480, 4, cell[0], gap);
-            int before = -gap;
+            PinSlots digits = new PinSlots(controller.get());
+            float size = controller.get().getResources().getDimension(R.dimen.pair_pin_text);
+            digits.setReading(size);
+            digits.setRange(4, 4);
+            digits.show("0417");
+            // A 320 dp phone leaves the row 256 dp.
+            digits.measure(View.MeasureSpec.makeMeasureSpec(512, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            digits.layout(0, 0, 512, digits.getMeasuredHeight());
+            assertEquals(4, digits.getChildCount());
             for (int i = 0; i < 4; i++) {
-                TextView digit = (TextView) cells.getChildAt(i);
-                assertEquals("equal cells", width, digit.getWidth());
-                assertEquals(cell[1], digit.getHeight());
-                assertEquals("a gap between two cells", before + gap, digit.getLeft());
-                assertTrue("inside the row", digit.getLeft() >= 0 && digit.getRight() <= 480);
+                TextView digit = (TextView) digits.getChildAt(i);
+                assertEquals("equal shares of the row", 128, digit.getWidth());
+                assertEquals(128 * i, digit.getLeft());
+                assertEquals("no box around a digit", null, digit.getBackground());
                 assertEquals("tabular figures", "tnum", digit.getFontFeatureSettings());
-                assertEquals((float) cell[2], digit.getTextSize(), .5f);
+                assertEquals(size, digit.getTextSize(), .5f);
+                assertTrue("a digit's line fits", digit.getHeight() >= size);
                 assertEquals(String.valueOf("0417".charAt(i)), digit.getText().toString());
-                assertFalse("nothing is typed here: no cell is ringed", digit.isActivated());
-                assertTrue("the digit fits its cell", digit.getPaint().measureText("8") < digit.getWidth());
-                before = digit.getRight();
+                assertFalse("nothing is typed here: no digit is ringed", digit.isActivated());
+                assertTrue("the digit fits its share", digit.getPaint().measureText("8") < digit.getWidth());
             }
-            assertEquals("0417", cells.shown().toString());
+            assertEquals("0417", digits.shown().toString());
         }
     }
 
@@ -119,10 +106,30 @@ public class PairingCinemaSheetTest {
     }
 
     @Test
+    public void aPinFitsWhenTextAndInterfaceAreBothEnlargedAndRecoversAfterResizing() {
+        try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup()) {
+            PinSlots digits = new PinSlots(controller.get());
+            digits.setReading(288);
+            digits.show("0842");
+            for (int room : new int[] {360, 1200}) {
+                digits.measure(View.MeasureSpec.makeMeasureSpec(room, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                digits.layout(0, 0, room, digits.getMeasuredHeight());
+                for (int i = 0; i < digits.getChildCount(); i++) {
+                    TextView digit = (TextView) digits.getChildAt(i);
+                    assertTrue(digit.getPaint().measureText("8") < digit.getWidth());
+                    assertTrue(digit.getTextSize() <= digit.getHeight());
+                    if (room == 1200) assertEquals(288, digit.getTextSize(), .5f);
+                }
+            }
+        }
+    }
+
+    @Test
     public void onAnUprightPhoneThePanelStandsAtTheFootWithThePcItsPinAndWhereToTypeIt() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
             int[] cancelled = {0};
-            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", null, "0417", () -> cancelled[0]++);
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", "0417", R.string.pair_guide_generic, null, () -> cancelled[0]++);
             idle();
             assertTrue(dialog.isShowing());
             assertEquals(Gravity.BOTTOM, dialog.getWindow().getAttributes().gravity & Gravity.VERTICAL_GRAVITY_MASK);
@@ -131,14 +138,16 @@ public class PairingCinemaSheetTest {
             assertEquals("0417", cells.shown().toString());
             assertEquals(4, cells.getChildCount());
             assertEquals("0 4 1 7", cells.getContentDescription().toString());
-            assertEquals(80f, ((TextView) cells.getChildAt(0)).getTextSize(), .5f);
-            assertEquals(controller.get().getString(R.string.pair_pairing_help), text(dialog, R.id.pairing_cinema_where));
+            assertEquals(144f, ((TextView) cells.getChildAt(0)).getTextSize(), .5f);
+            assertEquals("no box around the PIN", null, cells.getChildAt(0).getBackground());
+            assertEquals(controller.get().getString(R.string.pair_guide_generic), text(dialog, R.id.pairing_cinema_where));
+            assertEquals(controller.get().getString(R.string.pair_guide_enter), text(dialog, R.id.pairing_cinema_enter));
             assertEquals(controller.get().getString(R.string.pairing), text(dialog, R.id.pairing_cinema_state));
             assertEquals(View.VISIBLE, dialog.findViewById(R.id.pairing_cinema_spinner).getVisibility());
-            assertEquals(View.VISIBLE, dialog.getButton(AlertDialog.BUTTON_NEGATIVE).getVisibility());
+            assertEquals(View.VISIBLE, cancel(dialog).getVisibility());
             assertNotEquals("Cancel is the only way on", View.VISIBLE, dialog.getButton(AlertDialog.BUTTON_POSITIVE).getVisibility());
 
-            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
+            cancel(dialog).performClick();
             idle();
             assertEquals(1, cancelled[0]);
             assertFalse(dialog.isShowing());
@@ -149,7 +158,7 @@ public class PairingCinemaSheetTest {
     public void backCancelsThePairing() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
             int[] cancelled = {0};
-            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", null, "0417", () -> cancelled[0]++);
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", "0417", R.string.pair_guide_generic, null, () -> cancelled[0]++);
             idle();
             dialog.onBackPressed();
             idle();
@@ -159,12 +168,81 @@ public class PairingCinemaSheetTest {
     }
 
     @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-night-xhdpi")
+    public void remoteAndControllerCanCancelWithoutAHiddenFocusStop() {
+        try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
+            int[] cancellations = {0};
+            for (int key : new int[] {KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_ESCAPE}) {
+                AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Den", "0147",
+                        R.string.pair_guide_devices, "Handheld", () -> cancellations[0]++);
+                idle();
+                TvScreensPreviewTest.leaveTouchMode(dialog.getWindow());
+                assertEquals(java.util.Collections.emptyList(), TvAudit.findings(dialog));
+                View cancel = cancel(dialog);
+                assertTrue(cancel.isFocusedByDefault());
+                assertEquals("Up from Cancel must not end on the words", null, cancel.focusSearch(View.FOCUS_UP));
+                assertTrue(cancel.getHeight() >= controller.get().getResources().getDimensionPixelSize(R.dimen.touch_target));
+                dialog.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+                dialog.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+                idle();
+                assertFalse(dialog.isShowing());
+            }
+            assertEquals(2, cancellations[0]);
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w640dp-h360dp-land-night-xhdpi")
+    public void aLandscapePhoneCanReadThePcPinAndBothStepsAtOnce() {
+        try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Living room PC", "0147",
+                    R.string.pair_guide_devices, "Nightjar Handheld", () -> { });
+            idle();
+            View body = dialog.findViewById(R.id.pairing_cinema_body);
+            assertTrue(body.getHeight() > 0);
+            assertFalse(body.canScrollVertically(1));
+            assertTrue(dialog.findViewById(R.id.pairing_cinema_enter).isShown());
+            assertTrue(cancel(dialog).isShown());
+            dialog.dismiss();
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "de-w640dp-h360dp-land-night-xhdpi")
+    public void dpadScrollsLongDirectionsAndLeavesCancelReachable() {
+        PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication())
+                .edit().putString(Motion.REDUCE_MOTION, Motion.REDUCE).commit();
+        RuntimeEnvironment.setFontScale(2f);
+        try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Wohnzimmer", "0147",
+                    R.string.pair_guide_devices, "Handheld", () -> { });
+            idle();
+            View body = dialog.findViewById(R.id.pairing_cinema_body);
+            View cancel = cancel(dialog);
+            assertTrue(cancel.requestFocusFromTouch());
+            assertTrue(body.canScrollVertically(1));
+            dialog.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN));
+            dialog.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_DOWN));
+            assertTrue(body.getScrollY() > 0);
+            assertTrue(cancel.hasFocus());
+            assertTrue(cancel.performClick());
+            idle();
+            assertFalse(dialog.isShowing());
+        } finally {
+            RuntimeEnvironment.setFontScale(1f);
+        }
+    }
+
+    @Test
     public void aPairingThatNeedsNothingTypedOnlyWaits() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
-            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", "9041", "9041", () -> { });
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", null, R.string.pair_guide_devices, "Handheld", () -> { });
             idle();
             assertEquals(View.GONE, dialog.findViewById(R.id.pairing_cinema_pin).getVisibility());
-            assertEquals(View.GONE, dialog.findViewById(R.id.pairing_cinema_where).getVisibility());
+            assertEquals(View.GONE, dialog.findViewById(R.id.pairing_cinema_steps).getVisibility());
+            assertEquals("", text(dialog, R.id.pairing_cinema_where));
+            assertEquals("", text(dialog, R.id.pairing_cinema_enter));
+            assertEquals(0, ((PinSlots) dialog.findViewById(R.id.pairing_cinema_pin)).getChildCount());
             assertEquals(controller.get().getString(R.string.pairing), text(dialog, R.id.pairing_cinema_state));
             assertEquals(View.VISIBLE, dialog.findViewById(R.id.pairing_cinema_wait).getVisibility());
             dialog.dismiss();
@@ -173,14 +251,14 @@ public class PairingCinemaSheetTest {
 
     @Test
     @Config(qualifiers = "w960dp-h540dp-land-night-xhdpi")
-    public void heldSidewaysThePanelStandsInTheMiddleWithLargerCells() {
+    public void heldSidewaysThePanelStandsInTheMiddleWithTheSameDigits() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
             assertEquals(GlassForm.HANDHELD, GlassForm.of(controller.get()));
-            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), null, null, "0417", () -> { });
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), null, "0417", R.string.pair_guide_generic, null, () -> { });
             idle();
             assertNotEquals(Gravity.BOTTOM, dialog.getWindow().getAttributes().gravity & Gravity.VERTICAL_GRAVITY_MASK);
             PinSlots cells = dialog.findViewById(R.id.pairing_cinema_pin);
-            assertEquals(96f, ((TextView) cells.getChildAt(0)).getTextSize(), .5f);
+            assertEquals(144f, ((TextView) cells.getChildAt(0)).getTextSize(), .5f);
             assertEquals("a PC with no name leaves no empty line", View.GONE, dialog.findViewById(R.id.pairing_cinema_pc).getVisibility());
             dialog.dismiss();
         }
@@ -191,7 +269,7 @@ public class PairingCinemaSheetTest {
         PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication())
                 .edit().putString(Motion.REDUCE_MOTION, Motion.REDUCE).commit();
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
-            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", null, "0417", () -> { });
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", "0417", R.string.pair_guide_generic, null, () -> { });
             idle();
             assertEquals(View.GONE, dialog.findViewById(R.id.pairing_cinema_spinner).getVisibility());
             assertEquals(View.VISIBLE, dialog.findViewById(R.id.pairing_cinema_state).getVisibility());

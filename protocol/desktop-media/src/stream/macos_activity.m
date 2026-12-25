@@ -1,5 +1,6 @@
 // macOS App Nap and timer-coalescing inhibition during active streams (nightjar#274),
-// plus Input Monitoring permission checks for raw HID gamepads (nightjar#336).
+// plus Input Monitoring permission checks for raw HID gamepads (nightjar#336), the thermal state
+// and the Mac's battery.
 // Compiled with `-fobjc-arc -Wall -Werror -mmacosx-version-min=13.0`.
 
 #import <TargetConditionals.h>
@@ -7,6 +8,7 @@
 #if !TARGET_OS_IPHONE
 #import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CGSession.h>
+#import <IOKit/IOKitLib.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
 #include <os/lock.h>
 #include <stdbool.h>
@@ -38,7 +40,58 @@ void nj_end_latency_activity(void *token_ptr) {
     }
 }
 
+// NSProcessInfoThermalState: 0 nominal, 1 fair, 2 serious, 3 critical. Any thread.
+int32_t nj_apple_thermal_state(void) {
+    @autoreleasepool {
+        return (int32_t)[NSProcessInfo processInfo].thermalState;
+    }
+}
+
 #if !TARGET_OS_IPHONE
+typedef struct {
+    int64_t percent; // -1 unknown
+    int64_t milliamps; // negative while discharging
+    int64_t millivolts;
+    int64_t left_mah; // -1 unknown
+    bool plugged_in;
+} NJMacBattery;
+
+static int64_t nj_battery_number(CFDictionaryRef properties, CFStringRef key, int64_t missing) {
+    CFTypeRef value = CFDictionaryGetValue(properties, key);
+    int64_t number = missing;
+    if (value && CFGetTypeID(value) == CFNumberGetTypeID()) {
+        CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &number);
+    }
+    return number;
+}
+
+// The built-in battery as the I/O registry has it; false on a Mac without one. Any thread.
+bool nj_macos_battery(NJMacBattery *out) {
+    io_service_t battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+    if (!battery) {
+        return false;
+    }
+    CFMutableDictionaryRef properties = NULL;
+    kern_return_t read = IORegistryEntryCreateCFProperties(battery, &properties, kCFAllocatorDefault, 0);
+    IOObjectRelease(battery);
+    if (read != KERN_SUCCESS || !properties) {
+        return false;
+    }
+    CFTypeRef installed = CFDictionaryGetValue(properties, CFSTR("BatteryInstalled"));
+    CFTypeRef external = CFDictionaryGetValue(properties, CFSTR("ExternalConnected"));
+    bool present = installed == kCFBooleanTrue;
+    out->plugged_in = external == kCFBooleanTrue;
+    // In percent on Apple silicon; in mAh against MaxCapacity on Intel.
+    int64_t now = nj_battery_number(properties, CFSTR("CurrentCapacity"), -1);
+    int64_t full = nj_battery_number(properties, CFSTR("MaxCapacity"), 0);
+    out->percent = now >= 0 && full > 0 ? now * 100 / full : -1;
+    out->milliamps = nj_battery_number(properties, CFSTR("Amperage"), 0);
+    out->millivolts = nj_battery_number(properties, CFSTR("Voltage"), 0);
+    out->left_mah = nj_battery_number(properties, CFSTR("AppleRawCurrentCapacity"), full > 100 ? now : -1);
+    CFRelease(properties);
+    return present;
+}
+
 int32_t nj_macos_input_monitoring_access(void) {
     return (int32_t)IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
 }
@@ -144,6 +197,16 @@ typedef void (*nj_lock_callback)(int32_t locked);
 static id nj_lock_observers[2];
 static nj_lock_callback nj_lock_cb;
 
+// Whether the screen is locked now: 1 locked, 0 unlocked, -1 without a GUI session.
+int32_t nj_macos_screen_locked(void) {
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (session == NULL) return -1;
+    NSNumber *v = (__bridge NSNumber *)CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"));
+    BOOL locked = v.boolValue;
+    CFRelease(session);
+    return locked ? 1 : 0;
+}
+
 // Screen lock/unlock via DistributedNotificationCenter (the same names loginwindow posts).
 // The callback fires on the main queue; delivery needs the main run loop to pump, which the
 // device check must confirm (see session_lock.rs).
@@ -173,15 +236,12 @@ void nj_macos_install_lock_observers(nj_lock_callback callback) {
     // Seed the current state: the observers above only fire on transitions, so a
     // session that starts already locked would never learn it. Querying after
     // registering means a transition in between queues before this block, and
-    // the seed (dispatched last, with the current state) wins. A NULL dictionary
-    // means no GUI session, so seed nothing (the Rust default stands).
-    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
-    if (session != NULL) {
-        NSNumber *v = (__bridge NSNumber *)CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"));
-        BOOL locked = v.boolValue;
-        CFRelease(session);
+    // the seed (dispatched last, with the current state) wins. Without a GUI
+    // session seed nothing (the Rust default stands).
+    int32_t locked = nj_macos_screen_locked();
+    if (locked >= 0) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (nj_lock_cb) nj_lock_cb(locked ? 1 : 0);
+            if (nj_lock_cb) nj_lock_cb(locked);
         });
     }
 }

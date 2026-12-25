@@ -1,7 +1,7 @@
 //! Unified host registry, polling lifecycle, address pinning, add/invite/remove flows,
 //! and change-detecting persistence shared across Android `ComputerManagerService` and Desktop.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,13 +9,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nightjar_policy::hosts::{EndpointSlot, HostReachState, PollTupleState, SERVERINFO_POLL_PERIOD_MS};
+use nightjar_policy::hosts::{
+    EndpointSlot, HostReachState, PollTupleState, SERVERINFO_POLL_PERIOD_MS,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::http::{ClientIdentity, ServerInfo};
 use crate::stun::{
-    MOONLIGHT_STUN_PORT, MOONLIGHT_STUN_SERVER, STUN_TIMEOUT, find_external_ipv4,
-    find_external_ipv4_cancellable,
+    MOONLIGHT_STUN_PORT, MOONLIGHT_STUN_SERVER, STUN_TIMEOUT, find_external_ipv4_cancellable,
 };
 
 use super::client_pool::HostClientPool;
@@ -48,6 +49,50 @@ pub struct HostSnapshot {
     pub server_info: Option<ServerInfo>,
 }
 
+impl HostSnapshot {
+    /// Where a request for this snapshot goes, even before the first poll.
+    pub fn request_endpoint(&self) -> EndpointSlot {
+        let mut endpoint = self
+            .active_endpoint
+            .clone()
+            .unwrap_or_else(|| EndpointSlot {
+                address: self.entry.shared.address.clone(),
+                port: self.entry.shared.http_port,
+            });
+        if endpoint.port == 0 {
+            endpoint.port = nightjar_policy::hosts::DEFAULT_HTTP_PORT;
+        }
+        endpoint
+    }
+
+    pub fn request_https_port(&self) -> u16 {
+        self.server_info
+            .as_ref()
+            .map_or(self.entry.shared.https_port, |i| i.https_port)
+    }
+
+    /// Where the PC answers right now and its HTTPS port. None while it is not reached.
+    pub(super) fn connected(&self) -> Option<(EndpointSlot, u16)> {
+        let active = self.active_endpoint.clone();
+        active
+            .filter(|_| self.state == HostReachState::Online)
+            .map(|ep| (ep, self.request_https_port()))
+    }
+
+    /// Whether a PIN exchange with this selection still belongs to `current`. A poll may have
+    /// moved the PC to another of its own addresses, or learned its HTTPS port, meanwhile.
+    pub fn same_pairing_target(&self, current: &Self) -> bool {
+        let used = self.request_endpoint();
+        let ports = (self.request_https_port(), current.request_https_port());
+        self.entry.shared.unique_id == current.entry.shared.unique_id
+            && self.entry.server_id() == current.entry.server_id()
+            && (used == current.request_endpoint() || current.entry.knows_route(&used))
+            && (ports.0 == ports.1 || ports.0 == 0 || ports.1 == 0)
+            && self.entry.shared.server_certificate == current.entry.shared.server_certificate
+            && self.entry.pinned_endpoint == current.entry.pinned_endpoint
+    }
+}
+
 /// Outcome of [`HostManager::add_computer_for_link`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkAddOutcome {
@@ -69,10 +114,96 @@ pub(super) struct ManagedTuple {
     pub(super) next_stun_retry_ms: u64,
     pub(super) stun_backoff_ms: u64,
     pub(super) network_lock: Arc<Mutex<()>>,
-    pub(super) stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    pub(super) poll_signal: Arc<PollSignal>,
     pub(super) poll_thread: Option<JoinHandle<()>>,
+    /// Only a background pass may be cancelled when the TV starts streaming.
+    pub(super) active_is_background: bool,
     pub(super) active_cancel: Option<PollCancel>,
     pub(super) removal_tombstone: bool,
+}
+
+/// Keep the reason for waking beside the condition variable. A resume arriving
+/// while a poll is finishing must still bypass both the next sleep and the due check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PollAction {
+    Scheduled,
+    Paused,
+    Refresh,
+    Stopped,
+}
+
+pub(super) struct PollSignal {
+    action: Mutex<PollAction>,
+    wake: Condvar,
+}
+
+impl PollSignal {
+    fn new(paused: bool) -> Self {
+        Self {
+            action: Mutex::new(if paused {
+                PollAction::Paused
+            } else {
+                PollAction::Scheduled
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn signal(&self, next: PollAction) {
+        let mut action = self.action.lock().unwrap_or_else(|e| e.into_inner());
+        if *action != PollAction::Stopped {
+            *action = next;
+            self.wake.notify_one();
+        }
+    }
+
+    pub(super) fn stop(&self) {
+        self.signal(PollAction::Stopped);
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        *self.action.lock().unwrap_or_else(|e| e.into_inner()) != PollAction::Scheduled
+    }
+
+    /// Wait without retaining a strong reference to the manager. Return whether to
+    /// force the pass, or None to exit on removal or shutdown.
+    fn wait_for_pass(&self, delay: Duration) -> Option<bool> {
+        let mut action = self.action.lock().unwrap_or_else(|e| e.into_inner());
+        if !delay.is_zero() {
+            action = self
+                .wake
+                .wait_timeout_while(action, delay, |a| *a == PollAction::Scheduled)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let mut action = self
+            .wake
+            .wait_while(action, |a| *a == PollAction::Paused)
+            .unwrap_or_else(|e| e.into_inner());
+        if *action == PollAction::Stopped {
+            return None;
+        }
+        let force = *action == PollAction::Refresh;
+        *action = PollAction::Scheduled;
+        Some(force)
+    }
+}
+
+/// By default all states keep the historical period. webOS opts into longer
+/// intervals for stable PCs because each poll costs a fresh TLS handshake.
+#[derive(Clone, Copy)]
+struct PollCadence {
+    online_ms: u64,
+    offline_ms: u64,
+}
+
+impl Default for PollCadence {
+    fn default() -> Self {
+        Self {
+            online_ms: SERVERINFO_POLL_PERIOD_MS,
+            offline_ms: SERVERINFO_POLL_PERIOD_MS,
+        }
+    }
 }
 
 pub(super) struct Inner {
@@ -81,8 +212,15 @@ pub(super) struct Inner {
     pub(super) meta: HostMetaStore,
     pub(super) pool: Arc<HostClientPool>,
     pub(super) tuples: Mutex<HashMap<String, Arc<Mutex<ManagedTuple>>>>,
-    pub(super) removal_lock: Mutex<()>,
+    /// Fast path for the usual registry with no collisions. Once set, stays set.
+    pub(super) has_siblings: AtomicBool,
+    /// Serializes registry commits and records removals during discovery.
+    pub(super) removal_lock: Mutex<super::siblings::Removals>,
     pub(super) polling_active: AtomicBool,
+    /// Background polls parked while a stream runs (webOS): threads stay alive, no
+    /// serverinfo request is made, and resuming forces one immediate pass per host.
+    pub(super) polling_paused: AtomicBool,
+    poll_cadence: Mutex<PollCadence>,
     pub(super) vpn_active: AtomicBool,
     /// Monotonic counter bumped on every [`HostManager::reset_network_state`] so stale
     /// pre-roam STUN resolutions cannot commit after an OS network transition.
@@ -99,24 +237,15 @@ pub(super) struct Inner {
     pub(super) stun_resolver: Mutex<Option<ExternalIpv4Resolver>>,
     #[cfg(test)]
     pub(super) allow_loopback_stun: AtomicBool,
+    /// Loopback stands for a VPN's address in a test of what a PC gives there.
+    #[cfg(test)]
+    pub(super) loopback_is_vpn: AtomicBool,
+    /// Where a test says this device is.
+    #[cfg(test)]
+    pub(super) whereabouts: Mutex<Option<nightjar_policy::hosts::Whereabouts>>,
 }
 
 /// Default non-VPN direct UDP STUN resolver.
-pub fn refresh_external_ipv4_direct(external_port: u16) -> Option<EndpointSlot> {
-    let port = if external_port == 0 {
-        nightjar_policy::hosts::DEFAULT_HTTP_PORT
-    } else {
-        external_port
-    };
-    let ip = find_external_ipv4(MOONLIGHT_STUN_SERVER, MOONLIGHT_STUN_PORT, STUN_TIMEOUT)
-        .ok()
-        .flatten()?;
-    Some(EndpointSlot {
-        address: ip.to_string(),
-        port,
-    })
-}
-
 fn refresh_external_ipv4_direct_cancellable(
     external_port: u16,
     cancel: &AtomicBool,
@@ -177,8 +306,11 @@ impl HostManager {
                 meta,
                 pool,
                 tuples: Mutex::new(HashMap::new()),
-                removal_lock: Mutex::new(()),
+                removal_lock: Mutex::default(),
+                has_siblings: AtomicBool::new(false),
                 polling_active: AtomicBool::new(false),
+                polling_paused: AtomicBool::new(false),
+                poll_cadence: Mutex::new(PollCadence::default()),
                 vpn_active: AtomicBool::new(false),
                 network_epoch: AtomicU64::new(0),
                 resetting_network: std::sync::atomic::AtomicUsize::new(0),
@@ -191,6 +323,10 @@ impl HostManager {
                 stun_resolver: Mutex::new(None),
                 #[cfg(test)]
                 allow_loopback_stun: AtomicBool::new(false),
+                #[cfg(test)]
+                loopback_is_vpn: AtomicBool::new(false),
+                #[cfg(test)]
+                whereabouts: Mutex::new(None),
             }),
         };
         mgr.reload_from_store();
@@ -210,7 +346,11 @@ impl HostManager {
     }
 
     pub fn set_listener(&self, listener: Option<HostUpdateListener>) {
-        *self.inner.listener.lock().unwrap_or_else(|e| e.into_inner()) = listener;
+        *self
+            .inner
+            .listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = listener;
     }
 
     pub fn set_stun_resolver(&self, resolver: ExternalIpv4Resolver) {
@@ -292,7 +432,11 @@ impl HostManager {
 
     /// Joins stopped worker threads and blocks until every in-flight `poll_host` call completes.
     pub fn wait_for_polling_stopped(&self) {
-        let _wait = self.inner.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _wait = self
+            .inner
+            .wait_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         loop {
             let handles = {
                 let mut stopping = self
@@ -369,8 +513,45 @@ impl HostManager {
         }
     }
 
-    /// Loads saved entries from `hosts.json` into in-memory tuples.
+    /// Loads saved entries from `hosts.json` into in-memory tuples. What only the player sets
+    /// follows the file for a known PC too, cleared or switched off included: the next poll writes
+    /// the tuple back over the file.
     pub fn reload_from_store(&self) {
+        let _guard = self
+            .inner
+            .removal_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.reload_locked();
+    }
+
+    /// Runs `save`, another writer's change to `hosts.json`, then loads the file as
+    /// [`Self::reload_from_store`] does. A poll that ends meanwhile waits: it would write what it
+    /// knew before over the change. `save` must not call this manager.
+    pub fn save_and_reload(&self, save: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let _guard = self
+            .inner
+            .removal_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        save()?;
+        self.reload_locked();
+        Ok(())
+    }
+
+    /// Takes in what only the player sets on a known PC when `hosts.json` could not be written:
+    /// it holds for this run, and a poll that can write the file again keeps it there.
+    pub fn keep_unsaved(&self, uuid: &str, quit_on_leave: &BTreeSet<String>, wake_macs: &[String]) {
+        if let Some(tuple) = self.get_tuple(uuid) {
+            let mut tuple = tuple.lock().unwrap_or_else(|e| e.into_inner());
+            let known = &mut tuple.snapshot.entry.shared;
+            known.quit_on_leave = quit_on_leave.clone();
+            known.own_wake_macs = wake_macs.to_vec();
+        }
+    }
+
+    /// [`Self::reload_from_store`] for a caller that holds `removal_lock`.
+    fn reload_locked(&self) {
         let saved = self.inner.store.all();
         for mut entry in saved {
             if entry.shared.unique_id.is_empty() {
@@ -379,7 +560,20 @@ impl HostManager {
             if !entry.has_android_slots() {
                 entry.sync_slots_from_shared();
             }
+            let uuid = entry.shared.unique_id.clone();
+            let quit_on_leave = entry.shared.quit_on_leave.clone();
+            let own_wake_macs = entry.shared.own_wake_macs.clone();
+            // The desktop's and the TV's own settings of the PC and its games.
+            let extra = entry.extra.clone();
             self.upsert_tuple(entry);
+            // Not part of the merge above: discovery merges entries that have these empty.
+            if let Some(tuple) = self.get_tuple(&uuid) {
+                let mut tuple = tuple.lock().unwrap_or_else(|e| e.into_inner());
+                let known = &mut tuple.snapshot.entry;
+                known.shared.quit_on_leave = quit_on_leave;
+                known.shared.own_wake_macs = own_wake_macs;
+                known.extra = extra;
+            }
         }
     }
 
@@ -389,7 +583,11 @@ impl HostManager {
         if entry.has_android_slots() {
             entry.sync_shared_from_slots();
         }
-        let alias = self.inner.meta.get_alias(&uuid).or(entry.shared.alias.clone());
+        let alias = self
+            .inner
+            .meta
+            .get_alias(&uuid)
+            .or(entry.shared.alias.clone());
         let pinned = self
             .inner
             .meta
@@ -466,11 +664,15 @@ impl HostManager {
                 next_stun_retry_ms: 0,
                 stun_backoff_ms: 0,
                 network_lock: Arc::new(Mutex::new(())),
-                stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
+                poll_signal: Arc::new(PollSignal::new(false)),
                 poll_thread: None,
+                active_is_background: false,
                 active_cancel: None,
                 removal_tombstone: false,
             }));
+            if snap.entry.server_id() != uuid {
+                self.inner.has_siblings.store(true, Ordering::Release);
+            }
             tuples.insert(uuid, Arc::clone(&arc));
             arc
         };
@@ -551,11 +753,11 @@ impl HostManager {
             .collect();
         let mut handles = Vec::new();
         let mut cancels = Vec::new();
+        let mut uuids = Vec::new();
         for arc in arcs {
             let mut t = arc.lock().unwrap_or_else(|e| e.into_inner());
-            let (lock, cvar) = &*t.stop_signal;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            cvar.notify_all();
+            uuids.push(t.snapshot.entry.shared.unique_id.clone());
+            t.poll_signal.stop();
             if let Some(h) = t.poll_thread.take() {
                 handles.push(h);
             }
@@ -576,50 +778,115 @@ impl HostManager {
         for c in cancels {
             c.cancel();
         }
+        // After the cancels: a round that was about to start one finds itself cancelled.
+        for uuid in uuids {
+            crate::internet::end_beside(&uuid);
+        }
+    }
+
+    /// Stretches the background cadence for stably online and offline hosts. Values below
+    /// the base period are clamped to it: the due gate in `poll_host_inner` would skip
+    /// faster passes anyway. Unknown or still-failing hosts keep the base period.
+    pub fn set_poll_cadence(&self, online_ms: u64, offline_ms: u64) {
+        let mut cadence = self
+            .inner
+            .poll_cadence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cadence.online_ms = online_ms.max(SERVERINFO_POLL_PERIOD_MS);
+        cadence.offline_ms = offline_ms.max(SERVERINFO_POLL_PERIOD_MS);
+    }
+
+    /// Park the background serverinfo workers and cancel only their in-flight
+    /// requests. Resume forces one refresh per PC. Manual polls remain available.
+    pub fn set_polling_paused(&self, paused: bool) {
+        let mut cancels = Vec::new();
+        let mut uuids = Vec::new();
+        {
+            let tuples = self.inner.tuples.lock().unwrap_or_else(|e| e.into_inner());
+            if self.inner.polling_paused.swap(paused, Ordering::AcqRel) == paused {
+                return;
+            }
+            for arc in tuples.values() {
+                let mut t = arc.lock().unwrap_or_else(|e| e.into_inner());
+                t.poll_signal.signal(if paused {
+                    PollAction::Paused
+                } else {
+                    PollAction::Refresh
+                });
+                if paused {
+                    uuids.push(t.snapshot.entry.shared.unique_id.clone());
+                }
+                if paused
+                    && t.active_is_background
+                    && let Some(c) = t.active_cancel.take()
+                {
+                    cancels.push(c);
+                }
+            }
+        }
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        for uuid in uuids {
+            crate::internet::end_beside(&uuid);
+        }
+    }
+
+    pub(super) fn next_poll_interval_ms(&self, uuid: &str) -> u64 {
+        let cadence = *self
+            .inner
+            .poll_cadence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cadence.online_ms == SERVERINFO_POLL_PERIOD_MS
+            && cadence.offline_ms == SERVERINFO_POLL_PERIOD_MS
+        {
+            return SERVERINFO_POLL_PERIOD_MS;
+        }
+        let Some(arc) = self.get_tuple(uuid) else {
+            return SERVERINFO_POLL_PERIOD_MS;
+        };
+        let t = arc.lock().unwrap_or_else(|e| e.into_inner());
+        match (t.poll_state.state, t.poll_state.offline_count) {
+            (HostReachState::Online, 0) => cadence.online_ms,
+            (HostReachState::Offline, _) => cadence.offline_ms,
+            _ => SERVERINFO_POLL_PERIOD_MS,
+        }
     }
 
     fn maybe_start_tuple_thread(&self, tuple_arc: &Arc<Mutex<ManagedTuple>>) {
-        if !self.inner.polling_active.load(Ordering::Acquire)
+        let mut t = tuple_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if t.removal_tombstone
+            || t.poll_thread.is_some()
+            || !self.inner.polling_active.load(Ordering::Acquire)
             || self.inner.shutdown_cancel.is_cancelled()
         {
             return;
         }
-        let mut t = tuple_arc.lock().unwrap_or_else(|e| e.into_inner());
-        if t.removal_tombstone || t.poll_thread.is_some() {
-            return;
-        }
         let now_ms = self.now_ms();
         t.poll_state.enforce_ttl(now_ms);
-        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
-        t.stop_signal = Arc::clone(&stop_signal);
+        let signal = Arc::new(PollSignal::new(
+            self.inner.polling_paused.load(Ordering::Acquire),
+        ));
+        t.poll_signal = Arc::clone(&signal);
 
         let uuid = t.snapshot.entry.shared.unique_id.clone();
         let weak = Arc::downgrade(&self.inner);
         let handle = std::thread::Builder::new()
             .name(format!("nj-host-poll-{uuid}"))
             .spawn(move || {
-                loop {
+                let mut delay = Duration::ZERO;
+                while let Some(force) = signal.wait_for_pass(delay) {
                     let Some(inner) = weak.upgrade() else {
                         break;
                     };
                     let mgr = HostManager { inner };
-                    let _ = mgr.poll_host_inner(&uuid, false, Some(&stop_signal));
-                    let active = mgr.inner.polling_active.load(Ordering::Acquire);
-                    drop(mgr);
-                    let (lock, cvar) = &*stop_signal;
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if *guard || !active {
+                    if !mgr.inner.polling_active.load(Ordering::Acquire) {
                         break;
                     }
-                    let (guard, _) = cvar
-                        .wait_timeout(guard, Duration::from_millis(SERVERINFO_POLL_PERIOD_MS))
-                        .unwrap_or_else(|e| e.into_inner());
-                    let still_active = weak
-                        .upgrade()
-                        .is_some_and(|inner| inner.polling_active.load(Ordering::Acquire));
-                    if *guard || !still_active {
-                        break;
-                    }
+                    let _ = mgr.poll_host_inner(&uuid, force, Some(&signal));
+                    delay = Duration::from_millis(mgr.next_poll_interval_ms(&uuid));
                 }
             })
             .ok();

@@ -308,6 +308,17 @@ mod tests {
         assert!(release.is_update_for("0.6.0"));
         assert!(release.is_update_for("0.6.9-debug"));
         assert!(!release.is_update_for("0.7.0"));
+
+        let only = |name: &str| {
+            let asset = android_asset(name, 1);
+            let json = format!(r#"{{"tag_name":"v0.8.0","body":null,"assets":[{asset}]}}"#);
+            Release::parse(&json).unwrap()
+        };
+        let bundle = only("nightjar-0.8.0.aab");
+        assert!(bundle.apk_asset(false).is_none() && bundle.apk_asset(true).is_none());
+        assert!(bundle.checksum_asset().is_none());
+        let no_root = only("nightjar-0.8.0.apk");
+        assert!(no_root.apk_asset(false).is_some() && no_root.apk_asset(true).is_none());
     }
 
     #[test]
@@ -378,7 +389,10 @@ mod tests {
             Some(apk)
         );
         let comment_at_64 = format!("# {}  ignored\n", "é".repeat(40));
-        assert_eq!(ChecksumFile::find(&comment_at_64, "nightjar-0.7.0.apk"), None);
+        assert_eq!(
+            ChecksumFile::find(&comment_at_64, "nightjar-0.7.0.apk"),
+            None
+        );
         assert_eq!(ChecksumFile::hex(&[0, 0xff, 0x10]), "00ff10");
     }
 

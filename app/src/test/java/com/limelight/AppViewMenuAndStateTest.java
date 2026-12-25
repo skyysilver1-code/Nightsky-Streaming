@@ -8,14 +8,12 @@ package com.limelight;
 
 import android.app.Application;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.os.Looper;
 import android.view.View;
 
 import com.limelight.grid.AppGridAdapter;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
-import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.ActionSheet;
 
 import org.junit.Test;
@@ -45,6 +43,28 @@ public class AppViewMenuAndStateTest {
         }
     }
 
+    /** The head of a PC's page says where it is looked for, as the PCs page does. */
+    @Test
+    public void aPcLookedForOverTheInternetSaysSoOnItsPage() {
+        Intent intent = new Intent(RuntimeEnvironment.getApplication(), AppViewLifecycleTest.Library.class)
+                .putExtra(AppView.UUID_EXTRA, "away-host")
+                .putExtra(AppView.NAME_EXTRA, "AwayHost");
+        try (ActivityController<AppViewLifecycleTest.Library> controller =
+                     Robolectric.buildActivity(AppViewLifecycleTest.Library.class, intent).setup()) {
+            AppViewLifecycleTest.Library activity = controller.get();
+            ComputerDetails computer = new ComputerDetails();
+            computer.uuid = "away-host";
+            computer.name = "AwayHost";
+            computer.state = ComputerDetails.State.UNKNOWN;
+            computer.awayAdvice = ReflectionHelpers.getStaticField(com.limelight.computers.Away.class, "LOOKING");
+            ReflectionHelpers.setField(activity, "computer", computer);
+            AppViewChrome chrome = ReflectionHelpers.getField(activity, "viewChrome");
+            chrome.showPcState(false);
+            assertEquals(activity.getString(R.string.pc_looking), String.valueOf(
+                    androidx.core.view.ViewCompat.getStateDescription(activity.findViewById(R.id.page_title))));
+        }
+    }
+
     @Test
     public void appViewMenuPreservesSuspendGridUpdatesAcrossProfilePickerTransitionAndDismissesOnDestroy() {
         Intent intent = new Intent(RuntimeEnvironment.getApplication(), AppViewLifecycleTest.Library.class)
@@ -59,7 +79,7 @@ public class AppViewMenuAndStateTest {
             computer.state = ComputerDetails.State.ONLINE;
             ReflectionHelpers.setField(activity, "computer", computer);
             AppGridAdapter adapter = new AppGridAdapter(
-                    activity, PreferenceConfiguration.readPreferences(activity), computer, "u", false);
+                    activity, computer, "u", false);
             ReflectionHelpers.setField(activity, "appGridAdapter", adapter);
 
             AppViewMenu menu = ReflectionHelpers.getField(activity, "viewMenu");
@@ -101,8 +121,7 @@ public class AppViewMenuAndStateTest {
 
     @Test
     public void pcViewActionsAddPcSheetIsDismissedOnPcViewDestroy() {
-        Application app = RuntimeEnvironment.getApplication();
-        Shadows.shadowOf(app.getPackageManager()).setSystemFeature(PackageManager.FEATURE_CAMERA_ANY, true);
+        TestCamera.plugIn();
         try (ActivityController<PcViewLifecycleTest.Library> controller =
                      Robolectric.buildActivity(PcViewLifecycleTest.Library.class).setup()) {
             PcViewLifecycleTest.Library activity = controller.get();

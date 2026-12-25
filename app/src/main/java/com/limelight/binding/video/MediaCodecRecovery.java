@@ -1,8 +1,10 @@
 package com.limelight.binding.video;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import android.media.MediaCodec;
 import android.media.MediaCodec.CodecException;
@@ -38,11 +40,56 @@ final class MediaCodecRecovery {
     // Whether the running recovery went past its first step (CodecRecoverySteps.Codec.escalated).
     private boolean recoveryEscalated;
 
-    // 1 Hz output-progress watchdog (polled on Video - Latency, zero hot-path overhead).
-    final AtomicBoolean pendingStallIdr = new AtomicBoolean();
+    // The 1 Hz watchdog still covers startup, sparse input and escalation to flush/reset.
+    static final class StallWindow {
+        final int inputs, outputs;
+
+        StallWindow(int inputs, int outputs) {
+            this.inputs = inputs;
+            this.outputs = outputs;
+        }
+    }
+
+    final AtomicReference<StallWindow> pendingStallIdr = new AtomicReference<>();
     private int lastStallFramesIn;
     private int lastStallFramesOut;
     private int outputStallSeconds;
+    // Owned by the watchdog. The input thread consumes both counts in one snapshot.
+    private int slowStartIn;
+
+    // At 60 fps a stalled codec can swallow more than 120 pictures before two full
+    // watchdog ticks pass (#291). Require both sustained input and elapsed time so a
+    // burst, a pause, or a few frames at a low rate cannot trip the early request.
+    private static final int STALL_MIN_INPUTS = 12;
+    private static final int STALL_MIN_MS = 250;
+    private static final int STALL_INPUT_GAP_MS = 100;
+    private volatile int inputsAtReset;
+    private int outputsAtReset;
+    private volatile int lastEmptyPollOut = -1;
+    private int watchStartOut;
+    private int watchStartIn;
+    private long watchStartMs = -1;
+    private long previousInputMs;
+    private int requestedAtOutput = -1;
+    private long requestedAtMs = -1;
+
+    // Published before queueInputBuffer: even a synchronous output can see its own boundary.
+    private static final class StallKeyframe {
+        final long ptsUs, requestMs;
+        final int frameNumber, inputsBefore;
+
+        StallKeyframe(long ptsUs, long requestMs, int frameNumber, int inputsBefore) {
+            this.ptsUs = ptsUs;
+            this.requestMs = requestMs;
+            this.frameNumber = frameNumber;
+            this.inputsBefore = inputsBefore;
+        }
+    }
+
+    // A late output can let a second stall start before the first repair decodes.
+    // The usual output path reads just the oldest pending boundary.
+    private final ArrayDeque<StallKeyframe> stallKeyframes = new ArrayDeque<>();
+    private volatile StallKeyframe firstStallKeyframe;
 
     private volatile MediaCodecDecoderRenderer.RendererException initialException;
     volatile long initialExceptionTimestamp;
@@ -98,6 +145,7 @@ final class MediaCodecRecovery {
                 r.asyncMode.clearBuffersForRecovery();
                 synchronized (r.outputBufferQueue) {
                     r.outputBufferQueue.clear();
+                    r.bunches.reset();
                 }
                 r.vsyncPacer.resetPacingOnRecovery();
                 // Only clamp queue depth to 1 on failure recovery; planned restarts (HDR, resize,
@@ -107,8 +155,7 @@ final class MediaCodecRecovery {
                     r.outputBufferQueueLimit = 1;
                 }
                 r.frameLatencyStats.discardPending("codec_reset");
-                // Frames inside the codec are gone; the scheduler counts from here.
-                r.decoderDepthBase = r.numFramesIn - r.numFramesOut;
+                resetOutputWatch();
                 r.submitWork.reset();
                 r.framePresenter.cadenceGuard.onFlushOrReset();
                 r.framePresenter.resetAccumulators();
@@ -151,7 +198,7 @@ final class MediaCodecRecovery {
 
                     // The codec is configured again, with the current metadata.
                     r.uncheckedHdrStaticInfo = null;
-                    // A decoder that hung with its vendor keys is set up anew without them (resetHungDecoder).
+                    // A decoder that hung with its low-latency keys is set up anew without them (resetHungDecoder).
                     boolean withoutKeys = r.restartWithoutVendorKeys;
                     boolean toVulkan = r.rebuildForVulkan;
                     String decoderBefore = r.session.lowLatencyKeysDecoder;
@@ -172,7 +219,7 @@ final class MediaCodecRecovery {
                                         || r.codecRecoveryType.get() == MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESET
                                         || r.recoveryBackoff.recoveriesWithoutFrame() >= 2);
                         boolean recovered = withoutKeys ?
-                                CodecRecoverySteps.rebuild("it took no input with its vendor low-latency keys", r.recoveryCodec) :
+                                CodecRecoverySteps.rebuild("it hung with its low-latency keys", r.recoveryCodec) :
                                 r.dolbyVisionActive && r.dolbyVisionFailed ?
                                         CodecRecoverySteps.rebuild(r.recoveryAfterFailure ?
                                                 "the Dolby Vision decoder hung; falling back to " + r.codecSelector.dolbyVisionBaseCodec() :
@@ -196,7 +243,6 @@ final class MediaCodecRecovery {
                         r.recoveryAfterFailure = false;
                         r.hangResetPending = false;
                         outputStallSeconds = 0;
-                        pendingStallIdr.set(false);
                         boolean sameDecoder = decoderBefore != null && decoderBefore.equals(r.session.lowLatencyKeysDecoder);
                         if (withoutKeys) {
                             r.restartWithoutVendorKeys = false;
@@ -530,44 +576,174 @@ final class MediaCodecRecovery {
         return pending;
     }
 
+    void resetForSetup() {
+        lastStallFramesIn = r.numFramesIn;
+        lastStallFramesOut = r.numFramesOut;
+        outputStallSeconds = 0;
+        resetOutputWatch();
+    }
+
+    // Called at setup or with the codec threads quiesced. A flush keeps the 1 Hz reset deadline.
+    private void resetOutputWatch() {
+        // The previous queue is gone, including after a reconnect with the same renderer.
+        lastEmptyPollOut = -1;
+        outputsAtReset = r.numFramesOut;
+        inputsAtReset = r.numFramesIn;
+        r.decoderDepthBase = inputsAtReset - outputsAtReset;
+        requestedAtOutput = -1;
+        requestedAtMs = -1;
+        stallKeyframes.clear();
+        firstStallKeyframe = null;
+        clearStallIdrRequest();
+    }
+
+    // A sync renderer stuck in releaseOutputBuffer cannot tell us whether the codec is empty.
+    // Only its first timed-out dequeue after an output needs to publish this observation.
+    void onOutputPollTimeout() {
+        lastEmptyPollOut = r.numFramesOut;
+    }
+
+    // Input thread, before submitting the next P-frame. Reuse its arrival timestamp.
     boolean consumeStallIdrRequest() {
-        return pendingStallIdr.get() && pendingStallIdr.getAndSet(false);
+        int out = r.numFramesOut;
+        StallWindow window = pendingStallIdr.get() == null ? null : pendingStallIdr.getAndSet(null);
+        boolean slow = window != null && window.outputs == out && window.inputs >= inputsAtReset;
+        long nowMs = r.lastVideoFrameTimeMs;
+        if (watchStartMs < 0 || out != watchStartOut || nowMs - previousInputMs > STALL_INPUT_GAP_MS) {
+            watchStartOut = out;
+            watchStartIn = r.numFramesIn;
+            watchStartMs = nowMs;
+        }
+        previousInputMs = nowMs;
+        long elapsedMs = nowMs - watchStartMs;
+        if (!slow && (out == outputsAtReset || elapsedMs < STALL_MIN_MS ||
+                r.numFramesIn - watchStartIn < STALL_MIN_INPUTS)) return false;
+        // A slow display can hold up the drain thread after the codec has returned
+        // a picture. Leave the existing slow watchdog in charge of a stuck renderer.
+        if (!slow && (r.asyncMode.isActive() ? r.asyncMode.hasPendingDecodedOutput() : lastEmptyPollOut != out)) {
+            watchStartMs = -1;
+            return false;
+        }
+        // Request only once until output resumes, even when the 1 Hz check fires too.
+        if (out == requestedAtOutput || r.stopping || r.videoDecoder == null || r.hangResetPending ||
+                (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0 ||
+                r.codecRecoveryType.get() != MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE ||
+                r.numFramesOut != out) return false;
+
+        requestedAtOutput = out;
+        requestedAtMs = nowMs;
+        int accepted = r.numFramesIn - (slow ? window.inputs : watchStartIn);
+        String interval = slow ? STALL_IDR_SECONDS + " watchdog ticks" : elapsedMs + " ms";
+        LimeLog.warning(r.telemetry.decoderName() + " accepted " + accepted + " frames with 0 outputs over " +
+                interval + ", requesting IDR at frame " + r.lastFrameNumber);
+        return true;
     }
 
     void clearStallIdrRequest() {
-        if (pendingStallIdr.get()) {
-            pendingStallIdr.set(false);
+        watchStartMs = -1;
+        if (pendingStallIdr.get() != null) {
+            pendingStallIdr.set(null);
         }
+    }
+
+    boolean awaitingStallKeyframe() {
+        return requestedAtMs >= 0;
+    }
+
+    void submittingKeyframe(long ptsUs, int frameNumber) {
+        if (!awaitingStallKeyframe()) return;
+        synchronized (this) {
+            // Keep at most the history covered by the latency tracker.
+            if (stallKeyframes.size() == FrameLatencyStats.MAX_PENDING) stallKeyframes.removeFirst();
+            stallKeyframes.addLast(new StallKeyframe(ptsUs, requestedAtMs, frameNumber, r.numFramesIn));
+            firstStallKeyframe = stallKeyframes.getFirst();
+            requestedAtMs = -1;
+        }
+    }
+
+    synchronized void inputRejected(long ptsUs) {
+        StallKeyframe key = stallKeyframes.peekLast();
+        if (key == null || key.ptsUs != ptsUs) return;
+        stallKeyframes.removeLast();
+        firstStallKeyframe = stallKeyframes.peekFirst();
+        requestedAtMs = key.requestMs;
+    }
+
+    private synchronized StallKeyframe takeRecoveryThrough(long ptsUs, boolean knownInput) {
+        if (!knownInput) {
+            // Diagnostics may have expired while idle. Only a submitted repair is still known.
+            for (StallKeyframe candidate : stallKeyframes) {
+                if (candidate.ptsUs == ptsUs) {
+                    knownInput = true;
+                    break;
+                }
+            }
+            if (!knownInput) return null;
+        }
+        StallKeyframe key = null;
+        while (!stallKeyframes.isEmpty() && stallKeyframes.getFirst().ptsUs <= ptsUs) {
+            key = stallKeyframes.removeFirst();
+        }
+        firstStallKeyframe = stallKeyframes.peekFirst();
+        return key;
+    }
+
+    // Before counting this output. A codec can silently swallow even the requested IDR.
+    // Accept a later timestamp only if it matches an actual queued picture. Ignore stale
+    // callbacks and timestamps the codec invented, and keep everything behind the output.
+    void noteOutput(long ptsUs) {
+        StallKeyframe first = firstStallKeyframe;
+        if (first == null || ptsUs < first.ptsUs) return;
+        int inputsBefore = r.frameLatencyStats.discardStalledInputsBefore(ptsUs);
+        StallKeyframe key = takeRecoveryThrough(ptsUs, inputsBefore >= 0);
+        if (key == null) return;
+        // Count through the picture that actually resumed playback. During an idle gap the
+        // earlier timing records can expire, including the repair itself. Its exact timestamp
+        // is the only safe fallback when the resumed picture is no longer in the history.
+        if (inputsBefore < 0) inputsBefore = key.inputsBefore;
+        int skipped = Math.max(0, inputsBefore - r.numFramesOut - r.decoderDepthBase);
+        r.decoderDepthBase += skipped;
+        String recovery = ptsUs == key.ptsUs ? "returned the recovery IDR at frame " :
+                "resumed on a later picture after the recovery IDR at frame ";
+        LimeLog.info("Decoder " + recovery + key.frameNumber + " after " +
+                (SystemClock.uptimeMillis() - key.requestMs) + " ms, " + skipped + " older inputs without output");
     }
 
     void onOutputProgressTick() {
         if (r.stopping || (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0 || r.videoDecoder == null) {
             outputStallSeconds = 0;
-            pendingStallIdr.set(false);
+            pendingStallIdr.set(null);
             lastStallFramesIn = r.numFramesIn;
             lastStallFramesOut = r.numFramesOut;
             return;
         }
+        int resetIn = inputsAtReset;
         int framesIn = r.numFramesIn;
         int framesOut = r.numFramesOut;
-        int deltaIn = framesIn - lastStallFramesIn;
+        int deltaIn = framesIn - Math.max(lastStallFramesIn, resetIn);
         int deltaOut = framesOut - lastStallFramesOut;
         lastStallFramesIn = framesIn;
         lastStallFramesOut = framesOut;
 
         if (deltaOut > 0 || deltaIn <= 0) {
             outputStallSeconds = 0;
-            pendingStallIdr.set(false);
+            pendingStallIdr.set(null);
             return;
         }
         if (r.codecRecoveryType.get() != MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE || r.hangResetPending) {
             return;
         }
+        // A clean flush starts a new observation. A watchdog flush at tick four
+        // must still reach the reset deadline if the new queue stays silent.
+        if (outputStallSeconds < STALL_FLUSH_SECONDS && slowStartIn < resetIn) {
+            outputStallSeconds = 0;
+        }
+        if (outputStallSeconds == 0) {
+            slowStartIn = framesIn - deltaIn;
+        }
         outputStallSeconds++;
         if (outputStallSeconds == STALL_IDR_SECONDS) {
-            LimeLog.warning(r.telemetry.decoderName() + " accepted " + deltaIn +
-                    " frames with 0 outputs over " + outputStallSeconds + " s; requesting IDR");
-            pendingStallIdr.set(true);
+            pendingStallIdr.set(new StallWindow(slowStartIn, framesOut));
         } else if (outputStallSeconds == STALL_FLUSH_SECONDS) {
             LimeLog.warning(r.telemetry.decoderName() + " produced 0 outputs over " +
                     outputStallSeconds + " s; flushing decoder");
@@ -579,12 +755,12 @@ final class MediaCodecRecovery {
             }
         } else if (outputStallSeconds >= STALL_RESET_SECONDS) {
             outputStallSeconds = 0;
-            pendingStallIdr.set(false);
+            pendingStallIdr.set(null);
             int stallMs = STALL_RESET_SECONDS * 1000;
             if (!resetHungDecoder(stallMs, true)) {
                 r.telemetry.failDecoder(r.telemetry.decoderName() + " produced no output for " + stallMs + " ms" +
                         (r.framesOutAtHangReset != r.numFramesOut ? "" : hangResetWithoutKeys ?
-                                ", also after its setup without vendor low-latency keys" : ", also after a reset"),
+                                ", also after its setup without " + droppedKind() : ", also after a reset"),
                         new MediaCodecDecoderRenderer.DecoderHungException(stallMs));
             }
         }
@@ -594,15 +770,36 @@ final class MediaCodecRecovery {
         return resetHungDecoder(deltaMs, false);
     }
 
+    /**
+     * The low-latency keys the configured decoder was asked for: the vendor's, and Android's own flag. A hang
+     * may come from either (nightjar#243: AV1 on an Amlogic box).
+     */
+    private List<String> askedLowLatencyKeys() {
+        List<String> keys = new ArrayList<>(r.lowLatencyKeysVendor);
+        if (r.session.lowLatencyKeysApplied.contains(VendorKeyHangs.ANDROID_FLAG)) keys.add(0, VendorKeyHangs.ANDROID_FLAG);
+        return keys;
+    }
+
+    /** What the log calls the keys the configured decoder goes without after a hang. */
+    String droppedKind() {
+        MediaCodecDecoderRenderer.HungKeys hung = r.session.hungKeysOfConfigured();
+        return hung == null ? "vendor low-latency keys" : hung.kind();
+    }
+
     boolean resetHungDecoder(int deltaMs, boolean outputStall) {
         // Hung without its keys before it ran well: the keys were not all of it, nothing is recorded.
         // Cleared before the reset's frames and uptime change, which recordVendorKeyHang reads first.
         r.session.vendorKeyHangUnrecorded.set(false);
-        List<String> vendorKeys = r.lowLatencyKeysVendor;
         String decoder = r.session.lowLatencyKeysDecoder;
+        MediaCodecDecoderRenderer.HungKeys earlier = decoder == null ? null : r.hungKeys.get(decoder);
+        // The vendor keys are the likelier cause and go first, but AV1 loses Android's flag with them (nightjar#243).
+        boolean vendorKeysFirst = earlier == null && !r.lowLatencyKeysVendor.isEmpty() && !r.session.streamsAv1();
+        List<String> askedKeys = vendorKeysFirst ? new ArrayList<>(r.lowLatencyKeysVendor) : askedLowLatencyKeys();
+        // Set up without its vendor keys before, in this stream or an earlier one, it still had Android's flag to lose.
+        boolean nothingLeft = earlier != null && (earlier.withAndroidFlag() || askedKeys.isEmpty());
         final int framesOut = r.numFramesOut;
-        int decision = NightjarPolicyJni.decoderRecoveryOp(2, !vendorKeys.isEmpty(), decoder != null,
-                decoder != null && r.hungKeys.containsKey(decoder), r.codecRecoveryAttempts, framesOut, framesOutAtLastRecovery,
+        int decision = NightjarPolicyJni.decoderRecoveryOp(2, !askedKeys.isEmpty(), decoder != null,
+                nothingLeft, r.codecRecoveryAttempts, framesOut, framesOutAtLastRecovery,
                 r.framesOutAtHangReset, SystemClock.uptimeMillis(), uptimeAtLastRecoveryMs, uptimeAtHangResetMs);
         if ((decision & 4) != 0) {
             LimeLog.info("Codec recovery attempts refilled after " + (framesOut - framesOutAtLastRecovery) + " frames since the last");
@@ -633,7 +830,10 @@ final class MediaCodecRecovery {
                 uptimeAtHangResetMs = SystemClock.uptimeMillis();
                 hangResetWithoutKeys = withoutKeys;
                 if (withoutKeys) {
-                    r.hungKeys.put(decoder, new MediaCodecDecoderRenderer.HungKeys(vendorKeys, false));
+                    if (earlier != null) {
+                        for (String key : earlier.keys) if (!askedKeys.contains(key)) askedKeys.add(key);
+                    }
+                    r.hungKeys.put(decoder, new MediaCodecDecoderRenderer.HungKeys(askedKeys, false));
                     r.restartWithoutVendorKeys = true;
                 }
             }
@@ -649,15 +849,16 @@ final class MediaCodecRecovery {
             LimeLog.warning(r.telemetry.decoderName() + " " + hangVerb + " for " + deltaMs +
                     " ms; falling back to " + r.codecSelector.dolbyVisionBaseCodec() + " base layer");
         } else if (withoutKeys) {
-            LimeLog.warning(r.telemetry.decoderName() + " " + hangVerb + " for " + deltaMs + " ms with its vendor low-latency keys" +
+            LimeLog.warning(r.telemetry.decoderName() + " " + hangVerb + " for " + deltaMs + " ms with its " +
+                    MediaCodecDecoderRenderer.HungKeys.kind(askedKeys) +
                     (afterReset ? ", again after a reset" : "") + "; setting it up again without them: " +
-                    MediaCodecTelemetry.describeKeys(vendorKeys));
+                    MediaCodecTelemetry.describeKeys(askedKeys));
         } else {
             LimeLog.warning(r.telemetry.decoderName() + " " + hangVerb + " for " + deltaMs + " ms; resetting it");
         }
         long timeoutMs = r.hangResetTimeoutMs;
         String recovery = dvFallback ? "its fallback to " + r.codecSelector.dolbyVisionBaseCodec() :
-                withoutKeys ? "its setup without vendor low-latency keys" : "its reset";
+                withoutKeys ? "its setup without " + MediaCodecDecoderRenderer.HungKeys.kind(askedKeys) : "its reset";
         Thread watchdog = new Thread(() -> {
             long deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L;
             try {
@@ -698,8 +899,8 @@ final class MediaCodecRecovery {
             return;
         }
         VendorKeyHangs.record(r.context, decoder, hung.keys);
-        LimeLog.warning(r.telemetry.decoderName() + " ran well without the vendor low-latency keys it took no input with (" +
-                MediaCodecTelemetry.describeKeys(hung.keys) + "); the next streams start it without them until an app or system update");
+        LimeLog.warning(r.telemetry.decoderName() + " ran well without the " + hung.kind() + " it hung with (" +
+                MediaCodecTelemetry.describeKeys(hung.keys) + "); the next streams start it without them until a system update");
     }
 
     // The recovery attempts are refilled once the decoder put out CR_REFILL_FRAMES frames over at

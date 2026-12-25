@@ -10,6 +10,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import com.limelight.LimeLog;
@@ -22,6 +23,7 @@ import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nativeapi.NativeApiException;
 import com.limelight.nativeapi.NativePcPower;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.PairingLink;
@@ -56,6 +58,33 @@ final class HostFlowRoutes {
     private HostFlowRoutes() {
     }
 
+    /** A pre-pairing capability selects local instructions only. Never open a URL supplied by an unpaired PC. */
+    static int pairingGuide(ComputerDetails computer) {
+        if (computer.caps.has(HostCapabilities.Feature.PAIRING_GUIDE)) return R.string.pair_guide_devices;
+        if (computer.caps.has(HostCapabilities.Feature.WEB_UI)) return R.string.pair_pairing_help;
+        return R.string.pair_guide_generic;
+    }
+
+    private static String pairingDeviceName() {
+        return Build.MODEL != null && !Build.MODEL.isEmpty() ? Build.MODEL : "Nightjar";
+    }
+
+    /** Name the model in the UI only when the unchanged request label is readable. */
+    static String pairingModel(String model) {
+        if (model == null || model.length() > 64 || Build.UNKNOWN.equalsIgnoreCase(model.trim())) return null;
+        boolean readable = false;
+        for (int i = 0; i < model.length();) {
+            int c = model.codePointAt(i);
+            // Some manufacturer strings contain separators or punctuation the PC refuses as a device name.
+            if (Character.isISOControl(c) || Character.getType(c) == Character.FORMAT
+                    || Character.getType(c) == Character.SURROGATE || !Character.isDefined(c)
+                    || c == 0x2028 || c == 0x2029 || "<>\"`%$\\|;^".indexOf(c) >= 0) return null;
+            readable |= Character.isLetterOrDigit(c);
+            i += Character.charCount(c);
+        }
+        return readable ? model : null;
+    }
+
     static boolean refused(int status) {
         return NightjarPolicyJni.pairingRefusedStatus(status);
     }
@@ -84,6 +113,18 @@ final class HostFlowRoutes {
             case 8: return R.string.pair_connection_fix;
             default: return R.string.pair_fail;
         }
+    }
+
+    /**
+     * Why a pairing failed: the PC's own words, quoted, when they say what to do; else Nightjar's advice, followed
+     * by those words. The native side sends only cleaned words that came from the PC being paired.
+     */
+    static String pairFailureText(Context context, JSONObject result) {
+        String advice = context.getString(pairFailureRes(result.optInt("kind", 10)));
+        String reason = result.optString("reason", "");
+        if (reason.isEmpty()) return advice;
+        String says = context.getString(R.string.pair_pc_says, reason);
+        return result.optBoolean("reason_complete") ? says : advice + "\n\n" + says;
     }
 
     static boolean alreadyPaired(PairState state, PairingLink link, X509Certificate pinned) {
@@ -365,12 +406,20 @@ final class HostFlowRoutes {
     static AlertDialog showPairOneTimePinDialog(
             Activity activity, ComputerDetails computer, BiConsumer<String, String> onSubmit) {
         View fields = activity.getLayoutInflater().inflate(R.layout.dialog_pair_otp, null);
+        TextView name = fields.findViewById(R.id.pair_otp_pc);
+        if (android.text.TextUtils.isEmpty(computer.displayName())) name.setVisibility(View.GONE);
+        else name.setText(computer.displayName());
+        com.limelight.ui.FieldLook.apply(fields.findViewById(R.id.pair_pin_field));
+        com.limelight.ui.FieldLook.apply(fields.findViewById(R.id.pair_passphrase_field));
         EditText pin = fields.findViewById(R.id.pair_pin);
         pin.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        // A password's type brings a typewriter's face with it.
+        pin.setTypeface(com.limelight.ui.AppTheme.face(activity));
         pin.setFilters(new InputFilter[] {new InputFilter.LengthFilter(4)});
         pin.setSaveEnabled(false);
         EditText passphrase = fields.findViewById(R.id.pair_passphrase);
         passphrase.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        passphrase.setTypeface(com.limelight.ui.AppTheme.face(activity));
         passphrase.setSingleLine(true);
         passphrase.setSaveEnabled(false);
         pin.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);
@@ -394,18 +443,21 @@ final class HostFlowRoutes {
             // The PIN is what the PC shows first: focus it, not the Pair button.
             pin.requestFocus();
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            String pinValue = pin.getText().toString();
-            String passphraseValue = passphrase.getText().toString();
-            if (!pinValue.matches("[0-9]{4}")) {
-                pin.setError(activity.getString(R.string.pair_otp_invalid_pin));
-                return;
-            }
-            if (passphraseValue.codePointCount(0, passphraseValue.length()) < 4) {
-                passphrase.setError(activity.getString(R.string.pair_otp_invalid_passphrase));
-                return;
-            }
-            dialog.dismiss();
-            onSubmit.accept(pinValue, passphraseValue);
+                if (!dialog.isShowing() || activity.isFinishing() || activity.isDestroyed()) return;
+                String pinValue = pin.getText().toString();
+                String passphraseValue = passphrase.getText().toString();
+                if (!pinValue.matches("[0-9]{4}")) {
+                    pin.requestFocus();
+                    pin.setError(activity.getString(R.string.pair_otp_invalid_pin));
+                    return;
+                }
+                if (passphraseValue.codePointCount(0, passphraseValue.length()) < 4) {
+                    passphrase.requestFocus();
+                    passphrase.setError(activity.getString(R.string.pair_otp_invalid_passphrase));
+                    return;
+                }
+                dialog.dismiss();
+                onSubmit.accept(pinValue, passphraseValue);
             });
         });
         dialog.setOnDismissListener(ignored -> { pin.getText().clear(); passphrase.getText().clear(); });
@@ -475,7 +527,7 @@ final class HostFlowRoutes {
             byte[] clientCert = crypto == null ? new byte[0] : encodeCert(crypto.getClientCertificate());
             byte[] clientKey = crypto == null || crypto.getClientPrivateKey() == null
                     ? new byte[0] : crypto.getClientPrivateKey().getEncoded();
-            String deviceName = Build.MODEL != null && !Build.MODEL.isEmpty() ? Build.MODEL : "Nightjar";
+            String deviceName = pairingDeviceName();
             ComputerDetails.AddressTuple addr = ServerHelper.getCurrentAddressFromComputer(computer);
             int res = addr == null ? 3 : NightjarHostsJni.hostFlowUnpair(
                     addr.address, addr.port, computer.httpsPort, binder.getUniqueId(),
@@ -509,13 +561,16 @@ final class HostFlowRoutes {
 
     static void runPairWorker(
             Activity activity, HostActions actions, ComputerManagerService.ComputerManagerBinder binder,
-            ComputerDetails computer, PairingLink link, String pin, String oneTimePin,
+            ComputerDetails selected, PairingLink link, String pin, boolean oneTimePin,
             String passphrase, int generation) {
+        ComputerDetails computer = new ComputerDetails(selected);
         String message = null;
         boolean success = false;
         long httpHandle = 0;
         try {
             binder.waitForPollingStopped();
+            if (!actions.currentPairing(generation)) return;
+            String selection = binder.pairingSelection(computer);
             ComputerDetails.AddressTuple addr = ServerHelper.getCurrentAddressFromComputer(computer);
             if (addr == null) {
                 message = activity.getString(R.string.pair_connection_fix);
@@ -524,7 +579,7 @@ final class HostFlowRoutes {
                 byte[] clientCert = crypto == null ? new byte[0] : encodeCert(crypto.getClientCertificate());
                 byte[] clientKey = crypto == null || crypto.getClientPrivateKey() == null
                         ? new byte[0] : crypto.getClientPrivateKey().getEncoded();
-                String deviceName = Build.MODEL != null && !Build.MODEL.isEmpty() ? Build.MODEL : "Nightjar";
+                String deviceName = pairingDeviceName();
                 httpHandle = NightjarHttpJni.clientCreate(addr.address, addr.port, computer.httpsPort,
                         binder.getUniqueId(), clientCert, clientKey, encodeCert(computer.serverCert), deviceName);
                 if (httpHandle <= 0) {
@@ -533,26 +588,33 @@ final class HostFlowRoutes {
                     NightjarHttpJni.clientCancelPendingRequests(httpHandle);
                     return;
                 } else {
-                    int mode = link != null ? 2 : (oneTimePin != null ? 1 : 0);
+                    int mode = link != null ? 2 : (oneTimePin ? 1 : 0);
                     JSONObject res = new JSONObject(NightjarHostsJni.hostFlowPair(
-                            httpHandle, binder.hostManagerHandle(), mode, pin,
+                            httpHandle, binder.hostManagerHandle(), selection, mode, pin,
                             passphrase == null ? "" : passphrase, link == null ? "" : link.text,
                             computer.serverCert != null, computer.runningGameId != 0));
                     if (res.optBoolean("ok")) {
                         byte[] der = Base64.decode(res.optString("cert_b64", ""), Base64.DEFAULT);
                         ComputerDetails stored = binder.getComputer(computer.uuid);
-                        if (stored != null && der.length > 0) {
-                            stored.serverCert = (X509Certificate) CertificateFactory.getInstance("X.509")
+                        if (stored != null && der.length > 0 && computer.serverId().equals(stored.serverId())
+                                && java.util.Objects.equals(stored.serverCert, computer.serverCert)) {
+                            X509Certificate certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
                                     .generateCertificate(new ByteArrayInputStream(der));
-                            binder.setServerCertificate(computer.uuid, der);
-                            binder.invalidateStateForComputer(computer.uuid);
-                            success = true;
-                            com.limelight.console.SetupCard.offer(activity.getApplicationContext(), stored);
+                            // The HTTP call can return while a cancellation or a replacement request is in flight.
+                            if (!actions.currentPairing(generation)) return;
+                            if (binder.savePairing(selection, der)) {
+                                stored.serverCert = certificate;
+                                binder.invalidateStateForComputer(computer.uuid);
+                                success = true;
+                                com.limelight.console.SetupCard.offer(activity.getApplicationContext(), stored);
+                            } else {
+                                message = activity.getString(R.string.pair_fail);
+                            }
                         } else {
                             message = activity.getString(R.string.pair_fail);
                         }
                     } else {
-                        message = activity.getString(pairFailureRes(res.optInt("kind", 10)));
+                        message = pairFailureText(activity, res);
                     }
                 }
             }
@@ -567,7 +629,8 @@ final class HostFlowRoutes {
         }
         final boolean paired = success;
         final String failure = message;
-        activity.runOnUiThread(() -> actions.showPairingResult(generation, paired, failure, computer, oneTimePin, link != null));
+        final boolean fromLink = link != null;
+        activity.runOnUiThread(() -> actions.showPairingResult(generation, paired, failure, computer, oneTimePin, fromLink));
     }
 
     static CoopSheet.Ui coopUi(

@@ -4,11 +4,44 @@
 
 Nightjar implements the DualSense waveform extension that [Vibepollo](https://github.com/Nonary/Vibepollo) and Rubylight hosts send. A USB-connected DualSense or DualSense Edge can receive the game's distinct left/right actuator samples alongside input, adaptive triggers and lights. On hosts that support it (Rubylight), controller speaker, headset and microphone audio are carried too. Older releases and Vibepollo's waveform-only extension do not provide these additional audio paths.
 
+## Which settings do I need?
+
+Ordinary vibration needs none, as long as **Settings → Controller → Vibration** isn't **Off**. **Off** also stops the DualSense haptics described here. **Controller test** on the same page shows whether your controller vibrates. The settings below are for games with their own DualSense haptics, and for games that send no vibration at all.
+
+### Games with their own DualSense haptics
+
+| Controller | Android | Windows, Linux and macOS |
+| --- | --- | --- |
+| DualSense or DualSense Edge, by USB | **USB DualSense driver** and **USB DualSense audio and haptics** | **USB DualSense audio and haptics** |
+| DualSense or DualSense Edge, by Bluetooth | **Waveform-to-rumble fallback**, felt as ordinary vibration | **USB DualSense audio and haptics** |
+| Razer Kishi Ultra, in HID mode | **Emulated controller → PlayStation**. Allow Nightjar's USB access when it asks, before the stream | Ordinary vibration only |
+| Razer Kishi Ultra, in Xbox mode | **Always use the USB driver**, **Emulated controller → PlayStation** and **Waveform-to-rumble fallback**, felt as ordinary vibration | Ordinary vibration only |
+| GameSir G8+ MFi and other controllers with ordinary vibration | **Emulated controller → PlayStation** and **Waveform-to-rumble fallback**, felt as ordinary vibration | Ordinary vibration only |
+
+- **Where they are:** **Waveform-to-rumble fallback** is under **Settings → Audio**, the others under **Settings → Controller**. Open **More settings** at the end of the page (**More … settings** on Windows, Linux and macOS).
+- **On the PC:** Rubylight needs **Steam Deck and DualSense USB audio and haptics** from its installer. **Virtual controller type** can stay on **Automatic**.
+- **Why PlayStation:** a game sends these haptics only to a DualSense. On **Automatic**, the PC gives you one if yours is a PlayStation controller or has motion sensors or a touchpad. Most others become an Xbox controller. With **PlayStation**, games may show PlayStation buttons.
+- **Does it work?** On Android, **Waveform haptics** in the Control Center shows whether a DualSense or a Razer Kishi connected by USB is ready, and plays a test pulse. No game is needed.
+- **Razer Kishi Ultra in HID mode:** ordinary game vibration needs only that USB access.
+- Start a new stream after changing any of these settings.
+- iPhone, iPad and Apple TV get ordinary vibration only.
+
+### Games that send no vibration
+
+Nightjar or Rubylight can make vibration from the game's sound. Use one of these two, not both:
+
+| What you want to feel it on | Setting |
+| --- | --- |
+| The phone or tablet itself, or a controller with ordinary vibration | Nightjar's **Settings → Audio → Audio-to-haptics**. Choose where with **Audio-to-haptics output** on Android and **Haptics output** on iPhone and iPad |
+| A DualSense set up as above | Rubylight's **Settings → Sound & controls → Controllers → Host audio-to-haptics** |
+
+With **Waveform-to-rumble fallback** on, a controller with ordinary vibration plays **Host audio-to-haptics**, too. While it does, Nightjar's own **Audio-to-haptics** stays silent on that controller.
+
 ## Setup
 
 1. Enable **Settings → Controller → USB DualSense driver** and **USB DualSense audio and haptics** on Android. Both are off by default. Nightjar for Windows, Linux and macOS has one switch, **Settings → Controller → USB DualSense audio and haptics** (off by default); the Android permission steps below do not apply there.
 2. Connect the controller by USB, grant Android's USB access request and start a new stream. Reconnect the controller and stream after changing the option.
-3. Enable DualSense haptics on the host. On a Windows Rubylight host, select the bundled **USB audio and haptics support** installer component and set **Controller type** (**Sound & controls → Controllers** in its console) to **Automatic** or **DualSense with waveform haptics (USB/IP)**. See [host setup](https://github.com/RamazanKara/Rubylight/blob/main/docs/dualsense-haptics.md). For waveform-only support with Vibepollo, follow [its host instructions](https://github.com/Nonary/Vibepollo/blob/8b3ea1c4a41c383752475ffa551168a16b024d48/docs/windows-dualsense-haptics.md).
+3. Enable DualSense haptics on the host. On a Windows Rubylight host, select the bundled **USB audio and haptics support** installer component and set **Virtual controller type** (**Settings → Sound & controls → Controllers** in its console) to **Automatic** or **DualSense (USB/IP, waveform haptics)**. See [host setup](https://github.com/RamazanKara/Rubylight/blob/main/docs/dualsense-haptics.md). For waveform-only support with Vibepollo, follow [its host instructions](https://github.com/Nonary/Vibepollo/blob/8b3ea1c4a41c383752475ffa551168a16b024d48/docs/windows-dualsense-haptics.md).
 4. Enable native DualSense support in a compatible game. Steam Input translation can prevent the game from seeing the native controller and its audio endpoint.
 5. For controller microphone input, enable microphone streaming and grant Android's recording permission. Select the virtual DualSense microphone in the host game or voice application. The controller mute button and the Control Center's **Microphone** share one mute setting; host mute commands and Android's global microphone mute also stop USB capture.
 

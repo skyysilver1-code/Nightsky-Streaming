@@ -95,6 +95,7 @@ public class FileTransferRecreationTest {
                 .setup();
         FileTransferActivity.TransferWork work = screen.get().work;
         assertEquals(1, work.waiting.size());
+        assertTrue(RunningTransfers.busy());
         Engine engine = new Engine();
         work.engine = engine;
         work.controller = new FileTransferController(engine, HOST, work.workers, work.handler::post, work);
@@ -107,6 +108,7 @@ public class FileTransferRecreationTest {
         assertEquals("nothing was cancelled", 0, engine.cancelAlls);
         assertFalse(engine.destroyed);
         assertEquals("the share is not taken again", 1, work.waiting.size());
+        assertTrue(RunningTransfers.busy());
 
         // Leaving the screen for good cancels what has not finished.
         screen.get().finish();
@@ -114,6 +116,7 @@ public class FileTransferRecreationTest {
         assertEquals(1, engine.cancelAlls);
         assertTrue(engine.destroyed);
         assertTrue(work.workers.isShutdown());
+        assertFalse(RunningTransfers.busy());
     }
 
     @Test
@@ -457,7 +460,12 @@ public class FileTransferRecreationTest {
     }
 
     private static View find(View view, String text) {
-        if (view instanceof TextView && text.contentEquals(((TextView) view).getText())) return view;
+        if (view instanceof TextView && text.contentEquals(((TextView) view).getText())) {
+            // A row is pressed as a whole: its name stands for it.
+            View pressed = view;
+            while (!pressed.isClickable() && pressed.getParent() instanceof ViewGroup) pressed = (View) pressed.getParent();
+            return pressed.isClickable() ? pressed : view;
+        }
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) {

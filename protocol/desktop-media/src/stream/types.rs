@@ -5,20 +5,21 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nightjar_core::http::{App, AppRole, Availability, ClientIdentity, NativeCapabilities, ServerInfo};
+use nightjar_core::http::{
+    App, AppRole, Availability, ClientIdentity, NativeCapabilities, ServerInfo,
+};
 use nightjar_core::session::Session;
 use rubylight_protocol::control::Reconfigure;
 
 use super::{
-    color_probe, overlay, pipeline, present::PacingMode, rate_change, recovery,
-    MSG_HOST_NOT_PNG, MSG_HOST_UNCONVERTIBLE_IMAGE,
-    MSG_HOST_UNREADABLE_IMAGE, MSG_IMAGE_CLIPBOARD_FORBIDDEN, MSG_IMAGE_CLIPBOARD_NO_ANSWER,
-    MSG_IMAGE_TOO_LARGE, MSG_LOCAL_NOT_PNG, MSG_SHORTCUT_NEEDS_SYSTEM_KEYS,
-    MSG_SHORTCUT_NOT_TAKING_INPUT,
+    MSG_HOST_NOT_PNG, MSG_HOST_UNCONVERTIBLE_IMAGE, MSG_HOST_UNREADABLE_IMAGE,
+    MSG_IMAGE_CLIPBOARD_FORBIDDEN, MSG_IMAGE_CLIPBOARD_NO_ANSWER, MSG_IMAGE_TOO_LARGE,
+    MSG_LOCAL_NOT_PNG, MSG_SHORTCUT_NEEDS_SYSTEM_KEYS, MSG_SHORTCUT_NOT_TAKING_INPUT, color_probe,
+    overlay, pipeline, present::PacingMode, rate_change, recovery,
 };
-use crate::config::{HostRecord, OverlayCorner, OverlayMode, QualityMode, Settings};
+use crate::config::{HostRecord, OverlayCorner, OverlayMode, QualityMode, Settings, VideoScaling};
 use crate::media::Hardware;
-use crate::strings::{tr, trf};
+use crate::strings::{notice_shown, tr, trf};
 
 pub use nightjar_desktop_config::stream_types::Display;
 
@@ -36,6 +37,12 @@ pub struct LaunchPlan {
     /// Whether `app` is an entry of the PC's list; a resume of a game it does not list is not.
     pub listed: bool,
     pub resume: bool,
+    /// Starts the game or resumes it, as the PC says at the start: `resume` is only what was known
+    /// before. A split screen side's start, which asks for the game and not for a running one.
+    pub start_or_resume: bool,
+    /// Also true for a manual monitor or input-only reconnect, which has neither
+    /// an app to resume nor an automatic recovery budget.
+    pub reconnecting: bool,
     /// The whole video packet size the session being resumed asked the PC for, encryption header
     /// included (0 when none is known): a reconnect carries it into the resume, which probes
     /// nothing while the old session may run. It is the launch's request, never the ANNOUNCE's
@@ -45,6 +52,9 @@ pub struct LaunchPlan {
     /// user chose Stream here too. `/resume` starts nothing, so a closed game stays closed.
     /// Only that start: a reconnect of it checks as any other (`rejoin`).
     pub join: bool,
+    /// The user joined this game when the stream began, however often it reconnected since: only
+    /// joining it again leads back, as the PC names the game to its owner alone.
+    pub joined: bool,
     /// Input-only on a PC without its own mode: an ordinary small stream, shown and played nowhere.
     pub small_stream_input_only: bool,
     /// An input-only session that carries only this device's microphone (`Feature::MicOnly`):
@@ -69,6 +79,8 @@ pub struct LaunchPlan {
     /// The renderer's Direct3D 11 device when PyroWave decodes on the GPU (`pyrowave_decoder`).
     pub gpu_decoder: Option<pipeline::GpuDevice>,
     pub packed_modes: u8,
+    /// Why the stream starts without 4:4:4 that was asked for (`sharp_color::without_444`).
+    pub without_444: Option<String>,
     /// The 4:4:4 and 10-bit formats this device decodes and draws, and why the others are not
     /// (`color_probe::probe`); `(0, "")` when neither setting asks for them.
     pub color_decodable: (u32, String),
@@ -123,6 +135,49 @@ pub struct LaunchPlan {
     pub resume_quality: Option<Reconfigure>,
 }
 
+/// What the Control Center says under a bitrate the player set ([`Streaming::start_bitrate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartBitrate {
+    /// The next stream starts with another one; this one can be kept.
+    Offered,
+    /// The next stream starts with it, in kbps.
+    Kept(u32),
+}
+
+impl LaunchPlan {
+    /// The HTTP port the PC names itself, which its stream's ports are counted from: a router may
+    /// forward another one to it.
+    pub fn http_port(&self) -> u16 {
+        [self.info.external_port, self.record.http_port]
+            .into_iter()
+            .find(|port| *port != 0)
+            .unwrap_or(nightjar_core::http::DEFAULT_HTTP_PORT)
+    }
+
+    /// The Control Center's row under a bitrate the player set: whether the next stream starts with
+    /// it, or None without one. None too while the PC runs another one (`applied_kbps`: the Stream
+    /// Doctor's trial), and where a start would not take it: a limit for mobile data lowers it, or
+    /// the settings hold another codec's bitrate.
+    pub fn start_bitrate(&self, applied_kbps: i32, pyrowave: bool) -> Option<StartBitrate> {
+        let starts_with = self.bitrate_before_manual?;
+        let set = self.settings.bitrate_kbps;
+        let mobile = self.network.cellular || self.network.metered;
+        let limited =
+            mobile && (self.bitrate_limit_kbps > 0 || self.settings.mobile_bitrate_kbps > 0);
+        if limited
+            || i32::try_from(set) != Ok(applied_kbps)
+            || pyrowave != self.settings.codec.is_pyrowave()
+        {
+            return None;
+        }
+        Some(if starts_with == set {
+            StartBitrate::Kept(set)
+        } else {
+            StartBitrate::Offered
+        })
+    }
+}
+
 /// Optional host platform and version metadata gathered from Native API `/capabilities`
 /// (with `ServerInfo::app_version` as fallback for older or third-party hosts).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -142,6 +197,8 @@ pub struct Facts {
     pub height: i32,
     pub fps: i32,
     pub bitrate_kbps: i32,
+    /// Nobody chose a bitrate, and the network is metered: the stream started below its default.
+    pub bitrate_lowered: bool,
     /// The whole video packet size this launch asked the PC for, encryption header included: what
     /// an automatic reconnect carries. Not the ANNOUNCE's size, which has the 32-byte header taken
     /// off already and would lose another 32 on every reconnect.
@@ -188,6 +245,8 @@ pub struct Facts {
     pub party_audio: bool,
     /// The host listed `0x554C` in DESCRIBE for live Party Audio control sync.
     pub party_audio_control: bool,
+    /// Who places this stream's sound around the player (Spatial sound).
+    pub spatial_sound: super::spatial_sound::Start,
     /// Whether the PC forwards USB devices and lets this device attach them; asked only while
     /// the setting is on.
     pub usb: Availability,
@@ -199,6 +258,11 @@ pub struct Facts {
     /// Early decode was asked for on a PyroWave stream but the host sent no records, so the
     /// frames arrive whole; the overlay and the log say so.
     pub early_without_records: bool,
+    /// HDR was asked for and the stream has none: what to tell the player, once per PC
+    /// (`hdr_lost_notice`).
+    pub hdr_lost: Option<String>,
+    /// What a packed 4:4:4 HDR stream asked of HDR10+, for the statistics overlay.
+    pub packed_hdr10_plus: super::packed444::tone::Hdr10Plus,
     /// What "Prefer YUV 4:4:4" and "10-bit color (SDR)" came to, told once the stream starts.
     pub color_notice: Option<String>,
     /// PyroWave was chosen and the stream runs another codec: what to tell the player, once per
@@ -213,6 +277,8 @@ pub struct Facts {
     /// Jumbo video packets were asked for but did not pass the pre-flight or the PC's offer, so
     /// the stream uses normal packets: what to tell the player.
     pub jumbo_fallback: Option<String>,
+    /// Jumbo video packets were not tested, because they passed on this network before.
+    pub jumbo_untested: bool,
     /// The chosen codec isn't decoded here and the stream runs another (`codec_fallback`): what
     /// to tell the player.
     pub codec_fallback: Option<String>,
@@ -223,12 +289,17 @@ pub struct Facts {
     /// Host version, OS, GPU, and driver metadata when advertised by the host.
     pub host_diagnostics: HostDiagnostics,
     /// Frame Warp's state, shared with the session, while the PC offered it to a stream with the
-    /// setting on (`connect::frame_warp_for`).
+    /// setting on, or motion cover's, which draws through it (`connect::frame_warp_for`).
     pub frame_warp: Option<Arc<nightjar_core::frame_warp::FrameWarp>>,
     /// Why a played stream with the setting on runs without Frame Warp: the PC does not offer
     /// it, or its streaming app needs updating (`Refusal::None` otherwise).
     pub frame_warp_refused: super::frame_warp_v2::Refusal,
-    #[cfg_attr(not(windows), allow(dead_code))] pub wlan_streaming: bool,
+    /// The route to the host is Wi-Fi, for Stream Doctor Wi-Fi keep-awake offers and advice.
+    pub wireless: bool,
+    /// Host negotiated Wi-Fi radio keep-awake (`a=x-rl-video[0].wifiKeepAwake`) at launch.
+    pub wifi_keepawake_active: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub wlan_streaming: bool,
 }
 
 /// Why a stream ended.
@@ -307,7 +378,11 @@ pub enum SheetChord {
 
 /// The chord's step for the menu's state; `session_page` is whether the Session page is open and
 /// busy. The sheet draws only without the Session page, so the chord there leaves the page for it.
-pub fn sheet_chord(menu_visible: bool, sheet: Option<Sheet>, session_page: Option<bool>) -> SheetChord {
+pub fn sheet_chord(
+    menu_visible: bool,
+    sheet: Option<Sheet>,
+    session_page: Option<bool>,
+) -> SheetChord {
     if !menu_visible {
         return SheetChord::Open(Sheet::FromChord);
     }
@@ -319,7 +394,10 @@ pub fn sheet_chord(menu_visible: bool, sheet: Option<Sheet>, session_page: Optio
 }
 
 /// What the main loop should do next.
-pub enum Wait { Now, For(Duration) }
+pub enum Wait {
+    Now,
+    For(Duration),
+}
 
 const TEARDOWN_PENDING: u8 = 0;
 const TEARDOWN_CLEAN: u8 = 1;
@@ -346,17 +424,27 @@ enum TeardownState {
 /// it must: before the renderer it decodes on goes, or before the next launch's HTTP request. Every
 /// drop is a choice, so the handle is handed to the app and never silently detached.
 #[must_use = "a dropped teardown is a session still stopping on the renderer's device"]
-pub struct Teardown(TeardownState);
+pub struct Teardown(TeardownState, Refused);
+
+/// Whether this teardown already kept a stream from starting.
+struct Refused(bool);
 
 impl Teardown {
     pub fn none() -> Self {
-        Self(TeardownState::None)
+        Self(TeardownState::None, Refused(false))
     }
 
     /// A permanently unfinished teardown: a live worker/decoder thread was abandoned or leaked and
     /// may still hold the renderer's GPU device until process exit.
     pub fn abandoned() -> Self {
-        Self(TeardownState::Abandoned)
+        Self(TeardownState::Abandoned, Refused(false))
+    }
+
+    /// Keeps a stream from starting because this one still ends, and says whether waiting can
+    /// still help: not once it kept an earlier start waiting too, or left a thread behind.
+    pub(in crate::stream) fn refuse_start(&mut self) -> bool {
+        let refused_before = std::mem::replace(&mut self.1.0, true);
+        !refused_before && !self.is_abandoned()
     }
 
     /// Whether this teardown is already known to have permanently abandoned/leaked a live worker.
@@ -406,7 +494,7 @@ impl Teardown {
                     Ok(true) if outcome.load(Ordering::Acquire) == TEARDOWN_CLEAN => true,
                     Ok(_) => {
                         eprintln!(
-                            "nightjar: SEVERE: a stream teardown abandoned a wedged video thread; \
+                            "nightjar: SEVERE: a stream teardown abandoned a wedged video or sound thread; \
                              keeping the GPU device alive until process exit"
                         );
                         self.0 = TeardownState::Abandoned;
@@ -449,19 +537,26 @@ pub fn spawn_background_checked(work: impl FnOnce() -> bool + Send + 'static) ->
     let spawned = std::thread::Builder::new()
         .name("nightjar teardown".into())
         .spawn(move || {
-            let work = taken.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            let work = taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             let clean = match work {
                 Some(work) => work(),
                 None => true,
             };
             worker_outcome.store(
-                if clean { TEARDOWN_CLEAN } else { TEARDOWN_ABANDONED },
+                if clean {
+                    TEARDOWN_CLEAN
+                } else {
+                    TEARDOWN_ABANDONED
+                },
                 Ordering::Release,
             );
             clean
         });
     match spawned {
-        Ok(handle) => Teardown(TeardownState::Running { handle, outcome }),
+        Ok(handle) => Teardown(TeardownState::Running { handle, outcome }, Refused(false)),
         Err(e) => {
             // Never let `work` drop here: it owns the session, and dropping it would run
             // the whole stop on this (UI) thread. Leak it instead — the session ends with
@@ -472,7 +567,10 @@ pub fn spawn_background_checked(work: impl FnOnce() -> bool + Send + 'static) ->
                  session it owns instead of stopping it on the UI thread — restart \
                  Nightjar so the wedged session ends with the process"
             );
-            let work = work.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            let work = work
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             if let Some(work) = work {
                 std::mem::forget(work);
             }
@@ -499,7 +597,9 @@ pub const LATENCY_CSV: &str = "nightjar-latency.csv";
 
 /// The once-a-second measurements as CSV, with their header.
 pub(super) fn statistics_csv(rows: &VecDeque<String>) -> String {
-    let mut csv = String::from("elapsed_ms,received_fps,decoded_fps,shown_fps,loss_percent,rtt_ms,decode_ms,render_ms,host_to_network_ms,latency_ms,bitrate_kbps\n");
+    let mut csv = String::from(
+        "elapsed_ms,received_fps,decoded_fps,shown_fps,loss_percent,rtt_ms,decode_ms,render_ms,host_to_network_ms,latency_ms,bitrate_kbps\n",
+    );
     for row in rows {
         csv.push_str(row);
     }
@@ -523,17 +623,31 @@ pub(super) fn image_error(error: nightjar_core::http::ImageClipboardError, send:
 
 /// Whether something automatic owns the bitrate, so the doctor's trial stays out of its way:
 /// the PC's adaptive bitrate, automatic quality, or the client-hint controller over 0x553C.
-pub(super) fn bitrate_automatic(adaptive_bitrate: bool, quality_mode: QualityMode, rate_change: Option<&rate_change::RateChange>) -> bool {
-    adaptive_bitrate || quality_mode != QualityMode::Off || rate_change.is_some_and(|rates| rates.hint_active())
+pub(super) fn bitrate_automatic(
+    adaptive_bitrate: bool,
+    quality_mode: QualityMode,
+    rate_change: Option<&rate_change::RateChange>,
+) -> bool {
+    adaptive_bitrate
+        || quality_mode != QualityMode::Off
+        || rate_change.is_some_and(|rates| rates.hint_active())
 }
 
 /// Why a shortcut cannot go to the PC now, as its toast says it; `None` sends it. A shortcut
 /// picked while the window had lost focus used to vanish without a word.
-pub(super) fn shortcut_refusal(ready: bool, system_keys: bool, keys: &[String]) -> Option<&'static str> {
+pub(super) fn shortcut_refusal(
+    ready: bool,
+    system_keys: bool,
+    keys: &[String],
+) -> Option<&'static str> {
     if !ready {
         return Some(MSG_SHORTCUT_NOT_TAKING_INPUT);
     }
-    if !system_keys && keys.iter().any(|key| matches!(crate::shortcuts::key_code(key), Some(0x5B | 0x5C))) {
+    if !system_keys
+        && keys
+            .iter()
+            .any(|key| matches!(crate::shortcuts::key_code(key), Some(0x5B | 0x5C)))
+    {
         return Some(MSG_SHORTCUT_NEEDS_SYSTEM_KEYS);
     }
     None
@@ -545,20 +659,100 @@ pub type OverlayChange = (Option<bool>, Option<OverlayMode>, Option<OverlayCorne
 
 /// What differs between the overlay the settings keep and the one on the stream; `None` when
 /// nothing does.
-pub(super) fn overlay_change(kept: (bool, OverlayMode, OverlayCorner), now: (bool, OverlayMode, OverlayCorner)) -> Option<OverlayChange> {
-    (now != kept).then(|| ((now.0 != kept.0).then_some(now.0), (now.1 != kept.1).then_some(now.1), (now.2 != kept.2).then_some(now.2)))
+pub(super) fn overlay_change(
+    kept: (bool, OverlayMode, OverlayCorner),
+    now: (bool, OverlayMode, OverlayCorner),
+) -> Option<OverlayChange> {
+    (now != kept).then(|| {
+        (
+            (now.0 != kept.0).then_some(now.0),
+            (now.1 != kept.1).then_some(now.1),
+            (now.2 != kept.2).then_some(now.2),
+        )
+    })
 }
 
-/// How long a stream's notice shows (the lost-network notice stays until a network returns).
-pub const TOAST_SHOWN: Duration = Duration::from_secs(4);
+/// The settings the stream menu changes for good, besides the overlay's: the ones Android's menu
+/// saves too (`GameTouchInput`, `GameVideoOutput.setVideoScaling`, `GameHostActions`), and the groups
+/// of keys chosen in the PC keyboard's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuSettings {
+    touch_mode: nightjar_policy::touch_modes::TouchMode,
+    onscreen_controls: bool,
+    audio_haptics: bool,
+    video_scaling: VideoScaling,
+    pc_keyboard_function_keys: bool,
+    pc_keyboard_number_row: bool,
+    pc_keyboard_navigation_keys: bool,
+    external_display: bool,
+}
+
+impl MenuSettings {
+    pub fn of(settings: &Settings) -> Self {
+        Self {
+            touch_mode: settings.touch_mode,
+            onscreen_controls: settings.show_onscreen_controls,
+            audio_haptics: settings.audio_haptics,
+            video_scaling: settings.video_scaling,
+            pc_keyboard_function_keys: settings.pc_keyboard_function_keys,
+            pc_keyboard_number_row: settings.pc_keyboard_number_row,
+            pc_keyboard_navigation_keys: settings.pc_keyboard_navigation_keys,
+            external_display: settings.external_display,
+        }
+    }
+
+    pub fn apply(self, settings: &mut Settings) {
+        settings.touch_mode = self.touch_mode;
+        settings.show_onscreen_controls = self.onscreen_controls;
+        settings.audio_haptics = self.audio_haptics;
+        settings.video_scaling = self.video_scaling;
+        settings.pc_keyboard_function_keys = self.pc_keyboard_function_keys;
+        settings.pc_keyboard_number_row = self.pc_keyboard_number_row;
+        settings.pc_keyboard_navigation_keys = self.pc_keyboard_navigation_keys;
+        settings.external_display = self.external_display;
+    }
+
+    /// Writes what differs from `kept` into `settings`, and only that: the other values may be this
+    /// PC's, game's or profile's own.
+    pub(super) fn store_changes(self, kept: Self, settings: &mut Settings) {
+        if self.touch_mode != kept.touch_mode {
+            settings.touch_mode = self.touch_mode;
+        }
+        if self.onscreen_controls != kept.onscreen_controls {
+            settings.show_onscreen_controls = self.onscreen_controls;
+        }
+        if self.audio_haptics != kept.audio_haptics {
+            settings.audio_haptics = self.audio_haptics;
+        }
+        if self.video_scaling != kept.video_scaling {
+            settings.video_scaling = self.video_scaling;
+        }
+        if self.pc_keyboard_function_keys != kept.pc_keyboard_function_keys {
+            settings.pc_keyboard_function_keys = self.pc_keyboard_function_keys;
+        }
+        if self.pc_keyboard_number_row != kept.pc_keyboard_number_row {
+            settings.pc_keyboard_number_row = self.pc_keyboard_number_row;
+        }
+        if self.pc_keyboard_navigation_keys != kept.pc_keyboard_navigation_keys {
+            settings.pc_keyboard_navigation_keys = self.pc_keyboard_navigation_keys;
+        }
+        if self.external_display != kept.external_display {
+            settings.external_display = self.external_display;
+        }
+    }
+}
 
 /// The notice `text` makes beside `showing` (its text and age): below it while it still shows,
 /// once only, else alone.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn joined_toast(showing: Option<(&str, Duration)>, text: &str) -> String {
     match showing {
-        Some((shown, age)) if age <= TOAST_SHOWN && !shown.is_empty() => {
-            if shown.lines().any(|line| line == text) { shown.to_owned() } else { format!("{shown}\n{text}") }
+        Some((shown, age)) if age <= notice_shown(shown) && !shown.is_empty() => {
+            if shown.lines().any(|line| line == text) {
+                shown.to_owned()
+            } else {
+                format!("{shown}\n{text}")
+            }
         }
         _ => text.to_owned(),
     }

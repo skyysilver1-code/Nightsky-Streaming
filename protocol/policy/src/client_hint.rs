@@ -346,7 +346,9 @@ impl Bitrate {
             ((u64::from(self.max_kbps) * u64::from(host_current_kbps))
                 / u64::from(host_ceiling_kbps)) as u32
         };
-        self.current_kbps = scaled.clamp(500, self.max_kbps);
+        // The player's limit may lie below 500 kbps: `clamp` panics when its lower bound is above
+        // the upper one, and the whole app ends with it.
+        self.current_kbps = scaled.max(500).min(self.max_kbps);
     }
 
     pub fn current_kbps(&self) -> u32 {
@@ -481,11 +483,28 @@ mod tests {
         }
     }
 
+    /// The desktop profile takes any limit from 1 kbps up, such as "5" typed for 5 Mbps.
+    #[test]
+    fn a_host_link_notice_keeps_a_limit_below_500_kbps() {
+        for limit in [1, 5, 400, 499] {
+            let mut c = Bitrate::new(20_000, limit, 0);
+            c.sync_host_link(10_000, 20_000);
+            assert_eq!(c.current_kbps(), limit);
+            c.sync_host_link(20_000, 20_000);
+            assert_eq!(c.current_kbps(), limit);
+        }
+        let mut c = Bitrate::new(20_000, 5000, 0);
+        c.sync_host_link(1, 20_000);
+        assert_eq!(c.current_kbps(), 500);
+    }
+
     #[test]
     fn healthy_high_bitrate_pyrowave_stream_never_clamps_and_recovers_to_full_rate() {
         // High-bitrate PyroWave streams (>800 Mbps: 4K60 900 Mbps, 4K120 1.49 Gbps, 2.5G 1.59 Gbps)
         // must never emit an unprovoked clamp down to 800 Mbps at t = 3 s on a 0%-loss link.
-        for initial_kbps in [900_000, 1_490_000, 1_592_525, 2_000_000, 2_831_156, 5_000_000, 8_000_000] {
+        for initial_kbps in [
+            900_000, 1_490_000, 1_592_525, 2_000_000, 2_831_156, 5_000_000, 8_000_000,
+        ] {
             let mut healthy = Bitrate::new(initial_kbps, 0, 0);
             assert_eq!(healthy.max_kbps(), initial_kbps);
             for second in 0..60 {
@@ -523,7 +542,10 @@ mod tests {
                 }
             }
         }
-        assert!(reached_full, "stream should recover back to 1,490,000 kbps, stopped at {prev}");
+        assert!(
+            reached_full,
+            "stream should recover back to 1,490,000 kbps, stopped at {prev}"
+        );
         assert_eq!(c.current_kbps(), 1_490_000);
     }
 
@@ -537,7 +559,11 @@ mod tests {
         assert_eq!(c.sample(&tick(3, 0.0)), None);
         assert_eq!(c.sample(&tick(4, 10.0)), Some(floor_4k60));
         c.applied(floor_4k60, 4000);
-        assert_eq!(c.sample(&tick(7, 10.0)), None, "already at PyroWave detail floor");
+        assert_eq!(
+            c.sample(&tick(7, 10.0)),
+            None,
+            "already at PyroWave detail floor"
+        );
 
         // Manual override to 1.59 Gbps preserves the PyroWave detail floor.
         c.overridden(1_592_525, 8000);
@@ -550,7 +576,11 @@ mod tests {
         at_floor.set_floor_kbps(floor_4k120);
         assert_eq!(at_floor.min_kbps(), floor_4k120 / 2);
         assert_eq!(at_floor.sample(&tick(3, 0.0)), None);
-        assert!(at_floor.sample(&tick(4, 10.0)).is_some_and(|kbps| kbps < floor_4k120));
+        assert!(
+            at_floor
+                .sample(&tick(4, 10.0))
+                .is_some_and(|kbps| kbps < floor_4k120)
+        );
     }
 
     /// An automatic reconnect starts again from the cut, below the same ceiling.

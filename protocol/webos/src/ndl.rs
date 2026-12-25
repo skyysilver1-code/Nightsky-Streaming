@@ -1,12 +1,17 @@
-//! LG's NDL DirectMedia (API v2, webOS 5 and later): the TV's hardware decoder fed with the
-//! stream's bitstream, drawn on the video plane under Nightjar's window. Audio and video share one
-//! load and one clock, as in ss4s's `ndl-webos5` module that moonlight-tv streams with.
+//! LG's NDL DirectMedia: the TV's hardware decoder fed with the stream's bitstream, drawn on
+//! the video plane under Nightjar's window. On webOS 5 and later (API v2) audio and video share
+//! one load and one clock, as in ss4s's `ndl-webos5` module that moonlight-tv streams with. TVs
+//! whose library has no v2 load (webOS 4 and earlier, API v1) fall back to the legacy path at
+//! the bottom of this file: H.264 video only, opened per stream, with audio elsewhere. One
+//! package serves both: the library a TV has decides, not the package.
 //!
-//! The declarations follow webosbrew's `NDL_directmedia_v2.h` and `NDL_directmedia_types.h`
+//! The v2 declarations follow webosbrew's `NDL_directmedia_v2.h` and `NDL_directmedia_types.h`
 //! after their correction of August 2026 (the sample rate order, the HDR struct's size and
-//! `NDL_DirectMediaInit`'s single argument). The library is opened at run time.
+//! `NDL_DirectMediaInit`'s single argument). The library is opened at run time, v2 first, so a
+//! TV with v2 never takes the legacy path.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use libloading::Library;
@@ -168,26 +173,115 @@ static MODE_STEREO: &CStr = c"stereo";
 static MODE_MONO: &CStr = c"mono";
 static MODE_6CH: &CStr = c"6-channel";
 
-/// NDL's load takes a callback for its player's events; Nightjar acts on none of them.
-extern "C" fn load_callback(_kind: c_int, _value: i64, _text: *const c_char) {}
+/// The player's events Nightjar follows, as ss4s and Punktfunk's webOS client found them: the load
+/// is ready (`LOADCOMPLETED`), and the player gave up.
+const PLAYER_LOADED: c_int = 0x16;
+const PLAYER_ERROR: c_int = 0x12;
+const NO_ERROR: i64 = i64::MIN;
 
-static NDL: OnceLock<Result<Ndl, String>> = OnceLock::new();
+/// What the callback of the current load said. It gets no context to find its [`Ndl`] with, and
+/// NDL has one load per process.
+static LOAD_CONFIRMED: AtomicBool = AtomicBool::new(false);
+static LAST_ERROR: AtomicI64 = AtomicI64::new(NO_ERROR);
 
-/// The TV's NDL, opened once; `Err` on a device or firmware without it.
+/// NDL's player tells its events on a thread of its own, some from inside the load: no locks here.
+extern "C" fn load_callback(kind: c_int, value: i64, _text: *const c_char) {
+    match kind {
+        PLAYER_LOADED => LOAD_CONFIRMED.store(true, Ordering::Release),
+        PLAYER_ERROR => LAST_ERROR.store(value, Ordering::Release),
+        _ => {}
+    }
+}
+
+/// Which media path this TV's NDL library supports, decided once by the symbols it exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaPath {
+    /// API v2 (webOS 5 and later): one load for video and audio.
+    DirectMedia,
+    /// API v1 only (webOS 4 and earlier): no `NDL_DirectMediaLoad`, video opened on its own.
+    Legacy,
+    /// No usable NDL library on this device.
+    Unavailable,
+}
+
+enum Opened {
+    DirectMedia(Ndl),
+    Legacy(LegacyNdl),
+    Unavailable(String),
+}
+
+static OPENED: OnceLock<Opened> = OnceLock::new();
+
+fn opened() -> &'static Opened {
+    OPENED.get_or_init(Ndl::open)
+}
+
+/// The media path this TV takes; opens the library on first call.
+pub fn media_path() -> MediaPath {
+    match opened() {
+        Opened::DirectMedia(_) => MediaPath::DirectMedia,
+        Opened::Legacy(_) => MediaPath::Legacy,
+        Opened::Unavailable(_) => MediaPath::Unavailable,
+    }
+}
+
+/// The TV's NDL v2, opened once; `Err` on a legacy TV or one without NDL.
 pub fn ndl() -> Result<&'static Ndl, String> {
-    NDL.get_or_init(Ndl::open).as_ref().map_err(Clone::clone)
+    match opened() {
+        Opened::DirectMedia(ndl) => Ok(ndl),
+        Opened::Legacy(_) => Err("this TV has the legacy NDL v1, not DirectMedia v2".to_owned()),
+        Opened::Unavailable(e) => Err(e.clone()),
+    }
+}
+
+/// The TV's legacy NDL v1, where that is the path it takes.
+pub fn legacy() -> Option<&'static LegacyNdl> {
+    match opened() {
+        Opened::Legacy(legacy) => Some(legacy),
+        _ => None,
+    }
 }
 
 /// Unloads and quits NDL if it was opened and initialised. Called on process exit before SDL tears
 /// down.
 pub fn shutdown() {
-    if let Some(Ok(ndl)) = NDL.get() {
-        ndl.quit();
+    match OPENED.get() {
+        Some(Opened::DirectMedia(ndl)) => ndl.quit(),
+        Some(Opened::Legacy(legacy)) => legacy.close_video(),
+        _ => {}
+    }
+}
+
+/// Selects the NDL ABI strictly from the v2 discriminator (`NDL_DirectMediaLoad`).
+/// A library exporting `NDL_DirectMediaLoad` is a DirectMedia v2 library and must never fall back
+/// to v1 signatures (which have incompatible parameter counts for `NDL_DirectMediaInit` and
+/// `NDL_DirectVideoPlay`); an incomplete v2 library fails visibly instead.
+enum SymbolClassification<V2, V1> {
+    DirectMedia(V2),
+    Legacy(V1),
+    Failed(String),
+}
+
+fn classify_ndl_symbols<V2, V1>(
+    has_v2_load: bool,
+    bind_v2: impl FnOnce() -> Result<V2, String>,
+    bind_v1: impl FnOnce() -> Result<V1, String>,
+) -> SymbolClassification<V2, V1> {
+    if has_v2_load {
+        match bind_v2() {
+            Ok(v2) => SymbolClassification::DirectMedia(v2),
+            Err(e) => SymbolClassification::Failed(e),
+        }
+    } else {
+        match bind_v1() {
+            Ok(v1) => SymbolClassification::Legacy(v1),
+            Err(e) => SymbolClassification::Failed(e),
+        }
     }
 }
 
 impl Ndl {
-    fn open() -> Result<Self, String> {
+    fn open() -> Opened {
         let mut last = String::new();
         for name in ["libNDL_directmedia.so.1", "libNDL_directmedia.so"] {
             // SAFETY: loading the TV's media library runs only its initialisers.
@@ -198,41 +292,69 @@ impl Ndl {
                     continue;
                 }
             };
-            // SAFETY: the NDL DirectMedia v2 exports, with the signatures documented above.
-            let api = unsafe {
-                macro_rules! need {
-                    ($sym:literal) => {
-                        *lib.get($sym).map_err(|e| format!("NDL lacks {}: {e}", stringify!($sym)))?
-                    };
-                }
-                Api {
-                    init: need!(b"NDL_DirectMediaInit\0"),
-                    quit: lib.get(b"NDL_DirectMediaQuit\0").ok().map(|f| *f),
-                    get_error: need!(b"NDL_DirectMediaGetError\0"),
-                    load: need!(b"NDL_DirectMediaLoad\0"),
-                    unload: need!(b"NDL_DirectMediaUnload\0"),
-                    video_play: need!(b"NDL_DirectVideoPlay\0"),
-                    audio_play: need!(b"NDL_DirectAudioPlay\0"),
-                    set_hdr_info: lib.get(b"NDL_DirectVideoSetHDRInfo\0").ok().map(|f| *f),
-                    render_buffer_length: lib
-                        .get(b"NDL_DirectVideoGetRenderBufferLength\0")
-                        .ok()
-                        .map(|f| *f),
-                    audio_support_multichannel: lib
-                        .get(b"NDL_DirectAudioSupportMultiChannel\0")
-                        .ok()
-                        .map(|f| *f),
-                    has_register_callback: lib
-                        .get::<unsafe extern "C" fn()>(b"NDL_DirectAudioRegisterCallback\0")
-                        .is_ok(),
-                    _lib: Some(lib),
-                }
+            // Probe the explicit v2 discriminator (`NDL_DirectMediaLoad`) before binding so an
+            // incomplete v2 library never binds incompatible v1 function signatures.
+            // SAFETY: symbol existence probe only; signature is bound below.
+            let has_v2_load = unsafe {
+                lib.get::<unsafe extern "C" fn()>(b"NDL_DirectMediaLoad\0")
+                    .is_ok()
             };
-            return Ok(Self::from_api(api));
+            match classify_ndl_symbols(
+                has_v2_load,
+                || Self::bind_v2(&lib),
+                || LegacyNdl::bind(&lib),
+            ) {
+                SymbolClassification::DirectMedia(mut api) => {
+                    api._lib = Some(lib);
+                    return Opened::DirectMedia(Self::from_api(api));
+                }
+                SymbolClassification::Legacy(mut legacy) => {
+                    legacy._lib = Some(lib);
+                    logf!("ndl: NDL_DirectMediaLoad absent; using the legacy v1 path");
+                    return Opened::Legacy(legacy);
+                }
+                SymbolClassification::Failed(err) => {
+                    last = err;
+                }
+            }
         }
-        Err(format!(
+        Opened::Unavailable(format!(
             "The TV's media library (NDL DirectMedia) could not be opened: {last}"
         ))
+    }
+
+    fn bind_v2(lib: &Library) -> Result<Api, String> {
+        // SAFETY: the NDL DirectMedia v2 exports, with the signatures documented above.
+        unsafe {
+            macro_rules! need {
+                ($sym:literal) => {
+                    *lib.get($sym)
+                        .map_err(|e| format!("NDL lacks {}: {e}", stringify!($sym)))?
+                };
+            }
+            Ok(Api {
+                init: need!(b"NDL_DirectMediaInit\0"),
+                quit: lib.get(b"NDL_DirectMediaQuit\0").ok().map(|f| *f),
+                get_error: need!(b"NDL_DirectMediaGetError\0"),
+                load: need!(b"NDL_DirectMediaLoad\0"),
+                unload: need!(b"NDL_DirectMediaUnload\0"),
+                video_play: need!(b"NDL_DirectVideoPlay\0"),
+                audio_play: need!(b"NDL_DirectAudioPlay\0"),
+                set_hdr_info: lib.get(b"NDL_DirectVideoSetHDRInfo\0").ok().map(|f| *f),
+                render_buffer_length: lib
+                    .get(b"NDL_DirectVideoGetRenderBufferLength\0")
+                    .ok()
+                    .map(|f| *f),
+                audio_support_multichannel: lib
+                    .get(b"NDL_DirectAudioSupportMultiChannel\0")
+                    .ok()
+                    .map(|f| *f),
+                has_register_callback: lib
+                    .get::<unsafe extern "C" fn()>(b"NDL_DirectAudioRegisterCallback\0")
+                    .is_ok(),
+                _lib: None,
+            })
+        }
     }
 
     fn from_api(api: Api) -> Self {
@@ -262,7 +384,9 @@ impl Ndl {
             "unknown error".to_owned()
         } else {
             // SAFETY: as above.
-            unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
         }
     }
 
@@ -304,6 +428,7 @@ impl Ndl {
                 return false;
             }
         }
+        state.initialized = true;
         true
     }
 
@@ -402,18 +527,40 @@ impl Ndl {
         info
     }
 
-    fn try_load(&self, state: &mut State, info: &mut DataInfo) -> Result<(), String> {
+    /// Whether the player said that the current load is ready.
+    pub fn load_confirmed(&self) -> bool {
+        LOAD_CONFIRMED.load(Ordering::Acquire)
+    }
+
+    /// The error the player reported since the last call.
+    pub fn take_player_error(&self) -> Option<i64> {
+        if LAST_ERROR.load(Ordering::Relaxed) == NO_ERROR {
+            return None;
+        }
+        let error = LAST_ERROR.swap(NO_ERROR, Ordering::AcqRel);
+        (error != NO_ERROR).then_some(error)
+    }
+
+    fn load_once(&self, info: &mut DataInfo) -> c_int {
+        LOAD_CONFIRMED.store(false, Ordering::Release);
+        LAST_ERROR.store(NO_ERROR, Ordering::Release);
         // SAFETY: `info` is a complete DataInfo; all pointers are 'static or null.
-        let mut rc = unsafe { (self.api.load)(info, Some(load_callback)) };
+        unsafe { (self.api.load)(info, Some(load_callback)) }
+    }
+
+    fn try_load(&self, state: &mut State, info: &mut DataInfo) -> Result<(), String> {
+        let mut rc = self.load_once(info);
         if rc != 0 {
             // NDL can refuse a load ("player is not loaded", as at the first stream); a
             // restarted NDL takes it.
             if self.restart(state) {
-                // SAFETY: as above.
-                rc = unsafe { (self.api.load)(info, Some(load_callback)) };
+                rc = self.load_once(info);
             }
             if rc != 0 {
-                return Err(format!("The TV's decoder refused the stream: {}", self.error()));
+                return Err(format!(
+                    "The TV's decoder refused the stream: {}",
+                    self.error()
+                ));
             }
         }
         Ok(())
@@ -463,18 +610,28 @@ impl Ndl {
                 return Err(last_err);
             }
         }
+        self.after_load(state);
+        Ok(())
+    }
+
+    /// What a fresh load needs: a first silent packet, and the stream's HDR metadata.
+    fn after_load(&self, state: &mut State) {
         state.loaded = true;
         // Prime the audio pipeline with one silent frame, as ss4s does.
         match state.audio_mode {
             AudioMode::Pcm { channels } => {
                 let mut silence = vec![0u8; usize::from(channels) * 2];
                 // SAFETY: a buffer of the stated size.
-                unsafe { (self.api.audio_play)(silence.as_mut_ptr().cast(), silence.len() as u32, 0) };
+                unsafe {
+                    (self.api.audio_play)(silence.as_mut_ptr().cast(), silence.len() as u32, 0)
+                };
             }
             AudioMode::Opus { channels: 6 } => {
                 let mut silence = OPUS_EMPTY_642;
                 // SAFETY: a valid 15-byte silent 6-channel Opus packet.
-                unsafe { (self.api.audio_play)(silence.as_mut_ptr().cast(), silence.len() as u32, 0) };
+                unsafe {
+                    (self.api.audio_play)(silence.as_mut_ptr().cast(), silence.len() as u32, 0)
+                };
             }
             AudioMode::Opus { .. } => {}
         }
@@ -485,6 +642,32 @@ impl Ndl {
             // SAFETY: after a load, as the header asks.
             unsafe { set(hdr) };
         }
+    }
+
+    /// Loads the running stream's media once more, for a TV that stopped taking its frames: another
+    /// app had the decoder. After an `Err` nothing is loaded and the next call tries again; `Ok(false)` when
+    /// the stream of `generation` is over.
+    pub fn load_again(&self, generation: u64, on_loaded: impl FnOnce()) -> Result<bool, String> {
+        let mut state = self.write();
+        if generation == 0 || state.load_gen != generation {
+            return Ok(false);
+        }
+        self.reload_same(&mut state)?;
+        on_loaded();
+        Ok(true)
+    }
+
+    /// Loads the same picture and sound again. In a running stream the audio renderer keeps sending
+    /// what the first load took, and Opus played as PCM is loud noise: no fallbacks here.
+    fn reload_same(&self, state: &mut State) -> Result<(), String> {
+        if state.loaded {
+            // SAFETY: plain call; NDL tolerates an unload of what it loaded.
+            unsafe { (self.api.unload)() };
+            state.loaded = false;
+        }
+        let mut info = Self::build_data_info(state.video, state.audio_mode);
+        self.try_load(state, &mut info)?;
+        self.after_load(state);
         Ok(())
     }
 
@@ -560,10 +743,13 @@ impl Ndl {
         if !allow() {
             return Ok(false);
         }
+        let Ok(len) = u32::try_from(data.len()) else {
+            return Err("video frame too large".into());
+        };
         // Pass pts = 0 (free-run immediate playback, as ss4s/ndl-webos5 does) so webOS uMediaServer
         // does not engage A/V sync buffering (40–120 ms of hidden queue lag at 4K120).
-        // SAFETY: NDL reads `data.len()` bytes and copies them before returning.
-        let rc = unsafe { (self.api.video_play)(data.as_ptr().cast_mut().cast(), data.len() as u32, 0) };
+        // SAFETY: NDL reads `len` bytes and copies them before returning.
+        let rc = unsafe { (self.api.video_play)(data.as_ptr().cast_mut().cast(), len, 0) };
         if rc != 0 {
             return Err(self.error());
         }
@@ -588,7 +774,9 @@ impl Ndl {
         if !state.loaded {
             return Err("not loaded".into());
         }
-        let bytes = std::mem::size_of_val(pcm) as u32;
+        let Ok(bytes) = u32::try_from(std::mem::size_of_val(pcm)) else {
+            return Err("audio buffer too large".into());
+        };
         // Pass pts = 0 to match video free-run playback without uMediaServer A/V sync buffering.
         // SAFETY: as in `play_video`.
         let rc = unsafe { (self.api.audio_play)(pcm.as_ptr().cast_mut().cast(), bytes, 0) };
@@ -604,8 +792,11 @@ impl Ndl {
         if !state.loaded {
             return Err("not loaded".into());
         }
-        // SAFETY: NDL reads `data.len()` bytes before returning.
-        let rc = unsafe { (self.api.audio_play)(data.as_ptr().cast_mut().cast(), data.len() as u32, 0) };
+        let Ok(len) = u32::try_from(data.len()) else {
+            return Err("audio packet too large".into());
+        };
+        // SAFETY: NDL reads `len` bytes before returning.
+        let rc = unsafe { (self.api.audio_play)(data.as_ptr().cast_mut().cast(), len, 0) };
         if rc != 0 {
             return Err(self.error());
         }
@@ -615,39 +806,41 @@ impl Ndl {
     /// HDR10 metadata for the picture, or `None` when the stream leaves HDR (which reloads).
     /// Ignored if `generation` does not match the currently loaded stream generation.
     pub fn set_hdr_generation(&self, generation: u64, hdr: Option<HdrInfo>) {
-        self.set_hdr_generation_then(generation, hdr, || {});
+        let _ = self.set_hdr_generation_then(generation, hdr, || {});
     }
 
     /// Applies HDR10 metadata (`Some`) under the shared read lock so `play_video`/`play_audio`
     /// never stall behind metadata updates. Leaving HDR (`None`) reloads NDL under the write lock
-    /// and invokes `on_reloaded` before unlocking so `need_idr` is published atomically.
+    /// and invokes `on_reloaded` before unlocking so `need_idr` is published atomically. `Err` when
+    /// that reload was refused: nothing is loaded then, so no picture or sound plays any more.
     pub fn set_hdr_generation_then(
         &self,
         generation: u64,
         hdr: Option<HdrInfo>,
         on_reloaded: impl FnOnce(),
-    ) {
+    ) -> Result<(), String> {
         if let Some(info) = hdr {
             let state = self.read();
             if !state.loaded || generation == 0 || state.load_gen != generation {
-                return;
+                return Ok(());
             }
             let mut current = state.hdr.lock().unwrap_or_else(|p| p.into_inner());
             if *current == Some(info) {
-                return;
+                return Ok(());
             }
-            *current = Some(info);
             if let Some(set) = self.api.set_hdr_info {
                 // SAFETY: after a load, pinned by the shared read lock.
                 if unsafe { set(info) } != 0 {
                     logf!("ndl: the TV refused the HDR metadata: {}", self.error());
+                    return Ok(());
                 }
             }
-            return;
+            *current = Some(info);
+            return Ok(());
         }
         let mut state = self.write();
-        if !state.loaded || generation == 0 || state.load_gen != generation {
-            return;
+        if generation == 0 || state.load_gen != generation {
+            return Ok(());
         }
         let had = state
             .hdr
@@ -655,13 +848,12 @@ impl Ndl {
             .unwrap_or_else(|p| p.into_inner())
             .take()
             .is_some();
-        if had {
-            if let Err(e) = self.reload(&mut state) {
-                logf!("ndl: reload after HDR: {e}");
-            } else {
-                on_reloaded();
-            }
+        // Without a load there is nothing to reload; `load_again` then starts without HDR.
+        if had && state.loaded {
+            self.reload_same(&mut state)?;
+            on_reloaded();
         }
+        Ok(())
     }
 
     /// Unloads NDL only if `generation` is still the active load generation, so an older
@@ -671,6 +863,8 @@ impl Ndl {
         if generation == 0 || state.load_gen != generation {
             return false;
         }
+        // The stream is over: nothing loads for its generation again.
+        state.load_gen = state.load_gen.wrapping_add(1).max(1);
         *state.hdr.get_mut().unwrap_or_else(|p| p.into_inner()) = None;
         if state.loaded {
             // SAFETY: plain call.
@@ -684,6 +878,7 @@ impl Ndl {
     /// Unloads any active media load and calls `NDL_DirectMediaQuit` if NDL was initialised.
     pub fn quit(&self) {
         let mut state = self.write();
+        state.load_gen = state.load_gen.wrapping_add(1).max(1);
         *state.hdr.get_mut().unwrap_or_else(|p| p.into_inner()) = None;
         if state.loaded {
             // SAFETY: plain call; unload before quitting NDL.
@@ -700,13 +895,268 @@ impl Ndl {
     }
 }
 
+/// The legacy NDL v1 path (webOS 4 and earlier): video only, H.264 up to what the TV's decoder
+/// takes (`decoder_limit`), opened per stream and closed with it, as the webOS 4.4 fork streams.
+/// Audio does not go through here; the legacy renderer decodes Opus in software and plays stereo
+/// through SDL (`media.rs`).
+///
+/// Signatures follow the v1 exports the LG 65UK6500 (webOS 4.4.3) carries: init takes a
+/// resource callback, video opens on its own with an area, and play takes no timestamp.
+pub struct LegacyNdl {
+    _lib: Option<Library>,
+    init: unsafe extern "C" fn(*const c_char, Option<extern "C" fn(*const c_char)>) -> c_int,
+    quit: unsafe extern "C" fn() -> c_int,
+    get_error: unsafe extern "C" fn() -> *const c_char,
+    set_app_state: Option<unsafe extern "C" fn(c_int) -> c_int>,
+    video_open: unsafe extern "C" fn(*mut LegacyVideoInfo) -> c_int,
+    video_close: unsafe extern "C" fn() -> c_int,
+    video_set_area: unsafe extern "C" fn(c_int, c_int, c_int, c_int) -> c_int,
+    video_play: unsafe extern "C" fn(*mut c_void, u32) -> c_int,
+    /// Play that reports each picture back, as SS4S plays on webOS 4 (`webos4/ndl_video.c`).
+    reports: Option<PictureReports>,
+    state: Mutex<LegacyState>,
+}
+
+#[derive(Clone, Copy)]
+struct PictureReports {
+    set_callback: unsafe extern "C" fn(Option<extern "C" fn(u64)>) -> c_int,
+    /// The number at the end comes back in the callback.
+    play: unsafe extern "C" fn(*const c_void, u32, u64) -> c_int,
+}
+
+#[derive(Default)]
+struct LegacyState {
+    initialized: bool,
+    video_open: bool,
+    /// Monotonic token for the currently open legacy stream so a stale worker's
+    /// cleanup or frame submission cannot interfere with a newer stream's video plane.
+    owner: Option<u64>,
+    next_owner: u64,
+    /// This stream's pictures are played with [`PictureReports`].
+    reporting: bool,
+}
+
+#[repr(C)]
+struct LegacyVideoInfo {
+    width: c_int,
+    height: c_int,
+    /// 1 is H.264 (`NDL_VIDEO_TYPE_H264`) in the v1 header.
+    source: c_int,
+}
+
+/// Set by NDL's resource callback when the TV takes the video plane away (another app, a
+/// system overlay); the active legacy decoder surfaces a visible failure and closes its plane.
+static RESOURCE_RELEASED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn resource_released(_: *const c_char) {
+    RESOURCE_RELEASED.store(true, Ordering::Release);
+}
+
+/// The last stream (its ownership token) the TV reported a picture of. Only the number's lower half
+/// counts, as in SS4S's callback.
+static SHOWN_OWNER: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn picture_shown(owner: u64) {
+    SHOWN_OWNER.store(owner as u32, Ordering::Release);
+}
+
+impl LegacyNdl {
+    fn bind(lib: &Library) -> Result<Self, String> {
+        // SAFETY: the NDL v1 exports, with the signatures documented above.
+        unsafe {
+            macro_rules! need {
+                ($sym:literal) => {
+                    *lib.get($sym)
+                        .map_err(|e| format!("NDL v1 lacks {}: {e}", stringify!($sym)))?
+                };
+            }
+            Ok(Self {
+                init: need!(b"NDL_DirectMediaInit\0"),
+                quit: need!(b"NDL_DirectMediaQuit\0"),
+                get_error: need!(b"NDL_DirectMediaGetError\0"),
+                set_app_state: lib.get(b"NDL_DirectMediaSetAppState\0").ok().map(|f| *f),
+                video_open: need!(b"NDL_DirectVideoOpen\0"),
+                video_close: need!(b"NDL_DirectVideoClose\0"),
+                video_set_area: need!(b"NDL_DirectVideoSetArea\0"),
+                video_play: need!(b"NDL_DirectVideoPlay\0"),
+                reports: lib
+                    .get(b"NDL_DirectVideoSetCallback\0")
+                    .and_then(|set| Ok((set, lib.get(b"NDL_DirectVideoPlayWithCallback\0")?)))
+                    .ok()
+                    .map(|(set_callback, play)| PictureReports {
+                        set_callback: *set_callback,
+                        play: *play,
+                    }),
+                state: Mutex::new(LegacyState::default()),
+                _lib: None,
+            })
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LegacyState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// NDL's own error text. Callers hold the state lock, so the shared buffer cannot be
+    /// overwritten between the failing call and copying the string.
+    fn error(&self) -> String {
+        // SAFETY: returns a NUL-terminated string owned by NDL, or null.
+        let text = unsafe { (self.get_error)() };
+        if text.is_null() {
+            "unknown error".to_owned()
+        } else {
+            // SAFETY: as above.
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    /// Whether the TV took the video plane away from `owner`'s running stream.
+    pub fn resource_lost(&self, owner: u64) -> bool {
+        let state = self.lock();
+        state.owner == Some(owner) && RESOURCE_RELEASED.load(Ordering::Acquire)
+    }
+
+    /// Whether the TV can say that it shows a stream's pictures.
+    pub fn reports_pictures(&self) -> bool {
+        self.reports.is_some()
+    }
+
+    /// Whether the TV has reported a picture of `owner`'s stream; `None` if the stream was opened
+    /// without `report` or the TV refused to report.
+    pub fn shows_pictures(&self, owner: u64) -> Option<bool> {
+        let reporting = self.lock().reporting;
+        reporting.then(|| SHOWN_OWNER.load(Ordering::Acquire) == owner as u32)
+    }
+
+    /// Whether the TV opens a 1080p picture. Asked after it refused a larger one: if it opens
+    /// neither, the size was not the reason.
+    pub fn opens_1080p(&self, app_id: &str) -> bool {
+        self.open_video(app_id, 1920, 1080, (0, 0, 1920, 1080), false)
+            .inspect(|&owner| self.close_video_if_owner(owner))
+            .is_ok()
+    }
+
+    /// Starts NDL v1 and opens the video plane for a picture of this size, drawn in `area`
+    /// (x, y, width, height on the TV's 1920x1080 plane). One stream at a time: a previous
+    /// open is closed first. With `report` the TV tells what it shows ([`Self::shows_pictures`]).
+    /// Returns a unique ownership token for subsequent calls.
+    pub fn open_video(
+        &self,
+        app_id: &str,
+        width: i32,
+        height: i32,
+        area: (i32, i32, i32, i32),
+        report: bool,
+    ) -> Result<u64, String> {
+        let mut state = self.lock();
+        self.close_locked(&mut state);
+        RESOURCE_RELEASED.store(false, Ordering::Release);
+        let id = std::env::var("APPID").unwrap_or_else(|_| app_id.to_owned());
+        let id = CString::new(id).unwrap_or_default();
+        // SAFETY: a valid C string and a plain callback; NDL copies the id.
+        if unsafe { (self.init)(id.as_ptr(), Some(resource_released)) } != 0 {
+            return Err(format!("NDL v1 could not start: {}", self.error()));
+        }
+        state.initialized = true;
+        if let Some(set_state) = self.set_app_state {
+            // SAFETY: plain call; 0 is the foreground state the fork streams with.
+            unsafe { set_state(0) };
+        }
+        let mut info = LegacyVideoInfo {
+            width,
+            height,
+            source: 1,
+        };
+        // SAFETY: `info` is a complete v1 VideoInfo.
+        if unsafe { (self.video_open)(&mut info) } != 0 {
+            let message = format!("The TV's decoder refused the stream: {}", self.error());
+            self.close_locked(&mut state);
+            return Err(message);
+        }
+        state.video_open = true;
+        state.next_owner = state.next_owner.wrapping_add(1).max(1);
+        let owner = state.next_owner;
+        state.owner = Some(owner);
+        state.reporting = false;
+        if let Some(reports) = self.reports.filter(|_| report) {
+            // SAFETY: a plain callback that only stores a number; NDL v1 wants it after the open.
+            state.reporting = unsafe { (reports.set_callback)(Some(picture_shown)) } == 0;
+            if !state.reporting {
+                logf!(
+                    "ndl v1: DirectVideoSetCallback: {}; the TV can't say what it shows",
+                    self.error()
+                );
+            }
+        }
+        let (x, y, w, h) = area;
+        // SAFETY: plain call with the area on the 1080p plane.
+        if unsafe { (self.video_set_area)(x, y, w, h) } != 0 {
+            logf!("ndl v1: DirectVideoSetArea: {}", self.error());
+        }
+        Ok(owner)
+    }
+
+    /// Hands one frame to the decoder if `owner` still owns the open plane. Holds the state lock
+    /// across the call, which blocks while NDL is full, so a concurrent close cannot tear the
+    /// plane down mid-frame.
+    pub fn play_video(&self, owner: u64, data: &[u8]) -> Result<(), String> {
+        let state = self.lock();
+        if !state.video_open || state.owner != Some(owner) {
+            return Err("not open".into());
+        }
+        let (picture, size) = (data.as_ptr(), data.len() as u32);
+        let rc = match self.reports.filter(|_| state.reporting) {
+            // SAFETY: NDL reads `size` bytes and copies them before returning.
+            Some(reports) => unsafe { (reports.play)(picture.cast(), size, owner) },
+            // SAFETY: as above.
+            None => unsafe { (self.video_play)(picture.cast_mut().cast(), size) },
+        };
+        if rc != 0 {
+            return Err(self.error());
+        }
+        Ok(())
+    }
+
+    /// Closes the video plane only if `owner` is still the active stream, preventing a stale
+    /// connect or teardown worker from closing a newer stream's video plane.
+    pub fn close_video_if_owner(&self, owner: u64) {
+        let mut state = self.lock();
+        if state.owner == Some(owner) {
+            self.close_locked(&mut state);
+        }
+    }
+
+    /// Unconditionally closes the video plane and quits NDL v1 on process shutdown.
+    pub fn close_video(&self) {
+        let mut state = self.lock();
+        self.close_locked(&mut state);
+    }
+
+    fn close_locked(&self, state: &mut LegacyState) {
+        state.owner = None;
+        if state.video_open {
+            // SAFETY: plain call; the plane was opened by `open_video`.
+            unsafe { (self.video_close)() };
+            state.video_open = false;
+        }
+        if state.initialized {
+            // SAFETY: plain call, once per init.
+            unsafe { (self.quit)() };
+            state.initialized = false;
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
     pub static LOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub static LAST_AUDIO_TYPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    pub static REJECT_LOAD: AtomicBool = AtomicBool::new(false);
     pub static REJECT_OPUS_LOAD: AtomicBool = AtomicBool::new(false);
     pub static REJECT_PCM_6CH_LOAD: AtomicBool = AtomicBool::new(false);
     pub static UNLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -717,6 +1167,7 @@ pub(crate) mod test_support {
     pub static VIDEO_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
     pub static UNLOAD_SAW_VIDEO_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
     pub static BLOCK_VIDEO: AtomicBool = AtomicBool::new(false);
+    pub static TIMED_PLAY: AtomicBool = AtomicBool::new(false);
 
     // Serialize tests that touch the static fake-NDL counters.
     pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -731,11 +1182,22 @@ pub(crate) mod test_support {
     unsafe extern "C" fn fake_get_error() -> *const c_char {
         c"fake error".as_ptr()
     }
-    unsafe extern "C" fn fake_load(info: *mut DataInfo, _cb: Option<LoadCallback>) -> c_int {
+    /// The TV's player tells `event` to the callback of the last load.
+    pub fn player_says(event: c_int, value: i64) {
+        let callback = *CALLBACK.lock().unwrap_or_else(|p| p.into_inner());
+        callback.expect("no load")(event, value, c"".as_ptr());
+    }
+    static CALLBACK: std::sync::Mutex<Option<LoadCallback>> = std::sync::Mutex::new(None);
+
+    unsafe extern "C" fn fake_load(info: *mut DataInfo, cb: Option<LoadCallback>) -> c_int {
         LOAD_CALLS.fetch_add(1, Ordering::SeqCst);
+        *CALLBACK.lock().unwrap_or_else(|p| p.into_inner()) = cb;
         // SAFETY: `info` is a live `DataInfo` passed by `Ndl::try_load`.
         let audio_kind = unsafe { (*info).audio.kind };
         LAST_AUDIO_TYPE.store(audio_kind, Ordering::SeqCst);
+        if REJECT_LOAD.load(Ordering::SeqCst) {
+            return -1;
+        }
         if REJECT_OPUS_LOAD.load(Ordering::SeqCst) && audio_kind == AUDIO_OPUS {
             return -1;
         }
@@ -758,16 +1220,22 @@ pub(crate) mod test_support {
         UNLOAD_CALLS.fetch_add(1, Ordering::SeqCst);
         0
     }
-    unsafe extern "C" fn fake_video_play(_data: *mut c_void, _len: u32, _pts: i64) -> c_int {
+    unsafe extern "C" fn fake_video_play(_data: *mut c_void, _len: u32, pts: i64) -> c_int {
+        TIMED_PLAY.fetch_or(pts != 0, Ordering::SeqCst);
         VIDEO_PLAY_CALLS.fetch_add(1, Ordering::SeqCst);
         VIDEO_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
         while BLOCK_VIDEO.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         VIDEO_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-        if VIDEO_FAIL.load(Ordering::SeqCst) { -1 } else { 0 }
+        if VIDEO_FAIL.load(Ordering::SeqCst) {
+            -1
+        } else {
+            0
+        }
     }
-    unsafe extern "C" fn fake_audio_play(_data: *mut c_void, _len: u32, _pts: i64) -> c_int {
+    unsafe extern "C" fn fake_audio_play(_data: *mut c_void, _len: u32, pts: i64) -> c_int {
+        TIMED_PLAY.fetch_or(pts != 0, Ordering::SeqCst);
         0
     }
     unsafe extern "C" fn fake_set_hdr(_hdr: HdrInfo) -> c_int {
@@ -780,9 +1248,63 @@ pub(crate) mod test_support {
         0
     }
 
+    /// The widest picture the fake older TV opens; 0 opens none.
+    pub static LEGACY_OPENS: AtomicI32 = AtomicI32::new(0);
+    pub static LEGACY_PLAY_FAIL: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn legacy_init(
+        _: *const c_char,
+        _: Option<extern "C" fn(*const c_char)>,
+    ) -> c_int {
+        0
+    }
+    unsafe extern "C" fn legacy_open(info: *mut LegacyVideoInfo) -> c_int {
+        // SAFETY: `info` is a live `LegacyVideoInfo` passed by `LegacyNdl::open_video`.
+        let width = unsafe { (*info).width };
+        -c_int::from(width > LEGACY_OPENS.load(Ordering::SeqCst))
+    }
+    unsafe extern "C" fn legacy_close() -> c_int {
+        0
+    }
+    unsafe extern "C" fn legacy_area(_: c_int, _: c_int, _: c_int, _: c_int) -> c_int {
+        0
+    }
+    unsafe extern "C" fn legacy_play(_: *mut c_void, _: u32) -> c_int {
+        -c_int::from(LEGACY_PLAY_FAIL.load(Ordering::SeqCst))
+    }
+    unsafe extern "C" fn legacy_set_callback(_: Option<extern "C" fn(u64)>) -> c_int {
+        0
+    }
+    unsafe extern "C" fn legacy_reported_play(_: *const c_void, _: u32, _: u64) -> c_int {
+        -c_int::from(LEGACY_PLAY_FAIL.load(Ordering::SeqCst))
+    }
+
+    /// An older TV that opens pictures up to [`LEGACY_OPENS`] wide and reports none of them.
+    pub fn fake_legacy(opens: i32) -> LegacyNdl {
+        LEGACY_OPENS.store(opens, Ordering::SeqCst);
+        LEGACY_PLAY_FAIL.store(false, Ordering::SeqCst);
+        LegacyNdl {
+            _lib: None,
+            init: legacy_init,
+            quit: fake_quit,
+            get_error: fake_get_error,
+            set_app_state: None,
+            video_open: legacy_open,
+            video_close: legacy_close,
+            video_set_area: legacy_area,
+            video_play: legacy_play,
+            reports: Some(PictureReports {
+                set_callback: legacy_set_callback,
+                play: legacy_reported_play,
+            }),
+            state: Mutex::new(LegacyState::default()),
+        }
+    }
+
     pub fn fake_ndl() -> Ndl {
         LOAD_CALLS.store(0, Ordering::SeqCst);
         LAST_AUDIO_TYPE.store(0, Ordering::SeqCst);
+        REJECT_LOAD.store(false, Ordering::SeqCst);
         REJECT_OPUS_LOAD.store(false, Ordering::SeqCst);
         REJECT_PCM_6CH_LOAD.store(false, Ordering::SeqCst);
         UNLOAD_CALLS.store(0, Ordering::SeqCst);
@@ -793,6 +1315,7 @@ pub(crate) mod test_support {
         VIDEO_IN_FLIGHT.store(0, Ordering::SeqCst);
         UNLOAD_SAW_VIDEO_IN_FLIGHT.store(false, Ordering::SeqCst);
         BLOCK_VIDEO.store(false, Ordering::SeqCst);
+        TIMED_PLAY.store(false, Ordering::SeqCst);
         Ndl::from_api(Api {
             _lib: None,
             init: fake_init,
@@ -816,6 +1339,26 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn each_load_waits_for_its_own_answer() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ndl = fake_ndl();
+        ndl.load(1920, 1080, VIDEO_H265, 2).expect("load");
+        assert!(!ndl.load_confirmed());
+        // Other events are not the answer.
+        player_says(0x17, 0);
+        assert!(!ndl.load_confirmed());
+        player_says(PLAYER_LOADED, 0);
+        assert!(ndl.load_confirmed());
+        player_says(PLAYER_ERROR, 600);
+        assert_eq!(ndl.take_player_error(), Some(600));
+        assert_eq!(ndl.take_player_error(), None);
+        player_says(PLAYER_ERROR, 0);
+        ndl.load(1920, 1080, VIDEO_H265, 2).expect("load");
+        assert!(!ndl.load_confirmed());
+        assert_eq!(ndl.take_player_error(), None);
+    }
 
     #[test]
     fn quit_unloads_active_media_and_calls_direct_media_quit_once() {
@@ -862,7 +1405,9 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let ndl = fake_ndl();
 
-        let gen1 = ndl.load(3840, 2160, VIDEO_H265, 2).expect("load HDR stream");
+        let gen1 = ndl
+            .load(3840, 2160, VIDEO_H265, 2)
+            .expect("load HDR stream");
         let hdr = HdrInfo {
             max_display_mastering_luminance: 10_000_000,
             transfer_characteristics: 16,
@@ -874,9 +1419,15 @@ mod tests {
         assert_eq!(HDR_CALLS.load(Ordering::SeqCst), 1);
 
         // Next stream loads without explicit unload (e.g. interrupted stream) — must NOT re-apply HDR.
-        let gen2 = ndl.load(1920, 1080, VIDEO_H264, 2).expect("load SDR stream");
+        let gen2 = ndl
+            .load(1920, 1080, VIDEO_H264, 2)
+            .expect("load SDR stream");
         assert!(gen2 > gen1);
-        assert_eq!(HDR_CALLS.load(Ordering::SeqCst), 1, "stale HDR must not be re-applied on new load");
+        assert_eq!(
+            HDR_CALLS.load(Ordering::SeqCst),
+            1,
+            "stale HDR must not be re-applied on new load"
+        );
         assert!(ndl.read().hdr.lock().unwrap().is_none());
     }
 
@@ -917,13 +1468,40 @@ mod tests {
         let ndl_unload = Arc::clone(&ndl);
         let unload_thread = std::thread::spawn(move || ndl_unload.unload_generation(generation));
         std::thread::sleep(std::time::Duration::from_millis(20));
-        assert_eq!(UNLOAD_CALLS.load(Ordering::SeqCst), 0, "unload must wait for in-flight play_video");
+        assert_eq!(
+            UNLOAD_CALLS.load(Ordering::SeqCst),
+            0,
+            "unload must wait for in-flight play_video"
+        );
 
         BLOCK_VIDEO.store(false, Ordering::SeqCst);
         video_thread.join().expect("video join");
         assert!(unload_thread.join().expect("unload join"));
         assert!(!UNLOAD_SAW_VIDEO_IN_FLIGHT.load(Ordering::SeqCst));
         assert_eq!(UNLOAD_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn leaving_hdr_never_changes_the_sound_a_running_stream_sends() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ndl = fake_ndl();
+        let generation = ndl.load(3840, 2160, VIDEO_H265, 6).expect("load");
+        let opus = AudioMode::Opus { channels: 6 };
+        assert_eq!(ndl.audio_mode(), opus);
+        ndl.set_hdr_generation(generation, Some(HdrInfo::default()));
+
+        // The TV takes no Opus now: an error, never PCM behind the renderer's back.
+        REJECT_OPUS_LOAD.store(true, Ordering::SeqCst);
+        assert!(
+            ndl.set_hdr_generation_then(generation, None, || {})
+                .is_err()
+        );
+        assert_eq!(ndl.audio_mode(), opus);
+
+        REJECT_OPUS_LOAD.store(false, Ordering::SeqCst);
+        assert_eq!(ndl.load_again(generation, || {}), Ok(true));
+        assert_eq!(ndl.audio_mode(), opus);
+        assert!(ndl.play_video(&[0u8; 8]).is_ok());
     }
 
     #[test]
@@ -992,7 +1570,9 @@ mod tests {
 
         // If a firmware refuses Opus load, NDL falls back cleanly to PCM without failing the stream.
         REJECT_OPUS_LOAD.store(true, Ordering::SeqCst);
-        let gen2 = ndl.load(3840, 2160, VIDEO_H265, 6).expect("fallback to pcm");
+        let gen2 = ndl
+            .load(3840, 2160, VIDEO_H265, 6)
+            .expect("fallback to pcm");
         assert!(gen2 > gen1);
         assert_eq!(ndl.audio_mode(), AudioMode::Pcm { channels: 6 });
         assert_eq!(LAST_AUDIO_TYPE.load(Ordering::SeqCst), AUDIO_PCM);
@@ -1004,10 +1584,28 @@ mod tests {
 
         // If webOS 7+ firmware refuses BOTH 5.1 Opus and 6ch PCM, NDL falls all the way back to 2ch PCM.
         REJECT_PCM_6CH_LOAD.store(true, Ordering::SeqCst);
-        let gen3 = ndl.load(3840, 2160, VIDEO_H265, 6).expect("fallback to stereo pcm");
+        let gen3 = ndl
+            .load(3840, 2160, VIDEO_H265, 6)
+            .expect("fallback to stereo pcm");
         assert!(gen3 > gen2);
         assert_eq!(ndl.audio_mode(), AudioMode::Pcm { channels: 2 });
         assert_eq!(LAST_AUDIO_TYPE.load(Ordering::SeqCst), AUDIO_PCM);
+    }
+
+    /// A real timestamp makes the TV hold pictures back to match the sound: at 4K120 a large
+    /// input delay that no statistic shows (Rubylight#248).
+    #[test]
+    fn picture_and_sound_play_at_once_without_a_timestamp() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let ndl = fake_ndl();
+        ndl.load(3840, 2160, VIDEO_H265, 6).expect("load");
+        for _ in 0..3 {
+            ndl.play_video(&[1; 16]).expect("video");
+            ndl.play_audio(&[0; 12]).expect("PCM");
+            ndl.play_audio_bytes(&OPUS_EMPTY_642).expect("Opus");
+        }
+        assert_eq!(VIDEO_PLAY_CALLS.load(Ordering::SeqCst), 3);
+        assert!(!TIMED_PLAY.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1045,5 +1643,225 @@ mod tests {
             assert_eq!(handle.join().unwrap(), "serialized error");
         }
         assert_eq!(MAX_IN_FLIGHT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_hdr_update_does_not_cache_metadata_and_suppress_retry() {
+        use std::sync::atomic::AtomicBool;
+        static HDR_FAIL: AtomicBool = AtomicBool::new(true);
+        unsafe extern "C" fn maybe_fail_hdr(_hdr: HdrInfo) -> c_int {
+            HDR_CALLS.fetch_add(1, Ordering::SeqCst);
+            if HDR_FAIL.load(Ordering::SeqCst) {
+                -1
+            } else {
+                0
+            }
+        }
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        HDR_FAIL.store(true, Ordering::SeqCst);
+        let mut ndl = fake_ndl();
+        ndl.api.set_hdr_info = Some(maybe_fail_hdr);
+        let generation = ndl.load(1920, 1080, VIDEO_H265, 2).expect("load");
+        let hdr = HdrInfo {
+            max_display_mastering_luminance: 10_000_000,
+            transfer_characteristics: 16,
+            color_primaries: 9,
+            matrix_coeffs: 9,
+            ..Default::default()
+        };
+
+        ndl.set_hdr_generation(generation, Some(hdr));
+        assert_eq!(HDR_CALLS.load(Ordering::SeqCst), 1);
+        assert!(ndl.read().hdr.lock().unwrap().is_none());
+
+        // Retry after transient refusal must re-invoke `set_hdr_info` and cache on success.
+        HDR_FAIL.store(false, Ordering::SeqCst);
+        ndl.set_hdr_generation(generation, Some(hdr));
+        assert_eq!(HDR_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(*ndl.read().hdr.lock().unwrap(), Some(hdr));
+
+        // Identical metadata already applied is deduplicated.
+        ndl.set_hdr_generation(generation, Some(hdr));
+        assert_eq!(HDR_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn symbol_classification_uses_v2_load_discriminator_and_rejects_incomplete_v2() {
+        let mut v1_called = false;
+        assert!(matches!(
+            classify_ndl_symbols(
+                true,
+                || Ok::<_, String>("v2"),
+                || {
+                    v1_called = true;
+                    Ok::<_, String>("v1")
+                },
+            ),
+            SymbolClassification::DirectMedia("v2")
+        ));
+        assert!(!v1_called);
+
+        // Incomplete v2 library (exports NDL_DirectMediaLoad but lacks another v2 symbol)
+        // must fail visibly and never fall back to v1 signatures.
+        let mut v1_fallback_called = false;
+        assert!(matches!(
+            classify_ndl_symbols(
+                true,
+                || Err::<&str, _>("NDL lacks NDL_DirectVideoPlay".to_owned()),
+                || {
+                    v1_fallback_called = true;
+                    Ok::<_, String>("v1")
+                },
+            ),
+            SymbolClassification::Failed(msg) if msg.contains("NDL_DirectVideoPlay")
+        ));
+        assert!(!v1_fallback_called);
+
+        // Library without NDL_DirectMediaLoad binds v1 cleanly.
+        assert!(matches!(
+            classify_ndl_symbols(
+                false,
+                || Err::<&str, _>("unused".to_owned()),
+                || Ok::<_, String>("v1")
+            ),
+            SymbolClassification::Legacy("v1")
+        ));
+    }
+
+    #[test]
+    fn legacy_ownership_prevents_stale_close_or_submit_and_tracks_resource_loss() {
+        use std::sync::atomic::AtomicUsize;
+        static CLOSE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static PLAY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static QUIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static REPORTED_PLAY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CALLBACK: Mutex<Option<extern "C" fn(u64)>> = Mutex::new(None);
+
+        unsafe extern "C" fn ok_init(
+            _: *const c_char,
+            _: Option<extern "C" fn(*const c_char)>,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn ok_quit() -> c_int {
+            QUIT_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn ok_err() -> *const c_char {
+            c"ok".as_ptr()
+        }
+        unsafe extern "C" fn ok_open(_: *mut LegacyVideoInfo) -> c_int {
+            0
+        }
+        unsafe extern "C" fn ok_close() -> c_int {
+            CLOSE_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn ok_area(_: c_int, _: c_int, _: c_int, _: c_int) -> c_int {
+            0
+        }
+        unsafe extern "C" fn ok_play(_: *mut c_void, _: u32) -> c_int {
+            PLAY_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        unsafe extern "C" fn ok_set_callback(callback: Option<extern "C" fn(u64)>) -> c_int {
+            *CALLBACK.lock().unwrap() = callback;
+            0
+        }
+        unsafe extern "C" fn no_set_callback(_: Option<extern "C" fn(u64)>) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn ok_reported_play(_: *const c_void, _: u32, owner: u64) -> c_int {
+            REPORTED_PLAY_CALLS.fetch_add(1, Ordering::SeqCst);
+            if let Some(callback) = *CALLBACK.lock().unwrap() {
+                callback(owner);
+            }
+            0
+        }
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        CLOSE_CALLS.store(0, Ordering::SeqCst);
+        PLAY_CALLS.store(0, Ordering::SeqCst);
+        QUIT_CALLS.store(0, Ordering::SeqCst);
+
+        let mut legacy = LegacyNdl {
+            _lib: None,
+            init: ok_init,
+            quit: ok_quit,
+            get_error: ok_err,
+            set_app_state: None,
+            video_open: ok_open,
+            video_close: ok_close,
+            video_set_area: ok_area,
+            video_play: ok_play,
+            reports: Some(PictureReports {
+                set_callback: ok_set_callback,
+                play: ok_reported_play,
+            }),
+            state: Mutex::new(LegacyState::default()),
+        };
+        assert!(legacy.reports_pictures());
+
+        let first = legacy
+            .open_video("app", 1920, 1080, (0, 0, 1920, 1080), false)
+            .unwrap();
+        let second = legacy
+            .open_video("app", 1920, 1080, (0, 0, 1920, 1080), false)
+            .unwrap();
+        assert_ne!(first, second);
+        // Opening second closed first once.
+        assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 1);
+
+        // Stale owner cannot submit frames or close the newer stream's video plane.
+        assert!(legacy.play_video(first, &[1, 2, 3]).is_err());
+        assert_eq!(PLAY_CALLS.load(Ordering::SeqCst), 0);
+        legacy.close_video_if_owner(first);
+        assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 1);
+
+        // Active owner can still submit frames.
+        assert!(legacy.play_video(second, &[1, 2, 3]).is_ok());
+        assert_eq!(PLAY_CALLS.load(Ordering::SeqCst), 1);
+
+        // Resource loss is reported only for the active owner and cleared on reopen.
+        assert!(!legacy.resource_lost(second));
+        resource_released(std::ptr::null());
+        assert!(legacy.resource_lost(second));
+        assert!(!legacy.resource_lost(first));
+
+        // Active owner closes cleanly; repeated close is a no-op.
+        legacy.close_video_if_owner(second);
+        assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 2);
+        legacy.close_video_if_owner(second);
+        assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 2);
+
+        // Up to 1080p60 the plain play is used; a stream that asks for reports gets its own only.
+        assert_eq!(REPORTED_PLAY_CALLS.load(Ordering::SeqCst), 0);
+        let third = legacy
+            .open_video("app", 3840, 2160, (0, 0, 1920, 1080), true)
+            .unwrap();
+        assert_eq!(legacy.shows_pictures(third), Some(false));
+        assert!(legacy.play_video(third, &[1]).is_ok());
+        assert_eq!(legacy.shows_pictures(third), Some(true));
+        assert_eq!(PLAY_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(REPORTED_PLAY_CALLS.load(Ordering::SeqCst), 1);
+        let fourth = legacy
+            .open_video("app", 3840, 2160, (0, 0, 1920, 1080), true)
+            .unwrap();
+        assert_eq!(legacy.shows_pictures(fourth), Some(false));
+        // Only the lower half of the number that comes back counts.
+        picture_shown(0xFFFF_FFFF_0000_0000 | fourth);
+        assert_eq!(legacy.shows_pictures(fourth), Some(true));
+
+        // A TV that refuses the callback can't say what it shows, and plays the picture plainly.
+        legacy.reports.as_mut().unwrap().set_callback = no_set_callback;
+        let fifth = legacy
+            .open_video("app", 3840, 2160, (0, 0, 1920, 1080), true)
+            .unwrap();
+        assert_eq!(legacy.shows_pictures(fifth), None);
+        assert!(legacy.play_video(fifth, &[1]).is_ok());
+        assert_eq!(PLAY_CALLS.load(Ordering::SeqCst), 2);
+        legacy.close_video();
     }
 }

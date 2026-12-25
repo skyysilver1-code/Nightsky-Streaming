@@ -15,6 +15,7 @@ import android.widget.FrameLayout;
 import androidx.core.view.ViewCompat;
 
 import com.limelight.R;
+import com.limelight.binding.input.ControllerHandler;
 import com.limelight.binding.input.HeldInputState;
 import com.limelight.binding.input.LayoutGamepad;
 import com.limelight.binding.input.touch.PointerAcceleration;
@@ -27,6 +28,7 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 
 /**
  * The modern on-screen controller: analog sticks that float or stay put, a D-pad, the face cluster,
@@ -42,7 +44,6 @@ import java.util.Objects;
  */
 public final class ModernController {
     static final String PREFS = "osc_modern";
-    static final String GLOBAL_KEY = PadLayoutKeys.ROOT;
     /** The classic controller's resends: some hosts drop a report that follows another closely. */
     private static final long RESEND_INTERVAL_MS = 25L;
     private static final int RESEND_COUNT = 3;
@@ -51,6 +52,8 @@ public final class ModernController {
     private final FrameLayout frame;
     private final PreferenceConfiguration prefs;
     private final String gameKey;
+    /** The game's names, {@link #gameKey} first: what is taken away under one must not come back under the other. */
+    private final List<String> gameNames;
     private final SharedPreferences store;
     private final LayoutGamepad gamepad;
     private final PadHeldInputs heldInputs;
@@ -108,17 +111,27 @@ public final class ModernController {
      */
     public ModernController(Context context, FrameLayout frame, HeldInputState.Sink sink,
                             PreferenceConfiguration prefs, String gameKey) {
+        this(context, frame, sink, prefs, gameKey, null);
+    }
+
+    /** @param otherGameKey the name another way to start this game saves under, or null */
+    public ModernController(Context context, FrameLayout frame, HeldInputState.Sink sink,
+                            PreferenceConfiguration prefs, String gameKey, String otherGameKey) {
         this.context = context;
         this.frame = frame;
         this.prefs = prefs;
         this.gameKey = gameKey == null || gameKey.isEmpty() ? null : gameKey;
+        List<String> names = new ArrayList<>();
+        if (this.gameKey != null) names.add(this.gameKey);
+        if (this.gameKey != null && otherGameKey != null) names.add(otherGameKey);
+        this.gameNames = names;
         this.store = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         this.gamepad = new LayoutGamepad(sink,
-                PadLayout.Control.values().length + PadCustomButton.MAX_CUSTOM_BUTTONS * 2);
+                PadLayout.Control.values().length + 48);
         this.heldInputs = new PadHeldInputs(sink);
         this.keys = heldInputs.asWasdKeys();
         this.painter = new PadPainter(context);
-        this.overlay = new PadCustomOverlay(context, frame, painter.skin, heldInputs, gamepad, this::changed);
+        this.overlay = new PadCustomOverlay(context, frame, painter.skin, heldInputs, gamepad, this::changed, views);
         this.overlay.setLayoutSwitchListener(this::switchToPreset);
         this.landscape = landscape();
         resend = new Runnable() {
@@ -156,6 +169,17 @@ public final class ModernController {
     }
 
     private void load() {
+        loadLayout();
+        // Buttons and zones can fall back to the other orientation. Sensor opt-in cannot.
+        if (PadGyroConfig.owner(layout) == null) return;
+        String preset = activePresetId();
+        String key = preset != null ? PadNamedPresets.layoutKey(preset, landscape)
+                : controllerModel != null ? PadControllerLayouts.key(landscape, controllerModel, perGame ? gameKey : null)
+                : PadLayoutKeys.key(landscape, perGame ? gameKey : null);
+        if (!store.contains(key)) PadGyroConfig.select(layout, null, null);
+    }
+
+    private void loadLayout() {
         // 1. Transient runtime preset override (SWITCH_LAYOUT or quick switcher; cleared on exit).
         if (transientPresetId != null) {
             String presetText = PadNamedPresets.read(store, transientPresetId, landscape);
@@ -286,6 +310,16 @@ public final class ModernController {
         overlay.setPointerSink(sink);
     }
 
+    /** Supply the stream's sensor owner and live input gate before the first layout refresh. */
+    public void setGyroInput(ControllerHandler handler, BooleanSupplier playing) {
+        overlay.controller = handler;
+        overlay.playing = playing;
+    }
+
+    public void refreshGyro() {
+        if (overlay.gyro != null) overlay.gyro.setVisible(shown && editor == null);
+    }
+
     /** Repositions custom buttons and edge-to-edge touch zones when Safe Fit or cutout padding flips. */
     public void setSafeInsets(int left, int top, int right, int bottom) {
         if (overlay.setSafeInsets(left, top, right, bottom)) {
@@ -358,6 +392,7 @@ public final class ModernController {
         overlay.setHaptics(prefs.vibrateOsc);
         overlay.setPointerSink(pointerSink);
         overlay.sync(layout, shown, editor != null, prefs.oscOpacity / 100f);
+        applyPassiveFrameRateCategory();
         frame.setTag(R.id.pad_safe_insets_observer, safeInsetsListener);
         frame.addOnLayoutChangeListener(resize);
         place();
@@ -387,6 +422,9 @@ public final class ModernController {
             // glows and so under every control; at the default the frame holds what it always held.
             int under = frame.indexOfChild(view.haloLayer());
             if (reaching && area.getParent() == null && under >= 0) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    area.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE);
+                }
                 frame.addView(area, under, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.START));
             }
             area.setVisibility(reaching ? View.VISIBLE : View.GONE);
@@ -587,12 +625,13 @@ public final class ModernController {
     }
 
     public void releaseInput() {
+        // Neutralize the combined report before individual controls (including gyro) let go.
+        gamepad.releaseAll();
         for (PadControlView view : views.values()) view.release();
         overlay.releaseInput();
         handler.removeCallbacks(resend);
         resendScheduled = false;
         resendsSentForChange = 0;
-        gamepad.releaseAll();
         heldInputs.releaseAll();
     }
 
@@ -708,9 +747,9 @@ public final class ModernController {
         return true;
     }
 
+    /** Only the binding goes: a layout made under the game's other name was never on screen here, so it stays. */
     void unbindPresetForThisGame() {
-        if (gameKey == null) return;
-        PadNamedPresets.unbindGame(store, gameKey);
+        for (String game : gameNames) PadNamedPresets.unbindGame(store, game);
     }
 
     String boundPresetForThisGame() {
@@ -753,6 +792,23 @@ public final class ModernController {
             com.limelight.ui.OverlayPlacement.addVisible(view, frame, out);
         }
         overlay.collectVisibleBounds(out);
+    }
+
+    /** Keeps passive on-screen controller views from casting Android 15+ frame-rate votes. */
+    public void applyPassiveFrameRateCategory() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            return;
+        }
+        for (PadControlView view : views.values()) {
+            view.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE);
+            view.haloLayer().setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE);
+            view.reachLayer().setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE);
+            View knob = view.knobLayer();
+            if (knob != null) {
+                knob.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE);
+            }
+        }
+        overlay.applyPassiveFrameRateCategory();
     }
 
     /**
@@ -817,6 +873,11 @@ public final class ModernController {
                 FrameLayout.LayoutParams.MATCH_PARENT));
     }
 
+    /** Active named preset bound to this stream's game in storage, or null. */
+    String boundPresetForCurrentGame() {
+        return gameKey == null ? null : PadNamedPresets.boundPresetForGame(store, gameKey);
+    }
+
     /** Closes the editor, keeping its layout when {@code save} is true. */
     public void finishEditing(boolean save) {
         if (editor == null) return;
@@ -831,8 +892,7 @@ public final class ModernController {
                 if (controllerModel != null) {
                     SharedPreferences.Editor edit = store.edit();
                     if (controllerPerGame && gameKey != null) {
-                        PadControllerLayouts.removeForGame(edit, store, controllerModel, gameKey);
-                        edit.remove(PadNamedPresets.padGamePresetKey(gameKey, controllerModel));
+                        removeControllerGame(edit, Collections.singletonList(gameKey));
                     } else {
                         PadControllerLayouts.removeAllGames(edit, store, controllerModel);
                     }
@@ -866,8 +926,7 @@ public final class ModernController {
         if (controllerModel == null) return;
         SharedPreferences.Editor edit = store.edit();
         if (controllerPerGame && gameKey != null) {
-            PadControllerLayouts.removeForGame(edit, store, controllerModel, gameKey);
-            edit.remove(PadNamedPresets.padGamePresetKey(gameKey, controllerModel));
+            removeControllerGame(edit, gameNames);
         } else {
             PadControllerLayouts.removeAllGames(edit, store, controllerModel);
         }
@@ -875,6 +934,17 @@ public final class ModernController {
         controllerModel = null;
         controllerPerGame = false;
         finishEditing(false);
+    }
+
+    /**
+     * Takes the game's layouts and preset for the controller whose layout shows out of the store. Something new
+     * saved for this game decides from then on, so {@code names} needs the game's other name only without that.
+     */
+    private void removeControllerGame(SharedPreferences.Editor edit, List<String> names) {
+        for (String game : names) {
+            PadControllerLayouts.removeForGame(edit, store, controllerModel, game);
+            edit.remove(PadNamedPresets.padGamePresetKey(game, controllerModel));
+        }
     }
 
     private Runnable onLayoutChanged;
@@ -909,9 +979,9 @@ public final class ModernController {
                 PadControllerLayouts.save(edit, landscape, forController, null, name, text);
                 // Saving the controller's layout for all games drops this game's override in this orientation so the
                 // shared controller layout shows here immediately, matching how all-games no-pad saving works.
-                if (gameKey != null) {
-                    edit.remove(PadControllerLayouts.key(landscape, forController, gameKey));
-                    edit.remove(PadNamedPresets.padGamePresetKey(gameKey, forController));
+                for (String game : gameNames) {
+                    edit.remove(PadControllerLayouts.key(landscape, forController, game));
+                    edit.remove(PadNamedPresets.padGamePresetKey(game, forController));
                 }
             }
             edit.apply();
@@ -929,8 +999,7 @@ public final class ModernController {
         editTargetName = null;
         if (controllerModel != null) {
             if (controllerPerGame && gameKey != null) {
-                PadControllerLayouts.removeForGame(edit, store, controllerModel, gameKey);
-                edit.remove(PadNamedPresets.padGamePresetKey(gameKey, controllerModel));
+                removeControllerGame(edit, forThisGame ? Collections.singletonList(gameKey) : gameNames);
             } else {
                 PadControllerLayouts.removeAllGames(edit, store, controllerModel);
             }
@@ -944,15 +1013,15 @@ public final class ModernController {
             // Saving for all games drops this game's own layout in this orientation so the shared one shows
             // here. The other orientation keeps its own, so saving in portrait never deletes a landscape one.
             edit.putString(PadLayoutKeys.key(landscape, null), text);
-            if (gameKey != null) {
-                edit.remove(PadLayoutKeys.key(landscape, gameKey));
-                edit.remove(PadNamedPresets.gamePresetKey(gameKey));
+            for (String game : gameNames) {
+                edit.remove(PadLayoutKeys.key(landscape, game));
+                edit.remove(PadNamedPresets.gamePresetKey(game));
                 // The old single per-game layout is both orientations' fallback: hand it to the other orientation
                 // before removing it, so a downgrade-sized layout is not lost there.
-                String legacy = store.getString(PadLayoutKeys.legacyKey(gameKey), null);
-                String other = PadLayoutKeys.key(!landscape, gameKey);
+                String legacy = store.getString(PadLayoutKeys.legacyKey(game), null);
+                String other = PadLayoutKeys.key(!landscape, game);
                 if (legacy != null && !store.contains(other)) edit.putString(other, legacy);
-                edit.remove(PadLayoutKeys.legacyKey(gameKey));
+                edit.remove(PadLayoutKeys.legacyKey(game));
             }
         }
         edit.apply();
@@ -976,7 +1045,20 @@ public final class ModernController {
      * it was never moved. The editor keeps it on the surface, so a place from a larger screen or a fold still shows.
      */
     int[] panelPosition() {
-        String value = store.getString(PadLayoutKeys.panelKey(landscape), null);
+        return position(PadLayoutKeys.panelKey(landscape));
+    }
+
+    /** Where the editor's Test inputs bar was left in this orientation, or null in its own place. */
+    int[] barPosition() {
+        return position(PadLayoutKeys.barKey(landscape));
+    }
+
+    void saveBarPosition(int left, int top) {
+        store.edit().putString(PadLayoutKeys.barKey(landscape), left + "," + top).apply();
+    }
+
+    private int[] position(String key) {
+        String value = store.getString(key, null);
         if (value == null) return null;
         String[] parts = value.split(",");
         if (parts.length != 2) return null;

@@ -83,6 +83,13 @@ public class SettingsStructureTest {
         return (StreamSettings.SettingsFragment) shown(screen);
     }
 
+    /** Empties the search field; a phone's list of sections comes back when no section was open. */
+    static android.app.Fragment clearSearch(StreamSettings screen) {
+        ((SearchView) screen.findViewById(R.id.settings_search)).setQuery("", false);
+        settle(screen);
+        return shown(screen);
+    }
+
     /** The group title above the search result for a setting, or null when the setting is not found. */
     static CharSequence resultGroup(StreamSettings.SettingsFragment fragment, String key) {
         PreferenceScreen results = fragment.getPreferenceScreen();
@@ -115,6 +122,62 @@ public class SettingsStructureTest {
         DisplayFrameRatePolicy.vrrOfferedOverride = null;
     }
 
+    @Test
+    public void essentialsEditTheExistingDefaultsAndCustomizationIsSeparate() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            settle(screen);
+            assertNull("a phone opens on the list of sections", screen.section);
+            screen.showSection("essentials");
+            settle(screen);
+            assertEquals(View.VISIBLE, screen.findViewById(R.id.settings_scope).getVisibility());
+            StreamSettings.SettingsFragment landing = (StreamSettings.SettingsFragment) shown(screen);
+            PreferenceScreen page = landing.getPreferenceScreen();
+            assertNotNull(page.findPreference("list_resolution"));
+            assertNotNull(page.findPreference("list_fps"));
+            assertNotNull(page.findPreference("automatic_bitrate"));
+            assertNotNull(page.findPreference("controllers"));
+            assertNotNull(page.findPreference("list_audio_config"));
+            assertNotNull(page.findPreference("video_format"));
+            assertNotNull(page.findPreference("lower_bitrate"));
+            assertNotNull(page.findPreference("frame_pacing"));
+            assertNull(page.findPreference("list_mobile_bitrate_kbps"));
+            assertNull(page.findPreference("checkbox_vrr"));
+            assertNull(page.findPreference("stream_profiles"));
+            Preference automatic = page.findPreference("automatic_bitrate");
+            assertNull(page.findPreference("seekbar_bitrate_kbps"));
+            assertTrue(automatic.getOnPreferenceChangeListener().onPreferenceChange(automatic, false));
+            settle(screen);
+            assertNotNull(landing.getPreferenceScreen().findPreference("seekbar_bitrate_kbps"));
+            assertTrue(automatic.getOnPreferenceChangeListener().onPreferenceChange(automatic, true));
+            settle(screen);
+            assertNull(landing.getPreferenceScreen().findPreference("seekbar_bitrate_kbps"));
+            ListPreference audio = (ListPreference) page.findPreference("list_audio_config");
+            String value = audio.getEntryValues()[1].toString();
+            audio.setValue(value);
+            settle(screen);
+            assertEquals(value, prefs().getString("list_audio_config", null));
+            assertEquals(value, ((ListPreference) open(screen, "audio").findPreference("list_audio_config")).getValue());
+        }
+    }
+
+    @Test
+    public void searchingEssentialsFindsTheOriginalRowOnceAndClearingReturnsToDefaults() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            settle(screen);
+            PreferenceScreen results = search(screen, "resolution").getPreferenceScreen();
+            int matches = 0;
+            for (int i = 0; i < results.getPreferenceCount(); i++) {
+                Preference item = results.getPreference(i);
+                if (item instanceof PreferenceGroup && ((PreferenceGroup) item).findPreference("search_result_list_resolution") != null) matches++;
+            }
+            assertEquals(1, matches);
+            assertTrue("the list of sections is back", clearSearch(screen) instanceof StreamSettings.RootFragment);
+            assertNull(screen.section);
+        }
+    }
+
     /** Video bitrate and Touch mode wrote their value under the title, the only rows that did. */
     @Test
     public void aRowHoldingOneValueSaysItAtItsEnd() {
@@ -124,7 +187,7 @@ public class SettingsStructureTest {
             screen.showSection("video");
             settle(screen);
             StreamSettings.SettingsFragment video = (StreamSettings.SettingsFragment) shown(screen);
-            assertEquals(R.layout.settings_preference_value, video.findPreference("seekbar_bitrate_kbps").getLayoutResource());
+            assertEquals("a slider of its own", R.layout.settings_preference_slider, video.findPreference("seekbar_bitrate_kbps").getLayoutResource());
             screen.showSection("input");
             settle(screen);
             StreamSettings.SettingsFragment input = (StreamSettings.SettingsFragment) shown(screen);
@@ -136,14 +199,15 @@ public class SettingsStructureTest {
     public void overviewListsTheSectionsInOrder() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();
+            screen.showSection(null);
             settle(screen);
             PreferenceScreen root = ((StreamSettings.RootFragment) shown(screen)).getPreferenceScreen();
             // Debug only on request (Show debug settings) or while one of its settings is changed.
-            assertEquals(Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "stream_profiles", "video", "display",
+            assertEquals(Arrays.asList("essentials", "simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "stream_profiles", "video", "display",
                 "streaming", "advanced"), keys(root));
             prefs().edit().putBoolean(SettingRules.SHOW_DEBUG, true).commit();
             settle(screen);
-            assertEquals(Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "stream_profiles", "video", "display",
+            assertEquals(Arrays.asList("essentials", "simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "stream_profiles", "video", "display",
                 "streaming", "advanced", "debug"), keys(root));
             assertEquals(screen.getString(R.string.settings_section_display), root.findPreference("display").getTitle());
             assertNotNull(root.findPreference("display").getSummary());
@@ -156,6 +220,7 @@ public class SettingsStructureTest {
     public void profilesSitUnderThePresetsAndOpenTheirScreen() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();
+            screen.showSection(null);
             settle(screen);
             PreferenceScreen root = ((StreamSettings.RootFragment) shown(screen)).getPreferenceScreen();
             Preference profiles = root.findPreference("stream_profiles");
@@ -223,14 +288,12 @@ public class SettingsStructureTest {
             assertEquals(Arrays.asList(StreamSettings.CONTROLLERS_KEY, "controller_button_mapping", "controller_test",
                     "seekbar_deadzone", "seekbar_trigger_deadzone", "list_rumble_feel"),
                     keys((PreferenceGroup) controller.getPreference(0)));
-            assertEquals(Arrays.asList("category_controller_main", "category_more_controller", "category_gamepad_settings",
-                    "category_stream_menu", "category_usb_controllers"),
+            assertEquals(Arrays.asList("category_controller_main", "category_more_controller", "category_controller_shortcuts",
+                    "category_gamepad_settings", "category_stream_menu", "category_usb_controllers"),
                     Arrays.asList(StreamSettings.SECTIONS.get(StreamSettings.CONTROLLER_SECTION)));
             // How the menu opens and what it holds, in one place; the keyboard's shortcuts sit with the keyboard.
             PreferenceGroup menu = (PreferenceGroup) open(screen, "controller").findPreference("category_stream_menu");
-            assertEquals(Arrays.asList("list_gamepad_menu_combo", "list_control_center_scale", "list_guide_menu_hold", "back_button",
-                    "checkbox_floating_menu_button", "list_stream_menu_button_y", "list_stream_menu_button_x",
-                    "list_stream_menu_button_lb", "list_stream_menu_button_rb"), keys(menu));
+            assertEquals(Arrays.asList("list_control_center_scale", "checkbox_floating_menu_button"), keys(menu));
             PreferenceGroup keyboard = (PreferenceGroup) open(screen, "input").findPreference("category_keyboard_shortcuts");
             assertEquals("keyboard_shortcuts_editor", keys(keyboard).get(keys(keyboard).size() - 1));
             PreferenceGroup usb = (PreferenceGroup) open(screen, "controller").findPreference("category_usb_controllers");
@@ -255,6 +318,31 @@ public class SettingsStructureTest {
         }
     }
 
+    /** Every controller shortcut sits in one group, in the order desktop Nightjar draws it (nightjar#452). */
+    @Test
+    public void everyControllerShortcutIsInOneGroup() {
+        prefs().edit().putBoolean("gamepad_radial_wheel", true).commit();
+        try (ActivityController<StreamSettings> activity = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            PreferenceScreen controller = open(activity.get(), StreamSettings.CONTROLLER_SECTION).getPreferenceScreen();
+            PreferenceGroup shortcuts = (PreferenceGroup) controller.findPreference("category_controller_shortcuts");
+            assertEquals(Arrays.asList("controller_shortcuts_help", "list_gamepad_menu_combo", "list_guide_menu_hold",
+                    "back_button", "list_gamepad_quit_combo", "checkbox_mouse_emulation", "analog_scrolling",
+                    "checkbox_mouse_emulation_fixed_step", "seekbar_mouse_emulation_sensitivity", "gamepad_radial_wheel",
+                    "radial_wheel_places", "controller_shortcut_combos", "list_stream_menu_button_y",
+                    "list_stream_menu_button_x", "list_stream_menu_button_lb", "list_stream_menu_button_rb"),
+                    keys(shortcuts));
+            // The first line only says how to open the Control Center: no arrow that promises a page.
+            assertEquals(0, shortcuts.findPreference("controller_shortcuts_help").getWidgetLayoutResource());
+            java.util.regex.Pattern shortcut = java.util.regex.Pattern.compile(
+                    "combo|guide_menu|back_button|radial_wheel|mouse_emulation|stream_menu_button");
+            for (int i = 0; i < controller.getPreferenceCount(); i++) {
+                PreferenceGroup group = (PreferenceGroup) controller.getPreference(i);
+                if (group == shortcuts) continue;
+                for (String key : keys(group)) assertFalse(key, shortcut.matcher(key).find());
+            }
+        }
+    }
+
     @Test
     public void searchNamesTheSectionOnceAndTheGroupWhenThereIsOne() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
@@ -275,6 +363,54 @@ public class SettingsStructureTest {
                     resultGroup(results, "upscaling_sharpness").toString());
             // Words from the explanation behind a switch's info button still find it.
             assertNotNull(resultGroup(search(screen, "equalizers"), "checkbox_enable_audiofx"));
+        }
+    }
+
+    /** protocol/policy/search-questions.json: what people type, which every app answers among its first three results. */
+    @Test
+    public void theSharedQuestionsAreAnsweredAmongTheFirstThree() throws Exception {
+        touchscreen();
+        mobileData(true);
+        org.json.JSONArray questions = new org.json.JSONArray(new String(java.nio.file.Files.readAllBytes(
+                java.nio.file.Paths.get("../protocol/policy/search-questions.json")), java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals(62, questions.length());
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings.SettingsFragment fragment = open(controller.get(), "video");
+            List<String> missed = new ArrayList<>();
+            int asked = 0;
+            for (int i = 0; i < questions.length(); i++) {
+                String ask = questions.getJSONObject(i).getString("ask");
+                org.json.JSONArray wanted = questions.getJSONObject(i).optJSONArray("android");
+                if (wanted == null) continue;
+                Set<String> offered = new HashSet<>();
+                for (int k = 0; k < wanted.length(); k++) {
+                    // This device can lack what a row needs, such as a second screen.
+                    if (fragment.allPreferences.containsKey(wanted.getString(k)) && !fragment.hidden.contains(wanted.getString(k))) {
+                        offered.add(wanted.getString(k));
+                    }
+                }
+                if (offered.isEmpty()) continue;
+                asked++;
+                List<String> first = new ArrayList<>();
+                for (StreamSettingsSearchAndSummaries.Found row : StreamSettingsSearchAndSummaries.find(fragment, ask)) {
+                    if (first.size() < 3) first.add(row.pref.getKey());
+                }
+                if (java.util.Collections.disjoint(first, offered)) missed.add(ask + " " + first + " not " + offered);
+            }
+            assertEquals("missed", new ArrayList<String>(), missed);
+            assertTrue("asked " + asked, asked >= 40);
+        }
+    }
+
+    @Test
+    public void aResultSaysWhichOfPeoplesWordsFoundItAndAnEmptySearchOffersPages() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            Preference pacing = search(screen, "judder").getPreferenceScreen().findPreference("search_result_frame_pacing");
+            assertTrue(String.valueOf(pacing.getSummary()).endsWith(screen.getString(R.string.settings_search_also, "judder")));
+            StreamSettings.SettingsFragment nothing = search(screen, "teleport");
+            assertEquals(0, nothing.displayedResultCount);
+            assertNotNull(nothing.getPreferenceScreen().findPreference("search_result_help"));
         }
     }
 
@@ -405,6 +541,9 @@ public class SettingsStructureTest {
             vrr.setChecked(true);
             assertNull(display.findPreference("frame_pacing"));
             assertNull(display.findPreference("checkbox_reduce_refresh_rate"));
+            assertNull(open(controller.get(), "essentials").getPreferenceScreen().findPreference("frame_pacing"));
+            display = open(controller.get(), "display").getPreferenceScreen();
+            vrr = (SwitchPreference) display.findPreference("checkbox_vrr");
             vrr.setChecked(false);
             assertNotNull(display.findPreference("frame_pacing"));
             assertNotNull(display.findPreference("checkbox_reduce_refresh_rate"));
@@ -473,8 +612,18 @@ public class SettingsStructureTest {
             FrameLayout parent = new FrameLayout(screen);
             SwitchPreference color = (SwitchPreference) open(screen, "video").findPreference("checkbox_enable_sdr_10bit");
             View row = color.getView(null, parent);
-            assertEquals(View.GONE, row.findViewById(android.R.id.summary).getVisibility());
-            assertEquals(View.VISIBLE, row.findViewById(R.id.preference_info).getVisibility());
+            // Its line says what it does, never On or Off, which its switch shows; the whole explanation is a long press away.
+            TextView line = row.findViewById(android.R.id.summary);
+            assertEquals(View.VISIBLE, line.getVisibility());
+            assertEquals(HelpLine.of(screen, screen.getString(R.string.summary_enable_sdr10)).toString(), line.getText().toString());
+            assertNotNull(row.getTag(R.id.preference_help));
+            // Two sentences: the line has the first, and a button beside the switch says there is more.
+            View more = row.findViewById(R.id.preference_info);
+            assertEquals(View.VISIBLE, more.getVisibility());
+            more.performClick();
+            AlertDialog whole = (AlertDialog) ShadowDialog.getLatestDialog();
+            assertTrue(whole.isShowing());
+            whole.dismiss();
             int enabledTitle = ((TextView) row.findViewById(android.R.id.title)).getCurrentTextColor();
 
             // Rows that do not apply are hidden now; a row greyed for another reason (old SHIELD HDR) looks disabled.
@@ -510,7 +659,7 @@ public class SettingsStructureTest {
             android.widget.Button positive = confirm.getButton(AlertDialog.BUTTON_POSITIVE);
             assertEquals(com.google.android.material.color.MaterialColors.getColor(positive, R.attr.nightjarDangerText, 0),
                     positive.getCurrentTextColor());
-            assertEquals(R.drawable.dialog_button_danger, shadowOf(confirm.getButton(AlertDialog.BUTTON_POSITIVE).getBackground())
+            assertEquals(R.drawable.button_danger, shadowOf(confirm.getButton(AlertDialog.BUTTON_POSITIVE).getBackground())
                     .getCreatedFromResId());
             confirm.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
         }
@@ -524,6 +673,33 @@ public class SettingsStructureTest {
             help.getOnPreferenceClickListener().onPreferenceClick(help);
             assertEquals(HelpTopicsActivity.class.getName(),
                     shadowOf(screen).getNextStartedActivity().getComponent().getClassName());
+        }
+    }
+
+    @Test
+    public void fullFrameRateOfMediaTekTuningIsOfferedOnTvsOnly() {
+        touchscreen();
+        for (String feature : new String[] {"", PackageManager.FEATURE_LEANBACK, "amazon.hardware.fire_tv"}) {
+            boolean tv = !feature.isEmpty();
+            shadowOf(RuntimeEnvironment.getApplication().getPackageManager()).setSystemFeature(feature, tv);
+            try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+                StreamSettings.SettingsFragment fragment = open(controller.get(), "advanced");
+                controller.get().hasMediaTekDecoder = true;
+                android.preference.ListPreference list = (android.preference.ListPreference)
+                        fragment.findPreference(PreferenceConfiguration.MTK_LOW_LATENCY_MODE_PREF_STRING);
+                list.setEntryValues(R.array.mtk_low_latency_mode_values);
+                list.setEntries(R.array.mtk_low_latency_mode_names);
+                list.setValue("tv_full_rate");
+                StreamSettingsRowBindings.showKnownPcRows(fragment);
+                assertEquals("imported from a TV", tv ? "tv_full_rate" : "auto", list.getValue());
+                assertNotNull("the row names its choice", list.getEntry());
+                List<CharSequence> values = java.util.Arrays.asList(list.getEntryValues());
+                assertEquals("tv " + feature, tv, values.contains("tv_full_rate"));
+                assertEquals(list.getEntries().length, values.size());
+                assertTrue(values.containsAll(java.util.Arrays.asList("auto", "boost", "off")));
+            } finally {
+                shadowOf(RuntimeEnvironment.getApplication().getPackageManager()).setSystemFeature(feature, false);
+            }
         }
     }
 
@@ -580,5 +756,39 @@ public class SettingsStructureTest {
             help.dismiss();
             picker.dismiss();
         }
+    }
+
+    /** A button only where it has something to add: a row whose line is the whole explanation stays plain. */
+    @Test
+    public void aSwitchHasTheButtonExactlyWhereItsLineLeavesSomethingOut() {
+        touchscreen();
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            FrameLayout parent = new FrameLayout(screen);
+            int plain = 0, more = 0;
+            for (String section : new String[] {"video", "display", "audio", "controller", "app"}) {
+                android.preference.PreferenceScreen page = open(screen, section).getPreferenceScreen();
+                for (MaterialSwitchPreference row : switches(page, new java.util.ArrayList<>())) {
+                    if (!row.isEnabled() || row.getExplanation() == null) continue;
+                    View view = row.getView(null, parent);
+                    String line = ((TextView) view.findViewById(android.R.id.summary)).getText().toString();
+                    String said = row.getExplanation().toString().trim();
+                    boolean whole = said.equals(line) || said.equals(line + ".");
+                    assertEquals(row.getKey() + ": " + line, whole ? View.GONE : View.VISIBLE, view.findViewById(R.id.preference_info).getVisibility());
+                    if (whole) plain++;
+                    else more++;
+                }
+            }
+            assertTrue("both kinds: " + plain + " and " + more, plain > 0 && more > 0);
+        }
+    }
+
+    private static java.util.List<MaterialSwitchPreference> switches(android.preference.PreferenceGroup group, java.util.List<MaterialSwitchPreference> into) {
+        for (int i = 0; i < group.getPreferenceCount(); i++) {
+            Preference row = group.getPreference(i);
+            if (row instanceof MaterialSwitchPreference) into.add((MaterialSwitchPreference) row);
+            else if (row instanceof android.preference.PreferenceGroup) switches((android.preference.PreferenceGroup) row, into);
+        }
+        return into;
     }
 }

@@ -34,8 +34,9 @@ public abstract class GenericGridAdapter<T> extends BaseAdapter {
         if (layoutId != this.layoutId) {
             this.layoutId = layoutId;
 
-            // Force the view to be redrawn with the new layout
-            notifyDataSetInvalidated();
+            // Bound anew, not invalidated: that would send the list back to its first card. A layout with cards of another shape
+            // has a view type of its own (getItemViewType), so none of the old ones is reused.
+            notifyDataSetChanged();
         }
     }
 
@@ -60,8 +61,13 @@ public abstract class GenericGridAdapter<T> extends BaseAdapter {
 
     public abstract void populateView(View parentView, ImageView imgView, ProgressBar prgView, TextView txtView, T obj);
 
+    int itemLayout() {
+        return layoutId;
+    }
+
     @Override
     public View getView(int i, View convertView, ViewGroup viewGroup) {
+        int layoutId = itemLayout();
         if (convertView == null) {
             convertView = inflater.inflate(layoutId, viewGroup, false);
             convertView.setOnHoverListener((card, event) -> {
@@ -75,7 +81,7 @@ public abstract class GenericGridAdapter<T> extends BaseAdapter {
         ProgressBar prgView = convertView.findViewById(R.id.grid_spinner);
 
         boolean appTile = layoutId == R.layout.app_grid_item || layoutId == R.layout.app_grid_item_small;
-        resetRecycledState(convertView, imgView, appTile);
+        resetRecycledState(convertView, imgView, appTile || layoutId == R.layout.app_grid_item_row);
 
         if (appTile) {
             View artwork = (View) imgView.getParent();

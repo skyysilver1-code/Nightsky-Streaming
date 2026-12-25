@@ -5,6 +5,7 @@ import android.annotation.TargetApi;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.hardware.display.DisplayManager;
 import android.hardware.input.InputManager;
@@ -39,6 +40,12 @@ final class GameLifecycle {
     private boolean wasInPictureInPicture;
     // What followFocusForAudio last told the engine, for tests and the log.
     private boolean backgroundMuted;
+    // The newest stream's screen, whose state the engine's one mute follows. A reconnect's hand-off
+    // destroys the old screen only after the new one started, so the old one must leave the mute alone.
+    private static GameLifecycle soundOwner;
+    private static final long SOUND_BACK_CHECK_MS = 100;
+    // The engine's one mute as the stream screens last set it, for tests: unlike backgroundMuted it outlives a screen.
+    static boolean engineMuted;
     // The other two reasons the stream's sound is silenced, combined with focus loss in
     // followFocusForAudio: a call on this device, and an audio-focus loss. lastInFront is what
     // that method last heard, so the call/focus paths can re-apply the combined state.
@@ -49,9 +56,17 @@ final class GameLifecycle {
     private boolean topResumedActivity;
     private boolean callMuted;
     private boolean audioFocusMuted;
+    // The call on this device now: any, and one by phone.
+    private boolean inCall;
+    private boolean phoneCall;
+    // The player chose Keep playing during the call that is on.
+    private boolean keepPlaying;
     // The microphone was unmuted until the call muted it: only then does the call unmute it
     // again, so a user's own mute is never undone by a call ending.
     private boolean mutedMicForCall;
+    // The connection's microphoneMutes() with the call's own mute. More since then: the player turned the microphone on
+    // during the call and off again.
+    private int callMute;
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
     // Transient focus is held only while a call is on (requested on entering the call,
@@ -60,12 +75,16 @@ final class GameLifecycle {
     private AudioManager.OnModeChangedListener modeListener;
     private final AudioManager.OnAudioFocusChangeListener focusListener = this::onAudioFocusChange;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    // Android reported the unlock (ACTION_USER_PRESENT) since the device last went to sleep.
+    private boolean unlockedSinceSleep;
+    private final Runnable unlockCheck = this::resumeOnceUnlocked;
     private final Runnable callPoll = new Runnable() {
         @Override
         public void run() {
             if (audioManager == null) return;
-            onCallMode(audioManager.getMode());
-            mainHandler.postDelayed(this, 1000);
+            int mode = audioManager.getMode();
+            onCallMode(mode);
+            mainHandler.postDelayed(this, MicOnlySession.callPollMs(mode));
         }
     };
 
@@ -107,7 +126,10 @@ final class GameLifecycle {
         if (game.isFinishing() || game.isDestroyed()) return;
         game.videoOutput.updatePlaybackState();
         game.sleepSuspendAttempted = false;
+        // Not in front yet: onResume then no longer waits, even if the lock screen still counts as shown.
+        unlockedSinceSleep = true;
         if (!game.foreground) return;
+        mainHandler.removeCallbacks(unlockCheck);
         if (game.streamRecovery.resumeStoppedStreamIfNeeded(true)) {
             game.recoveryCancelledOnPause = false;
             restoreInputOnResume = false;
@@ -130,6 +152,7 @@ final class GameLifecycle {
      * Deduplicated within a single sleep cycle via {@link Game#sleepSuspendAttempted}.
      */
     void maybeAutoSuspendForSleep(boolean isInteractive) {
+        if (!isInteractive) unlockedSinceSleep = false;
         if (game.sleepSuspendAttempted) return;
         boolean settingOn = game.prefConfig != null && game.prefConfig.autoQuickSuspend;
         if (!settingOn || game.menuActions == null) return;
@@ -165,6 +188,20 @@ final class GameLifecycle {
         }
     }
 
+    /**
+     * In front, but the resume waits for the unlock. ACTION_USER_PRESENT alone is not enough to wait for: it can come
+     * before this screen is in front, or not at all, and the stream stayed black until it was left (nightjar#444).
+     */
+    private void resumeOnceUnlocked() {
+        if (!game.foreground || !game.autoSuspendedForSleep || game.isFinishing() || game.isDestroyed()) return;
+        if (game.isKeyguardLocked()) {
+            mainHandler.postDelayed(unlockCheck, AutoQuickSuspendPolicy.UNLOCK_CHECK_MS);
+            return;
+        }
+        LimeLog.info("Auto Quick Suspend: the lock screen is gone, resuming");
+        onUserPresent();
+    }
+
     /** Quick-wake path: screen turned back on and unlocked before onStop() tore down ENet. */
     private boolean resumeFromSleepIfNeeded() {
         if (!game.autoSuspendedForSleep || !game.connected) return false;
@@ -175,7 +212,30 @@ final class GameLifecycle {
         return true;
     }
 
+    /** The configuration the stream's window was last set up for. */
+    private Configuration followed;
+
+    /** The stream's window is set up for the current configuration. */
+    void followConfiguration() {
+        followed = new Configuration(game.getResources().getConfiguration());
+    }
+
+    /** Whether {@code now} differs from the configuration followed last in nothing but a physical keyboard. */
+    private boolean onlyKeyboardChanged(Configuration now) {
+        Configuration before = followed;
+        followed = new Configuration(now);
+        int changed = before == null ? 0 : before.diff(now);
+        return changed != 0 && (changed & ~(ActivityInfo.CONFIG_KEYBOARD | ActivityInfo.CONFIG_KEYBOARD_HIDDEN
+                | ActivityInfo.CONFIG_NAVIGATION)) == 0;
+    }
+
     void onConfigurationChanged(Configuration newConfig) {
+        // A Bluetooth keyboard that drops out or comes back changes nothing about the picture, so its window is not
+        // set up again: on a MediaTek tablet an HDR picture's dark tones changed for a moment each time (nightjar#360).
+        if (onlyKeyboardChanged(newConfig)) {
+            if (game.controllerHandler != null && !game.isFinishing()) game.keyboardInput.reportKeyboardLayout();
+            return;
+        }
         game.videoOutput.configureStreamWindow();
         if (game.controllerHandler == null || game.isFinishing()) {
             return;
@@ -206,6 +266,7 @@ final class GameLifecycle {
             boolean inPictureInPicture = game.isInPictureInPictureMode();
             boolean leftPictureInPicture = wasInPictureInPicture && !inPictureInPicture;
             wasInPictureInPicture = inPictureInPicture;
+            if (game.usbDriverBinder != null) game.usbDriverBinder.pauseRumble(inPictureInPicture);
             // Entering or leaving PiP changes whether the stream is in front for audio.
             followFocusForAudioForWindowState();
             if (inPictureInPicture) {
@@ -227,7 +288,9 @@ final class GameLifecycle {
                 game.overlays.setPerformanceOverlayVisible(false);
                 game.notificationOverlayView.setVisibility(View.GONE);
                 game.overlays.dismissStreamMenuHint(false);
+                game.callNotice.refresh();
                 game.radialWheel.dismiss(false);
+                game.magnifier.onOverlaysHidden();
 
                 // Disable sensors while in PiP mode
                 game.controllerHandler.disableSensors();
@@ -250,6 +313,7 @@ final class GameLifecycle {
             // way out of PiP restores what it hid.
             else if (leftPictureInPicture) {
                 game.isHidingOverlays = false;
+                game.magnifier.onOverlaysHidden();
                 boolean canSendInput = game.conn != null && game.conn.canSendInput();
                 if (game.trackpadPointer != null) game.trackpadPointer.setCursorShown(true);
                 // A session without input permission keeps its controls hidden.
@@ -269,6 +333,7 @@ final class GameLifecycle {
                 }
 
                 game.notificationOverlayView.setVisibility(game.requestedNotificationOverlayVisibility);
+                game.callNotice.refresh();
 
                 // Enable sensors again after exiting PiP
                 game.controllerHandler.enableSensors();
@@ -291,9 +356,21 @@ final class GameLifecycle {
      */
     void reapplySystemKeys() {
         if (game.prefConfig == null || game.keyboardInput == null) return;
-        if (!game.prefConfig.captureSystemKeys || !game.prefConfig.systemKeysFullscreenOnly) return;
+        // Toggled in the stream, the choice does not follow the window.
+        if (!game.prefConfig.captureSystemKeys || !game.prefConfig.systemKeysFullscreenOnly
+                || game.systemKeysToggled() != null) return;
         if (game.conn != null && game.touchInput != null) game.keyboardInput.releaseKeyboardInput();
-        game.setMetaKeyCaptureState(game.grabbedInput && game.prefConfig.sendsSystemKeys(game.inWindow()));
+        game.setMetaKeyCaptureState(game.grabbedInput && game.sendsSystemKeys());
+    }
+
+    /** The hotkey and the Control Center row: system keys to the PC, or kept on this device. */
+    void toggleSystemKeys() {
+        boolean toPc = !game.sendsSystemKeys();
+        // What is held goes up first, an Alt or Win without opening anything on the PC.
+        game.keyboardInput.releaseForSystemKeys();
+        game.getIntent().putExtra(Game.EXTRA_SYSTEM_KEYS, toPc);
+        game.setMetaKeyCaptureState(game.grabbedInput && toPc);
+        game.messages.alert(toPc ? R.string.stream_system_keys_to_pc : R.string.stream_system_keys_here, Toast.LENGTH_SHORT);
     }
 
     void onUserLeaveHint() {
@@ -349,8 +426,12 @@ final class GameLifecycle {
             }
         }
         if (game.controllerHandler != null) {
-            game.controllerHandler.setInputEnabled(hasFocus && game.grabbedInput);
+            boolean play = game.controllersPlay(hasFocus);
+            // Whatever has the focus now may keep the release of what is held.
+            if (play && !hasFocus) game.controllerHandler.releaseInput();
+            game.controllerHandler.setInputEnabled(play && game.grabbedInput);
         }
+        if (hasFocus && game.modernController != null) game.modernController.refreshGyro();
         if (game.audioHapticsEngine != null) {
             game.audioHapticsEngine.setPaused(!hasFocus && game.streamMenu == null);
         }
@@ -393,6 +474,11 @@ final class GameLifecycle {
      */
     void startCallAudioWatch() {
         if (audioManager != null || DualScreen.isSecond(game.getIntent())) return;
+        // A reconnect in the call in which the player chose Keep playing. Had that call ended, the old screen would
+        // have dropped the choice.
+        GameLifecycle replaced = soundOwner;
+        keepPlaying = replaced != null && replaced != this && replaced.keepPlaying;
+        soundOwner = this;
         audioManager = (AudioManager) game.getSystemService(Context.AUDIO_SERVICE);
         if (audioManager == null) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -402,7 +488,15 @@ final class GameLifecycle {
         } else {
             mainHandler.post(callPoll);
         }
-        onCallMode(audioManager.getMode());
+        int mode = audioManager.getMode();
+        // Ringing hides the call that the old screen knows of and that still goes on.
+        if (mode == AudioManager.MODE_RINGTONE && replaced != null && replaced != this && replaced.inCall) {
+            mode = replaced.phoneCall ? AudioManager.MODE_IN_CALL : AudioManager.MODE_IN_COMMUNICATION;
+        }
+        onCallMode(mode);
+        // The old screen may have silenced the engine for a call that is over. It no longer gives the sound back, and
+        // before Android 10 nothing tells this one that it is in front.
+        if (replaced != null) applyAudioFrontState(replaced.lastInFront);
     }
 
     /** Releases the call watch: focus abandoned, mode listener/poll stopped, call mutes undone. */
@@ -422,12 +516,29 @@ final class GameLifecycle {
             mutedMicForCall = false;
         } else {
             restoreMicAfterCall();
+            game.callNotice.update(false, false);
         }
+        inCall = phoneCall = keepPlaying = false;
         if (callMuted || audioFocusMuted) {
             callMuted = false;
             audioFocusMuted = false;
-            applyAudioFrontState(lastInFront);
+            if (!tearingDown) applyAudioFrontState(lastInFront);
         }
+    }
+
+    /**
+     * The engine's sound is back for the next stream. This one may play on for seconds while a controller or a USB
+     * device is released, so after a call silenced it that waits until {@code latest} for the stream's end.
+     */
+    private void giveSoundBack(long latest) {
+        Thread stopping = game.connectionStopThread;
+        if (stopping != null && stopping.isAlive() && android.os.SystemClock.uptimeMillis() < latest) {
+            lastInFront = true;
+            mainHandler.postDelayed(() -> giveSoundBack(latest), SOUND_BACK_CHECK_MS);
+            return;
+        }
+        applyAudioFrontState(true);
+        if (soundOwner == this) soundOwner = null;
     }
 
     private void onAudioFocusChange(int change) {
@@ -490,37 +601,85 @@ final class GameLifecycle {
      * Undoes the call's microphone mute, only when it is still the state on the connection.
      * If the user unmuted during the call (the state no longer equals the call-imposed
      * mute), their toggle stands: nothing is set again (re-setting false would also
-     * restart microphone capture needlessly). Limitation: a user who toggles twice
-     * during the call and ends muted again is indistinguishable from the call's own
-     * mute, so the restore still unmutes; a mute the user set before the call never
-     * sets {@code mutedMicForCall} and is never undone.
+     * restart microphone capture needlessly). If they muted it again after that, it
+     * stays muted. A mute the user set before the call never sets
+     * {@code mutedMicForCall} and is never undone. Nor is that of a controller the
+     * PC muted and that left during the call.
      */
     private void restoreMicAfterCall() {
         if (!mutedMicForCall) return;
         mutedMicForCall = false;
-        if (game.conn != null && game.conn.isMicrophoneMuted()) {
+        if (game.conn != null && game.conn.isMicrophoneMuted() && game.conn.microphoneMutes() == callMute
+                && !game.conn.controllerLeftMuted()) {
             game.conn.setMicrophoneMuted(false);
         }
     }
 
+    /**
+     * Whether the next stream of this session starts with the microphone muted. A call's own mute
+     * ends with the call, which the next stream watches itself: carried over, it would look like
+     * the user's and stay. A controller the PC muted stays muted, also when it did so in the call.
+     */
+    boolean microphoneMutedForReconnect() {
+        return mutedMicForCall && game.conn.microphoneMutes() == callMute
+                ? game.conn.isMicrophoneMutedByController() : game.conn.isMicrophoneMutedForReconnect();
+    }
+
     // On the main thread (mode listener executor, or the poll above).
     private void onCallMode(int mode) {
-        boolean inCall = MicOnlySession.isCall(mode);
-        if (inCall == callMuted) return;
-        callMuted = inCall;
-        LimeLog.info(inCall ? "A call started on this device: silencing stream audio and the microphone"
-                : "The call on this device ended: stream audio and microphone restored");
-        if (inCall) {
+        // The phone rings during a call, which goes on meanwhile.
+        if (mode == AudioManager.MODE_RINGTONE && inCall) return;
+        boolean phoneCallBegins = !phoneCall && MicOnlySession.isPhoneCall(mode);
+        inCall = MicOnlySession.isCall(mode);
+        phoneCall = MicOnlySession.isPhoneCall(mode);
+        // The choice ends with the call it was made in, and with a phone call that comes in between.
+        if (!inCall || phoneCall) keepPlaying = false;
+        // The player may have turned the microphone on again during the voice chat before it.
+        if (phoneCallBegins && callMuted) muteMicForCall();
+        followCall();
+    }
+
+    /** Keep playing: a call in another app no longer pauses the sound and the microphone. A phone call always does. */
+    void keepPlayingDuringCall() {
+        if (!inCall || phoneCall) return;
+        LimeLog.info("Keep playing during this call");
+        keepPlaying = true;
+        followCall();
+    }
+
+    private void followCall() {
+        boolean keeps = keepPlaying || (game.prefConfig != null && game.prefConfig.keepPlayingDuringCalls);
+        boolean paused = inCall && (phoneCall || !keeps);
+        if (paused != callMuted) pauseForCall(paused);
+        game.callNotice.update(paused && playsOrRecords(), !phoneCall);
+    }
+
+    // Without sound and without a microphone there is nothing to say.
+    private boolean playsOrRecords() {
+        if (game.prefConfig == null) return true;
+        boolean plays = !game.prefConfig.muteAudio && (game.app == null || game.app.getRole() != NvApp.Role.INPUT_ONLY);
+        return plays || game.prefConfig.enableMic;
+    }
+
+    private void pauseForCall(boolean paused) {
+        callMuted = paused;
+        LimeLog.info(paused ? "A call is on: silencing stream audio and the microphone"
+                : "The call ended or the player keeps playing: stream audio and microphone restored");
+        if (paused) {
             requestTransientAudioFocus();
-            if (game.conn != null && !game.conn.isMicrophoneMuted()) {
-                game.conn.setMicrophoneMuted(true);
-                mutedMicForCall = true;
-            }
+            muteMicForCall();
         } else {
             abandonTransientAudioFocus();
             restoreMicAfterCall();
         }
         applyAudioFrontState(lastInFront);
+    }
+
+    private void muteMicForCall() {
+        if (game.conn == null || game.conn.isMicrophoneMuted()) return;
+        game.conn.setMicrophoneMuted(true);
+        mutedMicForCall = true;
+        callMute = game.conn.microphoneMutes();
     }
 
     /**
@@ -540,6 +699,7 @@ final class GameLifecycle {
 
     private void applyAudioFrontState(boolean inFront) {
         lastInFront = inFront;
+        if (soundOwner != null && soundOwner != this) return;
         boolean muted = (!inFront && game.prefConfig != null && game.prefConfig.muteOnFocusLoss)
                 || callMuted || audioFocusMuted;
         // Every screen sets it whenever it gains or loses the front: a stream screen that takes over from another
@@ -548,6 +708,12 @@ final class GameLifecycle {
         if (muted != backgroundMuted) LimeLog.info("Mute in background: " + (muted ? "silenced" : "sound back"));
         backgroundMuted = muted;
         com.limelight.nvstream.jni.NightjarJni.setBackgroundAudioMuted(muted);
+        engineMuted = muted;
+    }
+
+    /** Whether a call on this device keeps the stream silent, which has its own words and way out. */
+    boolean callSilencesSound() {
+        return callMuted || audioFocusMuted;
     }
 
     /** The window-state form of {@link #followFocusForAudio}: in front, and not in PiP. */
@@ -576,6 +742,7 @@ final class GameLifecycle {
         }
 
         game.videoOutput.updatePipAutoEnter();
+        game.videoOutput.screens.look();
         game.videoOutput.scheduleReconfigureCheck();
 
         // Correct the system UI visibility flags
@@ -583,7 +750,7 @@ final class GameLifecycle {
     }
 
     void onDestroy() {
-        com.limelight.binding.video.DecoderBenchmark.setStreamActive(false);
+        com.limelight.binding.video.DecoderBenchmark.setStreamActive(game, false);
         DualScreen.end(game);
         game.thorControls.destroy();
         game.safeArea.detach();
@@ -593,11 +760,12 @@ final class GameLifecycle {
         // A message still waiting for its turn would show over the screen after the stream.
         game.messages.dropWaiting();
         game.streamConnection.stopConnection();
+        boolean silentForCall = callSilencesSound();
         stopCallAudioWatch(true);
-        applyAudioFrontState(true);
+        giveSoundBack(silentForCall ? android.os.SystemClock.uptimeMillis() + GameConnection.STOP_REPORT_MS : 0);
         if (game.keyboardInput != null) game.keyboardInput.cancelShortcutReleases();
         game.streamConnection.dropAllCovers();
-        com.limelight.binding.video.CrashAccounting.clearStreamActive(game.tombstonePrefs);
+        game.streamConnection.clearVideoActive();
         // Nothing of TV display compatibility outlives the screen, the stream ended or not.
         if (game.videoOutput.compositorHeartbeat != null) {
             game.videoOutput.compositorHeartbeat.stop();
@@ -621,7 +789,7 @@ final class GameLifecycle {
                 .unregisterDisplayListener(game.inputDisplayListener);
         game.videoOutput.unregisterExternalDisplayListener();
         if (game.streamMenu != null) { game.streamMenu.dismiss(); }
-        if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+        game.streamConnection.dismissConnecting();
         SpinnerDialog.closeDialogs(game);
         Dialog.closeDialogs(game);
         game.getWindow().getDecorView().removeCallbacks(game.hideSystemUi);
@@ -633,7 +801,7 @@ final class GameLifecycle {
         unregisterScreenStateReceiver();
         game.overlays.unregisterBatteryReceiver();
         game.bitrateHandler.removeCallbacksAndMessages(null);
-        game.keyboardPanHandler.removeCallbacks(game.keyboardPan);
+        game.keyboardPanHandler.removeCallbacksAndMessages(null);
         if (game.legacyKeyboard != null) game.legacyKeyboard.stop();
 
         game.streamConnection.releaseUsbDriverBinder();
@@ -671,6 +839,7 @@ final class GameLifecycle {
     }
 
     void onNewIntent(Intent intent) {
+        if (game.streamRecovery.handedOffInPlace) return;
         // singleTask can deliver a new shortcut launch to a stream still visible in PiP.
         game.touchInput.setInputGrabState(false);
         game.streamConnection.stopConnection();
@@ -679,6 +848,7 @@ final class GameLifecycle {
 
     void onResume() {
         game.foreground = true;
+        game.callNotice.refresh();
         if (game.audioHapticsEngine != null) {
             game.audioHapticsEngine.setPaused(false);
         }
@@ -686,14 +856,18 @@ final class GameLifecycle {
         game.videoOutput.updatePlaybackState();
         game.videoOutput.updateHdrMaxBrightness();
         game.videoOutput.armHdrRecomposition();
-        if (AutoQuickSuspendPolicy.shouldDeferResumeForKeyguard(game.autoSuspendedForSleep, game.isKeyguardLocked())
+        if (AutoQuickSuspendPolicy.shouldDeferResumeForKeyguard(
+                game.autoSuspendedForSleep, !unlockedSinceSleep && game.isKeyguardLocked())
                 && (game.stoppedStreamResumeIntent != null || game.connected)) {
             LimeLog.info("Auto Quick Suspend: deferring resume until device is unlocked");
+            mainHandler.removeCallbacks(unlockCheck);
+            mainHandler.postDelayed(unlockCheck, AutoQuickSuspendPolicy.UNLOCK_CHECK_MS);
             return;
         }
         game.sleepSuspendAttempted = false;
         game.thorControls.autoShow();
-        if (game.streamRecovery.resumeStoppedStreamIfNeeded()) {
+        // The lock screen was asked about just above.
+        if (game.streamRecovery.resumeStoppedStreamIfNeeded(true)) {
             game.recoveryCancelledOnPause = false;
             restoreInputOnResume = false;
             return;
@@ -702,7 +876,7 @@ final class GameLifecycle {
         if (game.recoveryCancelledOnPause && !game.connected && !game.isFinishing()) {
             game.displayedFailureDialog = true;
             game.streamConnection.stopConnection();
-            if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+            game.streamConnection.dismissConnecting();
             game.streamRecovery.showReconnectDialog(R.string.conn_terminated_title,
                     game.getString(R.string.stream_recovery_paused));
         }
@@ -711,6 +885,7 @@ final class GameLifecycle {
             game.touchInput.setInputGrabState(true);
         }
         restoreInputOnResume = false;
+        if (game.modernController != null) game.modernController.refreshGyro();
         if (game.connected) {
             game.videoOutput.hideSystemUi(150);
         }
@@ -732,6 +907,9 @@ final class GameLifecycle {
         // Shown again on the next stream unless it was read.
         game.overlays.dismissStreamMenuHint(false);
         game.foreground = false;
+        mainHandler.removeCallbacks(unlockCheck);
+        game.callNotice.refresh();
+        if (game.modernController != null) game.modernController.refreshGyro();
         maybeAutoSuspendForSleep(game.isScreenInteractive());
         if (game.audioHapticsEngine != null) {
             game.audioHapticsEngine.setPaused(true);
@@ -777,7 +955,7 @@ final class GameLifecycle {
             game.streamMenu.dismiss();
         }
 
-        if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
+        game.streamConnection.dismissConnecting();
         SpinnerDialog.closeDialogs(game);
         Dialog.closeDialogs(game);
 
@@ -809,12 +987,14 @@ final class GameLifecycle {
     }
 
     /**
-     * Back: leaves the layout editor (confirming when edits are unsaved), per-game touch controls
+     * Back: shows the reconnect screen in place of a held last picture, leaves the layout editor (confirming when edits are unsaved), per-game touch controls
      * move mode, Desktop Controls, the PC keyboard or the system keyboard, else opens the menu,
      * focused when a controller or remote sent it. Returns true if consumed.
      */
     boolean onBack(boolean byController) {
-        if (game.modernController != null && game.modernController.isEditing()) {
+        if (game.streamRecovery.endHoldEarly()) {
+            return true;
+        } else if (game.modernController != null && game.modernController.isEditing()) {
             game.modernController.requestCancelEditing();
         } else if (game.gameTouchControls != null && game.gameTouchControls.isEditing()) {
             game.gameTouchControls.finishEditing(true);

@@ -9,7 +9,8 @@
 //!   sockets get `SO_PRIORITY` 6 (`NET_SERVICE_TYPE_VO` via `SO_NET_SERVICE_TYPE` on macOS) and
 //!   the video socket 5 (`NET_SERVICE_TYPE_VI` on macOS), a local queue hint. They also get DSCP
 //!   marking ([`media_tos`]): Expedited Forwarding for audio and microphone, AF41 for video. A
-//!   socket the OS refuses it stays unmarked.
+//!   socket the OS refuses it stays unmarked, and so does every one of a remote stream
+//!   ([`marks_media`]).
 //! - The control socket is always marked the way ENet's `ENET_SOCKOPT_QOS` does: `SO_PRIORITY`
 //!   6 (`NET_SERVICE_TYPE_VO` on macOS) and DSCP Expedited Forwarding with ECT(1) (`IP_TOS` or
 //!   `IPV6_TCLASS`); on Windows a qWAVE control flow, DSCP 56 ([`ControlFlow`]). Routes that drop
@@ -41,6 +42,8 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+
+use crate::sdp::StreamLocation;
 
 /// `SO_PRIORITY` of the sockets that carry audio and video, and of the others with
 /// "prioritize stream traffic" on.
@@ -119,6 +122,13 @@ pub fn media_tos(qos: Qos) -> Option<i32> {
     }
 }
 
+/// Whether media sockets are marked at all. The marks help on the own Wi-Fi. Outside it some
+/// networks drop marked packets: the PC then never hears the pings that tell it where to send, and
+/// nothing ever answers a ping, so unlike the control socket this one could not find out.
+pub fn marks_media(location: StreamLocation) -> bool {
+    location == StreamLocation::Local
+}
+
 /// Applies [`media_tos`] to `socket`; an `Err` leaves it unmarked.
 pub fn mark_media_socket<S>(socket: &S, qos: Qos, ipv6: bool) -> io::Result<()>
 where
@@ -179,7 +189,7 @@ impl<S: std::os::fd::AsRawFd> PriorityTarget for S {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 impl<S: std::os::fd::AsRawFd> PriorityTarget for S {
     fn set_priority(&self, value: i32) -> io::Result<()> {
         set_int_option(
@@ -210,7 +220,8 @@ impl<S: std::os::fd::AsRawFd> PriorityTarget for S {
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    target_os = "tvos"
 ))]
 fn set_int_option(
     fd: std::os::fd::RawFd,
@@ -238,7 +249,8 @@ fn set_int_option(
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    target_os = "tvos"
 )))]
 impl<S> PriorityTarget for S {
     fn set_priority(&self, _value: i32) -> io::Result<()> {
@@ -446,7 +458,13 @@ impl std::fmt::Display for RaisedBy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             RaisedBy::Os if cfg!(windows) => "SetThreadPriority",
-            RaisedBy::Os if cfg!(any(target_os = "macos", target_os = "ios")) => {
+            RaisedBy::Os
+                if cfg!(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos"
+                )) =>
+            {
                 "pthread_set_qos_class_self_np"
             }
             RaisedBy::Os => "setpriority",
@@ -468,7 +486,12 @@ impl std::fmt::Display for Raised {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = if cfg!(windows) {
             "priority"
-        } else if cfg!(any(target_os = "macos", target_os = "ios")) && self.by == RaisedBy::Os {
+        } else if cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )) && self.by == RaisedBy::Os
+        {
             "QoS relative priority"
         } else {
             "nice"
@@ -495,7 +518,7 @@ pub fn raise_current_thread(level: ThreadLevel) -> io::Result<Option<Raised>> {
             })
         }),
     };
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     let result = match macos_thread_qos(level) {
         None => Ok(None),
         Some((qos_class, relative_priority)) => {
@@ -507,7 +530,7 @@ pub fn raise_current_thread(level: ThreadLevel) -> io::Result<Option<Raised>> {
             })
         }
     };
-    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "tvos")))]
     let result = {
         let (nice, fallback) = match level {
             ThreadLevel::Normal => return Ok(None),
@@ -559,7 +582,10 @@ const SERVICE_BUDGET: Duration = Duration::from_millis(500);
 /// Tries `set_nice(nice)`, then `set_nice(fallback)`, then, only when the kernel refused for lack
 /// of privilege (EPERM, EACCES), `ask(nice)` ([`ask_services`] behind a [`Broker`] on Linux).
 /// The error lists every reason.
-#[cfg_attr(any(windows, target_os = "macos", target_os = "ios"), allow(dead_code))]
+#[cfg_attr(
+    any(windows, target_os = "macos", target_os = "ios", target_os = "tvos"),
+    allow(dead_code)
+)]
 fn raise_nice_with(
     nice: i32,
     fallback: Option<i32>,
@@ -732,7 +758,8 @@ fn current_thread_id() -> u64 {
     target_os = "android",
     windows,
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    target_os = "tvos"
 )))]
 fn current_thread_id() -> u64 {
     0
@@ -772,7 +799,7 @@ mod windows_thread {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 mod macos_thread {
     use std::io;
 
@@ -834,7 +861,8 @@ fn set_thread_nice(nice: i32) -> io::Result<()> {
     target_os = "android",
     windows,
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    target_os = "tvos"
 )))]
 fn set_thread_nice(_nice: i32) -> io::Result<()> {
     Err(io::Error::new(

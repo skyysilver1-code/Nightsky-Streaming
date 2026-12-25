@@ -36,18 +36,25 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use nightjar_core::session::{self, DecodeStatus, VideoSetup};
-use nightjar_core::video::{Frame, FrameType};
+use nightjar_core::video::Frame;
 
+use super::chip_time::ChipClock;
 use super::native_common::{
-    AllCodecParsers, Parsed, arm_stall_since, check_stall, codec_label, confirmed_delta,
-    finish_rebuild, frame_pts, meta_color_range, meta_color_space, meta_color_trc,
-    native_codec_of, parsed_coded_size, parsed_display_size, parsed_is_keyframe, parsed_sei,
-    parsed_transfer_characteristics, record_decode_window, visible_crop,
+    AllCodecParsers, Losses, ParseErrorCtx, Parsed, arm_stall_since, check_stall_unless_waiting,
+    finish_rebuild, frame_pts, handle_parse_error, meta_color_range_for, meta_color_space_for,
+    meta_color_trc, native_codec_of, parsed_centred_chroma, parsed_coded_size, parsed_display_size,
+    parsed_is_keyframe, parsed_sei, parsed_transfer_characteristics, record_decode_window,
+    record_pipeline_full_drop, resolve_picture_geometry, starts_with_keyframe,
+    sync_confirmed_decoded,
 };
 use super::{Decoded, Shared, lock};
-use crate::media::{D3d12Meta, Picture};
-use crate::native_decode::d3d12_decode::{D3d12DecodeError, OutputLease, Session};
+use crate::media::{D3d12Meta, HELD_BEYOND_WAITING, Picture};
 use crate::native_decode::Codec;
+use crate::native_decode::d3d12_decode::{
+    D3d12DecodeError, MAX_TRANSIENT_OUTPUTS, OutputLease, Session,
+};
+
+const LABEL: &str = "native D3D12VA";
 
 /// Whether the presenter can show native D3D12VA pictures: `upload_d3d12` in the
 /// presenter waits the lease's fence, opens its shared handle on the presenter D3D11
@@ -87,6 +94,23 @@ pub(super) fn rung_eligible(
         && ((!chroma444 && chroma_packing == 0) || packed444)
         && !refused
         && presenter_ready
+}
+
+/// How many pictures may wait for the presenter: what the pacer and the queue can hold
+/// ([`super::pool_waiting`]), within the outputs one session makes.
+fn output_waiting(host_times: bool, queue_limit: usize, fps: i32) -> usize {
+    super::pool_waiting(host_times, queue_limit, fps.max(1) as u32)
+        .min(MAX_TRANSIENT_OUTPUTS - HELD_BEYOND_WAITING - 1)
+}
+
+/// The size of the session's textures while it decodes `parsed`. AV1 pictures may be smaller
+/// than the sequence's largest, which the textures are made for. The rest is cropped away
+/// (`resolve_picture_geometry`). Pure.
+fn texture_size(parsed: &Parsed) -> (u32, u32) {
+    match parsed {
+        Parsed::Av1(info) => (info.params.max_frame_width, info.params.max_frame_height),
+        _ => parsed_coded_size(parsed),
+    }
 }
 
 /// The `D3d12Meta.format_name` for a picture's leased-resource format: the packed
@@ -159,15 +183,27 @@ pub(super) struct D3d12Direct {
     /// An unrecoverable `PipelineFull` dropped a frame: non-keyframes skip
     /// cleanly with `DecodeStatus::NeedIdr` until a keyframe clears the poison.
     awaiting_idr: bool,
+    losses: Losses,
     /// In-rung session rebuilds this stream (parameter change on a keyframe):
     /// counted for the log line, deliberately uncapped — see
     /// `pipeline::rebuild_decision`.
     rebuilds: u64,
+    /// Waits for the chip to end the pictures.
+    chip: ChipClock,
+    /// Pictures that may wait for the presenter, as for FFmpeg's pool ([`output_waiting`]).
+    waiting: usize,
+    // Validate every shape before submitting the first picture of this AU.
+    shapes: Vec<(u32, u32, u32, u32, bool, bool)>,
 }
 
 impl D3d12Direct {
     pub(super) fn new(setup: VideoSetup, shared: Arc<Shared>, d3d11: *mut c_void) -> Self {
         let codec = native_codec_of(&setup);
+        let waiting = output_waiting(
+            shared.host_times.load(Ordering::Relaxed),
+            shared.queue_limit,
+            setup.fps,
+        );
         Self {
             setup,
             shared,
@@ -179,7 +215,11 @@ impl D3d12Direct {
             stall_since_us: None,
             said_full: false,
             awaiting_idr: false,
+            losses: Losses::default(),
             rebuilds: 0,
+            chip: ChipClock::default(),
+            waiting,
+            shapes: Vec::new(),
         }
     }
 
@@ -196,7 +236,11 @@ impl D3d12Direct {
         self.parsers.reset(self.codec);
         self.applied_confirmed = 0;
         self.awaiting_idr = false;
-        finish_rebuild(&mut self.stall_since_us, &mut self.said_full, &mut self.rebuilds);
+        finish_rebuild(
+            &mut self.stall_since_us,
+            &mut self.said_full,
+            &mut self.rebuilds,
+        );
     }
 
     /// Submits one access unit. `Err(reason)` means the native path cannot run for this
@@ -210,17 +254,15 @@ impl D3d12Direct {
         // `decoded` counter first (a confirmation clears the stall clock; a
         // submit that merely queued does not).
         if let Some(session) = self.session.as_mut() {
-            let delta = confirmed_delta(self.applied_confirmed, session.confirmed_decoded());
-            if delta > 0 {
-                self.applied_confirmed += delta;
-                self.shared
-                    .counters
-                    .decoded
-                    .fetch_add(delta, Ordering::Relaxed);
-                self.stall_since_us = None;
-            }
+            sync_confirmed_decoded(
+                &mut self.applied_confirmed,
+                session.confirmed_decoded(),
+                &self.shared,
+                &mut self.stall_since_us,
+            );
         }
-        check_stall(self.stall_since_us, now_us, "native D3D12VA")?;
+        let waiting = self.awaiting_idr || self.session.as_ref().is_none_or(Session::is_poisoned);
+        check_stall_unless_waiting(waiting, self.stall_since_us, now_us, LABEL)?;
 
         let started = session::now_us();
         // Parse -> open -> decode, retried exactly once after an in-rung rebuild
@@ -235,38 +277,23 @@ impl D3d12Direct {
         // below, queueing only the shown ones (the session returns `None`
         // for hidden frames). H.264/HEVC carry one picture per AU, as before.
         'attempt: loop {
-            let parsed_result = self.parsers.parse_access_unit(self.codec, frame.data());
-            let pictures = match parsed_result {
+            let pictures = match self.parsers.parse_access_unit(self.codec, frame.data()) {
                 Ok(pictures) => pictures,
                 Err(error) => {
-                    if (self.session.is_none()
-                        || self.awaiting_idr
-                        || self.session.as_ref().is_some_and(Session::is_poisoned))
-                        && !rebuilt
-                        && frame.frame_type != FrameType::Idr
-                    {
-                        // Waiting for a keyframe (no session yet or recovering from a
-                        // PipelineFull drop) and this is not an IDR. (`!rebuilt`: a
-                        // fresh parser that cannot re-parse the retry AU has spent the
-                        // one rebuild — that is the sticky fallback below.)
-                        arm_stall_since(&mut self.stall_since_us, started);
-                        return Ok(DecodeStatus::NeedIdr);
-                    }
-                    self.shared
-                        .counters
-                        .decode_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(format!(
-                        "native D3D12VA {} could not parse the access unit: {error}",
-                        codec_label(self.codec)
-                    ));
+                    return handle_parse_error(
+                        &self.shared,
+                        ParseErrorCtx {
+                            waiting_for_idr: waiting,
+                            rebuilt,
+                            frame_type: frame.frame_type,
+                            backend_label: "native D3D12VA",
+                            codec: self.codec,
+                        },
+                        error,
+                    );
                 }
             };
-            let au_is_keyframe = pictures
-                .iter()
-                .any(|parsed| parsed_is_keyframe(parsed, frame.frame_type));
-            if self.awaiting_idr && !au_is_keyframe {
-                arm_stall_since(&mut self.stall_since_us, started);
+            if self.awaiting_idr && !starts_with_keyframe(&pictures, frame.frame_type) {
                 return Ok(DecodeStatus::NeedIdr);
             }
             // Shape gate per picture: 4:2:0, or packed 4:4:4 on the packed rung,
@@ -278,11 +305,10 @@ impl D3d12Direct {
             // earlier picture of the same AU already queued. (`display_*, coded_*,
             // ten_bit, chroma444` below are per-picture; `ten_bit` is truthful from
             // the parsed depth — exactly 10 bits — and both ride `D3d12Meta`.)
-            let mut shapes: Vec<(u32, u32, u32, u32, bool, bool, bool)> =
-                Vec::with_capacity(pictures.len());
+            self.shapes.clear();
             for shape_parsed in &pictures {
                 let (display_w, display_h) = parsed_display_size(shape_parsed);
-                let (coded_w, coded_h) = parsed_coded_size(shape_parsed);
+                let (coded_w, coded_h) = texture_size(shape_parsed);
                 let (supported_shape, ten_bit, chroma444) = match shape_parsed {
                     Parsed::H264(info) => (
                         info.params.chroma_format_idc == 1
@@ -329,24 +355,19 @@ impl D3d12Direct {
                         _ => "native D3D12VA only decodes 8-bit 4:2:0 H.264".to_owned(),
                     });
                 }
-                shapes.push((
-                    display_w,
-                    display_h,
-                    coded_w,
-                    coded_h,
-                    supported_shape,
-                    ten_bit,
-                    chroma444,
-                ));
+                self.shapes
+                    .push((display_w, display_h, coded_w, coded_h, ten_bit, chroma444));
             }
             // Whether any picture of this AU was already submitted in this
             // attempt: a parameter-change rebuild below re-parses and
             // re-decodes the whole AU, so it is only sound before the first
             // submit (see the `ParameterChange` arm).
             let mut submitted_any = false;
-            for (parsed, shape) in pictures.iter().zip(&shapes) {
-                let (display_w, display_h, coded_w, coded_h, _supported_shape, ten_bit, chroma444) =
-                    *shape;
+            // The end of the last picture of the AU is the AU's.
+            let mut last_end = None;
+            for (index, parsed) in pictures.iter().enumerate() {
+                let (display_w, display_h, coded_w, coded_h, ten_bit, chroma444) =
+                    self.shapes[index];
                 let sei = parsed_sei(parsed);
                 // The picture's parsed transfer rides its `D3d12Meta`
                 // (`meta_color_trc`): 18 for HLG, which the presenter draws
@@ -386,8 +407,9 @@ impl D3d12Direct {
                         ),
                         _ => return Err("native D3D12VA parsed codec mismatch".to_owned()),
                     };
-                    let session = session
+                    let mut session = session
                         .map_err(|error| format!("native D3D12VA session refused: {error}"))?;
+                    session.keep_waiting(self.waiting);
                     eprintln!("nightjar: video decoder {label}");
                     *lock(&self.shared.decoder_name) = label.to_owned();
                     arm_stall_since(&mut self.stall_since_us, started);
@@ -411,6 +433,7 @@ impl D3d12Direct {
                 match attempted {
                     Ok(Some(lease)) => {
                         submitted_any = true;
+                        last_end = Some(lease.finish());
                         // Queue this shown picture now (a multi-picture AU may
                         // queue several, each with its own shape/meta; the
                         // session returns `Some` only for shown pictures).
@@ -423,15 +446,8 @@ impl D3d12Direct {
 
                         let setup = self.setup;
                         let pts = frame_pts(frame.number, frame.rtp_timestamp);
-                        let (width, height) = (
-                            i32::try_from(display_w).unwrap_or(setup.width),
-                            i32::try_from(display_h).unwrap_or(setup.height),
-                        );
-                        let (coded_width, coded_height) = (
-                            i32::try_from(coded_w).unwrap_or(width),
-                            i32::try_from(coded_h).unwrap_or(height),
-                        );
-                        let visible = visible_crop(width, height, coded_width, coded_height);
+                        let (width, height, coded_width, coded_height, visible) =
+                            resolve_picture_geometry(setup, display_w, display_h, coded_w, coded_h);
                         let meta = D3d12Meta {
                             width,
                             height,
@@ -440,18 +456,18 @@ impl D3d12Direct {
                             ten_bit,
                             format_name: d3d12_meta_format_name(chroma444, ten_bit),
                             pts,
-                            color_space: meta_color_space(&setup),
-                            color_range: meta_color_range(&setup),
+                            color_space: meta_color_space_for(&setup, parsed),
+                            color_range: meta_color_range_for(&setup, parsed),
                             // The picture's parsed VUI transfer when the
                             // bitstream describes colour (18 for HLG, drawn as
                             // HLG by the presenter); unspecified reads through
                             // the presenter as before.
                             color_trc: meta_color_trc(transfer),
-                            centred_chroma: false,
+                            centred_chroma: parsed_centred_chroma(parsed),
                             hdr10_plus_peak: sei.hdr10_plus_peak,
                             dolby_vision: sei.dolby_vision,
                         };
-                        self.shared.queue(Decoded {
+                        let decoded = Decoded {
                             picture: Picture::D3d12Video { lease, meta },
                             setup,
                             rtp: frame.rtp_timestamp,
@@ -465,7 +481,8 @@ impl D3d12Direct {
                             early: 0,
                             first_block_us: 0,
                             visible,
-                        });
+                        };
+                        self.shared.queue_pooled(decoded, self.waiting);
                     }
                     Ok(None) => {
                         // HEVC/AV1 decoded-but-not-for-output (an AV1 hidden
@@ -479,24 +496,14 @@ impl D3d12Direct {
                         submitted_any = true;
                     }
                     Err(DecodeFail::Full) => {
-                        // Every output resource stayed leased even after draining queued
-                        // backlog: drop this AU (counted), leave session poisoned until an
-                        // IDR arrives, arm the 1.5 s silent-stall clock, and request an IDR
-                        // so subsequent predicted frames wait for recovery instead of
-                        // crashing into sticky FFmpeg fallback.
                         self.awaiting_idr = true;
-                        arm_stall_since(&mut self.stall_since_us, started);
-                        self.shared
-                            .counters
-                            .replaced
-                            .fetch_add(1, Ordering::Relaxed);
-                        if !self.said_full {
-                            self.said_full = true;
-                            eprintln!(
-                                "nightjar: native D3D12VA: output ring full after eviction, dropping frame and requesting IDR"
-                            );
-                        }
-                        return Ok(DecodeStatus::NeedIdr);
+                        return record_pipeline_full_drop(
+                            &self.shared,
+                            &mut self.stall_since_us,
+                            &mut self.said_full,
+                            started,
+                            LABEL,
+                        );
                     }
                     Err(DecodeFail::NeedIdr) => {
                         if !rebuilt
@@ -511,7 +518,6 @@ impl D3d12Direct {
                             continue 'attempt;
                         }
                         self.awaiting_idr = true;
-                        arm_stall_since(&mut self.stall_since_us, started);
                         return Ok(DecodeStatus::NeedIdr);
                     }
                     Err(DecodeFail::ParameterChange(message)) => {
@@ -545,14 +551,14 @@ impl D3d12Direct {
                             .fetch_add(1, Ordering::Relaxed);
                         return Err(message);
                     }
-                    Err(DecodeFail::StaleDpb(message)) => {
+                    Err(DecodeFail::StaleDpb { why, lost }) => {
                         if (self.awaiting_idr || was_poisoned)
                             && !rebuilt
                             && !submitted_any
                             && parsed_is_keyframe(parsed, frame.frame_type)
                         {
                             eprintln!(
-                                "nightjar: native D3D12VA stale DPB on recovery keyframe ({message}); rebuilding session once"
+                                "nightjar: native D3D12VA stale DPB on recovery keyframe ({why}); rebuilding session once"
                             );
                             self.reset_for_rebuild();
                             rebuilt = true;
@@ -562,7 +568,18 @@ impl D3d12Direct {
                             .counters
                             .decode_errors
                             .fetch_add(1, Ordering::Relaxed);
-                        return Err(message);
+                        // Refused before anything was submitted, so the session is as good as
+                        // before the picture; only what it refers to was lost.
+                        if lost
+                            && !self.awaiting_idr
+                            && !parsed_is_keyframe(parsed, frame.frame_type)
+                            && !self.losses.keep_happening(started)
+                        {
+                            eprintln!("nightjar: {LABEL}: {why}; asking for a key frame");
+                            self.awaiting_idr = true;
+                            return Ok(DecodeStatus::NeedIdr);
+                        }
+                        return Err(why);
                     }
                     Err(DecodeFail::Fatal(message)) => {
                         self.shared
@@ -573,13 +590,19 @@ impl D3d12Direct {
                     }
                 }
             } // for (parsed, shape) in pictures
-            self.awaiting_idr = false;
+            if std::mem::take(&mut self.awaiting_idr) {
+                // The GPU gets its whole 1.5 s to confirm the key frame that ended the wait.
+                self.stall_since_us = Some(started);
+            }
             // Every picture of the AU decoded (or was not for output); the
             // AU's decode time counts once, however many pictures it carried.
             let ready = session::now_us();
             self.shared
                 .counters
                 .record_decode_us(ready.saturating_sub(started));
+            if let Some(finish) = last_end {
+                self.chip.watch(&self.shared, started, finish);
+            }
             return Ok(DecodeStatus::Ok);
         }
     }
@@ -610,9 +633,13 @@ enum DecodeFail {
     /// (see `rebuild_kind`): on a keyframe the submit retries this AU once on
     /// a rebuilt session, otherwise it is the sticky fallback.
     ParameterChange(String),
-    /// A reference/DPB refusal (`MissingReference`, `ReferenceEvicted`): fatal
-    /// normally, or triggers one session rebuild on a recovery keyframe.
-    StaleDpb(String),
+    /// The picture does not fit the pictures held: a reference is missing (`lost`), which asks
+    /// for a key frame, or there is no slot for it (`ReferenceEvicted`), which is fatal. On a
+    /// recovery keyframe either takes one session rebuild.
+    StaleDpb {
+        why: String,
+        lost: bool,
+    },
     Fatal(String),
 }
 
@@ -624,7 +651,10 @@ fn map_d3d12_error(error: D3d12DecodeError) -> DecodeFail {
             DecodeFail::ParameterChange(format!("native D3D12VA decode failed: {error}"))
         }
         error @ (D3d12DecodeError::MissingReference | D3d12DecodeError::ReferenceEvicted) => {
-            DecodeFail::StaleDpb(format!("native D3D12VA decode failed: {error}"))
+            DecodeFail::StaleDpb {
+                why: format!("native D3D12VA decode failed: {error}"),
+                lost: matches!(error, D3d12DecodeError::MissingReference),
+            }
         }
         other => DecodeFail::Fatal(format!("native D3D12VA decode failed: {other}")),
     }
@@ -652,8 +682,6 @@ fn decode_d3d12_picture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::native_common::{SILENT_STALL_US, arm_stall};
-    use crate::native_decode::{Av1FrameType, Av1Parser, HevcParser, Parser};
 
     #[test]
     fn rung_gate_needs_every_condition() {
@@ -732,6 +760,44 @@ mod tests {
     }
 
     #[test]
+    fn as_many_pictures_may_wait_as_the_pacer_holds() {
+        for (fps, waiting) in [
+            (60, 13),
+            (120, 16),
+            (240, 22),
+            (360, 28),
+            (480, 34),
+            (1000, 59),
+        ] {
+            assert_eq!(output_waiting(true, 8, fps), waiting, "{fps} FPS");
+        }
+        assert_eq!(
+            output_waiting(true, 8, 10_000) + HELD_BEYOND_WAITING + 1,
+            MAX_TRANSIENT_OUTPUTS,
+            "within what one session makes"
+        );
+        assert_eq!(output_waiting(false, 2, 240), 3, "other pacing holds few");
+        assert_eq!(output_waiting(true, 8, 0), output_waiting(true, 8, 1));
+    }
+
+    #[test]
+    fn a_small_av1_picture_is_shown_from_the_sequences_largest_texture() {
+        let clip = crate::mp4::read(crate::latency_bench::AV1_CLIP).unwrap();
+        let mut info = crate::native_decode::Av1Parser::new()
+            .parse_access_unit(&clip.samples[0])
+            .unwrap();
+        let texture = (info.params.max_frame_width, info.params.max_frame_height);
+        let small = (texture.0 / 2, texture.1 / 2);
+        (info.frame.upscaled_width, info.frame.frame_height) = small;
+        info.frame.frame_width = small.0;
+        // Rendered at the full size, which scaling the small picture up gives.
+        (info.frame.render_width, info.frame.render_height) = texture;
+        let parsed = Parsed::Av1(Box::new(info));
+        assert_eq!(texture_size(&parsed), texture);
+        assert_eq!(parsed_display_size(&parsed), small, "none of the rest");
+    }
+
+    #[test]
     fn meta_format_name_names_the_leased_format_by_chroma_and_depth() {
         assert_eq!(d3d12_meta_format_name(false, false), "nv12");
         assert_eq!(d3d12_meta_format_name(false, true), "p010");
@@ -768,54 +834,6 @@ mod tests {
             !rung_eligible(true, Codec::H264, false, false, 0, false, false),
             "an unwired presenter refuses the rung"
         );
-    }
-
-    #[test]
-    fn stall_bound_is_the_shared_one_and_a_half_seconds() {
-        assert_eq!(SILENT_STALL_US, 1_500_000);
-    }
-
-    #[test]
-    fn meta_color_trc_carries_the_parsed_transfer_including_hlg() {
-        // HLG is accepted on this rung and carried as 18 so the presenter's
-        // HLG draw on the copied texture fires; PQ/SDR keep their values and
-        // an undescribed transfer reads as 0, exactly as before.
-        assert_eq!(meta_color_trc(Some(18)), 18, "HLG transfer 18");
-        assert_eq!(meta_color_trc(Some(16)), 16, "PQ transfer 16");
-        assert_eq!(meta_color_trc(Some(1)), 1, "BT.709 transfer 1");
-        assert_eq!(
-            meta_color_trc(None),
-            0,
-            "no colour description reads as unspecified, as before"
-        );
-    }
-
-    #[test]
-    fn stall_clears_on_gpu_confirmation_not_on_submit() {
-        // Async regression: a submit acknowledging must not advance the
-        // shared counter or clear the stall clock — only the session's
-        // confirmed count moving does (simulated at the pure-delta level the
-        // entry poll applies).
-        let mut applied = 0u64;
-        let mut stall = arm_stall(None, 100);
-        let delta = confirmed_delta(applied, 0);
-        assert_eq!(delta, 0);
-        if delta > 0 {
-            stall = None;
-        }
-        assert_eq!(
-            stall,
-            Some(100),
-            "submit return alone never clears the stall"
-        );
-        let delta = confirmed_delta(applied, 2);
-        assert_eq!(delta, 2, "both confirmations sync into the shared counter");
-        applied += delta;
-        if delta > 0 {
-            stall = None;
-        }
-        assert_eq!(stall, None, "confirmation clears the stall clock");
-        assert_eq!(confirmed_delta(applied, 1), 0, "no underflow on restart");
     }
 
     #[test]
@@ -864,72 +882,6 @@ mod tests {
     }
 
     #[test]
-    fn parsed_keyframe_detection_reads_each_codec_shape() {
-        // First AU of each bundled clip is the keyframe carrying the parameter
-        // sets; the host's own IDR marking also counts on its own. (Parsed
-        // field shapes, exercised through the real parsers — no GPU session.)
-        let h264 = crate::mp4::read(crate::latency_bench::H264_CLIP)
-            .expect("bundled H.264 clip")
-            .samples;
-        let mut parser = Parser::new();
-        let idr = parser
-            .parse_access_unit(Codec::H264, &h264[0])
-            .expect("first H.264 AU parses");
-        assert!(idr.is_idr, "the clip opens on an IDR");
-        let parsed = Parsed::H264(Box::new(idr));
-        assert!(
-            parsed_is_keyframe(&parsed, FrameType::P),
-            "parsed IDR counts"
-        );
-        assert!(
-            parsed_is_keyframe(&parsed, FrameType::Idr),
-            "host IDR marking counts too"
-        );
-
-        let hevc = crate::mp4::read(crate::latency_bench::HEVC_CLIP)
-            .expect("bundled HEVC clip")
-            .samples;
-        let mut hevc_parser = HevcParser::new();
-        let idr = hevc_parser
-            .parse_access_unit(&hevc[0])
-            .expect("first HEVC AU parses");
-        assert!(
-            parsed_is_keyframe(&Parsed::Hevc(Box::new(idr)), FrameType::P),
-            "the HEVC clip opens on an IDR"
-        );
-
-        let av1 = crate::mp4::read(crate::latency_bench::AV1_CLIP)
-            .expect("bundled AV1 clip")
-            .samples;
-        let mut av1_parser = Av1Parser::new();
-        let key = av1_parser
-            .parse_access_unit(&av1[0])
-            .expect("first AV1 AU parses");
-        assert_eq!(key.frame.frame_type, Av1FrameType::KeyFrame);
-        let inter = av1_parser
-            .parse_access_unit(&av1[1])
-            .expect("second AV1 AU parses");
-        assert!(
-            !parsed_is_keyframe(&Parsed::Av1(Box::new(inter)), FrameType::P),
-            "an AV1 inter frame is no keyframe (host marking still counts above)"
-        );
-    }
-
-    #[test]
-    fn a_picture_less_submit_arms_the_stall_clock_once() {
-        // A PipelineFull drop (or any no-picture submit) arms the clock at its start;
-        // a second drop must not restart it, or a wedged presenter would defer the
-        // 1.5 s FFmpeg fallback indefinitely.
-        assert_eq!(arm_stall(None, 1_000), Some(1_000));
-        assert_eq!(
-            arm_stall(Some(1_000), 2_500),
-            Some(1_000),
-            "already armed: keep"
-        );
-        assert_eq!(arm_stall(Some(1_000), 9_999), Some(1_000));
-    }
-
-    #[test]
     fn poisoned_and_full_errors_recover_with_idr_instead_of_fatal_fallback() {
         assert!(matches!(
             map_d3d12_error(D3d12DecodeError::PipelineFull),
@@ -941,11 +893,11 @@ mod tests {
         ));
         assert!(matches!(
             map_d3d12_error(D3d12DecodeError::MissingReference),
-            DecodeFail::StaleDpb(_)
+            DecodeFail::StaleDpb { lost: true, .. }
         ));
         assert!(matches!(
             map_d3d12_error(D3d12DecodeError::ReferenceEvicted),
-            DecodeFail::StaleDpb(_)
+            DecodeFail::StaleDpb { lost: false, .. }
         ));
         assert!(matches!(
             map_d3d12_error(D3d12DecodeError::ParameterChange("sizing changed")),

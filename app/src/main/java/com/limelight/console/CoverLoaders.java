@@ -2,18 +2,19 @@ package com.limelight.console;
 
 import android.content.Context;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.DisplayMetrics;
-import android.util.LruCache;
 import android.widget.ImageView;
 import android.widget.TextView;
 
+import com.limelight.grid.assets.ArtCache;
+import com.limelight.grid.assets.ArtMemory;
 import com.limelight.grid.assets.CachedAppAssetLoader;
+import com.limelight.grid.assets.ChosenPictures;
 import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.grid.assets.MemoryAssetLoader;
 import com.limelight.grid.assets.NetworkAssetLoader;
+import com.limelight.grid.assets.ScaledBitmap;
 import com.limelight.nativeapi.ConsoleSnapshot;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
@@ -31,19 +32,14 @@ import java.util.function.Consumer;
 final class CoverLoaders {
     /** The art is fetched about this wide; the loader scales it down to the view. */
     private static final int ART_WIDTH_PX = 300;
-    /** Bounded memory cache for decoded SteamGridDB covers so scrolling does not re-decode from flash. */
-    private static final int INFO_COVER_CACHE_MAX_BYTES = 16 * 1024 * 1024;
-    private static final LruCache<String, Bitmap> INFO_COVER_CACHE = new LruCache<String, Bitmap>(INFO_COVER_CACHE_MAX_BYTES) {
-        @Override
-        protected int sizeOf(String key, Bitmap value) {
-            return Math.max(1, value.getAllocationByteCount());
-        }
-    };
+    /** Decoded SteamGridDB covers, so scrolling does not decode them again. */
+    private static final ArtCache INFO_COVER_CACHE = new ArtCache(ArtMemory.Kind.LOOKED_UP);
 
     private final Context context;
     private final String uniqueId;
     private final int coverWidthDp;
     private final int densityDpi;
+    private final HeroArtLoader heroArtLoader;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Map<String, CachedAppAssetLoader> loaders = new HashMap<>();
     private final Map<String, String> addresses = new HashMap<>();
@@ -56,15 +52,16 @@ final class CoverLoaders {
         this.uniqueId = uniqueId;
         this.coverWidthDp = coverWidthDp;
         this.densityDpi = context.getResources().getDisplayMetrics().densityDpi;
-        CoverMemory.register(this.context);
+        this.heroArtLoader = new HeroArtLoader(this.context, uniqueId);
     }
 
     static void clearMemoryCache() {
-        INFO_COVER_CACHE.evictAll();
+        INFO_COVER_CACHE.clear();
     }
 
-    static void trimMemoryCache(int maxBytes) {
-        INFO_COVER_CACHE.trimToSize(Math.max(1, maxBytes));
+    /** Wide hero artwork loader paired with this cover loader set. */
+    HeroArtLoader heroArt() {
+        return heroArtLoader;
     }
 
     /** The art of the game; {@code source} is null for a game the host's library does not list. */
@@ -82,11 +79,18 @@ final class CoverLoaders {
 
     /**
      * The host to load {@code source}'s cover from, or null when a native host says the game has no cover of its own:
-     * {@code /appasset} would send the host's grey placeholder, so the title stands in, as with no host.
+     * {@code /appasset} would send the host's grey placeholder, so the title stands in, as with no host. A picture
+     * somebody chose for the game is loaded in the host's place either way.
      */
-    static ComputerDetails coverHost(ComputerDetails host, ConsoleSnapshot.Source source) {
+    ComputerDetails coverHost(ComputerDetails host, NvApp app, ConsoleSnapshot.Source source) {
         // A classic host's source has no install id and no cover path, and its covers load as before.
-        return source != null && source.installId != null && source.coverPath == null ? null : host;
+        boolean none = source != null && source.installId != null && source.coverPath == null;
+        return host == null || !none || ChosenPictures.isChosen(artKey(host, app)) ? host : null;
+    }
+
+    /** The key of the cover {@code app} shows, which changes with the cover; null without a host. */
+    String artKey(ComputerDetails host, NvApp app) {
+        return host == null ? null : ChosenPictures.artKey(context, host.uuid, app);
     }
 
     /** Shows the cover in {@code image}, or the title in {@code text} until there is one. */
@@ -125,13 +129,12 @@ final class CoverLoaders {
         String cacheKey = infoCoverKey(app);
         String tag = "game-info:" + app.getAssetCacheKey();
         image.setTag(tag);
-        Bitmap cached = INFO_COVER_CACHE.get(cacheKey);
-        if (cached != null && !cached.isRecycled()) {
+        Bitmap cached = INFO_COVER_CACHE.find(cacheKey);
+        if (cached != null) {
             applyInfoCover(app, image, text, cached);
             return;
         }
         final Context appContext = context.getApplicationContext();
-        final int targetWidthDp = coverWidthDp;
         final WeakReference<CoverLoaders> selfRef = new WeakReference<>(this);
         final WeakReference<ImageView> imageRef = new WeakReference<>(image);
         final WeakReference<TextView> textRef = new WeakReference<>(text);
@@ -139,20 +142,12 @@ final class CoverLoaders {
             CoverLoaders self = selfRef.get();
             ImageView targetImage = imageRef.get();
             if (file == null || self == null || self.released || targetImage == null) return;
-            Bitmap existing = INFO_COVER_CACHE.get(cacheKey);
-            Bitmap bitmap;
-            if (existing != null && !existing.isRecycled()) {
-                bitmap = existing;
-            } else {
-                DisplayMetrics metrics = appContext.getResources().getDisplayMetrics();
-                int wanted = Math.max(1, Math.round(targetWidthDp * metrics.density));
-                BitmapFactory.Options bounds = new BitmapFactory.Options();
-                bounds.inJustDecodeBounds = true;
-                BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
-                BitmapFactory.Options options = new BitmapFactory.Options();
-                options.inSampleSize = Math.max(1, bounds.outWidth / (wanted * 2));
-                bitmap = BitmapFactory.decodeFile(file.getAbsolutePath(), options);
-                if (bitmap == null) return;
+            Bitmap bitmap = INFO_COVER_CACHE.find(cacheKey);
+            if (bitmap == null) {
+                // At a cover's size like the PC's own: whole, one of these takes four times the memory.
+                ScaledBitmap art = new DiskAssetLoader(appContext).decodeCover(file);
+                if (art == null) return;
+                bitmap = art.bitmap;
                 INFO_COVER_CACHE.put(cacheKey, bitmap);
             }
             final Bitmap ready = bitmap;
@@ -214,6 +209,7 @@ final class CoverLoaders {
         released = true;
         artListener = null;
         mainHandler.removeCallbacksAndMessages(null);
+        heroArtLoader.release();
         for (CachedAppAssetLoader loader : loaders.values()) {
             loader.shutdown();
         }

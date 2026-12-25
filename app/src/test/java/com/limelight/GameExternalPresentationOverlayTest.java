@@ -94,6 +94,7 @@ public class GameExternalPresentationOverlayTest {
         assertSame("overlay scroll binds to StreamPresentation", extScroll, game.performanceOverlayScroll);
         assertSame("overlay text binds to StreamPresentation", extView, game.performanceOverlayView);
         assertEquals("local tablet overlay stays hidden", View.GONE, localScroll.getVisibility());
+        assertTrue("long statistics stay inside the rounded panel (nightjar#238)", extScroll.getClipToOutline());
         assertEquals("presentation overlay uses external display density (1.0 mdpi)",
                 1.0f, extScroll.getResources().getDisplayMetrics().density, 0.01f);
 
@@ -123,7 +124,8 @@ public class GameExternalPresentationOverlayTest {
         assertEquals(PerformanceOverlay.textAlpha(50, false), extView.getAlpha(), 0.001f);
         game.overlays.setPerformanceOverlayOpacity(100);
         int alphaAt100 = Color.alpha(ReflectionHelpers.<Integer>callInstanceMethod(extScroll.getBackground(), "fillColor"));
-        assertTrue("opacity slider scales external presentation HUD panel", alphaAt50 < alphaAt100);
+        assertEquals("the panel is as opaque as the slider says", 128, alphaAt50);
+        assertEquals("at 100% nothing shines through", 0xFF, alphaAt100);
         assertEquals(1f, extView.getAlpha(), 0.001f);
 
         // High Contrast remains solid on the external presentation too.

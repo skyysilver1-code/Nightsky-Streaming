@@ -9,6 +9,7 @@ import com.limelight.binding.audio.MicProcessing;
 import com.limelight.binding.video.DisplayFrameRatePolicy;
 import com.limelight.binding.video.DisplayModeChoice;
 import com.limelight.binding.video.FramePacingPolicy;
+import com.limelight.binding.video.NanoPacer;
 import com.limelight.binding.video.VideoRendererChoice;
 
 /**
@@ -18,6 +19,8 @@ import com.limelight.binding.video.VideoRendererChoice;
  */
 final class SettingRules {
     static final String FRACTIONAL_VSYNC = PreferenceConfiguration.FRACTIONAL_VSYNC_PREF_STRING;
+    static final String PHASE_LOCK = PreferenceConfiguration.PHASE_LOCK_PREF_STRING;
+    static final String LOW_LATENCY_RELEASE_MODE = PreferenceConfiguration.LOW_LATENCY_RELEASE_MODE_PREF_STRING;
     static final String FRAME_PACING = PreferenceConfiguration.FRAME_PACING_PREF_STRING;
     static final String ADAPTIVE_QUALITY = "adaptive_quality_mode";
     static final String ADAPTIVE_QUALITY_MIN_RESOLUTION = "adaptive_quality_min_resolution";
@@ -40,14 +43,17 @@ final class SettingRules {
     }
 
     /**
-     * Render through Vulkan or Frame Warp, whichever puts frames through the Vulkan renderer (VideoRendererChoice),
-     * as the title of its setting; 0 when neither does. Before Android 10 neither runs.
+     * Render through Vulkan, Frame Warp or Smooth over lost frames, whichever puts frames through the Vulkan renderer (VideoRendererChoice),
+     * as the title of its setting; 0 when none does. Before Android 10 none runs.
      */
     static int vulkanPathTitle(SharedPreferences prefs) {
         if (android.os.Build.VERSION.SDK_INT < VideoRendererChoice.MIN_SDK) return 0;
         if (prefs.getBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false)) return R.string.title_vulkan_render;
         if (prefs.getBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, false)) {
             return R.string.title_frame_warp;
+        }
+        if (prefs.getBoolean(PreferenceConfiguration.MOTION_COVER_PREF_STRING, false)) {
+            return R.string.title_motion_cover;
         }
         return 0;
     }
@@ -58,7 +64,7 @@ final class SettingRules {
     /** The switches whose summary says why they do nothing ({@link #unusedReason}); they have no other summary. */
     static final java.util.Set<String> TAGGED_SWITCHES = new java.util.HashSet<>(java.util.Arrays.asList(
             PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING,
-            "checkbox_onscreen_own_player", "checkbox_audio_passthrough", FRACTIONAL_VSYNC,
+            "checkbox_onscreen_own_player", "checkbox_audio_passthrough", FRACTIONAL_VSYNC, PHASE_LOCK,
             PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING));
 
     /**
@@ -91,7 +97,7 @@ final class SettingRules {
                 // GameConnection.renderers: muted audio plays nothing to silence.
                 return prefs.getBoolean("checkbox_mute_audio", false) ? unusedWith(context, R.string.title_checkbox_mute_audio) : null;
             case "checkbox_audio_passthrough":
-                // NvConnection.audioPassthroughCodecs: muted audio asks for nothing to pass through.
+                // NvConnectionAudio.passthrough: muted audio asks for nothing to pass through.
                 return prefs.getBoolean("checkbox_mute_audio", false) ? unusedWith(context, R.string.title_checkbox_mute_audio) : null;
             case PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING:
                 if (android.os.Build.VERSION.SDK_INT < VideoRendererChoice.MIN_SDK) {
@@ -101,8 +107,7 @@ final class SettingRules {
                     return context.getString(R.string.tag_unused_without, context.getString(R.string.title_vulkan_render));
                 }
                 if (vrrOn(context, prefs)) return unusedWith(context, R.string.title_vrr);
-                return FramePacingChoice.LATENCY.equals(FramePacingChoice.read(prefs)) ? null :
-                        context.getString(R.string.tag_unused_without, context.getString(R.string.pacing_latency));
+                return showsAsTheyCome(prefs) ? null : context.getString(R.string.tag_unused_without, context.getString(R.string.pacing_latency));
             case FRACTIONAL_VSYNC:
                 // Adaptive refresh and the pacings that place frames themselves hold nothing
                 // (fractionalVsyncApplies); with VRR off, ARR panels pin a fixed mode (nightjar#382).
@@ -116,7 +121,56 @@ final class SettingRules {
                     return context.getString(R.string.tag_unused_with, StreamSettings.entryFor(context,
                             R.array.frame_pacing_choice_names, R.array.frame_pacing_choice_values, FramePacingChoice.read(prefs)));
                 }
+                int activeRelease = activeNonStandardReleaseMode(context, prefs);
+                if (activeRelease != PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD) {
+                    return unusedWith(context, releaseModeTitleRes(activeRelease));
+                }
+                if (!prefs.getBoolean(PHASE_LOCK, PreferenceConfiguration.DEFAULT_PHASE_LOCK)) {
+                    return context.getString(R.string.tag_unused_without, context.getString(R.string.title_phase_lock));
+                }
                 return fractionalVsyncRefreshReason(context, prefs);
+            case PHASE_LOCK: {
+                if (vrrOn(context, prefs)) return unusedWith(context, R.string.title_vrr);
+                int phaseVulkan = vulkanPathTitle(prefs);
+                if (phaseVulkan != 0) return unusedWith(context, phaseVulkan);
+                if (pyroWaveChosen(prefs)) return context.getString(R.string.tag_unused_with, PYROWAVE);
+                if (!"off".equals(prefs.getString("upscaling_mode", "off"))) {
+                    return unusedWith(context, R.string.title_upscaling);
+                }
+                int phaseRelease = activeNonStandardReleaseMode(context, prefs);
+                if (phaseRelease == PreferenceConfiguration.LOW_LATENCY_RELEASE_IMMEDIATE
+                        || phaseRelease == PreferenceConfiguration.LOW_LATENCY_RELEASE_FAST_VSYNC) {
+                    return unusedWith(context, releaseModeTitleRes(phaseRelease));
+                }
+                return null;
+            }
+            case LOW_LATENCY_RELEASE_MODE: {
+                int mode = PreferenceConfiguration.readLowLatencyReleaseMode(prefs);
+                if (mode == PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD) return null;
+                if (vrrOn(context, prefs)) return unusedWith(context, R.string.title_vrr);
+                int releaseVulkan = vulkanPathTitle(prefs);
+                if (releaseVulkan != 0) return unusedWith(context, releaseVulkan);
+                if (pyroWaveChosen(prefs)) return context.getString(R.string.tag_unused_with, PYROWAVE);
+                if (!"off".equals(prefs.getString("upscaling_mode", "off"))) {
+                    return unusedWith(context, R.string.title_upscaling);
+                }
+                if (!showsAsTheyCome(prefs)) {
+                    return context.getString(R.string.tag_unused_without, context.getString(R.string.pacing_latency));
+                }
+                // The other two make frames wait (PreferenceConfiguration.releaseMode).
+                if (mode != PreferenceConfiguration.LOW_LATENCY_RELEASE_IMMEDIATE &&
+                        FramePacingChoice.ULTRA.equals(FramePacingChoice.read(prefs))) {
+                    return unusedWith(context, R.string.pacing_ultra);
+                }
+                if (mode != PreferenceConfiguration.LOW_LATENCY_RELEASE_HOST_TIMING
+                        && unlockedExceedsDisplayRefresh(context, prefs)) {
+                    return unusedWith(context, R.string.title_unlock_fps);
+                }
+                if (mode == PreferenceConfiguration.LOW_LATENCY_RELEASE_FAST_VSYNC) {
+                    return fastVsyncRefreshReason(context, prefs);
+                }
+                return null;
+            }
             default:
                 return null;
         }
@@ -126,8 +180,14 @@ final class SettingRules {
         return context.getString(R.string.tag_unused_with, context.getString(title));
     }
 
+    /** Low latency and Ultra low latency: frames go to the screen as they come. */
+    private static boolean showsAsTheyCome(SharedPreferences prefs) {
+        String pacing = FramePacingChoice.read(prefs);
+        return FramePacingChoice.LATENCY.equals(pacing) || FramePacingChoice.ULTRA.equals(pacing);
+    }
+
     /**
-     * Fractional V-Sync holds Lowest latency frames for their turn. Balanced shows a stream at a half
+     * Fractional V-Sync holds Low latency frames for their turn; Ultra low latency holds none. Balanced shows a stream at a half
      * to a quarter of the refresh from the vsync callback, at that cadence already, where no phase
      * report is sent (FramePacingPolicy.balancedPacesOnVsync); Smoothest and FPS-capped pacing hold
      * an early frame for its turn without it (MediaCodecDecoderRenderer.smoothDisplayNs), and the PC's
@@ -176,6 +236,85 @@ final class SettingRules {
         boolean switched = Math.abs(refreshHz - current.getRefreshRate()) > 0.01f;
         return context.getString(switched ? R.string.tag_unused_refresh_switched : R.string.tag_unused_refresh,
                 Math.round(refreshHz));
+    }
+
+    private static int activeNonStandardReleaseMode(Context context, SharedPreferences prefs) {
+        int mode = PreferenceConfiguration.readLowLatencyReleaseMode(prefs);
+        if (mode == PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD) {
+            return PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD;
+        }
+        return unusedReason(context, LOW_LATENCY_RELEASE_MODE, prefs) == null
+                ? mode : PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD;
+    }
+
+    private static int releaseModeTitleRes(int mode) {
+        switch (mode) {
+            case PreferenceConfiguration.LOW_LATENCY_RELEASE_HOST_TIMING:
+                return R.string.low_latency_release_host_timing;
+            case PreferenceConfiguration.LOW_LATENCY_RELEASE_FAST_VSYNC:
+                return R.string.low_latency_release_fast_vsync;
+            case PreferenceConfiguration.LOW_LATENCY_RELEASE_IMMEDIATE:
+                return R.string.low_latency_release_immediate;
+            default:
+                return R.string.low_latency_release_standard;
+        }
+    }
+
+    /**
+     * Whether {@code checkbox_unlock_fps} requests a frame rate above the active display's
+     * reported max refresh, which forces {@code HostFrameClock} and bypasses Fast V-Sync / Immediate.
+     */
+    private static boolean unlockedExceedsDisplayRefresh(Context context, SharedPreferences prefs) {
+        if (!prefs.getBoolean(PreferenceConfiguration.UNLOCK_FPS_STRING, false)) return false;
+        android.view.Display display = PreferenceConfiguration.activeDisplay(context);
+        if (display == null) return false;
+        int fps, width, height;
+        try {
+            fps = Integer.parseInt(prefs.getString(PreferenceConfiguration.FPS_PREF_STRING, PreferenceConfiguration.DEFAULT_FPS));
+            String resolution = PreferenceConfiguration.streamResolution(context, prefs);
+            width = PreferenceConfiguration.getWidthFromResolutionString(resolution);
+            height = PreferenceConfiguration.getHeightFromResolutionString(resolution);
+        } catch (RuntimeException e) {
+            return false;
+        }
+        if (fps <= 0) return false;
+        float reportedMaxHz = Math.max(
+                DisplayFrameRatePolicy.maxRefreshRate(display, width, height),
+                display.getRefreshRate());
+        return DisplayFrameRatePolicy.unlockedExceedsDisplayRefresh(true, fps * 1000, reportedMaxHz);
+    }
+
+    /**
+     * Fast V-Sync only paces 1:1 streams matching the display refresh rate. When the screen's
+     * chosen mode is known and differs from the requested FPS, say so inline.
+     */
+    private static String fastVsyncRefreshReason(Context context, SharedPreferences prefs) {
+        if (prefs.getBoolean(PreferenceConfiguration.REDUCE_REFRESH_RATE_PREF_STRING, false)) return null;
+        android.view.Display display = PreferenceConfiguration.activeDisplay(context);
+        if (display == null) return null;
+        int fps, width, height;
+        try {
+            fps = Integer.parseInt(prefs.getString(PreferenceConfiguration.FPS_PREF_STRING, PreferenceConfiguration.DEFAULT_FPS));
+            String resolution = PreferenceConfiguration.streamResolution(context, prefs);
+            width = PreferenceConfiguration.getWidthFromResolutionString(resolution);
+            height = PreferenceConfiguration.getHeightFromResolutionString(resolution);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (fps <= 0) return null;
+        android.view.Display.Mode current = display.getMode();
+        android.view.Display.Mode[] supported = display.getSupportedModes();
+        DisplayModeChoice.Mode[] candidates = new DisplayModeChoice.Mode[supported.length];
+        for (int i = 0; i < supported.length; i++) {
+            candidates[i] = new DisplayModeChoice.Mode(supported[i].getPhysicalWidth(), supported[i].getPhysicalHeight(),
+                    supported[i].getRefreshRate());
+        }
+        int chosen = DisplayModeChoice.choose(new DisplayModeChoice.Mode(current.getPhysicalWidth(), current.getPhysicalHeight(),
+                        current.getRefreshRate()), candidates, width, height, fps, false,
+                PreferenceConfiguration.isNativeResolution(width, height), false);
+        float refreshHz = chosen < 0 ? current.getRefreshRate() : supported[chosen].getRefreshRate();
+        if (!(refreshHz > 0f) || NanoPacer.matchesOneToOneRate(fps, refreshHz)) return null;
+        return context.getString(R.string.tag_unused_fast_vsync_rate);
     }
 
     /**
@@ -283,10 +422,15 @@ final class SettingRules {
         return OverlayChoice.read(prefs) != 0;
     }
 
+    /** What sits in the Hold Start wheel's places, while there is a wheel. */
+    static boolean radialWheelApplies(SharedPreferences prefs) {
+        return controllersOn(prefs) && prefs.getBoolean(PreferenceConfiguration.GAMEPAD_RADIAL_WHEEL_PREF_STRING, false);
+    }
+
     /** Rows hidden while Controllers is Off (Controls › Controllers and the stream menu's controller rows). */
     static final String[] CONTROLLER_ROWS = {"checkbox_flip_face_buttons", "list_gamepad_quit_combo", "seekbar_deadzone",
             "seekbar_stick_outer_deadzone", "controller_stick_calibration", "seekbar_trigger_deadzone", "checkbox_gamepad_motion_sensors", "gyro_mapping_profiles", "list_rumble_feel", PreferenceConfiguration.EMULATED_CONTROLLER_PREF_STRING, "checkbox_mouse_emulation",
-            "gamepad_radial_wheel", "checkbox_gamepad_touchpad_as_mouse", "list_gamepad_menu_combo", "list_guide_menu_hold", "back_button",
+            "gamepad_radial_wheel", "checkbox_gamepad_touchpad_as_mouse", "controller_shortcuts_help", "controller_shortcut_combos", "list_gamepad_menu_combo", "list_guide_menu_hold", "back_button",
             "list_stream_menu_button_y", "list_stream_menu_button_x", "list_stream_menu_button_lb", "list_stream_menu_button_rb"};
     /** Rows hidden while the on-screen controls are not shown. */
     static final String[] ON_SCREEN_ROWS = {PreferenceConfiguration.OSC_STICK_MODE_PREF_STRING,
@@ -344,6 +488,7 @@ final class SettingRules {
     static final String BACK_AS_META = "checkbox_back_as_meta";
     static final String IGDB_SECRET = "game_info_igdb_client_secret";
     static final String OVERLAY_POSITION = "performance_overlay_position";
+    static final String OVERLAY_SIZE = PreferenceConfiguration.OVERLAY_SIZE_PREF_STRING;
     static final String OVERLAY_OPACITY = PreferenceConfiguration.OVERLAY_OPACITY_PREF_STRING;
     static final String VIBRATE_STRENGTH = "seekbar_vibrate_fallback_strength";
     static final String SCREEN2_RESOLUTION = "list_resolution_screen2";
@@ -362,7 +507,9 @@ final class SettingRules {
             TRACKPAD_SPEED, LOCAL_CURSOR_SPEED, ACCELERATION_CURVE,
             MOMENTUM_GLIDE, TRACKPAD_AREA, FINGER_TAPS, FINGER_TAP_ON_CANCEL, PINCH_TO_ZOOM, TRACKPAD_SENSITIVITY_X, TRACKPAD_SENSITIVITY_Y, TRACKPAD_SWAP_AXIS, NATIVE_TOUCHPAD,
             STYLUS_BUTTON_PRIMARY, STYLUS_BUTTON_SECONDARY, STYLUS_BUTTON_TERTIARY, STYLUS_BUTTON_TAIL,
-            BACK_AS_META, OVERLAY_POSITION, OVERLAY_OPACITY, SCREEN2_RESOLUTION, IGDB_SECRET);
+            BACK_AS_META, PreferenceConfiguration.SOUND_AS_MEDIA_PREF_STRING, OVERLAY_POSITION, OVERLAY_SIZE, OVERLAY_OPACITY,
+            SCREEN2_RESOLUTION,
+            IGDB_SECRET);
 
     /**
      * Rows always shown, because the stream menu or a PC's, game's or profile's settings can make them act: Automatic
@@ -423,7 +570,10 @@ final class SettingRules {
                 return devices.stylus();
             case BACK_AS_META:
                 return devices.keyboard();
+            case PreferenceConfiguration.SOUND_AS_MEDIA_PREF_STRING:
+                return devices.leAudioEarbuds();
             case OVERLAY_POSITION:
+            case OVERLAY_SIZE:
             case OVERLAY_OPACITY:
             case PreferenceConfiguration.COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING:
                 // The second screen's stream menu shows its overlay without saving it (DualScreen.saveSettings).
@@ -480,7 +630,10 @@ final class SettingRules {
                 return context.getString(R.string.tag_unused_no_stylus);
             case BACK_AS_META:
                 return context.getString(R.string.tag_unused_no_keyboard);
+            case PreferenceConfiguration.SOUND_AS_MEDIA_PREF_STRING:
+                return context.getString(R.string.tag_unused_no_le_earbuds);
             case OVERLAY_POSITION:
+            case OVERLAY_SIZE:
             case OVERLAY_OPACITY:
             case PreferenceConfiguration.COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING:
                 return context.getString(R.string.tag_unused_without, context.getString(R.string.title_performance_overlay));
@@ -506,10 +659,59 @@ final class SettingRules {
             return !com.limelight.console.GameInfo.keyPrefs(context)
                     .getString(com.limelight.console.GameInfo.KEY_IGDB_SECRET, "").trim().isEmpty();
         }
+        if (LowerRefreshChoice.REDUCE_REFRESH_RATE.equals(key)) {
+            return LowerRefreshChoice.read(prefs) != LowerRefreshChoice.OFF;
+        }
+        if (PreferenceConfiguration.HEVC_LOW_LATENCY_MODE_PREF_STRING.equals(key)) {
+            return PreferenceConfiguration.readHevcLowLatencyMode(prefs)
+                    != PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO;
+        }
+        if (StreamSettings.SHARP_COLOR_KEY.equals(key)) {
+            return PreferenceConfiguration.sharpColor(prefs);
+        }
+        if (OverlayChoice.ENABLED_KEY.equals(key)) {
+            return OverlayChoice.read(prefs) != 0;
+        }
+        if (StreamSettings.HOST_DISPLAY_KEY.equals(key)) {
+            return DisplayArrangementChoice.readMain(prefs) != 0;
+        }
+        if (PreferenceConfiguration.SMALL_ICONS_PREF_STRING.equals(key)) {
+            boolean standard = PreferenceConfiguration.getDefaultSmallMode(context);
+            return prefs.getBoolean(key, standard) != standard;
+        }
+        SwitchPairChoice pair = SwitchPairChoice.forKey(key);
+        if (pair != null) {
+            return pair.read(prefs) != pair.choice(pair.firstDefault, pair.secondDefault);
+        }
         String standard = xml(context).defaults.get(key);
         if (standard == null || !prefs.contains(key)) return false;
         Object stored = snapshot != null ? snapshot.get(key) : prefs.getAll().get(key);
         return stored != null && !standard.equals(String.valueOf(stored));
+    }
+
+    /** Maps a backing preference key of a compound row back to the row's own key in preferences.xml. */
+    static String rowKeyFor(String storedKey) {
+        if (LowerRefreshChoice.CONTENT_RATE.equals(storedKey)) {
+            return LowerRefreshChoice.REDUCE_REFRESH_RATE;
+        }
+        if (PreferenceConfiguration.DISABLE_HEVC_LOW_LATENCY_PREF_STRING.equals(storedKey)) {
+            return PreferenceConfiguration.HEVC_LOW_LATENCY_MODE_PREF_STRING;
+        }
+        if (PreferenceConfiguration.YUV444_PREF_STRING.equals(storedKey)) {
+            return StreamSettings.SHARP_COLOR_KEY;
+        }
+        if (DisplayArrangementChoice.VIRTUAL_DISPLAY_PREF.equals(storedKey)) {
+            return StreamSettings.HOST_DISPLAY_KEY;
+        }
+        if (OverlayChoice.MODE_KEY.equals(storedKey)) {
+            return OverlayChoice.ENABLED_KEY;
+        }
+        for (SwitchPairChoice pair : SwitchPairChoice.values()) {
+            if (pair.firstKey.equals(storedKey) || pair.secondKey.equals(storedKey)) {
+                return pair.key;
+            }
+        }
+        return storedKey;
     }
 
     /** What preferences.xml says: each setting's default and the keys of the Debug section's rows. */

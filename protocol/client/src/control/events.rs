@@ -8,7 +8,7 @@ use rubylight_protocol::control::{
     ClockSyncReply, HOST_TIMING_EXTRA_BYTES, HOST_TIMING_HEADER_BYTES, HOST_TIMING_MAX_RECORDS,
     HOST_TIMING_RECORD_BYTES, HostTiming, HostTimingExtra, LINK_NOTICE_BYTES, LinkNotice,
 };
-use rubylight_protocol::pipeline_rates::{PIPELINE_RATES_REPORT_BYTES, PipelineRatesReport};
+use rubylight_protocol::pipeline_rates::{PIPELINE_RATES_REPORT_MIN_BYTES, PipelineRatesReport};
 use rubylight_protocol::rate_change::{RATE_CHANGE_RESULT_BYTES, RateChangeResult};
 use rubylight_protocol::steam_controller::{SteamError, SteamHaptic, SteamSettings};
 use rubylight_protocol::usb::UsbMessage;
@@ -25,8 +25,14 @@ pub mod termination {
     pub const UNEXPECTED_EARLY: i32 = -102;
     pub const PROTECTED_CONTENT: i32 = -103;
     pub const FRAME_CONVERSION: i32 = -104;
+    /// `E_FAIL`: the stream failed for any other reason, among them a device the host no longer
+    /// heard.
+    pub const HOST_FAILED: i32 = 0x8000_4005_u32 as i32;
     /// The host disconnected or went silent past the peer timeout, without a reason.
     pub const DISCONNECTED: i32 = -1;
+    /// The host restarts because Windows switched or ended its console session
+    /// ([`rubylight_protocol::session_switch`]): the stream comes back, its game started again.
+    pub const SESSION_SWITCH: i32 = nightjar_policy::recovery::SESSION_SWITCH;
 }
 
 /// Size of the `DS_EFFECT` payload of each trigger.
@@ -325,6 +331,9 @@ pub enum ControlEvent {
     LaunchCurtain(rubylight_protocol::launch_curtain::CurtainState),
     /// The host's Couch Party Audio authoritative state sync (0x554C).
     PartyAudio(rubylight_protocol::party_audio::PartyAudioState),
+    /// What became of a [`ClientMessage::ScreenChange`](super::messages::ClientMessage)
+    /// (0x555E), matched by its sequence. It never says anything about the video.
+    ScreenChange(rubylight_protocol::screen_change::Outcome),
     ConnectionStatus(ConnectionStatus),
     /// Client roaming started, moved the stream, gave up, or was not needed.
     Roam(RoamEvent),
@@ -388,6 +397,7 @@ pub fn termination_error(payload: &[u8], saw_frame: bool) -> Option<i32> {
             0x800e_9403 => termination::FRAME_CONVERSION,
             0x800e_9302 => termination::PROTECTED_CONTENT,
             0x8003_0023 => intended,
+            rubylight_protocol::session_switch::TERMINATION => termination::SESSION_SWITCH,
             other => other as i32,
         })
     } else if payload.len() >= 2 {
@@ -540,10 +550,10 @@ pub(crate) fn clipboard_sync(p: &[u8]) -> ControlEvent {
     }
 }
 
-/// Pipeline frame rates: 28 bytes, and a newer host may append fields. Anything over 256
-/// bytes is not a report.
+/// Pipeline frame rates: 28 bytes, 36 with the times, and a newer host may append fields.
+/// Anything over 256 bytes is not a report.
 pub(crate) fn pipeline_rates(p: &[u8]) -> Option<ControlEvent> {
-    if !(PIPELINE_RATES_REPORT_BYTES..=256).contains(&p.len()) {
+    if !(PIPELINE_RATES_REPORT_MIN_BYTES..=256).contains(&p.len()) {
         return None;
     }
     PipelineRatesReport::decode(p).map(ControlEvent::PipelineRates)
@@ -577,6 +587,12 @@ pub(crate) fn party_audio(p: &[u8]) -> Option<ControlEvent> {
         return None;
     }
     rubylight_protocol::party_audio::PartyAudioState::decode(p).map(ControlEvent::PartyAudio)
+}
+
+/// How a screen change ended (0x555E): exactly 12 bytes; a request, the client's own kind, is
+/// dropped.
+pub(crate) fn screen_change(p: &[u8]) -> Option<ControlEvent> {
+    rubylight_protocol::screen_change::Outcome::decode(p).map(ControlEvent::ScreenChange)
 }
 
 /// A rate change result: 20 bytes, and a newer host may append fields. Anything over 256

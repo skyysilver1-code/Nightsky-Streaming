@@ -77,7 +77,8 @@ final class GameThorControls {
     boolean isAvailable() { return splitWanted() || (!videoUsesSecondScreen() && !candidates().isEmpty()); }
 
     private boolean videoUsesSecondScreen() {
-        return game.dualScreenStarted || DualScreen.isSecond(game.getIntent());
+        // A side of a split screen has no room for the controls panel, and two of them would fight over the second screen.
+        return game.dualScreenStarted || DualScreen.isSecond(game.getIntent()) || game instanceof GameSplitSide;
     }
     boolean hasControlsWindow() { return presentation != null; }
 

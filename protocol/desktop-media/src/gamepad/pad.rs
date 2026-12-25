@@ -1,10 +1,11 @@
 //! Individual SDL3 gamepad state, physical input reads, and Guide-hold tracking.
 
 use crate::gamepad_types::{
-    clickpad, drops_motion_and_touchpad_for, CTYPE_UNKNOWN, Mapping, PadSettings, Report,
+    CTYPE_UNKNOWN, Mapping, PadSettings, Report, clickpad, drops_motion_and_touchpad_for,
 };
 use crate::pads_view::PadBrand;
 use nightjar_core::input::packets::button;
+use nightjar_policy::controller::pad_shortcut::{Combo, Gate, SDL, trigger_pulled};
 use sdl3_sys::everything::*;
 
 pub struct Pad {
@@ -59,11 +60,17 @@ pub struct Pad {
     /// The physical button (as `1 << SDL_GamepadButton`) `guide` follows: Guide, or Back with
     /// "Back button as Guide".
     pub(super) guide_bit: u32,
+    /// The combos that send a keyboard shortcut follow Select here, from this controller's first
+    /// button with one assigned. `raw_buttons` stays what is held; the PC sees the gate's share.
+    pub(super) shortcut_gate: Option<Gate>,
     /// Active physical controller touchpad contacts `(touchpad, finger)` sent to the host,
     /// cancelled on menu open, release or controller disconnect.
     pub(super) touchpad_contacts: Vec<(u8, u32)>,
     /// Direct read-only Steam Deck hidraw IMU reader when SDL exposes no sensors on Game Mode pads.
     pub(super) deck_imu: Option<super::steam_deck_imu::DeckImu>,
+    /// Latched when `SDL_RumbleGamepad` returns `false` despite SDL's static cap property so
+    /// `rumble_support_map()` persistently reports unsupported until reconnect.
+    pub(super) rumble_failed: bool,
 }
 
 /// A Guide press while holding it opens the stream menu. The press is kept from the PC until it is
@@ -82,9 +89,75 @@ pub(crate) enum Guide {
     Opened,
 }
 
+/// `at` as the gate's clock: milliseconds since this first ran.
+pub(super) fn gate_ms(at: std::time::Instant) -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(std::time::Instant::now);
+    at.saturating_duration_since(start).as_millis() as u64
+}
+
+/// The combos a stream listens for, and whether a controller's buttons are the game's now.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ShortcutRules {
+    /// [`Combo::bit`]s.
+    pub assigned: u8,
+    pub here: bool,
+}
+
+/// Makes the gate when a combo is in use and there is none yet: `held` is what the PC has.
+pub(super) fn watch(gate: &mut Option<Gate>, rules: ShortcutRules, held: u32) {
+    if rules.assigned != 0 && gate.is_none() {
+        *gate = Some(Gate::holding(&SDL, held));
+    }
+}
+
 /// How long the PC sees a short Guide press held: long enough for games and the system to notice it
 /// (moonlight-android's minimum is 25 ms).
 pub(crate) const GUIDE_TAP: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How far a stick or trigger is out before it counts as held: beyond what a worn one rests at, near
+/// XInput's own dead zones (a quarter of a stick's way, 30 of a trigger's 255 steps).
+const STICK_HELD: i32 = 8192;
+const TRIGGER_HELD: i32 = 3855;
+
+/// Whether a controller in this physical state is in use though it sends nothing new: a button down,
+/// a stick or trigger held out.
+fn held(any_button: bool, axes: [i16; 6]) -> bool {
+    let out = |axis: i16, from: i32| i32::from(axis).abs() > from;
+    any_button
+        || axes[..4].iter().any(|axis| out(*axis, STICK_HELD))
+        || axes[4..].iter().any(|axis| out(*axis, TRIGGER_HELD))
+}
+
+impl super::Gamepads {
+    /// Whether any controller is held as it is ([`held`]), so its next change is read at the pace of
+    /// one in use. The mapping does not matter: the read finds the change before it is mapped.
+    pub fn held(&self) -> bool {
+        self.pads.iter().any(|pad| {
+            // SAFETY: open gamepad handles on the UI thread; a null one reads as nothing pressed.
+            unsafe {
+                let button = (0..SDL_GAMEPAD_BUTTON_COUNT.0)
+                    .any(|i| SDL_GetGamepadButton(pad.handle, SDL_GamepadButton(i)));
+                let axes = std::array::from_fn(|i| {
+                    SDL_GetGamepadAxis(pad.handle, SDL_GamepadAxis(i as i32))
+                });
+                held(button, axes)
+            }
+        })
+    }
+}
+
+/// Whether `axis` is a trigger and was pulled between two of its values, for a waiting Select.
+pub(super) fn pulls_trigger(axis: u8, before: i16, now: i16) -> bool {
+    let pull = |value: i16| (value.max(0) >> 7) as u8;
+    [
+        SDL_GAMEPAD_AXIS_LEFT_TRIGGER,
+        SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,
+    ]
+    .iter()
+    .any(|trigger| trigger.0 == i32::from(axis))
+        && trigger_pulled(pull(before), pull(now))
+}
 
 impl Pad {
     /// Physical `(buttons, axes)` as SDL reports them right now (must run on the UI thread).
@@ -94,7 +167,8 @@ impl Pad {
             let buttons = (0..21)
                 .filter(|i| SDL_GetGamepadButton(self.handle, SDL_GamepadButton(*i)))
                 .fold(0, |bits, i| bits | (1 << i));
-            let axes = std::array::from_fn(|i| SDL_GetGamepadAxis(self.handle, SDL_GamepadAxis(i as i32)));
+            let axes =
+                std::array::from_fn(|i| SDL_GetGamepadAxis(self.handle, SDL_GamepadAxis(i as i32)));
             (buttons, axes)
         }
     }
@@ -102,12 +176,27 @@ impl Pad {
     pub fn brand(&self) -> PadBrand {
         // SAFETY: an open gamepad handle on the UI thread.
         match unsafe { SDL_GetGamepadType(self.handle) } {
-            SDL_GAMEPAD_TYPE_PS3 | SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5 => PadBrand::PlayStation,
+            SDL_GAMEPAD_TYPE_PS3 | SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5 => {
+                PadBrand::PlayStation
+            }
             SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO
             | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT
             | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT
             | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR => PadBrand::Nintendo,
             _ => PadBrand::Xbox,
+        }
+    }
+
+    /// Whether SDL reports standard gamepad rumble motor support for this controller and no
+    /// prior hardware rumble command has failed on it.
+    pub fn rumble_supported(&self) -> bool {
+        if self.handle.is_null() || self.rumble_failed {
+            return false;
+        }
+        // SAFETY: an open gamepad handle on the UI thread.
+        unsafe {
+            let props = SDL_GetGamepadProperties(self.handle);
+            props != 0 && SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false)
         }
     }
 
@@ -125,9 +214,60 @@ impl Pad {
     }
 
     pub(super) fn update_with(&mut self, settings: PadSettings, forced_ctype: u8) {
-        let state = self.mapping.apply(self.raw_buttons, self.raw_axes, settings);
+        let visible = match &self.shortcut_gate {
+            Some(gate) => gate.visible(self.raw_buttons),
+            None => self.raw_buttons,
+        };
+        self.update_from(visible, settings, forced_ctype);
+    }
+
+    /// Tells the gate which buttons are held now. The combo that fired, and the buttons to send
+    /// before the current ones ([`Self::update_from`]).
+    pub(super) fn step_shortcuts(
+        &mut self,
+        held: u32,
+        rules: ShortcutRules,
+        now: std::time::Instant,
+    ) -> (Option<Combo>, Option<u32>) {
+        let here = rules.here && !self.mouse.active;
+        let Some(gate) = &mut self.shortcut_gate else {
+            return (None, None);
+        };
+        if !here {
+            gate.off(held);
+            return (None, None);
+        }
+        let step = gate.step(held, rules.assigned, gate_ms(now));
+        (step.fired, step.before)
+    }
+
+    /// Something the gate has no button for is pressed: true when a waiting Select has to be sent
+    /// before it.
+    pub(super) fn pass_select_on(&mut self, rules: ShortcutRules, now: std::time::Instant) -> bool {
+        let here = rules.here && !self.mouse.active;
+        match &mut self.shortcut_gate {
+            Some(gate) if here => gate.pass_on(gate_ms(now)),
+            Some(gate) => {
+                gate.off(self.raw_buttons);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The controller's state for the PC with `raw_buttons` held.
+    pub(super) fn update_from(
+        &mut self,
+        raw_buttons: u32,
+        settings: PadSettings,
+        forced_ctype: u8,
+    ) {
+        let state = self.mapping.apply(raw_buttons, self.raw_axes, settings);
         let effective = self.mapping.effective_connect_as(forced_ctype);
-        self.buttons = if self.mapping.emulates_clickpad_for(self.has_touchpad_click, effective) {
+        self.buttons = if self
+            .mapping
+            .emulates_clickpad_for(self.has_touchpad_click, effective)
+        {
             clickpad(state.buttons, &mut self.clickpad_swallowed)
         } else {
             state.buttons
@@ -170,10 +310,7 @@ impl Pad {
     }
 
     pub(super) fn report(&self) -> Report {
-        let deck_extra = self
-            .deck_imu
-            .as_ref()
-            .map_or(0, |imu| imu.extra_buttons());
+        let deck_extra = self.deck_imu.as_ref().map_or(0, |imu| imu.extra_buttons());
         self.report_with_extra(deck_extra)
     }
 
@@ -233,18 +370,8 @@ impl Pad {
     /// [`Self::exposes_motion`] (arrival advertisement), an explicit host motion request under
     /// `Automatic` activates the Game Mode Steam Deck hidraw reader once the host attaches a
     /// virtual Steam Deck (`usbip-win2`).
-    #[allow(dead_code)]
-    pub(super) fn accepts_motion_request(&self) -> bool {
-        self.accepts_motion_request_for(CTYPE_UNKNOWN)
-    }
-
     pub(super) fn accepts_motion_request_for(&self, forced_ctype: u8) -> bool {
         !drops_motion_and_touchpad_for(self.mapping.effective_connect_as(forced_ctype))
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn cancel_touchpad_contacts(&mut self, queue: &mut nightjar_core::input::InputQueue) {
-        self.cancel_touchpad_contacts_for(CTYPE_UNKNOWN, queue);
     }
 
     pub(super) fn cancel_touchpad_contacts_for(
@@ -255,7 +382,8 @@ impl Pad {
         if let Some(deck_imu) = &self.deck_imu {
             deck_imu.cancel_touches(queue);
         }
-        let drop_touch = drops_motion_and_touchpad_for(self.mapping.effective_connect_as(forced_ctype));
+        let drop_touch =
+            drops_motion_and_touchpad_for(self.mapping.effective_connect_as(forced_ctype));
         for (touchpad, finger) in self.touchpad_contacts.drain(..) {
             if !self.refused && !drop_touch {
                 let _ = queue.send_controller_touch(
@@ -269,5 +397,32 @@ impl Pad {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_button_stick_or_trigger_counts_and_a_worn_stick_at_rest_does_not() {
+        assert!(!held(false, [0; 6]), "at rest");
+        assert!(held(true, [0; 6]), "a button down");
+        for axis in 0..4 {
+            for out in [i16::MIN, -9000, 9000, i16::MAX] {
+                let mut axes = [0; 6];
+                axes[axis] = out;
+                assert!(held(false, axes), "stick axis {axis} at {out}");
+            }
+        }
+        for axis in 4..6 {
+            let mut axes = [0; 6];
+            axes[axis] = 4000;
+            assert!(held(false, axes), "trigger {axis}, eighth of its way");
+        }
+        // A worn stick rests up to about a fifth out, a worn trigger a few steps in: with those a
+        // controller lying on the table would be read every millisecond for good.
+        assert!(!held(false, [6500, -6500, 6500, -6500, 1500, 1500]));
+        assert!(!super::super::Gamepads::default().held(), "no controller");
     }
 }

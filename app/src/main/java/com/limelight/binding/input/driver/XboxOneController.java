@@ -34,6 +34,19 @@ public class XboxOneController extends AbstractXboxController {
             0x3537, // GameSir
     };
 
+    /**
+     * Models whose input report carries Share, and how far its byte is from the report's end, as the Linux kernel's
+     * xpad driver reads it (drivers/input/joystick/xpad.c).
+     */
+    private static final int[][] SHARE_FROM_END = {
+            {0x045e, 0x0b12, 26}, // Xbox Series X|S Controller
+            {0x20d6, 0x2064, 18}, // PowerA Wired Controller for Xbox
+            {0x2dc8, 0x200a, 18}, // 8BitDo M30 Wired Controller for Xbox
+            {0x2dc8, 0x201e, 18}, // 8BitDo Pro 2 Wired Controller for Xbox
+            {0x2e24, 0x072e, 18}, // Hyperkin Xenon Controller
+            {0x3537, 0x109c, 18}, // GameSir G7 Pro
+    };
+
     private static final byte[] FW2015_INIT = {0x05, 0x20, 0x00, 0x01, 0x00};
     private static final byte[] ONE_S_INIT = {0x05, 0x20, 0x00, 0x0f, 0x06};
     private static final byte[] SERIES_S_INIT = {0x05, 0x20, 0x00, 0x0f, 0x06};
@@ -66,6 +79,8 @@ public class XboxOneController extends AbstractXboxController {
             new InitPacket(0x24c6, 0x543a, RUMBLE_INIT2),
     };
 
+    /** 0 for a controller without Share. */
+    private final int shareFromEnd;
     private byte seqNum = 0;
     // Guards pending rumble state and output thread lifecycle. Separate from `this` so
     // ackModeReport()'s 3000 ms USB write never blocks rumble() or rumbleTriggers().
@@ -81,6 +96,16 @@ public class XboxOneController extends AbstractXboxController {
     public XboxOneController(UsbDevice device, UsbDeviceConnection connection, int deviceId, UsbDriverListener listener) {
         super(device, connection, deviceId, listener);
         capabilities |= MoonBridge.LI_CCAP_TRIGGER_RUMBLE;
+        shareFromEnd = shareFromEnd(device.getVendorId(), device.getProductId());
+        if (shareFromEnd != 0) supportedButtonFlags |= ControllerPacket.MISC_FLAG;
+    }
+
+    /** Where a report of this model holds Share, counted from its end; 0 if it has none or this driver doesn't know. */
+    static int shareFromEnd(int vendorId, int productId) {
+        for (int[] model : SHARE_FROM_END) {
+            if (model[0] == vendorId && model[1] == productId) return model[2];
+        }
+        return 0;
     }
 
     private void processButtons(ByteBuffer buffer) {
@@ -136,6 +161,9 @@ public class XboxOneController extends AbstractXboxController {
                     return false;
                 }
 
+                if (shareFromEnd != 0 && buffer.limit() >= shareFromEnd) {
+                    setButtonFlag(ControllerPacket.MISC_FLAG, buffer.get(buffer.limit() - shareFromEnd) & 0x01);
+                }
                 buffer.position(buffer.position()+3);
                 processButtons(buffer);
                 return true;
@@ -210,7 +238,7 @@ public class XboxOneController extends AbstractXboxController {
             if (outputStopped || outputThread != null) {
                 return;
             }
-            outputThread = new Thread(this::runOutput, "Xbox One USB output");
+            outputThread = reportThread(this::runOutput, "Xbox One USB output");
             outputThread.start();
         }
     }
@@ -241,13 +269,15 @@ public class XboxOneController extends AbstractXboxController {
         }
     }
 
+    private final byte[] rumblePacketBuf = new byte[13];
+
     private void sendRumblePacket(byte seq, short low, short high, short leftTrigger, short rightTrigger) {
-        byte[] data = createRumblePacket(seq, low, high, leftTrigger, rightTrigger);
         int res;
         synchronized (usbOutLock) {
-            res = connection.bulkTransfer(outEndpt, data, data.length, 100);
+            fillRumblePacket(rumblePacketBuf, seq, low, high, leftTrigger, rightTrigger);
+            res = connection.bulkTransfer(outEndpt, rumblePacketBuf, rumblePacketBuf.length, 100);
         }
-        if (res != data.length) {
+        if (res != rumblePacketBuf.length) {
             LimeLog.warning("Rumble transfer failed: "+res);
         }
     }
@@ -284,17 +314,28 @@ public class XboxOneController extends AbstractXboxController {
         }
     }
 
+    static void fillRumblePacket(byte[] out, byte sequence, short lowFreqMotor, short highFreqMotor,
+                                 short leftTriggerMotor, short rightTriggerMotor) {
+        out[0] = 0x09;
+        out[1] = 0x00;
+        out[2] = sequence;
+        out[3] = 0x09;
+        out[4] = 0x00;
+        out[5] = 0x0F;
+        out[6] = (byte) ((leftTriggerMotor & 0xFFFF) >> 9);
+        out[7] = (byte) ((rightTriggerMotor & 0xFFFF) >> 9);
+        out[8] = (byte) ((lowFreqMotor & 0xFFFF) >> 9);
+        out[9] = (byte) ((highFreqMotor & 0xFFFF) >> 9);
+        out[10] = (byte) 0xFF;
+        out[11] = 0x00;
+        out[12] = (byte) 0xFF;
+    }
+
     static byte[] createRumblePacket(byte sequence, short lowFreqMotor, short highFreqMotor,
                                      short leftTriggerMotor, short rightTriggerMotor) {
-        return new byte[] {
-                0x09, 0x00, sequence, 0x09, 0x00,
-                0x0F,
-                (byte)((leftTriggerMotor & 0xFFFF) >> 9),
-                (byte)((rightTriggerMotor & 0xFFFF) >> 9),
-                (byte)((lowFreqMotor & 0xFFFF) >> 9),
-                (byte)((highFreqMotor & 0xFFFF) >> 9),
-                (byte)0xFF, 0x00, (byte)0xFF
-        };
+        byte[] data = new byte[13];
+        fillRumblePacket(data, sequence, lowFreqMotor, highFreqMotor, leftTriggerMotor, rightTriggerMotor);
+        return data;
     }
 
     @Override

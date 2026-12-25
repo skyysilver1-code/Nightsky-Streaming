@@ -6,17 +6,25 @@ package com.limelight.console;
 
 import android.app.Application;
 import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
+import android.view.View;
 import android.widget.FrameLayout;
+import android.widget.TextView;
 
 import com.limelight.PcViewLifecycleTest;
+import com.limelight.R;
 import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.jni.HandleReaper;
+import com.limelight.preferences.GlPreferences;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -28,8 +36,8 @@ import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.util.ReflectionHelpers;
 
-import java.time.Instant;
-import java.util.Locale;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -83,32 +91,55 @@ public class ConsoleLowFixesTest {
     }
 
     @Test
-    public void aau58_playedWhenHandlesDstBoundariesAndTimezoneLocaleSwitches() {
-        TimeZone originalTz = TimeZone.getDefault();
-        Locale originalLocale = Locale.getDefault();
-        try {
-            // Spring-forward day in America/New_York (2024-03-10 has 23 hours).
-            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
-            Locale.setDefault(Locale.US);
-            TimeZone tz = TimeZone.getDefault();
-            long beforeDst = Instant.parse("2024-03-10T01:00:00-05:00").toEpochMilli();
-            long afterDst = Instant.parse("2024-03-10T22:00:00-04:00").toEpochMilli();
-            assertEquals("same local day across DST spring-forward is 0 days",
-                    0, PlayedWhen.daysBetween(beforeDst, afterDst, tz));
+    public void aau57_gamePageShowsPreparsedDetailsWithoutDoubleLookup() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        GlPreferences gl = GlPreferences.readPreferences(app);
+        gl.savedFingerprint = Build.FINGERPRINT;
+        gl.glRenderer = "Test renderer";
+        gl.writePreferences();
 
-            long nextDay = Instant.parse("2024-03-11T08:00:00-04:00").toEpochMilli();
-            assertEquals(1, PlayedWhen.daysBetween(beforeDst, nextDay, tz));
+        Intent intent = new Intent(app, GameDetailShellTest.Detail.class)
+                .putExtra(GameDetailActivity.EXTRA_HOST_UUID, "tower")
+                .putExtra(GameDetailActivity.EXTRA_APP_ID, 11)
+                .putExtra(GameDetailActivity.EXTRA_TITLE, "Portal")
+                .putExtra(GameDetailActivity.EXTRA_HOST_NAME, "Tower");
+        try (ActivityController<GameDetailShellTest.Detail> controller =
+                     Robolectric.buildActivity(GameDetailShellTest.Detail.class, intent).setup()) {
+            GameDetailShellTest.Detail activity = controller.get();
 
-            Context app = RuntimeEnvironment.getApplication();
-            assertNotNull(PlayedWhen.of(app, nextDay - 4 * 86_400_000L, nextDay));
+            JSONObject rich = new JSONObject()
+                    .put("summary", "Think with portals.")
+                    .put("rating", 92)
+                    .put("rating_count", 1500)
+                    .put("release_year", 2007)
+                    .put("publisher", "Valve")
+                    .put("genres", new JSONArray().put("Puzzle"))
+                    .put("themes", new JSONArray().put("Sci-fi"))
+                    // As a lookup keeps them: seconds.
+                    .put("hastily", 3 * 3600)
+                    .put("normally", 4 * 3600)
+                    .put("completely", 8 * 3600);
+            GameInfoModel.Details details = GameInfoModel.details(rich);
+            assertNotNull(details);
 
-            TimeZone.setDefault(TimeZone.getTimeZone("Europe/Berlin"));
-            Locale.setDefault(Locale.GERMANY);
-            CharSequence deOld = PlayedWhen.of(app, 0L, 1_700_000_000_000L);
-            assertNotNull(deOld);
-        } finally {
-            TimeZone.setDefault(originalTz);
-            Locale.setDefault(originalLocale);
+            activity.bindFactsForTest(rich);
+            assertEquals(View.VISIBLE, activity.findViewById(R.id.detail_about).getVisibility());
+            assertEquals("Think with portals.", ((TextView) activity.findViewById(R.id.detail_synopsis)).getText().toString());
+            assertTrue(activity.findViewById(R.id.detail_rating_members).getContentDescription().toString().contains("92 / 100"));
+            assertEquals("nobody rated it for the press", View.GONE, activity.findViewById(R.id.detail_rating_critics).getVisibility());
+            Map<String, String> facts = new HashMap<>();
+            for (GameAbout.Fact fact : GameAbout.factsOf(activity, details)) facts.put(fact.name, fact.value);
+            assertEquals("Valve", facts.get(activity.getString(R.string.game_info_publisher)));
+            assertEquals("2007", facts.get(activity.getString(R.string.game_info_released)));
+            assertEquals("Puzzle", facts.get(activity.getString(R.string.game_info_genres)));
+            assertEquals("Sci-fi", facts.get(activity.getString(R.string.game_info_themes)));
+            String times = facts.get(activity.getString(R.string.game_info_time_to_beat));
+            for (String hours : new String[] {"3", "4", "8"}) {
+                assertTrue(times, times.contains(activity.getString(R.string.game_info_hours, hours)));
+            }
+
+            activity.bindFactsForTest(null);
+            assertEquals("nothing known, nothing shown", View.GONE, activity.findViewById(R.id.detail_about).getVisibility());
         }
     }
 

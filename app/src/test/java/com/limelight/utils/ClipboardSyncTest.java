@@ -1,6 +1,8 @@
 package com.limelight.utils;
 
 import android.app.Application;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 
 import com.limelight.R;
@@ -112,6 +114,41 @@ public class ClipboardSyncTest {
         clipboard.listener.run();
         assertEquals(Collections.singletonList("copied"), bridge.sent);
         assertTrue(messages.isEmpty());
+    }
+
+    @Test
+    public void aBrowserInvitationStaysLocalWhenGameClipboardSyncRegainsFocus() {
+        ClipboardManager manager = context.getSystemService(ClipboardManager.class);
+        ClipboardSync.AndroidClipboard local = new ClipboardSync.AndroidClipboard(context);
+        assertTrue(BrowserInviteClipboard.copy(context, "sample-invitation"));
+        assertEquals("", local.read());
+        assertNull(local.readSnapshot(true).clip);
+        manager.setPrimaryClip(ClipData.newPlainText("Example", "ordinary text"));
+        assertEquals("ordinary text", local.read());
+    }
+
+    /** Split screen: each side syncs from a process of its own, and both read this device's one clipboard. */
+    @Test
+    public void whatOnePcCopiedNeverGoesToTheOther() {
+        ClipboardManager manager = context.getSystemService(ClipboardManager.class);
+        ClipboardSync.AndroidClipboard first = new ClipboardSync.AndroidClipboard(context, true);
+        FakeBridge otherPc = new FakeBridge();
+        ClipboardSync other = new ClipboardSync(context, otherPc, new ClipboardSync.AndroidClipboard(context, true), messages::add);
+        other.connectionStarted(true);
+        assertTrue(first.write("copied on the first PC"));
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+        other.focusChanged(true);
+        assertTrue("sent on: " + otherPc.sent, otherPc.sent.isEmpty());
+        assertEquals("it is on this device", "copied on the first PC", manager.getPrimaryClip().getItemAt(0).getText().toString());
+        assertEquals("a stream alone reads it as ever", "copied on the first PC", new ClipboardSync.AndroidClipboard(context).read());
+        ClipData image = ClipData.newRawUri("image", android.net.Uri.parse("content://sample/image"));
+        PcClips.mark(image);
+        manager.setPrimaryClip(image);
+        assertNull(first.readSnapshot(true).clip);
+        manager.setPrimaryClip(ClipData.newPlainText("Example", "copied here"));
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+        assertEquals("the change notice alone sends it", Collections.singletonList("copied here"), otherPc.sent);
+        other.stop();
     }
 
     // Only a focused app may read the clipboard: the start waits for focus.

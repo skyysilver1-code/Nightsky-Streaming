@@ -200,7 +200,8 @@ public class UiHelper {
         AdaptiveLayout.attach(activity, rootView);
     }
 
-    public static void showDecoderCrashDialog(Activity activity) {
+    /** Shows the notice of a crash not acknowledged yet; false when there is none. */
+    public static boolean showDecoderCrashDialog(Activity activity) {
         final SharedPreferences prefs = activity.getSharedPreferences("DecoderTombstone", 0);
         com.limelight.binding.video.CrashAccounting.promoteUncleanStreamExit(prefs, android.os.Process.myPid());
         final int crashCount = prefs.getInt("CrashCount", 0);
@@ -236,10 +237,16 @@ public class UiHelper {
                             }
                         });
             }
+            return true;
         }
+        return false;
     }
 
     public static void displayQuitConfirmationDialog(Activity parent, final Runnable onYes, final Runnable onNo) {
+        displayQuitConfirmationDialog(parent, R.string.applist_quit_confirmation, onYes, onNo);
+    }
+
+    public static void displayQuitConfirmationDialog(Activity parent, int message, final Runnable onYes, final Runnable onNo) {
         DialogInterface.OnClickListener dialogClickListener = new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface dialog, int which) {
@@ -261,7 +268,7 @@ public class UiHelper {
 
         // Cancel has the first focus: two A presses must not lose the game's unsaved progress.
         AlertDialog.Builder builder = new NavigationDialogBuilder(parent).startOnCancel();
-        AlertDialog dialog = builder.setMessage(parent.getResources().getString(R.string.applist_quit_confirmation))
+        AlertDialog dialog = builder.setMessage(parent.getResources().getString(message))
                 .setPositiveButton(parent.getResources().getString(R.string.applist_menu_quit), dialogClickListener)
                 .setNegativeButton(parent.getResources().getString(android.R.string.cancel), dialogClickListener)
                 .setOnCancelListener(ignored -> { if (onNo != null) onNo.run(); })
@@ -310,7 +317,7 @@ public class UiHelper {
      */
     public static void markDestructive(AlertDialog dialog) {
         android.widget.Button confirm = dialog.getButton(DialogInterface.BUTTON_POSITIVE);
-        confirm.setBackgroundResource(R.drawable.dialog_button_danger);
+        confirm.setBackgroundResource(R.drawable.button_danger);
         // A pad's first press must not be the one that destroys: focus starts on the way out, not on the red.
         android.view.View safe = dialog.getButton(DialogInterface.BUTTON_NEGATIVE);
         if (android.os.Build.VERSION.SDK_INT >= 26 && safe != null) {

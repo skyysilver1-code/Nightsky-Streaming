@@ -123,11 +123,13 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         }
     }
     final GameAdaptation adaptation = new GameAdaptation(this);
+    final GameStreamTips streamTips = new GameStreamTips(this);
     final GameRecovery streamRecovery = new GameRecovery(this);
     final GameVideoOutput videoOutput = new GameVideoOutput(this);
     final GameConnection streamConnection = new GameConnection(this);
     final GameStagedExit stagedExitController = new GameStagedExit(this);
     final GameRadialWheel radialWheel = new GameRadialWheel(this);
+    final GameMagnifier magnifier = new GameMagnifier(this);
     private final GameOnscreenControls onscreenControls = new GameOnscreenControls(this);
     private final GameStreamLoops streamLoops = new GameStreamLoops(this);
     final GameLifecycle lifecycle = new GameLifecycle(this);
@@ -274,6 +276,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     final Handler bitrateHandler = new Handler(Looper.getMainLooper());
     final com.limelight.utils.StreamHealth streamHealth = new com.limelight.utils.StreamHealth();
     com.limelight.utils.WifiDiagnostics wifiDiagnostics;
+    com.limelight.utils.WifiDirectListening wifiDirect;
     int healthOriginalBitrate, healthTrialBitrate;
     // 0x553C rate changes, for a Rust stream whose host offered them; null otherwise.
     StreamRateChanges rateChanges;
@@ -368,7 +371,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     com.limelight.ui.OverlayPlacement.Corner overlayCorner = com.limelight.ui.OverlayPlacement.Corner.TOP_LEFT;
     TextView streamMenuHint;
     // Every message of the stream goes through here: one at a time, lasting facts once per PC.
-    final com.limelight.ui.StreamMessages messages = new com.limelight.ui.StreamMessages(this);
+    final com.limelight.ui.StreamMessages messages = new com.limelight.ui.StreamMessages(
+            this, () -> prefConfig != null && prefConfig.disableWarnings);
     // From the first time the user opens USB devices until the stream stops.
     com.limelight.binding.usb.UsbForwarding usbForwarding;
     /** Join requests and guests of this device's game, on hosts that offer them. */
@@ -378,8 +382,13 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     // Clipboard sync (0x5508) while this stream's PC runs it.
     com.limelight.utils.ClipboardSync clipboardSync;
     final Runnable showStreamMenuHint = overlays::showStreamMenuHint;
+    // Says that a call paused the sound and the microphone, with the button that turns them on again.
+    final GameCallNotice callNotice = new GameCallNotice(this);
 
     MediaCodecDecoderRenderer decoderRenderer;
+    volatile com.limelight.binding.audio.AndroidAudioRenderer audioRenderer;
+    int localStreamVolumePct = 100;
+    boolean localStreamMuted;
     boolean reportedCrash;
     // The PC (or this device) ended the stream. A decoder failure after that is the stream going
     // away, not a decoder crash.
@@ -401,6 +410,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     boolean usbDriverServiceBound;
     boolean usbDriverReleased;
     UsbDriverService.UsbDriverBinder usbDriverBinder;
+    final GameXboxRumbleQuestion xboxRumbleQuestion = new GameXboxRumbleQuestion(this);
     SteamControllerBleManager steamControllerBleManager;
     static final int REQUEST_BLUETOOTH_CONNECT = 0x5C26;
     ServiceConnection usbDriverServiceConnection = streamLoops.usbDriverServiceConnection();
@@ -415,6 +425,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     public static final String EXTRA_APP_NAME = "AppName";
     public static final String EXTRA_APP_ID = "AppId";
     public static final String EXTRA_APP_UUID = "AppUuid";
+    /** Native library {@code install_id} when {@link #EXTRA_APP_UUID} is empty (Home launches on native hosts). */
+    public static final String EXTRA_APP_STABLE_ID = "AppStableId";
     /** The cover's name in the art cache, for the connecting screen. */
     public static final String EXTRA_APP_ART_KEY = "AppArtKey";
     public static final String EXTRA_MONITOR_RESUME = "MonitorResume";
@@ -423,6 +435,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     public static final String EXTRA_JOIN_RUNNING = "rubylight.joinRunning";
     public static final String EXTRA_UNIQUEID = "UniqueId";
     public static final String EXTRA_PC_UUID = "UUID";
+    public static final String EXTRA_SERVER_ID = "ServerId";
     public static final String EXTRA_PC_NAME = "PcName";
     /** The running game this start replaces, named in the host's confirmation prompt. */
     public static final String EXTRA_REPLACED_APP_NAME = "ReplacedAppName";
@@ -433,10 +446,16 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     static final String EXTRA_RECOVERY_MEDIA_FAILURE = "RecoveryMediaFailure";
     // Packed full chroma failed in this session and the reconnect runs without it (not the setting).
     static final String EXTRA_PACKED_OFF = "PackedChromaOff";
+    // Recovery carries the shown flag in the launch intent. Each connection reports its own status.
+    private static final String EXTRA_PASSTHROUGH_NOTICE = "rubylight.passthroughNotice";
     static final String EXTRA_MICROPHONE_MUTED = "rubylight.microphoneMuted";
     // The mouse mode the player locked with the mouse mode hotkeys (AutomaticMouse.locked), which lasts for the stream
     // and its automatic reconnects.
     static final String EXTRA_MOUSE_MODE_LOCK = "rubylight.mouseModeLock";
+    // Where the system keys go since the hotkey was used; an automatic reconnect starts from this intent.
+    static final String EXTRA_SYSTEM_KEYS = "rubylight.systemKeys";
+    // The magnifier is open, which lasts for the stream and its automatic reconnects.
+    static final String EXTRA_MAGNIFIER_OPEN = "rubylight.magnifierOpen";
     // When the user returned from that trip: marks the resume and starts its own deadline.
     static final String EXTRA_TRIP_RESUME_STARTED = "rubylight.tripResumeStarted";
 
@@ -472,10 +491,13 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         com.limelight.ui.AppTheme.apply(this);
         super.onCreate(savedInstanceState);
         // A hand-off in split screen starts this screen with CLEAR_TASK (GameRecovery.handOff). The copies of this
-        // intent that later starts make (the next hand-off, the second screen) must not clear a task themselves.
-        getIntent().setFlags(getIntent().getFlags() & ~Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        // intent that later starts make (the next hand-off, the second screen) must not clear a task themselves, nor
+        // go without an animation because a held picture came with this one.
+        getIntent().setFlags(getIntent().getFlags()
+                & ~(Intent.FLAG_ACTIVITY_CLEAR_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
         // One connection to a PC at a time: a stream ends Microphone only, whose close it then waits for.
         com.limelight.mic.MicOnlyService.stop(this);
+        xboxRumbleQuestion.streamStarts();
         streamConnection.onCreate(savedInstanceState);
         if (!streamConnection.streamFailed) {
             lifecycle.registerScreenStateReceiver();
@@ -524,6 +546,16 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
 
     void reapplySystemKeys() { lifecycle.reapplySystemKeys(); }
 
+    Boolean systemKeysToggled() {
+        android.content.Intent intent = getIntent();
+        return intent != null && intent.hasExtra(EXTRA_SYSTEM_KEYS)
+                ? intent.getBooleanExtra(EXTRA_SYSTEM_KEYS, false) : null;
+    }
+
+    boolean sendsSystemKeys() {
+        return prefConfig != null && prefConfig.sendsSystemKeys(inWindow(), systemKeysToggled());
+    }
+
     @Override
     public void onUserLeaveHint() {
         super.onUserLeaveHint();
@@ -563,7 +595,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void onTopResumedActivityChanged(boolean isTopResumedActivity) {
         super.onTopResumedActivityChanged(isTopResumedActivity);
-        lifecycle.followFocusForAudio(isTopResumedActivity);
+        lifecycle.followFocusForAudio(isTopResumedActivity || playsWhilePaused());
     }
 
     @Override
@@ -596,12 +628,14 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     protected void onResume() {
         super.onResume();
-        lifecycle.onResume();
+        if (!playedOnWhilePaused) lifecycle.onResume();
+        playedOnWhilePaused = false;
     }
 
     @Override
     protected void onPause() {
-        lifecycle.onPause();
+        playedOnWhilePaused = playsWhilePaused() && !isFinishing();
+        if (!playedOnWhilePaused) lifecycle.onPause();
         super.onPause();
     }
 
@@ -609,9 +643,32 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         if(!thorControls.onImageResult(requestCode,resultCode,data))super.onActivityResult(requestCode,resultCode,data);
     }
 
+    /** Paused with the stream playing on; what a pause does waits for the stop. */
+    private boolean playedOnWhilePaused;
+
+    /** Off screen: what the pause left undone is due now. */
+    private void endPlayingWhilePaused() {
+        if (!playedOnWhilePaused) return;
+        playedOnWhilePaused = false;
+        lifecycle.onPause();
+        // Its controllers played on without the focus; off screen nothing else stops them and their rumble.
+        if (controllerHandler != null) controllerHandler.setInputEnabled(false);
+    }
+
+    /** Whether the stream plays on while it is paused but on screen: a split screen side under its own Control Center. */
+    protected boolean playsWhilePaused() {
+        return false;
+    }
+
+    /** Whether the controllers play and rumble: with the focus. A split screen side's do without it too. */
+    protected boolean controllersPlay(boolean hasFocus) {
+        return hasFocus;
+    }
+
     @Override
     protected void onStop() {
         super.onStop();
+        endPlayingWhilePaused();
         // Home, or the screen going off; a finishing screen has been through finish or is handing off.
         if (!isFinishing() && !isChangingConfigurations()) streamConnection.playerLeft();
         com.limelight.preferences.LinkGate.release(this, this);
@@ -647,7 +704,10 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     boolean onscreenControlsShown() { return onscreenControls.onscreenControlsShown(); }
-    void setPhysicalControllerConnected(boolean connected) { onscreenControls.setPhysicalControllerConnected(connected); }
+    void setPhysicalControllerConnected(boolean connected) {
+        onscreenControls.setPhysicalControllerConnected(connected);
+        streamConnection.controllerPresenceChanged(connected);
+    }
     void setControllerModels(java.util.List<String[]> models) { onscreenControls.setControllerModels(models); }
     void onGameButtonsEditing() { onscreenControls.onGameButtonsEditing(); }
     void hideOnscreenControllers() { onscreenControls.hideOnscreenControllers(); }
@@ -666,6 +726,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        com.limelight.binding.input.InputArrival.note(conn, event);
         if (event.getKeyCode() == KeyEvent.KEYCODE_UNKNOWN
                 && (event.getFlags() & KeyEvent.FLAG_FALLBACK) == 0
                 && (com.limelight.binding.input.JoyConMapping.isLeftDpadScanCode(event.getScanCode())
@@ -734,6 +795,8 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
     @Override public boolean handleTextInput(CharSequence text) { return keyboardInput.handleTextInput(text); }
     @Override public void toggleKeyboard() { keyboardInput.toggleKeyboard(); }
+    @Override public void onControllerMouseMove(int dx, int dy) { touchInput.onControllerMouseMove(dx, dy); }
+    @Override public int controllerMouseLines() { return touchInput.controllerMouseLines(); }
     @Override public boolean onGenericMotionEvent(MotionEvent event) { return touchInput.handleMotionEvent(null, event) || super.onGenericMotionEvent(event); }
     @Override public boolean onGenericMotion(View view, MotionEvent event) { return touchInput.handleMotionEvent(view, event); }
     @SuppressLint("ClickableViewAccessibility")
@@ -775,7 +838,21 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override public void connectionStarted() { streamConnection.connectionStarted(); }
     @Override public void automaticStartStopped() { streamConnection.automaticStartStopped(); }
     @Override public void displayMessage(final String message) { streamConnection.displayMessage(message); }
+    @Override public void audioPassthroughFallback(String message) {
+        runOnUiThread(() -> {
+            if (!connected || isFinishing() || isDestroyed()) return;
+            if (messages.status("passthrough", message) && performanceOverlayView != null) {
+                overlays.updatePerformanceOverlay();
+            }
+            if (prefConfig.disableWarnings || messages.showing()
+                    || getIntent().getBooleanExtra(EXTRA_PASSTHROUGH_NOTICE, false)) return;
+            messages.alert(message, android.widget.Toast.LENGTH_LONG);
+            getIntent().putExtra(EXTRA_PASSTHROUGH_NOTICE, true);
+        });
+    }
     @Override public void streamMoved(String device) { streamConnection.streamMoved(device); }
+    @Override public void joinWaiting() { streamConnection.showStage(R.string.guest_waiting); }
+    @Override public void steamAccountWaiting() { streamConnection.showStage(R.string.steam_account_waiting); }
     @Override public void launchConfirmationRequired(LaunchConfirmation confirmation) { streamConnection.launchConfirmationRequired(confirmation); }
     @Override public void launchConfirmationFinished() { streamConnection.launchConfirmationFinished(); }
     @Override public void launchActionCompleted(String message) { streamConnection.launchActionCompleted(message); }
@@ -786,7 +863,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         if (rumbleLogFilter.shouldLogMotor(controllerNumber, lowFreqMotor, highFreqMotor)) {
             LimeLog.info(String.format((Locale)null, "Rumble on gamepad %d: %04x %04x", controllerNumber, lowFreqMotor, highFreqMotor));
         }
-        controllerHandler.handleRumble(controllerNumber, lowFreqMotor, highFreqMotor);
+        controllerHandler.hostRumble(controllerNumber, lowFreqMotor, highFreqMotor);
     }
 
     @Override
@@ -794,7 +871,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         if (rumbleLogFilter.shouldLogTriggers(controllerNumber, leftTrigger, rightTrigger)) {
             LimeLog.info(String.format((Locale)null, "Rumble on gamepad triggers %d: %04x %04x", controllerNumber, leftTrigger, rightTrigger));
         }
-        controllerHandler.handleRumbleTriggers(controllerNumber, leftTrigger, rightTrigger);
+        controllerHandler.hostRumbleTriggers(controllerNumber, leftTrigger, rightTrigger);
     }
 
     @Override
@@ -811,7 +888,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     @Override public void setMotionEventState(short controllerNumber, byte motionType, short reportRateHz) { controllerHandler.handleSetMotionEventState(controllerNumber, motionType, reportRateHz); }
-    @Override public void setControllerLED(short controllerNumber, byte r, byte g, byte b) { controllerHandler.handleSetControllerLED(controllerNumber, r, g, b); }
+    @Override public void setControllerLED(short controllerNumber, byte r, byte g, byte b) { controllerHandler.hostControllerLED(controllerNumber, r, g, b); }
 
     @Override
     public void linkNotice(int state, int ceilingKbps, int currentKbps) {
@@ -832,6 +909,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     }
 
     @Override public void rateChange(RateChangeResult result) { runOnUiThread(() -> adaptation.onRateChange(result)); }
+    @Override public void screenChange(int sequence, int reason, int panel) { runOnUiThread(() -> videoOutput.screens.onResult(sequence, reason, panel)); }
     @Override public void dvrState(int requestId, int state, int reason, int bufferedSecs, int capacitySecs, int recordingSecs,
                                    long quotaUsedBytes, long quotaLimitBytes) {
         runOnUiThread(() -> { if (streamDvr != null) streamDvr.onState(requestId, state, reason, bufferedSecs, recordingSecs); });
@@ -842,7 +920,13 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override public void quickSuspend(int requestId, int state, int reason, int suspendedCount, long suspendedSinceUnixMs) {
         runOnUiThread(() -> menuActions.onQuickSuspendControl(requestId, state, reason, suspendedCount, suspendedSinceUnixMs));
     }
-    @Override public void textInput(int kind, int inputType, int flags, int element) { runOnUiThread(() -> keyboardInput.onHostTextField(kind, inputType, flags, element)); }
+    @Override public void textInput(int kind, int inputType, int flags, int element) {
+        runOnUiThread(() -> keyboardInput.onHostTextField(kind, inputType, flags, element));
+    }
+    @Override public void textInput(int kind, int inputType, int flags, int element,
+                                    int left, int top, int right, int bottom) {
+        runOnUiThread(() -> keyboardInput.onHostTextField(kind, inputType, flags, element, left, top, right, bottom));
+    }
     @Override public void clipboardSync(String text) { runOnUiThread(() -> { if (clipboardSync != null) clipboardSync.received(text); }); }
     @Override public void clipboardSyncImage(byte[] png, String companionText) { runOnUiThread(() -> { if (clipboardSync != null) clipboardSync.receivedImage(png, companionText); }); }
     @Override public void clipboardSyncBlobRef(String id, String mime, long size, String companionText) { runOnUiThread(() -> { if (clipboardSync != null) clipboardSync.receivedBlobRef(id, mime, size, companionText); }); }
@@ -907,12 +991,12 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void setAdaptiveTriggers(short controllerNumber, byte eventFlags, byte typeLeft,
                                     byte typeRight, byte[] left, byte[] right) {
-        controllerHandler.handleSetAdaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
+        controllerHandler.hostAdaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
     }
 
     @Override
     public void steamHaptic(short controllerNumber, byte[] report) {
-        controllerHandler.handleSteamHaptic(controllerNumber, report);
+        controllerHandler.hostSteamHaptic(controllerNumber, report);
     }
 
     @Override
@@ -980,6 +1064,11 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void onPerfSnapshot(final com.limelight.binding.video.PerformanceHudConfig.Snapshot snapshot) {
         overlays.onPerfSnapshot(snapshot);
+    }
+
+    @Override
+    public boolean isDebugOverlay() {
+        return overlays.isDebugOverlay();
     }
 
     @Override

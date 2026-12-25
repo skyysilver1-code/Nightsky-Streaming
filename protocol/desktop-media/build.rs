@@ -7,30 +7,50 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NIGHTJAR_LIBDE265_DIR");
     println!("cargo:rerun-if-env-changed=NIGHTJAR_IOS_DEPS_DIR");
     println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
+    println!("cargo:rerun-if-env-changed=TVOS_DEPLOYMENT_TARGET");
     let manifest_dir = std::path::PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
     );
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "linux" {
+        // This package links its own media tests. The desktop binary applies
+        // the same rule at its own final link (desktop/build.rs).
+        println!("cargo:rerun-if-changed=rav1d.ld");
+        println!(
+            "cargo:rustc-link-arg=-Wl,--version-script={}/rav1d.ld",
+            manifest_dir.display()
+        );
+    }
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_triple = std::env::var("TARGET").unwrap_or_default();
     let opt_level = std::env::var("OPT_LEVEL").unwrap_or_default();
     let objc_opt = opt_level != "0";
-    let ios = target_os == "ios";
-    let ios_deploy = std::env::var("IPHONEOS_DEPLOYMENT_TARGET")
+    // iOS/iPadOS and tvOS share the UIKit build: one bridge library, static media libraries from
+    // ios-deps.sh. They differ in SDK, minimum-version flag and a few frameworks.
+    let tvos = target_os == "tvos";
+    let ios = target_os == "ios" || tvos;
+    let (deploy_env, default_deploy) = if tvos {
+        ("TVOS_DEPLOYMENT_TARGET", "17.0")
+    } else {
+        ("IPHONEOS_DEPLOYMENT_TARGET", "16.0")
+    };
+    let ios_deploy = std::env::var(deploy_env)
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "16.0".to_owned());
+        .unwrap_or_else(|| default_deploy.to_owned());
     let ios_sim = ios
         && (std::env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("sim")
             || target_triple.ends_with("-sim")
             || target_arch == "x86_64");
     let mut ios_sdk_path: Option<String> = None;
 
+    println!("cargo:rustc-check-cfg=cfg(pyrowave_metal)");
+    println!("cargo:rerun-if-env-changed=NIGHTJAR_PYROWAVE_METAL");
     if target_os == "macos" {
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         let arch = if target_arch == "aarch64" { "arm64" } else { "x86_64" };
-        let objc_sources = [
+        let mut objc_sources = vec![
             ("metalfx", "src/stream/metalfx.m", false),
             ("macos_vt", "src/stream/macos_vt.m", true),
             ("macos_metal_present", "src/stream/macos_metal_present.m", true),
@@ -38,6 +58,12 @@ fn main() {
             ("macos_system_keys", "src/stream/macos_system_keys.m", true),
             ("vt444_presenter", "src/metal/vt444_presenter.m", false),
         ];
+        let metal = std::env::var("NIGHTJAR_PYROWAVE_METAL").as_deref() == Ok("1");
+        if metal {
+            assert_eq!(arch, "arm64", "the native PyroWave Metal decoder requires Apple silicon");
+            println!("cargo:rustc-cfg=pyrowave_metal");
+            objc_sources.push(("pyrowave_metal", "src/stream/pyrowave_sdk/metal.m", true));
+        }
         let mut objects = Vec::with_capacity(objc_sources.len());
         for (name, rel, strict) in objc_sources {
             let path = manifest_dir.join(rel);
@@ -45,6 +71,12 @@ fn main() {
             let obj = out.join(format!("{name}.o"));
             let mut cmd = std::process::Command::new("clang");
             cmd.args(["-fobjc-arc", "-arch", arch, "-mmacosx-version-min=13.0", "-c"]);
+            if name == "pyrowave_metal" {
+                let prefix = std::path::PathBuf::from(
+                    std::env::var_os("NIGHTJAR_FFMPEG_DIR").expect("macos-deps prefix"),
+                );
+                cmd.arg("-I").arg(prefix.join("include"));
+            }
             if objc_opt {
                 cmd.arg("-O2");
             }
@@ -61,13 +93,21 @@ fn main() {
             objects.push(obj);
         }
         let mut ar = std::process::Command::new("ar");
-        ar.arg("crs").arg(out.join("libnightjar_metalfx.a"));
+        // ar replaces members by name. Drop the optional bridge when switching builds.
+        let archive = out.join("libnightjar_metalfx.a");
+        if archive.exists() {
+            std::fs::remove_file(&archive).expect("replace macOS ObjC bridges");
+        }
+        ar.arg("crs").arg(archive);
         for obj in &objects {
             ar.arg(obj);
         }
         assert!(ar.status().unwrap().success(), "archive macOS ObjC bridges");
         println!("cargo:rustc-link-search=native={}", out.display());
         println!("cargo:rustc-link-lib=static=nightjar_metalfx");
+        if metal {
+            println!("cargo:rustc-link-lib=static=pyrowave-metal");
+        }
         for framework in [
             "AppKit",
             "AVFoundation",
@@ -85,12 +125,22 @@ fn main() {
         }
     } else if ios {
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        let arch = if target_arch == "aarch64" { "arm64" } else { "x86_64" };
-        let sdk = if ios_sim { "iphonesimulator" } else { "iphoneos" };
-        let min_flag = if ios_sim {
-            format!("-mios-simulator-version-min={ios_deploy}")
+        let arch = if target_arch == "aarch64" {
+            "arm64"
         } else {
-            format!("-miphoneos-version-min={ios_deploy}")
+            "x86_64"
+        };
+        let (sdk, min_flag) = match (tvos, ios_sim) {
+            (false, false) => ("iphoneos", format!("-miphoneos-version-min={ios_deploy}")),
+            (false, true) => (
+                "iphonesimulator",
+                format!("-mios-simulator-version-min={ios_deploy}"),
+            ),
+            (true, false) => ("appletvos", format!("-mtvos-version-min={ios_deploy}")),
+            (true, true) => (
+                "appletvsimulator",
+                format!("-mtvos-simulator-version-min={ios_deploy}"),
+            ),
         };
         let sdk_out = std::process::Command::new("xcrun")
             .args(["--sdk", sdk, "--show-sdk-path"])
@@ -98,7 +148,7 @@ fn main() {
             .unwrap_or_else(|e| panic!("xcrun --sdk {sdk} --show-sdk-path: {e}"));
         assert!(sdk_out.status.success(), "xcrun --sdk {sdk} --show-sdk-path failed");
         let sysroot = String::from_utf8(sdk_out.stdout)
-            .expect("UTF-8 iOS SDK path")
+            .expect("UTF-8 SDK path")
             .trim()
             .to_owned();
         let clang_out = std::process::Command::new("xcrun")
@@ -127,6 +177,7 @@ fn main() {
             ("macos_activity", "src/stream/macos_activity.m", true),
             ("vt444_presenter", "src/metal/vt444_presenter.m", false),
             ("ios_bridge", "src/ios_bridge.m", true),
+            ("ios_monitor", "src/ios_bridge/monitor.m", true),
         ];
         let mut objects = Vec::with_capacity(objc_sources.len());
         for (name, rel, strict) in objc_sources {
@@ -168,7 +219,6 @@ fn main() {
             "CoreGraphics",
             "CoreHaptics",
             "CoreMedia",
-            "CoreMotion",
             "CoreText",
             "CoreVideo",
             "Foundation",
@@ -188,14 +238,21 @@ fn main() {
         if !ios_sim {
             println!("cargo:rustc-link-lib=framework=MetalFX");
         }
+        // Device motion (the gyro fallback for controllers without one) and Spotlight are iPhone
+        // and iPad only.
+        if !tvos {
+            println!("cargo:rustc-link-lib=framework=CoreMotion");
+            println!("cargo:rustc-link-lib=framework=CoreSpotlight");
+        }
         for syslib in ["iconv", "z", "bz2", "c++"] {
             println!("cargo:rustc-link-lib={syslib}");
         }
-        // Static SDL3 uses __isPlatformVersionAtLeast for @available checks on all iOS targets.
-        let rt_lib = if ios_sim {
-            "clang_rt.iossim"
-        } else {
-            "clang_rt.ios"
+        // Static SDL3 uses __isPlatformVersionAtLeast for @available checks on all iOS and tvOS targets.
+        let rt_lib = match (tvos, ios_sim) {
+            (false, false) => "clang_rt.ios",
+            (false, true) => "clang_rt.iossim",
+            (true, false) => "clang_rt.tvos",
+            (true, true) => "clang_rt.tvossim",
         };
         link_apple_builtins(sdk, rt_lib);
         ios_sdk_path = Some(sysroot);
@@ -218,7 +275,7 @@ fn main() {
             if windows {
                 "#include <libavcodec/avcodec.h>\n#include <libavutil/hwcontext.h>\n#include <libavutil/pixdesc.h>\n#include <libavutil/hwcontext_d3d11va.h>\n#include <libavutil/hdr_dynamic_metadata.h>\n#include <libavutil/dovi_meta.h>\n"
             } else {
-                "#include <libavcodec/avcodec.h>\n#include <libavutil/hwcontext.h>\n#include <libavutil/pixdesc.h>\n"
+                "#include <libavcodec/avcodec.h>\n#include <libavutil/hwcontext.h>\n#include <libavutil/pixdesc.h>\n#include <libavutil/hdr_dynamic_metadata.h>\n"
             },
         )
         .allowlist_type("AV.*|RcOverride|UINT")
@@ -230,16 +287,22 @@ fn main() {
         .layout_tests(false)
         .generate_comments(false)
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
+    if target_os == "linux" {
+        bindings = bindings
+            .header_contents("nightjar-drm.h", "#include <libavutil/hwcontext_drm.h>\n")
+            .allowlist_function("av_get_pix_fmt");
+    }
     // clang has no "gnullvm" environment, which bindgen passes on when it cross-compiles (an ARM64
     // build from an x86_64 PC): the MinGW triple clang knows stands for the same ABI.
     if let Some(arch) = target_triple.strip_suffix("-pc-windows-gnullvm") {
         bindings = bindings.clang_arg(format!("--target={arch}-w64-windows-gnu"));
     }
     if ios {
+        let os = if tvos { "tvos" } else { "ios" };
         let clang_target = if ios_sim {
-            format!("{target_arch}-apple-ios{ios_deploy}-simulator")
+            format!("{target_arch}-apple-{os}{ios_deploy}-simulator")
         } else {
-            format!("{target_arch}-apple-ios{ios_deploy}")
+            format!("{target_arch}-apple-{os}{ios_deploy}")
         };
         bindings = bindings.clang_arg(format!("--target={clang_target}"));
         if let Some(sysroot) = &ios_sdk_path {
@@ -304,7 +367,7 @@ fn main() {
         }
         None if ios => {
             panic!(
-                "NIGHTJAR_IOS_DEPS_DIR (or NIGHTJAR_FFMPEG_DIR) must be set when building for iOS; \
+                "NIGHTJAR_IOS_DEPS_DIR (or NIGHTJAR_FFMPEG_DIR) must be set when building for iOS or tvOS; \
                  run client/protocol/desktop-media/ios-deps.sh first"
             );
         }

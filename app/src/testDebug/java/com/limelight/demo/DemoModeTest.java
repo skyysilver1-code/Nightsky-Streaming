@@ -12,6 +12,7 @@ import android.os.Looper;
 import android.preference.Preference;
 import android.preference.PreferenceFragment;
 import android.preference.PreferenceManager;
+import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -127,7 +128,7 @@ public class DemoModeTest {
         try {
             MaterialToolbar toolbar = page.get().findViewById(R.id.host_profile_toolbar);
             assertEquals("Living-room PC", toolbar.getTitle().toString());
-            assertEquals("Rubylight 6.4.5", toolbar.getSubtitle().toString());
+            assertEquals("Rubylight " + DemoFixtures.HOST_VERSION, toolbar.getSubtitle().toString());
             PreferenceFragment fragment = (PreferenceFragment) page.get().getFragmentManager()
                     .findFragmentById(R.id.host_profile_settings);
             List<String> groups = new ArrayList<>();
@@ -135,10 +136,11 @@ public class DemoModeTest {
                 Preference preference = fragment.getPreferenceScreen().getPreference(i);
                 if (preference instanceof android.preference.PreferenceCategory) groups.add(preference.getTitle().toString());
             }
-            assertEquals(List.of(demo.getString(R.string.settings_section_video), demo.getString(R.string.pc_settings_display),
+            assertEquals(List.of(demo.getString(R.string.settings_section_video),
+                    demo.getString(R.string.pc_settings_connection), demo.getString(R.string.pc_settings_display),
                     demo.getString(R.string.settings_section_audio), demo.getString(R.string.settings_section_controller),
                     // Debug only on request or while the PC sets its value, as in Settings.
-                    demo.getString(R.string.pc_settings_connection), demo.getString(R.string.pc_settings_host)), groups);
+                    demo.getString(R.string.pc_settings_host)), groups);
             for (String key : new String[] {"host_display", "scale", "web_ui"}) {
                 assertNotNull(key, fragment.findPreference(key));
             }
@@ -216,7 +218,7 @@ public class DemoModeTest {
         DemoMetrics.update(context, (video, network, decode, statistics, compact, micro) -> {
             assertTrue(video.contains("AV1"));
             assertTrue(video.contains("FSR 1"));
-            assertTrue(statistics.toString().contains("119.9 FPS"));
+            assertTrue(statistics.toString().contains("FPS: 119.9 shown"));
             assertTrue(compact.toString().startsWith("● 119.9 FPS · 8 ms RTT · 0.1% loss"));
             samples[0] = decode;
         }, 0);
@@ -258,7 +260,7 @@ public class DemoModeTest {
             // Six stream lines, then the PC's CPU and GPU, as a Rubylight PC's hardware readings show them.
             String[] lines = overlay.getText().toString().split("\n");
             assertEquals(8, lines.length);
-            assertTrue(overlay.getText().toString().contains("119.9 FPS"));
+            assertTrue(overlay.getText().toString().contains("FPS: 119.9 shown"));
             assertTrue(lines[6], lines[6].startsWith("PC CPU: "));
             assertTrue(lines[7], lines[7].startsWith("AMD Radeon RX 7900 XT: "));
             assertFalse(overlay.getText().toString().contains("p95"));
@@ -340,11 +342,9 @@ public class DemoModeTest {
             LinearLayout content = controller.get().findViewById(R.id.gpu_driver_content);
             assertEquals(controller.get().getString(R.string.gpu_driver_explanation),
                     ((TextView) content.getChildAt(0)).getText().toString());
-            MaterialButton importButton = null;
-            for (int i = 0; i < content.getChildCount(); i++) {
-                if (content.getChildAt(i) instanceof MaterialButton && ((MaterialButton) content.getChildAt(i)).getText().toString()
-                        .equals(controller.get().getString(R.string.gpu_driver_import))) importButton = (MaterialButton) content.getChildAt(i);
-            }
+            ArrayList<View> found = new ArrayList<>();
+            content.findViewsWithText(found, controller.get().getString(R.string.gpu_driver_import), View.FIND_VIEWS_WITH_TEXT);
+            MaterialButton importButton = found.isEmpty() ? null : (MaterialButton) found.get(0);
             assertNotNull(importButton);
             assertTrue(importButton.isEnabled());
             importButton.performClick();

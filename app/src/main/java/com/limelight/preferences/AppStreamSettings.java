@@ -27,6 +27,14 @@ public final class AppStreamSettings {
         return app.getRole() == NvApp.Role.REMOTE_MONITOR ? 0 : app.getAppId();
     }
 
+    /**
+     * Native library {@code install_id} fallback when {@code app.getAppUuid()} is empty (Home launches on
+     * native hosts). Empty for Remote Monitor so it stays on its shared key.
+     */
+    public static String profileStableId(NvApp app) {
+        return app.getRole() == NvApp.Role.REMOTE_MONITOR ? "" : app.getStableId();
+    }
+
     static List<String> keys(String pcUuid, String appUuid, int appId) {
         List<String> keys = new ArrayList<>();
         if (appUuid != null && !appUuid.isEmpty()) keys.add(pcUuid + "/uuid:" + appUuid);
@@ -45,9 +53,26 @@ public final class AppStreamSettings {
 
     /** The stored values, unread, or null when the game has none. */
     public static String raw(Context context, String pcUuid, String appUuid, int appId) {
+        return raw(context, pcUuid, appUuid, null, appId);
+    }
+
+    /**
+     * Like {@link #raw(Context, String, String, int)}, also checking {@code pcUuid/uuid:<stableId>}
+     * when {@code appUuid} is empty (Home launches on native hosts) and falling back to
+     * {@code pcUuid/id:<appId>} when no UUID entry exists (for host apps without an explicit UUID in
+     * {@code apps.json}, where {@code install_id} is a synthesized v5 UUID).
+     */
+    public static String raw(Context context, String pcUuid, String appUuid, String stableId, int appId) {
         if (pcUuid == null) return null;
+        SharedPreferences prefs = prefs(context);
+        if ((appUuid == null || appUuid.isEmpty()) && stableId != null && !stableId.isEmpty()) {
+            String stableKey = pcUuid + "/uuid:" + stableId;
+            if (prefs.contains(stableKey)) {
+                return prefs.getString(stableKey, null);
+            }
+        }
         String key = lookupKey(pcUuid, appUuid, appId);
-        return key == null ? null : prefs(context).getString(key, null);
+        return key == null ? null : prefs.getString(key, null);
     }
 
     /** The game's values; skips only corrupt fields so one bad entry does not wipe the rest. */
@@ -75,6 +100,19 @@ public final class AppStreamSettings {
         if (touched) editor.apply();
     }
 
+    /**
+     * Up to 8.0.1 a game's page saved a native library's game under its numeric ID alone, where a start from the PC's
+     * list does not look. Copies that value to the UUID once. Such a host derives an ID from the game's UUID and cover,
+     * so it is never another game's.
+     */
+    public static void adoptIdOnly(Context context, String pcUuid, String appUuid, int appId) {
+        if (pcUuid == null || appUuid == null || appUuid.isEmpty() || appId <= 0) return;
+        SharedPreferences prefs = prefs(context);
+        String own = prefs.getString(pcUuid + "/id:" + appId, null);
+        if (own == null || prefs.contains(pcUuid + "/uuid:" + appUuid)) return;
+        prefs.edit().putString(pcUuid + "/uuid:" + appUuid, own).apply();
+    }
+
     public static void save(Context context, String pcUuid, String appUuid, int appId, HostStreamProfile values) {
         if (pcUuid == null) return;
         SharedPreferences.Editor editor = prefs(context).edit();
@@ -83,6 +121,21 @@ public final class AppStreamSettings {
             else editor.putString(key, values.serialize());
         }
         editor.apply();
+    }
+
+    /** Changes the bitrate among the values a start of {@code app} reads, where it reads them; nothing without any. */
+    static void saveBitrate(Context context, String pcUuid, NvApp app, int kbps) {
+        String uuid = profileUuid(app), stableId = profileStableId(app);
+        String raw = raw(context, pcUuid, uuid, stableId, profileId(app));
+        if (raw == null) return;
+        HostStreamProfile values = HostStreamProfile.deserializeLenient(raw);
+        values.bitrate = kbps;
+        String stableKey = pcUuid + "/uuid:" + stableId;
+        if ((uuid == null || uuid.isEmpty()) && prefs(context).contains(stableKey)) {
+            prefs(context).edit().putString(stableKey, values.serialize()).apply();
+        } else {
+            save(context, pcUuid, uuid, profileId(app), values);
+        }
     }
 
     public static void forget(Context context, String pcUuid) {

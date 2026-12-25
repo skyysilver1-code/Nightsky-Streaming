@@ -9,7 +9,7 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JIntArray};
 use jni::sys::{jboolean, jfloat, jint, jlong};
 use nightjar_policy::cursor_mode::{
-    AutomaticMouse, Decision, HostState, Mode, Source, echo_tolerance,
+    AutomaticMouse, Decision, HostState, Mode, Source, controller_follow_tolerance, echo_tolerance,
 };
 
 use super::{jbool, write_ints};
@@ -21,6 +21,9 @@ static CURSOR_MODE_SLAB: MutexSlab<AutomaticMouse> = MutexSlab::new();
 const VISIBLE: jint = 1;
 const CLIPPED: jint = 2;
 const COMPOSITED: jint = 4;
+/// Java's own: a finger or a controller moves the host cursor, so the state is one of
+/// [`AutomaticMouse::on_controller_mouse_state`].
+const OTHER_POINTER: jint = 8;
 
 /// Decision bits: the mode (0 fallback, 1 absolute, 2 relative), the source shifted by 2
 /// (0 fallback, 1 automatic, 2 locked), then whether the local cursor and the sprite are drawn.
@@ -162,7 +165,13 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_cursorMo
     );
     CURSOR_MODE_SLAB
         .with(handle, |m| {
-            pack_point(m.on_state(now(now_ms), state, local, tolerance))
+            let now = now(now_ms);
+            pack_point(if flags & OTHER_POINTER != 0 {
+                let follow = controller_follow_tolerance(m.picture());
+                m.on_controller_mouse_state(now, state, local, tolerance, follow)
+            } else {
+                m.on_state(now, state, local, tolerance)
+            })
         })
         .unwrap_or(-1)
 }
@@ -287,6 +296,35 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_cursorMo
     CURSOR_MODE_SLAB.with(handle, |m| packed(m)).unwrap_or(0)
 }
 
+/// The controller mouse sent a relative move.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_cursorModeStickMoved(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    now_ms: jlong,
+    dx: jint,
+    dy: jint,
+) {
+    CURSOR_MODE_SLAB.with(handle, |m| m.note_stick_move(now(now_ms), dx, dy));
+}
+
+/// Whether the PC's cursor goes along with the controller mouse, as a desktop's does and a
+/// game's that holds it doesn't.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_cursorModeStickMovesDesktop(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    now_ms: jlong,
+) -> jboolean {
+    jbool(
+        CURSOR_MODE_SLAB
+            .with(handle, |m| m.stick_moves_desktop(now(now_ms)))
+            .unwrap_or(false),
+    )
+}
+
 /// When `cursorModeUpdate` must run again without input, or -1.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_cursorModeNextUpdate(
@@ -299,20 +337,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_cursorMo
             m.decision().next_update_ms.map_or(-1, |at| at as jlong)
         })
         .unwrap_or(-1)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_cursorModeAwaitingRelative(
-    _: JNIEnv,
-    _: JClass,
-    handle: jlong,
-    now_ms: jlong,
-) -> jboolean {
-    jbool(
-        CURSOR_MODE_SLAB
-            .with(handle, |m| m.awaiting_relative(now(now_ms)))
-            .unwrap_or(false),
-    )
 }
 
 /// Where the local cursor goes on a return to absolute input (`x << 16 | y`), or -1.

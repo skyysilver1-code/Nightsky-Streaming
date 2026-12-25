@@ -11,9 +11,8 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
-import android.app.Application;
-
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.Json;
 
 import org.json.JSONObject;
@@ -21,15 +20,10 @@ import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.util.Arrays;
 import java.util.Collections;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NativeApiClientTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
     private final NativeApiFixtures.FakeTransport transport = new NativeApiFixtures.FakeTransport();
@@ -41,26 +35,7 @@ public class NativeApiClientTest {
 
     private NativeApiClient client() {
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
-        return new NativeApiClient(transport, HostEndpoint.of(host, "unique", NativeApiFixtures.crypto()));
-    }
-
-    @Test
-    public void theEndpointCarriesTheHostTheIdentityAndAPemCertificate() {
-        ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
-        HostEndpoint endpoint = HostEndpoint.of(host, "unique", NativeApiFixtures.crypto());
-        assertEquals(host.activeAddress.address, endpoint.address);
-        assertEquals(47989, endpoint.httpPort);
-        assertEquals(47984, endpoint.httpsPort);
-        assertEquals("unique", endpoint.uniqueId);
-        assertTrue(endpoint.serverCertificatePem.startsWith("-----BEGIN CERTIFICATE-----\n"));
-        assertTrue(endpoint.serverCertificatePem.endsWith("\n-----END CERTIFICATE-----\n"));
-        for (String line : endpoint.serverCertificatePem.split("\n")) {
-            assertTrue(line, line.length() <= 64 || line.startsWith("-----"));
-        }
-        assertTrue(endpoint.clientCertificateDer.length > 0);
-        assertTrue(endpoint.clientPrivateKeyPkcs8.length > 0);
-        host.serverCert = null;
-        assertNull(HostEndpoint.of(host, "unique", NativeApiFixtures.crypto()));
+        return new NativeApiClient(transport, NativeApiFixtures.endpoint(host, "unique", NativeApiFixtures.crypto()));
     }
 
     @Test
@@ -75,7 +50,7 @@ public class NativeApiClientTest {
         java.io.File dir = temporary.newFolder();
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
         ConsoleRepository repo = new ConsoleRepository(dir, transport,
-                c -> HostEndpoint.of(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
+                c -> NativeApiFixtures.endpoint(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
         ConsoleSnapshot live = repo.refresh(Collections.singletonList(host));
         ConsoleRepository.evictCacheForTests(dir);
         ConsoleSnapshot cached = repo.cached(Collections.singletonList(host));
@@ -160,6 +135,7 @@ public class NativeApiClientTest {
         transport.reply("pc", "audio", ok(NativeApiFixtures.audioJson(true, false)));
         NativeAudio audio = client().audio();
         assertEquals(3, audio.revision);
+        assertTrue(audio.changesEndWithStream);
         assertTrue(audio.get(NativeCapabilities.NIGHT_MODE).switchable());
         assertEquals(Boolean.TRUE, audio.get(NativeCapabilities.NIGHT_MODE).value);
         assertEquals(Boolean.FALSE, audio.get(NativeCapabilities.HEADPHONE_SURROUND).value);
@@ -393,50 +369,6 @@ public class NativeApiClientTest {
         assertEquals(-12, new JSONObject(transport.arguments.get(transport.arguments.size() - 1)).getInt("gpu"));
     }
 
-    @Test
-    public void neuralRendersTheSwitchAndAWriteCarriesTheNoticeOnlyWhenAccepted() throws Exception {
-        String working = "{\"app\":\"uuid-1\",\"accepted\":false,\"gpu\":\"AMD Radeon 780M\","
-                + "\"switches\":[{\"id\":\"frame_generation\",\"state\":\"temporarily_unavailable\",\"on\":true,"
-                + "\"reason\":\"Neural Rendering is busy with this game.\"},{\"id\":\"upscaling\",\"state\":\"configurable\"}],"
-                + "\"replaces_earlier_upscaling\":true,"
-                + "\"job\":{\"action\":\"install\",\"phase\":\"download\",\"done\":7000000,\"total\":14000000}}";
-        transport.reply("pc", "neural", ok(working));
-        NativeNeural state = client().neural("uuid-1");
-        assertEquals("uuid-1", state.app);
-        assertFalse(state.accepted);
-        assertTrue(state.replacesEarlierUpscaling);
-        assertTrue(state.working());
-        assertFalse(state.frameGeneration.configurable());
-        assertEquals("Neural Rendering is busy with this game.", state.frameGeneration.reason);
-        assertEquals(14000000, state.total);
-        assertEquals("uuid-1", transport.arguments.get(0));
-
-        String done = "{\"app\":\"uuid-1\",\"accepted\":true,\"switches\":[{\"id\":\"frame_generation\","
-                + "\"state\":\"configurable\",\"on\":true}],\"job\":{\"action\":\"install\",\"phase\":\"done\"}}";
-        transport.reply("pc", "neural.write", ok(done));
-        NativeNeural on = client().writeNeural("uuid-1", true, true);
-        assertTrue(on.frameGeneration.on && on.frameGeneration.configurable() && !on.working());
-        JSONObject sent = new JSONObject(transport.arguments.get(1));
-        // The host's write: no program path, and the notice only when the user just accepted it.
-        assertEquals(4, sent.length());
-        assertEquals("frame_generation", sent.getString("switch"));
-        assertTrue(sent.getBoolean("accept_notice"));
-        client().writeNeural("uuid-1", false, false);
-        JSONObject off = new JSONObject(transport.arguments.get(2));
-        assertEquals(3, off.length());
-        assertFalse(off.has("accept_notice"));
-
-        transport.reply("pc", "neural.write", "{\"error\":{\"kind\":\"api\",\"message\":\"Turn it on when no stream is running.\","
-                + "\"http_status\":409,\"code\":\"host_in_use\",\"setting\":\"frame_generation\"}}");
-        try {
-            client().writeNeural("uuid-1", true, false);
-            fail();
-        } catch (NativeApiException e) {
-            assertEquals("host_in_use", e.getCode());
-            assertEquals("Turn it on when no stream is running.", e.getMessage());
-        }
-    }
-
     private static String capabilities(boolean hostControl) {
         return ok("{\"api_version\":1,\"host\":{\"name\":\"GAMING-PC\",\"version\":\"3.0.0\",\"unique_id\":\"U\"},"
                 + "\"features\":[\"library\",\"session.close_game\"],\"permissions\":{\"list\":true,\"view\":true,"
@@ -490,6 +422,34 @@ public class NativeApiClientTest {
             fail("a network failure is an error");
         } catch (NativeApiException e) {
             assertEquals(NativeApiException.Kind.NETWORK, e.getKind());
+        }
+    }
+
+    @Test
+    public void aConfirmedQuitOfAnotherDevicesGameGoesOnToCancelOnlyWhileThatGameRuns() throws Exception {
+        transport.reply("pc", "capabilities", capabilities(true));
+        transport.reply("pc", "session_action", "{\"error\":{\"kind\":\"status\",\"message\":\"x\",\"http_status\":409,"
+                + "\"code\":\"not_session_owner\"}}");
+        NvApp portal = new NvApp("Portal", 11, false);
+        portal.setStableId("t-portal");
+        transport.reply("pc", "library", ok(library("1", game("t-portal", 11, "Portal", null, true))));
+        assertFalse(client().closeGameIfAllowed(portal));
+
+        // Leaving a stream asks nobody, so there the host's refusal stands; so does it once another game runs.
+        assertNotOwner(null);
+        transport.reply("pc", "library", ok(library("2", game("t-portal", 11, "Portal", null, false),
+                game("t-zelda", 12, "Zelda", null, true))));
+        assertNotOwner(portal);
+        transport.reply("pc", "library", ok(library("3", game("t-other", 11, "Portal", null, true))));
+        assertNotOwner(portal);
+    }
+
+    private void assertNotOwner(NvApp named) {
+        try {
+            client().closeGameIfAllowed(named);
+            fail("another device's game is not quit unasked");
+        } catch (NativeApiException e) {
+            assertEquals("not_session_owner", e.getCode());
         }
     }
 

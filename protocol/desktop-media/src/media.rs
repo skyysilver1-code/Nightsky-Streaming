@@ -28,9 +28,17 @@ mod audio;
 mod d3d11;
 mod decoder;
 mod decoder_io;
+mod finish;
 mod frame;
 mod hardware;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod picture_check;
+mod picture_wait;
 mod sw_av1;
+#[cfg(not(target_os = "tvos"))]
+mod sw_h264;
+#[cfg(target_os = "tvos")]
+#[path = "media/sw_h264_tvos.rs"]
 mod sw_h264;
 mod sw_hevc;
 pub(crate) mod wavelet_pool;
@@ -43,6 +51,7 @@ pub(crate) use d3d11::DecodeBridge;
 #[cfg(test)]
 pub use decoder::v4l2_pts_round_trip;
 pub use decoder::{packet_timebase, D3d11Removal, Received, VideoDecoder, AGAIN};
+pub use finish::{Finish, Finished, FrameEnds};
 #[cfg(windows)]
 pub use frame::{D3d11Surface, D3d12Meta, DolbyVision};
 pub use frame::{Frame, Picture, VkMeta};
@@ -50,9 +59,12 @@ pub use frame::{Frame, Picture, VkMeta};
 pub use frame::V4l2Meta;
 #[cfg(target_os = "linux")]
 pub use hardware::vaapi_device;
+pub use picture_wait::PictureWait;
+#[cfg(test)]
+pub use picture_wait::ASYNC_POLL_US;
 pub use hardware::{
     pool_extra, vaapi_node, Codec, DeviceRef, Hardware, Pictures, ProbeHardware, VaapiNode,
-    EXTRA_HW_FRAMES, HELD_BEYOND_WAITING,
+    EXTRA_HW_FRAMES, HELD_BEYOND_WAITING, MAX_RING_TEXTURES,
 };
 pub(crate) use sw_av1::SwAv1;
 pub(crate) use sw_h264::SwH264;

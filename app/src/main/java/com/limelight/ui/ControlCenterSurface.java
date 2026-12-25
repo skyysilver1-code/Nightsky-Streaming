@@ -18,18 +18,17 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
-import android.graphics.LinearGradient;
 import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
-import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.PowerManager;
 import android.view.View;
+import android.view.ViewTreeObserver;
 
 import androidx.core.content.ContextCompat;
 
@@ -66,6 +65,12 @@ final class ControlCenterSurface {
     private MenuBlurWindow blur;
     private String kind;
     private boolean listening;
+    private boolean trackingPreDraw;
+    // Tracks window-origin shifts (e.g. immersive bars toggling) that do not fire a layout change on panel (#61).
+    private final ViewTreeObserver.OnPreDrawListener preDraw = () -> {
+        place();
+        return true;
+    };
 
     /** {@code panel} is the Control Center itself: the blur lies under exactly its bounds. */
     ControlCenterSurface(Activity owner, View panel, Glass glass) {
@@ -112,6 +117,7 @@ final class ControlCenterSurface {
         if (blur != null) {
             listening = true;
             signals.listen(this::changed);
+            attachPreDraw();
         }
     }
 
@@ -120,6 +126,22 @@ final class ControlCenterSurface {
      * behind it, and no extra blur pass competes with the video on the GPU. Tests of the blur window turn it off.
      */
     static boolean nightskyNoBlur = true;
+
+    private void attachPreDraw() {
+        if (trackingPreDraw) return;
+        ViewTreeObserver vto = panel.getViewTreeObserver();
+        if (vto.isAlive()) {
+            vto.addOnPreDrawListener(preDraw);
+            trackingPreDraw = true;
+        }
+    }
+
+    private void detachPreDraw() {
+        if (!trackingPreDraw) return;
+        trackingPreDraw = false;
+        ViewTreeObserver vto = panel.getViewTreeObserver();
+        if (vto.isAlive()) vto.removeOnPreDrawListener(preDraw);
+    }
 
     private String decide() {
         String answer = ControlCenterModel.surface(true, GlassTier.land(owner).key(), signals.blurEnabled(),
@@ -160,6 +182,7 @@ final class ControlCenterSurface {
     }
 
     private void removeBlur() {
+        detachPreDraw();
         if (blur == null) return;
         MenuBlurWindow open = blur;
         blur = null;
@@ -264,7 +287,7 @@ final class ControlCenterSurface {
      * {@code surface.controlCenter.*} tokens, never the theme's.
      */
     static final class Glass extends Drawable {
-        private final int blurredFill, bakedFill, solidFill, rimTop, rimBottom, solidRim;
+        private final int blurredFill, bakedFill, solidFill, rimTop, solidRim;
         private final float rimWidth, solidRimWidth;
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -279,7 +302,6 @@ final class ControlCenterSurface {
             bakedFill = ContextCompat.getColor(context, R.color.nj_surface_control_center_baked_fill);
             solidFill = ContextCompat.getColor(context, R.color.nj_surface_control_center_solid_fill);
             rimTop = ContextCompat.getColor(context, R.color.nj_surface_control_center_rim_top);
-            rimBottom = ContextCompat.getColor(context, R.color.nj_surface_control_center_rim_bottom);
             solidRim = ContextCompat.getColor(context, R.color.nj_hc_color_rim);
             float density = res.getDisplayMetrics().density;
             rimWidth = Math.max(1f, density);
@@ -287,7 +309,7 @@ final class ControlCenterSurface {
             rim.setStyle(Paint.Style.STROKE);
         }
 
-        /** The corners, as {@link Path#addRoundRect} takes them: a dock's four, a sheet's upper two. */
+        /** The corners, as {@link Path#addRoundRect} takes them, all alike. */
         void setRadii(float[] radii) {
             this.radii = radii.clone();
             onBoundsChange(getBounds());
@@ -327,10 +349,8 @@ final class ControlCenterSurface {
         @Override
         protected void onBoundsChange(Rect bounds) {
             if (bounds.isEmpty()) return;
-            boolean solid = ControlCenterModel.SOLID.equals(kind);
             rim.setStrokeWidth(rimWidth());
-            rim.setShader(solid ? null : new LinearGradient(0, bounds.top, 0, bounds.bottom, rimTop, rimBottom, Shader.TileMode.CLAMP));
-            if (solid) rim.setColor(solidRim);
+            rim.setColor(rimTopColor());
         }
 
         @Override
@@ -351,11 +371,7 @@ final class ControlCenterSurface {
 
         @Override
         public void getOutline(Outline outline) {
-            Rect b = getBounds();
-            float top = radii[0], bottom = radii[4];
-            // A sheet rounds only its upper corners: the round rect runs on below the view, which cuts it square there.
-            if (bottom == 0f && top > 0f) outline.setRoundRect(b.left, b.top, b.right, b.bottom + Math.round(top), top);
-            else outline.setRoundRect(b, top);
+            outline.setRoundRect(getBounds(), radii[0]);
         }
 
         @Override

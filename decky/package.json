@@ -1,16 +1,21 @@
 {
   "name": "nightjar-decky",
   "version": "1.0.0",
-  "description": "SteamOS / Steam Deck Decky Loader Quick Access plugin for Nightjar.",
+  "description": "Decky Loader Quick Access plugin for Nightjar on Steam Deck and other SteamOS handhelds.",
   "type": "module",
   "license": "GPL-3.0-only",
   "author": "RamazanKara",
+  "repository": "https://github.com/RamazanKara/nightjar",
+  "homepage": "https://github.com/RamazanKara/nightjar/blob/main/docs/steam-deck.md",
+  "bugs": "https://github.com/RamazanKara/nightjar/issues",
   "engines": {
     "node": "^22.18.0 || >=23.6.0"
   },
   "scripts": {
     "build": "rollup -c",
+    "package": "npm run build && python3 package_plugin.py",
     "watch": "rollup -c -w",
+    "preview": "npm run build && node preview/preview.mjs",
     "typecheck": "tsc --noEmit",
     "test": "npm run typecheck && python3 -m unittest discover -s tests -v && node --test tests/steam.test.mjs"
   },
@@ -31,7 +36,9 @@
     "@decky/ui": "^5.0.2",
     "@types/react": "^18.3.0",
     "@types/react-dom": "^18.3.0",
-    "rollup": "^4.30.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "rollup": "^4.59.0",
     "typescript": "^5.7.3"
   }
 }

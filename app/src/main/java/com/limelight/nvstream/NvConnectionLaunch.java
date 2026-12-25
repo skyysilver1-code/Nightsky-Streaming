@@ -9,6 +9,8 @@ import android.content.Context;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.video.SharpColor;
+import com.limelight.nativeapi.NativeApiClient;
+import com.limelight.nativeapi.NativeGuests;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.HostHttpResponseException;
@@ -184,16 +186,35 @@ final class NvConnectionLaunch {
         return NightjarSessionJni.formatsAfterSharpColor(kind, arg, offered, hdr);
     }
 
-    static String launchFailureMessage(Context context, HostHttpResponseException e) {
-        if (e instanceof NvConnection.LocalLaunchFailure) {
-            return context.getString(((NvConnection.LocalLaunchFailure) e).messageId);
+    /** Keep the failure kind when the PC supplies a more specific explanation. */
+    static final class LaunchFailure {
+        final int messageId;
+        final String text;
+
+        LaunchFailure(@androidx.annotation.StringRes int messageId, String text) {
+            this.messageId = messageId;
+            this.text = text;
         }
+    }
+
+    static LaunchFailure launchFailure(Context context, HostHttpResponseException e) {
+        if (e instanceof NvConnection.LocalLaunchFailure) {
+            int messageId = ((NvConnection.LocalLaunchFailure) e).messageId;
+            return new LaunchFailure(messageId, context.getString(messageId));
+        }
+        if (e.isOtherAccount()) return new LaunchFailure(R.string.startup_other_account, context.getString(R.string.startup_other_account));
         String reason = e.getErrorMessage() == null ? "" : e.getErrorMessage().trim();
+        // A guest's refusal is a person's answer: no error number, and no settings of a PC that may be a friend's.
+        int guestText = NativeGuests.noticeText(reason);
+        if (guestText != 0) return new LaunchFailure(guestText, context.getString(guestText));
         int kind = NightjarSessionJni.classifyLaunchFailure(false, e.getErrorCode(), reason);
-        if (kind == 1) return context.getString(R.string.startup_permission_denied);
-        if (kind == 2) return context.getString(R.string.startup_permission_denied) + "\n\n" + reason;
-        if (kind == 3) return context.getString(R.string.startup_host_message, reason, e.getErrorCode());
-        return context.getString(R.string.startup_host_error, e.getErrorCode());
+        if (kind == 1 || kind == 2) {
+            String text = context.getString(R.string.startup_permission_denied);
+            return new LaunchFailure(R.string.startup_permission_denied, kind == 2 ? text + "\n\n" + reason : text);
+        }
+        if (kind == 3) return new LaunchFailure(R.string.startup_host_message,
+                context.getString(R.string.startup_host_message, reason, e.getErrorCode()));
+        return new LaunchFailure(R.string.startup_host_error, context.getString(R.string.startup_host_error, e.getErrorCode()));
     }
 
     static boolean probesFirstBitrate(ConnectionContext context) {
@@ -298,6 +319,17 @@ final class NvConnectionLaunch {
         }
     }
 
+    /** Watches a launch or resume for what the PC waits for before it answers; nothing without the native API. */
+    private static JoinWait joinWait(NvConnection conn, ConnectionContext context) {
+        NativeApiClient client = conn == null ? null : conn.nativeApiClient();
+        if (client == null) return JoinWait.watch(null, null, null, null, 0, 0);
+        return JoinWait.watch(client::guests, client::session, () -> {
+            if (!conn.stopRequested) context.connListener.joinWaiting();
+        }, () -> {
+            if (!conn.stopRequested) context.connListener.steamAccountWaiting();
+        }, JoinWait.FIRST_READ_MS, NativeGuests.POLL_MS);
+    }
+
     private static NightjarSessionJni.HostCallback buildHostCallback(
             NvConnection conn, NvHTTP h, ConnectionContext context, AtomicReference<Throwable> rawError) {
         NvApp app = context.streamConfig.getApp();
@@ -327,7 +359,10 @@ final class NvConnectionLaunch {
                         context.startBitrateKbps = firstBitrateKbps(context, true, h::probeLinkMbps);
                         if (conn.stopRequested) return "{\"error\":{\"kind\":\"cancelled\",\"message\":\"stopped\"}}";
                     }
-                    boolean started = h.launchApp(context, verb, appId, hdr);
+                    boolean started;
+                    try (JoinWait ignored = joinWait(conn, context)) {
+                        started = h.launchApp(context, verb, appId, hdr);
+                    }
                     StringBuilder ok = new StringBuilder("{\"started\":").append(started);
                     if (context.rtspSessionUrl != null) {
                         ok.append(",\"rtsp_session_url\":").append(jsonQuote(context.rtspSessionUrl));
@@ -403,22 +438,21 @@ final class NvConnectionLaunch {
                     throw new NvConnection.SessionEndedException();
                 }
                 if (conn != null && !context.launchActionCompleted && appContext != null) {
-                    context.connListener.displayMessage(appContext.getString(
-                            "resume".equals(declinedVerb)
-                                    ? R.string.startup_resume_failed : R.string.startup_launch_failed));
+                    conn.reportStartupFailure("resume".equals(declinedVerb)
+                            ? R.string.startup_resume_failed : R.string.startup_launch_failed);
                 }
                 return false;
             case "quit_failed":
-                if (appContext != null) context.connListener.displayMessage(appContext.getString(R.string.startup_quit_failed));
+                if (appContext != null) conn.reportStartupFailure(R.string.startup_quit_failed);
                 return false;
             case "session_owner_denied":
-                if (appContext != null) context.connListener.displayMessage(appContext.getString(R.string.startup_session_owner));
+                if (appContext != null) conn.reportStartupFailure(R.string.startup_session_owner);
                 return false;
             case "app_minimized":
-                if (appContext != null) context.connListener.displayMessage(appContext.getString(R.string.startup_app_minimized));
+                if (appContext != null) conn.reportStartupFailure(R.string.startup_app_minimized);
                 return false;
             case "input_only_other_game":
-                if (appContext != null) context.connListener.displayMessage(appContext.getString(R.string.input_only_other_game));
+                if (appContext != null) conn.reportStartupFailure(R.string.input_only_other_game);
                 return false;
             case "local_failure": {
                 String localKind = optString(out, "local_kind", "");

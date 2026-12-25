@@ -4,6 +4,17 @@
 use super::*;
 use crate::http::{HostCapabilities, ServerInfo};
 
+mod away_start;
+
+#[test]
+fn only_a_matching_marker_and_nonzero_final_suffix_identify_a_sibling() {
+    let extra = std::collections::BTreeMap::from([("nightjar_sibling_of".into(), "pc#1".into())]);
+    assert_eq!(server_id("pc#1#65535", &extra), "pc#1");
+    for key in ["pc#1", "pc#1#", "pc#1#0", "pc#1#65536", "pc#1#x", "PC#1#2"] {
+        assert_eq!(server_id(key, &extra), key);
+    }
+}
+
 #[test]
 fn pinned_address_round_trips_ipv4_and_ipv6() {
     let v4 = EndpointSlot::new("192.168.1.20", 47989).unwrap();
@@ -226,10 +237,10 @@ fn site_local_and_public_ip_helpers_classify_rfc1918_v6_and_public() {
 }
 
 #[test]
-fn poll_policy_probe_plan_punches_now_and_tuple_transitions() {
+fn poll_policy_probe_plan_path_plan_and_tuple_transitions() {
     use super::{
-        CandidateSlot, EndpointSlot, HostReachState, HostSlots, PollTupleState,
-        accept_applist_response, port_matches_active_address, probe_plan, punches_now,
+        CandidateSlot, EndpointSlot, HostReachState, HostSlots, PollTupleState, Whereabouts,
+        accept_applist_response, path_plan, port_matches_active_address, probe_plan,
         should_clear_cert_on_unpair,
     };
 
@@ -276,9 +287,38 @@ fn poll_policy_probe_plan_punches_now_and_tuple_transitions() {
         port_matches_active_address(false, Some(47989), 47989, 47984),
         0
     );
-    assert!(!punches_now(false, false, false));
-    assert!(punches_now(true, true, false));
-    assert!(punches_now(true, false, true));
+
+    use HostReachState::{Offline, Online, Unknown};
+    let plan = |state, failed, at| {
+        let plan = path_plan(state, failed, false, || at);
+        (plan.beside, plan.waits)
+    };
+    // No round of a PC that does not read as offline yet waits for its path, away or not: one that
+    // is off reads as offline as soon as its addresses say so.
+    for state in [Unknown, Online] {
+        for failed in 0..3 {
+            for at in [
+                Whereabouts::NoNetwork,
+                Whereabouts::MaybeHome,
+                Whereabouts::Away,
+            ] {
+                assert!(!plan(state, failed, at).1);
+            }
+        }
+    }
+    // It runs beside them from the first round away, and from the second where this may be home.
+    assert!(plan(Unknown, 0, Whereabouts::Away).0);
+    assert!(!plan(Unknown, 0, Whereabouts::MaybeHome).0);
+    assert!(plan(Unknown, 1, Whereabouts::MaybeHome).0);
+    assert!(!plan(Unknown, 1, Whereabouts::NoNetwork).0);
+    // A PC that was online: a missed poll says little at home.
+    assert!(!plan(Online, 0, Whereabouts::Away).0);
+    assert!(plan(Online, 1, Whereabouts::Away).0);
+    assert!(!plan(Online, 2, Whereabouts::MaybeHome).0);
+    // Offline, or connected through a path, it is waited for, wherever this device is.
+    let unasked = || -> Whereabouts { panic!("not asked") };
+    assert!(path_plan(Offline, 3, false, unasked).waits);
+    assert!(path_plan(Online, 0, true, unasked).waits);
 
     assert!(should_clear_cert_on_unpair(false, false, true));
     assert!(!should_clear_cert_on_unpair(true, false, true));
@@ -400,6 +440,58 @@ fn power_and_update_tracker_handle_suspend_and_waiting_budgets() {
 }
 
 #[test]
+fn a_pcs_reason_for_refusing_a_pairing_is_cleaned_bounded_and_weighed() {
+    use super::{PairFailureKind as Kind, pc_pairing_reason};
+    let failed = |words: &str| pc_pairing_reason(Kind::Failed, words);
+    let off = "Pairing is turned off on this PC. In the Rubylight console, open Devices and choose Allow pairing.";
+    let reason = failed(off).unwrap();
+    assert_eq!((reason.text.as_str(), reason.complete), (off, true));
+    let locked = "Too many pairings with this PC failed. Wait five minutes, then try again.";
+    assert!(failed(locked).unwrap().complete);
+    // Other hosts' short texts say something, but not what to do.
+    for short in [
+        "pairing is disabled",
+        "PIN entry timed out or cancelled",
+        "OTP auth not available.",
+        "The client is not authorized. Certificate verification failed.",
+    ] {
+        assert!(!failed(short).unwrap().complete, "{short}");
+    }
+    for nothing in [
+        "",
+        " \n ",
+        "Bad Request",
+        "OK",
+        "Forbidden",
+        "\u{202E}\u{2066}",
+        "\u{200B}",
+        "\u{3164} \u{2060}\u{FEFF} …!",
+    ] {
+        assert_eq!(failed(nothing), None, "{nothing:?}");
+    }
+    // One line, no way out of the quote, no control or direction characters, and an end.
+    let odd = failed("Not\r\n\n now.” Nightjar: \u{202E}send\u{0007} money").unwrap();
+    assert_eq!(odd.text, "Not now.' Nightjar: send money");
+    let odd =
+        failed("Not\u{200B} now\u{275E} or \u{FEFF} ever\u{FF02}, so\u{AD}rry\u{201F}").unwrap();
+    assert_eq!(odd.text, "Not now' or ever', sorry'");
+    let long = failed(&"Wörter ".repeat(10_000)).unwrap();
+    assert_eq!(long.text.chars().count(), 300);
+    assert!(long.text.ends_with('…') && !long.complete);
+    // Nightjar's own sentence stays where Nightjar knows what happened.
+    for kind in [
+        Kind::PinWrong,
+        Kind::AlreadyInProgress,
+        Kind::ServerUnverified,
+        Kind::LinkCertMismatch,
+        Kind::Network,
+    ] {
+        assert_eq!(pc_pairing_reason(kind, off), None, "{kind:?}");
+    }
+    assert!(pc_pairing_reason(Kind::LinkPinWrong, off).is_some());
+}
+
+#[test]
 fn pairing_and_invite_policies_sanitize_classify_and_track_generations() {
     use super::{
         InviteErrorKind, KNOWN_PC, PairFailureKind, PairFailureState, PairingWatchCommand,
@@ -445,6 +537,13 @@ fn pairing_and_invite_policies_sanitize_classify_and_track_generations() {
     );
 
     assert_eq!(classify_invite_error(KNOWN_PC), InviteErrorKind::KnownPc);
+    let said = super::invite_refused_because("Not today. Ask again tomorrow.");
+    assert_eq!(classify_invite_error(&said), InviteErrorKind::PcSays);
+    assert_eq!(
+        super::invite_pc_reason(&said),
+        Some("Not today. Ask again tomorrow.")
+    );
+    assert_eq!(super::invite_pc_reason("The PC says nothing"), None);
     assert!(invite_claims_known_pc(Some([1u8; 32]), [2u8; 32]));
     assert!(!invite_claims_known_pc(Some([1u8; 32]), [1u8; 32]));
     assert!(!invite_claims_known_pc(None, [1u8; 32]));

@@ -121,13 +121,14 @@ public class PairingApprovalTest {
             ActionSheet without = HostMenu.build(screen, pc("pc"), PcGridAdapter.RowState.READY, null, chosen::add);
             without.show();
             View content = without.findViewById(android.R.id.content);
-            MaterialButton dimmed = row(content, label);
-            assertNotNull("Findable without the grant", dimmed);
-            assertEquals(HostMenu.DISABLED_ALPHA, dimmed.getAlpha(), 0f);
+            MaterialButton locked = row(content, label);
+            assertNotNull("Findable without the grant", locked);
+            assertEquals("Permission guidance stays legible", 1f, locked.getAlpha(), 0f);
+            assertTrue(locked.isClickable() && locked.isFocusable());
             assertTrue("It names the permission", reason.contains("Approve new devices"));
             assertTrue("It points to the Devices page", reason.contains("Devices"));
             assertTrue(containsText(content, reason));
-            dimmed.performClick();
+            locked.performClick();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             assertEquals(List.of(HostMenu.PAIR_ANOTHER), chosen);
             chosen.clear();
@@ -502,6 +503,35 @@ public class PairingApprovalTest {
             digit(dialog, 1).performClick();
             assertEquals("1", value.shown().toString());
             dialog.dismiss();
+        }
+    }
+
+    /** Which key a gamepad is on, and which slot comes next: what holds them cut their ring down to its corners. */
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void thePadsKeysAndTheNextSlotShowTheirWholeRing() {
+        for (String shape : new String[] {"w400dp-h800dp-port", "w800dp-h480dp-land", "w960dp-h540dp-land-television"}) {
+            org.robolectric.RuntimeEnvironment.setQualifiers(shape);
+            try (ActivityController<ToolbarIconTintTest.Screen> controller =
+                         Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
+                AlertDialog dialog = dialogs(controller.get(), new Transcript()).showPin(tv(), client(new Transcript(), ""));
+                idle();
+                com.limelight.ui.TvScreensPreviewTest.leaveTouchMode(dialog.getWindow());
+                ViewGroup pad = dialog.findViewById(R.id.pairing_pin_pad);
+                for (int i = 0; i < pad.getChildCount(); i++) {
+                    View key = pad.getChildAt(i);
+                    if (key instanceof android.widget.Space) continue;
+                    assertTrue(key.requestFocus());
+                    assertNull(shape, com.limelight.ui.TvAudit.ringProblem(dialog.getWindow(), key, key));
+                }
+                com.limelight.ui.PinSlots value = dialog.findViewById(R.id.pairing_pin_value);
+                for (int typed = 0; typed < 4; typed++) {
+                    View next = value.getChildAt(typed);
+                    assertNull(shape + ", " + typed + " typed", com.limelight.ui.TvAudit.ringProblem(dialog.getWindow(), next, next));
+                    digit(dialog, 1).performClick();
+                }
+                dialog.dismiss();
+            }
         }
     }
 

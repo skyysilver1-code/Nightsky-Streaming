@@ -76,11 +76,7 @@ pub fn calibration_candidates(planes: &[Plane], crtc_index: u32) -> Vec<Calibrat
             if layout.overlay.is_none() {
                 continue;
             }
-            if format.is_ycbcr()
-                && !planes
-                    .iter()
-                    .any(|p| p.id == layout.video && p.color_props)
-            {
+            if format.is_ycbcr() && !planes.iter().any(|p| p.id == layout.video && p.color_props) {
                 continue;
             }
             found.push(CalibrationCandidate { format, layout });
@@ -399,7 +395,13 @@ pub fn calibration_properties(
     color_props: bool,
 ) -> Vec<Set> {
     let mut sets = Vec::new();
-    let mut set = |object, name, value| sets.push(Set { object, name, value });
+    let mut set = |object, name, value| {
+        sets.push(Set {
+            object,
+            name,
+            value,
+        })
+    };
     if caps.content_type {
         set(Object::Connector, "content type", Value::Enum("Game"));
     }
@@ -412,7 +414,11 @@ pub fn calibration_properties(
         && caps.hdr_metadata
     {
         let blob = plan::hdr_output_metadata(&calibration_hdr_metadata());
-        set(Object::Connector, "HDR_OUTPUT_METADATA", Value::HdrBlob(Some(blob)));
+        set(
+            Object::Connector,
+            "HDR_OUTPUT_METADATA",
+            Value::HdrBlob(Some(blob)),
+        );
         set(Object::Connector, "Colorspace", Value::Enum(colorspace));
     }
     if format.is_ycbcr() && color_props {
@@ -469,10 +475,7 @@ pub fn encode_premultiplied_argb8888_pixel(pixel: u32, lut: &[u8; 256]) -> u32 {
             (((pq * a16 + 127) / 255) as u8).min(a)
         }
     };
-    (u32::from(a) << 24)
-        | (u32::from(map(r)) << 16)
-        | (u32::from(map(g)) << 8)
-        | u32::from(map(b))
+    (u32::from(a) << 24) | (u32::from(map(r)) << 16) | (u32::from(map(g)) << 8) | u32::from(map(b))
 }
 
 /// Applies `lut` in-place to premultiplied `ARGB8888` pixels inside `rect` on the cached
@@ -514,9 +517,9 @@ mod live {
     use sdl3_sys::everything::*;
 
     use super::{
-        CalibrationCandidate, CalibrationCaps, CalibrationFormat, PatternKey, apply_hud_pq_lut_rect,
-        build_hud_srgb_to_pq_lut, calibration_candidates, calibration_properties,
-        rasterize_p010_pattern, rasterize_xr30_pattern,
+        CalibrationCandidate, CalibrationCaps, CalibrationFormat, PatternKey,
+        apply_hud_pq_lut_rect, build_hud_srgb_to_pq_lut, calibration_candidates,
+        calibration_properties, rasterize_p010_pattern, rasterize_xr30_pattern,
     };
     use crate::kms::drm::{self, Card, DumbBuffer, Props};
     use crate::kms::plan::{self, Layout, Object, Plane, PlaneRect, Value};
@@ -590,8 +593,8 @@ mod live {
                 Some(r) => {
                     self.put(object, "FB_ID", u64::from(fb));
                     self.put(object, "CRTC_ID", u64::from(self.output.crtc_id));
-                    self.put(object, "SRC_X", 0);
-                    self.put(object, "SRC_Y", 0);
+                    self.put(object, "SRC_X", u64::from(r.src_x) << 16);
+                    self.put(object, "SRC_Y", u64::from(r.src_y) << 16);
                     self.put(object, "SRC_W", u64::from(r.src_w) << 16);
                     self.put(object, "SRC_H", u64::from(r.src_h) << 16);
                     self.put(object, "CRTC_X", i64::from(r.crtc_x) as u64);
@@ -678,6 +681,8 @@ mod live {
 
     fn full_rect(w: u32, h: u32) -> PlaneRect {
         PlaneRect {
+            src_x: 0,
+            src_y: 0,
             src_w: w,
             src_h: h,
             crtc_x: 0,
@@ -708,7 +713,8 @@ mod live {
             return Err("HDR calibration P010 plane lacks COLOR_ENCODING/COLOR_RANGE".to_owned());
         }
         let mut hdr_blob = None;
-        for set in calibration_properties(caps, candidate.format, candidate.layout.video, color_props)
+        for set in
+            calibration_properties(caps, candidate.format, candidate.layout.video, color_props)
         {
             let value = match &set.value {
                 Value::Number(n) => *n,
@@ -804,6 +810,7 @@ mod live {
         canvas_dirty: Option<DirtyRect>,
         hud_lut: [u8; 256],
         hdr_blob: Option<u32>,
+        restore_blobs: Vec<u32>,
         restore: Vec<(u32, u32, u64)>,
         commit_sets: Vec<(u32, u32, u64)>,
         commit_buffers: plan::AtomicBuffers,
@@ -812,7 +819,10 @@ mod live {
     impl KmsHdrCalibration {
         /// Opens direct KMS HDR10 planes on SDL's DRM descriptor, rasterizes `initial_pattern`,
         /// and performs the engaging atomic commit with `DRM_MODE_ATOMIC_ALLOW_MODESET`.
-        pub fn open(window: *mut SDL_Window, initial_pattern: &PatternLevels) -> Result<Self, String> {
+        pub fn open(
+            window: *mut SDL_Window,
+            initial_pattern: &PatternLevels,
+        ) -> Result<Self, String> {
             let (card, output, mode, _) = kms_scanout::open_card(window)?;
             let connector = card
                 .props(output.connector_id, drm::OBJECT_CONNECTOR)
@@ -909,7 +919,10 @@ mod live {
                 ) {
                     Ok(probe_blob) => {
                         let res = card
-                            .commit(&test_sets, drm::ATOMIC_TEST_ONLY | drm::ATOMIC_ALLOW_MODESET)
+                            .commit(
+                                &test_sets,
+                                drm::ATOMIC_TEST_ONLY | drm::ATOMIC_ALLOW_MODESET,
+                            )
                             .map_err(|e| e.to_string());
                         if let Some(blob) = probe_blob {
                             card.destroy_blob(blob);
@@ -1006,30 +1019,45 @@ mod live {
                     (w, h),
                 )
             };
+            let mut restore_blobs = Vec::new();
             let hdr_blob = match engage_result {
-                Ok(blob) => match card.commit(&engage_sets, drm::ATOMIC_ALLOW_MODESET) {
-                    Ok(()) => blob,
-                    Err(e) => {
-                        if let Some(b) = blob {
-                            card.destroy_blob(b);
+                Ok(blob) => {
+                    let _ = crate::stream::kms_scanout::Scanout::clone_hdr_restore_blob(
+                        &card,
+                        output.connector_id,
+                        &snapshot.connector,
+                        &mut restore,
+                        &mut restore_blobs,
+                    );
+                    match card.commit(&engage_sets, drm::ATOMIC_ALLOW_MODESET) {
+                        Ok(()) => blob,
+                        Err(e) => {
+                            if let Some(b) = blob {
+                                card.destroy_blob(b);
+                            }
+                            for b in restore_blobs {
+                                card.destroy_blob(b);
+                            }
+                            // SAFETY: newly created surface and software renderer, no textures bound yet.
+                            unsafe {
+                                SDL_DestroyRenderer(overlay_renderer);
+                                SDL_DestroySurface(canvas);
+                            }
+                            for b in pattern_buffers {
+                                card.destroy_dumb(b);
+                            }
+                            for b in overlay_buffers {
+                                card.destroy_dumb(b);
+                            }
+                            if let Some(bg) = background {
+                                card.destroy_dumb(bg);
+                            }
+                            return Err(format!(
+                                "the card refused the HDR calibration commit: {e}"
+                            ));
                         }
-                        // SAFETY: newly created surface and software renderer, no textures bound yet.
-                        unsafe {
-                            SDL_DestroyRenderer(overlay_renderer);
-                            SDL_DestroySurface(canvas);
-                        }
-                        for b in pattern_buffers {
-                            card.destroy_dumb(b);
-                        }
-                        for b in overlay_buffers {
-                            card.destroy_dumb(b);
-                        }
-                        if let Some(bg) = background {
-                            card.destroy_dumb(bg);
-                        }
-                        return Err(format!("the card refused the HDR calibration commit: {e}"));
                     }
-                },
+                }
                 Err(why) => {
                     // SAFETY: newly created surface and software renderer, no textures bound yet.
                     unsafe {
@@ -1083,6 +1111,7 @@ mod live {
                 canvas_dirty: None,
                 hud_lut: build_hud_srgb_to_pq_lut(),
                 hdr_blob,
+                restore_blobs,
                 restore,
                 commit_sets: Vec::new(),
                 commit_buffers: plan::AtomicBuffers::default(),
@@ -1249,6 +1278,9 @@ mod live {
                 );
             }
             if let Some(blob) = self.hdr_blob.take() {
+                self.card.destroy_blob(blob);
+            }
+            for blob in self.restore_blobs.drain(..) {
                 self.card.destroy_blob(blob);
             }
         }
@@ -1464,7 +1496,13 @@ mod tests {
                 z(0, 2, 0),
                 true,
             ),
-            make_plane(20, PlaneKind::Overlay, &[(ARGB8888, &[MOD_LINEAR])], z(0, 2, 1), false),
+            make_plane(
+                20,
+                PlaneKind::Overlay,
+                &[(ARGB8888, &[MOD_LINEAR])],
+                z(0, 2, 1),
+                false,
+            ),
         ];
         let cands = calibration_candidates(&planes, 0);
         assert_eq!(cands.len(), 3);
@@ -1486,7 +1524,13 @@ mod tests {
                 z(0, 2, 0),
                 false,
             ),
-            make_plane(20, PlaneKind::Overlay, &[(ARGB8888, &[MOD_LINEAR])], z(0, 2, 1), false),
+            make_plane(
+                20,
+                PlaneKind::Overlay,
+                &[(ARGB8888, &[MOD_LINEAR])],
+                z(0, 2, 1),
+                false,
+            ),
         ];
         let cands = calibration_candidates(&p010_no_color, 0);
         assert_eq!(cands.len(), 1);

@@ -20,8 +20,8 @@ import com.limelight.R;
  * The one glass of everything over a stream: night in every theme, lit rim and sheen, and as see-through as what is behind
  * it lets the text stay readable.
  * <ul>
- *   <li>The stream menu uses a near-opaque fill. Other modal dialogs shown through this helper can ask for a system blur
- *   where the device's tier affords one ({@link MenuBlurWindow}).</li>
+ *   <li>A modal surface (the stream menu, a dialog) stands on a system blur of the stream where the device's tier affords
+ *   one ({@link MenuBlurWindow}), with a see-through fill, and on a near-opaque fill where it does not.</li>
  *   <li>What stays up while the game plays (the statistics, the keyboards) never has a blur under it: a blur would make
  *   the system compose every stream frame on the GPU. It is the HUD recipe, see-through, and its text stands on its own
  *   keys or carries a shadow.</li>
@@ -107,6 +107,7 @@ public final class StreamGlass {
             if (blur != null) blur.close();
             return;
         }
+        StreamWindow.stand(window, owner);
         try {
             dialog.show();
         } catch (RuntimeException e) {

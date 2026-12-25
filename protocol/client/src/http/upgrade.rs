@@ -1,12 +1,12 @@
 //! TLS connection upgrade helper (`101 Switching Protocols`) used by USB tunneling.
 
 use super::Error;
+#[cfg(windows)]
+use super::transport::abort_blocked_io;
 use super::transport::{
     Abort, Cancel, Request, connect_with_cancels, io_tls_error, tls_error, tls_server_name,
     user_agent, write_timeout,
 };
-#[cfg(windows)]
-use super::transport::abort_blocked_io;
 use super::wire::{Reader, read_body, read_head};
 use rustls::{ClientConnection, StreamOwned};
 use socket2::{SockRef, TcpKeepalive};
@@ -72,17 +72,8 @@ impl Write for UpgradeSocket {
 
 /// Asks the host to switch `request`, over TLS, to `protocol`, with `fields` in the head.
 /// Any answer but `101 Switching Protocols` comes back as the response it is, for its error.
+/// Aborted when any scope in `cancels` cancels.
 pub(crate) fn upgrade(
-    request: &Request<'_>,
-    cancel: &Cancel,
-    protocol: &str,
-    fields: &[(&str, &str)],
-) -> Result<Result<Upgraded, super::transport::Response>, Error> {
-    upgrade_with_cancels(request, &[cancel], protocol, fields)
-}
-
-/// Like [`upgrade`], aborted when any scope in `cancels` cancels.
-pub(crate) fn upgrade_with_cancels(
     request: &Request<'_>,
     cancels: &[&Cancel],
     protocol: &str,
@@ -401,7 +392,8 @@ impl Upgraded {
             let _ = self.socket.set_write_timeout(Some(CLOSE_NOTIFY_WAIT));
             let mut socket_ref = &self.socket;
             while tls.conn.wants_write() && tls.conn.write_tls(&mut socket_ref).is_ok_and(|n| n > 0)
-            {}
+            {
+            }
         }
         let _ = self.socket.shutdown(Shutdown::Both);
         #[cfg(windows)]

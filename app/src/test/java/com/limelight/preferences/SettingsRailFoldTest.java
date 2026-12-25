@@ -4,7 +4,6 @@ import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
 import android.preference.Preference;
-import android.preference.PreferenceScreen;
 import android.view.View;
 import android.widget.ListView;
 
@@ -27,7 +26,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 /**
- * The list of sections is simple first: Recommended, Controls, Audio and App show, and More settings unfolds the
+ * The list of sections is simple first: Essentials, Recommended, Controls, Audio and App show, and More settings unfolds the
  * presets, Profiles and the sections of detail in place. Nothing is removed: a link, a search result and the choice
  * itself all open the fold.
  */
@@ -37,9 +36,9 @@ import static org.junit.Assert.*;
         instrumentedPackages = "com.limelight.nvstream.jni")
 public class SettingsRailFoldTest {
     private static final String WIDE = "w1280dp-h720dp-land-mdpi";
-    private static final List<String> SIMPLE = Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections");
+    private static final List<String> SIMPLE = Arrays.asList("essentials", "simple", "controller", "input", "audio", "app", "more_sections");
     /** The list unfolded at the defaults: Debug only on request (Show debug settings, SettingsHideTest). */
-    private static final List<String> ALL = Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections",
+    private static final List<String> ALL = Arrays.asList("essentials", "simple", "controller", "input", "audio", "app", "more_sections",
             "stream_presets", "stream_profiles", "video", "display", "streaming", "advanced");
 
     private static void settle(StreamSettings screen) {
@@ -57,6 +56,9 @@ public class SettingsRailFoldTest {
         ActivityController<StreamSettings> controller = (intent == null ? Robolectric.buildActivity(StreamSettings.class)
                 : Robolectric.buildActivity(StreamSettings.class, intent)).setup().visible();
         settle(controller.get());
+        if (intent == null && !controller.get().twoPane) {
+            assertNull("a phone opens on the list of sections", controller.get().section);
+        }
         return controller;
     }
 
@@ -110,6 +112,32 @@ public class SettingsRailFoldTest {
         } finally { controller.pause().stop().destroy(); }
     }
 
+    /** Seen on a TV: the rows that came in under More settings brought the list's fade over the foot of its ring. */
+    @Test @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    public void unfoldedWithTheRemoteMoreSettingsStandsClearOfTheFadeUnderIt() {
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(false);
+        try {
+            ActivityController<StreamSettings> controller = open(null);
+            try {
+                StreamSettings screen = controller.get();
+                ListView list = rail(screen).getView().findViewById(android.R.id.list);
+                assertTrue(list.requestFocus());
+                list.setSelection(StreamSettings.RootFragment.positionOf(list, StreamSettings.RAIL_MORE_KEY));
+                settle(screen);
+                choose(screen, StreamSettings.RAIL_MORE_KEY);
+                settle(screen);
+                assertEquals(ALL, rows(screen));
+                assertEquals("the keys stay on it", StreamSettings.RootFragment.positionOf(list, StreamSettings.RAIL_MORE_KEY), list.getSelectedItemPosition());
+                assertTrue("there is more under it", list.canScrollList(1));
+                int foot = list.getSelectedView().getBottom() + com.limelight.ui.PageMetrics.ringReach(screen);
+                int fade = list.getHeight() - list.getVerticalFadingEdgeLength();
+                assertTrue("the ring ends at " + foot + ", the fade starts at " + fade, foot <= fade);
+            } finally { controller.pause().stop().destroy(); }
+        } finally {
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(true);
+        }
+    }
+
     @Test
     public void theChoiceIsKeptForTheNextVisit() {
         ActivityController<StreamSettings> first = open(null);
@@ -123,15 +151,15 @@ public class SettingsRailFoldTest {
     }
 
     @Test @Config(qualifiers = WIDE)
-    public void aWideScreenOpensOnRecommended() {
+    public void aWideScreenOpensOnEssentials() {
         ActivityController<StreamSettings> controller = open(null);
         try {
             StreamSettings screen = controller.get();
-            assertEquals("simple", shownSection(screen));
+            assertEquals("essentials", shownSection(screen));
             assertEquals(SIMPLE, rows(screen));
             ListView list = rail(screen).getView().findViewById(android.R.id.list);
             assertTrue("the section on the right is marked on the left",
-                    list.isItemChecked(StreamSettings.RootFragment.positionOf(list, "simple")));
+                    list.isItemChecked(StreamSettings.RootFragment.positionOf(list, "essentials")));
         } finally { controller.pause().stop().destroy(); }
     }
 
@@ -186,7 +214,7 @@ public class SettingsRailFoldTest {
     }
 
     @Test @Config(qualifiers = WIDE)
-    public void foldingWhileASectionBehindItShowsGoesBackToRecommended() {
+    public void foldingWhileASectionBehindItShowsGoesBackToEssentials() {
         ActivityController<StreamSettings> controller = open(null);
         try {
             StreamSettings screen = controller.get();
@@ -195,7 +223,7 @@ public class SettingsRailFoldTest {
             assertEquals("display", shownSection(screen));
             choose(screen, StreamSettings.RAIL_MORE_KEY);
             assertEquals(SIMPLE, rows(screen));
-            assertEquals("the pane never shows a section the list hides", "simple", shownSection(screen));
+            assertEquals("the pane never shows a section the list hides", "essentials", shownSection(screen));
         } finally { controller.pause().stop().destroy(); }
     }
 
@@ -238,30 +266,24 @@ public class SettingsRailFoldTest {
     }
 
     @Test
-    public void everySectionHasARowAndAPlaceInTheChips() {
-        assertEquals(StreamSettings.SECTIONS.keySet(), new java.util.LinkedHashSet<>(sorted(StreamSettings.RAIL_SECTIONS)));
+    public void everySectionHasARow() {
+        for (String section : StreamSettings.SECTIONS.keySet()) assertTrue(section, ALL.contains(section) || "debug".equals(section));
         for (String folded : StreamSettings.RAIL_FOLDED) {
             // Debug folds too, though it is listed only on request.
             assertTrue(folded, ALL.contains(folded) || "debug".equals(folded));
         }
     }
 
-    /** {@code RAIL_SECTIONS} in {@code SECTIONS}' order, so the two can be compared as sets with a readable failure. */
-    private static List<String> sorted(List<String> sections) {
-        List<String> order = new java.util.ArrayList<>(StreamSettings.SECTIONS.keySet());
-        List<String> copy = new java.util.ArrayList<>(sections);
-        copy.sort(java.util.Comparator.comparingInt(order::indexOf));
-        return copy;
-    }
-
     @Test
     @Config(qualifiers = "w411dp-h891dp-port-xxhdpi")
-    public void onAPhoneTogglingMoreSettingsKeepsBottomPaddingAboveTheFloatingBar() {
+    public void onAPhoneTogglingMoreSettingsKeepsTheLastRowAboveTheBar() {
         ActivityController<StreamSettings> controller = open(null);
         try {
             StreamSettings screen = controller.get();
-            int minFoot = screen.getResources().getDimensionPixelSize(R.dimen.nj_size_tab_bar_height)
-                    + 3 * screen.getResources().getDimensionPixelSize(R.dimen.space_m);
+            // The page ends over the bar, and the list keeps some room of its own under its last row.
+            int bar = screen.getResources().getDimensionPixelSize(R.dimen.nj_size_tab_bar_height);
+            assertTrue(screen.findViewById(R.id.settings_frame).getPaddingBottom() >= bar);
+            int minFoot = 2 * screen.getResources().getDimensionPixelSize(R.dimen.space_m);
             ListView list = rail(screen).getView().findViewById(android.R.id.list);
             assertTrue("folded bottom padding (" + list.getPaddingBottom() + ") >= " + minFoot,
                     list.getPaddingBottom() >= minFoot);

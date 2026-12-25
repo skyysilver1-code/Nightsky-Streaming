@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat;
 import com.limelight.R;
 import com.limelight.nvstream.http.HardwareMetrics;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.nvstream.jni.NightjarPolicyJni;
 
 import java.util.ArrayList;
 import java.util.Locale;
@@ -30,16 +31,22 @@ public final class PerformanceOverlay {
     public static final String MODE_MICRO = "micro";
     /** Micro's text size: the smallest the fitted overlay ever goes ({@code OverlayFit.SMALLEST_SP}). */
     public static final float MICRO_TEXT_SP = 9;
-    /** The overlay opacity's range and default, in percent; 100 is the overlay as it always looked. */
-    public static final int OPACITY_MIN = 20, OPACITY_DEFAULT = 100;
+    /** The overlay opacity's range and default, in percent: at 100 nothing shines through its panel. */
+    public static final int OPACITY_MIN = 20, OPACITY_DEFAULT = 80;
 
     /**
-     * How opaque the overlay's text is at an overlay opacity (in percent): it fades less than the panel, 68% at the
-     * lowest setting, so the numbers stay readable while the panel lets the game through.
+     * How opaque the overlay's text is at an overlay opacity (in percent): whole from the default on, and below it fades
+     * less than the panel, to 70% at the lowest setting, so the numbers stay readable while the panel lets the game
+     * through. nightjar_policy::overlay::text_alpha.
      */
     public static float textAlpha(int opacityPercent) {
-        float panel = Math.max(OPACITY_MIN, Math.min(100, opacityPercent)) / 100f;
-        return 0.6f + 0.4f * panel;
+        return 0.6f + 0.4f * Math.min(1f, Math.max(OPACITY_MIN, opacityPercent) / (float) OPACITY_DEFAULT);
+    }
+
+    /** The overlay opacity stored up to 8.1.1 was a share of a panel 80% opaque by itself: 100 looked as 80 does now. */
+    public static int opacityFromShare(int percent) {
+        int shown = Math.max(0, Math.min(100, percent)) * OPACITY_DEFAULT / 100;
+        return Math.max(OPACITY_MIN, (shown + 2) / 5 * 5);
     }
 
     /** High Contrast keeps full text opacity so the overlay stays above its 7:1 contrast floor. */
@@ -51,7 +58,7 @@ public final class PerformanceOverlay {
     /** Every measurement and decoder diagnostic, scrollable. */
     public static final String MODE_DEBUG = "debug";
 
-    /** The stream's health as the compact overlay's dot shows it. */
+    /** The stream's health as the compact overlay's dot shows it, in the order of nightjar_policy::overlay::Health. */
     public enum Health { UNKNOWN, GOOD, FAIR, POOR }
 
     public static String normalizeMode(String value) {
@@ -78,12 +85,34 @@ public final class PerformanceOverlay {
         return elapsedNs > 0 ? (float) (bytes * 8000.0 / elapsedNs) : -1;
     }
 
-    /** "On the wire: 53.0 Mbps with FEC and audio", or null before it was measured. */
+    /**
+     * "Video: 20.4 Mbps · 23.0 on the wire": the video itself, and once measured everything the stream takes from the
+     * network, FEC and audio included.
+     */
     @SuppressWarnings("deprecation")
-    static String wireText(Context context, float wireMbps) {
-        if (!available(wireMbps)) return null;
+    static String videoText(Context context, float videoMbps, float wireMbps) {
         Locale locale = context.getResources().getConfiguration().locale;
-        return context.getString(R.string.stats_wire, measurement(locale, wireMbps, "%.1f"));
+        String video = measurement(locale, videoMbps, "%.1f");
+        return available(wireMbps) ? context.getString(R.string.stats_video_wire, video, measurement(locale, wireMbps, "%.1f"))
+                : context.getString(R.string.stats_video, video);
+    }
+
+    /** "Network: 8 ms ±1 · 0.14% loss": the round trip, how much it varies, and the video frames lost on the way. */
+    @SuppressWarnings("deprecation")
+    static String networkText(Context context, float networkMs, float varianceMs, float frameLossPercent) {
+        Locale locale = context.getResources().getConfiguration().locale;
+        return context.getString(R.string.stats_network, measurement(locale, networkMs, "%.0f"),
+                measurement(locale, varianceMs, "%.0f"), measurement(locale, frameLossPercent, "%.2f"));
+    }
+
+    /** "Host: 2.1 ms · 2.9 incl. send", the second only with the PC's own reports. */
+    @SuppressWarnings("deprecation")
+    static String hostText(Context context, float hostMs, float hostToNetworkMs) {
+        Locale locale = context.getResources().getConfiguration().locale;
+        String host = measurement(locale, hostMs, "%.1f");
+        return available(hostToNetworkMs)
+                ? context.getString(R.string.stats_host_send, host, measurement(locale, hostToNetworkMs, "%.1f"))
+                : context.getString(R.string.stats_host, host);
     }
 
     /**
@@ -167,12 +196,12 @@ public final class PerformanceOverlay {
     }
 
     /**
-     * The "Host processing" line is the average of the video frame header's per-frame processing time,
+     * The "Host" line starts with the average of the video frame header's per-frame processing time,
      * the same number Artemis and Moonlight show (hostMs). It must stay that: users compare it with
      * those clients, and the host timing reports' present to last packet sent includes the network
-     * send, so it reads several times higher. Do not feed a report value into hostMs, do not split
-     * hostMs by the send, and do not rename the line. A report's present to sent (hostToNetworkMs,
-     * -1 without reports) gets its own line below under its own label.
+     * send, so it reads several times higher. Do not feed a report value into hostMs and do not split
+     * hostMs by the send. A report's present to sent (hostToNetworkMs, -1 without reports) follows it
+     * under its own name.
      */
     public static CharSequence statisticsText(Context context, String stream, float shownFps, float receivedFps,
                                                float videoMbps, float frameLossPercent, float networkMs, float varianceMs,
@@ -184,9 +213,8 @@ public final class PerformanceOverlay {
 
     /**
      * The statistics lines with the stream's bandwidth on the wire (wireMbps: every video and audio
-     * datagram, FEC parity included, -1 before it was measured) on its own line after the video
-     * payload, as Moonlight V+ shows its bandwidth. The stream line ends with the received frame
-     * rate once measured, as Moonlight and Artemis show the stream's rate on their first line.
+     * datagram, FEC parity included, -1 before it was measured) after the video's own, as Moonlight
+     * V+ shows its bandwidth. One short line for each part of the way, as on the desktop.
      */
     @SuppressWarnings("deprecation")
     public static CharSequence statisticsText(Context context, String stream, float shownFps, float receivedFps,
@@ -194,24 +222,13 @@ public final class PerformanceOverlay {
                                                float varianceMs, float hostMs, float hostToNetworkMs, float decodeMs,
                                                float displayMs, boolean submissionOnly) {
         Locale locale = context.getResources().getConfiguration().locale;
-        if (available(receivedFps) && receivedFps > 0) {
-            stream += " · " + context.getString(R.string.overlay_compact_fps, measurement(locale, receivedFps, "%.2f"));
-        }
         String frames = context.getString(R.string.stats_frame_rates,
                 measurement(locale, shownFps, "%.1f"), measurement(locale, receivedFps, "%.1f"));
-        String throughput = context.getString(R.string.stats_throughput,
-                measurement(locale, videoMbps, "%.1f"), measurement(locale, frameLossPercent, "%.2f"));
-        String wire = wireText(context, wireMbps);
-        if (wire != null) throughput += "\n" + wire;
-        String network = context.getString(R.string.stats_network,
-                measurement(locale, networkMs, "%.0f"), measurement(locale, varianceMs, "%.0f"));
-        String host = context.getString(R.string.stats_host, measurement(locale, hostMs, "%.1f"));
-        if (available(hostToNetworkMs)) {
-            host += "\n" + context.getString(R.string.stats_host_network, measurement(locale, hostToNetworkMs, "%.1f"));
-        }
         String client = context.getString(submissionOnly ? R.string.stats_decode_submission : R.string.stats_client,
                 measurement(locale, decodeMs, "%.2f"), measurement(locale, displayMs, "%.2f"));
-        SpannableString text = new SpannableString(stream + '\n' + frames + '\n' + throughput + '\n' + network + '\n' + host + '\n' + client);
+        SpannableString text = new SpannableString(TextUtils.join("\n", new String[] {stream, frames,
+                videoText(context, videoMbps, wireMbps), networkText(context, networkMs, varianceMs, frameLossPercent),
+                hostText(context, hostMs, hostToNetworkMs), client}));
         text.setSpan(new StyleSpan(Typeface.BOLD), 0, stream.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return text;
     }
@@ -262,6 +279,11 @@ public final class PerformanceOverlay {
         return TextUtils.concat(statistics, "\n", context.getString(R.string.perf_overlay_decoder_drops, decoderDrops));
     }
 
+    /** The statistics with what this device has to say ({@code null}: nothing) on a last line of its own. */
+    static CharSequence withLine(CharSequence statistics, String line) {
+        return line == null ? statistics : TextUtils.concat(statistics, "\n", line);
+    }
+
     /**
      * Formats clock-synced end-to-end capture-to-display (or capture-to-submit) latency with a
      * conservative upward-rounded uncertainty bound matching desktop's {@code CaptureLatencyStats::format_hud}.
@@ -307,39 +329,34 @@ public final class PerformanceOverlay {
         return health(shownFps, receivedFps, -1, networkMs, frameLossPercent, decodeMs);
     }
 
+    public static Health health(float shownFps, float receivedFps, float refreshHz, float networkMs,
+                                float frameLossPercent, float decodeMs) {
+        return health(shownFps, receivedFps, refreshHz, networkMs, frameLossPercent, decodeMs, 0);
+    }
+
     /**
      * The dot is red for loss of 5% or more, a round trip of 80 ms or more, or a quarter of the frames the
      * screen can show not shown; amber from 1% loss, 40 ms, a tenth of those frames not shown, or decoding
      * slower than a received frame; green otherwise. Grey until there is a measurement. The frames the screen
      * can show are the received ones, but at most the panel's refresh rate (refreshHz, -1 when unknown): a
-     * stream faster than the screen is not a fault. As nightjar_policy::overlay::health.
+     * stream faster than the screen is not a fault. While the picture stands still the PC may send only two
+     * frames a second: then a low shown rate is no fault, unless none was shown for three updates in a row
+     * (unshownTicks). nightjar_policy::overlay::health decides, as on the desktop.
      */
-    public static Health health(float shownFps, float receivedFps, float refreshHz, float networkMs,
-                                float frameLossPercent, float decodeMs) {
-        float showable = available(receivedFps) && available(refreshHz) && refreshHz > 0 ?
-                Math.min(receivedFps, refreshHz) : receivedFps;
-        boolean frames = available(shownFps) && available(showable) && showable > 0;
-        if (!available(shownFps) && !available(networkMs) && !available(frameLossPercent)) return Health.UNKNOWN;
-        if ((available(frameLossPercent) && frameLossPercent >= 5) || (available(networkMs) && networkMs >= 80) ||
-                (frames && shownFps < showable * 0.75f)) {
-            return Health.POOR;
-        }
-        if ((available(frameLossPercent) && frameLossPercent >= 1) || (available(networkMs) && networkMs >= 40) ||
-                (frames && shownFps < showable * 0.9f) ||
-                (available(decodeMs) && available(receivedFps) && receivedFps > 0 && decodeMs > 1000f / receivedFps)) {
-            return Health.FAIR;
-        }
-        return Health.GOOD;
+    static Health health(float shownFps, float receivedFps, float refreshHz, float networkMs,
+                         float frameLossPercent, float decodeMs, int unshownTicks) {
+        return Health.values()[NightjarPolicyJni.overlayHealth(shownFps, receivedFps, refreshHz, networkMs,
+                frameLossPercent, decodeMs, unshownTicks)];
     }
 
     // The overlay is always over video, so it takes the night (media) tones of the shared status tokens,
-    // read from palette.xml (night_status_ok, night_status_warn, night_error, night_on_surface_variant and
+    // read from palette.xml (night_status_ok, night_status_warn, media_error, night_on_surface_variant and
     // night_tertiary), so they follow the 7.0 tokens instead of copies of them.
     static int healthColor(Context context, Health health) {
         switch (health) {
             case GOOD: return ContextCompat.getColor(context, R.color.night_status_ok);
             case FAIR: return ContextCompat.getColor(context, R.color.night_status_warn);
-            case POOR: return ContextCompat.getColor(context, R.color.night_error);
+            case POOR: return ContextCompat.getColor(context, R.color.media_error);
             default: return ContextCompat.getColor(context, R.color.night_on_surface_variant);
         }
     }
@@ -392,9 +409,16 @@ public final class PerformanceOverlay {
      * faster than the screen gets "60 Hz screen" after the FPS, so the rate below the stream's reads as
      * the screen's limit, not a fault.
      */
-    @SuppressWarnings("deprecation")
     public static CharSequence compactText(Context context, float shownFps, float healthFps, float receivedFps,
                                            float refreshHz, float networkMs, float frameLossPercent, float decodeMs) {
+        return compactText(context, shownFps, receivedFps, refreshHz, networkMs, frameLossPercent,
+                health(healthFps, receivedFps, refreshHz, networkMs, frameLossPercent, decodeMs));
+    }
+
+    /** As above, behind a mark decided apart: the text says every loss, also one of too few frames to judge. */
+    @SuppressWarnings("deprecation")
+    static CharSequence compactText(Context context, float shownFps, float receivedFps, float refreshHz,
+                                    float networkMs, float frameLossPercent, Health health) {
         Locale locale = context.getResources().getConfiguration().locale;
         ArrayList<String> values = new ArrayList<>();
         if (available(shownFps)) {
@@ -410,7 +434,6 @@ public final class PerformanceOverlay {
             values.add(context.getString(R.string.overlay_compact_loss, measurement(locale, frameLossPercent, "%.1f")));
         }
         if (values.isEmpty()) return "";
-        Health health = health(healthFps, receivedFps, refreshHz, networkMs, frameLossPercent, decodeMs);
         SpannableString text = new SpannableString(healthGlyph(health) + " " + android.text.TextUtils.join(" · ", values));
         text.setSpan(new HealthSpan(context, health), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return text;
@@ -421,9 +444,16 @@ public final class PerformanceOverlay {
      * {@code overlay::micro}. Whole FPS and milliseconds; loss in whole percent, but with one decimal
      * below 1%, so a little loss never reads as none.
      */
-    @SuppressWarnings("deprecation")
     public static CharSequence microText(Context context, float shownFps, float healthFps, float receivedFps,
                                          float refreshHz, float networkMs, float frameLossPercent, float decodeMs) {
+        return microText(context, shownFps, networkMs, frameLossPercent,
+                health(healthFps, receivedFps, refreshHz, networkMs, frameLossPercent, decodeMs));
+    }
+
+    /** As above, behind a mark decided apart. */
+    @SuppressWarnings("deprecation")
+    static CharSequence microText(Context context, float shownFps, float networkMs, float frameLossPercent,
+                                  Health health) {
         Locale locale = context.getResources().getConfiguration().locale;
         ArrayList<String> values = new ArrayList<>();
         if (available(shownFps)) values.add(measurement(locale, shownFps, "%.0f"));
@@ -435,7 +465,6 @@ public final class PerformanceOverlay {
             values.add(context.getString(R.string.overlay_micro_loss, measurement(locale, frameLossPercent, format)));
         }
         if (values.isEmpty()) return "";
-        Health health = health(healthFps, receivedFps, refreshHz, networkMs, frameLossPercent, decodeMs);
         SpannableString text = new SpannableString(healthGlyph(health) + " " + TextUtils.join(" · ", values));
         text.setSpan(new HealthSpan(context, health), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return text;

@@ -30,20 +30,80 @@ public final class DisplayFrameRatePolicy {
     @VisibleForTesting
     public static Boolean arrScreenOverride;
 
+    public static boolean arrDisplay(Display display) {
+        if (arrScreenOverride != null) return arrScreenOverride;
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA
+                && display != null && display.hasArrSupport();
+    }
+
     public static boolean arrScreen(Context context) {
         if (arrScreenOverride != null) return arrScreenOverride;
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) return false;
-        Display display = com.limelight.preferences.PreferenceConfiguration.defaultDisplay(context);
-        return display != null && display.hasArrSupport();
+        Display display = com.limelight.preferences.PreferenceConfiguration.activeDisplay(context);
+        if (display == null) {
+            display = com.limelight.preferences.PreferenceConfiguration.defaultDisplay(context);
+        }
+        return arrDisplay(display);
     }
 
     public static boolean adaptiveInUse(boolean arrSupported, boolean vrr, boolean arrFixedTiming) {
         return arrSupported && (vrr || !arrFixedTiming);
     }
 
+    /**
+     * Whether {@code unlockFps} asks for a stream frame rate above Android's reported display
+     * refresh rate (e.g. an Android 14 TV reporting 60 Hz UI mode while streaming 90/120 fps,
+     * nightjar#379). Kept separate from {@link #vrrOffered} so pre-Android 16 / non-ARR devices
+     * never advertise broken OS VRR while still pacing unlocked streams free of a slower reported
+     * vsync grid.
+     */
+    public static boolean unlockedExceedsDisplayRefresh(boolean unlockFps, int streamFpsMilliHz,
+            float reportedDisplayMaxHz) {
+        if (!unlockFps || reportedDisplayMaxHz <= 0f
+                || streamFpsMilliHz < FramePacingPolicy.MIN_FPS_MILLI_HZ
+                || streamFpsMilliHz > FramePacingPolicy.MAX_FPS_MILLI_HZ) {
+            return false;
+        }
+        long displayIntervalNs = (long) (1_000_000_000.0 / reportedDisplayMaxHz);
+        return FramePacingPolicy.streamExceedsDisplayRefresh(streamFpsMilliHz, displayIntervalNs);
+    }
+
+    /**
+     * Whether {@link HostFrameClock} paces decoded frames: VRR is active,
+     * {@link #unlockedExceedsDisplayRefresh} applies, or the user explicitly selected
+     * Follow PC frame timing on eligible Low latency direct output.
+     */
+    public static boolean usesHostFrameTimes(boolean vrr, boolean unlockFps, int streamFpsMilliHz,
+            float reportedDisplayMaxHz) {
+        return usesHostFrameTimes(vrr, unlockFps, streamFpsMilliHz, reportedDisplayMaxHz, false);
+    }
+
+    public static boolean usesHostFrameTimes(boolean vrr, boolean unlockFps, int streamFpsMilliHz,
+            float reportedDisplayMaxHz, boolean followPcFrameTiming) {
+        return vrr || followPcFrameTiming
+                || unlockedExceedsDisplayRefresh(unlockFps, streamFpsMilliHz, reportedDisplayMaxHz);
+    }
+
+    /**
+     * Whether {@link HostFrameClock} should use adaptive jitter bounds ({@code PresentClock}
+     * adaptive knee/spread) instead of tight fixed-grid percentile bounds: true when Android ARR is
+     * active or when {@link #unlockedExceedsDisplayRefresh} paces frames free of Android's slower
+     * reported vsync grid (nightjar#379).
+     */
+    public static boolean hostClockAdaptive(boolean arrAdaptiveInUse, boolean unlockFps,
+            int streamFpsMilliHz, float reportedDisplayMaxHz) {
+        return arrAdaptiveInUse
+                || unlockedExceedsDisplayRefresh(unlockFps, streamFpsMilliHz, reportedDisplayMaxHz);
+    }
+
     public static boolean vrrOffered(Context context) {
         if (vrrOfferedOverride != null) return vrrOfferedOverride;
-        return true;
+        return arrScreen(context);
+    }
+
+    /** Whether VRR can activate for the specific video output display (e.g. external presentation vs handset). */
+    public static boolean vrrOfferedForDisplay(Display display) {
+        if (vrrOfferedOverride != null) return vrrOfferedOverride;
+        return arrDisplay(display);
     }
 
     public enum ArrState {
@@ -133,9 +193,6 @@ public final class DisplayFrameRatePolicy {
      */
     public static final class ArrHalfRateCheck implements AutoCloseable {
         public static final long HOLD_MS = 3000;
-        /** Below this the counts are too coarse to call half. */
-        public static final float MIN_RENDERED_FPS = 40;
-        public static final float LOW = 0.4f;
         public static final float HIGH = 0.6f;
 
         private final long handle;
@@ -179,7 +236,6 @@ public final class DisplayFrameRatePolicy {
      * is no change, and votes are at least 2 s apart.
      */
     public static final class ContentRateVote implements AutoCloseable {
-        public static final long MIN_INTERVAL_MS = 2000;
         public static final float HYSTERESIS = 0.03f;
 
         private final long handle;
@@ -230,11 +286,32 @@ public final class DisplayFrameRatePolicy {
                 4, 0, useArr, useTextureView, television, externalDisplay, false, false);
     }
 
-    public static RefreshSwitchDiagnosis.PanelMode windowModeForVote(int sdk, float voteHz,
+    public static RefreshSwitchDiagnosis.PanelMode windowModeForVote(int sdk, float voteHz, float userLimitHz,
             boolean mayReduceRefreshRate, boolean seamlessOnly, Display display) {
         if (display == null) return null;
+        List<RefreshSwitchDiagnosis.PanelMode> modes = RefreshSwitchMonitor.modes(display);
+        if (userLimitHz > 0f) modes.removeIf(mode -> mode.hz > userLimitHz + LIMIT_TOLERANCE_HZ);
         return windowModeForVote(sdk, voteHz, mayReduceRefreshRate, seamlessOnly,
-                RefreshSwitchMonitor.activeMode(display), RefreshSwitchMonitor.modes(display));
+                RefreshSwitchMonitor.activeMode(display), modes);
+    }
+
+    static final float LIMIT_TOLERANCE_HZ = 0.5f;
+
+    /**
+     * The rate to ask for where Android's own limit is lower than {@code rateHz}: the highest of the screen's modes
+     * within it that shows a stream of {@code streamFps} evenly, else the highest within it. A limit of 0 (none), or one
+     * below every mode, leaves the rate as it is.
+     */
+    public static float withinUserLimit(float rateHz, float userLimitHz, int streamFps, Display display) {
+        if (userLimitHz <= 0f || rateHz <= userLimitHz + LIMIT_TOLERANCE_HZ || display == null) return rateHz;
+        RefreshSwitchDiagnosis.PanelMode active = RefreshSwitchMonitor.activeMode(display);
+        float even = 0f, highest = 0f;
+        for (RefreshSwitchDiagnosis.PanelMode mode : RefreshSwitchMonitor.modes(display)) {
+            if (!mode.sameSize(active) || mode.hz > userLimitHz + LIMIT_TOLERANCE_HZ) continue;
+            highest = Math.max(highest, mode.hz);
+            if (RefreshSwitchDiagnosis.holds(streamFps, mode.hz)) even = Math.max(even, mode.hz);
+        }
+        return even > 0f ? even : highest > 0f ? highest : rateHz;
     }
 
     static RefreshSwitchDiagnosis.PanelMode windowModeForVote(int sdk, float voteHz,
@@ -310,14 +387,14 @@ public final class DisplayFrameRatePolicy {
      * Keeps the window's pinned display mode in step with surface frame-rate votes on internal
      * non-TV SurfaceView streams, and clears stale mode IDs after a foldable panel change.
      */
-    public static void syncWindowDisplayMode(Window window, Display display, float targetHz,
+    public static void syncWindowDisplayMode(Window window, Display display, float targetHz, float userLimitHz,
             boolean mayReduceRefreshRate, boolean seamlessOnly, boolean useArr, boolean useTextureView,
             boolean television, boolean externalDisplay, boolean inPictureInPicture) {
         if (window == null || display == null || inPictureInPicture ||
                 !syncsWindowDisplayModeWithVote(useArr, useTextureView, television, externalDisplay)) {
             return;
         }
-        RefreshSwitchDiagnosis.PanelMode match = windowModeForVote(Build.VERSION.SDK_INT, targetHz,
+        RefreshSwitchDiagnosis.PanelMode match = windowModeForVote(Build.VERSION.SDK_INT, targetHz, userLimitHz,
                 mayReduceRefreshRate, seamlessOnly, display);
         if (match != null) {
             applyWindowDisplayMode(window, match.id, match.hz, false);

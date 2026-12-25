@@ -53,12 +53,79 @@ def load_catalog(root=ROOT):
     data["_android_by_key"] = {s["key"]: s for s in data["android_setting"]}
     data["_desktop_by_key"] = {s["key"]: s for s in data["desktop_setting"]}
     for s in data["android_setting"]:
-        if "desktop_key" in s and s["desktop_key"] not in data["_desktop_by_key"]:
-            raise ValueError(f"Unknown desktop_key {s['desktop_key']!r} on android_setting {s['key']!r}")
+        if "desktop_key" in s:
+            dk = s["desktop_key"]
+            if dk not in data["_desktop_by_key"]:
+                raise ValueError(f"Unknown desktop_key {dk!r} on android_setting {s['key']!r}")
+            back = data["_desktop_by_key"][dk].get("android_key")
+            if back != s["key"]:
+                raise ValueError(
+                    f"Asymmetric mapping: android_setting {s['key']!r} -> desktop_key {dk!r}, "
+                    f"but desktop_setting {dk!r} has android_key {back!r}"
+                )
     for s in data["desktop_setting"]:
-        if "android_key" in s and s["android_key"] not in data["_android_by_key"]:
-            raise ValueError(f"Unknown android_key {s['android_key']!r} on desktop_setting {s['key']!r}")
+        if "android_key" in s:
+            ak = s["android_key"]
+            if ak not in data["_android_by_key"]:
+                raise ValueError(f"Unknown android_key {ak!r} on desktop_setting {s['key']!r}")
+            back = data["_android_by_key"][ak].get("desktop_key")
+            if back != s["key"]:
+                raise ValueError(
+                    f"Asymmetric mapping: desktop_setting {s['key']!r} -> android_key {ak!r}, "
+                    f"but android_setting {ak!r} has desktop_key {back!r}"
+                )
+    resolve_search(data)
     return data
+
+
+MAX_SEARCH_WORDS = 6
+MAX_SETTINGS_PER_WORD = 4
+
+
+def check_search_words(app, by_key):
+    """At most six words a setting, plain lower case, and no word that would list half the settings."""
+    used = {}
+    for key, words in by_key.items():
+        if not words or len(words) > MAX_SEARCH_WORDS or len(words) != len(set(words)):
+            raise ValueError(f"{app} setting {key!r}: search holds 1 to {MAX_SEARCH_WORDS} different words")
+        for word in words:
+            if not re.fullmatch(r"[a-z0-9.]+(?: [a-z0-9.]+)*", word):
+                raise ValueError(f"{app} setting {key!r}: search word {word!r} is not plain lower case")
+            used.setdefault(word, []).append(key)
+    for word, keys in used.items():
+        if len(keys) > MAX_SETTINGS_PER_WORD:
+            raise ValueError(f"{app}: search word {word!r} is on more than {MAX_SETTINGS_PER_WORD} settings: {keys}")
+
+
+def resolve_search(data):
+    """`_search`: each app's settings with the words people type for them."""
+    android = {s["key"]: s["search"] for s in data["android_setting"] if "search" in s}
+    desktop = {}
+    for s in data["desktop_setting"]:
+        words = s.get("search") or android.get(s.get("android_key"))
+        if words:
+            desktop[s["key"]] = words
+    desktop.update(data["search"]["desktop_rows"])
+    check_search_words("android", android)
+    check_search_words("desktop", desktop)
+    data["_search"] = {"android": android, "desktop": desktop}
+
+
+def rs_words(lines, name, doc, by_key):
+    lines.extend(["", f"/// {doc}", f"pub const {name}: &[(&str, &[&str])] = &["])
+    for key, words in by_key.items():
+        entry = f"    ({rs_str(key)}, &[{', '.join(map(rs_str, words))}]),"
+        if len(entry) <= 100:
+            lines.append(entry)
+            continue
+        lines.extend(["    (", f"        {rs_str(key)},"])
+        inline = f"        &[{', '.join(map(rs_str, words))}],"
+        if len(inline) <= 100:
+            lines.append(inline)
+        else:
+            lines.extend(["        &[", *(f"            {rs_str(word)}," for word in words), "        ],"])
+        lines.append("    ),")
+    lines.append("];")
 
 
 def rs_str(value):
@@ -120,6 +187,17 @@ def render_policy_rs(cat):
             c["control_center_scale_steps"],
             "Control Center scale steps in percent (0 is Auto / follows UI scale).",
         ),
+        "/// What Auto's Control Center is on a computer, in percent of Interface scale.",
+        f"pub const CONTROL_CENTER_AUTOMATIC: u32 = {c['control_center_automatic']};",
+        *fmt_u32_array(
+            "OVERLAY_SIZE_STEPS",
+            c["overlay_size_steps"],
+            "Overlay size steps in percent of the performance overlay's full text size (0 is Automatic).",
+        ),
+        "/// What Automatic's Overlay size is, in percent.",
+        f"pub const OVERLAY_SIZE_AUTOMATIC: u32 = {c['overlay_size_automatic']};",
+        "/// The same on a computer's screen that draws small text finely, such as 4K at 200 %.",
+        f"pub const OVERLAY_SIZE_AUTOMATIC_DENSE: u32 = {c['overlay_size_automatic_dense']};",
         "/// Fixed video FEC percentages offered in settings.",
         f"pub const ERROR_CORRECTION_PERCENTAGES: [u8; {len(c['error_correction_percentages'])}] = "
         f"[{', '.join(str(v) for v in c['error_correction_percentages'])}];",
@@ -215,8 +293,13 @@ def render_policy_rs(cat):
                 f"        scope: {rs_str(s['scope'])},",
                 "    },",
             ])
+    lines.append("];")
+    lines.extend(["", "/// Words a settings search ignores as long as another word is left.", "pub const SEARCH_FILLER: &[&str] = &["])
+    lines.extend(f"    {rs_str(word)}," for word in cat["search"]["filler"])
+    lines.append("];")
+    rs_words(lines, "ANDROID_SEARCH_WORDS", "What people type for an Android setting, by preference key.", cat["_search"]["android"])
+    rs_words(lines, "DESKTOP_SEARCH_WORDS", "What people type for a desktop row, by its first key or action name.", cat["_search"]["desktop"])
     lines.extend([
-        "];",
         "",
         "/// Returns whether `key` is a retired Android preference key.",
         "pub fn is_android_retired(key: &str) -> bool {",
@@ -337,6 +420,20 @@ def render_android_java(cat):
         lines.append(f"            {java_str(key)},")
     lines.extend([
         "    };",
+        "    /** Words a settings search ignores as long as another word is left. */",
+        "    static final String[] SEARCH_FILLER = {",
+    ])
+    for word in cat["search"]["filler"]:
+        lines.append(f"            {java_str(word)},")
+    lines.extend([
+        "    };",
+        "    /** What people type for a setting: its key, then the words. */",
+        "    static final String[][] SEARCH_WORDS = {",
+    ])
+    for key, words in cat["_search"]["android"].items():
+        lines.append(f"            {{{', '.join(map(java_str, [key, *words]))}}},")
+    lines.extend([
+        "    };",
         "}",
         "",
     ])
@@ -347,7 +444,6 @@ def generate_settings_md_body(cat, root=ROOT):
     res = root / "app/src/main/res"
     java = root / "app/src/main/java/com/limelight"
     by_key = cat["_android_by_key"]
-    const_map = {c["name"]: c["value"] for c in cat["android_const"] if c["type"] == "String"}
 
     resources = {}
     for file in sorted((res / "values").glob("*.xml")):
@@ -417,6 +513,10 @@ def generate_settings_md_body(cat, root=ROOT):
 
     seekbar = (java / "preferences/SeekBarPreference.java").read_text(encoding="utf-8")
     slider_defaults = dict(re.findall(r'getAttributeIntValue\(\w+, "(min|max|step|keyStep|divisor)", (\d+)\)', seekbar))
+    stream = (java / "nvstream/StreamConfiguration.java").read_text(encoding="utf-8")
+    pyrowave_most = re.search(r"\bPYROWAVE_MAX_BITRATE_KBPS = (\d+);", stream)
+    if not pyrowave_most:
+        raise ValueError("Review the changed PyroWave bitrate limit")
     policy = (root / "protocol/policy/src/video_pacing.rs").read_text(encoding="utf-8")
     bounds = re.search(r"java_round_f32\(panel_max_hz\)\.clamp\((\d+),\s*(\d+)\)", policy)
     if not bounds:
@@ -478,7 +578,10 @@ def generate_settings_md_body(cat, root=ROOT):
             minimum = node.get(SEEKBAR + "min", slider_defaults["min"])
             maximum = node.get(ANDROID + "max", slider_defaults["max"])
             step = node.get(SEEKBAR + "step", slider_defaults["step"])
-            choices = f"{display_value(key, minimum)}–{display_value(key, maximum)}; step {display_value(key, step)}"
+            choices = f"{display_value(key, minimum)}–{display_value(key, maximum)}"
+            if key == "seekbar_bitrate_kbps":
+                choices += f" (with PyroWave up to {display_value(key, pyrowave_most[1])})"
+            choices += f"; step {display_value(key, step)}"
             key_step = node.get(SEEKBAR + "keyStep")
             if key_step:
                 choices += f"; buttons {display_value(key, key_step)}"
@@ -579,13 +682,7 @@ def generate_settings_md_body(cat, root=ROOT):
     names = array("@array/stream_preset_names")
     if presets != ["NATIVE", "ENTHUSIAST", "SMOOTH_TV", "WIFI_AWAY", "BATTERY_SAVER"] or len(names) != len(presets):
         raise ValueError("Review the changed presets")
-    block = source.split("LATENCY_SWITCHES = {", 1)[1].split("};", 1)[0]
-    switches = re.findall(r'^\s+(?:"([a-z_]+)"|PreferenceConfiguration\.([A-Z_]+)),$', block, re.M)
-    resolved_switches = [literal or const_map[constant] for literal, constant in switches]
-    switch_titles = [
-        resolve(nodes[key].get(ANDROID + "title"))
-        for key in resolved_switches
-    ]
+
     lines += [
         "## Presets",
         "",
@@ -598,11 +695,10 @@ def generate_settings_md_body(cat, root=ROOT):
         "| Bitrate | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec |",
         "| Variable refresh rate | Off | On (where offered on Android; desktop keeps default VRR, disables V-Sync, and tightens decode queue to 2 frames) | Off | Off | Off |",
         "| Upscaling | Off | Off | Off | Off | Off |",
-        "| Frame pacing | Lowest latency | Lowest latency | Smoothest video | Balanced | Balanced with FPS limit |",
+        "| Frame pacing | Low latency | Low latency | Smoothest video | Balanced | Balanced with FPS limit |",
         f"| {resolve('@string/title_lower_refresh')} | Off | Off | Off | Off | On, or On, matched to the game, where that was chosen |",
         "",
-        "Native and Enthusiast also turn this back on; the other presets leave it as it is: " + ", ".join(switch_titles) + ".",
-        "",
+
         "## Profiles",
         "",
         f"{resolve(profiles.get(ANDROID + 'title'))} (`stream_profiles`), under the presets on the Settings overview: "

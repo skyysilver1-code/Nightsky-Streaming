@@ -1,11 +1,13 @@
 package com.limelight.nvstream;
 
 import android.app.Application;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
 
 import com.limelight.R;
+import com.limelight.nvstream.NvConnectionHapticsFlagTest.CapturingBridge;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.http.ComputerDetails;
-import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.TestHosts;
 import com.limelight.nvstream.jni.MoonBridge;
@@ -14,6 +16,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowAudioTrack;
 import org.robolectric.util.ReflectionHelpers;
 
 import java.lang.reflect.Proxy;
@@ -40,6 +43,8 @@ public class NvConnectionHostNoticeTest {
     private static boolean sessionSharpColor;
     // What the launch told the renderer about the PC's packed modes, null when it said nothing.
     private static Integer hostPackedModesSeen;
+    // Why the launch told the renderer there is no 4:4:4, null when there is or nobody asked.
+    private static String without444Seen;
     // The HDR format the renderer picks, and the formats its capabilities were asked for.
     private static int pickedHdrFormat;
     private static final List<Integer> capabilityFormats = Collections.synchronizedList(new ArrayList<>());
@@ -76,12 +81,13 @@ public class NvConnectionHostNoticeTest {
                         .setVirtualDisplay(virtualDisplay, 100)
                         .setSupportedVideoFormats(formats).setSdr10Bit(sdr10).setPacked444(sessionPacked)
                         .setSharpColor(sessionSharpColor, false).build(),
-                crypto(), null);
+                ConnectionStartup.crypto(), null);
         List<String> messages = Collections.synchronizedList(new ArrayList<>());
         NvConnectionListener listener = (NvConnectionListener) Proxy.newProxyInstance(
                 NvConnectionListener.class.getClassLoader(), new Class<?>[] {NvConnectionListener.class},
                 (proxy, method, args) -> {
-                    if (method.getName().equals("displayTransientMessage")) messages.add((String) args[0]);
+                    if (method.getName().equals("displayTransientMessage")
+                            || method.getName().equals("audioPassthroughFallback")) messages.add((String) args[0]);
                     if (method.getName().equals("stageFailed")) failedStages.add(args[0] + ":" + args[2]);
                     return null;
                 });
@@ -90,8 +96,10 @@ public class NvConnectionHostNoticeTest {
         hostPackedModesSeen = null;
         capabilityFormats.clear();
         capabilityHdrFormats.clear();
+        without444Seen = "not said";
         connection.start(null, new VideoDecoderRenderer() {
             @Override public void setHostPacked444Modes(int modes) { hostPackedModesSeen = modes; }
+            @Override public void setWithout444(String why) { without444Seen = why; }
             @Override public int preparePacked444Modes(int formats, int width, int height, int fps) {
                 return devicePackedModes;
             }
@@ -123,15 +131,6 @@ public class NvConnectionHostNoticeTest {
         Thread worker = ConnectionStartup.await(connection);
         assertFalse("Connection startup did not finish", worker.isAlive());
         return messages;
-    }
-
-    private static LimelightCryptoProvider crypto() {
-        return new LimelightCryptoProvider() {
-            @Override public java.security.cert.X509Certificate getClientCertificate() { return null; }
-            @Override public java.security.PrivateKey getClientPrivateKey() { return null; }
-            @Override public byte[] getPemEncodedClientCertificate() { return new byte[0]; }
-            @Override public String encodeBase64String(byte[] data) { return ""; }
-        };
     }
 
     @Test
@@ -455,6 +454,8 @@ public class NvConnectionHostNoticeTest {
             assertTrue(failedStages.isEmpty());
             assertFalse(lastContext().streamConfig.isPacked444());
             assertTrue(messages.contains(pcNotice));
+            // The problem report gets the reason every time (#360).
+            assertEquals("no 4:4:4 decoder on this device; the PC offers no packed mode", without444Seen);
             // Once per PC.
             assertFalse(stream(none, false, offered, false).contains(pcNotice));
             lastConnection.stop();
@@ -465,6 +466,7 @@ public class NvConnectionHostNoticeTest {
             stream(SUNSHINE, false, offered, false);
             assertTrue(launchedOrResumed());
             assertTrue(lastContext().streamConfig.isPacked444());
+            assertNull(without444Seen);
             assertTrue(com.limelight.computers.HostPackedModes.refused(app, uuid));
             // ...so the next start does not ask for it only to be refused again.
             NvConnectionHapticsFlagTest.CapturingBridge.startResult = 0;
@@ -475,6 +477,7 @@ public class NvConnectionHostNoticeTest {
             assertFalse(lastContext().streamConfig.isPacked444());
             // The stream that had it re-armed the notice.
             assertTrue(messages.contains(pcNotice));
+            assertEquals("no 4:4:4 decoder on this device; the PC refused packed 4:4:4 before", without444Seen);
 
             // Switching the setting asks the PC again, and a stream that starts with it ends the memory.
             com.limelight.computers.HostPackedModes.clearRefusals(app);
@@ -495,6 +498,7 @@ public class NvConnectionHostNoticeTest {
             assertTrue(failedStages.isEmpty());
             assertFalse(lastContext().streamConfig.isPacked444());
             assertTrue(messages.contains(deviceNotice));
+            assertEquals("no 4:4:4 decoder on this device; no packed mode passed this device's check", without444Seen);
 
             // With the setting off nothing is asked.
             sessionPacked = false;
@@ -515,6 +519,44 @@ public class NvConnectionHostNoticeTest {
             NvConnectionHapticsFlagTest.CapturingBridge.hostPacked444Modes = -1;
             com.limelight.computers.HostPackedModes.store(app, uuid, 0);
             com.limelight.computers.HostPackedModes.clearRefusals(app);
+        }
+    }
+
+    @Test public void opusStatsOnlyExplainPassthroughFallbackAfterSuccessfulStart() throws Exception {
+        Application app = RuntimeEnvironment.getApplication();
+        android.content.SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(app);
+        ShadowAudioTrack.addDirectPlaybackSupport(new AudioFormat.Builder()
+                        .setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .setEncoding(AudioFormat.ENCODING_AC3).build(),
+                new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build());
+        try {
+            assertTrue(prefs.edit().putBoolean("checkbox_audio_passthrough", true)
+                    .putString("list_audio_passthrough_format", "ac3").commit());
+            // Native stats already describe Opus when AudioTrack setup fails.
+            CapturingBridge.audioCodec = MoonBridge.AUDIO_CODEC_OPUS;
+            CapturingBridge.startResult = -1;
+            assertTrue(stream(SUNSHINE, false).isEmpty());
+            assertEquals(Collections.singletonList("Game:-1"), failedStages);
+            CapturingBridge.startResult = 0;
+            String unconfirmed = app.getString(R.string.audio_passthrough_host_fallback, "AC3");
+            // Automatic asked for the same single format, so it explains the fallback the same way.
+            for (String format : new String[] {"ac3", "auto"}) {
+                assertTrue(prefs.edit().putString("list_audio_passthrough_format", format).commit());
+                List<String> messages = stream(SUNSHINE, false);
+                lastConnection.stop();
+                assertEquals(format, Collections.singletonList(unconfirmed), messages);
+            }
+            ShadowAudioTrack.clearDirectPlaybackSupportedFormats();
+            List<String> messages = stream(SUNSHINE, false);
+            lastConnection.stop();
+            assertEquals(Collections.singletonList(app.getString(R.string.audio_passthrough_output_fallback,
+                    app.getString(R.string.title_checkbox_audio_passthrough))), messages);
+        } finally {
+            CapturingBridge.startResult = -1;
+            CapturingBridge.audioCodec = 0;
+            ShadowAudioTrack.clearDirectPlaybackSupportedFormats();
+            prefs.edit().remove("checkbox_audio_passthrough").remove("list_audio_passthrough_format").commit();
         }
     }
 

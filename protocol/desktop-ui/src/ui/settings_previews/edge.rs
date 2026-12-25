@@ -1,7 +1,6 @@
-//! The Upscaling picture: the edge of something bright, enlarged over the stream's pixels (the
-//! grid). The plain enlargement leaves it soft, a blend over more than a pixel; the upscalers that
-//! sharpen narrow it as far as their sharpness goes, and too much of it lights a halo along the
-//! edge.
+//! Upscaling and sharpness: a thin shape over the stream's pixels, enlarged. Before the handle it is as
+//! soft as a plain enlargement leaves it, after it as sharp as the setting makes it, with the bright
+//! edges too much sharpness adds.
 
 use super::*;
 
@@ -18,7 +17,10 @@ pub(super) fn pose(upscaling: Upscaling, sharpness: f32) -> Pose {
     let sharpness = sharpness.clamp(0.0, 1.0);
     let mut pose = [0.0; POSE];
     (pose[0], pose[1]) = if upscaling.is_shader() {
-        (1.1 + (CRISP - 1.1) * sharpness, ((sharpness - HALO_FROM) / (1.0 - HALO_FROM)).max(0.0))
+        (
+            1.1 + (CRISP - 1.1) * sharpness,
+            ((sharpness - HALO_FROM) / (1.0 - HALO_FROM)).max(0.0),
+        )
     } else if upscaling == Upscaling::Bilinear {
         (SOFT, 0.0)
     } else {
@@ -28,58 +30,144 @@ pub(super) fn pose(upscaling: Upscaling, sharpness: f32) -> Pose {
     pose
 }
 
-pub(super) fn paint(pose: &Pose, rect: Rect, ink: &Ink, out: &mut Vec<Shape>) {
+/// The part of a picture between two places across it.
+#[derive(Clone, Copy)]
+struct Part {
+    from: f32,
+    to: f32,
+}
+
+/// Lines and bands along the shape: a stripe that rises to the end.
+struct Stripe {
+    center: Pos2,
+    along: Vec2,
+    across: Vec2,
+    far: f32,
+    /// Half as wide as the stripe.
+    half: f32,
+}
+
+impl Stripe {
+    fn new(rect: Rect, cell: f32) -> Self {
+        let along = vec2(0.84, -0.54).normalized();
+        Self {
+            center: rect.center(),
+            along,
+            across: vec2(-along.y, along.x),
+            far: rect.width() + rect.height(),
+            half: cell * 0.9,
+        }
+    }
+
+    fn at(&self, run: f32, off: f32) -> Pos2 {
+        self.center + self.along * run * self.far + self.across * off
+    }
+
+    /// A band from `off` to `to` across, one colour running into the other, inside `part`.
+    fn band(&self, mesh: &mut Mesh, part: Part, off: (f32, Color32), to: (f32, Color32)) {
+        let [a, b, c, d] = [(-1.0, off), (1.0, off), (1.0, to), (-1.0, to)]
+            .map(|(run, (off, color))| (self.at(run, off), color));
+        push_tri_clipped_x(mesh, [a, b, c], part.from, part.to);
+        push_tri_clipped_x(mesh, [a, c, d], part.from, part.to);
+    }
+
+    /// The line at `off`, inside `part`.
+    fn line(&self, part: Part, off: f32) -> [Pos2; 2] {
+        let (a, b) = (self.at(-1.0, off), self.at(1.0, off));
+        let on = |x: f32| {
+            let t = ((x - a.x) / (b.x - a.x)).clamp(0.0, 1.0);
+            a + (b - a) * t
+        };
+        [on(part.from), on(part.to)]
+    }
+
+    /// The stripe with edges `blend` wide and a bright rim of strength `halo`.
+    fn paint(&self, part: Part, blend: f32, halo: f32, ink: &Ink, out: &mut Vec<Shape>) {
+        if ink.high {
+            // Two lines where the edge is soft, one where it is sharp.
+            for side in [-1.0, 1.0] {
+                for edge in [-blend / 2.0, blend / 2.0] {
+                    let line = self.line(part, side * self.half + edge);
+                    out.push(Shape::line_segment(line, Stroke::new(2.0, ink.get)));
+                }
+            }
+            return;
+        }
+        let mut mesh = Mesh::default();
+        let (clear, solid) = (Color32::TRANSPARENT, ink.get);
+        let (outer, inner) = (self.half + blend / 2.0, (self.half - blend / 2.0).max(0.0));
+        self.band(&mut mesh, part, (-inner, solid), (inner, solid));
+        for side in [-1.0, 1.0] {
+            self.band(
+                &mut mesh,
+                part,
+                (side * outer, clear),
+                (side * inner, solid),
+            );
+            if halo > 0.01 {
+                let bright = ON_SURFACE.gamma_multiply(0.8 * halo);
+                self.band(
+                    &mut mesh,
+                    part,
+                    (side * outer, bright),
+                    (side * (outer + 2.5), bright),
+                );
+            }
+        }
+        out.push(Shape::mesh(mesh));
+    }
+}
+
+pub(super) fn paint_interactive(
+    pose: &Pose,
+    rect: Rect,
+    ink: &Ink,
+    interaction: Interaction,
+    out: &mut Vec<Shape>,
+) {
     let cell_h = rect.height() / ROWS;
     let columns = (rect.width() / cell_h).round().max(1.0);
     let cell_w = rect.width() / columns;
-    let blend = pose[0].max(0.02) * cell_h;
-    let halo = pose[1].clamp(0.0, 1.0);
-    // The edge runs through the middle, rising to the right; the bright side is under it.
-    let along = vec2(0.84, -0.54).normalized();
-    let across = vec2(-along.y, along.x);
-    let far = rect.width() + rect.height();
-    let at = |run: f32, off: f32| rect.center() + along * run + across * off;
-    let grid = |out: &mut Vec<Shape>| {
-        // The window onto the pixels, then the pixels.
-        out.push(Shape::rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, ink.quiet), StrokeKind::Inside));
-        for column in 1..columns as usize {
-            let x = (rect.left() + column as f32 * cell_w).round() + 0.5;
-            out.push(Shape::line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, ink.quiet)));
-        }
-        for row in 1..ROWS as usize {
-            let y = (rect.top() + row as f32 * cell_h).round() + 0.5;
-            out.push(Shape::line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0, ink.quiet)));
-        }
-    };
-    if ink.high {
-        // Lines only: the blend's two sides, closing to one as it sharpens, and the bright side hatched.
-        grid(out);
-        for off in [-blend / 2.0, blend / 2.0] {
-            out.push(Shape::line_segment([at(-far, off), at(far, off)], Stroke::new(2.0, ink.get)));
-        }
-        let mut off = blend / 2.0 + 9.0;
-        while off < far {
-            out.push(Shape::line_segment([at(-far, off), at(far, off)], Stroke::new(1.0, ink.get)));
-            off += 9.0;
-        }
-        return;
+    for column in 1..columns as usize {
+        let x = (rect.left() + column as f32 * cell_w).round() + 0.5;
+        out.push(Shape::line_segment(
+            [pos2(x, rect.top()), pos2(x, rect.bottom())],
+            Stroke::new(1.0, ink.quiet),
+        ));
     }
-    let bright = ink.get.gamma_multiply(0.78);
-    let mut mesh = egui::Mesh::default();
-    let mut quad = |corners: [Pos2; 4], colors: [Color32; 4]| {
-        let first = mesh.vertices.len() as u32;
-        for (corner, color) in corners.into_iter().zip(colors) {
-            mesh.colored_vertex(corner, color);
-        }
-        mesh.add_triangle(first, first + 1, first + 2);
-        mesh.add_triangle(first, first + 2, first + 3);
-    };
-    quad([at(-far, -blend / 2.0), at(far, -blend / 2.0), at(far, blend / 2.0), at(-far, blend / 2.0)], [Color32::TRANSPARENT, Color32::TRANSPARENT, bright, bright]);
-    quad([at(-far, blend / 2.0), at(far, blend / 2.0), at(far, far), at(-far, far)], [bright; 4]);
-    out.push(Shape::mesh(mesh));
-    if halo > 0.01 {
-        let off = blend / 2.0 + 2.0;
-        out.push(Shape::line_segment([at(-far, off), at(far, off)], Stroke::new(2.0, tint(ink.get, Color32::WHITE, 0.7).gamma_multiply(halo))));
+    for row in 1..ROWS as usize {
+        let y = (rect.top() + row as f32 * cell_h).round() + 0.5;
+        out.push(Shape::line_segment(
+            [pos2(rect.left(), y), pos2(rect.right(), y)],
+            Stroke::new(1.0, ink.quiet),
+        ));
     }
-    grid(out);
+
+    let split = (rect.left() + interaction.split * rect.width())
+        .clamp(rect.left() + 14.0, rect.right() - 14.0);
+    let stripe = Stripe::new(rect, cell_h);
+    let before = Part {
+        from: rect.left(),
+        to: split,
+    };
+    let after = Part {
+        from: split,
+        to: rect.right(),
+    };
+    stripe.paint(before, SOFT * cell_h, 0.0, ink, out);
+    stripe.paint(
+        after,
+        pose[0].max(0.02) * cell_h,
+        pose[1].clamp(0.0, 1.0),
+        ink,
+        out,
+    );
+    // At the foot, clear of the shape it compares.
+    paint_handle(
+        pos2(split, rect.bottom() - 18.0),
+        rect.y_range(),
+        interaction,
+        ink,
+        out,
+    );
 }

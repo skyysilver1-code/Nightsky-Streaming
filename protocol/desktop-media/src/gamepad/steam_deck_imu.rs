@@ -23,6 +23,10 @@ use crate::gamepad_types::{
 
 use super::Gamepads;
 
+/// How long the sensor has to report only zeros while the PC wants motion before the player is told.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MOTION_OFF_AFTER_US: u64 = 3_000_000;
+
 pub(super) const VALVE_VENDOR_ID: u16 = 0x28de;
 pub(super) const STEAM_DECK_PRODUCT_ID: u16 = 0x1205;
 pub(super) const STEAM_VIRTUAL_GAMEPAD_PRODUCT_ID: u16 = 0x11ff;
@@ -361,6 +365,10 @@ pub(super) struct DeckImuShared {
     active_touches: AtomicU8,
     /// Bumped by `DeckImu::cancel_touches` so `run_reader` resets its local `DeckTouchTracker`.
     touch_cancel_gen: AtomicU64,
+    /// When the wanted motion data turned to nothing but zeros (µs + 1), 0 while it has values.
+    motion_zero_since_us: AtomicU64,
+    /// The sensor is switched off: see [`DeckImuShared::watch_sensor`].
+    motion_off: AtomicBool,
     /// Main-loop wake callback invoked on `extra_buttons` transitions so idle frames wake at once.
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     mapping: Mutex<Mapping>,
@@ -425,6 +433,31 @@ impl DeckImuShared {
             && connect_as != CTYPE_NINTENDO
     }
 
+    /// Notices a sensor that Steam Input switched off (nightjar#351): the reports go on with every
+    /// axis at exactly zero, which a running accelerometer never shows because of gravity.
+    fn watch_sensor(&self, sample: &DeckHidSample, now_us: u64) {
+        let wanted = self.accel_rate_hz.load(Ordering::Acquire) != 0
+            || self.gyro_rate_hz.load(Ordering::Acquire) != 0;
+        let zero = sample
+            .accel_ms2
+            .iter()
+            .chain(&sample.gyro_dps)
+            .all(|axis| *axis == 0.0);
+        if !wanted || !zero {
+            self.motion_zero_since_us.store(0, Ordering::Release);
+            return;
+        }
+        match self.motion_zero_since_us.load(Ordering::Acquire) {
+            0 => self
+                .motion_zero_since_us
+                .store(now_us.saturating_add(1), Ordering::Release),
+            since if now_us.saturating_sub(since - 1) >= MOTION_OFF_AFTER_US => {
+                self.motion_off.store(true, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+
     fn update_extra_buttons(&self, buttons: u32) {
         let prev = self.extra_buttons.swap(buttons, Ordering::AcqRel);
         if prev != buttons {
@@ -441,11 +474,7 @@ impl DeckImuShared {
                 }
             }
             self.buttons_dirty.store(true, Ordering::Release);
-            let wake = self
-                .waker
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
+            let wake = self.waker.lock().unwrap_or_else(|p| p.into_inner()).clone();
             if let Some(wake) = wake {
                 wake();
             }
@@ -495,6 +524,25 @@ impl DeckImuShared {
             .then(|| (self.sent_as.load(Ordering::Acquire), accel, gyro))
     }
 
+    /// Returns whether `hid` touch events may be forwarded under `expected_cancel_gen`, sending
+    /// only motion if `DeckImu::cancel_touches` bumped `touch_cancel_gen` in the meantime.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn send_hid_if_current(
+        &self,
+        queue: &mut InputQueue,
+        expected_cancel_gen: u64,
+        hid: ReadyHid,
+        active_mask: u8,
+    ) -> bool {
+        if self.touch_cancel_gen.load(Ordering::Acquire) != expected_cancel_gen {
+            send_motion(queue, (hid.sent_as, hid.accel, hid.gyro));
+            return false;
+        }
+        self.active_touches.store(active_mask, Ordering::Release);
+        send_hid(queue, hid);
+        true
+    }
+
     /// Processes a raw Steam Deck hidraw packet: updates extra buttons, tracks trackpad touch
     /// transitions, and rate-gates accel/gyro samples.
     fn prepare_hid(
@@ -506,8 +554,7 @@ impl DeckImuShared {
         touches: &mut DeckTouchTracker,
     ) -> Option<ReadyHid> {
         let sample = parse_deck_hid_report(report)?;
-        let active =
-            self.sending.load(Ordering::Acquire) && !self.refused.load(Ordering::Acquire);
+        let active = self.sending.load(Ordering::Acquire) && !self.refused.load(Ordering::Acquire);
         let (allowed, touch_allowed, mapped_gyro) = {
             let mapping = self.mapping.lock().unwrap_or_else(|p| p.into_inner());
             let allowed = active && self.allows_input(&mapping);
@@ -528,15 +575,15 @@ impl DeckImuShared {
         } else {
             0
         };
+        if allowed {
+            self.watch_sensor(&sample, now_us);
+        } else {
+            self.motion_zero_since_us.store(0, Ordering::Release);
+        }
         self.update_extra_buttons(extra);
         let touch_events = touches.update(sample.pads, touch_allowed);
-        self.active_touches
-            .store(touches.active_mask(), Ordering::Release);
         let (accel, gyro) = if allowed {
-            (
-                mapped_gyro.0.then_some(sample.accel_ms2),
-                mapped_gyro.1,
-            )
+            (mapped_gyro.0.then_some(sample.accel_ms2), mapped_gyro.1)
         } else {
             (None, None)
         };
@@ -650,11 +697,7 @@ impl DeckImu {
     }
 
     pub(super) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
-        *self
-            .shared
-            .waker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(waker);
+        *self.shared.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(waker);
     }
 
     /// Whether the hidraw reader should stay active (for trackpads, back grips, or IMU).
@@ -737,6 +780,8 @@ impl DeckImu {
     pub(super) fn stop(&mut self) {
         self.shared.accel_rate_hz.store(0, Ordering::Release);
         self.shared.gyro_rate_hz.store(0, Ordering::Release);
+        self.shared.motion_zero_since_us.store(0, Ordering::Release);
+        self.shared.motion_off.store(false, Ordering::Release);
         self.shared.sending.store(false, Ordering::Release);
         self.shared.extra_buttons.store(0, Ordering::Release);
         self.shared
@@ -815,9 +860,10 @@ impl Gamepads {
         now: Instant,
         probe: impl FnOnce() -> Option<PathBuf>,
     ) {
-        let native = self.pads.iter().any(|p| {
-            p.usb_id == (VALVE_VENDOR_ID, STEAM_DECK_PRODUCT_ID) && p.has_sdl_sensors()
-        });
+        let native = self
+            .pads
+            .iter()
+            .any(|p| p.usb_id == (VALVE_VENDOR_ID, STEAM_DECK_PRODUCT_ID) && p.has_sdl_sensors());
         if native {
             self.deck_imu_probe.reset();
             for pad in &mut self.pads {
@@ -955,6 +1001,15 @@ impl Gamepads {
         true
     }
 
+    /// Whether the PC asked for motion and the Steam Deck's sensor turned out to be switched off
+    /// since the last call.
+    pub fn take_deck_motion_off(&self) -> bool {
+        self.pads
+            .iter()
+            .filter_map(|pad| pad.deck_imu.as_ref())
+            .any(|imu| imu.shared.motion_off.swap(false, Ordering::AcqRel))
+    }
+
     pub(crate) fn set_deck_imu_sending(&mut self, sending: bool) {
         self.deck_imu_sending = sending;
         for pad in &self.pads {
@@ -1039,7 +1094,7 @@ fn run_reader(_device_path: PathBuf, _shared: Arc<DeckImuShared>, _input: InputH
 #[cfg(target_os = "linux")]
 #[repr(C)]
 struct HidrawDevinfo {
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "C ABI layout for HIDIOCGRAWINFO ioctl")]
     bustype: u32,
     vendor: i16,
     product: i16,
@@ -1215,6 +1270,7 @@ fn run_reader(device_path: PathBuf, shared: Arc<DeckImuShared>, input: InputHand
                 return true;
             }
             shared.sync_touch_cancel(&mut last_cancel_gen, &mut touches);
+            let gen_before = last_cancel_gen;
             if let Some(hid) = shared.prepare_hid(
                 pkt,
                 nightjar_core::session::now_us(),
@@ -1222,7 +1278,14 @@ fn run_reader(device_path: PathBuf, shared: Arc<DeckImuShared>, input: InputHand
                 &mut gyro_gate,
                 &mut touches,
             ) {
-                input.input(|q| send_hid(q, hid));
+                let active_mask = touches.active_mask();
+                let mut sent_touches = true;
+                input.input(|q| {
+                    sent_touches = shared.send_hid_if_current(q, gen_before, hid, active_mask);
+                });
+                if !sent_touches {
+                    shared.sync_touch_cancel(&mut last_cancel_gen, &mut touches);
+                }
             }
             false
         });

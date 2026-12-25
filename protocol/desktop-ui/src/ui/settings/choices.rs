@@ -23,13 +23,24 @@ pub(in crate::ui) fn preset_value(preset: Preset) -> String {
     }
 }
 
-pub(super) fn preset_key(preset: Preset) -> &'static str {
+pub(in crate::ui) fn preset_key(preset: Preset) -> &'static str {
     match preset {
         Preset::Native => "preset-native",
         Preset::Enthusiast => "preset-enthusiast",
         Preset::SmoothTv => "preset-smooth-tv",
         Preset::WifiAway => "preset-wifi-away",
         Preset::BatterySaver => "preset-battery-saver",
+    }
+}
+
+/// None for Ultra low latency, which no preset sets.
+fn preset_pacing(pacing: FramePacing) -> Option<presets::Pacing> {
+    match pacing {
+        FramePacing::Ultra => None,
+        FramePacing::Latency => Some(presets::Pacing::Latency),
+        FramePacing::CapFps => Some(presets::Pacing::CapFps),
+        FramePacing::Balanced => Some(presets::Pacing::Balanced),
+        FramePacing::Smoothness => Some(presets::Pacing::Smoothness),
     }
 }
 
@@ -42,19 +53,17 @@ pub(in crate::ui) fn preset_current(s: &Settings, vrr_offered: bool) -> presets:
     let defaults = Settings::default();
     let scale = crate::stream_types::normalize_native_scale(s.native_scale);
     presets::Current {
-        resolution_scale: (s.width == 0 || s.height == 0).then_some(scale).filter(|scale| *scale == 100 || *scale == presets::WIFI_AWAY_SCALE),
+        resolution_scale: (s.width == 0 || s.height == 0)
+            .then_some(scale)
+            .filter(|scale| *scale == 100 || *scale == presets::WIFI_AWAY_SCALE),
         screen_fps: None,
         fps_follows_screen: s.fps == 0,
         fps: s.fps,
         default_bitrate: s.bitrate_kbps == 0,
         vrr: vrr_offered.then_some(s.vrr),
         default_upscaling: s.upscaling == defaults.upscaling,
-        pacing: match s.frame_pacing {
-            FramePacing::Latency => Some(presets::Pacing::Latency),
-            FramePacing::CapFps => Some(presets::Pacing::CapFps),
-            FramePacing::Balanced => Some(presets::Pacing::Balanced),
-            FramePacing::Smoothness => Some(presets::Pacing::Smoothness),
-        },
+        pacing: preset_pacing(s.frame_pacing),
+        standard_pacing: preset_pacing(FramePacing::STANDARD).unwrap_or(presets::Pacing::Latency),
         ultra_low_latency: !s.vsync,
         // `Preset::Native` enables tear-free VRR (`On`); selecting `Fastest` (`vrr_tear_free = false`)
         // makes presets read as Custom where tear-free VRR applies instead of falsely matching Native.
@@ -79,7 +88,14 @@ pub(super) const PRESET_KEYS: [&str; 10] = [
 
 /// Whether `section` holds a row a preset changes: only those show the presets.
 pub(in crate::ui) fn preset_section(section: &str) -> bool {
-    SETTINGS_SECTIONS.iter().position(|&name| name == section).is_some_and(|at| SECTION_KEYS[at].iter().any(|row| row.iter().any(|key| PRESET_KEYS.contains(key))))
+    SETTINGS_SECTIONS
+        .iter()
+        .position(|&name| name == section)
+        .is_some_and(|at| {
+            SECTION_KEYS[at]
+                .iter()
+                .any(|row| row.iter().any(|key| PRESET_KEYS.contains(key)))
+        })
 }
 
 /// What a preset sets, Android's `StreamPreset.apply` on the desktop's settings. The codec, HDR
@@ -116,15 +132,45 @@ pub(in crate::ui) fn reset_to_defaults(settings: &Settings) -> Settings {
     defaults.apply(settings)
 }
 
-/// The search found nothing: say so, and offer the way back. True when Clear search was clicked.
-pub(super) fn no_results(ui: &mut Ui, query: &str) -> bool {
+/// What the empty search page offers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoResults {
+    ConnectionTest,
+    ControllerButtons,
+    Help,
+    Clear,
+}
+
+/// The search found nothing: say so, and offer the pages that answer most questions and the way
+/// back. The one clicked.
+pub(super) fn no_results(ui: &mut Ui, query: &str) -> Option<NoResults> {
     ui.add_space(space::XXL);
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new(trf("No settings match “{}”", &[&query])).font(semibold(text::CARD_TITLE)).color(ON_SURFACE));
+        ui.label(
+            RichText::new(trf("No settings match “{}”", &[&query]))
+                .font(semibold(text::CARD_TITLE))
+                .color(ON_SURFACE),
+        );
         ui.add_space(space::XS);
-        ui.label(RichText::new(tr("Try another word, or pick a section.")).font(regular(text::LABEL)).color(ON_SURFACE_VARIANT));
+        ui.label(
+            RichText::new(tr("Try another word, or pick a section."))
+                .font(regular(text::LABEL))
+                .color(ON_SURFACE_VARIANT),
+        );
         ui.add_space(space::L);
-        quiet_button(ui, "Clear search").clicked()
+        let mut chosen = None;
+        for (page, name) in [
+            (NoResults::ConnectionTest, en("Connection test")),
+            (NoResults::ControllerButtons, en("Button remapping")),
+            (NoResults::Help, en("Help")),
+            (NoResults::Clear, en("Clear search")),
+        ] {
+            if quiet_button(ui, name).clicked() {
+                chosen = Some(page);
+            }
+            ui.add_space(space::S);
+        }
+        chosen
     })
     .inner
 }
@@ -134,20 +180,33 @@ pub(super) fn no_results(ui: &mut Ui, query: &str) -> bool {
 /// reached yet offer it; the launch sends it only to hosts with `Feature::DisplayScale`.
 pub(in crate::ui) fn display_scale_gate(availability: nightjar_policy::http::Availability) -> bool {
     use nightjar_policy::http::Availability;
-    matches!(availability, Availability::Supported | Availability::Unknown)
+    matches!(
+        availability,
+        Availability::Supported | Availability::Unknown
+    )
 }
 
 pub(in crate::ui) fn display_scale_name(percent: u32) -> String {
-    if percent == 0 { tr("PC’s own").into() } else { format!("{percent}%") }
+    if percent == 0 {
+        tr("PC’s own").into()
+    } else {
+        format!("{percent}%")
+    }
 }
 
 /// Display arrangement with the Virtual display switch folded in (Android's DisplayArrangementChoice):
 /// the PC's own setting, a virtual display in the PC's own arrangement, then the arrangements. Each
 /// tuple says whether the choice streams with a virtual display where the PC has display modes.
 pub const DISPLAY_CHOICES: [(HostDisplay, bool); 8] = [
-    (HostDisplay::HostDefault, false), (HostDisplay::HostDefault, true), (HostDisplay::Exclusive, true),
-    (HostDisplay::ExtendedPrimary, true), (HostDisplay::Extended, true), (HostDisplay::ExtendedIsolated, true),
-    (HostDisplay::ExtendedPrimaryIsolated, true), (HostDisplay::Physical, false)];
+    (HostDisplay::HostDefault, false),
+    (HostDisplay::HostDefault, true),
+    (HostDisplay::Exclusive, true),
+    (HostDisplay::ExtendedPrimary, true),
+    (HostDisplay::Extended, true),
+    (HostDisplay::ExtendedIsolated, true),
+    (HostDisplay::ExtendedPrimaryIsolated, true),
+    (HostDisplay::Physical, false),
+];
 
 /// The choice the two stored values make. An arrangement wins, as at launch, where it asks for a
 /// virtual display by itself (`requests_virtual_display`); the PC's own setting shows the switch. A
@@ -175,7 +234,11 @@ pub fn pick_display_choice(s: &mut Settings, (mode, virtual_display): (HostDispl
 /// arrangement leaves the virtual display switch as the layer has it, as on Android, so Remote
 /// Monitor there keeps following the settings below (pick_display_choice).
 pub(super) fn picked_keys<'k>(keys: &'k [&'static str], s: &Settings) -> &'k [&'static str] {
-    if keys == ["host_display", "virtual_display"] && s.host_display != HostDisplay::HostDefault { &keys[..1] } else { keys }
+    if keys == ["host_display", "virtual_display"] && s.host_display != HostDisplay::HostDefault {
+        &keys[..1]
+    } else {
+        keys
+    }
 }
 
 pub(in crate::ui) fn display_choice_name(choice: (HostDisplay, bool)) -> &'static str {
@@ -197,6 +260,39 @@ pub(in crate::ui) fn host_display_name(mode: HostDisplay) -> &'static str {
     }
 }
 
+/// An Overlay size as the settings and the Control Center name it; 0 is Automatic.
+pub(in crate::ui) fn overlay_size_name(size: u32) -> String {
+    match nightjar_policy::overlay::nearest_size(size) {
+        0 => tr("Automatic").to_owned(),
+        percent => format!("{percent}%"),
+    }
+}
+
+/// Overlay size's `list`: Automatic and the sizes that can be read where the overlay shows (`on`). A
+/// stored size that cannot be read here stays chosen and is named, so opening the list loses nothing.
+pub fn overlay_size_list(
+    ui: &mut Ui,
+    list: Combo,
+    size: &mut u32,
+    on: nightjar_policy::overlay::SizeOn,
+) -> Response {
+    let current = nightjar_policy::overlay::nearest_size(*size);
+    list.selected_text(overlay_size_name(current))
+        .show_ui(ui, |ui| {
+            let steps = nightjar_policy::overlay::OVERLAY_SIZE_STEPS;
+            for step in std::iter::once(0).chain(steps) {
+                if (step == 0 || step == current || on.offers(step))
+                    && ui
+                        .selectable_label(current == step, overlay_size_name(step))
+                        .clicked()
+                {
+                    *size = step;
+                }
+            }
+        })
+        .response
+}
+
 /// An image enhancement's choice: the PC's app setting, on or off.
 pub(in crate::ui) fn enhancement_name(choice: Option<bool>) -> String {
     match choice {
@@ -208,14 +304,19 @@ pub(in crate::ui) fn enhancement_name(choice: Option<bool>) -> String {
 }
 
 pub(super) fn enhancement_choice(ui: &mut Ui, salt: &str, choice: &mut Option<bool>) -> Response {
-    Combo::from_id_salt(salt).selected_text(enhancement_name(*choice)).show_ui(ui, |ui| {
-        for value in [None, Some(true), Some(false)] {
-            ui.selectable_value(choice, value, enhancement_name(value));
-        }
-    }).response
+    Combo::from_id_salt(salt)
+        .selected_text(enhancement_name(*choice))
+        .show_ui(ui, |ui| {
+            for value in [None, Some(true), Some(false)] {
+                ui.selectable_value(choice, value, enhancement_name(value));
+            }
+        })
+        .response
 }
 
-pub(in crate::ui) fn hdr_format_name(choice: nightjar_policy::video_codec::hdr::HdrFormatChoice) -> String {
+pub(in crate::ui) fn hdr_format_name(
+    choice: nightjar_policy::video_codec::hdr::HdrFormatChoice,
+) -> String {
     use nightjar_policy::video_codec::hdr::HdrFormatChoice;
     match choice {
         HdrFormatChoice::Auto => tr("Automatic").to_owned(),
@@ -358,7 +459,10 @@ pub(super) fn offers_extended_emulated_controllers(screen: Screen, hosts: &Hosts
         Screen::HostSettings(id) | Screen::AppSettings(id) => hosts
             .get(id)
             .and_then(|h| h.info.as_ref())
-            .is_none_or(|info| info.capabilities.has(nightjar_policy::http::Feature::GamepadOverride)),
+            .is_none_or(|info| {
+                info.capabilities
+                    .has(nightjar_policy::http::Feature::GamepadOverride)
+            }),
         _ => true,
     }
 }
@@ -510,9 +614,19 @@ pub struct FullscreenMode {
 ///    misrepresented as being the original software.
 /// 3. This notice may not be removed or altered from any source distribution.
 ///
-pub(crate) fn closest_fullscreen_mode(modes: &[FullscreenMode], w: i32, h: i32, refresh_hz: f32, desktop_hz: f32) -> Option<FullscreenMode> {
+pub(crate) fn closest_fullscreen_mode(
+    modes: &[FullscreenMode],
+    w: i32,
+    h: i32,
+    refresh_hz: f32,
+    desktop_hz: f32,
+) -> Option<FullscreenMode> {
     let aspect = if h > 0 { w as f32 / h as f32 } else { 1.0 };
-    let refresh_hz = if refresh_hz == 0.0 { desktop_hz } else { refresh_hz };
+    let refresh_hz = if refresh_hz == 0.0 {
+        desktop_hz
+    } else {
+        refresh_hz
+    };
     let mut closest: Option<FullscreenMode> = None;
     for mode in modes {
         if w > mode.w {
@@ -522,7 +636,8 @@ pub(crate) fn closest_fullscreen_mode(modes: &[FullscreenMode], w: i32, h: i32, 
             continue;
         }
         if let Some(c) = closest {
-            let (current_aspect, closest_aspect) = (mode.w as f32 / mode.h as f32, c.w as f32 / c.h as f32);
+            let (current_aspect, closest_aspect) =
+                (mode.w as f32 / mode.h as f32, c.w as f32 / c.h as f32);
             if (aspect - closest_aspect).abs() < (aspect - current_aspect).abs() {
                 continue;
             }
@@ -549,14 +664,28 @@ pub(crate) fn closest_fullscreen_mode(modes: &[FullscreenMode], w: i32, h: i32, 
 /// refresh too. Under KMS (`kms`) the video planes switch to a mode of the connector's
 /// (`kms::plan::pick_mode`), which the settings screen can't list (SDL's list says nothing of
 /// interlaced modes), so there is no note. Nothing without a reported refresh.
-pub(in crate::ui) fn fractional_vsync_display_reason(s: &Settings, display: &Display, fullscreen_modes: &[FullscreenMode], windows: bool, kms: bool) -> Option<String> {
+pub(in crate::ui) fn fractional_vsync_display_reason(
+    s: &Settings,
+    display: &Display,
+    fullscreen_modes: &[FullscreenMode],
+    windows: bool,
+    kms: bool,
+) -> Option<String> {
     use nightjar_policy::vsync::rate_multiple;
     if kms || !display.refresh_reported || display.refresh_hz <= 0.0 {
         return None;
     }
     let (w, h, fps, _) = crate::stream_types::stream_mode(s, *display);
     let switched = (windows && s.window_mode == WindowMode::Fullscreen)
-        .then(|| closest_fullscreen_mode(fullscreen_modes, w as i32, h as i32, fps as f32, display.refresh_hz))
+        .then(|| {
+            closest_fullscreen_mode(
+                fullscreen_modes,
+                w as i32,
+                h as i32,
+                fps as f32,
+                display.refresh_hz,
+            )
+        })
         .flatten()
         .map(|mode| mode.refresh_hz)
         .filter(|&hz| hz > 0.0 && (hz - display.refresh_hz).abs() > 0.01);
@@ -566,8 +695,14 @@ pub(in crate::ui) fn fractional_vsync_display_reason(s: &Settings, display: &Dis
     }
     let shown = refresh_hz.round() as u32;
     Some(match switched {
-        Some(_) => trf("Not used at the {} Hz Fullscreen switches to: that isn’t 2 to 4 times the frame rate", &[&shown]),
-        None => trf("Not used at this display’s {} Hz: that isn’t 2 to 4 times the frame rate", &[&shown]),
+        Some(_) => trf(
+            "Not used at the {} Hz Fullscreen switches to: that isn’t 2 to 4 times the frame rate",
+            &[&shown],
+        ),
+        None => trf(
+            "Not used at this display’s {} Hz: that isn’t 2 to 4 times the frame rate",
+            &[&shown],
+        ),
     })
 }
 
@@ -600,22 +735,44 @@ pub(in crate::ui) enum Preview {
     VideoSize,
 }
 
-const FRAME_PACING_LEGEND: &[(Mark, &str)] = &[(Mark::Bar, en("Frames shown")), (Mark::Dot, en("Frames arrive")), (Mark::Tick, en("Screen refresh"))];
-const HDR_LEGEND: &[(Mark, &str)] = &[(Mark::Line, en("What you see")), (Mark::Dashed, en("What the game draws"))];
-const UPSCALING_LEGEND: &[(Mark, &str)] = &[(Mark::Bar, en("What you see")), (Mark::Grid, en("Stream pixels"))];
-const VIDEO_SIZE_LEGEND: &[(Mark, &str)] = &[(Mark::Box, en("Video")), (Mark::Outline, en("Screen"))];
+const FRAME_PACING_LEGEND: &[(Mark, &str)] = &[
+    (Mark::Bar, en("Frames shown")),
+    (Mark::Dot, en("Frames arrive")),
+    (Mark::Tick, en("Screen refresh")),
+];
+const HDR_LEGEND: &[(Mark, &str)] = &[
+    (Mark::Line, en("What you see")),
+    (Mark::Dashed, en("What the game draws")),
+];
+const UPSCALING_LEGEND: &[(Mark, &str)] = &[
+    (Mark::Bar, en("What you see")),
+    (Mark::Grid, en("Stream pixels")),
+];
+const VIDEO_SIZE_LEGEND: &[(Mark, &str)] =
+    &[(Mark::Box, en("Video")), (Mark::Outline, en("Screen"))];
 
 impl Preview {
     #[cfg(test)]
-    pub(in crate::ui) const ALL: [Preview; 4] = [Preview::FramePacing, Preview::Hdr, Preview::Upscaling, Preview::VideoSize];
+    pub(in crate::ui) const ALL: [Preview; 4] = [
+        Preview::FramePacing,
+        Preview::Hdr,
+        Preview::Upscaling,
+        Preview::VideoSize,
+    ];
 
     /// The picture of the value `s` holds.
     pub(in crate::ui) fn picture(self, s: &Settings) -> Picture {
         match self {
             Preview::FramePacing => Picture::Pacing(s.frame_pacing, s.vsync),
             Preview::Hdr => Picture::Tone { hdr: s.hdr },
-            Preview::Upscaling => Picture::Edge { upscaling: s.upscaling, sharpness: s.upscale_sharpness as f32 / 100.0 },
-            Preview::VideoSize => Picture::Screen { scaling: s.video_scaling, top: s.align_video_top },
+            Preview::Upscaling => Picture::Edge {
+                upscaling: s.upscaling,
+                sharpness: s.upscale_sharpness as f32 / 100.0,
+            },
+            Preview::VideoSize => Picture::Screen {
+                scaling: s.video_scaling,
+                top: s.align_video_top,
+            },
         }
     }
 
@@ -623,7 +780,13 @@ impl Preview {
     pub(in crate::ui) fn caption(self, s: &Settings) -> &'static str {
         match self {
             Preview::FramePacing => tr(s.frame_pacing.label()),
-            Preview::Hdr => if s.hdr { tr("On") } else { tr("Off") },
+            Preview::Hdr => {
+                if s.hdr {
+                    tr("On")
+                } else {
+                    tr("Off")
+                }
+            }
             Preview::Upscaling => tr(s.upscaling.label()),
             Preview::VideoSize => tr(s.video_scaling.label()),
         }
@@ -643,13 +806,30 @@ impl Preview {
     /// show that every device offers.
     pub(in crate::ui) fn search_words(self) -> Vec<&'static str> {
         use crate::config::{Upscaling, VideoScaling};
-        let mut words: Vec<&'static str> = self.legend().iter().map(|(_, meaning)| tr(meaning)).collect();
+        let mut words: Vec<&'static str> = self
+            .legend()
+            .iter()
+            .map(|(_, meaning)| tr(meaning))
+            .collect();
         match self {
-            Preview::FramePacing => words.extend(FramePacing::ALL.map(|mode| tr(mode.label()))),
+            Preview::FramePacing => {
+                words.extend(FramePacing::ALL.iter().map(|mode| tr(mode.label())))
+            }
             // On and Off name no setting.
             Preview::Hdr => {}
-            Preview::Upscaling => words.extend([Upscaling::Bilinear, Upscaling::Fsr1, Upscaling::Sgsr1].map(|mode| tr(mode.label()))),
-            Preview::VideoSize => words.extend([VideoScaling::Fit, VideoScaling::Fill, VideoScaling::Stretch, VideoScaling::Native].map(|mode| tr(mode.label()))),
+            Preview::Upscaling => words.extend(
+                [Upscaling::Bilinear, Upscaling::Fsr1, Upscaling::Sgsr1]
+                    .map(|mode| tr(mode.label())),
+            ),
+            Preview::VideoSize => words.extend(
+                [
+                    VideoScaling::Fit,
+                    VideoScaling::Fill,
+                    VideoScaling::Stretch,
+                    VideoScaling::Native,
+                ]
+                .map(|mode| tr(mode.label())),
+            ),
         }
         words
     }

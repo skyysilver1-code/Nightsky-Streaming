@@ -32,20 +32,33 @@ fn finish(lock: &mut PinLock) -> Vec<Command> {
 fn setting_a_pin_twice_turns_the_app_lock_on_without_locking_now() {
     let (mut lock, dir) = lock("set");
     lock.open_settings();
-    assert!(lock.page && lock.pad.is_none(), "no PIN yet: the page opens straight away");
+    assert!(
+        lock.page && lock.pad.is_none(),
+        "no PIN yet: the page opens straight away"
+    );
     lock.pad = Some(Pad::new(Purpose::Choose, lock.store.as_ref()));
     type_pin(&mut lock, "2468");
     lock.key(PadKey::Confirm);
-    assert!(matches!(lock.pad.as_ref().unwrap().purpose, Purpose::Confirm(_)));
+    assert!(matches!(
+        lock.pad.as_ref().unwrap().purpose,
+        Purpose::Confirm(_)
+    ));
     type_pin(&mut lock, "2469");
-    assert_eq!(lock.pad.as_ref().unwrap().purpose, Purpose::Choose, "a mismatch starts over");
+    assert_eq!(
+        lock.pad.as_ref().unwrap().purpose,
+        Purpose::Choose,
+        "a mismatch starts over"
+    );
     assert!(lock.pad.as_ref().unwrap().error.is_some());
     type_pin(&mut lock, "2468");
     lock.key(PadKey::Confirm);
     type_pin(&mut lock, "2468");
     finish(&mut lock);
     assert!(lock.store.has_pin() && lock.store.mode() == Mode::App);
-    assert!(!lock.app_locked() && lock.page, "the app stays open after setting it");
+    assert!(
+        !lock.app_locked() && lock.page,
+        "the app stays open after setting it"
+    );
     // Leaving the window past the grace time locks it, and the right PIN opens it.
     lock.store.set_grace_minutes(0);
     lock.left();
@@ -54,7 +67,10 @@ fn setting_a_pin_twice_turns_the_app_lock_on_without_locking_now() {
     assert!(lock.app_locked());
     type_pin(&mut lock, "1111");
     finish(&mut lock);
-    assert!(lock.app_locked() && lock.pad.as_ref().unwrap().error.is_some(), "wrong PIN");
+    assert!(
+        lock.app_locked() && lock.pad.as_ref().unwrap().error.is_some(),
+        "wrong PIN"
+    );
     type_pin(&mut lock, "2468");
     let commands = finish(&mut lock);
     assert!(!lock.app_locked() && matches!(commands[..], [Command::PinPassed]));
@@ -74,6 +90,9 @@ fn a_stream_prompt_grants_one_start_or_cancels_it() {
     lock.cancel(&mut commands);
     assert!(matches!(commands[..], [Command::PinCancelled]) && lock.pad.is_none());
     lock.ask_for_stream("pc-1", "Desk");
+    lock.drop_stream_question();
+    assert!(lock.pad.is_none());
+    lock.ask_for_stream("pc-1", "Desk");
     type_pin(&mut lock, "1357");
     assert!(matches!(finish(&mut lock)[..], [Command::PinPassed]));
     assert!(!lock.needs_pin_for_stream("pc-1"), "granted once");
@@ -91,11 +110,20 @@ fn a_damaged_lock_file_is_named_on_the_lock_screen_and_takes_no_tries() {
     assert!(lock.app_locked());
     let problem = lock.store.problem().expect("damaged");
     let said = problem_text(&problem, lock.store.path());
-    assert!(said.contains(&dir.join("pin_lock.json").display().to_string()), "the full path: {said}");
-    assert!(said.contains("Delete this file to remove the PIN lock"), "{said}");
+    assert!(
+        said.contains(&dir.join("pin_lock.json").display().to_string()),
+        "the full path: {said}"
+    );
+    assert!(
+        said.contains("Delete this file to remove the PIN lock"),
+        "{said}"
+    );
     type_pin(&mut lock, "1234");
     lock.key(PadKey::Confirm);
-    assert!(lock.job.is_none() && lock.pad.as_ref().unwrap().digits.is_empty(), "no try is made or counted");
+    assert!(
+        lock.job.is_none() && lock.pad.as_ref().unwrap().digits.is_empty(),
+        "no try is made or counted"
+    );
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -105,11 +133,20 @@ fn removing_the_pin_asks_for_it_first() {
     lock.store.set_pin(b"8642").unwrap();
     lock.store.set_mode(Mode::Streams);
     lock.open_settings();
-    assert!(!lock.page && matches!(lock.pad.as_ref().unwrap().purpose, Purpose::Verify(After::Open)));
+    assert!(
+        !lock.page
+            && matches!(
+                lock.pad.as_ref().unwrap().purpose,
+                Purpose::Verify(After::Open)
+            )
+    );
     type_pin(&mut lock, "8642");
     finish(&mut lock);
     assert!(lock.page);
-    lock.pad = Some(Pad::new(Purpose::Verify(After::Remove), lock.store.as_ref()));
+    lock.pad = Some(Pad::new(
+        Purpose::Verify(After::Remove),
+        lock.store.as_ref(),
+    ));
     type_pin(&mut lock, "8642");
     finish(&mut lock);
     assert!(!lock.store.has_pin() && lock.store.mode() == Mode::Off);
@@ -137,7 +174,10 @@ fn pad_ui_accepts_shifted_digits_and_rejects_ctrl_alt_command() {
 
     // Ctrl/Alt/Command modified digits must be ignored; Shift+digits (AZERTY/Czech) must be accepted.
     let raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1000.0, 700.0),
+        )),
         events: vec![
             key_ev(egui::Key::Num9, egui::Modifiers::CTRL),
             key_ev(egui::Key::Num8, egui::Modifiers::ALT),
@@ -178,7 +218,10 @@ fn pad_ui_schedules_repaint_during_lockout_and_auto_unlocks_when_expired() {
 
     let run_frame = |lock: &mut PinLock| {
         let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
             ..Default::default()
         };
         let mut commands = Vec::new();
@@ -195,13 +238,15 @@ fn pad_ui_schedules_repaint_during_lockout_and_auto_unlocks_when_expired() {
         "long lockout must schedule <=500ms repaint tick, got {delay:?}"
     );
 
-    lock.pad.as_mut().unwrap().locked_until = Some(Instant::now() + Duration::from_millis(30));
+    // Shorter than the 500 ms tick, and long enough to still be running when the frame looks.
+    let left = Duration::from_millis(300);
+    lock.pad.as_mut().unwrap().locked_until = Some(Instant::now() + left);
     let short_delay = run_frame(&mut lock);
     assert!(
-        short_delay <= Duration::from_millis(35),
+        short_delay <= left,
         "short remaining lockout should request prompt repaint near expiry, got {short_delay:?}"
     );
-    std::thread::sleep(Duration::from_millis(45));
+    std::thread::sleep(left + Duration::from_millis(15));
     let _ = run_frame(&mut lock);
     assert!(
         lock.pad.as_ref().unwrap().locked_until.is_none(),

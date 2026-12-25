@@ -1,6 +1,7 @@
 // VulkanRenderer frame draw/present submission, VK_GOOGLE_display_timing collection,
 // and capture/present latency reporting.
 // Adapted from MoreOrLessSoftware/moonlight-android (see SOURCE).
+// Modified 2026-12-21 for RamazanKara/Rubylight to share HDR10+ metadata, 2026-12-22 to draw the magnifier.
 
 #include "vulkan_renderer_internal.h"
 #include "../shared_present.h"
@@ -14,19 +15,23 @@ using namespace renderer_detail;
 
 bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int64_t showVsyncNs, bool ahead,
                                  int64_t commitNs, bool onArrival) {
-    if (fatal_ || quit_) {
+    const bool below = drawBelow_;
+    if (fatal_ || (quit_ && !below)) {
         return false;
     }
     const int64_t startNs = nowNs();
     // HDR10+ updates travel on a queued buffer. Keep them attached to the
     // right picture even if the stream first starts sending them mid-session.
-    if (hasSharedPresentExt_ && hdrActive_ && frame->hdr10Plus) {
+    if (!below && hasSharedPresentExt_ && hdrActive_ && frame->hdr10Plus) {
         ALOGW("HDR10+ requires per-frame presents, using normal presentation");
         hasSharedPresentExt_ = false;
         swapchainDirty_ = true;
     }
-    if (!ensureSwapchain()) {
-        if (!outputWindowEmpty_) {
+    if (!below && swapchainDirty_ && swapchain_) {
+        drawPictureBelow();  // Shows until the new swapchain's first picture
+    }
+    if (below ? !swapchain_ : !ensureSwapchain()) {
+        if (!below && !outputWindowEmpty_) {
             noteFailure("creating the swapchain", VK_ERROR_INITIALIZATION_FAILED, kFatalFailures * 3);
         }
         return false;
@@ -46,10 +51,10 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     const bool fenceWaited = result != VK_SUCCESS;
     const int64_t fenceWaitNs = fenceWaited ? nowNs() : 0;
     if (fenceWaited) {
-        result = waitFence(fences_[slot], kFenceTimeoutNs);
+        result = waitFence(fences_[slot], below ? kBelowTimeoutNs : kFenceTimeoutNs);
     }
     if (result != VK_SUCCESS) {
-        if (!quit_) {
+        if (!quit_ && !below) {
             ALOGE("Timed out waiting for the GPU: %d", result);
             noteFailure("waiting for the GPU", result, kFatalFenceTimeouts);
         }
@@ -82,7 +87,8 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
 
     // Process pending LUT uploads/clears before acquiring a swapchain image or waiting on the
     // decoder semaphore so vkDeviceWaitIdle never runs with a live acquired image or pending WSI signal.
-    applyPendingLut();
+    // The draw below the layer leaves them to the next picture: that wait can take a second.
+    if (!below) applyPendingLut();
     if (wedged_ || deviceLost_) {
         if (!quit_) {
             setFatal(deviceLost_ ? "the GPU was lost (3D LUT)" : "the GPU did not become idle (3D LUT)");
@@ -125,6 +131,9 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     // retired the surface since its first present, even while the game paused.
     result = sharedImagePresented_ ? vk_.vkGetSwapchainStatusKHR(device_, swapchain_) : acquireImage();
     const int64_t acquireWaitNs = nowNs() - acquireStartNs;
+    if (below && result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+        return false;  // The next picture sees to the window
+    }
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
         swapchainDirty_ = true;
         if (!ensureSwapchain() || !ensurePipeline()) {
@@ -151,6 +160,8 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
 
     const int64_t acquiredNs = nowNs();
     const auto draw = SwapchainDraw::plan(sharedImage_ != VK_NULL_HANDLE, sharedImagePresented_, decoderWait);
+    // The linear front buffer above the shared image, once that has shown a picture
+    const bool linear = draw.inPlace && linear_.ready && !below;
     const VkResult imageStatus = result;
 
     // Evaluate LUT eligibility and pipeline readiness AFTER image acquisition (and any out-of-date
@@ -269,6 +280,9 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     if (draw.transitionToShared) {
         beginSharedPresent(vk_.vkCmdPipelineBarrier, cmd, sharedImage_);
     }
+    if (linear) {
+        linearBarrier(cmd, VK_IMAGE_LAYOUT_GENERAL, false);
+    }
 
     // Take the decoder's buffer from the foreign (non-Vulkan) queue family
     VkImageMemoryBarrier acquire {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -292,11 +306,8 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
         pc.warp[2] = warpCode >= 0 && warpCode == held ? 1.0f : 0.0f;
     }
 
-    VkRenderPassBeginInfo rpBegin {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    rpBegin.renderPass = renderPass_;
-    rpBegin.framebuffer = framebuffers_[imageIndex];
-    rpBegin.renderArea = {{0, 0}, extent_};
-    vk_.vkCmdBeginRenderPass(cmd, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
+    beginWholePass(cmd, linear ? linear_.renderPass : renderPass_,
+                   linear ? linear_.framebuffer : framebuffers_[imageIndex]);
 
     VkViewport viewport {0.0f, 0.0f, static_cast<float>(extent_.width), static_cast<float>(extent_.height), 0.0f, 1.0f};
     VkRect2D scissor {{0, 0}, extent_};
@@ -319,7 +330,27 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     vk_.vkCmdPushConstants(cmd, activeLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(pc), &pc);
     vk_.vkCmdDraw(cmd, 3, 1, 0, 0);
+    // The magnifier: the same draw once more, enlarged and cut to the lens
+    LensDraw lens;
+    const uint32_t lensVersion = lens_.take(&lens);
+    if (lens.zoom > 0.0f && !frontBuffer_) {
+        const int turns = std::max(quarterTurns(preTransform_), 0);
+        const VkExtent2D shown = preRotatedExtent(extent_, preTransform_);
+        LensPass pass;
+        if (lensPass(lens, {0.0f, 0.0f, static_cast<float>(shown.width), static_cast<float>(shown.height)},
+                     extent_.width, extent_.height, turns, maxViewport_, &pass)) {
+            const VkViewport enlarged {pass.viewport.x, pass.viewport.y, pass.viewport.width, pass.viewport.height,
+                                       0.0f, 1.0f};
+            const VkRect2D cut {{pass.scissorX, pass.scissorY}, {pass.scissorWidth, pass.scissorHeight}};
+            vk_.vkCmdSetViewport(cmd, 0, 1, &enlarged);
+            vk_.vkCmdSetScissor(cmd, 0, 1, &cut);
+            vk_.vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
+    }
     vk_.vkCmdEndRenderPass(cmd);
+    if (linear) {
+        linearBarrier(cmd, VK_IMAGE_LAYOUT_GENERAL, true);
+    }
     if (timed) {
         vk_.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestampPool_, kTimestampsPerFrame * slot + 2);
     }
@@ -365,8 +396,8 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     submit.pWaitDstStageMask = waitStages + draw.firstWait;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    submit.signalSemaphoreCount = draw.signalCount;
-    submit.pSignalSemaphores = &renderDone_[imageIndex];
+    submit.signalSemaphoreCount = linear ? 1 : draw.signalCount;
+    submit.pSignalSemaphores = linear ? &linear_.drawn : &renderDone_[imageIndex];
 
     vk_.vkResetFences(device_, 1, &fences_[slot]);
     decodeSemGuard.active = false;
@@ -432,7 +463,8 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
 
         // Slack from commit (render wait can take ms on Pixel 10 Pro and skew the learned guard).
         PendingPresent entry {plan.hwVsyncNs, presentScheduler_.delayVsyncs(), ahead,
-                              ahead ? rawVsyncNs - (commitNs != 0 ? commitNs : nowNs()) : 0, rawVsyncNs};
+                              ahead ? rawVsyncNs - (commitNs != 0 ? commitNs : nowNs()) : 0, rawVsyncNs,
+                              currentPeriodNs_, displayGen_};
         entry.onArrival = onArrival;
         taggedPresentId = presentId;
         if (!frame->presentCounted) {
@@ -456,6 +488,10 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
         // vkQueueSubmit is the handoff. Keep the surface status for the
         // rotation/resize check below, and report no invented scanout time.
         result = imageStatus;
+        if (linear && !showLinearLayer()) {
+            linearLayerFailed_ = true;
+            swapchainDirty_ = true;
+        }
     } else {
         passHdr10Plus(*frame, useLut);
         std::lock_guard<std::mutex> lock(queueMutex_);
@@ -470,7 +506,7 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
 
     const bool shown = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
     if (draw.transitionToShared && shown) sharedImagePresented_ = true;
-    if (warpApi_ && shown) {
+    if (warpApi_ && shown && !below) {
         warpDrawn_.note(warpCode, warpOut, warpSeq);
         // A present for a later vsync is asked for half a vsync ahead of it (PresentScheduler)
         warpDueNs_ = !onArrival && presentTime.desiredPresentTime != 0 ?
@@ -518,6 +554,7 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
         lastNewFrameNs_ = lastPresentNs_;
     }
     current_ = frame;
+    lensDrawn_ = lensVersion;
     imported->lastUsed = frameCounter_;
     frameCounter_++;
 
@@ -570,61 +607,64 @@ void VulkanRenderer::collectPresentTimings() {
     }
     for (uint32_t i = 0; i < count; i++) {
         const VkPastPresentationTimingGOOGLE& t = timings[i];
+        if (pendingPresents_.empty()) continue;
+        const uint64_t resolvedId = resolvePresentId(t.presentID, pendingPresents_.front().key);
+        // Popping the prefix of this fixed ring leaves the matched entry in place.
+        PendingPresent* pending = pendingPresents_.find(resolvedId);
+        if (pending == nullptr) continue;
 
         // Reports come in present order, so earlier presents still without one were dropped
-        while (!pendingPresents_.empty() && pendingPresents_.front().key < t.presentID) {
+        while (!pendingPresents_.empty() && pendingPresents_.front().key < resolvedId) {
             const PendingPresent& missed = pendingPresents_.front().value;
-            if (!missed.replaced && !missed.onArrival) {
+            if (!missed.replaced && !missed.onArrival && missed.displayGen == displayGen_ && missed.periodNs > 0) {
                 presentScheduler_.onMissed(missed.ahead, missed.slackNs, missed.vsyncNs,
-                                           missed.delayVsyncs, currentPeriodNs_, presentsAhead());
+                                           missed.delayVsyncs, missed.periodNs, presentsAhead());
             }
             reportPresent(missed.hostPtsNs, 0, 0);
             pendingPresents_.popFront();
         }
 
-        PendingPresent* pending = pendingPresents_.find(t.presentID);
-        if (pending != nullptr && !pending->onArrival && t.actualPresentTime > 0) {
+        const bool sameDisplay = pending->displayGen == displayGen_ && pending->periodNs > 0;
+        if (sameDisplay && !pending->onArrival && t.actualPresentTime > 0) {
             presentScheduler_.observeHardwareVsync(pending->rawVsyncNs,
-                                                   static_cast<int64_t>(t.actualPresentTime), currentPeriodNs_);
+                                                   static_cast<int64_t>(t.actualPresentTime), pending->periodNs);
         }
-        if (pending != nullptr && pending->ahead && !pending->replaced) {
+        if (sameDisplay && pending->ahead && !pending->replaced) {
             presentScheduler_.onAheadOutcome(pending->slackNs, pending->vsyncNs,
                                              pending->delayVsyncs, true,
                                              static_cast<int64_t>(t.actualPresentTime),
                                              static_cast<int64_t>(t.earliestPresentTime),
-                                             static_cast<int64_t>(t.presentMargin), currentPeriodNs_);
+                                             static_cast<int64_t>(t.presentMargin), pending->periodNs);
         }
 
         // With frames presented ahead, the delay is tuned for those. A frame that arrived late,
         // and so was presented at its vsync or with less time than the guard, may miss; that
         // frame is late on screen whatever the delay, and it shouldn't raise the delay for all
         // the others.
-        const bool counts = pending != nullptr && !pending->onArrival &&
+        const bool counts = sameDisplay && !pending->onArrival &&
                 (!presentsAhead() || (pending->ahead && pending->slackNs >= presentScheduler_.guardNs()));
         if (counts) {
-            presentScheduler_.onPresented(pending->vsyncNs, pending->delayVsyncs, currentPeriodNs_,
+            presentScheduler_.onPresented(pending->vsyncNs, pending->delayVsyncs, pending->periodNs,
                                           static_cast<int64_t>(t.actualPresentTime),
                                           static_cast<int64_t>(t.earliestPresentTime),
                                           static_cast<int64_t>(t.presentMargin),
                                           pending->ahead ? pending->slackNs : -1);
         }
-        if (pending != nullptr) {
-            // A frame replaced at its vsync never reached the screen
-            if (!pending->replaced) {
-                if (pending->originNs != 0) {
-                    std::lock_guard<std::mutex> lock(latencyMutex_);
-                    countLatency(captureLatency_.presented,
-                                 static_cast<int64_t>(t.actualPresentTime) - pending->originNs,
-                                 pending->originSynced);
-                }
-                reportPresent(pending->hostPtsNs, pending->queuedNs,
-                              static_cast<int64_t>(t.actualPresentTime));
+        // A frame replaced at its vsync never reached the screen
+        if (!pending->replaced) {
+            if (pending->originNs != 0) {
+                std::lock_guard<std::mutex> lock(latencyMutex_);
+                countLatency(captureLatency_.presented,
+                             static_cast<int64_t>(t.actualPresentTime) - pending->originNs,
+                             pending->originSynced);
             }
-            else {
-                reportPresent(pending->hostPtsNs, 0, 0);
-            }
-            pendingPresents_.erase(t.presentID);
+            reportPresent(pending->hostPtsNs, pending->queuedNs,
+                          static_cast<int64_t>(t.actualPresentTime));
         }
+        else {
+            reportPresent(pending->hostPtsNs, 0, 0);
+        }
+        pendingPresents_.popFront();
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -679,22 +719,13 @@ void VulkanRenderer::noteReceived(int64_t hostPtsNs, int64_t receiveNs, int64_t 
 void VulkanRenderer::noteHdr10Plus(int64_t hostPtsNs, const uint8_t* data, size_t size) {
     auto blob = size != 0 ? std::make_shared<const std::vector<uint8_t>>(data, data + size) : nullptr;
     std::lock_guard<std::mutex> lock(latencyMutex_);
-    hdr10PlusQueued_[hostPtsNs] = std::move(blob);
-    // Only changes are noted, but a decoder that drops its input never decodes them
-    while (hdr10PlusQueued_.size() > 64) {
-        hdr10PlusQueued_.erase(hdr10PlusQueued_.begin());
-    }
+    hdr10PlusQueue_.note(hostPtsNs, blob);
 }
 
 void VulkanRenderer::noteDecoded(VideoFrame& frame) {
     std::lock_guard<std::mutex> lock(latencyMutex_);
     // The metadata noted last at or before this frame, which frames keep until it changes
-    auto hdr10PlusEnd = hdr10PlusQueued_.upper_bound(frame.timing.hostPtsNs);
-    if (hdr10PlusEnd != hdr10PlusQueued_.begin()) {
-        hdr10PlusDecoded_ = std::prev(hdr10PlusEnd)->second;
-        hdr10PlusQueued_.erase(hdr10PlusQueued_.begin(), hdr10PlusEnd);
-    }
-    frame.hdr10Plus = hdr10PlusDecoded_;
+    frame.hdr10Plus = hdr10PlusQueue_.decoded(frame.timing.hostPtsNs);
 
     FrameOrigin found {};
     if (!origins_.popThrough(frame.timing.hostPtsNs, &found)) {

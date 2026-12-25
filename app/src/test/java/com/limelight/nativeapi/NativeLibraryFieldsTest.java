@@ -8,8 +8,6 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
-import android.app.Application;
-
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.jni.Json;
 import com.limelight.nvstream.jni.NightjarConsoleJni;
@@ -18,16 +16,11 @@ import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.util.Arrays;
 import java.util.Collections;
 
 /** The library and capability fields past the first API version: each optional, unknown ones ignored. */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NativeLibraryFieldsTest {
     private static final String BARE = "{\"install_id\":\"i1\",\"app_id\":5,\"title\":\"Portal\"}";
     private static final String FULL = "{\"install_id\":\"i2\",\"app_id\":6,\"title\":\"Hades\",\"game_id\":\"epic:h\","
@@ -49,7 +42,7 @@ public class NativeLibraryFieldsTest {
 
     private NativeApiClient client() {
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
-        return new NativeApiClient(transport, HostEndpoint.of(host, "unique", NativeApiFixtures.crypto()));
+        return new NativeApiClient(transport, NativeApiFixtures.endpoint(host, "unique", NativeApiFixtures.crypto()));
     }
 
     private ConsoleSnapshot.Source parseViaRepo(String gameJson) throws Exception {
@@ -58,7 +51,7 @@ public class NativeLibraryFieldsTest {
         transport.reply("pc", "session", ok(NativeApiFixtures.IDLE));
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
         ConsoleRepository repo = new ConsoleRepository(dir, transport,
-                c -> HostEndpoint.of(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
+                c -> NativeApiFixtures.endpoint(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
         return repo.refresh(Collections.singletonList(host)).host("pc").sources.get(0);
     }
 
@@ -79,7 +72,7 @@ public class NativeLibraryFieldsTest {
         transport.reply("pc", "session", ok(NativeApiFixtures.IDLE));
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
         ConsoleRepository repo = new ConsoleRepository(dir, transport,
-                c -> HostEndpoint.of(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
+                c -> NativeApiFixtures.endpoint(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
         repo.refresh(Collections.singletonList(host));
         ConsoleRepository.evictCacheForTests(dir);
         ConsoleSnapshot cached = repo.cached(Collections.singletonList(host));
@@ -143,7 +136,7 @@ public class NativeLibraryFieldsTest {
         transport.reply("pc", "session", ok(NativeApiFixtures.IDLE));
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
         ConsoleRepository repo = new ConsoleRepository(dir, transport,
-                c -> HostEndpoint.of(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
+                c -> NativeApiFixtures.endpoint(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
         repo.refresh(Collections.singletonList(host));
         ConsoleRepository.evictCacheForTests(dir);
         ConsoleSnapshot.Host again = repo.cached(Collections.singletonList(host)).host("pc");
@@ -168,6 +161,39 @@ public class NativeLibraryFieldsTest {
         client().library(true);
         assertEquals("", transport.arguments.get(0));
         assertEquals("include=unadded", transport.arguments.get(1));
+    }
+
+    @Test
+    public void updatingAGameSendsItsIdAndSaysWhetherTheStoreWasAsked() throws Exception {
+        transport.reply("pc", "library_update", ok("{\"asked\":true,\"update\":{\"state\":\"waiting\"}}"));
+        assertTrue(client().updateGame("i-570"));
+        assertEquals("pc|library_update", transport.calls.get(0));
+        assertEquals("i-570", Json.parseObject(transport.arguments.get(0)).getString("install_id"));
+        transport.reply("pc", "library_update", ok("{\"asked\":false}"));
+        assertFalse(client().updateGame("i-570"));
+        transport.reply("pc", "library_update", ok("{}"));
+        try {
+            client().updateGame("i-570");
+            fail("a reply that does not say");
+        } catch (NativeApiException e) {
+            assertEquals(NativeApiException.Kind.MALFORMED, e.getKind());
+        }
+    }
+
+    @Test
+    public void anUpdateIsReadFromItsKindAndNonsenseSaysNothing() {
+        GameUpdate waiting = GameUpdate.parse(Json.parseObject("{\"kind\":\"waiting\",\"bytes\":12000000000}"));
+        assertEquals(GameUpdate.Kind.WAITING, waiting.kind);
+        assertEquals(Long.valueOf(12_000_000_000L), waiting.bytes);
+        assertTrue(waiting.canStart());
+        GameUpdate updating = GameUpdate.parse(Json.parseObject("{\"kind\":\"updating\",\"percent\":40}"));
+        assertEquals(Integer.valueOf(40), updating.percent);
+        assertFalse(updating.canStart());
+        GameUpdate paused = GameUpdate.parse(Json.parseObject("{\"kind\":\"paused\",\"percent\":null}"));
+        assertNull(paused.percent);
+        assertTrue(paused.canStart());
+        assertNull(GameUpdate.parse(Json.parseObject("{\"kind\":\"unpacking\"}")));
+        assertNull(GameUpdate.parse(null));
     }
 
     @Test

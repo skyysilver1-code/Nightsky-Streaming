@@ -5,7 +5,11 @@ import android.graphics.Rect;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.HorizontalScrollView;
+import android.widget.ScrollView;
 import android.widget.TextView;
+
+import androidx.core.widget.NestedScrollView;
 
 import com.limelight.R;
 
@@ -13,15 +17,20 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * What a TV screen must get right at ten feet: no text under the TV caption size, and nothing a viewer reads or focuses
- * in the overscan band a TV may cut off (5%: 48 x 27 dp at 960 x 540 dp). A view that runs off the screen edge is a
+ * What a TV screen must get right at ten feet: no text under the TV caption size, no focus on a block of mere words, and nothing a
+ * viewer reads or focuses in the overscan band a TV may cut off (5%: 48 x 27 dp at 960 x 540 dp). A view that runs off the screen edge is a
  * row scrolling past it, a peek by design, and only text that sits wholly on screen is held to the band.
+ *
+ * <p>The frame's bar stands higher (client/design/README.md, "The frame"): its 40 dp targets start 16 dp under the edge, so the line of
+ * words in their middle begins at 26 dp and stays readable on a TV that cuts 5%; only the top of a focus ring would be lost there.
  */
 public final class TvAudit {
-    /** The TV caption size: the smallest role in the TV type scale (values-television/styles.xml). */
+    /** The TV caption size: the smallest role in the TV type scale. */
     public static final float MIN_TEXT_SP = 14f;
     /** The 13 sp chip labels (CardChip, TvChip) sit on their own scrim or pill and are the one deliberate exception. */
     public static final float MIN_CHIP_SP = 13f;
+    /** Where the targets of the frame's bar start. */
+    private static final int BAR_TOP_DP = 16;
 
     private TvAudit() {
     }
@@ -94,6 +103,9 @@ public final class TvAudit {
 
     private static void walk(View view, Rect screen, Rect safe, List<String> out, int[] texts) {
         if (view.getVisibility() != View.VISIBLE || view.getAlpha() == 0f) return;
+        if (view.getId() == R.id.shell_top) {
+            safe = new Rect(safe.left, screen.top + Math.round(BAR_TOP_DP * view.getResources().getDisplayMetrics().density), safe.right, safe.bottom);
+        }
         if (view instanceof ViewGroup && (view.canScrollHorizontally(1) || view.canScrollHorizontally(-1))) {
             // A row that scrolls sideways peeks past the keyline on purpose, and brings a card in when it takes focus.
             safe = new Rect(screen.left, safe.top, screen.right, safe.bottom);
@@ -112,14 +124,80 @@ public final class TvAudit {
             if (sp < MIN_TEXT_SP - 0.05f && !chip) {
                 out.add(describe(view) + " text " + Math.round(sp * 10) / 10f + "sp");
             }
-            if (onScreen && !safe.contains(bounds)) out.add(describe(view) + " text in the overscan band at " + bounds.toShortString());
+            // The words themselves: a line at the page's foot may reach under them with its fade.
+            Rect words = new Rect(bounds.left + view.getPaddingLeft(), bounds.top, bounds.right - view.getPaddingRight(),
+                    bounds.bottom - view.getPaddingBottom());
+            if (onScreen && !safe.contains(words)) out.add(describe(view) + " text in the overscan band at " + words.toShortString());
         } else if (view.isFocusable() && onScreen && !fullScreen(bounds, screen) && !safe.contains(bounds)) {
             out.add(describe(view) + " focus stop in the overscan band at " + bounds.toShortString());
         }
+        if (idleStop(view)) out.add(describe(view) + " takes the focus with nothing in it to press or to scroll");
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) walk(group.getChildAt(i), screen, safe, out, texts);
         }
+    }
+
+    /** Of the problems only the stops on mere words, for screens and sizes the rest of the audit is not made for. */
+    public static List<String> idleStops(View view) {
+        List<String> out = new ArrayList<>();
+        if (view.getVisibility() != View.VISIBLE) return out;
+        if (idleStop(view)) out.add(describe(view));
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) out.addAll(idleStops(group.getChildAt(i)));
+        }
+        return out;
+    }
+
+    /**
+     * Android's scrollers make themselves focusable, whatever the layout says. Around words alone one is a stop where the ring vanishes on
+     * a TV and a grey box shows elsewhere (nightjar#448); {@code setFocusable(false)} in code ends that.
+     */
+    private static boolean idleStop(View view) {
+        if (!(view instanceof ScrollView || view instanceof HorizontalScrollView || view instanceof NestedScrollView)) return false;
+        if (view.canScrollVertically(1) || view.canScrollVertically(-1) || view.canScrollHorizontally(1) || view.canScrollHorizontally(-1)) return false;
+        // All of them: in touch mode, where a test's window starts, no scroller counts as one.
+        ArrayList<View> stops = new ArrayList<>();
+        view.addFocusables(stops, View.FOCUS_DOWN, View.FOCUSABLES_ALL);
+        return stops.size() == 1 && stops.get(0) == view;
+    }
+
+    /**
+     * Whether the window shows the whole focus ring around what stands from {@code first} to {@code last}: null, or where it is missing. What
+     * holds a control cuts its ring at the control's own edge, so the control drawn alone (FocusVisibilityTest) does not show it. Needs native
+     * graphics, and a density of whole pixels for a dp.
+     */
+    public static String ringProblem(android.view.Window window, View first, View last) {
+        org.robolectric.shadows.ShadowLooper.idleMainLooper();
+        View root = window.getDecorView();
+        android.util.DisplayMetrics display = root.getResources().getDisplayMetrics();
+        int own = window.getAttributes().width, free = window.isFloating() ? View.MeasureSpec.AT_MOST : View.MeasureSpec.EXACTLY;
+        root.measure(own > 0 ? View.MeasureSpec.makeMeasureSpec(Math.min(own, display.widthPixels), View.MeasureSpec.EXACTLY)
+                : View.MeasureSpec.makeMeasureSpec(display.widthPixels, free), View.MeasureSpec.makeMeasureSpec(display.heightPixels, free));
+        root.layout(0, 0, root.getMeasuredWidth(), root.getMeasuredHeight());
+        android.graphics.Bitmap drawn = android.graphics.Bitmap.createBitmap(root.getWidth(), root.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+        root.draw(new android.graphics.Canvas(drawn));
+        Rect box = new Rect();
+        int[] at = new int[2];
+        for (View view : new View[] {first, last}) {
+            view.getLocationInWindow(at);
+            box.union(at[0], at[1], at[0] + view.getWidth(), at[1] + view.getHeight());
+        }
+        FocusRing look = new FocusRing(first.getContext());
+        int colour = com.google.android.material.color.MaterialColors.getColor(first, R.attr.glassRing, 0);
+        int far = Math.round(look.outset()), near = far - Math.round(look.ringWidth());
+        for (int out = near; out < far; out++) {
+            int[][] sides = {{box.left - 1 - out, box.centerY()}, {box.centerX(), box.top - 1 - out}, {box.right + out, box.centerY()}, {box.centerX(), box.bottom + out}};
+            for (int side = 0; side < sides.length; side++) {
+                int x = sides[side][0], y = sides[side][1];
+                if (x < 0 || y < 0 || x >= drawn.getWidth() || y >= drawn.getHeight() || drawn.getPixel(x, y) != colour) {
+                    return describe(first) + " in " + box.toShortString() + " has no ring " + (out + 1) + " px from its "
+                            + new String[] {"left", "top", "right", "bottom"}[side] + " edge";
+                }
+            }
+        }
+        return null;
     }
 
     /** A container as big as the screen (a scroller, a list) is not itself a stop a viewer reads. */

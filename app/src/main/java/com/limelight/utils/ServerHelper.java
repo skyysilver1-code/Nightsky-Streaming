@@ -15,6 +15,8 @@ import com.limelight.R;
 import com.limelight.ShortcutTrampoline;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.computers.ComputerManagerService;
+import com.limelight.computers.GameAction;
+import com.limelight.grid.assets.ChosenPictures;
 import com.limelight.nativeapi.ConsoleRepository;
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.JniNativeApiTransport;
@@ -90,7 +92,7 @@ public class ServerHelper {
         }
     }
 
-    public static Intent createPcShortcutIntent(Activity parent, ComputerDetails computer) {
+    public static Intent createPcShortcutIntent(Context parent, ComputerDetails computer) {
         Intent i = new Intent(parent, ShortcutTrampoline.class);
         i.putExtra(AppView.NAME_EXTRA, computer.displayName());
         i.putExtra(AppView.UUID_EXTRA, computer.uuid);
@@ -98,11 +100,11 @@ public class ServerHelper {
         return i;
     }
 
-    public static Intent createAppShortcutIntent(Activity parent, ComputerDetails computer, NvApp app) {
+    public static Intent createAppShortcutIntent(Context parent, ComputerDetails computer, NvApp app) {
         return createAppShortcutIntent(parent, computer, app, null);
     }
 
-    public static Intent createAppShortcutIntent(Activity parent, ComputerDetails computer, NvApp app, String artKey) {
+    public static Intent createAppShortcutIntent(Context parent, ComputerDetails computer, NvApp app, String artKey) {
         Intent i = new Intent(parent, ShortcutTrampoline.class);
         i.putExtra(AppView.NAME_EXTRA, computer.displayName());
         i.putExtra(AppView.UUID_EXTRA, computer.uuid);
@@ -111,8 +113,9 @@ public class ServerHelper {
         i.putExtra(Game.EXTRA_APP_HDR, app.isHdrSupported());
         i.putExtra(Game.EXTRA_APP_UUID, app.getAppUuid());
         i.putExtra(Game.EXTRA_MONITOR_RESUME, app.getRole() == NvApp.Role.REMOTE_MONITOR);
+        String shown = ChosenPictures.artKey(parent, computer.uuid, app);
         String resolvedArtKey = com.limelight.grid.assets.DiskAssetLoader.isValidCacheKey(artKey) ? artKey
-                : (!app.getArtVersion().isEmpty() ? app.getAssetCacheKey() : null);
+                : (ChosenPictures.isChosen(shown) || !app.getArtVersion().isEmpty() ? shown : null);
         if (resolvedArtKey != null) {
             i.putExtra(Game.EXTRA_APP_ART_KEY, resolvedArtKey);
         }
@@ -143,6 +146,11 @@ public class ServerHelper {
         if (!computer.hasRunningGame()) {
             return null;
         }
+        return cachedAppList(parent, computer);
+    }
+
+    /** The PC's games as last polled or cached, or null when there is no list yet. */
+    public static List<NvApp> cachedAppList(Context parent, ComputerDetails computer) {
         try {
             String list = computer.rawAppList != null ? computer.rawAppList : CacheHelper.readInputStreamToString(
                     CacheHelper.openCacheFileForInput(parent.getCacheDir(), "applist", computer.uuid));
@@ -163,6 +171,37 @@ public class ServerHelper {
     private static Intent createStartIntent(Activity parent, NvApp app, ComputerDetails computer,
                                             ComputerManagerService.ComputerManagerBinder managerBinder, boolean record,
                                             String source) {
+        return createStartIntent(parent, app, computer, managerBinder.getUniqueId(), record, source);
+    }
+
+    /**
+     * Split screen's start (see {@code com.limelight.SplitScreen}): the stream intents of its two sides, {@code apps[i]}
+     * from {@code pcs[i]}, which {@code setUp} makes the sides' and links (the first side starts the second), then the
+     * first side's start, behind the PIN screen when either PC needs the PIN; it is asked once for both.
+     */
+    public static void startSplitScreen(Activity parent, NvApp[] apps, ComputerDetails[] pcs, String uniqueId,
+                                        java.util.function.Function<Intent[], Intent> setUp) {
+        boolean pin = PinGate.needsPinForStream(parent, pcs[0].uuid) || PinGate.needsPinForStream(parent, pcs[1].uuid);
+        Intent[] sides = new Intent[2];
+        for (int i = 0; i < 2; i++) {
+            sides[i] = createStartIntent(parent, apps[i], pcs[i], uniqueId, !pin, LaunchSource.SPLIT_SCREEN);
+        }
+        Intent first = setUp.apply(sides);
+        parent.startActivity(pin ? PinLockActivity.forStream(parent, first, pcs[0], apps[0]) : first);
+    }
+
+    /**
+     * The stream of the side left of a split screen, as a stream of its own ({@code own}, see
+     * {@code SplitScreen.ownStream}). It is the stream the person is in, coming back: as one that reconnects by itself
+     * ({@code GameRecovery}), it asks for no PIN, which split screen's start asked for.
+     */
+    public static void startOwnStream(Activity parent, Intent own) {
+        parent.startActivity(own.setClass(parent, Game.class));
+    }
+
+    /** The same with this device's unique ID as the PCs know it. */
+    private static Intent createStartIntent(Activity parent, NvApp app, ComputerDetails computer, String uniqueId,
+                                            boolean record, String source) {
         if (record && app.getRole() == NvApp.Role.STREAM) {
             // Every start goes through here, so this is the list "Continue playing" reads.
             ConsoleRepository.recordLaunch(parent, computer, app);
@@ -172,13 +211,18 @@ public class ServerHelper {
         intent.putExtra(Game.EXTRA_PORT, computer.activeAddress.port);
         intent.putExtra(Game.EXTRA_HTTPS_PORT, computer.httpsPort);
         intent.putExtra(Game.EXTRA_APP_NAME, app.getAppName());
-        intent.putExtra(Game.EXTRA_APP_ART_KEY, app.getAssetCacheKey());
+        intent.putExtra(Game.EXTRA_APP_ART_KEY, ChosenPictures.artKey(parent, computer.uuid, app));
         intent.putExtra(Game.EXTRA_APP_ID, app.getAppId());
         intent.putExtra(Game.EXTRA_APP_HDR, app.isHdrSupported());
         intent.putExtra(Game.EXTRA_APP_UUID, app.getAppUuid());
+        String stableId = app.getStableId();
+        if (stableId != null && !stableId.isEmpty()) {
+            intent.putExtra(Game.EXTRA_APP_STABLE_ID, stableId);
+        }
         intent.putExtra(Game.EXTRA_MONITOR_RESUME, app.getRole() == NvApp.Role.REMOTE_MONITOR);
-        intent.putExtra(Game.EXTRA_UNIQUEID, managerBinder.getUniqueId());
+        intent.putExtra(Game.EXTRA_UNIQUEID, uniqueId);
         intent.putExtra(Game.EXTRA_PC_UUID, computer.uuid);
+        intent.putExtra(Game.EXTRA_SERVER_ID, computer.serverId());
         intent.putExtra(Game.EXTRA_PC_NAME, computer.displayName());
         String replaced = replacedAppName(computer, app, appList(parent, computer));
         if (replaced != null) {
@@ -286,6 +330,11 @@ public class ServerHelper {
      * the PC answered but did not quit the game.
      */
     static String quitFailure(Context context, String appName, Exception error) {
+        if (error instanceof NativeApiException
+                && "not_session_owner".equals(((NativeApiException) error).getCode())) {
+            // Only once the PC's library no longer has the named game running: see closeGameIfAllowed.
+            return context.getString(R.string.library_replace_changed);
+        }
         if (error instanceof HostHttpResponseException && ((HostHttpResponseException) error).getErrorCode() == 599) {
             // The host lets only the device that started the session end it.
             return context.getString(R.string.applist_quit_other_device);
@@ -299,6 +348,13 @@ public class ServerHelper {
         return context.getString(R.string.applist_quit_fail_check, appName);
     }
 
+    /** Says that {@code app} is being quit, as {@link #doQuitReporting} does when it begins. */
+    public static Toast showQuitting(Activity parent, NvApp app) {
+        Toast toast = Toast.makeText(parent, parent.getResources().getString(R.string.applist_quit_app) + " " + app.getAppName() + "...", Toast.LENGTH_SHORT);
+        toast.show();
+        return toast;
+    }
+
     /** Like the plain quit, but {@code onDone} learns whether the host closed the game; it runs on any thread. */
     public static void doQuitReporting(final Activity parent,
                               final ComputerDetails computer,
@@ -306,11 +362,11 @@ public class ServerHelper {
                               final ComputerManagerService.ComputerManagerBinder managerBinder,
                               final java.util.function.Consumer<Boolean> onDone) {
         if (!computer.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
-            Toast.makeText(parent, R.string.host_launch_permission_denied, Toast.LENGTH_LONG).show();
+            GameAction.say(parent, R.string.host_launch_permission_denied);
             onDone.accept(false);
             return;
         }
-        Toast.makeText(parent, parent.getResources().getString(R.string.applist_quit_app) + " " + app.getAppName() + "...", Toast.LENGTH_SHORT).show();
+        showQuitting(parent, app);
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -324,7 +380,7 @@ public class ServerHelper {
                         HostEndpoint endpoint = HostEndpoint.of(computer, managerBinder.getUniqueId(),
                                 PlatformBinding.getCryptoProvider(parent));
                         closed = endpoint != null && new NativeApiClient(new JniNativeApiTransport(), endpoint)
-                                .closeGameIfAllowed();
+                                .closeGameIfAllowed(app);
                     }
                     if (closed) {
                         quit = true;

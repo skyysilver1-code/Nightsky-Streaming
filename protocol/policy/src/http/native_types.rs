@@ -9,7 +9,7 @@
 
 use super::device_approval::FEATURE_PAIRING_APPROVE;
 use super::native_api::capabilities::Capabilities;
-use super::native_api::library::{Game, Library};
+use super::native_api::library::{Game, GameUpdate, Library};
 pub use super::native_api::session::{MovedTo, PlayingOn};
 use super::native_api::session::{Owner, Session, State};
 use super::session_guests::{FEATURE_GUEST_INVITES, FEATURE_SESSION_GUESTS};
@@ -135,6 +135,12 @@ impl NativeCapabilities {
             .any(|f| f == FEATURE_GUEST_INVITES)
     }
 
+    /// Whether the guests of a game, and the joins that wait for an answer, are read from this PC:
+    /// it has guests, or friends that an invite brings.
+    pub fn has_guests_to_read(&self) -> bool {
+        self.offers_session_guests() || self.offers_guest_invites()
+    }
+
     /// Whether this PC can approve new devices at all, for this device or another.
     pub fn offers_pairing_approve(&self) -> bool {
         self.capabilities
@@ -175,6 +181,24 @@ impl NativeCapabilities {
     /// Whether USB forwarding is offered: both `usb` feature and `permissions.usb` grant.
     pub fn offers_usb_forwarding(&self) -> bool {
         self.files.usb && self.has_feature(FEATURE_USB)
+    }
+
+    /// Whether paired Work controller workspace sync is offered: the current native
+    /// `workstation.workspaces.v1` listing and live View streams permission. Other gaming grants
+    /// alone never enable it.
+    pub fn offers_workstation_workspaces(&self) -> bool {
+        self.capabilities.api_version == 1
+            && self.capabilities.permissions.view
+            && self.has_feature(rubylight_native_api::feature::WORKSTATION_WORKSPACES)
+    }
+
+    /// Whether paired Work session control is offered: the current native
+    /// `workstation.control.v1` listing and live View streams permission. Other gaming grants
+    /// alone never enable it; the host's answer says which routes the live Work grant allows.
+    pub fn offers_workstation_control(&self) -> bool {
+        self.capabilities.api_version == 1
+            && self.capabilities.permissions.view
+            && self.has_feature(rubylight_native_api::feature::WORKSTATION_CONTROL)
     }
 }
 
@@ -461,6 +485,13 @@ fn normalize_game_value(
     if fields.get("playtime_minutes").is_some_and(|v| !v.is_u64()) {
         fields.remove("playtime_minutes");
     }
+    // An update this cannot read says nothing; it never costs the whole library.
+    if fields
+        .get("update")
+        .is_some_and(|update| GameUpdate::deserialize(update).is_err())
+    {
+        fields.remove("update");
+    }
     if fields.contains_key("collections") {
         if collections.is_empty() {
             fields.remove("collections");
@@ -492,7 +523,9 @@ impl NativeLibrary {
         let mut last_played = BTreeMap::new();
         let mut playtime_minutes = BTreeMap::new();
         let mut collections = BTreeMap::new();
-        let games = value.get_mut("games").and_then(serde_json::Value::as_array_mut);
+        let games = value
+            .get_mut("games")
+            .and_then(serde_json::Value::as_array_mut);
         let mut extra = Vec::with_capacity(games.as_ref().map_or(0, |games| games.len()));
         for game in games.into_iter().flatten() {
             let (game_extra, lp, pt, cols) =
@@ -612,7 +645,8 @@ mod tests {
                 {"install_id": "legacy", "app_id": 3, "title": "Legacy",
                  "artwork": {"version": "v", "hero": "/base"}}
             ]
-        })).unwrap();
+        }))
+        .unwrap();
         lib.last_played.insert("id".into(), 5);
         lib.playtime_minutes.clear();
         lib.collections.clear();
@@ -621,17 +655,49 @@ mod tests {
         lib.extra[0].launchable = Some(false);
         lib.extra.truncate(2);
         let written = serde_json::to_value(&lib).unwrap();
-        assert_eq!(written["games"][0], serde_json::json!({
-            "install_id": "id", "app_id": 1, "title": "Game", "game_id": null,
-            "added": true, "store": null, "installed": null, "running": false,
-            "launchable": false, "last_played": 5, "playtime_minutes": 60,
-            "artwork": {"version": "v", "cover": "/cover", "hero": "/new", "logo": "/logo"}
-        }));
+        assert_eq!(
+            written["games"][0],
+            serde_json::json!({
+                "install_id": "id", "app_id": 1, "title": "Game", "game_id": null,
+                "added": true, "store": null, "installed": null, "running": false,
+                "launchable": false, "last_played": 5, "playtime_minutes": 60,
+                "artwork": {"version": "v", "cover": "/cover", "hero": "/new", "logo": "/logo"}
+            })
+        );
         let unadded = &written["games"][1];
         assert_eq!(unadded.get("install_id"), Some(&serde_json::Value::Null));
         assert!(unadded.get("launchable").is_none());
         assert_eq!(written["games"][2]["added"], true);
         assert_eq!(written["games"][2]["artwork"]["hero"], "/base");
+    }
+
+    #[test]
+    fn a_games_update_survives_the_cache_and_nonsense_is_dropped() {
+        use super::super::native_api::library::UpdateState;
+        let lib = NativeLibrary::from_json(serde_json::json!({
+            "revision": "r1",
+            "games": [
+                {"install_id": "a", "app_id": 1, "title": "A",
+                 "update": {"state": "updating", "bytes_total": 100, "bytes_done": 40}},
+                {"install_id": "b", "app_id": 2, "title": "B", "update": {"state": "unpacking"}},
+                {"install_id": "c", "app_id": 3, "title": "C", "update": null},
+                {"install_id": "d", "app_id": 4, "title": "D", "update": "soon"},
+                {"install_id": "e", "app_id": 5, "title": "E",
+                 "update": {"state": "waiting", "bytes_total": -1}}
+            ]
+        }))
+        .unwrap();
+        let state = |index: usize| lib.library.games[index].update.map(|u| u.state);
+        assert_eq!(state(0), Some(UpdateState::Updating));
+        assert_eq!(state(1), Some(UpdateState::Unknown), "from a newer host");
+        assert_eq!([state(2), state(3), state(4)], [None; 3]);
+        let written = serde_json::to_value(&lib).unwrap();
+        assert_eq!(
+            written["games"][0]["update"],
+            serde_json::json!({"state": "updating", "bytes_total": 100, "bytes_done": 40})
+        );
+        assert!(written["games"][2].get("update").is_none());
+        assert_eq!(NativeLibrary::from_json(written).unwrap(), lib);
     }
 
     #[test]

@@ -132,7 +132,6 @@ impl HostCapabilities {
         evidence.folders_offered = listed("folders");
         evidence.folder_permission = native.files.shared_folders;
         evidence.coop_offered = listed("coop");
-        evidence.neural_offered = listed("neural.frame_generation");
         evidence.view_permission = native.capabilities.permissions.view;
         // Starting one takes the launch permission, so it is offered only with that.
         evidence.mic_only_offered =
@@ -161,11 +160,37 @@ impl HostCapabilities {
         evidence.launch_curtain_offered = listed(rubylight_native_api::feature::LAUNCH_CURTAIN);
         evidence.hub_sync_offered = listed(rubylight_native_api::feature::HUB_SYNC);
         evidence.party_audio_offered = listed(rubylight_native_api::feature::AUDIO_PARTY);
+        evidence.headphone_surround_offered =
+            listed(rubylight_native_api::feature::AUDIO_HEADPHONE_SURROUND);
+        evidence.workstation_workspaces_offered = native.capabilities.api_version == 1
+            && listed(rubylight_native_api::feature::WORKSTATION_WORKSPACES);
+        evidence.workstation_control_offered = native.capabilities.api_version == 1
+            && listed(rubylight_native_api::feature::WORKSTATION_CONTROL);
+        evidence.privacy_curtain_offered = listed(rubylight_native_api::feature::PRIVACY_CURTAIN)
+            && (permissions.view || permissions.launch);
+        evidence.monitor_switch_offered = listed(rubylight_native_api::feature::MONITOR_SWITCH)
+            && (permissions.view || permissions.launch);
+        // Changing it takes Launch and Host control, which the host checks and says.
+        evidence.frame_generation_offered = listed(rubylight_native_api::feature::FRAME_GENERATION)
+            && (permissions.view || permissions.launch);
+        evidence.dvr_download_offered = listed(rubylight_native_api::feature::DVR_DOWNLOAD)
+            && (permissions.view || permissions.launch);
+        evidence.workstation_agent_offered =
+            listed(rubylight_native_api::feature::WORKSTATION_AGENT)
+                && (permissions.view || permissions.launch || permissions.host_control);
+        evidence.game_updates_offered =
+            listed(rubylight_native_api::feature::LIBRARY_UPDATES) && permissions.launch;
         Self::from_evidence(evidence)
     }
 
     pub fn native_api_version(&self) -> i32 {
         self.evidence.as_ref().map_or(-1, |e| e.native_api_version)
+    }
+
+    /// Play over the internet as the PC last said it to this paired device: 0 while it is off
+    /// there, -1 without it, None for a PC nothing is known of.
+    pub fn internet_play_version(&self) -> Option<i32> {
+        self.evidence.as_ref().map(|e| e.internet_play_version)
     }
 
     pub fn hdr_formats(&self) -> i32 {
@@ -329,6 +354,12 @@ impl HostCapabilities {
     /// Whether the host accepts the `&clipboard_sync=1` launch parameter and reports when it
     /// declines to offer clipboard sync on `DESCRIBE`.
     pub fn supports_clipboard_sync_query(&self) -> bool {
+        self.is_legacy_rubylight_evidence()
+    }
+
+    /// Whether to ask the host to say when it restarts for a Windows session switch
+    /// (`rlSessionSwitch=1`, `rubylight_protocol::session_switch`): a Rubylight host.
+    pub fn takes_session_switch_query(&self) -> bool {
         self.is_legacy_rubylight_evidence()
     }
 

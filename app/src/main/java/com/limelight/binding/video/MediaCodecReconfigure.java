@@ -6,6 +6,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.os.Build;
+import android.os.Bundle;
 import android.view.Display;
 
 import com.limelight.LimeLog;
@@ -30,6 +31,10 @@ final class MediaCodecReconfigure {
     // Held while a rebuild starts or ends (reconfigureLimitsRebuilding flips) and while a UI action runs
     // (runUnlessRebuilding). A decoder thread takes it under codecRecoveryMonitor; the UI never takes that.
     private final Object reconfigureGate = new Object();
+    // Leaf lock serializing r.vulkanRenderer publication with r.streamFrameRateMilliHz updates so a
+    // mid-stream rate change concurrent with Vulkan creation can never be lost or overwritten by a
+    // stale rate. Never held across codec, GL, or Vulkan creation/teardown.
+    final Object vulkanRateLock = new Object();
     // Told on the decoder thread when a rebuild's configure published the limits again.
     private volatile Runnable reconfigureLimitsListener;
 
@@ -37,8 +42,33 @@ final class MediaCodecReconfigure {
     volatile MediaCodecDecoderRenderer.StreamSizeListener streamSizeListener;
     volatile MediaCodecDecoderRenderer.PackedFailureListener packedFailureListener;
 
+    // The size of the decoder's pictures since its last format change, and who wants to know when one is shown.
+    private volatile PictureSize pictureSize;
+    private volatile ShownWatch shownWatch;
+
     MediaCodecReconfigure(MediaCodecDecoderRenderer renderer) {
         this.r = renderer;
+    }
+
+    private static final class PictureSize {
+        final int width, height;
+        // The presentation time of the first picture of this size; none came out of the decoder yet.
+        volatile long fromPtsUs = Long.MAX_VALUE;
+
+        PictureSize(int width, int height) {
+            this.width = width;
+            this.height = height;
+        }
+    }
+
+    private static final class ShownWatch {
+        final MediaCodecDecoderRenderer.ShownFrameListener listener;
+        // The last size told; the callback thread's own.
+        PictureSize told;
+
+        ShownWatch(MediaCodecDecoderRenderer.ShownFrameListener listener) {
+            this.listener = listener;
+        }
     }
 
     static final class ReconfigureCaps {
@@ -213,6 +243,23 @@ final class MediaCodecReconfigure {
         if (cancelled != null) pendingResize.compareAndSet(cancelled, cancelled.replaced);
     }
 
+    static boolean streamRateIsOperatingRate(MediaFormat format) {
+        return format.containsKey("vendor.mtk-codec2.game-mode") && format.containsKey(MediaFormat.KEY_OPERATING_RATE);
+    }
+
+    // The running decoder keeps its clock until it is told; one that refuses goes on with the old rate.
+    private void sendOperatingRate(int fps) {
+        if (r.videoDecoder == null) return;
+        Bundle params = new Bundle();
+        params.putFloat(MediaFormat.KEY_OPERATING_RATE, fps);
+        try {
+            r.videoDecoder.setParameters(params);
+            LimeLog.info("Decoder " + r.activeDecoderName + " told its new operating rate: " + fps);
+        } catch (RuntimeException e) {
+            LimeLog.warning("Decoder rejected operating rate " + fps + " while running: " + e);
+        }
+    }
+
     // On the input thread at a frame's first unit: the size and frame rate the UI asked for, under
     // the monitor that a recovery holds while it touches the codec. True when the size asks for a
     // restart, which the caller runs before it keeps that frame's parameter sets.
@@ -225,7 +272,14 @@ final class MediaCodecReconfigure {
             if (r.stopping || r.configuredFormat == null) return false;
             if (resize != null) restart = applyResize(resize);
             if (frameRate) {
+                // An operating rate that is the stream's own (MediaTek TVs, full frame rate) follows it.
+                if (streamRateIsOperatingRate(r.configuredFormat) &&
+                        r.configuredFormat.getInteger(MediaFormat.KEY_OPERATING_RATE) != r.refreshRate) {
+                    r.configuredFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, r.refreshRate);
+                    sendOperatingRate(r.refreshRate);
+                }
                 r.configuredFormat.setInteger(MediaFormat.KEY_FRAME_RATE, r.refreshRate);
+                syncVulkanFrameRate();
                 Display display = r.outputDisplay;
                 if (display != null) {
                     updateUpscalingFrameRate(display.getMode().getRefreshRate());
@@ -281,16 +335,45 @@ final class MediaCodecReconfigure {
         return restart;
     }
 
+    void publishVulkanRenderer(VulkanRendererBridge created) {
+        synchronized (vulkanRateLock) {
+            r.vulkanRenderer = created;
+            r.refreshHostFrameClockForRendererChangeLocked();
+            syncVulkanFrameRateLocked(created);
+        }
+    }
+
+    void syncVulkanFrameRate() {
+        synchronized (vulkanRateLock) {
+            syncVulkanFrameRateLocked(r.vulkanRenderer);
+        }
+    }
+
+    void syncVulkanFrameRateLocked(VulkanRendererBridge vulkan) {
+        int fpsMilliHz = r.streamFrameRateMilliHz;
+        if (vulkan != null
+                && fpsMilliHz >= FramePacingPolicy.MIN_FPS_MILLI_HZ
+                && fpsMilliHz <= FramePacingPolicy.MAX_FPS_MILLI_HZ) {
+            vulkan.setStreamFrameRateMilliHz(fpsMilliHz);
+        }
+    }
+
     void setStreamFrameRateMilliHz(int fpsMilliHz) {
         FramePacingPolicy.frameIntervalNs(fpsMilliHz); // Validate before publishing to the render threads.
-        if (r.decoderFailure != null || r.stopping || fpsMilliHz == r.streamFrameRateMilliHz) return;
-        r.streamFrameRateMilliHz = fpsMilliHz;
-        r.frameLatencyStats.resetDecodeTiming();
-        r.refreshRate = (fpsMilliHz + 500) / 1000;
         long refreshNs;
-        synchronized (r.vsyncMonitor) {
-            refreshNs = r.vsyncIntervalNs;
+        synchronized (vulkanRateLock) {
+            if (r.decoderFailure != null || r.stopping || fpsMilliHz == r.streamFrameRateMilliHz) return;
+            synchronized (r.vsyncMonitor) {
+                r.streamFrameRateMilliHz = fpsMilliHz;
+                r.refreshRate = (fpsMilliHz + 500) / 1000;
+                refreshNs = r.vsyncIntervalNs;
+                r.vsyncPacer.invalidateHeldTimingLocked();
+                MoonBridge.resetPhaseLock();
+            }
+            r.refreshHostFrameClockLocked();
+            syncVulkanFrameRateLocked(r.vulkanRenderer);
         }
+        r.frameLatencyStats.resetDecodeTiming();
         r.framePresenter.cadenceGuard.onStreamOrDisplayCadence(fpsMilliHz, refreshNs);
         pendingFrameRate.set(true);
     }
@@ -321,6 +404,7 @@ final class MediaCodecReconfigure {
             return;
         }
         int[] shown = StreamResizePolicy.shownSize(visible[0], visible[1], r.expectedWidth, r.expectedHeight);
+        pictureSize = new PictureSize(shown[0], shown[1]);
         LimeLog.info("Decoded size: " + visible[0] + "x" + visible[1] + ", shown as " + shown[0] + "x" + shown[1]);
         MediaCodecDecoderRenderer.StreamSizeListener sizeListener = streamSizeListener;
         if (sizeListener != null) {
@@ -339,6 +423,27 @@ final class MediaCodecReconfigure {
         if (listener != null) {
             listener.onStreamSizeChanged(shown[0], shown[1]);
         }
+    }
+
+    void watchShownFrames(MediaCodecDecoderRenderer.ShownFrameListener listener) {
+        shownWatch = listener == null ? null : new ShownWatch(listener);
+    }
+
+    // A picture came out of the decoder.
+    void noteOutput(long ptsUs) {
+        PictureSize size = pictureSize;
+        if (size != null && size.fromPtsUs == Long.MAX_VALUE) size.fromPtsUs = ptsUs;
+    }
+
+    // The picture with this presentation time was drawn on the screen. Callbacks come late and in
+    // batches, so one of the size before must not count for the new one.
+    void noteShown(long ptsUs) {
+        ShownWatch watch = shownWatch;
+        if (watch == null) return;
+        PictureSize size = pictureSize;
+        if (size == null || size == watch.told || ptsUs < size.fromPtsUs) return;
+        watch.told = size;
+        watch.listener.onFrameShown(size.width, size.height);
     }
 
     private static int formatInteger(MediaFormat format, String key) {

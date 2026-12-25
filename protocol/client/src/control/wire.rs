@@ -25,6 +25,9 @@ pub mod ptype {
     pub const STEAM_HAPTIC: u16 = rubylight_protocol::steam_controller::STEAM_HAPTIC_MESSAGE_TYPE;
     pub const STEAM_SETTINGS: u16 =
         rubylight_protocol::steam_controller::STEAM_SETTINGS_MESSAGE_TYPE;
+    /// Length of the player lights Sunshine sends under [`STEAM_HAPTIC`]'s number (controller,
+    /// lit mask, flashing mask). A Steam haptic report is always longer.
+    pub const PLAYER_LEDS_BYTES: usize = 4;
     /// Sunshine's per-frame FEC report (client to host). Shares its id with
     /// [`SET_RGB_LED`], which goes the other way.
     pub const FRAME_FEC_STATUS: u16 = 0x5502;
@@ -75,6 +78,8 @@ pub mod ptype {
     pub const FRAME_WARP_MASK: u16 = rubylight_protocol::frame_warp::FRAME_WARP_MASK_MESSAGE_TYPE;
     pub const FRAME_WARP_V2_META: u16 =
         rubylight_protocol::frame_warp_v2::FRAME_WARP_V2_META_MESSAGE_TYPE;
+    /// Rubylight's motion cover (both ways).
+    pub const MOTION_COVER: u16 = rubylight_protocol::motion_cover::MOTION_COVER_MESSAGE_TYPE;
     /// Rubylight's USB forwarding (both ways).
     pub const USB: u16 = rubylight_protocol::usb::USB_MESSAGE_TYPE;
     /// Rubylight's Quick Suspend: the client's request, the host's state (both ways).
@@ -86,6 +91,10 @@ pub mod ptype {
         rubylight_protocol::launch_curtain::LAUNCH_CURTAIN_STATE_MESSAGE_TYPE;
     /// Rubylight's Couch Party Audio routing & spatial mix (both ways).
     pub const PARTY_AUDIO: u16 = rubylight_protocol::party_audio::PARTY_AUDIO_CONTROL_MESSAGE_TYPE;
+    /// Rubylight's numbered input (client to host) and its confirmation (host to client).
+    pub const INPUT_REPEAT: u16 = rubylight_protocol::input_repeat::INPUT_REPEAT_MESSAGE_TYPE;
+    /// A foldable's screen in use, for the size of the host's virtual display (both ways).
+    pub const SCREEN_CHANGE: u16 = rubylight_protocol::screen_change::SCREEN_CHANGE_MESSAGE_TYPE;
 }
 
 /// ENet channels of the control stream (`CTRL_CHANNEL_*`).

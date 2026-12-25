@@ -11,16 +11,17 @@ const PREFER_IMMEDIATE_PROPERTY: &CStr = c"SDL.renderer.gpu.prefer_immediate";
 const PRESENT_MODE_PROPERTY: &CStr = c"SDL.renderer.gpu.present_mode";
 
 /// Asks the GPU renderer to try IMMEDIATE before MAILBOX the next time V-Sync turns off. Other
-/// renderers ignore it. A stream that accepts tearing under VRR ([`set_vrr_tearing`]) always asks.
+/// renderers ignore it. A stream that accepts tearing under VRR ([`stream_begins`]) always asks, and
+/// in a window that left tearing ([`leave_tearing`]) none does.
 #[cfg(target_os = "linux")]
 pub fn prefer_immediate(renderer: *mut SDL_Renderer, prefer: bool) {
-    let prefer = prefer || VRR_TEARING.load(std::sync::atomic::Ordering::Relaxed);
+    let prefer = (prefer || VRR_TEARING.load(std::sync::atomic::Ordering::Relaxed)) && !left_tearing(renderer);
     // SAFETY: a live renderer and a property name constant.
     unsafe { SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), PREFER_IMMEDIATE_PROPERTY.as_ptr(), prefer) };
 }
 
 /// Asks the GPU renderer for MAILBOX before IMMEDIATE the next time V-Sync turns off, whatever
-/// [`set_vrr_tearing`] says: a V-Sync stream under gamescope that presents MAILBOX instead of
+/// [`stream_begins`] says: a V-Sync stream under gamescope that presents MAILBOX instead of
 /// gamescope's FIFO once that held it back (`stream::present::FifoWatch`) must not tear.
 #[cfg(target_os = "linux")]
 pub fn prefer_mailbox(renderer: *mut SDL_Renderer) {
@@ -28,15 +29,161 @@ pub fn prefer_mailbox(renderer: *mut SDL_Renderer) {
     unsafe { SDL_SetBooleanProperty(SDL_GetRendererProperties(renderer), PREFER_IMMEDIATE_PROPERTY.as_ptr(), false) };
 }
 
+/// Whether a sync interval of 0 after [`prefer_mailbox`] shows the newest picture at each refresh,
+/// without tearing: the GPU renderer where the display takes MAILBOX, and OpenGL on Wayland, which
+/// never tears and only waits for the compositor with an interval of 1.
+#[cfg(target_os = "linux")]
+pub fn shows_newest(renderer: *mut SDL_Renderer) -> bool {
+    let device = super::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER).cast::<SDL_GPUDevice>();
+    if device.is_null() {
+        return video_driver_is("wayland") && (super::renderer_is(renderer, "opengl") || super::renderer_is(renderer, "opengles2"));
+    }
+    // SAFETY: the live renderer's own window and device.
+    unsafe { SDL_WindowSupportsGPUPresentMode(device, SDL_GetRenderWindow(renderer), SDL_GPU_PRESENTMODE_MAILBOX) }
+}
+
 /// The coming stream presents IMMEDIATE under VRR too (`stream::wl_scanout::vrr_tearing`: without
 /// Tear-free VRR), where `present::prefers_immediate` keeps MAILBOX for a Wayland desktop's VRR.
 #[cfg(target_os = "linux")]
 static VRR_TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Set before the stream's first [`prefer_immediate`].
+/// On a window whose streams present without tearing ([`leave_tearing`]). The present mode belongs to
+/// the window, so what was found out about it does too: split screen's two streams share both.
 #[cfg(target_os = "linux")]
-pub fn set_vrr_tearing(on: bool) {
-    VRR_TEARING.store(on, std::sync::atomic::Ordering::Relaxed);
+const LEFT_TEARING_PROPERTY: &CStr = c"nightjar.window.left_tearing";
+
+/// The streams that live in the window ([`InWindow`]).
+#[cfg(target_os = "linux")]
+static STREAMS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A stream's place in the window, for as long as the stream lives.
+#[cfg(target_os = "linux")]
+pub(crate) struct InWindow(());
+
+#[cfg(target_os = "linux")]
+impl InWindow {
+    pub(crate) fn enter() -> Self {
+        STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for InWindow {
+    fn drop(&mut self) {
+        STREAMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A stream is about to begin in the renderer's window, before its first [`prefer_immediate`];
+/// `vrr_tearing` when it presents IMMEDIATE under VRR too. It finds the window as the streams in it
+/// left it, and one that is alone there may tear again: another picture, maybe another screen.
+#[cfg(target_os = "linux")]
+pub fn stream_begins(renderer: *mut SDL_Renderer, vrr_tearing: bool) {
+    VRR_TEARING.store(vrr_tearing, std::sync::atomic::Ordering::Relaxed);
+    if STREAMS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        // SAFETY: a live renderer's window and a property name constant.
+        unsafe { SDL_ClearProperty(window_properties(renderer), LEFT_TEARING_PROPERTY.as_ptr()) };
+    }
+}
+
+/// Keeps every stream in the renderer's window from tearing for as long as one lives there, and has
+/// `pick` give the renderer its sync interval again, which is when SDL chooses the present mode.
+/// Returns whether the window is out of tearing: a device on its way out picks nothing, and a display
+/// may have no other mode.
+#[cfg(target_os = "linux")]
+pub(crate) fn leave_tearing(renderer: *mut SDL_Renderer, pick: impl FnOnce()) -> bool {
+    // SAFETY: a live renderer's window and a property name constant.
+    unsafe { SDL_SetBooleanProperty(window_properties(renderer), LEFT_TEARING_PROPERTY.as_ptr(), true) };
+    pick();
+    !tears(renderer)
+}
+
+#[cfg(target_os = "linux")]
+fn left_tearing(renderer: *mut SDL_Renderer) -> bool {
+    // SAFETY: a live renderer's window and a property name constant.
+    unsafe { SDL_GetBooleanProperty(window_properties(renderer), LEFT_TEARING_PROPERTY.as_ptr(), false) }
+}
+
+#[cfg(target_os = "linux")]
+fn window_properties(renderer: *mut SDL_Renderer) -> SDL_PropertiesID {
+    // SAFETY: a live renderer and its window.
+    unsafe { SDL_GetWindowProperties(SDL_GetRenderWindow(renderer)) }
+}
+
+/// Whether the GPU renderer presents IMMEDIATE.
+#[cfg(target_os = "linux")]
+pub(crate) fn tears(renderer: *mut SDL_Renderer) -> bool {
+    present_mode(renderer) == Some(i64::from(SDL_GPU_PRESENTMODE_IMMEDIATE.0))
+}
+
+/// Two streams in one window have one present mode: what the first found out about tearing holds when
+/// the second begins or comes back with Fastest, and whichever of them presents next.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_window_that_left_tearing_stays_out_of_it_while_a_stream_lives_in_it() {
+    // SDL's choice with V-Sync off on a display that takes every mode (`ChoosePresentMode` in
+    // tearing-present.patch): the software renderer makes none of its own.
+    fn choose(renderer: *mut SDL_Renderer) {
+        // SAFETY: a live renderer and property name constants.
+        unsafe {
+            let props = SDL_GetRendererProperties(renderer);
+            let mode = if SDL_GetBooleanProperty(props, PREFER_IMMEDIATE_PROPERTY.as_ptr(), false) {
+                SDL_GPU_PRESENTMODE_IMMEDIATE
+            } else {
+                SDL_GPU_PRESENTMODE_MAILBOX
+            };
+            SDL_SetNumberProperty(props, PRESENT_MODE_PROPERTY.as_ptr(), i64::from(mode.0));
+        }
+    }
+    // `Streaming::sync_vrr` of a VRR stream on a Wayland desktop.
+    let sync = |renderer| {
+        prefer_immediate(renderer, false);
+        choose(renderer);
+    };
+    // `App::begin_stream` with Variable refresh rate on Fastest.
+    let begin = |renderer| {
+        stream_begins(renderer, true);
+        sync(renderer);
+        InWindow::enter()
+    };
+    let _sdl = super::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: on one thread under the lock; the dummy driver opens no device or window.
+    unsafe {
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, c"dummy".as_ptr());
+        assert!(SDL_InitSubSystem(SDL_INIT_VIDEO), "{}", super::error());
+        let window = SDL_CreateWindow(c"two streams".as_ptr(), 64, 64, SDL_WINDOW_HIDDEN);
+        let renderer = SDL_CreateRenderer(window, c"software".as_ptr());
+        assert!(!renderer.is_null(), "{}", super::error());
+
+        let first = begin(renderer);
+        assert!(tears(renderer), "Fastest");
+        // A device on its way out, or a display with no other mode: nothing is claimed.
+        assert!(!leave_tearing(renderer, || {}));
+        assert!(leave_tearing(renderer, || sync(renderer)));
+        let second = begin(renderer);
+        assert!(!tears(renderer), "the second side begins");
+        sync(renderer);
+        assert!(!tears(renderer), "the first side presents");
+        // The first side reconnects beside the second, which found nothing itself.
+        drop(first);
+        let first = begin(renderer);
+        assert!(!tears(renderer), "a side comes back");
+        // V-Sync off without VRR asks for tearing on its own.
+        prefer_immediate(renderer, true);
+        choose(renderer);
+        assert!(!tears(renderer));
+        drop((first, second));
+        let alone = begin(renderer);
+        assert!(tears(renderer), "a new stream in an empty window finds out for itself");
+        drop(alone);
+
+        stream_begins(renderer, false);
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+    }
 }
 
 /// The window properties of `vendor/sdl3-src/patches/wayland-scanout.patch`.
@@ -90,7 +237,8 @@ pub fn swap_facts(window: *mut SDL_Window) -> crate::stream::wl_scanout::SwapFac
 }
 
 /// Draws the launcher on a PQ renderer at the white the compositor shows as its own SDR white
-/// (`stream::wl_scanout::launcher_color_scale`; `launcher`: no stream on screen, which keeps 1.0),
+/// (`stream::wl_scanout::launcher_color_scale`; `launcher`: no stream on screen, which keeps 1.0,
+/// or one that lost HDR, [`stream_white`]),
 /// and lets Nightjar's HDR description follow the output. Whether the scale changed, so the frame
 /// is drawn again.
 #[cfg(target_os = "linux")]
@@ -116,6 +264,55 @@ pub fn launcher_white(renderer: *mut SDL_Renderer, launcher: bool) -> bool {
             return false;
         }
         SDL_SetRenderColorScale(renderer, want)
+    }
+}
+
+/// Draws an HDR stream whose output stopped showing HDR (`lost`) at the white the launcher is
+/// drawn at ([`launcher_white`]): its PQ swapchain stays, where the window's SDR white is not the
+/// one the surface declares, and the picture came out darker or brighter than the desktop. Back
+/// at 1.0 once HDR is back. Whether the scale changed.
+#[cfg(target_os = "linux")]
+pub fn stream_white(renderer: *mut SDL_Renderer, lost: bool) -> bool {
+    let mut have = 1.0;
+    // SAFETY: a live renderer on the thread that draws with it, or null, which SDL refuses.
+    if !lost && (unsafe { !SDL_GetRenderColorScale(renderer, &mut have) } || have == 1.0) {
+        return false;
+    }
+    launcher_white(renderer, lost)
+}
+
+/// The stream kept 1.0 on the PQ swapchain when its display stopped showing HDR.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_stream_that_lost_hdr_has_the_launchers_white_until_hdr_is_back() {
+    use super::renderer::set_output_decision;
+    use crate::handheld::Output;
+    let _sdl = super::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: SDL calls on a surface and renderer made and used on this thread.
+    unsafe {
+        let surface = SDL_CreateSurface(8, 8, SDL_PIXELFORMAT_RGBA32);
+        let renderer = SDL_CreateSoftwareRenderer(surface);
+        assert!(!renderer.is_null(), "{}", super::error());
+        let scale = || {
+            let mut scale = 0.0;
+            assert!(SDL_GetRenderColorScale(renderer, &mut scale));
+            scale
+        };
+        set_output_decision(Some(Ok(Output::Pq)));
+        assert!(!stream_white(renderer, false), "an HDR stream draws at 1.0");
+        assert!(stream_white(renderer, true), "drawn again");
+        // The surface declares white at 203 nits, and the renderer draws it at 80.
+        assert!((scale() - 203.0 / 80.0).abs() < 1e-4, "{}", scale());
+        assert!(!stream_white(renderer, true), "only once");
+        assert!(stream_white(renderer, false), "drawn again with HDR back");
+        assert_eq!(scale(), 1.0);
+        // Without a PQ output the stream's white is right already.
+        set_output_decision(Some(Ok(Output::Scrgb)));
+        assert!(!stream_white(renderer, true));
+        assert_eq!(scale(), 1.0);
+        set_output_decision(None);
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroySurface(surface);
     }
 }
 
@@ -161,8 +358,14 @@ pub(super) unsafe fn prepare_window_scanout(window: *mut SDL_Window, gpu: bool) 
 ///
 /// # Safety
 /// `window` is live, `props` the renderer's create properties.
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
-pub(super) unsafe fn pq_renderer(window: *mut SDL_Window, props: SDL_PropertiesID) -> *mut SDL_Renderer {
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    test
+))]
+pub(super) unsafe fn pq_renderer(
+    window: *mut SDL_Window,
+    props: SDL_PropertiesID,
+) -> *mut SDL_Renderer {
     #[cfg(target_os = "linux")]
     // SAFETY: caller guarantees `window` is live and `props` is a live property set.
     unsafe {
@@ -251,7 +454,6 @@ pub fn video_driver_is(name: &str) -> bool {
 }
 
 /// SDL's video driver ("wayland", "x11", ...), empty before SDL_Init.
-#[cfg(target_os = "linux")]
 pub fn video_driver() -> String {
     // SAFETY: SDL returns a static string or null.
     unsafe {
@@ -273,16 +475,25 @@ pub fn present_mode_name(mode: Option<i64>) -> &'static str {
 }
 
 /// The PQ present pass's shaders (`pq_present.hlsl`), handed to the patched SDL.
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    test
+))]
 pub(super) const PQ_VERTEX_SPIRV: &[u8] = include_bytes!("../pq_present_vertex.spv");
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    test
+))]
 pub(super) const PQ_FRAGMENT_SPIRV: &[u8] = include_bytes!("../pq_present_fragment.spv");
 
 /// Sets (or with `on` false clears) the PQ present's create properties of the patched SDL.
 ///
 /// # Safety
 /// `props` is a live property set.
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    test
+))]
 pub(super) unsafe fn set_pq_present(props: SDL_PropertiesID, on: bool) {
     let shaders = [(c"SDL.renderer.create.gpu.pq_vertex_spirv", c"SDL.renderer.create.gpu.pq_vertex_spirv_size", PQ_VERTEX_SPIRV),
         (c"SDL.renderer.create.gpu.pq_fragment_spirv", c"SDL.renderer.create.gpu.pq_fragment_spirv_size", PQ_FRAGMENT_SPIRV)];

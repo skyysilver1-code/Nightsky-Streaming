@@ -31,10 +31,9 @@ public class ThorGamepadConnectionTest {
     @Test public void connectionPreservesPhysicalButtonsAndDoesNotReplaceTheirArrival(){
         Bridge.buttons.clear();Bridge.arrivals=0;Connection c=new Connection();c.sendControllerInput((short)0,(short)1,ControllerPacket.B_FLAG,(byte)0,(byte)0,(short)0,(short)0,(short)0,(short)0);c.setThorGamepad(0,true);assertEquals(ControllerPacket.A_FLAG|ControllerPacket.B_FLAG,Bridge.buttons.get(1).intValue());assertEquals(0,Bridge.arrivals);c.setThorGamepad(0,false);assertEquals(ControllerPacket.B_FLAG,Bridge.buttons.get(2).intValue());
     }
-    @Test public void firstArrivalFlushesOlderInputBeforeAnnouncingTheVirtualController(){
-        Bridge.events.clear();Connection c=new Connection();com.limelight.binding.input.InputBatcher batch=org.robolectric.util.ReflectionHelpers.getField(c,"inputBatcher");
-        batch.controller((short)1,(short)2,0,(byte)0,(byte)0,()->{});batch.controller((short)1,(short)2,0,(byte)0,(byte)0,()->Bridge.events.add("older"));
-        c.setThorGamepad(0,true);assertEquals(java.util.Arrays.asList("older","arrival","input"),Bridge.events);
+    @Test public void theVirtualControllerIsAnnouncedBeforeItsFirstInput(){
+        Bridge.events.clear();Connection c=new Connection();c.setThorGamepad(0,true);assertEquals(java.util.Arrays.asList("arrival","input"),Bridge.events);
+        Bridge.events.clear();Connection pad=new Connection();pad.setThorPad(ControllerPacket.A_FLAG,(byte)0,(byte)0,(short)0,(short)0,(short)0,(short)0);assertEquals(java.util.Arrays.asList("arrival","input"),Bridge.events);
     }
     @Test public void standaloneArrivalAndPermissionLossDoNotLeaveHotkeysLocallyHeld(){
         Bridge.buttons.clear();Bridge.arrivals=0;Connection c=new Connection();c.setThorGamepad(0,true);assertEquals(1,Bridge.arrivals);c.allowed=false;c.setThorGamepad(0,false);c.setThorGamepad(1,true);assertEquals(1,Bridge.buttons.size());c.allowed=true;c.setThorGamepad(2,true);assertEquals(ControllerPacket.X_FLAG,Bridge.buttons.get(1).intValue());c.setThorGamepad(2,false);assertEquals(0,Bridge.buttons.get(2).intValue());assertEquals(1,Bridge.arrivals);

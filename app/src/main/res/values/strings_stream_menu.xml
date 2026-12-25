@@ -77,9 +77,6 @@
     <!-- A stream menu tile's short name, the same on desktop Nightjar (nightjar-policy's stream_menu::label); two lines at most in a compact tile. -->
     <string name="stream_tile_keyboard">Keyboard</string>
     <string name="stream_tile_pc_keyboard">PC keyboard</string>
-    <string name="stream_tile_floating_keyboard" tools:ignore="MissingTranslation">Floating keyboard</string>
-    <string name="stream_tile_thor_controls" tools:ignore="MissingTranslation">Bottom controls</string>
-    <string name="stream_tile_cas" tools:ignore="MissingTranslation">Sharpening</string>
     <string name="stream_tile_mouse">Mouse</string>
     <string name="stream_tile_overlay">Overlay</string>
     <string name="stream_tile_shortcuts">Shortcuts</string>
@@ -89,6 +86,13 @@
     <string name="stream_tile_quality">Quality</string>
     <string name="stream_tile_video_output">Video output</string>
     <string name="stream_tile_zoom">Zoom</string>
+    <string name="stream_tile_magnifier">Magnifier</string>
+    <string name="stream_magnifier_help">Drag the magnifier to move it and pinch it to zoom. Drag its lower corner to change its size.</string>
+    <string name="stream_magnifier_direct">This stream’s picture can’t be magnified yet. Turn on “%1$s” in Settings, then start the stream again.</string>
+    <string name="stream_magnifier_front_buffer">The magnifier doesn’t work with “%1$s”. Turn it off in Settings, then start the stream again.</string>
+    <string name="stream_magnifier_unavailable">This device can’t magnify the picture of this stream.</string>
+    <string name="stream_magnifier_starting">The picture isn’t ready yet. Try again in a moment.</string>
+    <string name="stream_magnifier_no_room">The picture is too small here for the magnifier.</string>
     <string name="stream_tile_send_clipboard">Send clipboard</string>
     <string name="stream_tile_get_clipboard">Get clipboard</string>
     <string name="stream_tile_pc_commands">PC commands</string>
@@ -106,11 +110,94 @@
     <string name="stream_shortcut_key_unsupported">%1$s can’t be part of a shortcut: tap it to take it out.</string>
     <string name="stream_shortcut_no_keyboard">Shortcut not sent: this device may not send keyboard input to the PC.</string>
     <string name="stream_shortcut_not_sent">Shortcut not sent: the stream isn’t taking input right now.</string>
+    <string name="stream_leave_and_quit">Leave and quit</string>
+    <string name="stream_leave_and_quit_confirm">This game is set to quit on disconnect. Unsaved progress will be lost.</string>
+
+    <!-- Live privacy curtain control in Control Center. -->
+    <string name="stream_privacy_curtain">Privacy curtain</string>
+    <string name="stream_privacy_curtain_off">Off</string>
+    <string name="stream_privacy_curtain_blank">Blank</string>
+    <string name="stream_privacy_curtain_poster">Poster</string>
+    <string name="stream_privacy_curtain_checking">Checking…</string>
+    <string name="stream_privacy_curtain_changed">Privacy curtain: %1$s</string>
+    <string name="stream_privacy_curtain_unavailable">Privacy curtain cannot be changed right now.</string>
+    <string name="stream_privacy_curtain_failed">Could not update privacy curtain: %1$s</string>
+
+    <!-- In-stream local audio volume and quick mute. -->
+    <string name="stream_audio_volume">Stream volume</string>
+    <string name="stream_audio_mute">Mute audio</string>
+    <string name="stream_audio_muted">Muted</string>
+    <string name="stream_audio_volume_percent">%1$d%%</string>
+
+    <!-- Live mid-stream monitor switcher in Control Center Picture tab. -->
+    <string name="stream_switch_display">Switch display</string>
+    <string name="stream_switch_display_item">Display %1$d</string>
+    <string name="stream_switch_display_item_res">Display %1$d · %2$d × %3$d</string>
+    <string name="stream_switch_display_primary">Primary</string>
+    <string name="stream_switch_display_active">Active</string>
+    <string name="stream_switch_display_done">Switched to %1$s</string>
+    <string name="stream_switch_display_failed">Could not switch display: %1$s</string>
+
+    <!-- In-stream pure video surface screenshot capture. -->
+    <string name="stream_screenshot">Screenshot</string>
+    <string name="stream_screenshot_saved">Screenshot saved to Pictures/Nightjar</string>
+    <string name="stream_screenshot_failed">Could not save screenshot.</string>
+
+    <!-- Saved DVR clips browser on paired hosts. -->
+    <string name="dvr_clips_title">Saved clips</string>
+    <string name="dvr_clips_on_pc">Clips on %1$s</string>
+    <string name="dvr_clips_quota">%1$s of %2$s used</string>
+    <string name="dvr_clips_loading">Loading saved clips…</string>
+    <string name="dvr_clips_empty">No saved clips on this PC yet.</string>
+    <string name="dvr_clips_downloading">Downloading %1$s…</string>
+    <string name="dvr_clips_save">Save to Movies</string>
+    <string name="dvr_clips_save_and_share">Save &amp; share</string>
+    <string name="dvr_clips_saved">Saved to Movies/Nightjar: %1$s</string>
+    <string name="dvr_clips_share_title">Share clip</string>
+    <string name="dvr_clips_delete">Delete clip</string>
+    <string name="dvr_clips_delete_confirm">Delete %1$s from %2$s? This cannot be undone.</string>
+    <string name="dvr_clips_deleted">Clip deleted</string>
+    <string name="dvr_clips_delete_permission">Turn on Host control for this device on the PC to delete clips.</string>
+    <string name="dvr_clips_load_more">Load more</string>
+    <string name="dvr_clips_kind_replay">Replay</string>
+    <string name="dvr_clips_kind_manual">Recording</string>
+    <string name="dvr_clips_recovered">Recovered</string>
+    <string name="dvr_clips_failed">Could not load clips: %1$s</string>
+    <string name="dvr_clips_download_failed">Could not save clip: %1$s</string>
+    <string name="dvr_clips_delete_failed">Could not delete clip: %1$s</string>
+    <string name="dvr_clips_no_share_app">No app found to share this video.</string>
+    <string name="stream_privacy_curtain_unread">Couldn\'t read · Retry</string>
+    <string name="stream_audio_passthrough_volume">Passthrough</string>
+    <string name="dvr_clips_downloading_progress">Downloading %1$s… %2$d%% (%3$s / %4$s)</string>
+    <string name="dvr_clips_cancelling">Cancelling…</string>
+    <string name="dvr_clips_download_cancelled">Download cancelled</string>
+    <string name="stream_menu_hint_connecting">In the game: %1$s</string>
+    <string name="stream_no_controller">No controller is connected. Most games need one: plug it in, or pair it in the TV’s Bluetooth settings.</string>
+    <string name="stream_controller_lost">The controller disconnected. Check its battery and switch it on again, or connect another one.</string>
+    <string name="frame_generation_title">Generate frames</string>
+    <string name="frame_generation_base">Game frame rate</string>
+    <string name="frame_generation_half">Half of the stream (%1$s fps)</string>
+    <string name="frame_generation_base_hint">The PC holds the game at this frame rate. Lossless Scaling fills in the rest.</string>
+    <string name="frame_generation_not_allowed">To change this, allow Host control for this device in the Rubylight console.</string>
+    <string name="frame_generation_starting">Lossless Scaling starts on the PC…</string>
+    <string name="frame_generation_on">Up to %1$d fps with Lossless Scaling</string>
+    <string name="frame_generation_next_start">Applies the next time the game starts</string>
+    <string name="frame_generation_failed">Lossless Scaling isn’t running on the PC, so generated frames are off.</string>
+    <string name="frame_generation_never_opened">Open Lossless Scaling once on the PC, then try again.</string>
+    <string name="frame_generation_no_hotkey">Set a hotkey in Lossless Scaling on the PC first.</string>
+    <string name="frame_generation_closed">It closed on the PC.</string>
+    <string name="frame_generation_not_in_front">The game has to be in front on the PC.</string>
+    <string name="frame_generation_replaces">The game is set to generate its own frames. Turning this on replaces that until you turn it off again.</string>
+    <string name="stream_tile_system_keys">System keys</string>
+    <string name="stream_system_keys_to_pc">System keys such as Alt+Tab now go to the PC.</string>
+    <string name="stream_system_keys_here">System keys such as Alt+Tab now stay on this device.</string>
+    <string name="stream_tile_floating_keyboard" tools:ignore="MissingTranslation">Floating keyboard</string>
+    <string name="stream_tile_thor_controls" tools:ignore="MissingTranslation">Bottom controls</string>
+    <string name="stream_tile_cas" tools:ignore="MissingTranslation">Sharpening</string>
     <string name="stream_customize_buttons" tools:ignore="MissingTranslation">Customize buttons</string>
     <string name="stream_customize_buttons_help" tools:ignore="MissingTranslation">Tap a setting to show it on the main menu or move it to More. Choices apply to future streams.</string>
     <string name="stream_customize_buttons_reset" tools:ignore="MissingTranslation">Restore default buttons</string>
     <string name="stream_buttons_main_menu" tools:ignore="MissingTranslation">Main menu</string>
-    <!-- Nightsky: where a Control Center item sits on its tab, as a card or as a row in the tab's list. -->
     <string name="stream_buttons_card" tools:ignore="MissingTranslation">Card</string>
     <string name="stream_buttons_list" tools:ignore="MissingTranslation">List</string>
     <string name="stream_customize_buttons_cards_help" tools:ignore="MissingTranslation">Tap an item to show it as a card or move it to its tab\'s list. Choices apply to future streams.</string>

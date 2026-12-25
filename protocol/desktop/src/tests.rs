@@ -212,6 +212,7 @@ fn input_only_through_a_small_stream_asks_for_the_smallest_stream_and_leaves_the
     settings.sdr_10bit = true;
     settings.upscaling = config::Upscaling::Fsr1;
     settings.frame_warp = true;
+    settings.motion_cover = true;
     super::small_stream(&mut settings);
     assert!(
         !settings.prefer_yuv444 && !settings.sdr_10bit,
@@ -222,7 +223,10 @@ fn input_only_through_a_small_stream_asks_for_the_smallest_stream_and_leaves_the
         config::Upscaling::Bilinear,
         "nor upscaling"
     );
-    assert!(!settings.frame_warp, "nor Frame Warp");
+    assert!(
+        !settings.frame_warp && !settings.motion_cover,
+        "nor Frame Warp or Smooth over lost frames"
+    );
     assert_eq!(
         (
             settings.width,
@@ -250,12 +254,16 @@ fn a_session_nobody_sees_needs_no_gpu_renderer() {
         upscaling: config::Upscaling::Fsr1,
         codec: config::CodecPreference::PyroWave,
         frame_warp: true,
+        motion_cover: true,
         ..Default::default()
     };
     assert!(settings.needs_gpu());
     super::input_only_settings(&mut settings);
     assert_eq!(settings.gpu_need(), None);
-    assert!(!settings.frame_warp, "no picture to shift");
+    assert!(
+        !settings.frame_warp && !settings.motion_cover,
+        "no picture to shift"
+    );
     assert_eq!(
         (
             settings.codec,
@@ -408,25 +416,114 @@ fn menu_keys_ignore_repeats_and_back_leaves_the_drawn_page() {
 #[test]
 fn the_overlay_sits_in_its_corner() {
     use config::OverlayCorner;
+    use ui::safe_area::SafeAreaInsets;
+    let none = SafeAreaInsets::ZERO;
+    let look = ui::stream_hud::StatsLook::default();
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::TopLeft),
+        super::overlay_anchor(OverlayCorner::TopLeft, none, look),
         (egui::Align2::LEFT_TOP, egui::vec2(16.0, 16.0))
     );
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::BottomRight),
+        super::overlay_anchor(OverlayCorner::BottomRight, none, look),
         (egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
     );
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::TopRight).0,
+        super::overlay_anchor(OverlayCorner::TopRight, none, look).0,
         egui::Align2::RIGHT_TOP
     );
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::BottomLeft).0,
+        super::overlay_anchor(OverlayCorner::BottomLeft, none, look).0,
         egui::Align2::LEFT_BOTTOM
+    );
+    // iPhone Duo closed in landscape: the camera is in the top left corner.
+    let camera = SafeAreaInsets { left: 84.0, ..none };
+    assert_eq!(
+        super::overlay_anchor(OverlayCorner::TopLeft, camera, look),
+        (egui::Align2::LEFT_TOP, egui::vec2(100.0, 16.0))
     );
 }
 
+/// The Control Center is drawn at a size of its own, with the overlay in the same pass: opening it
+/// moves the overlay by no pixel of the screen, whatever sizes are set.
+#[test]
+fn the_overlay_stays_where_it_is_while_the_control_center_is_open() {
+    use config::OverlayCorner::{BottomLeft, BottomRight, TopLeft, TopRight};
+    use nightjar_policy::overlay::{
+        CONTROL_CENTER_SCALE_STEPS, Center, OVERLAY_SIZE_STEPS, SizeOn, Viewed,
+    };
+    use ui::stream_hud::{Stats, StatsLook, stats};
+    const SCREEN: egui::Vec2 = egui::vec2(3840.0, 2160.0);
+    let lines = [("FPS".to_owned(), "119.9 shown".to_owned())];
+    let ctx = egui::Context::default();
+    nightjar_desktop_ui::theme::apply(&ctx);
+    // The distances to the two edges of its corner, in pixels, in a pass at `zoom` percent.
+    let gaps = |on: SizeOn, zoom: f32, size: u32, corner| {
+        ctx.set_zoom_factor(zoom / 100.0);
+        let pixels = on.pixels_per_point * zoom / 100.0;
+        let mut rect = egui::Rect::NOTHING;
+        // An area knows its size, which the right and lower corners need, from the pass before.
+        for _ in 0..3 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN / pixels)),
+                ..Default::default()
+            };
+            let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            viewport.native_pixels_per_point = Some(on.pixels_per_point);
+            ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                let look = StatsLook::sized(100, size, on, &ctx);
+                let safe = ui::safe_area::SafeAreaInsets::ZERO;
+                let (anchor, offset) = super::overlay_anchor(corner, safe, look);
+                let what = Stats::Lines {
+                    title: "3840x2160 120 fps, AV1",
+                    lines: &lines,
+                };
+                rect = stats(&ctx, anchor, offset, what, look);
+            })
+            .textures_delta
+            .clear();
+        }
+        let rect = rect * pixels;
+        let x = rect.left().min(SCREEN.x - rect.right());
+        egui::vec2(x, rect.top().min(SCREEN.y - rect.bottom()))
+    };
+    for (interface, screen, pixels_per_point) in [
+        (100.0, 100.0, 1.0),
+        (85.0, 100.0, 2.0),
+        (100.0, 100.0, 1.25),
+        (200.0, 200.0, 1.0),
+        (150.0, 100.0, 1.5),
+    ] {
+        let on = SizeOn {
+            interface,
+            screen,
+            pixels_per_point,
+            viewed: Viewed::Desk,
+            many_strokes: false,
+        };
+        let design = 16.0 * interface / 100.0 * pixels_per_point;
+        let sizes = std::iter::once(0).chain(OVERLAY_SIZE_STEPS);
+        let scales = std::iter::once(0).chain(CONTROL_CENTER_SCALE_STEPS);
+        for (size, scale) in sizes
+            .zip([0, 65].into_iter().cycle())
+            .chain(scales.map(|s| (0, s)))
+        {
+            let center = Center::on(&on, scale, false).zoom;
+            for corner in [TopLeft, TopRight, BottomLeft, BottomRight] {
+                for (what, zoom) in [("closed", interface), ("open", center)] {
+                    let off = (gaps(on, zoom, size, corner) - egui::Vec2::splat(design)).abs();
+                    assert!(
+                        off.max_elem() <= 0.75,
+                        "{on:?}, overlay {size}, center {scale}, {corner:?}, {what}: {off:?} pixels off"
+                    );
+                }
+            }
+        }
+    }
+}
+
 use super::*;
+use nightjar_core::console::pictures::{Choice, PcApp};
 use std::sync::Arc;
 
 #[test]
@@ -542,19 +639,27 @@ fn the_color_probe_runs_once_per_decoder() {
 #[test]
 fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     shortcuts::isolate_thread_hotkeys_for_test();
-    let prefix = if cfg!(any(target_os = "macos", target_os = "ios")) {
+    let prefix = if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
         "Control+Option+Shift"
     } else {
         "Ctrl+Alt+Shift"
     };
-    let ctrl = if cfg!(any(target_os = "macos", target_os = "ios")) {
+    let ctrl = if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
         "Control"
     } else {
         "Ctrl"
     };
     assert_eq!(
-        start_toast(None, None, None),
-        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Z releases input")
+        start_toast(None, None, None, true),
+        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Z frees the mouse")
     );
     // It names the key the layout has there: the key labelled Y on QWERTZ.
     crate::shortcuts_runtime::use_layout(&[(
@@ -562,32 +667,59 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
         sdl3_sys::everything::SDLK_Y,
     )]);
     assert_eq!(
-        start_toast(None, None, None),
-        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Y releases input")
+        start_toast(None, None, None, true),
+        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Y frees the mouse")
     );
     crate::shortcuts_runtime::use_layout(&[]);
     // The hint follows the hotkeys as bound.
     shortcuts::record_hotkey("quit", &["CTRL".into(), "F9".into()]).unwrap();
     shortcuts::turn_off_hotkey("capture").unwrap();
     assert_eq!(
-        start_toast(None, None, None),
+        start_toast(None, None, None, true),
         format!("{prefix}+Tab opens controls, {ctrl}+F9 disconnects")
     );
     assert_eq!(
-        start_toast(None, Some("Streaming in YUV 4:4:4."), None),
+        start_toast(None, Some("Streaming in YUV 4:4:4."), None, true),
         "Streaming in YUV 4:4:4."
     );
     assert_eq!(
         start_toast(
             Some("Wi-Fi name unavailable."),
             Some("Streaming in YUV 4:4:4."),
-            None
+            None,
+            true
         ),
         "Wi-Fi name unavailable.\nStreaming in YUV 4:4:4."
     );
     assert_eq!(
-        start_toast(Some("Wi-Fi name unavailable."), None, None),
+        start_toast(Some("Wi-Fi name unavailable."), None, None, true),
         "Wi-Fi name unavailable."
+    );
+    // Default Settings::hide_connection_warnings == true suppresses every unsolicited
+    // stream-start hint, notice, and host-update toast while opt-in restores them.
+    let defaults = crate::config::Settings::default();
+    assert!(defaults.hide_connection_warnings);
+    assert_eq!(
+        stream_start_toast(
+            defaults.hide_connection_warnings,
+            Some("Wi-Fi name unavailable."),
+            Some("Streaming in YUV 4:4:4."),
+            Some("Start+Back opens the Control Center".into()),
+            true,
+        ),
+        None
+    );
+    assert_eq!(
+        stream_start_toast(false, None, Some("Streaming in YUV 4:4:4."), None, true).as_deref(),
+        Some("Streaming in YUV 4:4:4.")
+    );
+    assert_eq!(
+        host_update_start_toast(defaults.hide_connection_warnings, Some("8.0.1")),
+        None
+    );
+    assert!(
+        host_update_start_toast(false, Some("8.0.1"))
+            .is_some_and(|text| text.contains("Rubylight 8.0.1"))
     );
 }
 
@@ -691,6 +823,12 @@ fn the_pointer_follows_real_controller_and_mouse_input_only() {
         e
     };
     let axis = |value: i16| event(SDL_EVENT_GAMEPAD_AXIS_MOTION, &|e| e.gaxis.value = value);
+    let trigger = |axis_id: SDL_GamepadAxis, value: i16| {
+        event(SDL_EVENT_GAMEPAD_AXIS_MOTION, &|e| {
+            e.gaxis.axis = axis_id.0 as u8;
+            e.gaxis.value = value;
+        })
+    };
     let motion = |which: SDL_MouseID| event(SDL_EVENT_MOUSE_MOTION, &|e| e.motion.which = which);
     let button =
         |which: SDL_MouseID| event(SDL_EVENT_MOUSE_BUTTON_DOWN, &|e| e.button.which = which);
@@ -700,6 +838,15 @@ fn the_pointer_follows_real_controller_and_mouse_input_only() {
     );
     assert_eq!(pointer_input(&axis(20000)), handheld::Input::Controller);
     assert_eq!(pointer_input(&axis(-20000)), handheld::Input::Controller);
+    assert_eq!(
+        pointer_input(&trigger(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 32767)),
+        handheld::Input::Other,
+        "triggers do not hide the cursor or drop pointer mode"
+    );
+    assert_eq!(
+        pointer_input(&trigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767)),
+        handheld::Input::Other
+    );
     assert_eq!(
         pointer_input(&axis(1500)),
         handheld::Input::Other,
@@ -743,19 +890,34 @@ fn the_pointer_follows_real_controller_and_mouse_input_only() {
 fn under_gamescope_a_stream_starts_with_start_back_and_the_hdr_note() {
     use crate::config::{GamepadMenuCombo, GamepadQuitCombo};
     let name = |combo: GamepadQuitCombo| format!("{combo:?}");
-    let pad = |menu| pad_menu_hint(menu, GamepadQuitCombo::StartSelectLbRb, name);
+    let pad = |menu| pad_menu_hint(menu, GamepadQuitCombo::StartSelectLbRb, None, name);
     assert_eq!(
-        start_toast(None, None, pad(GamepadMenuCombo::StartSelect)),
+        start_toast(None, None, pad(GamepadMenuCombo::StartSelect), true),
         "Start+Back opens the Control Center"
     );
     assert_eq!(
-        start_toast(None, Some(HDR_OFF_NOTE), pad(GamepadMenuCombo::StartSelect)),
+        pad_menu_hint(
+            GamepadMenuCombo::StartSelect,
+            GamepadQuitCombo::StartSelectLbRb,
+            Some("Options+Share".into()),
+            name
+        ),
+        Some("Options+Share opens the Control Center".into()),
+        "a DualSense's own names, on an Apple TV"
+    );
+    assert_eq!(
+        start_toast(
+            None,
+            Some(HDR_OFF_NOTE),
+            pad(GamepadMenuCombo::StartSelect),
+            true
+        ),
         HDR_OFF_NOTE,
         "a note replaces the hint"
     );
     // The hint follows "Buttons to show/hide the Control Center"; Unset leaves it to the hotkeys.
     assert_eq!(
-        start_toast(None, None, pad(GamepadMenuCombo::LbRbAB)),
+        start_toast(None, None, pad(GamepadMenuCombo::LbRbAB), true),
         "LbRbAB opens the Control Center"
     );
     assert_eq!(pad(GamepadMenuCombo::Unset), None);
@@ -769,6 +931,55 @@ fn under_gamescope_a_stream_starts_with_start_back_and_the_hdr_note() {
         1 << SDL_GAMEPAD_BUTTON_START.0 | 1 << SDL_GAMEPAD_BUTTON_BACK.0,
         "the hint's chord is the one the stream opens its menu with"
     );
+}
+
+#[test]
+fn an_hdr_stream_straight_to_the_display_says_what_keeps_it_in_sdr() {
+    assert_eq!(
+        kms_no_hdr(Some("PyroWave"), false),
+        "PyroWave needs the GPU renderer, which has no HDR output here."
+    );
+    assert_eq!(
+        kms_no_hdr(None, true),
+        "HDR10 is not available on this display."
+    );
+    assert_eq!(
+        kms_no_hdr(None, false),
+        "The GPU renderer has no HDR output here. Set Renderer to Automatic for HDR."
+    );
+}
+
+#[test]
+fn hdr_is_auto_only_while_nobody_turned_it_on_by_hand() {
+    use nightjar_policy::simple_profile::Hdr;
+    let auto = config::Settings {
+        hdr: true,
+        ..Default::default()
+    };
+    let by_hand = config::Settings {
+        simple_hdr: Hdr::Off,
+        ..auto.clone()
+    };
+    let own = layer(&auto, &["hdr"]);
+    let unrelated = layer(&auto, &["fps", "simple_hdr"]);
+    assert!(hdr_is_auto(&auto, [None, None, None], false));
+    assert!(hdr_is_auto(
+        &auto,
+        [Some(&unrelated), None, Some(&unrelated)],
+        false
+    ));
+    assert!(
+        !hdr_is_auto(&by_hand, [None, None, None], false),
+        "the switch under Video"
+    );
+    for layers in [
+        [Some(&own), None, None],
+        [None, Some(&own), None],
+        [None, None, Some(&own)],
+    ] {
+        assert!(!hdr_is_auto(&auto, layers, false), "a layer's own switch");
+    }
+    assert!(!hdr_is_auto(&auto, [None, None, None], true), "--hdr");
 }
 
 #[test]
@@ -974,6 +1185,12 @@ fn removing_a_pc_leaves_nothing_of_it_behind() {
         std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
         std::fs::write(cover, b"x").unwrap();
     }
+    let pictures = ChosenPictures::open(store.dir());
+    for host in ["gone", "kept"] {
+        let picture = Some(host.as_bytes());
+        pictures.choose(app_one_of(host), picture).unwrap();
+    }
+    hosts.set_chosen(pictures.list());
     save_hosts(&store, &hosts).unwrap();
     let game = config::OpenGame {
         host: "gone".into(),
@@ -1014,6 +1231,101 @@ fn removing_a_pc_leaves_nothing_of_it_behind() {
     );
     assert!(!store.art_path("gone", 1, "").exists());
     assert!(store.art_path("kept", 1, "").exists());
+    assert_eq!(pictures.of(&app_one_of("gone")), None);
+    assert!(pictures.of(&app_one_of("kept")).is_some());
+    let files = std::fs::read_dir(dir.join("console").join("pictures"));
+    assert_eq!(files.unwrap().count(), 1, "a photo of somebody's goes too");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// The app with number 1 of PC `host`, as somebody chose a picture for it.
+fn app_one_of(host: &str) -> PcApp {
+    PcApp {
+        host: host.into(),
+        app_id: 1,
+        title: "G".into(),
+        ..PcApp::default()
+    }
+}
+
+#[test]
+fn a_pc_that_was_set_up_again_takes_the_place_of_its_old_card() {
+    let (store, dir) = temp_store("replace");
+    let pc = |unique_id: &str, name: &str| config::HostRecord {
+        name: name.into(),
+        ..record(unique_id)
+    };
+    let old = config::HostRecord {
+        alias: Some("Living room".into()),
+        own_wake_macs: vec!["00:1a:2b:3c:4d:5e".into()],
+        ..pc("old", "Den")
+    };
+    let records = vec![old, pc("other", "Desk"), pc("new", "Den")];
+    let mut hosts = Hosts::without_discovery(records, Arc::new(|| {}));
+    let ids: Vec<u64> = hosts.list.iter().map(|h| h.id).collect();
+    let mut recents = vec![config::Recent {
+        host: "old".into(),
+        install_id: String::new(),
+        app_id: 1,
+        title: "G".into(),
+        at: 1,
+    }];
+    let mut favourites = vec![config::Favourite {
+        host: "old".into(),
+        install_id: String::new(),
+        app_id: 1,
+        title: "G".into(),
+    }];
+    let pictures = ChosenPictures::open(store.dir());
+    pictures.choose(app_one_of("old"), Some(b"photo")).unwrap();
+    let mut open_game = None;
+    let mut replace = |hosts: &mut Hosts, new: u64| {
+        let lists = (&mut recents, &mut favourites);
+        replace_host(
+            hosts,
+            &store,
+            lists.0,
+            lists.1,
+            &mut open_game,
+            (ids[0], new),
+        )
+        .unwrap();
+        hosts.list.len()
+    };
+    assert_eq!(replace(&mut hosts, ids[2]), 3, "the old one may be back");
+    hosts.list[0].reach = hosts::Reach::Offline;
+    hosts.list[0].error = Some(hosts::ANOTHER_PC_ANSWERS.into());
+    assert_eq!(replace(&mut hosts, ids[1]), 3, "another PC");
+    assert!(!hosts.adapters_unread(ids[0], ids[2]), "nothing to compare");
+    hosts.list[0].record.wake_macs = vec!["00:1A:2B:3C:4D:5F".into()];
+    assert!(hosts.adapters_unread(ids[0], ids[2]));
+    hosts.list[2].record.wake_macs = vec!["00:1a:2b:3c:4d:60".into()];
+    assert!(!hosts.adapters_unread(ids[0], ids[2]));
+    assert_eq!(replace(&mut hosts, ids[2]), 3, "another PC of that name");
+    hosts.list[2]
+        .record
+        .wake_macs
+        .push("00:1a:2b:3c:4d:5f".into());
+    assert_eq!(replace(&mut hosts, ids[2]), 2);
+
+    let new = &hosts.get(ids[2]).unwrap().record;
+    assert_eq!(new.alias.as_deref(), Some("Living room"));
+    assert_eq!(new.own_wake_macs, ["00:1a:2b:3c:4d:5e"]);
+    assert!(hosts.get(ids[0]).is_none());
+    let saved: Vec<String> = store.hosts().into_iter().map(|h| h.unique_id).collect();
+    assert_eq!(saved, ["other", "new"]);
+    assert_eq!((&*recents[0].host, &*favourites[0].host), ("new", "new"));
+    assert_eq!(store.recents()[0].host, "new");
+    assert_eq!(store.favourites()[0].host, "new");
+    assert_eq!(pictures.of(&app_one_of("old")), None);
+    let Some(Choice::Picture(name)) = pictures.of(&app_one_of("new")) else {
+        panic!("the chosen picture did not move");
+    };
+    assert_eq!(std::fs::read(pictures.path(&name)).unwrap(), b"photo");
+    assert_eq!(
+        hosts.ui_view().get(ids[2]).unwrap().chosen_art(1),
+        Some(&*name)
+    );
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -1340,7 +1652,7 @@ fn controllers_off_with_one_connected_says_where_it_was_turned_off() {
         assert_eq!(
             controllers_notice(&off, &ControllersFrom::Profile("Reise".into()), 1).as_deref(),
             Some(
-                "„Controller“ ist im Profil Reise auf Aus gestellt, daher erreicht kein Controller den PC."
+                "„Controller“ ist im Profil Reise auf „Aus“ gestellt, daher erreicht kein Controller den PC."
             )
         );
     });
@@ -1373,6 +1685,20 @@ fn macos_fullscreen_leaves_spaces_for_the_notch() {
         crate::config::WindowMode::Borderless,
         "covering the notch stays the default"
     );
+}
+
+#[test]
+fn copies_of_picked_files_go_at_the_next_start_and_nothing_else_does() {
+    let temp = std::env::temp_dir().join(format!("nightjar-picked-{}", std::process::id()));
+    let inbox = temp.join("io.github.ramazankara.nightjar.ios-Inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("clip.mp4"), b"video").unwrap();
+    std::fs::write(temp.join("notes.txt"), b"kept").unwrap();
+    startup::clear_picked_copies(&temp);
+    assert!(!inbox.exists());
+    assert!(temp.join("notes.txt").is_file());
+    std::fs::remove_dir_all(&temp).unwrap();
+    startup::clear_picked_copies(&temp);
 }
 
 #[test]
@@ -1633,7 +1959,9 @@ fn overlay_diagnostics_has_single_report_a_problem_control() {
 #[test]
 fn launcher_fullscreen_and_screenshot_ignore_key_repeat() {
     use nightjar_desktop_config::shortcuts::Action;
-    use sdl3_sys::everything::{SDL_KeyboardEvent, SDL_KMOD_NONE, SDL_SCANCODE_F11, SDL_SCANCODE_F12};
+    use sdl3_sys::everything::{
+        SDL_KMOD_NONE, SDL_KeyboardEvent, SDL_SCANCODE_F11, SDL_SCANCODE_F12,
+    };
 
     let make = |scancode, repeat| SDL_KeyboardEvent {
         scancode,
@@ -1642,8 +1970,20 @@ fn launcher_fullscreen_and_screenshot_ignore_key_repeat() {
         ..Default::default()
     };
 
-    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, false)), Some(Action::Fullscreen));
-    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, true)), None);
-    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, false)), Some(Action::Screenshot));
-    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, true)), None);
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, false)),
+        Some(Action::Fullscreen)
+    );
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, true)),
+        None
+    );
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, false)),
+        Some(Action::Screenshot)
+    );
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, true)),
+        None
+    );
 }

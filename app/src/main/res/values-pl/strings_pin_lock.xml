@@ -10,8 +10,8 @@
     <string name="pin_mode_title">Blokada</string>
     <string name="pin_mode_off">Wyłączona</string>
     <string name="pin_mode_app">Przy otwieraniu Nightsky</string>
-    <string name="pin_mode_streams">Przy uruchamianiu każdego streamu</string>
-    <string name="pin_mode_selected">Przy uruchamianiu streamu na wybranych komputerach</string>
+    <string name="pin_mode_streams">Przy uruchamianiu każdego strumienia</string>
+    <string name="pin_mode_selected">Przy uruchamianiu strumienia na wybranych komputerach</string>
     <string name="pin_pcs_title">Wybrane komputery</string>
     <string name="pin_pcs_none">Nic nie wybrano</string>
     <plurals name="pin_pcs_selected">
@@ -33,15 +33,13 @@
     <string name="pin_remove_title">Usunąć PIN?</string>
     <string name="pin_remove_message">Nightsky przestanie prosić o PIN.</string>
     <string name="pin_footer">Jeśli zapomnisz PIN-u, możesz go zresetować tylko przez wyczyszczenie danych aplikacji Nightsky w ustawieniach Androida. To usuwa też sparowane komputery, więc trzeba będzie sparować je ponownie.</string>
-    <string name="pin_saved">Zapisano PIN</string>
-    <string name="pin_removed">Usunięto PIN</string>
     <string name="pin_title_app">Nightsky jest zablokowany</string>
     <string name="pin_title_enter">Podaj PIN</string>
     <string name="pin_title_choose">Wybierz PIN</string>
     <string name="pin_title_confirm">Potwierdź PIN</string>
     <string name="pin_subtitle_app">Podaj PIN, aby kontynuować</string>
-    <string name="pin_subtitle_stream">Wymagany do uruchomienia streamu</string>
-    <string name="pin_subtitle_stream_pc">Wymagany do uruchomienia streamu na %1$s</string>
+    <string name="pin_subtitle_stream">Wymagany do uruchomienia strumienia</string>
+    <string name="pin_subtitle_stream_pc">Wymagany do uruchomienia strumienia na %1$s</string>
     <string name="pin_subtitle_verify">Wymagany do zmiany blokady PIN-em</string>
     <string name="pin_subtitle_choose">Użyj od 4 do 8 cyfr</string>
     <string name="pin_subtitle_confirm">Wpisz ten sam PIN jeszcze raz</string>
@@ -58,4 +56,9 @@
     <string name="pin_dots_description">Wpisano cyfr: %1$d z %2$d</string>
     <string name="pin_pcs_none_off">Nie wybrano żadnych komputerów; blokada została wyłączona.</string>
     <string name="pin_save_failed">Nie udało się zapisać kodu PIN. Spróbuj ponownie.</string>
+    <string name="pin_hint">Góra i Dół wybierają rząd. Lewo, OK i Prawo naciskają jego klawisze.</string>
+    <string name="pin_row_1">Rząd 1: 1, 2, 3</string>
+    <string name="pin_row_2">Rząd 2: 4, 5, 6</string>
+    <string name="pin_row_3">Rząd 3: 7, 8, 9</string>
+    <string name="pin_row_4">Rząd 4: Usuń, 0, Potwierdź</string>
 </resources>

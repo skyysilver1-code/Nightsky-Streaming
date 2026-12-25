@@ -41,6 +41,7 @@ fn expected(findings: &[Finding], host: Option<&DoctorSnapshot>) -> Value {
         stall_period_ms: 0,
         host_includes_send: true,
         late_samples: 0,
+        channel_scan: None,
     };
     let stream = StreamFacts {
         width: 2560,
@@ -59,11 +60,14 @@ fn expected(findings: &[Finding], host: Option<&DoctorSnapshot>) -> Value {
         metalfx: false,
         upscaler: ActiveUpscaler::Off,
         receive_buffer: None,
+        wireless: false,
+        wifi_keepawake_active: false,
     };
     let can = Abilities {
         bitrate: true,
         live_kbps: 45_000,
         resize: true,
+        wifi_keepawake: false,
     };
     json!({ "ok": diagnose(&report, host, &stream, &device, &can) })
 }
@@ -188,4 +192,82 @@ fn a_malformed_request_is_refused_with_its_reason() {
     assert_eq!(answer(&unknown)["error"], "invalid");
     let bad: Value = serde_json::from_str(&call("not json")).unwrap();
     assert_eq!(bad["error"], "invalid");
+}
+
+#[test]
+fn wireless_bursts_prioritize_wifi_keepawake_over_bitrate_stepdown() {
+    let mut req = request(&["BURSTS"], Value::Null);
+    req["report"]["late_samples"] = json!(8);
+    req["device"]["wireless"] = json!(true);
+    req["abilities"]["wifi_keepawake"] = json!(true);
+    let ok = &answer(&req)["ok"];
+    assert_eq!(ok["cause"], "network_jitter");
+    assert_eq!(ok["remedies"][0], json!({"remedy": "wifi_keep_awake"}));
+    assert_eq!(ok["remedies"][1]["remedy"], "bitrate_stepdown");
+
+    req["device"]["wifi_keepawake_active"] = json!(true);
+    req["abilities"]["wifi_keepawake"] = json!(false);
+    let ok = &answer(&req)["ok"];
+    assert_eq!(ok["remedies"].as_array().unwrap().len(), 1);
+    assert_eq!(ok["remedies"][0]["remedy"], "bitrate_stepdown");
+}
+
+#[test]
+fn the_pcs_problems_keep_to_the_parts_this_device_uses() {
+    let snapshot = include_str!("../../../native-api/tests/fixtures/stream_doctor.json").to_owned();
+    let uses = stream_problems::Uses {
+        picture: true,
+        sound: true,
+        input: true,
+        controller: true,
+    };
+    let answer = |snapshot: &str, uses| -> Value {
+        serde_json::from_str(&problems(snapshot, uses)).unwrap()
+    };
+    assert_eq!(
+        answer(&snapshot, uses),
+        json!({"problems": ["sound_unavailable"], "reconnect": true, "colour": []})
+    );
+    let none = json!({"problems": [], "reconnect": false, "colour": []});
+    let muted = stream_problems::Uses {
+        sound: false,
+        ..uses
+    };
+    assert_eq!(answer(&snapshot, muted), none);
+    assert_eq!(answer("", uses), none, "no answer from the PC");
+}
+
+#[test]
+fn a_colour_line_brings_what_its_button_sends() {
+    let picture = stream_problems::Uses {
+        picture: true,
+        ..Default::default()
+    };
+    let answer = |snapshot: &Value| -> Value {
+        serde_json::from_str(&problems(&snapshot.to_string(), picture)).unwrap()
+    };
+    let mut snapshot: Value = serde_json::from_str(SNAPSHOT).unwrap();
+    snapshot["problems"] = json!(["hdr_needs_real_display"]);
+    snapshot["eligible_remedies"] =
+        json!([{"id": "hdr_display", "configurable": true, "display": "Living room TV"}]);
+    assert_eq!(
+        answer(&snapshot),
+        json!({"problems": [], "reconnect": false, "colour": [{"name": "can_play_on",
+            "display": "Living room TV", "remedy": "hdr_display", "undo": false,
+            "trial_id": null}]})
+    );
+    snapshot["eligible_remedies"] = json!([]);
+    snapshot["active_trials"] = json!([{"trial_id": "t-9", "remedy": "hdr_display",
+        "applied_value": 1, "previous_value": 0, "can_undo": true}]);
+    assert_eq!(
+        answer(&snapshot)["colour"],
+        json!([{"name": "plays_on_hdr_display", "display": null, "remedy": "hdr_display",
+            "undo": true, "trial_id": "t-9"}])
+    );
+    snapshot["active_trials"] = json!([]);
+    assert_eq!(
+        answer(&snapshot)["colour"],
+        json!([{"name": "hdr_needs_real_display", "display": null, "remedy": null,
+            "undo": false, "trial_id": null}])
+    );
 }

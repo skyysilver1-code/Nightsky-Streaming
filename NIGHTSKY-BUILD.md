@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 391
+# Nightsky Streaming Build 407
 
-Based on Nightjar 7.9.4, tag `v7.9.4`. Android package `com.butterpollo.client.nightskystreaming`, version `7.9.4-nightsky391`, version code 1734. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 8.1.3, tag `v8.1.3`. Android package `com.butterpollo.client.nightskystreaming`, version `nightsky407`, version code 1749. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,15 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 407
+
+- **Nightjar 8.1.3 is the base** (from 7.9.4), merged as described above. Home, PCs, the settings pages, the Control Center, split screen, Work and the other screens are Nightjar's new ones, with Nightsky's name, launcher icon, banner and mark.
+- **Presets**: a button beside Search on Home and PCs (`ShellBar`, `view_custom_presets.xml`), on a phone beside Add PC on the PCs page. Presets from earlier builds load as they were: the overlay's opacity goes over to Nightjar's new setting (`performance_overlay_panel_opacity`), a preset without a frame pacing means Low latency, settings new in 8.1.3 stay as they are, and the menu's buttons (now on the Controller page) stay out of presets.
+- **The bottom screen and the panel under a phone's video** are unchanged. A side of a split screen has none (`GameThorControls.videoUsesSecondScreen`).
+- **Nightsky's defaults**: Low latency frame pacing (nobody is asked about Balanced), Play over the internet and Stream tips off, no donation link. Interface sounds stay out.
+- PCs are found by Nightjar's own search while the PCs page is open; Nightsky's Search for PCs button is gone.
+- Settings files are generated from `protocol/policy/settings.toml` (`scripts/generate-settings.py`).
 
 ## Changes in Build 405
 

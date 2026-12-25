@@ -31,7 +31,6 @@
     <string name="profiles_copy_name">%1$s (копия)</string>
     <string name="profiles_delete_title">Удалить %1$s?</string>
     <string name="profiles_delete_message">Трансляции, которые использовали этот профиль, будут использовать основные настройки. Это действие нельзя отменить.</string>
-    <string name="profiles_deleted">Профиль удалён</string>
     <string name="profiles_in_use">Текущий профиль</string>
     <string name="profiles_none">Нет (основные настройки)</string>
     <string name="profiles_main_settings">основные настройки</string>
@@ -69,7 +68,7 @@
 
     <!-- Bitrate on mobile data (Settings → Video) -->
     <string name="title_mobile_bitrate">Лимит битрейта в мобильной сети</string>
-    <string name="summary_mobile_bitrate">Максимальный битрейт в мобильной сети или через лимитную точку доступа для экономии трафика. Выкл. использует обычный битрейт во всех сетях.</string>
+    <string name="summary_mobile_bitrate">Максимальный битрейт в мобильной сети или через лимитную точку доступа для экономии трафика. «Выкл.» — без лимита.</string>
     <string name="mobile_bitrate_off">Выкл.</string>
 
     <!-- Stream values of a profile or a game (the PC settings screen in another mode) -->
@@ -89,19 +88,17 @@
     <string name="layers_saved_context">После сохранения изменения применятся к следующей трансляции.</string>
     <string name="layers_unsaved_context">Несохранённые изменения</string>
     <string name="layers_unsaved_message">Изменения этих настроек трансляции не сохранены.</string>
-    <string name="layers_reset">Очистить все значения</string>
     <string name="layers_reset_message">Все значения вернутся к состоянию «Не задано». Сохраните, чтобы применить.</string>
     <string name="layers_status_empty">Здесь ничего не задано: все значения берутся с уровней ниже.</string>
     <string name="layers_status_custom">Возвращает все значения к состоянию «Не задано».</string>
     <string name="layers_footer">Сохраните перед выходом. Изменения применяются к следующей трансляции, а не к уже идущей.</string>
-    <string name="layers_not_set_value">Не задано (%1$s)</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">из основных настроек</string>
     <string name="layers_from_profile">из профиля %1$s</string>
     <string name="layers_from_pc">задано для этого ПК</string>
     <string name="layers_from_game">задано для этой игры</string>
     <string name="layers_from_mobile_limit">лимит для мобильного интернета</string>
-    <string name="layers_pacing_vrr">Переменная частота обновления включена, поэтому трансляция использует режим «Минимальная задержка».</string>
+    <string name="layers_pacing_vrr">Переменная частота обновления включена, поэтому трансляция использует режим «Низкая задержка».</string>
 
     <!-- In the stream -->
     <string name="layers_applied">Настройки: %1$s</string>
@@ -119,16 +116,16 @@
     <!-- Presets for one game's stream settings -->
     <string name="game_preset_title">Пресет</string>
     <string name="game_preset_competitive">Соревновательный</string>
-    <string name="game_preset_competitive_summary">Устанавливает pacing кадров на минимальную задержку. Остальное не меняется.</string>
+    <string name="game_preset_competitive_summary">Переключает синхронизацию кадров на «Низкая задержка». Остальное не меняется.</string>
     <string name="game_preset_smoothness">Плавность</string>
-    <string name="game_preset_smoothness_summary">Устанавливает самый плавный pacing кадров, который удерживает кадры и добавляет задержку, и отключает адаптивную частоту обновления для этой игры. Битрейт не меняется.</string>
+    <string name="game_preset_smoothness_summary">Включает самую плавную синхронизацию кадров, которая удерживает кадры и добавляет задержку, и отключает переменную частоту обновления для этой игры. Битрейт не меняется.</string>
     <string name="game_preset_quality">Качество</string>
-    <string name="game_preset_quality_summary" formatted="false">Устанавливает битрейт в 150% от значения ПК (или основных настроек, если у ПК его нет) в пределах лимита ПК. Pacing кадров и адаптивная частота обновления не меняются; при слабом соединении более крупные кадры могут добавить задержку.</string>
+    <string name="game_preset_quality_summary" formatted="false">Устанавливает битрейт в 150% от значения ПК (или основных настроек, если у ПК его нет) в пределах лимита ПК. Синхронизация кадров и переменная частота обновления не меняются; при слабом соединении более крупные кадры могут добавить задержку.</string>
     <string name="game_preset_custom">Свой</string>
     <string name="game_preset_custom_summary">Ваши собственные значения, заданные ниже.</string>
     <string name="profiles_screen">Профиль для этого экрана</string>
     <string name="profiles_screen_none">Нет профиля для этого экрана</string>
-    <string name="profiles_screen_summary">Nightsky на экране %1$s. Трансляция, запущенная на нём, использует этот профиль прежде сети и текущего профиля.</string>
+    <string name="profiles_screen_summary">Nightsky на экране %1$s. Трансляция, запущенная на нём, использует этот профиль, даже если для сети выбран другой.</string>
     <string name="profiles_screen_built_in">Экран этого устройства</string>
     <string name="profiles_marker_screen">Для экрана %1$s</string>
     <string name="profiles_screen_forget">Забыть экран</string>

@@ -6,14 +6,19 @@
 
 use super::*;
 
+pub(crate) mod backup;
 mod command;
+mod control;
 mod control_center;
 mod launch;
 mod launch_probe;
 mod launcher;
+mod magnifier;
 mod overlay;
 mod renderer;
 mod session;
+mod split;
+mod tips;
 mod win_renderer;
 
 pub(crate) use launch::*;
@@ -22,14 +27,20 @@ pub(crate) use launcher::*;
 pub(crate) use overlay::*;
 pub(crate) use renderer::*;
 pub(crate) use session::*;
+pub(crate) use split::*;
 
 /// The name of app `app` on `host`: its entry in the PC's list, else its game in the PC's library.
 fn app_name_of(host: &hosts::Host, app: i32) -> Option<String> {
     if let Apps::Loaded(apps) = &host.apps
-        && let Some(entry) = apps.iter().find(|a| a.id == app) {
-            return Some(entry.name.clone());
-        }
-    host.library()?.games.iter().find(|g| g.app_id as i32 == app).map(|g| g.title.clone())
+        && let Some(entry) = apps.iter().find(|a| a.id == app)
+    {
+        return Some(entry.name.clone());
+    }
+    host.library()?
+        .games
+        .iter()
+        .find(|g| g.app_id as i32 == app)
+        .map(|g| g.title.clone())
 }
 
 impl App {
@@ -39,7 +50,9 @@ impl App {
             pin.left();
             pin.flush();
         }
-        if let Some(command) = self.launcher.screen.save_command() { self.command(command); }
+        if let Some(command) = self.launcher.screen.save_command() {
+            self.command(command);
+        }
     }
 
     fn save_hosts_and_place(&mut self) {
@@ -48,8 +61,12 @@ impl App {
         // place, so the desktop's stays. A fullscreen launcher keeps the windowed place saved
         // before it, and records the display it is on.
         if !handheld::fills_screen()
-            && let Some(placement) = window_place::current(self.window, self.store.window_placement().as_ref())
-                && let Err(e) = self.store.save_window_placement(&placement) { eprintln!("nightjar: window place not saved: {e}"); }
+            && let Some(placement) =
+                window_place::current(self.window, self.store.window_placement().as_ref())
+            && let Err(e) = self.store.save_window_placement(&placement)
+        {
+            eprintln!("nightjar: window place not saved: {e}");
+        }
     }
 
     /// Before an update's hand-over, with nothing streaming: the next Nightjar can read these files
@@ -58,6 +75,8 @@ impl App {
     pub(crate) fn save_for_next_run(&mut self) {
         self.save_edits();
         self.save_hosts_and_place();
+        // It has logged why.
+        let _ = self.store.finish_saves();
     }
 
     pub(crate) fn should_sync_wake_relay(
@@ -83,9 +102,18 @@ impl App {
             && !second_screen::this_process();
         let streaming = self.streaming.is_some();
         let identity = self.hosts.identity();
-        let key = (enabled, streaming, identity.map(|id| Arc::as_ptr(id) as usize));
+        let key = (
+            enabled,
+            streaming,
+            identity.map(|id| Arc::as_ptr(id) as usize),
+        );
         let dirty = std::mem::replace(&mut self.wake_relay_dirty, false);
-        if !Self::should_sync_wake_relay(dirty, self.wake_relay_synced, key, self.launcher.wake_relay.busy) {
+        if !Self::should_sync_wake_relay(
+            dirty,
+            self.wake_relay_synced,
+            key,
+            self.launcher.wake_relay.busy,
+        ) {
             return;
         }
         if let Some(leave) = self.wake_relay_worker.take_leave_finished() {
@@ -99,19 +127,114 @@ impl App {
                 Err(e) => self.launcher.notify(tr("Could not leave every PC"), e),
             }
         }
-        self.wake_relay_worker.sync(
-            enabled,
-            streaming,
-            identity.cloned(),
-        );
+        self.wake_relay_worker
+            .sync(enabled, streaming, identity.cloned());
         self.launcher.wake_relay = self.wake_relay_worker.status();
         self.wake_relay_synced = Some(key);
+    }
+
+    /// Synchronizes the localhost MCP IPC bridge with live `Settings` (zero allocations when unchanged).
+    pub(crate) fn sync_mcp_bridge(&mut self) {
+        let s = &self.launcher.settings;
+        let sig = (
+            s.mcp_computer_use_enabled,
+            s.mcp_require_session_approval,
+            s.mcp_human_takeover_cooldown_ms,
+            s.mcp_max_actions_per_sec,
+            s.mcp_spectator_virtual_display,
+            s.mcp_troubleshooting_enabled,
+        );
+        if sig == self.mcp_settings_sig {
+            return;
+        }
+        self.mcp_settings_sig = sig;
+        self.apply_mcp_bridge_config();
+    }
+
+    /// Explicitly retries starting the local MCP IPC bridge (triggered by the Settings Setup Card Retry button).
+    pub(crate) fn retry_mcp_bridge(&mut self) {
+        self.apply_mcp_bridge_config();
+    }
+
+    fn apply_mcp_bridge_config(&mut self) {
+        let (held, status) = mcp_bridge::follow(
+            &mut self.mcp_bridge,
+            &self.launcher.settings,
+            &self.mcp_bridge_cli,
+            &self.waker,
+        );
+        if !held.is_empty()
+            && let Some((streaming, _)) = self.streaming.as_mut()
+        {
+            streaming.release_agent_held(&held);
+            streaming.raise_all_keys();
+            streaming.needs_redraw = true;
+        }
+        if self.mcp_bridge.is_none() {
+            // Nothing keeps these current any more.
+            self.launcher.assist = ui::AssistView::default();
+            self.overlay.agent_hud = None;
+            self.overlay.agent_banner_rect = None;
+            let _ = self.overlay.reset_agent_banner_all();
+        }
+        self.launcher.mcp_bridge_status = status;
+    }
+
+    /// Keeps the AI troubleshooting card current and tells the player when an assistant waits
+    /// for an answer.
+    pub(crate) fn sync_assist(&mut self) {
+        let view = match self.mcp_bridge.as_ref() {
+            Some(bridge) => match bridge.assist().view(self.assist_viewed) {
+                Some(view) => view,
+                None => return,
+            },
+            None => return,
+        };
+        self.assist_viewed = Some(Instant::now());
+        let notice = view.new_since(&self.launcher.assist);
+        self.launcher.assist = view;
+        let Some(notice) = notice else {
+            return;
+        };
+        match self.streaming.as_mut() {
+            Some((streaming, _)) => streaming.add_toast(tr(notice)),
+            None => self.launcher.toast(tr(notice)),
+        }
+    }
+
+    /// The player's click on the AI troubleshooting card.
+    pub(crate) fn assist_click(&mut self, click: &ui::AssistClick) {
+        let Some(bridge) = self.mcp_bridge.as_ref() else {
+            return;
+        };
+        let store = &self.store;
+        let mut saved = None;
+        let done = bridge
+            .assist()
+            .click(click, &self.launcher.settings, |next| {
+                store.save_settings(&next).map_err(|e| e.to_string())?;
+                saved = Some(next);
+                Ok(())
+            });
+        if let Some(settings) = saved {
+            self.launcher.settings = settings;
+            // The rest of a save: what else follows the settings.
+            self.command(ui::Command::SaveSettings);
+        }
+        match done {
+            Ok(()) if matches!(click, ui::AssistClick::Apply(_) | ui::AssistClick::Undo(_)) => {
+                self.launcher
+                    .toast(tr("Saved. It counts from the next stream."));
+            }
+            Ok(()) => {}
+            Err(refusal) => self.launcher.toast(ui::assist_refusal(&refusal)),
+        }
     }
 
     /// Synchronizes the optional system tray icon with `minimize_to_tray` and live wake relay state.
     pub(crate) fn sync_tray(&mut self) {
         let want_active = self.launcher.settings.minimize_to_tray
-            && !cfg!(target_os = "ios")
+            && !cfg!(any(target_os = "ios", target_os = "tvos"))
             && !handheld::fills_screen()
             && !second_screen::this_process()
             && !cfg!(feature = "demo-library")
@@ -145,8 +268,8 @@ impl App {
 
     /// Whether closing the window (`SDL_EVENT_WINDOW_CLOSE_REQUESTED`) should hide to system tray.
     pub(crate) fn can_hide_to_tray(&self) -> bool {
-        let closes_app = self.cli.as_ref().is_some_and(|c| c.launch.quit_on_exit)
-            || self.autostream.is_some();
+        let closes_app =
+            self.cli.as_ref().is_some_and(|c| c.launch.quit_on_exit) || self.autostream.is_some();
         tray::should_hide_on_close(
             self.launcher.settings.minimize_to_tray,
             self.tray.is_active() && tray::tray_available(),
@@ -159,6 +282,7 @@ impl App {
 
     /// Hides the window cleanly into the system tray without ending Nightjar.
     pub(crate) fn hide_to_tray(&mut self) {
+        self.pads.stop_rumble();
         self.save_edits();
         // SAFETY: live main-thread SDL_Window.
         unsafe { SDL_HideWindow(self.window) };
@@ -178,8 +302,11 @@ impl App {
     }
 
     pub(crate) fn shutdown(&mut self) {
-        // Remove the tray icon and release the UI feedback audio stream immediately before
-        // shutdown/SDL_Quit so no orphan icon or dangling SDL audio stream stays behind.
+        // Remove the tray icon, stop any active controller test rumble, and release the UI
+        // feedback audio stream immediately before shutdown/SDL_Quit so no orphan icon, stuck
+        // rumble motor, or dangling SDL audio stream stays behind.
+        self.pads.stop_rumble();
+        self.work.shutdown();
         self.tray.destroy();
         self.ui_feedback.suspend_for_stream();
         self.hosts.cancel_wake();
@@ -219,12 +346,19 @@ impl App {
             self.push_teardown(ended);
         }
         self.save_hosts_and_place();
+        // It has logged why.
+        let _ = self.store.finish_saves();
         self.pads.close_all();
         self.hdr_cal_painter.release();
         self.gui.destroy();
         let teardowns_pending = self.teardowns_busy();
         let quits_pending = self.hosts.has_pending_quits();
-        if self.attempts.is_busy() || self.probe.is_some() || !self.ending_probes.is_empty() || teardowns_pending || quits_pending {
+        if self.attempts.is_busy()
+            || self.probe.is_some()
+            || !self.ending_probes.is_empty()
+            || teardowns_pending
+            || quits_pending
+        {
             // Ending a launch or its decoder checks can take seconds: the window goes now rather
             // than sitting frozen meanwhile.
             // SAFETY: the window run() created, still alive.
@@ -235,7 +369,10 @@ impl App {
         // session one started stops, before the renderer goes.
         let wait = stream::LEAVE_WAIT;
         let deadline = Instant::now() + wait;
-        let mut checks_stopped = self.probe.take().is_none_or(|probe| probe.finish_until(deadline));
+        let mut checks_stopped = self
+            .probe
+            .take()
+            .is_none_or(|probe| probe.finish_until(deadline));
         for probe in std::mem::take(&mut self.ending_probes) {
             checks_stopped &= probe.finish_until(deadline);
         }
@@ -245,7 +382,10 @@ impl App {
         // decoder for the reconnect: the renderer's device is going.
         stream::decoder_cache::retire();
         if !checks_stopped {
-            eprintln!("nightjar: a decoder check did not end within {} ms of leaving; the window and its GPU device stay until the process exits, as it may still be using them", wait.as_millis());
+            eprintln!(
+                "nightjar: a decoder check did not end within {} ms of leaving; the window and its GPU device stay until the process exits, as it may still be using them",
+                wait.as_millis()
+            );
         }
         // A session stopping on its own thread joins the decoder and audio threads that used the
         // renderer: they end before it goes, within the same leaving deadline.
@@ -255,45 +395,63 @@ impl App {
         let teardowns_joined =
             self.join_teardowns(deadline.saturating_duration_since(Instant::now()));
         if !teardowns_joined {
-            eprintln!("nightjar: a stream's teardown did not end within {} ms of leaving; the window and its GPU device stay until the process exits, as it may still be using them", wait.as_millis());
+            eprintln!(
+                "nightjar: a stream's teardown did not end within {} ms of leaving; the window and its GPU device stay until the process exits, as it may still be using them",
+                wait.as_millis()
+            );
         }
         // The launches are cancelled and waited for either way; the renderer goes only when no
         // decoder check is still inside a call that may use it.
-        stream::end_all_before(self.attempts.take_all(), deadline.saturating_duration_since(Instant::now()), || {
-            // A decoder kept for a reconnect borrows or holds the renderer's device: it goes
-            // before it, after the teardowns and launches above ended, which may have parked one.
-            if checks_stopped && teardowns_joined && stream::decoder_cache::clear(deadline) {
-                // SAFETY: tearing down what run() created, with nothing else using it any more.
-                unsafe {
-                    let destroyed = crate::sdl::destroy_renderer(renderer);
-                    if destroyed {
-                        SDL_DestroyWindow(window);
-                    }
-                    // A controller's Bluetooth audio, dropped with the pads above, may still be
-                    // inside a write on its own HID handle.
-                    nightjar_desktop_media::dualsense_bt_audio::settle(deadline.saturating_duration_since(Instant::now()));
-                    if destroyed {
-                        SDL_Quit();
-                    } else {
-                        eprintln!("nightjar: deferred Vulkan decode cleanup on the renderer's GPU device did not settle; the window and SDL stay until the process exits");
+        stream::end_all_before(
+            self.attempts.take_all(),
+            deadline.saturating_duration_since(Instant::now()),
+            || {
+                // A decoder kept for a reconnect borrows or holds the renderer's device: it goes
+                // before it, after the teardowns and launches above ended, which may have parked one.
+                if checks_stopped && teardowns_joined && stream::decoder_cache::clear(deadline) {
+                    // SAFETY: tearing down what run() created, with nothing else using it any more.
+                    unsafe {
+                        let destroyed = crate::sdl::destroy_renderer(renderer);
+                        if destroyed {
+                            SDL_DestroyWindow(window);
+                        }
+                        // A controller's Bluetooth audio, dropped with the pads above, may still be
+                        // inside a write on its own HID handle.
+                        nightjar_desktop_media::dualsense_bt_audio::settle(
+                            deadline.saturating_duration_since(Instant::now()),
+                        );
+                        if destroyed {
+                            SDL_Quit();
+                        } else {
+                            eprintln!(
+                                "nightjar: deferred Vulkan decode cleanup on the renderer's GPU device did not settle; the window and SDL stay until the process exits"
+                            );
+                        }
                     }
                 }
-            }
-        });
-        for stop in abr_stops { stop.wait(); }
-        self.hosts.wait_quits(deadline.saturating_duration_since(Instant::now()));
+            },
+        );
+        for stop in abr_stops {
+            stop.wait();
+        }
+        self.hosts
+            .wait_quits(deadline.saturating_duration_since(Instant::now()));
     }
 
     /// Drops the saved library of a PC that is unpaired or removed.
     pub(crate) fn forget_library(&self, host: u64) {
-        if let Some(unique_id) = self.hosts.get(host).map(|h| h.record.unique_id.clone()).filter(|id| !id.is_empty()) {
+        if let Some(unique_id) = self
+            .hosts
+            .get(host)
+            .map(|h| h.record.unique_id.clone())
+            .filter(|id| !id.is_empty())
+        {
             self.store.forget_library(&unique_id);
         }
     }
 
     pub(crate) fn save_hosts(&mut self) {
-        if let Err(e) = self.host_store.save_records(&self.hosts.records()) {
-            eprintln!("nightjar: saving hosts failed: {e}");
+        if save_hosts(&self.store, &self.hosts).is_err() {
             self.save_failed();
         }
     }
@@ -305,7 +463,10 @@ impl App {
         if !first_save_failure(&mut self.save_failed_told) {
             return;
         }
-        self.launcher.notify(tr("Changes could not be saved"), save_failed_text(self.store.dir()));
+        self.launcher.notify(
+            tr("Changes could not be saved"),
+            save_failed_text(self.store.dir()),
+        );
     }
 
     /// Keeps a session's teardown for the joins before a renderer switch or the exit, dropping the
@@ -348,9 +509,12 @@ impl App {
 
     /// Adds the PC a pairing link names and pairs with its one-time PIN and certificate.
     pub(crate) fn pair_link(&mut self, link: rubylight_protocol::pairing_uri::PairingUri) {
-        let id = self.hosts.add_manual(&link.host, Some(link.port));
+        let id = self.hosts.add_linked(&link);
         self.save_hosts();
-        self.launcher.dialog = Dialog::Pairing { host: id, pin: String::new() };
+        self.launcher.ask(Dialog::Pairing {
+            host: id,
+            pin: String::new(),
+        });
         self.hosts.pair_link(id, link);
     }
 
@@ -370,10 +534,20 @@ impl App {
     /// Shows a link the system opened with Nightjar, once nothing else is in the way: a stream
     /// (this runs only between them), a stream being started, an open dialog or the PIN screen.
     fn open_waiting_link(&mut self) {
-        if self.attempts.is_connecting() || self.network_launch.is_some() || self.probe.is_some() || !self.launcher.can_open_link() {
+        if self.launch_pending() || !self.launcher.can_open_link() {
             return;
         }
-        let Some(link) = self.links.take() else { return };
+        // A link to a game leaves the page, and with it what the player has under way there.
+        if self
+            .links
+            .waits_with(rubylight_protocol::play_uri::PlayUri::is_link)
+            && self.busy_for_play_link()
+        {
+            return;
+        }
+        let Some(link) = self.links.take() else {
+            return;
+        };
         // SAFETY: window calls on the main thread with a live window.
         unsafe {
             SDL_ShowWindow(self.window);
@@ -382,7 +556,144 @@ impl App {
             }
             SDL_RaiseWindow(self.window);
         }
-        self.launcher.open_link(&link);
+        if rubylight_protocol::play_uri::PlayUri::is_link(&link) {
+            self.open_play_link(&link);
+        } else {
+            self.launcher.open_link(&link);
+        }
+    }
+
+    /// Add PC's camera closed with something: a pairing code pairs at once, as Add PC's pasted link
+    /// does.
+    pub(crate) fn qr_scanned(&mut self, scan: crate::ios_bridge::QrScan) {
+        use crate::ios_bridge::QrScan;
+        let refused = match &scan {
+            QrScan::NotAllowed => Some(hosts::CAMERA_NOT_ALLOWED),
+            QrScan::NoCamera => Some(hosts::NO_CAMERA),
+            QrScan::Code(text) => hosts::scanned_code_refusal(text),
+        };
+        match (refused, scan) {
+            (Some(why), _) => self.launcher.no_code_scanned(tr(why)),
+            (None, QrScan::Code(text)) if self.launcher.locked() => self.links.put(text),
+            (None, QrScan::Code(text)) => {
+                self.launcher.dialog = Dialog::None;
+                self.add_entry(&text);
+            }
+            (None, _) => {}
+        }
+    }
+
+    /// The next answer of this PC starts its pairing, while the player stays on this page.
+    pub(crate) fn pair_when_answered(&mut self, id: u64) {
+        self.added = Some((id, self.launcher.screen, Instant::now() + ADDED_WAIT));
+    }
+
+    /// PC `id` has paired. If that began with "Pair again" on another card, it takes its place, once
+    /// it is known to be that PC.
+    pub(crate) fn paired_again(&mut self, id: u64) {
+        let asked = self.pair_again;
+        let Some((old, _)) = asked.filter(|(_, new)| self.hosts.canonical_id(*new) == id) else {
+            return;
+        };
+        self.pair_again = None;
+        if self.hosts.answers_at_address_of(id, old) {
+            self.take_over_soon(old, id);
+        }
+    }
+
+    /// PC `id` takes the place of the card `old` once [`Self::take_over_step`] knows it is that PC.
+    pub(crate) fn take_over_soon(&mut self, old: u64, id: u64) {
+        self.taking_over = Some((old, id, Instant::now() + ADAPTERS_WAIT));
+    }
+
+    /// Puts a PC that was paired again in the place of its old card. It waits for the PC's network
+    /// adapters, because another PC can have the same name; one without the native API, which has no
+    /// list of them, is taken by its name. Whether anything changed on screen.
+    pub(crate) fn take_over_step(&mut self) -> bool {
+        let Some((old, id, until)) = self.taking_over else {
+            return false;
+        };
+        let id = self.hosts.canonical_id(id);
+        // A settings page holds a copy that is saved when it closes, over what moves here.
+        if let Screen::HostSettings(open) | Screen::AppSettings(open) = self.launcher.screen
+            && [old, id].contains(&self.hosts.canonical_id(open))
+        {
+            return false;
+        }
+        if self.hosts.adapters_unread(old, id) {
+            if Instant::now() < until {
+                return false;
+            }
+            if self
+                .hosts
+                .get(id)
+                .is_none_or(hosts::Host::may_list_adapters)
+            {
+                // The read failed or never came, so this can be another PC: both cards stay, and
+                // "Pair again" compares them once more.
+                self.taking_over = None;
+                return false;
+            }
+        }
+        self.taking_over = None;
+        let replaced = replace_host(
+            &mut self.hosts,
+            &self.store,
+            &mut self.launcher.recents,
+            &mut self.launcher.favourites,
+            &mut self.launcher.open_game,
+            (old, id),
+        );
+        if replaced.is_err() {
+            self.save_failed();
+        }
+        true
+    }
+
+    /// Starts pairing with a PC added by its address once it answers, as Android and webOS do, or
+    /// says that nothing answered. Whether anything changed on screen.
+    pub(crate) fn pair_added_step(&mut self) -> bool {
+        let Some((id, page, until)) = self.added else {
+            return false;
+        };
+        let id = self.hosts.canonical_id(id);
+        let step = added_step(
+            self.hosts.get(id).map(|pc| (pc.reach, pc.paired())),
+            self.hosts.identity().is_none()
+                || self.hosts.polling_seq(id).is_some()
+                || self.hosts.beside_waiting(id),
+            self.launcher.screen == page
+                && !self.start_waits()
+                && self.launcher.can_open_link()
+                && !self.launcher.pin.as_ref().is_some_and(|pin| pin.up()),
+            Instant::now() >= until,
+        );
+        match step {
+            AddedStep::Wait => return false,
+            AddedStep::Pair => self.command(Command::Pair(id)),
+            AddedStep::NoAnswer => {
+                // Another listed PC can stand for the new card by now.
+                self.pair_again
+                    .take_if(|(_, new)| self.hosts.canonical_id(*new) == id);
+                let answered = self
+                    .hosts
+                    .list
+                    .iter()
+                    .any(|pc| pc.reach == hosts::Reach::Online);
+                let error = self.hosts.get(id).and_then(|pc| pc.error.as_deref());
+                self.launcher
+                    .toast(no_answer_text(error, cfg!(target_os = "ios"), answered));
+            }
+            // It may be a PC that was paired all along and only now found at this address.
+            AddedStep::Done => {
+                if self.hosts.get(id).is_some_and(hosts::Host::paired) {
+                    self.hosts.refresh_native(id, true);
+                    self.paired_again(id);
+                }
+            }
+        }
+        self.added = None;
+        step != AddedStep::Done
     }
 
     /// Add PC: an address adds the PC; a QR pairing link adds it and pairs with the link's
@@ -390,7 +701,8 @@ impl App {
     fn add_entry(&mut self, text: &str) {
         match hosts::parse_entry(text) {
             Ok(hosts::Entry::Address(address, port)) => {
-                self.hosts.add_manual(&address, port);
+                let id = self.hosts.add_typed(&address, port);
+                self.pair_when_answered(id);
                 self.save_hosts();
             }
             Ok(hosts::Entry::Link(link)) => self.pair_link(*link),
@@ -411,11 +723,57 @@ impl App {
     }
 }
 
+/// How long a PC added by its address may take to answer and still be paired on its own.
+const ADDED_WAIT: Duration = Duration::from_secs(15);
+/// How long a PC that was paired again may take to list its network adapters.
+const ADAPTERS_WAIT: Duration = Duration::from_secs(10);
+
+/// What a PC just added by its address needs next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddedStep {
+    Wait,
+    Pair,
+    NoAnswer,
+    Done,
+}
+
+/// `pc`: how the PC was reached and whether it is paired, none once it left the list. `busy`: it
+/// is still being asked, or this device has no key to pair with yet. `free`: nothing else is open
+/// or starting; otherwise the player went on to something and pairs from the PC's card.
+pub(crate) fn added_step(
+    pc: Option<(hosts::Reach, bool)>,
+    busy: bool,
+    free: bool,
+    late: bool,
+) -> AddedStep {
+    match pc {
+        // A PC that forgot this device still reads as paired until it answers.
+        Some((_, true)) if busy && !late => AddedStep::Wait,
+        // A paired PC that is away gets the same words: its owner added it again to find it.
+        None | Some((hosts::Reach::Online, true)) => AddedStep::Done,
+        Some(_) if !free => AddedStep::Done,
+        Some((hosts::Reach::Online, _)) if !busy => AddedStep::Pair,
+        // Apple's systems refuse the first try while they still ask about the local network.
+        Some((hosts::Reach::Offline, _)) if !busy && !cfg!(target_vendor = "apple") => {
+            AddedStep::NoAnswer
+        }
+        Some(_) if late => AddedStep::NoAnswer,
+        Some(_) => AddedStep::Wait,
+    }
+}
+
+/// Why a PC added by its address cannot be paired, from the `error` on its card: something else
+/// answers there, or nothing does.
+fn no_answer_text(error: Option<&str>, ios: bool, answered: bool) -> String {
+    if error == Some(hosts::ANOTHER_PC_ANSWERS) {
+        return tr(hosts::ANOTHER_PC_ANSWERS).to_owned();
+    }
+    nightjar_desktop_config::failure_text::added_pc_silent_text(ios, answered)
+}
+
 /// Saves the PC list, logging a failure (the caller tells the player once: [`App::save_failed`]).
 pub(crate) fn save_hosts(store: &config::Store, hosts: &Hosts) -> std::io::Result<()> {
-    let saved = nightjar_core::hosts::HostStore::open(store.dir())
-        .with_read_only(store.is_read_only())
-        .save_records(&hosts.records());
+    let saved = store.save_hosts(&hosts.records());
     if let Err(e) = &saved {
         eprintln!("nightjar: saving hosts failed: {e}");
     }
@@ -425,7 +783,10 @@ pub(crate) fn save_hosts(store: &config::Store, hosts: &Hosts) -> std::io::Resul
 /// The words of a failed save: what happened, that the change lasts only this run, and what to
 /// check. The folder is the config folder Nightjar could not write to.
 pub(crate) fn save_failed_text(dir: &std::path::Path) -> String {
-    trf("Nightjar could not write to {}. Changes apply until Nightjar closes, then go back to how they were; check that the folder is writable.", &[&dir.display()])
+    trf(
+        "Nightjar could not write to {}. Changes apply until Nightjar closes, then go back to how they were; check that the folder is writable.",
+        &[&dir.display()],
+    )
 }
 
 /// Whether this is the run's first failed save, the one the player is told: `told` then stays
@@ -435,14 +796,19 @@ pub(crate) fn first_save_failure(told: &mut bool) -> bool {
 }
 
 /// Keeps the name chosen for a PC on this device, and saves it.
-pub(crate) fn rename_host(hosts: &mut Hosts, store: &config::Store, id: u64, alias: &str) -> std::io::Result<()> {
+pub(crate) fn rename_host(
+    hosts: &mut Hosts,
+    store: &config::Store,
+    id: u64,
+    alias: &str,
+) -> std::io::Result<()> {
     if hosts.rename(id, alias) {
         save_hosts(store, hosts)?;
     }
     Ok(())
 }
 
-/// Forgets a PC: its saved library, covers, recent games and favourites go with it.
+/// Forgets a PC: its saved library, covers, chosen pictures, recent games and favourites go with it.
 pub(crate) fn remove_host(
     hosts: &mut Hosts,
     store: &config::Store,
@@ -451,13 +817,43 @@ pub(crate) fn remove_host(
     open_game: &mut Option<config::OpenGame>,
     id: u64,
 ) -> std::io::Result<()> {
-    if let Some(unique_id) = hosts.get(id).map(|h| h.record.unique_id.clone()).filter(|id| !id.is_empty()) {
+    if let Some(unique_id) = hosts
+        .get(id)
+        .map(|h| h.record.unique_id.clone())
+        .filter(|id| !id.is_empty())
+    {
         crate::hosts::hub_cache::clear_host_cache(store.dir(), &unique_id);
+        let forget = |pictures: &ChosenPictures| pictures.forget_host(&unique_id);
+        if let Err(e) = crate::pictures::change(hosts, store, forget) {
+            eprintln!("nightjar: a removed PC's chosen pictures stay: {e}");
+        }
         (*recents, *favourites) = store.forget_host(&unique_id, recents, favourites);
         *open_game = store.open_play().game;
     }
     hosts.remove(id);
     save_hosts(store, hosts)
+}
+
+/// Puts PC `new` in the place of `old`, which was set up again: the name given here, the settings,
+/// the chosen pictures, the recent games and the favourites go on there, and the old card goes. With
+/// another name of its own, `new` may be another PC, and both stay.
+pub(crate) fn replace_host(
+    hosts: &mut Hosts,
+    store: &config::Store,
+    recents: &mut Vec<config::Recent>,
+    favourites: &mut Vec<config::Favourite>,
+    open_game: &mut Option<config::OpenGame>,
+    (old, new): (u64, u64),
+) -> std::io::Result<()> {
+    let Some((from, to)) = hosts.take_over(old, new) else {
+        return Ok(());
+    };
+    let move_over = |pictures: &ChosenPictures| pictures.move_host(&from, &to);
+    if let Err(e) = crate::pictures::change(hosts, store, move_over) {
+        eprintln!("nightjar: chosen pictures did not move to the PC's new card: {e}");
+    }
+    let moved = store.move_games(&from, &to, recents, favourites);
+    remove_host(hosts, store, recents, favourites, open_game, old).and(moved)
 }
 
 /// Minimum analog stick magnitude on `LEFTX`/`LEFTY` that breaks an idle launcher out of
@@ -553,8 +949,14 @@ pub(crate) fn launcher_event_wakes_frame(
 /// Rounds a positive wait up to whole milliseconds so a sub-millisecond remainder never truncates
 /// to `0` and turns `SDL_WaitEventTimeout` into a non-blocking busy-spin (Nightjar #179).
 pub(crate) fn ceil_ms(duration: Duration) -> i32 {
-    duration.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+    duration
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(i32::MAX as u128) as i32
 }
+
+/// Runtime media polling cadence while a Workstation session is active.
+const WORK_MEDIA_POLL_MS: i32 = 2;
 
 /// Next `SDL_WaitEventTimeout` slice inside [`App::wait_launcher_events`].
 pub(crate) fn launcher_wait_slice_ms(remaining: Duration, pad_wait: Duration) -> i32 {
@@ -608,8 +1010,22 @@ impl PadPoll {
 
     /// Target polling interval for the current state (assuming launcher UI gamepad polling is enabled).
     #[cfg(test)]
-    pub(crate) fn interval(&self, now: Instant, pads_open: bool, streaming: bool, sends_to_stream: bool, window_seen: bool) -> Duration {
-        self.interval_for(now, pads_open, streaming, sends_to_stream, window_seen, true)
+    pub(crate) fn interval(
+        &self,
+        now: Instant,
+        pads_open: bool,
+        streaming: bool,
+        sends_to_stream: bool,
+        window_seen: bool,
+    ) -> Duration {
+        self.interval_for(
+            now,
+            pads_open,
+            streaming,
+            sends_to_stream,
+            window_seen,
+            true,
+        )
     }
 
     /// Target polling interval for the current state, also accounting for whether launcher UI
@@ -638,7 +1054,10 @@ impl PadPoll {
         if !sends_to_stream {
             return Self::ENUM_INTERVAL;
         }
-        if self.last_activity.is_some_and(|at| now.saturating_duration_since(at) < Self::ACTIVE_HOLD) {
+        if self
+            .last_activity
+            .is_some_and(|at| now.saturating_duration_since(at) < Self::ACTIVE_HOLD)
+        {
             Self::STREAM_ACTIVE_INTERVAL
         } else {
             Self::STREAM_IDLE_INTERVAL
@@ -646,8 +1065,22 @@ impl PadPoll {
     }
 
     /// How long until the next `SDL_UpdateJoysticks()` call is due (`Duration::ZERO` when due now).
-    pub(crate) fn next_in(&self, now: Instant, pads_open: bool, streaming: bool, sends_to_stream: bool, window_seen: bool) -> Duration {
-        self.next_in_for(now, pads_open, streaming, sends_to_stream, window_seen, true)
+    pub(crate) fn next_in(
+        &self,
+        now: Instant,
+        pads_open: bool,
+        streaming: bool,
+        sends_to_stream: bool,
+        window_seen: bool,
+    ) -> Duration {
+        self.next_in_for(
+            now,
+            pads_open,
+            streaming,
+            sends_to_stream,
+            window_seen,
+            true,
+        )
     }
 
     /// How long until the next `SDL_UpdateJoysticks()` call is due, factoring `ui_gamepad_active`.
@@ -707,7 +1140,10 @@ pub(crate) enum StreamSleep {
 
 pub(crate) fn stream_sleep(duration: Duration, pad_wait: Option<Duration>) -> StreamSleep {
     if duration > Duration::from_micros(1500) {
-        let frame_ms = (duration.as_micros() / 1000).saturating_sub(1).max(1).min(i32::MAX as u128) as i32;
+        let frame_ms = (duration.as_micros() / 1000)
+            .saturating_sub(1)
+            .max(1)
+            .min(i32::MAX as u128) as i32;
         let ms = match pad_wait {
             Some(pad) => frame_ms.min(ceil_ms(pad).max(1)),
             None => frame_ms,
@@ -728,7 +1164,7 @@ pub(super) fn controllers_allowed_for(
     background_controllers: bool,
 ) -> bool {
     // SAFETY: the window lives as long as the app.
-    let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+    let focused = launcher::controllers_focused(unsafe { SDL_GetWindowFlags(window) });
     s.sends_controllers() && !s.mic_only() && (focused || background_controllers)
 }
 
@@ -739,7 +1175,8 @@ impl App {
         // SAFETY: union members read by SDL event type.
         let kind = SDL_EventType(unsafe { event.r#type });
         if kind == SDL_EVENT_GAMEPAD_REMOVED {
-            self.pad_activity.remove_pad(unsafe { event.gdevice.which.0 });
+            self.pad_activity
+                .remove_pad(unsafe { event.gdevice.which.0 });
             return false;
         }
         let active = kind == SDL_EVENT_GAMEPAD_ADDED || self.pad_activity.is_active(event);
@@ -749,11 +1186,58 @@ impl App {
         active
     }
 
+    pub(super) fn controllers_focused(&self) -> bool {
+        !self.window.is_null()
+            // SAFETY: SDL window flags query on the main thread.
+            && launcher::controllers_focused(unsafe { SDL_GetWindowFlags(self.window) })
+    }
+
+    /// Follows Steam's overlays in Game Mode, which take the controllers but not the window's
+    /// focus (`nightjar#429`). When one opens, held buttons and sticks are let go as when the
+    /// window loses its focus. Keyboard, mouse and sound stay as they are.
+    pub(super) fn follow_steam_overlay(&mut self) {
+        // Split screen: the other side's controllers go with this one's.
+        let mut other = self
+            .split
+            .as_mut()
+            .and_then(split::SplitScreen::other_with_pads);
+        if self.pads.connected_count() != 0
+            || other
+                .as_ref()
+                .is_some_and(|(_, pads)| pads.connected_count() != 0)
+        {
+            handheld::overlay::watch(self.window);
+        }
+        if !handheld::overlay::take_opened() {
+            return;
+        }
+        if let Some((other, pads)) = other.as_mut() {
+            other.controllers_lost(pads);
+        }
+        if let Some((streaming, _)) = self.streaming.as_mut() {
+            streaming.controllers_lost(&mut self.pads);
+            self.drop_stream_pad_holds();
+        } else {
+            self.drop_launcher_pad_holds();
+        }
+    }
+
     pub(super) fn stream_controllers_allowed(&self) -> bool {
         let Some((s, _)) = self.streaming.as_ref() else {
             return false;
         };
-        controllers_allowed_for(s, self.window, self.launcher.settings.background_controllers)
+        controllers_allowed_for(
+            s,
+            self.window,
+            self.launcher.settings.background_controllers,
+        )
+    }
+
+    /// Local in-stream Nightjar UI (Control Center, PC keyboard, Radial Quick Wheel, Launch
+    /// Curtain) always requires actual window input focus — never `background_controllers` —
+    /// so external overlays such as Steam Deck Big Picture never drive Nightjar menus (`nightjar#429`).
+    pub(super) fn stream_local_controllers_allowed(&self) -> bool {
+        self.stream_controllers_allowed() && self.controllers_focused()
     }
 
     pub(crate) fn stream_wake_after_dispatch(
@@ -770,11 +1254,18 @@ impl App {
             || needs_visual_or_exit
     }
 
-    fn poll_stream_event(&mut self, event: &SDL_Event) -> bool {
-        let kind = SDL_EventType(unsafe { event.r#type });
-        if kind.0 == self.wake_event {
+    /// What every event from SDL's queue passes first, in the launcher and in a stream.
+    fn note_polled(&mut self, event: &SDL_Event) {
+        // SAFETY: reading the event type.
+        if unsafe { event.r#type } == self.wake_event {
             self.wake_relay_dirty = true;
         }
+        self.pads.note_joystick(event);
+    }
+
+    fn poll_stream_event(&mut self, event: &SDL_Event) -> bool {
+        let kind = SDL_EventType(unsafe { event.r#type });
+        self.note_polled(event);
         let pad_allowed = self.stream_controllers_allowed();
         let pad_event_active = pad_allowed
             && matches!(
@@ -798,9 +1289,7 @@ impl App {
     }
 
     fn poll_launcher_event(&mut self, event: &SDL_Event) -> bool {
-        if unsafe { event.r#type } == self.wake_event {
-            self.wake_relay_dirty = true;
-        }
+        self.note_polled(event);
         let controller_test =
             self.launcher.screen == Screen::Controllers && self.launcher.controller_test;
         let woke = launcher_event_wakes_frame(event, controller_test, self.stick_nav.any_held());
@@ -817,9 +1306,10 @@ impl App {
     /// Polls launcher events with adaptive joystick cadence instead of SDL's 1000 Hz wakeup.
     /// Loops internally across joystick poll slices until either a waking event arrives or
     /// `timeout` elapses, avoiding redundant launcher redraws while a controller sits idle (#179).
-    pub(super) fn wait_launcher_events(&mut self, timeout: i32, seen: bool) {
+    /// Returns `true` when Work media polling reported a lifecycle/UI state change.
+    pub(super) fn wait_launcher_events(&mut self, timeout: i32, seen: bool) -> bool {
         let ui_pad_active = self.launcher_pad_poll_active();
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let _ = timeout;
             let now = Instant::now();
@@ -842,9 +1332,9 @@ impl App {
             while unsafe { SDL_PollEvent(&mut event) } {
                 let _ = self.poll_launcher_event(&event);
             }
-            return;
+            return false;
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         {
             let deadline = if timeout > 0 {
                 Some(Instant::now() + Duration::from_millis(timeout as u64))
@@ -870,14 +1360,26 @@ impl App {
                     woke |= self.poll_launcher_event(&event);
                 }
                 if woke || !self.running {
-                    return;
+                    return false;
+                }
+                let work_active = self.work.has_active_session();
+                // Work sessions carry 5 ms audio blocks and live video over TLS.
+                // Pump the runtime media path while waiting for launcher input
+                // instead of holding those records until the 16 ms UI tick.
+                let mut work_progressed = false;
+                if work_active {
+                    let media = self.work.poll_runtime_media_step();
+                    if media.state_changed {
+                        return true;
+                    }
+                    work_progressed = media.progressed;
                 }
                 let Some(deadline) = deadline else {
-                    return;
+                    return false;
                 };
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return;
+                    return false;
                 }
                 let pad_wait = self.pad_poll.next_in_for(
                     Instant::now(),
@@ -890,7 +1392,13 @@ impl App {
                 if pad_wait.is_zero() {
                     continue;
                 }
-                let slice = launcher_wait_slice_ms(remaining, pad_wait).max(1);
+                if work_progressed {
+                    continue;
+                }
+                let mut slice = launcher_wait_slice_ms(remaining, pad_wait).max(1);
+                if work_active {
+                    slice = slice.min(WORK_MEDIA_POLL_MS);
+                }
                 // SAFETY: event polling on the main thread.
                 if unsafe { SDL_WaitEventTimeout(&mut event, slice) } {
                     woke |= self.poll_launcher_event(&event);
@@ -898,7 +1406,7 @@ impl App {
                         woke |= self.poll_launcher_event(&event);
                     }
                     if woke || !self.running {
-                        return;
+                        return false;
                     }
                 }
             }
@@ -917,11 +1425,17 @@ impl App {
     ) {
         let now = Instant::now();
         self.pad_poll.sync_direct(direct_pad_us, now);
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let _ = (wait, menu_frame, menu_visible);
             let pads_open = !self.pads.pads.is_empty();
-            if self.pad_poll.next_in(now, pads_open, true, pad_active, true).is_zero() {
+            // Input that started this pass is read in it, before the next poll is due.
+            if crate::ios_main::take_pad_moved()
+                || self
+                    .pad_poll
+                    .next_in(now, pads_open, true, pad_active, true)
+                    .is_zero()
+            {
                 // SAFETY: SDL joystick update on the main thread.
                 unsafe { SDL_UpdateJoysticks() };
                 self.pad_poll.polled(now);
@@ -937,12 +1451,16 @@ impl App {
             }
             return;
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         // SAFETY: event calls on the main thread.
         unsafe {
             let mut event: SDL_Event = std::mem::zeroed();
             let pads_open = !self.pads.pads.is_empty();
-            if self.pad_poll.next_in(now, pads_open, true, pad_active, true).is_zero() {
+            if self
+                .pad_poll
+                .next_in(now, pads_open, true, pad_active, true)
+                .is_zero()
+            {
                 SDL_UpdateJoysticks();
                 self.pad_poll.polled(now);
             }
@@ -971,7 +1489,11 @@ impl App {
                             break;
                         }
                         let pads_open = !self.pads.pads.is_empty();
-                        if self.pad_poll.next_in(now, pads_open, true, pad_active, true).is_zero() {
+                        if self
+                            .pad_poll
+                            .next_in(now, pads_open, true, pad_active, true)
+                            .is_zero()
+                        {
                             SDL_UpdateJoysticks();
                             self.pad_poll.polled(now);
                             while SDL_PollEvent(&mut event) {
@@ -982,8 +1504,10 @@ impl App {
                             }
                             continue;
                         }
-                        let pad_wait = (pads_open && pad_active)
-                            .then(|| self.pad_poll.next_in(now, pads_open, true, pad_active, true));
+                        let pad_wait = (pads_open && pad_active).then(|| {
+                            self.pad_poll
+                                .next_in(now, pads_open, true, pad_active, true)
+                        });
                         match stream_sleep(remaining, pad_wait) {
                             StreamSleep::EventTimeoutMs(ms) => {
                                 if SDL_WaitEventTimeout(&mut event, ms) {
@@ -1007,7 +1531,11 @@ impl App {
                 }
             }
             let after = Instant::now();
-            if self.pad_poll.next_in(after, !self.pads.pads.is_empty(), true, pad_active, true).is_zero() {
+            if self
+                .pad_poll
+                .next_in(after, !self.pads.pads.is_empty(), true, pad_active, true)
+                .is_zero()
+            {
                 SDL_UpdateJoysticks();
                 self.pad_poll.polled(after);
             }

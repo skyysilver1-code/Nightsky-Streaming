@@ -343,4 +343,36 @@ public class CustomStreamPresetsTest {
         }
         assertTrue("the full settings import still carries them", CustomStreamPresets.settingKeys(context).contains("theme"));
     }
+
+    /** Presets saved up to Build 405, loaded on Nightjar 8.1.3's settings. */
+    @Test public void aBuild405PresetKeepsItsOverlayLatencyAndTheMenusButtons() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
+        SharedPreferences presets = context.getSharedPreferences("NightskyCustomPresets", Context.MODE_PRIVATE);
+        CustomStreamPresets.save(context, "405");
+        JSONObject old = new JSONObject(presets.getString("preset.405", ""));
+        org.json.JSONArray keys = new org.json.JSONArray();
+        for (int i = 0; i < old.getJSONArray("settingsKeys").length(); i++) {
+            String key = old.getJSONArray("settingsKeys").getString(i);
+            // Settings that are new in 8.1.3 were not in it.
+            if (!"performance_overlay_panel_opacity".equals(key) && !"list_during_calls".equals(key)) keys.put(key);
+        }
+        old.put("settingsKeys", keys.put("performance_overlay_opacity"));
+        old.getJSONObject("settings").put("performance_overlay_opacity", 50);
+        // A preset saved while the pacing was at its default holds none.
+        old.getJSONObject("settings").remove(PreferenceConfiguration.FRAME_PACING_PREF_STRING);
+        presets.edit().putString("preset.405", old.toString()).apply();
+        settings.edit().putInt("performance_overlay_panel_opacity", 5)
+                .putString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, FramePacingChoice.BALANCED)
+                .putString("list_during_calls", "mute").putString("list_guide_menu_hold", "off").apply();
+
+        CustomStreamPresets.load(context, "405");
+        assertEquals(com.limelight.binding.video.PerformanceOverlay.opacityFromShare(50),
+                settings.getInt("performance_overlay_panel_opacity", 0));
+        assertFalse(settings.contains("performance_overlay_opacity"));
+        assertEquals("the pacing it was saved with", FramePacingChoice.LATENCY, FramePacingChoice.read(settings));
+        assertEquals("a setting it never held stays", "mute", settings.getString("list_during_calls", ""));
+        assertEquals("the menu's button is no part of a preset", "off", settings.getString("list_guide_menu_hold", ""));
+        assertFalse(CustomStreamPresets.selection(context).modified());
+    }
 }

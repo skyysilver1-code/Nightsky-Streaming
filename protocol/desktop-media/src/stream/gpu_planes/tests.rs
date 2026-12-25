@@ -10,7 +10,11 @@ fn sets_are_handed_out_once_and_come_back_in_order() {
     pool.release(0, Some(7));
     assert_eq!(pool.free_count(), 2);
     assert_eq!(pool.acquire(), Some((1, 0)));
-    assert_eq!(pool.acquire(), Some((0, 7)), "the set a draw read waits for the draw's signal");
+    assert_eq!(
+        pool.acquire(),
+        Some((0, 7)),
+        "the set a draw read waits for the draw's signal"
+    );
 }
 
 #[test]
@@ -20,7 +24,11 @@ fn a_set_waits_for_the_largest_value_it_was_released_with() {
         let (set, _) = pool.acquire().unwrap();
         pool.release(set, value);
     }
-    assert_eq!(pool.acquire(), Some((0, 5)), "an unshown picture or an older value never lowers the wait");
+    assert_eq!(
+        pool.acquire(),
+        Some((0, 5)),
+        "an unshown picture or an older value never lowers the wait"
+    );
 }
 
 // Linux and macOS (unix): tests the Unix CPU-buffer plane lease lifecycle.
@@ -33,7 +41,10 @@ fn a_lease_holds_its_buffers_until_it_is_dropped_or_released() {
     assert!(planes.acquire().is_none(), "every set is held by a picture");
     first.with_buffers(|buffers| buffers[0][0] = 7).unwrap();
     assert_eq!(first.with_buffers(|buffers| buffers[0][0]), Some(7));
-    assert_eq!([0, 1, 2].map(|p| first.with_buffers(|buffers| buffers[p].len())), [Some(64 * 48), Some(32 * 24), Some(32 * 24)]);
+    assert_eq!(
+        [0, 1, 2].map(|p| first.with_buffers(|buffers| buffers[p].len())),
+        [Some(64 * 48), Some(32 * 24), Some(32 * 24)]
+    );
     assert!(planes.images().is_none(), "CPU buffers are not GPU images");
     let (set, _) = (first.set(), first.release());
     first.release();
@@ -41,9 +52,17 @@ fn a_lease_holds_its_buffers_until_it_is_dropped_or_released() {
     drop(second);
     assert_eq!(planes.free_count(), 2);
     drop(first);
-    assert_eq!(planes.free_count(), 2, "a released lease does not free again on drop");
+    assert_eq!(
+        planes.free_count(),
+        2,
+        "a released lease does not free again on drop"
+    );
     let (again, _) = planes.acquire().unwrap();
-    assert_eq!(again.set(), set, "sets are reused in the order they were freed");
+    assert_eq!(
+        again.set(),
+        set,
+        "sets are reused in the order they were freed"
+    );
 }
 
 /// A set the presenter copied out of on the GPU comes back with its reuse signal, which the
@@ -61,7 +80,11 @@ fn a_set_released_after_a_copy_hands_its_reuse_value_to_the_next_decode() {
     let (lease, after) = planes.acquire().unwrap();
     assert_eq!(after, 5, "released once, with the first value");
     drop(lease);
-    assert_eq!(planes.acquire().map(|(_, after)| after), Some(5), "an unshown picture does not lower the wait");
+    assert_eq!(
+        planes.acquire().map(|(_, after)| after),
+        Some(5),
+        "an unshown picture does not lower the wait"
+    );
 }
 
 /// The GPU side of a `Handover`, as a log of what was queued, in order.
@@ -69,6 +92,7 @@ fn a_set_released_after_a_copy_hands_its_reuse_value_to_the_next_decode() {
 struct Gpu {
     log: Vec<String>,
     value: u64,
+    refuse_flush: bool,
     refuse_sampled: bool,
     refuse_returned: bool,
 }
@@ -76,17 +100,24 @@ struct Gpu {
 impl SetGpu for Gpu {
     fn flush(&mut self) -> Result<(), String> {
         self.log.push("flush".into());
+        if self.refuse_flush {
+            return Err("flush failed".into());
+        }
         Ok(())
     }
 
     fn sampled(&mut self, set: usize) -> Result<(), String> {
-        if self.refuse_sampled { return Err("device lost".into()); }
+        if self.refuse_sampled {
+            return Err("device lost".into());
+        }
         self.log.push(format!("sampled {set}"));
         Ok(())
     }
 
     fn returned(&mut self, set: usize) -> Result<u64, String> {
-        if self.refuse_returned { return Err("device lost".into()); }
+        if self.refuse_returned {
+            return Err("device lost".into());
+        }
         self.value += 1;
         self.log.push(format!("returned {set} at {}", self.value));
         Ok(self.value)
@@ -101,28 +132,34 @@ struct Held {
 }
 
 impl HeldSet for Held {
-    fn set(&self) -> usize { self.set }
-
-    fn give_back(mut self, after: u64) {
-        self.freed = true;
-        self.pool.lock().unwrap().release(self.set, Some(after));
+    fn set(&self) -> usize {
+        self.set
     }
 
-    fn abandon(mut self) {
+    fn give_back(mut self, signal: Result<u64, String>) -> Result<(), String> {
         self.freed = true;
+        let after = signal?;
+        self.pool.lock().unwrap().release(self.set, Some(after));
+        Ok(())
     }
 }
 
 impl Drop for Held {
     /// A lease dropped unread goes back without a wait, as `Lease`'s drop does.
     fn drop(&mut self) {
-        if !self.freed { self.pool.lock().unwrap().release(self.set, None); }
+        if !self.freed {
+            self.pool.lock().unwrap().release(self.set, None);
+        }
     }
 }
 
 fn take(pool: &Arc<Mutex<Pool>>) -> Held {
     let (set, _) = pool.lock().unwrap().acquire().expect("a free set");
-    Held { set, pool: pool.clone(), freed: false }
+    Held {
+        set,
+        pool: pool.clone(),
+        freed: false,
+    }
 }
 
 /// The set a picture is drawn from stays out of the pool while it is shown, and goes back
@@ -133,15 +170,35 @@ fn a_sampled_set_goes_back_only_behind_the_draws_that_read_it() {
     let (mut gpu, mut handover) = (Gpu::default(), Handover::default());
     handover.show(&mut gpu, take(&pool)).unwrap();
     assert_eq!(handover.held(), Some(0));
-    assert_eq!(gpu.log, ["sampled 0"], "nothing is given back while the first picture is shown");
-    assert_eq!(pool.lock().unwrap().free_count(), 2, "the shown set is not free");
+    assert_eq!(
+        gpu.log,
+        ["sampled 0"],
+        "nothing is given back while the first picture is shown"
+    );
+    assert_eq!(
+        pool.lock().unwrap().free_count(),
+        2,
+        "the shown set is not free"
+    );
     handover.show(&mut gpu, take(&pool)).unwrap();
-    assert_eq!(gpu.log, ["sampled 0", "sampled 1", "flush", "returned 0 at 1"], "the old set's return is queued after the flush");
+    assert_eq!(
+        gpu.log,
+        ["sampled 0", "sampled 1", "flush", "returned 0 at 1"],
+        "the old set's return is queued after the flush"
+    );
     assert_eq!(handover.held(), Some(1));
     let mut pool_now = pool.lock().unwrap();
     assert_eq!(pool_now.free_count(), 2);
-    assert_eq!(pool_now.acquire(), Some((2, 0)), "the set never read comes first, without a wait");
-    assert_eq!(pool_now.acquire(), Some((0, 1)), "the replaced set: its next decode waits for the value behind its last draw");
+    assert_eq!(
+        pool_now.acquire(),
+        Some((2, 0)),
+        "the set never read comes first, without a wait"
+    );
+    assert_eq!(
+        pool_now.acquire(),
+        Some((0, 1)),
+        "the replaced set: its next decode waits for the value behind its last draw"
+    );
 }
 
 /// Pictures that are replaced before they are drawn (skipped), dropped before they reach the
@@ -155,14 +212,32 @@ fn replaced_dropped_and_last_sets_all_come_back() {
         handover.show(&mut gpu, take(&pool)).unwrap();
         drop(dropped);
     }
-    assert_eq!(pool.lock().unwrap().free_count(), 3, "only the shown set is held");
+    assert_eq!(
+        pool.lock().unwrap().free_count(),
+        3,
+        "only the shown set is held"
+    );
     handover.finish(&mut gpu);
     handover.finish(&mut gpu);
     assert_eq!(handover.held(), None);
-    assert_eq!(pool.lock().unwrap().free_count(), 4, "the stream's end gives the last set back, once");
-    assert_eq!(gpu.log.iter().filter(|line| line.starts_with("returned")).count(), 10);
+    assert_eq!(
+        pool.lock().unwrap().free_count(),
+        4,
+        "the stream's end gives the last set back, once"
+    );
+    assert_eq!(
+        gpu.log
+            .iter()
+            .filter(|line| line.starts_with("returned"))
+            .count(),
+        10
+    );
     assert_eq!(gpu.log.last().map(String::as_str), Some("returned 3 at 10"));
-    assert_eq!(gpu.log[gpu.log.len() - 2], "flush", "the last return follows a flush too");
+    assert_eq!(
+        gpu.log[gpu.log.len() - 2],
+        "flush",
+        "the last return follows a flush too"
+    );
 }
 
 /// A picture whose set cannot be made readable is not shown: it goes back unread, and the
@@ -175,7 +250,11 @@ fn a_set_that_cannot_be_sampled_goes_back_unread_and_the_shown_one_stays() {
     gpu.refuse_sampled = true;
     assert!(handover.show(&mut gpu, take(&pool)).is_err());
     assert_eq!(handover.held(), Some(0));
-    assert_eq!(pool.lock().unwrap().acquire(), Some((1, 0)), "the refused set is free again, with no wait");
+    assert_eq!(
+        pool.lock().unwrap().acquire(),
+        Some((1, 0)),
+        "the refused set is free again, with no wait"
+    );
 }
 
 /// A set whose return cannot be queued (a lost device) never goes back: the decoder must not
@@ -188,7 +267,11 @@ fn a_set_whose_return_fails_stays_out_of_use() {
     gpu.refuse_returned = true;
     handover.show(&mut gpu, take(&pool)).unwrap();
     handover.finish(&mut gpu);
-    assert_eq!(pool.lock().unwrap().free_count(), 0, "both sets are abandoned, neither is freed unsynchronised");
+    assert_eq!(
+        pool.lock().unwrap().free_count(),
+        0,
+        "both sets are abandoned, neither is freed unsynchronised"
+    );
 }
 
 /// The presenter takes a picture's set over: the picture's lease no longer frees it, and the
@@ -199,28 +282,91 @@ fn a_set_whose_return_fails_stays_out_of_use() {
 fn a_handed_over_lease_frees_its_set_once_through_the_new_owner() {
     let planes = unix_planes(2);
     let (picture, _) = planes.acquire().unwrap();
+    assert!(!picture.is_taken());
     let held = picture.hand_over().expect("not given back yet");
+    assert!(picture.is_taken());
+    assert!(!held.is_taken());
     assert!(picture.hand_over().is_none(), "handed over once");
     drop(picture);
-    assert_eq!(planes.free_count(), 1, "the picture's lease no longer holds it, the presenter's does");
-    HeldSet::give_back(held, 4);
+    assert_eq!(
+        planes.free_count(),
+        1,
+        "the picture's lease no longer holds it, the presenter's does"
+    );
+    HeldSet::give_back(held, Ok(4)).unwrap();
     assert_eq!(planes.free_count(), 2);
     let (set, _) = planes.acquire().unwrap();
     let (second, after) = planes.acquire().unwrap();
-    assert_eq!((set.set(), second.set(), after), (1, 0, 4), "the given-back set waits for the presenter's value");
-    set.hand_over().unwrap().abandon();
+    assert_eq!(
+        (set.set(), second.set(), after),
+        (1, 0, 4),
+        "the given-back set waits for the presenter's value"
+    );
+    drop(set.hand_over().unwrap());
     drop(set);
-    assert_eq!(planes.free_count(), 0, "an abandoned set never comes back");
+    assert_eq!(planes.free_count(), 1, "an unread set goes back once");
     drop(second);
+}
+
+// Linux and macOS (unix): test the real Lease and pool with simulated Vulkan submissions.
+#[cfg(unix)]
+#[test]
+fn a_failed_sample_return_retires_the_decoder_before_the_pool_runs_dry() {
+    for (flush, why) in [(true, "flush failed"), (false, "device lost")] {
+        let planes = unix_planes(3);
+        let (mut gpu, mut handover) = (Gpu::default(), Handover::default());
+        for _ in 0..2 {
+            let (picture, _) = planes.acquire().unwrap();
+            handover
+                .show(&mut gpu, picture.hand_over().unwrap())
+                .unwrap();
+            gpu.refuse_flush = flush;
+            gpu.refuse_returned = !flush;
+        }
+        assert!(!planes.reusable());
+        assert_eq!(planes.try_acquire().err().as_deref(), Some(why));
+        gpu.refuse_flush = false;
+        gpu.refuse_returned = false;
+        handover.finish(&mut gpu);
+        assert_eq!(planes.try_acquire().err().as_deref(), Some(why));
+    }
+}
+
+// Linux and macOS (unix): exercise the same failed-signal state as D3D11 without GPU work.
+#[cfg(unix)]
+#[test]
+fn a_failed_copy_signal_retires_all_sets_including_outstanding_leases() {
+    let planes = unix_planes(3);
+    let (a, _) = planes.acquire().unwrap();
+    let (b, _) = planes.acquire().unwrap();
+    let why = "cannot submit reuse signal";
+    assert_eq!(a.finish_draw(Err(why.into())).unwrap_err(), why);
+    assert!(a.is_taken());
+    assert!(!planes.reusable());
+    assert!(planes.acquire().is_none());
+    b.release_after(7);
+    drop((a, b));
+    assert_eq!(planes.free_count(), 0);
+    assert_eq!(planes.try_acquire().err().as_deref(), Some(why));
 }
 
 // Linux and macOS (unix): helper constructing a CPU-buffer-backed Unix Planes pool.
 #[cfg(unix)]
 fn unix_planes(sets: usize) -> Arc<Planes> {
-    let config = GpuConfig { width: 64, height: 48, chroma444: false, ten_bit: false, slots: sets };
+    let config = GpuConfig {
+        width: 64,
+        height: 48,
+        chroma444: false,
+        ten_bit: false,
+        slots: sets,
+    };
     Arc::new(Planes {
         config,
-        store: Store::Buffers((0..sets).map(|_| Mutex::new([0, 1, 2].map(|plane| vec![0; config.plane_bytes(plane)]))).collect()),
-        pool: Mutex::new(Pool::new(sets)),
+        store: Store::Buffers(
+            (0..sets)
+                .map(|_| Mutex::new([0, 1, 2].map(|plane| vec![0; config.plane_bytes(plane)])))
+                .collect(),
+        ),
+        pool: Mutex::new(Ok(Pool::new(sets))),
     })
 }

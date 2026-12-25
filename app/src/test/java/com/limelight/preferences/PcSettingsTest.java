@@ -14,12 +14,14 @@ import androidx.appcompat.app.AlertDialog;
 import com.google.android.material.appbar.MaterialToolbar;
 import com.limelight.R;
 import com.limelight.computers.HostCapabilityCache;
+import com.limelight.nativeapi.HubSyncController;
 import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.http.TestHosts;
 import com.limelight.nvstream.wol.WakeTargets;
+import com.limelight.ui.HubProfileSheetTest;
 import com.limelight.utils.CacheHelper;
 import com.limelight.utils.FrontendLauncher;
 import com.limelight.utils.FrontendExportStore;
@@ -106,9 +108,9 @@ public class PcSettingsTest {
             assertEquals("Den PC", toolbar.getTitle().toString());
             assertEquals(TestHosts.rubylight().familyLabel(app), toolbar.getSubtitle().toString());
             // Debug only on request or while the PC sets its value, as in Settings (SettingsHideTest).
-            assertEquals(List.of(app.getString(R.string.settings_section_video), app.getString(R.string.pc_settings_display),
-                    app.getString(R.string.settings_section_audio), app.getString(R.string.settings_section_controller),
-                    app.getString(R.string.pc_settings_connection), app.getString(R.string.pc_settings_host)), groups(screen));
+            assertEquals(List.of(app.getString(R.string.settings_section_video), app.getString(R.string.pc_settings_connection),
+                    app.getString(R.string.pc_settings_display), app.getString(R.string.settings_section_audio),
+                    app.getString(R.string.settings_section_controller), app.getString(R.string.pc_settings_host)), groups(screen));
         } finally {
             controller.pause().stop().destroy();
         }
@@ -118,8 +120,8 @@ public class PcSettingsTest {
     public void aHostWithoutDisplayControlsHasNoDisplayGroup() {
         ActivityController<HostStreamSettings> controller = open("sunshine-hub", TestHosts.fixture("sunshine-serverinfo.xml"));
         try {
-            assertEquals(List.of(app.getString(R.string.settings_section_video), app.getString(R.string.settings_section_audio),
-                    app.getString(R.string.settings_section_controller), app.getString(R.string.pc_settings_connection),
+            assertEquals(List.of(app.getString(R.string.settings_section_video), app.getString(R.string.pc_settings_connection),
+                    app.getString(R.string.settings_section_audio), app.getString(R.string.settings_section_controller),
                     app.getString(R.string.pc_settings_host)), groups(controller.get()));
         } finally {
             controller.pause().stop().destroy();
@@ -127,7 +129,7 @@ public class PcSettingsTest {
     }
 
     @Test
-    public void streamValuesSaySameAsAllPcsUntilThisPcSetsThem() {
+    public void streamValuesSayFromMainSettingsUntilThisPcSetsThem() {
         HostStreamProfile profile = new HostStreamProfile();
         profile.bitrate = 45500;
         profile.save(app, "own-bitrate-pc");
@@ -136,11 +138,11 @@ public class PcSettingsTest {
         ActivityController<HostStreamSettings> controller = open("own-bitrate-pc", TestHosts.rubylight());
         try {
             HostStreamSettings screen = controller.get();
-            String same = app.getString(R.string.host_profile_follows, "");
+            String fromMain = app.getString(R.string.settings_from_main);
             for (String key : new String[] {"resolution", "refresh", "codec", "hdr", "vrr"}) {
-                assertTrue(key, summary(row(screen, key)).startsWith(same));
+                assertTrue(key, summary(row(screen, key)).contains(fromMain));
             }
-            assertFalse(summary(row(screen, "bitrate")).startsWith(same));
+            assertFalse(summary(row(screen, "bitrate")).contains(fromMain));
         } finally {
             controller.pause().stop().destroy();
             com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = null;
@@ -272,6 +274,40 @@ public class PcSettingsTest {
         }
     }
 
+    /** The row leads to what the PC has set itself. Without that it led to an empty page that spoke of synced profiles. */
+    @Test
+    public void whatThePcHasSetGetsARowOnlyWhenThereIsSomething() throws Exception {
+        HostCapabilities caps = NativeApiFixtures.NATIVE_CAPS.withNativeCapabilities("{\"api_version\":1,"
+                + "\"host\":{\"name\":\"Den PC\",\"version\":\"8.1.0\",\"unique_id\":\"hub-pc\"},\"features\":[\"hub.sync\"],"
+                + "\"permissions\":{\"list\":true,\"view\":true,\"launch\":true,\"host_control\":false}}");
+        ComputerDetails computer = pc("hub-pc", caps, true);
+        assertTrue(HubSyncController.hasHubSync(computer));
+        ActivityController<HostStreamSettings> controller = open("hub-pc", caps);
+        try {
+            HostStreamSettings screen = controller.get();
+            screen.showComputer(computer);
+            assertNull(row(screen, "set_on_pc"));
+
+            HubProfileSheetTest.sync("hub-pc", HubProfileSheetTest.overrides(0, "max_bitrate"));
+            screen.followComputer(pc("hub-pc", caps, true));
+            Preference row = row(screen, "set_on_pc");
+            assertEquals(app.getString(R.string.hub_sync_sheet_title), row.getTitle().toString());
+            assertEquals(app.getString(R.string.hub_sync_sheet_summary), summary(row));
+            click(row);
+            com.limelight.ui.ActionSheet sheet = (com.limelight.ui.ActionSheet) ShadowDialog.getLatestDialog();
+            assertTrue(sheet.isShowing());
+            assertEquals("Den PC", sheet.subtitle().getText().toString());
+            sheet.dismiss();
+
+            HubProfileSheetTest.sync("hub-pc", HubProfileSheetTest.overrides());
+            screen.followComputer(pc("hub-pc", caps, true));
+            assertNull(row(screen, "set_on_pc"));
+        } finally {
+            controller.pause().stop().destroy();
+            HubSyncController.forget(app, "hub-pc");
+        }
+    }
+
     @Test
     public void wakeHelpOffersToWakeAnOfflinePcThisDeviceKnows() {
         ActivityController<HostStreamSettings> controller = open("asleep-pc", TestHosts.rubylight());
@@ -326,6 +362,27 @@ public class PcSettingsTest {
             computer.macAddress = null;
             screen.showComputer(computer);
             assertEquals(app.getString(R.string.pc_settings_wake_ready), summary(row(screen, "wake")));
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void pairedPcWithoutMacDoesNotTellUserToPairAgain() {
+        ActivityController<HostStreamSettings> controller = open("paired-no-mac", TestHosts.rubylight());
+        try {
+            HostStreamSettings screen = controller.get();
+            ComputerDetails paired = pc("paired-no-mac", TestHosts.rubylight(), false);
+            paired.macAddress = null;
+            screen.showComputer(paired);
+            assertEquals(app.getString(R.string.pc_settings_wake_needs_mac), summary(row(screen, "wake")));
+            assertNotEquals(app.getString(R.string.pc_settings_wake_unknown), summary(row(screen, "wake")));
+
+            ComputerDetails unpaired = pc("paired-no-mac", TestHosts.rubylight(), false);
+            unpaired.pairState = PairingManager.PairState.NOT_PAIRED;
+            unpaired.macAddress = null;
+            screen.showComputer(unpaired);
+            assertEquals(app.getString(R.string.pc_settings_wake_unknown), summary(row(screen, "wake")));
         } finally {
             controller.pause().stop().destroy();
         }

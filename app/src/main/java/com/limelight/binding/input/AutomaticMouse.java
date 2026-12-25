@@ -19,6 +19,8 @@ public final class AutomaticMouse implements AutoCloseable {
     public static final int VISIBLE = 1;
     public static final int CLIPPED = 2;
     public static final int COMPOSITED = 4;
+    /** Added on this device: a finger or a controller moves the PC's cursor, so its steps are followed pixel by pixel. */
+    public static final int OTHER_POINTER = 8;
 
     /** {@link #mode} of a decision. Fallback is the player's own mode: Captured. */
     public static final int MODE_FALLBACK = 0;
@@ -159,15 +161,21 @@ public final class AutomaticMouse implements AutoCloseable {
         return NightjarInputJni.cursorModeDecision(handle);
     }
 
+    /** The controller mouse sent a relative move. */
+    public void stickMoved(long nowMs, int dx, int dy) {
+        if (closed) return;
+        NightjarInputJni.cursorModeStickMoved(handle, nowMs, dx, dy);
+    }
+
+    /** Whether the PC's cursor goes along with the controller mouse, and no game holds it or puts it back. */
+    public boolean stickMovesDesktop(long nowMs) {
+        return !closed && NightjarInputJni.cursorModeStickMovesDesktop(handle, nowMs);
+    }
+
     /** When {@link #update} must run again without input (uptime ms), or -1. */
     public long nextUpdate() {
         if (closed) return -1;
         return NightjarInputJni.cursorModeNextUpdate(handle);
-    }
-
-    /** Absolute while the PC wants relative input: the next mouse motion switches. */
-    public boolean awaitingRelative(long nowMs) {
-        return !closed && NightjarInputJni.cursorModeAwaitingRelative(handle, nowMs);
     }
 
     /** Where the local cursor goes on a return to absolute input, or {@link #NONE}. */

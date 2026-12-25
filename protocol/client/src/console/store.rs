@@ -36,7 +36,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_atomic(path, bytes, false).map_err(|e| e.to_string())
 }
 
-fn console_file(base_dir: &Path, name: &str) -> GuardedJsonFile {
+pub(super) fn console_file(base_dir: &Path, name: &str) -> GuardedJsonFile {
     let path = base_dir.join("console").join(name);
     let lock = file_lock(&path);
     GuardedJsonFile::new(path, lock, false)
@@ -758,7 +758,7 @@ fn follow_ids<'a>(
     changed
 }
 
-/// Removes all persisted console records (cached library, recents, favourites, hidden) for `host_id`.
+/// Removes all persisted console records (cached library, recents, favourites, hidden, chosen pictures) for `host_id`.
 pub fn forget_host(base_dir: &Path, host_id: &str) {
     if host_id.is_empty() {
         return;
@@ -767,6 +767,7 @@ pub fn forget_host(base_dir: &Path, host_id: &str) {
     let _ = RecentsStore::new(base_dir).forget_host(host_id);
     let _ = FavouritesStore::new(base_dir).forget_host(host_id);
     let _ = HiddenStore::new(base_dir).forget_host(host_id);
+    let _ = super::pictures::ChosenPictures::open(base_dir).forget_host(host_id);
 }
 
 /// Whether `<base_dir>/console-library` has at least one cached non-empty native library.
@@ -777,24 +778,6 @@ pub fn has_any_library(base_dir: &Path) -> bool {
 /// Whether `<base_dir>/console-library/<sanitized>.json` exists for `host_id`.
 pub fn has_library(base_dir: &Path, host_id: &str) -> bool {
     LibraryCacheStore::new(base_dir).has_host(host_id)
-}
-
-/// Whether `app_list_dir` has a cached classic app list XML/JSON file for `host_id` (not empty).
-pub fn has_classic_app_list(app_list_dir: &Path, host_id: &str) -> bool {
-    if host_id.is_empty() {
-        return false;
-    }
-    let sanitized = sanitize_host_id(host_id);
-    for ext in ["json", "xml"] {
-        let p = app_list_dir.join(format!("{sanitized}.{ext}"));
-        if let Ok(meta) = fs::metadata(&p)
-            && meta.len() > 2
-        {
-            return true;
-        }
-    }
-    let bare = app_list_dir.join(format!("applist_{sanitized}"));
-    fs::metadata(bare).is_ok_and(|m| m.len() > 2)
 }
 
 /// Cover-art lookup result from a host's cached native library (`nightjar#130`).

@@ -1,6 +1,6 @@
 //! Shared host identity and record schemas plus alias normalization.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,11 +10,20 @@ use crate::full_chroma;
 pub const ALIAS_MAX_CHARS: usize = 40;
 
 /// Persisted client pairing identity (`identity.json`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityFile {
     pub unique_id: String,
     pub certificate_pem: String,
     pub private_key_pem: String,
+}
+
+/// Without the key, so no log line can carry it.
+impl std::fmt::Debug for IdentityFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityFile")
+            .field("unique_id", &self.unique_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Alias policy matching Android `HostNames` and Desktop `HostRecord::set_alias`.
@@ -39,12 +48,42 @@ impl HostNames {
     }
 }
 
+const SIBLING_OF: &str = "nightjar_sibling_of";
+
+/// Only an explicitly marked local key can differ from the opaque serverinfo ID.
+/// The suffix disambiguates keys and is never a route to the service.
+pub fn server_id<'a>(key: &'a str, extra: &BTreeMap<String, serde_json::Value>) -> &'a str {
+    if let Some((id, suffix)) = key.rsplit_once('#')
+        && !id.is_empty()
+        && extra.get(SIBLING_OF).and_then(serde_json::Value::as_str) == Some(id)
+        && suffix.parse::<std::num::NonZeroU16>().is_ok()
+    {
+        return id;
+    }
+    key
+}
+
+/// Store a local registry key without treating a literal server ID ending in `#123` as a sibling.
+pub fn set_host_key(
+    unique_id: &mut String,
+    extra: &mut BTreeMap<String, serde_json::Value>,
+    key: String,
+    id: &str,
+) {
+    if key == id {
+        extra.remove(SIBLING_OF);
+    } else {
+        extra.insert(SIBLING_OF.into(), id.into());
+    }
+    *unique_id = key;
+}
+
 /// Persistent host fields shared across Desktop `HostRecord` and Android `HostEntry` in
 /// `hosts.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SharedHostFields {
-    /// The host's `uniqueid`; empty until the host answered once.
+    /// Local registry key. Use [`server_id`] for serverinfo comparisons.
     pub unique_id: String,
     pub name: String,
     /// A name chosen on this device. The PC's own `name` keeps following what it reports.

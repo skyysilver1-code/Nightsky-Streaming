@@ -1,256 +1,436 @@
 package com.limelight.console;
 
-import android.graphics.drawable.ColorDrawable;
-import android.graphics.drawable.Drawable;
+import android.content.res.Configuration;
+import android.text.TextUtils;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.ImageView;
 import android.widget.TextView;
-
-import androidx.core.content.ContextCompat;
 
 import com.google.android.material.button.MaterialButton;
 import com.limelight.R;
-import com.limelight.nativeapi.ConsoleSnapshot;
+import com.limelight.nativeapi.GameUpdate;
 import com.limelight.nvstream.http.ComputerDetails;
-import com.limelight.nvstream.http.NvApp;
+import com.limelight.preferences.HostStreamSettings;
 import com.limelight.preferences.StreamProfilePicker;
 import com.limelight.ui.ActionSheet;
-import com.limelight.ui.AppTheme;
-import com.limelight.ui.BackdropView;
-import com.limelight.ui.TopAppBar;
+import com.limelight.ui.GlassButton;
+import com.limelight.ui.GlassForm;
+import com.limelight.ui.InputSource;
+import com.limelight.ui.NavigationDialogBuilder;
+import com.limelight.ui.PageMetrics;
+import com.limelight.ui.PageScroll;
+import com.limelight.ui.ShellFocus;
+import com.limelight.ui.ShellFrame;
+import com.limelight.ui.StreamMenuHint;
+import com.limelight.utils.UiHelper;
+
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * View binding, ambient backdrop, chip line, facts lookup, profile row and quit-on-leave rendering
- * for {@link GameDetailActivity}.
+ * What {@link GameDetailActivity} shows: the game's stage with its state, Play and the actions beside it, {@link GameDetailRows how it
+ * streams} and {@link GameAbout what it is}, and the keys' names for the device in the hand.
  */
 final class GameDetailView {
+    /** The keys' line: the fade over it, its foot, and what the page keeps free for both. */
+    private static final int UNDER_LAST_DP = 24;
+
     private final GameDetailActivity activity;
 
+    private PageMetrics metrics;
+    private ShellFrame frame;
     private View loading;
-    private ImageView cover;
-    private TextView coverText;
-    private TextView title;
-    private TextView status;
-    private TextView host;
-    /** Genres, themes and time to beat from IGDB; gone without a record or IGDB keys. */
-    private TextView factsView;
-    private String factsShownFor;
-    private TextView note;
-    private MaterialButton play;
-    private MaterialButton end;
-    private MaterialButton favourite;
-    private View profileRow;
-    private TextView profileValues;
-    private TextView profileLayers;
-    private View quitOnLeave;
-    private com.google.android.material.materialswitch.MaterialSwitch quitOnLeaveSwitch;
-    private TextView quitOnLeaveNote;
-    private GameDetailModel quitOnLeaveGame;
-    private ComputerDetails quitOnLeaveComputer;
-    /** The backdrop, and the chip line with the installed and HDR chips. A layout without them (none today) leaves these null and shows the state chip alone. */
-    private BackdropView backdrop;
-    private View chips;
-    private TextView installed;
-    private TextView hdr;
-    private TextView store;
+    private PageScroll scroll;
+    private GameStage stage;
+    private StagePicture picture;
+    private TextView facts;
+    private MaterialButton play, check, update, favourite, options, end;
+    private GameDetailRows rows;
+    private GameAbout about;
+    private HomeHints hints;
+    private GameInfoModel.Details known;
+    private String knownFor;
     private ComputerDetails shownComputer;
     private ActionSheet profileSheet;
-    private Boolean lastPadActive;
-    private int lastPadVendor;
-    private com.limelight.ui.InputSource lastInputSource;
+    /** Play could not take the focus at the start, so another button holds it until Play can or a key says otherwise. */
+    private boolean stoodIn;
 
     GameDetailView(GameDetailActivity activity) {
         this.activity = activity;
     }
 
-    void bind(String hostUuid, int appId, String titleExtra, String hostNameExtra,
-              Runnable onPlay, Runnable onEnd, Runnable onFavourite) {
-        // The page heads itself with the game's title beside the cover; Phone/Handheld show a clean Back pill, TV has no nav bar.
-        if (titleExtra != null) activity.setTitle(titleExtra);
-        TopAppBar.setUpNavigation(TopAppBar.configure(activity, R.id.detail_toolbar, "", 0),
-                View.NO_ID, v -> activity.getOnBackPressedDispatcher().onBackPressed());
-        View back = activity.findViewById(R.id.detail_back);
-        if (back != null) {
-            back.setOnClickListener(v -> {
-                v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
-                activity.getOnBackPressedDispatcher().onBackPressed();
-            });
-        }
+    void bind(Runnable onEnd, Runnable onFavourite, Runnable onUpdate) {
+        // The page heads itself with the game's title on the stage; the frame has the way back.
+        if (activity.titleExtra != null) activity.setTitle(activity.titleExtra);
+        metrics = PageMetrics.of(activity);
+        frame = activity.findViewById(R.id.glass_host);
         loading = activity.findViewById(R.id.detail_loading);
-        cover = activity.findViewById(R.id.detail_cover);
-        coverText = activity.findViewById(R.id.detail_cover_text);
-        title = activity.findViewById(R.id.detail_title);
-        status = activity.findViewById(R.id.detail_status);
-        host = activity.findViewById(R.id.detail_host);
-        factsView = new TextView(activity);
-        androidx.core.widget.TextViewCompat.setTextAppearance(factsView, R.style.TextAppearance_Nightjar_Supporting);
-        factsView.setTextColor(host.getTextColors());
-        factsView.setPadding(0, activity.getResources().getDimensionPixelSize(R.dimen.space_xs), 0, 0);
-        factsView.setVisibility(View.GONE);
-        ViewGroup hostParent = (ViewGroup) host.getParent();
-        hostParent.addView(factsView, hostParent.indexOfChild(host) + 1);
-        note = activity.findViewById(R.id.detail_note);
-        play = activity.findViewById(R.id.detail_play);
-        end = activity.findViewById(R.id.detail_end);
-        if (end instanceof com.limelight.ui.GlassButton) ((com.limelight.ui.GlassButton) end).setDanger();
-        favourite = activity.findViewById(R.id.detail_favourite);
-        profileRow = activity.findViewById(R.id.detail_profile);
-        profileValues = activity.findViewById(R.id.detail_profile_values);
-        profileLayers = activity.findViewById(R.id.detail_profile_layers);
-        profileRow.setOnClickListener(v -> chooseProfile());
-        quitOnLeave = activity.findViewById(R.id.detail_quit_on_leave);
-        quitOnLeaveSwitch = activity.findViewById(R.id.detail_quit_on_leave_switch);
-        quitOnLeaveNote = activity.findViewById(R.id.detail_quit_on_leave_note);
-        quitOnLeave.setOnClickListener(v -> onQuitOnLeave());
-        // The controller editor, Settings' Controller section: its settings hold for every game.
-        activity.findViewById(R.id.detail_controller).setOnClickListener(v -> com.limelight.preferences.StreamSettings.open(
-                activity, com.limelight.preferences.StreamSettings.CONTROLLER_SECTION, null));
-        androidx.core.view.ViewCompat.setAccessibilityDelegate(quitOnLeave, new androidx.core.view.AccessibilityDelegateCompat() {
-            @Override
-            public void onInitializeAccessibilityNodeInfo(View host,
-                    androidx.core.view.accessibility.AccessibilityNodeInfoCompat info) {
-                super.onInitializeAccessibilityNodeInfo(host, info);
-                info.setClassName(android.widget.Switch.class.getName());
-                info.setCheckable(true);
-                info.setChecked(quitOnLeaveSwitch.isChecked());
-            }
-        });
-        chips = activity.findViewById(R.id.detail_chips);
-        installed = activity.findViewById(R.id.detail_installed);
-        hdr = activity.findViewById(R.id.detail_hdr);
-        store = activity.findViewById(R.id.detail_store);
-        backdrop = activity.findViewById(R.id.detail_backdrop);
-        if (backdrop != null) setUpAmbience(hostUuid, appId, titleExtra);
-        play.setOnClickListener(v -> onPlay.run());
-        end.setOnClickListener(v -> onEnd.run());
-        favourite.setOnClickListener(v -> onFavourite.run());
-        title.setText(titleExtra);
-        host.setText(hostNameExtra);
-        play.setEnabled(false);
-        // The first D-pad press after a touch (or an adb start) lands on Play, not on the back arrow at the top.
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) play.setFocusedByDefault(true);
+        scroll = activity.findViewById(R.id.detail_scroll);
+        stage = activity.findViewById(R.id.detail_stage);
+        if (metrics.phone()) {
+            activity.findViewById(R.id.home_search).setVisibility(View.GONE);
+            DetailSwipeDismissHelper.attach(activity, scroll, activity.findViewById(R.id.detail_root));
+        }
+        activity.findViewById(R.id.detail_back).setOnClickListener(v -> activity.getOnBackPressedDispatcher().onBackPressed());
+        picture = new StagePicture(stage, () -> activity.quiet() ? null : activity.covers, uuid -> shownComputer);
+        bindStage(onEnd, onFavourite, onUpdate);
+        rows = new GameDetailRows(activity, activity.findViewById(R.id.detail_rows), () -> openStreamOptions(activity.model), this::chooseProfile);
+        about = new GameAbout(activity.findViewById(R.id.detail_about));
+        bindHints(activity.findViewById(R.id.detail_hints));
+        frame.setSafeAreaListener(this::place);
+        scroll.setOnScrolled(frame::setScroll);
+        stage.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> scroll.setFirst(b - t));
+        clearGameActions();
     }
 
-    boolean hasBackdrop() {
-        return backdrop != null;
+    private void bindStage(Runnable onEnd, Runnable onFavourite, Runnable onUpdate) {
+        play = stage.play();
+        check = stage.addAction(R.id.detail_check, R.drawable.ic_refresh, text(R.string.files_refresh), text(R.string.files_refresh));
+        update = stage.addAction(R.id.detail_update, R.drawable.ic_download, text(R.string.game_update_now), text(R.string.game_update_now));
+        update.setOnClickListener(v -> onUpdate.run());
+        favourite = stage.addAction(R.id.detail_favourite, R.drawable.ic_star, text(R.string.console_favourite_description), text(R.string.console_favourite_add));
+        options = stage.addAction(R.id.detail_options, R.drawable.ic_tune, text(R.string.console_hint_options), text(R.string.console_hint_options));
+        end = stage.addAction(R.id.detail_end, R.drawable.ic_glass_power, text(R.string.applist_menu_quit), text(R.string.applist_menu_quit));
+        ((GlassButton) end).setDanger();
+        end.setOnClickListener(v -> onEnd.run());
+        favourite.setOnClickListener(v -> onFavourite.run());
+        options.setOnClickListener(v -> openOptions());
+        // The keys of Home's stage: a long OK on Play, and Y, X, F or Menu on any of the buttons.
+        play.setOnLongClickListener(v -> openOptions());
+        View.OnKeyListener more = (v, keyCode, event) -> {
+            if (!InputSource.isMoreKey(event) && keyCode != KeyEvent.KEYCODE_BUTTON_X && keyCode != KeyEvent.KEYCODE_MENU) return false;
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) openOptions();
+            return true;
+        };
+        for (View button : new View[] {play, check, update, favourite, options, end}) button.setOnKeyListener(more);
+        // What keeps a game from starting is said whole, however long its name or the PC's is.
+        TextView status = stage.findViewById(R.id.stage_status);
+        status.setMaxLines(2);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        facts = stage.findViewById(R.id.hero_line);
+        facts.setMaxLines(4);
+        stage.setTitle(activity.titleExtra == null ? "" : activity.titleExtra);
+        stage.setStatus(activity.hostNameExtra, 0);
+    }
+
+    private String text(int id) {
+        return activity.getString(id);
+    }
+
+    /** The room the window and the frame leave. The page runs under both, and what has the focus comes to stand between them. */
+    private void place(int left, int top, int right, int bottom) {
+        ((GamePage) activity.findViewById(R.id.detail_page)).place(left, frame.windowTop(), right, top);
+        boolean phone = metrics.phone();
+        scroll.setPadding(0, 0, 0, bottom + (phone ? metrics.px(UNDER_LAST_DP) : HomeHints.room(metrics)));
+        // A phone's top row leaves with the page.
+        scroll.setCovered((phone ? frame.windowTop() : top) + ShellFrame.fade(metrics), bottom + (phone ? 0 : HomeHints.room(metrics)));
+        ViewGroup.MarginLayoutParams line = (ViewGroup.MarginLayoutParams) loading.getLayoutParams();
+        if (line.topMargin != frame.windowTop()) {
+            line.topMargin = frame.windowTop();
+            loading.setLayoutParams(line);
+        }
+        HomeHints.place(activity.findViewById(R.id.detail_hints), metrics, left, right, bottom);
+    }
+
+    // ---- The keys' line ----
+
+    /** A phone has no room for the line. The rows pass under its fade, so it never stands on their words. */
+    private void bindHints(TextView line) {
+        HomeHints.fade(line);
+        InputSource start = InputSource.last() != null ? InputSource.last() : metrics.form == GlassForm.TELEVISION
+                ? StreamMenuHint.hasGamepad() ? InputSource.PAD : InputSource.REMOTE : InputSource.NONE;
+        hints = new HomeHints(activity, metrics.phone() ? null : line, start);
+        scroll.getViewTreeObserver().addOnGlobalFocusChangeListener((before, now) -> nameKeys(now));
+        scroll.getViewTreeObserver().addOnTouchModeChangeListener(touch -> {
+            if (touch || hints.source() != InputSource.NONE) return;
+            hints.onInput(InputSource.leavingTouch(StreamMenuHint.hasGamepad(),
+                    activity.getResources().getConfiguration().keyboard == Configuration.KEYBOARD_QWERTY), 0);
+        });
+    }
+
+    void onInput(InputSource source, int vendor) {
+        hints.onInput(source, vendor);
+    }
+
+    private void nameKeys(View focused) {
+        CharSequence more = text(R.string.console_hint_options);
+        if (focused == play || focused == check) hints.onFocus(((TextView) focused).length() > 0 ? ((TextView) focused).getText() : focused.getContentDescription(), more);
+        else if (focused == favourite) hints.onFocus(text(R.string.console_favourite_description), more);
+        else if (focused == update) hints.onFocus(text(R.string.game_update_now), more);
+        else if (focused == end) hints.onFocus(text(R.string.applist_menu_quit), more);
+        else if (focused == options) hints.onFocus(more, null);
+        else hints.onFocus(rows.opens(focused) ? text(R.string.console_hint_open) : null, null);
+    }
+
+    // ---- Focus ----
+
+    /** Down from the bar goes to Play, whichever of its items had the focus; Up from the page's first row to Games. */
+    boolean onKeyEvent(KeyEvent event) {
+        if (frame == null || metrics.phone()) return false;
+        return ShellFocus.downFromTopRow(event, frame.topRow(), play, favourite, scroll)
+                || ShellFocus.upToCurrentTab(activity, event, scroll, frame.topRow());
+    }
+
+    /** Whoever uses the page has chosen where the focus is: a Play that becomes possible later does not take it. */
+    void onInteraction() {
+        if (stoodIn) activity.focusPending = false;
+        stoodIn = false;
+    }
+
+    /** With keys something has the focus from the start: Play, or while the game cannot start what stands beside it. */
+    private void focusStart() {
+        if (!activity.focusPending || play.isInTouchMode()) return;
+        if (play.isEnabled()) {
+            activity.focusPending = false;
+            stoodIn = false;
+            play.requestFocus();
+        } else if (!stoodIn && loading.getVisibility() != View.VISIBLE && favourite.isEnabled() && scroll.findFocus() == null) {
+            stoodIn = favourite.requestFocus();
+        }
+    }
+
+    // ---- What the page says ----
+
+    /** While the PC and game are unresolved there is no settings target or game action. */
+    private void clearGameActions() {
+        for (View button : new View[] {play, check, update, favourite, options, end}) button.setEnabled(false);
+        check.setVisibility(View.GONE);
+        update.setVisibility(View.GONE);
+        end.setVisibility(View.GONE);
+        rows.clear();
+    }
+
+    void pcRemoved() {
+        clearGameActions();
+        setLoading(false);
+        stage.setStatus(text(R.string.scut_not_paired), R.attr.glassOffline);
+        stage.setFacts(null, 0);
     }
 
     void setLoading(boolean visible) {
         loading.setVisibility(visible ? View.VISIBLE : View.GONE);
+        focusStart();
     }
 
-    /**
-     * The page sits on the game's backdrop on every form. Opened from Home, it is the picture Home was showing for the game,
-     * shown at once, so the page change keeps the screen's light; otherwise it fades in when the cover is loaded.
-     */
-    private void setUpAmbience(String hostUuid, int appId, String titleExtra) {
-        com.limelight.ui.GlassForm form = com.limelight.ui.GlassForm.of(activity);
-        boolean tv = form == com.limelight.ui.GlassForm.TELEVISION;
-        int canvas = tv ? AppTheme.tvCanvas(activity)
-                : com.google.android.material.color.MaterialColors.getColor(backdrop, R.attr.glassCanvas);
-        // Held sideways the page is Home's hero grown to a page: the ambient bakes for the theme and fades as Home's does.
-        // That layout is the sideways one whatever the device, so a phone turned on its side bakes as a handheld does.
-        // Held upright the page is the sheet: the ambient is a phone Home's, the art at the top where the cover is.
-        boolean sideways = activity.getResources().getConfiguration().orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
-        if (!tv) HomeChrome.setUpBackdrop(activity, sideways ? com.limelight.ui.GlassForm.HANDHELD : com.limelight.ui.GlassForm.PHONE, backdrop, canvas);
-        activity.getWindow().setBackgroundDrawable(new ColorDrawable(canvas));
-        ((ViewGroup) activity.findViewById(android.R.id.content)).setClipChildren(false);
-        // The system bars' padding sits on the content view as well: the backdrop reaches under the status bar, as Home's does.
-        if (!tv) ((ViewGroup) activity.findViewById(android.R.id.content)).setClipToPadding(false);
-        // Nothing on the page clips its children, so a focus halo and the sheet's foot can draw past their views. Scrolled,
-        // the page would then run over the bar above it: the scrolling part is cut at its own top edge, and only there.
-        View scroll = activity.findViewById(R.id.detail_scroll);
-        if (scroll != null) {
-            int far = activity.getResources().getDisplayMetrics().heightPixels;
-            scroll.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) ->
-                    v.setClipBounds(new android.graphics.Rect(-far, 0, r - l + far, b - t + far)));
-        }
-        backdrop.setCanvasColor(canvas);
-        backdrop.setDim(AppTheme.isHighContrast(activity) ? 0.85f : 1f);
-        backdrop.setOnCovered(() -> activity.getWindow().setBackgroundDrawable(null));
-        backdrop.adopt(HomeAmbience.gameKey(hostUuid, appId, titleExtra));
-    }
-
-    /** Asks the backdrop for this game's cover; a cover still loading asks again when it arrives (see the art listener). */
-    void askBackdrop() {
-        GameDetailModel m = activity.model;
-        if (backdrop == null || activity.covers == null || m == null) return;
-        NvApp app = CoverLoaders.appOf(m.title, m.appId, m.source);
-        ComputerDetails from = CoverLoaders.coverHost(shownComputer, m.source);
-        backdrop.focus(HomeAmbience.gameKey(activity.hostUuid, activity.appId, activity.titleExtra),
-                activity.covers.peek(from, app), activity.covers.lacksArt(from, app), m.title, false);
+    /** A cover that was still loading has arrived, or the PC has none. */
+    void refreshPicture() {
+        picture.refresh();
     }
 
     void render(GameDetailModel m, ComputerDetails computer) {
-        title.setText(m.title);
-        host.setText(m.hostName);
+        shownComputer = computer;
         activity.setTitle(m.title);
-        activity.covers.bind(CoverLoaders.coverHost(computer, m.source), CoverLoaders.appOf(m.title, m.appId, m.source), cover, coverText);
-        renderFacts(m);
-
-        CharSequence chip = null;
-        if (m.state == GameDetailModel.State.RUNNING) {
-            chip = activity.getString(R.string.console_badge_running);
-        } else if (m.state == GameDetailModel.State.SUSPENDED) {
-            chip = activity.getString(R.string.console_badge_suspended);
-        }
-        status.setText(chip);
-        status.setVisibility(chip == null ? View.GONE : View.VISIBLE);
-        if (chips == null) {
-            // As on the library cards: a running game's chip leads with the green dot.
-            status.setCompoundDrawablesRelativeWithIntrinsicBounds(
-                    m.state == GameDetailModel.State.RUNNING ? R.drawable.status_dot_ok : 0, 0, 0, 0);
-        }
-        if (chips != null) {
-            shownComputer = computer;
-            renderChips(m, chip != null);
-            askBackdrop();
-        }
-
+        stage.setTitle(m.title);
+        // The key is Home's: the picture it showed for the game is there at once.
+        picture.show(new StagePicture.Subject(HomeAmbience.gameKey(activity.hostUuid, m.appId, m.title), m.title, activity.hostUuid,
+                m.appId, m.source), false);
+        lookUp(m);
+        renderWords(m);
         renderPlay(m);
+        renderUpdate(m);
+        end.setVisibility(offersEnd(m) ? View.VISIBLE : View.GONE);
+        end.setEnabled(offersEnd(m));
+        favourite.setEnabled(true);
+        options.setEnabled(true);
+        renderFavourite(activity.favouriteCache);
+        rows.render(m, computer, configurable(m), activity.hiddenCache);
+        // Up from the first row is Play again, not whichever button stands over the row's middle.
+        if (!metrics.phone()) rows.first().setNextFocusUpId(play.isEnabled() ? play.getId() : View.NO_ID);
+        focusStart();
+    }
+
+    /**
+     * The line over the title: the state, or where the game is from and how long it was played. The line under it: what matters now, or
+     * what is known of the game.
+     */
+    private void renderWords(GameDetailModel m) {
+        String store = m.source == null ? null : Stores.name(m.source.storeSource, m.source.storeName);
+        String time = m.source == null || m.source.playtimeMinutes == null ? null : HomeStage.playtime(activity, m.source.playtimeMinutes.longValue());
+        String played = time == null ? null : activity.getString(R.string.console_played_time, time);
+        String hdr = m.source != null && m.source.hdrSupported ? text(R.string.host_profile_hdr) : null;
+        List<String> genres = known == null ? new ArrayList<>() : known.genres.subList(0, Math.min(2, known.genres.size()));
+        String kinds = HomeStage.join(genres.toArray(new String[0]));
+        boolean runs = m.state == GameDetailModel.State.RUNNING || m.runsForOtherDevice;
+        CharSequence state;
+        int dot;
         if (!m.hostOnline) {
-            note.setText(activity.isWakeWaiting() ? activity.getString(R.string.console_wake_waiting, m.hostName)
-                    : activity.getString(R.string.library_offline));
-            note.setVisibility(View.VISIBLE);
+            state = HomeStage.join(text(isChecking(m) ? R.string.pc_checking : R.string.console_host_offline), m.hostName);
+            dot = R.attr.glassOffline;
+        } else if (runs || m.state == GameDetailModel.State.SUSPENDED) {
+            state = activity.getString(runs ? R.string.console_running_on : R.string.console_suspended_on, m.hostName);
+            dot = runs ? R.attr.glassOk : R.attr.glassWarn;
         } else if (m.blockedNote() != 0) {
             // Play is off: say why ("Not installed on Living-room PC").
-            note.setText(activity.getString(m.blockedNote(), m.hostName));
-            note.setVisibility(View.VISIBLE);
-        } else if (m.otherRunningTitle != null) {
-            note.setText(activity.getString(R.string.console_detail_replaces, m.otherRunningTitle));
-            note.setVisibility(View.VISIBLE);
+            state = activity.getString(m.blockedNote(), m.hostName);
+            dot = R.attr.glassOffline;
         } else {
-            note.setVisibility(View.GONE);
+            state = null;
+            dot = 0;
         }
+        String year = known == null || known.releaseYear == null || known.releaseYear <= 0 ? null : String.valueOf(known.releaseYear);
+        if (state != null) stage.setStatus(state, dot);
+        // With several PCs the line also says which one this copy of the game is on.
+        else stage.setStatus(HomeStage.join(store, activity.severalPcs() || store == null && played == null ? m.hostName : null, played), 0);
+        GameUpdate waiting = m.update();
+        String replaces = state == null && m.otherRunningTitle != null ? activity.getString(R.string.console_detail_replaces, m.otherRunningTitle) : null;
+        // Play still works with an update to come: the store updates the game first, and this says so before the press.
+        String note = !m.hostOnline ? activity.isWakeWaiting() ? activity.wakeWaitText(m.hostName) : null
+                : waiting == null ? replaces : replaces == null ? waiting.words(activity) : waiting.words(activity) + "\n" + replaces;
+        facts.setAccessibilityLiveRegion(note == null ? View.ACCESSIBILITY_LIVE_REGION_NONE : View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        if (note != null) stage.setFacts(note, R.attr.glassWarn);
+        else stage.setFacts(state != null ? HomeStage.join(store, kinds, played, hdr) : HomeStage.join(kinds, year, hdr), 0);
+    }
 
-        switch (m.endAction) {
-            case CLOSE_GAME:
-            case QUIT:
-                end.setText(R.string.applist_menu_quit);
-                end.setVisibility(View.VISIBLE);
-                break;
-            default:
-                end.setVisibility(View.GONE);
-                break;
+    /** What IGDB knows of the game, from a record kept on disk or a lookup in the background. */
+    private void lookUp(GameDetailModel m) {
+        if (activity.quiet()) return;
+        GameInfo.Game game = new GameInfo.Game(m.title, m.source == null ? null : m.source.gameId,
+                m.source == null ? null : m.source.storeSource, m.source == null ? null : m.source.storeId);
+        String id = game.name + "\n" + game.gameId + "\n" + game.storeSource + "\n" + game.storeId;
+        if (id.equals(knownFor)) return;
+        knownFor = id;
+        applyFacts(null);
+        activity.lookUpFacts(game, found -> {
+            if (!activity.isFinishing() && !activity.isDestroyed() && id.equals(knownFor)) applyFacts(found);
+        });
+    }
+
+    void applyFacts(JSONObject found) {
+        known = GameInfoModel.details(found);
+        about.show(known);
+        if (activity.model != null && found != null && shownComputer != null) renderWords(activity.model);
+    }
+
+    void renderFavourite(boolean starred) {
+        favourite.setIconResource(starred ? R.drawable.ic_star_filled : R.drawable.ic_star);
+        favourite.setSelected(starred);
+        favourite.setContentDescription(text(starred ? R.string.console_favourite_remove : R.string.console_favourite_add));
+    }
+
+    void renderHidden(boolean hidden) {
+        rows.drawHidden(hidden);
+    }
+
+    // ---- What the page offers ----
+
+    /** The game runs, and the PC lets this device quit games: a friend with an invite can only join one. */
+    private boolean offersEnd(GameDetailModel m) {
+        return m.endAction != GameDetailModel.EndAction.NONE
+                && shownComputer != null && shownComputer.hasPermission(ComputerDetails.PERMISSION_LAUNCH);
+    }
+
+    /** Update now, for a device that may start games on the PC, as the PC checks too. */
+    private void renderUpdate(GameDetailModel m) {
+        boolean offered = m.offersUpdate() && shownComputer != null && shownComputer.hasPermission(ComputerDetails.PERMISSION_LAUNCH);
+        if (!offered && update.isFocused()) play.requestFocus();
+        update.setVisibility(offered ? View.VISIBLE : View.GONE);
+        update.setEnabled(offered);
+    }
+
+    /** The PC is away, can be woken from here and may then start the game: Play is Wake up the PC and play. */
+    boolean offersWake(GameDetailModel m) {
+        ComputerDetails pc = shownComputer;
+        return !m.hostOnline && OfflineLook.isAway(pc) && !activity.checking()
+                && pc.serverCert != null && m.blocked() == GameDetailModel.Blocked.NONE
+                && pc.hasPermission(ComputerDetails.PERMISSION_LAUNCH) && activity.wakeable(m);
+    }
+
+    private boolean isChecking(GameDetailModel m) {
+        return !m.hostOnline && (!OfflineLook.isAway(shownComputer) || activity.checking() || activity.rechecking());
+    }
+
+    /** The PC is being asked, or has answered: its line and Play say the same. */
+    void renderCheck(GameDetailModel m) {
+        renderWords(m);
+        renderPlay(m);
+    }
+
+    /** A saved game always offers a check. Only a separate, explicit wake can queue a launch. */
+    private void renderPlay(GameDetailModel m) {
+        ComputerDetails pc = shownComputer;
+        boolean checking = isChecking(m);
+        boolean waking = activity.isWakeWaiting();
+        boolean wake = offersWake(m);
+        boolean asks = !m.hostOnline && !wake;
+        int checkLabel = checking ? R.string.pc_checking : R.string.files_refresh;
+        if (asks) {
+            play.setText(checkLabel);
+            play.setIconResource(R.drawable.ic_refresh);
+        } else if (wake) {
+            play.setText(waking ? R.string.wol_waking_pc : checking ? R.string.pc_checking : R.string.console_wake_and_play);
+            play.setIconResource(R.drawable.ic_glass_power);
+        } else {
+            play.setText(m.resumes() ? R.string.applist_menu_resume : R.string.library_play);
+            play.setIconResource(R.drawable.ic_glass_play);
         }
+        play.setEnabled(!checking && (!m.hostOnline || m.canStart()));
+        play.setOnClickListener(v -> {
+            if (m != activity.model || !v.isEnabled()) return;
+            if (asks) activity.checkAgain(pc);
+            else activity.playFromPage(pc);
+        });
+        check.setVisibility(wake ? View.VISIBLE : View.GONE);
+        check.setEnabled(wake && !waking && !checking);
+        stage.setActionWord(check, text(checkLabel), text(checkLabel));
+        check.setOnClickListener(v -> {
+            if (m == activity.model && v.isEnabled()) activity.checkAgain(pc);
+        });
+        if (play.isFocused() || check.isFocused()) nameKeys(play.isFocused() ? play : check);
+    }
 
-        renderFavourite(activity.favouriteCache);
+    /** Saved games can be configured offline. This never changes the active profile or starts a stream. */
+    private boolean configurable(GameDetailModel m) {
+        return m != null && activity.hostUuid.equals(m.hostUuid) && !m.hostUuid.isEmpty()
+                && (m.appId > 0 || m.source != null && !TextUtils.isEmpty(m.source.appUuid));
+    }
 
-        StreamProfileSummary profile = StreamProfileSummary.of(activity, computer,
-                m.source != null ? m.source.appUuid : null, m.appId);
-        profileValues.setText(profile.values);
-        profileLayers.setText(profile.layersOrMain(activity));
-        // The profile is the player's to change here, as in the library's menu; without profiles the row only tells.
-        boolean choosable = StreamProfilePicker.inUse(activity) != null;
-        profileRow.setClickable(choosable);
-        profileRow.setFocusable(choosable);
-        renderQuitOnLeave(m, computer);
-
-        if (activity.focusPending && play.isEnabled() && !play.isInTouchMode()) {
-            activity.focusPending = false;
-            play.requestFocus();
+    private void openStreamOptions(GameDetailModel m) {
+        if (activity.model != m || !configurable(m) || activity.isFinishing() || activity.isDestroyed()) return;
+        ComputerDetails current = activity.currentHost();
+        // A PC that was removed meanwhile has no settings to open.
+        if (!options.isEnabled() || current != null && !HostFeed.samePc(shownComputer, current)) return;
+        if (m.source != null && !TextUtils.isEmpty(m.source.appUuid)) {
+            HostStreamSettings.showGame(activity, m.hostUuid, m.hostName, m.source.appUuid, m.appId, m.title);
+        } else {
+            HostStreamSettings.showLibraryGame(activity, m.hostUuid, m.hostName, activity.listedUuid, m.appId, m.title);
         }
+    }
+
+    /** Everything else the page offers, as Home's menu of a game has it. */
+    private boolean openOptions() {
+        GameDetailModel m = activity.model;
+        if (m == null || !options.isEnabled()) return false;
+        List<CharSequence> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        if (offersEnd(m)) {
+            labels.add(text(R.string.applist_menu_quit));
+            actions.add(end::performClick);
+        }
+        if (configurable(m)) {
+            labels.add(text(R.string.game_settings_action));
+            actions.add(() -> openStreamOptions(activity.model));
+            String key = m.source == null ? "" : m.source.stableId();
+            labels.add(OpenPlay.menuLabel(activity, m.hostUuid, m.appId, key));
+            actions.add(() -> OpenPlay.toggle(activity, m.hostUuid, m.hostName, m.appId, key, m.title));
+        }
+        if (m.appId != 0) {
+            labels.add(text(R.string.picture_choose));
+            actions.add(activity::choosePicture);
+        }
+        if (GameDetailRows.offersHide(m)) {
+            boolean hidden = activity.hiddenCache;
+            labels.add(text(hidden ? R.string.applist_menu_show_app : R.string.applist_menu_hide_app));
+            actions.add(() -> activity.setHidden(!hidden));
+        }
+        if (labels.isEmpty()) return false;
+        UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
+                .setTitle(m.title)
+                .setItems(labels.toArray(new CharSequence[0]), (dialog, which) -> actions.get(which).run())
+                .setNegativeButton(android.R.string.cancel, null).create());
+        return true;
     }
 
     /** Opens the profile chooser; a choice is the active profile, and the values above follow it. */
@@ -266,144 +446,11 @@ final class GameDetailView {
         }
     }
 
-    /** Dismisses any open action sheet when the owning activity is torn down. */
-    void dismissDialogs() {
+    void destroy() {
+        if (picture != null) picture.destroy();
         if (profileSheet != null) {
             if (profileSheet.isShowing()) profileSheet.dismiss();
             profileSheet = null;
         }
-    }
-
-    /** The game's own quit-on-leave switch, under the conditions of the library's long-press menu. */
-    private void renderQuitOnLeave(GameDetailModel m, ComputerDetails computer) {
-        boolean offered = offersQuitOnLeave(m, computer);
-        quitOnLeave.setVisibility(offered ? View.VISIBLE : View.GONE);
-        View divider = activity.findViewById(R.id.detail_quit_divider);
-        if (divider != null) divider.setVisibility(offered ? View.VISIBLE : View.GONE);
-        quitOnLeaveGame = offered ? m : null;
-        quitOnLeaveComputer = offered ? computer : null;
-        if (!offered) return;
-        boolean enabled = com.limelight.preferences.AppQuitOnLeave.isEnabled(activity, activity.hostUuid, m.source.appUuid, m.appId);
-        quitOnLeaveSwitch.setChecked(enabled);
-        quitOnLeaveNote.setText(enabled ? R.string.library_quit_on_leave_on : R.string.library_quit_on_leave_off);
-    }
-
-    /**
-     * Only for a game the host has added and this device may start: without the launch permission every Disconnect would
-     * ask the PC to quit and fail. It also needs the game's entry in the library, whose UUID is the key the library,
-     * AppQuitOnLeave and the stream check on a host that reports one; a page without it would write the id-only key.
-     */
-    static boolean offersQuitOnLeave(GameDetailModel m, ComputerDetails computer) {
-        return computer != null && computer.hasPermission(ComputerDetails.PERMISSION_LAUNCH)
-                && m.appId > 0 && m.source != null && m.source.added;
-    }
-
-    /** Flips it in place, as the library's menu does; the note and a spoken line say what leaving now does. */
-    private void onQuitOnLeave() {
-        GameDetailModel m = quitOnLeaveGame;
-        if (m == null) return;
-        boolean enabled = !quitOnLeaveSwitch.isChecked();
-        com.limelight.preferences.AppQuitOnLeave.setEnabled(activity, activity.hostUuid, m.source.appUuid, m.appId, enabled);
-        renderQuitOnLeave(m, quitOnLeaveComputer);
-        quitOnLeave.announceForAccessibility(quitOnLeaveNote.getText());
-    }
-
-    /** The game's facts under the host line, from a record kept on disk or a lookup that runs in the background. */
-    private void renderFacts(GameDetailModel m) {
-        if (factsView == null || !GameInfo.factsWanted(activity)) return;
-        GameInfo.Game game = new GameInfo.Game(m.title, m.source == null ? null : m.source.gameId,
-                m.source == null ? null : m.source.storeSource, m.source == null ? null : m.source.storeId);
-        String id = game.name + "\n" + game.gameId + "\n" + game.storeSource + "\n" + game.storeId;
-        if (id.equals(factsShownFor)) return;
-        factsShownFor = id;
-        factsView.setVisibility(View.GONE);
-        java.util.function.Consumer<org.json.JSONObject> show = facts -> {
-            if (activity.isFinishing() || activity.isDestroyed() || !id.equals(factsShownFor)) return;
-            java.util.List<String> lines = GameInfo.describe(activity, facts);
-            if (lines.isEmpty()) return;
-            factsView.setText(android.text.TextUtils.join("\n", lines));
-            factsView.setVisibility(View.VISIBLE);
-        };
-        GameInfo info = GameInfo.get(activity);
-        Thread thread = new Thread(() -> {
-            org.json.JSONObject kept = info.cachedFacts(game);
-            if (kept != null) activity.runOnUiThread(() -> show.accept(kept));
-            else info.facts(game, show);
-        }, "game-info-facts");
-        thread.setDaemon(true);
-        thread.start();
-    }
-
-    /** Status chips capped at <= 2: omits redundant Installed whenever Running or Suspended is shown. */
-    private void renderChips(GameDetailModel m, boolean hasState) {
-        int dot = m.state == GameDetailModel.State.RUNNING ? R.drawable.tv_dot_live : R.drawable.tv_dot_suspended;
-        status.setCompoundDrawablesRelativeWithIntrinsicBounds(hasState ? dot : 0, 0, 0, 0);
-        int shown = hasState ? 1 : 0;
-        Boolean isInstalled = m.source != null ? m.source.installed : null;
-        boolean showNotInstalled = Boolean.FALSE.equals(isInstalled) && shown < 2;
-        if (showNotInstalled) shown++;
-        if (store != null) {
-            renderStore(m.source);
-            if (store.getVisibility() == View.VISIBLE) {
-                if (shown < 2) shown++;
-                else store.setVisibility(View.GONE);
-            }
-        }
-        boolean showHdr = m.source != null && m.source.hdrSupported && shown < 2;
-        hdr.setVisibility(showHdr ? View.VISIBLE : View.GONE);
-        if (showHdr) shown++;
-        boolean showInstalled = showNotInstalled || (Boolean.TRUE.equals(isInstalled) && !hasState && shown < 2);
-        installed.setText(showNotInstalled ? R.string.console_chip_not_installed : R.string.console_detail_installed);
-        installed.setVisibility(showInstalled ? View.VISIBLE : View.GONE);
-        if (showInstalled && !showNotInstalled) shown++;
-        chips.setVisibility(shown > 0 ? View.VISIBLE : View.GONE);
-        chips.setContentDescription(chipsDescription((ViewGroup) chips));
-    }
-
-    /** The store chip (TV layout only): the store's glyph, at the chip text's size, beside its name; gone for a game no store owns. */
-    private void renderStore(ConsoleSnapshot.Source source) {
-        String key = source == null ? null : source.storeSource;
-        String name = source == null ? null : Stores.name(key, source.storeName);
-        store.setText(name);
-        store.setVisibility(name == null ? View.GONE : View.VISIBLE);
-        int glyph = Stores.glyph(key);
-        Drawable icon = glyph == 0 ? null : ContextCompat.getDrawable(activity, glyph);
-        if (icon != null) {
-            icon = icon.mutate();
-            icon.setTint(store.getCurrentTextColor());
-            int size = Math.round(store.getTextSize());
-            icon.setBounds(0, 0, size, size);
-        }
-        store.setCompoundDrawablesRelative(icon, null, null, null);
-    }
-
-    /** What a screen reader hears for the chip line, read as one stop: the shown chips' texts, in order. */
-    static CharSequence chipsDescription(ViewGroup chips) {
-        StringBuilder spoken = new StringBuilder();
-        for (int i = 0; i < chips.getChildCount(); i++) {
-            View child = chips.getChildAt(i);
-            if (child.getVisibility() != View.VISIBLE || !(child instanceof TextView)) continue;
-            CharSequence text = ((TextView) child).getText();
-            if (text == null || text.length() == 0) continue;
-            if (spoken.length() > 0) spoken.append(", ");
-            spoken.append(text);
-        }
-        return spoken.length() == 0 ? null : spoken.toString();
-    }
-
-    /** Play, Resume, or for a PC that is away Wake PC and play (Waking PC while the wait lasts); never greyed out then. */
-    void renderPlay(GameDetailModel m) {
-        boolean waiting = activity.isWakeWaiting();
-        if (activity.wakeable(m)) {
-            play.setText(waiting ? R.string.wol_waking_pc : R.string.console_wake_and_play);
-        } else {
-            play.setText(m.resumes() ? R.string.applist_menu_resume : R.string.library_play);
-        }
-        play.setEnabled(m.canStart() || activity.wakeable(m));
-    }
-
-    void renderFavourite(boolean favouriteCache) {
-        favourite.setText(favouriteCache ? R.string.console_favourite_remove : R.string.console_favourite_add);
-        favourite.setIconResource(favouriteCache ? R.drawable.ic_star_filled : R.drawable.ic_star);
     }
 }

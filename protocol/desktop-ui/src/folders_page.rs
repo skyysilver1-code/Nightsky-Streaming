@@ -4,13 +4,13 @@
 //! on a worker thread; leaving the page cancels both.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use nightjar_policy::http::{
-    child_path, parent_path, Error, FileError, FileRefusal, FolderEntries,
-    SharedFolder, TransferCancel, Uploaded,
+    Error, FileError, FileRefusal, FolderEntries, SharedFolder, TransferCancel, Uploaded,
+    child_path, parent_path,
 };
 
 use crate::hosts::Waker;
@@ -41,7 +41,6 @@ pub trait FolderSource: Send + Sync {
     /// Ends every request in flight, and every later one, with `Error::Cancelled`.
     fn cancel(&self);
 }
-
 
 /// Where the browser is: the list of folders, or a directory of one (`path` empty for the
 /// folder itself).
@@ -120,7 +119,6 @@ impl Drop for Open {
         self.source.cancel();
     }
 }
-
 
 impl SharedFolders {
     /// Opens the browser for `host` on its list of folders.
@@ -282,7 +280,15 @@ impl SharedFolders {
                       stop: &TransferCancel| {
                     source
                         .save(&folder.id, &remote, size, &dir, progress, stop)
-                        .map(|saved| (trf("Saved to {}", &[&saved.display()]), false))
+                        .map(|saved| {
+                            (
+                                trf(
+                                    "Saved to {}",
+                                    &[&nightjar_desktop_config::shown_path(&saved)],
+                                ),
+                                false,
+                            )
+                        })
                 },
             ),
         );
@@ -323,11 +329,15 @@ impl SharedFolders {
                 move |source: &dyn FolderSource,
                       progress: &mut dyn FnMut(u64, u64),
                       stop: &TransferCancel| {
-                    let mut file = std::fs::File::open(&local).map_err(FileError::Local)?;
-                    let length = file.metadata().map_err(FileError::Local)?.len();
-                    source
-                        .upload(&folder.id, &remote, &mut file, length, progress, stop)
-                        .map(|up| (trf("Uploaded as {}", &[&up.name]), true))
+                    let sent = std::fs::File::open(&local)
+                        .and_then(|file| Ok((file.metadata()?.len(), file)))
+                        .map_err(FileError::Local)
+                        .and_then(|(length, mut file)| {
+                            source.upload(&folder.id, &remote, &mut file, length, progress, stop)
+                        });
+                    // Sending it again asks for the file again.
+                    nightjar_desktop_config::discard_picked_copy(&local);
+                    sent.map(|up| (trf("Uploaded as {}", &[&up.name]), true))
                 },
             ),
         );
@@ -342,7 +352,9 @@ impl SharedFolders {
 
     /// Whether a file goes to or from a shared folder, which leaving the PC's page cancels.
     pub fn transferring(&self) -> bool {
-        self.open.as_ref().is_some_and(|open| open.transfer.is_some())
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.transfer.is_some())
     }
 
     /// Takes in what the workers found. `page` is the PC whose details page is open or on the

@@ -5,10 +5,127 @@ mod backlog;
 mod direct_and_refresh;
 mod staging;
 
-use super::queue::{CHUNK_QUEUE_BOUND, SKIP_BACKLOG, SKIP_HOLD_US};
+use super::queue::{CHUNK_QUEUE_BOUND, MAX_SPARE_BATCHES, SKIP_BACKLOG, SKIP_HOLD_US};
 use super::*;
 use crate::video::tests::early_chunks::{records, Blocks};
 use std::sync::mpsc;
+
+#[test]
+fn packet_only_updates_pass_a_busy_stats_reader_and_stay_with_their_frame() {
+    let shared = VideoShared::new(records(false));
+    let mut previous = None;
+    let first = VideoStats {
+        packets_received: 2,
+        newest_frame: 1,
+        ..Default::default()
+    };
+    shared.publish_stats(first, &mut previous);
+    let more = VideoStats {
+        packets_received: 7,
+        ..first
+    };
+    std::thread::scope(|scope| {
+        let reader = lock(&shared.stats);
+        assert!(shared.try_stats().is_none(), "teardown does not wait");
+        let (done, completed) = mpsc::channel();
+        let writer = &shared;
+        let last = &mut previous;
+        scope.spawn(move || {
+            writer.publish_stats(more, last);
+            done.send(()).unwrap();
+        });
+        completed
+            .recv_timeout(HANG_GUARD)
+            .expect("packet count waited for a stats reader");
+        assert_eq!(shared.snapshot(reader), more);
+    });
+    assert_eq!(shared.stats(), more);
+    assert_eq!(shared.try_stats(), Some(more));
+
+    let loss = VideoStats {
+        packets_received: 8,
+        newest_frame: 3,
+        frame_drops: 1,
+        decoder_drops: 1,
+        ..more
+    };
+    shared.publish_stats(loss, &mut previous);
+    assert_eq!(shared.counters.decoder_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(shared.stats(), loss);
+    assert_eq!(shared.try_stats(), Some(loss));
+}
+
+#[test]
+fn an_unrecoverable_status_wakes_control_even_without_a_keyframe_request() {
+    let signal = |parity| {
+        VideoSignal::FecStatus(crate::video::FecStatus {
+            total_data_packets: 10,
+            total_parity_packets: 2,
+            received_data_packets: 8,
+            received_parity_packets: parity,
+            ..Default::default()
+        })
+    };
+    assert!(wakes_control(&signal(1)));
+    assert!(!wakes_control(&signal(2)));
+}
+
+/// The host's Wi-Fi keep-awakes come every 2 to 10 ms, so with them the socket is never silent.
+#[test]
+fn a_lost_repair_is_asked_for_again_within_600_ms_of_keep_awakes_alone() {
+    use nightjar_policy::reanchor_gate::ReanchorGate;
+    for every_ms in 2..=10 {
+        for last_video_ms in 0..200 {
+            let mut gate = ReanchorGate::new(0);
+            assert!(gate.poll(1, 0), "the loss itself asks at once");
+            let mut idle = IdleTimer::default();
+            idle.video();
+            let mut runs = 0;
+            let asked_ms = (1..)
+                .map(|n| last_video_ms + n * every_ms)
+                .find(|&now_ms| {
+                    let due = idle.due(false, || now_ms * 1000);
+                    runs += u32::from(due);
+                    due && gate.poll(1, now_ms)
+                })
+                .expect("a request");
+            let waited_ms = asked_ms - last_video_ms;
+            assert!(
+                waited_ms <= 600,
+                "{waited_ms} ms at {every_ms}, {last_video_ms}"
+            );
+            assert!(
+                runs <= 6,
+                "the work ran {runs} times, not once per keep-awake"
+            );
+        }
+    }
+}
+
+#[test]
+fn idle_work_waits_100_ms_between_keep_awakes_and_never_runs_between_frames() {
+    let mut idle = IdleTimer::default();
+    // Frames every 16 ms with keep-awakes between them, then keep-awakes alone.
+    let due: Vec<u64> = (0..1_000)
+        .step_by(2)
+        .filter(|&ms| {
+            if ms < 500 && ms % 16 == 0 {
+                idle.video();
+                return false;
+            }
+            idle.due(false, || ms * 1000)
+        })
+        .collect();
+    assert_eq!(due, [598, 698, 798, 898, 998]);
+    // A silent receive has waited by itself and reads no clock.
+    for _ in 0..3 {
+        assert!(idle.due(true, || unreachable!()));
+    }
+    assert!(
+        !idle.due(false, || 5_000_000),
+        "keep-awakes start their own wait"
+    );
+}
 
 /// How long a test waits for something it caused before calling it a hang. Only a hang
 /// runs into it: no test passes or fails on how fast a thread gets scheduled.
@@ -126,13 +243,13 @@ fn returned_buffers_come_back_in_batches_and_are_reused() {
         "an offered chunk reuses a returned buffer"
     );
     // The spares are bounded.
-    let mut many: Vec<ChunkBatch> = (0..CHUNK_QUEUE_BOUND + 10)
+    let mut many: Vec<ChunkBatch> = (0..MAX_SPARE_BATCHES + 10)
         .map(|_| ChunkBatch::default())
         .collect();
     queue.offer_chunk(false, 0, &[8]);
     queue.wait_one(&mut many, &mut Vec::new());
     assert!(many.is_empty());
-    assert_eq!(spares(), CHUNK_QUEUE_BOUND);
+    assert_eq!(spares(), MAX_SPARE_BATCHES);
 }
 
 #[test]
@@ -270,34 +387,6 @@ fn a_batched_pop_takes_the_same_items_and_behind_counts_as_one_at_a_time() {
     );
     assert_eq!(one_waits, 4 * 4 + 7, "one wait an item, frames included");
     assert_eq!(many_waits, 4 + 4 + 1, "one wait a run, one a frame");
-}
-
-#[test]
-fn pop_batch_takes_the_queued_chunk_runs_and_stops_at_a_frame() {
-    let queue = FrameQueue::default();
-    for _ in 0..3 {
-        assert!(queue.offer_chunk(false, 0, &[1]));
-    }
-    queue.offer(Frame::default()).unwrap();
-    for _ in 0..2 {
-        assert!(queue.offer_chunk(false, 0, &[2]));
-    }
-    let mut returned = Vec::new();
-    let mut out = Vec::new();
-    assert_eq!(queue.pop_batch(&mut returned, &mut out), Some(1));
-    assert_eq!(out.len(), 3, "the run before the frame, never past it");
-    out.clear();
-    assert_eq!(
-        queue.pop_batch(&mut returned, &mut out),
-        None,
-        "a frame stays queued"
-    );
-    assert!(matches!(
-        queue.wait_one(&mut returned, &mut Vec::new()),
-        Waited::Frame(..)
-    ));
-    assert_eq!(queue.pop_batch(&mut returned, &mut out), Some(0));
-    assert_eq!(out.len(), 2, "the run behind the frame");
 }
 
 #[test]

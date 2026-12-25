@@ -9,8 +9,12 @@ import com.limelight.nvstream.jni.NightjarPolicyJni;
  * ({@code nightjar_policy::video_pacing::RefreshSlots}).
  */
 final class RefreshSlots implements AutoCloseable {
-    /** How far the stream's frame interval may be from the refresh interval and still be planned. */
-    static final int RATE_TOLERANCE_PERCENT = 2;
+    /** How long the refresh of reserve behind a late output stays ({@code Reserve}): 300 ms. */
+    static final int BY_CLOCK = 0;
+    /** While outputs come close to the latch, once two have used it. */
+    static final int WHILE_NEEDED = 1;
+    /** Until ten seconds after its last use, once two have used it. */
+    static final int AFTER_USE = 2;
 
     /** One output's place on the grid. */
     static final class Slot {
@@ -42,6 +46,10 @@ final class RefreshSlots implements AutoCloseable {
         reaper.close();
     }
 
+    long handle() {
+        return handle;
+    }
+
     /** Forgets the grid, for a new display mode or stream. */
     void reset() {
         NightjarPolicyJni.refreshSlotsOp(0, handle, 0, 0);
@@ -55,12 +63,13 @@ final class RefreshSlots implements AutoCloseable {
         return NightjarPolicyJni.vsyncTiming(0, readyNs, vsyncNs, intervalNs, leadNs, 0, false);
     }
 
-    void plan(long releaseNs, long vsyncNs, long intervalNs, long leadNs, Slot out) {
+    /** reserve: {@link #BY_CLOCK}, {@link #WHILE_NEEDED} or {@link #AFTER_USE}. */
+    void plan(long releaseNs, long vsyncNs, long intervalNs, long leadNs, int reserve, Slot out) {
         out.vsyncNs = 0;
         out.targetNs = 0;
         out.shared = false;
         out.holdNs = 0;
-        if (NightjarPolicyJni.refreshSlotsPlan(handle, releaseNs, vsyncNs, intervalNs, leadNs, out.jniOut)) {
+        if (NightjarPolicyJni.refreshSlotsPlan(handle, releaseNs, vsyncNs, intervalNs, leadNs, reserve, out.jniOut)) {
             out.vsyncNs = out.jniOut[0];
             out.targetNs = out.jniOut[1];
             out.shared = out.jniOut[2] != 0;
@@ -68,16 +77,37 @@ final class RefreshSlots implements AutoCloseable {
         }
     }
 
+    /** Whether the reserve may still stay while outputs need it, without more delay on average than a slower screen allows. */
+    boolean affordsReserve() {
+        return NightjarPolicyJni.refreshSlotsOp(7, handle, 0, 0) != 0;
+    }
+
     boolean earliestClaimed(long releaseNs, long vsyncNs, long intervalNs, long leadNs) {
         return NightjarPolicyJni.refreshSlotsEarliestClaimed(handle, releaseNs, vsyncNs, intervalNs, leadNs);
     }
 
-    /** Outputs given a refresh of their own and outputs sharing the previous one, for the report row. */
+    /** Outputs given a refresh of their own. The counts are for the report row. */
     long planned() {
         return NightjarPolicyJni.refreshSlotsOp(2, handle, 0, 0);
     }
 
+    /** Outputs that took the refresh of the one before them: that one was never seen. */
     long shared() {
         return NightjarPolicyJni.refreshSlotsOp(3, handle, 0, 0);
+    }
+
+    /** How many of {@link #shared} gave the refresh of reserve back. */
+    long givenBack() {
+        return NightjarPolicyJni.refreshSlotsOp(4, handle, 0, 0);
+    }
+
+    /** Outputs that came too late for the refresh after the one before them. */
+    long late() {
+        return NightjarPolicyJni.refreshSlotsOp(5, handle, 0, 0);
+    }
+
+    /** The refreshes that showed a picture again before those. */
+    long repeated() {
+        return NightjarPolicyJni.refreshSlotsOp(6, handle, 0, 0);
     }
 }

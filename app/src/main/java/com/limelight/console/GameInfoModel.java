@@ -9,7 +9,11 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.LongSupplier;
 
 /**
@@ -108,11 +112,14 @@ public final class GameInfoModel {
         public final String key;
         /** The Steam app id, or null. */
         public final Long steam;
+        /** False for an entry of the PC that is no game, such as its desktop: never looked up by itself. */
+        public final boolean game;
 
-        Cleaned(String clean, String key, Long steam) {
+        Cleaned(String clean, String key, Long steam, boolean game) {
             this.clean = clean;
             this.key = key;
             this.steam = steam;
+            this.game = game;
         }
     }
 
@@ -124,7 +131,25 @@ public final class GameInfoModel {
             request.put("store", new JSONObject().put("source", storeSource).put("id", storeId));
         }
         JSONObject ok = ask(request);
-        return new Cleaned(ok.getString("clean"), ok.getString("key"), ok.isNull("steam") ? null : ok.getLong("steam"));
+        return new Cleaned(ok.getString("clean"), ok.getString("key"), ok.isNull("steam") ? null : ok.getLong("steam"),
+                ok.getBoolean("game"));
+    }
+
+    /** The pictures a PC brings itself (its grey box, its desktop, Steam's mark): their SHA-256 by their length in bytes. */
+    public static Map<Long, Set<String>> builtInPictures() {
+        try {
+            JSONArray pictures = ask(new JSONObject().put("op", "built_in")).getJSONArray("pictures");
+            Map<Long, Set<String>> byLength = new HashMap<>();
+            for (int i = 0; i < pictures.length(); i++) {
+                JSONObject picture = pictures.getJSONObject(i);
+                Set<String> digests = byLength.get(picture.getLong("bytes"));
+                if (digests == null) byLength.put(picture.getLong("bytes"), digests = new HashSet<>());
+                digests.add(picture.getString("sha256"));
+            }
+            return byLength;
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     static boolean fresh(JSONObject record, long nowSecs, Keys keys, boolean wantArt, boolean wantInfo) throws JSONException {
@@ -169,7 +194,7 @@ public final class GameInfoModel {
                            JSONObject game, Keys keys, boolean cover, boolean facts, JSONObject session) {
         try {
             JSONObject step = ask(new JSONObject().put("op", "start").put("game", game).put("keys", keys.json(true, true))
-                    .put("wants", new JSONObject().put("cover", cover).put("hero", false).put("logo", false).put("facts", facts))
+                    .put("wants", new JSONObject().put("cover", cover).put("hero", cover).put("logo", false).put("facts", facts))
                     .put("session", session == null ? JSONObject.NULL : session)
                     .put("wall_secs", wallSecs.getAsLong()).put("now_ms", nowMs.getAsLong()));
             for (int i = 0; i < MAX_STEPS; i++) {
@@ -185,9 +210,7 @@ public final class GameInfoModel {
                 } else if (what.has("wait")) {
                     sleeper.sleep(what.getLong("wait"));
                 } else if (what.has("send")) {
-                    Reply answer = transport.send(what.getJSONObject("send"));
-                    reply = new JSONObject().put("status", answer.status).put("body", answer.body == null ? "" : answer.body)
-                            .put("retry_after", answer.retryAfter == null ? JSONObject.NULL : answer.retryAfter);
+                    reply = json(transport.send(what.getJSONObject("send")));
                 } else {
                     return null;
                 }
@@ -217,12 +240,120 @@ public final class GameInfoModel {
         }
     }
 
+    /** Expanded IGDB facts parsed from {@code Call::Facts} JSON for Game Detail modular cards. */
+    public static final class Details {
+        public final String summary;
+        public final Double rating;
+        public final Integer ratingCount;
+        public final Double aggregatedRating;
+        public final Integer aggregatedRatingCount;
+        public final Integer releaseYear;
+        public final String publisher;
+        public final List<String> genres;
+        public final List<String> themes;
+        public final TimeToBeat timeToBeat;
+
+        Details(String summary, Double rating, Integer ratingCount, Double aggregatedRating,
+                Integer aggregatedRatingCount, Integer releaseYear, String publisher,
+                List<String> genres, List<String> themes, TimeToBeat timeToBeat) {
+            this.summary = summary;
+            this.rating = rating;
+            this.ratingCount = ratingCount;
+            this.aggregatedRating = aggregatedRating;
+            this.aggregatedRatingCount = aggregatedRatingCount;
+            this.releaseYear = releaseYear;
+            this.publisher = publisher;
+            this.genres = genres;
+            this.themes = themes;
+            this.timeToBeat = timeToBeat;
+        }
+
+        public boolean hasRatings() {
+            return (rating != null && rating > 0) || (aggregatedRating != null && aggregatedRating > 0);
+        }
+
+        public boolean hasMetadata() {
+            return releaseYear != null || (publisher != null && !publisher.isEmpty())
+                    || !genres.isEmpty() || !themes.isEmpty()
+                    || (timeToBeat != null && (timeToBeat.hastily != null || timeToBeat.normally != null || timeToBeat.completely != null));
+        }
+
+        public boolean isEmpty() {
+            return (summary == null || summary.isEmpty()) && !hasRatings() && !hasMetadata();
+        }
+    }
+
     static TimeToBeat timeToBeat(JSONObject facts) throws JSONException {
         JSONObject ok = ask(new JSONObject().put("op", "facts").put("facts", facts));
-        return new TimeToBeat(ok.isNull("length") ? null : ok.getString("length"),
-                ok.isNull("hastily") ? null : ok.getString("hastily"),
-                ok.isNull("normally") ? null : ok.getString("normally"),
-                ok.isNull("completely") ? null : ok.getString("completely"));
+        return readTimeToBeat(ok);
+    }
+
+    private static TimeToBeat readTimeToBeat(JSONObject ok) {
+        return new TimeToBeat(
+                optStringOrNull(ok, "length"),
+                optStringOrNull(ok, "hastily"),
+                optStringOrNull(ok, "normally"),
+                optStringOrNull(ok, "completely"));
+    }
+
+    /**
+     * Extracts expanded IGDB metadata (synopsis, member & critic ratings, release year, publisher,
+     * genres, themes, and formatted time-to-beat) via {@code Call::Facts} with safe JSON fallback.
+     */
+    public static Details details(JSONObject facts) {
+        if (facts == null) return null;
+        JSONObject ok = null;
+        try {
+            ok = ask(new JSONObject().put("op", "facts").put("facts", facts));
+        } catch (JSONException | LinkageError | RuntimeException ignored) {
+            // Fall back to reading raw facts fields directly when JNI policy is unavailable.
+        }
+        JSONObject src = ok != null ? ok : facts;
+        String summary = optStringOrNull(src, "summary");
+        if (summary == null) summary = optStringOrNull(facts, "summary");
+        Double rating = optDoubleOrNull(src, "rating");
+        if (rating == null) rating = optDoubleOrNull(facts, "rating");
+        Integer ratingCount = optIntOrNull(src, "rating_count");
+        if (ratingCount == null) ratingCount = optIntOrNull(facts, "rating_count");
+        Double aggRating = optDoubleOrNull(src, "aggregated_rating");
+        if (aggRating == null) aggRating = optDoubleOrNull(facts, "aggregated_rating");
+        Integer aggCount = optIntOrNull(src, "aggregated_rating_count");
+        if (aggCount == null) aggCount = optIntOrNull(facts, "aggregated_rating_count");
+        Integer year = optIntOrNull(src, "release_year");
+        if (year == null) year = optIntOrNull(facts, "release_year");
+        String publisher = optStringOrNull(src, "publisher");
+        if (publisher == null) publisher = optStringOrNull(facts, "publisher");
+        TimeToBeat ttb = ok != null ? readTimeToBeat(ok) : new TimeToBeat(null, null, null, null);
+        return new Details(summary, rating, ratingCount, aggRating, aggCount, year, publisher,
+                stringList(facts, "genres"), stringList(facts, "themes"), ttb);
+    }
+
+    private static String optStringOrNull(JSONObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return null;
+        String value = obj.optString(key, "").trim();
+        return value.isEmpty() ? null : value;
+    }
+
+    private static Double optDoubleOrNull(JSONObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return null;
+        double v = obj.optDouble(key, Double.NaN);
+        return Double.isNaN(v) || Double.isInfinite(v) ? null : v;
+    }
+
+    private static Integer optIntOrNull(JSONObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return null;
+        return obj.optInt(key);
+    }
+
+    private static List<String> stringList(JSONObject obj, String key) {
+        List<String> out = new ArrayList<>();
+        if (obj == null) return out;
+        JSONArray arr = obj.optJSONArray(key);
+        for (int i = 0; arr != null && i < arr.length(); i++) {
+            String v = arr.optString(i, "").trim();
+            if (!v.isEmpty()) out.add(v);
+        }
+        return out;
     }
 
     /** One value of a filter chip's list and how many games have it. */
@@ -277,5 +408,135 @@ public final class GameInfoModel {
             out.add(new Count(c.getString("value"), c.getInt("count")));
         }
         return out;
+    }
+
+    // Choosing a cover at SteamGridDB: nightjar-policy's game_info::choices says what to ask and reads the answers.
+
+    /** Why SteamGridDB shows nothing: no key it accepts, no way to it, or no answer now. */
+    public enum Trouble { KEY, OFFLINE, BUSY }
+
+    /** What a question came to: {@link #got}, or the {@link #trouble} in its way. */
+    public static final class Answer<T> {
+        public final T got;
+        public final Trouble trouble;
+        /** After trouble, how long a list asks nothing more by itself. */
+        public final long waitMs;
+
+        Answer(T got) {
+            this(got, null, 0);
+        }
+
+        Answer(T got, Trouble trouble, long waitMs) {
+            this.got = got;
+            this.trouble = trouble;
+            this.waitMs = waitMs;
+        }
+    }
+
+    /** A game to show covers of; the year is null when SteamGridDB has none. */
+    public static final class FoundGame {
+        public final long id;
+        public final String name;
+        public final Integer year;
+
+        FoundGame(long id, String name, Integer year) {
+            this.id = id;
+            this.name = name;
+            this.year = year;
+        }
+
+        /** Two games of one name are told apart by their year. */
+        public String label() {
+            return year == null ? name : name + " (" + year + ")";
+        }
+    }
+
+    /** The games a name found; {@link #first} is the one whose covers show at first, null when there is none. */
+    public static final class FoundGames {
+        public final List<FoundGame> games;
+        public final FoundGame first;
+
+        FoundGames(List<FoundGame> games, FoundGame first) {
+            this.games = games;
+            this.first = first;
+        }
+    }
+
+    /** A cover to choose: the picture, a small copy for the list, and who made it (null when not named). */
+    public static final class Cover {
+        public final long id;
+        public final String url;
+        public final String thumb;
+        public final String author;
+
+        Cover(long id, String url, String thumb, String author) {
+            this.id = id;
+            this.url = url;
+            this.thumb = thumb;
+            this.author = author;
+        }
+    }
+
+    /** One page of a game's covers, and whether another follows. */
+    public static final class Covers {
+        public final List<Cover> covers;
+        public final boolean more;
+
+        Covers(List<Cover> covers, boolean more) {
+            this.covers = covers;
+            this.more = more;
+        }
+    }
+
+    /** The games for {@code words}; {@code steam} is the game's Steam number while the words are its own name, else null. */
+    static Answer<FoundGames> findGames(Transport transport, Keys keys, String words, Long steam) throws JSONException {
+        JSONArray replies = new JSONArray();
+        JSONObject request = new JSONObject().put("op", "find_games").put("key", keys.steamgriddb).put("words", words)
+                .put("steam", steam == null ? JSONObject.NULL : steam).put("replies", replies);
+        JSONObject next = ask(request);
+        while (next.has("send")) {
+            replies.put(json(transport.send(next.getJSONObject("send"))));
+            next = ask(request);
+        }
+        if (next.has("trouble")) return trouble(next.getJSONObject("trouble"));
+        JSONObject got = next.getJSONObject("got");
+        JSONArray list = got.getJSONArray("games");
+        long firstId = got.optLong("first", -1);
+        List<FoundGame> games = new ArrayList<>(list.length());
+        FoundGame first = null;
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject game = list.getJSONObject(i);
+            FoundGame found = new FoundGame(game.getLong("id"), game.getString("name"), optIntOrNull(game, "year"));
+            games.add(found);
+            if (found.id == firstId) first = found;
+        }
+        return new Answer<>(new FoundGames(games, first));
+    }
+
+    /** One page of the covers of a game, the first being 0. */
+    static Answer<Covers> findCovers(Transport transport, Keys keys, long game, int page) throws JSONException {
+        JSONObject request = new JSONObject().put("op", "find_covers").put("key", keys.steamgriddb).put("game", game).put("page", page);
+        JSONObject next = ask(request);
+        if (next.has("send")) next = ask(request.put("reply", json(transport.send(next.getJSONObject("send")))));
+        if (next.has("trouble")) return trouble(next.getJSONObject("trouble"));
+        JSONObject got = next.getJSONObject("got");
+        JSONArray list = got.getJSONArray("covers");
+        List<Cover> covers = new ArrayList<>(list.length());
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject cover = list.getJSONObject(i);
+            covers.add(new Cover(cover.getLong("id"), cover.getString("url"), cover.getString("thumb"), optStringOrNull(cover, "author")));
+        }
+        return new Answer<>(new Covers(covers, got.getBoolean("more")));
+    }
+
+    private static <T> Answer<T> trouble(JSONObject trouble) throws JSONException {
+        String why = trouble.getString("why");
+        return new Answer<>(null, "key".equals(why) ? Trouble.KEY : "offline".equals(why) ? Trouble.OFFLINE : Trouble.BUSY,
+                trouble.getLong("wait_ms"));
+    }
+
+    private static JSONObject json(Reply reply) throws JSONException {
+        return new JSONObject().put("status", reply.status).put("body", reply.body == null ? "" : reply.body)
+                .put("retry_after", reply.retryAfter == null ? JSONObject.NULL : reply.retryAfter);
     }
 }

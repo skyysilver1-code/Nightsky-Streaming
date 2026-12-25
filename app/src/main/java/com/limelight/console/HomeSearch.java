@@ -1,24 +1,25 @@
 package com.limelight.console;
 
-import android.text.Editable;
-import android.text.TextWatcher;
-import android.view.KeyEvent;
+import android.graphics.Rect;
+import android.os.Bundle;
+import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
-import android.view.inputmethod.EditorInfo;
-import android.view.inputmethod.InputMethodManager;
-import android.widget.EditText;
+import android.widget.LinearLayout;
 
 import androidx.activity.ComponentActivity;
-import androidx.activity.OnBackPressedCallback;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.google.android.material.button.MaterialButton;
 import com.limelight.R;
+import com.limelight.ui.GlassForm;
 import com.limelight.ui.Motion;
+import com.limelight.ui.PageMetrics;
+import com.limelight.ui.SearchField;
 
 import java.text.Normalizer;
 import java.util.ArrayList;
@@ -31,12 +32,15 @@ import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
- * Search on Home's own page: the field takes the top row's place, the covers narrow as you type and Back goes back to where
- * the search was opened from. Nothing leaves the screen, so the ambient and the place on Home stay.
+ * Search on Home's own page ({@link SearchField}): under the field a chip for each store and the covers found. Nothing leaves the
+ * screen, so the place on Home stays.
  */
 final class HomeSearch {
     private static final int FADE_MS = 150;
+    private static final int QUICK_FILTERS = 6, BETWEEN_ROWS_DP = 16;
     private static final String SHELF = "search";
+    private static final String STATE_QUERY = "home_search_query";
+    private static final String STATE_FILTER = "home_search_filter";
     private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
     private static final int FOLDED_CACHE_MAX = 4096;
     private static final Map<String, String> FOLDED_CACHE = new LinkedHashMap<String, String>(256, 0.75f, true) {
@@ -59,207 +63,254 @@ final class HomeSearch {
     }
 
     private final ComponentActivity activity;
+    private final PageMetrics metrics;
     private final ShelfAdapter.Env env;
     private final ShelfAdapter adapter;
     private final Supplier<HomeModel> model;
-    private final View bar;
-    private final EditText field;
-    private final View clear;
+    private final SearchField field;
+    private final View sky;
+    private final View filtersScroll;
+    private final LinearLayout quickFilters;
     private final RecyclerView results;
     private final View none;
     private final View list;
-    private final View topRow;
-    /** A TV's title and hints over its shelves: null elsewhere. */
-    private final View hero;
-    private final View bottomRow;
-    private final View footFade;
+    /** A TV's stage stands over its shelves and makes way too; null elsewhere, where it is a row of the list. */
+    private final View stage;
     private final Runnable onOpen;
     private final Runnable onClose;
     private final GridLayoutManager grid;
-    private final OnBackPressedCallback back = new OnBackPressedCallback(false) {
-        @Override public void handleOnBackPressed() {
-            close();
-        }
-    };
     private final ViewTreeObserver.OnGlobalLayoutListener keyboard = this::fitKeyboard;
-    private View opener;
-    private int restBottom;
-    private int firstRowGap;
+    private String activeQuickFilter = HomeModel.FILTER_ALL;
+    private String query = "";
+    private int left, right, bottom;
+    private int stageBefore = View.VISIBLE;
 
-    /** Null on a layout without the field (a TV's). */
-    static HomeSearch of(ComponentActivity activity, ShelfAdapter.Env env, Supplier<HomeModel> model, Runnable onOpen, Runnable onClose) {
-        return activity.findViewById(R.id.home_search_bar) == null ? null : new HomeSearch(activity, env, model, onOpen, onClose);
-    }
-
-    private HomeSearch(ComponentActivity activity, ShelfAdapter.Env env, Supplier<HomeModel> model, Runnable onOpen, Runnable onClose) {
+    HomeSearch(ComponentActivity activity, ShelfAdapter.Env env, Supplier<HomeModel> model, Runnable onOpen, Runnable onClose) {
         this.activity = activity;
         this.env = env;
         this.model = model;
         this.onOpen = onOpen;
         this.onClose = onClose;
-        bar = activity.findViewById(R.id.home_search_bar);
-        field = activity.findViewById(R.id.home_search_field);
-        clear = activity.findViewById(R.id.home_search_clear);
+        metrics = PageMetrics.of(activity);
+        sky = activity.findViewById(R.id.home_search_sky);
+        filtersScroll = activity.findViewById(R.id.home_search_filters_scroll);
+        quickFilters = activity.findViewById(R.id.home_search_quick_filters);
         results = activity.findViewById(R.id.home_search_results);
         none = activity.findViewById(R.id.home_search_none);
         list = activity.findViewById(R.id.console_list);
-        topRow = activity.findViewById(R.id.home_top_row);
-        hero = activity.findViewById(R.id.home_hero);
-        bottomRow = activity.findViewById(R.id.home_bottom_row);
-        footFade = activity.findViewById(R.id.home_foot_fade);
+        stage = metrics.form == GlassForm.TELEVISION ? activity.findViewById(R.id.home_stage) : null;
         adapter = new ShelfAdapter(env);
         grid = new GridLayoutManager(activity, 2);
         results.setLayoutManager(grid);
         results.setItemAnimator(null);
+        int between = metrics.px(BETWEEN_ROWS_DP);
         results.addItemDecoration(new RecyclerView.ItemDecoration() {
-            @Override public void getItemOffsets(android.graphics.Rect out, View view, RecyclerView parent, RecyclerView.State state) {
-                if (parent.getChildAdapterPosition(view) < grid.getSpanCount()) out.top = firstRowGap;
+            @Override public void getItemOffsets(Rect out, View view, RecyclerView parent, RecyclerView.State state) {
+                out.bottom = between;
             }
         });
         results.setAdapter(adapter);
-        // Home's content doesn't clip its children, for the focus rings: the results do, at the field's foot.
-        results.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> results.setClipBounds(new android.graphics.Rect(0, 0, r - l, b - t)));
-        field.setOnFocusChangeListener((v, focused) -> ((com.limelight.ui.GlassSurface) bar).setFocusShown(focused && !v.isInTouchMode()));
-        activity.getOnBackPressedDispatcher().addCallback(activity, back);
-        field.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
-            @Override public void afterTextChanged(Editable text) {
-                if (isOpen()) showMatches();
+        // Home's content doesn't clip its children, for the focus rings: the results do, at their own top.
+        results.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            results.setClipBounds(new Rect(0, 0, r - l, b - t));
+            if (r - l != or - ol) results.post(this::fitColumns);
+        });
+        field = new SearchField(activity, new SearchField.Page() {
+            @Override public void onSearch(boolean open) {
+                if (open) begin();
+                else end();
+            }
+            @Override public void onQuery(String text) {
+                query = text;
+                showMatches();
+            }
+            @Override public boolean toResults() {
+                RecyclerView.ViewHolder first = results.findViewHolderForAdapterPosition(0);
+                return first != null && first.itemView.requestFocus();
             }
         });
-        field.setOnEditorActionListener((v, action, event) -> {
-            if (action != EditorInfo.IME_ACTION_SEARCH) return false;
-            keyboard(false);
-            focusFirstResult();
-            return true;
-        });
-        field.setOnKeyListener((v, keyCode, event) -> {
-            if (keyCode != KeyEvent.KEYCODE_DPAD_DOWN || event.getAction() != KeyEvent.ACTION_DOWN) return false;
-            keyboard(false);
-            return focusFirstResult();
-        });
-        clear.setOnClickListener(v -> {
-            field.setText("");
-            field.requestFocus();
-        });
+        field.setOnMoved(this::place);
     }
 
     boolean isOpen() {
-        return bar.getVisibility() == View.VISIBLE;
+        return field.isOpen();
     }
 
-    /** The field takes the top row's place; {@code from} gets focus back at the end. */
+    boolean focusField() {
+        return field.focus();
+    }
+
+    /** {@code from} gets focus back at the end. */
     void open(View from) {
-        if (isOpen()) return;
-        opener = from;
-        fitColumns();
-        field.setText("");
+        field.open(from, "");
+    }
+
+    void close() {
+        field.close();
+    }
+
+    private void begin() {
+        activeQuickFilter = HomeModel.FILTER_ALL;
         results.scrollToPosition(0);
-        topRow.setVisibility(View.INVISIBLE);
-        if (hero != null) hero.setVisibility(View.INVISIBLE);
-        if (bottomRow != null) bottomRow.setVisibility(View.GONE);
-        if (footFade != null) footFade.setVisibility(View.GONE);
+        if (stage != null) {
+            stageBefore = stage.getVisibility();
+            stage.setVisibility(View.INVISIBLE);
+        }
         list.setVisibility(View.INVISIBLE);
-        bar.setVisibility(View.VISIBLE);
-        results.setVisibility(View.VISIBLE);
-        back.setEnabled(true);
-        showMatches();
-        comeIn(bar);
-        comeIn(results);
-        field.requestFocus();
-        keyboard(true);
+        rebuildQuickFilters();
+        for (View part : new View[] {sky, results}) {
+            part.setVisibility(View.VISIBLE);
+            comeIn(part);
+        }
+        place();
         results.getViewTreeObserver().addOnGlobalLayoutListener(keyboard);
         onOpen.run();
     }
 
-    /** Back at Home where it was; focus is on what opened the search. */
-    void close() {
-        if (!isOpen()) return;
-        keyboard(false);
+    /** Back at Home where it was. */
+    private void end() {
         results.getViewTreeObserver().removeOnGlobalLayoutListener(keyboard);
-        back.setEnabled(false);
-        bar.setVisibility(View.GONE);
-        results.setVisibility(View.GONE);
-        none.setVisibility(View.GONE);
-        topRow.setVisibility(View.VISIBLE);
-        if (hero != null) hero.setVisibility(View.VISIBLE);
+        for (View part : new View[] {sky, filtersScroll, results, none}) part.setVisibility(View.GONE);
+        // Without a game to show it was not there before either.
+        if (stage != null) stage.setVisibility(stageBefore);
         list.setVisibility(View.VISIBLE);
         onClose.run();
-        if (opener != null && !opener.isInTouchMode()) opener.requestFocus();
-        opener = null;
+    }
+
+    /** An open search goes along to the screen Android puts in this one's place: a phone that is turned makes Home again. */
+    void save(Bundle out) {
+        if (!isOpen()) return;
+        out.putString(STATE_QUERY, field.query());
+        out.putString(STATE_FILTER, activeQuickFilter);
+    }
+
+    static boolean saved(Bundle state) {
+        return state != null && state.containsKey(STATE_QUERY);
+    }
+
+    void restore(Bundle state, View from) {
+        open(from);
+        activeQuickFilter = state.getString(STATE_FILTER, HomeModel.FILTER_ALL);
+        rebuildQuickFilters();
+        field.setQuery(state.getString(STATE_QUERY, ""));
     }
 
     /** The library changed while the search is open: the same search over the new games. */
     void onModel() {
-        if (isOpen()) showMatches();
+        if (!isOpen()) return;
+        rebuildQuickFilters();
+        place();
+        showMatches();
     }
 
-    /**
-     * The covers start under the field, the first row {@code gap} below its foot, and end at that foot: scrolled away they fade
-     * there, and none passes behind the field. The safe area stays free at the bottom.
-     */
-    void place(int left, int fieldFoot, int gap, int right, int bottom) {
-        restBottom = bottom;
+    /** The window's side insets, where the frame leaves off at the top, and what it covers at the bottom. */
+    void place(int left, int top, int right, int bottom) {
+        this.left = left + metrics.marginPx();
+        this.right = right + metrics.marginPx();
+        this.bottom = bottom;
+        field.place(left, top, right);
+        place();
+    }
+
+    /** The chips stand under the field and the covers under them. */
+    private void place() {
+        int from = field.foot() + metrics.px(8);
+        if (filtersScroll.getVisibility() == View.VISIBLE) {
+            ViewGroup.MarginLayoutParams chips = (ViewGroup.MarginLayoutParams) filtersScroll.getLayoutParams();
+            if (chips.topMargin != from) {
+                chips.topMargin = from;
+                filtersScroll.setLayoutParams(chips);
+            }
+            filtersScroll.setPadding(left, 0, right, 0);
+            from += activity.getResources().getDimensionPixelSize(R.dimen.touch_target) + metrics.px(8);
+        }
         ViewGroup.MarginLayoutParams params = (ViewGroup.MarginLayoutParams) results.getLayoutParams();
-        if (params.topMargin != fieldFoot) {
-            params.topMargin = fieldFoot;
+        if (params.topMargin != from) {
+            params.topMargin = from;
             results.setLayoutParams(params);
         }
-        firstRowGap = gap;
-        results.setPadding(left, 0, right, bottom);
-        results.invalidateItemDecorations();
+        int inset = activity.getResources().getDimensionPixelSize(R.dimen.cover_inset);
+        results.setPadding(left - inset, metrics.px(8), right - inset, results.getPaddingBottom());
+        fitKeyboard();
+        fitColumns();
+    }
+
+    private void rebuildQuickFilters() {
+        HomeModel m = model.get();
+        if (m == null || m.filters.size() <= 1) {
+            filtersScroll.setVisibility(View.GONE);
+            return;
+        }
+        quickFilters.removeAllViews();
+        LayoutInflater inflater = LayoutInflater.from(activity);
+        int limit = Math.min(m.filters.size(), QUICK_FILTERS);
+        boolean chosen = false;
+        for (int i = 0; i < limit; i++) {
+            HomeModel.Filter f = m.filters.get(i);
+            MaterialButton chip = (MaterialButton) inflater.inflate(R.layout.view_filter_chip, quickFilters, false);
+            chip.setText(AllGamesActivity.labelOf(activity, f));
+            chip.setSelected(f.key.equals(activeQuickFilter));
+            chosen |= chip.isSelected();
+            String store = f.key.startsWith(HomeModel.STORE_FILTER) ? f.key.substring(HomeModel.STORE_FILTER.length()) : null;
+            int glyph = Stores.glyph(store);
+            if (glyph != 0) chip.setIconResource(glyph);
+            chip.setOnClickListener(v -> {
+                activeQuickFilter = f.key;
+                for (int c = 0; c < quickFilters.getChildCount(); c++) {
+                    quickFilters.getChildAt(c).setSelected(quickFilters.getChildAt(c) == v);
+                }
+                showMatches();
+            });
+            quickFilters.addView(chip);
+        }
+        if (!chosen) {
+            activeQuickFilter = m.filters.get(0).key;
+            quickFilters.getChildAt(0).setSelected(true);
+        }
+        filtersScroll.setVisibility(View.VISIBLE);
     }
 
     private void showMatches() {
-        String query = field.getText().toString();
-        clear.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
         List<ShelfAdapter.Item> items = new ArrayList<>();
-        for (HomeModel.GameCard card : matches(model.get().cardsUnder(HomeModel.FILTER_ALL), query)) {
+        for (HomeModel.GameCard card : matches(model.get().cardsUnder(activeQuickFilter), query)) {
             items.add(new ShelfAdapter.Item(card.key, card, null));
         }
         adapter.setItems(SHELF, items);
-        none.setVisibility(items.isEmpty() ? View.VISIBLE : View.GONE);
+        // Before the first answer from the PCs there is nothing to say about a search.
+        none.setVisibility(items.isEmpty() && !model.get().allGames.isEmpty() ? View.VISIBLE : View.GONE);
     }
 
+    /** As many covers across as Home's grid has in this window. */
     private void fitColumns() {
-        android.content.res.Resources res = activity.getResources();
-        int usual = res.getDimensionPixelSize(com.limelight.ui.GlassForm.of(activity) == com.limelight.ui.GlassForm.HANDHELD
-                ? R.dimen.shelf_card_width_handheld : R.dimen.shelf_card_width);
-        int width = list.getWidth() - results.getPaddingLeft() - results.getPaddingRight();
-        int columns = Math.max(2, width / Math.max(1, usual));
+        int width = results.getWidth() > 0 ? results.getWidth() : activity.getResources().getDisplayMetrics().widthPixels;
+        width -= results.getPaddingLeft() + results.getPaddingRight();
+        int inset = activity.getResources().getDimensionPixelSize(R.dimen.cover_inset);
+        int columns = HomeFocusManager.columnsFor(width, metrics.px(metrics.cover) + 2 * inset);
         int slot = width / columns;
+        if (grid.getSpanCount() == columns && env.cardWidthPx == slot) return;
         grid.setSpanCount(columns);
-        results.invalidateItemDecorations();
+        ShelfAdapter.keepRows(results, ShelfAdapter.COVER_GAME, columns);
         env.cardWidthPx = slot;
         env.coverHeightPx = ShelfAdapter.coverHeight(activity, false, slot);
-    }
-
-    private boolean focusFirstResult() {
-        RecyclerView.ViewHolder first = results.findViewHolderForAdapterPosition(0);
-        return first != null && first.itemView.requestFocus();
-    }
-
-    private void keyboard(boolean show) {
-        InputMethodManager manager = (InputMethodManager) activity.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
-        if (manager == null) return;
-        if (show) manager.showSoftInput(field, InputMethodManager.SHOW_IMPLICIT);
-        else manager.hideSoftInputFromWindow(field.getWindowToken(), 0);
+        adapter.notifyDataSetChanged();
     }
 
     /** The last covers stay reachable above the keyboard. */
     private void fitKeyboard() {
         WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(results);
         int ime = insets == null ? 0 : insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
-        int bottom = Math.max(restBottom, ime);
-        if (results.getPaddingBottom() != bottom) results.setPadding(results.getPaddingLeft(), results.getPaddingTop(), results.getPaddingRight(), bottom);
+        // The last row brings its own gap.
+        int free = Math.max(bottom, ime);
+        if (results.getPaddingBottom() != free) {
+            results.setPadding(results.getPaddingLeft(), results.getPaddingTop(), results.getPaddingRight(), free);
+        }
         // "No games" stands in the middle of what is left between the field and the keyboard.
         none.setTranslationY((results.getTop() - ime) / 2f);
     }
 
     private void comeIn(View view) {
         view.animate().cancel();
-        if (Motion.reduced(activity)) {
+        if (!Motion.canAnimate(activity)) {
             view.setAlpha(1f);
             return;
         }

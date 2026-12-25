@@ -5,9 +5,15 @@ use std::collections::HashSet;
 
 #[test]
 fn generated_catalog_matches_shared_policy_constants() {
-    assert_eq!(cat::QUALITY_MIN_SHORT_EDGES, quality::MIN_SHORT_EDGE_CHOICES);
+    assert_eq!(
+        cat::QUALITY_MIN_SHORT_EDGES,
+        quality::MIN_SHORT_EDGE_CHOICES
+    );
     assert_eq!(cat::QUALITY_MIN_FPS, quality::MIN_FPS_CHOICES);
-    assert_eq!(cat::NETWORK_GRACE_CHOICES_S, recovery::NETWORK_GRACE_CHOICES_S);
+    assert_eq!(
+        cat::NETWORK_GRACE_CHOICES_S,
+        recovery::NETWORK_GRACE_CHOICES_S
+    );
     assert_eq!(cat::DEFAULT_GUIDE_MENU_HOLD_MS, 1000);
     assert!(cat::GUIDE_HOLD_MS.contains(&cat::DEFAULT_GUIDE_MENU_HOLD_MS));
     assert_eq!(cat::DECODE_QUEUE_FRAMES_DEFAULT, 15);
@@ -35,7 +41,13 @@ fn retired_and_shared_catalog_tables_are_well_formed() {
 
     assert_eq!(
         cat::ANDROID_RENAMED_KEYS,
-        &[("checkbox_auto_bitrate", "adaptive_bitrate")]
+        &[
+            (
+                "performance_overlay_opacity",
+                "performance_overlay_panel_opacity"
+            ),
+            ("checkbox_auto_bitrate", "adaptive_bitrate"),
+        ]
     );
     assert!(cat::SHARED_SETTINGS.len() >= 65);
     for shared in cat::SHARED_SETTINGS {

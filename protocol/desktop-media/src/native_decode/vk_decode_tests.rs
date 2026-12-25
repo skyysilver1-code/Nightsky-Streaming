@@ -1,7 +1,7 @@
 //! Unit tests for the native H.264 Vulkan Video decoder (`native_decode/vk_decode.rs`).
 
+use super::super::vk_common::test_helpers::{bench_stats, ffmpeg_luma_hashes};
 use super::*;
-use super::super::vk_common::pool_initial_layout;
 use crate::latency_bench::H264_CLIP;
 use crate::native_decode::{Codec, Parser};
 
@@ -22,18 +22,6 @@ fn std_level_idc_maps_the_sps_values() {
     assert_eq!(std_level_idc(62), Some(18));
     assert_eq!(std_level_idc(99), None);
     assert_eq!(std_level_idc(0), None);
-}
-
-#[test]
-fn pool_images_enter_their_role_layouts() {
-    assert!(
-        pool_initial_layout(true) == vk::ImageLayout::VIDEO_DECODE_DPB_KHR,
-        "DPB images are reference/setup slots"
-    );
-    assert!(
-        pool_initial_layout(false) == vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-        "distinct output images are decode destinations"
-    );
 }
 
 #[test]
@@ -164,12 +152,19 @@ fn dpb_slot_cap_keeps_outputs_below_the_presenter_wrap_limit() {
     assert_eq!(dpb_slot_cap(u32::MAX), MAX_DPB_SLOTS);
     assert_eq!(dpb_slot_cap(0), 1);
     assert_eq!(dpb_slot_cap(30), 30);
-    let outputs = output_image_count(dpb_slot_cap(u32::MAX));
+    let outputs = output_image_count(dpb_slot_cap(u32::MAX), u32::MAX);
     assert_eq!(outputs, 62);
     assert!(
         outputs < 64,
         "outputs {outputs} must stay below WRAPPED_LIMIT 64"
     );
+}
+
+#[test]
+fn outputs_cover_the_pictures_outside_and_the_one_being_decoded() {
+    assert_eq!(output_image_count(3, 0), 5);
+    assert_eq!(output_image_count(3, 6), 7);
+    assert_eq!(output_image_count(9, 6), 11);
 }
 
 #[test]
@@ -329,7 +324,10 @@ fn decode_family_pick_skips_zero_queue_count() {
 fn format_feature_gates_and_storage_follow_the_features() {
     let dpb = vk::FormatFeatureFlags::VIDEO_DECODE_DPB_KHR;
     let dst = vk::FormatFeatureFlags::VIDEO_DECODE_OUTPUT_KHR;
-    assert!(dpb_format_features_ok(dpb), "DPB-only features suffice for distinct DPB images");
+    assert!(
+        dpb_format_features_ok(dpb),
+        "DPB-only features suffice for distinct DPB images"
+    );
     assert!(!dpb_format_features_ok(dst), "OUTPUT-only features refuse");
     assert!(dpb_format_features_ok(dpb | dst));
     assert!(output_format_features_ok(dst));
@@ -433,8 +431,7 @@ fn a_profiles_depths_pick_the_two_plane_format_of_that_depth() {
         "8-bit 4:4:4 profile -> 8-bit two-plane 4:4:4"
     );
     assert!(
-        preferred_format_for_profile(&profile(d10, d10, c444))
-            == Some(PREFERRED_FORMAT_444_10BIT),
+        preferred_format_for_profile(&profile(d10, d10, c444)) == Some(PREFERRED_FORMAT_444_10BIT),
         "10-bit 4:4:4 profile -> 10-bit two-plane 4:4:4"
     );
     // 4:2:2 (and absent chroma) has no presenter-visible format here.
@@ -457,10 +454,12 @@ fn a_profiles_depths_pick_the_two_plane_format_of_that_depth() {
     assert_eq!(plane0_bytes_per_sample(PREFERRED_FORMAT_10BIT), 2);
     assert_eq!(plane0_bytes_per_sample(PREFERRED_FORMAT_444), 1);
     assert_eq!(plane0_bytes_per_sample(PREFERRED_FORMAT_444_10BIT), 2);
-    assert!(plane0_staging_format(PREFERRED_FORMAT) == vk::Format::R8_UNORM);
-    assert!(plane0_staging_format(PREFERRED_FORMAT_10BIT) == vk::Format::R16_UNORM);
-    assert!(plane0_staging_format(PREFERRED_FORMAT_444) == vk::Format::R8_UNORM);
-    assert!(plane0_staging_format(PREFERRED_FORMAT_444_10BIT) == vk::Format::R16_UNORM);
+    assert!(plane_staging_format(PREFERRED_FORMAT, 0) == vk::Format::R8_UNORM);
+    assert!(plane_staging_format(PREFERRED_FORMAT_10BIT, 0) == vk::Format::R16_UNORM);
+    assert!(plane_staging_format(PREFERRED_FORMAT_444, 0) == vk::Format::R8_UNORM);
+    assert!(plane_staging_format(PREFERRED_FORMAT_444_10BIT, 0) == vk::Format::R16_UNORM);
+    assert!(plane_staging_format(PREFERRED_FORMAT, 1) == vk::Format::R8G8_UNORM);
+    assert!(plane_staging_format(PREFERRED_FORMAT_10BIT, 1) == vk::Format::R16G16_UNORM);
     // Mixed or absent depths have no presenter-visible format.
     let empty = vk::VideoComponentBitDepthFlagsKHR::empty();
     for (luma, chroma) in [(d8, d10), (d10, d8), (empty, empty), (d10, empty)] {
@@ -539,6 +538,18 @@ fn open_params_accept_equal_8_and_10_bit_depths_only() {
 }
 
 #[test]
+fn full_baseline_is_left_to_ffmpeg_and_its_constrained_subset_is_not() {
+    let (_au, info) = first_picture();
+    let baseline = |constrained: bool| {
+        let mut params = info.params.clone();
+        params.profile_idc = 66;
+        params.h264.as_mut().unwrap().constraint_set1_flag = constrained;
+        open_params(&params).is_ok()
+    };
+    assert!(baseline(true) && !baseline(false));
+}
+
+#[test]
 fn session_open_guard_disarm_transfers_without_teardown() {
     use ash::vk::Handle as _;
     // Inert handles: every entry point is the loader's panic stub, so any
@@ -598,6 +609,7 @@ fn inert_device_guard(raw: u64) -> Arc<DeviceGuard> {
 fn dummy_output_slot(guard: &Arc<DeviceGuard>) -> Arc<PictureSlot> {
     Arc::new(PictureSlot {
         image: vk::Image::null(),
+        extent: vk::Extent2D::default(),
         memory: vk::DeviceMemory::null(),
         view: vk::ImageView::null(),
         semaphore_guard: Some(Arc::new(SemaphoreGuard {
@@ -657,6 +669,7 @@ fn lease_reports_sharing_mode_and_shared_queue_families() {
     let guard = inert_device_guard(0x5678);
     let concurrent_slot = Arc::new(PictureSlot {
         image: vk::Image::null(),
+        extent: vk::Extent2D::default(),
         memory: vk::DeviceMemory::null(),
         view: vk::ImageView::null(),
         semaphore_guard: Some(Arc::new(SemaphoreGuard {
@@ -919,8 +932,8 @@ fn vk_decode_h264_clip_luma_matches_ffmpeg() {
     eprintln!(
         "vk_decode gate: mode={} dpb_format={} output_format={}",
         session.mode(),
-        session.format.as_raw(),
-        session.output_format.as_raw()
+        session.core.format.as_raw(),
+        session.core.output_format.as_raw()
     );
     const HASHED: usize = 5;
     let mut vk_hashes: Vec<String> = Vec::new();
@@ -946,7 +959,7 @@ fn vk_decode_h264_clip_luma_matches_ffmpeg() {
             assert_eq!(
                 plane.len(),
                 (params.display_width * params.display_height) as usize
-                    * plane0_bytes_per_sample(session.output_format),
+                    * plane0_bytes_per_sample(session.core.output_format),
                 "tight display luma rows (2 bytes/sample at 10-bit)"
             );
             vk_hashes.push(format!("{:x}", Sha256::digest(&plane)));
@@ -958,6 +971,7 @@ fn vk_decode_h264_clip_luma_matches_ffmpeg() {
         "first pictures hashed: {vk_hashes:?}"
     );
     match ffmpeg_luma_hashes(
+        crate::media::Codec::H264,
         &clip.samples,
         HASHED,
         params.display_width,
@@ -975,33 +989,6 @@ fn vk_decode_h264_clip_luma_matches_ffmpeg() {
             );
         }
     }
-}
-
-/// Median/p95/mean of bench durations (p95 nearest-rank: `ceil(0.95 * n)`th
-/// smallest). Empty input reads as zero so a degenerate clip cannot panic
-/// the timing print.
-fn bench_stats(
-    durations: &[std::time::Duration],
-) -> (
-    std::time::Duration,
-    std::time::Duration,
-    std::time::Duration,
-) {
-    use std::time::Duration;
-    if durations.is_empty() {
-        return (Duration::ZERO, Duration::ZERO, Duration::ZERO);
-    }
-    let mut sorted = durations.to_vec();
-    sorted.sort();
-    let median = if sorted.len() % 2 == 1 {
-        sorted[sorted.len() / 2]
-    } else {
-        (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2
-    };
-    let p95 = sorted[(sorted.len() * 95).div_ceil(100).saturating_sub(1)];
-    let mean = durations.iter().copied().sum::<Duration>()
-        / u32::try_from(durations.len()).unwrap_or(u32::MAX);
-    (median, p95, mean)
 }
 
 /// Decode-latency bench (timing only, no pixel/hash assertion): opens the
@@ -1461,72 +1448,6 @@ fn session_generations_increase_monotonically() {
     let first = next_session_generation();
     let second = next_session_generation();
     assert!(first >= 1 && second == first + 1, "{first} then {second}");
-}
-
-/// Luma hashes (SHA-256 over tight display rows) of the first `count` software-decoded
-/// pictures, or `None` when the software decoder cannot run in this environment. The
-/// bundled clip is 8-bit, so the hash compare this feeds is exercised 8-bit only; for
-/// a 10-bit software frame the rows below are still read tight at 2 bytes/sample (the
-/// frame's stored plane-0 layout), but equality with the Vulkan `R16` copy is not
-/// claimed — the `G10X6` to `R16` UNORM conversion may differ in the low bits.
-fn ffmpeg_luma_hashes(
-    samples: &[Vec<u8>],
-    count: usize,
-    display_width: u32,
-    display_height: u32,
-) -> Option<Vec<String>> {
-    use sha2::{Digest, Sha256};
-    let mut decoder = crate::media::VideoDecoder::open(
-        crate::media::Codec::H264,
-        crate::media::Hardware::None,
-        2,
-        false,
-    )
-    .ok()?;
-    let mut hashes = Vec::new();
-    for (index, sample) in samples.iter().enumerate() {
-        if hashes.len() >= count {
-            break;
-        }
-        let pts = index as i64;
-        let mut status = decoder.send(sample, pts);
-        if status == crate::media::AGAIN {
-            while matches!(decoder.receive(), crate::media::Received::Frame(_)) {}
-            status = decoder.send(sample, pts);
-        }
-        if status < 0 {
-            return None;
-        }
-        loop {
-            match decoder.receive() {
-                crate::media::Received::Frame(frame) => {
-                    if hashes.len() < count {
-                        let info = frame.info();
-                        if info.data[0].is_null() || info.linesize[0] <= 0 {
-                            return None;
-                        }
-                        let rows = (info.height.max(0) as usize).min(display_height as usize);
-                        let sample_bytes = if info.ten_bit != 0 { 2 } else { 1 };
-                        let width = (display_width as usize * sample_bytes)
-                            .min(info.linesize[0] as usize);
-                        let mut digest = Sha256::new();
-                        // SAFETY: the software frame's plane 0 is host memory of
-                        // linesize[0] x height, live while `frame` is.
-                        unsafe {
-                            for y in 0..rows {
-                                let start = info.data[0].add(y * info.linesize[0] as usize);
-                                digest.update(std::slice::from_raw_parts(start, width));
-                            }
-                        }
-                        hashes.push(format!("{:x}", digest.finalize()));
-                    }
-                }
-                crate::media::Received::None => break,
-                crate::media::Received::Error => return None,
-            }
-        }
-    }
-    (hashes.len() == count).then_some(hashes)
 }
 
 #[test]

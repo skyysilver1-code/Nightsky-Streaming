@@ -13,9 +13,7 @@
     <string name="invite_connecting_hint">Isso pode levar até um minuto.</string>
     <string name="invite_accepted_title">Convite aceito</string>
     <string name="invite_accepted">%1$s agora está na sua lista. Entre em um jogo que alguém esteja jogando lá; a pessoa deixa você entrar.</string>
-    <string name="invite_make_failed">Não foi possível criar um convite: %1$s</string>
     <string name="invite_title">Convidar um amigo pela internet</string>
-    <string name="invite_making">Criando um convite…</string>
     <string name="invite_made">Envie este convite para uma só pessoa. Ele pareia o Nightsky dela como convidado uma vez e vale por um dia.</string>
     <string name="invite_copy">Copiar convite</string>
     <string name="invite_copied">Convite copiado</string>
@@ -23,4 +21,6 @@
     <string name="invite_share">Compartilhar convite</string>
     <string name="invite_this_pc">o PC</string>
     <string name="invite_make_failed_generic">Não foi possível criar um convite. Verifique se o PC está ligado e online e tente novamente.</string>
+    <string name="invite_pc_silent">O PC deste convite não respondeu. Peça ao seu amigo para conferir se ele está ligado, ativo e online e abra o convite de novo. Ele ainda não foi usado.</string>
+    <string name="invite_network_blocks">Não é possível conectar diretamente ao PC do seu amigo a partir desta rede. Tente outra rede ou o ponto de acesso de um celular e abra o convite de novo. O convite ainda não foi usado.</string>
 </resources>

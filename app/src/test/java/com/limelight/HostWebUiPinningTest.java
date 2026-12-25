@@ -47,6 +47,24 @@ import static org.robolectric.Shadows.shadowOf;
 @Config(sdk = 33, application = Application.class)
 public class HostWebUiPinningTest {
 
+    /** With large text the page's title and the PC's name under it need more than the bar's usual height. */
+    @Test
+    @Config(fontScale = 2f)
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void theBarGrowsWithLargeText() {
+        android.content.Context context = new android.view.ContextThemeWrapper(
+                org.robolectric.RuntimeEnvironment.getApplication(), R.style.AppTheme);
+        android.view.View page = android.view.LayoutInflater.from(context).inflate(R.layout.activity_host_webui, null);
+        android.widget.TextView name = page.findViewById(R.id.webui_subtitle);
+        name.setText("Wohnzimmer");
+        page.measure(android.view.View.MeasureSpec.makeMeasureSpec(720, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY));
+        page.layout(0, 0, 720, 1280);
+        android.view.View words = (android.view.View) name.getParent();
+        assertTrue(words.getTop() >= 0);
+        assertTrue(words.getBottom() <= page.findViewById(R.id.webui_toolbar).getHeight());
+    }
+
     private static final class RecordingSslErrorHandler implements HostWebUiActivity.SslDecisionHandler {
         int proceedCount;
         int cancelCount;
@@ -62,17 +80,26 @@ public class HostWebUiPinningTest {
         }
     }
 
+    private static final java.util.Map<String, X509Certificate> CERT_CACHE = new java.util.HashMap<>();
+
     private static X509Certificate generateSelfSignedCert(String cn, long serial) throws Exception {
-        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
-        kpg.initialize(2048);
-        KeyPair kp = kpg.generateKeyPair();
-        X500Name subject = new X500Name("CN=" + cn);
-        Date now = new Date();
-        Date expiry = new Date(now.getTime() + 86_400_000L);
-        JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
-                subject, BigInteger.valueOf(serial), now, expiry, subject, kp.getPublic());
-        ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").build(kp.getPrivate());
-        return new JcaX509CertificateConverter().getCertificate(builder.build(signer));
+        String keyId = cn + ":" + serial;
+        synchronized (CERT_CACHE) {
+            X509Certificate cached = CERT_CACHE.get(keyId);
+            if (cached != null) return cached;
+            com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
+            java.security.PrivateKey key = com.limelight.nvstream.http.TestHttpServer.hostKey();
+            java.security.PublicKey pub = com.limelight.nvstream.http.TestHttpServer.hostCert().getPublicKey();
+            X500Name subject = new X500Name("CN=" + cn);
+            Date now = new Date();
+            Date expiry = new Date(now.getTime() + 86_400_000L);
+            JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
+                    subject, BigInteger.valueOf(serial), now, expiry, subject, pub);
+            ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").build(key);
+            X509Certificate cert = new JcaX509CertificateConverter().getCertificate(builder.build(signer));
+            CERT_CACHE.put(keyId, cert);
+            return cert;
+        }
     }
 
     @Test

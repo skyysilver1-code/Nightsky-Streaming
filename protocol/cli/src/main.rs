@@ -12,6 +12,7 @@
 //! Beyond that client, for the host's input and Frame Warp tests: `NIGHTJAR_CLI_MOUSE_HZ` (a
 //! one-count mouse jitter), `NIGHTJAR_CLI_LOOK` (a mouse-look pattern, `LookPattern`) and
 //! `NIGHTJAR_CLI_FRAME_WARP` (a CSV of the shift Frame Warp gives each picture, `WarpLog`).
+//! Set `NIGHTJAR_CLI_GF16=1` to require negotiated GF(2^16) video FEC for a stream test.
 
 mod decode;
 mod harness;
@@ -32,8 +33,8 @@ use nightjar_core::timing_record as record;
 
 use report::{distribution, IdrProbe, Measurements};
 use rubylight_protocol::control::{
-    HostTimingRequest, LinkNoticeRequest, CLOCK_SYNC_MESSAGE_TYPE, HOST_TIMING_MESSAGE_TYPE,
-    LINK_NOTICE_MESSAGE_TYPE,
+    HostTimingRequest, LinkNoticeRequest, SlowerGames, CLOCK_SYNC_MESSAGE_TYPE,
+    HOST_TIMING_MESSAGE_TYPE, LINK_NOTICE_MESSAGE_TYPE,
 };
 
 use harness::*;
@@ -113,7 +114,7 @@ fn run() -> i32 {
         Some(_) => usage_error("BUTTERPOLLO_TEST_EXPECT_HDR_CONTROL must be auto, 0 or 1"),
     };
     let expected_hdr_messages =
-        env("BUTTERPOLLO_TEST_EXPECT_HDR_CONTROL_COUNT").map_or(0, |v| atoi(&v) as i32);
+        env("BUTTERPOLLO_TEST_EXPECT_HDR_CONTROL_COUNT").map_or(0, |v| atoi_i32(&v));
     let duration = arg(6).map_or(0, atoi);
     if roam_at.is_some_and(|r| r.seconds >= duration as f64) {
         usage_error("--roam-at needs an explicit duration longer than it");
@@ -217,20 +218,20 @@ fn run() -> i32 {
     });
     let sent = Arc::new(SentMouse::default());
     if let Some(v) = arg(3) {
-        stream.width = atoi(v) as i32;
+        stream.width = atoi_i32(v);
     }
     if let Some(v) = arg(4) {
-        stream.height = atoi(v) as i32;
+        stream.height = atoi_i32(v);
     }
     if let Some(v) = arg(5) {
-        stream.fps = atoi(v) as i32;
+        stream.fps = atoi_i32(v);
     }
     if let Some(v) = arg(7) {
-        stream.bitrate_kbps = atoi(v) as i32;
+        stream.bitrate_kbps = atoi_i32(v);
     }
-    let decoder_threads = arg(8).map_or(1, |v| atoi(v) as i32);
+    let decoder_threads = arg(8).map_or(1, atoi_i32);
     if let Some(v) = env("BUTTERPOLLO_TEST_REFRESH_X100") {
-        stream.client_refresh_rate_x100 = atoi(&v) as i32;
+        stream.client_refresh_rate_x100 = atoi_i32(&v);
     }
     // The wired link speed an app reports for its port, sent for every codec (0 sends none).
     if let Some(v) = env("BUTTERPOLLO_TEST_LINK_MBPS") {
@@ -282,6 +283,13 @@ fn run() -> i32 {
         );
     }
     stream.audio_capabilities = CAPABILITY_DIRECT_SUBMIT;
+    let require_gf16 = match env("NIGHTJAR_CLI_GF16").as_deref() {
+        None | Some("0") => false,
+        Some("1") if !xbox => true,
+        Some("1") => usage_error("The Xbox profile uses conventional FEC"),
+        _ => usage_error("NIGHTJAR_CLI_GF16 must be 0 or 1"),
+    };
+    stream.fec_gf16 = require_gf16;
 
     let host = env("BUTTERPOLLO_TEST_HOST");
     let options = Options {
@@ -302,7 +310,7 @@ fn run() -> i32 {
         first_frame_dump: env("BUTTERPOLLO_TEST_FIRST_FRAME"),
         bitstream: env("BUTTERPOLLO_TEST_BITSTREAM"),
         frame_dump: env("BUTTERPOLLO_TEST_FRAME_DUMP"),
-        frame_dump_at: env("BUTTERPOLLO_TEST_FRAME_DUMP_AT").map_or(600, |v| atoi(&v) as i32),
+        frame_dump_at: env("BUTTERPOLLO_TEST_FRAME_DUMP_AT").map_or(600, |v| atoi_i32(&v)),
         host: host.clone(),
         audio_tone: env("BUTTERPOLLO_TEST_AUDIO_TONE").is_some(),
     };
@@ -373,27 +381,35 @@ fn run() -> i32 {
         }
     };
 
+    if require_gf16 {
+        if !session.outcome().fec_gf16 {
+            eprintln!("GF(2^16) video FEC was requested but the host did not offer it");
+            session.stop();
+            return 1;
+        }
+        println!("FEC gf16");
+    }
+
     let c = &state.counters;
     // With a timing CSV, ask for host timing reports and probe the clock offset four times a
     // second, when the host announced them.
-    let announced = |message_type| {
-        state.record.is_some()
-            && session
-                .outcome()
-                .host_control_messages
-                .contains(&message_type)
+    let listed = |message_type| {
+        session
+            .outcome()
+            .host_control_messages
+            .contains(&message_type)
     };
-    if announced(HOST_TIMING_MESSAGE_TYPE) {
+    let announced = |message_type| state.record.is_some() && listed(message_type);
+    if listed(HOST_TIMING_MESSAGE_TYPE) {
+        // Each picture once, also of a steady game at half the rate: a measurement counts the
+        // game's own pictures, with or without a CSV.
         let _ = session.send(ClientMessage::HostTimingRequest(HostTimingRequest {
-            enabled: true,
+            enabled: state.record.is_some(),
+            slower_games: SlowerGames::Even,
         }));
     }
     // The host's notice that it lowered the bitrate for the network is printed, with or without a CSV.
-    if session
-        .outcome()
-        .host_control_messages
-        .contains(&LINK_NOTICE_MESSAGE_TYPE)
-    {
+    if listed(LINK_NOTICE_MESSAGE_TYPE) {
         let _ = session.send(ClientMessage::LinkNoticeRequest(LinkNoticeRequest {
             enabled: true,
         }));
@@ -659,12 +675,17 @@ fn run() -> i32 {
         let host_sum: f64 = m.host_latency.iter().sum();
         let decode_sum: f64 = m.decode_ms.iter().sum();
         m.host_latency.sort_by(f64::total_cmp);
+        let (received_fps, decoded_fps) = if seconds > 0.0 {
+            (f64::from(frames) / seconds, f64::from(decoded) / seconds)
+        } else {
+            (0.0, 0.0)
+        };
         let _ = writeln!(
             out,
             "PERFORMANCE seconds={:.3} received_fps={:.2} decoded_fps={:.2} host_mean_ms={:.3} host_p50_ms={:.3} host_p95_ms={:.3} decoder_mean_ms={:.3}",
             seconds,
-            f64::from(frames) / seconds,
-            f64::from(decoded) / seconds,
+            received_fps,
+            decoded_fps,
             host_sum / count as f64,
             m.host_latency[(count - 1) / 2],
             m.host_latency[(count - 1) * 95 / 100],

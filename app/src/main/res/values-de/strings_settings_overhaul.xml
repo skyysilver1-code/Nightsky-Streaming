@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_using_main">Haupteinstellungen aktiv</string>
+    <string name="settings_scope_game">Änderungen hier gelten nur für dieses Spiel.</string>
+    <string name="settings_scope_pc">Änderungen hier gelten nur für diesen PC.</string>
+    <string name="settings_from_main">Aus den Haupteinstellungen</string>
+    <string name="settings_show_details">Details anzeigen</string>
+    <string name="settings_hide_details">Details ausblenden</string>
+    <string name="settings_essentials">Grundlagen</string>
+    <string name="settings_only_changes">Nur hier geänderte Einstellungen ersetzen deine Standardwerte.</string>
+    <string name="settings_overrides">Ausnahmen &amp; Profile</string>
+    <string name="settings_reset_overrides">Ausnahmen zurücksetzen</string>
+    <string name="game_uses_defaults">Verwendet die Standardeinstellungen</string>
+    <string name="game_uses_overrides">Eigene Einstellungen für dieses Spiel</string>
+    <string name="game_uses_pc">Verwendet die Einstellungen dieses PCs</string>
+</resources>

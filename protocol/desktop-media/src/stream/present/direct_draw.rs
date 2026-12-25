@@ -64,10 +64,23 @@ impl VideoTexture {
             && !self.direct_planes_failed
     }
 
+    /// Whether `draw_direct` draws the current picture at any size, not one texel to one pixel only.
+    // Unix (Linux and macOS): `draw_direct` is the plane pass alone.
+    #[cfg(unix)]
+    pub fn scales_direct(&self) -> bool {
+        false
+    }
+
     /// Whether SDL settled this frame as video only: `draw_direct` then writes PQ (`VideoOnly`).
     #[cfg(target_os = "linux")]
     pub fn set_pq_target(&mut self, pq_target: bool) {
         self.pq_target = pq_target;
+    }
+
+    /// Whether the frame being drawn writes PQ (`set_pq_target`).
+    #[cfg(target_os = "linux")]
+    pub fn pq_target(&self) -> bool {
+        self.pq_target
     }
 
     #[cfg(target_os = "linux")]
@@ -438,7 +451,25 @@ impl VideoTexture {
         if self.direct_planes.is_some() {
             return self.draw_planes_direct(renderer, destination, texture);
         }
-        self.try_draw_direct(renderer, destination, texture)
+        self.try_draw_direct(renderer, destination, texture, None)
+    }
+
+    /// Whether `draw_direct` draws the current picture at any size, not one texel to one pixel only.
+    #[cfg(windows)]
+    pub fn scales_direct(&self) -> bool {
+        self.direct_planes.is_none()
+    }
+
+    /// The picture `draw_direct` drew once more at `destination`, only inside `clip` (pixels).
+    #[cfg(windows)]
+    pub fn draw_direct_cut(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        destination: &SDL_FRect,
+        texture: *mut SDL_Texture,
+        clip: SDL_Rect,
+    ) -> bool {
+        self.scales_direct() && self.try_draw_direct(renderer, destination, texture, Some(clip))
     }
 
     #[cfg(windows)]
@@ -447,6 +478,7 @@ impl VideoTexture {
         renderer: *mut SDL_Renderer,
         destination: &SDL_FRect,
         texture: *mut SDL_Texture,
+        clip: Option<SDL_Rect>,
     ) -> bool {
         if self.direct_failed || texture.is_null() || !super::super::direct::enabled() {
             return false;
@@ -504,6 +536,7 @@ impl VideoTexture {
                     &picture,
                     tone,
                     &self.warp,
+                    clip,
                     |submit| lock_for(held, picture.texture, submit),
                 )
             }
@@ -605,8 +638,9 @@ impl VideoTexture {
             picture.size = (w as u32, h as u32);
         }
         // SAFETY: `target_texture` is a live pooled SDL_Texture on `renderer`.
-        let (target_w, target_h, raw_target) = unsafe {
+        let (target_format, target_w, target_h, raw_target) = unsafe {
             (
+                (*target_texture).format,
                 (*target_texture).w,
                 (*target_texture).h,
                 SDL_GetPointerProperty(
@@ -619,7 +653,8 @@ impl VideoTexture {
         if target_w <= 0 || target_h <= 0 || raw_target.is_null() {
             return false;
         }
-        let raw_device = crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
+        let raw_device =
+            crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
         if raw_device.is_null() {
             return false;
         }
@@ -635,6 +670,12 @@ impl VideoTexture {
         };
         let output = super::super::direct::Output {
             linear: target_linear,
+            dither_8bit: !target_linear
+                && picture.ten_bit
+                && matches!(
+                    target_format,
+                    SDL_PIXELFORMAT_RGBA32 | SDL_PIXELFORMAT_BGRA32
+                ),
             // Intermediate RGB targets store 1.0 == white_nits; SDL applies SDR white point on present.
             color_scale: 1.0,
             headroom: target_headroom.max(1.0),
@@ -665,13 +706,25 @@ impl VideoTexture {
                     &raw_target,
                 )
                 .ok_or_else(|| "no D3D11 intermediate texture".to_owned())?;
-                let mut rtv = None;
-                device
-                    .CreateRenderTargetView(tex, None, Some(&mut rtv))
-                    .map_err(|e| format!("intermediate RTV: {e}"))?;
-                let rtv = rtv.ok_or_else(|| "no intermediate RTV".to_owned())?;
+                let target_key = raw_target as usize;
+                let cached_matches = self
+                    .lut_target_view
+                    .as_ref()
+                    .is_some_and(|(ptr, _)| *ptr == target_key);
+                if !cached_matches {
+                    let mut rtv = None;
+                    device
+                        .CreateRenderTargetView(tex, None, Some(&mut rtv))
+                        .map_err(|e| format!("intermediate RTV: {e}"))?;
+                    let rtv = rtv.ok_or_else(|| "no intermediate RTV".to_owned())?;
+                    self.lut_target_view = Some((target_key, rtv));
+                }
+                let (_, rtv) = self
+                    .lut_target_view
+                    .as_ref()
+                    .ok_or_else(|| "no intermediate RTV".to_owned())?;
                 pass.draw_warped(
-                    &rtv,
+                    rtv,
                     viewport,
                     &picture,
                     output,

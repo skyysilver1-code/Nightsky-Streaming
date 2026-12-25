@@ -16,11 +16,11 @@ import android.preference.PreferenceManager;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostHttpResponseException;
-import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarSessionJni;
+import com.limelight.preferences.HostDisplayChoice;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -94,7 +94,7 @@ public class NvConnectionPacketSizeTest {
         start.accept(config);
         NvConnection connection = new NvConnection(RuntimeEnvironment.getApplication(),
                 new ComputerDetails.AddressTuple(hostAddress, 47989), 47984, "device",
-                config.build(), crypto(), null);
+                config.build(), ConnectionStartup.crypto(), null);
         NvConnectionListener listener = (NvConnectionListener) Proxy.newProxyInstance(
                 NvConnectionListener.class.getClassLoader(), new Class<?>[] {NvConnectionListener.class},
                 (proxy, method, args) -> null);
@@ -217,6 +217,19 @@ public class NvConnectionPacketSizeTest {
             + "<PyroWaveUdpProbeBurstVersion>1</PyroWaveUdpProbeBurstVersion>"
             + "<PyroWaveWireBudgetVersion>1</PyroWaveWireBudgetVersion></root>";
 
+    @Test
+    public void preflightUsesTheSelectedSiblingsDisplayChoice() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String key = "test-host#48989";
+        HostDisplayChoice.save(context, "test-host", HostDisplayChoice.EXCLUSIVE);
+        HostDisplayChoice.save(context, key, HostDisplayChoice.PHYSICAL);
+        NvConnection connection = startStream("192.0.2.1", StreamConfiguration.STREAM_CFG_LOCAL, 1392,
+                RUNNING_JUMBO_HOST_XML, config -> config.setHostIdentity(key, "test-host"));
+        assertEquals(key, connection.getHostDetails().uuid);
+        assertEquals("test-host", connection.getHostDetails().serverId());
+        assertEquals(HostDisplayChoice.PHYSICAL, connection.context.hostDisplay);
+    }
+
     /** Makes a network of {@code type} the default one, on a LAN; the type is its netId here. */
     private static Network useNetwork(int type) {
         ConnectivityManager connMgr = (ConnectivityManager) RuntimeEnvironment.getApplication()
@@ -273,7 +286,7 @@ public class NvConnectionPacketSizeTest {
         // A start that never got as far as negotiating hands on what it was given.
         NvConnection unstarted = new NvConnection(RuntimeEnvironment.getApplication(),
                 new ComputerDetails.AddressTuple("192.0.2.1", 47989), 47984, "device",
-                new StreamConfiguration.Builder().setResumePacketSize(8192, 42).build(), crypto(), null);
+                new StreamConfiguration.Builder().setResumePacketSize(8192, 42).build(), ConnectionStartup.crypto(), null);
         assertEquals(8192, unstarted.resumePacketSize());
         assertEquals(42, unstarted.resumePacketNetwork());
     }
@@ -325,30 +338,30 @@ public class NvConnectionPacketSizeTest {
         };
 
         int[] autoVpn = NightjarSessionJni.resolvePacketSizePreflight(
-                0, false, true, 8192, true, 1392, true, false, 0, passingProbe);
-        assertArrayEquals(new int[] {1024, 0}, autoVpn);
+                0, false, true, 8192, true, 1392, true, false, 0, null, null, null, 0, passingProbe);
+        assertArrayEquals(new int[] {1024, 0, 0}, autoVpn);
         assertTrue(probedSizes.isEmpty());
 
         int[] explicitRemote = NightjarSessionJni.resolvePacketSizePreflight(
-                2, false, true, 8192, true, 1392, true, false, 0, passingProbe);
-        assertArrayEquals(new int[] {1392, 0}, explicitRemote);
+                2, false, true, 8192, true, 1392, true, false, 0, null, null, null, 0, passingProbe);
+        assertArrayEquals(new int[] {1392, 0, 0}, explicitRemote);
         assertTrue(probedSizes.isEmpty());
 
         int[] autoLanPass = NightjarSessionJni.resolvePacketSizePreflight(
-                0, true, false, 8192, true, 1392, true, false, 0, passingProbe);
-        assertArrayEquals(new int[] {8192, 0}, autoLanPass);
+                0, true, false, 8192, true, 1392, true, false, 0, null, null, null, 0, passingProbe);
+        assertArrayEquals(new int[] {8192, 0, 0}, autoLanPass);
         assertEquals(List.of(8160), probedSizes);
 
         probedSizes.clear();
         int[] localLanPass = NightjarSessionJni.resolvePacketSizePreflight(
-                1, true, false, 8192, true, 1392, true, false, 0, passingProbe);
-        assertArrayEquals(new int[] {8192, 0}, localLanPass);
+                1, true, false, 8192, true, 1392, true, false, 0, null, null, null, 0, passingProbe);
+        assertArrayEquals(new int[] {8192, 0, 0}, localLanPass);
         assertEquals(List.of(8160), probedSizes);
 
         probedSizes.clear();
         int[] autoLanFail = NightjarSessionJni.resolvePacketSizePreflight(
-                0, true, false, 8192, true, 1392, true, false, 0, failingProbe);
-        assertArrayEquals(new int[] {1392, 1}, autoLanFail);
+                0, true, false, 8192, true, 1392, true, false, 0, null, null, null, 0, failingProbe);
+        assertArrayEquals(new int[] {1392, 1, 0}, autoLanFail);
         assertEquals(List.of(8160), probedSizes);
     }
 
@@ -416,24 +429,6 @@ public class NvConnectionPacketSizeTest {
     }
 
     private static VideoDecoderRenderer renderer() {
-        return new VideoDecoderRenderer() {
-            @Override public int setup(int format, int width, int height, int rate) { return -1; }
-            @Override public void start() {}
-            @Override public void stop() {}
-            @Override public void cleanup() {}
-            @Override public int getCapabilities() { return 0; }
-            @Override public void setHdrMode(boolean enabled, byte[] metadata) {}
-            @Override public int submitDecodeUnit(byte[] data, int length, int type, int frame, int frameType,
-                    char latency, long received, long queued, long receivedNs, long presentationUs) { return 0; }
-        };
-    }
-
-    private static LimelightCryptoProvider crypto() {
-        return new LimelightCryptoProvider() {
-            @Override public java.security.cert.X509Certificate getClientCertificate() { return null; }
-            @Override public java.security.PrivateKey getClientPrivateKey() { return null; }
-            @Override public byte[] getPemEncodedClientCertificate() { return new byte[0]; }
-            @Override public String encodeBase64String(byte[] data) { return ""; }
-        };
+        return ConnectionStartup.refusingRenderer();
     }
 }

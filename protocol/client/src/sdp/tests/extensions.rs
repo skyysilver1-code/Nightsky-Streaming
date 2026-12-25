@@ -185,6 +185,51 @@ fn wireless_route_is_flagged_for_every_codec_and_never_sent_as_zero() {
 }
 
 #[test]
+fn wifi_keepawake_is_sent_only_when_offered_and_opted_in() {
+    const ATTR: &str = rubylight_protocol::wifi_keepawake::ANNOUNCE_ATTRIBUTE;
+    const GFE: [i32; 4] = [7, 1, 431, 0];
+    for format in [
+        VIDEO_FORMAT_H264,
+        VIDEO_FORMAT_H265,
+        VIDEO_FORMAT_AV1_MAIN8,
+        VIDEO_FORMAT_PYROWAVE,
+    ] {
+        let off = StreamConfig { wifi_keepawake: false, ..Default::default() };
+        let on = StreamConfig { wifi_keepawake: true, ..Default::default() };
+        let plain = generate(&params(&off, SUNSHINE, "10.0.0.7", format)).text;
+        assert!(!plain.contains("wifiKeepAwake"), "{format:#x}");
+
+        // Offered but opted out -> byte-identical to stock SDP.
+        let mut p = params(&off, SUNSHINE, "10.0.0.7", format);
+        p.wifi_keepawake_offered = true;
+        assert_eq!(generate(&p).text, plain, "{format:#x}");
+
+        // Opted in but not offered -> omitted.
+        let mut p = params(&on, SUNSHINE, "10.0.0.7", format);
+        p.wifi_keepawake_offered = false;
+        assert_eq!(generate(&p).text, plain, "{format:#x}");
+
+        // Opted in and offered on Sunshine/Rubylight -> emits default 2 ms interval.
+        let mut p = params(&on, SUNSHINE, "10.0.0.7", format);
+        p.wifi_keepawake_offered = true;
+        let out = generate(&p);
+        assert_eq!(
+            attribute(&out.text, ATTR),
+            Some("a=x-rl-video[0].wifiKeepAwake:2"),
+            "{format:#x}"
+        );
+        assert_eq!(out.wifi_keepawake_ms, 2, "{format:#x}");
+
+        // Legacy GFE never sees x-rl-* attributes.
+        let mut p = params(&on, GFE, "10.0.0.7", format);
+        p.wifi_keepawake_offered = true;
+        let gfe_out = generate(&p);
+        assert_eq!(attribute(&gfe_out.text, ATTR), None, "{format:#x}");
+        assert_eq!(gfe_out.wifi_keepawake_ms, 0, "{format:#x}");
+    }
+}
+
+#[test]
 fn granted_receive_buffer_kib_is_sent_for_sunshine_hosts_only_when_known() {
     const RECV_BUF: &str = rubylight_protocol::video_packet::RECV_BUF_KIB_ATTRIBUTE;
     const GFE: [i32; 4] = [7, 1, 431, 0];
@@ -207,6 +252,27 @@ fn granted_receive_buffer_kib_is_sent_for_sunshine_hosts_only_when_known() {
         let unknown_sdp = generate(&params(&unknown, SUNSHINE, "10.0.0.7", format)).text;
         assert_eq!(attribute(&unknown_sdp, RECV_BUF), None, "{format:#x}");
     }
+}
+
+#[test]
+fn the_screens_rate_is_told_only_when_known_and_apart_from_the_streams() {
+    const SCREEN: &str = rubylight_protocol::video_packet::SCREEN_RATE_X100_ATTRIBUTE;
+    const GFE: [i32; 4] = [7, 1, 431, 0];
+    let text = |config: &StreamConfig, host| {
+        generate(&params(config, host, "10.0.0.7", VIDEO_FORMAT_H265)).text
+    };
+    // Android's exact stream rate in the refresh attribute says nothing about the screen.
+    let unknown = StreamConfig { client_refresh_rate_x100: 11988, ..Default::default() };
+    assert_eq!(attribute(&text(&unknown, SUNSHINE), SCREEN), None);
+
+    let told = StreamConfig { screen_rate_x100: 9000, ..unknown.clone() };
+    let sdp = text(&told, SUNSHINE);
+    assert_eq!(attribute(&sdp, SCREEN), Some("a=x-rl-video[0].screenRateX100:9000"));
+    assert!(sdp.contains("clientRefreshRateX100:11988"), "{sdp}");
+    // The rest of the description stays what it was.
+    let plain = text(&unknown, SUNSHINE);
+    assert!(sdp.lines().filter(|line| !line.contains("screenRateX100")).eq(plain.lines()));
+    assert_eq!(attribute(&text(&told, GFE), SCREEN), None);
 }
 
 #[test]

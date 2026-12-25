@@ -18,6 +18,7 @@ import android.preference.PreferenceManager;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
+import android.widget.TextView;
 
 import androidx.recyclerview.widget.RecyclerView;
 
@@ -62,6 +63,9 @@ public class HomeHeroTouchTest {
     /** Home without the computer manager service; a start is written down instead of streamed. */
     public static class Home extends ConsoleHomeActivity {
         final List<String> played = new ArrayList<>();
+        String menu;
+
+        @Override void askFavourite(HomeModel.GameCard card) { menu = card.title; }
 
         /** The real check would ask GitHub. */
         @Override protected void checkForUpdates() { }
@@ -122,6 +126,27 @@ public class HomeHeroTouchTest {
     }
 
     @Test
+    @Config(qualifiers = "w360dp-h800dp-port-xhdpi")
+    public void aPhonesStageStartsItsGameAndOpensItsMenuOnTheFirstTap() throws Exception {
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            show(home, 12);
+            ConsoleHomeAdapter shelves = ReflectionHelpers.getField(home, "shelves");
+            String title = shelves.heroItem().game.title;
+            View stage = home.findViewById(R.id.home_stage);
+            assertEquals(title, ((TextView) stage.findViewById(R.id.hero_title)).getText().toString());
+            tapButton(home, stage.findViewById(R.id.hero_more));
+            assertEquals(title, home.menu);
+            assertTrue(home.played.isEmpty());
+            tapButton(home, stage.findViewById(R.id.hero_play));
+            assertEquals(Collections.singletonList(title), home.played);
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
     public void aTapOnPlayRightAfterThePadStartsTheGameOnce() throws Exception {
         ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
         try {
@@ -150,10 +175,7 @@ public class HomeHeroTouchTest {
             assertEquals("nothing starts to scroll under the finger", RecyclerView.SCROLL_STATE_IDLE, list.getScrollState());
             assertEquals("the list stays where it was", offset, list.computeVerticalScrollOffset());
 
-            int[] at = new int[2];
-            play.getLocationInWindow(at);
-            tap(home, at[0] + play.getWidth() / 2f, at[1] + play.getHeight() / 2f);
-            shadowOf(Looper.getMainLooper()).idle();
+            tapButton(home, play);
 
             assertEquals("the first tap starts the hero's game, once",
                     Collections.singletonList(shelves.heroItem().game.title), home.played);
@@ -185,7 +207,11 @@ public class HomeHeroTouchTest {
         }
     }
 
-    private static void tap(Home home, float x, float y) {
+    private static void tapButton(Home home, View button) {
+        int[] at = new int[2];
+        button.getLocationInWindow(at);
+        float x = at[0] + button.getWidth() / 2f;
+        float y = at[1] + button.getHeight() / 2f;
         long now = android.os.SystemClock.uptimeMillis();
         for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
             MotionEvent event = MotionEvent.obtain(now, now, action, x, y, 0);
@@ -193,6 +219,7 @@ public class HomeHeroTouchTest {
             home.dispatchTouchEvent(event);
             event.recycle();
         }
+        shadowOf(Looper.getMainLooper()).idle();
     }
 
     private static void layOut(Home home) {

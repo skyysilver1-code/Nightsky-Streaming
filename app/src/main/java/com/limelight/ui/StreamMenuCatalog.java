@@ -57,6 +57,9 @@ final class StreamMenuCatalog {
         // layout drawn here; Keyboard is Android's own.
         if (o.canSendInput) entries.add(action(Section.QUICK, Item.KEYBOARD, R.string.desktop_controls_system_keyboard, R.drawable.ic_keyboard));
         if (o.canSendInput) entries.add(action(Section.QUICK, Item.PC_KEYBOARD, R.string.pc_keyboard_title, R.drawable.ic_keyboard_keys));
+        if (o.canSendInput && o.systemKeys != null) {
+            entries.add(entry(Section.QUICK, Item.SYSTEM_KEYS, R.string.stream_tile_system_keys, R.drawable.ic_keyboard, o.systemKeys));
+        }
         // Nightsky: the floating keyboard (not on the AYN Thor, whose bottom screen has its own) and the bottom controls.
         if (o.canSendInput && o.mediaStream() && !o.hideFloatingKeyboard) entries.add(action(Section.QUICK, Item.FLOATING_KEYBOARD,
                 o.floatingKeyboardShown ? R.string.floating_keyboard_hide : R.string.floating_keyboard_title, R.drawable.ic_floating_keyboard));
@@ -83,6 +86,9 @@ final class StreamMenuCatalog {
         if (o.micInputSwitcherAvailable) {
             entries.add(action(Section.QUICK, Item.MIC_INPUT_DEVICE, R.string.stream_mic_input_menu, R.drawable.ic_mic));
         }
+        if (o.splitScreenOffered) {
+            entries.add(action(Section.QUICK, Item.SPLIT_SCREEN, R.string.split_screen, R.drawable.ic_split_screen));
+        }
         if (o.audioHapticsAvailable) {
             entries.add(entry(Section.QUICK, Item.AUDIO_HAPTICS, R.string.stream_audio_haptics_menu,
                     R.drawable.ic_pulse, o.audioHapticsEnabled));
@@ -94,7 +100,7 @@ final class StreamMenuCatalog {
                 entries.add(entry(Section.QUICK, Item.NIGHT_MODE, R.string.stream_night_mode, R.drawable.ic_night_mode, night.value));
             }
             NativeAudio.Setting surround = o.hostAudio.get(NativeCapabilities.HEADPHONE_SURROUND);
-            if (o.headphoneSurroundOffered && surround != null && surround.switchable()) {
+            if (o.headphoneSurroundOffered && !o.spatialSoundByDevice && surround != null && surround.switchable()) {
                 entries.add(entry(Section.QUICK, Item.HEADPHONE_SURROUND, R.string.stream_headphone_surround,
                         R.drawable.ic_headphones, surround.value));
             }
@@ -110,7 +116,7 @@ final class StreamMenuCatalog {
             }
             if (o.controllerMouseAvailable) {
                 entries.add(entry(Section.INPUT, Item.CONTROLLER_MOUSE, R.string.stream_controller_mouse,
-                        R.drawable.ic_gamepad, o.controllerMouseOn));
+                        R.drawable.ic_mouse_pointer, o.controllerMouseOn));
             }
             entries.add(entry(Section.INPUT, Item.ONSCREEN_CONTROLS, o.onscreenControls ?
                     R.string.stream_controls_hide : R.string.stream_controls_show, R.drawable.ic_gamepad, o.onscreenControls));
@@ -151,6 +157,9 @@ final class StreamMenuCatalog {
                 if (o.zoomEnabled || o.zoomed) {
                     entries.add(action(Section.DISPLAY, Item.ZOOM_RESET, R.string.desktop_zoom_reset, R.drawable.ic_zoom_out));
                 }
+                // Also where this stream cannot show it: the tile then says which setting to change.
+                entries.add(entry(Section.DISPLAY, Item.MAGNIFIER, R.string.stream_tile_magnifier,
+                        R.drawable.ic_magnifier, o.magnifierOpen));
             }
             entries.add(action(Section.DISPLAY, Item.OVERLAY_PAGE, R.string.stream_overlay_page, R.drawable.ic_chart));
             if (o.pictureInPicture && o.localOutput) {
@@ -178,6 +187,7 @@ final class StreamMenuCatalog {
                 entries.add(entry(Section.QUALITY, Item.AUTOMATIC_BITRATE, R.string.title_auto_bitrate,
                         R.drawable.ic_network, o.automaticBitrateOn));
             }
+            StreamMenuFrameGeneration.addTo(entries, o);
         }
 
         // A native API host adds its own page: the session actions, the connection and the Radeon settings.
@@ -240,10 +250,16 @@ final class StreamMenuCatalog {
      * Disconnect first, right under Return to stream; the actions that end the PC's game or session close the group in the
      * error colour. Under the grid stand Disconnect and the game's end; Reconnect and End session wait on the More page.
      */
+    private static Entry disconnect(Section section, Options o) {
+        return o.disconnectQuits
+                ? new Entry(section, Item.DISCONNECT, R.string.stream_leave_and_quit, R.drawable.ic_stop, null, true)
+                : action(section, Item.DISCONNECT, R.string.stream_disconnect, R.drawable.ic_close);
+    }
+
     private static void addSession(List<Entry> entries, Options o) {
         ComputerDetails host = o.host;
         HostCapabilities caps = host.caps;
-        entries.add(action(Section.SESSION, Item.DISCONNECT, R.string.stream_disconnect, R.drawable.ic_close));
+        entries.add(disconnect(Section.SESSION, o));
         entries.add(action(Section.SESSION, Item.RECONNECT, R.string.stream_reconnect, R.drawable.ic_refresh));
         if (host.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
             if (o.role == NvApp.Role.STREAM && caps.has(HostCapabilities.Feature.NATIVE_API)) {
@@ -272,7 +288,7 @@ final class StreamMenuCatalog {
     static List<Entry> nativePage(Options o) {
         List<Entry> entries = new ArrayList<>();
         entries.add(action(Section.NATIVE_SESSION, Item.NATIVE_RESUME, R.string.native_resume, R.drawable.ic_play));
-        entries.add(action(Section.NATIVE_SESSION, Item.DISCONNECT, R.string.stream_disconnect, R.drawable.ic_close));
+        entries.add(disconnect(Section.NATIVE_SESSION, o));
         if (o.host.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
             entries.add(new Entry(Section.NATIVE_SESSION, Item.END_HOST_SESSION, R.string.stream_end_session, R.drawable.ic_stop, null, true));
             entries.add(o.nativeHostControl
@@ -320,15 +336,19 @@ final class StreamMenuCatalog {
         return new Entry(section, item, label, icon, null, false);
     }
 
+    /** What only a touch screen can use: a television's Control Center leaves it out. */
+    static final java.util.Set<Item> TOUCH_ONLY = Collections.unmodifiableSet(java.util.EnumSet.of(Item.TOUCH_MODE,
+            Item.ONSCREEN_CONTROLS, Item.CONTROLS_LAYOUT, Item.MIC_BUTTON, Item.MENU_BUTTON, Item.GAME_CONTROLS,
+            Item.ZOOM, Item.ZOOM_RESET, Item.MAGNIFIER));
+
+    static boolean television(Context context) {
+        return (context.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_TYPE_MASK)
+                == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
+    }
+
     static List<Entry> pageEntries(Activity activity, Page target, Options o) {
         List<Entry> list = target == Page.MAIN ? mainPage(o) : target == Page.NATIVE ? nativePage(o) : overlayPage(o);
-        if ((activity.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_TYPE_MASK)
-                == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION) {
-            list.removeIf(entry -> entry.item == Item.TOUCH_MODE || entry.item == Item.ONSCREEN_CONTROLS ||
-                    entry.item == Item.CONTROLS_LAYOUT || entry.item == Item.MIC_BUTTON || entry.item == Item.MENU_BUTTON ||
-                    entry.item == Item.GAME_CONTROLS ||
-                    entry.item == Item.ZOOM || entry.item == Item.ZOOM_RESET);
-        }
+        if (television(activity)) list.removeIf(entry -> TOUCH_ONLY.contains(entry.item));
         return list;
     }
 
@@ -365,10 +385,10 @@ final class StreamMenuCatalog {
         return items;
     }
 
-    // The model's cells that say something about the stream read better as rows with their value than as one more tile.
+    // The model's cells that lead to a page of their own, or say something about the stream, are rows and not one more tile.
     static boolean isStatusRow(String id) {
         return id.equals(id(Item.BITRATE)) || id.equals(id(Item.RATE_CHANGE))
-                || id.equals(id(Item.OVERLAY_PAGE)) || id.equals(id(Item.NATIVE_PAGE));
+                || id.equals(id(Item.OVERLAY_PAGE)) || id.equals(id(Item.NATIVE_PAGE)) || id.equals(id(Item.SHORTCUTS));
     }
 
     static int heading(Page target, Options o) {
@@ -400,6 +420,7 @@ final class StreamMenuCatalog {
         switch (key) {
             case "keyboard": return R.string.stream_tile_keyboard;
             case "pc_keyboard": return R.string.stream_tile_pc_keyboard;
+            case "system_keys": return R.string.stream_tile_system_keys;
             case "floating_keyboard": return R.string.stream_tile_floating_keyboard;
             case "thor_controls": return R.string.stream_tile_thor_controls;
             case "gamepad": return R.string.stream_tile_gamepad;
@@ -414,6 +435,7 @@ final class StreamMenuCatalog {
             case "quality": return R.string.stream_tile_quality;
             case "video_output": return R.string.stream_tile_video_output;
             case "zoom": return R.string.stream_tile_zoom;
+            case "magnifier": return R.string.stream_tile_magnifier;
             case "send_clipboard": return R.string.stream_tile_send_clipboard;
             case "get_clipboard": return R.string.stream_tile_get_clipboard;
             case "pc_commands": return R.string.stream_tile_pc_commands;
@@ -523,19 +545,28 @@ final class StreamMenuCatalog {
         return null;
     }
 
-    // A choice of several: a check on the chosen one, announced as selected.
-    static void markChoice(MaterialButton button, boolean chosen) {
-        if (!chosen) {
-            button.setIconTint(android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT));
-        }
-        ViewCompat.setStateDescription(button, button.getContext().getString(chosen ?
-                R.string.stream_choice_selected : R.string.stream_choice_not_selected));
-    }
-
-    // A non-QUICK boolean switch row keeps its own feature icon visible while exposing selected state (T9-18).
+    // A switch of a sheet says its state as selected (T9-18).
     static void markToggleRow(MaterialButton button, boolean checked) {
         button.setSelected(checked);
         ViewCompat.setStateDescription(button, button.getContext().getString(checked ?
                 R.string.stream_choice_selected : R.string.stream_choice_not_selected));
+    }
+
+    /**
+     * Whether an entry is a tile: a switch, or something done at once. What leads to a page, a dialog or a screen is a row with a
+     * chevron, and one of several to choose from a row with a check.
+     */
+    static boolean isTile(Entry entry) {
+        if (entry.checked != null) return entry.icon != R.drawable.ic_check;
+        switch (entry.item) {
+            case KEYBOARD: case PC_KEYBOARD: case KEYBOARD_KEYS: case MOUSE_CURSOR: case MIC_BUTTON: case MENU_BUTTON:
+            case FLIP_SCREEN: case ZOOM_RESET: case PICTURE_IN_PICTURE: case HOST_MENU:
+            case CLIPBOARD_SEND: case CLIPBOARD_RECEIVE: case IMAGE_CLIPBOARD_SEND: case IMAGE_CLIPBOARD_RECEIVE:
+            case SUSPEND_GAME: case RESUME_GAME: case SAVE_CLIP: case RECORD: case OVERLAY_COPY:
+            case RECONNECT: case NATIVE_RESUME: case DISCONNECT: case END_HOST_SESSION: case END_SESSION: case CLOSE_GAME: case QUIT_GAME:
+                return true;
+            default:
+                return false;
+        }
     }
 }

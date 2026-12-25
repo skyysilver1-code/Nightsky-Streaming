@@ -2,7 +2,7 @@
     <string name="refresh_diag_no_mode">La transmisión quiere %1$s Hz, pero esta pantalla solo ofrece %2$s Hz y funciona a %3$s Hz.</string>
     <string name="refresh_diag_not_seamless">La pantalla se queda en %2$s Hz en lugar de los %1$s Hz pedidos: el cambio dejaría la imagen en negro un instante (modos: %3$s Hz).</string>
     <string name="refresh_diag_needs_match_setting">La pantalla se mantiene en %2$s Hz en lugar de los %1$s Hz solicitados: el cambio dejaría la imagen en negro un instante y Android solo lo hace si se permite «Ajustar la frecuencia de fotogramas del contenido» en los ajustes de pantalla (modos: %3$s Hz).</string>
-    <string name="refresh_diag_user_limit">La pantalla se queda en %2$s Hz en lugar de los %1$s Hz pedidos: el ajuste de frecuencia de actualización de Android permite hasta %3$s Hz.</string>
+    <string name="refresh_diag_user_limit">La pantalla se queda en %2$s Hz en lugar de los %1$s Hz pedidos: el ajuste de frecuencia de actualización de Android permite hasta %3$s Hz. Súbelo en los ajustes de pantalla de Android para obtener la frecuencia completa.</string>
     <string name="refresh_diag_battery_saver">La pantalla se queda en %2$s Hz en lugar de los %1$s Hz pedidos: el ahorro de batería la limita.</string>
     <string name="refresh_diag_thermal">La pantalla se queda en %2$s Hz en lugar de los %1$s Hz pedidos: el dispositivo está caliente y la limita a 60 Hz.</string>
     <string name="refresh_diag_unexplained">La pantalla se queda en %2$s Hz en lugar de los %1$s Hz pedidos. Android no da ningún motivo (modos: %3$s Hz).</string>
@@ -23,4 +23,5 @@
     <string name="stream_hdr_pq_on_hlg_screen_host_update">Esta pantalla muestra HDR solo como HLG, pero el PC envía HDR10 en PyroWave, así que el brillo y los colores pueden verse mal. Actualizar la aplicación de transmisión del PC añade HLG en PyroWave.</string>
     <string name="stream_hdr_pq_on_hlg_screen_display_refused">Esta pantalla muestra HDR solo como HLG, pero rechazó el HLG de PyroWave, así que el PC envía HDR10 y el brillo y los colores pueden verse mal.</string>
     <string name="stream_hdr_pyrowave_hlg_lost">Esta pantalla aceptó HLG de PyroWave antes de la transmisión, pero luego no mostró la transmisión como HLG.</string>
+    <string name="stream_hdr_motion_cover_no_dolby_vision">Dolby Vision necesita que «Suavizar fotogramas perdidos» esté desactivado, así que la transmisión es HDR10.</string>
 </resources>

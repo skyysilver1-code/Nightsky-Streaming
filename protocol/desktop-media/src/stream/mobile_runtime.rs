@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use nightjar_core::input::packets::{motion_type, mouse_button};
 use nightjar_core::input::InputQueue;
+use nightjar_core::input::packets::{motion_type, mouse_button};
 use nightjar_policy::audio_haptics::{
     AudioHapticsConfig, AudioHapticsDsp, OutputTarget, RumblePriorityMixer, SpscPcmRing,
 };
@@ -38,7 +38,7 @@ impl SafeInsets {
         if window.is_null() {
             return Self::default();
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             // SAFETY: live window on main thread.
             let ui_win = unsafe {
@@ -82,10 +82,7 @@ impl SafeInsets {
 
 /// Safe-area shrinking only applies to [`crate::config::VideoScaling::Fit`]: explicit
 /// `Fill`, `Stretch`, and `Native` modes always use the full display edge-to-edge.
-pub fn effective_safe_area_fit(
-    safe_area_fit: bool,
-    scaling: crate::config::VideoScaling,
-) -> bool {
+pub fn effective_safe_area_fit(safe_area_fit: bool, scaling: crate::config::VideoScaling) -> bool {
     safe_area_fit && scaling == crate::config::VideoScaling::Fit
 }
 
@@ -162,12 +159,32 @@ pub fn adjust_video_rect(
 }
 
 /// Applies mobile cellular/metered bitrate capping when `mobile_bitrate_kbps > 0`.
-pub fn cap_mobile_bitrate(requested_kbps: u32, mobile_cap_kbps: u32, is_mobile_or_metered: bool) -> u32 {
+pub fn cap_mobile_bitrate(
+    requested_kbps: u32,
+    mobile_cap_kbps: u32,
+    is_mobile_or_metered: bool,
+) -> u32 {
     if is_mobile_or_metered && mobile_cap_kbps > 0 {
         requested_kbps.min(mobile_cap_kbps)
     } else {
         requested_kbps
     }
+}
+
+/// Whether the phone itself plays the game's rumble: the setting is on and none of the connected
+/// controllers (`pads`: whether each can rumble) plays it.
+pub fn device_rumbles(fallback: bool, mut pads: impl Iterator<Item = bool>) -> bool {
+    fallback && !pads.any(|rumbles| rumbles)
+}
+
+/// The device's motion as a controller held in front of its picture reports it, whichever way
+/// round the device is: turning rates in degrees per second and the acceleration in m/s².
+fn as_controller_motion(motion: crate::ios_bridge::DeviceMotion) -> ([f32; 3], [f32; 3]) {
+    use nightjar_policy::controller::haptics_sensor::apply_device_rotation;
+    (
+        apply_device_rotation(motion.gyro, motion.rotation).map(f32::to_degrees),
+        apply_device_rotation(motion.accel, motion.rotation),
+    )
 }
 
 /// Per-stream mobile touch, virtual gamepad, and audio-to-haptics state.
@@ -178,10 +195,16 @@ pub struct MobileRuntime {
     pub pad_layout_portrait: PadLayout,
     pub last_pad_state: VirtualGamepadState,
     pub last_pad_sent: bool,
+    /// The PC knows the on-screen controller as player one's with a gyro.
+    onscreen_motion_announced: bool,
     pub osc_was_active: bool,
+    #[cfg(any(target_os = "ios", test))]
+    pub(super) keyboard_pan: Option<super::text_field::KeyboardPan>,
     pub zoom_scale: f32,
     pub pan_x: f32,
     pub pan_y: f32,
+    /// iPhone and iPad: the picture is on a connected monitor, and this screen is its touchpad.
+    pub on_monitor: bool,
     /// Last rendered (adjusted) video rect and render output size written by `render_flip`.
     pub last_video_rect: Option<(SDL_FRect, (i32, i32))>,
     /// Last egui zoom factor synced from `overlay.rs` so OSC hit-testing matches drawing 1:1.
@@ -189,9 +212,20 @@ pub struct MobileRuntime {
     /// Per-frame cached iOS safe-area insets in window points (avoids repeated ObjC queries).
     pub cached_safe_insets: SafeInsets,
     pub has_cached_safe_insets: bool,
+    /// Whether the window may turn upright during the stream, on an iPhone Duo.
+    pub turn_lock: super::orientation::TurnLock,
+    /// Insets in window points for the pane below an active fold, where the on-screen
+    /// controls go (`nightjar_policy::panel_follow::pane_below_fold`).
+    pub controls_pane: Option<SafeInsets>,
+    /// iPhone Duo: since when the stream is without the focus (`Streaming::keep_focus_on_duo`).
+    pub unfocused_since: Option<std::time::Instant>,
+    /// When the app last came back to the front (`Streaming::reconnect_plan`).
+    pub resumed_at: Option<std::time::Instant>,
     /// Reusable scratch buffer for `TouchStateMachine` output actions (zero alloc per motion).
     pub touch_actions_scratch: Vec<TouchAction>,
     pub pending_gestures: Vec<FingerTapAction>,
+    /// Where the last finger tap was, in window points, for its right click (Windows and Linux).
+    pub tapped_at: Option<(f32, f32)>,
     pub pcm_ring: Arc<SpscPcmRing>,
     pub audio_haptics_dsp: AudioHapticsDsp,
     pub rumble_mixer: RumblePriorityMixer,
@@ -222,16 +256,25 @@ impl MobileRuntime {
             pad_layout_portrait: PadLayout::default_portrait(),
             last_pad_state: VirtualGamepadState::default(),
             last_pad_sent: false,
+            onscreen_motion_announced: false,
             osc_was_active: false,
+            #[cfg(any(target_os = "ios", test))]
+            keyboard_pan: None,
             zoom_scale: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
+            on_monitor: false,
             last_video_rect: None,
             ui_zoom_factor: 1.0,
             cached_safe_insets: SafeInsets::default(),
             has_cached_safe_insets: false,
+            turn_lock: super::orientation::TurnLock::default(),
+            controls_pane: None,
+            unfocused_since: None,
+            resumed_at: None,
             touch_actions_scratch: Vec::new(),
             pending_gestures: Vec::new(),
+            tapped_at: None,
             pcm_ring: Arc::new(SpscPcmRing::new()),
             audio_haptics_dsp: AudioHapticsDsp::new(48_000, AudioHapticsConfig::default()),
             rumble_mixer: RumblePriorityMixer::new(),
@@ -282,7 +325,7 @@ impl MobileRuntime {
     /// # Safety
     /// `window` must be null or a live `SDL_Window` on the main thread.
     pub unsafe fn safe_insets_for(&self, window: *mut SDL_Window) -> SafeInsets {
-        if !cfg!(target_os = "ios") {
+        if !cfg!(any(target_os = "ios", target_os = "tvos")) {
             return SafeInsets::default();
         }
         if self.has_cached_safe_insets {
@@ -291,6 +334,134 @@ impl MobileRuntime {
             // SAFETY: caller guarantees `window` is null or a live `SDL_Window` on the main thread.
             unsafe { SafeInsets::of_window(window) }
         }
+    }
+
+    /// iPhone Duo half open with the fold across the window: where the picture goes, in pixels
+    /// (`panel_follow::picture_above_fold`). `None` in every other posture and on other devices.
+    fn picture_above_fold(
+        &self,
+        picture: (i32, i32),
+        area: (i32, i32),
+        density: f32,
+    ) -> Option<SDL_FRect> {
+        let controls = self.controls_pane.filter(|_| self.has_cached_safe_insets)?;
+        let safe = self.cached_safe_insets;
+        let pane = nightjar_policy::panel_follow::Insets {
+            top: safe.top * density,
+            bottom: safe.bottom * density,
+            left: safe.left * density,
+            right: safe.right * density,
+        };
+        nightjar_policy::panel_follow::picture_above_fold(
+            (picture.0 as f32, picture.1 as f32),
+            (area.0 as f32, area.1 as f32),
+            pane,
+            controls.top * density,
+        )
+        .map(|r| SDL_FRect {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+        })
+    }
+
+    /// Rendering and input must agree even before the first frame after a fold.
+    pub(super) fn video_rect(
+        &self,
+        picture: (i32, i32),
+        area: (i32, i32),
+        density: f32,
+        safe: SafeInsets,
+        settings: &Settings,
+    ) -> SDL_FRect {
+        if self.on_monitor {
+            // The cutout, the fold, the keyboard and the picture's place are the device's own.
+            return adjust_video_rect(
+                super::viewport(picture, area, settings.video_scaling, false),
+                area,
+                SafeInsets::default(),
+                1.0,
+                false,
+                0,
+                0,
+                self.zoom_scale,
+                self.pan_x,
+                self.pan_y,
+            );
+        }
+        let above = self.picture_above_fold(picture, area, density);
+        let base = above.unwrap_or_else(|| {
+            super::viewport(
+                picture,
+                area,
+                settings.video_scaling,
+                settings.align_video_top,
+            )
+        });
+        let fit = above.is_none()
+            && (self.controls_pane.is_some()
+                || effective_safe_area_fit(
+                    cfg!(any(target_os = "ios", target_os = "tvos")) && settings.safe_area_fit,
+                    settings.video_scaling,
+                ));
+        let dst = adjust_video_rect(
+            base,
+            area,
+            safe,
+            density,
+            fit,
+            settings.picture_position_x,
+            settings.picture_position_y,
+            self.zoom_scale,
+            self.pan_x,
+            self.pan_y,
+        );
+        #[cfg(any(target_os = "ios", test))]
+        if let Some(pan) = self.keyboard_pan {
+            let mut dst = dst;
+            pan.apply(&mut dst, area.1, density, safe.top, settings.flip_screen);
+            return dst;
+        }
+        dst
+    }
+
+    /// Keeps where a frame placed its picture, for touches and the pen. A frame drawn without one
+    /// is laid out over the whole window and keeps nothing: the frames before the first picture
+    /// are the last the renderer draws when video planes show the stream, and every touch would
+    /// land beside a letterboxed picture. Without a kept place, touches work it out themselves.
+    pub(super) fn keep_video_rect(
+        &mut self,
+        picture: (i32, i32),
+        rect: SDL_FRect,
+        area: (i32, i32),
+    ) {
+        self.last_video_rect = (picture.0 > 0 && picture.1 > 0).then_some((rect, area));
+    }
+
+    /// SDL rotates the picture about its own centre. On a half-open phone the window
+    /// centre is on the fold, so mirroring about it would send touches into the gamepad.
+    pub(super) fn flipped_touch(&self, vp: VideoViewport, x: f32, y: f32) -> (f32, f32) {
+        (2.0 * vp.x + vp.w - x, 2.0 * vp.y + vp.h - y)
+    }
+
+    /// Where the picture lies on this screen for a Pencil or an absolute mouse, of its place `rect`
+    /// in the picture's output `area`: on a monitor the whole screen (`surface`, in pixels) stands
+    /// for the whole monitor.
+    pub(super) fn picture_on_surface(
+        &self,
+        (rect, area): (SDL_FRect, (i32, i32)),
+        surface: (i32, i32),
+    ) -> (SDL_FRect, (i32, i32)) {
+        if !self.on_monitor {
+            return (rect, area);
+        }
+        let (x, y, w, h) = nightjar_policy::monitor_output::on_surface(
+            (rect.x, rect.y, rect.w, rect.h),
+            area,
+            (surface.0 as f32, surface.1 as f32),
+        );
+        (SDL_FRect { x, y, w, h }, surface)
     }
 
     /// Builds a normalized [`VideoViewport`] from the cached adjusted video rectangle, falling back
@@ -321,14 +492,44 @@ impl MobileRuntime {
         }
     }
 
-    pub fn touch_config(settings: &Settings, host_supports_multi_touch: bool) -> TouchConfig {
+    pub fn touch_config(
+        &self,
+        settings: &Settings,
+        host_supports_multi_touch: bool,
+    ) -> TouchConfig {
         TouchConfig {
-            mode: settings.touch_mode,
-            sensitivity: (settings.mouse_speed as f32 / 100.0).clamp(0.25, 3.0),
+            mode: if self.on_monitor {
+                nightjar_policy::monitor_output::touch_mode(settings.touch_mode)
+            } else {
+                settings.touch_mode
+            },
+            sensitivity: nightjar_policy::touch_modes::touch_sensitivity(settings.mouse_speed),
             pinch_to_zoom: settings.pinch_to_zoom,
             three_finger_tap: settings.three_finger_tap,
             four_finger_tap: settings.four_finger_tap,
             host_supports_multi_touch,
+        }
+    }
+
+    /// Direct mode in the shared gesture engine inverts zoom assuming a plain
+    /// viewport. Here the displayed viewport already includes zoom and pan.
+    #[cfg(any(target_os = "ios", test))]
+    pub(super) fn map_direct_touch(
+        &self,
+        config: &TouchConfig,
+        vp: VideoViewport,
+        point: (f32, f32),
+        actions: &mut [TouchAction],
+    ) {
+        if self.touch_sm.zoom_state().0 > 1.01
+            && TouchStateMachine::effective_mode(config)
+                == nightjar_policy::touch_modes::TouchMode::Direct
+        {
+            for action in actions {
+                if let TouchAction::AbsoluteMouse { nx, ny } = action {
+                    (*nx, *ny) = vp.to_video_norm(point.0, point.1);
+                }
+            }
         }
     }
 
@@ -365,13 +566,21 @@ impl MobileRuntime {
                 }
                 TouchAction::Scroll { dx, dy } => {
                     if dy.abs() > 1e-4 {
-                        let _ = q.send_high_res_scroll((dy * 120.0).round().clamp(-32767.0, 32767.0) as i16);
+                        let _ = q.send_high_res_scroll(
+                            (dy * 120.0).round().clamp(-32767.0, 32767.0) as i16,
+                        );
                     }
                     if dx.abs() > 1e-4 {
-                        let _ = q.send_high_res_hscroll((dx * 120.0).round().clamp(-32767.0, 32767.0) as i16);
+                        let _ = q.send_high_res_hscroll(
+                            (dx * 120.0).round().clamp(-32767.0, 32767.0) as i16,
+                        );
                     }
                 }
-                TouchAction::ZoomPan { scale, pan_x, pan_y } => {
+                TouchAction::ZoomPan {
+                    scale,
+                    pan_x,
+                    pan_y,
+                } => {
                     self.zoom_scale = scale;
                     self.pan_x = pan_x;
                     self.pan_y = pan_y;
@@ -465,6 +674,27 @@ impl MobileRuntime {
         merged
     }
 
+    /// Tells the PC once that the on-screen controller has a gyro, while it is `shown` with the
+    /// device's own. A controller that is player one announces itself and takes this one's place
+    /// on the PC, so the on-screen one is new again after it left.
+    pub fn announce_onscreen_motion(
+        &mut self,
+        shown: bool,
+        pads: &crate::gamepad::Gamepads,
+        q: &mut InputQueue,
+    ) {
+        if pads.has_player_one() {
+            self.onscreen_motion_announced = false;
+        } else if shown && !self.onscreen_motion_announced {
+            self.onscreen_motion_announced = true;
+            pads.announce_onscreen_motion(q);
+            // An announced controller starts at rest on the PC; held controls go again.
+            self.last_pad_state = VirtualGamepadState::default();
+            self.last_pad_sent = false;
+            self.flush_virtual_pad(pads.active_mask(), None, q);
+        }
+    }
+
     /// Sends updated virtual on-screen gamepad state to slot 0 if changed, merging with
     /// `phys_slot0` whenever a physical controller occupies slot 0 so it is never clobbered.
     pub fn flush_virtual_pad(
@@ -500,11 +730,7 @@ impl MobileRuntime {
         self.rumble_mixer.is_device_authored_active(now_ms)
     }
 
-    fn clear_controller_audio_haptics(
-        &self,
-        now_ms: u64,
-        pads: &crate::gamepad::Gamepads,
-    ) {
+    fn clear_controller_audio_haptics(&self, now_ms: u64, pads: &crate::gamepad::Gamepads) {
         let mut seen = 0u16;
         for pad in &pads.pads {
             let Some(slot) = pad.slot() else {
@@ -515,7 +741,10 @@ impl MobileRuntime {
                 continue;
             }
             seen |= bit;
-            if !self.rumble_mixer.is_authored_active(usize::from(slot), now_ms) {
+            if !self
+                .rumble_mixer
+                .is_authored_active(usize::from(slot), now_ms)
+            {
                 pads.rumble(u16::from(slot), 0, 0);
             }
         }
@@ -544,10 +773,11 @@ impl MobileRuntime {
         self.last_active_pads_mask = pads.active_mask();
 
         // 1. Touch momentum and pending tap release pulses (reusing scratch buffer).
-        let cfg = Self::touch_config(settings, host_supports_multi_touch);
+        let cfg = self.touch_config(settings, host_supports_multi_touch);
         let mut actions = std::mem::take(&mut self.touch_actions_scratch);
         actions.clear();
-        self.touch_sm.tick(now_ms, dt_ms, &cfg, viewport, &mut actions);
+        self.touch_sm
+            .tick(now_ms, dt_ms, &cfg, viewport, &mut actions);
         if !actions.is_empty() {
             self.apply_touch_actions(&actions, ref_size, q);
         }
@@ -603,7 +833,9 @@ impl MobileRuntime {
             let mut samples = [0i16; 960];
             let (n, sample_rate) = self.pcm_ring.pop_into(&mut samples);
             if n > 0 {
-                let frame = self.audio_haptics_dsp.process_mono(&samples[..n], sample_rate);
+                let frame = self
+                    .audio_haptics_dsp
+                    .process_mono(&samples[..n], sample_rate);
                 let host_busy = self.device_host_rumble_or_cooldown(now_ms);
                 self.rumble_mixer
                     .set_device_audio_amplitude(frame.device_amplitude);
@@ -630,9 +862,13 @@ impl MobileRuntime {
                             continue;
                         }
                         seen |= bit;
-                        if !self.rumble_mixer.is_authored_active(usize::from(slot), now_ms) {
-                            let (lo, hi) =
-                                self.rumble_mixer.effective_motors(usize::from(slot), now_ms);
+                        if !self
+                            .rumble_mixer
+                            .is_authored_active(usize::from(slot), now_ms)
+                        {
+                            let (lo, hi) = self
+                                .rumble_mixer
+                                .effective_motors(usize::from(slot), now_ms);
                             pads.rumble(u16::from(slot), lo, hi);
                         }
                     }
@@ -647,21 +883,11 @@ impl MobileRuntime {
             && now_ms.saturating_sub(self.last_motion_ms) >= 10
         {
             self.last_motion_ms = now_ms;
-            if let Some((gyro, accel)) = crate::ios_bridge::read_device_motion() {
-                let _ = q.send_controller_motion(
-                    0,
-                    motion_type::GYRO,
-                    gyro[0].to_degrees(),
-                    gyro[1].to_degrees(),
-                    gyro[2].to_degrees(),
-                );
-                let _ = q.send_controller_motion(
-                    0,
-                    motion_type::ACCEL,
-                    accel[0],
-                    accel[1],
-                    accel[2],
-                );
+            if let Some(motion) = crate::ios_bridge::read_device_motion() {
+                let (gyro, accel) = as_controller_motion(motion);
+                let _ = q.send_controller_motion(0, motion_type::GYRO, gyro[0], gyro[1], gyro[2]);
+                let _ =
+                    q.send_controller_motion(0, motion_type::ACCEL, accel[0], accel[1], accel[2]);
             }
         }
     }
@@ -681,6 +907,65 @@ impl MobileRuntime {
 mod tests {
     use super::*;
 
+    /// "when no rumble-capable controller is connected": a controller without motors leaves the
+    /// rumble to the phone.
+    #[test]
+    fn the_phone_rumbles_unless_a_controller_can() {
+        assert!(device_rumbles(true, [].into_iter()));
+        assert!(device_rumbles(true, [false, false].into_iter()));
+        assert!(!device_rumbles(true, [false, true].into_iter()));
+        assert!(!device_rumbles(false, [].into_iter()));
+    }
+
+    #[test]
+    fn half_open_touch_matches_the_picture_before_and_after_a_redraw() {
+        let mut mobile = MobileRuntime::new();
+        let area = (1200, 1800);
+        let safe = SafeInsets {
+            bottom: 470.0,
+            ..Default::default()
+        };
+        mobile.set_cached_safe_insets(safe);
+        mobile.controls_pane = Some(SafeInsets {
+            top: 470.0,
+            ..Default::default()
+        });
+        let rect = mobile.video_rect((1920, 1080), area, 2.0, safe, &Settings::default());
+        let before = mobile.video_viewport(Some((rect, area)), (600.0, 900.0));
+        mobile.last_video_rect = Some((rect, area));
+        assert_eq!(before, mobile.video_viewport(None, (600.0, 900.0)));
+        assert!(before.y + before.h < 0.5);
+        let (x, y) = mobile.flipped_touch(before, before.x, before.y);
+        assert!((x - before.x - before.w).abs() < 0.0001);
+        assert!((y - before.y - before.h).abs() < 0.0001);
+        mobile.controls_pane = None;
+        assert_eq!(
+            mobile.flipped_touch(VideoViewport::default(), 0.25, 0.5),
+            (0.75, 0.5)
+        );
+    }
+
+    /// On video planes the renderer draws only the frames before the first picture. Their place,
+    /// the whole window, was once kept for the stream, and touches missed a letterboxed picture.
+    #[test]
+    fn a_frame_without_a_picture_keeps_no_place_for_touches() {
+        let mut mobile = MobileRuntime::new();
+        let area = (1280, 800);
+        let settings = Settings::default();
+        let empty = mobile.video_rect((0, 0), area, 1.0, SafeInsets::default(), &settings);
+        assert_eq!((empty.w, empty.h), (1280.0, 800.0));
+        mobile.keep_video_rect((0, 0), empty, area);
+        // A touch then works out the letterboxed picture's place itself.
+        let rect = mobile.video_rect((1920, 1080), area, 1.0, SafeInsets::default(), &settings);
+        let shown = mobile.video_viewport(Some((rect, area)), (1280.0, 800.0));
+        assert_eq!((shown.y, shown.h), (0.05, 0.9));
+        // A drawn picture's place is kept, and goes with the picture.
+        mobile.keep_video_rect((1920, 1080), rect, area);
+        assert_eq!(shown, mobile.video_viewport(None, (1280.0, 800.0)));
+        mobile.keep_video_rect((0, 0), empty, area);
+        assert!(mobile.last_video_rect.is_none());
+    }
+
     #[test]
     fn adjust_video_rect_applies_safe_area_offset_and_zoom() {
         let base = SDL_FRect {
@@ -699,13 +984,39 @@ mod tests {
         assert!(fitted.x >= 59.0 * 3.0 - 0.5);
         assert!(fitted.w <= 2532.0 - 118.0 * 3.0 + 1.0);
 
-        let zoomed = adjust_video_rect(base, (2532, 1170), SafeInsets::default(), 3.0, false, 0, 0, 2.0, 0.0, 0.0);
+        let zoomed = adjust_video_rect(
+            base,
+            (2532, 1170),
+            SafeInsets::default(),
+            3.0,
+            false,
+            0,
+            0,
+            2.0,
+            0.0,
+            0.0,
+        );
         assert!((zoomed.w - base.w * 2.0).abs() < 1.0);
-        assert!(effective_safe_area_fit(true, crate::config::VideoScaling::Fit));
-        assert!(!effective_safe_area_fit(true, crate::config::VideoScaling::Fill));
-        assert!(!effective_safe_area_fit(true, crate::config::VideoScaling::Stretch));
-        assert!(!effective_safe_area_fit(true, crate::config::VideoScaling::Native));
-        assert!(!effective_safe_area_fit(false, crate::config::VideoScaling::Fit));
+        assert!(effective_safe_area_fit(
+            true,
+            crate::config::VideoScaling::Fit
+        ));
+        assert!(!effective_safe_area_fit(
+            true,
+            crate::config::VideoScaling::Fill
+        ));
+        assert!(!effective_safe_area_fit(
+            true,
+            crate::config::VideoScaling::Stretch
+        ));
+        assert!(!effective_safe_area_fit(
+            true,
+            crate::config::VideoScaling::Native
+        ));
+        assert!(!effective_safe_area_fit(
+            false,
+            crate::config::VideoScaling::Fit
+        ));
     }
 
     #[test]
@@ -734,14 +1045,102 @@ mod tests {
         assert_eq!(merged.left_trigger, 120);
         assert_eq!(merged.right_trigger, 200);
         assert_eq!((merged.left_stick_x, merged.left_stick_y), (12_000, -8_000));
-        assert_eq!((merged.right_stick_x, merged.right_stick_y), (-4_000, 6_000));
+        assert_eq!(
+            (merged.right_stick_x, merged.right_stick_y),
+            (-4_000, 6_000)
+        );
 
         // Releasing virtual input restores physical state cleanly rather than zeroing slot 0.
         let released =
             MobileRuntime::merge_virtual_with_physical(VirtualGamepadState::default(), phys);
         assert_eq!(released.buttons, 0x0010);
         assert_eq!(released.right_trigger, 200);
-        assert_eq!((released.left_stick_x, released.left_stick_y), (12_000, -8_000));
+        assert_eq!(
+            (released.left_stick_x, released.left_stick_y),
+            (12_000, -8_000)
+        );
+    }
+
+    /// nightjar#235: the PC plugged an Xbox controller for the on-screen one and dropped the
+    /// phone's motion, as nothing had told it of a gyro.
+    #[test]
+    fn the_onscreen_controller_arrives_once_with_the_phones_gyro() {
+        use nightjar_core::input::packets::{capability, magic};
+        let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
+        let caps = nightjar_core::control::HostCapabilities {
+            app_version: [7, 1, 431, -1],
+            feature_flags: 0x03,
+            ..Default::default()
+        };
+        let mut q = InputQueue::new(&caps);
+        // The type and capabilities of each arrival waiting in the queue.
+        let arrivals = |q: &mut InputQueue| {
+            let mut out = Vec::new();
+            q.poll(std::time::Instant::now(), false, &mut out);
+            out.iter()
+                .map(|p| &p.data)
+                .filter(|d| {
+                    u32::from_le_bytes([d[4], d[5], d[6], d[7]]) == magic::CONTROLLER_ARRIVAL
+                })
+                .map(|d| (d[8], d[9], u16::from_le_bytes([d[10], d[11]])))
+                .collect::<Vec<_>>()
+        };
+        let motion = capability::ACCEL | capability::GYRO;
+        let playstation = (0, crate::gamepad_types::CTYPE_PS, motion);
+
+        let mut mobile = MobileRuntime::new();
+        let mut pads = crate::gamepad::Gamepads::default();
+        mobile.announce_onscreen_motion(false, &pads, &mut q);
+        assert!(arrivals(&mut q).is_empty(), "hidden, or without the gyro");
+        mobile.announce_onscreen_motion(true, &pads, &mut q);
+        mobile.announce_onscreen_motion(true, &pads, &mut q);
+        assert_eq!(arrivals(&mut q), [playstation]);
+
+        // One player keeps player one in the mask with no controller connected.
+        pads.configure(&Settings {
+            multi_controller: false,
+            ..Default::default()
+        });
+        let mut mobile = MobileRuntime::new();
+        mobile.announce_onscreen_motion(true, &pads, &mut q);
+        assert_eq!(arrivals(&mut q), [playstation]);
+
+        // Pinned to Xbox there is no motion to announce.
+        pads.configure(&Settings {
+            emulated_controller: "vhf_xbox_one".into(),
+            ..Default::default()
+        });
+        let mut mobile = MobileRuntime::new();
+        mobile.announce_onscreen_motion(true, &pads, &mut q);
+        assert!(arrivals(&mut q).is_empty());
+    }
+
+    /// nightjar#235: the phone's axes went to the PC as they were, so sideways a turn to the side
+    /// tipped the view, and gravity pointed the wrong way.
+    #[test]
+    fn the_phones_motion_follows_the_way_it_is_held() {
+        let motion = |gyro, accel, rotation| crate::ios_bridge::DeviceMotion {
+            gyro,
+            accel,
+            rotation,
+        };
+        let turn = std::f32::consts::PI;
+        // Flat on a table: a controller there is held up along its Y axis, turned or not.
+        for rotation in 0..4 {
+            let flat = as_controller_motion(motion([0.0; 3], [0.0, 0.0, 9.8], rotation));
+            assert_eq!(flat.1, [0.0, 9.8, 0.0], "{rotation}");
+            // Turning it on the table turns the controller around the same axis.
+            let spin = as_controller_motion(motion([0.0, 0.0, turn], [0.0; 3], rotation));
+            assert_eq!(spin.0, [0.0, 180.0, 0.0], "{rotation}");
+        }
+        // Upright in front of the eyes, the top to the left: the screen's right is the phone's
+        // bottom. Tilting the picture back is a turn around that axis, a controller's X.
+        let tilt = as_controller_motion(motion([0.0, -turn, 0.0], [9.8, 0.0, 0.0], 1));
+        assert_eq!(tilt.0, [180.0, 0.0, 0.0]);
+        assert_eq!(tilt.1, [0.0, 0.0, -9.8], "up is away from the player");
+        // The top to the right, both the other way around.
+        let tilt = as_controller_motion(motion([0.0, turn, 0.0], [-9.8, 0.0, 0.0], 3));
+        assert_eq!(tilt, ([180.0, 0.0, 0.0], [0.0, 0.0, -9.8]));
     }
 
     #[test]
@@ -752,7 +1151,9 @@ mod tests {
             audio_haptics_target: OutputTarget::Both,
             ..Settings::default()
         };
-        mobile.pcm_ring.try_push_interleaved(&[20_000i16; 960], 1, 48_000);
+        mobile
+            .pcm_ring
+            .try_push_interleaved(&[20_000i16; 960], 1, 48_000);
         let pads = crate::gamepad::Gamepads::default();
         let mut q = InputQueue::new(&nightjar_core::control::HostCapabilities::default());
         let vp = VideoViewport {
@@ -763,12 +1164,34 @@ mod tests {
             window_w: 844.0,
             window_h: 390.0,
         };
-        mobile.tick(100, &settings, vp, (1920, 1080), false, false, true, &pads, &mut q);
+        mobile.tick(
+            100,
+            &settings,
+            vp,
+            (1920, 1080),
+            false,
+            false,
+            true,
+            &pads,
+            &mut q,
+        );
         assert!(mobile.audio_haptics_was_enabled);
 
         settings.audio_haptics = false;
-        mobile.pcm_ring.try_push_interleaved(&[20_000i16; 240], 1, 48_000);
-        mobile.tick(120, &settings, vp, (1920, 1080), false, false, true, &pads, &mut q);
+        mobile
+            .pcm_ring
+            .try_push_interleaved(&[20_000i16; 240], 1, 48_000);
+        mobile.tick(
+            120,
+            &settings,
+            vp,
+            (1920, 1080),
+            false,
+            false,
+            true,
+            &pads,
+            &mut q,
+        );
         assert!(!mobile.audio_haptics_was_enabled);
         assert_eq!(mobile.pcm_ring.buffered_len(), 0);
         assert_eq!(mobile.rumble_mixer.effective_device_amplitude(120), 0);
@@ -785,8 +1208,14 @@ mod tests {
         mobile.rumble_mixer.set_device_host_amplitude(180, 100);
         assert!(mobile.device_host_rumble_or_cooldown(100));
         mobile.rumble_mixer.set_device_host_amplitude(0, 120);
-        assert!(mobile.device_host_rumble_or_cooldown(150), "within 150 ms cooldown");
-        assert!(!mobile.device_host_rumble_or_cooldown(300), "after cooldown expires");
+        assert!(
+            mobile.device_host_rumble_or_cooldown(150),
+            "within 150 ms cooldown"
+        );
+        assert!(
+            !mobile.device_host_rumble_or_cooldown(300),
+            "after cooldown expires"
+        );
         assert_eq!(mobile.rumble_mixer.effective_device_amplitude(300), 0);
     }
 }

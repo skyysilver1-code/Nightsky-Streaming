@@ -1,5 +1,7 @@
 package com.limelight.binding.video;
 
+import android.os.Build;
+
 import com.limelight.nvstream.jni.MoonBridge;
 
 import java.nio.Buffer;
@@ -41,6 +43,7 @@ public final class HdrBitstream {
     public static int queuedLength(boolean dolbyVision, ByteBuffer data, int length) {
         if (!dolbyVision) return length;
         int end = length;
+        while (end >= 8 && data.getLong(end - 8) == 0) end -= 8;
         while (end > 0 && data.get(end - 1) == 0) {
             end--;
         }
@@ -80,8 +83,19 @@ public final class HdrBitstream {
     /** {@link #rpuQueuedLength(byte[], int)} for a frame handed over in place. */
     public static int rpuQueuedLength(ByteBuffer data, int length) {
         int end = queuedLength(true, data, length);
-        for (int i = end - 4; i >= Math.max(0, end - RPU_SEARCH_BYTES); i--) {
-            if (data.get(i) == 0 && data.get(i + 1) == 0 && data.get(i + 2) == 1) return isRpu(data.get(i + 3)) ? end : -1;
+        int first = Math.max(0, end - RPU_SEARCH_BYTES);
+        int i = end - 4;
+        while (i >= first) {
+            if (i - first >= 7 && !containsZero(data.getLong(i - 7))) {
+                i -= 8;
+                continue;
+            }
+            int stop = Math.max(i - 7, first);
+            for (; i >= stop; i--) {
+                if (data.get(i) == 0 && data.get(i + 1) == 0 && data.get(i + 2) == 1) {
+                    return isRpu(data.get(i + 3)) ? end : -1;
+                }
+            }
         }
         return -1;
     }
@@ -107,17 +121,27 @@ public final class HdrBitstream {
      * "oriInFmt[Hdr HDRVIVID -> SDR]". With no dynamic metadata at all (hdr_dynamic_metadata off)
      * its Dolby Vision decoder showed the same stream as HDR10, and its AV1 decoder shows HDR10+.
      * Only HEVC streams ({@code videoFormat}), through the HEVC or the Dolby Vision profile 8
-     * decoder: AV1 has no Vivid carriage, and a profile 10 decoder gets AV1 OBUs.
+     * decoder: AV1 has no Vivid carriage, and a profile 10 decoder gets AV1 OBUs. Dolby's own
+     * decoder name says nothing of the chip under it, so the chip's maker decides there (Android 12).
      */
     public static boolean dropsVivid(String decoderName, int videoFormat) {
         String name = decoderName.toLowerCase(java.util.Locale.ROOT);
         boolean hevc = (videoFormat & MoonBridge.VIDEO_FORMAT_MASK_H265) != 0;
-        return hevc && (name.startsWith("c2.mtk.") || name.startsWith("omx.mtk."));
+        return hevc && (name.startsWith("c2.mtk.") || name.startsWith("omx.mtk.") ||
+                name.startsWith("c2.dolby.") && isMediaTekChip());
+    }
+
+    private static boolean isMediaTekChip() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || Build.SOC_MANUFACTURER == null) return false;
+        String maker = Build.SOC_MANUFACTURER.trim().toLowerCase(java.util.Locale.ROOT);
+        return maker.startsWith("mediatek") || maker.equals("mtk");
     }
 
     private static final int HEVC_LAST_VCL = 31;
     private static final int HEVC_PREFIX_SEI = 39;
     private static final int SEI_USER_DATA_REGISTERED_ITU_T_T35 = 4;
+    /** The T.35 header of an HDR10+ message: USA, provider Samsung (0x003C), provider-oriented code 0x0001. */
+    private static final byte[] HDR10_PLUS_T35 = {(byte) 0xB5, 0x00, 0x3C, 0x00, 0x01};
     /** The T.35 header of an HDR Vivid message: China, provider CUVA (0x0004), provider-oriented code 0x0005. */
     private static final byte[] VIVID_T35 = {0x26, 0x00, 0x04, 0x00, 0x05};
 
@@ -129,43 +153,66 @@ public final class HdrBitstream {
      * <p>
      * The Rubylight host sends HDR10+ and HDR Vivid with every HDR frame, each message in its own
      * prefix SEI NAL unit (hdr_dynamic::hevc_t35_sei), before the first slice.
+     * <p>
+     * With {@code hdr10Plus} the range is the first run of HDR10+ and HDR Vivid units, for a Dolby
+     * Vision decoder: beside the frame's Dolby Vision data the HDR10+ SEI leaves the picture black
+     * on MediaTek's (Fire TV 4K sticks, Google TV Streamer and TCL TVs, androidx/media issue 1895).
+     * Kodi and a Media3 proposal (pull request 3085) leave it out there too.
      */
-    public static boolean findVividSei(byte[] data, int length, int[] range) {
+    public static boolean findVividSei(byte[] data, int length, boolean hdr10Plus, int[] range) {
+        boolean found = false;
         int code = startCode(data, 0, length);
         while (code >= 0) {
             int header = code + 3;
-            if (header + 1 >= length) return false;
+            if (header + 1 >= length) return found;
             int type = (data[header] >> 1) & 0x3F;
-            if (type <= HEVC_LAST_VCL) return false;
+            if (type <= HEVC_LAST_VCL) return found;
             int next = startCode(data, header, length);
             int end = next < 0 ? length : unitStart(data, next);
-            if (type == HEVC_PREFIX_SEI && isVivid(data, header + 2, end)) {
-                range[0] = unitStart(data, code);
+            if (type == HEVC_PREFIX_SEI && (isT35(data, header + 2, end, VIVID_T35) ||
+                    hdr10Plus && isT35(data, header + 2, end, HDR10_PLUS_T35))) {
+                if (!found) range[0] = unitStart(data, code);
                 range[1] = end;
+                if (!hdr10Plus) return true;
+                found = true;
+            } else if (found) {
                 return true;
             }
             code = next;
         }
-        return false;
+        return found;
+    }
+
+    public static boolean findVividSei(byte[] data, int length, int[] range) {
+        return findVividSei(data, length, false, range);
     }
 
     public static boolean findVividSei(ByteBuffer data, int length, int[] range) {
+        return findVividSei(data, length, false, range);
+    }
+
+    public static boolean findVividSei(ByteBuffer data, int length, boolean hdr10Plus, int[] range) {
+        boolean found = false;
         int code = startCode(data, 0, length);
         while (code >= 0) {
             int header = code + 3;
-            if (header + 1 >= length) return false;
+            if (header + 1 >= length) return found;
             int type = (data.get(header) >> 1) & 0x3F;
-            if (type <= HEVC_LAST_VCL) return false;
+            if (type <= HEVC_LAST_VCL) return found;
             int next = startCode(data, header, length);
             int end = next < 0 ? length : unitStart(data, next);
-            if (type == HEVC_PREFIX_SEI && isVivid(data, header + 2, end)) {
-                range[0] = unitStart(data, code);
+            if (type == HEVC_PREFIX_SEI && (isT35(data, header + 2, end, VIVID_T35) ||
+                    hdr10Plus && isT35(data, header + 2, end, HDR10_PLUS_T35))) {
+                if (!found) range[0] = unitStart(data, code);
                 range[1] = end;
+                if (!hdr10Plus) return true;
+                found = true;
+            } else if (found) {
                 return true;
             }
             code = next;
         }
-        return false;
+        return found;
     }
 
     /** The number of bytes {@link #put} queues: {@code length} without the range {@code drop}, if any. */
@@ -225,8 +272,8 @@ public final class HdrBitstream {
         return view;
     }
 
-    /** Whether the SEI payload at {@code at} is a T.35 message with the HDR Vivid header. */
-    private static boolean isVivid(byte[] data, int at, int end) {
+    /** Whether the SEI payload at {@code at} is a T.35 message with this header. */
+    private static boolean isT35(byte[] data, int at, int end, byte[] t35) {
         int payloadType = 0;
         while (at < end && data[at] == (byte) 0xFF) {
             payloadType += 255;
@@ -235,14 +282,14 @@ public final class HdrBitstream {
         if (at >= end || payloadType + (data[at++] & 0xFF) != SEI_USER_DATA_REGISTERED_ITU_T_T35) return false;
         while (at < end && data[at] == (byte) 0xFF) at++;
         at++;
-        if (at + VIVID_T35.length > end) return false;
-        for (int i = 0; i < VIVID_T35.length; i++) {
-            if (data[at + i] != VIVID_T35[i]) return false;
+        if (at + t35.length > end) return false;
+        for (int i = 0; i < t35.length; i++) {
+            if (data[at + i] != t35[i]) return false;
         }
         return true;
     }
 
-    private static boolean isVivid(ByteBuffer data, int at, int end) {
+    private static boolean isT35(ByteBuffer data, int at, int end, byte[] t35) {
         int payloadType = 0;
         while (at < end && data.get(at) == (byte) 0xFF) {
             payloadType += 255;
@@ -252,9 +299,9 @@ public final class HdrBitstream {
         // The size, whose value does not matter here.
         while (at < end && data.get(at) == (byte) 0xFF) at++;
         at++;
-        if (at + VIVID_T35.length > end) return false;
-        for (int i = 0; i < VIVID_T35.length; i++) {
-            if (data.get(at + i) != VIVID_T35[i]) return false;
+        if (at + t35.length > end) return false;
+        for (int i = 0; i < t35.length; i++) {
+            if (data.get(at + i) != t35[i]) return false;
         }
         return true;
     }
@@ -267,19 +314,40 @@ public final class HdrBitstream {
         return -1;
     }
 
+    // Subtraction sets a high bit in a previously low byte iff the word has a
+    // zero byte, in either byte order. Check candidate start positions in groups
+    // of eight, allowing the rest of the start code to cross the word boundary.
+    private static boolean containsZero(long word) {
+        return ((word - 0x0101010101010101L) & ~word & 0x8080808080808080L) != 0;
+    }
+
     static int startCode(ByteBuffer data, int from, int length) {
-        for (int i = from; i + 2 < length; i++) {
-            if (data.get(i) == 0 && data.get(i + 1) == 0 && data.get(i + 2) == 1) return i;
+        // The common case is a three- or four-byte start code at the buffer head.
+        int i = from;
+        int end = length - 2;
+        if (i < end && data.get(i) == 0 && data.get(i + 1) == 0) {
+            if (data.get(i + 2) == 1) return i;
+            if (i + 1 < end && data.get(i + 2) == 0 && data.get(i + 3) == 1) return i + 1;
+        }
+        while (i < end) {
+            if (end - i >= 8 && !containsZero(data.getLong(i))) {
+                i += 8;
+                continue;
+            }
+            int stop = i + Math.min(8, end - i);
+            for (; i < stop; i++) {
+                if (data.get(i) == 0 && data.get(i + 1) == 0 && data.get(i + 2) == 1) return i;
+            }
         }
         return -1;
     }
 
     /** A start code's offset, with the zero_byte of a four-byte start code. */
-    private static int unitStart(byte[] data, int code) {
+    static int unitStart(byte[] data, int code) {
         return code > 0 && data[code - 1] == 0 ? code - 1 : code;
     }
 
-    private static int unitStart(ByteBuffer data, int code) {
+    static int unitStart(ByteBuffer data, int code) {
         return code > 0 && data.get(code - 1) == 0 ? code - 1 : code;
     }
 

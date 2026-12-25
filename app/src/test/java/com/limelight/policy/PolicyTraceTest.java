@@ -1,12 +1,8 @@
 package com.limelight.policy;
 
-import android.app.Application;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.lang.reflect.Constructor;
@@ -29,15 +25,13 @@ import static org.junit.Assert.assertTrue;
  * against the Java policies, so they stay equal to nightjar-policy. org.json is only real under
  * Robolectric.
  */
-@RunWith(org.robolectric.RobolectricTestRunner.class)
-@Config(sdk = 28, application = Application.class)
 public class PolicyTraceTest {
     // Gradle runs unit tests in the app module.
     private static final File TRACES = new File("../protocol/policy/tests/traces");
     /** Every module folder, each with at least one Java trace, so a renamed or emptied folder fails. */
     private static final List<String> MODULES = Arrays.asList("bitrate", "client_hint", "continue_here", "health", "launch", "pyrowave", "quality", "recovery", "safe_area", "stick");
     private static final String RECOVERY = "{\"rust\": \"recovery::StreamRecoveryPolicy\", \"java\": \"com.limelight.policy.RecoveryPolicyTrace\","
-            + " \"new\": [0, 0], \"calls\": [{\"call\": \"next_delay\", \"args\": [%s, -1], \"expect\": 1000}]}";
+            + " \"new\": [0, 0], \"calls\": [{\"call\": \"next_delay\", \"args\": [%s, -1], \"expect\": 0}]}";
 
     @Test public void everyTraceMatchesTheJavaPolicy() throws Exception {
         assertTrue("no Java traces under " + TRACES, replayAll(TRACES, MODULES) > 0);
@@ -75,10 +69,10 @@ public class PolicyTraceTest {
     @Test public void aWrongExpectationFails() throws Exception {
         String trace = "{\"rust\": \"recovery::StreamRecoveryPolicy\", \"java\": \"com.limelight.policy.RecoveryPolicyTrace\","
                 + " \"new\": [0, 0], \"calls\": [{\"call\": \"next_delay\", \"args\": [5, -1], \"expect\": %d}]}";
-        replay(new JSONObject(String.format(trace, 1000)));
+        replay(new JSONObject(String.format(trace, 0)));
         AssertionError error = assertThrows(AssertionError.class,
                 () -> replay(new JSONObject(String.format(trace, 2000))));
-        assertTrue(error.getMessage(), error.getMessage().contains("expected 2000, got 1000"));
+        assertTrue(error.getMessage(), error.getMessage().contains("expected 2000, got 0"));
     }
 
     /** Replays every trace with a Java class and returns how many ran. */

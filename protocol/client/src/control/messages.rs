@@ -129,6 +129,8 @@ pub enum ClientMessage {
     ClipboardSync(rubylight_protocol::clipboard_sync::Frame),
     /// Starts or stops Frame Warp (0x5543): the host's model, tags, HUD mask and meta.
     FrameWarpRequest(rubylight_protocol::frame_warp_v2::RequestV2),
+    /// Starts or stops motion cover (0x5559): the host's messages about how each picture moved.
+    MotionCoverRequest(rubylight_protocol::motion_cover::Request),
     /// When each video packet arrived, for the host's congestion control (0x5547).
     TransportFeedback(rubylight_protocol::transport_feedback::TransportFeedback),
     /// Asks the host to pause or resume the running game, or for its state (0x554B). The host
@@ -142,6 +144,11 @@ pub enum ClientMessage {
     /// A Couch Party Audio control command (0x554C): own mix, per-guest slot override, or
     /// owner-only PC speaker mirror toggle.
     PartyAudio(rubylight_protocol::party_audio::PartyAudioCommand),
+    /// Says which of a foldable's two screens is in use, or takes that back (0x555E), on a stream
+    /// launched with `rlScreenChange=1`. The host answers a selection with a
+    /// [`ControlEvent::ScreenChange`](super::events::ControlEvent) of the same sequence. Only
+    /// Android sends it.
+    ScreenChange(rubylight_protocol::screen_change::Request),
 }
 
 impl ClientMessage {
@@ -173,10 +180,12 @@ impl ClientMessage {
             Self::Usb(_) => ptype::USB,
             Self::ClipboardSync(_) => ptype::CLIPBOARD_SYNC,
             Self::FrameWarpRequest(_) => ptype::FRAME_WARP_REQUEST,
+            Self::MotionCoverRequest(_) => ptype::MOTION_COVER,
             Self::TransportFeedback(_) => ptype::TRANSPORT_FEEDBACK,
             Self::QuickSuspend(_) => ptype::QUICK_SUSPEND,
             Self::StreamDvr(_) => ptype::STREAM_DVR,
             Self::PartyAudio(_) => ptype::PARTY_AUDIO,
+            Self::ScreenChange(_) => ptype::SCREEN_CHANGE,
         }
     }
 
@@ -254,6 +263,7 @@ impl ClientMessage {
                 }
             }
             Self::FrameWarpRequest(request) => out.extend_from_slice(&request.encode()),
+            Self::MotionCoverRequest(request) => out.extend_from_slice(&request.encode()),
             // `is_valid` refused what does not encode.
             Self::TransportFeedback(report) => {
                 let _ = report.encode_into(out);
@@ -269,6 +279,7 @@ impl ClientMessage {
                     out.extend_from_slice(&bytes);
                 }
             }
+            Self::ScreenChange(request) => out.extend_from_slice(&request.encode()),
         }
     }
 
@@ -299,8 +310,9 @@ impl ClientMessage {
             | Self::CaptureClockRequest(_)
             | Self::ControllerMicrophone(_)
             | Self::TransportFeedback(_) => Delivery::Unsequenced,
-            // A lost report is replaced half a second later, a lost FEC report or summary a
-            // second later.
+            // Explicit VRR/mode release is one-shot and must not be silently dropped; periodic
+            // phase-lock, FEC report, and summary packets are replaced shortly after.
+            Self::PhaseLockReport(report) if report.is_release_report() => Delivery::Reliable,
             Self::PhaseLockReport(_) | Self::FecReport(_) | Self::FecSummary(_) => {
                 Delivery::Unreliable
             }
@@ -329,7 +341,9 @@ impl ClientMessage {
             | Self::TransportFeedback(_)
             | Self::QuickSuspend(_)
             | Self::StreamDvr(_)
-            | Self::PartyAudio(_) => Some(self.message_type()),
+            | Self::PartyAudio(_)
+            | Self::MotionCoverRequest(_)
+            | Self::ScreenChange(_) => Some(self.message_type()),
             Self::CursorShapeRequest {
                 enabled: true,
                 want_position: true,
@@ -383,6 +397,10 @@ impl ClientMessage {
             // The host echoes the id; 0 marks its own reports.
             Self::QuickSuspend(request) => request.request_id != 0 && request.flags == 0,
             Self::PartyAudio(command) => command.is_valid(),
+            // What the host would drop: sequence 0, or a picture without a size.
+            Self::ScreenChange(request) => {
+                rubylight_protocol::screen_change::Request::decode(&request.encode()).is_some()
+            }
             // Only the client's kinds, and only what encodes.
             Self::Usb(message) => match message {
                 UsbMessage::AttachRequest {
@@ -477,8 +495,18 @@ mod tests {
             Delivery::Unsequenced
         );
         assert_eq!(
-            ClientMessage::PhaseLockReport(phase_lock::Report::default()).delivery(),
+            ClientMessage::PhaseLockReport(phase_lock::Report {
+                frames: 30,
+                period_ns: 16_666_667,
+                lead_ns: 1_500_000,
+                spread_ns: 200_000,
+            })
+            .delivery(),
             Delivery::Unreliable
+        );
+        assert_eq!(
+            ClientMessage::PhaseLockReport(phase_lock::Report::RELEASE).delivery(),
+            Delivery::Reliable
         );
         assert!(!ClientMessage::ServerCommand(vec![1, 2]).is_valid());
         assert!(ClientMessage::ServerCommand(vec![1, 2, 3, 4]).is_valid());

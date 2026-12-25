@@ -1,8 +1,11 @@
 package com.limelight.binding.input;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.preference.PreferenceManager;
 import android.view.KeyEvent;
+
+import com.limelight.utils.ImportedJson;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -83,7 +86,11 @@ public final class KeyboardShortcuts {
         if ((entries == null || entries.isEmpty()) && hasUnreadableStored(context)) {
             return;
         }
-        PreferenceManager.getDefaultSharedPreferences(context).edit().putString(PREF, encode(entries)).apply();
+        SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(context);
+        SharedPreferences.Editor editor = preferences.edit().putString(PREF, encode(entries));
+        PadShortcuts.keepFitting(preferences, editor, entries);
+        WheelSlots.follow(preferences, editor, load(context), entries);
+        editor.apply();
     }
 
     /**
@@ -117,7 +124,7 @@ public final class KeyboardShortcuts {
     public static List<Shortcut> parse(String json) {
         if (json == null || json.length() > MAX_BYTES) throw new IllegalArgumentException("Shortcut file is too large");
         try {
-            JSONObject document = new JSONObject(json);
+            JSONObject document = ImportedJson.object(json);
             if (document.has("version") && document.getInt("version") != 1) {
                 throw new IllegalArgumentException("Unsupported shortcut version");
             }

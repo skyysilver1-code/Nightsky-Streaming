@@ -88,6 +88,7 @@ final class NvHttpJson {
             String msg = err.optString("message", "Request failed");
             if ("launch_timeout".equals(kind)) throw new NvHTTP.LaunchTimeoutException(err.optInt("seconds", 120));
             if ("not_found".equals(kind)) throw new FileNotFoundException(msg);
+            if ("certificate_mismatch".equals(kind)) throw new NvHTTP.AnotherPcException();
             if ("unsupported_version".equals(kind)) throw new HardwareMetrics.UnsupportedVersionException();
             if (illegalArgument && "invalid_argument".equals(kind)) throw new IllegalArgumentException(msg);
             if ("malformed".equals(kind) && xmlErrors && !isWireLimitError(msg)) {
@@ -95,7 +96,7 @@ final class NvHttpJson {
             }
             if ("status".equals(kind)) {
                 int code = err.has("error_code") ? err.getInt("error_code") : err.optInt("http_status", 500);
-                throw new HostHttpResponseException(code, err.optString("error_message", msg));
+                throw new HostHttpResponseException(code, err.optString("error_message", msg), err.optString("refusal"));
             }
             if (err.has("http_status")) throw new HostHttpResponseException(err.getInt("http_status"), msg);
             throw new IOException(msg);

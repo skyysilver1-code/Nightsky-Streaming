@@ -1057,7 +1057,6 @@ mod linux {
     const VIDIOC_STREAMOFF: u32 = ioc(1, 19, 4);
     const VIDIOC_G_CTRL: u32 = iowr(27, std::mem::size_of::<Control>());
     const VIDIOC_S_CTRL: u32 = iowr(28, std::mem::size_of::<Control>());
-    const VIDIOC_G_EXT_CTRLS: u32 = iowr(71, std::mem::size_of::<ExtControls>());
     const VIDIOC_S_EXT_CTRLS: u32 = iowr(72, std::mem::size_of::<ExtControls>());
     const VIDIOC_DQEVENT: u32 = ioc(2, 89, std::mem::size_of::<Event>());
     const VIDIOC_SUBSCRIBE_EVENT: u32 = ioc(1, 90, std::mem::size_of::<EventSubscription>());
@@ -1503,7 +1502,7 @@ mod linux {
         /// Reclaims every finished OUTPUT buffer without blocking (`EAGAIN` ends the sweep).
         fn reclaim_outputs(&self, state: &mut State) -> Result<()> {
             loop {
-                let mut planes = vec![Plane::default(); self.outputs_planes_len()];
+                let mut planes = [Plane::default()];
                 let mut buffer = Buffer {
                     buf_type: BUF_TYPE_OUTPUT_MPLANE,
                     memory: MEMORY_MMAP,
@@ -1530,10 +1529,6 @@ mod linux {
                     Err(error) => return Err(error),
                 }
             }
-        }
-
-        fn outputs_planes_len(&self) -> usize {
-            1
         }
 
         /// Lease-drop path: frees the buffer in the ledger and hands it back to the driver,
@@ -1566,6 +1561,9 @@ mod linux {
 
     impl Drop for Inner {
         fn drop(&mut self) {
+            // Stop both V4L2 streams before unmapping output buffers or closing exported FDs.
+            let _ = self.stream(BUF_TYPE_CAPTURE_MPLANE, false);
+            let _ = self.stream(BUF_TYPE_OUTPUT_MPLANE, false);
             for capture in &self.captures {
                 for fd in &capture.export_fds {
                     if *fd >= 0 {
@@ -1580,8 +1578,6 @@ mod linux {
                     unsafe { libc::munmap(output.ptr as *mut _, output.len) };
                 }
             }
-            let _ = self.stream(BUF_TYPE_CAPTURE_MPLANE, false);
-            let _ = self.stream(BUF_TYPE_OUTPUT_MPLANE, false);
         }
     }
 
@@ -1598,11 +1594,6 @@ mod linux {
     }
 
     impl OutputLease {
-        /// The capture buffer this lease holds (session-internal identity, for logging).
-        pub fn buffer_index(&self) -> u32 {
-            self.index
-        }
-
         /// The generation of the session that decoded this picture.
         pub fn generation(&self) -> u64 {
             self.generation
@@ -2160,7 +2151,9 @@ mod linux {
                 std::time::Instant::now()
                     + std::time::Duration::from_millis(u64::from(timeout_ms as u32))
             });
-            let mut planes = vec![Plane::default(); self.inner.num_planes];
+            // Capture negotiation accepts only one or two memory planes.
+            let mut storage = [Plane::default(); 2];
+            let planes = &mut storage[..self.inner.num_planes];
 
             loop {
                 {
@@ -2325,7 +2318,7 @@ mod linux {
                     .export_fds
                     .iter()
                     .zip(&self.inner.captures[index as usize].layouts)
-                    .zip(&planes)
+                    .zip(planes.iter())
                 {
                     let Some(layout) = lease_plane_layout(*base_layout, dq_plane.data_offset)
                     else {
@@ -2382,24 +2375,6 @@ mod linux {
                 .field("codec", &self.inner.params.codec)
                 .finish()
         }
-    }
-
-    /// Unused-by-demo kept ABI-visible: `VIDIOC_G_CTRL`/`VIDIOC_G_EXT_CTRLS` are part of the
-    /// control surface (profile reads for logging/tuning) even though open only sets values.
-    #[allow(dead_code)]
-    fn get_control(fd: BorrowedFd<'_>, id: u32) -> Result<i32> {
-        let mut control = Control {
-            id,
-            ..Default::default()
-        };
-        // SAFETY: `control` is a live v4l2_control for VIDIOC_G_CTRL on `fd`.
-        unsafe { ioctl(fd, VIDIOC_G_CTRL, &mut control, "VIDIOC_G_CTRL")? };
-        Ok(control.value)
-    }
-
-    #[allow(dead_code)]
-    fn ext_controls_request() -> (u32, u32) {
-        (VIDIOC_G_EXT_CTRLS, VIDIOC_S_EXT_CTRLS)
     }
 
     #[cfg(all(test, target_pointer_width = "64"))]

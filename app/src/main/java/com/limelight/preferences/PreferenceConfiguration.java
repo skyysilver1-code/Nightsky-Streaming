@@ -8,6 +8,7 @@ import android.view.Display;
 
 import com.limelight.binding.audio.MicGain;
 import com.limelight.binding.audio.MicProcessing;
+import com.limelight.binding.input.keyboard.PcKeyGroups;
 import com.limelight.binding.input.touch.FingerTapGesture;
 import com.limelight.binding.video.UpscalingPolicy;
 import com.limelight.computers.HostCapabilityCache;
@@ -58,7 +59,10 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public int triggerDeadzonePercentage = DEFAULT_TRIGGER_DEADZONE;
     public int oscOpacity;
     // stretchVideo mirrors videoScaling == STRETCH for the renderers; change both with setVideoScaling.
-    public boolean stretchVideo, playHostAudio, disableWarnings;
+    public boolean stretchVideo, playHostAudio;
+    /** The sound is placed around the player, by this device or the PC ({@code binding.audio.SpatialSound}). */
+    public boolean spatialSound;
+    public boolean disableWarnings = DEFAULT_DISABLE_TOASTS;
     public int videoScaling = VideoScaling.FIT, videoAlignment = VideoScaling.CENTER;
     public int streamOrientation = StreamOrientation.AUTO;
     public boolean enableMic;
@@ -142,12 +146,16 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public volatile String overlayPosition = "top_left";
     /** Append this device's battery percentage and local clock time to the compact performance overlay. */
     public volatile boolean compactOverlayDeviceInfo;
-    /** How opaque the performance overlay is, in percent (20 to 100); 100 is how it always looked. */
+    /** The performance overlay's size in percent, 0 for Automatic (OverlaySizeChoice). */
+    public volatile int overlaySize;
+    /** How opaque the performance overlay's panel is, in percent (20 to 100): at 100 nothing shines through. */
     public volatile int overlayOpacity = com.limelight.binding.video.PerformanceOverlay.OPACITY_DEFAULT;
     /** Runtime flag: whether packed 4:4:4 fallback may be tried for this stream (mirrors enableYuv444 unless disabled on retry/negotiation). */
     public boolean packed444;
     /** Shifts each picture by the camera turn the host has not drawn yet (docs/frame-warp.md). */
     public boolean frameWarp;
+    /** Moves the last whole picture on with the game's camera while the next ones are missing (docs/frame-warp.md). */
+    public boolean motionCover;
     public boolean bindAllUsb;
     public boolean mouseEmulation;
     public boolean gamepadRadialWheel;
@@ -173,7 +181,17 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
         return captureSystemKeys && !(systemKeysFullscreenOnly && inWindow);
     }
 
+    /**
+     * {@link #sendsSystemKeys(boolean)} unless the stream's hotkey or Control Center row has said otherwise
+     * ({@code toggled}, null while unused): that choice holds until the stream ends.
+     */
+    public boolean sendsSystemKeys(boolean inWindow, Boolean toggled) {
+        return toggled != null ? toggled : sendsSystemKeys(inWindow);
+    }
+
     public boolean rightAltAsMeta;
+    /** Workstation keyboard shortcut routing ("smart", "local", or "remote"). */
+    public String workShortcutMode = "smart";
     public boolean keyboardFollowsTextFields;
     public boolean clipboardSync;
     public AnalogStickForScrolling analogStickForScrolling;
@@ -214,6 +232,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     /** The on-screen PC keyboard layout id or "auto", size, and opacity. */
     public String pcKeyboardLayout;
     public int pcKeyboardSize, pcKeyboardOpacity;
+    public PcKeyGroups pcKeyGroups = PcKeyGroups.ALL;
     public String fourFingerTap = FingerTapGesture.NONE;
     /** Nightsky: the key combinations for finger taps and swipes, from Finger shortcuts. */
     public com.limelight.binding.input.touch.FingerShortcuts fingerShortcuts = new com.limelight.binding.input.touch.FingerShortcuts();
@@ -231,7 +250,14 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public MoonBridge.AudioConfiguration audioConfiguration;
     /** Preferred Android audio output route: auto, hdmi, speaker, bluetooth, or usb (nightjar#285). */
     public String audioOutputDevice = "auto";
+    /** The stream's sound plays as media instead of as a game, for LE Audio earbuds (nightjar#441). */
+    public boolean soundAsMedia;
     public int framePacing;
+    /**
+     * Ultra low latency: {@link #framePacing} is FRAME_PACING_MIN_LATENCY, and no picture is held for a turn of
+     * its own either. Off for every other choice and while Variable refresh rate paces the stream.
+     */
+    public boolean ultraLowLatency;
     /** Desktop pointer: the Mouse mode is {@link MouseModeChoice#DESKTOP}. */
     public boolean absoluteMouseMode;
     /** Mouse mode ({@link MouseModeChoice}): Captured, Desktop pointer or Automatic. */
@@ -240,31 +266,135 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean muteAudio;
     /** Mute in background: silence while another app is in front ({@code GameLifecycle.followFocusForAudio}). */
     public boolean muteOnFocusLoss;
+    /** During calls: a call in another app leaves the sound and the microphone on. A phone call always pauses them. */
+    public boolean keepPlayingDuringCalls;
     public boolean dualScreen;
     public String secondScreenResolution = SECOND_SCREEN_NATIVE;
     public boolean audioPassthrough;
+    /** One Dolby codec bit, or zero for Automatic. */
+    public int audioPassthroughCodec;
     public boolean reduceRefreshRate;
     public boolean fullRange;
     public boolean gamepadMotionSensors;
     public boolean gamepadTouchpadAsMouse;
     public boolean gamepadMotionSensorsFallbackToDevice;
+    /** The controller button that lets the gyro through ({@code list_gyro_button}); "always" needs none. */
+    public String gyroButton = DEFAULT_GYRO_BUTTON;
     public boolean reportDeviceBattery;
     /** The HEVC low-latency mode is Off; reference-frame invalidation for HEVC goes with it. */
     public boolean disableHevcLowLatency;
+    /** Opt-in MediaTek decoder low-latency tuning mode ({@code list_mtk_low_latency_mode}). */
+    public static final String MTK_LOW_LATENCY_MODE_PREF_STRING = "list_mtk_low_latency_mode";
+    public static final int MTK_LOW_LATENCY_AUTO = 0;
+    public static final int MTK_LOW_LATENCY_BOOST = 1;
+    public static final int MTK_LOW_LATENCY_OFF = 2;
+    /** Full frame rate on MediaTek TVs that show every second picture; Auto on every other device. */
+    public static final int MTK_LOW_LATENCY_TV_FULL_RATE = 3;
+    /** The low-latency flags of AV1 decoders ({@code list_av1_low_latency_mode}). */
+    public static final String AV1_LOW_LATENCY_MODE_PREF_STRING = "list_av1_low_latency_mode";
+    /** Sent, except to a decoder that hung with them ({@link com.limelight.binding.video.VendorKeyHangs}). */
+    public static final int AV1_LOW_LATENCY_AUTO = 0;
+    /** Sent also to a decoder that hung with them in an earlier stream. */
+    public static final int AV1_LOW_LATENCY_ON = 1;
+    public static final int AV1_LOW_LATENCY_OFF = 2;
+    /** Low-latency direct frame release method ({@code list_low_latency_release_mode}). */
+    public static final String LOW_LATENCY_RELEASE_MODE_PREF_STRING = "list_low_latency_release_mode";
+    public static final int LOW_LATENCY_RELEASE_STANDARD = 0;
+    public static final int LOW_LATENCY_RELEASE_HOST_TIMING = 1;
+    public static final int LOW_LATENCY_RELEASE_FAST_VSYNC = 2;
+    public static final int LOW_LATENCY_RELEASE_IMMEDIATE = 3;
+
     /** Auto or On while {@link #disableHevcLowLatency} is false; use {@link #hevcLowLatency()}. */
     public int hevcLowLatencyMode;
+    /** {@link #AV1_LOW_LATENCY_AUTO}, ON or OFF. */
+    public int av1LowLatencyMode;
+    /** MediaTek tuning profile ({@link #MTK_LOW_LATENCY_AUTO}, BOOST, OFF or TV_FULL_RATE). */
+    public int mtkLowLatencyMode;
+    /** Low-latency direct output release method ({@link #LOW_LATENCY_RELEASE_STANDARD} by default). */
+    public int lowLatencyReleaseMode = LOW_LATENCY_RELEASE_STANDARD;
     public boolean phonePerformanceHints;
     public String decoderCpuWarmup = "off";
     public boolean fractionalVsync;
+    /** Display phase lock (0x5530): report display latch timing to compatible hosts. */
+    public boolean phaseLock = true;
     public boolean clientRoaming, roamingMetered;
     /** Jumbo video packets (Rubylight's MaxVideoPacket and x-rl-max-packet-size). Off by default. */
     public boolean jumboFrames;
+    /** Keep Wi-Fi awake (Rubylight's WifiKeepAwakeVersion and x-rl-video[0].wifiKeepAwake). Off by default. */
+    public boolean wifiKeepAwake;
     /** Play over the internet: a punched path to a PC that offers it, after every direct path. */
     public boolean internetPlay;
     /** Whether Nightjar is allowed to send Wake-on-LAN magic packets. */
     public boolean wakeOnLan = true;
     public boolean virtualDisplay, enableYuv444, vrr;
+    /** Layered VRR choice before gating by the target video display's ARR capability. */
+    public boolean vrrRequested;
+    /** Layered frame pacing before VRR forces Low latency pacing. */
+    public int baseFramePacing;
+    /** {@link #ultraLowLatency} of the same choice. */
+    boolean baseUltraLowLatency;
+    /** Saved reduce-refresh-rate setting before VRR suppresses it. */
+    public boolean baseReduceRefreshRate;
+    /** Saved content-rate setting before VRR suppresses it. */
+    public boolean baseContentRateFrameRate;
+    /** Layered launch refresh rate (x100) before VRR overrides it to panel max Hz. */
+    public int baseLaunchRefreshRateX100;
     public boolean contentRateFrameRate;
+
+    /** Takes a stored frame pacing choice, or one of a PC, game or profile. */
+    void setFramePacing(String choice) {
+        framePacing = PreferenceResolution.framePacingValue(choice);
+        ultraLowLatency = FramePacingChoice.isUltra(choice);
+    }
+
+    /** The same for the choice that counts whenever Variable refresh rate is off. */
+    void setBaseFramePacing(String choice) {
+        baseFramePacing = PreferenceResolution.framePacingValue(choice);
+        baseUltraLowLatency = FramePacingChoice.isUltra(choice);
+    }
+
+    /**
+     * The release method the stream uses. Following the PC's frame timing and Fast V-Sync both make pictures
+     * wait, so Ultra low latency leaves them out.
+     */
+    public int releaseMode() {
+        return ultraLowLatency && lowLatencyReleaseMode != LOW_LATENCY_RELEASE_IMMEDIATE
+                ? LOW_LATENCY_RELEASE_STANDARD : lowLatencyReleaseMode;
+    }
+
+    /**
+     * Whether a frame rate unlocked above the refresh the screen reports goes by the PC's frame times. Ultra low
+     * latency shows those pictures as they come instead.
+     */
+    public boolean unlockOnPcTimes() {
+        return unlockFps && !ultraLowLatency;
+    }
+
+    /**
+     * Applies VRR availability for the target display, keeping or restoring the user's underlying
+     * frame pacing and refresh-rate settings whenever VRR is unavailable or turned off.
+     */
+    public void applyVrrAvailability(boolean vrrOffered) {
+        this.vrr = vrrRequested && vrrOffered;
+        this.framePacing = this.vrr ? FRAME_PACING_MIN_LATENCY : baseFramePacing;
+        this.ultraLowLatency = !this.vrr && baseUltraLowLatency;
+        this.reduceRefreshRate = !this.vrr && baseReduceRefreshRate;
+        this.contentRateFrameRate = com.limelight.binding.video.DisplayFrameRatePolicy.tracksContentRate(
+                baseContentRateFrameRate, this.reduceRefreshRate, this.vrr, false);
+    }
+
+    /**
+     * Re-resolves VRR and its pacing/FPS overrides against the actual video output display
+     * (such as an external presentation display or after fallback to the handset display).
+     */
+    public void resolveVrrForDisplay(Display outputDisplay, int requestedFrameRate) {
+        boolean offered = com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedForDisplay(outputDisplay);
+        applyVrrAvailability(offered);
+        if (!this.vrr) {
+            this.fps = requestedFrameRate;
+            this.launchRefreshRateX100 = baseLaunchRefreshRateX100;
+        }
+    }
     public int virtualDisplayScale;
     public int virtualDisplayDpi;
     /** RTX HDR and RTX Video enhancement for this PC's streams (rlRtxHdr, rlRtxVideo). */
@@ -396,16 +526,25 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
         return PreferenceResolution.virtualDisplayDpi(stored);
     }
 
-    static int layeredFramePacing(Context context, PreferenceConfiguration config, String layerPacing) {
-        return PreferenceReader.layeredFramePacing(context, config, layerPacing);
-    }
-
     /** The bitrate for this configuration's size, frame rate, and codec when nobody chose one. */
     int automaticBitrateKbps() {
         if (videoFormat == FormatOption.FORCE_PYROWAVE) {
             return com.limelight.nvstream.PyroWaveBitrateFloor.defaultKbps(width, height, fps, 0);
         }
         return getDefaultBitrate(getResolutionText(width, height), Integer.toString(fps));
+    }
+
+    /** The highest bitrate the chosen codec takes. */
+    int maxBitrateKbps() {
+        return com.limelight.nvstream.StreamConfiguration.maxBitrateKbps(videoFormat == FormatOption.FORCE_PYROWAVE);
+    }
+
+    /**
+     * The bitrate as a stream with the chosen codec starts at it. One chosen for PyroWave stays saved when the codec
+     * changes, but counts and shows as the most the other codec takes, as on the desktop (stream_types.rs, start_bitrate).
+     */
+    void limitBitrateToCodec() {
+        bitrate = Math.min(bitrate, maxBitrateKbps());
     }
 
     static int framePacingValue(String str) {
@@ -490,6 +629,14 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
         editor.putBoolean(YUV444_PREF_STRING, automatic);
     }
 
+    /**
+     * Every stream of this process uses stream profile {@code id}, whatever its screen or network; null
+     * for the usual rules. For a split screen side, whose process streams that side alone.
+     */
+    public static void pinProfileForProcess(String id) {
+        PreferenceReader.pinnedProfile = id;
+    }
+
     public static PreferenceConfiguration readPreferences(Context context, String hostUuid) {
         return readPreferences(context, hostUuid, HostCapabilityCache.load(context, hostUuid));
     }
@@ -514,7 +661,14 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public static PreferenceConfiguration readPreferences(Context context, String hostUuid, HostCapabilities caps,
                                                           String appUuid, int appId, StreamLayers.Network network,
                                                           StreamScreen screen) {
-        return PreferenceReader.readLayered(context, hostUuid, caps, appUuid, appId, network, screen);
+        return readPreferences(context, hostUuid, caps, appUuid, null, appId, network, screen);
+    }
+
+    /** As above, also accepting the native library {@code stableId} as fallback when {@code appUuid} is empty. */
+    public static PreferenceConfiguration readPreferences(Context context, String hostUuid, HostCapabilities caps,
+                                                          String appUuid, String stableId, int appId,
+                                                          StreamLayers.Network network, StreamScreen screen) {
+        return PreferenceReader.readLayered(context, hostUuid, caps, appUuid, stableId, appId, network, screen);
     }
 
     /** The codec for all PCs, or the device's own choice when that is PyroWave too. */
@@ -606,12 +760,52 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
         PreferenceMigrations.migrateToNativeDefaults(context);
     }
 
+    /** Before the defaults of this version fill in what older settings don't hold. */
+    public static void keepEarlierPacing(Context context) {
+        PreferenceMigrations.keepEarlierPacing(context);
+    }
+
+    /** Right after a restore: a backup without a frame pacing is from a version whose default was Low latency. */
+    public static void keepPacingOfSettings(Context context) {
+        PreferenceMigrations.keepPacingOfSettings(context);
+    }
+
     /** The HEVC low-latency mode. */
     public static int readHevcLowLatencyMode(SharedPreferences prefs) {
         PreferenceMigrations.migrateNightskyHevcLowLatency(prefs);
         if (prefs.getBoolean(DISABLE_HEVC_LOW_LATENCY_PREF_STRING, false)) return HEVC_LOW_LATENCY_OFF;
         return "on".equals(prefs.getString(HEVC_LOW_LATENCY_MODE_PREF_STRING, "auto")) ?
                 HEVC_LOW_LATENCY_ON : HEVC_LOW_LATENCY_AUTO;
+    }
+
+    /** The low-latency flags of AV1 decoders: Auto by default. */
+    public static int readAv1LowLatencyMode(SharedPreferences prefs) {
+        String value = prefs.getString(AV1_LOW_LATENCY_MODE_PREF_STRING, "auto");
+        if ("on".equals(value)) return AV1_LOW_LATENCY_ON;
+        if ("off".equals(value)) return AV1_LOW_LATENCY_OFF;
+        return AV1_LOW_LATENCY_AUTO;
+    }
+
+    /** The MediaTek low-latency tuning mode: Auto by default, the others when opted in. */
+    public static int readMtkLowLatencyMode(SharedPreferences prefs) {
+        String value = prefs.getString(MTK_LOW_LATENCY_MODE_PREF_STRING, "auto");
+        if ("boost".equals(value)) return MTK_LOW_LATENCY_BOOST;
+        if ("off".equals(value)) return MTK_LOW_LATENCY_OFF;
+        if ("tv_full_rate".equals(value)) return MTK_LOW_LATENCY_TV_FULL_RATE;
+        return MTK_LOW_LATENCY_AUTO;
+    }
+
+    /** Parses the stored {@code list_low_latency_release_mode} string value. */
+    public static int parseLowLatencyReleaseMode(String value) {
+        if ("host_timing".equals(value)) return LOW_LATENCY_RELEASE_HOST_TIMING;
+        if ("fast_vsync".equals(value)) return LOW_LATENCY_RELEASE_FAST_VSYNC;
+        if ("immediate".equals(value)) return LOW_LATENCY_RELEASE_IMMEDIATE;
+        return LOW_LATENCY_RELEASE_STANDARD;
+    }
+
+    /** Low-latency direct output release method: Standard by default. */
+    public static int readLowLatencyReleaseMode(SharedPreferences prefs) {
+        return parseLowLatencyReleaseMode(prefs.getString(LOW_LATENCY_RELEASE_MODE_PREF_STRING, "standard"));
     }
 
     /** The HEVC low-latency mode the decoder uses: Off whenever {@link #disableHevcLowLatency} says so. */
@@ -630,6 +824,10 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
 
     static boolean migrateAutoReconnectDefault(SharedPreferences prefs) {
         return PreferenceMigrations.migrateAutoReconnectDefault(prefs);
+    }
+
+    static boolean migrateDisableWarningsDefault(SharedPreferences prefs) {
+        return PreferenceMigrations.migrateDisableWarningsDefault(prefs);
     }
 
     public String resolutionSource() {
@@ -670,6 +868,18 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
                 ? prefs.getInt(PC_KEYBOARD_OPACITY_PREF_STRING, fallback)
                 : fallback;
         return Math.max(30, Math.min(100, raw));
+    }
+
+    /** The groups of keys the PC keyboard shows, live: its header changes them during a stream. */
+    public static PcKeyGroups readPcKeyGroups(Context context) {
+        return PreferenceReader.pcKeyGroups(PreferenceManager.getDefaultSharedPreferences(context));
+    }
+
+    public static void savePcKeyGroups(Context context, PcKeyGroups groups) {
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putBoolean(PC_KEYBOARD_FUNCTION_PREF_STRING, groups.function)
+                .putBoolean(PC_KEYBOARD_NUMBERS_PREF_STRING, groups.numbers)
+                .putBoolean(PC_KEYBOARD_NAVIGATION_PREF_STRING, groups.navigation).apply();
     }
 
     public static PreferenceConfiguration readPreferences(Context context) {

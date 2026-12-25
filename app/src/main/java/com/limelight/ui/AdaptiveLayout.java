@@ -17,9 +17,6 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.lifecycle.Lifecycle;
 import androidx.lifecycle.LifecycleEventObserver;
 import androidx.lifecycle.LifecycleOwner;
-import androidx.window.core.layout.WindowSizeClass;
-import androidx.window.core.layout.WindowWidthSizeClass;
-import androidx.window.core.layout.WindowHeightSizeClass;
 import androidx.window.java.layout.WindowInfoTrackerCallbackAdapter;
 import androidx.window.layout.DisplayFeature;
 import androidx.window.layout.FoldingFeature;
@@ -27,6 +24,7 @@ import androidx.window.layout.WindowInfoTracker;
 import androidx.window.layout.WindowLayoutInfo;
 
 import com.limelight.R;
+import com.limelight.console.HomeView;
 
 /**
  * Manages system-bar/cutout/rounded-corner safe insets, foldable hinge pane placement, and
@@ -362,40 +360,25 @@ public final class AdaptiveLayout {
         return pane;
     }
 
-    public static int gridColumns(float widthDp, float heightDp, boolean computers, boolean smallIcons, boolean television) {
-        WindowSizeClass size = WindowSizeClass.compute(widthDp, heightDp);
-        if (computers && size.getWindowWidthSizeClass() == WindowWidthSizeClass.COMPACT &&
-                size.getWindowHeightSizeClass() != WindowHeightSizeClass.COMPACT) return 1;
-        int cellWidth = cellWidthDp(computers, smallIcons, television);
-        // A TV's posters and PC tiles have no gap of their own: each pads itself with its glow (see poster_glow).
-        int spacing = television ? 0 : 8;
-        return Math.max(1, (int) ((widthDp + spacing) / (cellWidth + spacing)));
-    }
-
     /**
      * A PC's games: 3 columns on a phone and 7 on a TV, whatever their size, so a slot's place never depends on the screen. A wider
-     * phone (a fold, landscape) and a handheld keep the cover's size and take more. Small icons add to each.
+     * phone (a fold, landscape) and a handheld keep the cover's size and take more. Small covers add to each, large ones are
+     * about a third wider.
      */
-    public static int appColumns(GlassForm form, float widthDp, boolean smallIcons) {
+    public static int appColumns(GlassForm form, float widthDp, HomeView.Size size) {
+        boolean large = size == HomeView.Size.LARGE;
         int columns;
         switch (form) {
             case TELEVISION:
-                columns = 7;
+                columns = large ? 5 : 7;
                 break;
             case HANDHELD:
-                columns = Math.max(5, (int) (widthDp / 150));
+                columns = large ? Math.max(4, (int) (widthDp / 190)) : Math.max(5, (int) (widthDp / 150));
                 break;
             default:
-                columns = Math.max(3, (int) (widthDp / 130));
+                columns = large ? Math.max(2, (int) (widthDp / 175)) : Math.max(3, (int) (widthDp / 130));
                 break;
         }
-        return smallIcons ? columns + (form == GlassForm.PHONE ? 1 : 2) : columns;
-    }
-
-    /** The width a grid column is sized for, in dp; the grid stretches columns to fill the row. */
-    public static int cellWidthDp(boolean computers, boolean smallIcons, boolean television) {
-        // A TV PC tile is 248dp with its 16dp glow on each side (dimen tile_cell).
-        if (television) return computers ? 280 : (smallIcons ? 144 : 200);
-        return computers ? 280 : (smallIcons ? 112 : 168);
+        return size == HomeView.Size.SMALL ? columns + (form == GlassForm.PHONE ? 1 : 2) : columns;
     }
 }

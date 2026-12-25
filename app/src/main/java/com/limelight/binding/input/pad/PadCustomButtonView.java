@@ -9,6 +9,7 @@ import android.view.View;
 import android.view.animation.AnimationUtils;
 
 import com.limelight.binding.input.LayoutGamepad;
+import com.limelight.binding.input.TouchGyroSensor;
 import com.limelight.ui.Haptics;
 
 /**
@@ -37,6 +38,7 @@ final class PadCustomButtonView extends View {
     private final RectF shapeRect = new RectF();
 
     private ModernController.PointerSink pointerSink;
+    TouchGyroSensor gyro;
     private LayoutGamepad gamepad;
     private int gamepadSlot = -1;
     private int secondaryGamepadSlot = -1;
@@ -159,14 +161,6 @@ final class PadCustomButtonView extends View {
         }
     }
 
-    boolean isLatched() {
-        return latched;
-    }
-
-    boolean isPressedState() {
-        return pressed;
-    }
-
     @Override
     public boolean hasOverlappingRendering() {
         return false;
@@ -193,7 +187,10 @@ final class PadCustomButtonView extends View {
             case MotionEvent.ACTION_MOVE: {
                 if (activePointerId == MotionEvent.INVALID_POINTER_ID) return false;
                 int index = event.findPointerIndex(activePointerId);
-                if (index < 0) return true;
+                if (index < 0) {
+                    holdGyro(latched);
+                    return true;
+                }
                 if (button.dragAim && dragAim.isAiming()) {
                     int history = event.getHistorySize();
                     for (int h = 0; h < history; h++) {
@@ -261,6 +258,9 @@ final class PadCustomButtonView extends View {
             pressLevel = 1f;
             applyAllNonSwitch(true);
         }
+        // A toggle button aims while it is switched on, every other one while the finger is on it. Some Android versions
+        // take the window's focus for a moment when the screen turns; that lets go of everything held, a toggle too.
+        holdGyro(pressed || latched);
         if (button.dragAim) {
             dragAim.begin(event.getX(index), event.getY(index));
         }
@@ -275,6 +275,7 @@ final class PadCustomButtonView extends View {
     }
 
     private void handleUp(long eventTimeMs) {
+        holdGyro(latched);
         activePointerId = MotionEvent.INVALID_POINTER_ID;
         dragAim.end();
         if (pendingSwitch) {
@@ -437,7 +438,12 @@ final class PadCustomButtonView extends View {
         if (gamepadChanged != null) gamepadChanged.run();
     }
 
+    private void holdGyro(boolean on) {
+        if (gyro != null) gyro.contact(this, on);
+    }
+
     void releaseInput() {
+        holdGyro(false);
         activePointerId = MotionEvent.INVALID_POINTER_ID;
         removeCallbacks(easeTick);
         removeCallbacks(pendingSwitchCommit);

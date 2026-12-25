@@ -7,6 +7,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Vibrator;
 import android.preference.ListPreference;
 import android.preference.Preference;
@@ -22,6 +24,8 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.input.touch.TouchMode;
 import com.limelight.binding.video.PyroWaveDecoderRenderer;
+import com.limelight.outside.GamesOutside;
+import com.limelight.pin.PinGate;
 import com.limelight.ui.AppTheme;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.ui.PicturePosition;
@@ -49,7 +53,7 @@ final class StreamSettingsRowBindings {
     }
 
     /** The saved PCs by name: the network tests are a PC's own, on its settings screen. Reads the database. */
-    private static List<com.limelight.nvstream.http.ComputerDetails> savedPcs(Context context) {
+    static List<com.limelight.nvstream.http.ComputerDetails> savedPcs(Context context) {
         List<com.limelight.nvstream.http.ComputerDetails> pcs;
         com.limelight.computers.ComputerDatabaseManager database =
                 new com.limelight.computers.ComputerDatabaseManager(context);
@@ -75,20 +79,49 @@ final class StreamSettingsRowBindings {
      * one saved: without them the rows are hidden (they leave the More count and search).
      */
     static void refreshNetworkTests(StreamSettingsFragment fragment) {
-        withSavedPcs(fragment, (pcs, pace) -> {
-            StreamSettings activity = (StreamSettings) fragment.getActivity();
-            activity.anySavedPc = !pcs.isEmpty();
-            activity.anyPacePc = !pace.isEmpty();
-            activity.anyJumboPc = anyJumboPc(pcs);
-            activity.anyRtxHdrPc = anyEnhancementPc(pcs, com.limelight.nvstream.http.HostCapabilities.RTX_HDR);
-            activity.anyRtxVideoPc = anyEnhancementPc(pcs, com.limelight.nvstream.http.HostCapabilities.RTX_VIDEO);
-            activity.anyGamepadOverridePc = anyGamepadOverridePc(pcs);
-            boolean rowsChanged = showKnownPcRows(fragment);
-            if (rowsChanged) {
-                fragment.placeRows();
-                // Results already on screen were found without the rows' new state.
-                if (!activity.searchQuery.isEmpty()) fragment.filterPreferences();
+        StreamSettings activity = (StreamSettings) fragment.getActivity();
+        if (activity == null) return;
+        Context context = activity.getApplicationContext();
+        activity.savedPcReader.execute(() -> {
+            boolean hasMtk = false;
+            boolean hasAv1 = false;
+            try {
+                hasMtk = com.limelight.binding.video.MediaCodecHelper.hasMediaTekDecoder();
+                hasAv1 = com.limelight.binding.video.MediaCodecHelper.hasAv1Decoder();
+            } catch (RuntimeException e) {
+                LimeLog.warning("Settings could not probe the decoders: " + e);
             }
+            List<com.limelight.nvstream.http.ComputerDetails> pcs = null;
+            List<com.limelight.nvstream.http.ComputerDetails> pace = null;
+            try {
+                pcs = savedPcs(context);
+                pace = pacePcs(context, pcs);
+            } catch (RuntimeException e) {
+                LimeLog.warning("Settings could not read the saved PCs: " + e);
+            }
+            final boolean mtkFound = hasMtk;
+            final boolean av1Found = hasAv1;
+            final List<com.limelight.nvstream.http.ComputerDetails> finalPcs = pcs;
+            final List<com.limelight.nvstream.http.ComputerDetails> finalPace = pace;
+            activity.runOnUiThread(() -> {
+                if (!fragment.isAdded() || fragment.getActivity() != activity || activity.isFinishing()) return;
+                activity.hasMediaTekDecoder = mtkFound;
+                activity.hasAv1Decoder = av1Found;
+                if (finalPcs != null && finalPace != null) {
+                    activity.anySavedPc = !finalPcs.isEmpty();
+                    activity.anyPacePc = !finalPace.isEmpty();
+                    activity.anyJumboPc = anyJumboPc(finalPcs);
+                    activity.anyRtxHdrPc = anyEnhancementPc(finalPcs, com.limelight.nvstream.http.HostCapabilities.RTX_HDR);
+                    activity.anyRtxVideoPc = anyEnhancementPc(finalPcs, com.limelight.nvstream.http.HostCapabilities.RTX_VIDEO);
+                    activity.anyGamepadOverridePc = anyGamepadOverridePc(finalPcs);
+                }
+                boolean rowsChanged = showKnownPcRows(fragment);
+                if (rowsChanged) {
+                    fragment.placeRows();
+                    // Results already on screen were found without the rows' new state.
+                    if (!activity.searchQuery.isEmpty()) fragment.filterPreferences();
+                }
+            });
         });
     }
 
@@ -103,6 +136,9 @@ final class StreamSettingsRowBindings {
         boolean jumboHidden = fragment.hidden.contains(PreferenceConfiguration.JUMBO_FRAMES_PREF_STRING);
         boolean rtxHdrHidden = fragment.hidden.contains(PreferenceConfiguration.RTX_HDR_PREF_STRING);
         boolean rtxVideoHidden = fragment.hidden.contains(PreferenceConfiguration.RTX_VIDEO_PREF_STRING);
+        boolean vendorHangsHidden = fragment.hidden.contains(StreamSettings.RESET_VENDOR_KEY_HANGS_KEY);
+        boolean mtkHidden = fragment.hidden.contains(PreferenceConfiguration.MTK_LOW_LATENCY_MODE_PREF_STRING);
+        boolean av1Hidden = fragment.hidden.contains(PreferenceConfiguration.AV1_LOW_LATENCY_MODE_PREF_STRING);
         fragment.setShown(StreamSettings.NETWORK_TESTS_KEY, activity.anySavedPc);
         fragment.setShown(StreamSettings.PACE_CALIBRATION_KEY, activity.anyPacePc);
         // Jumbo frames only where a saved PC offers more than stock packets.
@@ -110,12 +146,21 @@ final class StreamSettingsRowBindings {
         // RTX HDR / RTX Video only where a saved PC advertises them.
         fragment.setShown(PreferenceConfiguration.RTX_HDR_PREF_STRING, activity.anyRtxHdrPc);
         fragment.setShown(PreferenceConfiguration.RTX_VIDEO_PREF_STRING, activity.anyRtxVideoPc);
+        fragment.setShown(StreamSettings.RESET_VENDOR_KEY_HANGS_KEY,
+                com.limelight.binding.video.VendorKeyHangs.hasRecords(activity));
+        fragment.setShown(PreferenceConfiguration.MTK_LOW_LATENCY_MODE_PREF_STRING,
+                activity.hasMediaTekDecoder);
+        updateMtkTuningEntries(fragment);
+        fragment.setShown(PreferenceConfiguration.AV1_LOW_LATENCY_MODE_PREF_STRING, activity.hasAv1Decoder);
         updateEmulatedControllerEntries(fragment, activity.anyGamepadOverridePc);
         return testsHidden != fragment.hidden.contains(StreamSettings.NETWORK_TESTS_KEY)
                 || paceHidden != fragment.hidden.contains(StreamSettings.PACE_CALIBRATION_KEY)
                 || jumboHidden != fragment.hidden.contains(PreferenceConfiguration.JUMBO_FRAMES_PREF_STRING)
                 || rtxHdrHidden != fragment.hidden.contains(PreferenceConfiguration.RTX_HDR_PREF_STRING)
-                || rtxVideoHidden != fragment.hidden.contains(PreferenceConfiguration.RTX_VIDEO_PREF_STRING);
+                || rtxVideoHidden != fragment.hidden.contains(PreferenceConfiguration.RTX_VIDEO_PREF_STRING)
+                || vendorHangsHidden != fragment.hidden.contains(StreamSettings.RESET_VENDOR_KEY_HANGS_KEY)
+                || mtkHidden != fragment.hidden.contains(PreferenceConfiguration.MTK_LOW_LATENCY_MODE_PREF_STRING)
+                || av1Hidden != fragment.hidden.contains(PreferenceConfiguration.AV1_LOW_LATENCY_MODE_PREF_STRING);
     }
 
     /** Whether any saved PC reported a jumbo video packet offer. */
@@ -142,6 +187,20 @@ final class StreamSettingsRowBindings {
             }
         }
         return false;
+    }
+
+    /** Full frame rate is for TVs: other devices do not see that choice of MediaTek decoder tuning. */
+    private static void updateMtkTuningEntries(StreamSettingsFragment fragment) {
+        Preference pref = fragment.findPreference(PreferenceConfiguration.MTK_LOW_LATENCY_MODE_PREF_STRING);
+        Context context = fragment.getActivity();
+        if (!(pref instanceof ListPreference) || context == null || SettingDevices.of(context).television()) return;
+        ListPreference list = (ListPreference) pref;
+        CharSequence[] names = context.getResources().getTextArray(R.array.mtk_low_latency_mode_names);
+        CharSequence[] values = context.getResources().getTextArray(R.array.mtk_low_latency_mode_values);
+        list.setEntries(java.util.Arrays.copyOf(names, names.length - 1));
+        list.setEntryValues(java.util.Arrays.copyOf(values, values.length - 1));
+        // Settings brought over from a TV: the choice does here what Auto does, so the row says so.
+        if (list.findIndexOfValue(list.getValue()) < 0) list.setValue("auto");
     }
 
     /** Offers the 5 base choices on every host and adds extended models when a saved PC supports them or one is already chosen. */
@@ -245,6 +304,15 @@ final class StreamSettingsRowBindings {
                 .setMessage(message).setPositiveButton(android.R.string.ok, null).create());
     }
 
+    /** A PIN lock switches games outside the app off, whatever was chosen: the row says so and keeps the choice. */
+    static void showGamesOutside(StreamSettingsFragment fragment) {
+        Preference row = fragment.findPreference(GamesOutside.PREF);
+        if (row == null) return;
+        boolean locked = PinGate.lockOn(fragment.getActivity());
+        row.setEnabled(!locked);
+        row.setSummary(locked ? fragment.getString(R.string.games_outside_locked) : null);
+    }
+
     /**
      * A key row of Artwork and game info: opens a text box holding the key. The key is kept in the game_info_keys
      * file, never in the default preferences, and never shown in the row, whose summary is its help.
@@ -273,13 +341,15 @@ final class StreamSettingsRowBindings {
         });
     }
 
+    private static final String SOURCE_URL = "https://github.com/RamazanKara/nightjar";
+
     private static void showAbout(Activity activity) {
         AlertDialog about = new NavigationDialogBuilder(activity).setTitle(R.string.title_about)
                 .setMessage(activity.getString(R.string.summary_about, BuildConfig.VERSION_NAME) + "\n\n"
                         + activity.getString(R.string.game_info_credits))
                 .setPositiveButton(android.R.string.ok, null)
                 .setNeutralButton(R.string.settings_source, (dialog, which) ->
-                        HelpLauncher.launchUrl(activity, "https://github.com/RamazanKara/nightjar"))
+                        HelpLauncher.launchUrl(activity, SOURCE_URL))
                 .create();
         UiHelper.showDialog(activity, about);
     }
@@ -329,11 +399,6 @@ final class StreamSettingsRowBindings {
                     PreferenceConfiguration.isBitrateUserSet(settings)).apply();
         }
         Preference bitratePref = fragment.findPreference(PreferenceConfiguration.BITRATE_PREF_STRING);
-        if (bitratePref instanceof SeekBarPreference) {
-            ((SeekBarPreference) bitratePref).setMaxValue(
-                    com.limelight.nvstream.StreamConfiguration.maxBitrateKbps(
-                            "forcepyrowave".equals(settings.getString("video_format", "auto"))));
-        }
         bitratePref.setOnPreferenceChangeListener((preference, value) -> {
             settings.edit().putBoolean(PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING, true).apply();
             return true;
@@ -385,10 +450,6 @@ final class StreamSettingsRowBindings {
         int noPyroWave = PyroWaveDecoderRenderer.neverAvailableReason();
         if (noPyroWave != 0) StreamSettingsDisplayOptions.labelEntry(codec, "forcepyrowave", fragment.getString(noPyroWave));
         codec.setOnPreferenceChangeListener((preference, value) -> {
-            if (bitratePref instanceof SeekBarPreference) {
-                ((SeekBarPreference) bitratePref).setMaxValue(
-                        com.limelight.nvstream.StreamConfiguration.maxBitrateKbps("forcepyrowave".equals(value)));
-            }
             StreamSettingsSearchAndSummaries.updateCodecSummary(fragment, codec, (String) value, hdr.isChecked());
             StreamSettingsDisplayOptions.resetBitrateToDefault(settings, null, null, (String) value);
             return true;
@@ -397,7 +458,7 @@ final class StreamSettingsRowBindings {
             StreamSettingsSearchAndSummaries.updateCodecSummary(fragment, codec, codec.getValue(), (Boolean) value);
             return true;
         });
-        // The simple layer: a read-only line for the screen it streams at, and the one-tap way back.
+        // The screen row opens Video. Replacing custom video settings needs a separate confirmation.
         Preference simpleScreen = fragment.findPreference("simple_screen");
         if (simpleScreen != null) {
             simpleScreen.setOnPreferenceClickListener(preference -> {
@@ -406,15 +467,7 @@ final class StreamSettingsRowBindings {
             });
         }
         Preference recommended = fragment.findPreference("simple_back_to_recommended");
-        if (recommended != null) {
-            recommended.setOnPreferenceClickListener(preference -> {
-                if (!SimpleProfile.applyRecommended(fragment.getActivity())) {
-                    Toast.makeText(fragment.getActivity(), R.string.simple_profile_failed, Toast.LENGTH_LONG).show();
-                }
-                fragment.updateSimpleScreenSummary();
-                return true;
-            });
-        }
+        if (recommended != null) recommended.setOnPreferenceClickListener(fragment::confirmRecommendedReset);
         Preference simpleHdr = fragment.findPreference("simple_hdr");
         if (simpleHdr != null && !SimpleProfile.hdrOffered(activity)) fragment.removeSetting("simple_hdr");
         fragment.findPreference(StreamSettings.SHARP_COLOR_KEY).setOnPreferenceClickListener(preference -> {
@@ -476,6 +529,17 @@ final class StreamSettingsRowBindings {
             withSavedPcs(fragment, (pcs, pace) -> openPcTests(fragment, pace, R.string.pace_calibration_title));
             return true;
         });
+        Preference resetVendorHangs = fragment.findPreference(StreamSettings.RESET_VENDOR_KEY_HANGS_KEY);
+        if (resetVendorHangs != null) {
+            resetVendorHangs.setOnPreferenceClickListener(preference -> {
+                com.limelight.binding.video.VendorKeyHangs.clear(activity);
+                Toast.makeText(activity, R.string.toast_vendor_key_hangs_reset, Toast.LENGTH_SHORT).show();
+                showKnownPcRows(fragment);
+                fragment.placeRows();
+                if (!activity.searchQuery.isEmpty()) fragment.filterPreferences();
+                return true;
+            });
+        }
         fragment.findPreference("about_app").setSummary(fragment.getString(R.string.settings_version, BuildConfig.VERSION_NAME));
         fragment.findPreference("about_app").setOnPreferenceClickListener(preference -> {
             showAbout(fragment.getActivity());
@@ -488,6 +552,12 @@ final class StreamSettingsRowBindings {
             com.limelight.pin.PinLockSettingsActivity.open(fragment.getActivity());
             return true;
         });
+        fragment.findPreference(GamesOutside.PREF).setOnPreferenceChangeListener((preference, on) -> {
+            // The new value is stored once this returns.
+            new Handler(Looper.getMainLooper()).post(() -> GamesOutside.switched(activity));
+            return true;
+        });
+        showGamesOutside(fragment);
         Preference backupAndSync = fragment.findPreference("backup_and_sync");
         if (backupAndSync != null) {
             backupAndSync.setOnPreferenceClickListener(preference -> {
@@ -674,8 +744,14 @@ final class StreamSettingsRowBindings {
             GyroProfileEditor.open(fragment.getActivity());
             return true;
         });
-        fragment.findPreference("keyboard_shortcuts_editor").setOnPreferenceClickListener(preference -> {
-            fragment.startActivity(new Intent(fragment.getActivity(), KeyboardShortcutsActivity.class));
+        for (String shortcuts : new String[] {"keyboard_shortcuts_editor", "controller_shortcut_combos"}) {
+            fragment.findPreference(shortcuts).setOnPreferenceClickListener(preference -> {
+                fragment.startActivity(new Intent(fragment.getActivity(), KeyboardShortcutsActivity.class));
+                return true;
+            });
+        }
+        fragment.findPreference("radial_wheel_places").setOnPreferenceClickListener(preference -> {
+            fragment.startActivity(new Intent(fragment.getActivity(), RadialWheelActivity.class));
             return true;
         });
         fragment.findPreference("finger_shortcuts_editor").setOnPreferenceClickListener(preference -> {
@@ -752,6 +828,8 @@ final class StreamSettingsRowBindings {
         if (!activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_ACCELEROMETER) &&
                 !activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE)) {
             fragment.removeSetting("checkbox_gamepad_motion_fallback");
+            // Nor does a controller's own gyro arrive before Android 12.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) fragment.removeSetting("list_gyro_button");
         }
 
         // The microphone switch turns on only once microphone access is allowed.

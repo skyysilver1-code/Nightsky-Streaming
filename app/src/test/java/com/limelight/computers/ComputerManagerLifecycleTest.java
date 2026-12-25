@@ -4,15 +4,20 @@ import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.net.ConnectivityManager;
 
 import com.limelight.AppView;
+import com.limelight.R;
 import com.limelight.discovery.DiscoveryService;
+import com.limelight.grid.assets.ChosenPictures;
+import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.nativeapi.HiddenStore;
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostCapabilities;
+import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.TestHosts;
 import com.limelight.nvstream.http.TestHttpServer;
 import com.limelight.nvstream.jni.NightjarHostsJni;
@@ -33,8 +38,12 @@ import org.robolectric.Robolectric;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.android.controller.ServiceController;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.Implementation;
+import org.robolectric.annotation.Implements;
+import org.robolectric.shadows.ShadowConnectivityManager;
 import org.robolectric.util.ReflectionHelpers;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -86,6 +95,18 @@ public class ComputerManagerLifecycleTest {
         ComputerDatabaseManager.resetForTests();
     }
 
+    /** A device whose system refuses the default network callback, as WorkManager found on some tablets. */
+    @Implements(ConnectivityManager.class)
+    public static class RefusingConnectivity extends ShadowConnectivityManager {
+        static int asked;
+
+        @Implementation
+        @Override protected void registerDefaultNetworkCallback(ConnectivityManager.NetworkCallback callback) {
+            asked++;
+            throw new SecurityException("Package android does not belong to 10123");
+        }
+    }
+
     private static void seedHost(ComputerDetails computer) {
         ComputerDatabaseManager db = new ComputerDatabaseManager(RuntimeEnvironment.getApplication());
         try {
@@ -100,6 +121,7 @@ public class ComputerManagerLifecycleTest {
         final int port;
         final Thread thread;
         volatile String body;
+        volatile int requests;
 
         FakeServerInfoServer(String xml) throws IOException {
             this.body = xml;
@@ -108,6 +130,7 @@ public class ComputerManagerLifecycleTest {
             this.thread = new Thread(() -> {
                 while (!listener.isClosed()) {
                     try (Socket sock = listener.accept()) {
+                        requests++;
                         InputStream in = sock.getInputStream();
                         byte[] buf = new byte[2048];
                         in.read(buf);
@@ -163,13 +186,40 @@ public class ComputerManagerLifecycleTest {
         }
     }
 
+    /** A chosen picture may be somebody's own photo: no copy stays behind, and the PC added again starts anew. */
+    @Test
+    public void deletingComputerRemovesThePicturesChosenForItsApps() {
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        ComputerManagerService service = controller.get();
+        ComputerDetails computer = new ComputerDetails();
+        computer.uuid = "removed-host";
+        NvApp app = new NvApp("Desktop", 42, false);
+        DiskAssetLoader files = new DiskAssetLoader(service);
+        try {
+            assertTrue(ChosenPictures.choose(service, computer.uuid, app, new byte[] {1, 2, 3}));
+            assertTrue(ChosenPictures.choose(service, "another-host", app, new byte[] {4, 5, 6}));
+            File picture = files.getFile(computer.uuid, ChosenPictures.artKey(service, computer.uuid, app));
+            assertTrue(picture.isFile());
+
+            service.removeComputer(computer);
+
+            assertFalse(picture.exists());
+            assertEquals("the PC's own picture again", "42", ChosenPictures.artKey(service, computer.uuid, app));
+            assertTrue(files.getFile("another-host", ChosenPictures.artKey(service, "another-host", app)).isFile());
+        } finally {
+            com.limelight.nativeapi.ConsoleRepository.resetForTests();
+            controller.destroy();
+        }
+    }
+
     @Test
     public void deletingComputerRemovesOnlyItsSavedStreamSettings() {
         ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
         ComputerManagerService service = controller.get();
         ComputerDetails computer = new ComputerDetails();
         computer.uuid = "removed-host";
-        String[] files = {"HostStreamProfiles", "HostDisplayChoices", "AdaptiveBitrate", "PyroWaveBitrate"};
+        String[] files = {"HostStreamProfiles", "HostDisplayChoices", "AdaptiveBitrate", "PyroWaveBitrate",
+                "AdaptiveQuality"};
         try {
             for (String file : files) {
                 service.getSharedPreferences(file, 0).edit()
@@ -193,6 +243,25 @@ public class ComputerManagerLifecycleTest {
             assertFalse(HostNotices.claim(service, "another-host", HostNotices.Notice.PYROWAVE_FALLBACK));
             assertNull(HostNames.get(service, computer.uuid));
             assertEquals("Retained PC", HostNames.get(service, "another-host"));
+        } finally {
+            controller.destroy();
+        }
+    }
+
+    @Test
+    @Config(shadows = RefusingConnectivity.class)
+    public void aRefusedNetworkCallbackLeavesThePcListWorking() {
+        ComputerDetails stored = new ComputerDetails();
+        stored.uuid = "kept-host";
+        stored.name = "DESKTOP-2";
+        seedHost(stored);
+        RefusingConnectivity.asked = 0;
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        try {
+            assertTrue(RefusingConnectivity.asked > 0);
+            ComputerManagerService.ComputerManagerBinder binder =
+                    (ComputerManagerService.ComputerManagerBinder) controller.get().onBind(null);
+            assertEquals("DESKTOP-2", binder.getComputer("kept-host").name);
         } finally {
             controller.destroy();
         }
@@ -258,6 +327,32 @@ public class ComputerManagerLifecycleTest {
     }
 
     @Test
+    public void persistedSiblingHasTheSameIdentityInTheDatabaseAndLiveManager() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        Files.writeString(context.getFilesDir().toPath().resolve("hosts.json"),
+                "[{\"unique_id\":\"pc#48989\",\"name\":\"PC\",\"nightjar_sibling_of\":\"pc\","
+                        + "\"address\":\"192.0.2.1\",\"http_port\":48989}]");
+        ComputerDatabaseManager db = new ComputerDatabaseManager(context);
+        try {
+            ComputerDetails stored = db.getComputerByUUID("pc#48989");
+            assertEquals("pc", stored.serverId());
+            db.updateComputer(stored);
+        } finally {
+            db.close();
+        }
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        try {
+            ComputerManagerService.ComputerManagerBinder binder =
+                    (ComputerManagerService.ComputerManagerBinder) controller.get().onBind(null);
+            ComputerDetails live = binder.getComputer("pc#48989");
+            assertEquals("pc#48989", live.uuid);
+            assertEquals("pc", live.serverId());
+        } finally {
+            controller.destroy();
+        }
+    }
+
+    @Test
     public void cachedCapabilitiesSurviveRestartBeforeTheFirstPoll() {
         Context context = RuntimeEnvironment.getApplication();
         ComputerDetails computer = new ComputerDetails();
@@ -314,7 +409,8 @@ public class ComputerManagerLifecycleTest {
                 service.transport.reply("tower", "wake", NativeApiFixtures.ok("{\"revision\":1,\"targets\":["
                         + "{\"mac\":\"02:e0:4c:68:00:01\",\"broadcasts\":[\"10.0.0.255\"]}]}"));
                 assertTrue(service.addComputerBlocking(initial));
-                binder.setServerCertificate("tower", srv.serverCert().getEncoded());
+                String selection = binder.pairingSelection(binder.getComputer("tower"));
+                assertTrue(binder.savePairing(selection, srv.serverCert().getEncoded()));
                 CountDownLatch online = new CountDownLatch(1);
                 binder.startPolling(details -> {
                     if ("tower".equals(details.uuid) && details.state == ComputerDetails.State.ONLINE
@@ -442,6 +538,41 @@ public class ComputerManagerLifecycleTest {
     }
 
     @Test
+    public void manualPollContactsOnlyTheChosenSavedPcAndBypassesCooldown() throws Exception {
+        String reply = "<root status_code=\"200\"><hostname>Studio</hostname><uniqueid>chosen-pc</uniqueid>"
+                + "<state>MJ_SERVER_FREE</state><PairStatus>0</PairStatus></root>";
+        try (FakeServerInfoServer chosen = new FakeServerInfoServer(reply);
+             FakeServerInfoServer other = new FakeServerInfoServer(reply.replace("chosen-pc", "other-pc"))) {
+            for (FakeServerInfoServer server : new FakeServerInfoServer[]{chosen, other}) {
+                ComputerDetails stored = new ComputerDetails();
+                stored.uuid = server == chosen ? "chosen-pc" : "other-pc";
+                stored.name = "Saved";
+                stored.localAddress = new ComputerDetails.AddressTuple("127.0.0.1", server.port);
+                seedHost(stored);
+            }
+            ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+            Manager service = controller.get();
+            ComputerManagerService.ComputerManagerBinder binder =
+                    (ComputerManagerService.ComputerManagerBinder) service.onBind(null);
+            try {
+                assertTrue(binder.waitForHostManagerReady());
+                service.resetStateForNetworkChange(false, NightjarHostsJni.hostManagerNowMs(binder.hostManagerHandle()) + 1);
+                assertEquals(ComputerDetails.State.OFFLINE, binder.getComputer("chosen-pc").state);
+                assertEquals(ComputerDetails.State.ONLINE, binder.pollComputerNow("chosen-pc").state);
+                assertEquals("Studio", binder.getComputer("chosen-pc").name);
+                chosen.body = reply.replace("Studio", "Updated");
+                assertEquals("Updated", binder.pollComputerNow("chosen-pc").name);
+                assertEquals(ComputerDetails.State.OFFLINE, binder.getComputer("other-pc").state);
+                assertEquals("Saved", binder.getComputer("other-pc").name);
+                assertNull(binder.pollComputerNow("forgotten-pc"));
+                assertEquals(0, other.requests);
+            } finally {
+                controller.destroy();
+            }
+        }
+    }
+
+    @Test
     public void invalidateStateForComputerResetsToUnknown() throws Exception {
         try (FakeServerInfoServer srv = new FakeServerInfoServer(
                 "<root status_code=\"200\"><hostname>Busy</hostname><uniqueid>busy-host</uniqueid>"
@@ -465,17 +596,11 @@ public class ComputerManagerLifecycleTest {
 
     @Test
     public void pollComputerSetsAnotherCertificateWhenMismatchAndNoFallbackSucceeds() throws Exception {
-        KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
-        gen.initialize(2048);
-        KeyPair kp = gen.generateKeyPair();
-        X500Name dn = new X500Name("CN=Other Host");
-        X509Certificate serverCert = new JcaX509CertificateConverter().getCertificate(
-                new JcaX509v3CertificateBuilder(dn, BigInteger.valueOf(99), new Date(0),
-                        new Date(4102444800000L), dn, kp.getPublic())
-                        .build(new JcaContentSignerBuilder("SHA256withRSA").build(kp.getPrivate())));
+        com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
+        X509Certificate serverCert = com.limelight.nvstream.http.TestHttpServer.hostCert();
         KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
         ks.load(null, null);
-        ks.setKeyEntry("k", (PrivateKey) kp.getPrivate(), new char[0], new java.security.cert.Certificate[] {serverCert});
+        ks.setKeyEntry("k", com.limelight.nvstream.http.TestHttpServer.hostKey(), new char[0], new java.security.cert.Certificate[] {serverCert});
         KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
         kmf.init(ks, new char[0]);
         SSLContext ssl = SSLContext.getInstance("TLS");
@@ -594,6 +719,46 @@ public class ComputerManagerLifecycleTest {
                     after.contains("off in Nightjar's settings"));
         } finally {
             InternetPlay.setEnabled(true);
+            controller.destroy();
+        }
+    }
+
+    /** Nightjar #440: the row said "Checking…" until the PC read as offline, some 20 seconds after the start. */
+    @Test
+    public void awayFromHomeTheFirstCheckWithoutAnAnswerSaysThatThePcIsLookedForOverTheInternet() throws Exception {
+        ComputerDetails stored = new ComputerDetails();
+        stored.uuid = "away-pc";
+        stored.name = "Studio";
+        stored.serverCert = NativeApiFixtures.certificate();
+        stored.localAddress = new ComputerDetails.AddressTuple("127.0.0.1", 1);
+        seedHost(stored);
+        InternetPlay.save(RuntimeEnvironment.getApplication(), "away-pc", "{\"version\":1,\"enabled\":true,\"secret\":\""
+                + "07".repeat(32) + "\",\"session\":\"" + "01".repeat(16) + "\",\"endpoints\":[],\"ports\":{\"http\":47989,"
+                + "\"https\":47984,\"rtsp\":48010,\"video\":47998,\"audio\":48000,\"control\":47999,\"mic\":48002}}");
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        Manager service = controller.get();
+        ComputerManagerService.ComputerManagerBinder binder =
+                (ComputerManagerService.ComputerManagerBinder) service.onBind(null);
+        try {
+            assertTrue(binder.waitForHostManagerReady());
+            ExecutorService setting = ReflectionHelpers.getField(service, "internetPlayCalls");
+            setting.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            // The PC is at home on a network that this machine is not on.
+            new WakeTargets(service).store("away-pc", NativeApiFixtures.wakeOn("203.0.113.255", "02:e0:4c:68:00:01"));
+            org.junit.Assume.assumeTrue("this machine has a network", AwayWake.isAway(service, binder.getComputer("away-pc")));
+            assertEquals("not asked yet", R.string.pc_checking, Away.checkingText(binder.getComputer("away-pc")));
+
+            for (int check = 1; check <= 2; check++) {
+                ComputerDetails silent = binder.pollComputerNow("away-pc");
+                assertEquals(ComputerDetails.State.UNKNOWN, silent.state);
+                assertEquals("check " + check, R.string.pc_looking, Away.checkingText(silent));
+                assertEquals("read again without a check", R.string.pc_looking, Away.checkingText(binder.getComputer("away-pc")));
+            }
+            ComputerDetails offline = binder.pollComputerNow("away-pc");
+            assertEquals(ComputerDetails.State.OFFLINE, offline.state);
+            assertEquals(R.string.pc_offline_looking, Away.offlineText(offline));
+        } finally {
+            InternetPlay.forget(service, "away-pc");
             controller.destroy();
         }
     }
@@ -741,7 +906,7 @@ public class ComputerManagerLifecycleTest {
                 @Override public void waitForPollingStopped() { }
                 @Override public String getUniqueId() { return "uid"; }
             };
-            HostFlowRoutes.runPairWorker(screen, actions, binder, target, null, "1234", null, null, 0);
+            HostFlowRoutes.runPairWorker(screen, actions, binder, target, null, "1234", false, null, 0);
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
             assertEquals("failed clientCreate must resume polling via showPairingResult", 1, resumed.get());
             assertTrue("failed clientCreate must show pairing error dialog", actions.isShowingError());

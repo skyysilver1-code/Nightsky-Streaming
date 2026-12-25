@@ -1,7 +1,7 @@
 //! The doctor's reads of the host only while it is open and offered, where each pick goes, and
 //! the undos: the host's by its trial, the resolution's for this stream only.
 use super::*;
-use rubylight_native_api::doctor::{ActiveTrial, EligibleRemedy, EncoderFacts};
+use rubylight_native_api::doctor::{ActiveTrial, EligibleRemedy, EncoderFacts, HostProblem};
 use rubylight_native_api::error::{ApiError, ErrorCode};
 
 const MODE: Reconfigure = Reconfigure {
@@ -32,9 +32,11 @@ fn snapshot(configurable: bool, trials: Vec<ActiveTrial>) -> DoctorSnapshot {
             id: RemedyId::BitrateStepdown,
             configurable,
             target_kbps: configurable.then_some(36_000),
+            display: None,
             reason: (!configurable).then(|| "trial_active".into()),
             message: None,
         }],
+        problems: Vec::new(),
     }
 }
 
@@ -114,7 +116,11 @@ fn each_remedy_goes_its_own_way() {
     };
     assert_eq!(
         doctor.step(Pick::Apply(on_host), MODE, TrialOffer::None),
-        Some(Step::HostApply)
+        Some(Step::HostApply(RemedyId::BitrateStepdown))
+    );
+    assert_eq!(
+        doctor.step(Pick::Apply(Remedy::WifiKeepAwake), MODE, TrialOffer::None),
+        Some(Step::HostApply(RemedyId::WifiKeepAwake))
     );
     assert_eq!(
         doctor.step(Pick::Apply(classic), MODE, TrialOffer::Try),
@@ -150,7 +156,7 @@ fn the_hosts_trial_is_undone_by_its_id_only_while_it_may_be() {
     };
     assert_eq!(
         doctor.step(Pick::UndoBitrate, MODE, TrialOffer::None),
-        Some(Step::HostUndo("t-3".into()))
+        Some(Step::HostUndo(RemedyId::BitrateStepdown, "t-3".into()))
     );
     assert!(!doctor.replaced());
     // The player changed the bitrate since: Undo would clobber it, so there is none.
@@ -158,6 +164,57 @@ fn the_hosts_trial_is_undone_by_its_id_only_while_it_may_be() {
     assert_eq!(doctor.host_trial(), None);
     assert!(doctor.replaced());
     assert_eq!(doctor.step(Pick::UndoBitrate, MODE, TrialOffer::None), None);
+}
+
+#[test]
+fn wifi_keepawake_trial_offers_apply_and_undo_independently_of_bitrate() {
+    let mut snap = snapshot(true, Vec::new());
+    snap.eligible_remedies.push(EligibleRemedy {
+        id: RemedyId::WifiKeepAwake,
+        configurable: true,
+        target_kbps: None,
+        display: None,
+        reason: None,
+        message: None,
+    });
+    let mut doctor = DoctorV2 {
+        snapshot: Some(snap),
+        ..DoctorV2::default()
+    };
+    let can = doctor.abilities(TrialOffer::None, true, false, 40_000, false);
+    assert!(
+        can.wifi_keepawake && !can.bitrate,
+        "keep-awake stays offered even when automatic bitrate owns the bitrate"
+    );
+    let mut active_snap = snapshot(
+        true,
+        vec![ActiveTrial {
+            trial_id: "t-ka-1".into(),
+            remedy: RemedyId::WifiKeepAwake,
+            applied_value: 2,
+            previous_value: 0,
+            can_undo: true,
+        }],
+    );
+    active_snap.eligible_remedies.push(EligibleRemedy {
+        id: RemedyId::WifiKeepAwake,
+        configurable: false,
+        target_kbps: None,
+        display: None,
+        reason: Some("already_active".into()),
+        message: None,
+    });
+    doctor.snapshot = Some(active_snap);
+    assert_eq!(doctor.host_keepawake_trial(), Some("t-ka-1"));
+    assert_eq!(
+        doctor.step(Pick::UndoWifiKeepAwake, MODE, TrialOffer::None),
+        Some(Step::HostUndo(RemedyId::WifiKeepAwake, "t-ka-1".into()))
+    );
+    assert!(
+        !doctor
+            .abilities(TrialOffer::None, false, false, 40_000, false)
+            .wifi_keepawake
+    );
 }
 
 #[test]
@@ -329,4 +386,279 @@ fn metalfx_is_judged_only_on_macos() {
         ActiveUpscaler::Sgsr1
     );
     assert_eq!(platform() == Platform::MacOs, cfg!(target_os = "macos"));
+}
+
+#[test]
+fn doctor_vrr_active_requires_effective_plan_vrr_without_fallback() {
+    use config::WindowMode;
+    assert!(doctor_vrr_active(
+        true,
+        false,
+        WindowMode::Fullscreen,
+        false,
+        false
+    ));
+    assert!(doctor_vrr_active(
+        true,
+        false,
+        WindowMode::Windowed,
+        true,
+        false
+    ));
+    assert!(doctor_vrr_active(
+        true,
+        false,
+        WindowMode::Windowed,
+        false,
+        true
+    ));
+    assert!(!doctor_vrr_active(
+        true,
+        false,
+        WindowMode::Windowed,
+        false,
+        false
+    ));
+    assert!(
+        !doctor_vrr_active(false, false, WindowMode::Fullscreen, true, false),
+        "fixed-refresh display with plan.vrr=false must not report VRR active in Stream Doctor"
+    );
+    assert!(
+        !doctor_vrr_active(true, true, WindowMode::Fullscreen, true, false),
+        "runtime VRR fallback must clear Stream Doctor VRR warnings"
+    );
+}
+
+const PLAYS: Uses = Uses {
+    picture: true,
+    sound: true,
+    input: true,
+    controller: false,
+};
+
+#[test]
+fn the_pcs_problems_show_until_it_reports_them_gone_and_never_from_an_old_answer() {
+    let mut doctor = DoctorV2::default();
+    let start = Instant::now();
+    assert_eq!(
+        doctor.problems(PLAYS, start),
+        Page::default(),
+        "nothing heard"
+    );
+    let broken = DoctorSnapshot {
+        problems: vec![HostProblem::SoundStopped, HostProblem::ControllerDriver],
+        ..snapshot(true, Vec::new())
+    };
+    doctor.hear(broken.clone(), start);
+    assert_eq!(
+        doctor.problems(PLAYS, start + PROBLEMS_EVERY).problems,
+        [HostProblem::SoundStopped],
+        "no controller here: its driver is not this player's problem"
+    );
+    // The page closed, or the reads fail: what was wrong then may be fixed.
+    let late = start + Duration::from_millis(stream_problems::FRESH_MS);
+    assert_eq!(doctor.problems(PLAYS, late), Page::default());
+    doctor.hear(broken, late);
+    assert!(!doctor.problems(PLAYS, late).problems.is_empty());
+    doctor.hear(snapshot(true, Vec::new()), late + PROBLEMS_EVERY);
+    assert_eq!(
+        doctor.problems(PLAYS, late + PROBLEMS_EVERY),
+        Page::default(),
+        "gone with the first answer without it"
+    );
+}
+
+/// The PC's answer while `problem` stands, with `remedy` on offer or in force.
+fn colours(problem: HostProblem, remedy: RemedyId, trying: bool) -> DoctorSnapshot {
+    DoctorSnapshot {
+        active_trials: if trying {
+            vec![ActiveTrial {
+                trial_id: "t-9".into(),
+                remedy,
+                applied_value: 1,
+                previous_value: 0,
+                can_undo: true,
+            }]
+        } else {
+            Vec::new()
+        },
+        eligible_remedies: if trying {
+            Vec::new()
+        } else {
+            vec![EligibleRemedy {
+                id: remedy,
+                configurable: true,
+                target_kbps: None,
+                display: (remedy == RemedyId::HdrDisplay).then(|| "Living room TV".into()),
+                reason: None,
+                message: None,
+            }]
+        },
+        problems: vec![problem],
+        ..snapshot(false, Vec::new())
+    }
+}
+
+#[test]
+fn a_colour_remedy_is_applied_and_undone_from_the_pcs_own_answers() {
+    for (problem, remedy) in [
+        (HostProblem::HdrPictureUnlabelled, RemedyId::Hdr10Picture),
+        (HostProblem::HdrNeedsRealDisplay, RemedyId::HdrDisplay),
+    ] {
+        let now = Instant::now();
+        let mut doctor = DoctorV2::default();
+        doctor.hear(colours(problem, remedy, false), now);
+        let page = doctor.problems(PLAYS, now);
+        assert!(!page.reconnect, "a new stream shows the same colours");
+        let apply = page.colour[0].press().expect("a button at the text");
+        assert_eq!(
+            apply,
+            Press {
+                remedy,
+                undo: false
+            }
+        );
+        assert_eq!(
+            doctor.step(Pick::Colour(apply), MODE, TrialOffer::None),
+            Some(Step::HostApply(remedy))
+        );
+        // The answer to the step says so at once, without another read.
+        doctor.hear(colours(problem, remedy, true), now);
+        let undo = doctor.problems(PLAYS, now).colour[0]
+            .press()
+            .expect("its undo");
+        assert_eq!(undo, Press { remedy, undo: true });
+        assert_eq!(
+            doctor.step(Pick::Colour(undo), MODE, TrialOffer::None),
+            Some(Step::HostUndo(remedy, "t-9".into()))
+        );
+        assert_eq!(
+            doctor.step(Pick::Colour(apply), MODE, TrialOffer::None),
+            None,
+            "not offered twice"
+        );
+        doctor.hear(colours(problem, remedy, false), now);
+        assert_eq!(
+            doctor.step(Pick::Colour(undo), MODE, TrialOffer::None),
+            None,
+            "undone: the trial is gone"
+        );
+    }
+}
+
+#[test]
+fn a_guest_or_a_pc_without_the_remedy_gets_no_step() {
+    let press = Press {
+        remedy: RemedyId::Hdr10Picture,
+        undo: false,
+    };
+    let offered = colours(
+        HostProblem::HdrPictureUnlabelled,
+        RemedyId::Hdr10Picture,
+        false,
+    );
+    let guest = DoctorSnapshot {
+        caller_is_owner: false,
+        ..offered.clone()
+    };
+    let without = DoctorSnapshot {
+        eligible_remedies: Vec::new(),
+        ..offered
+    };
+    let now = Instant::now();
+    for answer in [guest, without] {
+        let mut doctor = DoctorV2::default();
+        doctor.hear(answer, now);
+        assert_eq!(
+            doctor.problems(PLAYS, now).colour,
+            [Colour::Plain(HostProblem::HdrPictureUnlabelled)]
+        );
+        assert_eq!(
+            doctor.step(Pick::Colour(press), MODE, TrialOffer::None),
+            None
+        );
+    }
+    let silent = DoctorV2::default();
+    assert_eq!(
+        silent.step(Pick::Colour(press), MODE, TrialOffer::None),
+        None
+    );
+}
+
+#[test]
+fn a_read_from_before_a_remedy_does_not_replace_its_answer() {
+    let mut poll = Poll::default();
+    let start = Instant::now();
+    assert!(poll.read(true, start, || {}));
+    poll.overtaken();
+    assert!(!poll.answered(), "read before the remedy went through");
+    assert!(poll.read(true, start + POLL_EVERY, || {}));
+    assert!(poll.answered(), "the next one counts");
+    poll.overtaken();
+    assert!(poll.read(true, start + 2 * POLL_EVERY, || {}));
+    assert!(poll.answered(), "nothing was on its way");
+}
+
+#[test]
+fn the_first_page_reads_the_pc_less_often_than_the_card() {
+    let mut poll = Poll::default();
+    let start = Instant::now();
+    assert!(poll.read_every(PROBLEMS_EVERY, true, start, || {}));
+    poll.answered();
+    assert!(!poll.read_every(PROBLEMS_EVERY, true, start + POLL_EVERY, || {}));
+    assert!(
+        poll.read(true, start + POLL_EVERY, || {}),
+        "the opened card does not wait for the page's pace"
+    );
+    poll.answered();
+    let next = start + POLL_EVERY + PROBLEMS_EVERY;
+    assert!(poll.read_every(PROBLEMS_EVERY, true, next, || {}));
+}
+
+#[test]
+fn no_sound_names_the_reason_that_lies_on_this_device() {
+    use crate::strings::{Lang, with_lang};
+    with_lang(Lang::En, || {
+        assert_eq!(sound_problem(false, false, 1.0), None);
+        assert_eq!(sound_problem(false, false, 0.05), None);
+        let off = sound_problem(false, true, 1.0).unwrap();
+        assert!(off.contains("under Audio"), "{off}");
+        assert_eq!(sound_problem(false, false, 0.0), Some(off));
+        assert_eq!(
+            sound_problem(true, true, 0.0),
+            Some(pipeline::NO_OUTPUT),
+            "turning the sound on again helps nothing without an output"
+        );
+    });
+}
+
+/// Controllers turned off can join the running stream; a monitor that only looks takes none.
+#[test]
+fn controllers_that_are_off_can_be_offered_where_the_stream_takes_them() {
+    use crate::app_types::ControllersFrom;
+    let off = config::Settings {
+        controllers: false,
+        ..Default::default()
+    };
+    let offered = |settings: &config::Settings, from: ControllersFrom, role, connected| {
+        controllers_off(settings, &from, role, connected).is_some()
+    };
+    for role in [AppRole::Stream, AppRole::InputOnly] {
+        assert!(offered(&off, ControllersFrom::Pc, role, 1));
+    }
+    assert!(!offered(
+        &off,
+        ControllersFrom::Settings,
+        AppRole::RemoteMonitor,
+        1
+    ));
+    assert!(!offered(&off, ControllersFrom::Pc, AppRole::Stream, 0));
+    assert!(!offered(
+        &off,
+        ControllersFrom::StreamKind,
+        AppRole::Stream,
+        1
+    ));
+    let on = config::Settings::default();
+    assert!(!offered(&on, ControllersFrom::Pc, AppRole::Stream, 1));
 }

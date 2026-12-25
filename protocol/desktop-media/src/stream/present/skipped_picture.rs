@@ -1,5 +1,7 @@
 //! Refused-present hold adaptation (`SkippedPicture`) for no-wait video presentation.
 
+use super::FramePacing;
+
 /// Refused presents in a row before one waits after all. The display takes a picture every refresh,
 /// so this many means the GPU is behind, and only a waiting present holds its work back.
 pub(in crate::stream::present) const REFUSED_IN_A_ROW: u32 = 4;
@@ -16,10 +18,15 @@ pub(in crate::stream::present) const WIDEN_COOLDOWN: u32 = 128;
 /// Pictures between looks at a hold that grew (~11 s at 90 fps, ~8.5 s at 120 fps). A bad spell on
 /// the network passes, and the hold steps back down promptly once refusals stop.
 pub(in crate::stream::present) const PICTURES_SHORTEN: u32 = 1024;
-/// Refused presents among those that let it get a step shorter (1.56%, matching 64/4096): late
-/// pictures now and then (0.5 to 1.6%) must not keep it long for good, where too short a hold
-/// refuses far more.
-const REFUSED_SHORTEN: u32 = 16;
+/// The same for Balanced (~34 s at 120 fps), whose pictures come out evener that way while the display
+/// tells no refreshes (`Pacer::host_grid`). Where it needs the longer hold, each step down loses
+/// pictures until it grows back: in a composed window at 120 Hz recorded arrivals lost 86 a minute with
+/// Low latency's and 57 with this, but took 2 ms longer, nearly all of both from the way back
+/// after [`SkippedPicture::missed`]. On the refresh grid the hold did not grow at all.
+const PICTURES_SHORTEN_BALANCED: u32 = 4096;
+/// One refused present in so many of those lets it get a step shorter (1.56%): late pictures now
+/// and then (0.5 to 1.6%) must not keep it long for good, where too short a hold refuses far more.
+const REFUSED_SHORTEN_ONE_IN: u32 = 64;
 /// Consecutive failed `ResumedNoWait` probes before staying in waiting mode for the rest of this
 /// display mode (reset by [`SkippedPicture::restart`]). Prevents a display that refuses no-wait
 /// presents from dropping a burst of frames every ~10 s forever (#195).
@@ -60,6 +67,8 @@ pub struct SkippedPicture {
     pub(in crate::stream::present) hold_us: u64,
     /// What the hold starts at, and comes back to.
     base_us: u64,
+    /// Pictures between looks at a hold that grew (`with_frame_pacing`).
+    pictures_shorten: u32,
     /// One bit for each of the last pictures, set where it was refused.
     pub(in crate::stream::present) recent: u64,
     /// Pictures since the last look at the hold, and how many of them were refused.
@@ -70,6 +79,8 @@ pub struct SkippedPicture {
     pub(in crate::stream::present) missed: u32,
     /// Whether the last window reached `MISSED_WAIT`.
     missed_often: bool,
+    /// Ultra low latency: neither misses nor refusals make each picture wait its turn.
+    never_holds: bool,
     /// Pictures until misses count, on a new stream or display.
     pub(in crate::stream::present) settling: u32,
     /// Refusals kept coming even once the hold passed a whole refresh: wait for each picture's
@@ -92,18 +103,30 @@ impl SkippedPicture {
             in_a_row: 0,
             hold_us,
             base_us: hold_us,
+            pictures_shorten: PICTURES_SHORTEN,
             recent: 0,
             pictures: 0,
             refused: 0,
             missed_of: 0,
             missed: 0,
             missed_often: false,
+            never_holds: false,
             settling: MISSED_OF,
             waiting: false,
             resumed_pending: false,
             resume_failures: 0,
             widen_cooldown: 0,
         }
+    }
+
+    /// Low latency takes a longer hold back quickly, Balanced slowly. Misses never lengthen Ultra low
+    /// latency's: that keeps every picture a refresh behind for over a minute.
+    pub fn with_frame_pacing(mut self, frame_pacing: FramePacing) -> Self {
+        if frame_pacing == FramePacing::Balanced {
+            self.pictures_shorten = PICTURES_SHORTEN_BALANCED;
+        }
+        self.never_holds = frame_pacing.never_holds();
+        self
     }
 
     /// Another display or stream rate: what the hold grew to says nothing about its deadline.
@@ -129,7 +152,7 @@ impl SkippedPicture {
     /// leaves the decoder alone. It comes back a step at a time, like any hold that grew. Returns
     /// the new hold when it grew.
     pub fn missed(&mut self, frame_us: u64, refresh_us: u64) -> Option<std::time::Duration> {
-        if self.settling > 0 || !a_picture_a_refresh(frame_us, refresh_us) {
+        if self.never_holds || self.settling > 0 || !a_picture_a_refresh(frame_us, refresh_us) {
             return None;
         }
         self.missed += 1;
@@ -162,12 +185,13 @@ impl SkippedPicture {
         }
         let mut outcome = ShownOutcome::Unchanged;
         let window = if self.waiting {
-            PICTURES_SHORTEN.saturating_mul(1u32 << self.resume_failures.min(4))
+            self.pictures_shorten
+                .saturating_mul(1u32 << self.resume_failures.min(4))
         } else {
-            PICTURES_SHORTEN
+            self.pictures_shorten
         };
         if !refused && self.pictures >= window {
-            if self.refused <= REFUSED_SHORTEN {
+            if self.refused <= self.pictures_shorten / REFUSED_SHORTEN_ONE_IN {
                 if self.waiting {
                     if self.resume_failures < MAX_RESUME_FAILURES {
                         self.waiting = false;
@@ -197,8 +221,8 @@ impl SkippedPicture {
     /// A picture was refused. Refused often on a stream with a picture a refresh, the hold grows
     /// until they stop; if refusals still keep coming past a whole refresh (alternating refused
     /// and shown frames never hit `REFUSED_IN_A_ROW`), wait for each picture's turn until a clean
-    /// window lets no-wait presents try again. A stream faster than the display is refused by
-    /// design. Returns the new hold when it grew.
+    /// window lets no-wait presents try again, except in Ultra low latency. A stream faster than the
+    /// display is refused by design. Returns the new hold when it grew.
     pub fn skipped(
         &mut self,
         now_us: u64,
@@ -224,6 +248,13 @@ impl SkippedPicture {
         self.refused = 0;
         self.widen_cooldown = WIDEN_COOLDOWN;
         if self.hold_us > refresh_us {
+            // Ultra low latency goes on refusing: on a display faster than the stream, waiting for
+            // each picture's turn puts them all about a refresh behind and saves hardly any. A hold
+            // that grew delays nothing by itself, a refused present only tries again for longer and
+            // is out as soon as the display takes it.
+            if self.never_holds {
+                return None;
+            }
             self.waiting = true;
             if std::mem::take(&mut self.resumed_pending) {
                 self.resume_failures = self.resume_failures.saturating_add(1);
@@ -256,6 +287,16 @@ impl SkippedPicture {
 
     pub fn due_us(&self) -> Option<u64> {
         self.due_us
+    }
+
+    /// The picture kept while nobody saw the window is due at `now_us`.
+    pub fn draw_at(&mut self, now_us: u64) {
+        self.due_us = Some(now_us);
+    }
+
+    /// Nobody sees the window: a kept picture waits until it is back.
+    pub fn rest(&mut self) {
+        self.due_us = None;
     }
 
     /// Whether the skipped picture is to be drawn now, once. That present waits for its turn: no

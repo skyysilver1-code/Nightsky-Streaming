@@ -30,7 +30,10 @@ pub const MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 /// A fourcc as its characters, for the log.
 pub fn fourcc_name(code: u32) -> String {
-    code.to_le_bytes().iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '?' }).collect()
+    code.to_le_bytes()
+        .iter()
+        .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -65,7 +68,12 @@ pub fn pick_mode(modes: &[Mode], current: Option<usize>, fps: u32, vrr: bool) ->
         .filter(|&i| i < modes.len())
         .or_else(|| modes.iter().position(|m| m.preferred && !m.interlaced))
         .or_else(|| {
-            modes.iter().enumerate().filter(|(_, m)| !m.interlaced).max_by_key(|(_, m)| u64::from(m.width) * u64::from(m.height)).map(|(i, _)| i)
+            modes
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !m.interlaced)
+                .max_by_key(|(_, m)| u64::from(m.width) * u64::from(m.height))
+                .map(|(i, _)| i)
         })?;
     let (w, h) = (modes[base].width, modes[base].height);
     if vrr {
@@ -76,7 +84,11 @@ pub fn pick_mode(modes: &[Mode], current: Option<usize>, fps: u32, vrr: bool) ->
             .max_by(|(_, a), (_, b)| a.refresh_hz.total_cmp(&b.refresh_hz))
             .map(|(i, _)| i);
         return match top {
-            Some(best) if !modes[base].interlaced && modes[best].refresh_hz <= modes[base].refresh_hz => Some(base),
+            Some(best)
+                if !modes[base].interlaced && modes[best].refresh_hz <= modes[base].refresh_hz =>
+            {
+                Some(base)
+            }
             Some(best) => Some(best),
             None => Some(base),
         };
@@ -89,14 +101,21 @@ pub fn pick_mode(modes: &[Mode], current: Option<usize>, fps: u32, vrr: bool) ->
         // The smallest multiple, then the closest to it.
         .min_by(|a, b| {
             a.1.cmp(&b.1).then_with(|| {
-                let off = |(_, k, m): &(usize, u32, &Mode)| (m.refresh_hz - f64::from(fps) * f64::from(*k)).abs();
+                let off = |(_, k, m): &(usize, u32, &Mode)| {
+                    (m.refresh_hz - f64::from(fps) * f64::from(*k)).abs()
+                };
                 off(a).total_cmp(&off(b))
             })
         })
         .map(|(i, ..)| i);
     // The mode in use already fits as well as the best: keep it, no modeset.
     match fitting {
-        Some(best) if rate_multiple(modes[base].refresh_hz, fps) == rate_multiple(modes[best].refresh_hz, fps) => Some(base),
+        Some(best)
+            if rate_multiple(modes[base].refresh_hz, fps)
+                == rate_multiple(modes[best].refresh_hz, fps) =>
+        {
+            Some(base)
+        }
         Some(best) => Some(best),
         None => Some(base),
     }
@@ -125,14 +144,20 @@ pub fn pick_output(outputs: &[Output], width: u32, height: u32) -> Result<&Outpu
         [] => Err("no connector is driven by a CRTC".into()),
         [only] => Ok(only),
         many => {
-            let sized: Vec<&Output> = many.iter().filter(|o| o.width == width && o.height == height).collect();
+            let sized: Vec<&Output> = many
+                .iter()
+                .filter(|o| o.width == width && o.height == height)
+                .collect();
             match sized.as_slice() {
                 [one] => Ok(one),
                 found => Err(format!(
                     "{} of {} driven outputs ({}) are {width}x{height}, the window's display",
                     found.len(),
                     many.len(),
-                    many.iter().map(|o| format!("{} {}x{}", o.name, o.width, o.height)).collect::<Vec<_>>().join(", ")
+                    many.iter()
+                        .map(|o| format!("{} {}x{}", o.name, o.width, o.height))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
             }
         }
@@ -194,7 +219,9 @@ impl Plane {
     /// Whether the plane scans out `format` with `modifier` (`MOD_INVALID`: an implicit layout).
     pub fn takes(&self, format: u32, modifier: u64) -> bool {
         self.formats.iter().any(|(f, mods)| {
-            *f == format && ((mods.is_empty() && (modifier == MOD_LINEAR || modifier == MOD_INVALID)) || mods.contains(&modifier))
+            *f == format
+                && ((mods.is_empty() && (modifier == MOD_LINEAR || modifier == MOD_INVALID))
+                    || mods.contains(&modifier))
         })
     }
 
@@ -214,12 +241,17 @@ pub struct Layout {
     /// An ARGB8888 plane above the picture for the overlay, the stream menu and notices.
     pub overlay: Option<u32>,
     pub zpos: Vec<(u32, u64)>,
+    /// Split screen: the plane of the other side's picture, beside the picture on `video`
+    /// ([`split_candidates`]).
+    pub peer: Option<u32>,
 }
 
 impl Layout {
     /// The picture is on the primary plane (async flips change only the primary plane's FB).
     pub fn video_on_primary<'a>(&self, planes: impl IntoIterator<Item = &'a Plane>) -> bool {
-        planes.into_iter().any(|p| p.id == self.video && p.kind == PlaneKind::Primary)
+        planes
+            .into_iter()
+            .any(|p| p.id == self.video && p.kind == PlaneKind::Primary)
     }
 }
 
@@ -237,12 +269,18 @@ fn stack(order: &[&Plane]) -> Option<Vec<(u32, u64)>> {
         let z = plane.zpos?;
         let wanted = below.map_or(z.min, |b| b + 1);
         let value = if z.immutable {
-            if below.is_some_and(|b| z.value <= b) { return None; }
+            if below.is_some_and(|b| z.value <= b) {
+                return None;
+            }
             z.value
         } else {
-            if wanted > z.max { return None; }
+            if wanted > z.max {
+                return None;
+            }
             let value = wanted.max(z.min);
-            if value != z.value { sets.push((plane.id, value)); }
+            if value != z.value {
+                sets.push((plane.id, value));
+            }
             value
         };
         below = Some(value);
@@ -256,8 +294,14 @@ fn stack(order: &[&Plane]) -> Option<Vec<(u32, u64)>> {
 /// overlay plane over a black primary. The overlay goes on an ARGB8888 overlay plane above it;
 /// without one a layout is still given, and the presenter says that the overlay cannot show.
 pub fn candidates(planes: &[Plane], crtc_index: u32, format: u32, modifier: u64) -> Vec<Layout> {
-    let usable: Vec<&Plane> = planes.iter().filter(|p| p.on_crtc(crtc_index) && p.kind != PlaneKind::Cursor).collect();
-    let primary = usable.iter().copied().find(|p| p.kind == PlaneKind::Primary);
+    let usable: Vec<&Plane> = planes
+        .iter()
+        .filter(|p| p.on_crtc(crtc_index) && p.kind != PlaneKind::Cursor)
+        .collect();
+    let primary = usable
+        .iter()
+        .copied()
+        .find(|p| p.kind == PlaneKind::Primary);
     let mut found: Vec<Layout> = Vec::new();
     // 1. The picture on the primary plane, the overlay above it.
     if let Some(primary) = primary.filter(|p| p.takes(format, modifier)) {
@@ -265,13 +309,71 @@ pub fn candidates(planes: &[Plane], crtc_index: u32, format: u32, modifier: u64)
     }
     // 2. The picture on an overlay plane over a black primary, the overlay above it. Planes
     // lower on the stack first, so another one is left above them.
-    let mut videos: Vec<&Plane> = usable.iter().copied().filter(|p| p.kind == PlaneKind::Overlay && p.takes(format, modifier)).collect();
+    let mut videos: Vec<&Plane> = usable
+        .iter()
+        .copied()
+        .filter(|p| p.kind == PlaneKind::Overlay && p.takes(format, modifier))
+        .collect();
     videos.sort_by_key(|p| (p.z(0), p.id));
     for video in videos {
         let below: Vec<&Plane> = primary.into_iter().chain([video]).collect();
         add_layouts(&usable, below, video, primary, &mut found);
     }
     // Every layout with an overlay plane before any without one (a stable sort keeps the order).
+    found.sort_by_key(|layout| layout.overlay.is_none());
+    found
+}
+
+/// Split screen's layouts, best first: each side's picture on a plane of its own on one CRTC,
+/// both of `format` and `modifier`, and the overlay above them. The pictures do not overlap, so
+/// their order between them does not matter. Two overlay planes over a black primary come first,
+/// as every card takes them; then the first side on the primary and the second on an overlay
+/// plane, which a card that wants the primary to cover the screen refuses in the test commit.
+pub fn split_candidates(planes: &[Plane], crtc_index: u32, format: u32, modifier: u64) -> Vec<Layout> {
+    let usable: Vec<&Plane> = planes
+        .iter()
+        .filter(|p| p.on_crtc(crtc_index) && p.kind != PlaneKind::Cursor)
+        .collect();
+    let primary = usable.iter().copied().find(|p| p.kind == PlaneKind::Primary);
+    let mut videos: Vec<&Plane> = usable
+        .iter()
+        .copied()
+        .filter(|p| p.kind == PlaneKind::Overlay && p.takes(format, modifier))
+        .collect();
+    videos.sort_by_key(|p| (p.z(0), p.id));
+    let mut found: Vec<Layout> = Vec::new();
+    let mut add = |below: Vec<&Plane>, video: &Plane, peer: &Plane, background: Option<&Plane>| {
+        let overlay = overlay_for(&usable, &below);
+        let mut with = below.clone();
+        with.extend(overlay);
+        for (order, overlay) in [(with, overlay), (below, None)] {
+            if let Some(zpos) = stack(&order) {
+                let layout = Layout {
+                    video: video.id,
+                    background: background.map(|p| p.id),
+                    overlay: overlay.map(|p| p.id),
+                    zpos,
+                    peer: Some(peer.id),
+                };
+                if !found.contains(&layout) {
+                    found.push(layout);
+                }
+            }
+        }
+    };
+    // 1. Both pictures on overlay planes over a black primary.
+    for (i, first) in videos.iter().enumerate() {
+        for second in &videos[i + 1..] {
+            let below: Vec<&Plane> = primary.into_iter().chain([*first, *second]).collect();
+            add(below, first, second, primary);
+        }
+    }
+    // 2. The first side on the primary plane, the second on an overlay plane above it.
+    if let Some(primary) = primary.filter(|p| p.takes(format, modifier)) {
+        for second in &videos {
+            add(vec![primary, *second], primary, second, None);
+        }
+    }
     found.sort_by_key(|layout| layout.overlay.is_none());
     found
 }
@@ -294,13 +396,25 @@ fn overlay_for<'a>(usable: &[&'a Plane], below: &[&'a Plane]) -> Option<&'a Plan
 
 /// The layout of `below` (bottom to top, the picture's plane last) with an overlay plane above
 /// it, and the same without one; each once, and only where its order can be set.
-fn add_layouts<'a>(usable: &[&'a Plane], below: Vec<&'a Plane>, video: &Plane, background: Option<&Plane>, found: &mut Vec<Layout>) {
+fn add_layouts<'a>(
+    usable: &[&'a Plane],
+    below: Vec<&'a Plane>,
+    video: &Plane,
+    background: Option<&Plane>,
+    found: &mut Vec<Layout>,
+) {
     let overlay = overlay_for(usable, &below);
     let mut with = below.clone();
     with.extend(overlay);
     for (order, overlay) in [(with, overlay), (below, None)] {
         if let Some(zpos) = stack(&order) {
-            let layout = Layout { video: video.id, background: background.map(|p| p.id), overlay: overlay.map(|p| p.id), zpos };
+            let layout = Layout {
+                video: video.id,
+                background: background.map(|p| p.id),
+                overlay: overlay.map(|p| p.id),
+                zpos,
+                peer: None,
+            };
             if !found.contains(&layout) {
                 found.push(layout);
             }
@@ -347,25 +461,55 @@ fn composed_format(descriptor: &Descriptor) -> u32 {
 /// modifier, as the kernel's framebuffers need.
 pub fn fb_layout(descriptor: &Descriptor) -> Result<FbLayout, String> {
     let objects = (descriptor.num_objects as usize).min(4);
-    if objects == 0 { return Err("the picture has no DMA-BUF".into()); }
+    if objects == 0 {
+        return Err("the picture has no DMA-BUF".into());
+    }
     let modifier = descriptor.objects[0].drm_format_modifier;
-    if descriptor.objects[..objects].iter().any(|o| o.drm_format_modifier != modifier) {
+    if descriptor.objects[..objects]
+        .iter()
+        .any(|o| o.drm_format_modifier != modifier)
+    {
         return Err("the picture's planes have different modifiers".into());
     }
     let mut planes = Vec::new();
     for layer in &descriptor.layers[..(descriptor.num_layers as usize).min(4)] {
         for p in 0..(layer.num_planes as usize).min(4) {
             let object = layer.object_index[p] as usize;
-            if object >= objects { return Err(format!("a plane names object {object} of {objects}")); }
-            planes.push(FbPlane { object, offset: layer.offset[p], pitch: layer.pitch[p] });
+            if object >= objects {
+                return Err(format!("a plane names object {object} of {objects}"));
+            }
+            planes.push(FbPlane {
+                object,
+                offset: layer.offset[p],
+                pitch: layer.pitch[p],
+            });
         }
     }
-    if planes.is_empty() || planes.len() > 4 { return Err(format!("the picture has {} planes", planes.len())); }
+    if planes.is_empty() || planes.len() > 4 {
+        return Err(format!("the picture has {} planes", planes.len()));
+    }
     let format = composed_format(descriptor);
-    let expected = match format { NV12 | P010 => 2, _ => planes.len() };
-    if planes.len() != expected { return Err(format!("{} has {} planes, not {expected}", fourcc_name(format), planes.len())); }
-    if descriptor.width == 0 || descriptor.height == 0 { return Err("the picture has no size".into()); }
-    Ok(FbLayout { format, width: descriptor.width, height: descriptor.height, modifier, planes })
+    let expected = match format {
+        NV12 | P010 => 2,
+        _ => planes.len(),
+    };
+    if planes.len() != expected {
+        return Err(format!(
+            "{} has {} planes, not {expected}",
+            fourcc_name(format),
+            planes.len()
+        ));
+    }
+    if descriptor.width == 0 || descriptor.height == 0 {
+        return Err("the picture has no size".into());
+    }
+    Ok(FbLayout {
+        format,
+        width: descriptor.width,
+        height: descriptor.height,
+        modifier,
+        planes,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -375,28 +519,60 @@ pub fn fb_layout(descriptor: &Descriptor) -> Result<FbLayout, String> {
 /// of six u32, the formats (u32) at `formats_offset`, and at `modifiers_offset` 24-byte entries,
 /// each a 64-bit mask of the 64 formats from its `offset` that take its modifier.
 pub fn parse_in_formats(blob: &[u8]) -> Result<Vec<(u32, Vec<u64>)>, String> {
-    let u32_at = |at: usize| blob.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()));
-    let u64_at = |at: usize| blob.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()));
+    let u32_at = |at: usize| {
+        let end = at.checked_add(4)?;
+        blob.get(at..end)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()))
+    };
+    let u64_at = |at: usize| {
+        let end = at.checked_add(8)?;
+        blob.get(at..end)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()))
+    };
     let short = || "the IN_FORMATS blob is shorter than it says".to_owned();
     let version = u32_at(0).ok_or_else(short)?;
-    if version != 1 { return Err(format!("IN_FORMATS version {version}")); }
+    if version != 1 {
+        return Err(format!("IN_FORMATS version {version}"));
+    }
     let count_formats = u32_at(8).ok_or_else(short)? as usize;
     let formats_offset = u32_at(12).ok_or_else(short)? as usize;
     let count_modifiers = u32_at(16).ok_or_else(short)? as usize;
     let modifiers_offset = u32_at(20).ok_or_else(short)? as usize;
+    let formats_bytes = count_formats.checked_mul(4).ok_or_else(short)?;
+    let formats_end = formats_offset
+        .checked_add(formats_bytes)
+        .ok_or_else(short)?;
+    if formats_end > blob.len() {
+        return Err(short());
+    }
+    let modifiers_bytes = count_modifiers.checked_mul(24).ok_or_else(short)?;
+    let modifiers_end = modifiers_offset
+        .checked_add(modifiers_bytes)
+        .ok_or_else(short)?;
+    if modifiers_end > blob.len() {
+        return Err(short());
+    }
     let mut formats: Vec<(u32, Vec<u64>)> = (0..count_formats)
-        .map(|i| u32_at(formats_offset + 4 * i).map(|f| (f, Vec::new())).ok_or_else(short))
-        .collect::<Result<_, _>>()?;
+        .map(|i| {
+            let at = formats_offset.checked_add(i.checked_mul(4)?)?;
+            u32_at(at).map(|f| (f, Vec::new()))
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(short)?;
     for m in 0..count_modifiers {
-        let at = modifiers_offset + 24 * m;
+        let at = modifiers_offset
+            .checked_add(m.checked_mul(24).ok_or_else(short)?)
+            .ok_or_else(short)?;
         let mask = u64_at(at).ok_or_else(short)?;
-        let offset = u32_at(at + 8).ok_or_else(short)? as usize;
-        let modifier = u64_at(at + 16).ok_or_else(short)?;
+        let offset = u32_at(at.checked_add(8).ok_or_else(short)?).ok_or_else(short)? as usize;
+        let modifier = u64_at(at.checked_add(16).ok_or_else(short)?).ok_or_else(short)?;
         for bit in 0..64 {
             if mask & (1 << bit) != 0
-                && let Some((_, mods)) = formats.get_mut(offset + bit) {
-                    mods.push(modifier);
-                }
+                && let Some(slot) = offset.checked_add(bit)
+                && let Some((_, mods)) = formats.get_mut(slot)
+            {
+                mods.push(modifier);
+            }
         }
     }
     Ok(formats)
@@ -408,20 +584,60 @@ pub fn parse_in_formats(blob: &[u8]) -> Result<Vec<(u32, Vec<u64>)>, String> {
 /// Whether a display's EDID says it takes HDR10: a CTA-861 extension block with an HDR static
 /// metadata data block (extended tag 6) whose EOTFs include SMPTE ST 2084 (bit 2).
 pub fn edid_supports_pq(edid: &[u8]) -> bool {
-    const BLOCK: usize = 128;
-    edid.as_chunks::<BLOCK>().0.iter().skip(1).filter(|block| block[0] == 0x02).any(|block| {
-        // Data blocks run from byte 4 to the offset of the detailed timings (byte 2).
-        let end = usize::from(block[2]).clamp(4, BLOCK - 1);
-        let mut at = 4;
-        while at < end {
-            let (tag, len) = (block[at] >> 5, usize::from(block[at] & 0x1f));
-            if tag == 7 && len >= 2 && at + 2 < BLOCK && block[at + 1] == 6 && block[at + 2] & 0b100 != 0 {
-                return true;
-            }
-            at += 1 + len;
-        }
-        false
+    cta_data_blocks(edid).any(|(tag, body)| {
+        tag == CTA_EXTENDED && matches!(body, [6, eotfs, ..] if eotfs & 0b100 != 0)
     })
+}
+
+const EDID_BLOCK: usize = 128;
+/// CTA-861 data block tags: a vendor's own, and one whose first byte is its real tag.
+const CTA_VENDOR: u8 = 3;
+const CTA_EXTENDED: u8 = 7;
+
+/// The data blocks of an EDID's CTA-861 extensions, each as its tag and what follows it.
+fn cta_data_blocks(edid: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let blocks = edid.as_chunks::<EDID_BLOCK>().0.iter().skip(1);
+    blocks.filter(|block| block[0] == 0x02).flat_map(|block| {
+        // Data blocks run from byte 4 to the offset of the detailed timings (byte 2).
+        let end = usize::from(block[2]).clamp(4, EDID_BLOCK - 1);
+        let mut at = 4;
+        std::iter::from_fn(move || {
+            let header = *block.get(at).filter(|_| at < end)?;
+            let body = at + 1..(at + 1 + usize::from(header & 0x1f)).min(EDID_BLOCK);
+            at = body.end;
+            Some((header >> 5, &block[body]))
+        })
+    })
+}
+
+/// The lowest refresh rate a display goes down to with VRR, as its EDID states it, None where it
+/// states none. Over HDMI that is the VRR range of the HDMI Forum's block (HDMI 2.1) or AMD's
+/// (FreeSync); the range limits every display has are its fixed modes' there, and a TV's say 50 Hz
+/// or more. Over DisplayPort those limits are the VRR range.
+pub fn edid_vrr_floor_hz(edid: &[u8], hdmi: bool) -> Option<u8> {
+    if !hdmi {
+        // The base block's four descriptors: a range limits one, whose first flag adds 255 Hz.
+        let descriptors = edid.get(54..126)?.as_chunks::<18>().0;
+        return descriptors
+            .iter()
+            .find(|text| text[..4] == [0, 0, 0, 0xfd] && text[4] & 1 == 0)
+            .map(|limits| limits[5])
+            .filter(|&hz| hz > 0);
+    }
+    let forum = cta_data_blocks(edid).find_map(|(tag, body)| match (tag, body) {
+        // The same bytes behind the Forum's number or, as an extended block, three of its own.
+        (CTA_VENDOR, [0xd8, 0x5d, 0xc4, rest @ ..]) | (CTA_EXTENDED, [0x79, _, _, rest @ ..]) => {
+            rest.get(5).map(|range| range & 0x3f)
+        }
+        _ => None,
+    });
+    let amd = || {
+        cta_data_blocks(edid).find_map(|(tag, body)| match (tag, body) {
+            (CTA_VENDOR, [0x1a, 0, 0, _version, _features, lowest, ..]) => Some(*lowest),
+            _ => None,
+        })
+    };
+    forum.filter(|&hz| hz > 0).or_else(amd).filter(|&hz| hz > 0)
 }
 
 /// `struct hdr_output_metadata` as the kernel takes it for `HDR_OUTPUT_METADATA`: static metadata
@@ -524,21 +740,40 @@ pub fn color_encoding(color_space: i32, hdr: bool) -> &'static str {
 }
 
 pub fn color_range(full: bool) -> &'static str {
-    if full { "YCbCr full range" } else { "YCbCr limited range" }
+    if full {
+        "YCbCr full range"
+    } else {
+        "YCbCr limited range"
+    }
 }
 
 /// The properties a stream sets on the connector, CRTC and picture plane (`video_plane`, with
 /// `color_props` where it has the YCbCr ones). Each is left out where the card lacks it; HDR asked
 /// for where the connector cannot show it is for the caller to say (`Caps::hdr`).
-pub fn stream_properties(caps: &Caps, stream: &Stream, video_plane: u32, color_props: bool) -> Vec<Set> {
+pub fn stream_properties(
+    caps: &Caps,
+    stream: &Stream,
+    video_plane: u32,
+    color_props: bool,
+) -> Vec<Set> {
     let mut sets = Vec::new();
-    let mut set = |object, name, value| sets.push(Set { object, name, value });
+    let mut set = |object, name, value| {
+        sets.push(Set {
+            object,
+            name,
+            value,
+        })
+    };
     // HDMI's content type Game, which televisions take as their low-latency (game) mode.
     if caps.content_type {
         set(Object::Connector, "content type", Value::Enum("Game"));
     }
     if caps.vrr_enabled {
-        set(Object::Crtc, "VRR_ENABLED", Value::Number(u64::from(vrr_engaged(caps, stream.vrr))));
+        set(
+            Object::Crtc,
+            "VRR_ENABLED",
+            Value::Number(u64::from(vrr_engaged(caps, stream.vrr))),
+        );
     }
     if let Some((top, now)) = caps.max_bpc {
         // Raised to 10 for a 10-bit stream when lower; never lowered (moonlight-qt's rule).
@@ -548,14 +783,34 @@ pub fn stream_properties(caps: &Caps, stream: &Stream, video_plane: u32, color_p
     }
     let hdr = stream.hdr.filter(|_| caps.hdr());
     if caps.hdr_metadata {
-        set(Object::Connector, "HDR_OUTPUT_METADATA", Value::HdrBlob(hdr.as_ref().map(hdr_output_metadata)));
+        set(
+            Object::Connector,
+            "HDR_OUTPUT_METADATA",
+            Value::HdrBlob(hdr.as_ref().map(hdr_output_metadata)),
+        );
     }
     if caps.colorspace_bt2020 {
-        set(Object::Connector, "Colorspace", Value::Enum(if hdr.is_some() { "BT2020_RGB" } else { "Default" }));
+        set(
+            Object::Connector,
+            "Colorspace",
+            Value::Enum(if hdr.is_some() {
+                "BT2020_RGB"
+            } else {
+                "Default"
+            }),
+        );
     }
     if color_props {
-        set(Object::Plane(video_plane), "COLOR_ENCODING", Value::Enum(color_encoding(stream.color_space, hdr.is_some())));
-        set(Object::Plane(video_plane), "COLOR_RANGE", Value::Enum(color_range(stream.color_range != 0)));
+        set(
+            Object::Plane(video_plane),
+            "COLOR_ENCODING",
+            Value::Enum(color_encoding(stream.color_space, hdr.is_some())),
+        );
+        set(
+            Object::Plane(video_plane),
+            "COLOR_RANGE",
+            Value::Enum(color_range(stream.color_range != 0)),
+        );
     }
     sets
 }
@@ -596,7 +851,11 @@ impl CommitTimes {
     pub fn summary(&self) -> Option<String> {
         (self.count > 0).then(|| {
             let mean = self.total.as_secs_f64() * 1000.0 / self.count as f64;
-            format!("{} pictures committed, {mean:.2} ms each on average, {:.2} ms at worst", self.count, self.worst.as_secs_f64() * 1000.0)
+            format!(
+                "{} pictures committed, {mean:.2} ms each on average, {:.2} ms at worst",
+                self.count,
+                self.worst.as_secs_f64() * 1000.0
+            )
         })
     }
 }
@@ -628,7 +887,9 @@ impl AtomicBuffers {
         self.props.clear();
         self.values.clear();
         for (object, ..) in sets {
-            if !self.objects.contains(object) { self.objects.push(*object); }
+            if !self.objects.contains(object) {
+                self.objects.push(*object);
+            }
         }
         for object in &self.objects {
             let before = self.props.len();
@@ -642,16 +903,26 @@ impl AtomicBuffers {
         }
     }
 
-    pub fn objects(&self) -> &[u32] { &self.objects }
-    pub fn counts(&self) -> &[u32] { &self.counts }
-    pub fn props(&self) -> &[u32] { &self.props }
-    pub fn values(&self) -> &[u64] { &self.values }
+    pub fn objects(&self) -> &[u32] {
+        &self.objects
+    }
+    pub fn counts(&self) -> &[u32] {
+        &self.counts
+    }
+    pub fn props(&self) -> &[u32] {
+        &self.props
+    }
+    pub fn values(&self) -> &[u64] {
+        &self.values
+    }
 }
 
 /// A plane's source and destination: the shown part of the picture (16.16 fixed point is the
 /// caller's) and where it goes on the CRTC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaneRect {
+    pub src_x: u32,
+    pub src_y: u32,
     pub src_w: u32,
     pub src_h: u32,
     pub crtc_x: i32,
@@ -661,13 +932,43 @@ pub struct PlaneRect {
 }
 
 /// The rectangle (x, y, w, h, as `present::viewport` gives it) rounded to whole pixels, inside
-/// the CRTC.
-pub fn plane_rect(picture: (u32, u32), viewport: (f32, f32, f32, f32), crtc: (u32, u32)) -> PlaneRect {
-    let x = viewport.0.round().max(0.0) as i32;
-    let y = viewport.1.round().max(0.0) as i32;
-    let w = (viewport.2.round().max(1.0) as u32).min(crtc.0.saturating_sub(x as u32).max(1));
-    let h = (viewport.3.round().max(1.0) as u32).min(crtc.1.saturating_sub(y as u32).max(1));
-    PlaneRect { src_w: picture.0, src_h: picture.1, crtc_x: x, crtc_y: y, crtc_w: w, crtc_h: h }
+/// the CRTC. What of it is outside (Fill screen, or native size on a smaller display) is cut off
+/// the picture, as the renderer's window cuts it.
+pub fn plane_rect(
+    picture: (u32, u32),
+    viewport: (f32, f32, f32, f32),
+    crtc: (u32, u32),
+) -> PlaneRect {
+    let (src_x, src_w, crtc_x, crtc_w) = plane_span(picture.0, viewport.0, viewport.2, crtc.0);
+    let (src_y, src_h, crtc_y, crtc_h) = plane_span(picture.1, viewport.1, viewport.3, crtc.1);
+    PlaneRect {
+        src_x,
+        src_y,
+        src_w,
+        src_h,
+        crtc_x,
+        crtc_y,
+        crtc_w,
+        crtc_h,
+    }
+}
+
+/// One axis of `plane_rect`: the picture's first shown pixel and their number, then the CRTC's.
+/// A cut picture starts and ends on even pixels, which 4:2:0 planes need.
+fn plane_span(picture: u32, at: f32, length: f32, crtc: u32) -> (u32, u32, i32, u32) {
+    let (picture, crtc) = (i64::from(picture), i64::from(crtc));
+    let (at, length) = (at.round() as i64, (length.round() as i64).max(1));
+    let start = at.clamp(0, (crtc - 1).max(0));
+    let shown = (at + length).min(crtc).max(start + 1) - start;
+    let (first, count) = if shown == length {
+        (0, picture)
+    } else {
+        // CRTC pixels to the nearest even number of the picture's.
+        let even = |pixels: i64| (pixels * picture + length) / (2 * length) * 2;
+        let first = even(start - at).min((picture - 1).max(0) & !1);
+        (first, even(shown).max(2).min(picture - first))
+    };
+    (first as u32, count as u32, start as i32, shown as u32)
 }
 
 #[cfg(test)]

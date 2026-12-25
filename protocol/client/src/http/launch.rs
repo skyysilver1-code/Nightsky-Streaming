@@ -12,7 +12,7 @@ use super::{
 use crate::sdp::AudioConfiguration;
 use rubylight_protocol::clipboard_sync;
 use rubylight_protocol::fec_report::{FecChoice, LAUNCH_PARAMETER};
-use rubylight_protocol::rate_change;
+use rubylight_protocol::{rate_change, screen_change};
 use std::time::Duration;
 
 pub use nightjar_policy::http::HostDisplay;
@@ -74,6 +74,10 @@ pub struct LaunchRequest {
     pub rate_change: bool,
     /// The user confirmed closing the running app for this launch ([`CONFIRM_REPLACE`]).
     pub confirm_replace: bool,
+    /// Asks a Rubylight host to say when it restarts for a Windows session switch
+    /// (`rlSessionSwitch=1`, [`rubylight_protocol::session_switch`]). Only a client that then
+    /// reconnects by itself and can start the game again asks; the others hear an ordinary end.
+    pub session_switch: bool,
     /// Asks a Rubylight host for clipboard sync (`rlClipboardSync=1`); it offers 0x5508 on
     /// DESCRIBE when the device's clipboard permissions allow it.
     pub clipboard_sync: bool,
@@ -84,6 +88,19 @@ pub struct LaunchRequest {
     /// Opts this stream into Couch Party Audio control sync (`rlPartyAudio=1`, `0x554C`) when
     /// the host advertises [`Feature::PartyAudio`].
     pub party_audio: bool,
+    /// Asks a host that offers [`Feature::MotionCover`] for the picture's moves
+    /// (`rlMotionCover=1`, control message 0x5559). Only a stream with a picture asks.
+    pub motion_cover: bool,
+    /// The PC's headphone surround for this stream (`audioHeadphoneSurround=on` or `off`), for a
+    /// host with [`Feature::HeadphoneSurround`]; `None` leaves it to the PC
+    /// (`nightjar_policy::spatial_sound`).
+    pub headphone_surround: Option<bool>,
+    /// A foldable's screen that is not in use now, in the stream's orientation: asks a host with
+    /// [`Feature::ScreenChange`] to give its virtual display that size too
+    /// (`rlScreenChange=1&rlOtherScreen=WxH`, control message 0x555E). `width` x `height` is the
+    /// screen in use. Left out for sizes that are no pair ([`screen_change::fits`]) and for a
+    /// launch that already rules out a display of exactly the stream's size.
+    pub other_screen: Option<(u16, u16)>,
     /// The display's luminance, sent at launch to hosts other than Rubylight (which gets it in
     /// the DisplayCaps control message); `None` leaves it to the host.
     pub display_luminance: Option<DisplayLuminance>,
@@ -139,9 +156,13 @@ impl Default for LaunchRequest {
             fec: None,
             rate_change: false,
             confirm_replace: false,
+            session_switch: false,
             clipboard_sync: false,
             launch_curtain: false,
             party_audio: false,
+            motion_cover: false,
+            headphone_surround: None,
+            other_screen: None,
             display_luminance: None,
             hdr_calibration: None,
             rtx_hdr: None,
@@ -359,14 +380,20 @@ impl LaunchRequest {
         }
     }
 
-    /// The exact stream cadence in mHz, without overriding a deliberately lower capped rate.
-    pub fn stream_frame_rate_millihz(&self, caps: &HostCapabilities, stream_fps: u32) -> u32 {
-        let fractional = self.fractional_rate_x100(caps, self.fps);
-        if fractional > 0 && (fractional + 50) / 100 == stream_fps {
-            fractional * 10
-        } else {
-            stream_fps * 1000
-        }
+    /// The other screen's size, when this launch may name it to this host.
+    fn screen_pair(&self, caps: &HostCapabilities) -> Option<(u16, u16)> {
+        let other = self.other_screen?;
+        let first = (
+            u16::try_from(self.width).ok()?,
+            u16::try_from(self.height).ok()?,
+        );
+        let scaled = self.virtual_display_scale != 100 && self.wants_virtual_display(caps);
+        (self.role == AppRole::Stream
+            && caps.has(Feature::ScreenChange)
+            && self.host_display_choice(caps) != HostDisplay::Physical
+            && !scaled
+            && screen_change::fits(first, other))
+        .then_some(other)
     }
 
     /// The query for `/launch` or `/resume`, including [`CORE_LAUNCH_PARAMETERS`].
@@ -478,6 +505,13 @@ impl LaunchRequest {
                 u8::from(self.confirm_replace)
             ));
         }
+        if self.session_switch && self.role == AppRole::Stream && caps.takes_session_switch_query()
+        {
+            q.push_str(&format!(
+                "&{}=1",
+                rubylight_protocol::session_switch::LAUNCH_PARAMETER
+            ));
+        }
         if let Some(fec) = self.fec.filter(|_| caps.has(Feature::ClientFec)) {
             q.push_str(&format!("&{LAUNCH_PARAMETER}={}", fec.as_param()));
         }
@@ -502,10 +536,39 @@ impl LaunchRequest {
                 rubylight_protocol::party_audio::LAUNCH_PARAMETER
             ));
         }
+        if self.motion_cover && self.role == AppRole::Stream && caps.has(Feature::MotionCover) {
+            q.push_str(&format!(
+                "&{}=1",
+                rubylight_protocol::motion_cover::LAUNCH_PARAMETER
+            ));
+        }
+        if let Some(on) = self
+            .headphone_surround
+            .filter(|_| self.role == AppRole::Stream && caps.has(Feature::HeadphoneSurround))
+        {
+            q.push_str(&format!(
+                "&audioHeadphoneSurround={}",
+                if on { "on" } else { "off" }
+            ));
+        }
+        if let Some(other) = self.screen_pair(caps) {
+            q.push_str(&format!(
+                "&{}=1&{}={}",
+                screen_change::LAUNCH_PARAMETER,
+                screen_change::OTHER_PARAMETER,
+                screen_change::format_size(other)
+            ));
+        }
         if self.role == AppRole::Stream && caps.has(Feature::AckedLtr) {
             q.push_str(&format!(
                 "&{}=1",
                 rubylight_protocol::session_cipher::LTR_ACK_LAUNCH_PARAMETER
+            ));
+        }
+        if self.role != AppRole::RemoteMonitor && caps.has(Feature::InputRepeat) {
+            q.push_str(&format!(
+                "&{}=1",
+                rubylight_protocol::input_repeat::LAUNCH_PARAMETER
             ));
         }
         if !input_only {
@@ -533,9 +596,8 @@ impl LaunchRequest {
         }
         if self.role != AppRole::RemoteMonitor
             && caps.has(Feature::GamepadOverride)
-            && let Some(profile) = rubylight_protocol::gamepad_override::parse_gamepad_choice(
-                self.gamepad.as_deref(),
-            )
+            && let Some(profile) =
+                rubylight_protocol::gamepad_override::parse_gamepad_choice(self.gamepad.as_deref())
         {
             q.push_str(&format!(
                 "&{}={profile}",
@@ -556,9 +618,21 @@ pub struct Launched {
     pub warning: Option<LaunchWarning>,
 }
 
+/// The reason the host names for refusing, if this client knows it.
+fn refused(text: &str, error: Error) -> Error {
+    use rubylight_protocol::session_switch::{OTHER_ACCOUNT, REFUSAL};
+    let named = || xml::parse(text).ok()?.find_text(REFUSAL);
+    match error {
+        Error::Status { code, message } if named().as_deref() == Some(OTHER_ACCOUNT) => {
+            Error::OtherAccount { code, message }
+        }
+        other => other,
+    }
+}
+
 /// Reads a launch (`resume` false) or resume reply; None when the host answered 0.
 pub fn parse_launch_reply(text: &str, resume: bool) -> Result<Option<Launched>, Error> {
-    let root = xml::parse_reply(text)?;
+    let root = xml::parse_reply(text).map_err(|error| refused(text, error))?;
     let field = if resume { "resume" } else { "gamesession" };
     if root.required_text(field)? == "0" {
         return Ok(None);

@@ -52,6 +52,10 @@ impl Evidence {
             Value::from(self.frame_warp_protocol),
         );
         map.insert(
+            "motionCoverVersion".into(),
+            Value::from(self.motion_cover_version),
+        );
+        map.insert(
             "nativeApiVersion".into(),
             Value::from(self.native_api_version),
         );
@@ -148,7 +152,6 @@ impl Evidence {
         );
         map.insert("coopOffered".into(), Value::from(self.coop_offered));
         map.insert("micOnlyOffered".into(), Value::from(self.mic_only_offered));
-        map.insert("neuralOffered".into(), Value::from(self.neural_offered));
         map.insert("viewPermission".into(), Value::from(self.view_permission));
         map.insert("restartOffered".into(), Value::from(self.restart_offered));
         map.insert("shutdownOffered".into(), Value::from(self.shutdown_offered));
@@ -202,6 +205,10 @@ impl Evidence {
             "launchCurtainOffered".into(),
             Value::from(self.launch_curtain_offered),
         );
+        map.insert(
+            "headphoneSurroundOffered".into(),
+            Value::from(self.headphone_surround_offered),
+        );
         map.insert("hubSyncOffered".into(), Value::from(self.hub_sync_offered));
         map.insert(
             "partyAudioVersion".into(),
@@ -211,10 +218,7 @@ impl Evidence {
             "partyAudioOffered".into(),
             Value::from(self.party_audio_offered),
         );
-        map.insert(
-            "fecGf16Version".into(),
-            Value::from(self.fec_gf16_version),
-        );
+        map.insert("fecGf16Version".into(), Value::from(self.fec_gf16_version));
         map.insert(
             "audioHiResPcmVersion".into(),
             Value::from(self.audio_hires_pcm_version),
@@ -223,13 +227,11 @@ impl Evidence {
             "pairingPakeVersion".into(),
             Value::from(self.pairing_pake_version),
         );
+        map.insert("sessionCiphers".into(), Value::from(self.session_ciphers));
+        map.insert("ltrAckVersion".into(), Value::from(self.ltr_ack_version));
         map.insert(
-            "sessionCiphers".into(),
-            Value::from(self.session_ciphers),
-        );
-        map.insert(
-            "ltrAckVersion".into(),
-            Value::from(self.ltr_ack_version),
+            "inputRepeatVersion".into(),
+            Value::from(self.input_repeat_version),
         );
         map.insert(
             "hdrCalibrationVersion".into(),
@@ -238,6 +240,42 @@ impl Evidence {
         map.insert(
             "gamepadOverrideVersion".into(),
             Value::from(self.gamepad_override_version),
+        );
+        map.insert(
+            "pairingGuideVersion".into(),
+            Value::from(self.pairing_guide_version),
+        );
+        map.insert(
+            "wifiKeepAwakeVersion".into(),
+            Value::from(self.wifi_keepawake_version),
+        );
+        map.insert(
+            "screenChangeVersion".into(),
+            Value::from(self.screen_change_version),
+        );
+        map.insert(
+            "privacyCurtainOffered".into(),
+            Value::from(self.privacy_curtain_offered),
+        );
+        map.insert(
+            "monitorSwitchOffered".into(),
+            Value::from(self.monitor_switch_offered),
+        );
+        map.insert(
+            "frameGenerationOffered".into(),
+            Value::from(self.frame_generation_offered),
+        );
+        map.insert(
+            "dvrDownloadOffered".into(),
+            Value::from(self.dvr_download_offered),
+        );
+        map.insert(
+            "workstationAgentOffered".into(),
+            Value::from(self.workstation_agent_offered),
+        );
+        map.insert(
+            "gameUpdatesOffered".into(),
+            Value::from(self.game_updates_offered),
         );
         if let Some(version) = &self.rust_host_version {
             map.insert("rustHostVersion".into(), Value::from(version.as_str()));
@@ -335,6 +373,7 @@ impl Evidence {
             cursor_shape_version: opt_i32("cursorShapeVersion", -1)?,
             frame_warp_version: opt_i32("frameWarpVersion", -1)?,
             frame_warp_protocol: opt_i32("frameWarpProtocol", -1)?,
+            motion_cover_version: opt_i32("motionCoverVersion", -1)?,
             native_api_version: opt_i32("nativeApiVersion", -1)?,
             power_action_version: opt_i32("powerActionVersion", -1)?,
             sleep_supported: opt_bool("sleepSupported")?,
@@ -370,7 +409,6 @@ impl Evidence {
             folders_offered: opt_bool("foldersOffered")?,
             folder_permission: opt_bool("folderPermission")?,
             coop_offered: opt_bool("coopOffered")?,
-            neural_offered: opt_bool("neuralOffered")?,
             view_permission: opt_bool("viewPermission")?,
             mic_only_offered: opt_bool("micOnlyOffered")?,
             restart_offered: opt_bool("restartOffered")?,
@@ -389,6 +427,7 @@ impl Evidence {
             stream_doctor_offered: opt_bool("streamDoctorOffered")?,
             launch_curtain_version: opt_i32("launchCurtainVersion", -1)?,
             launch_curtain_offered: opt_bool("launchCurtainOffered")?,
+            headphone_surround_offered: opt_bool("headphoneSurroundOffered")?,
             hub_sync_offered: opt_bool("hubSyncOffered")?,
             party_audio_version: opt_i32("partyAudioVersion", -1)?,
             party_audio_offered: opt_bool("partyAudioOffered")?,
@@ -398,8 +437,21 @@ impl Evidence {
             pairing_pake_version: opt_i32("pairingPakeVersion", -1)?,
             session_ciphers: opt_i32("sessionCiphers", -1)?,
             ltr_ack_version: opt_i32("ltrAckVersion", -1)?,
+            input_repeat_version: opt_i32("inputRepeatVersion", -1)?,
             hdr_calibration_version: opt_i32("hdrCalibrationVersion", -1)?,
             gamepad_override_version: opt_i32("gamepadOverrideVersion", -1)?,
+            pairing_guide_version: opt_i32("pairingGuideVersion", -1)?,
+            // The Work listing is scoped to a live attachment. Never restore it from disk.
+            workstation_workspaces_offered: false,
+            workstation_control_offered: false,
+            wifi_keepawake_version: opt_i32("wifiKeepAwakeVersion", -1)?,
+            screen_change_version: opt_i32("screenChangeVersion", -1)?,
+            privacy_curtain_offered: opt_bool("privacyCurtainOffered")?,
+            monitor_switch_offered: opt_bool("monitorSwitchOffered")?,
+            frame_generation_offered: opt_bool("frameGenerationOffered")?,
+            dvr_download_offered: opt_bool("dvrDownloadOffered")?,
+            workstation_agent_offered: opt_bool("workstationAgentOffered")?,
+            game_updates_offered: opt_bool("gameUpdatesOffered")?,
         })
     }
 }

@@ -1,4 +1,5 @@
 // CDF 9/7 lifting follows Themaister/pyrowave a0d2e71 (MIT, Hans-Kristian Arntzen).
+// Modified 2026-12-21 for RamazanKara/Rubylight to skip unused loads and redundant transfers.
 #ifdef VULKAN
 Texture2D<float4> source : register(t0, space2);
 SamplerState sampleLinear : register(s0, space2);
@@ -10,7 +11,7 @@ cbuffer Picture : register(b0) {
 #endif
     uint width; uint height; uint paddedWidth; uint paddedHeight;
     uint level; uint operation; uint flags; float sdrWhite;
-#ifdef VULKAN
+#if defined(VULKAN) && !defined(WAVELET)
     // Flag 512, the planes entry only (planes_gpu.rs `draw_direct`): the target rectangle the
     // picture fills (x, y, w, h in target pixels), the picture's visible size, and what SDL's own
     // draw of the picture texture would do after the conversion: its tone map (factors 1 and 2,
@@ -52,7 +53,15 @@ float3 inverse(int i, int a, int n) {
         - 0.091271760 * (coefficient(i - 3, a, n) + coefficient(i + 3, a, n))
         + 0.026748758 * (coefficient(i - 4, a, n) + coefficient(i + 4, a, n));
 }
-float3 linearRgb(float3 samples) {
+// BT.2020 10-bit SDR OETF inverse (transfer_characteristics = 14) and primaries to linear BT.709.
+float3 bt2020SdrToLinear709(float3 v) {
+    v = saturate(v);
+    float3 lin = lerp(pow(abs((v + 0.0992968268) / 1.0992968268), 1.0 / 0.45), v / 4.5, step(v, 0.081242858));
+    return float3(dot(lin, float3(1.660491, -0.587641, -0.072850)),
+                  dot(lin, float3(-0.124550, 1.132900, -0.008349)),
+                  dot(lin, float3(-0.018151, -0.100579, 1.118730)));
+}
+float3 rgbCode(float3 samples) {
     bool ten = (flags & 16) != 0;
     bool full = (flags & 1) != 0;
     bool hdr = (flags & 2) != 0;
@@ -66,9 +75,14 @@ float3 linearRgb(float3 samples) {
                colorMatrix == 0 ? float3(0.299, 0.587, 0.114) : float3(0.2126, 0.7152, 0.0722);
     float r = y + 2 * (1 - k.r) * uv.y;
     float b = y + 2 * (1 - k.b) * uv.x;
-    float3 rgb = float3(r, (y - k.r * r - k.b * b) / k.g, b);
-    if (!hdr) {
-        rgb = saturate(rgb);
+    return saturate(float3(r, (y - k.r * r - k.b * b) / k.g, b));
+}
+bool srgbInput() {
+    return (flags & 2) == 0 && ((flags >> 2) & 3) != 2;
+}
+float3 linearFromCode(float3 rgb) {
+    if ((flags & 2) == 0) {
+        if (!srgbInput()) return bt2020SdrToLinear709(rgb);
         return lerp(pow((rgb + 0.055) / 1.055, 2.4), rgb / 12.92, step(rgb, 0.04045));
     }
     if ((flags & 128) != 0) {
@@ -76,17 +90,20 @@ float3 linearRgb(float3 samples) {
         // then the OOTF of the display it is drawn for, whose peak in nits and system gamma come
         // as floats in `level` and `operation` (hlg.rs `hlg_display`), in units of 10000 nits
         // like PQ below.
-        float3 scene = saturate(rgb);
+        float3 scene = rgb;
         scene = scene <= 0.5 ? scene * scene / 3 : (exp((scene - 0.55991073) / 0.17883277) + 0.28466892) / 12;
         float luma = dot(scene, float3(0.2627, 0.6780, 0.0593));
         rgb = (luma > 0 ? asfloat(level) / 10000 * pow(luma, asfloat(operation) - 1) * scene : 0) * (125 / sdrWhite);
     } else {
-        float3 p = pow(saturate(rgb), 32.0 / 2523.0);
+        float3 p = pow(rgb, 32.0 / 2523.0);
         rgb = pow(max(p - 3424.0 / 4096.0, 0) / max(2413.0 / 128.0 - 2392.0 / 128.0 * p, 0.000001), 16384.0 / 2610.0) * (125 / sdrWhite);
     }
     return float3(dot(rgb, float3(1.660491, -0.587641, -0.072850)),
                   dot(rgb, float3(-0.124550, 1.132900, -0.008349)),
                   dot(rgb, float3(-0.018151, -0.100579, 1.118730)));
+}
+float3 linearRgb(float3 samples) {
+    return linearFromCode(rgbCode(samples));
 }
 #ifdef VULKAN
 float3 storedHalf(float3 x) { return x; }
@@ -103,14 +120,15 @@ float3 storedHalf(float3 x) {
 #endif
 float4 fragment(float4 position : SV_Position) : SV_Target {
     int2 p = int2(position.xy);
-    float3 original = source.Load(int3(p, 0)).rgb;
     if (operation < 2) {
         int2 size = int2(paddedWidth, paddedHeight) >> level;
-        if (any(p >= size)) return float4(original, 1);
+        if (any(p >= size)) return float4(source.Load(int3(p, 0)).rgb, 1);
         float3 result = operation == 0 ? inverse(p.y, p.x, size.y) : inverse(p.x, p.y, size.x);
-        if ((flags & 32) == 0 && level == 0) result.gb = original.gb;
+        // Only level-zero 4:2:0 needs to preserve the incoming chroma.
+        if ((flags & 32) == 0 && level == 0) result.gb = source.Load(int3(p, 0)).gb;
         return float4(storedHalf(result), 1);
     }
+    float3 original = source.Load(int3(p, 0)).rgb;
     if ((flags & 32) == 0) {
         float2 uv = clamp((position.xy * 0.5), 0.5, float2(width, height) * 0.5 - 0.5) / float2(paddedWidth, paddedHeight);
         original.gb = source.SampleLevel(sampleLinear, uv, 0).gb;
@@ -171,7 +189,7 @@ void loadChroma(int3 p, out float cbOut, out float crOut) {
     crOut = planeCr.Load(p);
 }
 #endif
-#ifdef VULKAN
+#if defined(VULKAN) && !defined(WAVELET)
 static const float3x3 bt709to2020 = { 0.627404, 0.329283, 0.043313, 0.069097, 0.919541, 0.011362, 0.016391, 0.088013, 0.895595 };
 static const float3x3 bt2020to709 = { 1.660496, -0.587656, -0.072840, -0.124547, 1.132895, -0.008348, -0.018154, -0.100597, 1.118751 };
 // SDL's sRGBfromLinear (texture_advanced.frag.hlsl), for a target that is not linear.
@@ -240,7 +258,20 @@ float4 planesDirect(float2 position) {
     }
     if ((flags & 64) != 0) samples *= 65535.0 / 1023.0;
     HIGH_BITS
-    float3 rgb = linearRgb(samples - 0.5);
+    float3 code = rgbCode(samples - 0.5);
+    // Transfer is already correct only when both the primaries and the target
+    // agree. sRGB fades after encoding, PQ fades in linear light.
+    [branch] if (tonemap2 <= 0) {
+        if ((flags & 1024) != 0 && srgbInput() && outputScale == 1)
+            return float4(code * fade, 1);
+        // Keep the full conversion for HLG, gamma 2.2, and high-chroma
+        // samples where rounding the two matrices can affect near-black PQ.
+        if ((flags & (2 | 128 | 4096 | 8192)) == (2 | 4096) && outputScale == sdrWhite && fade == 1) {
+            float spread = max(code.r, max(code.g, code.b)) - min(code.r, min(code.g, code.b));
+            if (spread <= 0.25) return float4(code, 1);
+        }
+    }
+    float3 rgb = linearFromCode(code);
     if (tonemap2 > 0) {
         float3 v = mul(bt709to2020, rgb);
         float vmax = max(v.r, max(v.g, v.b));
@@ -255,7 +286,7 @@ float4 planesDirect(float2 position) {
 }
 #endif
 float4 planes(float4 position : SV_Position) : SV_Target {
-#ifdef VULKAN
+#if defined(VULKAN) && !defined(WAVELET)
     if ((flags & 512) != 0) return planesDirect(position.xy);
 #endif
     int3 p = int3(int2(position.xy), 0);

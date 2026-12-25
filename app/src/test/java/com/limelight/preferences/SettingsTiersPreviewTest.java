@@ -9,6 +9,8 @@ import android.view.View;
 import android.widget.ListAdapter;
 import android.widget.ListView;
 
+import com.limelight.R;
+
 import org.junit.After;
 import org.junit.Assume;
 import org.junit.Test;
@@ -29,7 +31,7 @@ import static org.robolectric.Shadows.shadowOf;
 
 /**
  * Optional previews of the section folds: Video, Controls and Advanced on their main rows, and Advanced with its More
- * row open at the Experimental and Diagnostics groups. Set NIGHTJAR_PREVIEW_OUTPUT to a directory to capture PNGs.
+ * row open at the additional and Diagnostics groups. Set NIGHTJAR_PREVIEW_OUTPUT to a directory to capture PNGs.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, application = Application.class,
@@ -59,6 +61,14 @@ public class SettingsTiersPreviewTest {
         int width = Math.round(screen.getResources().getConfiguration().screenWidthDp * screen.getResources().getDisplayMetrics().density);
         int height = Math.round(screen.getResources().getConfiguration().screenHeightDp * screen.getResources().getDisplayMetrics().density);
         int shot = 1;
+        // The landing page: the defaults for every PC and game. Beside the rail its title is the section's.
+        SettingsStructureTest.settle(screen);
+        android.widget.TextView title = screen.findViewById(screen.twoPane ? R.id.settings_title : R.id.settings_root_title);
+        assertEquals(screen.getString(screen.twoPane ? R.string.settings_essentials : R.string.settings),
+                title.getText().toString());
+        write(screen.getWindow().getDecorView(), width, height,
+                new File(directory, name + "-" + shot++ + "-defaults.png"));
+        // The expanded Overrides section for PC, game and profile selections.
         for (String section : new String[] {"video", "input", "advanced"}) {
             screen.moreOpen.remove(section);
             screen.showSection(section);
@@ -70,9 +80,10 @@ public class SettingsTiersPreviewTest {
         }
         StreamSettings.SettingsFragment advanced = (StreamSettings.SettingsFragment) SettingsStructureTest.shown(screen);
         Preference more = advanced.findPreference("more_advanced");
+        assertNotNull("more_advanced", more);
         more.getOnPreferenceClickListener().onPreferenceClick(more);
         SettingsStructureTest.settle(screen);
-        scrollTo(screen, advanced, "checkbox_enable_sops", width, height, 1);
+        scrollTo(screen, advanced, "list_hevc_low_latency_mode", width, height, 1);
         write(screen.getWindow().getDecorView(), width, height, new File(directory, name + "-" + shot + "-advanced-open.png"));
     }
 

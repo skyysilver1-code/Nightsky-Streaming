@@ -368,6 +368,11 @@ public class MicRoute {
         return resolveCurrentInput().a2dpGuardActive;
     }
 
+    /** Whether Bluetooth LE Audio earbuds or a headset, which have a microphone too, are connected. */
+    public static boolean leHeadsetConnected(AudioManager audio) {
+        return contains(types(audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)), TYPE_BLE_HEADSET);
+    }
+
     private static boolean leAudio(int[] types) {
         return contains(types, TYPE_BLE_HEADSET) || contains(types, TYPE_BLE_SPEAKER)
                 || contains(types, TYPE_BLE_BROADCAST);
@@ -580,16 +585,6 @@ public class MicRoute {
         if (category == InputMode.AUTO) return true;
         for (InputDeviceSnapshot snap : listConnectedInputs()) {
             if (matchesCategory(snap.type, category)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** Returns true when a classic Bluetooth SCO mic (not LE Audio) is attached. */
-    public boolean hasClassicBluetoothScoMic() {
-        for (InputDeviceSnapshot snap : listConnectedInputs()) {
-            if (isBluetoothScoInput(snap.type)) {
                 return true;
             }
         }

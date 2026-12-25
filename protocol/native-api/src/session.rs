@@ -86,6 +86,18 @@ pub struct LauncherNotice {
     pub since_unix_ms: u64,
 }
 
+/// What the host does before it starts the game, when that takes a while.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchStep {
+    /// Steam closes and starts again with the account the PC's owner chose for the device. Which
+    /// account is never said.
+    SteamAccount,
+    /// A step from a newer host: clients show their usual line.
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileState {
@@ -128,6 +140,10 @@ pub struct Session {
     /// only. Only when the host lists `session.launcher` in its features.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher: Option<LauncherNotice>,
+    /// Present while the launch waits for this step; the owner only. Only when the host lists
+    /// `session.launch_step` in its features.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_step: Option<LaunchStep>,
     /// The Radeon profile of the app, while the session runs it; the owner only. Only when
     /// the host lists `radeon.profile` in its features.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,10 +266,12 @@ mod tests {
             "features":["library","session","session.close_game","radeon.read","radeon.write"],
             "permissions":{"list":true,"view":true,"launch":true,"host_control":false}}"#;
         let capabilities: Capabilities = serde_json::from_str(old).unwrap();
-        assert!(!capabilities
-            .features
-            .iter()
-            .any(|f| f == feature::COUCH_MENU));
+        assert!(
+            !capabilities
+                .features
+                .iter()
+                .any(|f| f == feature::COUCH_MENU)
+        );
         assert_eq!(feature::COUCH_MENU, "session.couch_menu");
     }
 }

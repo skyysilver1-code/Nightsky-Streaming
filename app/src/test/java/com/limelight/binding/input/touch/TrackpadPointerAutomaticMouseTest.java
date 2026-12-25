@@ -24,7 +24,9 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowSystemClock;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -89,6 +91,38 @@ public class TrackpadPointerAutomaticMouseTest {
 
     private static float px(int norm, int extent) {
         return TrackpadPointer.toPixels(norm, extent);
+    }
+
+    /** Pushes the stick to the right for 0.4 s; the PC's cursor is at {@code x + step * n} after each of its moves. */
+    private void push(int x, int step) {
+        for (int n = 1; n <= 40; n++) {
+            pointer.noteStickMove(8, 0);
+            ShadowSystemClock.advanceBy(Duration.ofMillis(10));
+            state(VISIBLE, x + step * n, 16384);
+        }
+    }
+
+    /**
+     * What the controller mouse's speed goes by: only a cursor that was seen to go along with the stick is a
+     * desktop's, not one that a game hides or keeps putting back while it turns its view.
+     */
+    @Test
+    public void aStickMovesADesktopOnlyOnceTheCursorGoesAlong() {
+        assertFalse("nothing known yet", pointer.stickMovesDesktop());
+        state(VISIBLE, 10000, 16384);
+        assertFalse("nor by a visible cursor alone", pointer.stickMovesDesktop());
+        push(10000, 0);
+        assertFalse("a game puts it back", pointer.stickMovesDesktop());
+        push(10000, 273);
+        assertTrue(pointer.stickMovesDesktop());
+        state(0, 30000, 16384);
+        assertFalse("hidden", pointer.stickMovesDesktop());
+        state(VISIBLE, 30000, 16384);
+        assertFalse("shown again: it has to be seen again", pointer.stickMovesDesktop());
+        push(30000, 273);
+        assertTrue(pointer.stickMovesDesktop());
+        pointer.setAutomaticMouse(null, null);
+        assertFalse("nothing is reported any more", pointer.stickMovesDesktop());
     }
 
     @Test
@@ -183,6 +217,24 @@ public class TrackpadPointerAutomaticMouseTest {
         state(VISIBLE, TrackpadPointer.normalized(first[0], W), TrackpadPointer.normalized(first[1], H));
         assertEquals(x, pointer.cursorX(), 1e-3f);
         assertEquals(AutomaticMouse.MODE_ABSOLUTE, mode());
+    }
+
+    /** nightjar#262, nightjar#278: slow finger and controller moves left the drawn pointer behind the PC's cursor. */
+    @Test
+    public void slowFingerAndControllerStepsAreFollowedPixelByPixel() {
+        state(VISIBLE, TrackpadPointer.normalized(960, W), TrackpadPointer.normalized(540, H));
+        for (int x = 961; x <= 972; x++) {
+            if (x <= 966) pointer.moveBy(1, 0);
+            else pointer.noteOtherPointer();
+            state(VISIBLE, TrackpadPointer.normalized(x, W), TrackpadPointer.normalized(540, H));
+            assertEquals(x, pointer.cursorX(), 0.1f);
+        }
+        assertEquals(AutomaticMouse.MODE_ABSOLUTE, mode());
+        assertTrue("following sends nothing", conn.positions.isEmpty());
+        // No game took the cursor: the mouse still moves the desktop pointer.
+        pointer.moveMouseBy(10, 0);
+        assertEquals(AutomaticMouse.MODE_ABSOLUTE, mode());
+        assertEquals(1, conn.positions.size());
     }
 
     @Test

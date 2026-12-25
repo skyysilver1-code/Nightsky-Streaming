@@ -26,10 +26,11 @@ fn a_fill_mesh_stays_inside_its_feather_and_indexes_only_its_vertices() {
     );
     let bounds = rect().expand(0.51);
     assert!(mesh.vertices.iter().all(|v| bounds.contains(v.pos)));
-    assert!(mesh
-        .indices
-        .iter()
-        .all(|i| (*i as usize) < mesh.vertices.len()));
+    assert!(
+        mesh.indices
+            .iter()
+            .all(|i| (*i as usize) < mesh.vertices.len())
+    );
     // The stop adds a row of its own at the sheen's end, so the gradient bends there.
     let y = rect().top() + 48.0 * 0.48;
     assert!(mesh.vertices.iter().any(|v| (v.pos.y - y).abs() < 0.01));
@@ -70,21 +71,29 @@ fn a_rim_follows_a_slanted_gradient_along_a_long_edge() {
 }
 
 #[test]
-fn a_white_backdrop_stays_dark_enough_for_text_at_every_material() {
-    // The spec's worst case: white x brightness x (1 - fill alpha) + fill.
-    for material in [
-        Material::Chrome,
-        Material::Panel,
-        Material::Menu,
-        Material::Chip,
-    ] {
-        for tier in [Tier::Live, Tier::Baked] {
-            let r = recipe(material, tier);
-            let through = r.brightness * (1.0 - f32::from(r.fill.a()) / 255.0)
-                + f32::from(r.fill.r()) / 255.0;
-            assert!(through < 0.36, "{material:?} {tier:?} shows {through}");
-        }
+fn a_tiles_face_follows_its_round_corners() {
+    let tile = Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 150.0));
+    let edge = outline(tile, 12.0, 2.0);
+    // A face that reaches the top corners loses their points and keeps everything else.
+    let face = clipped(
+        &[tile.left_top(), tile.right_top(), tile.center()],
+        &edge,
+        12.0,
+    );
+    assert!(face.iter().all(|p| tile.expand(0.01).contains(*p)));
+    assert!(!face.contains(&tile.left_top()) && !face.contains(&tile.right_top()));
+    assert!(face.contains(&tile.center()));
+    for corner in [pos2(22.0, 22.0), pos2(98.0, 22.0)] {
+        let outward = |p: &Pos2| (p.x - corner.x) * (corner.x - 60.0) > 0.0 && p.y < corner.y;
+        assert!(
+            face.iter()
+                .filter(|p| outward(p))
+                .all(|p| (*p - corner).length() < 12.05)
+        );
     }
+    // One clear of the edge stays as it is.
+    let inner = [pos2(40.0, 60.0), pos2(80.0, 60.0), pos2(60.0, 100.0)];
+    assert_eq!(clipped(&inner, &edge, 12.0), inner);
 }
 
 #[test]
@@ -122,7 +131,8 @@ fn a_nine_slice_never_overlaps_its_halves_on_a_fractional_side() {
             for width in [20.3, 20.7, 432.6] {
                 let mut out = Vec::new();
                 let rect = Rect::from_min_size(pos2(50.25, 50.25), vec2(width, height));
-                soft_around(&mut out, ctx, rect, 34.0, 26.0, t::FOCUS_HALO_COLOR);
+                // Exercise the mesh geometry independently of the theme's disabled halo.
+                soft_around(&mut out, ctx, rect, 34.0, 26.0, Color32::WHITE);
                 let Some(Shape::Mesh(mesh)) = out.first() else {
                     panic!("a mesh")
                 };
@@ -164,12 +174,30 @@ fn dragging_the_window_bakes_no_shadows_and_rest_is_the_exact_bake() {
         let mut mesh = None;
         let output = ctx.run_ui(input, |ui| {
             let mut out = Vec::new();
-            soft(&mut out, ui.ctx(), Rect::from_min_size(pos2(100.0, 100.0), vec2(width, width * 1.5)), R, BLUR, Color32::RED);
+            soft(
+                &mut out,
+                ui.ctx(),
+                Rect::from_min_size(pos2(100.0, 100.0), vec2(width, width * 1.5)),
+                R,
+                BLUR,
+                Color32::RED,
+            );
             if let Some(Shape::Mesh(found)) = out.pop() {
-                mesh = Some(found.vertices.iter().map(|v| (v.pos, v.uv)).collect::<Vec<_>>());
+                mesh = Some(
+                    found
+                        .vertices
+                        .iter()
+                        .map(|v| (v.pos, v.uv))
+                        .collect::<Vec<_>>(),
+                );
             }
         });
-        let uploads = output.textures_delta.set.iter().filter(|(id, _)| matches!(id, TextureId::Managed(n) if *n != 0)).count();
+        let uploads = output
+            .textures_delta
+            .set
+            .iter()
+            .filter(|(id, _)| matches!(id, TextureId::Managed(n) if *n != 0))
+            .count();
         let mut delta = output.textures_delta;
         delta.clear();
         (uploads, mesh.expect("a mesh"))
@@ -179,7 +207,11 @@ fn dragging_the_window_bakes_no_shadows_and_rest_is_the_exact_bake() {
     let mut time = 0.0;
     for width in 161..=215 {
         time += 0.016;
-        assert_eq!(frame(&ctx, width as f32, time).0, 0, "a drag through {width}");
+        assert_eq!(
+            frame(&ctx, width as f32, time).0,
+            0,
+            "a drag through {width}"
+        );
     }
     assert_eq!(frame(&ctx, 215.0, time + 0.1).0, 0, "not at rest yet");
     let (uploads, rest) = frame(&ctx, 215.0, time + 1.0);
@@ -242,30 +274,55 @@ fn baked_and_solid_paint_no_boundary_and_live_does() {
 }
 
 #[test]
-fn day_glass_has_its_own_recipe_and_solid_stays_the_same_in_every_look() {
-    use crate::theme::{own_look, Look};
-    let materials = [Material::Chrome, Material::Panel, Material::Menu, Material::Chip];
-    let all = |look: Look, tier: Tier| {
-        own_look(look);
-        materials.map(|material| recipe(material, tier))
+fn every_surface_is_opaque_and_carries_its_text_in_every_look() {
+    use crate::theme::{Look, own_look};
+    let fill_of = |ctx: &Context, material: Material| {
+        let mut out = Vec::new();
+        surface(&mut out, ctx, rect(), 12.0, material);
+        let Some(Shape::Mesh(fill)) = out.first() else {
+            panic!("a fill")
+        };
+        // Its middle: the outer vertices are the feather.
+        let fill = fill.vertices.iter().find(|v| v.color.a() > 0);
+        (fill.expect("a colour").color, out.len())
     };
-    for tier in [Tier::Live, Tier::Baked] {
-        let (night, day, oled) = (all(Look::Night, tier), all(Look::Day, tier), all(Look::Oled, tier));
-        assert_eq!(oled, night, "{tier:?}: OLED black has the night glass");
-        for (material, (day, night)) in materials.iter().zip(day.iter().zip(&night)) {
-            assert_ne!(day, night, "{material:?} on {tier:?} has a day recipe");
-            assert!(day.hairline.a() > 0, "{material:?} on {tier:?}: the day glass's edge shows on a pale page");
-            assert_eq!(night.hairline, Color32::TRANSPARENT, "{material:?} on {tier:?}: no edge at night");
+    in_frame(|ctx| {
+        for look in [Look::Night, Look::Day, Look::Oled, Look::HighContrast] {
+            own_look(look);
+            for material in [
+                Material::Chrome,
+                Material::Panel,
+                Material::Menu,
+                Material::Chip,
+            ] {
+                let (fill, shapes) = fill_of(ctx, material);
+                assert_eq!(fill.a(), 255, "{look:?} {material:?} is opaque");
+                let least = if look == Look::HighContrast { 7.0 } else { 4.5 };
+                for ink in [
+                    *crate::theme::ON_SURFACE,
+                    *crate::theme::ON_SURFACE_VARIANT,
+                    *crate::theme::OUTLINE,
+                ] {
+                    let light = [ink, fill].map(crate::ui::cards::tile_luminance);
+                    let contrast =
+                        (light[0].max(light[1]) + 0.05) / (light[0].min(light[1]) + 0.05);
+                    assert!(
+                        contrast >= least,
+                        "{look:?} {material:?}: {ink:?} at {contrast}"
+                    );
+                }
+                // A control is a flat fill; what floats and high contrast have an edge as well.
+                let floats = matches!(material, Material::Panel | Material::Menu);
+                let edged = floats || look == Look::HighContrast;
+                assert_eq!(shapes, 1 + usize::from(edged), "{look:?} {material:?}");
+            }
         }
-        // The menus take the panel's glass by day.
-        assert_eq!(day[2], day[1], "{tier:?}");
-    }
-    assert_eq!(all(Look::Day, Tier::Solid), all(Look::Night, Tier::Solid), "solid glass is high contrast's");
+    });
     crate::theme::own_palette();
 }
 
 #[test]
-fn live_glass_samples_the_screen_and_baked_samples_the_ambient() {
+fn opaque_surfaces_never_sample_video_or_art() {
     crate::theme::own_palette();
     let textures = |tier_set: Tier| {
         let ctx = Context::default();
@@ -296,9 +353,11 @@ fn live_glass_samples_the_screen_and_baked_samples_the_ambient() {
         delta.clear();
         seen
     };
-    assert!(textures(Tier::Live).contains(&LIVE_BACKDROP));
-    assert!(!textures(Tier::Baked).contains(&LIVE_BACKDROP));
-    assert!(textures(Tier::Baked).contains(&TextureId::User(77)));
+    for tier in [Tier::Live, Tier::Baked, Tier::Solid] {
+        let drawn = textures(tier);
+        assert!(!drawn.is_empty());
+        assert!(drawn.into_iter().all(|id| id == TextureId::default()));
+    }
 }
 
 /// A stream plays under the menu: nothing it paints may read a backdrop, on any tier.
@@ -309,8 +368,18 @@ fn the_stream_menus_glass_reads_nothing_behind_it() {
         set_tier(&ctx, tier_set);
         let mut seen = Vec::new();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let layer = Layer { texture: TextureId::User(77), alpha: 1.0, area: ui.ctx().content_rect() };
-            set_backdrop(ui.ctx(), Backdrop { base: Some(layer), top: None });
+            let layer = Layer {
+                texture: TextureId::User(77),
+                alpha: 1.0,
+                area: ui.ctx().content_rect(),
+            };
+            set_backdrop(
+                ui.ctx(),
+                Backdrop {
+                    base: Some(layer),
+                    top: None,
+                },
+            );
             let mut out = Vec::new();
             without_backdrop(&mut out, ui.ctx(), rect(), 32.0, Material::Menu);
             for shape in &out {
@@ -322,7 +391,10 @@ fn the_stream_menus_glass_reads_nothing_behind_it() {
         let mut delta = output.textures_delta;
         delta.clear();
         assert!(!seen.is_empty());
-        assert!(!seen.contains(&LIVE_BACKDROP) && !seen.contains(&TextureId::User(77)), "{tier_set:?}: {seen:?}");
+        assert!(
+            !seen.contains(&LIVE_BACKDROP) && !seen.contains(&TextureId::User(77)),
+            "{tier_set:?}: {seen:?}"
+        );
     }
 }
 

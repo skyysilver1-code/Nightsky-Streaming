@@ -479,6 +479,58 @@ public class SteamController2026DriverTest {
         }
     }
 
+    // The controller stops by itself after about 50 ms, so a slower refresh turns a rumble into pulses.
+    @Test
+    public void aLongRumbleIsRefreshedBeforeTheControllerStopsIt() throws Exception {
+        assertTrue(SteamController2026Driver.RUMBLE_REFRESH_MS < 50L);
+        UsbPads.Connection.inputReport = buildInputReport(
+                0, (short) 0, (short) 0, (short) 0, (short) 0, (short) 0, (short) 0,
+                (short) 0, (short) 0, 0, (short) 0, (short) 0, 0, (short) 0, (short) 0, (short) 0);
+        UsbDevice usb = sc26Device("/dev/bus/usb/001/037", SteamController2026Driver.PRODUCT_ID_USB);
+        UsbDeviceConnection conn = Shadow.newInstanceOf(UsbDeviceConnection.class);
+        SteamController2026Driver driver = new SteamController2026Driver(usb, conn, 10, listener);
+        assertTrue(driver.start());
+        try {
+            driver.rumble((short) 0x1234, (short) 0x2345);
+            UsbPads.await(() -> !UsbPads.Connection.outputs.isEmpty());
+            int first = UsbPads.Connection.outputs.size();
+            long startedNs = System.nanoTime();
+            UsbPads.await(() -> UsbPads.Connection.outputs.size() >= first + 10);
+            long averageMs = (System.nanoTime() - startedNs) / 10_000_000L;
+            assertTrue("refreshed every " + averageMs + " ms", averageMs < 80L);
+        } finally {
+            driver.stop();
+            UsbPads.await(() -> UsbPads.Connection.closes.get() == 1);
+        }
+    }
+
+    // A PC that falls silent during a rumble never sends the zero that stops it.
+    @Test
+    public void aRumbleTheHostNeverStopsEndsByItself() throws Exception {
+        UsbPads.Connection.inputReport = buildInputReport(
+                0, (short) 0, (short) 0, (short) 0, (short) 0, (short) 0, (short) 0,
+                (short) 0, (short) 0, 0, (short) 0, (short) 0, 0, (short) 0, (short) 0, (short) 0);
+        UsbDevice usb = sc26Device("/dev/bus/usb/001/038", SteamController2026Driver.PRODUCT_ID_USB);
+        UsbDeviceConnection conn = Shadow.newInstanceOf(UsbDeviceConnection.class);
+        SteamController2026Driver driver = new SteamController2026Driver(usb, conn, 11, listener);
+        driver.rumbleRefreshMs = 10L;
+        driver.rumbleLimitMs = 100L;
+        assertTrue(driver.start());
+        try {
+            byte[] off = SteamController2026Driver.buildRumbleReport((short) 0, (short) 0);
+            driver.rumble((short) 0x1234, (short) 0x2345);
+            UsbPads.await(() -> UsbPads.Connection.outputs.size() > 1
+                    && java.util.Arrays.equals(off,
+                    UsbPads.Connection.outputs.get(UsbPads.Connection.outputs.size() - 1)));
+            int sent = UsbPads.Connection.outputs.size();
+            Thread.sleep(80L);
+            assertEquals("nothing is refreshed after the end", sent, UsbPads.Connection.outputs.size());
+        } finally {
+            driver.stop();
+            UsbPads.await(() -> UsbPads.Connection.closes.get() == 1);
+        }
+    }
+
     @Test
     public void readLoopFastFailDisconnectExitsCleanlyAndNotifiesRemoved() throws Exception {
         // Leaving inputReport == null causes bulkTransfer to fail fast (-1 in ~4 ms),
@@ -805,6 +857,56 @@ public class SteamController2026DriverTest {
     }
 
     @Test
+    public void everyControllerOnOnePuckGetsItsOwnDriver() throws Exception {
+        UsbDevice puck = sc26Device("/dev/bus/usb/001/037", SteamController2026Driver.PRODUCT_ID_PUCK);
+        ReflectionHelpers.setField(puck, "mInterfaces", new UsbInterface[]{
+                hidInterface(0, 1, 2, intEndpoint(0x81, 8)),
+                hidInterface(2, 0, 0, intEndpoint(0x83, 64), intEndpoint(0x03, 64)),
+                hidInterface(3, 0, 0, intEndpoint(0x84, 64), intEndpoint(0x04, 64)),
+                hidInterface(4, 0, 0, intEndpoint(0x85, 64), intEndpoint(0x05, 64)),
+                hidInterface(5, 0, 0, intEndpoint(0x86, 64), intEndpoint(0x06, 64)),
+                hidInterface(6, 0, 0, intEndpoint(0x87, 64))});
+        usbManager().addOrUpdateUsbDevice(puck, true);
+        UsbPads.Connection.readGate = new java.util.concurrent.CountDownLatch(1);
+
+        service = Robolectric.buildService(UsbDriverService.class).create();
+        UsbDriverService.UsbDriverBinder binder = (UsbDriverService.UsbDriverBinder) service.get().onBind(new Intent());
+        binder.setListener(listener);
+        binder.start();
+        UsbPads.await(() -> UsbPads.Connection.readsStarted.get() == 4);
+        assertEquals(java.util.Arrays.asList(2, 3, 4, 5), UsbPads.Connection.claimedInterfaceIds);
+
+        List<AbstractController> controllers = new ArrayList<>(
+                ReflectionHelpers.<List<AbstractController>>getField(service.get(), "controllers"));
+        assertEquals(4, controllers.size());
+        byte[] connect = {
+                SteamController2026Driver.WIRELESS_EVENT_REPORT_ID,
+                SteamController2026Driver.WIRELESS_EVENT_CONNECT
+        };
+        // The second and fourth pairing slots, not the first.
+        ((SteamController2026Driver) controllers.get(1)).handleReport(connect, 2);
+        ((SteamController2026Driver) controllers.get(3)).handleReport(connect, 2);
+        UsbPads.await(() -> listener.count("added") == 2);
+        assertNotEquals(controllers.get(1).getControllerId(), controllers.get(3).getControllerId());
+
+        // One of them switched off leaves the other one connected.
+        ((SteamController2026Driver) controllers.get(1)).handleReport(new byte[]{
+                SteamController2026Driver.WIRELESS_EVENT_REPORT_ID,
+                SteamController2026Driver.WIRELESS_EVENT_DISCONNECT
+        }, 2);
+        UsbPads.await(() -> listener.count("removed") == 1);
+        assertTrue(((SteamController2026Driver) controllers.get(3)).isLinked());
+
+        // USB forwarding must wait until every interface is released, not only the last one.
+        UsbDriverService.releaseActiveDevice(puck);
+        assertFalse(UsbDriverService.awaitDeviceRelease(puck, 50));
+        UsbPads.releaseReads();
+        assertTrue(UsbDriverService.awaitDeviceRelease(puck, 5000));
+        assertEquals(4, UsbPads.Connection.releases.get());
+        assertEquals(4, UsbPads.Connection.closes.get());
+    }
+
+    @Test
     public void puckOutputMethodsAndRumbleRefreshStaySilentWhileUnlinked() throws Exception {
         UsbDevice puck = sc26Device("/dev/bus/usb/001/035", SteamController2026Driver.PRODUCT_ID_PUCK);
         UsbDeviceConnection conn = Shadow.newInstanceOf(UsbDeviceConnection.class);
@@ -860,5 +962,161 @@ public class SteamController2026DriverTest {
             driver.stop();
             UsbPads.await(() -> UsbPads.Connection.closes.get() == 1);
         }
+    }
+
+    // nightjar#261, #298: without the refresh the firmware's watchdog turns keyboard and mouse input back on.
+    @Test
+    public void linkedPuckKeepsRefreshingLizardModeOffWithoutTouchingTheImu() throws Exception {
+        UsbDevice puck = sc26Device("/dev/bus/usb/001/036", SteamController2026Driver.PRODUCT_ID_PUCK);
+        UsbDeviceConnection conn = Shadow.newInstanceOf(UsbDeviceConnection.class);
+        SteamController2026Driver driver = new SteamController2026Driver(puck, conn, 9, listener);
+        driver.watchdogRefreshMs = 15L;
+        UsbPads.Connection.readGate = new java.util.concurrent.CountDownLatch(1);
+        assertTrue(driver.start());
+        try {
+            UsbPads.await(UsbPads.Connection.readHeld::get);
+            Thread.sleep(50);
+            assertEquals("an idle puck has nothing to refresh", 0, UsbPads.Connection.controlOuts.size());
+
+            driver.handleReport(new byte[]{
+                    SteamController2026Driver.WIRELESS_EVENT_REPORT_ID,
+                    SteamController2026Driver.WIRELESS_EVENT_CONNECT
+            }, 2);
+            int linkedAt = UsbPads.Connection.controlOuts.size();
+            UsbPads.await(() -> UsbPads.Connection.controlOuts.size() >= linkedAt + 3);
+            byte[] lizardOff = SteamController2026Driver.buildFeatureRequest(
+                    SteamController2026Driver.CMD_SET_SETTINGS_VALUES,
+                    SteamController2026Driver.SETTING_LIZARD_MODE, (byte) 0, (byte) 0);
+            for (byte[] report : UsbPads.Connection.controlOuts.subList(linkedAt, linkedAt + 3)) {
+                assertArrayEquals(lizardOff, report);
+            }
+
+            driver.handleReport(new byte[]{
+                    SteamController2026Driver.WIRELESS_EVENT_REPORT_ID,
+                    SteamController2026Driver.WIRELESS_EVENT_DISCONNECT
+            }, 2);
+            Thread.sleep(20);
+            int unlinkedAt = UsbPads.Connection.controlOuts.size();
+            Thread.sleep(60);
+            assertEquals(unlinkedAt, UsbPads.Connection.controlOuts.size());
+        } finally {
+            UsbPads.releaseReads();
+            driver.stop();
+            UsbPads.await(() -> UsbPads.Connection.closes.get() == 1);
+        }
+    }
+
+    @Test
+    public void emitsTrackpadMoveAndUpBeforeControllerStateAndDownAfter() {
+        UsbDevice usb = sc26Device("/dev/bus/usb/001/029", SteamController2026Driver.PRODUCT_ID_USB);
+        UsbDeviceConnection conn = Shadow.newInstanceOf(UsbDeviceConnection.class);
+        List<String> order = new ArrayList<>();
+        UsbDriverListener spy = new UsbDriverListener() {
+            @Override public void reportControllerState(int id, int buttons, float lx, float ly, float rx, float ry, float lt, float rt) {
+                order.add("state");
+            }
+            @Override public void reportControllerTouch(int id, byte eventType, int pointerId, float x, float y, float p) {
+                order.add("touch:0:" + eventType);
+            }
+            @Override public void reportControllerTouch(int id, byte eventType, byte touchpad, int pointerId, float x, float y, float p) {
+                order.add("touch:" + touchpad + ":" + eventType);
+            }
+            @Override public void reportControllerMotion(int id, byte motionType, float x, float y, float z) {}
+            @Override public void reportControllerBattery(int id, byte state, byte pct) {}
+            @Override public void deviceRemoved(AbstractController controller) {}
+            @Override public void deviceAdded(AbstractController controller) {}
+        };
+        SteamController2026Driver driver = new SteamController2026Driver(usb, conn, 7, spy);
+
+        // 1. Touch DOWN arrives after controller state (priming slot & initial report first).
+        byte[] down = buildInputReport(
+                SteamController2026Driver.SC26_BTN_RIGHT_PAD_TOUCH, (short) 0, (short) 0,
+                (short) 0, (short) 0, (short) 0, (short) 0,
+                (short) 0, (short) 0, 0,
+                (short) 1000, (short) 1000, 12000,
+                (short) 0, (short) 0, (short) 0);
+        driver.handleReport(down, down.length);
+        assertEquals(java.util.Arrays.asList("state", "touch:1:" + MoonBridge.LI_TOUCH_EVENT_DOWN), order);
+
+        // 2. Touch MOVE arrives before controller state (prevents stale-coord pre-report spike).
+        order.clear();
+        byte[] move = buildInputReport(
+                SteamController2026Driver.SC26_BTN_RIGHT_PAD_TOUCH, (short) 0, (short) 0,
+                (short) 4000, (short) 0, (short) 0, (short) 0,
+                (short) 0, (short) 0, 0,
+                (short) 3000, (short) 1500, 12000,
+                (short) 0, (short) 0, (short) 0);
+        driver.handleReport(move, move.length);
+        assertEquals(java.util.Arrays.asList("touch:1:" + MoonBridge.LI_TOUCH_EVENT_MOVE, "state"), order);
+
+        // 3. Touch UP arrives before controller state (prevents trackball fling on release),
+        //    while a simultaneous DOWN on the other pad still follows controller state.
+        order.clear();
+        byte[] upAndLeftDown = buildInputReport(
+                SteamController2026Driver.SC26_BTN_LEFT_PAD_TOUCH, (short) 0, (short) 0,
+                (short) 6000, (short) 0, (short) 0, (short) 0,
+                (short) -2000, (short) 500, 10000,
+                (short) 0, (short) 0, 0,
+                (short) 0, (short) 0, (short) 0);
+        driver.handleReport(upAndLeftDown, upAndLeftDown.length);
+        assertEquals(
+                java.util.Arrays.asList(
+                        "touch:1:" + MoonBridge.LI_TOUCH_EVENT_UP,
+                        "state",
+                        "touch:0:" + MoonBridge.LI_TOUCH_EVENT_DOWN),
+                order);
+    }
+
+    @Test
+    public void concurrentReleaseTouchesDuringReportInputSuppressesPendingDown() throws Exception {
+        UsbDevice usb = sc26Device("/dev/bus/usb/001/030", SteamController2026Driver.PRODUCT_ID_USB);
+        UsbDeviceConnection conn = Shadow.newInstanceOf(UsbDeviceConnection.class);
+        List<String> callbacks = java.util.Collections.synchronizedList(new ArrayList<>());
+        java.util.concurrent.CountDownLatch inReportInput = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch released = new java.util.concurrent.CountDownLatch(1);
+        UsbDriverListener spy = new UsbDriverListener() {
+            @Override public void reportControllerState(int id, int buttons, float lx, float ly, float rx, float ry, float lt, float rt) {
+                callbacks.add("state");
+                inReportInput.countDown();
+                try {
+                    assertTrue(released.await(2, java.util.concurrent.TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            @Override public void reportControllerTouch(int id, byte eventType, int pointerId, float x, float y, float p) {
+                callbacks.add("touch:0:" + eventType);
+            }
+            @Override public void reportControllerTouch(int id, byte eventType, byte touchpad, int pointerId, float x, float y, float p) {
+                callbacks.add("touch:" + touchpad + ":" + eventType);
+            }
+            @Override public void reportControllerMotion(int id, byte motionType, float x, float y, float z) {}
+            @Override public void reportControllerBattery(int id, byte state, byte pct) {}
+            @Override public void deviceRemoved(AbstractController controller) {}
+            @Override public void deviceAdded(AbstractController controller) {}
+        };
+        SteamController2026Driver driver = new SteamController2026Driver(usb, conn, 8, spy);
+        byte[] down = buildInputReport(
+                SteamController2026Driver.SC26_BTN_RIGHT_PAD_TOUCH, (short) 0, (short) 0,
+                (short) 0, (short) 0, (short) 0, (short) 0,
+                (short) 0, (short) 0, 0,
+                (short) 1000, (short) 1000, 12000,
+                (short) 0, (short) 0, (short) 0);
+
+        Thread teardown = new Thread(() -> {
+            try {
+                assertTrue(inReportInput.await(2, java.util.concurrent.TimeUnit.SECONDS));
+                driver.releaseTouches();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                released.countDown();
+            }
+        });
+        teardown.start();
+        driver.handleReport(down, down.length);
+        teardown.join(2000);
+        assertFalse(teardown.isAlive());
+        assertEquals(java.util.Collections.singletonList("state"), callbacks);
     }
 }

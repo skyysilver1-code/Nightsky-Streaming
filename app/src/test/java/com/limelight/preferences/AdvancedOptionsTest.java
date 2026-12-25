@@ -13,7 +13,6 @@ import android.widget.TextView;
 
 import androidx.appcompat.app.AlertDialog;
 
-import com.google.android.material.appbar.MaterialToolbar;
 import com.limelight.R;
 import com.limelight.binding.video.PyroWaveDecoderRenderer;
 
@@ -50,7 +49,7 @@ public class AdvancedOptionsTest {
     /** The controls Advanced shows with its More row open. */
     private static final String[] ADVANCED_CONTROLS = {
             "checkbox_phone_performance_hints", "list_hevc_low_latency_mode", "checkbox_vulkan_render",
-            "checkbox_vulkan_front_buffer"
+            "checkbox_vulkan_front_buffer", "list_low_latency_release_mode"
     };
 
     private static SharedPreferences prefs() {
@@ -137,6 +136,25 @@ public class AdvancedOptionsTest {
     }
 
     @Test
+    public void av1LowLatencyFlagsShowNextToHevcsOnlyWithAnAv1Decoder() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            StreamSettings.SettingsFragment advanced = open(screen, "advanced");
+            // The fragment finds hidden rows too; the screen has only those that show.
+            assertNull(advanced.getPreferenceScreen().findPreference("list_av1_low_latency_mode"));
+            screen.hasAv1Decoder = true;
+            assertTrue(StreamSettingsRowBindings.showKnownPcRows(advanced));
+            advanced.placeRows();
+            ListPreference av1 = (ListPreference) advanced.getPreferenceScreen().findPreference("list_av1_low_latency_mode");
+            ListPreference hevc = (ListPreference) advanced.findPreference("list_hevc_low_latency_mode");
+            assertNotNull(av1);
+            assertArrayEquals(hevc.getEntryValues(), av1.getEntryValues());
+            av1.setValue("off");
+            assertEquals(PreferenceConfiguration.AV1_LOW_LATENCY_OFF, PreferenceConfiguration.readPreferences(screen).av1LowLatencyMode);
+        }
+    }
+
+    @Test
     public void warmupIsHiddenWithoutThermalStatusSupport() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             assertNull(open(controller.get(), "advanced").findPreference("list_decoder_cpu_warmup"));
@@ -149,12 +167,12 @@ public class AdvancedOptionsTest {
             StreamSettings screen = controller.get();
             assertNotNull(open(screen, "developer").findPreference("checkbox_vulkan_render"));
             assertEquals(screen.getString(R.string.settings_section_advanced),
-                    ((MaterialToolbar) screen.findViewById(R.id.settings_toolbar)).getTitle().toString());
+                    screen.getTitle().toString());
             controller.recreate();
             screen = controller.get();
             settle(screen);
             assertEquals(screen.getString(R.string.settings_section_advanced),
-                    ((MaterialToolbar) screen.findViewById(R.id.settings_toolbar)).getTitle().toString());
+                    screen.getTitle().toString());
             assertNotNull(((StreamSettings.SettingsFragment) shown(screen)).findPreference("checkbox_phone_performance_hints"));
         }
     }
@@ -175,7 +193,7 @@ public class AdvancedOptionsTest {
             StreamSettings screen = controller.get();
             settle(screen);
             assertEquals(screen.getString(R.string.settings_section_advanced),
-                    ((MaterialToolbar) screen.findViewById(R.id.settings_toolbar)).getTitle().toString());
+                    screen.getTitle().toString());
             StreamSettings.SettingsFragment restored = (StreamSettings.SettingsFragment) shown(screen);
             PreferenceScreen advanced = restored.getPreferenceScreen();
             Preference more = advanced.findPreference("more_advanced");

@@ -81,7 +81,8 @@ public class VulkanRendererBridge {
                            String customHooksDir, String customDriverDir, String customDriverName) {
             return nativeCreate(output, streamWidth, streamHeight, streamFps, framePacing, jitterBuffer, ditherMode,
                     colorspace, fullRange, tenBit, hlg, displayRefreshHz, codec, decoderName, traceDirectory,
-                    frontBuffer, frameWarpApi, customHooksDir, customDriverDir, customDriverName);
+                    frontBuffer, linearMark(appContext), com.limelight.BuildConfig.VERSION_CODE, frameWarpApi,
+                    customHooksDir, customDriverDir, customDriverName);
         }
 
         @Override
@@ -96,6 +97,11 @@ public class VulkanRendererBridge {
     };
 
     static volatile NativeOps nativeOps = DEFAULT_NATIVE_OPS;
+
+    /** Where the native side notes that it began setting the linear front buffer up; it stands there after a crash. */
+    static String linearMark(Context context) {
+        return context == null ? null : new File(context.getNoBackupFilesDir(), "linear-front-buffer").getPath();
+    }
 
     private static final class ProbeResult {
         final boolean supported;
@@ -463,6 +469,21 @@ public class VulkanRendererBridge {
     }
 
     /**
+     * Updates the stream's target frame rate mid-stream (e.g. host 0x553C rate change) so the
+     * native Vulkan pacer recalculates Balanced turn cadence, held multiples, and phase slots.
+     */
+    public void setStreamFrameRateMilliHz(int fpsMilliHz) {
+        if (!gate.enter()) return;
+        try {
+            if (handle != 0) {
+                nativeSetStreamFrameRateMilliHz(handle, fpsMilliHz);
+            }
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /**
      * How long after the display's vsync Choreographer's frame times are
      * ({@link android.view.Display#getAppVsyncOffsetNanos()}), which changes with the display mode
      */
@@ -522,6 +543,34 @@ public class VulkanRendererBridge {
     }
 
     /**
+     * Call before reading the output window itself (PixelCopy): with the linear front buffer the picture is on a layer
+     * above it, and this draws it into the window. Takes a few milliseconds, and gives up after 300. False means the
+     * window doesn't hold the picture. Once {@link #stop} has begun it is that which draws it there.
+     */
+    boolean pictureInWindow() {
+        if (!gate.enter()) return true;
+        try {
+            return handle == 0 || nativePictureInWindow(handle);
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /**
+     * Whether frames are drawn into a front buffer whose GPU driver did not confirm disabling
+     * framebuffer compression after it was requested (e.g. Adreno UBWC stayed active). Known once
+     * the first frame is drawn.
+     */
+    public boolean isFrontBufferCompressionUnconfirmed() {
+        if (!gate.enter()) return false;
+        try {
+            return handle != 0 && nativeIsFrontBufferCompressionUnconfirmed(handle);
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /**
      * Whether the PC sends HDR but the surface took neither an HDR format nor the HDR window
      * dataspace, so the picture is tone mapped to SDR. Known once the HDR swapchain is made.
      */
@@ -539,6 +588,18 @@ public class VulkanRendererBridge {
         if (!gate.enter()) return false;
         try {
             return handle != 0 && nativeDrawsFrameWarp(handle);
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /** The magnifier to draw over each picture, {@link MagnifierLens#CLOSED} for none. */
+    void setLens(MagnifierLens lens) {
+        if (!gate.enter()) return;
+        try {
+            if (handle != 0) {
+                nativeSetLens(handle, lens.x, lens.y, lens.width, lens.height, lens.spotX, lens.spotY, lens.zoom);
+            }
         } finally {
             gate.exit();
         }
@@ -807,7 +868,7 @@ public class VulkanRendererBridge {
                                             int framePacing, int jitterBuffer, int ditherMode, int colorspace,
                                             boolean fullRange, boolean tenBit, boolean hlg, float displayRefreshHz,
                                             String codec, String decoderName, String traceDirectory,
-                                            boolean frontBuffer, long frameWarpApi,
+                                            boolean frontBuffer, String linearMark, int appVersion, long frameWarpApi,
                                             String customHooksDir, String customDriverDir, String customDriverName);
     private static native Surface nativeGetDecoderSurface(long handle);
     private static native void nativeNoteReceived(long handle, long hostPtsUs, long receiveTimeUs, long enqueueTimeUs,
@@ -817,12 +878,17 @@ public class VulkanRendererBridge {
     private static native int nativeHdr10PlusState(long handle);
     private static native void nativeSetJitterBuffer(long handle, int jitterBuffer);
     private static native void nativeSetAdaptiveRefresh(long handle, boolean adaptive);
+    private static native void nativeSetStreamFrameRateMilliHz(long handle, int fpsMilliHz);
     private static native void nativeSetVsyncOffset(long handle, long offsetNs);
     private static native int nativeTakePresentedFrames(long handle);
     private static native boolean nativeIsFrontBufferUnavailable(long handle);
     private static native boolean nativeIsFrontBufferActive(long handle);
+    private static native boolean nativePictureInWindow(long handle);
+    private static native boolean nativeIsFrontBufferCompressionUnconfirmed(long handle);
     private static native boolean nativeIsHdrToneMapped(long handle);
     private static native boolean nativeDrawsFrameWarp(long handle);
+    private static native void nativeSetLens(long handle, float x, float y, float width, float height,
+                                             float spotX, float spotY, float zoom);
     private static native void nativeSetColorLut(long handle, int size, float[] domainMin, float[] domainMax,
                                                  byte[] rgba16f, boolean forHdr, boolean enabled, long revision);
     private static native void nativeSetColorLutEnabled(long handle, boolean enabled);

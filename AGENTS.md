@@ -1,6 +1,6 @@
 # Nightjar
 
-Host-neutral Moonlight-protocol client for Android and desktop. **`Rubylight/client/` is the sole editing source of truth for Nightjar** — never edit the mirrored `RamazanKara/nightjar` repository directly (`nightjar-mirror.yml` mirrors `client/` fast-forward once Nightjar checks pass).
+Edit only `Rubylight/client/`. Follow Rubylight's root `AGENTS.md`. Search `docs/code-map.md` for the focused test.
 
 - Start from the [code map](docs/code-map.md) and its narrowest test.
 - Gate host extras by `HostCapabilities`, never by brand; user-facing Android text says Nightsky and stays host-neutral.

@@ -41,17 +41,32 @@ public class DiskAssetLoader {
         return key != null && key.matches(CACHE_KEY_REGEX);
     }
 
+    /** Under the cache directory, a folder per PC with the wide artwork the console's hero loader keeps. */
+    public static final String WIDE_ART_DIRECTORY = "heroart";
+
     private final boolean isLowRamDevice;
     private final File cacheDir;
+    /** Where the chosen pictures lie, or null without them. */
+    private final File filesDir;
 
     public DiskAssetLoader(Context context) {
-        this(context.getCacheDir(),
+        this(context.getCacheDir(), context.getFilesDir(),
                 ((ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE)).isLowRamDevice());
     }
 
     DiskAssetLoader(File cacheDir, boolean isLowRamDevice) {
+        this(cacheDir, null, isLowRamDevice);
+    }
+
+    private DiskAssetLoader(File cacheDir, File filesDir, boolean isLowRamDevice) {
         this.cacheDir = cacheDir;
+        this.filesDir = filesDir;
         this.isLowRamDevice = isLowRamDevice;
+    }
+
+    /** The key of the picture {@code app} shows ({@link ChosenPictures}). */
+    String artKey(String computerUuid, com.limelight.nvstream.http.NvApp app) {
+        return ChosenPictures.artKey(filesDir, computerUuid, app);
     }
 
     public boolean checkCacheExists(CachedAppAssetLoader.LoaderTuple tuple) {
@@ -129,7 +144,24 @@ public class DiskAssetLoader {
         if (PlaceholderArt.matches(file)) {
             return null;
         }
+        return decode(file, sampleSize, tuple);
+    }
 
+    /** Any cover file at the size of a PC's own cover, or null when nothing decodes it. */
+    public ScaledBitmap decodeCover(File file) {
+        ScaledBitmap art = decode(file, 1, "looked-up cover");
+        if (art != null) return art;
+        // What ImageDecoder refuses the older decoder may still read.
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = calculateInSampleSize(bounds, STANDARD_ASSET_WIDTH, STANDARD_ASSET_HEIGHT);
+        Bitmap bitmap = BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+        return bitmap == null ? null : new ScaledBitmap(bounds.outWidth, bounds.outHeight, bitmap);
+    }
+
+    private ScaledBitmap decode(File file, int sampleSize, Object tuple) {
         Bitmap bmp;
 
         // For OSes prior to P, we have to use the ugly BitmapFactory API
@@ -161,6 +193,7 @@ public class DiskAssetLoader {
             bmp = BitmapFactory.decodeFile(file.getAbsolutePath(), options);
             if (bmp != null) {
                 LimeLog.info("Tuple "+tuple+" decoded from disk cache with sample size: "+options.inSampleSize);
+                ArtworkVersions.used(file);
                 return new ScaledBitmap(decodeOnlyOptions.outWidth, decodeOnlyOptions.outHeight, bmp);
             }
         }
@@ -185,6 +218,7 @@ public class DiskAssetLoader {
                         }
                     }
                 });
+                ArtworkVersions.used(file);
                 return scaledBitmap;
             } catch (IOException | RuntimeException e) {
                 // A file the decoder rejects shows no cover, like a corrupt one (Robolectric's decoder rejects them all).
@@ -196,7 +230,9 @@ public class DiskAssetLoader {
         return null;
     }
 
+    /** The file of a picture by its key, chosen or the PC's; whether it is there is another question. */
     public File getFile(String computerUuid, String cacheKey) {
+        if (filesDir != null && ChosenPictures.isChosen(cacheKey)) return ChosenPictures.file(filesDir, cacheKey);
         return CacheHelper.openPath(false, cacheDir, "boxart", computerUuid, cacheKey + ".png");
     }
 
@@ -246,8 +282,31 @@ public class DiskAssetLoader {
         return bestKey;
     }
 
+    /**
+     * The newest cached cover of the game that {@code cacheKey} is a cover of, for a reader that still has the key of a
+     * version deleted since ({@link ArtworkVersions}), or null when none is cached.
+     */
+    public File findCoverOfSameGame(String computerUuid, String cacheKey) {
+        String game = ArtworkVersions.gameOf(cacheKey + ".png");
+        if (game == null) {
+            return null;
+        }
+        try {
+            String newest = findCachedCoverKey(computerUuid, Integer.parseInt(game));
+            return newest == null ? null : getFile(computerUuid, newest);
+        } catch (NumberFormatException e) {
+            // Not an ID a host gave out: the key came with a URI from outside.
+            return null;
+        }
+    }
+
+    /** Deletes the covers and the wide artwork kept for a PC. */
     public void deleteAssetsForComputer(String computerUuid) {
-        File dir = CacheHelper.openPath(false, cacheDir, "boxart", computerUuid);
+        deleteFolder(CacheHelper.openPath(false, cacheDir, "boxart", computerUuid));
+        deleteFolder(CacheHelper.openPath(false, cacheDir, WIDE_ART_DIRECTORY, computerUuid));
+    }
+
+    private static void deleteFolder(File dir) {
         File[] files = dir.listFiles();
         if (files != null) {
             for (File f : files) {
@@ -269,6 +328,7 @@ public class DiskAssetLoader {
             if (!temporary.renameTo(target)) {
                 throw new IOException("Unable to publish cached box art");
             }
+            ArtworkVersions.deleteUnused(target.getParentFile());
         } catch (IOException e) {
             LimeLog.warning("Unable to populate cache with tuple: "+tuple);
             e.printStackTrace();

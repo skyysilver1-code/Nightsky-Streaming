@@ -2,6 +2,7 @@ package com.limelight.ui;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Region;
 import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 import android.view.View;
@@ -17,6 +18,7 @@ import com.limelight.R;
  */
 public class LocalCursorView extends View {
     private Drawable cursor;
+    private final int[] parentLocation = new int[2];
     private float hotspotX, hotspotY;
     private float pointerX = Float.NaN, pointerY = Float.NaN;
     // A setStreamCursor image: its size and hotspot in stream pixels, and how many view pixels one stream pixel takes.
@@ -89,6 +91,12 @@ public class LocalCursorView extends View {
                 hotspotX, hotspotY);
     }
 
+    /** {@link #setCursor(Drawable, float, float)}, drawn {@code width} by {@code height} view pixels large. */
+    public void setCursor(Drawable cursor, int width, int height, float hotspotX, float hotspotY) {
+        streamSized = false;
+        show(cursor, width, height, hotspotX, hotspotY);
+    }
+
     /**
      * Draws cursor as large as the PC's cursor in the video: {@code width}, {@code height} and the hotspot are in
      * stream pixels, and {@link #setStreamScale} says how large one is here.
@@ -139,6 +147,19 @@ public class LocalCursorView extends View {
     /** Where the image's top edge is drawn, in this view's coordinates. */
     public float drawY() {
         return Float.isNaN(pointerY) ? 0 : pointerY - getTop() - hotspotY;
+    }
+
+    @Override
+    public boolean gatherTransparentRegion(Region region) {
+        // SurfaceView's transparent region is computed at layout. A translation alone leaves
+        // the old hint in place, so Android can clip the pointer as soon as it moves (#222).
+        // While visible, reserve the area the pointer can reach without another layout.
+        if (region != null && cursor != null && getVisibility() == VISIBLE && getParent() instanceof View parent) {
+            parent.getLocationInWindow(parentLocation);
+            int x = parentLocation[0], y = parentLocation[1];
+            region.op(x, y, x + parent.getWidth(), y + parent.getHeight(), Region.Op.DIFFERENCE);
+        }
+        return super.gatherTransparentRegion(region);
     }
 
     @Override

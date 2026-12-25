@@ -34,6 +34,8 @@ public final class CustomStreamPresets {
     private static final String DEFAULTS = "settings";
     private static final String SETTINGS_KEYS = "settingsKeys";
     private static final String GPU_DRIVERS = "gpu-drivers";
+    /** The overlay opacity of presets saved up to Build 405. */
+    private static final String RETIRED_OVERLAY_OPACITY = "performance_overlay_opacity";
     /** Input and overlay choices the editors keep in the settings file without a row that has a default. */
     private static final String INPUT_EXTRAS = "inputExtras";
     private static final Set<String> INPUT_EXTRA_KEYS = Set.of(
@@ -59,7 +61,10 @@ public final class CustomStreamPresets {
      */
     private static final Set<String> GLOBAL_CATEGORIES = Set.of("category_stream_menu", "category_app_main",
             "category_more_app", "category_ui_settings", "category_game_info");
-    private static final Set<String> GLOBAL_KEYS = Set.of(AppTheme.THEME, "checkbox_small_icon_mode");
+    private static final Set<String> GLOBAL_KEYS = Set.of(AppTheme.THEME, "checkbox_small_icon_mode",
+            // The menu's buttons: on the Controller page since Nightjar 8.1, still the menu's own.
+            "back_button", "list_gamepad_menu_combo", "list_guide_menu_hold", "list_stream_menu_button_x",
+            "list_stream_menu_button_y", "list_stream_menu_button_lb", "list_stream_menu_button_rb");
 
     private CustomStreamPresets() {}
 
@@ -197,6 +202,14 @@ public final class CustomStreamPresets {
             values.put(AppTheme.THEME, values.optBoolean(AppTheme.RETIRED_OLED_BLACK) ? AppTheme.THEME_OLED_BLACK :
                     values.optBoolean(AppTheme.RETIRED_ALWAYS_DARK) ? AppTheme.THEME_DARK : AppTheme.THEME_SYSTEM);
         }
+        // The overlay's opacity was a share of its usual one; now it is the panel's own (PreferenceMigrations).
+        if (values.has(RETIRED_OVERLAY_OPACITY)) {
+            Object share = values.remove(RETIRED_OVERLAY_OPACITY);
+            if (share instanceof Integer percent && !values.has(SettingsCatalogGen.OVERLAY_OPACITY_PREF_STRING)) {
+                values.put(SettingsCatalogGen.OVERLAY_OPACITY_PREF_STRING,
+                        com.limelight.binding.video.PerformanceOverlay.opacityFromShare(percent));
+            }
+        }
         for (FoldedChoice choice : FoldedChoice.ALL) {
             if (values.has(choice.switchKey)) {
                 boolean off = values.getBoolean(choice.switchKey) == choice.switchOnIsOff;
@@ -213,6 +226,7 @@ public final class CustomStreamPresets {
         JSONArray captured = preset.getJSONArray(SETTINGS_KEYS);
         for (int i = 0; i < captured.length(); i++) savedKeys.add(captured.getString(i));
         if (savedKeys.contains(AppTheme.RETIRED_ALWAYS_DARK) || savedKeys.contains(AppTheme.RETIRED_OLED_BLACK)) savedKeys.add(AppTheme.THEME);
+        if (savedKeys.contains(RETIRED_OVERLAY_OPACITY)) savedKeys.add(SettingsCatalogGen.OVERLAY_OPACITY_PREF_STRING);
         for (FoldedChoice choice : FoldedChoice.ALL) {
             if (savedKeys.contains(choice.switchKey)) savedKeys.add(choice.listKey);
         }

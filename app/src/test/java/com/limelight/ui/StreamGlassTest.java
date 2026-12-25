@@ -263,7 +263,8 @@ public class StreamGlassTest {
             panel.setFillOpacity(0.5f);
             assertEquals("50% scales the recipe fill alpha", Math.round(recipeAlpha * 0.5f), Color.alpha(panel.fillColor()));
             // Rubylight #145: the PC keyboard tray scales softer than the keys below 100% so the two layers stay translucent.
-            PcKeyboardOverlay overlay = new PcKeyboardOverlay(activity, "auto", 50, 50, (vk, down, modifiers) -> { }, () -> { });
+            PcKeyboardOverlay overlay = new PcKeyboardOverlay(activity, "auto",
+                    com.limelight.binding.input.keyboard.PcKeyGroups.ALL, 50, 50, (vk, down, modifiers) -> { }, groups -> { }, () -> { });
             assertEquals(1f, overlay.getAlpha(), 0);
             float expectedTrayFactor = PcKeyboardOverlay.panelOpacity(50);
             assertTrue("tray backdrop scales softer than key caps (0.5 * 0.6 = 0.30)", expectedTrayFactor < 0.30f);
@@ -296,24 +297,29 @@ public class StreamGlassTest {
             for (GlassControlDrawable.Kind kind : new GlassControlDrawable.Kind[] {GlassControlDrawable.Kind.KEY, GlassControlDrawable.Kind.GROUP}) {
                 GlassControlDrawable control = new GlassControlDrawable(activity, kind, 8);
                 assertEquals(kind + " is solid", solid, control.restFill());
-                assertEquals(kind + " has the light rim", rim, control.restRimTop());
+                assertEquals(kind + " has the light rim", rim, control.restRim());
             }
             assertEquals("the HUD is the menu's solid", 0xFF, Color.alpha(GlassPanelDrawable.hud(activity, new float[8]).fillColor()));
         }
     }
 
     @Test
-    public void highContrastHudPreservesContrastFloorWhenOverlayOpacityIsLowered() {
+    public void theStatisticsPanelIsAsOpaqueAsItsSettingSaysAndHighContrastStaysSolid() {
         try (var controller = Robolectric.buildActivity(Stream.class).setup()) {
             Activity activity = controller.get();
             activity.setTheme(R.style.StreamTheme);
             GlassPanelDrawable standard = GlassPanelDrawable.hud(activity, new float[8]);
-            int standardBaseAlpha = Color.alpha(standard.fillColor());
-            standard.setOpacityScale(0.2f);
-            assertEquals("non-high-contrast HUD scales its fill alpha",
-                    Math.round(standardBaseAlpha * 0.2f), Color.alpha(standard.fillColor()));
-            assertEquals("non-high-contrast HUD scales its rim alpha",
-                    Math.round(255 * 0.2f), standard.rimAlpha());
+            int recipe = Color.alpha(standard.fillColor()), standardRim = standard.rimAlpha();
+            assertTrue("a rim to see", standardRim > 0);
+            standard.setOpacity(1f);
+            assertEquals("at 100% nothing of the game shines through", 0xFF, Color.alpha(standard.fillColor()));
+            assertEquals(standardRim, standard.rimAlpha());
+            standard.setOpacity(0.8f);
+            assertEquals("the default is the panel's own look", recipe, Color.alpha(standard.fillColor()));
+            assertEquals(standardRim, standard.rimAlpha());
+            standard.setOpacity(0.2f);
+            assertEquals(51, Color.alpha(standard.fillColor()));
+            assertEquals("the rim fades with the panel", Math.round(standardRim * 0.25f), standard.rimAlpha());
         }
 
         highContrast(true);
@@ -321,14 +327,14 @@ public class StreamGlassTest {
             Activity activity = controller.get();
             activity.setTheme(R.style.StreamTheme);
             GlassPanelDrawable solid = GlassPanelDrawable.hud(activity, new float[8]);
-            solid.setOpacityScale(0.2f);
+            solid.setOpacity(0.2f);
             assertEquals("High Contrast HUD stays fully opaque at minimum overlay opacity", 0xFF, Color.alpha(solid.fillColor()));
             assertEquals("High Contrast HUD keeps its full-strength rim", 0xFF, solid.rimAlpha());
             int overWhite = ColorUtils.compositeColors(solid.fillColor(), Color.WHITE);
             assertTrue("High Contrast white text over HUD on white frame stays >= 7:1",
                     ColorUtils.calculateContrast(Color.WHITE, overWhite) >= 7.0);
-            solid.setOpacityScale(0f);
-            assertEquals("High Contrast HUD ignores even zero scale", 0xFF, Color.alpha(solid.fillColor()));
+            solid.setOpacity(0f);
+            assertEquals("High Contrast HUD ignores even zero opacity", 0xFF, Color.alpha(solid.fillColor()));
         }
     }
 
@@ -458,28 +464,6 @@ public class StreamGlassTest {
 
             activity.finish();
             assertNull("no probe on finishing activity", GlassProbe.start(activity, GlassTier.LIVE, tier -> stepDowns.incrementAndGet()));
-        }
-    }
-
-    /** #61: scrolling/invalidating child 0 of a live GlassHost invalidates registered GlassSurfaces. */
-    @Test
-    public void liveGlassHostInvalidatesSurfacesWhenContentDescendantInvalidates() {
-        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
-            Activity activity = controller.get();
-            activity.setTheme(R.style.StreamTheme);
-            GlassHost host = new GlassHost(activity);
-            host.setTier(GlassTier.LIVE);
-            android.widget.FrameLayout content = new android.widget.FrameLayout(activity);
-            android.view.View child = new android.view.View(activity);
-            content.addView(child);
-            GlassSurface dock = new GlassSurface(activity);
-            host.addView(content);
-            host.addView(dock);
-            activity.setContentView(host);
-            org.robolectric.util.ReflectionHelpers.setField(host, "liveReady", true);
-            org.robolectric.Shadows.shadowOf(dock).clearWasInvalidated();
-            host.onDescendantInvalidated(content, child);
-            assertTrue("dock invalidated when content scrolled/invalidated", org.robolectric.Shadows.shadowOf(dock).wasInvalidated());
         }
     }
 

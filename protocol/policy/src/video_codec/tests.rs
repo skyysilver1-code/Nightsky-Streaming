@@ -240,6 +240,10 @@ fn hdr_change_restart_recreates_and_static_info_match() {
     let standard = "low-latency=1\npriority=0";
     assert!(restart_recreates("c2.mtk.dvhe.st.decoder", vendor_mtk));
     assert!(restart_recreates("c2.mtk.hevc.decoder", vendor_mtk));
+    assert!(restart_recreates(
+        "c2.mtk.hevc.decoder",
+        "vendor.mtk-codec2.game-mode=1\nvendor.mtk-codec2.low-latency-mode=1\npriority=0"
+    ));
     assert!(!restart_recreates("c2.mtk.av1.decoder", standard));
     assert!(!restart_recreates(
         "c2.mtk.av1.decoder",
@@ -570,11 +574,36 @@ fn video_renderer_choice_with_color_lut_routes_cleanly() {
     assert_eq!((sdr_vk.pack() >> 9) & 1, 1);
     assert_eq!((sdr_vk.pack() >> 10) & 3, 0);
     assert_eq!((hdr_no_vk.pack() >> 9) & 1, 0);
-    assert_eq!((hdr_no_vk.pack() >> 10) & 3, ColorLutReason::UnsupportedHdr as i32);
+    assert_eq!(
+        (hdr_no_vk.pack() >> 10) & 3,
+        ColorLutReason::UnsupportedHdr as i32
+    );
 
-    assert!(needs_vulkan_probe_with_lut(false, false, 29, false, false, false, false, true));
-    assert!(!needs_vulkan_probe_with_lut(false, false, 29, false, false, true, false, true));
-    assert!(needs_vulkan_probe_with_lut(false, false, 29, false, false, true, true, true));
-    assert!(vulkan_presents_with_lut(false, 34, || true, false, false, false, true));
-    assert!(!vulkan_presents_with_lut(false, 34, || true, false, false, false, false));
+    assert!(needs_vulkan_probe_with_lut(
+        false, false, 29, false, false, false, false, true
+    ));
+    assert!(!needs_vulkan_probe_with_lut(
+        false, false, 29, false, false, true, false, true
+    ));
+    assert!(needs_vulkan_probe_with_lut(
+        false, false, 29, false, false, true, true, true
+    ));
+    assert!(vulkan_presents_with_lut(
+        false,
+        34,
+        || true,
+        false,
+        false,
+        false,
+        true
+    ));
+    assert!(!vulkan_presents_with_lut(
+        false,
+        34,
+        || true,
+        false,
+        false,
+        false,
+        false
+    ));
 }

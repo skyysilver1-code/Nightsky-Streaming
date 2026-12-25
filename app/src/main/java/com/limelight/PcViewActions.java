@@ -1,7 +1,10 @@
 package com.limelight;
 
 import android.content.Intent;
+import android.widget.Toast;
 
+import com.limelight.computers.ComputerManagerService;
+import com.limelight.computers.GameAction;
 import com.limelight.computers.HostMenu;
 import com.limelight.files.FileTransferActivity;
 import com.limelight.grid.PcGridAdapter;
@@ -11,7 +14,6 @@ import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.wol.WakeOnLanSender;
-import com.limelight.nvstream.wol.WakeTargets;
 import com.limelight.preferences.AddComputerManually;
 import com.limelight.preferences.HostStreamSettings;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -20,7 +22,6 @@ import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.utils.CacheHelper;
 import com.limelight.utils.HelpLauncher;
 import com.limelight.utils.LaunchSource;
-import com.limelight.utils.ServerHelper;
 import com.limelight.utils.UiHelper;
 
 import org.xmlpull.v1.XmlPullParserException;
@@ -28,6 +29,7 @@ import org.xmlpull.v1.XmlPullParserException;
 import java.io.IOException;
 import java.io.StringReader;
 import java.util.Objects;
+import java.util.function.IntConsumer;
 
 /**
  * Per-host action routing, tap dispatch, Add PC chooser, pairing guide, app-list opening,
@@ -43,14 +45,16 @@ final class PcViewActions {
     /** Type an address or scan the code a host shows. A device with no camera has only the first, so + goes straight to it. */
     void offerAddPc() {
         Intent add = new Intent(view, AddComputerManually.class);
-        if (!view.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)) {
+        if (!com.limelight.preferences.QrScanActivity.hasCamera(view)) {
             view.startActivity(add);
             return;
         }
         if (view.addPcSheet != null) return;
         ActionSheet sheet = new ActionSheet(view, view.getString(R.string.title_add_pc));
         view.addPcSheet = sheet;
-        sheet.addAction(R.drawable.ic_add, view.getString(R.string.title_add_pc)).setOnClickListener(v -> {
+        sheet.subtitle().setSingleLine(false);
+        sheet.setSubtitle(view.getString(R.string.discovery_start));
+        sheet.addAction(R.drawable.ic_keyboard, view.getString(R.string.ip_hint)).setOnClickListener(v -> {
             sheet.dismiss();
             view.startActivity(add);
         });
@@ -65,7 +69,7 @@ final class PcViewActions {
     void showPairingGuide() {
         UiHelper.showDialog(view, new NavigationDialogBuilder(view)
                 .setTitle(R.string.guide_title)
-                .setMessage(R.string.guide_text)
+                .setMessage(view.getString(R.string.guide_text) + "\n\n" + view.getString(R.string.pc_list_not_seen_hint))
                 .setPositiveButton(R.string.guide_done, null)
                 .setNeutralButton(R.string.guide_troubleshooting,
                         (dialog, which) -> HelpLauncher.showHelp(view))
@@ -74,8 +78,12 @@ final class PcViewActions {
 
     void doAppList(ComputerDetails computer, boolean newlyPaired, boolean showHiddenGames) {
         if (computer.state == ComputerDetails.State.OFFLINE) {
-            view.hostActions.showError(computer.displayName(), PcGridAdapter.offlineReason(view, computer,
-                    view.getString(R.string.error_pc_offline)), null);
+            String reason = PcGridAdapter.offlineReason(view, computer, view.getString(R.string.error_pc_offline));
+            // Below what to do, the paths that were tried: for whoever looks for the cause.
+            if (computer.unreachable != null && !computer.anotherCertificate && !reason.equals(computer.unreachable)) {
+                reason += "\n\n" + computer.unreachable;
+            }
+            view.hostActions.showError(computer.displayName(), reason, null);
             return;
         }
         if (view.managerBinder == null) {
@@ -91,7 +99,20 @@ final class PcViewActions {
         view.startActivity(i);
     }
 
+    IntConsumer menuActions(PcView.ComputerObject computer) {
+        String uuid = computer.details.uuid;
+        return GameAction.pcOptions(view, () -> view.findComputer(uuid) == computer ? computer.details : null,
+                () -> computer.runningGame, () -> view.managerBinder, LaunchSource.PC_RESUME,
+                action -> onOtherAction(computer, action));
+    }
+
     boolean onComputerAction(PcView.ComputerObject computer, int action) {
+        if (action != HostMenu.RESUME && action != HostMenu.QUIT) return onOtherAction(computer, action);
+        menuActions(computer).accept(action);
+        return true;
+    }
+
+    private boolean onOtherAction(PcView.ComputerObject computer, int action) {
         switch (action) {
             case HostMenu.PAIR:
                 view.hostActions.pair(computer.details);
@@ -167,30 +188,16 @@ final class PcViewActions {
                 doAppList(computer.details, false, false);
                 return true;
 
-            case HostMenu.RESUME:
-                if (view.managerBinder == null) {
-                    view.hostActions.showError(computer.details.displayName(), view.getString(R.string.error_manager_not_running), null);
-                    return true;
-                }
-                ServerHelper.doStart(view, HostMenu.runningApp(computer.runningGame, computer.details), computer.details, view.managerBinder,
-                        LaunchSource.PC_RESUME);
-                return true;
-
-            case HostMenu.QUIT:
-                if (view.managerBinder == null) {
-                    view.hostActions.showError(computer.details.displayName(), view.getString(R.string.error_manager_not_running), null);
-                    return true;
-                }
-                UiHelper.displayQuitConfirmationDialog(view, () -> ServerHelper.doQuit(view, computer.details,
-                        HostMenu.runningApp(computer.runningGame, computer.details), view.managerBinder, null), null);
-                return true;
-
             case HostMenu.PC_SETTINGS:
                 HostStreamSettings.show(view, computer.details.uuid, computer.details.displayName());
                 return true;
 
             case HostMenu.SHARED_FOLDERS:
                 FolderBrowserActivity.open(view, computer.details);
+                return true;
+
+            case HostMenu.DVR_CLIPS:
+                DvrClipsActivity.open(view, computer.details);
                 return true;
 
             case HostMenu.PAIRING_HELP:
@@ -212,6 +219,13 @@ final class PcViewActions {
         }
         switch (state) {
             case RUNNING:
+                // The keys stop at a PC as a whole, so its Resume is the first row of what OK opens.
+                if (PcGridAdapter.opensMenu(view, state)) {
+                    view.showComputerMenu(computer);
+                    break;
+                }
+                doAppList(computer.details, false, false);
+                break;
             case READY:
                 doAppList(computer.details, false, false);
                 break;
@@ -220,8 +234,10 @@ final class PcViewActions {
                 break;
             case WAKING:
             case OFFLINE:
-                if (WakeOnLanSender.isEnabled(view) && WakeTargets.hasMac(view, computer.details)) {
+                if (PcGridAdapter.wakes(view, computer)) {
                     view.doWakeOnLan(computer.details);
+                } else if (state == PcGridAdapter.RowState.OFFLINE) {
+                    checkAgain(computer);
                 } else {
                     view.showComputerMenu(computer);
                 }
@@ -232,14 +248,51 @@ final class PcViewActions {
         }
     }
 
+    /** Asks a PC that nothing can wake once more, now, and says what came of it: the same Check again as on Home. */
+    private void checkAgain(PcView.ComputerObject computer) {
+        ComputerManagerService.ComputerManagerBinder manager = view.managerBinder;
+        if (manager == null) {
+            Toast.makeText(view, R.string.error_manager_not_running, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (computer.checking) return;
+        ComputerDetails asked = computer.details;
+        computer.checking = true;
+        view.pcGridAdapter.notifyDataSetChanged();
+        new Thread(() -> {
+            ComputerDetails answer = null;
+            try {
+                answer = manager.pollComputerNow(asked.uuid);
+            } catch (RuntimeException e) {
+                LimeLog.warning("Could not check the PC: " + e);
+            }
+            ComputerDetails result = answer;
+            view.runOnUiThread(() -> {
+                computer.checking = false;
+                if (view.isFinishing() || view.isDestroyed()) return;
+                // The list has its own polls: a report that came in the meantime is the newer one.
+                boolean listed = view.findComputer(asked.uuid) == computer;
+                if (listed && result != null && computer.details == asked) view.updateComputer(result);
+                view.pcGridAdapter.notifyDataSetChanged();
+                if (!listed || !view.isInForeground()) return;
+                int state = result == null ? R.string.error_manager_not_running
+                        : computer.details.state == ComputerDetails.State.ONLINE ? R.string.pc_status_online : R.string.pc_offline;
+                Toast.makeText(view, view.getString(R.string.settings_joined, computer.details.displayName(), view.getString(state)),
+                        Toast.LENGTH_SHORT).show();
+            });
+        }, "check-pc").start();
+    }
+
     /** Looks the running game up in the PC's app list, off the main thread, whenever it changes. */
     void findRunningGame(PcView.ComputerObject computer) {
         ComputerDetails details = computer.details;
         String key = details.hasRunningGame() ? details.runningGameId + "/" + details.runningGameUuid : null;
-        if (Objects.equals(key, computer.runningGameKey)) {
+        if (Objects.equals(key, computer.runningGameKey)
+                && (details.rawAppList == null || Objects.equals(details.rawAppList, computer.runningGameList))) {
             return;
         }
         computer.runningGameKey = key;
+        computer.runningGameList = details.rawAppList;
         computer.runningGame = null;
         if (key == null) {
             return;
@@ -261,7 +314,8 @@ final class PcViewActions {
             }
             final NvApp found = game;
             view.runOnUiThread(() -> {
-                if (found != null && key.equals(computer.runningGameKey) && !view.isFinishing() && !view.isDestroyed()) {
+                if (found != null && key.equals(computer.runningGameKey) && Objects.equals(rawAppList, computer.runningGameList)
+                        && !view.isFinishing() && !view.isDestroyed()) {
                     computer.runningGame = found;
                     view.pcGridAdapter.notifyDataSetChanged();
                 }

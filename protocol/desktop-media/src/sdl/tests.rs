@@ -2,6 +2,47 @@
 
 use super::*;
 
+/// SDL answers every file dialog on iOS with "not supported": none may be asked for there.
+#[test]
+fn every_file_dialog_has_its_ios_counterpart() {
+    let source = include_str!("../sdl.rs");
+    let mut dialogs = 0;
+    for function in source.split("\npub fn ").skip(1) {
+        let body = function.split("\n}").next().unwrap_or(function);
+        if !body.contains("SDL_ShowOpen") && !body.contains("SDL_ShowSave") {
+            continue;
+        }
+        dialogs += 1;
+        let name = body.split('(').next().unwrap_or(body);
+        assert!(body.contains("cfg!(target_os = \"ios\")"), "{name}");
+    }
+    assert_eq!(dialogs, 8);
+}
+
+#[test]
+fn an_ios_save_goes_into_the_apps_folder_or_says_that_there_is_none() {
+    let folder = PathBuf::from("Documents");
+    assert_eq!(
+        in_folder(Some(folder.clone()), Some("nightjar-shortcuts.json")),
+        Ok(Some(folder.join("nightjar-shortcuts.json")))
+    );
+    assert_eq!(in_folder(Some(folder.clone()), None), Ok(Some(folder)));
+    assert!(in_folder(None, None).is_err());
+}
+
+/// No dialog asks before an iPhone's export replaces the last one.
+#[test]
+fn an_ios_export_leaves_the_files_before_it_alone() {
+    let folder = std::env::temp_dir().join(format!("nightjar-exports-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["shortcuts.json", "shortcuts (2).json", "shortcuts (3).json"] {
+        let path = in_folder(Some(folder.clone()), Some("shortcuts.json")).unwrap();
+        assert_eq!(path, Some(folder.join(name)));
+        std::fs::write(folder.join(name), b"kept").unwrap();
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn a_wheel_turn_keeps_sdls_values_on_every_platform() {
     // SAFETY: an all-zero SDL_MouseWheelEvent is a valid value.
@@ -11,6 +52,35 @@ fn a_wheel_turn_keeps_sdls_values_on_every_platform() {
     w.direction = SDL_MOUSEWHEEL_FLIPPED;
     assert_eq!(wheel_turn(&w), (1.5, -2.0),
         "macOS and Wayland already adjusted the values to the system setting, the flag only reports it");
+}
+
+#[test]
+fn a_mouse_wheel_turned_under_shift_on_macos_stays_vertical() {
+    assert_eq!(
+        wheel_turn_under_shift((-1.0, 0.0)),
+        (0.0, 1.0),
+        "a notch up, which macOS turned sideways"
+    );
+    assert_eq!(
+        wheel_turn_under_shift((3.0, 0.0)),
+        (0.0, -3.0),
+        "three notches down"
+    );
+    assert_eq!(
+        wheel_turn_under_shift((0.4, 0.0)),
+        (0.4, 0.0),
+        "a trackpad's sideways swipe stays sideways"
+    );
+    assert_eq!(
+        wheel_turn_under_shift((0.0, 2.0)),
+        (0.0, 2.0),
+        "a vertical turn macOS left alone"
+    );
+    assert_eq!(
+        wheel_turn_under_shift((1.0, 1.0)),
+        (1.0, 1.0),
+        "a diagonal turn is no Shift shortcut"
+    );
 }
 
 #[test]
@@ -88,6 +158,54 @@ fn a_display_hdr_state_that_arrives_after_the_display_is_seen() {
     }
 }
 
+// What Windows' choice of scRGB rests on (win_renderer.rs), in SDL itself: a window is created with
+// its display's HDR, and its flag follows when HDR is switched while it is open.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_has_the_hdr_of_its_display_from_its_creation_on() {
+    unsafe extern "C" {
+        fn SDL_GetVideoDisplay(display: SDL_DisplayID) -> *mut std::ffi::c_void;
+        fn SDL_SetDisplayHDRProperties(display: *mut std::ffi::c_void, hdr: *const [f32; 2]);
+    }
+    let state = |hdr: bool| if hdr { [2.5_f32, 4.0] } else { [1.0, 1.0] };
+    let _sdl = TEST_LOCK.lock().unwrap();
+    // SAFETY: as in the test above; each window is destroyed before the next one.
+    unsafe {
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, c"dummy".as_ptr());
+        assert!(SDL_InitSubSystem(SDL_INIT_VIDEO), "{}", error());
+        let id = SDL_GetPrimaryDisplay();
+        let display = SDL_GetVideoDisplay(id);
+        assert!(!display.is_null(), "{}", error());
+        for hdr in [false, true] {
+            SDL_SetDisplayHDRProperties(display, &state(hdr));
+            let window = SDL_CreateWindow(c"HDR switch".as_ptr(), 64, 64, SDL_WINDOW_HIDDEN);
+            assert!(!window.is_null(), "{}", error());
+            assert_eq!(compositor_window_hdr(window), hdr, "as created");
+            SDL_SetDisplayHDRProperties(display, &state(!hdr));
+            // Stock SDL, as on Windows, leaves the display's property as it was.
+            SDL_SetBooleanProperty(SDL_GetDisplayProperties(id), SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, hdr);
+            assert_eq!(compositor_window_hdr(window), !hdr, "switched while it is open");
+            assert_eq!(window_display_hdr(window), hdr, "the display's property would be out of date");
+            SDL_DestroyWindow(window);
+        }
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+    }
+}
+
+#[test]
+fn on_windows_hdr_is_offered_only_where_a_stream_can_start() {
+    for (window_hdr, own, another, offered, case) in [
+        (false, false, false, false, "HDR off everywhere"),
+        (true, true, false, true, "HDR on here"),
+        (false, true, false, false, "HDR on here, no brighter than Windows' SDR white"),
+        (false, false, true, true, "HDR on another monitor: move the window"),
+        (false, true, true, true, "no headroom here, HDR on another monitor"),
+    ] {
+        assert_eq!(windows_display_hdr_for(window_hdr, (own, another)), offered, "{case}");
+    }
+}
+
 // nightjar#132: SDL kept the screen awake from the first window until Nightjar quit.
 #[test]
 fn the_screen_is_kept_awake_only_while_streaming() {
@@ -105,14 +223,18 @@ fn the_screen_is_kept_awake_only_while_streaming() {
         // In the launcher, controller input holds it for a while: the desktop does not see it.
         let mut launcher = LauncherAwake::default();
         let now = std::time::Instant::now();
-        launcher.apply(now);
+        launcher.apply(now, false);
         assert!(SDL_ScreenSaverEnabled(), "no controller input yet");
+        launcher.apply(now, true);
+        assert!(!SDL_ScreenSaverEnabled(), "a transfer needs it");
+        launcher.apply(now, false);
+        assert!(SDL_ScreenSaverEnabled(), "and is done");
         launcher.active(now);
-        launcher.apply(now);
+        launcher.apply(now, false);
         assert!(!SDL_ScreenSaverEnabled(), "a controller was used");
-        launcher.apply(now + LAUNCHER_AWAKE - std::time::Duration::from_secs(1));
+        launcher.apply(now + LAUNCHER_AWAKE - std::time::Duration::from_secs(1), false);
         assert!(!SDL_ScreenSaverEnabled());
-        launcher.apply(now + LAUNCHER_AWAKE);
+        launcher.apply(now + LAUNCHER_AWAKE, false);
         assert!(SDL_ScreenSaverEnabled(), "free to sleep once it has been idle");
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
@@ -171,8 +293,9 @@ fn the_title_bar_takes_dark_mode_first_and_the_page_colours_as_colorrefs() {
 }
 
 mod luminance_tests {
-    use super::super::hdr::luminance_of;
+    use super::super::hdr::{luminance_of, reported_display_caps};
     use rubylight_protocol::control::DisplayCaps;
+    use rubylight_protocol::hdr_calibration::HdrCalibrationVolume;
 
     #[test]
     fn the_launch_gets_the_values_the_control_message_carries() {
@@ -181,6 +304,22 @@ mod luminance_tests {
         assert_eq!(luminance.query_parameters(), "&minBrightness=0.005&maxBrightness=1000.0&maxAverageBrightness=400.0");
         // No output description: nothing is sent and the host picks its own.
         assert_eq!(luminance_of(&DisplayCaps::default()), None);
+    }
+
+    /// Straight to the display (KMS) the OpenGL renderer never has HDR, but the video planes do:
+    /// the host was told SDR, and the calibration from nightjar#313 was dropped at each start.
+    #[test]
+    fn an_hdr_stream_on_video_planes_reports_hdr_and_its_calibration() {
+        let sdr = DisplayCaps::default();
+        let volume = HdrCalibrationVolume { min_millinits: 5, peak_nits: 1800, max_fall_nits: 650 };
+        assert_eq!(reported_display_caps(sdr, true, true, Some(volume)), volume.to_display_caps());
+        assert_eq!(reported_display_caps(sdr, true, true, None), DisplayCaps { hdr: true, ..sdr });
+        // Without the planes the renderer's answer stands, and an SDR stream claims nothing.
+        assert_eq!(reported_display_caps(sdr, true, false, Some(volume)), sdr);
+        assert_eq!(reported_display_caps(sdr, false, true, Some(volume)), sdr);
+        let hdr = DisplayCaps { hdr: true, max_centinits: 100_000, ..sdr };
+        assert_eq!(reported_display_caps(hdr, true, false, Some(volume)), volume.to_display_caps());
+        assert_eq!(reported_display_caps(hdr, false, false, Some(volume)), hdr);
     }
 }
 
@@ -308,6 +447,42 @@ fn screenshot_retention_keeps_the_newest_and_trims_oldest_first() {
 }
 
 #[test]
+fn screenshot_retention_preserves_other_images_and_named_demo_exports() {
+    use std::fs;
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis();
+    let dir = std::env::temp_dir().join(format!("nightjar-capture-{}-{stamp}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let unrelated = [
+        "picture.png", "art.PNG", "nightjar-launcher-draft.png", "nightjar-cover-1780000000000.png",
+        "nightjar-stream-123.png", "nightjar-launcher-1780000000000 (1).png",
+        "nightjar-stream-1780000000000.png.backup.png", "nightjar-stream-1780000000000.jpg",
+    ];
+    for file in unrelated {
+        fs::write(dir.join(file), b"keep").unwrap();
+    }
+    let existing: Vec<_> = (0..=MAX_SCREENSHOTS)
+        .map(|n| {
+            let kind = if n % 2 == 0 { "stream" } else { "launcher" };
+            let path = dir.join(format!("nightjar-{kind}-{}.png", 1_780_000_000_000u64 + n as u64));
+            fs::write(&path, b"old capture").unwrap();
+            path
+        })
+        .collect();
+    let pixel = || CapturedScreenshot { width: 1, height: 1, pixels: vec![1, 2, 3, 255] };
+    let demo = dir.join("home.png");
+    encode_screenshot(pixel(), &demo).unwrap();
+    assert!(existing.iter().all(|path| path.exists()));
+    let current = dir.join("nightjar-stream-1790000000000.png");
+    encode_screenshot(pixel(), &current).unwrap();
+    assert!(demo.exists() && current.exists());
+    assert_eq!(existing.iter().filter(|path| path.exists()).count(), MAX_SCREENSHOTS - 1);
+    for file in unrelated {
+        assert_eq!(fs::read(dir.join(file)).unwrap(), b"keep");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn spawn_screenshot_encode_fires_waker_after_pushing_result() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -406,13 +581,135 @@ fn exclusive_fullscreen_mode_selection_matches_physical_pixels_for_hidpi() {
 }
 
 #[test]
-fn macos_keeps_scaled_desktop_geometry_and_checks_the_completed_transition() {
-    let current = Some((2240, 1260, 2.0));
-    assert!(compatible_fullscreen_geometry(true, current, (2240, 1260, 2.0)));
-    assert!(!compatible_fullscreen_geometry(true, current, (1280, 720, 2.0)));
-    assert!(!compatible_fullscreen_geometry(true, current, (2560, 1440, 1.0)));
-    assert!(compatible_fullscreen_geometry(false, current, (2560, 1440, 1.0)));
+fn macos_skips_display_mode_switches_on_scaled_or_matching_modes_and_checks_bounds() {
+    let mode = |w, h, pixel_density, refresh_rate| FullscreenModeCandidate {
+        w,
+        h,
+        pixel_density,
+        refresh_rate,
+    };
+    let scaled_current = Some((2240, 1260, 2.0));
+    // Scaled macOS displays (Retina / BetterDisplay HiDPI) never run CGDisplaySetDisplayMode.
+    assert!(!compatible_fullscreen_geometry(true, scaled_current, (2240, 1260, 2.0)));
+    assert!(!compatible_fullscreen_geometry(true, scaled_current, (1280, 720, 2.0)));
+    assert!(!compatible_fullscreen_geometry(true, scaled_current, (2560, 1440, 1.0)));
+    assert!(!compatible_fullscreen_geometry(true, None, (2240, 1260, 2.0)));
+    // Non-macOS keeps all modes eligible; unscaled 1x macOS displays can switch among 1x modes.
+    assert!(compatible_fullscreen_geometry(false, scaled_current, (2560, 1440, 1.0)));
+    assert!(compatible_fullscreen_geometry(false, scaled_current, (2240, 1260, 2.0)));
     assert!(compatible_fullscreen_geometry(true, Some((1920, 1080, 1.0)), (2560, 1440, 1.0)));
+    assert!(!compatible_fullscreen_geometry(true, Some((1920, 1080, 1.0)), (1920, 1080, 2.0)));
+
+    // macOS skips CGDisplaySetDisplayMode when the chosen mode already matches the active desktop
+    // mode (exact or within 0.5 Hz, e.g. 239.96 vs 240.0 / 59.94 vs 60.0), and skips scaled modes
+    // even when refresh differs (e.g. 120 fps on 240 Hz HiDPI).
+    let unscaled_240 = mode(2560, 1440, 1.0, 240.0);
+    let at_240 = (2560, 1440, 240.0);
+    assert!(!needs_display_mode_switch(true, Some(unscaled_240), unscaled_240, at_240));
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(mode(2560, 1440, 1.0, 239.96)),
+        unscaled_240,
+        at_240
+    ));
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(mode(2560, 1440, 1.0, 0.0)),
+        mode(2560, 1440, 1.0, 0.0),
+        at_240
+    ));
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(mode(2240, 1260, 2.0, 240.0)),
+        mode(2240, 1260, 2.0, 120.0),
+        (2560, 1440, 120.0)
+    ));
+    // A mode that shows all of the stream stays: no switch down to its refresh or its size, which
+    // would set the display's link up again for nothing (nightjar#355).
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(unscaled_240),
+        mode(2560, 1440, 1.0, 120.0),
+        (2560, 1440, 120.0)
+    ));
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(unscaled_240),
+        mode(1920, 1080, 1.0, 240.0),
+        (1920, 1080, 240.0)
+    ));
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(mode(3840, 2160, 1.0, 120.0)),
+        mode(2560, 1440, 1.0, 60.0),
+        (2560, 1440, 60.0)
+    ));
+    for (desktop_hz, stream_hz) in [(120.0, 60.0), (119.88, 60.0), (360.0, 60.0), (240.0, 30.0)] {
+        assert!(
+            !needs_display_mode_switch(
+                true,
+                Some(mode(2560, 1440, 1.0, desktop_hz)),
+                mode(2560, 1440, 1.0, stream_hz),
+                (2560, 1440, stream_hz)
+            ),
+            "{desktop_hz} Hz shows {stream_hz} fps evenly"
+        );
+    }
+    // A refresh that is no whole multiple of the stream's rate shows it unevenly, so the display
+    // switches to a mode that is one, and only to such a mode.
+    for (desktop_hz, stream_hz) in [
+        (144.0, 120.0),
+        (144.0, 60.0),
+        (75.0, 60.0),
+        (100.0, 60.0),
+        (165.0, 120.0),
+    ] {
+        let desktop = Some(mode(2560, 1440, 1.0, desktop_hz));
+        assert!(
+            needs_display_mode_switch(
+                true,
+                desktop,
+                mode(2560, 1440, 1.0, stream_hz),
+                (2560, 1440, stream_hz)
+            ),
+            "{desktop_hz} Hz shows {stream_hz} fps unevenly"
+        );
+        assert!(!needs_display_mode_switch(
+            true,
+            desktop,
+            mode(2560, 1440, 1.0, desktop_hz),
+            (2560, 1440, stream_hz)
+        ));
+    }
+    // A display that does not tell its refresh is left alone.
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(mode(2560, 1440, 1.0, 0.0)),
+        mode(2560, 1440, 1.0, 60.0),
+        (2560, 1440, 60.0)
+    ));
+    // Unscaled 1x macOS display still switches for more of the stream's pixels or its refresh.
+    assert!(needs_display_mode_switch(
+        true,
+        Some(mode(2560, 1440, 1.0, 60.0)),
+        unscaled_240,
+        at_240
+    ));
+    assert!(needs_display_mode_switch(
+        true,
+        Some(mode(1920, 1080, 1.0, 240.0)),
+        unscaled_240,
+        at_240
+    ));
+    assert!(needs_display_mode_switch(true, None, unscaled_240, at_240));
+    // Non-macOS (e.g. Windows exclusive fullscreen) always applies the chosen mode.
+    assert!(needs_display_mode_switch(false, Some(unscaled_240), unscaled_240, at_240));
+    assert!(needs_display_mode_switch(
+        false,
+        Some(mode(2240, 1260, 2.0, 240.0)),
+        mode(2240, 1260, 2.0, 240.0),
+        at_240
+    ));
 
     // Exact match, secondary-monitor origin, and 1-point fractional-scale rounding pass.
     assert!(fullscreen_covers_display((0, 0), (2240, 1260), (0, 0, 2240, 1260)));
@@ -426,4 +723,78 @@ fn macos_keeps_scaled_desktop_geometry_and_checks_the_completed_transition() {
     // Degenerate bounds fail safely.
     assert!(!fullscreen_covers_display((0, 0), (0, 0), (0, 0, 2240, 1260)));
     assert!(!fullscreen_covers_display((0, 0), (2240, 1260), (0, 0, 0, 0)));
+}
+
+/// What SDL lists on a Wayland desktop for a 3840x2160 screen at `scale` (read with SDL 3.4.22 under
+/// KWin 6.8): the screen's pixels, the scaled desktop's points with their density, and the sizes it
+/// can have the compositor enlarge. The desktop's own mode comes first here.
+fn wayland_modes(scale: f32) -> (FullscreenModeCandidate, Vec<FullscreenModeCandidate>) {
+    let mode = |w, h, pixel_density| FullscreenModeCandidate { w, h, pixel_density, refresh_rate: 120.0 };
+    let desktop = match scale {
+        2.0 => mode(1920, 1080, 2.0),
+        1.75 => mode(2194, 1234, 3840.0 / 2194.0),
+        1.5 => mode(2560, 1440, 1.5),
+        _ => mode(3840, 2160, 1.0),
+    };
+    let mut modes = vec![mode(3840, 2160, 1.0)];
+    if scale != 1.0 {
+        modes.push(desktop);
+    }
+    modes.extend([(3200, 1800), (2880, 1620), (2560, 1600), (2560, 1440), (1920, 1080), (1280, 720)].map(|(w, h)| mode(w, h, 1.0)));
+    (desktop, modes)
+}
+
+/// The surface a stream gets: SDL makes a fullscreen window with a mode exactly its `w` x `h`
+/// pixels, and one without a mode the whole screen.
+fn wayland_surface(scale: f32, stream: (i32, i32)) -> ((i32, i32), bool) {
+    let (desktop, modes) = wayland_modes(scale);
+    let picked = exclusive_mode(FullscreenModes::Surface, Some(desktop), &modes, (stream.0, stream.1, 120.0));
+    (picked.map_or(desktop.backing_pixels(), |i| (modes[i].w, modes[i].h)), picked.is_none())
+}
+
+#[test]
+fn a_scaled_wayland_desktop_shows_a_fullscreen_stream_in_all_its_pixels() {
+    // At 200 % the stream got 1920x1080 pixels, at 175 % 2194x1234 and at 150 % 2560x1440.
+    for scale in [2.0, 1.75, 1.5] {
+        let (surface, borderless) = wayland_surface(scale, (3840, 2160));
+        assert_eq!(surface, (3840, 2160), "scale {scale}");
+        // Borderless keeps the desktop's density: menus and pointer keep their size.
+        assert!(borderless, "scale {scale}");
+        // An ultrawide stream takes the screen's width too.
+        assert_eq!(wayland_surface(scale, (3440, 1440)).0, (3840, 2160), "scale {scale}");
+        // Larger than the screen: borderless, as before.
+        assert_eq!(wayland_surface(scale, (5120, 2880)), ((3840, 2160), true), "scale {scale}");
+    }
+    // Unscaled, the mode was always the screen's.
+    assert_eq!(wayland_surface(1.0, (3840, 2160)), ((3840, 2160), false));
+}
+
+#[test]
+fn a_smaller_wayland_stream_keeps_a_surface_of_its_own_size() {
+    for scale in [2.0, 1.75, 1.5, 1.0] {
+        for stream in [(2560, 1440), (1920, 1080), (1280, 720)] {
+            assert_eq!(wayland_surface(scale, stream), (stream, false), "scale {scale}");
+        }
+    }
+    // A screen SDL has no list for (2880x1800 at 200 %) has all its pixels as well.
+    let mode = |w, h, pixel_density| FullscreenModeCandidate { w, h, pixel_density, refresh_rate: 120.0 };
+    let desktop = mode(1440, 900, 2.0);
+    let modes = [mode(2880, 1800, 1.0), desktop, mode(2560, 1600, 1.0), mode(1920, 1200, 1.0)];
+    let picked = |w, h| exclusive_mode(FullscreenModes::Surface, Some(desktop), &modes, (w, h, 120.0));
+    assert_eq!(picked(2880, 1800), None);
+    assert_eq!(picked(1920, 1200), Some(3));
+}
+
+#[test]
+fn displays_that_switch_keep_their_choice_of_modes() {
+    let mode = |w, h, pixel_density| FullscreenModeCandidate { w, h, pixel_density, refresh_rate: 120.0 };
+    // Windows and X11: pixels at density 1 whatever the scaling, and always the chosen mode.
+    let modes = [mode(1920, 1080, 1.0), mode(3840, 2160, 1.0)];
+    let picked = exclusive_mode(FullscreenModes::Switch, Some(modes[1]), &modes, (3840, 2160, 120.0));
+    assert_eq!(picked, Some(1));
+    // A Mac stays on a scaled desktop, and on one that shows all of the stream.
+    let scaled = mode(1920, 1080, 2.0);
+    assert_eq!(exclusive_mode(FullscreenModes::MacSwitch, Some(scaled), &modes, (3840, 2160, 120.0)), None);
+    assert_eq!(exclusive_mode(FullscreenModes::MacSwitch, Some(modes[1]), &modes, (3840, 2160, 120.0)), None);
+    assert_eq!(exclusive_mode(FullscreenModes::MacSwitch, Some(modes[0]), &modes, (3840, 2160, 120.0)), Some(1));
 }

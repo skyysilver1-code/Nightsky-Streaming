@@ -7,21 +7,36 @@ use super::*;
 /// How often the open card reads the host's doctor.
 pub const POLL_EVERY: Duration = Duration::from_secs(1);
 
-/// When to read the host's doctor: while its card is open on a host that offers it, one read at
-/// a time, [`POLL_EVERY`] apart.
+/// How often the Control Center's first page reads it for the PC's problems.
+pub const PROBLEMS_EVERY: Duration = Duration::from_millis(stream_problems::READ_EVERY_MS);
+
+/// When to read the host's doctor: while its card or the Control Center's first page is open on a
+/// host that offers it, one read at a time, [`POLL_EVERY`] or [`PROBLEMS_EVERY`] apart.
 #[derive(Default)]
 pub struct Poll {
     asked: Option<Instant>,
     in_flight: bool,
+    stale: bool,
 }
 
 impl Poll {
     /// Starts a read through `fetch` when one is due at `now`, and says whether it did. The card
     /// calls this only while it is drawn; `offered` is whether the host offers the doctor.
     pub fn read(&mut self, offered: bool, now: Instant, fetch: impl FnOnce()) -> bool {
+        self.read_every(POLL_EVERY, offered, now, fetch)
+    }
+
+    /// [`Self::read`] for a page that asks only `every` so often.
+    pub fn read_every(
+        &mut self,
+        every: Duration,
+        offered: bool,
+        now: Instant,
+        fetch: impl FnOnce(),
+    ) -> bool {
         let recent = self
             .asked
-            .is_some_and(|at| now.saturating_duration_since(at) < POLL_EVERY);
+            .is_some_and(|at| now.saturating_duration_since(at) < every);
         if !offered || self.in_flight || recent {
             return false;
         }
@@ -31,9 +46,16 @@ impl Poll {
         true
     }
 
-    /// The read came back, answered or not.
-    pub fn answered(&mut self) {
+    /// The read came back, answered or not. False when a remedy went through meanwhile: what it
+    /// read may be older than the PC's answer to that.
+    pub fn answered(&mut self) -> bool {
         self.in_flight = false;
+        !std::mem::take(&mut self.stale)
+    }
+
+    /// The PC answered a remedy: a read still on its way no longer counts.
+    pub fn overtaken(&mut self) {
+        self.stale = self.in_flight;
     }
 }
 
@@ -42,16 +64,19 @@ impl Poll {
 pub enum Pick {
     Apply(Remedy),
     UndoBitrate,
+    UndoWifiKeepAwake,
     UndoResolution,
+    /// A button at a line about the picture's colours.
+    Colour(Press),
 }
 
 /// What a pick asks of the stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// `POST /stream/doctor/apply`: the host's bitrate step-down.
-    HostApply,
-    /// `POST /stream/doctor/apply`: the undo of the host's trial with this id.
-    HostUndo(String),
+    /// `POST /stream/doctor/apply`: apply a host remedy.
+    HostApply(RemedyId),
+    /// `POST /stream/doctor/apply`: undo the host's trial with this id.
+    HostUndo(RemedyId, String),
     /// The classic trial's step.
     Trial(TrialOffer),
     /// The stream size's mode change, to this mode.
@@ -64,6 +89,8 @@ pub struct DoctorV2 {
     pub poll: Poll,
     /// The host's last answer, kept between reads.
     pub snapshot: Option<DoctorSnapshot>,
+    /// When it came.
+    pub(super) heard: Option<Instant>,
     /// The host's step-down or its undo is on its way.
     pub applying: bool,
     /// The mode before the doctor's first resolution step-down, and the mode it last asked for.
@@ -75,6 +102,23 @@ pub struct DoctorV2 {
 }
 
 impl DoctorV2 {
+    /// The host answered with `snapshot` at `now`.
+    pub fn hear(&mut self, snapshot: DoctorSnapshot, now: Instant) {
+        self.snapshot = Some(snapshot);
+        self.heard = Some(now);
+    }
+
+    /// What this device shows of the host's last answer, nothing once it is old.
+    pub fn problems(&self, uses: Uses, now: Instant) -> Page {
+        let fresh = self.heard.is_some_and(|at| {
+            now.saturating_duration_since(at) < Duration::from_millis(stream_problems::FRESH_MS)
+        });
+        match &self.snapshot {
+            Some(snapshot) if fresh => stream_problems::page(snapshot, uses),
+            _ => Page::default(),
+        }
+    }
+
     /// Returns the cached SteamOS VRR overlay warning for `vrr_active`, probing at most once per
     /// [`POLL_EVERY`] so open Doctor draws do not read config files on every frame.
     pub fn cached_vrr_overlay_warning(
@@ -104,6 +148,15 @@ impl DoctorV2 {
         trials
             .iter()
             .find(|trial| trial.remedy == RemedyId::BitrateStepdown && trial.can_undo)
+            .map(|trial| trial.trial_id.as_str())
+    }
+
+    /// The host's Wi-Fi keep-awake trial Undo returns from, while it may be undone.
+    pub fn host_keepawake_trial(&self) -> Option<&str> {
+        let trials = &self.snapshot.as_ref()?.active_trials;
+        trials
+            .iter()
+            .find(|trial| trial.remedy == RemedyId::WifiKeepAwake && trial.can_undo)
             .map(|trial| trial.trial_id.as_str())
     }
 
@@ -163,6 +216,14 @@ impl DoctorV2 {
                 }
                 None => trial == TrialOffer::Try && self.host_trial().is_none(),
             };
+        let keepawake_host = snapshot.and_then(|s| {
+            s.eligible_remedies
+                .iter()
+                .find(|remedy| remedy.id == RemedyId::WifiKeepAwake)
+        });
+        let wifi_keepawake = !self.applying
+            && keepawake_host.is_some_and(|remedy| remedy.configurable)
+            && self.host_keepawake_trial().is_none();
         let live = snapshot
             .and_then(|s| s.encoder.as_ref())
             .map_or(0, |encoder| encoder.live_bitrate_kbps);
@@ -170,6 +231,7 @@ impl DoctorV2 {
             bitrate,
             live_kbps: if live > 0 { live } else { stream_kbps },
             resize: resize && !self.applying,
+            wifi_keepawake,
         }
     }
 
@@ -177,10 +239,13 @@ impl DoctorV2 {
     /// (`trial`); none when it no longer applies.
     pub fn step(&self, pick: Pick, mode: Reconfigure, trial: TrialOffer) -> Option<Step> {
         match pick {
-            Pick::Apply(Remedy::BitrateStepdown { on_host: true, .. }) => Some(Step::HostApply),
+            Pick::Apply(Remedy::BitrateStepdown { on_host: true, .. }) => {
+                Some(Step::HostApply(RemedyId::BitrateStepdown))
+            }
             Pick::Apply(Remedy::BitrateStepdown { .. }) => {
                 (trial == TrialOffer::Try).then_some(Step::Trial(TrialOffer::Try))
             }
+            Pick::Apply(Remedy::WifiKeepAwake) => Some(Step::HostApply(RemedyId::WifiKeepAwake)),
             Pick::Apply(Remedy::ResolutionStepdown { width, height, .. }) => {
                 Some(Step::Mode(Reconfigure {
                     width: u16::try_from(width).ok()?,
@@ -189,10 +254,22 @@ impl DoctorV2 {
                 }))
             }
             Pick::UndoBitrate => match self.host_trial() {
-                Some(id) => Some(Step::HostUndo(id.to_owned())),
+                Some(id) => Some(Step::HostUndo(RemedyId::BitrateStepdown, id.to_owned())),
                 None => (trial == TrialOffer::Undo).then_some(Step::Trial(TrialOffer::Undo)),
             },
+            Pick::UndoWifiKeepAwake => self
+                .host_keepawake_trial()
+                .map(|id| Step::HostUndo(RemedyId::WifiKeepAwake, id.to_owned())),
             Pick::UndoResolution => self.resize_undo(mode).map(Step::Mode),
+            Pick::Colour(Press {
+                remedy,
+                undo: false,
+            }) => stream_problems::applies(self.snapshot.as_ref()?, remedy)
+                .then_some(Step::HostApply(remedy)),
+            Pick::Colour(Press { remedy, undo: true }) => {
+                stream_problems::undoable(self.snapshot.as_ref()?, remedy)
+                    .map(|trial| Step::HostUndo(remedy, trial.trial_id.clone()))
+            }
         }
     }
 }

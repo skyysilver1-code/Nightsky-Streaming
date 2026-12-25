@@ -154,6 +154,9 @@ public class HdrCalibrationActivity extends AppCompatActivity {
 
         refreshDisplayContext(true);
 
+        // A stop for a remote or a pad only while some of the words are out of sight: with the focus there, Up and Down scroll them.
+        findViewById(R.id.hdr_cal_words).addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) ->
+                v.setFocusable(v.canScrollVertically(1) || v.canScrollVertically(-1)));
         hudCard.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             int containerHeight = rootContainer != null ? rootContainer.getHeight() : patternView.getHeight();
             int insetPx = Math.max(0, containerHeight - hudCard.getTop());
@@ -506,7 +509,7 @@ public class HdrCalibrationActivity extends AppCompatActivity {
                 | (decimal ? InputType.TYPE_NUMBER_FLAG_DECIMAL : 0));
         input.setSingleLine(true);
         input.setText(initialValue);
-        parent.addView(input);
+        com.limelight.ui.FieldLook.add(parent, input);
         return input;
     }
 
@@ -536,6 +539,9 @@ public class HdrCalibrationActivity extends AppCompatActivity {
                 valueReadout.setText(getString(R.string.hdr_calibration_nits_int, volume.maxFallNits));
                 break;
         }
+        // TalkBack reads what the slider sets and its nits, not a share of its range.
+        valueSlider.setContentDescription(stepTitle.getText());
+        ViewCompat.setStateDescription(valueSlider, valueReadout.getText());
         pqReadout.setText(getString(R.string.hdr_calibration_pq_code, next.outerPatch.pq10));
         summaryReadout.setText(volume.summary());
 
@@ -558,9 +564,5 @@ public class HdrCalibrationActivity extends AppCompatActivity {
 
     HdrCalibrationStore.Volume currentVolume() {
         return volume;
-    }
-
-    HdrCalibrationStore.PatternState currentPattern() {
-        return pattern;
     }
 }

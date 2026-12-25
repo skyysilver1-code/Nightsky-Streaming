@@ -2,11 +2,13 @@
 //! block from its parity packets, and releases packets in sequence, with gaps once a block is
 //! given up. Port of `RtpAudioQueue.c` with Nightjar's patch (the out-of-sequence wait is in
 //! microseconds).
+//! Modified 2026-12-24 by RamazanKara and contributors for [Rubylight](https://github.com/RamazanKara/Rubylight)
+//! to share the negotiated packet duration with the startup check.
 
 use std::collections::VecDeque;
 
 use super::AudioStats;
-use crate::fec::{ReedSolomon, AUDIO_PARITY_MATRIX};
+use crate::fec::{AUDIO_PARITY_MATRIX, ReedSolomon};
 
 /// How long to wait for out-of-sequence shards after a block should have arrived.
 const RTPQ_OOS_WAIT_TIME_MS: u64 = 10;
@@ -128,8 +130,17 @@ fn is_before16(x: u16, y: u16) -> bool {
     x.wrapping_sub(y) > 0x7FFF
 }
 
+/// This many data packets in a row from before the queue, with none from it for
+/// [`RESTART_AFTER_US`], are not late ones: the numbers ran past half their range in an outage.
+const RESTART_LATE_PACKETS: u32 = 16;
+const RESTART_AFTER_US: u64 = 500_000;
 pub(super) const INCOMPATIBLE_STREAK: u32 = 8;
 pub(super) const MAX_FEC_BLOCKS: usize = 64;
+/// Under AEAD, cap unauthenticated FEC-only blocks so spoofed parity cannot fill the queue.
+pub(super) const MAX_AEAD_FEC_ONLY_BLOCKS: usize = 4;
+/// Under AEAD, reject unauthenticated FEC packets beyond one queue window ahead of `oldest`
+/// so spoofed far-future parity cannot pin `MAX_AEAD_FEC_ONLY_BLOCKS` for minutes.
+pub(super) const MAX_AEAD_FEC_LOOKAHEAD_SEQS: u16 = (MAX_FEC_BLOCKS * DATA_SHARDS) as u16;
 
 pub(super) struct AudioQueue {
     /// Blocks in sequence order.
@@ -139,12 +150,15 @@ pub(super) struct AudioQueue {
     next_rtp_seq: u16,
     oldest_rtp_base_seq: Option<u16>,
     last_oos_seq: u16,
+    /// Data packets from before the queue since the last one that was not, and when that came.
+    late_streak: u32,
+    last_current_us: u64,
     received_oos_data: bool,
     synchronizing: bool,
     incompatible_server: bool,
     incompatible_streak: u32,
     authenticated_aead: bool,
-    packet_duration_us: u64,
+    pub(super) packet_duration_us: u64,
     /// RTP timestamp increment per audio packet (`packet_duration_ms` for Opus/PCM16/Dolby,
     /// or `frames_per_packet` for Hi-Res PCM). Separated from `packet_duration_us` so RS-FEC
     /// recovery reconstructs the exact wire RTP timestamp needed for AEAD AAD verification
@@ -165,6 +179,8 @@ impl AudioQueue {
             next_rtp_seq: 0,
             oldest_rtp_base_seq: None,
             last_oos_seq: 0,
+            late_streak: 0,
+            last_current_us: 0,
             received_oos_data: false,
             synchronizing: true,
             incompatible_server: false,
@@ -205,6 +221,11 @@ impl AudioQueue {
         self.chunked = true;
     }
 
+    #[cfg(test)]
+    pub(super) fn blocks_len(&self) -> usize {
+        self.blocks.len()
+    }
+
     fn allocate_block(&mut self, block_size: u16) -> FecBlock {
         let size =
             DATA_SHARDS * (RTP_HEADER + block_size as usize) + FEC_SHARDS * block_size as usize;
@@ -243,6 +264,34 @@ impl AudioQueue {
         }
     }
 
+    /// Counts data packets from before the queue. After an outage of more than 32,767 packets
+    /// every new one looks like that, and the sound would stay off until the numbers came round
+    /// again, so the queue then starts over at the next packet.
+    fn restart_after_outage(&mut self, seq: u16, now_us: u64) {
+        let Some(oldest) = self.oldest_rtp_base_seq else {
+            return;
+        };
+        if !is_before16(seq, oldest) {
+            self.late_streak = 0;
+            self.last_current_us = now_us;
+            return;
+        }
+        self.late_streak += 1;
+        if self.late_streak < RESTART_LATE_PACKETS
+            || now_us.saturating_sub(self.last_current_us) < RESTART_AFTER_US
+        {
+            return;
+        }
+        while let Some(block) = self.blocks.pop_front() {
+            if self.free_blocks.len() < CACHED_FEC_BLOCK_LIMIT {
+                self.free_blocks.push(block);
+            }
+        }
+        self.oldest_rtp_base_seq = None;
+        self.received_oos_data = false;
+        self.synchronizing = true;
+    }
+
     /// Finds or creates the block a packet belongs to; `None` rejects the packet.
     fn block_for_packet(
         &mut self,
@@ -258,6 +307,7 @@ impl AudioQueue {
                 return None;
             }
             self.stats.packet_count_audio += 1;
+            self.restart_after_outage(header.seq, now_us);
 
             // Recent out-of-sequence packets make us give up on blocks less eagerly.
             if let Some(oldest) = self.oldest_rtp_base_seq {
@@ -323,6 +373,8 @@ impl AudioQueue {
                 let start = base_seq.wrapping_add(DATA_SHARDS as u16);
                 self.oldest_rtp_base_seq = Some(start);
                 self.next_rtp_seq = start;
+                self.late_streak = 0;
+                self.last_current_us = now_us;
                 self.incompatible_streak = 0;
                 return None;
             }
@@ -334,8 +386,44 @@ impl AudioQueue {
         }
 
         let mut position = self.blocks.len();
-        for (index, block) in self.blocks.iter().enumerate() {
+        for (index, block) in self.blocks.iter_mut().enumerate() {
             if block.base_seq == base_seq {
+                if self.authenticated_aead
+                    && header.packet_type == RTP_PAYLOAD_TYPE_AUDIO
+                    && block.data_received == 0
+                    && block.next_data_index == 0
+                {
+                    if block.block_size != block_size
+                        || block.ssrc != ssrc
+                        || (!self.chunked && block.base_timestamp != base_timestamp)
+                    {
+                        // An unauthenticated FEC packet pre-allocated this slot with
+                        // mismatched metadata; overwrite it with the authenticated audio
+                        // packet's metadata and discard its unauthenticated FEC shards.
+                        self.stats.packet_count_fec_invalid += 1;
+                        let size = DATA_SHARDS * (RTP_HEADER + block_size as usize)
+                            + FEC_SHARDS * block_size as usize;
+                        block.storage.clear();
+                        block.storage.resize(size, 0);
+                        block.has_plain = [false; DATA_SHARDS];
+                        block.marks = [true; TOTAL_SHARDS];
+                        block.payload_type = payload_type;
+                        block.base_timestamp = base_timestamp;
+                        block.ssrc = ssrc;
+                        block.queue_time_us = now_us;
+                        block.data_received = 0;
+                        block.fec_received = 0;
+                        block.fully_reassembled = false;
+                        block.next_data_index = 0;
+                        block.allow_discontinuity = false;
+                        block.block_size = block_size;
+                        self.incompatible_streak = 0;
+                        return Some(index);
+                    }
+                    // Anchor wait timeouts to the first authenticated data packet rather
+                    // than an earlier unauthenticated FEC packet.
+                    block.queue_time_us = now_us;
+                }
                 if block.block_size != block_size {
                     // Hosts with variable packet sizes cannot use this FEC scheme.
                     self.stats.packet_count_fec_invalid += 1;
@@ -347,7 +435,12 @@ impl AudioQueue {
                     }
                     return None;
                 }
-                if self.authenticated_aead && block.ssrc != ssrc {
+                if self.authenticated_aead
+                    && (block.ssrc != ssrc
+                        || (header.packet_type == RTP_PAYLOAD_TYPE_FEC
+                            && !self.chunked
+                            && block.base_timestamp != base_timestamp))
+                {
                     self.stats.packet_count_fec_invalid += 1;
                     return None;
                 }
@@ -364,6 +457,17 @@ impl AudioQueue {
         }
 
         self.incompatible_streak = 0;
+        if self.authenticated_aead && header.packet_type == RTP_PAYLOAD_TYPE_FEC {
+            if base_seq.wrapping_sub(oldest) > MAX_AEAD_FEC_LOOKAHEAD_SEQS {
+                self.stats.packet_count_fec_invalid += 1;
+                return None;
+            }
+            if self.blocks.iter().filter(|b| b.data_received == 0).count()
+                >= MAX_AEAD_FEC_ONLY_BLOCKS
+            {
+                return None;
+            }
+        }
         if self.blocks.len() >= MAX_FEC_BLOCKS {
             return None;
         }
@@ -437,6 +541,43 @@ impl AudioQueue {
         let Some(head) = self.blocks.front() else {
             return;
         };
+        if self.authenticated_aead {
+            // Under AEAD, unauthenticated FEC-only blocks must never advance
+            // `next_rtp_seq` / `oldest_rtp_base_seq` or abandon an in-flight block.
+            let Some(first_auth) = self.blocks.iter().position(|b| b.data_received > 0) else {
+                return;
+            };
+            if is_before16(self.next_rtp_seq, head.base_seq) {
+                for _ in 0..first_auth {
+                    let dropped = self.blocks.pop_front().expect("leading FEC-only block");
+                    if self.free_blocks.len() < CACHED_FEC_BLOCK_LIMIT {
+                        self.free_blocks.push(dropped);
+                    }
+                }
+                let auth_head = self.blocks.front().expect("authenticated head exists");
+                self.next_rtp_seq = auth_head.base_seq;
+                self.oldest_rtp_base_seq = Some(auth_head.base_seq);
+                if self.has_packet_ready() {
+                    return;
+                }
+            }
+            // Wait for a subsequent authenticated block before giving up on the head.
+            let Some(next_auth) = self.blocks.iter().skip(1).find(|b| b.data_received > 0) else {
+                return;
+            };
+            let head = self.blocks.front().expect("head exists");
+            let mut wait_us =
+                self.packet_duration_us * DATA_SHARDS as u64 + RTPQ_OOS_WAIT_TIME_MS * 1000;
+            if self.chunked {
+                let span = next_auth.queue_time_us.saturating_sub(head.queue_time_us);
+                wait_us = wait_us.min(span + RTPQ_OOS_WAIT_TIME_MS * 1000);
+            }
+            if !self.received_oos_data || now_us.wrapping_sub(head.queue_time_us) > wait_us {
+                self.stats.packet_count_fec_failed += 1;
+                self.blocks[0].allow_discontinuity = true;
+            }
+            return;
+        }
         // A whole block before the oldest one we have was lost: resynchronize on it.
         if is_before16(self.next_rtp_seq, head.base_seq) {
             self.next_rtp_seq = head.base_seq;
@@ -447,8 +588,9 @@ impl AudioQueue {
         if self.blocks.len() == 1 {
             return;
         }
-        let mut wait_us = self.packet_duration_us * DATA_SHARDS as u64
-            + RTPQ_OOS_WAIT_TIME_MS * 1000;
+        let head = self.blocks.front().expect("head exists");
+        let mut wait_us =
+            self.packet_duration_us * DATA_SHARDS as u64 + RTPQ_OOS_WAIT_TIME_MS * 1000;
         if self.chunked {
             // Four packet durations would be four 32 ms frames, a stall of about 138 ms and
             // then a burst: the head block was due when the next one started arriving.
@@ -484,7 +626,27 @@ impl AudioQueue {
         }
 
         let Some(index) = self.block_for_packet(header, packet, now_us) else {
-            return AddResult::Queued;
+            if self.blocks.len() >= MAX_FEC_BLOCKS
+                && !self.has_packet_ready()
+                && (!self.authenticated_aead || header.packet_type == RTP_PAYLOAD_TYPE_AUDIO)
+            {
+                self.handle_missing_packets(now_us);
+                let max_wait_us =
+                    self.packet_duration_us * DATA_SHARDS as u64 + RTPQ_OOS_WAIT_TIME_MS * 1000;
+                if self.blocks.len() >= MAX_FEC_BLOCKS
+                    && !self.has_packet_ready()
+                    && (self.authenticated_aead
+                        || now_us.wrapping_sub(self.blocks[0].queue_time_us) > max_wait_us)
+                {
+                    self.stats.packet_count_fec_failed += 1;
+                    self.blocks[0].allow_discontinuity = true;
+                }
+            }
+            return if self.has_packet_ready() {
+                AddResult::Ready
+            } else {
+                AddResult::Queued
+            };
         };
 
         if header.packet_type == RTP_PAYLOAD_TYPE_AUDIO {
@@ -518,6 +680,10 @@ impl AudioQueue {
                 block.next_data_index += 1;
                 if finishes_block {
                     self.free_block_head();
+                } else if block.fec_received != 0 && self.complete_fec_block(index) {
+                    // A late data packet (including a repeat) can be the fourth shard.
+                    // Drain its repaired siblings in this same call.
+                    self.blocks[index].fully_reassembled = true;
                 }
                 return if self.has_packet_ready() {
                     AddResult::HandleNowAndDrain

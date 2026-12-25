@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">步进式手柄鼠标</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">在手柄鼠标模式下，按住 X 可按固定像素步长微调光标以点选极小界面。按 Y 切换步长（1-128 px）。</string>
-    <string name="stream_mouse_step">鼠标步长：%1$d 像素</string>
     <string name="title_checkbox_capture_system_keys">发送系统按键</string>
     <string name="title_checkbox_back_as_meta">键盘返回键发送 Windows 键</string>
     <string name="summary_checkbox_back_as_meta">将实体键盘的 Back 键映射为 Windows 键而非 Esc。Android 返回手势和控制中心快捷键仍正常可用。</string>
@@ -14,7 +13,7 @@
 
     <!-- Controller test page -->
     <string name="controller_test_title">手柄测试</string>
-    <string name="controller_test_summary">实时测试按键、摇杆移动、扳机、震动、灯光和体感传感器。</string>
+    <string name="controller_test_summary">实时测试按键、摇杆移动、扳机、振动、灯光和体感传感器。</string>
     <string name="controller_test_open">测试手柄</string>
     <string name="controller_test_hint">按下按键并移动摇杆。方向键和 A 也可在此页面中移动；按住 B 或 Back 一秒即可离开。</string>
     <string name="controller_test_waiting">连接手柄并按任意按键。</string>
@@ -25,7 +24,7 @@
     <string name="controller_test_pressed_none">未按下任何按键</string>
     <string name="controller_test_sticks">摇杆和扳机</string>
     <string name="controller_test_stick_values">左摇杆  %1$+.2f %2$+.2f\n右摇杆  %3$+.2f %4$+.2f\nLT %5$d%%  RT %6$d%%</string>
-    <string name="controller_test_rumble">震动</string>
+    <string name="controller_test_rumble">振动</string>
     <string name="controller_test_rumble_strong">强马达</string>
     <string name="controller_test_rumble_weak">弱马达</string>
     <string name="controller_test_rumble_all">双马达</string>
@@ -33,7 +32,7 @@
     <string name="controller_test_rumble_left_trigger">左扳机</string>
     <string name="controller_test_rumble_right_trigger">右扳机</string>
     <string name="controller_test_rumble_stop">停止</string>
-    <string name="controller_test_rumble_disabled_note">“停用震动”已开启，因此串流时不会振动。这些测试仍会振动。</string>
+    <string name="controller_test_rumble_disabled_note">“振动”设置已关闭，因此串流时手柄不会振动。这些测试仍会振动。</string>
     <string name="controller_test_lights">灯光</string>
     <string name="controller_test_light_red">红色</string>
     <string name="controller_test_light_green">绿色</string>
@@ -43,7 +42,7 @@
     <string name="controller_test_motion">体感传感器</string>
     <string name="controller_test_motion_values">陀螺仪\n%1$s\n加速度计\n%2$s</string>
     <string name="controller_test_waiting_motion">请移动手柄</string>
-    <string name="controller_test_touchpad">触控板</string>
+    <string name="controller_test_touchpad">触摸板</string>
     <string name="controller_test_touch_none">触摸触控板即可查看位置。</string>
     <string name="controller_test_touch_at">手指位于横向 %1$d%%、纵向 %2$d%%</string>
     <string name="controller_test_misc">Share</string>
@@ -52,8 +51,29 @@
 
     <!-- USB Switch Pro driver -->
     <string name="title_usb_switch_pro">USB Switch Pro 驱动</string>
-    <string name="summary_usb_switch_pro">为有线 Switch Pro 的陀螺仪、震动、Home 和截图键启用 Nightsky USB 驱动。蓝牙连接仍使用标准 Android 输入。</string>
+    <string name="summary_usb_switch_pro">为有线 Switch Pro 的陀螺仪、振动、Home 和截图键启用 Nightsky USB 驱动。蓝牙连接仍使用标准 Android 输入。</string>
     <string name="usb_switch_pro_denied">没有 USB 访问权限；Switch Pro Controller 继续使用 Android 输入。\n请重新连接数据线后重试。</string>
     <string name="title_seekbar_mouse_emulation_sensitivity">手柄鼠标灵敏度</string>
     <string name="summary_seekbar_mouse_emulation_sensitivity">手柄鼠标模式下的光标速度。调低更利于精细瞄准。</string>
+    <string name="controller_test_rumble_try">试试振动</string>
+    <string name="controller_test_rumble_try_note">Nightsky 还不了解此手柄的振动方式。尝试时，手柄会振动半秒，然后 Nightsky 会询问你是否感觉到了。</string>
+    <string name="controller_test_rumble_try_question">手柄振动了吗？</string>
+    <string name="controller_test_rumble_try_message">选择“是”后，此型号的手柄在串流时也会振动。你可以在此页面重新关闭。</string>
+    <string name="controller_test_rumble_try_no">否</string>
+    <string name="controller_test_rumble_try_refused">Nightsky 需要 Android 的 USB 访问权限才能尝试此手柄的振动。</string>
+    <string name="controller_test_rumble_try_failed">Nightsky 没有找到让此手柄振动的方法。它的振动保持关闭。</string>
+    <string name="controller_test_rumble_try_not_felt">此手柄的振动保持关闭。如果手柄自身的振动强度设为 0，请调高后再试。</string>
+    <string name="controller_test_rumble_forget">重新关闭振动</string>
+    <string name="controller_test_rumble_try_left">Nightsky 尝试振动时，手柄断开了连接。如果它没有自动恢复，请重新连接，然后再次选择“试试振动”。</string>
+    <string name="controller_test_rumble_try_not_asked">Android 没有显示 USB 访问权限的询问，没有此权限 Nightsky 就无法尝试振动。请重新连接手柄，然后再次选择“试试振动”。</string>
+    <string name="wired_xbox_rumble_title">此手柄的振动</string>
+    <string name="wired_xbox_rumble_question">Android 无法让此手柄振动。Nightsky 也许可以。要在你游玩时试试吗？\n\nNightjar 会在串流期间直接接管手柄，结束后交还给 Android。手柄会短暂断开连接。Android 可能会询问 USB 访问权限。你可以稍后在“%1$s”中更改。</string>
+    <string name="wired_xbox_rumble_yes">由 Nightsky 处理</string>
+    <string name="wired_xbox_rumble_no">仍由 Android 处理</string>
+    <string name="wired_xbox_rumble_denied">没有 USB 访问权限，Nightsky 无法让此手柄振动。你可以稍后在“%1$s”中允许。</string>
+    <string name="wired_xbox_rumble_not_returned">Android 没有收回手柄。请拔下后重新连接。</string>
+    <string name="wired_xbox_rumble_left_to_android">Nightsky 不再让此手柄振动。你可以在“%1$s”中更改。</string>
+    <string name="wired_xbox_rumble_note_on">Android 无法让此手柄振动。游玩时 Nightsky 会尝试让它振动。</string>
+    <string name="wired_xbox_rumble_note_off">Android 无法让此手柄振动。游玩时 Nightsky 也许可以。</string>
+    <string name="wired_xbox_rumble_note_always">Android 无法让此手柄振动。若要由 Nightsky 实现，请在设置中开启“%1$s”，然后重新连接手柄。</string>
 </resources>

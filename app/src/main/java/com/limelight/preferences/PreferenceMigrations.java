@@ -40,6 +40,8 @@ final class PreferenceMigrations {
     private PreferenceMigrations() {}
 
     static void resetStreamingSettings(Context context) {
+        // The first thing this version does may be this reset: a missing pacing is still Low latency then.
+        keepEarlierPacing(context);
         String crashHostUuid = context.getSharedPreferences("DecoderTombstone", Context.MODE_PRIVATE)
                 .getString("CrashHostUuid", null);
         if (crashHostUuid != null) {
@@ -48,6 +50,9 @@ final class PreferenceMigrations {
         StreamProfiles.clearVideoOverrides(context);
         AppStreamSettings.clearVideoOverrides(context, crashHostUuid);
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        // Who has either low latency mode, or answered to keep it, doesn't get Balanced from a crash.
+        boolean lowLatency = PreferenceResolution.framePacingValue(pacingAfterNativeDefaults(context))
+                == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
         prefs.edit()
                 // Keep migration version at or above native defaults so readPreferences() won't undo the crash reset.
                 .putInt(PREFS_VERSION_PREF_STRING, Math.max(prefs.getInt(PREFS_VERSION_PREF_STRING, 0), PROFILE_NATIVE_VERSION))
@@ -70,17 +75,22 @@ final class PreferenceMigrations {
                 .remove(UPSCALING_PREF_STRING)
                 .remove(UPSCALING_SHARPNESS_PREF_STRING)
                 .remove(FRAME_WARP_PREF_STRING)
+                .remove(MOTION_COVER_PREF_STRING)
                 .remove(YUV444_PREF_STRING)
                 .remove(PACKED_444_PREF_STRING)
                 .remove(VRR_PREF_STRING)
                 .remove(SimpleProfile.VRR_OPT_IN)
                 .remove(SimpleProfile.VRR_LAST)
                 .remove(CONTENT_RATE_FRAME_RATE_PREF_STRING)
-                .remove(FRAME_PACING_PREF_STRING)
+                // Written, not removed: a missing one is from a version whose default was Low latency (keepEarlierPacing).
+                .putString(FRAME_PACING_PREF_STRING, lowLatency ? FramePacingChoice.LATENCY : DEFAULT_FRAME_PACING)
                 .remove(FRACTIONAL_VSYNC_PREF_STRING)
+                .remove(PHASE_LOCK_PREF_STRING)
+                .remove(PreferenceConfiguration.LOW_LATENCY_RELEASE_MODE_PREF_STRING)
                 .remove(REDUCE_REFRESH_RATE_PREF_STRING)
                 .remove(HEVC_LOW_LATENCY_MODE_PREF_STRING)
                 .remove(DISABLE_HEVC_LOW_LATENCY_PREF_STRING)
+                .remove(PreferenceConfiguration.AV1_LOW_LATENCY_MODE_PREF_STRING)
                 .putBoolean(PHONE_PERFORMANCE_HINTS_PREF_STRING, false)
                 .remove(DECODER_CPU_WARMUP_PREF_STRING)
                 .apply();
@@ -104,8 +114,8 @@ final class PreferenceMigrations {
         prefs.edit().putBoolean(PC_PROFILES_OVERRIDES_PREF_STRING, true).apply();
     }
 
-    // Older installs hold the XML defaults written on first launch (720p60, latency switches off).
-    // Move them once to the phone's native resolution and refresh rate with every latency switch on.
+    // Older installs hold the XML defaults written on first launch (720p60).
+    // Move them once to the phone's native resolution and refresh rate.
     static boolean migrateToNativeDefaults(SharedPreferences prefs, String nativeResolution, float panelMaxHz) {
         int version = prefs.getInt(PREFS_VERSION_PREF_STRING, 0);
         if (nativeResolution == null || version >= FOLLOW_SCREEN_VERSION) {
@@ -113,17 +123,20 @@ final class PreferenceMigrations {
         }
         SharedPreferences.Editor editor = prefs.edit();
         if (version < NATIVE_DEFAULTS_VERSION) {
+            // Low latency stays (keepEarlierPacing), and BalancedPacingNotice asks about it.
+            String pacing = FramePacingChoice.LATENCY.equals(prefs.getString(FRAME_PACING_PREF_STRING, null))
+                    ? FramePacingChoice.LATENCY : DEFAULT_FRAME_PACING;
             String fps = Integer.toString(DisplayFrameRatePolicy.streamFrameRate(panelMaxHz));
             editor.putString(RESOLUTION_PREF_STRING, nativeResolution)
                     .putString(FPS_PREF_STRING, fps)
                     .putInt(BITRATE_PREF_STRING, PreferenceResolution.getDefaultBitrate(nativeResolution, fps))
                     .putBoolean(BITRATE_USER_SET_PREF_STRING, false)
                     .remove(BITRATE_PREF_OLD_STRING)
-                    .putString(FRAME_PACING_PREF_STRING, DEFAULT_FRAME_PACING)
-                    .putString(UPSCALING_PREF_STRING, "off");
-            for (String key : StreamPreset.LATENCY_SWITCHES) {
-                if (StreamPreset.setsLatencySwitch(key)) editor.putBoolean(key, true);
-            }
+                    .putString(FRAME_PACING_PREF_STRING, pacing)
+                    .putString(UPSCALING_PREF_STRING, "off")
+                    // Off was only the default of these installs, not a choice (migrateAv1LowLatencyOff).
+                    .remove("checkbox_codec_low_latency")
+                    .remove("checkbox_vendor_low_latency");
         }
         editor.putBoolean(RESOLUTION_FOLLOWS_SCREEN_PREF_STRING, true)
                 .putInt(PREFS_VERSION_PREF_STRING, FOLLOW_SCREEN_VERSION);
@@ -131,13 +144,61 @@ final class PreferenceMigrations {
         return true;
     }
 
+    /**
+     * Balanced is the default of new installs alone. One without any settings is new: it gets Balanced here, whatever
+     * else can't be read yet, and there is nothing to ask. Every other keeps the Low latency it streamed with ({@link #keepPacingOfSettings}).
+     */
+    static void keepEarlierPacing(Context context) {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        if (prefs.getAll().isEmpty()) {
+            prefs.edit().putString(FRAME_PACING_PREF_STRING, DEFAULT_FRAME_PACING).apply();
+            BalancedPacingNotice.nothingToAsk(context);
+        } else {
+            keepPacingOfSettings(context);
+        }
+    }
+
+    /**
+     * Before 8.1.3 a missing frame pacing meant Low latency (a reset after crashes removed it): it keeps that, and
+     * {@link BalancedPacingNotice} asks. Settings older than the native defaults with Balanced have it by choice, or from
+     * the defaults this version just stored: nothing to ask. A restored backup goes through this too, before anything
+     * stores the new default for what it doesn't hold.
+     */
+    static void keepPacingOfSettings(Context context) {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        // Folds the older switch the pacing replaced.
+        String stored = prefs.contains(LEGACY_DISABLE_FRAME_DROP_PREF_STRING) ? PreferenceResolution.storedFramePacing(context)
+                : prefs.getString(FRAME_PACING_PREF_STRING, null);
+        boolean beforeNativeDefaults = prefs.getInt(PREFS_VERSION_PREF_STRING, 0) < NATIVE_DEFAULTS_VERSION;
+        if (beforeNativeDefaults && FramePacingChoice.BALANCED.equals(stored)) {
+            BalancedPacingNotice.nothingToAsk(context);
+        } else if (stored == null) {
+            prefs.edit().putString(FRAME_PACING_PREF_STRING, FramePacingChoice.LATENCY).apply();
+        }
+    }
+
+    /**
+     * The pacing the native defaults leave. They gave older settings Low latency, whatever those held but Balanced. On
+     * an install that is new or has answered {@link BalancedPacingNotice}, the stored one is a choice and stays.
+     */
+    private static String pacingAfterNativeDefaults(Context context) {
+        String stored = PreferenceResolution.storedFramePacing(context);
+        boolean older = PreferenceManager.getDefaultSharedPreferences(context).getInt(PREFS_VERSION_PREF_STRING, 0)
+                < NATIVE_DEFAULTS_VERSION && !BalancedPacingNotice.settled(context);
+        return older && !FramePacingChoice.BALANCED.equals(stored) ? FramePacingChoice.LATENCY : stored;
+    }
+
     static void migrateToNativeDefaults(Context context) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        keepEarlierPacing(context);
         int version = prefs.getInt(PREFS_VERSION_PREF_STRING, 0);
         if (version < FOLLOW_SCREEN_VERSION) {
             String nativeResolution = PreferenceResolution.nativeResolution(context);
             float maxHz = version < NATIVE_DEFAULTS_VERSION ? PreferenceResolution.panelMaxRefreshRate(context) : 60f;
-            migrateToNativeDefaults(prefs, nativeResolution, maxHz);
+            String pacing = pacingAfterNativeDefaults(context);
+            if (migrateToNativeDefaults(prefs, nativeResolution, maxHz)) {
+                prefs.edit().putString(FRAME_PACING_PREF_STRING, pacing).apply();
+            }
             version = prefs.getInt(PREFS_VERSION_PREF_STRING, 0);
         }
         if (version == FOLLOW_SCREEN_VERSION) {
@@ -160,6 +221,38 @@ final class PreferenceMigrations {
         }
         editor.apply();
         return wasOff;
+    }
+
+    static boolean migrateDisableWarningsDefault(SharedPreferences prefs) {
+        if (prefs.getBoolean(DISABLE_WARNINGS_DEFAULT_ON_PREF_STRING, false)) {
+            return false;
+        }
+        boolean wasOff = !prefs.getBoolean(DISABLE_TOASTS_PREF_STRING, DEFAULT_DISABLE_TOASTS);
+        SharedPreferences.Editor editor = prefs.edit().putBoolean(DISABLE_WARNINGS_DEFAULT_ON_PREF_STRING, true);
+        if (wasOff) {
+            editor.putBoolean(DISABLE_TOASTS_PREF_STRING, true);
+        }
+        editor.apply();
+        return wasOff;
+    }
+
+    /**
+     * Keep Wi-Fi awake is off again unless somebody turns it on. 8.0.0 to 8.0.2 had it on and stored that with the other
+     * defaults, so an "on" of theirs can't be told from a choice and goes off, once. They stored Work shortcut
+     * routing, new in 8.0.0, in the same go: an "on" without that one was chosen before 8.0.0 and stays.
+     */
+    static boolean migrateWifiKeepAwakeDefault(SharedPreferences prefs) {
+        if (prefs.getBoolean(WIFI_KEEPAWAKE_DEFAULT_OFF_PREF_STRING, false)) {
+            return false;
+        }
+        boolean storedDefault = prefs.getBoolean(WIFI_KEEPAWAKE_PREF_STRING, false)
+                && prefs.contains("list_work_shortcut_mode");
+        SharedPreferences.Editor editor = prefs.edit().putBoolean(WIFI_KEEPAWAKE_DEFAULT_OFF_PREF_STRING, true);
+        if (storedDefault) {
+            editor.putBoolean(WIFI_KEEPAWAKE_PREF_STRING, false);
+        }
+        editor.apply();
+        return storedDefault;
     }
 
     /** Migrates legacy packed 4:4:4 toggle into the unified Sharper colored text key before cleanup. */
@@ -185,6 +278,43 @@ final class PreferenceMigrations {
             }
         }
         editor.remove(RETIRED_NIGHTSKY_HEVC_LOW_LATENCY_PREF_STRING).apply();
+    }
+
+    /**
+     * Migrates pre-release {@code checkbox_immediate_release} / {@code checkbox_fast_vsync}
+     * booleans into the unified {@code list_low_latency_release_mode} enum before retired-key
+     * cleanup, preserving Immediate-over-Fast-V-Sync precedence when both were enabled.
+     */
+    static void migrateLowLatencyReleaseMode(SharedPreferences prefs) {
+        boolean hasImmediate = prefs.contains("checkbox_immediate_release");
+        boolean hasFastVsync = prefs.contains("checkbox_fast_vsync");
+        if (!hasImmediate && !hasFastVsync) {
+            return;
+        }
+        if (!prefs.contains(PreferenceConfiguration.LOW_LATENCY_RELEASE_MODE_PREF_STRING)) {
+            boolean immediate = hasImmediate && prefs.getBoolean("checkbox_immediate_release", false);
+            boolean fastVsync = hasFastVsync && prefs.getBoolean("checkbox_fast_vsync", false);
+            if (immediate) {
+                prefs.edit().putString(PreferenceConfiguration.LOW_LATENCY_RELEASE_MODE_PREF_STRING, "immediate").apply();
+            } else if (fastVsync) {
+                prefs.edit().putString(PreferenceConfiguration.LOW_LATENCY_RELEASE_MODE_PREF_STRING, "fast_vsync").apply();
+            }
+        }
+    }
+
+    /**
+     * "Low-latency decoding" off, the switch 7.2.0 removed, keeps AV1 without the flags it left out: some boxes show
+     * AV1 only so (nightjar#243). It is still there after an update straight from an older version and in an older
+     * backup. The switch stored both keys; one alone off is no "off".
+     */
+    static void migrateAv1LowLatencyOff(SharedPreferences prefs) {
+        if (!prefs.contains("checkbox_codec_low_latency") || !prefs.contains("checkbox_vendor_low_latency") ||
+                prefs.getBoolean("checkbox_codec_low_latency", true) || prefs.getBoolean("checkbox_vendor_low_latency", true) ||
+                !"auto".equals(prefs.getString(PreferenceConfiguration.AV1_LOW_LATENCY_MODE_PREF_STRING, "auto"))) {
+            return;
+        }
+        prefs.edit().putString(PreferenceConfiguration.AV1_LOW_LATENCY_MODE_PREF_STRING, "off").apply();
+        com.limelight.LimeLog.info("\"Low-latency decoding\" was off; AV1 low-latency flags are now Off");
     }
 
     /** Removes every retired preference key listed in {@link SettingsCatalogGen#RETIRED_KEYS}. */
@@ -280,12 +410,39 @@ final class PreferenceMigrations {
             if (all == null) all = prefs.getAll();
             Object value = all.get(rename[0]);
             editor = editor != null ? editor : prefs.edit();
+            if ("checkbox_auto_bitrate".equals(rename[0])) {
+                // Fold checkbox_auto_bitrate directly into lower_bitrate before retireUnusedPrefs
+                // can remove the intermediate retired adaptive_bitrate key.
+                if (value instanceof Boolean) {
+                    boolean lost = prefs.getBoolean(AutoBitrateChoice.RETIRED_LOST, false);
+                    boolean keep = prefs.getBoolean(AutoBitrateChoice.RETIRED_KEEP, false);
+                    editor.putString(AutoBitrateChoice.SETTINGS_KEY,
+                            AutoBitrateChoice.fromSwitches((Boolean) value, lost, keep));
+                }
+                editor.remove(rename[0])
+                        .remove(AutoBitrateChoice.RETIRED_BUSY)
+                        .remove(AutoBitrateChoice.RETIRED_LOST)
+                        .remove(AutoBitrateChoice.RETIRED_KEEP);
+                continue;
+            }
+            if ("performance_overlay_opacity".equals(rename[0])) {
+                // Its 100% was a panel 80% opaque; the new key says what the panel is, so the overlay looks as before. It
+                // wins over a stored new value: that is the XML default, or the old one comes from an imported backup.
+                if (value instanceof Integer) {
+                    editor.putInt(rename[1], com.limelight.binding.video.PerformanceOverlay.opacityFromShare((Integer) value));
+                }
+                editor.remove(rename[0]);
+                continue;
+            }
             if (value instanceof Boolean) editor.putBoolean(rename[1], (Boolean) value);
             else if (value instanceof String) editor.putString(rename[1], (String) value);
             else if (value instanceof Integer) editor.putInt(rename[1], (Integer) value);
             editor.remove(rename[0]);
         }
         if (editor != null) editor.apply();
+        // Ensure any remaining legacy adaptive-bitrate switch keys fold into lower_bitrate
+        // before retireUnusedPrefs runs (no-op without getAll() when absent).
+        AutoBitrateChoice.migrateSettings(prefs);
     }
 
     static void dropAutoBitrateLimits(SharedPreferences prefs) {

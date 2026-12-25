@@ -36,6 +36,7 @@ fn params<'a>(
         pyrowave_records_enabled: false,
         hdr_format: 0,
         hdr_formats_offered: 0,
+        packed_hdr10_plus_offered: false,
         audio_codec: 0,
         audio_codecs_offered: 0,
         audio_codec_accept: None,
@@ -45,6 +46,7 @@ fn params<'a>(
         host_control_messages: &[],
         host_feature_flags: 0,
         fec_gf16_offered: false,
+        wifi_keepawake_offered: false,
         hires_pcm_offered: None,
         cipher_mask_offered: 0,
     }
@@ -374,10 +376,14 @@ fn audio_packet_duration_rules() {
         generate(&params(&config, SUNSHINE, "10.0.0.1", VIDEO_FORMAT_H264)).audio_packet_duration_ms
     };
     assert_eq!(
-        duration(4000, CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION),
+        duration(1999, CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION),
         10
     );
-    assert_eq!(duration(4000, 0), 5);
+    assert_eq!(
+        duration(2000, CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION),
+        5
+    );
+    assert_eq!(duration(1999, 0), 5);
     assert_eq!(duration(20000, CAPABILITY_SLOW_OPUS_DECODER), 10);
     assert_eq!(
         duration(20000, CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION),

@@ -163,6 +163,15 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_recover
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_recoveryRelaunchesAfter(
+    _: JNIEnv,
+    _: JClass,
+    code: jint,
+) -> jboolean {
+    jbool(recovery::relaunches_after(code))
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_recoveryTransportTermination(
     _: JNIEnv,
     _: JClass,
@@ -185,6 +194,17 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_recover
         port_flags,
         error,
     ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_recoveryHostStillClosing(
+    mut env: JNIEnv,
+    _: JClass,
+    code: jint,
+    message: JString,
+) -> jboolean {
+    let message = native_api::string(&mut env, &message).unwrap_or_default();
+    jbool(recovery::host_still_closing(code, &message))
 }
 
 #[unsafe(no_mangle)]
@@ -484,6 +504,16 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_exitHos
     error_code: jint,
 ) -> jboolean {
     jbool(launch::host_ended_stream(error_code))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_exitCodeAfterSilence(
+    mut env: JNIEnv,
+    _: JClass,
+    reason: JString,
+) -> jint {
+    let reason = native_api::string(&mut env, &reason);
+    launch::code_after_silence(reason.as_deref())
 }
 
 #[unsafe(no_mangle)]

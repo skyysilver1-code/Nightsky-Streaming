@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{FontData, FontDefinitions, FontFamily, FontId};
 
+use super::{FIGTREE, FIGTREE_BOLD, FIGTREE_SEMIBOLD, high_contrast, set_look};
 use crate::strings::Lang;
-use super::{high_contrast, set_look, FIGTREE, FIGTREE_BOLD, FIGTREE_SEMIBOLD};
 
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
@@ -18,7 +18,6 @@ pub fn semibold(size: f32) -> FontId {
 pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
-
 
 /// Additional script fallback faces needed for game titles or PC names whose script differs
 /// from the interface language.
@@ -38,7 +37,8 @@ impl ScriptSet {
 
     /// The extra script fallback faces currently active in `ctx` (empty before any were loaded).
     pub fn current(ctx: &egui::Context) -> Self {
-        ctx.data(|d| d.get_temp::<Self>(extra_scripts_key())).unwrap_or_default()
+        ctx.data(|d| d.get_temp::<Self>(extra_scripts_key()))
+            .unwrap_or_default()
     }
 
     /// Detects non-Latin-1 scripts in `text` (alias for [`scripts_for_text`]).
@@ -164,7 +164,13 @@ pub fn fonts_for_scripts(ctx: &egui::Context, lang: Lang, scripts: ScriptSet) {
     if pending {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
-    if applied_lang != Some(lang) || applied_scripts != Some(ready) {
+    // While additional scripts are still loading asynchronously, never downgrade an already
+    // applied script set (e.g. if a previously applied script was evicted from `LOADED` and is
+    // reloading alongside a newly requested script): the fonts already in `ctx` stay in use.
+    let losing_applied = pending
+        && applied_lang == Some(lang)
+        && applied_scripts.is_some_and(|prev| (prev.0 & !ready.0) != 0);
+    if !losing_applied && (applied_lang != Some(lang) || applied_scripts != Some(ready)) {
         ctx.data_mut(|d| {
             d.insert_temp(fonts_key(), lang);
             d.insert_temp(extra_scripts_key(), ready);
@@ -192,10 +198,19 @@ pub struct Loading(pub Lang);
 impl Drop for Loading {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            eprintln!("nightjar: loading the {} fonts failed; drawing without them", self.0.name());
-            LOADED.lock().unwrap_or_else(PoisonError::into_inner).push((self.0, SystemFonts::default()));
+            eprintln!(
+                "nightjar: loading the {} fonts failed; drawing without them",
+                self.0.name()
+            );
+            LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((self.0, SystemFonts::default()));
         }
-        LOADING.lock().unwrap_or_else(PoisonError::into_inner).retain(|l| *l != self.0);
+        LOADING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|l| *l != self.0);
     }
 }
 
@@ -213,7 +228,12 @@ pub(super) fn loaded_with(
     if !needs_fallback(lang) && loader.is_none() {
         return Some(SystemFonts::default());
     }
-    if let Some((_, system)) = LOADED.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|e| e.0 == lang) {
+    if let Some((_, system)) = LOADED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|e| e.0 == lang)
+    {
         return Some(system.clone());
     }
     let Some((loader_fn, _)) = loader else {
@@ -222,22 +242,46 @@ pub(super) fn loaded_with(
     loaded_on_thread(ctx, lang, loader_fn)
 }
 
-fn loaded_on_thread(ctx: &egui::Context, lang: Lang, loader_fn: FontLoaderFn) -> Option<SystemFonts> {
+fn loaded_on_thread(
+    ctx: &egui::Context,
+    lang: Lang,
+    loader_fn: FontLoaderFn,
+) -> Option<SystemFonts> {
     let mut loading = LOADING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, system)) = LOADED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|e| e.0 == lang)
+    {
+        return Some(system.clone());
+    }
     if !loading.contains(&lang) {
         loading.push(lang);
         let ctx = ctx.clone();
-        let spawned = std::thread::Builder::new().name("nightjar-fonts".into()).spawn(move || {
-            let _loading = Loading(lang);
-            let system = loader_fn(lang);
-            LOADED.lock().unwrap_or_else(PoisonError::into_inner).push((lang, system));
-            ctx.request_repaint();
-        });
+        let spawned = std::thread::Builder::new()
+            .name("nightjar-fonts".into())
+            .spawn(move || {
+                let _loading = Loading(lang);
+                let system = loader_fn(lang);
+                LOADED
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((lang, system));
+                ctx.request_repaint();
+            });
         if let Err(e) = spawned {
-            eprintln!("nightjar: could not start the font loader ({e}); loading the {} fonts here", lang.name());
+            eprintln!(
+                "nightjar: could not start the font loader ({e}); loading the {} fonts here",
+                lang.name()
+            );
             loading.retain(|l| *l != lang);
+            drop(loading);
             let system = loader_fn(lang);
-            LOADED.lock().unwrap_or_else(PoisonError::into_inner).push((lang, system.clone()));
+            LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((lang, system.clone()));
             return Some(system);
         }
     }
@@ -273,15 +317,44 @@ pub fn needs_fallback(lang: Lang) -> bool {
     fallback_ahead(lang).is_some()
 }
 
+/// How far under the middle of its row a face's letters stand, as a part of the font's size.
+fn line_of(data: &FontData) -> Option<f32> {
+    use skrifa::MetadataProvider;
+    let face = skrifa::FontRef::from_index(data.bytes(), data.index).ok()?;
+    let all = face.metrics(
+        skrifa::instance::Size::unscaled(),
+        skrifa::instance::LocationRef::default(),
+    );
+    Some(0.5 * (all.ascent + all.descent - all.leading) / f32::from(all.units_per_em))
+}
+
+/// Puts a system face on Figtree's line. egui centres a second face's row on the first one's, so
+/// a face that leaves more room under its rows (Yu Gothic, Hiragino) would stand up to a third of
+/// the font's size too high beside Figtree, and alone in a button.
+fn on_figtrees_line(mut data: FontData) -> FontData {
+    if let (Some(ours), Some(theirs)) = (line_of(&FontData::from_static(FIGTREE)), line_of(&data)) {
+        data.tweak.y_offset_factor = ours - theirs;
+    }
+    data
+}
+
 pub fn definitions(system: SystemFonts) -> FontDefinitions {
     definitions_with_extras(system, &[])
 }
 
 pub fn definitions_with_extras(system: SystemFonts, extras: &[SystemFonts]) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert("figtree".into(), Arc::new(FontData::from_static(FIGTREE)));
-    fonts.font_data.insert("figtree-semibold".into(), Arc::new(FontData::from_static(FIGTREE_SEMIBOLD)));
-    fonts.font_data.insert("figtree-bold".into(), Arc::new(FontData::from_static(FIGTREE_BOLD)));
+    fonts
+        .font_data
+        .insert("figtree".into(), Arc::new(FontData::from_static(FIGTREE)));
+    fonts.font_data.insert(
+        "figtree-semibold".into(),
+        Arc::new(FontData::from_static(FIGTREE_SEMIBOLD)),
+    );
+    fonts.font_data.insert(
+        "figtree-bold".into(),
+        Arc::new(FontData::from_static(FIGTREE_BOLD)),
+    );
     let egui_fonts = fonts
         .families
         .get(&FontFamily::Proportional)
@@ -294,16 +367,22 @@ pub fn definitions_with_extras(system: SystemFonts, extras: &[SystemFonts]) -> F
                 .font_loader
                 .is_none_or(|(_, validate)| validate(data));
             if !ok {
-                eprintln!("nightjar: a system font (face {}) cannot be read; drawing without it", data.index);
+                eprintln!(
+                    "nightjar: a system font (face {}) cannot be read; drawing without it",
+                    data.index
+                );
             }
             ok
         })
     };
-    let (regular, semibold) = (usable(system.regular), usable(system.semibold));
+    let letters = |data| usable(data).map(on_figtrees_line);
+    let (regular, semibold) = (letters(system.regular), letters(system.semibold));
     let emoji = usable(system.emoji)
         .or_else(|| extras.iter().find_map(|extra| usable(extra.emoji.clone())))
         .map(|data| {
-            fonts.font_data.insert("system-emoji".into(), Arc::new(data));
+            fonts
+                .font_data
+                .insert("system-emoji".into(), Arc::new(data));
             "system-emoji".to_owned()
         });
     let semibold = semibold.or_else(|| regular.clone());
@@ -312,14 +391,16 @@ pub fn definitions_with_extras(system: SystemFonts, extras: &[SystemFonts]) -> F
         "system".to_owned()
     });
     let semibold = semibold.map(|data| {
-        fonts.font_data.insert("system-semibold".into(), Arc::new(data));
+        fonts
+            .font_data
+            .insert("system-semibold".into(), Arc::new(data));
         "system-semibold".to_owned()
     });
     let mut extra_regular = Vec::new();
     let mut extra_semibold = Vec::new();
     for (idx, extra) in extras.iter().enumerate() {
-        let reg = usable(extra.regular.clone());
-        let semi = usable(extra.semibold.clone()).or_else(|| reg.clone());
+        let reg = letters(extra.regular.clone());
+        let semi = letters(extra.semibold.clone()).or_else(|| reg.clone());
         if let Some(data) = reg {
             let name = format!("system-extra-{idx}");
             fonts.font_data.insert(name.clone(), Arc::new(data));
@@ -349,8 +430,14 @@ pub fn definitions_with_extras(system: SystemFonts, extras: &[SystemFonts]) -> F
     let proportional = family("figtree", regular.as_ref(), &extra_regular);
     let semi = family("figtree-semibold", semibold.as_ref(), &extra_semibold);
     let bold_family = family("figtree-bold", semibold.as_ref(), &extra_semibold);
-    fonts.families.insert(FontFamily::Proportional, proportional);
-    fonts.families.insert(FontFamily::Name("semibold".into()), semi);
-    fonts.families.insert(FontFamily::Name("bold".into()), bold_family);
+    fonts
+        .families
+        .insert(FontFamily::Proportional, proportional);
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), semi);
+    fonts
+        .families
+        .insert(FontFamily::Name("bold".into()), bold_family);
     fonts
 }

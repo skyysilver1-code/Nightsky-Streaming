@@ -5,6 +5,7 @@ import android.os.Handler;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.computers.GameAction;
 import com.limelight.computers.HostActions;
 import com.limelight.nativeapi.ConsoleRepository;
 import com.limelight.nativeapi.ConsoleSnapshot;
@@ -13,6 +14,7 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.utils.FrontendSync;
 import com.limelight.utils.LaunchSource;
+import com.limelight.utils.PlayLinks;
 import com.limelight.utils.UiHelper;
 
 import java.util.ArrayList;
@@ -47,6 +49,7 @@ final class HomeGameActions {
         void openGameOn(String hostUuid, int appId, String title, String hostName);
         void invalidateAndReload();
         void applyModel(HomeModel model);
+        void choosePicture(PictureChoice choice);
     }
 
     private final Host host;
@@ -93,17 +96,26 @@ final class HomeGameActions {
             openGame(card);
             return;
         }
-        NvApp app = CoverLoaders.appOf(card.title, card.appId, card.source);
+        NvApp app = CoverLoaders.appOf(card.title, page.appId, page.source);
+        if (card.source != null && !GameAction.sameApp(CoverLoaders.appOf(card.source.title, page.appId, card.source), page.app())
+                || card.badge != HomeModel.Badge.NONE && !page.stillRunning(page.app(), pc)) {
+            GameAction.allowed(activity, R.string.library_replace_changed);
+            host.invalidateAndReload();
+            return;
+        }
         PlayPlan plan = HomeHero.planOf(page, app, pc);
         if (plan.kind == PlayPlan.Kind.START) {
             host.play(app, pc, card.badge == HomeModel.Badge.NONE ? LaunchSource.CONSOLE_PLAY : LaunchSource.CONSOLE_RESUME);
             return;
         }
         // Starting closes what runs there, so it asks as the game's page does.
-        final String hostUuid = card.hostUuid;
-        UiHelper.showDialog(activity, ReplaceRunningPrompt.ask(activity, plan, page.title, app, new ReplaceRunningPrompt.Screen() {
-            @Override public ComputerDetails currentHost() {
-                return host.feed().host(hostUuid);
+        UiHelper.showDialog(activity, ReplaceRunningPrompt.ask(activity, plan, page, app, new ReplaceRunningPrompt.Screen() {
+            @Override public HostFeed feed() {
+                return host.feed();
+            }
+
+            @Override public GameDetailModel currentModel(ComputerDetails pc) {
+                return HomeHero.modelOf(card, pc, host.shownSnapshot());
             }
 
             @Override public void start(NvApp starting, ComputerDetails on) {
@@ -133,9 +145,49 @@ final class HomeGameActions {
             host.hostActions().showError(pc.displayName(), activity.getString(R.string.error_manager_not_running), null);
             return;
         }
-        UiHelper.displayQuitConfirmationDialog(activity, () -> host.end(
-                CoverLoaders.appOf(card.title, card.appId, card.source), pc,
-                () -> host.handler().post(host::invalidateAndReload)), null);
+        quitHero(card, new GameAction(pc, host.feed().binder()));
+    }
+
+    private void quitHero(HomeModel.GameCard card, GameAction shown) {
+        Activity activity = host.activity();
+        NvApp app = CoverLoaders.appOf(card.title, card.appId, card.source);
+        ComputerDetails asked = host.feed().host(card.hostUuid);
+        boolean elsewhere = asked != null && HomeHero.modelOf(card, asked, host.shownSnapshot()).playingElsewhere;
+        UiHelper.displayQuitConfirmationDialog(activity, elsewhere ? R.string.applist_quit_other_device_confirm
+                : R.string.applist_quit_confirmation, () -> {
+            ComputerDetails current = host.feed().host(card.hostUuid);
+            int issue = shown.problem(current, host.feed().binder(), true);
+            if (issue == 0 && (!shown.sameSession(current)
+                    || !HomeHero.modelOf(card, current, host.shownSnapshot()).stillRunning(app, current))) {
+                issue = R.string.library_replace_changed;
+            }
+            if (issue == 0 && RunningGameRead.needed(current)) {
+                // On the star thread, not behind a refresh from every PC.
+                RunningGameRead.start(activity, host.starWorker(), host.repository(), app, current,
+                        read -> endIfRead(card, shown, app, read));
+            } else {
+                endUnless(issue, app, current);
+            }
+        }, null);
+    }
+
+    /** Ends the game the question named only if {@code read}, made after the answer, still has it running. */
+    private void endIfRead(HomeModel.GameCard card, GameAction shown, NvApp app, ConsoleSnapshot read) {
+        ComputerDetails current = host.feed().host(card.hostUuid);
+        int issue = shown.problem(current, host.feed().binder(), true);
+        if (issue == 0) {
+            issue = !shown.sameSession(current) ? R.string.library_replace_changed
+                    : HomeHero.modelOf(card, current, read).quitProblem(app, current);
+        }
+        endUnless(issue, app, current);
+    }
+
+    private void endUnless(int issue, NvApp app, ComputerDetails current) {
+        if (GameAction.allowed(host.activity(), issue)) {
+            host.end(app, current, () -> host.handler().post(host::invalidateAndReload));
+        } else {
+            host.invalidateAndReload();
+        }
     }
 
     /**
@@ -198,12 +250,17 @@ final class HomeGameActions {
                 card.source != null ? card.source.stableId() : "");
         List<CharSequence> labels = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
+        if (OfflineLook.allAway(card.hostUuids, host.feed()::host)) {
+            labels.add(activity.getString(R.string.title_details));
+            actions.add(() -> openGame(card));
+        }
         // A phone's hero has room for one button, Play: Quit game is here, on Hold OK and Y too.
         if (card.badge == HomeModel.Badge.RUNNING && !OfflineLook.allAway(card.hostUuids, host.feed()::host)) {
             ComputerDetails pc = host.feed().host(card.hostUuid);
             if (pc != null && pc.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
+                GameAction shown = new GameAction(pc, host.feed().binder());
                 labels.add(activity.getString(R.string.applist_menu_quit));
-                actions.add(() -> quitHero(card));
+                actions.add(() -> quitHero(card, shown));
             }
         }
         labels.add(star);
@@ -211,6 +268,13 @@ final class HomeGameActions {
         labels.add(openPlay);
         actions.add(() -> OpenPlay.toggle(activity, card.hostUuid, card.hostName, card.appId,
                 card.source != null ? card.source.stableId() : "", card.title));
+        labels.add(activity.getString(R.string.picture_choose));
+        actions.add(() -> host.choosePicture(PictureChoice.of(card.title, card.hostUuid, card.appId, card.source, copies)));
+        ComputerDetails linked = host.feed().host(card.hostUuid);
+        if (PlayLinks.offered(activity, linked)) {
+            labels.add(activity.getString(R.string.play_link_copy));
+            actions.add(() -> PlayLinks.copy(activity, linked, card.source, card.appId, card.title));
+        }
         if (!copies.isEmpty()) {
             labels.add(hiding);
             actions.add(() -> setHidden(copies, hide));

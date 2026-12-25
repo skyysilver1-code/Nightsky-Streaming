@@ -1,5 +1,5 @@
 //! Steam Controller (2026) HID device/backend traits, interface filtering and deduplication,
-//! and macOS Input Monitoring open-failure tracking.
+//! and macOS Input Monitoring / Linux hidraw open-failure tracking.
 
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
@@ -94,9 +94,16 @@ pub(super) fn collect_sc26_candidate(
     });
 }
 
+/// The controller a wireless puck's interface belongs to: it has one interface for each controller
+/// paired to it, at the numbers SDL's `SDL_hidapi_steam_triton.c` (zlib) lists.
+fn puck_controller_interface(info: &HidDeviceInfo) -> Option<i32> {
+    (sc26_hid::is_sc26_puck(info.vid, info.pid) && (2..=5).contains(&info.interface_number))
+        .then_some(info.interface_number)
+}
+
 /// Filters enumerated HID entries to SC26 vendor interfaces and collapses duplicate interfaces
-/// belonging to the same physical device (e.g. Linux hidraw nodes lacking parsed usage pages or
-/// listing multiple collections on the same hidraw path).
+/// belonging to the same physical controller (e.g. Linux hidraw nodes lacking parsed usage pages or
+/// listing multiple collections on the same hidraw path). A puck keeps one per controller.
 pub fn select_sc26_interfaces(devices: Vec<HidDeviceInfo>) -> Vec<HidDeviceInfo> {
     let mut selected: Vec<HidDeviceInfo> = Vec::new();
     for info in devices.into_iter().filter(is_sc26_hid_interface) {
@@ -110,13 +117,28 @@ pub fn select_sc26_interfaces(devices: Vec<HidDeviceInfo>) -> Vec<HidDeviceInfo>
         }
         if let Some(busid) = info.busid.as_deref()
             && let Some(existing) = selected.iter_mut().find(|d| {
-                d.vid == info.vid && d.pid == info.pid && d.busid.as_deref() == Some(busid)
+                d.vid == info.vid
+                    && d.pid == info.pid
+                    && d.busid.as_deref() == Some(busid)
+                    && match (
+                        puck_controller_interface(d),
+                        puck_controller_interface(&info),
+                    ) {
+                        (Some(existing), Some(new)) => existing == new,
+                        _ => true,
+                    }
             })
         {
-            let prefer_new = (info.usage_page == HID_VENDOR_USAGE_PAGE
-                && existing.usage_page != HID_VENDOR_USAGE_PAGE)
-                || (info.usage_page == existing.usage_page
-                    && info.interface_number < existing.interface_number);
+            let existing_slot = puck_controller_interface(existing).is_some();
+            let new_slot = puck_controller_interface(&info).is_some();
+            let prefer_new = if existing_slot != new_slot {
+                new_slot
+            } else {
+                (info.usage_page == HID_VENDOR_USAGE_PAGE
+                    && existing.usage_page != HID_VENDOR_USAGE_PAGE)
+                    || (info.usage_page == existing.usage_page
+                        && info.interface_number < existing.interface_number)
+            };
             if prefer_new {
                 *existing = info;
             }
@@ -142,6 +164,24 @@ pub(crate) fn is_macos_hid_permission_error(err: &str) -> bool {
     lower.contains("0xe00002e2") || lower.contains("not permitted")
 }
 
+/// Returns whether a Linux `/dev/hidraw*` open error string indicates missing udev or
+/// `input`-group permissions (`EACCES` / `os error 13` or `EPERM` / `os error 1`).
+pub(crate) fn is_linux_hidraw_permission_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("permission denied")
+        || lower.contains("(os error 13)")
+        || lower.contains("operation not permitted")
+        || lower.contains("(os error 1)")
+}
+
+/// User-facing notice shown once on Linux when `/dev/hidraw*` cannot be opened due to permissions.
+pub(super) fn linux_hidraw_permission_notice(path: &str) -> String {
+    crate::strings::trf(
+        "No permission to open {} for your Steam Controller. Install 70-nightjar-steam-controller.rules or add your user to the input group, then reconnect it.",
+        &[&path],
+    )
+}
+
 /// Abstract HID enumeration and open backend.
 pub trait HidBackend: Send + Sync + 'static {
     fn enumerate_sc26(&self) -> Vec<HidDeviceInfo>;
@@ -151,6 +191,12 @@ pub trait HidBackend: Send + Sync + 'static {
     /// missing Input Monitoring permission (`kIOReturnNotPermitted`).
     fn checks_input_monitoring(&self) -> bool {
         cfg!(target_os = "macos")
+    }
+
+    /// Whether this backend runs on a platform (Linux) where `/dev/hidraw*` opens can fail due
+    /// to missing udev or `input`-group permissions (`EACCES` / `EPERM`).
+    fn checks_hidraw_permission(&self) -> bool {
+        cfg!(target_os = "linux")
     }
 
     /// Returns `true` when OS Input Monitoring permission is currently not granted.
@@ -199,6 +245,7 @@ pub trait HidBackend: Send + Sync + 'static {
 pub(super) struct OpenFailureOutcome {
     pub(super) logged: bool,
     pub(super) emit_permission_notice: bool,
+    pub(super) emit_hidraw_permission_notice: bool,
 }
 
 #[derive(Default)]
@@ -242,6 +289,7 @@ impl OpenFailureTracker {
             self.failed_paths.insert(path.to_owned(), error.to_owned());
         }
         let mut emit_permission_notice = false;
+        let mut emit_hidraw_permission_notice = false;
         if backend.checks_input_monitoring() {
             // Re-arm when the state falls back to Unknown (not asked / reset): the next
             // failure explains again and may prompt again instead of staying spent forever.
@@ -251,23 +299,28 @@ impl OpenFailureTracker {
                 self.permission_notified = false;
             }
             self.last_access_raw = Some(raw);
-        }
-        if backend.checks_input_monitoring()
-            && (is_macos_hid_permission_error(error) || backend.input_monitoring_missing())
-        {
-            // Explain first, prompt on the next failed attempt: the notice tells the user
-            // where the grant lives before the OS prompt appears over the stream.
+            if is_macos_hid_permission_error(error) || backend.input_monitoring_missing() {
+                // Explain first, prompt on the next failed attempt: the notice tells the user
+                // where the grant lives before the OS prompt appears over the stream.
+                if !self.permission_notified {
+                    self.permission_notified = true;
+                    emit_permission_notice = true;
+                } else if !self.permission_requested {
+                    self.permission_requested = true;
+                    backend.request_input_monitoring();
+                }
+            }
+        } else if backend.checks_hidraw_permission() && is_linux_hidraw_permission_error(error) {
+            // Linux has no interactive OS prompt for /dev/hidraw*; explain once per denial episode.
             if !self.permission_notified {
                 self.permission_notified = true;
-                emit_permission_notice = true;
-            } else if !self.permission_requested {
-                self.permission_requested = true;
-                backend.request_input_monitoring();
+                emit_hidraw_permission_notice = true;
             }
         }
         OpenFailureOutcome {
             logged,
             emit_permission_notice,
+            emit_hidraw_permission_notice,
         }
     }
 

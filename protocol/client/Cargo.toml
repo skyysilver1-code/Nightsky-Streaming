@@ -9,9 +9,7 @@ rust-version.workspace = true
 [dependencies]
 nightjar-policy = { path = "../policy" }
 rubylight-protocol = { path = "../core" }
-rubylight-wire = { path = "../wire" }
-# GF(2^16) Leopard-RS video FEC for streams that negotiate it (fec_gf16.rs).
-reed-solomon-simd = "3.1"
+rubylight-wire = { path = "../wire", features = ["video-fec"] }
 aes = "0.8"
 aes-gcm = "0.10"
 cbc = { version = "0.1", features = ["alloc"] }
@@ -27,14 +25,15 @@ ring = "0.17"
 rsa = { version = "0.9", default-features = false, features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+zeroize = "1"
 # Rubylight native API v1 types (library, session, Radeon, errors).
 rubylight-native-api = { path = "../native-api" }
 serde = "1"
 serde_json = "1"
 # Internet play: the rendezvous, hole punching and the tunnel, shared with the host.
 rubylight-traverse = { path = "../traverse" }
-# Receive buffer sizes on the media sockets.
-socket2 = "0.6"
+# Receive buffer sizes on the media sockets; "all" for the segment size on RTSP's.
+socket2 = { version = "0.6", features = ["all"] }
 
 # SO_PRIORITY on the media sockets and nice values on the stream threads; poll on the control
 # socket.
@@ -55,5 +54,7 @@ zbus = { version = "5.19", default-features = false, features = ["tokio", "block
 workspace = true
 
 [dev-dependencies]
+# Independent GF(2^16) reference encoder for loss recovery tests.
+reed-solomon-simd = "3.1"
 # Property tests over the host replies, control stream and USB/IP server (fuzz_tests.rs).
 proptest = { version = "1", default-features = false, features = ["std"] }

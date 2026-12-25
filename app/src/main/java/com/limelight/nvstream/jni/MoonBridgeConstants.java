@@ -82,6 +82,12 @@ public interface MoonBridgeConstants {
     // This device's own code, never sent by a PC: the streaming engine cannot start this stream (a PC older than
     // GFE 3.22, a PC that reports no codec, or libnightjar_core.so did not load); StreamEngine says which
     int CLIENT_ERROR_ENGINE_UNAVAILABLE = -109;
+    // The engine's start code (nightjar-core error::UNUSABLE_ANSWER), never sent by a PC: the PC answered the handshake
+    // with something the engine cannot use
+    int CLIENT_ERROR_UNUSABLE_ANSWER = -110;
+    // The engine's code (nightjar-policy recovery::SESSION_SWITCH) for a PC that said its host restarts for a
+    // Windows session switch: the stream reconnects and may start its game again
+    int CLIENT_ERROR_SESSION_SWITCH = -111;
 
     int ML_PORT_FLAG_ALL = 0xFFFFFFFF;
     int ML_PORT_FLAG_TCP_47984 = 0x0001;
@@ -230,6 +236,11 @@ public interface MoonBridgeConstants {
     int CONTROL_MESSAGE_STREAM_DVR = 0x554A;
     // Couch Party Audio (7.0): per-listener game/voice mix, spatial pan, and owner couch-speaker mirror.
     int CONTROL_MESSAGE_PARTY_AUDIO = 0x554C;
+    // Screen change: the PC's virtual display takes the size of the foldable's screen in use
+    // (protocol/core/src/screen_change.rs), on a stream that named both screens at launch.
+    int CONTROL_MESSAGE_SCREEN_CHANGE = 0x555E;
+    // Its "no screen": a request taken back, or a PC that does not know its display's size.
+    int SCREEN_CHANGE_NO_PANEL = 255;
 
     // Microphone state for this session.
     int MIC_STATE_OFF = 0;

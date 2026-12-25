@@ -8,7 +8,6 @@ import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostHttpResponseException;
 import com.limelight.nvstream.http.LaunchConfirmation;
-import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
 
@@ -61,13 +60,40 @@ public class NvConnectionLaunchErrorTest {
     @Test public void permissionErrorsKeepTheirGuidanceAndTheHostsReason() throws Exception {
         NvConnectionRecoveryTest.FakeHost.resumeFailure = new HostHttpResponseException(403, "Device disabled");
         Result result = launch(Confirmation.UNEXPECTED);
+        assertEquals(R.string.startup_permission_denied, result.messageId);
         assertEquals(List.of(context.getString(R.string.startup_permission_denied) + "\n\nDevice disabled"),
                 result.messages);
+    }
+
+    @Test public void aGuestReadsThePlayersAnswerAndNotThePcsSettings() throws Exception {
+        NvConnectionRecoveryTest.FakeHost.resumeFailure =
+                new HostHttpResponseException(403, "The player did not let you join");
+        Result result = launch(Confirmation.UNEXPECTED);
+        assertEquals(R.string.guest_denied, result.messageId);
+        assertEquals(List.of(context.getString(R.string.guest_denied)), result.messages);
+    }
+
+    @Test public void anotherAccountAtThePcIsSaidInTheAppsOwnWords() throws Exception {
+        String words = "Somebody else is signed in to Windows now.";
+        NvConnectionRecoveryTest.FakeHost.resumeFailure = new HostHttpResponseException(503, words, "other_account");
+        Result result = launch(Confirmation.UNEXPECTED);
+        assertEquals(R.string.startup_other_account, result.messageId);
+        assertEquals(List.of(context.getString(R.string.startup_other_account)), result.messages);
+        // Refused for good: nothing tries again by itself.
+        assertEquals(List.of(0), result.portFlags);
+        // An older PC names no reason, a newer one may name another: its words, as before.
+        for (String refusal : new String[] {"", "tomorrow"}) {
+            NvConnectionRecoveryTest.FakeHost.resumeFailure = new HostHttpResponseException(503, words, refusal);
+            result = launch(Confirmation.UNEXPECTED);
+            assertEquals(R.string.startup_host_message, result.messageId);
+            assertEquals(List.of(context.getString(R.string.startup_host_message, words, 503)), result.messages);
+        }
     }
 
     @Test public void cancellingTheConfirmationIsNotAHostFailure() throws Exception {
         NvConnectionRecoveryTest.FakeHost.resumeFailure = new HostHttpResponseException(410, REPLACE);
         Result result = launch(Confirmation.CANCEL);
+        assertEquals(R.string.startup_launch_cancelled, result.messageId);
         assertEquals(List.of("launch"), NvConnectionRecoveryTest.FakeHost.requests);
         assertEquals(List.of(context.getString(R.string.startup_launch_cancelled)), result.messages);
         assertFalse(result.messages.get(0).contains("499"));
@@ -108,7 +134,7 @@ public class NvConnectionLaunchErrorTest {
         NvConnection connection = new NvConnection(context,
                 new ComputerDetails.AddressTuple("192.0.2.1", 47989), 47984, "device",
                 new StreamConfiguration.Builder().setApp(app).setResolution(1280, 720).setRefreshRate(60)
-                        .setSupportedVideoFormats(MoonBridge.VIDEO_FORMAT_H264).build(), crypto(), null);
+                        .setSupportedVideoFormats(MoonBridge.VIDEO_FORMAT_H264).build(), ConnectionStartup.crypto(), null);
         Result result = new Result();
         NvConnectionListener listener = (NvConnectionListener) Proxy.newProxyInstance(
                 NvConnectionListener.class.getClassLoader(), new Class<?>[] {NvConnectionListener.class},
@@ -142,19 +168,12 @@ public class NvConnectionLaunchErrorTest {
         }, listener);
         Thread worker = ConnectionStartup.await(connection);
         assertFalse("Connection startup did not finish", worker.isAlive());
+        result.messageId = connection.getStartupFailureMessage();
         return result;
     }
 
-    private static LimelightCryptoProvider crypto() {
-        return new LimelightCryptoProvider() {
-            @Override public java.security.cert.X509Certificate getClientCertificate() { return null; }
-            @Override public java.security.PrivateKey getClientPrivateKey() { return null; }
-            @Override public byte[] getPemEncodedClientCertificate() { return new byte[0]; }
-            @Override public String encodeBase64String(byte[] data) { return ""; }
-        };
-    }
-
     private static final class Result {
+        int messageId;
         final List<String> messages = new ArrayList<>();
         final List<Integer> failures = new ArrayList<>();
         final List<Integer> portFlags = new ArrayList<>();

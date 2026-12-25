@@ -12,6 +12,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 static DIR_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 static FILE_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+type BackupOnSave = fn(&Path, &[u8]) -> io::Result<()>;
+static BACKUP_ON_SAVE: OnceLock<BackupOnSave> = OnceLock::new();
+
+/// Installs the app's backup hook for stores on purgeable volumes (tvOS). The hook sees the
+/// exact bytes committed under the store lock, and must not re-enter the store.
+pub fn set_backup_on_save(backup: BackupOnSave) {
+    let _ = BACKUP_ON_SAVE.set(backup);
+}
+
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -99,13 +108,26 @@ fn cleanup_stale_tmps(dir: &Path, target_name: &str) {
     }
 }
 
+/// Puts `from` in the place of `to`. Windows refuses that while a program has either open, as virus
+/// scanners and backup programs do for a moment, so there it is tried again for up to 70 ms.
+fn put_in_place(from: &Path, to: &Path) -> io::Result<()> {
+    // Only Windows refuses it; elsewhere an open file can be replaced.
+    #[cfg(windows)]
+    for wait in [10, 20, 40] {
+        match fs::rename(from, to) {
+            // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+            }
+            done => return done,
+        }
+    }
+    fs::rename(from, to)
+}
+
 /// Writes `bytes` to `path` atomically (unique temp file, `sync_all`, rename). When `private` is
 /// true, Unix permissions are restricted to `0o600`.
-// Non-Unix platforms (Windows) ignore POSIX file-mode `private` parameter.
-#[cfg_attr(not(unix), allow(unused_variables))]
 pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
-    use std::io::Write as _;
-
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -117,6 +139,23 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> 
         .to_string_lossy();
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     cleanup_stale_tmps(parent, &name);
+    replace(path, bytes, private)?;
+    if let Some(backup) = BACKUP_ON_SAVE.get() {
+        backup(path, bytes)?;
+    }
+    Ok(())
+}
+
+/// The writing part of [`write_atomic`], in a folder that is there.
+// Non-Unix platforms (Windows) ignore POSIX file-mode `private` parameter.
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub(crate) fn replace(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
+    use std::io::Write as _;
+
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("no file name"))?
+        .to_string_lossy();
     let temporary = path.with_file_name(format!(
         "{name}.{}.{}.tmp",
         std::process::id(),
@@ -144,7 +183,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> 
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)
+        put_in_place(&temporary, path)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -311,5 +350,37 @@ impl GuardedJsonFile {
     pub(crate) fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
         self.unreadable.check_writable(&self.path)?;
         write_atomic(&self.path, bytes, self.private)
+    }
+}
+
+// Windows: only there an open file cannot be replaced.
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// A virus scanner that looks at the file for a moment must not cost a pairing or a setting.
+    #[test]
+    fn a_save_waits_for_a_program_that_has_the_file_open_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = std::env::temp_dir().join(format!("nightjar-held-hosts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hosts.json");
+        write_atomic(&path, b"old", true).unwrap();
+        let held = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let scanner = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(held);
+        });
+        write_atomic(&path, b"new", true).unwrap();
+        scanner.join().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

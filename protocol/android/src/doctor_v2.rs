@@ -9,15 +9,20 @@
 //! `upscaler` `off|sgsr1|fsr1|vendor`, `receive_buffer` `[granted, asked]` bytes or null) and what
 //! the stream can change now (`abilities`). The platform is Android. Android decodes packed full
 //! chroma on the GPU, so a stream never copies it through memory here.
+//!
+//! [`problems`] is the Control Center's part of the same host answer
+//! (`NightjarPolicyJni.streamProblems`): what the PC says is wrong right now.
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
-use jni::sys::jstring;
+use jni::sys::{jboolean, jstring};
 use nightjar_core::http::native_api::doctor::DoctorSnapshot;
+use nightjar_policy::channel_scan::Beat;
 use nightjar_policy::doctor_v2::{
     Abilities, ActiveUpscaler, DeviceFacts, Diagnosis, Platform, StreamFacts, diagnose,
 };
 use nightjar_policy::health::{Finding, Report};
+use nightjar_policy::stream_problems;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -41,6 +46,8 @@ struct ReportJson {
     host_includes_send: bool,
     #[serde(default)]
     late_samples: usize,
+    #[serde(default)]
+    channel_scan: Option<Beat>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +83,10 @@ struct DeviceJson {
     upscaler: UpscalerJson,
     #[serde(default)]
     receive_buffer: Option<[u32; 2]>,
+    #[serde(default)]
+    wireless: bool,
+    #[serde(default)]
+    wifi_keepawake_active: bool,
 }
 
 /// A phone, handheld or TV: the lighter upscaler.
@@ -89,6 +100,8 @@ struct AbilitiesJson {
     bitrate: bool,
     live_kbps: u32,
     resize: bool,
+    #[serde(default)]
+    wifi_keepawake: bool,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +141,7 @@ fn verdict(request: &str) -> Result<Diagnosis, String> {
         stall_period_ms: r.report.stall_period_ms,
         host_includes_send: r.report.host_includes_send,
         late_samples: r.report.late_samples,
+        channel_scan: r.report.channel_scan,
     };
     let stream = StreamFacts {
         width: r.stream.width,
@@ -154,11 +168,14 @@ fn verdict(request: &str) -> Result<Diagnosis, String> {
             .device
             .receive_buffer
             .map(|[granted, asked]| (granted, asked)),
+        wireless: r.device.wireless,
+        wifi_keepawake_active: r.device.wifi_keepawake_active,
     };
     let can = Abilities {
         bitrate: r.abilities.bitrate,
         live_kbps: r.abilities.live_kbps,
         resize: r.abilities.resize,
+        wifi_keepawake: r.abilities.wifi_keepawake,
     };
     Ok(diagnose(&report, r.host.as_ref(), &stream, &device, &can))
 }
@@ -182,6 +199,64 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_doctorD
         None => json!({"error": "invalid", "detail": "the request is not a string"}).to_string(),
     };
     match env.new_string(answer) {
+        Ok(answer) => answer.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// The problems to show of the host's `snapshot`, whether a reconnect helps, and the lines about
+/// the picture's colours with what their button sends (`remedy` null without one):
+/// `{"problems": [names], "reconnect": bool, "colour": [{"name", "display", "remedy", "undo",
+/// "trial_id"}]}`. A snapshot that does not parse has none.
+pub fn problems(snapshot: &str, uses: stream_problems::Uses) -> String {
+    let snapshot = serde_json::from_str::<DoctorSnapshot>(snapshot).ok();
+    let page = snapshot
+        .as_ref()
+        .map(|snapshot| stream_problems::page(snapshot, uses))
+        .unwrap_or_default();
+    let colour: Vec<_> = page
+        .colour
+        .iter()
+        .map(|line| {
+            let press = line.press();
+            let trial = press
+                .filter(|press| press.undo)
+                .and_then(|press| stream_problems::undoable(snapshot.as_ref()?, press.remedy));
+            json!({
+                "name": line.key(),
+                "display": line.display(),
+                "remedy": press.map(|press| press.remedy),
+                "undo": press.is_some_and(|press| press.undo),
+                "trial_id": trial.map(|trial| trial.trial_id.as_str()),
+            })
+        })
+        .collect();
+    json!({
+        "reconnect": page.reconnect,
+        "problems": page.problems.into_iter().map(stream_problems::key).collect::<Vec<_>>(),
+        "colour": colour,
+    })
+    .to_string()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_streamProblems(
+    mut env: JNIEnv,
+    _: JClass,
+    snapshot: JString,
+    picture: jboolean,
+    sound: jboolean,
+    input: jboolean,
+    controller: jboolean,
+) -> jstring {
+    let uses = stream_problems::Uses {
+        picture: picture != 0,
+        sound: sound != 0,
+        input: input != 0,
+        controller: controller != 0,
+    };
+    let snapshot = native_api::string(&mut env, &snapshot).unwrap_or_default();
+    match env.new_string(problems(&snapshot, uses)) {
         Ok(answer) => answer.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }

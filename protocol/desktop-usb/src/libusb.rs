@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use nightjar_core::usb::{wire, Completion, Direction, IsoPacket, Reply, Transfer, UsbDevice};
 use rusb::constants::{
     LIBUSB_ERROR_INTERRUPTED, LIBUSB_ERROR_NO_DEVICE, LIBUSB_ERROR_NOT_SUPPORTED,
-    LIBUSB_ERROR_OVERFLOW, LIBUSB_ERROR_PIPE, LIBUSB_ERROR_TIMEOUT, LIBUSB_SUCCESS,
+    LIBUSB_ERROR_OVERFLOW, LIBUSB_ERROR_PIPE, LIBUSB_ERROR_TIMEOUT,
     LIBUSB_TRANSFER_COMPLETED, LIBUSB_TRANSFER_TYPE_BULK, LIBUSB_TRANSFER_TYPE_INTERRUPT,
     LIBUSB_TRANSFER_TYPE_ISOCHRONOUS,
 };
@@ -222,46 +222,6 @@ pub fn rusb_errno(e: rusb::Error) -> i32 {
         rusb::Error::Timeout => wire::ETIMEDOUT,
         _ => wire::EPROTO,
     }
-}
-
-/// Reads up to `length` bytes in slices until the transfer ends or is cancelled. A slice
-/// that runs out has only read whole packets (a short one would have ended it), so the next
-/// slice goes on where it stopped.
-pub fn read_sliced(length: usize, cancelled: &AtomicBool, mut call: impl FnMut(&mut [u8]) -> (i32, usize)) -> Reply {
-    let mut buffer = vec![0; length];
-    let mut at = 0;
-    loop {
-        if cancelled.load(Ordering::SeqCst) { return Reply::failed(wire::ECONNRESET); }
-        let (code, n) = call(&mut buffer[at..]);
-        at = (at + n).min(length);
-        match code {
-            LIBUSB_SUCCESS => break,
-            LIBUSB_ERROR_TIMEOUT if at < length => {}
-            LIBUSB_ERROR_TIMEOUT => break,
-            code => return Reply::failed(errno(code)),
-        }
-    }
-    buffer.truncate(at);
-    Reply::read(buffer)
-}
-
-/// Sends `data` in slices, then a zero-length packet when `zero_packet` asks for one. An
-/// empty transfer is a zero-length packet itself.
-pub fn write_sliced(data: &[u8], zero_packet: bool, cancelled: &AtomicBool, mut call: impl FnMut(&[u8]) -> (i32, usize)) -> Reply {
-    let mut at = 0;
-    let mut zero = zero_packet || data.is_empty();
-    while at < data.len() || zero {
-        if cancelled.load(Ordering::SeqCst) { return Reply::failed(wire::ECONNRESET); }
-        let (code, n) = call(&data[at..]);
-        at = (at + n).min(data.len());
-        match code {
-            LIBUSB_SUCCESS if at >= data.len() && zero && n == 0 => zero = false,
-            LIBUSB_SUCCESS if n == 0 => return Reply::failed(wire::EPROTO),
-            LIBUSB_SUCCESS | LIBUSB_ERROR_TIMEOUT => {}
-            code => return Reply::failed(errno(code)),
-        }
-    }
-    Reply::sent(at as u32)
 }
 
 /// One of the device's configurations: its interfaces and endpoints.
@@ -856,6 +816,17 @@ impl Inner {
         } else {
             spec.buffer.as_mut_ptr()
         };
+        // SAFETY: `raw` has at least `count` iso descriptors; fill them before moving `spec.asked`
+        // into `ActivePayload` to avoid cloning the descriptor vector on every iso URB.
+        unsafe {
+            let descs = (*raw).iso_packet_desc.as_mut_ptr();
+            for (i, packet) in spec.asked.iter().enumerate() {
+                let desc = descs.add(i);
+                (*desc).length = packet.length;
+                (*desc).actual_length = 0;
+                (*desc).status = 0;
+            }
+        }
         let active = Arc::new(ActiveTransfer {
             raw,
             iso_cap: cap_packets,
@@ -873,7 +844,7 @@ impl Inner {
                 kind: ActivePayloadKind::Iso {
                     direction: spec.direction,
                     max_total: spec.max_total,
-                    asked: spec.asked.clone(),
+                    asked: spec.asked,
                 },
             })),
         });
@@ -893,13 +864,6 @@ impl Inner {
             (*raw).num_iso_packets = count as c_int;
             (*raw).callback = on_transfer_complete;
             (*raw).user_data = user_data;
-            let descs = (*raw).iso_packet_desc.as_mut_ptr();
-            for (i, packet) in spec.asked.iter().enumerate() {
-                let desc = descs.add(i);
-                (*desc).length = packet.length;
-                (*desc).actual_length = 0;
-                (*desc).status = 0;
-            }
         }
         Ok(active)
     }
@@ -1033,6 +997,10 @@ impl Inner {
             };
             let is_iso = job.is_iso;
             let seqnum = job.seqnum;
+            if sched.in_flight_map.contains_key(&seqnum) {
+                immediate_failures.push((job.done, wire::EINVAL));
+                continue;
+            }
             match self.prepare_pending(job) {
                 Ok(active) => {
                     let lane = sched.lanes.entry(lane_key).or_default();
@@ -1554,7 +1522,10 @@ fn run_ctrl_loop(inner: Arc<Inner>) {
                 Ok(active) => {
                     let registered = {
                         let mut sched = inner.sched();
-                        if sched.closed || inner.ensure_event_thread(&mut sched).is_err() {
+                        if sched.closed
+                            || sched.in_flight_map.contains_key(&seqnum)
+                            || inner.ensure_event_thread(&mut sched).is_err()
+                        {
                             false
                         } else {
                             sched.in_flight += 1;
@@ -1618,6 +1589,16 @@ impl Drop for Libusb {
     }
 }
 
+fn validate_submit_bounds(transfer: &Transfer) -> Result<(), i32> {
+    if transfer.length > wire::MAX_TRANSFER {
+        return Err(wire::EINVAL);
+    }
+    if !transfer.is_control() && transfer.endpoint > 0x0f {
+        return Err(wire::EINVAL);
+    }
+    Ok(())
+}
+
 impl UsbDevice for Libusb {
     fn describe(&self) -> wire::Device {
         wire::Device {
@@ -1634,11 +1615,20 @@ impl UsbDevice for Libusb {
         if self.inner.closed.load(Ordering::Acquire) {
             return done.complete(Reply::failed(wire::ESHUTDOWN));
         }
+        if let Err(status) = validate_submit_bounds(&transfer) {
+            return done.complete(Reply::failed(status));
+        }
         if transfer.is_control() {
             let mut sched = self.inner.sched();
             if sched.closed {
                 drop(sched);
                 return done.complete(Reply::failed(wire::ESHUTDOWN));
+            }
+            if sched.in_flight_map.contains_key(&transfer.seqnum)
+                || sched.ctrl_active == Some(transfer.seqnum)
+            {
+                drop(sched);
+                return done.complete(Reply::failed(wire::EINVAL));
             }
             if self.inner.ensure_ctrl_thread(&mut sched).is_err() {
                 drop(sched);
@@ -1706,6 +1696,10 @@ impl UsbDevice for Libusb {
             if sched.closed {
                 drop(sched);
                 return pending.done.complete(Reply::failed(wire::ESHUTDOWN));
+            }
+            if sched.in_flight_map.contains_key(&pending.seqnum) {
+                drop(sched);
+                return pending.done.complete(Reply::failed(wire::EINVAL));
             }
             if self.inner.ensure_event_thread(&mut sched).is_err() {
                 drop(sched);
@@ -1866,25 +1860,6 @@ mod unit_tests {
         fn set_auto_detach_kernel_driver(&self, _on: bool) -> rusb::Result<()> { Ok(()) }
         fn set_active_configuration(&self, _value: u8) -> rusb::Result<()> { Ok(()) }
         fn reset(&self) -> rusb::Result<()> { Ok(()) }
-    }
-
-    #[test]
-    fn write_sliced_errors_instead_of_looping_on_zero_byte_success_with_remaining_data() {
-        let mut calls = 0;
-        let reply = write_sliced(&[1, 2, 3, 4], false, &AtomicBool::new(false), |_| {
-            calls += 1;
-            (LIBUSB_SUCCESS, 0)
-        });
-        assert_eq!(reply.status, wire::EPROTO);
-        assert_eq!(calls, 1);
-
-        let mut zlp_calls = 0;
-        let zlp_reply = write_sliced(&[1, 2, 3, 4], true, &AtomicBool::new(false), |_| {
-            zlp_calls += 1;
-            (LIBUSB_SUCCESS, 0)
-        });
-        assert_eq!(zlp_reply.status, wire::EPROTO);
-        assert_eq!(zlp_calls, 1);
     }
 
     #[test]
@@ -2091,5 +2066,33 @@ mod unit_tests {
         // Second call (e.g. Drop after close()) must be a no-op.
         close_state(&log, &mut state, "1-2");
         assert_eq!(*log.0.borrow(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn validate_submit_bounds_rejects_oversized_length_and_direction_bit_endpoint() {
+        let mut transfer = Transfer {
+            seqnum: 1,
+            endpoint: 1,
+            direction: Direction::In,
+            flags: 0,
+            length: wire::MAX_TRANSFER,
+            start_frame: 0,
+            interval: 0,
+            setup: [0; 8],
+            data: Vec::new(),
+            iso: Vec::new(),
+        };
+        assert_eq!(validate_submit_bounds(&transfer), Ok(()));
+
+        transfer.length = wire::MAX_TRANSFER + 1;
+        assert_eq!(validate_submit_bounds(&transfer), Err(wire::EINVAL));
+
+        transfer.length = 64;
+        transfer.endpoint = 0x81;
+        assert_eq!(validate_submit_bounds(&transfer), Err(wire::EINVAL));
+
+        // Control endpoint 0 is valid at wire max length.
+        transfer.endpoint = 0;
+        assert_eq!(validate_submit_bounds(&transfer), Ok(()));
     }
 }

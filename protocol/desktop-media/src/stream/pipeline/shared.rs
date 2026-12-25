@@ -6,11 +6,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nightjar_core::control::ControlEvent;
-use nightjar_core::session::{Listener, Stage, VideoSetup};
+use super::{GuardedList, lock};
 use crate::hosts::Waker;
 use crate::media::Picture;
-use super::{lock, GuardedList};
+use nightjar_core::control::ControlEvent;
+use nightjar_core::route::WaitingFor;
+use nightjar_core::session::{Listener, Stage, VideoSetup};
 
 /// A decoded picture waiting to be shown.
 pub struct Decoded {
@@ -45,11 +46,18 @@ pub struct Decoded {
 /// Something the UI should know about.
 pub enum Notice {
     Reconnecting(usize),
+    /// The next attempt waits for this first.
+    WaitingFor(WaitingFor),
     Stage(Stage),
+    /// The PC holds the start back until this is done.
+    StartWaits(nightjar_core::connect::join_wait::StartWait),
     Started,
     Terminated(i32),
     Control(ControlEvent),
+    /// The stream is decoded in software from here on: a toast, and a badge for a few seconds.
     DecoderFallback(String),
+    /// Hardware still decodes the stream, but another decoder or on a longer way: a toast only.
+    DecoderChanged(String),
     /// The GPU PyroWave decoder broke, or a decoder kept failing with no picture; the stream
     /// ends with this message (nothing falls back).
     DecoderFailed(String),
@@ -78,11 +86,16 @@ pub enum Notice {
     HostMenu(Result<(), String>),
     /// The PC's night mode and headphone surround, read or changed from the stream controls.
     HostAudio(super::super::menu_extras::AudioAnswer),
+    /// What this device's output is now, for Spatial sound.
+    SpatialSound(super::super::spatial_sound::Look),
     /// Couch Party Audio state read or written over the native API.
     PartyAudio(super::super::party_audio::PartyAudioAnswer),
     /// The guests of this device's game, read or changed.
     Guests(super::super::guests::GuestsAnswer),
-    Bitrate { requested: u32, result: Result<u32, String> },
+    Bitrate {
+        requested: u32,
+        result: Result<u32, String>,
+    },
     AdaptiveBitrate(Result<(u32, u32), String>),
     /// A Foundation PC turned its own bitrate controller on; None when it has none.
     HostAbr(Result<Option<nightjar_core::http::foundation::AbrConfigured>, String>),
@@ -98,7 +111,10 @@ pub enum Notice {
     /// The network watcher lost the route toward the PC.
     NetworkLost,
     /// The host's hardware readings for the overlay, answering poll `generation`.
-    HardwareMetrics { generation: u32, result: Result<nightjar_core::http::HardwareMetrics, nightjar_core::http::HostApiError> },
+    HardwareMetrics {
+        generation: u32,
+        result: Result<nightjar_core::http::HardwareMetrics, nightjar_core::http::HostApiError>,
+    },
 }
 
 #[derive(Default)]
@@ -112,6 +128,8 @@ pub struct Counters {
     /// updated and snapshotted together under a single lock so reporting windows never split a
     /// duration from its sample count across decoder transitions or AV1 multi-picture AUs.
     decode_totals: Mutex<(u64, u64)>,
+    /// How long the chip decodes, where the decoder hands its pictures on before their end.
+    pub chip: super::chip_time::ChipTimes,
     /// The header's processing times (100 us units) of the received frames that carried one, and
     /// how many did: the overlay's Host processing, counted like Artemis does, before any decode.
     pub host_latency_total: AtomicU64,
@@ -130,6 +148,8 @@ pub struct Counters {
     pub audio_underruns: AtomicU64,
     /// Packets' time filled with Opus concealment: lost, or late for the device.
     pub audio_concealed: AtomicU64,
+    /// The stream's sound has no output here: none could be opened, or the one it had is gone.
+    pub audio_no_output: std::sync::atomic::AtomicBool,
     /// Output channels, 0 without an audio device.
     pub audio_channels: AtomicU64,
     /// Active audio codec (`rubylight_protocol::audio_ext::CODEC_*`, 0 while unknown).
@@ -160,7 +180,8 @@ impl Counters {
     /// Counts one received frame's header processing time; frames without one are not counted.
     pub fn count_host_latency(&self, units: u16) {
         if units != 0 {
-            self.host_latency_total.fetch_add(u64::from(units), Ordering::Relaxed);
+            self.host_latency_total
+                .fetch_add(u64::from(units), Ordering::Relaxed);
             self.host_latency_frames.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -177,6 +198,11 @@ pub struct Shared {
     /// Why the last failed attempt of an automatic recovery failed, for the message when the
     /// recovery gives up (`connect::recovery_gave_up`).
     pub last_failure: Mutex<Option<String>>,
+    /// Why the PC ended the stream, when the session already asked it ([`Listener::host_failure`]):
+    /// the end's message does not ask again.
+    pub host_reason: Mutex<Option<String>>,
+    /// The game another device plays, which this start would close: named in the question.
+    pub replaces: Mutex<Option<nightjar_core::http::PlayingOn>>,
     /// The connect attempt whose listener may still end the stream; changed only with
     /// `notices` locked, so a late termination of an earlier attempt is dropped, not queued.
     attempt: AtomicU32,
@@ -215,6 +241,14 @@ pub struct Shared {
     /// Monotonic counter incremented on `SDL_EVENT_AUDIO_DEVICE_ADDED`/`REMOVED` so the audio
     /// thread reopens hotplugged or recovered output streams without waiting for restart.
     pub audio_devices_changed: AtomicU64,
+    /// Another sound output picked during the stream, by the name the pickers list it under (empty:
+    /// the system's default), until the audio thread has moved the sound there.
+    pub audio_output_picked: Mutex<Option<String>>,
+    /// The output places the stream's surround around the player right now (Spatial sound).
+    pub sound_placed: Arc<std::sync::atomic::AtomicBool>,
+    /// SDL opened a microphone in this stream. On iOS SDL then owns the audio session and gives it
+    /// the category its own open devices need, so the sound has to play through SDL as well.
+    pub sdl_microphone: std::sync::atomic::AtomicBool,
     /// The stream ends into a reconnect (`Streaming::keep_decoder_for_reconnect`): the decoder's
     /// device and codec context are kept for the session that follows it, when they serve it
     /// (`Decoder::cleanup`).
@@ -222,6 +256,10 @@ pub struct Shared {
     /// "Mute in background": the window is not focused, and the audio plays silence
     /// (`Streaming::audio_follows_focus`, `Playout::set_muted`).
     pub background_muted: std::sync::atomic::AtomicBool,
+    /// Local stream playback gain stored as `f32::to_bits()` in `0.0..=1.0` (default `1.0`).
+    pub stream_gain: Arc<AtomicU32>,
+    /// Local stream quick-mute toggle (independent of background/host mute).
+    pub stream_muted: Arc<std::sync::atomic::AtomicBool>,
     /// Enable lock-free PCM tap into `audio_haptics_ring` for Audio-to-Haptics synthesis.
     pub audio_haptics_enabled: std::sync::atomic::AtomicBool,
     /// Lock-free SPSC stereo PCM ring feeding `nightjar_policy::audio_haptics::AudioHapticsDsp`.
@@ -237,7 +275,7 @@ pub struct DecodeWindow {
     pub late: u32,
     pub first_us: u64,
     pub last_us: u64,
-    pub queue_us: u64,
+    pub decoder_queue_us: u64,
 }
 
 impl Shared {
@@ -250,6 +288,8 @@ impl Shared {
             pacer_backlog: Default::default(),
             notices: Mutex::new(Vec::new()),
             last_failure: Mutex::new(None),
+            host_reason: Mutex::new(None),
+            replaces: Mutex::new(None),
             attempt: AtomicU32::new(0),
             decoder_name: Mutex::new(String::new()),
             packed_from_memory: Mutex::new(None),
@@ -266,8 +306,13 @@ impl Shared {
             present_refused: AtomicU64::new(0),
             render_device_lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio_devices_changed: AtomicU64::new(0),
+            audio_output_picked: Mutex::new(None),
+            sound_placed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sdl_microphone: std::sync::atomic::AtomicBool::new(false),
             keep_decoder: std::sync::atomic::AtomicBool::new(false),
             background_muted: std::sync::atomic::AtomicBool::new(false),
+            stream_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            stream_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio_haptics_enabled: std::sync::atomic::AtomicBool::new(false),
             audio_haptics_ring: Arc::new(nightjar_policy::audio_haptics::SpscPcmRing::new()),
             waker,
@@ -285,19 +330,34 @@ impl Shared {
     /// frame being decoded is not queued yet, so it is never the one dropped. True if a picture
     /// was dropped.
     pub fn evict_oldest(&self) -> bool {
-        let dropped = lock(&self.pacer_backlog).pop_front().is_some() || lock(&self.frames).pop_front().is_some();
-        if dropped { self.counters.replaced.fetch_add(1, Ordering::Relaxed); }
-        dropped
+        let pending = lock(&self.pacer_backlog).pop_front();
+        let dropped = pending
+            .map(|p| p.decoded)
+            .or_else(|| lock(&self.frames).pop_front());
+        if dropped.is_some() {
+            self.counters.replaced.fetch_add(1, Ordering::Relaxed);
+        }
+        dropped.is_some()
     }
 
     /// Counts how the frame's blocks were decoded (see `Decoded::early`); returns the `early` code.
     pub(super) fn count_source(&self, source: super::super::pyrowave::Source) -> u8 {
         match source {
             super::super::pyrowave::Source::Frame => 0,
-            super::super::pyrowave::Source::Early => { self.counters.early_frames.fetch_add(1, Ordering::Relaxed); 1 }
+            super::super::pyrowave::Source::Early => {
+                self.counters.early_frames.fetch_add(1, Ordering::Relaxed);
+                1
+            }
             super::super::pyrowave::Source::Fallback => {
-                if self.counters.early_fallbacks.fetch_add(1, Ordering::Relaxed) == 0 {
-                    eprintln!("nightjar: PyroWave: early chunks did not match the frame, decoding it whole (counted, not repeated)");
+                if self
+                    .counters
+                    .early_fallbacks
+                    .fetch_add(1, Ordering::Relaxed)
+                    == 0
+                {
+                    eprintln!(
+                        "nightjar: PyroWave: early chunks did not match the frame, decoding it whole (counted, not repeated)"
+                    );
                 }
                 2
             }
@@ -346,26 +406,7 @@ impl Shared {
     /// instead of the decoder failing the next frame. With every pacer picture due already, the
     /// pacer's oldest goes; with none in the pacer, the oldest queued one.
     pub(super) fn queue_pooled(&self, decoded: Decoded, limit: usize) {
-        {
-            // Both locks, so a picture moving from one queue to the other is counted once.
-            let mut frames = lock(&self.frames);
-            let mut pacer = lock(&self.pacer_backlog);
-            if frames.len() + pacer.len() >= limit {
-                if pacer.is_empty() {
-                    frames.pop_front();
-                    self.counters.replaced.fetch_add(1, Ordering::Relaxed);
-                } else if let Some(held) = pacer.iter_mut().find(|p| p.present_us > p.decoded.ready_us) {
-                    held.present_us = held.decoded.ready_us;
-                    held.hold_us = 0;
-                } else {
-                    // Every pacer picture is due already and the presenter has not caught up:
-                    // making one due frees nothing, so the oldest goes.
-                    pacer.pop_front();
-                    self.counters.replaced.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        self.queue(decoded);
+        self.enqueue(decoded, Some(limit));
     }
 
     /// The pictures waiting for the presenter, in its queue and in the pacer.
@@ -382,14 +423,48 @@ impl Shared {
     /// picture is in it, so it takes this one too. A wake that comes after the presenter already
     /// took the picture only finds a queue to pump that is empty.
     pub(super) fn queue(&self, decoded: Decoded) {
+        self.enqueue(decoded, None);
+    }
+
+    fn enqueue(&self, decoded: Decoded, pool_limit: Option<usize>) {
+        // Count and insert under one frames lock. Release pictures outside both
+        // locks, since freeing a hardware surface can call into the driver.
         let mut frames = lock(&self.frames);
+        let from_pool = pool_limit.and_then(|limit| {
+            let mut pacer = lock(&self.pacer_backlog);
+            if frames.len() + pacer.len() < limit {
+                return None;
+            }
+            if pacer.is_empty() {
+                return frames.pop_front();
+            }
+            if let Some(held) = pacer.iter_mut().find(|p| p.present_us > p.decoded.ready_us) {
+                held.present_us = held.decoded.ready_us;
+                held.hold_us = 0;
+                return None;
+            }
+            // With every pacer picture due, making one due frees nothing.
+            pacer.pop_front().map(|p| p.decoded)
+        });
         let was_empty = frames.is_empty();
+        // This is the only producer. The presenter swaps in an empty queue, so
+        // adding one picture can only exceed the fixed limit by one.
+        debug_assert!(frames.len() <= self.queue_limit);
         frames.push_back(decoded);
-        while frames.len() > self.queue_limit {
-            frames.pop_front();
-            self.counters.replaced.fetch_add(1, Ordering::Relaxed);
-        }
+        let from_queue = if frames.len() > self.queue_limit {
+            frames.pop_front()
+        } else {
+            None
+        };
         drop(frames);
+        let replaced = u64::from(from_pool.is_some()) + u64::from(from_queue.is_some());
+        if replaced != 0 {
+            self.counters
+                .replaced
+                .fetch_add(replaced, Ordering::Relaxed);
+            drop(from_pool);
+            drop(from_queue);
+        }
         if was_empty {
             self.wake();
         }
@@ -410,13 +485,27 @@ pub struct Events {
     shared: Arc<Shared>,
     /// The connect attempt this listener belongs to.
     attempt: u32,
+    /// What the PC answered [`Listener::host_failure`].
+    said: Mutex<Option<String>>,
 }
 
 impl Events {
     /// The listener of the current connect attempt.
     pub fn new(shared: Arc<Shared>) -> Self {
         let attempt = shared.attempt.load(Ordering::SeqCst);
-        Self { shared, attempt }
+        Self {
+            shared,
+            attempt,
+            said: Mutex::new(None),
+        }
+    }
+
+    /// A listener whose PC has given `reason` for the end.
+    #[cfg(test)]
+    pub(super) fn answered(shared: Arc<Shared>, reason: &str) -> Self {
+        let events = Self::new(shared);
+        *lock(&events.said) = Some(reason.to_owned());
+        events
     }
 }
 
@@ -430,9 +519,25 @@ impl Listener for Events {
     }
 
     fn connection_terminated(&self, error: i32) {
-        if !self.shared.notify_from(self.attempt, Notice::Terminated(error)) {
+        if self.shared.attempt.load(Ordering::SeqCst) == self.attempt {
+            // A connection only lost reconnects, or says so itself.
+            let ended = nightjar_policy::launch::host_ended_stream(error);
+            *lock(&self.shared.host_reason) = lock(&self.said).take().filter(|_| ended);
+        }
+        if !self
+            .shared
+            .notify_from(self.attempt, Notice::Terminated(error))
+        {
             eprintln!("nightjar: dropped the end ({error}) of an earlier connection attempt");
         }
+    }
+
+    fn host_failure(&self) -> Option<String> {
+        let client = lock(&self.shared.host_client).clone()?;
+        // The app may cancel this client's requests as it leaves the stream.
+        let said = client.detached().failure_reason();
+        lock(&self.said).clone_from(&said);
+        said
     }
 
     fn control_event(&self, event: ControlEvent) {

@@ -11,6 +11,7 @@ import com.limelight.R;
 import com.limelight.binding.video.StreamDoctorController;
 import com.limelight.binding.video.StreamDoctorVerdict;
 import com.limelight.nativeapi.NativeStreamDoctor;
+import com.limelight.nativeapi.StreamProblems;
 import com.limelight.utils.WifiDiagnostics;
 
 import java.text.NumberFormat;
@@ -22,7 +23,8 @@ import java.util.Map;
 /**
  * Stream Doctor 2.0's card, opened by the Control Center's "Why did my stream stutter?": a title that names the stage,
  * the number it stands on, two plain sentences, one button per remedy with its target and an Undo, advice lines, one
- * line about the upscaler when it does not earn its cost, and the classic measurements behind "Show technical
+ * line about the upscaler when it does not earn its cost, what the PC says about the picture's colours with the button
+ * that helps, and the classic measurements behind "Show technical
  * measurements". A sheet over a dimmed stream with no blur under it, so looking costs the stream nothing; its rows take
  * touch, a controller, a TV remote and TalkBack like every sheet's. {@link StreamDoctorController} looks again once a
  * second while it shows; the card is rebuilt only when what it says changed, and the focus stays on the same row.
@@ -118,6 +120,9 @@ public final class StreamDoctorSheet implements StreamDoctorController.View {
                 if (StreamDoctorVerdict.BITRATE_STEPDOWN.equals(remedy.kind)) {
                     lines.add(new Line("bitrate", context.getString(R.string.doctor_remedy_bitrate, mbps(remedy.targetKbps)),
                             false, R.drawable.ic_speed, () -> controller.apply(remedy)));
+                } else if (StreamDoctorVerdict.WIFI_KEEP_AWAKE.equals(remedy.kind)) {
+                    lines.add(new Line("wifi_keepawake", context.getString(R.string.doctor_remedy_wifi_keepawake),
+                            false, R.drawable.ic_network, () -> controller.apply(remedy)));
                 } else if (StreamDoctorVerdict.RESOLUTION_STEPDOWN.equals(remedy.kind)) {
                     lines.add(new Line("resolution", context.getString(R.string.doctor_remedy_resolution, remedy.width,
                             remedy.height), false, R.drawable.ic_monitor, () -> controller.apply(remedy)));
@@ -126,6 +131,10 @@ public final class StreamDoctorSheet implements StreamDoctorController.View {
             }
             if (card.guest && wantsRemedy(v)) note(lines, context.getString(R.string.doctor_host_only), false);
             if (card.hostNote != null && !card.guest && wantsBitrate(v)) note(lines, card.hostNote, false);
+        }
+        if (card.undoWifiKeepAwake) {
+            lines.add(new Line("undo_wifi_keepawake", context.getString(R.string.doctor_undo_wifi_keepawake), false,
+                    R.drawable.ic_arrow_back, controller::undoWifiKeepAwake));
         }
         if (card.undoKbps > 0) {
             lines.add(new Line("undo_bitrate", context.getString(R.string.doctor_undo_bitrate, mbps(card.undoKbps)), false,
@@ -136,6 +145,15 @@ public final class StreamDoctorSheet implements StreamDoctorController.View {
         if (card.undoSize != null) {
             lines.add(new Line("undo_resolution", context.getString(R.string.doctor_undo_resolution, card.undoSize[0],
                     card.undoSize[1]), false, R.drawable.ic_arrow_back, controller::undoResize));
+        }
+        for (StreamProblems.Colour colour : card.colours) {
+            note(lines, colour.text(context.getResources()), false);
+            String button = colour.button(context.getResources());
+            if (button != null) {
+                // The undo stands where its remedy did, and the focus with it.
+                lines.add(new Line("colour_" + colour.remedy, button, false,
+                        colour.undo ? R.drawable.ic_arrow_back : R.drawable.ic_monitor, () -> controller.press(colour)));
+            }
         }
         if (!gathering) {
             for (StreamDoctorVerdict.Advice advice : v.advice) {
@@ -271,8 +289,11 @@ public final class StreamDoctorSheet implements StreamDoctorController.View {
     private String advice(StreamDoctorVerdict.Advice a) {
         switch (a.kind) {
             case "wired_or_quieter_wifi": return context.getString(R.string.doctor_advice_wifi);
+            case "wifi_keep_awake": return context.getString(R.string.doctor_advice_wifi_keepawake);
             case "periodic_scans":
                 return context.getString(R.string.doctor_advice_scans, WifiDiagnostics.period(context, a.periodMs));
+            case "router_scan": return WifiDiagnostics.routerScan(context, a.returnsMs, a.pauseMs);
+            case "stop_scans": return context.getString(R.string.doctor_advice_stop_scans);
             case "raise_receive_buffer": return context.getString(R.string.doctor_advice_receive_buffer);
             case "ease_the_pc": return context.getString(R.string.doctor_advice_ease_pc);
             case "lower_frame_rate": return context.getString(R.string.doctor_advice_frame_rate);

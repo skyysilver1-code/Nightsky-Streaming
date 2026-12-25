@@ -145,6 +145,150 @@ fn h264_frames_in_order() {
 }
 
 #[test]
+fn only_large_frames_count_for_the_speed_of_the_way() {
+    let mut host = Host::new();
+    let mut rx = VideoReceiver::new(config(0x1));
+    let mut events = Vec::new();
+    let mut now_us = 1_000_000;
+    let mut arrived_us = 0;
+    for (payload, kind) in [(h264_idr(), 2), (h264_p(5_000), 1), (h264_p(60_000), 1)] {
+        let first_us = now_us;
+        for packet in host.frame(&payload, kind) {
+            rx.receive(&packet, now_us, &mut events);
+            now_us += 100;
+        }
+        arrived_us = now_us - first_us;
+    }
+    let frames = frames(&events);
+    let stats = rx.stats();
+    assert_eq!(stats.large_frame_bytes, frames[2].data().len() as u64);
+    // From its first packet to the one that completed it.
+    assert!(
+        stats.large_frame_us > 0 && stats.large_frame_us < arrived_us,
+        "{} of {arrived_us}",
+        stats.large_frame_us
+    );
+}
+
+#[test]
+fn repaired_interior_shards_use_the_tunnels_wire_size() {
+    let payload: Vec<u8> = (0..18_000u32).map(|i| (i * 7) as u8).collect();
+    for (wire, announced) in [(1280, 1360), (1264, 1360), (1312, 1392), (1392, 1392)] {
+        let mut host = Host::with_packet_size(wire);
+        let mut packets = host.frame(&payload, 2);
+        let data = (payload.len() + 8).div_ceil(wire - 16);
+        // A host can omit the final shard's zero padding. Parity is still full width.
+        packets[data - 1].truncate(32 + (payload.len() + 8) % (wire - 16));
+        packets.remove(3);
+        let mut rx = VideoReceiver::new(VideoConfig {
+            packet_size: announced,
+            ..config(0x1000)
+        });
+        let mut events = Vec::new();
+        for packet in packets {
+            rx.receive(&packet, 5, &mut events);
+        }
+        assert_eq!(rx.stats().packets_recovered, 1);
+        assert_eq!(frames(&events).len(), 1);
+        assert_eq!(frames(&events)[0].data(), payload, "{wire} vs {announced}");
+    }
+}
+
+#[test]
+fn a_truncated_parity_packet_cannot_silently_shorten_a_repair() {
+    let packets = Host::new().frame(&[7; 5000], 2);
+    let mut rx = VideoReceiver::new(config(0x1000));
+    let mut events = Vec::new();
+    for i in [0, 1, 3, 4] {
+        rx.receive(&packets[i], 1, &mut events);
+    }
+    rx.receive(&packets[5][..512], 2, &mut events);
+    assert_eq!(rx.stats().packets_recovered, 0);
+    assert!(frames(&events).is_empty());
+    rx.receive(&packets[2], 3, &mut events);
+    assert_eq!(frames(&events)[0].data(), &[7; 5000]);
+}
+
+#[test]
+fn a_short_tail_cannot_vouch_for_truncated_parity_when_the_first_shard_is_missing() {
+    let payload = [7; 1290];
+    let mut host = Host::with_packet_size(1280);
+    let packets = host.frame(&payload, 2);
+    let mut rx = VideoReceiver::new(VideoConfig {
+        packet_size: 1360,
+        ..config(0x1000)
+    });
+    let mut events = Vec::new();
+    // Two data shards. The final shard has 34 payload bytes after its headers.
+    rx.receive(&packets[1][..66], 1, &mut events);
+    rx.receive(&packets[2][..512], 2, &mut events);
+    assert_eq!(rx.stats().packets_recovered, 0);
+    assert!(frames(&events).is_empty());
+    assert!(fec_blocks(&events).is_empty());
+    // A genuine first shard can still complete the frame.
+    rx.receive(&packets[0], 3, &mut events);
+    assert_eq!(frames(&events)[0].data(), payload);
+}
+
+#[test]
+fn a_failed_width_check_reports_loss_if_the_missing_shard_never_arrives() {
+    let mut host = Host::with_packet_size(1280);
+    let mut rx = VideoReceiver::new(VideoConfig {
+        rfi: true,
+        packet_size: 1360,
+        ..config(0x1000)
+    });
+    for packet in host.frame(&[42; 12], 2) {
+        rx.receive(&packet, 0, &mut Vec::new());
+    }
+    rx.frame_decoded(FrameType::Idr);
+    let packets = host.frame(&[7; 1290], 1);
+    let mut events = Vec::new();
+    rx.receive(&packets[1][..66], 100, &mut events);
+    rx.receive(&packets[2][..512], 200, &mut events);
+    rx.expire_reorder(1_200, &mut events);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
+    )));
+    rx.expire_reorder(1_001_200, &mut events);
+    assert!(fec_blocks(&events)[0].unrecovered);
+    assert_eq!(rx.stats().packets_recovered, 0);
+    assert!(frames(&events).is_empty());
+}
+
+#[test]
+fn parity_alone_can_establish_a_tunnel_width_for_a_missing_first_shard() {
+    for (wire, announced) in [
+        (1280, 1360),
+        (1264, 1360),
+        (1312, 1392),
+        (1296, 1392),
+        (1024, 1024),
+    ] {
+        for size in [42, wire + 10] {
+            let payload: Vec<_> = (0..size).map(|i| (i * 13) as u8).collect();
+            let mut packets = Host::with_packet_size(wire).frame(&payload, 2);
+            let data = packets.len() - 1;
+            packets[data - 1].truncate(32 + (size + 8) % (wire - 16));
+            if data == 1 {
+                packets[1].truncate(32 + size + 8);
+            }
+            let mut rx = VideoReceiver::new(VideoConfig {
+                packet_size: announced,
+                ..config(0x1000)
+            });
+            let mut events = Vec::new();
+            for packet in packets[1..].iter().rev() {
+                rx.receive(packet, 1, &mut events);
+            }
+            assert_eq!(rx.stats().packets_recovered, 1);
+            assert_eq!(frames(&events)[0].data(), payload, "{wire} vs {announced}");
+        }
+    }
+}
+
+#[test]
 fn recovers_lost_data_from_parity() {
     let mut host = Host::new();
     let mut rx = VideoReceiver::new(config(0x1000));
@@ -249,7 +393,7 @@ fn finished_blocks_are_counted_for_the_fec_report() {
     };
     assert_eq!(fec_blocks(&events), [recovered]);
 
-    // Three lost are past the parity: the block ends unrecovered when the next one begins.
+    // Three lost are past the parity. The block ends when the reorder grace expires.
     events.clear();
     for (i, packet) in host.frame(&payload, 1).iter().enumerate() {
         if ![1, 4, 6].contains(&i) {
@@ -260,6 +404,7 @@ fn finished_blocks_are_counted_for_the_fec_report() {
     for packet in host.frame(&payload, 1) {
         rx.receive(&packet, 7, &mut events);
     }
+    rx.expire_reorder(1007, &mut events);
     let lost = FecBlock {
         frame: 2,
         arrived_shards: 8,
@@ -273,7 +418,7 @@ fn finished_blocks_are_counted_for_the_fec_report() {
     events.clear();
     let packets = host.frame(&payload, 1);
     for packet in &packets[..9] {
-        rx.receive(packet, 8, &mut events);
+        rx.receive(packet, 1008, &mut events);
     }
     let early = FecBlock {
         frame: 4,
@@ -379,7 +524,7 @@ fn a_late_packet_in_a_block_without_parity_is_not_a_lost_frame() {
         .iter()
         .all(|b| b.missing_shards == 0 && !b.unrecovered));
 
-    // A packet that never comes is still reported, when the next frame begins.
+    // A packet that never comes is reported once the next frame exhausts the grace.
     events.clear();
     let gone = host.frame(&h264_p(5000), 1);
     for (i, packet) in gone.iter().enumerate() {
@@ -391,10 +536,11 @@ fn a_late_packet_in_a_block_without_parity_is_not_a_lost_frame() {
     for packet in host.frame(&h264_p(5000), 1) {
         rx.receive(&packet, 4, &mut events);
     }
+    rx.expire_reorder(1004, &mut events);
     assert!(lost(&events));
     assert!(fec_blocks(&events)[0].unrecovered);
 
-    // With parity, a block missing more than it can rebuild is still reported at once (on a
+    // With parity, a persistent gap is reported before the following frame (on a
     // fresh receiver: the late packet above stops guesses for a while).
     let mut host = Host::new();
     let mut rx = VideoReceiver::new(VideoConfig {
@@ -413,6 +559,7 @@ fn a_late_packet_in_a_block_without_parity_is_not_a_lost_frame() {
             rx.receive(packet, 5, &mut events);
         }
     }
+    rx.expire_reorder(1005, &mut events);
     assert!(lost(&events), "speculative loss with parity");
 }
 
@@ -485,6 +632,79 @@ fn a_speculative_invalidation_does_not_discard_a_complete_or_repaired_frame() {
 }
 
 #[test]
+fn a_wide_reorder_across_reads_does_not_invalidate_a_good_frame() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    let payload = h264_p(8800);
+    let packets = host.frame(&payload, 1);
+    for (n, index) in [0, 5, 1, 2, 3, 4, 6, 7, 8].into_iter().enumerate() {
+        rx.receive_in_batch(&packets[index], 17_000 + 40 * n as u64, true, &mut events);
+    }
+    assert_eq!(frames(&events).len(), 1);
+    assert_eq!(&frames(&events)[0].data()[..payload.len()], payload);
+    assert_eq!(frames(&events)[0].enqueue_time_us, 17_320);
+    assert_eq!(rx.stats().frame_drops, 0);
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { .. } | VideoSignal::RequestIdr)
+    )));
+}
+
+#[test]
+fn even_a_reported_gap_can_still_be_repaired_before_the_frame_is_retired() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    let payload = h264_p(5000);
+    let packets = host.frame(&payload, 1);
+    for i in [0, 3, 4, 5] {
+        rx.receive_in_batch(&packets[i], 17_000, true, &mut events);
+    }
+    assert_eq!(rx.reorder_deadline_us(), Some(18_000));
+    rx.expire_reorder(18_000, &mut events);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
+    )));
+    assert_eq!(rx.stats().frame_drops, 0);
+    rx.receive_in_batch(&packets[1], 18_050, true, &mut events);
+    assert_eq!(rx.stats().packets_recovered, 1);
+    assert_eq!(&frames(&events)[0].data()[..payload.len()], payload);
+    assert_eq!(rx.reorder_deadline_us(), None);
+}
+
+#[test]
+fn an_unanswered_speculative_invalidation_retries_an_idr_while_idle() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    let packets = host.frame(&h264_p(5000), 1);
+    for i in [0, 4, 5] {
+        rx.receive(&packets[i], 17_000, &mut events);
+    }
+    rx.expire_reorder(18_000, &mut events);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
+    )));
+    assert_eq!(rx.stats().frame_drops, 0);
+    let due = rx.reorder_deadline_us().expect("idle retry after RFI");
+    assert!((18_001..=1_017_000).contains(&due));
+    events.clear();
+    rx.expire_reorder(due - 1, &mut events);
+    assert!(events.is_empty());
+    rx.expire_reorder(due, &mut events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, VideoEvent::Signal(VideoSignal::RequestIdr)))
+            .count(),
+        1
+    );
+    assert_eq!(rx.stats().frame_drops, 1);
+    // The session's normal confirmed-loss backstop now owns further retries.
+    assert_eq!(rx.reorder_deadline_us(), None);
+}
+
+#[test]
 fn a_speculative_invalidation_still_reports_real_loss_early_and_only_once() {
     let (mut host, mut rx) = after_decoded_idr_with_rfi();
     let mut events = Vec::new();
@@ -512,17 +732,141 @@ fn a_speculative_invalidation_still_reports_real_loss_early_and_only_once() {
     rx.receive_in_batch(&packets[5], 18_100, true, &mut events);
     let repair = host.frame(&h264_p(2000), 5);
     rx.receive(&repair[0], 34_000, &mut events);
-    assert_eq!(rx.stats().frame_drops, 1, "confirmed at the block boundary");
+    assert_eq!(rx.stats().frame_drops, 0);
     for packet in &repair[1..] {
         rx.receive(packet, 34_100, &mut events);
     }
+    rx.expire_reorder(35_000, &mut events);
+    assert_eq!(rx.stats().frame_drops, 1, "confirmed after the grace");
     assert_eq!(requests(&events), 1);
     assert_eq!(frames(&events).len(), 1);
     assert!(frames(&events)[0].after_invalidation);
 }
 
+/// Early loss requests for `frame` alone.
+fn early_requests(events: &[VideoEvent], frame: u32) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(event, VideoEvent::Signal(VideoSignal::InvalidateFrames { first, last })
+                if (*first, *last) == (frame, frame))
+        })
+        .count()
+}
+
+/// Stamps a frame's packets with a 90 kHz RTP time, as the host does.
+fn stamped(mut packets: Vec<Vec<u8>>, seconds: u32) -> Vec<Vec<u8>> {
+    for packet in &mut packets {
+        packet[4..8].copy_from_slice(&(seconds * 90_000).to_be_bytes());
+    }
+    packets
+}
+
 #[test]
-fn loss_of_the_whole_tail_is_reported_as_soon_as_the_next_block_starts() {
+fn a_loss_after_a_plain_reorder_is_still_reported_early() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    // Frame 2: two packets swap places. Nothing was lost and nothing is asked.
+    let packets = host.frame(&h264_p(5000), 1);
+    for (n, index) in [0, 2, 1, 3, 4, 5, 6].into_iter().enumerate() {
+        if let Some(packet) = packets.get(index) {
+            rx.receive_in_batch(packet, 17_000 + 40 * n as u64, true, &mut events);
+        }
+    }
+    assert_eq!(frames(&events).len(), 1);
+    assert_eq!(early_requests(&events, 2), 0);
+    assert_eq!(rx.reorder_deadline_us(), None);
+
+    // Frame 3 loses more than its parity repairs: asked after the 1 ms grace, without
+    // waiting for the next frame.
+    let packets = host.frame(&h264_p(5000), 1);
+    for index in [0, 3, 4, 5] {
+        rx.receive_in_batch(&packets[index], 34_000, true, &mut events);
+    }
+    assert_eq!(rx.reorder_deadline_us(), Some(35_000));
+    rx.expire_reorder(34_999, &mut events);
+    assert_eq!(early_requests(&events, 3), 0, "inside the grace");
+    rx.expire_reorder(35_000, &mut events);
+    assert_eq!(early_requests(&events, 3), 1);
+}
+
+#[test]
+fn a_reorder_every_frame_asks_for_nothing_inside_the_grace() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    for frame in 0..200u64 {
+        let packets = host.frame(&h264_p(5000), 1);
+        let at = 17_000 + 16_667 * frame;
+        // The gap passes the parity for 900 us, then the late packets arrive.
+        for (index, late) in [(0, 0), (3, 40), (4, 80), (1, 900), (2, 940), (5, 980)] {
+            rx.receive_in_batch(&packets[index], at + late, true, &mut events);
+            rx.expire_reorder(at + late, &mut events);
+        }
+    }
+    assert_eq!(frames(&events).len(), 200);
+    assert_eq!(rx.stats().frame_drops, 0);
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { .. } | VideoSignal::RequestIdr)
+    )));
+}
+
+#[test]
+fn each_wrong_prediction_stops_early_requests_for_five_minutes() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    // Sends one frame at `seconds` with a gap that outlasts the grace. Returns whether the
+    // client asked early. The late packets then complete it.
+    let mut late_frame = |frame: u32, seconds: u32| {
+        let packets = stamped(host.frame(&h264_p(5000), 1), seconds);
+        let at = u64::from(seconds) * 1_000_000;
+        for index in [0, 3, 4] {
+            rx.receive_in_batch(&packets[index], at, true, &mut events);
+        }
+        rx.expire_reorder(at + 1_000, &mut events);
+        let asked = early_requests(&events, frame) == 1;
+        for index in [1, 2, 5] {
+            rx.receive_in_batch(&packets[index], at + 3_000, true, &mut events);
+        }
+        asked
+    };
+    assert!(late_frame(2, 1), "the first gap is predicted lost");
+    // The prediction was wrong. Reordering this long goes on, nothing more is asked, and the
+    // pause runs from the wrong prediction, not from the last reordered packet.
+    for (frame, seconds) in [(3, 2), (4, 150), (5, 301)] {
+        assert!(!late_frame(frame, seconds), "paused at {seconds} s");
+    }
+    assert!(late_frame(6, 302), "predicts again after the pause");
+    for (frame, seconds) in [(7, 303), (8, 602)] {
+        assert!(!late_frame(frame, seconds), "paused again at {seconds} s");
+    }
+    assert!(late_frame(9, 603));
+    assert_eq!(frames(&events).len(), 8, "every frame completed");
+    assert_eq!(rx.stats().frame_drops, 0);
+}
+
+/// Older Sunshine hosts leave every RTP timestamp at zero.
+#[test]
+fn the_pause_after_a_wrong_prediction_ends_without_rtp_timestamps() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    for (frame, seconds, asks) in [(2, 1u64, true), (3, 300, false), (4, 302, true)] {
+        let packets = stamped(host.frame(&h264_p(5000), 1), 0);
+        let at = seconds * 1_000_000;
+        for index in [0, 3, 4] {
+            rx.receive_in_batch(&packets[index], at, true, &mut events);
+        }
+        rx.expire_reorder(at + 1_000, &mut events);
+        assert_eq!(early_requests(&events, frame) == 1, asks, "at {seconds} s");
+        for index in [1, 2, 5] {
+            rx.receive_in_batch(&packets[index], at + 3_000, true, &mut events);
+        }
+    }
+    assert_eq!(frames(&events).len(), 3, "every frame completed");
+}
+
+#[test]
+fn loss_of_the_whole_tail_is_confirmed_when_the_next_block_exhausts_its_grace() {
     let (mut host, mut rx) = after_decoded_idr_with_rfi();
     let mut events = Vec::new();
     let packets = host.frame(&h264_p(5000), 1);
@@ -531,8 +875,13 @@ fn loss_of_the_whole_tail_is_reported_as_soon_as_the_next_block_starts() {
     assert_eq!(rx.stats().frame_drops, 0);
 
     let next = host.frame(&h264_p(5000), 1);
-    rx.receive_in_batch(&next[0], 17_200, false, &mut events);
+    rx.receive_in_batch(&next[0], 17_200, true, &mut events);
+    assert_eq!(rx.stats().frame_drops, 0);
+    rx.expire_reorder(18_199, &mut events);
+    assert_eq!(rx.stats().frame_drops, 0);
+    rx.expire_reorder(18_200, &mut events);
     assert_eq!(rx.stats().frame_drops, 1);
+    assert_eq!(rx.reorder_deadline_us(), None);
     assert!(events.iter().any(|e| matches!(
         e,
         VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
@@ -1043,6 +1392,46 @@ fn encrypted_gf16_trailing_parity_pre_drops_without_feedback_and_tallies_with_fe
         "trailing GF(2^16) parity should pre-drop before AEAD when feedback is disabled"
     );
 
+    // A socket slot is consumed synchronously, including authentication failures.
+    // A future frame held in lookahead must survive immediate slot reuse.
+    let mut slot_rx = VideoReceiver::new(cfg.clone());
+    slot_rx.enable_gf16();
+    slot_rx.enable_transport_feedback();
+    let mut slot_events = Vec::new();
+    let mut feed = |rx: &mut VideoReceiver, mut bytes: Vec<u8>, at: u64| {
+        let header = bytes[..ENC_VIDEO_HEADER_SIZE].to_vec();
+        let mut packet = Some(ReceiveDatagram::Slot(&mut bytes));
+        while rx.receive_step(packet.take(), at, true, false, &mut slot_events) {}
+        assert_eq!(header, bytes[..ENC_VIDEO_HEADER_SIZE]);
+        bytes.fill(0xcc);
+    };
+    let mut invalid = encrypt(pkts[0].clone(), 0, 1);
+    invalid[16] ^= 1;
+    feed(&mut slot_rx, invalid, 999);
+    assert_eq!(slot_rx.stats().decrypt_failures, 1);
+    assert!(
+        slot_rx
+            .gf16
+            .as_ref()
+            .unwrap()
+            .assembler
+            .current_frame()
+            .is_none()
+    );
+    feed(&mut slot_rx, encrypt(pkts[0].clone(), 1, 1), 1_000);
+    assert!(slot_rx.pools.packets.is_empty());
+    let future = build_gf16_frame(2, &payload);
+    feed(&mut slot_rx, encrypt(future[0].clone(), 2, 2), 1_050);
+    assert_eq!(slot_rx.lookahead.len(), 1);
+    feed(&mut slot_rx, encrypt(pkts[1].clone(), 3, 1), 1_100);
+    feed(&mut slot_rx, encrypt(future[1].clone(), 4, 2), 1_150);
+    assert_eq!(frames(&slot_events).len(), 2);
+    assert!(
+        frames(&slot_events)
+            .iter()
+            .all(|frame| frame.data() == payload)
+    );
+
     // 2. With TransportFeedback: trailing parity is authenticated and tallied with zero 0xFFFF.
     let mut rx_fb = VideoReceiver::new(cfg);
     rx_fb.enable_gf16();
@@ -1193,6 +1582,7 @@ fn gf16_clean_gap_invalidates_immediately_and_emits_fec_status() {
         )),
         "clean GF(2^16) gap 1 -> 3 must emit InvalidateFrames immediately: {events:?}"
     );
+    assert_eq!(rx.stats().newest_frame, 3, "the lost frame counts as sent");
 
     // Complete frame 3 via recovery with duplicate shard 0 (drop data shard 1, replay data shard 0, send parity).
     events.clear();
@@ -1251,6 +1641,7 @@ fn gf16_clean_gap_invalidates_immediately_and_emits_fec_status() {
         ..rubylight_protocol::fec_gf16::PAYLOAD_OFFSET + 6]
         .copy_from_slice(&(2048u16).to_le_bytes());
     rx.receive(&bad_f5, 1_048_000, &mut events);
+    rx.expire_reorder(1_049_000, &mut events);
     let f4_status_pos = events
         .iter()
         .position(|e| {
@@ -1452,3 +1843,4 @@ pub(crate) mod early_chunks;
 mod multi_block;
 mod sei;
 mod slice_delivery;
+mod still_picture;

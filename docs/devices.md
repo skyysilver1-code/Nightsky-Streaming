@@ -11,7 +11,7 @@ Nothing on this page sends data automatically. You decide whether and where to s
 Neither tool needs a PC.
 
 1. **Decoder benchmark.** On Android 10 and later, Nightjar times each hardware decoder once per app version, and again after **HEVC low-latency flags** changes. It decodes a short 1920×1080, 60 FPS game-like clip in H.264, HEVC and AV1, one frame at a time, with the low-latency settings a stream uses, and records the median decode time per frame. It runs in the background when the home screen opens after the first stream, because the decoder choice depends on the GPU that the first stream records. Afterwards, the help text of **Settings → Video → Video codec** shows the measured times.
-2. **Latency benchmark.** Open **Settings → Advanced → Latency benchmark** and tap **Start 10-second test**. Touch the screen, move a mouse or press controller buttons during the test so that it also collects input samples. Close other apps and keep the device plugged in; power saving changes the timing.
+2. **Latency benchmark.** Open **Settings → Debug → Latency benchmark** and tap **Start 10-second test**. Touch the screen, move a mouse or press controller buttons during the test so that it also collects input samples. Close other apps and keep the device plugged in; power saving changes the timing.
 3. Tap **Share results** on the same screen. Nightjar shows the exact text it would share and offers **Copy**, **Share** (Android's share sheet) and **Open report form**, which copies the text and opens the public GitHub form for device results.
 
 On Nightjar Desktop, **Copy results** on the same page puts the text on the clipboard. A session with no clipboard (a tty, with no desktop) writes it to `device-results.json` in Nightjar's config folder instead, `~/.config/nightjar` on Linux, and shows the path.
@@ -31,6 +31,7 @@ The text is JSON with these parts:
 | `decoderBenchmark.clip` | Size and frame rate of the test clip, for example `1920x1080@60`. |
 | `backend` | Desktop decode backend (`VAAPI`, `D3D11VA`, `VideoToolbox`, `Vulkan`, `NVDEC`, `V4L2 M2M`, or `software`). Omitted on Android. |
 | `medianDecodeMs` | Median time from queuing one frame to getting it back from the decoder, in milliseconds. Lower is better. A 120 FPS frame lasts 8.3 ms, so decode times near that leave no headroom. |
+| `medianChipDecodeMs` | **Decoded by the chip**, desktop only: the same time until the graphics chip has finished the picture. Many of its decoders hand the picture on as soon as the chip has the job, so `medianDecodeMs` is much shorter there. With `D3D11VA` it holds a copy for display too. Left out where the decoder waits for the finished picture itself. |
 | `featureLowLatency` | Whether the decoder advertises Android's standard low-latency mode; `null` if not recorded. |
 | `vendorLowLatencyKeys` | The vendor low-latency keys the decoder declares. They describe capabilities: with vendor or HEVC low-latency flags turned off, a stream leaves them unset. An empty list means the decoder declares none; `null` means unknown (Android 11 or older, or recorded by an older version). |
 | `latencyTest.panelHz` | The refresh rate the display reports. |
@@ -54,17 +55,17 @@ Tap **Open report form** in the **Share results** dialog, or open the [device re
 - for a TV or TV box, the output resolution and refresh rate set in Android;
 - for a stream on the same device, the codec, resolution, frame rate and the decode timing from the Debug overlay (see [performance overlay](video-and-latency.md#performance-overlay)).
 
-**Posted results are public.** Anyone can read the issue, and the results text is copied into the [device results page](https://ramazankara.github.io/nightjar/devices.html) on the Nightjar website. Remove any line you do not want to publish before you post. To take results down, comment on the issue or open a new one.
+**Posted results are public.** Anyone can read the issue, and the measured values go into the table below, which is also on the Nightjar website. Remove any line you do not want to publish before you post. To take results down, comment on the issue or open a new one.
 
 ### For maintainers
 
-A normal report needs no action. When a "Device results" issue is opened or edited, the [Device results workflow](../.github/workflows/device-results.yml) checks the form (the Publishing box must be ticked), validates the results text with the rules below, adds the entry to `site/data/device-results.json`, regenerates the measured table on this page, copies the data file to the `gh-pages` branch for the website, comments and closes the issue. It leaves the issue open when "Stream on this device" has text. When a check fails it replies once with the specific problems; editing the issue runs it again, and editing an issue that is already in the table replaces its entry. A `note` field on an entry in the data file adds a maintainer comment to its Notes cell.
+A normal report needs no action. When a "Device results" issue is opened or edited, the [Device results workflow](../.github/workflows/device-results.yml) checks the form (the Publishing box must be ticked), validates the results text with the rules below, adds the entry to `site/data/device-results.json`, regenerates the measured table on this page, comments and closes the issue. It leaves the issue open when "Stream on this device" has text. When a check fails it replies once with the specific problems; editing the issue runs it again, and editing an issue that is already in the table replaces its entry. A `note` field on an entry in the data file adds a maintainer comment to its Notes cell.
 
-Manual fallback, for example when the workflow is unavailable: save the results text from the issue to a file and run `node scripts/add-device-results.mjs results.txt --issue <number> --name "<device>" --docs docs/devices.md` (add `--dry-run` first to see the entry, `--replace` to update an issue that is already in the table). The script accepts format version 1 only, keeps only the fields documented above, and refuses text that looks like an address, e-mail address, ID, token, file path or markup. It appends the entry to `site/data/device-results.json`, which the site renders, and regenerates the table between the `device-results` markers below with `scripts/device-docs.mjs`; CI fails when the table and the data disagree. Then close the issue and copy the data file to `data/device-results.json` on the `gh-pages` branch.
+Manual fallback, for example when the workflow is unavailable: save the results text from the issue to a file and run `node scripts/add-device-results.mjs results.txt --issue <number> --name "<device>" --docs docs/devices.md` (add `--dry-run` first to see the entry, `--replace` to update an issue that is already in the table). The script accepts format version 1 only, keeps only the fields documented above, and refuses text that looks like an address, e-mail address, ID, token, file path or markup. It appends the entry to `site/data/device-results.json` and regenerates the table between the `device-results` markers below with `scripts/device-docs.mjs`; CI fails when the table and the data disagree. Then close the issue.
 
 ## Devices
 
-Measured values are median decode times in milliseconds from the decoder benchmark (1920×1080, 60 FPS clip, decoded on the device, no host or network involved). "To measure" means no results have been sent yet. The full results text of each report, including the latency test, is on the [device results page](https://ramazankara.github.io/nightjar/devices.html) and in the linked issue.
+Measured values are median decode times in milliseconds from the decoder benchmark (1920×1080, 60 FPS clip, decoded on the device, no host or network involved). "To measure" means no results have been sent yet. The full results text of each report, including the latency test, is in the linked issue.
 
 <!-- device-results:start -->
 <!-- Generated from site/data/device-results.json by scripts/device-docs.mjs. Edit the data, not this table. -->
@@ -98,31 +99,35 @@ Still to measure:
 
 ## HEVC low-latency compatibility
 
-If HEVC video stutters or freezes, set **Settings → Advanced → Low-latency decoding → Customize → HEVC low-latency flags** to **Off**. The setting has three values:
+If HEVC video looks like a slideshow from the start, open **Settings → Advanced**, expand **More settings** and find **HEVC low-latency flags** under **Compatibility**. If Nightjar already tells you it turned off the flags automatically, leave **Auto** selected. Otherwise try **Off** and reconnect.
+
+If video freezes after several minutes of smooth playback, save a problem report and note the time of the freeze before changing settings.
 
 | Value | Effect |
 | --- | --- |
-| **Auto** (default) | Uses the flags on every HEVC decoder except the newer Amlogic decoders (`c2.amlogic`) outside Fire TV, which configure normally and then show about one frame per second. Also disables HEVC reference-frame invalidation there and notifies once on stream start. Older `omx.amlogic` decoders and every Fire TV keep the flags. |
-| **On** | Uses the flags on every HEVC decoder, for firmware that has fixed the problem. |
+| **Auto** (default) | On non-Fire TV Amlogic Codec2 decoders (`c2.amlogic`), skips the optional HEVC low-latency flags and disables HEVC reference-frame invalidation (RFI). Nightjar shows a notice when this applies. Fire TV and older `omx.amlogic` decoders keep their usual low-latency settings. |
+| **On** | Requests low-latency flags even on affected Amlogic decoders. This can also re-enable HEVC RFI where supported. |
 | **Off** | Omits Android's and the vendors' optional low-latency flags for HEVC, in streams and in the decoder benchmark, and disables HEVC reference-frame invalidation. |
 
-The setting affects HEVC only; H.264 and AV1 are unchanged. Decoder performance hints have their own setting and fall back automatically when a decoder rejects them. While HEVC flags are off, the **Low-latency decoding** switch shows **Partly off**. Fire TV 3 (AFTN) on Fire OS 6 keeps the `vdec-lowlatency` compatibility flag in every case, because its Amlogic OMX decoder otherwise produces no HEVC frames; the Debug overlay shows that flag, while other decoders report their low-latency options as off.
+On an affected `c2.amlogic` decoder outside Fire TV, **Auto** and **Off** already have the same effect. Check the decoder name, **Tuning keys applied** and the RFI status in the problem report. A line showing only `priority=0` means Nightjar requested real-time scheduling without the optional low-latency flags. Nightjar retries without that hint if the decoder rejects it. The separate **Phone performance hints** switch affects CPU scheduling.
 
-Changing the setting discards earlier decoder benchmark results; return to the home screen after a stream to measure again. If **Off** does not improve playback, set it back to **Auto**.
+The HEVC setting leaves H.264 and AV1 unchanged. Fire TV 3 (AFTN) on Fire OS 6 always keeps `vdec-lowlatency` because its Amlogic OMX decoder otherwise returns no HEVC frames.
 
-Two third-party reports describe the same problem. The [Moonlight HEVC fix](https://github.com/Viktsolovevwork278/moonlight-android-hevc-fix/releases/tag/v1.0.0) reports slideshow-like playback with normal FPS statistics on the Xiaomi TV Stick MiTV-AYFR0 (Android TV 14, `c2.amlogic.hevc.decoder`), fixed for 1920×1080 at 60 FPS by omitting the options. A [Homatics S905X5M report](https://github.com/sven253/artemis-moonlight-android-hevc-fix#hevc-low-latency-options) identifies Android's low-latency flag as the cause on that firmware. Neither establishes a fix for every Amlogic chip, which is why measurements from more devices matter.
+Changing the HEVC setting discards earlier decoder benchmark results. Return to the home screen after a stream to measure again. If **Off** does not improve playback, restore **Auto**.
+
+Two reports describe slideshow-like playback from the start. The [Moonlight HEVC fix](https://github.com/Viktsolovevwork278/moonlight-android-hevc-fix/releases/tag/v1.0.0) reports a normal frame rate in the overlay despite the slideshow on the Xiaomi TV Stick MiTV-AYFR0 (Android TV 14, `c2.amlogic.hevc.decoder`). Omitting the options restored smooth 1080p60 playback in that test. A [Homatics S905X5M report](https://github.com/sven253/artemis-moonlight-android-hevc-fix#hevc-low-latency-options) identifies Android's low-latency flag as the cause on that firmware. Neither establishes a fix for every Amlogic chip, which is why measurements from more devices matter.
 
 ## Candidate per-chip changes
 
-Nightjar sets Android's standard low-latency flag and every vendor low-latency key a decoder declares (Qualcomm, Exynos and Tensor, Kirin, Amlogic, MediaTek Codec2 and NVIDIA keys), plus the MediaTek and Amazon `vdec-lowlatency` option on their older OMX decoders, subject to the [HEVC setting](#hevc-low-latency-compatibility) and the other decoder settings. With **Decoder performance hints** on (the default), Snapdragon decoders (except on Adreno 620 devices), NVIDIA Tegra and MediaTek decoders get the maximum operating rate, and other decoders the realtime priority hint. The decoder benchmark applies the same settings.
+Nightjar selects [decoder options](decoder-flags.md) automatically. The [HEVC setting](#hevc-low-latency-compatibility) controls the low-latency flags. The decoder can still receive a scheduling hint such as a requested operating rate or real-time priority. Check the applied keys in the problem report to see which options the decoder accepted.
 
-**Settings → Advanced → Compatibility → Chipset tuning**, off by default, adds two options on the first configure attempt only: `vdec-lowlatency` on MediaTek `c2.mtk` decoders, and on Exynos decoders the operating rate the decoder declares for the stream size, together with the realtime priority hint. The ideas below need measurements before any further tuning ships:
+On the first configuration attempt, Nightjar can try `vdec-lowlatency` on MediaTek Codec2 AVC and HEVC decoders and an operating rate based on the stream size on Exynos. To compare these options, use test builds that differ only in the option being measured.
 
 | Chip family | What to measure | How to tell |
 | --- | --- | --- |
-| MediaTek Dimensity (Codec2 decoders) | Decode time with and without **Chipset tuning**; whether the CPU boost key changes decode time on a cool and on a warm device. | Decode time from a stream's statistics with and without, several runs each; the decoder benchmark (`medianDecodeMs`) always runs without it. |
-| Samsung Exynos and Google Tensor | Whether **Chipset tuning**'s declared operating rate behaves better than the realtime priority hint alone on Exynos; Tensor's `c2.google` decoders get their declared rate without it. A maximum operating rate has crashed decoders on other chips, so it stays opt-in. | The Debug overlay decode timing during a 120 FPS stream, with and without; the decoder benchmark runs without it. |
-| Amlogic TV boxes | Whether the HEVC reference-frame and low-latency workarounds that apply to Fire TV also suit Google TV and Xiaomi boxes. | `medianDecodeMs` for HEVC and AV1; whether the stream shows frames at all. |
+| MediaTek Dimensity (Codec2 decoders) | Whether the CPU boost key changes decode time on a cool and on a warm device. | Compare several streams at the same resolution and frame rate with and without the key. |
+| Samsung Exynos and Google Tensor | Whether a requested operating rate improves on the real-time priority hint alone. | Compare the Debug overlay decode timing during the same 120 FPS stream on each build. |
+| Amlogic TV boxes | Whether HEVC starts smoothly and keeps producing pictures over a longer session. | Record the model, decoder, applied keys, RFI status and timestamps of any warnings about inputs with zero outputs. |
 | MediaTek Pentonic TVs | Whether a different frame pacing mode stops the compositor from dropping frames. This is a display problem, not a decoder one. | `frameIntervalMs` in the latency test and estimated display drops in the Debug overlay. |
 | Android TV audio | Audio delay on Android TV 14, which these tools do not measure. | A camera or an audio-video sync test against the host. |
 

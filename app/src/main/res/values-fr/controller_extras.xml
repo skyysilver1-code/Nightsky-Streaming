@@ -1,16 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Controller and keyboard options -->
-    <string name="title_checkbox_mouse_emulation_fixed_step">Souris manette pas à pas</string>
+    <string name="title_checkbox_mouse_emulation_fixed_step">Souris à la manette pas à pas</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">En mode souris à la manette, maintenez X pour déplacer le curseur par pas fixes en pixels sur les petits éléments. Appuyez sur Y pour changer le pas (1–128 px).</string>
-    <string name="stream_mouse_step">Pas de la souris : %1$d px</string>
     <string name="title_checkbox_capture_system_keys">Envoyer les touches système</string>
-    <string name="title_checkbox_back_as_meta">Retour du clavier en touche Windows</string>
+    <string name="title_checkbox_back_as_meta">Touche Retour comme touche Windows</string>
     <string name="summary_checkbox_back_as_meta">Associe la touche Retour d’un clavier physique à la touche Windows au lieu d’Esc. Le geste Retour d’Android et le raccourci du Centre de contrôle restent actifs.</string>
-    <string name="title_checkbox_right_alt_as_meta">Alt droite comme touche Windows</string>
+    <string name="title_checkbox_right_alt_as_meta">Alt droit comme touche Windows</string>
     <string name="summary_checkbox_right_alt_as_meta">Associe Alt droit à la touche Windows/Command. Laissez désactivé si vous utilisez AltGr pour les caractères spéciaux.</string>
     <string name="title_checkbox_keyboard_follows_text_fields">Ouvrir automatiquement le clavier dans les champs texte</string>
-    <string name="summary_checkbox_keyboard_follows_text_fields">Ouvre automatiquement le clavier à l’écran lorsqu’un champ texte est sélectionné sur le PC et le referme ensuite. Nécessite la prise en charge du PC.</string>
+    <string name="summary_checkbox_keyboard_follows_text_fields">Ouvre automatiquement le clavier à l’écran lorsqu’un champ texte est sélectionné sur le PC et le referme ensuite. Nécessite un PC compatible.</string>
 
     <!-- Controller test page -->
     <string name="controller_test_title">Test de la manette</string>
@@ -33,7 +32,7 @@
     <string name="controller_test_rumble_left_trigger">Gâchette gauche</string>
     <string name="controller_test_rumble_right_trigger">Gâchette droite</string>
     <string name="controller_test_rumble_stop">Arrêter</string>
-    <string name="controller_test_rumble_disabled_note">Désactiver les vibrations est activé : les streams ne vibreront pas. Ces tests vibrent quand même.</string>
+    <string name="controller_test_rumble_disabled_note">« Désactiver les vibrations » est activé : les streams ne feront pas vibrer la manette. Ces tests, si.</string>
     <string name="controller_test_lights">Lumières</string>
     <string name="controller_test_light_red">Rouge</string>
     <string name="controller_test_light_green">Vert</string>
@@ -46,14 +45,35 @@
     <string name="controller_test_touchpad">Pavé tactile</string>
     <string name="controller_test_touch_none">Touchez le pavé tactile pour voir où.</string>
     <string name="controller_test_touch_at">Doigt à %1$d%% en largeur, %2$d%% en hauteur</string>
-    <string name="controller_test_misc">Share</string>
+    <string name="controller_test_misc">Partager</string>
     <string name="controller_test_not_available">Non disponible sur cette manette.</string>
     <string name="controller_test_needs_android_12">Nécessite Android 12 ou version ultérieure.</string>
 
     <!-- USB Switch Pro driver -->
     <string name="title_usb_switch_pro">Pilote Switch Pro USB</string>
-    <string name="summary_usb_switch_pro">Utilise le pilote USB de Nightsky pour le gyroscope, les vibrations, Home et Capture d’une Switch Pro filaire. Bluetooth utilise l’entrée Android standard.</string>
-    <string name="usb_switch_pro_denied">Pas d’accès USB ; la Switch Pro Controller reste sur l’entrée d’Android.\nRebranchez le câble pour réessayer.</string>
+    <string name="summary_usb_switch_pro">Utilise le pilote USB de Nightsky pour le gyroscope, les vibrations et les boutons Home et Capture d’une manette Switch Pro filaire. En Bluetooth, l’entrée Android standard est utilisée.</string>
+    <string name="usb_switch_pro_denied">Pas d’accès USB ; la manette Switch Pro reste gérée par Android.\nRebranchez le câble pour réessayer.</string>
     <string name="title_seekbar_mouse_emulation_sensitivity">Sensibilité de la souris à la manette</string>
     <string name="summary_seekbar_mouse_emulation_sensitivity">Vitesse du curseur en mode souris à la manette. Des valeurs basses facilitent la précision.</string>
+    <string name="controller_test_rumble_try">Essayer les vibrations</string>
+    <string name="controller_test_rumble_try_note">Nightsky ne connaît pas encore les vibrations de cette manette. Si vous les essayez, elle vibre pendant une demi-seconde. Nightsky demande ensuite si vous l’avez senti.</string>
+    <string name="controller_test_rumble_try_question">La manette a-t-elle vibré ?</string>
+    <string name="controller_test_rumble_try_message">Avec « Oui », les manettes de ce modèle vibrent aussi pendant les streams. Vous pouvez désactiver cela à nouveau sur cette page.</string>
+    <string name="controller_test_rumble_try_no">Non</string>
+    <string name="controller_test_rumble_try_refused">Nightsky a besoin de l’accès USB d’Android pour essayer les vibrations de cette manette.</string>
+    <string name="controller_test_rumble_try_failed">Nightsky n’a trouvé aucun moyen de faire vibrer cette manette. Ses vibrations restent désactivées.</string>
+    <string name="controller_test_rumble_try_not_felt">Les vibrations de cette manette restent désactivées. Si l’intensité réglée sur la manette elle-même est à 0, augmentez-la et réessayez.</string>
+    <string name="controller_test_rumble_forget">Désactiver à nouveau les vibrations</string>
+    <string name="controller_test_rumble_try_left">La manette s’est déconnectée pendant que Nightsky essayait ses vibrations. Si elle ne revient pas d’elle-même, reconnectez-la. Choisissez ensuite à nouveau « Essayer les vibrations ».</string>
+    <string name="controller_test_rumble_try_not_asked">Android n’a pas affiché sa question sur l’accès USB. Sans cet accès, Nightsky ne peut pas essayer les vibrations. Reconnectez la manette, puis choisissez à nouveau « Essayer les vibrations ».</string>
+    <string name="wired_xbox_rumble_title">Vibrations pour cette manette</string>
+    <string name="wired_xbox_rumble_question">Android ne peut pas faire vibrer cette manette. Nightsky le peut peut-être. Doit-il essayer pendant que vous jouez ?\n\nNightjar gère alors la manette pendant le stream, puis la rend à Android. La manette se déconnecte un instant. Android peut demander l’accès USB. Vous pourrez changer cela plus tard dans %1$s.</string>
+    <string name="wired_xbox_rumble_yes">Confier à Nightsky</string>
+    <string name="wired_xbox_rumble_no">Laisser à Android</string>
+    <string name="wired_xbox_rumble_denied">Sans accès USB, Nightsky ne peut pas faire vibrer cette manette. Vous pourrez autoriser l’accès plus tard dans %1$s.</string>
+    <string name="wired_xbox_rumble_not_returned">Android n’a pas repris la manette. Débranchez-la, puis rebranchez-la.</string>
+    <string name="wired_xbox_rumble_left_to_android">Nightsky ne fait plus vibrer cette manette. Vous pouvez changer cela dans %1$s.</string>
+    <string name="wired_xbox_rumble_note_on">Android ne peut pas faire vibrer cette manette. Nightsky essaie de le faire pendant que vous jouez.</string>
+    <string name="wired_xbox_rumble_note_off">Android ne peut pas faire vibrer cette manette. Nightsky le peut peut-être pendant que vous jouez.</string>
+    <string name="wired_xbox_rumble_note_always">Android ne peut pas faire vibrer cette manette. Pour que Nightsky s’en charge, activez « %1$s » dans les paramètres, puis reconnectez la manette.</string>
 </resources>

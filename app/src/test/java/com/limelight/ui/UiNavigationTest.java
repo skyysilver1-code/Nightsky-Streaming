@@ -47,10 +47,14 @@ public class UiNavigationTest {
     }
 
     private static void layout(AppCompatActivity activity) {
+        layout(activity, 1000, 800);
+    }
+
+    private static void layout(AppCompatActivity activity, int width, int height) {
         View root = activity.findViewById(android.R.id.content);
-        root.measure(View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY));
-        root.layout(0, 0, 1000, 800);
+        root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
+        root.layout(0, 0, width, height);
     }
 
     @Test
@@ -71,8 +75,6 @@ public class UiNavigationTest {
     @Test
     @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
     public void computerUpdateNoticeDoesNotOverlapTheNextGridRow() {
-        // Nightsky builds turn off the GitHub updater (githubUpdates=false), so no card carries a host update.
-        org.junit.Assume.assumeTrue(com.limelight.BuildConfig.GITHUB_UPDATES);
         ActivityController<Screen> controller = Robolectric.buildActivity(Screen.class).setup().visible();
         try {
             Screen screen = controller.get();
@@ -143,11 +145,11 @@ public class UiNavigationTest {
             Screen screen = controller.get();
             screen.setContentView(R.layout.activity_pc_view);
             layout(screen);
-            View search = screen.findViewById(R.id.discovery_search);
             View add = screen.findViewById(R.id.discovery_add);
-            assertSame(add, search.focusSearch(View.FOCUS_DOWN));
-            assertSame(search, add.focusSearch(View.FOCUS_UP));
-            assertEquals(search.getId(), add.getAccessibilityTraversalAfter());
+            View help = screen.findViewById(R.id.discovery_help);
+            assertSame(help, add.focusSearch(View.FOCUS_DOWN));
+            assertSame(add, help.focusSearch(View.FOCUS_UP));
+            assertEquals(add.getId(), help.getAccessibilityTraversalAfter());
 
             screen.setContentView(R.layout.activity_app_view);
             FrameLayout container = screen.findViewById(R.id.appFragmentContainer);
@@ -156,8 +158,14 @@ public class UiNavigationTest {
             grid.setAdapter(new ArrayAdapter<>(screen, android.R.layout.simple_list_item_1,
                     new String[] {"One", "Two", "Three"}));
             layout(screen);
-            View back = screen.findViewById(R.id.library_back);
-            assertSame(grid, back.focusSearch(View.FOCUS_DOWN));
+            // The page puts the grid under its head (AppViewChrome.place); the way there is by place, with no ids to name it.
+            View header = screen.findViewById(R.id.library_games_header);
+            assertTrue(header.getHeight() > 0);
+            ((ViewGroup.MarginLayoutParams) container.getLayoutParams()).topMargin = header.getHeight();
+            container.requestLayout();
+            layout(screen);
+            assertSame(grid, screen.findViewById(R.id.library_refresh).focusSearch(View.FOCUS_DOWN));
+            assertSame(grid, screen.findViewById(R.id.library_options).focusSearch(View.FOCUS_DOWN));
         } finally {
             controller.pause().stop().destroy();
         }
@@ -498,7 +506,7 @@ public class UiNavigationTest {
         AdaptiveGridView grid = (AdaptiveGridView) screen.getLayoutInflater().inflate(R.layout.pc_grid_view,
                 (ViewGroup) screen.findViewById(R.id.pcFragmentContainer), false);
         ((ViewGroup) screen.findViewById(R.id.pcFragmentContainer)).addView(grid);
-        grid.setColumnPolicy(true, false);
+        grid.setColumnPolicy(true, com.limelight.console.HomeView.Size.MEDIUM);
         grid.setAdapter(adapter);
         grid.setOnItemLongClickListener((parent, view, position, id) -> {
             menus.incrementAndGet();
@@ -525,10 +533,14 @@ public class UiNavigationTest {
             screen.findViewById(R.id.no_pc_found_layout).setVisibility(View.GONE);
             AdaptiveGridView grid = computerGrid(screen, new AtomicInteger());
             layout(screen);
+            // The list has the whole page; the page's code keeps its rows under the head.
+            grid.setPadding(0, screen.findViewById(R.id.pc_top_row).getBottom() + 8, 0, 0);
+            layout(screen);
             grid.requestFocus();
             grid.setSelection(0);
-            // On a phone the top row is above the list and the tabs below it; Nightsky's Up goes to Presets.
-            assertSame(screen.findViewById(R.id.custom_presets_button), grid.focusSearch(View.FOCUS_UP));
+            layout(screen);
+            // On a phone Add PC is above the list and the tabs below it.
+            assertSame(screen.findViewById(R.id.manuallyAddPc), grid.focusSearch(View.FOCUS_UP));
             View down = grid.focusSearch(View.FOCUS_DOWN);
             assertNotNull("DOWN from the PC list found nothing", down);
             assertSame(screen.findViewById(R.id.shell_bar_items), down.getParent());
@@ -579,12 +591,12 @@ public class UiNavigationTest {
             Screen screen = controller.get();
             screen.setContentView(R.layout.activity_pc_view);
             AdaptiveGridView grid = computerGrid(screen, new AtomicInteger());
-            layout(screen);
-            grid.setNumColumns(2);
-            layout(screen);
+            // The grid finds its columns itself: two PCs stand side by side across a TV.
+            layout(screen, 1920, 1080);
+            assertEquals(2, grid.getNumColumns());
             grid.requestFocus();
             grid.setSelection(0);
-            layout(screen);
+            layout(screen, 1920, 1080);
             press(grid, KeyEvent.KEYCODE_DPAD_RIGHT);
             assertFalse("a card with a neighbour does not stop on its options", grid.isActionMarked());
             assertEquals(1, grid.getSelectedItemPosition());
@@ -639,14 +651,11 @@ public class UiNavigationTest {
             grid.setSelection(0);
             layout(screen);
             View first = grid.getChildAt(0);
-            first.jumpDrawablesToCurrentState();
-            assertEquals("a TV PC tile scales to 1.05", 1.05f, first.getScaleX(), 0.001f);
+            assertTrue("the selected card wears the ring", ((PcRow) first).ringShown());
             press(grid, KeyEvent.KEYCODE_DPAD_RIGHT);
             layout(screen);
-            first.jumpDrawablesToCurrentState();
-            grid.getSelectedView().jumpDrawablesToCurrentState();
-            assertEquals(1f, first.getScaleX(), 0.001f);
-            assertEquals(1.05f, grid.getSelectedView().getScaleX(), 0.001f);
+            assertFalse(((PcRow) first).ringShown());
+            assertTrue(((PcRow) grid.getSelectedView()).ringShown());
             for (int key : new int[]{KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_ESCAPE}) {
                 press(grid, KeyEvent.KEYCODE_DPAD_RIGHT);
                 assertTrue(grid.isActionMarked());

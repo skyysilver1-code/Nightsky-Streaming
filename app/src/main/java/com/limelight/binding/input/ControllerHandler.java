@@ -119,17 +119,25 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     final Object fuseLock = new Object();
     long slotStateHandle, usbInputStateHandle, rumbleStateHandle;
 
-    final ConcurrentHashMap<Integer, InputDeviceContext> inputDeviceContexts = new ConcurrentHashMap<>();
-    final ConcurrentHashMap<Integer, UsbDeviceContext> usbDeviceContexts = new ConcurrentHashMap<>();
-    final ConcurrentHashMap<Short, AbstractController> waveformControllers = new ConcurrentHashMap<>();
+    final ControllerSnapshotMaps.IntMap<InputDeviceContext> inputDeviceContexts =
+            new ControllerSnapshotMaps.IntMap<>(InputDeviceContext[]::new);
+    final android.util.SparseArray<android.util.SparseBooleanArray> heldRemoteKeys = new android.util.SparseArray<>();
+    /** Whether {@link #heldRemoteKeys} has any, readable without the lock. */
+    private volatile boolean remoteKeyHeld;
+    final ControllerSnapshotMaps.IntMap<UsbDeviceContext> usbDeviceContexts =
+            new ControllerSnapshotMaps.IntMap<>(UsbDeviceContext[]::new);
+    final ControllerSnapshotMaps.SlotMap<AbstractController> waveformControllers =
+            new ControllerSnapshotMaps.SlotMap<>(AbstractController[]::new);
     volatile AbstractController[] waveformControllerSnapshot = new AbstractController[0];
 
     void refreshWaveformControllerSnapshot() {
-        waveformControllerSnapshot = waveformControllers.values().toArray(new AbstractController[0]);
+        waveformControllerSnapshot = waveformControllers.valuesSnapshot();
     }
     final ConcurrentHashMap<Short, WaveformHapticsSink> companionWaveformSinks = new ConcurrentHashMap<>();
     final ConcurrentHashMap<Short, UsbRumbleSink> companionRumbleSinks = new ConcurrentHashMap<>();
     final Set<Integer> failedUsbDevices = ConcurrentHashMap.newKeySet();
+    /** Whether this stream has the USB driver: a second screen and a split screen side don't. */
+    public volatile boolean usbDriverBound;
     final AtomicIntegerArray controllerSlotsWithInput = new AtomicIntegerArray(MAX_GAMEPADS);
 
     final NvConnection conn;
@@ -142,6 +150,11 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     int layoutInputMap;
     short layoutLeftStickX, layoutLeftStickY, layoutRightStickX, layoutRightStickY;
     byte layoutLeftTrigger, layoutRightTrigger;
+    /**
+     * Whether this process's stream plays with a pad: all of them, except in split screen, where each pad
+     * belongs to one side and each side's stream has a process of its own ({@link #setPadsOfThisProcess}).
+     */
+    static volatile java.util.function.IntPredicate padsOfThisProcess = id -> true;
     final GameGestures gestures;
     final InputManager inputManager;
     final Vibrator deviceVibrator;
@@ -156,6 +169,21 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     private final HandlerThread backgroundHandlerThread;
     final Handler backgroundThreadHandler;
     final MotionSensorThread motionSensorThread = new MotionSensorThread();
+    final ControllerHostOutputs hostOutputs = new ControllerHostOutputs(new ControllerHostOutputs.Sink() {
+        @Override public void stopAllRumble() {
+            rumble.clearSecondaryState();
+            for (short slot = 0; slot < 16; slot++) {
+                handleRumble(slot, (short) 0, (short) 0);
+                handleRumbleTriggers(slot, (short) 0, (short) 0);
+            }
+        }
+        @Override public void rumble(short controllerNumber, short low, short high) { handleRumble(controllerNumber, low, high); }
+        @Override public void rumbleTriggers(short controllerNumber, short left, short right) { handleRumbleTriggers(controllerNumber, left, right); }
+        @Override public void adaptiveTriggers(short controllerNumber, byte eventFlags, byte typeLeft, byte typeRight, byte[] left, byte[] right) {
+            handleSetAdaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
+        }
+        @Override public void led(short controllerNumber, byte r, byte g, byte b) { handleSetControllerLED(controllerNumber, r, g, b); }
+    });
     final Object motionSendLock = new Object();
     boolean hasGameController, connectionStarted;
     volatile boolean stopped = false;
@@ -201,7 +229,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     final ControllerGamepadRouter gamepad = new ControllerGamepadRouter(this);
     final ControllerButtonRouter buttons = new ControllerButtonRouter(this);
     final ControllerUsbRouter usb = new ControllerUsbRouter(this);
-    final JoyConControllerSupport joyCon = new JoyConControllerSupport(inputDeviceContexts::get);
+    final ControllerPadShortcuts padShortcuts = new ControllerPadShortcuts(this);
+    final JoyConControllerSupport joyCon = new JoyConControllerSupport(inputDeviceContexts::getInt);
 
     public ControllerHandler(Activity activityContext, NvConnection conn, GameGestures gestures, PreferenceConfiguration prefConfig) {
         this.activityContext = activityContext;
@@ -298,6 +327,14 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         void dismiss(boolean keepSwallowingIfHeld);
     }
 
+    /** The stream's side of the controller combos that send a saved keyboard shortcut ({@link PadShortcuts}). */
+    public interface PadShortcutHost {
+        /** Whether nothing of the app's own is over the game: no curtain, on-screen keyboard or layout editor. */
+        boolean takesPadShortcuts();
+        /** Presses the keys on the PC. On the main thread. */
+        void sendPadShortcut(int[] keys);
+    }
+
     /** What a controller's battery reported, in BatteryState's terms. */
     static final class BatteryReading {
         final int status;
@@ -309,7 +346,28 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         }
     }
 
+    /** Whether a device is a player's pad, as a stream numbers them (split screen places these on sides). */
+    public static boolean isPlayerPad(android.view.InputDevice device) {
+        return ControllerDeviceClassifier.isPlayerPad(device);
+    }
+
+    /**
+     * In split screen: which pads this process's stream plays with, set before its controllers start (they
+     * count and announce only these).
+     */
+    public static void setPadsOfThisProcess(java.util.function.IntPredicate owns) {
+        padsOfThisProcess = owns;
+    }
+
+    /** In split screen: pads this side gained or lost arrive or leave at once. */
+    public synchronized void padsMoved(int[] gained, int[] lost) {
+        for (int id : lost) slots.onInputDeviceRemoved(id);
+        for (int id : gained) slots.onInputDeviceAdded(id);
+    }
+
     @Override public synchronized void onInputDeviceAdded(int deviceId) { slots.onInputDeviceAdded(deviceId); }
+    // heldRemoteKeys stays: Android cancels a gone remote's held keys after this, and those releases must still
+    // reach the PC. One that never comes changes no later device's keys: Android gives each a new number.
     @Override public synchronized void onInputDeviceRemoved(int deviceId) { slots.onInputDeviceRemoved(deviceId); }
     @Override public synchronized void onInputDeviceChanged(int deviceId) { slots.onInputDeviceChanged(deviceId); }
 
@@ -346,7 +404,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         radialWheelHost = host;
     }
 
+    public void setPadShortcutHost(PadShortcutHost host) {
+        padShortcuts.setHost(host);
+    }
+
     public void setInputEnabled(boolean enabled) {
+        if (enabled) padShortcuts.reload();
         inputEnabled = enabled;
         if (!enabled) {
             releaseInput();
@@ -367,15 +430,16 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     public void releaseInput() { gamepad.releaseInput(true); }
 
     /** Clears active and focus-cached rumble across all slots (e.g. when Quick Suspend pauses the game). */
-    public void stopAllRumble() {
-        backgroundThreadHandler.post(() -> {
-            rumble.clearSecondaryState();
-            for (short slot = 0; slot < 16; slot++) {
-                rumble.handleRumble(slot, (short) 0, (short) 0);
-                rumble.handleRumbleTriggers(slot, (short) 0, (short) 0);
-            }
-        });
+    public void stopAllRumble() { hostOutputs.stopAllRumble(); }
+
+    /** The PC's outputs for a controller, on the thread that receives them: {@link #hostOutputs} runs them. */
+    public void hostRumble(short controllerNumber, short lowFreqMotor, short highFreqMotor) { hostOutputs.rumble(controllerNumber, lowFreqMotor, highFreqMotor); }
+    public void hostRumbleTriggers(short controllerNumber, short leftTrigger, short rightTrigger) { hostOutputs.rumbleTriggers(controllerNumber, leftTrigger, rightTrigger); }
+    public void hostControllerLED(short controllerNumber, byte r, byte g, byte b) { hostOutputs.led(controllerNumber, r, g, b); }
+    public void hostAdaptiveTriggers(short controllerNumber, byte eventFlags, byte typeLeft, byte typeRight, byte[] left, byte[] right) {
+        hostOutputs.adaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
     }
+    public void hostSteamHaptic(short controllerNumber, byte[] report) { hostOutputs.post(() -> handleSteamHaptic(controllerNumber, report)); }
 
     public void submitAudioHapticsRumble(short low, short high) {
         rumble.submitAudioHapticsRumble(low, high, SystemClock.uptimeMillis());
@@ -538,13 +602,13 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     InputDeviceContext createInputDeviceContextForDevice(InputDevice dev) { return classifier.createInputDeviceContextForDevice(dev); }
     InputDeviceContext getContextForEvent(InputEvent event) { return gamepad.getContextForEvent(event); }
     void assignControllerNumberIfNeeded(GenericControllerContext context) { slots.assignControllerNumberIfNeeded(context); }
-    synchronized short getActiveControllerMask() { return slots.getActiveControllerMask(); }
+    short getActiveControllerMask() { return slots.getActiveControllerMask(); }
     @SuppressLint("InlinedApi")
     void sendControllerBatteryPacket(InputDeviceContext context, BatteryReading battery) { lifecycle.sendControllerBatteryPacket(context, battery); }
     void sendControllerInputPacket(GenericControllerContext originalContext) { gamepad.sendControllerInputPacket(originalContext); }
 
     public synchronized int userMappedKey(KeyEvent event) {
-        InputDeviceContext context = inputDeviceContexts.get(event.getDeviceId());
+        InputDeviceContext context = inputDeviceContexts.getInt(event.getDeviceId());
         return context == null ? ControllerButtonMap.UNMAPPED :
                 context.buttonMap.mapEvent(event.getKeyCode(), event.getScanCode());
     }
@@ -647,9 +711,46 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         return NightjarInputJni.countsAsExternalController(external, gamepad, remote, keyboard, handheldControls);
     }
 
-    static boolean isController(InputDevice device) { return ControllerDeviceClassifier.isController(device); }
+    public static boolean isController(InputDevice device) { return ControllerDeviceClassifier.isController(device); }
     public static boolean isRemoteControlDevice(InputDevice device) { return ControllerDeviceClassifier.isRemoteControlDevice(device); }
+    public static boolean looksLikeRemote(InputDevice device) { return ControllerDeviceClassifier.looksLikeRemote(device); }
     public static boolean isRemoteControlEvent(KeyEvent event) { return ControllerDeviceClassifier.isRemoteControlEvent(event); }
+    public boolean routeAsRemoteKey(KeyEvent event) {
+        if (isRemoteControlEvent(event)) return true;
+        if (KeyEvent.isGamepadButton(event.getKeyCode())) return false;
+        // Every key press asks. Other threads hold the lock across sensor and USB calls, so only a
+        // remote's own keys may wait for it.
+        if (!remoteKeyHeld && !mayBeRemoteKey(event)) return false;
+        return routeRemoteKeyLocked(event);
+    }
+    private boolean mayBeRemoteKey(KeyEvent event) {
+        return !inputDeviceContexts.containsKeyInt(event.getDeviceId())
+                && classifier.awaitingGamepadButton(event.getDevice());
+    }
+    private synchronized boolean routeRemoteKeyLocked(KeyEvent event) {
+        // A D-pad press and the gamepad button confirming this device can share a timestamp.
+        // Keep each held key on its original route until its own release.
+        int device = event.getDeviceId(), key = event.getKeyCode();
+        android.util.SparseBooleanArray held = heldRemoteKeys.get(device);
+        if (held != null && held.get(key)) {
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                held.delete(key);
+                if (held.size() == 0) heldRemoteKeys.remove(device);
+                remoteKeyHeld = heldRemoteKeys.size() != 0;
+            }
+            return true;
+        }
+        if (!mayBeRemoteKey(event)) return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            if (held == null) {
+                held = new android.util.SparseBooleanArray();
+                heldRemoteKeys.put(device, held);
+            }
+            held.put(key, true);
+            remoteKeyHeld = true;
+        }
+        return true;
+    }
     public static boolean isGameControllerDevice(InputDevice device) { return ControllerDeviceClassifier.isGameControllerDevice(device); }
     public static short getAttachedControllerMask(Context context) { return ControllerDeviceClassifier.getAttachedControllerMask(context); }
     public static short getAttachedPlayStationMask(Context context) { return ControllerDeviceClassifier.getAttachedPlayStationMask(context); }
@@ -659,7 +760,6 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     }
 
     static boolean isBackAsGuide(boolean backAsGuide, int keyCode, int flags) { return NightjarInputJni.isBackAsGuide(backAsGuide, keyCode, flags); }
-    static boolean isPadBackAsGuide(boolean backAsGuide, int keyCode, int flags, boolean backIsStart) { return NightjarInputJni.isPadBackAsGuide(backAsGuide, keyCode, flags, backIsStart); }
 
     public static boolean isHandheldSystemBack(int keyCode, int flags, int source, boolean virtualDevice,
                                                boolean external, boolean alphabeticKeyboard, boolean gamepad,
@@ -917,6 +1017,10 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         boolean startTapping;
         Runnable startTapEnd;
         KeyEvent startHeldDown;
+        /** Set once a combo is assigned and this controller is used; see {@link ControllerPadShortcuts}. */
+        volatile ControllerPadShortcuts.Gate shortcutGate;
+        /** A Select the gate held back is running through the button handling now. */
+        boolean shortcutReplaying;
         boolean usbStartDown;
         boolean usbStartTapping;
         boolean usbWheelSwallowB;
@@ -968,6 +1072,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             }
             startTapping = false;
             startHeldDown = null;
+            padShortcuts.destroy(this);
             if (usbStartTapEnd != null) {
                 mainThreadHandler.removeCallbacks(usbStartTapEnd);
                 usbStartTapEnd = null;
@@ -1052,7 +1157,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         boolean arrivalPending, menuComboPending, guideDown;
         long arrivalRetryAt;
         int clickpadSwallowed, lastRawButtons;
-        final int[] usbAxesOut = new int[6], clickpadOut = new int[2], guideHoldOut = new int[5], captureOut = new int[4], steerKeysOut = new int[14];
+        final int[] usbAxesOut = new int[6], clickpadOut = new int[2], guideHoldOut = new int[5], captureOut = new int[4], steerKeysOut = new int[14], shortcutReports = new int[3];
         float lastRawLeftStickX, lastRawLeftStickY, lastRawRightStickX, lastRawRightStickY, lastRawLeftTrigger, lastRawRightTrigger;
         SensorManager deviceSensors;
         ControllerMotionBridge.MotionListener gyroListener, accelListener;
@@ -1075,11 +1180,6 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         }
 
         short capabilities() { return lifecycle.usbCapabilities(this); }
-
-        boolean ensureControllerArrival() {
-            if (arrivalPending && android.os.SystemClock.uptimeMillis() >= arrivalRetryAt) sendControllerArrival();
-            return !arrivalPending;
-        }
 
         @Override
         public void destroy() {

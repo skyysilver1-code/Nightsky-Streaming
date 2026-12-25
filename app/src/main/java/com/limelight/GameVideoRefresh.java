@@ -10,8 +10,10 @@ import com.limelight.binding.video.HdrRecomposition;
 import com.limelight.binding.video.PerformanceOverlay;
 import com.limelight.binding.video.RefreshSwitchDiagnosis;
 import com.limelight.binding.video.RefreshSwitchMonitor;
+import com.limelight.binding.video.RefusedRefreshRate;
 import com.limelight.binding.video.Sdr10Policy;
 import com.limelight.binding.video.UpscalingPolicy;
+import com.limelight.binding.video.UserLimitProof;
 import com.limelight.computers.HostNotices;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
@@ -42,12 +44,24 @@ final class GameVideoRefresh {
     private RefreshSwitchMonitor refreshSwitchMonitor;
     // Fallback recovery for pinned phone displays (e.g. OriginOS/ColorOS AMOLED LTPO) that drop
     // back to 60 Hz after UI views go idle (#168): stage 1 re-applies the pinned mode and frame
-    // rate vote; stage 2 starts a UI compositor heartbeat if the display stays dropped or drops again.
+    // rate vote; stage 2 starts a UI compositor heartbeat if the display stays dropped or drops again;
+    // stage 3 pauses after an ineffective heartbeat and re-arms after REFRESH_RECOVERY_COOLDOWN_MS.
+    // Once two such rounds failed, the stream takes a lower rate that fits it (RefusedRefreshRate), if there is one.
+    private static final long REFRESH_RECOVERY_COOLDOWN_MS = 18_000L;
     private int refreshRecoveryStage;
     private float refreshRecoveryVoteHz;
     private long refreshRecoveryAtMs;
     private boolean refreshRecoveredAfterReapply;
+    private final RefusedRefreshRate refusedRate = new RefusedRefreshRate();
     CompositorHeartbeat refreshHeartbeat;
+    // Android's own refresh rate limit, once it has held a screen below the vote: there it drops a wish above it whole,
+    // it doesn't lower it. Votes for that screen stay within it. 0 until then, and for everybody without a limit: a
+    // vendor's system can leave an old value in the setting that holds nobody back.
+    private float userLimitHz;
+    private int userLimitDisplayId = Display.INVALID_DISPLAY;
+    // Whether the setting really holds the device's screen: one that ran above it isn't held, whatever keeps it low later.
+    // For the whole process, because a reconnect starts a new stream screen, perhaps while the display idles at 60 Hz.
+    static UserLimitProof userLimitProof = new UserLimitProof();
     private String callbackProbeTarget;
     private boolean rememberedProbe;
     private long startupDeadlineMs;
@@ -70,7 +84,7 @@ final class GameVideoRefresh {
         Display display = output.getVideoDisplay();
         boolean television = output.isTelevision();
         float displayRefreshRate;
-        boolean arrSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && display.hasArrSupport();
+        boolean arrSupported = DisplayFrameRatePolicy.arrDisplay(display);
         game.useArr = DisplayFrameRatePolicy.useAdaptiveRefreshRate(
                 Build.VERSION.SDK_INT, game.prefConfig.vrr, arrSupported);
         game.vrrRefreshRate = DisplayFrameRatePolicy.vrrRefreshRate(game.prefConfig.vrr, game.useArr,
@@ -83,8 +97,10 @@ final class GameVideoRefresh {
         }
 
         if (game.useArr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
-            // Leave refresh-rate selection and touch boost to Android's automatic ARR policy.
-            DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), 0, 0f, true);
+            // Leave refresh-rate selection to Android's automatic ARR policy, but disable
+            // power-savings frame-rate balancing so One UI / Android 16 ARR does not throttle
+            // an active controller-only stream down after ~5 s.
+            DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), 0, 0f, false);
             displayRefreshRate = game.vrrRefreshRate;
         } else {
             Display.Mode currentMode = display.getMode();
@@ -133,8 +149,7 @@ final class GameVideoRefresh {
     }
 
     void logDisplayRefreshPolicy(Display display) {
-        logDisplayRefreshPolicy(display,
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && display.hasArrSupport());
+        logDisplayRefreshPolicy(display, DisplayFrameRatePolicy.arrDisplay(display));
     }
 
     void logDisplayRefreshPolicy(Display display, boolean arrSupported) {
@@ -161,7 +176,7 @@ final class GameVideoRefresh {
             int exactRate = game.decoderRenderer == null ? 0 : game.decoderRenderer.getStreamFrameRateMilliHz();
             float vote = DisplayFrameRatePolicy.arrVote(
                     exactRate > 0 ? exactRate / 1000f : game.prefConfig.fps, game.panelMaxRefreshRate);
-            DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), 0, 0f, true);
+            DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), 0, 0f, false);
             stopRefreshHeartbeat();
             resetRefreshRecovery();
             applyRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT);
@@ -172,6 +187,7 @@ final class GameVideoRefresh {
             return;
         }
 
+        noteScreenRate(SystemClock.uptimeMillis(), output.getVideoDisplay());
         applySurfaceFrameRate(surface, baseSurfaceFrameRate(), Surface.CHANGE_FRAME_RATE_ALWAYS);
         // The base vote replaced any content rate vote; make it again.
         contentRateVote.invalidate();
@@ -183,8 +199,32 @@ final class GameVideoRefresh {
         return game.vrrRefreshRate > 0 ? game.vrrRefreshRate : game.panelMaxRefreshRate;
     }
 
+    private float userLimit() {
+        Display display = output.getVideoDisplay();
+        return userLimitHz > 0f && display != null && display.getDisplayId() == userLimitDisplayId ? userLimitHz : 0f;
+    }
+
+    // The lower rate this stream has taken because the screen refused a faster one, else 0.
+    private float takenRate() {
+        return refusedRate.takenHz(game.prefConfig.fps, output.getVideoDisplay());
+    }
+
+    private float rateLimit() {
+        float user = userLimit(), taken = takenRate();
+        return user > 0f && taken > 0f ? Math.min(user, taken) : Math.max(user, taken);
+    }
+
+    private float withinRateLimit(float frameRate) {
+        return DisplayFrameRatePolicy.withinUserLimit(frameRate, rateLimit(),
+                game.prefConfig.vrr ? 0 : game.prefConfig.fps, output.getVideoDisplay());
+    }
+
     // The vote for the stream before the content rate is known, or when it is not followed.
     private float baseSurfaceFrameRate() {
+        return withinRateLimit(wantedSurfaceFrameRate());
+    }
+
+    private float wantedSurfaceFrameRate() {
         float desiredFrameRate;
 
         // Android will pick the lowest matching refresh rate for a given frame rate value, so we want
@@ -253,7 +293,7 @@ final class GameVideoRefresh {
 
     void syncWindowDisplayMode(float targetHz, boolean seamlessOnly) {
         DisplayFrameRatePolicy.syncWindowDisplayMode(output.getVideoWindow(), output.getVideoDisplay(),
-                targetHz, output.mayReduceRefreshRate(), seamlessOnly, game.useArr, false,
+                targetHz, rateLimit(), output.mayReduceRefreshRate(), seamlessOnly, game.useArr, false,
                 output.isTelevision(), game.externalPresentation != null,
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && game.isInPictureInPictureMode());
     }
@@ -270,12 +310,16 @@ final class GameVideoRefresh {
         // Only retry at startup after this exact output has already recovered in two streams.
         // Exclude recoveries that follow a later mode switch or judder episode.
         startupDeadlineMs = SystemClock.uptimeMillis() + 15_000;
-        String target = tvCompositorTarget();
-        if (target != null && TvCompositorHistory.proven(game.tombstonePrefs, target, System.currentTimeMillis())
-                && game.decoderRenderer.startRememberedCompositorProbe()) {
-            callbackProbeTarget = target;
-            rememberedProbe = true;
-            output.setAutoCompositorKeepalive(true);
+        if ("auto".equals(output.compositorDebugMode()) && !output.keepsLayerOverVideo()) {
+            String target = tvCompositorTarget();
+            if (target != null && TvCompositorHistory.proven(game.tombstonePrefs, target, System.currentTimeMillis())
+                    && game.decoderRenderer.startRememberedCompositorProbe()) {
+                callbackProbeTarget = target;
+                rememberedProbe = true;
+                output.setAutoCompositorKeepalive(true);
+            }
+        } else {
+            output.updateCompositorHeartbeat();
         }
         game.bitrateHandler.removeCallbacks(output.pollRefreshSwitch);
         game.bitrateHandler.postDelayed(output.pollRefreshSwitch, 1000);
@@ -288,7 +332,7 @@ final class GameVideoRefresh {
         output.clearAutoCompositorKeepalive();
         stopRefreshHeartbeat();
         resetRefreshRecovery();
-        if (refreshSwitchMonitor != null) refreshSwitchMonitor.poll(0, null, null, false);
+        if (refreshSwitchMonitor != null) refreshSwitchMonitor.poll(0, null, null, false, 0f);
         output.arrHalfRate.reset();
         invalidateHdrCapabilitiesCache(Display.INVALID_DISPLAY);
         game.messages.status("refresh", null);
@@ -314,11 +358,45 @@ final class GameVideoRefresh {
         if (refreshSwitchMonitor == null) return;
         long nowMs = SystemClock.uptimeMillis();
         Display display = output.getVideoDisplay();
+        noteScreenRate(nowMs, display);
+        if (userLimit() > 0f) keepUserLimit(userLimitProof.limitHz(), display);
         Float voteHz = game.surfaceCreated && !game.useArr ? game.appSurfaceFrameRateVote : null;
-        String text = refreshSwitchMonitor.poll(nowMs, display, voteHz, output.appSurfaceSeamlessOnly);
-        if (game.messages.status("refresh", text)) game.overlays.updatePerformanceOverlay();
+        if (voteHz != null && voteHz > 0f && display != null &&
+                refusedRate.look(nowMs, voteHz, game.prefConfig.fps, display)) {
+            refreshSurfaceFrameRateVote();
+            voteHz = game.appSurfaceFrameRateVote;
+        }
+        String text = refreshSwitchMonitor.poll(nowMs, display, voteHz, output.appSurfaceSeamlessOnly, userLimitProof.limitHz());
         RefreshSwitchDiagnosis.Result settled = refreshSwitchMonitor.lastSettled();
+        if (text == null && voteHz != null && userLimit() > 0f && Math.abs(voteHz - baseSurfaceFrameRate()) < 0.01f) {
+            // The screen follows the lower vote now. Why it's lower, and the way out, stay on the status line, but not
+            // while the vote follows the game: that one is lower for the game's sake.
+            text = refreshSwitchMonitor.userLimitText(display, wantedSurfaceFrameRate(), userLimit());
+        }
+        if (game.messages.status("refresh", text)) game.overlays.updatePerformanceOverlay();
+        if (settled != null && settled.cause == RefreshSwitchDiagnosis.Cause.USER_LIMIT &&
+                userLimitProof.holds(settled.limitHz, settled.activeHz)) {
+            keepUserLimit(settled.limitHz, display);
+            return;
+        }
         recoverPinnedRefresh(nowMs, display, voteHz, settled);
+    }
+
+    private void noteScreenRate(long nowMs, Display display) {
+        if (display == null) return;
+        // Newer Android doesn't hold external screens to the user's limit.
+        boolean external = game.externalPresentation != null || display.getDisplayId() != Display.DEFAULT_DISPLAY;
+        userLimitProof.note(nowMs, external, RefreshSwitchMonitor.userLimitHz(game), display.getMode().getRefreshRate());
+    }
+
+    /** Votes again when the limit is new, or was changed while the stream runs. */
+    private void keepUserLimit(float limitHz, Display display) {
+        if (display == null || limitHz == userLimit()) return;
+        userLimitHz = limitHz;
+        userLimitDisplayId = display.getDisplayId();
+        refreshSurfaceFrameRateVote();
+        LimeLog.info("Android's refresh rate limit: " + (limitHz > 0f ? limitHz + " Hz" : "none") + ", vote now " +
+                game.appSurfaceFrameRateVote + " Hz, without a limit " + wantedSurfaceFrameRate() + " Hz");
     }
 
     boolean canKeepRefreshHeartbeat() {
@@ -350,7 +428,7 @@ final class GameVideoRefresh {
     }
 
     private void recoverPinnedRefresh(long nowMs, Display display, Float voteHz, RefreshSwitchDiagnosis.Result settled) {
-        if (voteHz == null || voteHz <= 0f) {
+        if (voteHz == null || voteHz <= 0f || takenRate() > 0f) {
             stopRefreshHeartbeat();
             resetRefreshRecovery();
             return;
@@ -360,7 +438,13 @@ final class GameVideoRefresh {
             resetRefreshRecovery();
         }
         if (refreshRecoveryStage == 3) {
-            return;
+            if (nowMs - refreshRecoveryAtMs < REFRESH_RECOVERY_COOLDOWN_MS) {
+                return;
+            }
+            refreshRecoveryStage = 0;
+            refreshRecoveryAtMs = 0L;
+            refreshRecoveredAfterReapply = false;
+            LimeLog.info("Refresh drop recovery: cooldown elapsed, re-arming recovery for " + voteHz + " Hz");
         }
         if (settled == null) {
             if (refreshRecoveryStage == 1 && display != null &&
@@ -384,12 +468,24 @@ final class GameVideoRefresh {
         } else if (refreshRecoveryStage == 2 && refreshHeartbeat != null &&
                 nowMs - refreshRecoveryAtMs >= RefreshSwitchDiagnosis.Watcher.SETTLE_MS) {
             // The system policy ignored or overrode even the active Choreographer heartbeat (e.g.
-            // OriginOS LTPO 60 Hz lock without touch, nightjar#168): stop fighting it.
+            // OriginOS LTPO 60 Hz lock without touch, nightjar#168): pause and retry after cooldown
+            // instead of either spinning constantly or giving up for the entire session.
             stopRefreshHeartbeat();
             refreshRecoveryStage = 3;
-            LimeLog.info("Refresh drop recovery: stopping UI compositor heartbeat after the display remained at " +
+            refreshRecoveryAtMs = nowMs;
+            LimeLog.info("Refresh drop recovery: pausing UI compositor heartbeat after the display remained at " +
                     settled.activeHz + " Hz (vote " + voteHz + " Hz)");
+            takeLowerRate(voteHz, display);
         }
+    }
+
+    private void takeLowerRate(float refusedHz, Display display) {
+        if (game.prefConfig.vrr) return;  // It asks for the screen's top rate, whatever the stream's is.
+        float takenHz = refusedRate.tryFailed(refusedHz, game.prefConfig.fps, display);
+        if (takenHz <= 0f) return;
+        refreshSurfaceFrameRateVote();
+        LimeLog.info("Refresh drop recovery: the screen doesn't stay at " + refusedHz + " Hz, asking for " + takenHz +
+                " Hz until the stream ends");
     }
 
     private void reapplyPinnedDisplayMode(float voteHz) {
@@ -527,6 +623,11 @@ final class GameVideoRefresh {
         }
         boolean overlayVisible = (game.overlays != null && game.overlays.isPerformanceOverlayVisible())
                 || refreshHeartbeat != null;
+        if (!"auto".equals(output.compositorDebugMode()) || output.keepsLayerOverVideo()) {
+            game.decoderRenderer.pollCompositorKeepaliveAction(overlayVisible, true);
+            output.updateCompositorHeartbeat();
+            return;
+        }
         if (rememberedProbe && (!transparentLayerRunning() || !callbackProbeTarget.equals(tvCompositorTarget()))) {
             if (!transparentLayerRunning()) TvCompositorHistory.forget(game.tombstonePrefs, callbackProbeTarget);
             game.decoderRenderer.resetCompositorWatchWindow();
@@ -628,6 +729,10 @@ final class GameVideoRefresh {
             // Plain words, once per PC, for what the Vulkan renderer cannot show of this screen's HDR.
             boolean forFrameWarp = game.decoderRenderer.vulkanForFrameWarp();
             int limit = Game.vulkanHdrLimitText(game.decoderRenderer.takeVulkanHdrLimit(), forFrameWarp);
+            // Motion cover brings the renderer the same way.
+            if (limit != 0 && forFrameWarp && !game.prefConfig.frameWarp) {
+                limit = R.string.stream_hdr_motion_cover_no_dolby_vision;
+            }
             if (limit != 0) {
                 game.overlays.hostNotice(forFrameWarp ? HostNotices.Notice.FRAME_WARP_HDR_LIMIT :
                         HostNotices.Notice.VULKAN_HDR_LIMIT, limit);
@@ -700,11 +805,11 @@ final class GameVideoRefresh {
         // the maximum, to a seamless multiple of it: even frame timing for a little more wait for the
         // next refresh (about 1.4 ms on average for 90 Hz instead of 120, not measured).
         float vote = game.prefConfig.vrr ?
-                DisplayFrameRatePolicy.vrrContentVote(contentHz, vrrRate(),
+                DisplayFrameRatePolicy.vrrContentVote(contentHz, withinRateLimit(vrrRate()),
                         output.mayReduceRefreshRate(),
                         DisplayFrameRatePolicy.seamlessRates(output.getVideoDisplay())) :
                 DisplayFrameRatePolicy.contentVote(contentHz,
-                        baseSurfaceFrameRate(), output.mayReduceRefreshRate(), game.panelMaxRefreshRate);
+                        baseSurfaceFrameRate(), output.mayReduceRefreshRate(), withinRateLimit(game.panelMaxRefreshRate));
         if (keepsVrrVote(vote)) return;
         applySurfaceFrameRate(game.videoSurface, vote, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
         LimeLog.info("Content frame rate vote: " + vote + " Hz (game at " + contentHz + " Hz)");

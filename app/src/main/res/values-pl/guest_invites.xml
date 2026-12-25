@@ -13,9 +13,7 @@
     <string name="invite_connecting_hint">Może to potrwać do minuty.</string>
     <string name="invite_accepted_title">Zaproszenie przyjęte</string>
     <string name="invite_accepted">%1$s jest teraz na twojej liście. Dołącz do gry, w którą ktoś tam gra; ta osoba cię wpuści.</string>
-    <string name="invite_make_failed">Nie udało się utworzyć zaproszenia: %1$s</string>
     <string name="invite_title">Zaproś znajomego przez internet</string>
-    <string name="invite_making">Tworzenie zaproszenia…</string>
     <string name="invite_made">Wyślij to zaproszenie jednej osobie. Sparuje jej Nightsky jako gościa jeden raz i działa przez dobę.</string>
     <string name="invite_copy">Kopiuj zaproszenie</string>
     <string name="invite_copied">Zaproszenie skopiowane</string>
@@ -23,4 +21,6 @@
     <string name="invite_share">Udostępnij zaproszenie</string>
     <string name="invite_this_pc">komputer</string>
     <string name="invite_make_failed_generic">Nie udało się utworzyć zaproszenia. Sprawdź, czy komputer jest włączony i online, a następnie spróbuj ponownie.</string>
+    <string name="invite_pc_silent">Komputer z tego zaproszenia nie odpowiedział. Poproś znajomego, aby sprawdził, czy jest włączony, wybudzony i online, a potem otwórz zaproszenie ponownie. Nie zostało jeszcze wykorzystane.</string>
+    <string name="invite_network_blocks">Z tej sieci nie można połączyć się bezpośrednio z komputerem znajomego. Spróbuj innej sieci lub hotspotu w telefonie, a potem otwórz zaproszenie ponownie. Nie zostało jeszcze wykorzystane.</string>
 </resources>

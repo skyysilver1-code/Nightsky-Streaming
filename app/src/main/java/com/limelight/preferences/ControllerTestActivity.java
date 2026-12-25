@@ -28,6 +28,7 @@ import com.google.android.material.chip.Chip;
 import com.google.android.material.chip.ChipGroup;
 import com.google.android.material.color.MaterialColors;
 import com.limelight.R;
+import com.limelight.ui.AppTheme;
 import com.limelight.binding.input.ControllerTestModel;
 import com.limelight.binding.input.ControllerButtonMap;
 import com.limelight.binding.input.driver.AbstractController;
@@ -55,12 +56,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class ControllerTestActivity extends NightjarActivity implements UsbDriverListener,
         SensorEventListener, InputManager.InputDeviceListener {
-    /** A TV lays out Settings' screens at {@link com.limelight.ui.AppTheme#TV_COMPACT_PERCENT} of the interface size. */
-    @Override
-    protected boolean compactOnTelevision() {
-        return true;
-    }
-
     private static final long HOLD_TO_LEAVE_MS = 1000;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -146,7 +141,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         UiHelper.setLocale(this);
         super.onCreate(savedInstanceState);
         getOnBackPressedDispatcher().addCallback(this, holdBackCallback);
-        FrameLayout page = TopAppBar.setUpPage(this, R.string.controller_test_title, this::finish);
+        FrameLayout page = SubPage.alone(this, R.string.controller_test_title, this::finish);
         View body = getLayoutInflater().inflate(R.layout.controller_test, page, false);
         TopAppBar.addScrollingBody(page, body);
         deviceView = body.findViewById(R.id.controller_test_device);
@@ -215,6 +210,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         resumed = false;
         tuning.cancel();
         setTesting(false);
+        studio.stopRumble();
         handler.removeCallbacks(leave);
         outputs.pause();
         super.onPause();
@@ -242,7 +238,8 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice candidate = InputDevice.getDevice(id);
             if (candidate != null && !candidate.isVirtual() &&
-                    (candidate.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) {
+                    (candidate.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD &&
+                    outputs.mayTurnTo(candidate)) {
                 select(candidate);
                 return;
             }
@@ -275,6 +272,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         usbController = null;
         activeUsbControllerId = Integer.MIN_VALUE;
         device = dev;
+        studio.setRumbleDevice(dev);
         for (InputDevice.MotionRange range : dev.getMotionRanges()) {
             if ((range.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) != 0) {
                 axes.add(range.getAxis());
@@ -328,10 +326,8 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         if ((event.getFlags() & KeyEvent.FLAG_FALLBACK) != 0) {
             return testing || super.dispatchKeyEvent(event);
         }
-        if (usbController == null && (device == null || dev.getId() != device.getId())) {
-            select(dev);
-        }
-        if (usbController == null) studio.observe(event);
+        boolean aside = turnTo(dev);
+        if (usbController == null && !aside) studio.observe(event);
         int keyCode = event.getKeyCode();
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
         if (keyCode == KeyEvent.KEYCODE_BUTTON_B || keyCode == KeyEvent.KEYCODE_BACK) {
@@ -348,6 +344,10 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
             return super.dispatchKeyEvent(event);
         }
         if (keyCode == KeyEvent.KEYCODE_BUTTON_A) {
+            if (aside) {
+                confirmDown = false;
+                return true;
+            }
             if (down) {
                 if (event.getRepeatCount() == 0) confirmDown = true;
                 return true;
@@ -368,9 +368,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         InputDevice dev = event.getDevice();
         if ((event.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) != 0 && isController(dev, event.getSource()) &&
                 event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-            if (usbController == null && (device == null || dev.getId() != device.getId())) {
-                select(dev);
-            }
+            if (turnTo(dev)) return true;
             if (usbController == null) studio.observe(event);
             readAxes(event);
             return true;
@@ -380,6 +378,17 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
             return true;
         }
         return super.dispatchGenericMotionEvent(event);
+    }
+
+    /**
+     * The page shows the controller that is used. True if it doesn't now because the one it shows is being tried: then what
+     * {@code dev} sends isn't drawn as the other one's, and its A presses nothing.
+     */
+    private boolean turnTo(InputDevice dev) {
+        if (usbController != null || device != null && dev.getId() == device.getId()) return false;
+        if (outputs.holdsPage(dev.getVendorId(), dev.getProductId())) return true;
+        select(dev);
+        return false;
     }
 
     private void readAxes(MotionEvent event) {
@@ -484,8 +493,10 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
     @Override
     public void onInputDeviceRemoved(int deviceId) {
         if (device != null && device.getId() == deviceId) {
-            outputs.release();
-            resetReadings();
+            // Closing the GameSir rumble interface here makes the pad come back only to go again
+            // (nightjar#326). A real unplug closes it when Android reports the USB device gone.
+            outputs.releaseForNext(device);
+            resetReadings(false);
             device = null;
             outputs.buildActions();
             render();
@@ -575,7 +586,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
                         || Math.abs(lx) > 0.25f || Math.abs(ly) > 0.25f
                         || Math.abs(rx) > 0.25f || Math.abs(ry) > 0.25f;
                 AbstractController other = activeInput ? findUsbController(stateControllerId) : null;
-                if (other != null) {
+                if (other != null && !outputs.holdsPage(other.getVendorId(), other.getProductId())) {
                     activateUsbController(other);
                 }
             }
@@ -705,7 +716,8 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
             if (!usbControllers.contains(controller)) {
                 usbControllers.add(controller);
             }
-            if (usbController == null) {
+            // During a try its first input turns the page to it, once the try is over.
+            if (usbController == null && !outputs.holdsPage(controller.getVendorId(), controller.getProductId())) {
                 activateUsbController(controller);
             }
         });
@@ -816,7 +828,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
 
     private void renderMotion() {
         boolean hasMotion = outputs.hasMotion();
-        motionView.setTypeface(hasMotion ? Typeface.MONOSPACE : Typeface.DEFAULT);
+        motionView.setTypeface(hasMotion ? Typeface.MONOSPACE : AppTheme.face(this));
         if (!hasMotion) {
             boolean api = usbController != null || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S;
             motionView.setText(device == null && usbController == null ? R.string.controller_test_waiting_short :

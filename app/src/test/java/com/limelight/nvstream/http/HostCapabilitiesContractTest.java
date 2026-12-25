@@ -1,7 +1,5 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import com.limelight.nvstream.http.HostCapabilities.Availability;
 import com.limelight.nvstream.http.HostCapabilities.Family;
 import com.limelight.nvstream.http.HostCapabilities.Feature;
@@ -9,9 +7,6 @@ import com.limelight.nvstream.http.HostCapabilities.Reason;
 
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.net.URL;
@@ -33,8 +28,6 @@ import static org.junit.Assert.*;
  * API's GET /capabilities body) applies it after serverinfo, as a client does once that API answered: the file
  * transfer features come from there.
  */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class HostCapabilitiesContractTest {
     private static final String SERVERINFO = "-serverinfo.xml";
     private static final String CONTRACT = "-serverinfo.json";
@@ -69,6 +62,7 @@ public class HostCapabilitiesContractTest {
             case CURSOR_SHAPE: return "cursor_shape";
             case AUTOMATIC_MOUSE: return "automatic_mouse";
             case FRAME_WARP: return "frame_warp";
+            case MOTION_COVER: return "motion_cover";
             case NATIVE_API: return "native_api";
             case SLEEP: return "sleep";
             case FILE_UPLOAD: return "file_upload";
@@ -90,7 +84,6 @@ public class HostCapabilitiesContractTest {
             case IMAGE_CLIPBOARD: return "image_clipboard";
             case SHARED_FOLDERS: return "shared_folders";
             case COOP: return "coop";
-            case NEURAL_FRAME_GENERATION: return "neural_frame_generation";
             case MIC_ONLY: return "mic_only";
             case CONTINUE_HERE: return "continue_here";
             case PC_RESTART: return "pc_restart";
@@ -103,6 +96,7 @@ public class HostCapabilitiesContractTest {
             case AWAY_WAKE_RELAY: return "away_wake_relay";
             case STREAM_DOCTOR_V2: return "stream_doctor_v2";
             case LAUNCH_CURTAIN: return "launch_curtain";
+            case HEADPHONE_SURROUND: return "headphone_surround";
             case HUB_SYNC: return "hub_sync";
             case PARTY_AUDIO: return "party_audio";
             case GF16_FEC: return "gf16_fec";
@@ -112,8 +106,20 @@ public class HostCapabilitiesContractTest {
             case CHACHA_CIPHER: return "chacha_cipher";
             case AEAD_AUDIO: return "aead_audio";
             case ACKED_LTR: return "acked_ltr";
+            case INPUT_REPEAT: return "input_repeat";
             case HDR_CALIBRATION: return "hdr_calibration";
             case GAMEPAD_OVERRIDE: return "gamepad_override";
+            case WORKSTATION_WORKSPACES: return "workstation_workspaces";
+            case WORKSTATION_CONTROL: return "workstation_control";
+            case PAIRING_GUIDE: return "pairing_guide";
+            case WIFI_KEEP_AWAKE: return "wifi_keep_awake";
+            case PRIVACY_CURTAIN: return "privacy_curtain";
+            case MONITOR_SWITCH: return "monitor_switch";
+            case FRAME_GENERATION: return "frame_generation";
+            case DVR_DOWNLOAD: return "dvr_download";
+            case WORKSTATION_AGENT: return "workstation_agent";
+            case GAME_UPDATES: return "game_updates";
+            case SCREEN_CHANGE: return "screen_change";
             default: return null;
         }
     }

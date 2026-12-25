@@ -28,12 +28,25 @@ const SUFFIXES: &[&str] = &[
 ];
 
 /// Bracketed tags taken off wherever they are: platform and store tags, not part of a name.
-const TAGS: &[&str] = &["pc", "steam", "windows", "win64", "x64", "64-bit", "32-bit", "dx11", "dx12", "vulkan", "beta", "demo"];
+const TAGS: &[&str] = &[
+    "pc", "steam", "windows", "win64", "x64", "64-bit", "32-bit", "dx11", "dx12", "vulkan", "beta",
+    "demo",
+];
 
 /// `name` without trademark marks, bracketed platform tags and edition suffixes, its spaces
 /// collapsed. Its case and its punctuation otherwise stay, as a search wants them.
 pub fn clean(name: &str) -> String {
-    let mut text: String = name.chars().filter(|c| !matches!(c, '™' | '®' | '©' | '℠')).map(|c| if c.is_whitespace() || c == '_' { ' ' } else { c }).collect();
+    let mut text: String = name
+        .chars()
+        .filter(|c| !matches!(c, '™' | '®' | '©' | '℠'))
+        .map(|c| {
+            if c.is_whitespace() || c == '_' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
     for mark in ["(TM)", "(tm)", "(R)", "(r)", "(C)", "(c)"] {
         text = text.replace(mark, "");
     }
@@ -41,7 +54,10 @@ pub fn clean(name: &str) -> String {
     loop {
         let trimmed = trim_separators(&text);
         let lower = trimmed.to_lowercase();
-        let Some(suffix) = SUFFIXES.iter().find(|s| lower.ends_with(*s) && word_start(&lower, lower.len() - s.len())) else {
+        let Some(suffix) = SUFFIXES
+            .iter()
+            .find(|s| lower.ends_with(*s) && word_start(&lower, lower.len() - s.len()))
+        else {
             text = trimmed.to_owned();
             break;
         };
@@ -102,14 +118,22 @@ pub fn likeness(a: &str, b: &str) -> f32 {
         return 1.0;
     }
     // "The Witcher 3" and "Witcher 3" are one game.
-    let strip = |s: &str| s.strip_prefix("the ").map(str::to_owned).unwrap_or_else(|| s.to_owned());
+    let strip = |s: &str| {
+        s.strip_prefix("the ")
+            .map(str::to_owned)
+            .unwrap_or_else(|| s.to_owned())
+    };
     if strip(&a) == strip(&b) {
         return 1.0;
     }
     let words_a: Vec<&str> = a.split(' ').collect();
     let words_b: Vec<&str> = b.split(' ').collect();
     let is_number = |w: &&str| !w.is_empty() && w.bytes().all(|c| c.is_ascii_digit());
-    if !words_a.iter().filter(|w| is_number(w)).eq(words_b.iter().filter(|w| is_number(w))) {
+    if !words_a
+        .iter()
+        .filter(|w| is_number(w))
+        .eq(words_b.iter().filter(|w| is_number(w)))
+    {
         return 0.0;
     }
     let mut left: Vec<&str> = words_b.clone();
@@ -139,6 +163,56 @@ pub fn best<S: AsRef<str>>(query: &str, candidates: &[S]) -> Option<usize> {
     found.map(|(at, _)| at)
 }
 
+/// Whether `name` is an entry a PC lists that is no game: its desktop, a display of its own, Steam's
+/// Big Picture, a work session. The apps never look one up by themselves: what a search finds for
+/// "Desktop" is some game that has the word in its name. A person may still choose such a picture.
+/// The desktops are those of Android's `PadVisibility.isDesktopAppName`.
+pub fn is_no_game(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    if matches!(
+        name.as_str(),
+        "desktop"
+            | "windows desktop"
+            | "remote desktop"
+            | "low res desktop"
+            | "virtual desktop"
+            | "virtual display"
+            | "pc desktop"
+            | "mstsc"
+            | "mstsc.exe"
+            | "explorer"
+            | "explorer.exe"
+            | "steam"
+            | "big picture"
+            | "steam big picture"
+            | "work"
+            | "workstation"
+    ) {
+        return true;
+    }
+    // "Desktop 1", "Desktop (virtual display)" and "Virtual display 2" are desktops, "Desktop Dungeons" is a game.
+    ["desktop", "virtual display "].into_iter().any(|entry| {
+        name.strip_prefix(entry).is_some_and(|rest| {
+            let rest = rest.trim();
+            rest.starts_with(|c: char| {
+                c.is_ascii_digit() || matches!(c, '(' | '-' | '–' | '—' | '#' | ':')
+            }) || [
+                "display",
+                "monitor",
+                "screen",
+                "primary",
+                "secondary",
+                "only",
+                "mode",
+                "session",
+                "stream",
+            ]
+            .into_iter()
+            .any(|word| rest.starts_with(word))
+        })
+    })
+}
+
 /// The key a game's [`super::cache::Record`] is kept under: its Steam app id when the host gave
 /// one (the same game on every host and under every name), else its [`normalize`]d name.
 pub fn key(name: &str, steam: Option<u64>) -> String {
@@ -151,7 +225,12 @@ pub fn key(name: &str, steam: Option<u64>) -> String {
 /// The Steam app id of a host's game: from its game id, else from a `steam` store entry
 /// (`(source, id)`).
 pub fn steam_of(game_id: Option<&str>, store: Option<(&str, &str)>) -> Option<u64> {
-    steam_id(game_id).or_else(|| store.filter(|(source, _)| *source == "steam").and_then(|(_, id)| id.trim().parse().ok()).filter(|id| *id > 0))
+    steam_id(game_id).or_else(|| {
+        store
+            .filter(|(source, _)| *source == "steam")
+            .and_then(|(_, id)| id.trim().parse().ok())
+            .filter(|id| *id > 0)
+    })
 }
 
 /// The Steam app id in a host's game id, as Rubylight's native API gives it (`steam:<id>`).
@@ -164,8 +243,14 @@ fn without_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find(['(', '[']) {
-        let close_char = if rest[open..].starts_with('(') { ')' } else { ']' };
-        let Some(len) = rest[open + 1..].find(close_char) else { break };
+        let close_char = if rest[open..].starts_with('(') {
+            ')'
+        } else {
+            ']'
+        };
+        let Some(len) = rest[open + 1..].find(close_char) else {
+            break;
+        };
         let inner = rest[open + 1..open + 1 + len].trim().to_lowercase();
         out.push_str(&rest[..open]);
         if !TAGS.contains(&inner.as_str()) {
@@ -182,7 +267,11 @@ fn trim_separators(text: &str) -> &str {
 }
 
 fn word_start(text: &str, at: usize) -> bool {
-    at == 0 || text[..at].chars().next_back().is_some_and(|c| !c.is_alphanumeric())
+    at == 0
+        || text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_alphanumeric())
 }
 
 fn collapse(text: &str) -> String {

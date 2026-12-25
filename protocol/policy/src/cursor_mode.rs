@@ -11,7 +11,11 @@
 //! [`Echoes`] and [`AutomaticMouse`] are Nightjar's own. Everything is pure: callers pass
 //! `now_ms` from a monotonic clock.
 
+mod stick;
+
 use std::collections::VecDeque;
+
+pub use stick::{HostMoved, STICK_SETTLES_MS};
 
 /// A clip smaller than this in both dimensions is a lock (FPS games), not a confinement (RTS
 /// games keep a visible cursor inside their window).
@@ -136,7 +140,11 @@ impl Policy {
         if self.reports.len() == RECENT_REPORTS {
             self.reports.pop_front();
         }
-        self.reports.push_back(Move { at_ms: now_ms, x, y });
+        self.reports.push_back(Move {
+            at_ms: now_ms,
+            x,
+            y,
+        });
     }
 
     /// Local mouse motion. True when [`Self::update`] must run before the motion is sent: the
@@ -211,7 +219,11 @@ impl Policy {
             // Leaving fallback (the first host state, availability returning) there is no
             // absolute input in progress to keep, so take the host's state as it is.
             Mode::Fallback => {
-                self.mode = if relative { Mode::Relative } else { Mode::Absolute };
+                self.mode = if relative {
+                    Mode::Relative
+                } else {
+                    Mode::Absolute
+                };
             }
             Mode::Absolute if relative && self.moved => self.mode = Mode::Relative,
             Mode::Relative if !relative && !self.buttons_held => self.mode = Mode::Absolute,
@@ -231,18 +243,16 @@ impl Policy {
         let Some((width, height)) = self.clip else {
             return false;
         };
-        let limit = |extent: i64| {
-            TIGHT_CLIP_MIN_PIXELS.max((extent as f64 * TIGHT_CLIP_FRACTION) as i64)
-        };
+        let limit =
+            |extent: i64| TIGHT_CLIP_MIN_PIXELS.max((extent as f64 * TIGHT_CLIP_FRACTION) as i64);
         width < limit(self.picture.0) && height < limit(self.picture.1)
     }
 
     /// Whether at least [`RECENTRE_REPORTS`] recent reports land on one spot, and when that
     /// stops being true without new reports.
     fn recentring(&self, now_ms: u64) -> Option<u64> {
-        let tolerance = RECENTRE_TOLERANCE_MIN_PIXELS.max(
-            (self.picture.0.max(self.picture.1) as f64 * RECENTRE_TOLERANCE_FRACTION) as i64,
-        );
+        let tolerance = RECENTRE_TOLERANCE_MIN_PIXELS
+            .max((self.picture.0.max(self.picture.1) as f64 * RECENTRE_TOLERANCE_FRACTION) as i64);
         let recent = |r: &&Move| now_ms.saturating_sub(r.at_ms) <= RECENTRE_WINDOW_MS;
         let mut expiry: Option<u64> = None;
         let mut ages = [0u64; RECENT_REPORTS];
@@ -289,6 +299,11 @@ pub enum Classified {
     HostMove,
 }
 
+/// Whether two normalized positions are the same place within `tolerance`.
+fn near(a: (u16, u16), b: (u16, u16), tolerance: (u16, u16)) -> bool {
+    a.0.abs_diff(b.0) <= tolerance.0 && a.1.abs_diff(b.1) <= tolerance.1
+}
+
 /// The absolute positions the client sent, normalized like the wire (`0..=65535`), so a report
 /// of one of them coming back is not taken for a move of the host's own. No time window: once
 /// a report matches an entry, that entry and every older one are dropped, since input is applied
@@ -333,16 +348,16 @@ impl Echoes {
         local: Option<(u16, u16)>,
         tolerance: (u16, u16),
     ) -> Classified {
-        let near = |a: (u16, u16), b: (u16, u16)| {
-            a.0.abs_diff(b.0) <= tolerance.0 && a.1.abs_diff(b.1) <= tolerance.1
-        };
         // The oldest match is acknowledged: neither it nor the entries before it come back as
         // echoes.
-        let matched = self.sent.iter().position(|&sent| near(sent, report));
+        let matched = self
+            .sent
+            .iter()
+            .position(|&sent| near(sent, report, tolerance));
         if let Some(at) = matched {
             self.sent.drain(..=at);
         }
-        if local.is_some_and(|local| near(local, report)) {
+        if local.is_some_and(|local| near(local, report, tolerance)) {
             Classified::InSync
         } else if matched.is_some() {
             Classified::Echo
@@ -449,6 +464,7 @@ pub struct AutomaticMouse {
     picture: (u32, u32),
     state: Option<HostState>,
     decision: Decision,
+    stick: stick::Stick,
 }
 
 impl AutomaticMouse {
@@ -460,12 +476,18 @@ impl AutomaticMouse {
             picture,
             state: None,
             decision: Decision::FALLBACK,
+            stick: stick::Stick::default(),
         }
+    }
+
+    pub fn picture(&self) -> (u32, u32) {
+        self.picture
     }
 
     pub fn set_picture(&mut self, picture: (u32, u32)) {
         self.picture = picture;
         self.echoes.clear();
+        self.stick.forget();
         self.apply_state();
     }
 
@@ -532,7 +554,8 @@ impl AutomaticMouse {
         self.state = Some(state);
         self.apply_state();
         let mut follow = None;
-        if state.visible && !state.composited {
+        if let Some(at) = self.reported_at() {
+            self.stick.reported(now_ms, at);
             let position = (state.x_norm, state.y_norm);
             // Suppress delayed physical-mouse echoes before checking the fine 1 px controller
             // follow tolerance so a lagging physical-mouse ACK never warps the pointer backward,
@@ -577,6 +600,7 @@ impl AutomaticMouse {
     pub fn note_sent(&mut self, x_norm: u16, y_norm: u16) {
         if self.decision.mode != Mode::Relative {
             self.echoes.note_sent(x_norm, y_norm);
+            self.stick.note_sent();
         }
     }
 
@@ -631,6 +655,7 @@ impl AutomaticMouse {
         // Fallback for absolute input keeps those sent while waiting for the first state.
         if (self.decision.mode == Mode::Relative) != (before == Mode::Relative) {
             self.echoes.clear();
+            self.stick.forget();
         }
         self.decision
     }
@@ -693,9 +718,14 @@ impl AutomaticMouse {
                         to_pixels(bottom, self.picture.1) - to_pixels(top, self.picture.1) + 1,
                     )
                 });
-                self.policy.set_host_state(true, state.visible, clip, picture);
+                self.policy
+                    .set_host_state(true, state.visible, clip, picture);
             }
             None => self.policy.set_host_state(false, false, None, picture),
+        }
+        // Hidden, in the video or locked: a game's, whatever a stick did to it before.
+        if !self.shows_separated() || self.policy.tightly_clipped() {
+            self.stick.forget();
         }
     }
 }

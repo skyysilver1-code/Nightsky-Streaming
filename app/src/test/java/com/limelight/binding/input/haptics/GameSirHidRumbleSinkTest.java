@@ -14,17 +14,28 @@ import android.hardware.usb.UsbEndpoint;
 import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
 import android.os.Parcelable;
+import android.view.InputDevice;
+
+import com.limelight.binding.input.ControllerHandler;
+import com.limelight.nvstream.NvConnection;
+import com.limelight.nvstream.StreamConfiguration;
+import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.preferences.ControllerTestActivity;
+import com.limelight.preferences.PreferenceConfiguration;
 
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 import org.robolectric.shadow.api.Shadow;
+import org.robolectric.shadows.ShadowInputDevice;
 import org.robolectric.shadows.ShadowUsbManager;
 import org.robolectric.util.ReflectionHelpers;
 
@@ -92,6 +103,8 @@ public class GameSirHidRumbleSinkTest {
         static final List<Boolean> claimForceFlags = new CopyOnWriteArrayList<>();
         static final List<Integer> releasedInterfaces = new CopyOnWriteArrayList<>();
         static final List<byte[]> bulkOutputs = new CopyOnWriteArrayList<>();
+        /** Every write tried, the failed ones too. */
+        static final List<byte[]> attempts = new CopyOnWriteArrayList<>();
         static final List<SetReportCall> setReports = new CopyOnWriteArrayList<>();
         static final AtomicInteger closes = new AtomicInteger();
         static final AtomicBoolean claimSucceeds = new AtomicBoolean(true);
@@ -105,6 +118,7 @@ public class GameSirHidRumbleSinkTest {
             claimForceFlags.clear();
             releasedInterfaces.clear();
             bulkOutputs.clear();
+            attempts.clear();
             setReports.clear();
             closes.set(0);
             claimSucceeds.set(true);
@@ -158,6 +172,7 @@ public class GameSirHidRumbleSinkTest {
 
         @Implementation
         protected int bulkTransfer(UsbEndpoint endpoint, byte[] buffer, int offset, int length, int timeout) {
+            attempts.add(Arrays.copyOfRange(buffer, offset, offset + length));
             if (failWrites.get()) {
                 return -1;
             }
@@ -385,6 +400,9 @@ public class GameSirHidRumbleSinkTest {
 
         sink.rumble((short) 0x8000, (short) 0x4000);
         assertTrue("Failure listener should fire after USB write error", failedLatch.await(3, TimeUnit.SECONDS));
+        // A write can fail with the controller still there and its motors running.
+        assertArrayEquals("the last thing tried is a stop", GameSirHidRumbleSink.buildRumbleReport((short) 0, (short) 0),
+                FakeUsbConnectionShadow.attempts.get(FakeUsbConnectionShadow.attempts.size() - 1));
         assertFalse(sink.isOperational());
         assertEquals(Arrays.asList(1), FakeUsbConnectionShadow.releasedInterfaces);
         assertEquals(1, FakeUsbConnectionShadow.closes.get());
@@ -528,6 +546,94 @@ public class GameSirHidRumbleSinkTest {
         assertEquals(Arrays.asList(4), FakeUsbConnectionShadow.releasedInterfaces);
     }
 
+    // nightjar#326: closing and reopening the vendor interface makes the pad re-enumerate, which changes its
+    // player slot, which must not close the interface again.
+    @Test
+    @Config(shadows = com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
+            instrumentedPackages = "com.limelight.nvstream.jni")
+    public void companionKeepsItsInterfaceClaimedWhileThePlayerSlotChanges() throws Exception {
+        Application app = RuntimeEnvironment.getApplication();
+        UsbDevice dev = usbDevice("/dev/bus/usb/001/016", 0x3537, 0x0112,
+                usbInterface(0, UsbConstants.USB_CLASS_HID, endpoint(0x81, 64)),
+                usbInterface(1, UsbConstants.USB_CLASS_HID, endpoint(0x82, 64), endpoint(0x02, 64)));
+        shadowOf((UsbManager) app.getSystemService(Context.USB_SERVICE)).addOrUpdateUsbDevice(dev, true);
+        FakeUsbConnectionShadow.descriptorsByInterface.put(0, GAMEPAD_DESCRIPTOR);
+        FakeUsbConnectionShadow.descriptorsByInterface.put(1, VENDOR_FF7A_DESCRIPTOR);
+
+        AtomicInteger slot = new AtomicInteger(0);
+        List<String> registrations = new CopyOnWriteArrayList<>();
+        NvConnection conn = new NvConnection(null, new ComputerDetails.AddressTuple("127.0.0.1", 47989), 47984,
+                "test", new StreamConfiguration.Builder().build(), null, null);
+        ControllerHandler handler = new ControllerHandler(
+                Robolectric.buildActivity(android.app.Activity.class).create().get(),
+                conn, null, new PreferenceConfiguration()) {
+            @Override public short findUniqueInputSlotForUsb(int vendorId, int productId) {
+                return (short) slot.get();
+            }
+            @Override public void registerCompanionRumbleSink(short controllerNumber, UsbRumbleSink sink) {
+                registrations.add("+" + controllerNumber);
+            }
+            @Override public void unregisterCompanionRumbleSink(short controllerNumber, UsbRumbleSink sink) {
+                registrations.add("-" + controllerNumber);
+            }
+        };
+        UsbRumbleCompanion companion = new UsbRumbleCompanion(app, handler, d -> false);
+        try {
+            companion.start();
+            await(() -> registrations.contains("+0"));
+            slot.set(-1);
+            companion.refresh();
+            await(() -> registrations.contains("-0"));
+            slot.set(1);
+            companion.refresh();
+            await(() -> registrations.contains("+1"));
+
+            assertEquals(Arrays.asList(1), FakeUsbConnectionShadow.claimedInterfaces);
+            assertTrue(FakeUsbConnectionShadow.releasedInterfaces.isEmpty());
+            assertEquals(0, FakeUsbConnectionShadow.closes.get());
+        } finally {
+            companion.stop();
+            handler.destroy();
+        }
+        await(() -> FakeUsbConnectionShadow.closes.get() == 1);
+    }
+
+    // nightjar#326: Controller test closed the interface whenever Android's input device went away, and the
+    // close made it go away again.
+    @Test
+    @Config(shadows = com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
+            instrumentedPackages = "com.limelight.nvstream.jni")
+    public void controllerTestKeepsTheInterfaceClaimedWhenTheInputDeviceGoesAway() throws Exception {
+        Application app = RuntimeEnvironment.getApplication();
+        UsbManager usbManager = (UsbManager) app.getSystemService(Context.USB_SERVICE);
+        UsbDevice dev = usbDevice("/dev/bus/usb/001/017", 0x3537, 0x0112,
+                usbInterface(0, UsbConstants.USB_CLASS_HID, endpoint(0x81, 64)),
+                usbInterface(1, UsbConstants.USB_CLASS_HID, endpoint(0x82, 64), endpoint(0x02, 64)));
+        shadowOf(usbManager).addOrUpdateUsbDevice(dev, true);
+        FakeUsbConnectionShadow.descriptorsByInterface.put(1, VENDOR_FF7A_DESCRIPTOR);
+        GameSirHidRumbleSink sink = GameSirHidRumbleSink.open(usbManager, dev);
+        assertNotNull(sink);
+
+        InputDevice pad = ShadowInputDevice.makeInputDeviceNamed("GameSir-G8+ MFi");
+        ReflectionHelpers.setField(pad, "mId", 7);
+        ReflectionHelpers.setField(pad, "mVendorId", 0x3537);
+        ReflectionHelpers.setField(pad, "mProductId", 0x0112);
+        ActivityController<ControllerTestActivity> screen =
+                Robolectric.buildActivity(ControllerTestActivity.class).create();
+        ReflectionHelpers.setField(screen.get(), "device", pad);
+        Object outputs = ReflectionHelpers.getField(screen.get(), "outputs");
+        ReflectionHelpers.setField(outputs, "companionRumbleSink", sink);
+        ReflectionHelpers.setField(outputs, "companionVendorId", 0x3537);
+        ReflectionHelpers.setField(outputs, "companionProductId", 0x0112);
+
+        screen.get().onInputDeviceRemoved(7);
+        assertSame(sink, ReflectionHelpers.getField(outputs, "companionRumbleSink"));
+        assertTrue(sink.isOperational());
+
+        screen.destroy();
+        await(() -> FakeUsbConnectionShadow.closes.get() == 1);
+    }
+
     private static void assertReport(byte[] actual, int b0, int b1, int b2, int b3, int b4) {
         assertEquals(GameSirHidRumbleSink.REPORT_SIZE, actual.length);
         assertEquals((byte) b0, actual[0]);
@@ -540,7 +646,7 @@ public class GameSirHidRumbleSinkTest {
         }
     }
 
-    private static UsbEndpoint endpoint(int address, int maxPacketSize) {
+    static UsbEndpoint endpoint(int address, int maxPacketSize) {
         return ReflectionHelpers.callConstructor(UsbEndpoint.class,
                 from(int.class, address),
                 from(int.class, UsbConstants.USB_ENDPOINT_XFER_INT),
@@ -548,7 +654,7 @@ public class GameSirHidRumbleSinkTest {
                 from(int.class, 1));
     }
 
-    private static UsbInterface usbInterface(int id, int usbClass, UsbEndpoint... endpoints) {
+    static UsbInterface usbInterface(int id, int usbClass, UsbEndpoint... endpoints) {
         UsbInterface iface = ReflectionHelpers.callConstructor(UsbInterface.class,
                 from(int.class, id),
                 from(int.class, 0),
@@ -560,7 +666,7 @@ public class GameSirHidRumbleSinkTest {
         return iface;
     }
 
-    private static UsbDevice usbDevice(String name, int vendorId, int productId, UsbInterface... interfaces) {
+    static UsbDevice usbDevice(String name, int vendorId, int productId, UsbInterface... interfaces) {
         UsbDevice device = Shadow.newInstanceOf(UsbDevice.class);
         ReflectionHelpers.setField(device, "mName", name);
         ReflectionHelpers.setField(device, "mVendorId", vendorId);

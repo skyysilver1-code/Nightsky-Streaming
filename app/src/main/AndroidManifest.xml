@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Only to stop a TV listening for Wi-Fi Direct devices while a stream runs (WifiDirectListening). No question. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <!-- Only to read the Wi-Fi name for home Wi-Fi profiles, asked for when the player adds one. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -108,6 +110,10 @@
         android:localeConfig="@xml/locales_config"
         android:enableOnBackInvokedCallback="false"
         android:theme="@style/AppTheme">
+        <!-- Split screen shows its two sides' activities side by side in one task (SplitScreen). -->
+        <property
+            android:name="android.window.PROPERTY_ACTIVITY_EMBEDDING_SPLITS_ENABLED"
+            android:value="true" />
 
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -129,6 +135,14 @@
             android:exported="true">
         </provider>
 
+        <!-- The games of the paired PCs for the system's own search, while the player lets them show. Only that search
+             may ask: no app from a store can hold the permission. Answers carry links to the games' pages. -->
+        <provider
+            android:name=".outside.GameSearchProvider"
+            android:authorities="games.${applicationId}"
+            android:permission="android.permission.GLOBAL_SEARCH"
+            android:exported="true" />
+
         <!-- Disable Game Mode downscaling since it can break our UI dialogs and doesn't benefit
              performance much for us since we don't use GL/Vulkan for rendering anyway -->
         <meta-data
@@ -146,6 +160,7 @@
         <activity android:name=".ui.ThorImageImportActivity" android:exported="false" android:resizeableActivity="true" android:taskAffinity="${applicationId}.imageimport" android:excludeFromRecents="true" />
         <activity android:name=".RemoteSetupActivity" android:exported="false" android:resizeableActivity="true" />
         <activity android:name=".FolderBrowserActivity" android:exported="false" android:resizeableActivity="true" />
+        <activity android:name=".DvrClipsActivity" android:exported="false" android:resizeableActivity="true" />
         <!-- Declares the USB devices Nightjar drives, so the permission dialog offers "Always allow" (UsbAttachedActivity). -->
         <activity
             android:name=".binding.usb.UsbAttachedActivity"
@@ -288,6 +303,7 @@
         <activity android:name=".preferences.KeyboardShortcutsActivity" android:exported="false" android:resizeableActivity="true" />
         <activity android:name=".preferences.FingerShortcutsActivity" android:exported="false" android:resizeableActivity="true" />
         <activity android:name=".preferences.StreamHotkeysActivity" android:exported="false" android:resizeableActivity="true" />
+        <activity android:name=".preferences.RadialWheelActivity" android:exported="false" android:resizeableActivity="true" />
         <activity android:name=".LatencyBenchmarkActivity" android:exported="false" android:resizeableActivity="true" />
         <activity
             android:name=".HdrCalibrationActivity"
@@ -385,7 +401,27 @@
 
                 <data android:scheme="rubylight" android:host="pair" />
                 <data android:scheme="rubylight" android:host="invite" />
+                <data android:scheme="rubylight" android:host="play" />
             </intent-filter>
+        </activity>
+        <!-- A result of the system's search, and "search for … on Nightjar". Never shows: it hands a link on to
+             PairLinkActivity as text, or opens All games with the words. -->
+        <activity
+            android:name=".outside.GameSearchActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:taskAffinity=""
+            android:noHistory="true"
+            android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.actions.SEARCH_ACTION" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data android:name="android.app.searchable" android:resource="@xml/searchable" />
         </activity>
         <!-- excludeFromRecents on the stream activities is a deliberate, still-open decision:
              it keeps an ended stream's task out of Recents (no stale/streaming entry to reopen,
@@ -396,7 +432,7 @@
         <activity
             android:name=".Game"
             android:windowSoftInputMode="stateHidden|adjustNothing"
-            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density|colorMode|fontWeightAdjustment|grammaticalGender"
             android:supportsPictureInPicture="true"
             android:resizeableActivity="true"
             android:enableOnBackInvokedCallback="false"
@@ -423,7 +459,24 @@
         <activity
             android:name=".GameSecondary"
             android:process=":screen2"
-            android:taskAffinity="com.butterpollo.client.screen2"
+            android:taskAffinity="${applicationId}.screen2"
+            android:windowSoftInputMode="stateHidden|adjustNothing"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density|colorMode|fontWeightAdjustment|grammaticalGender"
+            android:supportsPictureInPicture="false"
+            android:resizeableActivity="true"
+            android:enableOnBackInvokedCallback="false"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:theme="@style/StreamTheme"
+            android:preferMinimalPostProcessing="true" />
+
+        <!-- Split screen: each side's stream runs in a process of its own (streaming engines keep one
+             stream's state per process), both in one task that activity embedding cuts in two. -->
+        <activity
+            android:name=".GameSplitFirst"
+            android:process=":split1"
+            android:exported="false"
+            android:taskAffinity="${applicationId}.split"
             android:windowSoftInputMode="stateHidden|adjustNothing"
             android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
             android:supportsPictureInPicture="false"
@@ -433,6 +486,53 @@
             android:excludeFromRecents="true"
             android:theme="@style/StreamTheme"
             android:preferMinimalPostProcessing="true" />
+        <activity
+            android:name=".GameSplitSecond"
+            android:process=":split2"
+            android:exported="false"
+            android:taskAffinity="${applicationId}.split"
+            android:windowSoftInputMode="stateHidden|adjustNothing"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:supportsPictureInPicture="false"
+            android:resizeableActivity="true"
+            android:enableOnBackInvokedCallback="false"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:theme="@style/StreamTheme"
+            android:preferMinimalPostProcessing="true" />
+
+        <!-- What stands over both sides of a split screen, one for each side's process (SplitOverlay). -->
+        <activity
+            android:name=".SplitOverlayFirst"
+            android:process=":split1"
+            android:exported="false"
+            android:taskAffinity="${applicationId}.split"
+            android:windowSoftInputMode="stateHidden|adjustNothing"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:resizeableActivity="true"
+            android:excludeFromRecents="true"
+            android:theme="@style/SplitOverlayTheme" />
+        <activity
+            android:name=".SplitOverlaySecond"
+            android:process=":split2"
+            android:exported="false"
+            android:taskAffinity="${applicationId}.split"
+            android:windowSoftInputMode="stateHidden|adjustNothing"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:resizeableActivity="true"
+            android:excludeFromRecents="true"
+            android:theme="@style/SplitOverlayTheme" />
+
+        <!-- Keeps the first split screen side's process while the second plays (SplitKeeper). -->
+        <service
+            android:name=".SplitKeeper"
+            android:process=":split1"
+            android:exported="false" />
+
+        <!-- Split screen's coordinator, in the main process: both sides' processes bind it (SplitScreenService). -->
+        <service
+            android:name=".SplitScreenService"
+            android:exported="false" />
 
         <service
             android:name=".discovery.DiscoveryService"

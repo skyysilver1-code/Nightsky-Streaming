@@ -15,12 +15,13 @@
 use serde::{Deserialize, Serialize};
 
 /// What the stream should favour: the measured recommendation, a smooth cadence, a balance, or the
-/// lowest delay.
+/// low delay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Smoothness {
-    /// The recommended pace: the newest picture at each refresh, with variable refresh rate where
-    /// the screen offers it. It is what a fresh install and Back to recommended use.
+    /// The recommended pace: the client's default pacing ([`Capabilities::standard_pacing`]), with
+    /// variable refresh rate where the screen offers it. It is what a fresh install and Back to
+    /// recommended use.
     Auto,
     /// Every picture in turn, held for up to four refreshes: the steadiest cadence, a little more
     /// delay. Variable refresh rate is off, since it replaces the pacing.
@@ -28,7 +29,7 @@ pub enum Smoothness {
     /// One picture per stream turn, always the newest: smooth fixed-refresh pacing with lower delay
     /// than Smoothest. Variable refresh rate is off so it does not override Balanced pacing.
     Balanced,
-    /// Immediate presentation without waiting for V-Sync, VRR, or fractional holds: lowest delay.
+    /// Immediate presentation without waiting for V-Sync, VRR, or fractional holds: low delay.
     LowestDelay,
 }
 
@@ -64,7 +65,11 @@ pub struct Choices {
 
 impl Default for Choices {
     fn default() -> Self {
-        Self { smoothness: Smoothness::Auto, picture: Picture::Auto, hdr: Hdr::Auto }
+        Self {
+            smoothness: Smoothness::Auto,
+            picture: Picture::Auto,
+            hdr: Hdr::Auto,
+        }
     }
 }
 
@@ -83,7 +88,12 @@ impl Choices {
 }
 
 impl Smoothness {
-    pub const ALL: [Self; 4] = [Self::Auto, Self::Smoothest, Self::Balanced, Self::LowestDelay];
+    pub const ALL: [Self; 4] = [
+        Self::Auto,
+        Self::Smoothest,
+        Self::Balanced,
+        Self::LowestDelay,
+    ];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -96,7 +106,10 @@ impl Smoothness {
 
     /// Anything a newer version stored reads as the recommended choice.
     pub fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|choice| choice.key() == key).unwrap_or(Self::Auto)
+        Self::ALL
+            .into_iter()
+            .find(|choice| choice.key() == key)
+            .unwrap_or(Self::Auto)
     }
 
     /// English label; the apps translate it as they show it.
@@ -105,7 +118,7 @@ impl Smoothness {
             Self::Auto => "Auto (recommended)",
             Self::Smoothest => "Smoothest",
             Self::Balanced => "Balanced",
-            Self::LowestDelay => "Lowest delay",
+            Self::LowestDelay => "Low delay",
         }
     }
 }
@@ -122,7 +135,10 @@ impl Picture {
     }
 
     pub fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|choice| choice.key() == key).unwrap_or(Self::Auto)
+        Self::ALL
+            .into_iter()
+            .find(|choice| choice.key() == key)
+            .unwrap_or(Self::Auto)
     }
 
     pub fn label(self) -> &'static str {
@@ -145,7 +161,10 @@ impl Hdr {
     }
 
     pub fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|choice| choice.key() == key).unwrap_or(Self::Auto)
+        Self::ALL
+            .into_iter()
+            .find(|choice| choice.key() == key)
+            .unwrap_or(Self::Auto)
     }
 
     pub fn label(self) -> &'static str {
@@ -171,7 +190,13 @@ pub struct Display {
 
 impl Default for Display {
     fn default() -> Self {
-        Self { width: 1920, height: 1080, refresh_hz: 60, hdr: false, vrr: false }
+        Self {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            hdr: false,
+            vrr: false,
+        }
     }
 }
 
@@ -199,7 +224,12 @@ pub struct Decoder {
 
 impl Default for Decoder {
     fn default() -> Self {
-        Self { h264: true, hevc: false, av1: false, hdr: false }
+        Self {
+            h264: true,
+            hevc: false,
+            av1: false,
+            hdr: false,
+        }
     }
 }
 
@@ -212,18 +242,21 @@ pub struct Host {
     pub av1: Option<bool>,
 }
 
-/// What this device and PC measured: the mapping's whole input.
+/// What this device and PC measured, and the client's default pacing: the mapping's whole input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub display: Display,
     pub decoder: Decoder,
     pub host: Host,
+    /// The client's own default for frame pacing, which Auto uses.
+    pub standard_pacing: Pacing,
 }
 
 /// The pacing the simple layer asks for (Android's `frame_pacing` and desktop's `FramePacing`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Pacing {
+    #[default]
     Latency,
     Balanced,
     Smoothest,
@@ -268,13 +301,13 @@ pub struct Values {
     pub fps: Option<u32>,
     pub pacing: Pacing,
     /// Variable refresh rate where the screen offers it (Auto only; Balanced, Smoothest, and
-    /// Lowest delay keep VRR off so their own pacing or immediate presentation takes effect).
+    /// Low delay keep VRR off so their own pacing or immediate presentation takes effect).
     pub vrr: bool,
-    /// V-Sync (desktop): on for Auto, Balanced, and Smoothest; off for Lowest delay so frames show
+    /// V-Sync (desktop): on for Auto, Balanced, and Smoothest; off for Low delay so frames show
     /// immediately. Platforms without a V-Sync switch ignore this field.
     pub vsync: bool,
     /// Fractional V-Sync (2x–4x even cadence hold): on for Auto, Balanced, and Smoothest; off for
-    /// Lowest delay so frames on higher-refresh displays never wait for a held turn.
+    /// Low delay so frames on higher-refresh displays never wait for a held turn.
     pub fractional_vsync: bool,
     /// The decoding and input switches that cut latency stay on.
     pub latency_switches: bool,
@@ -338,7 +371,11 @@ pub struct Current {
 /// refresh rate where the screen offers it, the bitrate for the size and rate, and HDR wherever the
 /// whole chain supports it.
 pub fn recommended(_capabilities: &Capabilities) -> Choices {
-    Choices { smoothness: Smoothness::Auto, picture: Picture::Auto, hdr: Hdr::Auto }
+    Choices {
+        smoothness: Smoothness::Auto,
+        picture: Picture::Auto,
+        hdr: Hdr::Auto,
+    }
 }
 
 /// The concrete settings a set of choices means on this device and PC.
@@ -369,12 +406,13 @@ pub fn values(choices: Choices, capabilities: &Capabilities) -> Values {
         native_resolution: true,
         fps,
         pacing: match choices.smoothness {
-            Smoothness::Auto | Smoothness::LowestDelay => Pacing::Latency,
+            Smoothness::Auto => capabilities.standard_pacing,
+            Smoothness::LowestDelay => Pacing::Latency,
             Smoothness::Balanced => Pacing::Balanced,
             Smoothness::Smoothest => Pacing::Smoothest,
         },
         // Only Auto uses VRR where the screen offers it: Balanced and Smoothest turn VRR off so
-        // their fixed-refresh pacing is not overridden by VRR, and Lowest delay turns VRR, V-Sync,
+        // their fixed-refresh pacing is not overridden by VRR, and Low delay turns VRR, V-Sync,
         // and fractional V-Sync off so frames present immediately.
         vrr: choices.smoothness == Smoothness::Auto && display.vrr,
         vsync: choices.smoothness != Smoothness::LowestDelay,
@@ -390,7 +428,7 @@ pub fn values(choices: Choices, capabilities: &Capabilities) -> Values {
         hdr,
         adaptive_bitrate: choices.picture == Picture::SaveData,
         // Adaptive quality belongs to the Picture row, not Smoothness: Save data alone turns the
-        // quality ladder on, including under Lowest delay, whose own keys are pacing and syncs.
+        // quality ladder on, including under Low delay, whose own keys are pacing and syncs.
         adaptive_quality: if choices.picture == Picture::SaveData {
             AdaptiveQuality::SavePower
         } else {
@@ -399,12 +437,26 @@ pub fn values(choices: Choices, capabilities: &Capabilities) -> Values {
     }
 }
 
+/// The values to compare settings with `pacing` against. Settings stored while Low latency was the
+/// default keep it, and still read as Auto.
+pub fn values_beside(
+    choices: Choices,
+    capabilities: &Capabilities,
+    pacing: Option<Pacing>,
+) -> Values {
+    let mut wanted = values(choices, capabilities);
+    if choices.smoothness == Smoothness::Auto && pacing == Some(Pacing::Latency) {
+        wanted.pacing = Pacing::Latency;
+    }
+    wanted
+}
+
 /// Whether a stream's settings are exactly what these choices write on this device and PC.
 pub fn matches(choices: Choices, capabilities: &Capabilities, current: &Current) -> bool {
     let (Some(pacing), Some(adaptive_quality)) = (current.pacing, current.adaptive_quality) else {
         return false;
     };
-    let wanted = values(choices, capabilities);
+    let wanted = values_beside(choices, capabilities, Some(pacing));
     let expected = Values {
         native_resolution: current.native_resolution,
         fps: current.fps,
@@ -435,8 +487,16 @@ pub fn matches(choices: Choices, capabilities: &Capabilities, current: &Current)
 /// count: a hand change that happens to equal another profile still reads as Custom. A request from
 /// before the stored choices existed reads as the recommended combination when it matches exactly.
 pub fn chosen(current: &Current, capabilities: &Capabilities) -> Option<Choices> {
-    let stored = match (current.stored_smoothness, current.stored_picture, current.stored_hdr) {
-        (Some(smoothness), Some(picture), Some(hdr)) => Choices { smoothness, picture, hdr },
+    let stored = match (
+        current.stored_smoothness,
+        current.stored_picture,
+        current.stored_hdr,
+    ) {
+        (Some(smoothness), Some(picture), Some(hdr)) => Choices {
+            smoothness,
+            picture,
+            hdr,
+        },
         (None, None, None) => recommended(capabilities),
         _ => return None,
     };
@@ -445,14 +505,24 @@ pub fn chosen(current: &Current, capabilities: &Capabilities) -> Option<Choices>
     // in SDR, so the row reads Off until the player chooses Auto or turns HDR on in the Video
     // settings. A stream that asks for HDR reads Auto. On a chain that cannot show HDR at all both
     // choices stream the same SDR picture, so the stored choice stands there.
-    let shown = Choices { hdr: shown_hdr(stored.hdr, capabilities, current), ..stored };
+    let shown = Choices {
+        hdr: shown_hdr(stored.hdr, capabilities, current),
+        ..stored
+    };
     matches(shown, capabilities, current).then_some(shown)
 }
 
 /// The HDR choice the HDR row shows for a stream in `current`: Auto while it asks for HDR, Off while
 /// HDR could stream but is turned off, and the stored choice on a chain that cannot show HDR.
 fn shown_hdr(stored: Hdr, capabilities: &Capabilities, current: &Current) -> Hdr {
-    let could = values(Choices { hdr: Hdr::Auto, ..Choices::default() }, capabilities).hdr;
+    let could = values(
+        Choices {
+            hdr: Hdr::Auto,
+            ..Choices::default()
+        },
+        capabilities,
+    )
+    .hdr;
     match (current.hdr, could) {
         (true, _) => Hdr::Auto,
         (false, true) => Hdr::Off,
@@ -465,7 +535,7 @@ fn shown_hdr(stored: Hdr, capabilities: &Capabilities, current: &Current) -> Hdr
 /// against the shared contract file.
 pub mod json {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     #[derive(Deserialize)]
     struct Request {
@@ -483,6 +553,8 @@ pub mod json {
         #[serde(default)]
         host: Option<Host>,
         #[serde(default)]
+        standard_pacing: Pacing,
+        #[serde(default)]
         current: Option<Current>,
     }
 
@@ -499,6 +571,7 @@ pub mod json {
             display: request.display.unwrap_or_default(),
             decoder: request.decoder.unwrap_or_default(),
             host: request.host.unwrap_or_default(),
+            standard_pacing: request.standard_pacing,
         }
     }
 
@@ -534,7 +607,9 @@ pub mod json {
     pub fn call(request: &str) -> String {
         let request: Request = match serde_json::from_str(request) {
             Ok(request) => request,
-            Err(error) => return json!({"error": "invalid", "detail": error.to_string()}).to_string(),
+            Err(error) => {
+                return json!({"error": "invalid", "detail": error.to_string()}).to_string();
+            }
         };
         let capabilities = capabilities(&request);
         let answer = match request.op.as_str() {
@@ -542,9 +617,15 @@ pub mod json {
             "values" => values_json(&values(choices(&request), &capabilities)),
             "chosen" => match request.current {
                 Some(current) => json!({"choices": chosen(&current, &capabilities)}),
-                None => return json!({"error": "invalid", "detail": "chosen needs current"}).to_string(),
+                None => {
+                    return json!({"error": "invalid", "detail": "chosen needs current"})
+                        .to_string();
+                }
             },
-            other => return json!({"error": "invalid", "detail": format!("unknown op {other}")}).to_string(),
+            other => {
+                return json!({"error": "invalid", "detail": format!("unknown op {other}")})
+                    .to_string();
+            }
         };
         json!({"ok": answer}).to_string()
     }

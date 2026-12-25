@@ -2,22 +2,27 @@ package com.limelight.utils;
 
 import android.annotation.TargetApi;
 import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
 import android.graphics.Bitmap;
 import android.graphics.drawable.Icon;
 import android.os.Build;
 
+import com.limelight.AppView;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
+import com.limelight.outside.GamesOutside;
 
 import java.util.Collections;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -25,7 +30,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * Android TV home-screen channel updates to {@link TvChannelHelper}.
  */
 public class ShortcutHelper {
-    private static final String CONTINUE_SUFFIX = ":continue";
+    public static final String CONTINUE_SUFFIX = ":continue";
 
     private final ShortcutManager sm;
     private final Activity context;
@@ -116,18 +121,18 @@ public class ShortcutHelper {
     }
 
     /**
-     * Long-pressing the app icon offers the last game first. Its id starts with the PC's, so removing the PC takes
-     * it along ({@link #disableComputerShortcut}); there is one, so the previous PC's goes when another PC plays.
+     * Long-pressing the app icon offers the last game first. There is one Continue shortcut across all PCs. It names
+     * no game: a player who lets the names show outside the app gets the last games instead ({@code IconGames}).
      */
     void reportContinue(ComputerDetails computer, NvApp app, String artKey) {
-        if (sm == null) return;
+        if (sm == null || GamesOutside.allowed(context)) return;
         String id = computer.uuid + CONTINUE_SUFFIX;
         List<String> others = new ArrayList<>();
         for (ShortcutInfo info : sm.getDynamicShortcuts()) {
             if (info.getId().endsWith(CONTINUE_SUFFIX) && !info.getId().equals(id)) others.add(info.getId());
         }
         if (!others.isEmpty()) sm.removeDynamicShortcuts(others);
-        String label = context.getString(R.string.open_play_continue, app.getAppName());
+        String label = context.getString(R.string.console_section_continue);
         ShortcutInfo info = new ShortcutInfo.Builder(context, id)
                 .setIntent(ServerHelper.createAppShortcutIntent(context, computer, app, artKey))
                 .setShortLabel(label)
@@ -139,6 +144,32 @@ public class ShortcutHelper {
         // Also replaces this PC's previous one: the same id.
         sm.addDynamicShortcuts(Collections.singletonList(info));
         sm.reportShortcutUsed(id);
+    }
+
+    /**
+     * Takes the Continue shortcut away where the games themselves are {@code listed}, and the game's name out of one
+     * that an earlier version made.
+     */
+    public static void tidyContinue(Context context, ShortcutManager manager, boolean listed) {
+        List<String> dynamic = new ArrayList<>();
+        for (ShortcutInfo info : manager.getDynamicShortcuts()) {
+            if (info.getId().endsWith(CONTINUE_SUFFIX)) dynamic.add(info.getId());
+        }
+        if (listed) {
+            if (!dynamic.isEmpty()) manager.removeDynamicShortcuts(dynamic);
+            return;
+        }
+        String label = context.getString(R.string.console_section_continue);
+        List<ShortcutInfo> renamed = new ArrayList<>();
+        List<ShortcutInfo> all = new ArrayList<>(manager.getDynamicShortcuts());
+        all.addAll(manager.getPinnedShortcuts());
+        for (ShortcutInfo info : all) {
+            if (info.getId().endsWith(CONTINUE_SUFFIX) && !label.contentEquals(String.valueOf(info.getShortLabel()))) {
+                // What is not set here stays as it is.
+                renamed.add(new ShortcutInfo.Builder(context, info.getId()).setShortLabel(label).setLongLabel(label).build());
+            }
+        }
+        if (!renamed.isEmpty()) manager.updateShortcuts(renamed);
     }
 
     public void createAppViewShortcut(ComputerDetails computer, boolean forceAdd, boolean newlyPaired) {
@@ -222,9 +253,24 @@ public class ShortcutHelper {
         return sm.requestPinShortcut(info, null);
     }
 
-    static String getShortcutIdForGame(ComputerDetails computer, NvApp app) {
-        return app.getAppUuid().isEmpty() ? computer.uuid + app.getAppId() :
-                computer.uuid + ":app:" + app.getAppUuid();
+    /** Validate the shortcut's key syntax only. All lookups use the full, unchanged key. */
+    public static boolean validHostKey(String key) {
+        if (key == null) return false;
+        int separator = key.indexOf('#');
+        try {
+            UUID.fromString(separator < 0 ? key : key.substring(0, separator));
+            if (separator < 0) return true;
+            String port = key.substring(separator + 1);
+            return port.matches("[1-9][0-9]{0,4}") && Integer.parseInt(port) <= 65535;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    public static String getShortcutIdForGame(ComputerDetails computer, NvApp app) {
+        if (!app.getAppUuid().isEmpty()) return computer.uuid + ":app:" + app.getAppUuid();
+        // Keep legacy IDs for plain keys. A numeric app ID must not extend a port.
+        return computer.uuid + (computer.uuid.contains("#") ? ":id:" : "") + app.getAppId();
     }
 
     @TargetApi(Build.VERSION_CODES.O)
@@ -265,7 +311,8 @@ public class ShortcutHelper {
         List<ShortcutInfo> shortcuts = getAllShortcuts();
         LinkedList<String> appShortcutIds = new LinkedList<>();
         for (ShortcutInfo info : shortcuts) {
-            if (info.getId().startsWith(computer.uuid)) {
+            Intent intent = info.getIntent();
+            if (intent != null && computer.uuid.equals(intent.getStringExtra(AppView.UUID_EXTRA))) {
                 appShortcutIds.add(info.getId());
             }
         }

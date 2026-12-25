@@ -93,7 +93,7 @@ public final class FolderBrowserActivity extends NightjarActivity {
             saveFile = state.getString(STATE_SAVE_FILE);
             saveSize = state.getLong(STATE_SAVE_SIZE, -1);
         }
-        FrameLayout page = TopAppBar.setUpPage(this, R.string.folders_title, this::navigateBack);
+        FrameLayout page = com.limelight.preferences.SubPage.alone(this, R.string.folders_title, this::navigateBack);
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         TopAppBar.addScrollingBody(page, content);
@@ -266,7 +266,10 @@ public final class FolderBrowserActivity extends NightjarActivity {
         TextView view = new TextView(this);
         view.setTextAppearance(this, appearance);
         view.setText(value);
-        content.addView(view);
+        LinearLayout.LayoutParams place = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        // Room for the ring of what follows, which a remote or a pad starts on.
+        place.bottomMargin = getResources().getDimensionPixelSize(R.dimen.space_m);
+        content.addView(view, place);
         return view;
     }
 

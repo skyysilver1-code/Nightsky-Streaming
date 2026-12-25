@@ -117,7 +117,7 @@ public class GameRecoveryLifecycleTest {
             org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(5));
             long failedAt = SystemClock.elapsedRealtime();
             ReflectionHelpers.setField(stream, "conn", new MuteConnection() {
-                @Override public boolean hasEndedSession() { return false; }
+                @Override public boolean hasEndedSession(boolean recoveryFollows) { return false; }
             });
             stream.connectionTerminated(-1);
             Intent retry = awaitRecoveryLaunch(stream, 1);
@@ -146,7 +146,7 @@ public class GameRecoveryLifecycleTest {
             long resumedAt = SystemClock.elapsedRealtime();
             org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(10));
             ReflectionHelpers.setField(stream, "conn", new MuteConnection() {
-                @Override public boolean hasEndedSession() { return false; }
+                @Override public boolean hasEndedSession(boolean recoveryFollows) { return false; }
             });
             stream.connectionTerminated(-1);
             // 20 s connected in all, short of the 30 s that would earn a fresh budget: had the
@@ -195,13 +195,13 @@ public class GameRecoveryLifecycleTest {
         try {
             long firstFailure = 0;
             int recoveries = 0;
-            long[] delays = {1, 2, 4, 8, 12};
+            long[] delays = {0, 2, 4, 8, 13};
             while (true) {
-                // A flapping connection: up 15 s at a time, never the 30 s that earns a new budget.
-                org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(15));
+                // A flapping connection: up 16 s at a time, never the 30 s that earns a new budget.
+                org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(16));
                 if (firstFailure == 0) firstFailure = SystemClock.elapsedRealtime();
                 ReflectionHelpers.setField(stream, "conn", new MuteConnection() {
-                    @Override public boolean hasEndedSession() { return false; }
+                    @Override public boolean hasEndedSession(boolean recoveryFollows) { return false; }
                 });
                 stream.connectionTerminated(-1);
                 if (ReflectionHelpers.getField(stream, "pendingRecovery") == null) break;
@@ -217,7 +217,7 @@ public class GameRecoveryLifecycleTest {
                 startStream(stream, retry);
                 stream.streamRecovery.onStreamConnected(SystemClock.elapsedRealtime());
             }
-            // Failures at 0, 16, 33 and 52 s: the fourth attempt would end past the minute.
+            // Failures at 0, 16, 34 and 54 s: the fourth attempt would end past the minute.
             assertEquals(3, recoveries);
             assertTrue(SystemClock.elapsedRealtime() - firstFailure < NightjarPolicyJni.RECOVERY_WINDOW_MS);
             assertFalse(stream.isFinishing());
@@ -243,7 +243,7 @@ public class GameRecoveryLifecycleTest {
         ReflectionHelpers.setField(resumed, "connecting", true);
         ReflectionHelpers.setField(resumed.streamRecovery, "connectedAt", -1L);
         ReflectionHelpers.setField(resumed, "conn", new MuteConnection() {
-            @Override public boolean hasEndedSession() { return false; }
+            @Override public boolean hasEndedSession(boolean recoveryFollows) { return false; }
         });
         try {
             resumed.connectionTerminated(-1);
@@ -255,6 +255,111 @@ public class GameRecoveryLifecycleTest {
             assertFalse(retry.hasExtra("rubylight.tripResumeStarted"));
         } finally {
             cleanupRecovery(resumed);
+        }
+    }
+
+    /**
+     * nightjar#366: back from another app, the control connection got no answer or no picture came for 10 s, and the
+     * stream screen closed itself. The stream had shown video before the trip, so it reconnects instead.
+     */
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void aReturnThatGetsNoPictureInTenSecondsReconnectsInsteadOfClosing() throws Exception {
+        for (int error : new int[] {-1, 110, MoonBridge.ML_ERROR_NO_VIDEO_TRAFFIC, MoonBridge.ML_ERROR_NO_VIDEO_FRAME}) {
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(100));
+            Game resumed = leaveAndReturn(establishedGame(), 6000);
+            ReflectionHelpers.setField(ReflectionHelpers.getField(resumed, "decoderRenderer"), "lastVideoFrameTimeMs", 0L);
+            ReflectionHelpers.setField(resumed, "conn", new MuteConnection() {
+                @Override public boolean hasEndedSession(boolean recoveryFollows) { return false; }
+            });
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(10));
+            try {
+                resumed.connectionTerminated(error);
+                assertFalse("code " + error, resumed.isFinishing());
+                assertNotNull("code " + error, ReflectionHelpers.getField(resumed, "pendingRecovery"));
+                assertTrue("a second try that gets no picture either reconnects as well",
+                        awaitRecoveryLaunch(resumed, 1).getBooleanExtra("RecoveryVideoShown", false));
+            } finally {
+                cleanupRecovery(resumed);
+            }
+        }
+    }
+
+    /** Resume pressed in the library is a new start: nothing to reconnect to yet, but no reason to close either. */
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void aStartThatLosesThePcBeforeItsFirstPictureStaysWithItsReconnectButton() {
+        for (boolean recoveryEnabled : new boolean[] {true, false}) {
+            Game game = establishedGame();
+            PreferenceConfiguration prefs = ReflectionHelpers.getField(game, "prefConfig");
+            prefs.autoReconnect = recoveryEnabled;
+            ReflectionHelpers.setField(ReflectionHelpers.getField(game, "decoderRenderer"), "lastVideoFrameTimeMs", 0L);
+            ReflectionHelpers.setField(game, "conn", new MuteConnection() {
+                @Override public boolean hasEndedSession(boolean recoveryFollows) { return false; }
+            });
+            try {
+                game.connectionTerminated(-1);
+                assertFalse("recovery " + recoveryEnabled, game.isFinishing());
+                assertNull(ReflectionHelpers.getField(game, "pendingRecovery"));
+                android.app.Dialog dialog = ReflectionHelpers.getField(game, "streamMenu");
+                assertNotNull(dialog);
+                assertEquals(game.getString(R.string.stream_reconnect),
+                        dialog.<android.widget.Button>findViewById(R.id.conn_retry).getText().toString());
+                String message = dialog.<android.widget.TextView>findViewById(R.id.conn_error_message).getText().toString();
+                assertTrue(message, message.startsWith(game.getString(R.string.lost_connection)));
+            } finally {
+                cleanupRecovery(game);
+            }
+        }
+    }
+
+    /**
+     * The device slept with Reconnect automatically off, and Automatic Quick Suspend kept the stream: a return
+     * that loses the PC before its first picture has no recovery, but stays with its reason and the button.
+     */
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void aReturnFromSleepWithRecoveryOffStaysWithItsReconnectButton() throws Exception {
+        Game slept = establishedGame();
+        ReflectionHelpers.<PreferenceConfiguration>getField(slept, "prefConfig").autoReconnect = false;
+        slept.autoSuspendedForSleep = true;
+        Game resumed = leaveAndReturn(slept, 6000);
+        ReflectionHelpers.<PreferenceConfiguration>getField(resumed, "prefConfig").autoReconnect = false;
+        assertTrue(resumed.getIntent().getBooleanExtra("RecoveryVideoShown", false));
+        ReflectionHelpers.setField(ReflectionHelpers.getField(resumed, "decoderRenderer"), "lastVideoFrameTimeMs", 0L);
+        ReflectionHelpers.setField(resumed, "conn", new MuteConnection() {
+            @Override public boolean hasEndedSession(boolean recoveryFollows) { return false; }
+        });
+        try {
+            resumed.connectionTerminated(-1);
+            assertFalse(resumed.isFinishing());
+            assertNull(ReflectionHelpers.getField(resumed, "pendingRecovery"));
+            android.app.Dialog dialog = ReflectionHelpers.getField(resumed, "streamMenu");
+            assertNotNull(dialog);
+            assertEquals(resumed.getString(R.string.stream_reconnect),
+                    dialog.<android.widget.Button>findViewById(R.id.conn_retry).getText().toString());
+        } finally {
+            cleanupRecovery(resumed);
+        }
+    }
+
+    /** A session without a picture has none to wait for: a lost PC closes it with a message, as before. */
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void anInputOnlySessionStillClosesWhenItLosesThePc() {
+        Game game = establishedGame();
+        NvApp inputOnly = new NvApp("Input", 73, false);
+        inputOnly.setSmallStreamInputOnly(true);
+        ReflectionHelpers.setField(game, "app", inputOnly);
+        ReflectionHelpers.setField(ReflectionHelpers.getField(game, "decoderRenderer"), "lastVideoFrameTimeMs", 0L);
+        ReflectionHelpers.setField(game, "conn", new MuteConnection() {
+            @Override public boolean hasEndedSession(boolean recoveryFollows) { return false; }
+        });
+        try {
+            game.connectionTerminated(-1);
+            assertTrue(game.isFinishing());
+        } finally {
+            cleanupRecovery(game);
         }
     }
 
@@ -296,7 +401,7 @@ public class GameRecoveryLifecycleTest {
         long started = SystemClock.elapsedRealtime() - 40000;
         setBudget(game, 4, started);
         ReflectionHelpers.setField(game, "conn", new MuteConnection() {
-            @Override public boolean hasEndedSession() { return false; }
+            @Override public boolean hasEndedSession(boolean recoveryFollows) { return false; }
         });
         try {
             game.onPause();
@@ -326,7 +431,7 @@ public class GameRecoveryLifecycleTest {
         assertEquals(4, resumed.recoveryAttempts);
         assertEquals(58000, SystemClock.elapsedRealtime() - resumed.recoveryStartedAt);
         ReflectionHelpers.setField(resumed, "conn", new MuteConnection() {
-            @Override public boolean hasEndedSession() { return false; }
+            @Override public boolean hasEndedSession(boolean recoveryFollows) { return false; }
         });
         try {
             resumed.connectionTerminated(-1);
@@ -377,6 +482,73 @@ public class GameRecoveryLifecycleTest {
             assertNull(org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
         } finally {
             cleanupRecovery(game);
+        }
+    }
+
+    /** The pad goes on after the connection dropped: a press meant for the game used to close the stream for good. */
+    @Test public void aButtonPressedAsTheStreamIsLostKeepsTheRecovery() throws Exception {
+        Game game = establishedGame();
+        // No video yet, so the reconnect screen shows at once (after video the last frame is held first:
+        // aButtonPressedWhileTheLastFrameIsHeldKeepsTheRecovery).
+        ReflectionHelpers.setField(ReflectionHelpers.getField(game, "decoderRenderer"), "lastVideoFrameTimeMs", 0L);
+        try {
+            assertTrue(game.streamRecovery.tryAutomaticRecovery());
+            com.limelight.ui.ConnectingScreen spinner = ReflectionHelpers.getField(game, "spinner");
+            assertNotNull(spinner);
+            for (int action : new int[] {android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP}) {
+                spinner.dialog().dispatchKeyEvent(new android.view.KeyEvent(0, 0, action, android.view.KeyEvent.KEYCODE_BUTTON_B,
+                        0, 0, 1, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD));
+            }
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertFalse(spinner.isDismissed());
+            // The first attempt comes at once, in a stream of its own: B must not have called it off.
+            assertNotNull(awaitRecoveryLaunch(game, 1));
+        } finally {
+            cleanupRecovery(game);
+        }
+    }
+
+    /** The same presses while the last frame is held, with no reconnect screen to take them: the recovery goes on. */
+    @Test public void aButtonPressedWhileTheLastFrameIsHeldKeepsTheRecovery() throws Exception {
+        Game game = establishedGame();
+        showPicture(game, android.view.PixelCopy.SUCCESS);
+        try {
+            assertTrue(game.streamRecovery.tryAutomaticRecovery());
+            assertTrue(game.streamRecovery.holdsPicture());
+            assertNull(ReflectionHelpers.getField(game, "spinner"));
+            for (int key : new int[] {android.view.KeyEvent.KEYCODE_BUTTON_B, android.view.KeyEvent.KEYCODE_BACK}) {
+                for (int action : new int[] {android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP}) {
+                    game.dispatchKeyEvent(new android.view.KeyEvent(0, 0, action, key,
+                            0, 0, 1, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD));
+                }
+            }
+            assertFalse(game.isFinishing());
+            // The first attempt comes at once, in a stream of its own: the presses must not have called it off.
+            assertNotNull(awaitRecoveryLaunch(game, 1));
+        } finally {
+            cleanupRecovery(game);
+        }
+    }
+
+    /** The PC refuses the reconnect for good: why it did stays up under the presses meant for the game. */
+    @Test @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void aRefusedReconnectOutlastsThePressesMeantForTheGame() {
+        for (boolean reconnect : new boolean[] {true, false}) {
+            Game game = recoveryGame();
+            try {
+                game.setIntent(new Intent(game, Game.class).putExtra("Reconnect", reconnect));
+                game.streamRecovery.showStartupFailure("Refused", false, false);
+                android.app.Dialog page = game.streamMenu;
+                for (int action : new int[] {android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP}) {
+                    page.dispatchKeyEvent(new android.view.KeyEvent(0, 0, action, android.view.KeyEvent.KEYCODE_BUTTON_B,
+                            0, 0, 1, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD));
+                }
+                org.robolectric.shadows.ShadowLooper.idleMainLooper();
+                assertEquals("a first start's page closes at once", reconnect, page.isShowing());
+                assertEquals(!reconnect, game.isFinishing());
+            } finally {
+                cleanupRecovery(game);
+            }
         }
     }
 

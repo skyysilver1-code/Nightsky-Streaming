@@ -5,7 +5,7 @@ mod batch;
 
 use super::batch::arrival_us;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use super::batch::{cmsg_timestamp_ns, SOL_SOCKET, SO_TIMESTAMPNS};
+use super::batch::{SO_TIMESTAMPNS, SOL_SOCKET, gro_and_stamp};
 use super::*;
 
 #[test]
@@ -75,6 +75,7 @@ fn media_sockets_are_bound_with_their_priority() {
             (Ipv4Addr::LOCALHOST, 0).into(),
             0,
             qos,
+            StreamLocation::Local,
             network_priority,
             |_| {},
         )
@@ -94,7 +95,24 @@ fn media_sockets_are_bound_with_their_priority() {
 #[test]
 fn media_sockets_are_marked_and_keep_their_priority() {
     use crate::priority::tests::{read_option, read_priority};
-    let bind = |qos| bind_udp((Ipv4Addr::LOCALHOST, 0).into(), 0, qos, false, |_| {}).unwrap();
+    let bind = |qos, location| {
+        bind_udp(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            0,
+            qos,
+            location,
+            false,
+            |_| {},
+        )
+        .unwrap()
+    };
+    // Outside the own network no media packet is marked; the local queue hint stays.
+    for (qos, priority) in [(Qos::Audio, 6), (Qos::Video, 5)] {
+        let socket = bind(qos, StreamLocation::Remote);
+        assert_eq!(read_option(&socket, libc::IPPROTO_IP, libc::IP_TOS), 0);
+        assert_eq!(read_priority(&socket), priority);
+    }
+    let bind = |qos| bind(qos, StreamLocation::Local);
     let audio = bind(Qos::Audio);
     assert_eq!(read_option(&audio, libc::IPPROTO_IP, libc::IP_TOS), 0xB8);
     assert_eq!(read_priority(&audio), 6);
@@ -170,6 +188,144 @@ fn ping_now_sends_immediately_without_waiting_out_the_interval() {
 }
 
 #[test]
+fn uplink_keepawake_emits_rlka_between_pings_and_stops_cleanly() {
+    use rubylight_protocol::wifi_keepawake::{UPLINK_DATAGRAM, UPLINK_INTERVAL_MS};
+
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let payload = Some(*b"0123456789abcdef");
+    let interval = Duration::from_millis(u64::from(UPLINK_INTERVAL_MS));
+    let mut pinger = Pinger::start_with_keepawake(
+        "TestKeepAwake",
+        &client,
+        host.local_addr().unwrap(),
+        payload,
+        Some(interval),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut sequence = 0;
+    let mut receive = || {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ping or Wi-Fi return"
+        );
+        let mut buffer = [0u8; 128];
+        let (n, from) = host.recv_from(&mut buffer).unwrap();
+        let keepawake = buffer[..n] == UPLINK_DATAGRAM;
+        if !keepawake {
+            sequence += 1;
+            assert_eq!(buffer[..n], ping_datagram(payload, sequence));
+        }
+        (from, keepawake)
+    };
+    let original = client.local_addr().unwrap();
+    assert_eq!(receive(), (original, false));
+    let mut packet = receive();
+    while packet == (original, false) {
+        packet = receive();
+    }
+    assert_eq!(packet, (original, true));
+    // A new port distinguishes packets sent after disabling keep-awake from any
+    // already queued. Ordinary pings must continue with the same sequence.
+    let handle = pinger.handle();
+    handle.set_keepawake(None);
+    let rebound = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let current = rebound.local_addr().unwrap();
+    handle.rebind(rebound);
+    packet = receive();
+    while packet.0 == original {
+        packet = receive();
+    }
+    assert_eq!(packet, (current, false));
+    assert_eq!(receive(), (current, false));
+    handle.set_keepawake(Some(interval));
+    packet = receive();
+    while packet == (current, false) {
+        packet = receive();
+    }
+    assert_eq!(packet, (current, true));
+    let stopping = Instant::now();
+    pinger.stop();
+    assert!(stopping.elapsed() < PING_INTERVAL);
+}
+
+#[test]
+fn a_roam_wakes_an_idle_media_read_and_drains_the_new_burst() {
+    for batched in [true, false] {
+        let next = Arc::new(NextSocket::default());
+        let old = media_socket();
+        let new = media_socket();
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        old.connect(host.local_addr().unwrap()).unwrap();
+        new.connect(host.local_addr().unwrap()).unwrap();
+        new.set_nonblocking(true).unwrap();
+        next.prepare(&old).unwrap();
+        let target = new.local_addr().unwrap();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let reader = next.clone();
+        let thread = std::thread::spawn(move || {
+            let mut batch = if batched {
+                BatchReceiver::new(&old, 1400, true)
+            } else {
+                BatchReceiver::unbatched(&old, 1400)
+            };
+            ready.send(()).unwrap();
+            let timeout = Duration::from_secs(2);
+            assert_eq!(reader.receive(&mut batch, &old, timeout).unwrap(), 0);
+            let moved = reader.take().unwrap();
+            let woke = Instant::now();
+            let mut received = 0u16;
+            while received < 160 {
+                let count = reader.receive(&mut batch, &moved, timeout).unwrap();
+                assert_ne!(count, 0, "missing burst after {received}");
+                for i in 0..count {
+                    assert_eq!(batch.datagram(i)[..2], received.to_be_bytes());
+                    received += 1;
+                }
+            }
+            woke
+        });
+        waiting.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let installed = Instant::now();
+        next.set(new);
+        let mut bytes = [0; 1280];
+        for i in 0..160u16 {
+            bytes[..2].copy_from_slice(&i.to_be_bytes());
+            host.send_to(&bytes, target).unwrap();
+        }
+        let delay = thread.join().unwrap().duration_since(installed);
+        assert!(delay < UDP_RECV_POLL_TIMEOUT, "handoff took {delay:?}");
+    }
+}
+
+#[test]
+fn a_pending_move_takes_priority_over_a_busy_old_media_socket() {
+    let next = NextSocket::default();
+    let old = media_socket();
+    next.prepare(&old).unwrap();
+    let mut batch = BatchReceiver::unbatched(&old, 1400);
+    send_numbered(&old, 2, 128, 128);
+    assert_eq!(
+        next.receive(&mut batch, &old, UDP_RECV_POLL_TIMEOUT)
+            .unwrap(),
+        1
+    );
+    next.set(media_socket());
+    let latest = media_socket();
+    let target = latest.local_addr().unwrap();
+    next.set(latest);
+    assert_eq!(
+        next.receive(&mut batch, &old, UDP_RECV_POLL_TIMEOUT)
+            .unwrap(),
+        0
+    );
+    assert_eq!(next.take().unwrap().local_addr().unwrap(), target);
+}
+
+#[test]
 fn a_failed_receive_waits_a_while_for_the_next_socket_then_gives_up() {
     let stop = AtomicBool::new(false);
     let next = Arc::new(NextSocket::default());
@@ -223,7 +379,15 @@ fn the_local_address_toward_ipv6_loopback_is_ipv6() {
     };
     let local = local_address_toward(probe.local_addr().unwrap()).unwrap();
     assert_eq!(local, "[::1]:0".parse().unwrap());
-    bind_udp(local, 0, Qos::BestEffort, false, |_| {}).unwrap();
+    bind_udp(
+        local,
+        0,
+        Qos::BestEffort,
+        StreamLocation::Local,
+        false,
+        |_| {},
+    )
+    .unwrap();
 }
 
 /// nightjar#38: a link-local host only works with its scope, through the connect to it
@@ -242,7 +406,15 @@ fn a_link_local_host_keeps_its_scope() {
         panic!("{toward} is not IPv6");
     };
     assert_eq!(v6.scope_id(), local.scope_id());
-    let socket = bind_udp(toward, 0, Qos::BestEffort, false, |_| {}).unwrap();
+    let socket = bind_udp(
+        toward,
+        0,
+        Qos::BestEffort,
+        StreamLocation::Local,
+        false,
+        |_| {},
+    )
+    .unwrap();
     socket
         .send_to(b"hello", host.local_addr().unwrap())
         .unwrap();
@@ -273,6 +445,7 @@ fn the_granted_receive_buffer_is_read_back() {
             (Ipv4Addr::LOCALHOST, 0).into(),
             size,
             Qos::BestEffort,
+            StreamLocation::Local,
             false,
             |m: &str| panic!("{m}"),
         )
@@ -337,6 +510,7 @@ fn receive_times_out_without_data() {
         (Ipv4Addr::LOCALHOST, 0).into(),
         1 << 20,
         Qos::BestEffort,
+        StreamLocation::Local,
         false,
         |_| {},
     )
@@ -352,7 +526,15 @@ fn receive_times_out_without_data() {
 
 /// A loopback media socket with a receive buffer that holds every test datagram.
 fn media_socket() -> UdpSocket {
-    bind_udp((Ipv4Addr::LOCALHOST, 0).into(), 1 << 20, Qos::Video, false, |_| {}).unwrap()
+    bind_udp(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        1 << 20,
+        Qos::Video,
+        StreamLocation::Local,
+        false,
+        |_| {},
+    )
+    .unwrap()
 }
 
 /// `count` datagrams of `size` bytes, the last one `last` bytes, each starting with its
@@ -471,6 +653,49 @@ fn no_answer_is_none_and_only_the_first_addresses_are_tried() {
     assert_eq!(tried, first);
 }
 
+/// Mobile data can lose every attempt of one round. A name that was not found stays so, and an
+/// alternate port may open late whatever the first error was.
+#[test]
+fn a_round_without_an_answer_is_followed_by_one_more() {
+    let address: SocketAddr = "192.0.2.7:0".parse().unwrap();
+    let no_answer = || io::Error::new(io::ErrorKind::ConnectionRefused, NoAnswer);
+    let unknown = || io::Error::new(io::ErrorKind::NotFound, "no address for host");
+    // As the system could say it of a name server.
+    let refused = || io::Error::from(io::ErrorKind::ConnectionRefused);
+    let run = |may_open_later, first: io::Error, second: io::Result<SocketAddr>| {
+        let mut rounds = vec![second, Err(first)];
+        let mut paused = 0;
+        let found = resolve_in_two_rounds(
+            may_open_later,
+            || rounds.pop().expect("a third round"),
+            || {
+                paused += 1;
+                Ok(())
+            },
+        );
+        (found.map_err(|e| e.kind()), 2 - rounds.len(), paused)
+    };
+    assert_eq!(run(false, no_answer(), Ok(address)), (Ok(address), 2, 1));
+    let kind = io::ErrorKind::ConnectionRefused;
+    assert_eq!(run(false, no_answer(), Err(no_answer())), (Err(kind), 2, 1));
+    assert_eq!(run(false, refused(), Ok(address)), (Err(kind), 1, 0));
+    let kind = io::ErrorKind::NotFound;
+    assert_eq!(run(false, unknown(), Ok(address)), (Err(kind), 1, 0));
+    assert_eq!(run(true, unknown(), Ok(address)), (Ok(address), 2, 1));
+
+    let mut rounds = 0;
+    let stopped = resolve_in_two_rounds(
+        false,
+        || {
+            rounds += 1;
+            Err(no_answer())
+        },
+        || Err(io::ErrorKind::Interrupted.into()),
+    );
+    assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(rounds, 1);
+}
+
 /// Over real sockets: the address with a listener is found though another never answers.
 #[test]
 fn resolution_finds_the_address_with_a_listener() {
@@ -493,15 +718,21 @@ fn a_timestamp_control_message_is_read_among_others() {
     for value in [12i64, 345_678_901] {
         timespec.extend_from_slice(&value.to_ne_bytes()[..word]);
     }
-    let mut control = control_message(SOL_UDP_FOR_TEST, 104, &1400i32.to_ne_bytes());
-    control.extend(control_message(SOL_SOCKET, SO_TIMESTAMPNS, &timespec));
-    assert_eq!(cmsg_timestamp_ns(&control), Some(12_345_678_901));
+    let gro = control_message(SOL_UDP_FOR_TEST, 104, &1400i32.to_ne_bytes());
+    let stamp = control_message(SOL_SOCKET, SO_TIMESTAMPNS, &timespec);
+    let expected = (Some(1400), Some(12_345_678_901));
+    assert_eq!(gro_and_stamp(&[&gro[..], &stamp].concat()), expected);
+    assert_eq!(gro_and_stamp(&[&stamp[..], &gro].concat()), expected);
+    assert_eq!(gro_and_stamp(&gro), (Some(1400), None));
+    assert_eq!(gro_and_stamp(&stamp), (None, expected.1));
+    assert_eq!(gro_and_stamp(&[]), (None, None));
+    let cut = &stamp[..stamp.len() - 1];
+    assert_eq!(gro_and_stamp(&[&gro[..], cut].concat()), (Some(1400), None));
+    let invalid = control_message(SOL_SOCKET, SO_TIMESTAMPNS, &[0xff; 4]);
     assert_eq!(
-        cmsg_timestamp_ns(&control[..24]),
-        None,
-        "no timestamp message"
+        gro_and_stamp(&[&invalid[..], &stamp, &gro].concat()),
+        (Some(1400), None)
     );
-    assert_eq!(cmsg_timestamp_ns(&[]), None);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A row that unfolds more under itself: its name, what it is about, and a chevron that turns. -->
+<com.limelight.preferences.SettingRowLayout xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="@dimen/settings_line_height"
+    android:descendantFocusability="blocksDescendants"
+    android:paddingStart="@dimen/settings_row_inset" android:paddingEnd="@dimen/settings_row_inset"
+    android:paddingTop="@dimen/settings_line_padding" android:paddingBottom="@dimen/settings_line_padding">
+    <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content" android:orientation="vertical">
+        <TextView android:id="@android:id/title" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:textAppearance="@style/TextAppearance.Nightjar.RowName" android:textColor="?attr/colorOnSurface" />
+        <TextView android:id="@android:id/summary" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="@dimen/settings_line_gap"
+            android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurfaceVariant" />
+    </LinearLayout>
+    <ImageView android:id="@android:id/icon" android:layout_width="@dimen/settings_pill_chevron" android:layout_height="@dimen/settings_pill_chevron"
+        app:tint="?attr/colorOnSurfaceVariant" android:importantForAccessibility="no" />
+</com.limelight.preferences.SettingRowLayout>

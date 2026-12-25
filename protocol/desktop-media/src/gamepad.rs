@@ -12,23 +12,28 @@ use crate::pads_view::{PadEntry, PadsView};
 use crate::strings::{en, trf};
 use nightjar_core::input::InputQueue;
 use nightjar_core::input::packets::{motion_type, touch_event};
+use nightjar_policy::controller::pad_shortcut::Combo;
 use nightjar_policy::controllers::Controllers;
 use sdl3_sys::everything::*;
 
 pub use crate::gamepad_types::*;
 
 mod arbitration;
+mod arrival;
 mod audio;
 mod controls;
 pub(crate) mod pad;
 mod protocol;
 mod steam_deck_imu;
+#[cfg(any(target_os = "ios", target_os = "tvos", test))]
+pub(crate) mod trigger_modes;
 
 pub use pad::Pad;
 
 #[cfg(test)]
 use pad::GUIDE_TAP;
-use pad::Guide;
+use pad::{Guide, ShortcutRules};
+pub(crate) use protocol::{HOST_RUMBLE_MS, device_motion};
 #[cfg(test)]
 use protocol::{describe, trigger_effect};
 use protocol::{send_battery, send_state};
@@ -55,10 +60,12 @@ impl NotOpened {
 /// What a controller asked the UI to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// The quit combo (Start+Select+LB+RB unless the settings choose another): leave the stream.
+    /// The quit combo (none unless the settings choose one): leave the stream.
     Quit,
     Menu,
     Mouse(bool),
+    /// A combo sends its saved keyboard shortcut ([`Gamepads::shortcut_of`]).
+    Shortcut(Combo),
 }
 
 #[derive(Default)]
@@ -66,16 +73,25 @@ pub struct Gamepads {
     pub pads: Vec<Pad>,
     pub swap_face_buttons: bool,
     pub motion: bool,
+    /// iPhone and iPad: the device's own gyro stands in for player one's ("Use device motion
+    /// sensors" with Motion controls).
+    device_motion: bool,
     pub mappings: std::collections::BTreeMap<String, Mapping>,
     back_opens_menu: bool,
     quit_combo: crate::config::GamepadQuitCombo,
     /// The settings' "Buttons to show/hide the Control Center" (Start+Back unless chosen otherwise).
     menu_combo: crate::config::GamepadMenuCombo,
     menu_buttons: nightjar_policy::stream_menu::Buttons,
+    /// The keyboard shortcuts the combos send, for a stream with any assigned.
+    shortcuts: Vec<(Combo, crate::shortcuts::Shortcut)>,
+    /// Something of Nightjar's own is over the game, so no combo runs ([`Self::pause_shortcuts`]).
+    shortcuts_paused: bool,
     mouse_emulation: bool,
     analog_scrolling: crate::config::AnalogScrolling,
     mouse_fixed_step: bool,
     mouse_emulation_sensitivity: u32,
+    /// The picture's lines the controller mouse's speed goes by ([`Self::set_mouse_lines`]).
+    mouse_lines: i32,
     touchpad_as_mouse: bool,
     disable_rumble: bool,
     rumble_feel: nightjar_policy::rumble::RumbleFeel,
@@ -112,9 +128,17 @@ pub struct Gamepads {
     /// When `true` (`settings.controllers == false`), SC26 HID is never opened so Lizard Mode
     /// stays untouched.
     sc26_disabled: bool,
+    /// Split screen's other side reads the Steam Controllers (2026): every set of controllers
+    /// opens all of them, and two would play them on both PCs.
+    sc26_elsewhere: bool,
     /// Synthetic SDL gamepad events emitted from physical SC26 button/stick/trigger transitions
     /// (and unplugs) for Launcher, Control Center, and Launch Curtain routing.
     sc26_events: Vec<SDL_Event>,
+    /// Local menu pointer deltas and pad clicks produced by physical SC26 trackpads outside live
+    /// stream input (`nightjar#418`).
+    sc26_pointer_events: Vec<crate::steam_controller_2026::Sc26PointerEvent>,
+    /// Window-space cursor position tracked across physical mouse motion and SC26 trackpads.
+    sc26_menu_cursor: crate::steam_controller_2026::Sc26MenuCursor,
     /// Backoff state for failed Steam Deck `hidraw` IMU probes so repeated `assign_slots()` calls
     /// never rescan `/sys/class/hidraw` or stall in `/dev/hidraw*` `poll()`.
     deck_imu_probe: steam_deck_imu::DeckImuProbeBackoff,
@@ -123,6 +147,9 @@ pub struct Gamepads {
     deck_imu_sending: bool,
     #[cfg(test)]
     assign_slots_calls: usize,
+    /// The lines logged for controllers and joysticks that connected ([`arrival`]).
+    #[cfg(test)]
+    arrivals: Vec<String>,
     /// Windows only: `SDL_INIT_GAMEPAD` temporarily shut down while a USB forwarding open/import
     /// runs so SDL HIDAPI/DirectInput handles cannot block `usbipd-win` (`#213`), alongside
     /// bystander pads to restore silently once opening finishes.
@@ -130,27 +157,6 @@ pub struct Gamepads {
     sdl_suspended: bool,
     #[cfg(windows)]
     suspended_pads: Vec<arbitration::SuspendedPad>,
-}
-
-/// The physical buttons of a quit combo, as bits of `1 << SDL_GamepadButton`. Face buttons are
-/// positions (A is south) like the rest of the local chords, so the Nintendo layout swap leaves
-/// them where they are.
-pub fn quit_mask(combo: crate::config::GamepadQuitCombo) -> u32 {
-    use crate::config::GamepadQuitCombo as Combo;
-    let bits = |buttons: &[SDL_GamepadButton]| buttons.iter().fold(0u32, |mask, b| mask | 1 << b.0);
-    let shoulders = [
-        SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
-        SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
-    ];
-    bits(&shoulders)
-        | match combo {
-            Combo::StartSelectLbRb => bits(&[SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_BACK]),
-            Combo::SelectLbRbY => bits(&[SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_NORTH]),
-            Combo::StartLbRbA => bits(&[SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_SOUTH]),
-            Combo::StartLbRbB => bits(&[SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_EAST]),
-            Combo::LbRbXY => bits(&[SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH]),
-            Combo::LbRbAB => bits(&[SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST]),
-        }
 }
 
 /// Whether Back held over `held` may still complete the Control Center combo `combo` (0: none), so
@@ -170,10 +176,7 @@ pub(crate) fn launched_in_steam_for(
     steam_game_id: Option<&str>,
     enable_steam_input: Option<&str>,
 ) -> bool {
-    let active = |v: Option<&str>| {
-        v.map(str::trim)
-            .is_some_and(|s| !s.is_empty() && s != "0")
-    };
+    let active = |v: Option<&str>| v.map(str::trim).is_some_and(|s| !s.is_empty() && s != "0");
     active(steam_app_id) || active(steam_game_id) || active(enable_steam_input)
 }
 
@@ -331,6 +334,25 @@ pub fn local_steam_running() -> bool {
     ok && code == STILL_ACTIVE.0 as u32
 }
 
+/// Follow Moonlight iOS/tvOS's extended-gamepad rule (Cameron Gutman, GPL-3.0,
+/// ControllerSupport.isSupportedGamepad, see NOTICE). SDL exposes a shoulder button for
+/// extended gamepads and none for the Siri Remote. The device name, category and vendor
+/// ID cannot reliably distinguish the remote from other controllers on tvOS.
+fn is_micro_gamepad(id: SDL_JoystickID) -> bool {
+    // SAFETY: a read-only SDL query by instance id; the mapping string is SDL's to free.
+    unsafe {
+        let mapping = SDL_GetGamepadMappingForID(id);
+        if mapping.is_null() {
+            return false;
+        }
+        let shoulders = std::ffi::CStr::from_ptr(mapping)
+            .to_string_lossy()
+            .contains("leftshoulder:");
+        SDL_free(mapping.cast());
+        !shoulders
+    }
+}
+
 impl Gamepads {
     /// Registers an optional wakeup callback fired when the SC26 worker pushes events into an
     /// empty outbox (and immediately if events are already queued).
@@ -362,6 +384,41 @@ impl Gamepads {
         }
     }
 
+    /// Leaves the Steam Controllers (2026) to split screen's other side, or takes them back, from
+    /// the next [`Self::configure`] on.
+    pub fn leave_sc26(&mut self, elsewhere: bool) {
+        self.sc26_elsewhere = elsewhere;
+    }
+
+    /// A set of controllers for split screen's second side, none in it yet. This set keeps the
+    /// Steam Controllers (2026). The sides change places, so the new set can be the app's own once
+    /// split screen is over: it gets the waker that lets those controllers wake the launcher too.
+    pub fn for_second_side(&self, settings: &crate::config::Settings) -> Self {
+        let mut pads = Self {
+            mappings: self.mappings.clone(),
+            ..Self::default()
+        };
+        pads.set_sc26_waker(self.sc26.waker());
+        pads.leave_sc26(true);
+        pads.configure(settings);
+        pads
+    }
+
+    /// Split screen is over: every controller of `others`, the other side's set, comes to this one
+    /// through `plug_in` ([`Self::added`], or a stream that tells its PC too), and this one reads
+    /// the Steam Controllers (2026) from the next [`Self::configure`] on, whichever side it played.
+    pub fn take_back(
+        &mut self,
+        mut others: Self,
+        mut plug_in: impl FnMut(&mut Self, SDL_JoystickID),
+    ) {
+        for id in others.pads.iter().map(|p| p.id).collect::<Vec<_>>() {
+            others.removed(id);
+            plug_in(self, id);
+        }
+        self.leave_sc26(false);
+    }
+
     pub fn configure(&mut self, settings: &crate::config::Settings) {
         let direct_allowed = sc26_direct_hid_allowed();
         if !direct_allowed && settings.controllers {
@@ -372,13 +429,15 @@ impl Gamepads {
                 );
             });
         }
-        self.sc26_disabled = !settings.controllers || !direct_allowed;
+        self.sc26_disabled = !settings.controllers || !direct_allowed || self.sc26_elsewhere;
         if self.sc26_disabled {
             self.sc26.close_all();
             self.sc26_events.clear();
+            self.sc26_pointer_events.clear();
         }
         self.swap_face_buttons = settings.swap_face_buttons;
         self.motion = settings.controller_motion;
+        self.device_motion = device_motion(settings);
         self.back_opens_menu = settings.back_opens_menu;
         self.quit_combo = settings.gamepad_quit_combo;
         self.menu_combo = settings.gamepad_menu_combo;
@@ -448,6 +507,30 @@ impl Gamepads {
         std::mem::take(&mut self.sc26_events)
     }
 
+    /// Drains queued local menu pointer deltas and pad-click transitions produced by physical SC26
+    /// trackpads outside live stream input (`nightjar#418`).
+    pub fn take_sc26_pointer_events(
+        &mut self,
+    ) -> Vec<crate::steam_controller_2026::Sc26PointerEvent> {
+        std::mem::take(&mut self.sc26_pointer_events)
+    }
+
+    /// Synchronizes the SC26 launcher cursor to physical mouse motion (ignoring self-triggered warps).
+    pub fn sync_sc26_menu_cursor(&mut self, x: f32, y: f32) {
+        self.sc26_menu_cursor.sync(x, y);
+    }
+
+    /// Translates one [`crate::steam_controller_2026::Sc26PointerEvent`] into a clamped window-space
+    /// mouse motion or button action for Nightjar's launcher menus.
+    pub fn apply_sc26_menu_pointer(
+        &mut self,
+        event: crate::steam_controller_2026::Sc26PointerEvent,
+        window_size: (f32, f32),
+        seed_mouse: Option<(f32, f32)>,
+    ) -> Option<crate::steam_controller_2026::Sc26MenuMouseAction> {
+        self.sc26_menu_cursor.apply(event, window_size, seed_mouse)
+    }
+
     /// Queries held button/axis state for a synthetic SC26 joystick ID (for `nav_repeat`);
     /// returns `None` when `pad_id` is not an open SC26 so the caller falls through to SDL.
     pub fn sc26_nav_held(
@@ -462,20 +545,28 @@ impl Gamepads {
         }
         if let Some((ax, positive)) = axis {
             let value = i32::from(self.sc26.nav_axis_value(id, ax)?);
-            return Some(if positive { value > 12000 } else { value < -12000 });
+            return Some(if positive {
+                value > 12000
+            } else {
+                value < -12000
+            });
         }
         None
     }
 
-    /// Opens a newly attached gamepad. One that SDL cannot open, or one past the [`MAX_PADS`]
-    /// the host takes, is logged and left out, and the caller tells the user.
+    /// Opens a newly attached gamepad and logs it. One that SDL cannot open, or one past the
+    /// [`MAX_PADS`] the host takes, is logged and left out, and the caller tells the user.
     pub fn added(&mut self, id: SDL_JoystickID) -> Result<(), NotOpened> {
         if self.pads.iter().any(|p| p.id == id) {
             return Ok(());
         }
         // SAFETY: read-only SDL query by joystick instance id before opening.
-        let (pre_vid, pre_pid) =
-            unsafe { (SDL_GetGamepadVendorForID(id), SDL_GetGamepadProductForID(id)) };
+        let (pre_vid, pre_pid) = unsafe {
+            (
+                SDL_GetGamepadVendorForID(id),
+                SDL_GetGamepadProductForID(id),
+            )
+        };
         let steam_virtual =
             is_steam_virtual_gamepad(pre_vid, pre_pid) || is_steam_virtual_gamepad_id(id);
         if !steam_virtual
@@ -507,6 +598,13 @@ impl Gamepads {
         let mut used: Vec<u8> = self.pads.iter().map(|p| p.index).collect();
         used.extend(self.sc26.used_indices());
         if self.forwarded_here(id) {
+            return Ok(());
+        }
+        if cfg!(target_os = "tvos") && is_micro_gamepad(id) {
+            eprintln!(
+                "nightjar: controller {}: a micro gamepad (the Siri Remote), not a controller for the PC",
+                id.0
+            );
             return Ok(());
         }
         let Some(index) = (0..MAX_PADS as u8).find(|i| !used.contains(i)) else {
@@ -582,9 +680,12 @@ impl Gamepads {
             back_waiting: false,
             guide: Guide::Up,
             guide_bit: 1 << SDL_GAMEPAD_BUTTON_GUIDE.0,
+            shortcut_gate: None,
             touchpad_contacts: Vec::new(),
             deck_imu: None,
+            rumble_failed: false,
         });
+        self.note_connected();
         self.note_opened(id);
         self.assign_slots();
         Ok(())
@@ -638,6 +739,7 @@ impl Gamepads {
         for pad in &mut self.pads {
             pad.raw_buttons = 0;
             pad.back_waiting = false;
+            pad.shortcut_gate = None;
             if matches!(pad.guide, Guide::Held(_)) {
                 pad.guide = Guide::Opened;
             }
@@ -645,6 +747,7 @@ impl Gamepads {
         for sc in self.sc26.controllers_mut() {
             sc.chord.raw_buttons = 0;
             sc.chord.back_waiting = false;
+            sc.chord.pause_shortcuts();
             if matches!(sc.chord.guide, Guide::Held(_)) {
                 sc.chord.guide = Guide::Opened;
             }
@@ -746,16 +849,34 @@ impl Gamepads {
     /// The once-a-stream notice for the controllers this host has no slot for, if one is past the
     /// limit: "This PC takes 4 controllers".
     pub fn refused_notice(&mut self) -> Option<String> {
-        if self.refused_notice_shown
-            || (!self.pads.iter().any(|pad| pad.refused) && !self.sc26.has_refused())
-        {
+        if self.refused_notice_shown {
             return None;
         }
+        let text = self.refused_text()?;
         self.refused_notice_shown = true;
-        Some(trf(
-            "This PC takes {} controllers",
-            &[&self.controller_limit()],
-        ))
+        Some(text)
+    }
+
+    /// The words of [`Self::refused_notice`] while a controller is past the limit.
+    pub fn refused_text(&self) -> Option<String> {
+        (self.pads.iter().any(|pad| pad.refused) || self.sc26.has_refused())
+            .then(|| trf("This PC takes {} controllers", &[&self.controller_limit()]))
+    }
+
+    /// The controllers the PC has during the stream, a line each in the players' order: "Player 1:
+    /// Xbox Controller". With One player all are player 1.
+    pub fn player_lines(&self) -> Vec<String> {
+        let mut players: Vec<(u8, &str)> = self
+            .pads
+            .iter()
+            .filter_map(|pad| Some((pad.slot()?, pad.name.as_str())))
+            .chain(self.sc26.players())
+            .collect();
+        players.sort_by_key(|&(slot, _)| slot);
+        players
+            .into_iter()
+            .map(|(slot, name)| crate::pads_view::player_line(Some(slot), name))
+            .collect()
     }
 
     /// The gamepads the PC has during the stream: player 1 alone with "Controllers" One player
@@ -801,6 +922,52 @@ impl Gamepads {
         }
     }
 
+    /// Input path only, for the Gamescope launcher focus diagnostic.
+    #[cfg(target_os = "linux")]
+    pub fn launcher_pad_source(&self, id: SDL_JoystickID) -> &'static str {
+        if self.sc26.has_synthetic_id(id) {
+            return "direct HID";
+        }
+        match self.pads.iter().find(|p| p.id == id) {
+            Some(pad) if pad.is_steam_virtual() => "Steam virtual gamepad",
+            Some(_) => "SDL gamepad",
+            None => "unknown",
+        }
+    }
+
+    /// The saved keyboard shortcuts the controller combos send, each combo once.
+    pub fn set_shortcuts(&mut self, shortcuts: Vec<(Combo, crate::shortcuts::Shortcut)>) {
+        self.shortcuts = shortcuts;
+    }
+
+    /// Whether something of Nightjar's own is over the game: an on-screen keyboard, the Hold Start
+    /// wheel, the touch layout editor. The Control Center, the launch curtain and a lost focus
+    /// already keep the controllers or their local actions away.
+    pub fn pause_shortcuts(&mut self, paused: bool) {
+        self.shortcuts_paused = paused;
+    }
+
+    /// The keyboard shortcut `combo` sends.
+    pub fn shortcut_of(&self, combo: Combo) -> Option<crate::shortcuts::Shortcut> {
+        self.shortcuts
+            .iter()
+            .find(|(assigned, _)| *assigned == combo)
+            .map(|(_, shortcut)| shortcut.clone())
+    }
+
+    /// The combos in use now. None while Back is Guide's or opens the menu: it is no Select then.
+    fn shortcut_rules(&self, local_actions: bool) -> ShortcutRules {
+        let select = !self.back_as_guide && !self.back_opens_menu;
+        ShortcutRules {
+            assigned: self
+                .shortcuts
+                .iter()
+                .filter(|_| select)
+                .fold(0, |mask, (combo, _)| mask | combo.bit()),
+            here: local_actions && !self.shortcuts_paused,
+        }
+    }
+
     /// The type of this gamepad if it is a real pad, with a stick: SDL also calls some other devices
     /// gamepads.
     pub fn real_pad_type(&self, id: SDL_JoystickID) -> Option<SDL_GamepadType> {
@@ -810,9 +977,11 @@ impl Gamepads {
         let pad = self.pads.iter().find(|p| p.id == id)?;
         // SAFETY: the handle lives as long as its Pad.
         unsafe {
-            let stick = SDL_GamepadHasAxis(pad.handle, SDL_GAMEPAD_AXIS_LEFTX)
+            let left_stick = SDL_GamepadHasAxis(pad.handle, SDL_GAMEPAD_AXIS_LEFTX)
                 && SDL_GamepadHasAxis(pad.handle, SDL_GAMEPAD_AXIS_LEFTY);
-            stick.then(|| SDL_GetGamepadType(pad.handle))
+            let right_stick = SDL_GamepadHasAxis(pad.handle, SDL_GAMEPAD_AXIS_RIGHTX)
+                && SDL_GamepadHasAxis(pad.handle, SDL_GAMEPAD_AXIS_RIGHTY);
+            (left_stick || right_stick).then(|| SDL_GetGamepadType(pad.handle))
         }
     }
 
@@ -823,17 +992,31 @@ impl Gamepads {
     /// Applies an SDL gamepad event to the host's controller state. Returns an action for
     /// the special combos.
     pub fn handle(&mut self, event: &SDL_Event, queue: &mut InputQueue) -> Option<Action> {
+        self.handle_with_local_actions(event, true, queue)
+    }
+
+    /// Applies an SDL gamepad event to the host's controller state, gating local client actions
+    /// (Hold-Guide, Back-as-menu, Quit/Menu chords, and Start-hold controller-mouse toggle) on
+    /// `local_actions` (whether the Nightjar window currently owns input focus).
+    pub fn handle_with_local_actions(
+        &mut self,
+        event: &SDL_Event,
+        local_actions: bool,
+        queue: &mut InputQueue,
+    ) -> Option<Action> {
         let pad_settings = self.pad_settings();
         let forced_ctype = self.forced_ctype;
         let motion = self.motion;
         let mask = self.active_mask();
         let back_opens_menu = self.back_opens_menu;
-        let guide_hold = self.guide_hold;
+        let guide_hold = local_actions.then_some(self.guide_hold).flatten();
         let quit = quit_mask(self.quit_combo);
         let menu_combo = menu_combo_mask(self.menu_combo, self.quit_combo);
+        let menu_also = menu_also_mask(self.menu_combo, self.quit_combo);
         let mouse_emulation = self.mouse_emulation;
         let precision = self.mouse_fixed_step;
         let touchpad_as_mouse = self.touchpad_as_mouse;
+        let rules = self.shortcut_rules(local_actions);
         // SAFETY: union members read by event type.
         unsafe {
             let kind = SDL_EventType(event.r#type);
@@ -841,9 +1024,14 @@ impl Gamepads {
                 SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP => {
                     let b = event.gbutton;
                     let pad = self.find(b.which)?;
+                    pad::watch(&mut pad.shortcut_gate, rules, pad.raw_buttons);
                     if i32::from(b.button) == SDL_GAMEPAD_BUTTON_MISC2.0 {
                         // The Switch 2 controllers' C button: not mapped, sent as itself.
                         if pad.c_down != b.down {
+                            if b.down && pad.pass_select_on(rules, std::time::Instant::now()) {
+                                pad.update_with(pad_settings, forced_ctype);
+                                send_state(pad, mask, queue);
+                            }
                             pad.c_down = b.down;
                             pad.update_with(pad_settings, forced_ctype);
                             send_state(pad, mask, queue);
@@ -906,9 +1094,13 @@ impl Gamepads {
                         pad.guide = Guide::Passed;
                     }
                     // Local escape chords use physical buttons even when remapped or disabled.
-                    // The chosen menu combo, Start+Back by default, is the only menu chord.
-                    let menu = menu_combo;
+                    // Start+Back by default, and then Start+Back+LB+RB as well (`menu_also`).
+                    let menu = menu_also;
                     if back_opens_menu && i32::from(b.button) == SDL_GAMEPAD_BUTTON_BACK.0 {
+                        if !local_actions {
+                            pad.back_waiting = false;
+                            return None;
+                        }
                         // Back is Nightjar's and never reaches the PC. Pressed while only buttons of
                         // a quit combo with Select are held, it waits for the combo's last button
                         // and opens the controls on release if the combo doesn't complete.
@@ -917,7 +1109,8 @@ impl Gamepads {
                         }
                         let held = pad.raw_buttons | flag;
                         if held != quit && held != menu && held != menu_combo {
-                            pad.back_waiting = pad.raw_buttons != 0 && (held & !quit == 0 || waits_for(held, menu_combo));
+                            pad.back_waiting = pad.raw_buttons != 0
+                                && (held & !quit == 0 || waits_for(held, menu));
                             return (!pad.back_waiting).then_some(Action::Menu);
                         }
                         pad.back_waiting = true;
@@ -932,13 +1125,17 @@ impl Gamepads {
                         } else {
                             0
                         };
-                    if b.down && (held == quit || held == menu || (menu_combo != 0 && held == menu_combo)) {
+                    if local_actions
+                        && b.down
+                        && (held == quit || held == menu || (menu_combo != 0 && held == menu_combo))
+                    {
                         let action = if held == quit {
                             Action::Quit
                         } else {
                             Action::Menu
                         };
                         pad.raw_buttons = 0;
+                        pad.shortcut_gate = None;
                         pad.c_down = false;
                         pad.back_waiting = false;
                         pad.raw_axes = [0; 6];
@@ -949,21 +1146,35 @@ impl Gamepads {
                         send_state(pad, mask, queue);
                         return Some(action);
                     }
+                    let (fired, before) =
+                        pad.step_shortcuts(pad.raw_buttons, rules, std::time::Instant::now());
+                    if let Some(before) = before {
+                        pad.update_from(before, pad_settings, forced_ctype);
+                        send_state(pad, mask, queue);
+                    }
                     pad.update_with(pad_settings, forced_ctype);
-                    let action = pad.mouse.update(
+                    let action = pad.mouse.update_with_toggle(
                         pad.report(),
                         mouse_emulation,
+                        local_actions,
                         precision,
                         std::time::Instant::now(),
                         queue,
                     );
                     send_state(pad, mask, queue);
-                    return action.map(Action::Mouse);
+                    return fired.map(Action::Shortcut).or(action.map(Action::Mouse));
                 }
                 SDL_EVENT_GAMEPAD_AXIS_MOTION => {
                     let a = event.gaxis;
                     let pad = self.find(a.which)?;
-                    *pad.raw_axes.get_mut(usize::from(a.axis))? = a.value;
+                    let before = *pad.raw_axes.get(usize::from(a.axis))?;
+                    if pad::pulls_trigger(a.axis, before, a.value)
+                        && pad.pass_select_on(rules, std::time::Instant::now())
+                    {
+                        pad.update_with(pad_settings, forced_ctype);
+                        send_state(pad, mask, queue);
+                    }
+                    pad.raw_axes[usize::from(a.axis)] = a.value;
                     pad.update_with(pad_settings, forced_ctype);
                     send_state(pad, mask, queue);
                 }
@@ -1062,6 +1273,8 @@ impl Gamepads {
 
 #[cfg(test)]
 mod chords_tests;
+#[cfg(test)]
+mod shortcut_tests;
 #[cfg(test)]
 mod slots_tests;
 #[cfg(test)]

@@ -30,6 +30,8 @@ final class GameRateChangeControl {
     // The query went out only on its second try, or the PC said it lowered the bitrate before its answer: the answer
     // may hold that cut, so it is not used (onRateChange).
     private boolean queryRetried, cutBeforeAnswer;
+    // The PC answered the query with the bitrate the stream started with (countsAsStart).
+    private boolean countsAsStart;
     // An open bitrate dialog whose bitrate waits for the PC's answer: it shows the stream's number and is usable then.
     private java.util.function.IntConsumer rateDialogBitrateKnown;
 
@@ -122,10 +124,11 @@ final class GameRateChangeControl {
             }
             bitrateField.setError(null);
             if (fpsField != null) fpsField.setError(null);
-            int kbps = parseRateChange(bitrateField, bitrateText[0], 500, StreamConfiguration.maxBitrateKbps(pyrowave),
-                    R.string.stream_bitrate_invalid);
+            int mostKbps = StreamConfiguration.maxBitrateKbps(pyrowave);
+            int kbps = parseRateChange(bitrateField, bitrateText[0], 500, mostKbps,
+                    game.getString(R.string.stream_bitrate_invalid, mostKbps / 1000));
             int millihz = fpsField == null ? 0 : parseRateChange(fpsField, fpsText, 10_000, 500_000,
-                    R.string.stream_rate_change_fps_invalid);
+                    game.getString(R.string.stream_rate_change_fps_invalid));
             if (kbps < 0 || millihz < 0) return;
             if (kbps == 0 && millihz == 0) {
                 bitrateField.setError(game.getString(R.string.stream_rate_change_nothing));
@@ -183,7 +186,7 @@ final class GameRateChangeControl {
     // The field's value in thousandths (kbps from Mbps, mHz from fps); 0 when it is empty or as it
     // was, -1 with the error shown when it is outside min-max.
     private int parseRateChange(com.google.android.material.textfield.TextInputLayout field, String unchanged,
-                                int min, int max, int error) {
+                                int min, int max, String error) {
         String text = field.getEditText().getText().toString().trim().replace(',', '.');
         if (text.isEmpty() || text.equals(unchanged)) return 0;
         try {
@@ -192,7 +195,7 @@ final class GameRateChangeControl {
         } catch (NumberFormatException | ArithmeticException e) {
             // Shown below.
         }
-        field.setError(game.getString(error));
+        field.setError(error);
         return -1;
     }
 
@@ -224,6 +227,7 @@ final class GameRateChangeControl {
                 LimeLog.warning("Rate change: the PC's answer to the bitrate query named no bitrate; " +
                         "the stream goes on from " + game.streamStartBitrateKbps + " kbps");
             }
+            countsAsStart = StreamRateChanges.countsAsStart(result.bitrateKbps, game.streamStartBitrateKbps);
             streamBitrateKnown(game.rateChanges, result.bitrateKbps);
         }
         if (answer != StreamRateChanges.Answer.QUERY && GameAdaptation.takeoverHeld(result.bitrateStatus)) {
@@ -234,15 +238,18 @@ final class GameRateChangeControl {
             game.bitrateKept = false;
             LimeLog.warning("Keep my bitrate: the PC refused the bitrate change (" + result + "); it may still lower the bitrate");
         }
-        // The player's own rate, which an automatic reconnect keeps.
-        if (answer == StreamRateChanges.Answer.MANUAL && outcome.takesBitrate && result.bitrateKbps > 0) {
-            game.sessionManualBitrate = result.bitrateKbps;
+        // The player's own rate, which an automatic reconnect keeps, also when the stream runs at another one set since;
+        // the answer to a frame rate alone names the stream's.
+        boolean players = answer == StreamRateChanges.Answer.MANUAL && result.bitrateKbps > 0
+                && (outcome.takesBitrate || outcome.overtaken);
+        if (players) {
+            if (result.bitrateChanged()) game.sessionManualBitrate = result.bitrateKbps;
+            game.menuActions.showStartBitrate();
             game.menuActions.refreshPresetLabel();
         }
         // The PC stands back for a bitrate the player chose (Session::set_client_bitrate), as for Never's takeover;
         // Keep my bitrate keeps that one.
-        if (answer == StreamRateChanges.Answer.MANUAL && outcome.takesBitrate && result.bitrateKbps > 0
-                && (result.bitrateStatus == RateChangeResult.STATUS_APPLIED || result.bitrateStatus == RateChangeResult.STATUS_CLAMPED)) {
+        if (players && result.bitrateChanged()) {
             game.playerBitrateKbps = result.bitrateKbps;
             game.bitrateKept = true;
         }
@@ -260,7 +267,8 @@ final class GameRateChangeControl {
             boolean onSlider = result.bitrateStatus == RateChangeResult.STATUS_APPLIED
                     && result.fpsStatus == RateChangeResult.STATUS_UNCHANGED;
             if (!onSlider || !game.menuActions.streamMenuOpen()) {
-                game.messages.alert(Game.rateChangeText(game, result), Toast.LENGTH_LONG);
+                RateChangeResult said = outcome.overtaken ? result.overtakenBy(game.currentBitrate) : result;
+                game.messages.alert(Game.rateChangeText(game, said), Toast.LENGTH_LONG);
             }
         }
     }
@@ -281,7 +289,7 @@ final class GameRateChangeControl {
         game.streamStartBitrateKbps = game.currentBitrate == 0 ? game.prefConfig.bitrate : game.currentBitrate;
         askingStream = null;
         automaticAfterAnswer = false;
-        queryRetried = cutBeforeAnswer = false;
+        queryRetried = cutBeforeAnswer = countsAsStart = false;
         rateDialogBitrateKnown = null;
         streamStartMs = SystemClock.uptimeMillis();
         // Before anything that sets a bitrate: the PC's own count of this stream's bitrate, which Keep my bitrate
@@ -316,6 +324,11 @@ final class GameRateChangeControl {
         } else if (adaptation.foundationAbrAtStart()) {
             adaptation.startFoundationAbr();
         }
+    }
+
+    /** A bitrate set in this stream gives the next start the same picture ({@link StreamRateChanges#countsAsStart}). */
+    boolean countsAsStart() {
+        return game.rateChanges != null && countsAsStart;
     }
 
     /** The query waits: the stream's bitrate controls are disabled. */
@@ -463,6 +476,7 @@ final class GameRateChangeControl {
 
     // The PC reports it holds the bitrate down for the network (a limited or floor notice).
     void noteLinkLowered(LinkNoticeStatus status) {
+        if (game.prefConfig != null && game.prefConfig.disableWarnings) return;
         // The overlay shows when its view is visible (GameOverlays.togglePerformanceOverlay).
         boolean overlayShowing = game.performanceOverlayScroll != null
                 && game.performanceOverlayScroll.getVisibility() == android.view.View.VISIBLE;

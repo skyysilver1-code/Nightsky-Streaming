@@ -12,20 +12,20 @@
 //!
 //! The API behind the worker is the [`Api`] trait, so the whole behaviour is tested with a fake.
 
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nightjar_policy::http::Error;
 use rubylight_native_api::capabilities::Capabilities;
 use rubylight_native_api::error::ErrorCode;
-use rubylight_native_api::radeon::{Change, Radeon, SettingsWrite, Value};
 use rubylight_native_api::feature;
+use rubylight_native_api::radeon::{Change, Radeon, SettingsWrite, Value};
 use rubylight_native_api::session::{ActionId, CouchMenu, Session, State as SessionState};
-use nightjar_policy::http::{Error};
 
 use crate::hosts::Waker;
+use crate::radeon::{Failure, FailureKind, Mode, Panel, Row, is_missing};
 use crate::strings::{en, tr, trf};
-use crate::radeon::{is_missing, Failure, FailureKind, Mode, Panel, Row};
 
 /// How often `/session` is read while the page is open.
 pub const SESSION_INTERVAL: Duration = Duration::from_secs(2);
@@ -34,6 +34,9 @@ pub const RADEON_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The calls of the native API the page makes.
 pub trait Api: Send + 'static {
+    fn server_id(&self) -> &str;
+    /// Read the wire ID over pinned HTTPS when native capabilities are unavailable.
+    fn server_info_id(&self) -> Result<String, Error>;
     fn capabilities(&self) -> Result<Capabilities, Error>;
     fn session(&self) -> Result<Session, Error>;
     fn session_action(&self, action: ActionId) -> Result<Session, Error>;
@@ -42,7 +45,6 @@ pub trait Api: Send + 'static {
     fn radeon(&self) -> Result<Radeon, Error>;
     fn write_radeon(&self, write: &SettingsWrite) -> Result<Radeon, Error>;
 }
-
 
 /// What ends the stream from the page. Disconnect is not one of these: it leaves the game and
 /// the session as they are (the host keeps them suspended) and is the stream's own exit.
@@ -67,7 +69,9 @@ impl HostExit {
 
     pub fn confirm(self) -> &'static str {
         match self {
-            HostExit::End => en("End the session on the PC?\nThe PC gets its screen and sound back. The game keeps running there."),
+            HostExit::End => en(
+                "End the session on the PC?\nThe PC gets its screen and sound back. The game keeps running there.",
+            ),
             HostExit::CloseGame => en("Close the game on the PC?\nUnsaved progress will be lost."),
             HostExit::QuitApp => en("Quit the game on the PC?\nUnsaved progress will be lost."),
         }
@@ -89,10 +93,17 @@ pub fn actions(launch: bool, host_control: bool, session: Option<&Session>) -> V
     if !launch {
         return Vec::new();
     }
-    let game = if host_control { HostExit::CloseGame } else { HostExit::QuitApp };
+    let game = if host_control {
+        HostExit::CloseGame
+    } else {
+        HostExit::QuitApp
+    };
     [HostExit::End, game]
         .into_iter()
-        .map(|exit| Entry { exit, blocked: session.and_then(|s| blocked(exit, s)) })
+        .map(|exit| Entry {
+            exit,
+            blocked: session.and_then(|s| blocked(exit, s)),
+        })
         .collect()
 }
 
@@ -108,10 +119,14 @@ fn blocked(exit: HostExit, session: &Session) -> Option<&'static str> {
         return None;
     }
     Some(match action.reason {
-        Some(ErrorCode::SessionBusy) | Some(ErrorCode::TemporarilyUnavailable) => en("The PC is busy. Try again in a moment."),
+        Some(ErrorCode::SessionBusy) | Some(ErrorCode::TemporarilyUnavailable) => {
+            en("The PC is busy. Try again in a moment.")
+        }
         Some(ErrorCode::NotSessionOwner) => en("This session belongs to another device."),
         Some(ErrorCode::NoSession) => en("There is no session to end."),
-        Some(ErrorCode::HostControlRequired) => en("Turn on Host control for this device in the PC’s web UI."),
+        Some(ErrorCode::HostControlRequired) => {
+            en("Turn on Host control for this device in the PC’s web UI.")
+        }
         _ if session.state == SessionState::Stopping => en("The session is already ending."),
         _ => en("Not available right now."),
     })
@@ -122,9 +137,21 @@ pub fn exit_failure_text(failure: &Failure) -> String {
     failure.with_host_parts(exit_failure_words(failure))
 }
 
+/// Why the page could not make sure which PC answers. The error's own words are the system's or
+/// English, so they never reach the player.
+fn setup_failure_text(error: &Error) -> String {
+    match error {
+        Error::CertificateMismatch => tr(crate::hosts::ANOTHER_PC_ANSWERS).into(),
+        Error::NotPaired | Error::Status { code: 401, .. } => tr("This PC is not paired.").into(),
+        other => exit_failure_text(&Failure::of(other, None)),
+    }
+}
+
 fn exit_failure_words(failure: &Failure) -> String {
     match failure.kind {
-        FailureKind::HostControl => tr("Turn on Host control for this device in the PC’s web UI to close games.").into(),
+        FailureKind::HostControl => {
+            tr("Turn on Host control for this device in the PC’s web UI to close games.").into()
+        }
         FailureKind::NoSession => tr("This device does not own the session on the PC.").into(),
         FailureKind::Busy => tr("The PC is busy. Try again in a moment.").into(),
         FailureKind::Unreachable => tr("Cannot reach the PC.").into(),
@@ -159,8 +186,18 @@ pub fn connection_lines(
     let mut lines = vec![
         (en("PC"), host.to_owned()),
         (en("Codec"), codec.to_owned()),
-        (en("Resolution"), trf("{} × {} at {} fps", &[&size.0, &size.1, &size.2])),
-        (en("Bitrate"), if bitrate_kbps % 1000 == 0 { format!("{mbps:.0} Mbps") } else { format!("{mbps:.1} Mbps") }),
+        (
+            en("Resolution"),
+            trf("{} × {} at {} fps", &[&size.0, &size.1, &size.2]),
+        ),
+        (
+            en("Bitrate"),
+            if bitrate_kbps % 1000 == 0 {
+                format!("{mbps:.0} Mbps")
+            } else {
+                format!("{mbps:.1} Mbps")
+            },
+        ),
     ];
     if !link.is_empty() {
         lines.push((en("Link"), link.to_owned()));
@@ -189,13 +226,24 @@ pub struct Due {
 
 impl Gate {
     pub fn new(radeon: Duration, session: Duration) -> Self {
-        Self { radeon, session, radeon_done: None, session_done: None, radeon_off: false }
+        Self {
+            radeon,
+            session,
+            radeon_done: None,
+            session_done: None,
+            radeon_off: false,
+        }
     }
 
     pub fn due(&self, now: Instant) -> Due {
         Due {
-            session: self.session_done.is_none_or(|t| now.duration_since(t) >= self.session),
-            radeon: !self.radeon_off && self.radeon_done.is_none_or(|t| now.duration_since(t) >= self.radeon),
+            session: self
+                .session_done
+                .is_none_or(|t| now.duration_since(t) >= self.session),
+            radeon: !self.radeon_off
+                && self
+                    .radeon_done
+                    .is_none_or(|t| now.duration_since(t) >= self.radeon),
         }
     }
 
@@ -206,7 +254,11 @@ impl Gate {
             Some(t) => every.saturating_sub(now.duration_since(t)),
         };
         let session = left(self.session_done, self.session);
-        if self.radeon_off { session } else { session.min(left(self.radeon_done, self.radeon)) }
+        if self.radeon_off {
+            session
+        } else {
+            session.min(left(self.radeon_done, self.radeon))
+        }
     }
 
     pub fn session_read(&mut self, now: Instant) {
@@ -282,7 +334,12 @@ impl State {
 
     /// Host control as far as known: the Radeon read's flag is the newest, then `/capabilities`.
     pub fn host_control(&self, hint: bool) -> bool {
-        self.radeon.panel.as_ref().map(|p| p.host_control).or(self.host_control).unwrap_or(hint)
+        self.radeon
+            .panel
+            .as_ref()
+            .map(|p| p.host_control)
+            .or(self.host_control)
+            .unwrap_or(hint)
     }
 
     /// Whether to offer the host's menu: only when the capabilities list it.
@@ -292,7 +349,11 @@ impl State {
 
     /// The session actions to offer now.
     pub fn actions(&self, hints: Hints) -> Vec<Entry> {
-        actions(self.launch.unwrap_or(hints.launch), self.host_control(hints.host_control), self.session.as_ref())
+        actions(
+            self.launch.unwrap_or(hints.launch),
+            self.host_control(hints.host_control),
+            self.session.as_ref(),
+        )
     }
 
     /// Whether a write of `row` may be sent now: the panel allows writes, the row is editable
@@ -327,7 +388,10 @@ pub struct Page {
 
 impl Page {
     /// Starts the worker. `make` builds the API client on the worker thread.
-    pub fn open<A: Api>(make: impl FnOnce() -> Result<A, String> + Send + 'static, wake: Waker) -> Page {
+    pub fn open<A: Api>(
+        make: impl FnOnce() -> Result<A, String> + Send + 'static,
+        wake: Waker,
+    ) -> Page {
         Self::open_with(make, wake, SESSION_INTERVAL, RADEON_INTERVAL)
     }
 
@@ -339,27 +403,29 @@ impl Page {
     ) -> Page {
         let shared = Arc::new(Mutex::new(Arc::new(State::new())));
         let (requests, inbox) = channel();
-        let worker = Worker { shared: shared.clone(), wake, gate: Gate::new(radeon_every, session_every) };
-        let spawned = std::thread::Builder::new().name("session-page".into()).spawn(move || match make() {
-            Ok(api) => worker.run(api, inbox),
-            Err(error) => {
-                // Publish `setup_error` before dropping `inbox` so a concurrent `exit()`
-                // either observes `setup_error` directly under the lock or has its
-                // `ExitState::Running` converted to `Failed` here with the real reason.
-                worker.update(|s| {
-                    // An exit asked for before the worker gave up would show as running for ever.
-                    if let ExitState::Running(exit) = s.exit {
-                        s.exit = ExitState::Failed(exit, Failure::of(&Error::InvalidArgument(error.clone()), None));
-                    }
-                    s.setup_error = Some(error);
-                });
-                drop(inbox);
-            }
-        });
+        let worker = Worker {
+            shared: shared.clone(),
+            wake,
+            gate: Gate::new(radeon_every, session_every),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("session-page".into())
+            .spawn(move || match make() {
+                Ok(api) => worker.run(api, inbox),
+                Err(error) => {
+                    worker.fail_setup(error);
+                    drop(inbox);
+                }
+            });
         if spawned.is_err() {
-            Arc::make_mut(&mut lock(&shared)).setup_error = Some(tr("The page could not start its worker.").into());
+            Arc::make_mut(&mut lock(&shared)).setup_error =
+                Some(tr("The page could not start its worker.").into());
         }
-        Page { shared, requests, confirming: None }
+        Page {
+            shared,
+            requests,
+            confirming: None,
+        }
     }
 
     /// Cheap shared snapshot of the page state for UI drawing.
@@ -382,7 +448,13 @@ impl Page {
         state.radeon.pending = Some((row.gpu, row.id.clone()));
         state.radeon.write_failure = None;
         drop(guard);
-        self.requests.send(Request::Write { gpu: row.gpu, id: row.id.clone(), value }).is_ok()
+        self.requests
+            .send(Request::Write {
+                gpu: row.gpu,
+                id: row.id.clone(),
+                value,
+            })
+            .is_ok()
     }
 
     /// An exit is running: the page must stay until the host has answered, so a failure shows.
@@ -397,7 +469,8 @@ impl Page {
             return false;
         }
         if let Some(why) = guard.setup_error.clone() {
-            Arc::make_mut(&mut guard).exit = ExitState::Failed(exit, Failure::of(&Error::InvalidArgument(why), None));
+            Arc::make_mut(&mut guard).exit =
+                ExitState::Failed(exit, Failure::of(&Error::InvalidArgument(why), None));
             return false;
         }
         Arc::make_mut(&mut guard).exit = ExitState::Running(exit);
@@ -405,8 +478,12 @@ impl Page {
         if self.requests.send(Request::Exit(exit)).is_err() {
             // The worker is gone (it could not start): the exit fails with why, it never runs.
             let mut guard = lock(&self.shared);
-            let why = guard.setup_error.clone().unwrap_or_else(|| tr("The page could not start its worker.").into());
-            Arc::make_mut(&mut guard).exit = ExitState::Failed(exit, Failure::of(&Error::InvalidArgument(why), None));
+            let why = guard
+                .setup_error
+                .clone()
+                .unwrap_or_else(|| tr("The page could not start its worker.").into());
+            Arc::make_mut(&mut guard).exit =
+                ExitState::Failed(exit, Failure::of(&Error::InvalidArgument(why), None));
             return false;
         }
         true
@@ -429,14 +506,49 @@ impl Worker {
         (self.wake)();
     }
 
+    // Publish the reason before dropping the inbox. An exit queued while we were
+    // identifying the host must fail without reaching the replacement service.
+    fn fail_setup(&self, error: String) {
+        self.update(|s| {
+            if let ExitState::Running(exit) = s.exit {
+                s.exit = ExitState::Failed(
+                    exit,
+                    Failure::of(&Error::InvalidArgument(error.clone()), None),
+                );
+            }
+            s.setup_error = Some(error);
+        });
+    }
+
     fn run<A: Api>(mut self, api: A, inbox: std::sync::mpsc::Receiver<Request>) {
-        // A failed read is not fatal: the reads below say more, and the page works from its hints.
-        if let Ok(caps) = api.capabilities() {
-            self.update(|s| {
-                s.launch = Some(caps.permissions.launch);
-                s.host_control = Some(caps.permissions.host_control);
-                s.couch_menu = Some(caps.features.iter().any(|f| f == feature::COUCH_MENU));
-            });
+        match api.capabilities() {
+            Ok(caps) => {
+                if let Err(e) =
+                    crate::config::verify_server_id(api.server_id(), &caps.host.unique_id)
+                {
+                    return self.fail_setup(e.to_string());
+                }
+                self.update(|s| {
+                    s.launch = Some(caps.permissions.launch);
+                    s.host_control = Some(caps.permissions.host_control);
+                    s.couch_menu = Some(caps.features.iter().any(|f| f == feature::COUCH_MENU));
+                });
+            }
+            Err(
+                e @ (Error::CertificateMismatch | Error::NotPaired | Error::InvalidIdentity(_)),
+            ) => {
+                return self.fail_setup(setup_failure_text(&e));
+            }
+            // A classic host has no native capabilities. Verify the responding PC
+            // before a queued quit or other action can reach the selected route.
+            Err(_) => {
+                if let Err(e) = api
+                    .server_info_id()
+                    .and_then(|id| crate::config::verify_server_id(api.server_id(), &id))
+                {
+                    return self.fail_setup(setup_failure_text(&e));
+                }
+            }
         }
         loop {
             if !self.drain_requests(&api, &inbox) {
@@ -470,7 +582,11 @@ impl Worker {
         }
     }
 
-    fn drain_requests<A: Api>(&mut self, api: &A, inbox: &std::sync::mpsc::Receiver<Request>) -> bool {
+    fn drain_requests<A: Api>(
+        &mut self,
+        api: &A,
+        inbox: &std::sync::mpsc::Receiver<Request>,
+    ) -> bool {
         use std::sync::mpsc::TryRecvError;
         loop {
             match inbox.try_recv() {
@@ -507,7 +623,12 @@ impl Worker {
                 s.radeon.load_failure = None;
                 s.radeon.panel = Some(panel);
             }
-            Err(error) if is_missing(&error) => s.radeon = RadeonState { hidden: true, ..RadeonState::default() },
+            Err(error) if is_missing(&error) => {
+                s.radeon = RadeonState {
+                    hidden: true,
+                    ..RadeonState::default()
+                }
+            }
             Err(error) => {
                 // With a panel on screen, a failed read keeps it; the next read tries again.
                 if s.radeon.panel.is_none() {
@@ -518,7 +639,13 @@ impl Worker {
     }
 
     fn write<A: Api>(&mut self, api: &A, gpu: i32, id: String, value: Value) {
-        let write = SettingsWrite { gpu, changes: vec![Change { id: id.clone(), value }] };
+        let write = SettingsWrite {
+            gpu,
+            changes: vec![Change {
+                id: id.clone(),
+                value,
+            }],
+        };
         let result = api.write_radeon(&write);
         let failed = result.is_err();
         if result.as_ref().is_err_and(is_missing) {
@@ -537,8 +664,15 @@ impl Worker {
                     s.radeon.panel = Some(Panel::of(&radeon));
                     s.radeon.write_failure = None;
                 }
-                Err(error) if is_missing(&error) => s.radeon = RadeonState { hidden: true, ..RadeonState::default() },
-                Err(error) => s.radeon.write_failure = Some(Failure::of_gpu(&error, Some(gpu), Some(&id))),
+                Err(error) if is_missing(&error) => {
+                    s.radeon = RadeonState {
+                        hidden: true,
+                        ..RadeonState::default()
+                    }
+                }
+                Err(error) => {
+                    s.radeon.write_failure = Some(Failure::of_gpu(&error, Some(gpu), Some(&id)))
+                }
             }
         });
     }
@@ -549,10 +683,12 @@ impl Worker {
             HostExit::CloseGame => api.session_action(ActionId::CloseGame).map(|_| ()),
             HostExit::QuitApp => match api.quit_app() {
                 Ok(true) => Ok(()),
-                Ok(false) => Err(Error::InvalidArgument(tr("The PC declined to quit the game.").into())),
-                Err(Error::Status { code: 599, .. }) => {
-                    Err(Error::InvalidArgument(tr("The running game belongs to another device.").into()))
-                }
+                Ok(false) => Err(Error::InvalidArgument(
+                    tr("The PC declined to quit the game.").into(),
+                )),
+                Err(Error::Status { code: 599, .. }) => Err(Error::InvalidArgument(
+                    tr("The running game belongs to another device.").into(),
+                )),
                 Err(error) => Err(error),
             },
         };

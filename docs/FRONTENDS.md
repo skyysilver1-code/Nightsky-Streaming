@@ -2,7 +2,7 @@
 
 [Nightjar docs](index.md) › [Everyday use](index.md#everyday-use)
 
-Nightjar can stream a game opened from Beacon, ES-DE, Daijisho, Pegasus or another Android launcher. Exported `.art` entries identify the paired PC and app; the launcher opens the entry with Nightjar. No PC-side export script or manually copied game IDs are needed. On Windows and Linux, launchers start Nightjar from the [command line](#windows-and-linux).
+Nightjar can stream a game opened from Beacon, ES-DE, Daijisho, Pegasus or another Android launcher. Exported `.art` entries identify the paired PC and app; the launcher opens the entry with Nightjar. No PC-side export script or manually copied game IDs are needed. On Windows and Linux, launchers start Nightjar from the [command line](#windows-and-linux), and can read your PCs, games and settings [as JSON](json-interface.md).
 
 ## Export and update games
 
@@ -83,7 +83,7 @@ launch: am start -n com.butterpollo.client/com.limelight.ShortcutTrampoline -a a
 
 ## Open at boot
 
-A launcher or a device that starts an app at boot needs no entry for one game: set "When Nightjar opens" to your last game or to a game chosen from its menu, and starting Nightjar counts down into it. On Windows and Linux, "Start Nightjar when I sign in" starts it too. Shortcuts, links and the intents below never trigger this. [Settings](settings.md)
+A launcher or a device that starts an app at boot needs no entry for one game: set "Startup screen" to your last game or to a game chosen from its menu, and starting Nightjar counts down into it. On Windows and Linux, "Launch at sign-in" starts it too. Shortcuts, links and the intents below never trigger this. [Settings](settings.md)
 
 ## Entry format and direct intents
 
@@ -115,7 +115,24 @@ A launcher can also target the same component with these string extras instead o
 
 The parser is [FrontendEntry.java](../app/src/main/java/com/limelight/utils/FrontendEntry.java), export paths/commands are in [FrontendExporter.java](../app/src/main/java/com/limelight/utils/FrontendExporter.java), and intent handling is in [ShortcutTrampoline.java](../app/src/main/java/com/limelight/ShortcutTrampoline.java) and the [manifest](../app/src/main/AndroidManifest.xml).
 
+## Links to a game
+
+**Copy link** on a game's page and in its menu copies a link that opens that page. Open it from a note, an NFC tag, a Stream Deck or a home automation; one press on **Play** then starts the game, waking the PC if needed. The link works on every device that has the PC paired.
+
+- **iPhone and iPad:** for an icon on the Home Screen, open Apple's Shortcuts app, add the action **Open URLs**, paste the link, and choose **Add to Home Screen**.
+- **A link never starts anything.** Any web page or message can hold one, so it only shows the game, with **Play** in focus. The page shows what is saved on the device and asks the PC for nothing until you use it, and it takes no press in its first second, so a tap meant for the web page can't land on **Play**. A link can't pair, wake a PC, change a setting or run a command either. To start a game with one click, use a [shortcut](#windows-and-linux), or **Create shortcut** on Android.
+- A link opened during a stream, a start or a file transfer, or while Nightjar asks something, waits for its end.
+- A PC that is not on the device, one that is not paired, a game Nightjar has not seen on that PC and a link of a newer Nightjar each say so.
+
+```
+rubylight://play?v=1&pc=<PC's unique id>&app=<app UUID or number>&name=<name>
+```
+
+Portable Windows copies and Linux archives do not register `rubylight:` links ([details](pairing.md#open-a-pairing-link)). `nightjar "<link>"` works there too. On an Android TV, an Apple TV and an LG TV, **Copy link** is not offered.
+
 ## Windows and Linux
+
+To start a game from the desktop, open its page in Nightjar and choose **Create shortcut**. On Windows the shortcut goes on the desktop, on Linux in the app menu; from there Steam can add it to its library. It wakes the PC first if needed. On Linux the Flatpak asks before it adds the entry, and Steam's Game Mode has no place for one, so create it in Desktop Mode. Delete the shortcut like any other.
 
 Frontends such as ES-DE, Pegasus and Playnite start a game with:
 
@@ -124,8 +141,9 @@ nightjar --host <PC name or UUID> [--app <app name or UUID>] [--quit-on-exit]
 ```
 
 - The PC must be saved and paired in Nightjar. Names match the PC's own name or the name you gave it, ignoring case.
+- With `--app`, a PC that is asleep is woken first, when Nightjar knows its MAC address and **Wake-on-LAN** is on. Nightjar then waits up to 90 seconds for it, longer through a wake relay.
 - Without `--app`, the PC's app list opens. A running app is resumed; a different running app is an error unless the PC asks its user itself.
-- `--quit-on-exit` closes Nightjar when the stream ends.
+- `--quit-on-exit` closes Nightjar when the stream ends. `--keep-open`, which Nightjar's own shortcuts use, starts the game as **Play** in the window does: it asks before it closes another game, and says there why a start failed.
 - Exit codes: 0 when you cancel the start, 1 when the PC or app is unknown, ambiguous or unreachable or the stream cannot start (the reason goes to stderr and the log), and 64 for a wrong command line.
 
 Tools written for moonlight-qt, such as MoonDeck, can use its form instead:
@@ -138,7 +156,7 @@ It starts the app and closes Nightjar when the stream ends. moonlight-qt's strea
 
 - `--resolution <width>x<height>` (or `--720`, `--1080`, `--1440`, `--4K`), `--fps <n>` and `--bitrate <Kbps>`. A resolution or frame rate without a bitrate gets the automatic bitrate for it.
 - `--video-codec auto|H.264|HEVC|AV1`, `--video-decoder auto|software|hardware`, `--audio-config stereo|5.1-surround|7.1-surround`, `--display-mode fullscreen|windowed|borderless` and `--capture-system-keys never|fullscreen|always`.
-- On/off options, each with a `--no-` form: `--hdr`, `--vsync`, `--frame-pacing` (Smoothest video; `--no-frame-pacing` is Lowest latency), `--performance-overlay`, `--quit-after` (leaving the stream quits the game on the PC), `--yuv444` (Sharper colored text), `--audio-on-host`, `--absolute-mouse`, `--game-optimization`, `--multi-controller`, `--swap-gamepad-buttons` and `--background-gamepad`.
+- On/off options, each with a `--no-` form: `--hdr`, `--vsync`, `--frame-pacing` (Smoothest video; `--no-frame-pacing` is Low latency, or Ultra low latency where that was chosen), `--performance-overlay`, `--quit-after` (leaving the stream quits the game on the PC), `--yuv444` (Sharper colored text), `--audio-on-host`, `--absolute-mouse`, `--game-optimization`, `--multi-controller`, `--swap-gamepad-buttons` and `--background-gamepad`.
 - `--packet-size <256..8192>` sets the video packet size for this run, including the encryption header, never above the PC's per-stream offer; above 1400 it asks for jumbo packets and runs their pre-flight. `--mute-on-focus-loss` (and `--no-mute-on-focus-loss`) sets **Mute in background** for this run. `--mouse-buttons-swap`, `--touchscreen-trackpad`, `--reverse-scroll-direction` and `--keep-awake` are accepted and change nothing.
 
 `nightjar list <PC name or UUID> [--verbose]` prints the PC's apps, one name a line, without opening a window, as moonlight-qt's `list` does; MoonDeck reads it to add the PC's apps to Steam. It exits with 0, with -1 (255 on Linux) when the PC is not saved, not paired or cannot be reached, and with 1 when the PC does not give its app list. moonlight-qt's `list --csv` is not available.
@@ -153,7 +171,7 @@ nightjar --kms --host <PC name or UUID> --app <app name or UUID> --quit-on-exit
 
 - `--kms` draws straight to the display for this start, `--no-kms` through the desktop, whatever **Display output** (Settings › Advanced) says. At its default, Automatic, Nightjar draws straight to the display only when no Wayland or X11 session is there. `SDL_VIDEO_DRIVER` in the environment wins over both.
 - Start it from a text console (Ctrl+Alt+F3, a getty autologin or a systemd service on a VT), as a user with read and write access to `/dev/dri/card*` and `/dev/input/event*`: the `video` and `input` groups, or a seat from logind. No other program may be showing on that display.
-- A stream's pictures go straight onto a display plane, with HDR10, VRR and content type Game sent to the display, and the overlay and the Control Center on a plane above them (**Video planes**, on by default). Upscaling, Frame Warp, Sharper colored text and PyroWave are drawn by the renderer instead. Where the display or driver refuses the planes, the stream is drawn by the renderer and a notice says so; the log says why.
+- A stream's pictures go straight onto a display plane, with HDR10, VRR and content type Game sent to the display, and the overlay and the Control Center on a plane above them (**Video planes**, on by default). Upscaling, Frame Warp, Sharper colored text and PyroWave are drawn by the renderer instead. Where the display or driver refuses the planes, an 8-bit stream is drawn by the renderer and a notice says so; the log says why. The OpenGL renderer has no 10-bit pictures, so a 10-bit or HDR stream ends with a message there. The oldest Ryzen graphics (Ryzen 2000G and 3000G and their laptop versions) take no cropped picture on a plane, so **Fill screen** is drawn by the renderer on them when the stream and the display differ in shape.
 - The log's `nightjar: kms:` lines say which way Nightjar draws and why, which planes a stream took and the display mode it chose.
 
 ## Fix an integration

@@ -55,6 +55,12 @@ impl Controllers {
         self == Self::Off && connected > 0
     }
 
+    /// Whether a player on a TV, who has only the remote in hand, is told that no controller is
+    /// connected: `connected` counts those on this device. Not with Off, which was chosen.
+    pub fn misses_one(self, connected: usize) -> bool {
+        self != Self::Off && connected == 0
+    }
+
     /// The choice's name on the JSON wire and in logs.
     pub fn key(self) -> &'static str {
         match self {
@@ -79,7 +85,11 @@ mod tests {
         assert_eq!(Controllers::from_saved(false, true), Controllers::Off);
         assert_eq!(Controllers::from_saved(false, false), Controllers::Off);
         assert_eq!(Controllers::from_saved(true, false), Controllers::OnePlayer);
-        assert_eq!(Controllers::from_saved(true, true), Controllers::PlayerEach, "both defaults");
+        assert_eq!(
+            Controllers::from_saved(true, true),
+            Controllers::PlayerEach,
+            "both defaults"
+        );
     }
 
     #[test]
@@ -91,7 +101,11 @@ mod tests {
                 assert_eq!(Controllers::from_key(choice.key()), Some(choice));
             }
         }
-        assert_eq!(Controllers::Off.to_saved(false), (false, false), "Off keeps the player switch");
+        assert_eq!(
+            Controllers::Off.to_saved(false),
+            (false, false),
+            "Off keeps the player switch"
+        );
         assert_eq!(Controllers::Off.to_saved(true), (false, true));
         assert_eq!(Controllers::from_key("everyone"), None);
     }
@@ -104,13 +118,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tv_misses_a_controller_unless_controllers_are_off() {
+        for choice in [Controllers::OnePlayer, Controllers::PlayerEach] {
+            assert!(choice.misses_one(0), "{choice:?}");
+            assert!(!choice.misses_one(1), "{choice:?}");
+        }
+        assert!(!Controllers::Off.misses_one(0), "Off was chosen");
+    }
+
+    #[test]
     fn only_off_with_a_controller_connected_leaves_it_here() {
         assert!(Controllers::Off.leaves_connected_here(1));
         assert!(Controllers::Off.leaves_connected_here(3));
-        assert!(!Controllers::Off.leaves_connected_here(0), "nothing to leave out");
+        assert!(
+            !Controllers::Off.leaves_connected_here(0),
+            "nothing to leave out"
+        );
         for choice in [Controllers::OnePlayer, Controllers::PlayerEach] {
             for connected in [0, 1, 4] {
-                assert!(!choice.leaves_connected_here(connected), "{choice:?} sends every controller");
+                assert!(
+                    !choice.leaves_connected_here(connected),
+                    "{choice:?} sends every controller"
+                );
             }
         }
     }

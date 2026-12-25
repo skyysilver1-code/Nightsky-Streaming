@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="pin_lock_title">Блокировка PIN-кодом</string>
-    <string name="pin_lock_summary">Запрашивать PIN-код для открытия Nightsky или запуска потока.</string>
+    <string name="pin_lock_summary">Запрашивать PIN-код при открытии Nightsky или запуске трансляции.</string>
     <string name="pin_set">Задать PIN-код</string>
     <string name="pin_change">Изменить PIN-код</string>
     <string name="pin_remove">Удалить PIN-код</string>
@@ -33,8 +33,6 @@
     <string name="pin_remove_title">Удалить PIN-код?</string>
     <string name="pin_remove_message">Nightsky перестанет запрашивать PIN-код.</string>
     <string name="pin_footer">Если вы забудете PIN-код, сбросить его можно только очисткой данных Nightsky в настройках Android. При этом также удаляются сопряжённые ПК, и их придётся сопрягать заново.</string>
-    <string name="pin_saved">PIN-код сохранён</string>
-    <string name="pin_removed">PIN-код удалён</string>
     <string name="pin_title_app">Nightsky заблокирован</string>
     <string name="pin_title_enter">Введите PIN-код</string>
     <string name="pin_title_choose">Выберите PIN-код</string>
@@ -58,4 +56,9 @@
     <string name="pin_dots_description">Введено цифр: %1$d из %2$d</string>
     <string name="pin_pcs_none_off">ПК не выбраны; блокировка отключена.</string>
     <string name="pin_save_failed">Не удалось сохранить PIN-код. Попробуйте снова.</string>
+    <string name="pin_hint">Вверх и вниз выбирают ряд. Влево, ОК и вправо нажимают его клавиши.</string>
+    <string name="pin_row_1">Ряд 1: 1, 2, 3</string>
+    <string name="pin_row_2">Ряд 2: 4, 5, 6</string>
+    <string name="pin_row_3">Ряд 3: 7, 8, 9</string>
+    <string name="pin_row_4">Ряд 4: Удалить, 0, Подтвердить</string>
 </resources>

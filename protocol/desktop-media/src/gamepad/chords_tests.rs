@@ -8,13 +8,78 @@ static RUMBLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 static TRIGGERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 unsafe extern "C" fn record_rumble(_: *mut std::ffi::c_void, low: u16, high: u16) -> bool {
-    RUMBLE.store((u32::from(low) << 16) | u32::from(high), std::sync::atomic::Ordering::SeqCst);
+    RUMBLE.store(
+        (u32::from(low) << 16) | u32::from(high),
+        std::sync::atomic::Ordering::SeqCst,
+    );
     true
 }
 
 unsafe extern "C" fn record_triggers(_: *mut std::ffi::c_void, left: u16, right: u16) -> bool {
-    TRIGGERS.store((u32::from(left) << 16) | u32::from(right), std::sync::atomic::Ordering::SeqCst);
+    TRIGGERS.store(
+        (u32::from(left) << 16) | u32::from(right),
+        std::sync::atomic::Ordering::SeqCst,
+    );
     true
+}
+
+/// A standard SDL virtual gamepad.
+fn pad_desc() -> SDL_VirtualJoystickDesc {
+    // SAFETY: all zero is SDL's empty descriptor.
+    let mut desc: SDL_VirtualJoystickDesc = unsafe { std::mem::zeroed() };
+    desc.version = std::mem::size_of::<SDL_VirtualJoystickDesc>() as u32;
+    desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT.0 as u16;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT.0 as u16;
+    desc.button_mask = (1u32 << SDL_GAMEPAD_BUTTON_COUNT.0) - 1;
+    desc.axis_mask = (1u32 << SDL_GAMEPAD_AXIS_COUNT.0) - 1;
+    desc.name = c"Nightjar test pad".as_ptr();
+    desc
+}
+
+fn input_queue() -> InputQueue {
+    InputQueue::new(&nightjar_core::control::HostCapabilities {
+        app_version: [7, 1, 431, -1],
+        feature_flags: 0x03,
+        ..Default::default()
+    })
+}
+
+fn press_button(
+    pads: &mut Gamepads,
+    queue: &mut InputQueue,
+    id: SDL_JoystickID,
+    button: i32,
+    down: bool,
+) -> Option<Action> {
+    let event = SDL_Event {
+        gbutton: SDL_GamepadButtonEvent {
+            r#type: if down {
+                SDL_EVENT_GAMEPAD_BUTTON_DOWN
+            } else {
+                SDL_EVENT_GAMEPAD_BUTTON_UP
+            },
+            which: id,
+            button: button as u8,
+            down,
+            ..Default::default()
+        },
+    };
+    pads.handle(&event, queue)
+}
+
+/// The buttons of `mask`, shoulders first so Start+Select alone (the built-in menu chord) is never
+/// all that is held.
+fn shoulders_first(mask: u32) -> Vec<i32> {
+    let mut buttons: Vec<i32> = (0..32).filter(|b| mask & 1 << b != 0).collect();
+    buttons.sort_by_key(|b| {
+        ![
+            SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0,
+            SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0,
+        ]
+        .contains(b)
+    });
+    buttons
 }
 
 /// An SDL virtual gamepad: arrival, a button press and stick motion reach the host's
@@ -22,18 +87,10 @@ unsafe extern "C" fn record_triggers(_: *mut std::ffi::c_void, left: u16, right:
 #[test]
 fn virtual_gamepad_round_trip() {
     let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
-    use nightjar_core::control::HostCapabilities;
     // SAFETY: SDL calls on this test's thread; the descriptor outlives the attach.
     unsafe {
         assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
-        let mut desc: SDL_VirtualJoystickDesc = std::mem::zeroed();
-        desc.version = std::mem::size_of::<SDL_VirtualJoystickDesc>() as u32;
-        desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
-        desc.naxes = SDL_GAMEPAD_AXIS_COUNT.0 as u16;
-        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT.0 as u16;
-        desc.button_mask = (1u32 << SDL_GAMEPAD_BUTTON_COUNT.0) - 1;
-        desc.axis_mask = (1u32 << SDL_GAMEPAD_AXIS_COUNT.0) - 1;
-        desc.name = c"Nightjar test pad".as_ptr();
+        let mut desc = pad_desc();
         desc.Rumble = Some(record_rumble);
         desc.RumbleTriggers = Some(record_triggers);
         let id = SDL_AttachVirtualJoystick(&desc);
@@ -42,11 +99,7 @@ fn virtual_gamepad_round_trip() {
         let mut pads = Gamepads::default();
         pads.added(id).unwrap();
         assert_eq!(pads.pads.len(), 1, "{}", crate::sdl::error());
-        let mut queue = InputQueue::new(&HostCapabilities {
-            app_version: [7, 1, 431, -1],
-            feature_flags: 0x03,
-            ..Default::default()
-        });
+        let mut queue = input_queue();
         let before = queue.len();
         pads.announce_all(&mut queue);
         assert!(queue.len() > before, "arrival queued");
@@ -61,43 +114,74 @@ fn virtual_gamepad_round_trip() {
             pads.handle(&event, &mut queue);
         }
         assert_eq!(pads.pads[0].buttons, button::A);
-        assert_eq!(pads.pads[0].ls.1, 32767, "stick up is positive for the host");
+        assert_eq!(
+            pads.pads[0].ls.1, 32767,
+            "stick up is positive for the host"
+        );
         assert!(queue.len() > queued, "controller state queued");
 
         pads.pads[0].mapping.buttons[0] = Some(button::X);
         pads.pads[0].mapping.buttons[1] = Some(button::X);
         SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST.0, true);
         SDL_UpdateJoysticks();
-        while SDL_PollEvent(&mut event) { pads.handle(&event, &mut queue); }
+        while SDL_PollEvent(&mut event) {
+            pads.handle(&event, &mut queue);
+        }
         assert_eq!(pads.pads[0].buttons, button::X);
         SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH.0, false);
         SDL_UpdateJoysticks();
-        while SDL_PollEvent(&mut event) { pads.handle(&event, &mut queue); }
-        assert_eq!(pads.pads[0].buttons, button::X, "a second physical button still holds the target");
+        while SDL_PollEvent(&mut event) {
+            pads.handle(&event, &mut queue);
+        }
+        assert_eq!(
+            pads.pads[0].buttons,
+            button::X,
+            "a second physical button still holds the target"
+        );
         SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST.0, false);
         SDL_UpdateJoysticks();
-        while SDL_PollEvent(&mut event) { pads.handle(&event, &mut queue); }
+        while SDL_PollEvent(&mut event) {
+            pads.handle(&event, &mut queue);
+        }
         assert_eq!(pads.pads[0].buttons, 0);
 
         pads.rumble(0, 0x1234, 0x5678);
-        assert_eq!(RUMBLE.load(std::sync::atomic::Ordering::SeqCst), 0x1234_5678);
+        assert_eq!(
+            RUMBLE.load(std::sync::atomic::Ordering::SeqCst),
+            0x1234_5678
+        );
         // A feel reaches the motors through its curve: Strong lifts a weak level and keeps full
         // strength, Subtle caps it.
         pads.rumble_feel = nightjar_policy::rumble::RumbleFeel::Strong;
         pads.rumble(0, 0x1000, 0xFFFF);
         let strong = RUMBLE.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(strong >> 16, u32::from(nightjar_policy::rumble::shape(0x1000, nightjar_policy::rumble::RumbleFeel::Strong)));
+        assert_eq!(
+            strong >> 16,
+            u32::from(nightjar_policy::rumble::shape(
+                0x1000,
+                nightjar_policy::rumble::RumbleFeel::Strong
+            ))
+        );
         assert!(strong >> 16 > 0x1000, "Strong lifts a weak level");
         assert_eq!(strong & 0xFFFF, 0xFFFF);
         pads.rumble_feel = nightjar_policy::rumble::RumbleFeel::Subtle;
         pads.rumble(0, 0xFFFF, 0xFFFF);
-        assert_eq!(RUMBLE.load(std::sync::atomic::Ordering::SeqCst), (39_321 << 16) | 39_321);
+        assert_eq!(
+            RUMBLE.load(std::sync::atomic::Ordering::SeqCst),
+            (39_321 << 16) | 39_321
+        );
         pads.rumble_feel = nightjar_policy::rumble::RumbleFeel::Standard;
         pads.rumble(0, 0x1234, 0x5678);
-        assert_eq!(RUMBLE.load(std::sync::atomic::Ordering::SeqCst), 0x1234_5678);
+        assert_eq!(
+            RUMBLE.load(std::sync::atomic::Ordering::SeqCst),
+            0x1234_5678
+        );
         pads.disable_rumble = true;
         pads.rumble(0, 0x4321, 0x8765);
-        assert_eq!(RUMBLE.load(std::sync::atomic::Ordering::SeqCst), 0x1234_5678);
+        assert_eq!(
+            RUMBLE.load(std::sync::atomic::Ordering::SeqCst),
+            0x1234_5678
+        );
 
         // A pad with trigger motors tells the host so, and the host's trigger
         // rumble (0x5500) reaches SDL's own trigger call, not the grip motors.
@@ -108,7 +192,10 @@ fn virtual_gamepad_round_trip() {
         );
         pads.disable_rumble = false;
         pads.rumble_triggers(0, 0x1234, 0x5678);
-        assert_eq!(TRIGGERS.load(std::sync::atomic::Ordering::SeqCst), 0x1234_5678);
+        assert_eq!(
+            TRIGGERS.load(std::sync::atomic::Ordering::SeqCst),
+            0x1234_5678
+        );
         pads.disable_rumble = true;
         pads.rumble_triggers(0, 0x4321, 0x8765);
         assert_eq!(
@@ -133,8 +220,15 @@ fn virtual_gamepad_round_trip() {
         assert!(menu);
         assert_eq!(pads.pads[0].buttons, 0);
         pads.back_opens_menu = true;
-        let event = SDL_Event { gbutton: SDL_GamepadButtonEvent { r#type: SDL_EVENT_GAMEPAD_BUTTON_DOWN,
-            which: id, button: SDL_GAMEPAD_BUTTON_BACK.0 as u8, down: true, ..Default::default() } };
+        let event = SDL_Event {
+            gbutton: SDL_GamepadButtonEvent {
+                r#type: SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                which: id,
+                button: SDL_GAMEPAD_BUTTON_BACK.0 as u8,
+                down: true,
+                ..Default::default()
+            },
+        };
         assert_eq!(pads.handle(&event, &mut queue), Some(Action::Menu));
         assert_eq!(pads.pads[0].buttons, 0);
 
@@ -150,31 +244,22 @@ fn virtual_gamepad_round_trip() {
 #[test]
 fn stick_clicks_held_together_reach_the_host_and_are_no_action() {
     let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
-    use nightjar_core::control::HostCapabilities;
     // SAFETY: SDL calls on this test's thread; the descriptor outlives the attach.
     unsafe {
         assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
-        let mut desc: SDL_VirtualJoystickDesc = std::mem::zeroed();
-        desc.version = std::mem::size_of::<SDL_VirtualJoystickDesc>() as u32;
-        desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
-        desc.naxes = SDL_GAMEPAD_AXIS_COUNT.0 as u16;
-        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT.0 as u16;
-        desc.button_mask = (1u32 << SDL_GAMEPAD_BUTTON_COUNT.0) - 1;
-        desc.axis_mask = (1u32 << SDL_GAMEPAD_AXIS_COUNT.0) - 1;
-        desc.name = c"Nightjar test pad".as_ptr();
+        let desc = pad_desc();
         let id = SDL_AttachVirtualJoystick(&desc);
         assert!(id.0 != 0, "{}", crate::sdl::error());
         let mut pads = Gamepads::default();
         pads.added(id).unwrap();
-        let mut queue = InputQueue::new(&HostCapabilities {
-            app_version: [7, 1, 431, -1],
-            feature_flags: 0x03,
-            ..Default::default()
-        });
+        let mut queue = input_queue();
         pads.announce_all(&mut queue);
         let joystick = SDL_GetGamepadJoystick(pads.pads[0].handle);
         let mut event: SDL_Event = std::mem::zeroed();
-        for stick in [SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK] {
+        for stick in [
+            SDL_GAMEPAD_BUTTON_LEFT_STICK,
+            SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+        ] {
             SDL_SetJoystickVirtualButton(joystick, stick.0, true);
             SDL_UpdateJoysticks();
             let queued = queue.len();
@@ -186,9 +271,12 @@ fn stick_clicks_held_together_reach_the_host_and_are_no_action() {
         assert_eq!(pads.pads[0].buttons, button::LS_CLK | button::RS_CLK);
         // Held for two seconds: nothing local fires, and both stay down for the host.
         std::thread::sleep(std::time::Duration::from_secs(2));
-        assert!(!pads.update_mouse(&mut queue));
+        assert!(!pads.update_mouse(None, &mut queue));
         assert_eq!(pads.pads[0].buttons, button::LS_CLK | button::RS_CLK);
-        for stick in [SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK] {
+        for stick in [
+            SDL_GAMEPAD_BUTTON_LEFT_STICK,
+            SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+        ] {
             SDL_SetJoystickVirtualButton(joystick, stick.0, false);
         }
         SDL_UpdateJoysticks();
@@ -207,51 +295,53 @@ fn stick_clicks_held_together_reach_the_host_and_are_no_action() {
 /// the chosen one does; the menu chord and the stream menu's mouse switch keep working.
 #[test]
 fn the_chosen_quit_combo_leaves_the_stream() {
-    use crate::config::GamepadQuitCombo;
+    use crate::config::{GamepadMenuCombo, GamepadQuitCombo};
     let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
-    use nightjar_core::control::HostCapabilities;
     // SAFETY: SDL calls on this test's thread; the descriptor outlives the attach.
     unsafe {
         assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
-        let mut desc: SDL_VirtualJoystickDesc = std::mem::zeroed();
-        desc.version = std::mem::size_of::<SDL_VirtualJoystickDesc>() as u32;
-        desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
-        desc.naxes = SDL_GAMEPAD_AXIS_COUNT.0 as u16;
-        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT.0 as u16;
-        desc.button_mask = (1u32 << SDL_GAMEPAD_BUTTON_COUNT.0) - 1;
-        desc.axis_mask = (1u32 << SDL_GAMEPAD_AXIS_COUNT.0) - 1;
-        desc.name = c"Nightjar test pad".as_ptr();
+        let desc = pad_desc();
         let id = SDL_AttachVirtualJoystick(&desc);
         assert!(id.0 != 0, "{}", crate::sdl::error());
         let mut pads = Gamepads::default();
         pads.added(id).unwrap();
-        let mut queue = InputQueue::new(&HostCapabilities { app_version: [7, 1, 431, -1], feature_flags: 0x03, ..Default::default() });
+        let mut queue = input_queue();
         pads.announce_all(&mut queue);
         let press = |pads: &mut Gamepads, queue: &mut InputQueue, button: i32, down: bool| {
-            let event = SDL_Event { gbutton: SDL_GamepadButtonEvent { r#type: if down { SDL_EVENT_GAMEPAD_BUTTON_DOWN } else { SDL_EVENT_GAMEPAD_BUTTON_UP },
-                which: id, button: button as u8, down, ..Default::default() } };
-            pads.handle(&event, queue)
-        };
-        // Shoulders first so Start+Select alone (the menu chord) is never all that is held.
-        let order = |mask: u32| {
-            let mut buttons: Vec<i32> = (0..32).filter(|b| mask & 1 << b != 0).collect();
-            buttons.sort_by_key(|b| ![SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0].contains(b));
-            buttons
+            press_button(pads, queue, id, button, down)
         };
         for chosen in GamepadQuitCombo::ALL {
             pads.quit_combo = chosen;
             for combo in GamepadQuitCombo::ALL {
-                let buttons = order(quit_mask(combo));
+                let buttons = shoulders_first(quit_mask(combo));
                 let mut actions = Vec::new();
-                for button in &buttons { actions.push(press(&mut pads, &mut queue, *button, true)); }
-                for button in &buttons { press(&mut pads, &mut queue, *button, false); }
+                for button in &buttons {
+                    actions.push(press(&mut pads, &mut queue, *button, true));
+                }
+                for button in &buttons {
+                    press(&mut pads, &mut queue, *button, false);
+                }
                 let quit = actions.last() == Some(&Some(Action::Quit));
-                assert_eq!(quit, combo == chosen, "{combo:?} held with {chosen:?} chosen");
-                assert!(actions[..actions.len() - 1].iter().all(Option::is_none), "{combo:?}: {actions:?}");
+                assert_eq!(
+                    quit,
+                    combo == chosen,
+                    "{combo:?} held with {chosen:?} chosen"
+                );
+                assert!(
+                    actions[..actions.len() - 1].iter().all(Option::is_none),
+                    "{combo:?}: {actions:?}"
+                );
                 assert_eq!(pads.pads[0].raw_buttons, 0);
             }
-            assert_eq!(press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_START.0, true), None);
-            assert_eq!(press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_BACK.0, true), Some(Action::Menu), "{chosen:?}");
+            assert_eq!(
+                press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_START.0, true),
+                None
+            );
+            assert_eq!(
+                press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_BACK.0, true),
+                Some(Action::Menu),
+                "{chosen:?}"
+            );
             press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_START.0, false);
             press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_BACK.0, false);
         }
@@ -260,42 +350,123 @@ fn the_chosen_quit_combo_leaves_the_stream() {
         // opens the controls on press, Back over a held shoulder on release.
         pads.back_opens_menu = true;
         let back = SDL_GAMEPAD_BUTTON_BACK.0;
-        for chosen in [GamepadQuitCombo::StartSelectLbRb, GamepadQuitCombo::SelectLbRbY] {
+        for chosen in [
+            GamepadQuitCombo::StartSelectLbRb,
+            GamepadQuitCombo::SelectLbRbY,
+        ] {
             pads.quit_combo = chosen;
             for reversed in [false, true] {
-                let mut buttons = order(quit_mask(chosen));
-                if reversed { buttons[2..].reverse(); }
+                let mut buttons = shoulders_first(quit_mask(chosen));
+                if reversed {
+                    buttons[2..].reverse();
+                }
                 let mut actions = Vec::new();
                 for button in &buttons {
                     actions.push(press(&mut pads, &mut queue, *button, true));
-                    assert_eq!(pads.pads[0].buttons & button::BACK, 0, "Back stays Nightjar's");
+                    assert_eq!(
+                        pads.pads[0].buttons & button::BACK,
+                        0,
+                        "Back stays Nightjar's"
+                    );
                 }
-                for button in &buttons { actions.push(press(&mut pads, &mut queue, *button, false)); }
-                assert_eq!(actions[buttons.len() - 1], Some(Action::Quit), "{chosen:?} {buttons:?}: {actions:?}");
-                assert_eq!(actions.iter().filter(|a| a.is_some()).count(), 1, "{chosen:?} {buttons:?}: {actions:?}");
+                for button in &buttons {
+                    actions.push(press(&mut pads, &mut queue, *button, false));
+                }
+                assert_eq!(
+                    actions[buttons.len() - 1],
+                    Some(Action::Quit),
+                    "{chosen:?} {buttons:?}: {actions:?}"
+                );
+                assert_eq!(
+                    actions.iter().filter(|a| a.is_some()).count(),
+                    1,
+                    "{chosen:?} {buttons:?}: {actions:?}"
+                );
                 assert_eq!(pads.pads[0].raw_buttons, 0);
             }
-            assert_eq!(press(&mut pads, &mut queue, back, true), Some(Action::Menu), "{chosen:?}");
+            assert_eq!(
+                press(&mut pads, &mut queue, back, true),
+                Some(Action::Menu),
+                "{chosen:?}"
+            );
             assert_eq!(press(&mut pads, &mut queue, back, false), None);
-            assert_eq!(press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0, true), None);
-            assert_eq!(press(&mut pads, &mut queue, back, true), None, "{chosen:?}: Back waits over a shoulder");
-            assert_eq!(press(&mut pads, &mut queue, back, false), Some(Action::Menu), "{chosen:?}");
-            assert_eq!(press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0, false), None);
+            assert_eq!(
+                press(
+                    &mut pads,
+                    &mut queue,
+                    SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0,
+                    true
+                ),
+                None
+            );
+            assert_eq!(
+                press(&mut pads, &mut queue, back, true),
+                None,
+                "{chosen:?}: Back waits over a shoulder"
+            );
+            assert_eq!(
+                press(&mut pads, &mut queue, back, false),
+                Some(Action::Menu),
+                "{chosen:?}"
+            );
+            assert_eq!(
+                press(
+                    &mut pads,
+                    &mut queue,
+                    SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0,
+                    false
+                ),
+                None
+            );
         }
-        // A combo without Select: Back opens the controls on press even over its buttons.
+        // Combos without Select: Back opens the controls on press even over their buttons. By
+        // default it waits over a shoulder, as Start+Select+LB+RB opens them too.
         pads.quit_combo = GamepadQuitCombo::StartLbRbA;
-        assert_eq!(press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0, true), None);
+        let by_default = std::mem::replace(&mut pads.menu_combo, GamepadMenuCombo::Unset);
+        assert_eq!(
+            press(
+                &mut pads,
+                &mut queue,
+                SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0,
+                true
+            ),
+            None
+        );
         assert_eq!(press(&mut pads, &mut queue, back, true), Some(Action::Menu));
         assert_eq!(press(&mut pads, &mut queue, back, false), None);
-        press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0, false);
-        assert_eq!(press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_START.0, true), None);
-        assert_eq!(press(&mut pads, &mut queue, back, true), Some(Action::Menu), "the menu chord still opens the controls");
+        pads.menu_combo = by_default;
+        assert_eq!(press(&mut pads, &mut queue, back, true), None);
+        assert_eq!(
+            press(&mut pads, &mut queue, back, false),
+            Some(Action::Menu)
+        );
+        press(
+            &mut pads,
+            &mut queue,
+            SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0,
+            false,
+        );
+        assert_eq!(
+            press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_START.0, true),
+            None
+        );
+        assert_eq!(
+            press(&mut pads, &mut queue, back, true),
+            Some(Action::Menu),
+            "the menu chord still opens the controls"
+        );
         press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_START.0, false);
         press(&mut pads, &mut queue, back, false);
         pads.back_opens_menu = false;
 
-        assert_eq!(quit_mask(GamepadQuitCombo::StartSelectLbRb), 1 << SDL_GAMEPAD_BUTTON_START.0 | 1 << SDL_GAMEPAD_BUTTON_BACK.0
-            | 1 << SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0 | 1 << SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0, "the default stays moonlight-qt's");
+        assert_eq!(
+            quit_mask(GamepadQuitCombo::StartSelectLbRb),
+            1 << SDL_GAMEPAD_BUTTON_START.0
+                | 1 << SDL_GAMEPAD_BUTTON_BACK.0
+                | 1 << SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0
+                | 1 << SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0,
+            "the default stays moonlight-qt's"
+        );
 
         assert!(!pads.mouse_active());
         assert_eq!(pads.toggle_mouse(&mut queue), Some(true));
@@ -306,7 +477,11 @@ fn the_chosen_quit_combo_leaves_the_stream() {
         pads.close_all();
         SDL_DetachVirtualJoystick(id);
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-        assert_eq!(Gamepads::default().toggle_mouse(&mut queue), None, "no controller, no switch");
+        assert_eq!(
+            Gamepads::default().toggle_mouse(&mut queue),
+            None,
+            "no controller, no switch"
+        );
     }
 }
 
@@ -317,44 +492,41 @@ fn the_chosen_quit_combo_leaves_the_stream() {
 fn the_chosen_menu_combo_shows_and_hides_the_menu() {
     use crate::config::{GamepadMenuCombo, GamepadQuitCombo};
     let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
-    use nightjar_core::control::HostCapabilities;
     // SAFETY: SDL calls on this test's thread; the descriptor outlives the attach.
     unsafe {
         assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
-        let mut desc: SDL_VirtualJoystickDesc = std::mem::zeroed();
-        desc.version = std::mem::size_of::<SDL_VirtualJoystickDesc>() as u32;
-        desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
-        desc.naxes = SDL_GAMEPAD_AXIS_COUNT.0 as u16;
-        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT.0 as u16;
-        desc.button_mask = (1u32 << SDL_GAMEPAD_BUTTON_COUNT.0) - 1;
-        desc.axis_mask = (1u32 << SDL_GAMEPAD_AXIS_COUNT.0) - 1;
-        desc.name = c"Nightjar test pad".as_ptr();
+        let desc = pad_desc();
         let id = SDL_AttachVirtualJoystick(&desc);
         assert!(id.0 != 0, "{}", crate::sdl::error());
         let mut pads = Gamepads::default();
         pads.added(id).unwrap();
-        let mut queue = InputQueue::new(&HostCapabilities { app_version: [7, 1, 431, -1], feature_flags: 0x03, ..Default::default() });
+        let mut queue = input_queue();
         pads.announce_all(&mut queue);
         let press = |pads: &mut Gamepads, queue: &mut InputQueue, button: i32, down: bool| {
-            let event = SDL_Event { gbutton: SDL_GamepadButtonEvent { r#type: if down { SDL_EVENT_GAMEPAD_BUTTON_DOWN } else { SDL_EVENT_GAMEPAD_BUTTON_UP },
-                which: id, button: button as u8, down, ..Default::default() } };
-            pads.handle(&event, queue)
-        };
-        // Shoulders first so Start+Select alone (the built-in menu chord) is never all that is held.
-        let order = |mask: u32| {
-            let mut buttons: Vec<i32> = (0..32).filter(|b| mask & 1 << b != 0).collect();
-            buttons.sort_by_key(|b| ![SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0].contains(b));
-            buttons
+            press_button(pads, queue, id, button, down)
         };
         let hold = |pads: &mut Gamepads, queue: &mut InputQueue, combo: GamepadQuitCombo| {
-            let buttons = order(quit_mask(combo));
-            let actions: Vec<_> = buttons.iter().map(|b| press(pads, queue, *b, true)).collect();
-            for b in &buttons { press(pads, queue, *b, false); }
-            assert!(actions[..actions.len() - 1].iter().all(Option::is_none), "{combo:?}: {actions:?}");
+            let buttons = shoulders_first(quit_mask(combo));
+            let actions: Vec<_> = buttons
+                .iter()
+                .map(|b| press(pads, queue, *b, true))
+                .collect();
+            for b in &buttons {
+                press(pads, queue, *b, false);
+            }
+            assert!(
+                actions[..actions.len() - 1].iter().all(Option::is_none),
+                "{combo:?}: {actions:?}"
+            );
             assert_eq!(pads.pads[0].raw_buttons, 0);
             *actions.last().unwrap()
         };
-        let menu = |combo: GamepadQuitCombo| GamepadMenuCombo::ALL.into_iter().find(|m| m.quit() == Some(combo)).unwrap();
+        let menu = |combo: GamepadQuitCombo| {
+            GamepadMenuCombo::ALL
+                .into_iter()
+                .find(|m| m.quit() == Some(combo))
+                .unwrap()
+        };
         let start_back = |pads: &mut Gamepads, queue: &mut InputQueue| {
             assert_eq!(press(pads, queue, SDL_GAMEPAD_BUTTON_START.0, true), None);
             let action = press(pads, queue, SDL_GAMEPAD_BUTTON_BACK.0, true);
@@ -363,43 +535,139 @@ fn the_chosen_menu_combo_shows_and_hides_the_menu() {
             action
         };
         pads.quit_combo = GamepadQuitCombo::StartSelectLbRb;
+        // With nothing chosen to leave, all four open the menu, whichever goes down last, and a
+        // shoulder that follows Start+Select is the chord's, not the open menu's.
+        let leave = std::mem::take(&mut pads.quit_combo);
+        assert_eq!(pads.quit_combo, GamepadQuitCombo::Off);
+        for back_opens in [false, true] {
+            pads.back_opens_menu = back_opens;
+            let (lb, rb) = (
+                SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0,
+                SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0,
+            );
+            let (start, back) = (SDL_GAMEPAD_BUTTON_START.0, SDL_GAMEPAD_BUTTON_BACK.0);
+            for held in [[lb, rb, start, back], [lb, rb, back, start]] {
+                let actions = held.map(|b| press(&mut pads, &mut queue, b, true));
+                assert_eq!(
+                    actions,
+                    [None, None, None, Some(Action::Menu)],
+                    "{held:?}, Back opens it: {back_opens}"
+                );
+                assert!(
+                    held.iter()
+                        .all(|&b| press(&mut pads, &mut queue, b, false).is_none())
+                );
+            }
+        }
+        pads.back_opens_menu = false;
+        let joystick = SDL_GetGamepadJoystick(pads.pads[0].handle);
+        let shoulder = SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0 as u8;
+        assert!(!pads.finishes_menu_chord(id, shoulder), "nothing is held");
+        for button in [SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_BACK] {
+            assert!(SDL_SetJoystickVirtualButton(joystick, button.0, true));
+        }
+        SDL_UpdateGamepads();
+        assert!(pads.finishes_menu_chord(id, shoulder));
+        assert!(!pads.finishes_menu_chord(id, SDL_GAMEPAD_BUTTON_SOUTH.0 as u8));
+        for button in [SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_BACK] {
+            assert!(SDL_SetJoystickVirtualButton(joystick, button.0, false));
+        }
+        SDL_UpdateGamepads();
+        assert!(!pads.finishes_menu_chord(id, shoulder));
+        pads.quit_combo = leave;
         // Start+Select by default, as before the setting: it opens the menu and, again, closes it.
         assert_eq!(pads.menu_combo, GamepadMenuCombo::StartSelect);
         assert_eq!(start_back(&mut pads, &mut queue), Some(Action::Menu));
         assert_eq!(start_back(&mut pads, &mut queue), Some(Action::Menu));
         // Unset: no chord opens the menu; the quit combo still leaves.
         pads.menu_combo = GamepadMenuCombo::Unset;
-        assert_eq!(start_back(&mut pads, &mut queue), None, "Unset opens nothing");
+        assert_eq!(
+            start_back(&mut pads, &mut queue),
+            None,
+            "Unset opens nothing"
+        );
         for combo in GamepadQuitCombo::ALL {
             let unset = hold(&mut pads, &mut queue, combo);
-            assert_eq!(unset, (combo == pads.quit_combo).then_some(Action::Quit), "{combo:?} with the menu combo Unset");
+            assert_eq!(
+                unset,
+                (combo == pads.quit_combo).then_some(Action::Quit),
+                "{combo:?} with the menu combo Unset"
+            );
         }
-        for chosen in GamepadQuitCombo::ALL.into_iter().filter(|&c| c != GamepadQuitCombo::StartSelectLbRb) {
+        for chosen in GamepadQuitCombo::ALL
+            .into_iter()
+            .filter(|&c| c != GamepadQuitCombo::StartSelectLbRb)
+        {
             pads.menu_combo = menu(chosen);
             // Once to show the menu, once more to hide it: the stream toggles it on each Menu.
-            assert_eq!(hold(&mut pads, &mut queue, chosen), Some(Action::Menu), "{chosen:?} opens");
-            assert_eq!(hold(&mut pads, &mut queue, chosen), Some(Action::Menu), "{chosen:?} closes");
-            assert_eq!(hold(&mut pads, &mut queue, GamepadQuitCombo::StartSelectLbRb), Some(Action::Quit), "the quit combo still leaves with {chosen:?}");
-            assert_eq!(start_back(&mut pads, &mut queue), None, "Start+Back is replaced with {chosen:?}");
+            assert_eq!(
+                hold(&mut pads, &mut queue, chosen),
+                Some(Action::Menu),
+                "{chosen:?} opens"
+            );
+            assert_eq!(
+                hold(&mut pads, &mut queue, chosen),
+                Some(Action::Menu),
+                "{chosen:?} closes"
+            );
+            assert_eq!(
+                hold(&mut pads, &mut queue, GamepadQuitCombo::StartSelectLbRb),
+                Some(Action::Quit),
+                "the quit combo still leaves with {chosen:?}"
+            );
+            assert_eq!(
+                start_back(&mut pads, &mut queue),
+                None,
+                "Start+Back is replaced with {chosen:?}"
+            );
         }
         // Start+Select+LB+RB as the menu combo (with another quit combo): Start and Select first,
         // as a player holds it, open nothing until the shoulders complete it.
         pads.quit_combo = GamepadQuitCombo::LbRbAB;
         pads.menu_combo = GamepadMenuCombo::StartSelectLbRb;
-        let held = [SDL_GAMEPAD_BUTTON_START.0, SDL_GAMEPAD_BUTTON_BACK.0, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0];
-        let actions: Vec<_> = held.iter().map(|&b| press(&mut pads, &mut queue, b, true)).collect();
+        let held = [
+            SDL_GAMEPAD_BUTTON_START.0,
+            SDL_GAMEPAD_BUTTON_BACK.0,
+            SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0,
+            SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0,
+        ];
+        let actions: Vec<_> = held
+            .iter()
+            .map(|&b| press(&mut pads, &mut queue, b, true))
+            .collect();
         assert_eq!(actions, [None, None, None, Some(Action::Menu)]);
-        for b in held { press(&mut pads, &mut queue, b, false); }
+        for b in held {
+            press(&mut pads, &mut queue, b, false);
+        }
         // The same combination for both: it leaves, as the quit combo says.
         pads.quit_combo = GamepadQuitCombo::LbRbXY;
         pads.menu_combo = GamepadMenuCombo::LbRbXY;
-        assert_eq!(hold(&mut pads, &mut queue, GamepadQuitCombo::LbRbXY), Some(Action::Quit));
-        assert_eq!(menu_combo_mask(GamepadMenuCombo::LbRbXY, GamepadQuitCombo::LbRbXY), 0);
-        assert_eq!(menu_combo_mask(GamepadMenuCombo::Unset, GamepadQuitCombo::LbRbXY), 0);
-        assert_eq!(menu_combo_mask(GamepadMenuCombo::StartSelect, GamepadQuitCombo::LbRbXY), crate::shortcuts::stream_controls_mask());
-        assert_eq!(menu_combo_mask(GamepadMenuCombo::LbRbAB, GamepadQuitCombo::LbRbXY), quit_mask(GamepadQuitCombo::LbRbAB));
+        assert_eq!(
+            hold(&mut pads, &mut queue, GamepadQuitCombo::LbRbXY),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            menu_combo_mask(GamepadMenuCombo::LbRbXY, GamepadQuitCombo::LbRbXY),
+            0
+        );
+        assert_eq!(
+            menu_combo_mask(GamepadMenuCombo::Unset, GamepadQuitCombo::LbRbXY),
+            0
+        );
+        assert_eq!(
+            menu_combo_mask(GamepadMenuCombo::StartSelect, GamepadQuitCombo::LbRbXY),
+            crate::shortcuts::stream_controls_mask()
+        );
+        assert_eq!(
+            menu_combo_mask(GamepadMenuCombo::LbRbAB, GamepadQuitCombo::LbRbXY),
+            quit_mask(GamepadQuitCombo::LbRbAB)
+        );
         // The open menu holds back a chosen combo's buttons, but takes Start+Back as it always has.
-        assert_eq!(pads.menu_gate_mask(), 0, "the same combination for both is none");
+        assert_eq!(
+            pads.menu_gate_mask(),
+            0,
+            "the same combination for both is none"
+        );
         pads.menu_combo = GamepadMenuCombo::LbRbAB;
         assert_eq!(pads.menu_gate_mask(), quit_mask(GamepadQuitCombo::LbRbAB));
         pads.menu_combo = GamepadMenuCombo::StartSelect;
@@ -411,13 +679,27 @@ fn the_chosen_menu_combo_shows_and_hides_the_menu() {
         pads.menu_combo = GamepadMenuCombo::SelectLbRbY;
         pads.back_opens_menu = true;
         for reversed in [false, true] {
-            let mut buttons = order(quit_mask(GamepadQuitCombo::SelectLbRbY));
-            if reversed { buttons[2..].reverse(); }
+            let mut buttons = shoulders_first(quit_mask(GamepadQuitCombo::SelectLbRbY));
+            if reversed {
+                buttons[2..].reverse();
+            }
             let mut actions = Vec::new();
-            for b in &buttons { actions.push(press(&mut pads, &mut queue, *b, true)); }
-            for b in &buttons { actions.push(press(&mut pads, &mut queue, *b, false)); }
-            assert_eq!(actions[buttons.len() - 1], Some(Action::Menu), "{buttons:?}: {actions:?}");
-            assert_eq!(actions.iter().filter(|a| a.is_some()).count(), 1, "{buttons:?}: {actions:?}");
+            for b in &buttons {
+                actions.push(press(&mut pads, &mut queue, *b, true));
+            }
+            for b in &buttons {
+                actions.push(press(&mut pads, &mut queue, *b, false));
+            }
+            assert_eq!(
+                actions[buttons.len() - 1],
+                Some(Action::Menu),
+                "{buttons:?}: {actions:?}"
+            );
+            assert_eq!(
+                actions.iter().filter(|a| a.is_some()).count(),
+                1,
+                "{buttons:?}: {actions:?}"
+            );
             assert_eq!(pads.pads[0].raw_buttons, 0);
         }
         pads.back_opens_menu = false;
@@ -436,28 +718,18 @@ fn holding_guide_opens_the_menu_and_a_short_press_reaches_the_pc() {
     use crate::config::GamepadQuitCombo;
     use std::time::{Duration, Instant};
     let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
-    use nightjar_core::control::HostCapabilities;
     // SAFETY: SDL calls on this test's thread; the descriptor outlives the attach.
     unsafe {
         assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
-        let mut desc: SDL_VirtualJoystickDesc = std::mem::zeroed();
-        desc.version = std::mem::size_of::<SDL_VirtualJoystickDesc>() as u32;
-        desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
-        desc.naxes = SDL_GAMEPAD_AXIS_COUNT.0 as u16;
-        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT.0 as u16;
-        desc.button_mask = (1u32 << SDL_GAMEPAD_BUTTON_COUNT.0) - 1;
-        desc.axis_mask = (1u32 << SDL_GAMEPAD_AXIS_COUNT.0) - 1;
-        desc.name = c"Nightjar test pad".as_ptr();
+        let desc = pad_desc();
         let id = SDL_AttachVirtualJoystick(&desc);
         assert!(id.0 != 0, "{}", crate::sdl::error());
         let mut pads = Gamepads::default();
         pads.added(id).unwrap();
-        let mut queue = InputQueue::new(&HostCapabilities { app_version: [7, 1, 431, -1], feature_flags: 0x03, ..Default::default() });
+        let mut queue = input_queue();
         pads.announce_all(&mut queue);
         let press = |pads: &mut Gamepads, queue: &mut InputQueue, button: i32, down: bool| {
-            let event = SDL_Event { gbutton: SDL_GamepadButtonEvent { r#type: if down { SDL_EVENT_GAMEPAD_BUTTON_DOWN } else { SDL_EVENT_GAMEPAD_BUTTON_UP },
-                which: id, button: button as u8, down, ..Default::default() } };
-            pads.handle(&event, queue)
+            press_button(pads, queue, id, button, down)
         };
         let guide = SDL_GAMEPAD_BUTTON_GUIDE.0;
 
@@ -473,14 +745,26 @@ fn holding_guide_opens_the_menu_and_a_short_press_reaches_the_pc() {
         let queued = queue.len();
         assert_eq!(press(&mut pads, &mut queue, guide, true), None);
         assert_eq!(pads.pads[0].buttons, 0);
-        assert_eq!(queue.len(), queued, "nothing goes out while it may still be a hold");
+        assert_eq!(
+            queue.len(),
+            queued,
+            "nothing goes out while it may still be a hold"
+        );
         assert!(pads.guide_waiting());
         assert!(!pads.guide_tick(Instant::now(), &mut queue));
         press(&mut pads, &mut queue, guide, false);
-        assert_eq!(pads.pads[0].buttons, button::SPECIAL, "the short press reaches the PC");
+        assert_eq!(
+            pads.pads[0].buttons,
+            button::SPECIAL,
+            "the short press reaches the PC"
+        );
         assert!(queue.len() > queued);
         assert!(!pads.guide_tick(Instant::now(), &mut queue));
-        assert_eq!(pads.pads[0].buttons, button::SPECIAL, "held long enough for the PC to see");
+        assert_eq!(
+            pads.pads[0].buttons,
+            button::SPECIAL,
+            "held long enough for the PC to see"
+        );
         assert!(!pads.guide_tick(Instant::now() + GUIDE_TAP, &mut queue));
         assert_eq!(pads.pads[0].buttons, 0);
         assert!(!pads.guide_waiting());
@@ -490,7 +774,10 @@ fn holding_guide_opens_the_menu_and_a_short_press_reaches_the_pc() {
         press(&mut pads, &mut queue, guide, true);
         assert!(!pads.guide_tick(Instant::now() + Duration::from_millis(900), &mut queue));
         assert!(pads.guide_tick(Instant::now() + Duration::from_millis(1100), &mut queue));
-        assert!(!pads.guide_tick(Instant::now() + Duration::from_millis(1200), &mut queue), "opens once");
+        assert!(
+            !pads.guide_tick(Instant::now() + Duration::from_millis(1200), &mut queue),
+            "opens once"
+        );
         assert_eq!(press(&mut pads, &mut queue, guide, false), None);
         assert_eq!(pads.pads[0].buttons, 0);
         assert_eq!(queue.len(), queued, "the PC never sees a held Guide");
@@ -500,7 +787,10 @@ fn holding_guide_opens_the_menu_and_a_short_press_reaches_the_pc() {
         press(&mut pads, &mut queue, guide, true);
         press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_SOUTH.0, true);
         assert_eq!(pads.pads[0].buttons, button::SPECIAL | button::A);
-        assert!(!pads.guide_tick(Instant::now() + Duration::from_secs(2), &mut queue), "a chord never opens the menu");
+        assert!(
+            !pads.guide_tick(Instant::now() + Duration::from_secs(2), &mut queue),
+            "a chord never opens the menu"
+        );
         press(&mut pads, &mut queue, guide, false);
         assert_eq!(pads.pads[0].buttons, button::A);
         press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_SOUTH.0, false);
@@ -515,14 +805,29 @@ fn holding_guide_opens_the_menu_and_a_short_press_reaches_the_pc() {
         // The quit combos and the menu chord still work.
         for combo in GamepadQuitCombo::ALL {
             pads.quit_combo = combo;
-            let mut buttons: Vec<i32> = (0..32).filter(|b| quit_mask(combo) & 1 << b != 0).collect();
-            buttons.sort_by_key(|b| ![SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0].contains(b));
-            let actions: Vec<_> = buttons.iter().map(|b| press(&mut pads, &mut queue, *b, true)).collect();
-            for b in &buttons { press(&mut pads, &mut queue, *b, false); }
+            let mut buttons: Vec<i32> =
+                (0..32).filter(|b| quit_mask(combo) & 1 << b != 0).collect();
+            buttons.sort_by_key(|b| {
+                ![
+                    SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0,
+                    SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0,
+                ]
+                .contains(b)
+            });
+            let actions: Vec<_> = buttons
+                .iter()
+                .map(|b| press(&mut pads, &mut queue, *b, true))
+                .collect();
+            for b in &buttons {
+                press(&mut pads, &mut queue, *b, false);
+            }
             assert_eq!(actions.last(), Some(&Some(Action::Quit)), "{combo:?}");
         }
         press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_START.0, true);
-        assert_eq!(press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_BACK.0, true), Some(Action::Menu));
+        assert_eq!(
+            press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_BACK.0, true),
+            Some(Action::Menu)
+        );
         press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_START.0, false);
         press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_BACK.0, false);
 
@@ -536,7 +841,10 @@ fn holding_guide_opens_the_menu_and_a_short_press_reaches_the_pc() {
         pads.configure(&crate::config::Settings::default());
         assert_eq!(pads.guide_hold, Some(Duration::from_secs(1)));
         press(&mut pads, &mut queue, guide, true);
-        pads.configure(&crate::config::Settings { guide_hold_ms: 0, ..Default::default() });
+        pads.configure(&crate::config::Settings {
+            guide_hold_ms: 0,
+            ..Default::default()
+        });
         assert!(!pads.guide_waiting());
         press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_SOUTH.0, true);
         assert_eq!(pads.pads[0].buttons, button::A);
@@ -557,30 +865,24 @@ fn back_as_guide_holds_for_the_menu_and_keeps_the_quit_combo() {
     use crate::config::{GamepadQuitCombo, Settings};
     use std::time::{Duration, Instant};
     let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
-    use nightjar_core::control::HostCapabilities;
     // SAFETY: SDL calls on this test's thread; the descriptor outlives the attach.
     unsafe {
         assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
-        let mut desc: SDL_VirtualJoystickDesc = std::mem::zeroed();
-        desc.version = std::mem::size_of::<SDL_VirtualJoystickDesc>() as u32;
-        desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
-        desc.naxes = SDL_GAMEPAD_AXIS_COUNT.0 as u16;
-        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT.0 as u16;
-        desc.button_mask = (1u32 << SDL_GAMEPAD_BUTTON_COUNT.0) - 1;
-        desc.axis_mask = (1u32 << SDL_GAMEPAD_AXIS_COUNT.0) - 1;
-        desc.name = c"Nightjar test pad".as_ptr();
+        let desc = pad_desc();
         let id = SDL_AttachVirtualJoystick(&desc);
         assert!(id.0 != 0, "{}", crate::sdl::error());
         let mut pads = Gamepads::default();
         // Guide held for 1 s opens the menu by default.
-        pads.configure(&Settings { back_as_guide: true, controller_mouse: false, ..Default::default() });
+        pads.configure(&Settings {
+            back_as_guide: true,
+            controller_mouse: false,
+            ..Default::default()
+        });
         pads.added(id).unwrap();
-        let mut queue = InputQueue::new(&HostCapabilities { app_version: [7, 1, 431, -1], feature_flags: 0x03, ..Default::default() });
+        let mut queue = input_queue();
         pads.announce_all(&mut queue);
         let press = |pads: &mut Gamepads, queue: &mut InputQueue, button: i32, down: bool| {
-            let event = SDL_Event { gbutton: SDL_GamepadButtonEvent { r#type: if down { SDL_EVENT_GAMEPAD_BUTTON_DOWN } else { SDL_EVENT_GAMEPAD_BUTTON_UP },
-                which: id, button: button as u8, down, ..Default::default() } };
-            pads.handle(&event, queue)
+            press_button(pads, queue, id, button, down)
         };
         let back = SDL_GAMEPAD_BUTTON_BACK.0;
 
@@ -606,52 +908,121 @@ fn back_as_guide_holds_for_the_menu_and_keeps_the_quit_combo() {
 
         // The quit combo with Select still leaves the stream, Select first or last.
         pads.quit_combo = GamepadQuitCombo::StartSelectLbRb;
-        let shoulders = [SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0];
-        for order in [[back, shoulders[0], shoulders[1], SDL_GAMEPAD_BUTTON_START.0], [shoulders[0], shoulders[1], SDL_GAMEPAD_BUTTON_START.0, back]] {
-            let actions: Vec<_> = order.iter().map(|b| press(&mut pads, &mut queue, *b, true)).collect();
-            for b in &order { press(&mut pads, &mut queue, *b, false); }
-            assert_eq!(actions.last(), Some(&Some(Action::Quit)), "{order:?}: {actions:?}");
-            assert!(actions[..3].iter().all(Option::is_none), "{order:?}: {actions:?}");
+        let shoulders = [
+            SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0,
+            SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0,
+        ];
+        for order in [
+            [back, shoulders[0], shoulders[1], SDL_GAMEPAD_BUTTON_START.0],
+            [shoulders[0], shoulders[1], SDL_GAMEPAD_BUTTON_START.0, back],
+        ] {
+            let actions: Vec<_> = order
+                .iter()
+                .map(|b| press(&mut pads, &mut queue, *b, true))
+                .collect();
+            for b in &order {
+                press(&mut pads, &mut queue, *b, false);
+            }
+            assert_eq!(
+                actions.last(),
+                Some(&Some(Action::Quit)),
+                "{order:?}: {actions:?}"
+            );
+            assert!(
+                actions[..3].iter().all(Option::is_none),
+                "{order:?}: {actions:?}"
+            );
             assert_eq!(pads.pads[0].raw_buttons, 0);
             assert!(!pads.guide_waiting());
         }
 
         // Without the hold Back reaches the PC as Guide on press.
-        pads.configure(&Settings { back_as_guide: true, guide_hold_ms: 0, controller_mouse: false, ..Default::default() });
+        pads.configure(&Settings {
+            back_as_guide: true,
+            guide_hold_ms: 0,
+            controller_mouse: false,
+            ..Default::default()
+        });
         assert_eq!(press(&mut pads, &mut queue, back, true), None);
         assert_eq!(pads.pads[0].buttons, button::SPECIAL);
         press(&mut pads, &mut queue, back, false);
         assert_eq!(pads.pads[0].buttons, 0);
         // "Back opens the stream menu" wins: Back is Nightjar's and the PC gets nothing.
-        pads.configure(&Settings { back_as_guide: true, back_opens_menu: true, controller_mouse: false, ..Default::default() });
+        pads.configure(&Settings {
+            back_as_guide: true,
+            back_opens_menu: true,
+            controller_mouse: false,
+            ..Default::default()
+        });
         assert_eq!(press(&mut pads, &mut queue, back, true), Some(Action::Menu));
         assert_eq!(pads.pads[0].buttons, 0);
         press(&mut pads, &mut queue, back, false);
 
         // Under the Launch Curtain, Start+Back opens Control Center and Hold-Guide works without
         // sending controller state to the host.
-        pads.configure(&Settings { controller_mouse: false, ..Default::default() });
+        pads.configure(&Settings {
+            controller_mouse: false,
+            ..Default::default()
+        });
         let queued_before = queue.len();
         let curtain_press = |pads: &mut Gamepads, button: i32, down: bool| {
-            let event = SDL_Event { gbutton: SDL_GamepadButtonEvent { r#type: if down { SDL_EVENT_GAMEPAD_BUTTON_DOWN } else { SDL_EVENT_GAMEPAD_BUTTON_UP },
-                which: id, button: button as u8, down, ..Default::default() } };
+            let event = SDL_Event {
+                gbutton: SDL_GamepadButtonEvent {
+                    r#type: if down {
+                        SDL_EVENT_GAMEPAD_BUTTON_DOWN
+                    } else {
+                        SDL_EVENT_GAMEPAD_BUTTON_UP
+                    },
+                    which: id,
+                    button: button as u8,
+                    down,
+                    ..Default::default()
+                },
+            };
             pads.handle_curtain(&event)
         };
-        assert_eq!(curtain_press(&mut pads, SDL_GAMEPAD_BUTTON_START.0, true), None);
+        assert_eq!(
+            curtain_press(&mut pads, SDL_GAMEPAD_BUTTON_START.0, true),
+            None
+        );
         assert_eq!(curtain_press(&mut pads, back, true), Some(Action::Menu));
         curtain_press(&mut pads, back, false);
         curtain_press(&mut pads, SDL_GAMEPAD_BUTTON_START.0, false);
-        assert_eq!(curtain_press(&mut pads, SDL_GAMEPAD_BUTTON_GUIDE.0, true), None);
-        assert!(pads.guide_tick_mode(Instant::now() + Duration::from_millis(1100), true, &mut queue));
-        assert_eq!(curtain_press(&mut pads, SDL_GAMEPAD_BUTTON_GUIDE.0, false), None);
-        assert_eq!(queue.len(), queued_before, "curtain chord handling sends nothing to the host");
+        assert_eq!(
+            curtain_press(&mut pads, SDL_GAMEPAD_BUTTON_GUIDE.0, true),
+            None
+        );
+        assert!(pads.guide_tick_mode(
+            Instant::now() + Duration::from_millis(1100),
+            true,
+            &mut queue
+        ));
+        assert_eq!(
+            curtain_press(&mut pads, SDL_GAMEPAD_BUTTON_GUIDE.0, false),
+            None
+        );
+        assert_eq!(
+            queue.len(),
+            queued_before,
+            "curtain chord handling sends nothing to the host"
+        );
 
         // If the Launch Curtain lifts mid-Guide hold, releasing Guide afterwards must not send a
         // Guide tap to the PC.
-        assert_eq!(curtain_press(&mut pads, SDL_GAMEPAD_BUTTON_GUIDE.0, true), None);
+        assert_eq!(
+            curtain_press(&mut pads, SDL_GAMEPAD_BUTTON_GUIDE.0, true),
+            None
+        );
         pads.clear_curtain_state();
-        assert_eq!(press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_GUIDE.0, false), None);
-        assert_eq!(queue.len(), queued_before, "Guide held across curtain lift sends no tap");
+        assert_eq!(
+            press(&mut pads, &mut queue, SDL_GAMEPAD_BUTTON_GUIDE.0, false),
+            None
+        );
+        assert_eq!(
+            queue.len(),
+            queued_before,
+            "Guide held across curtain lift sends no tap"
+        );
 
         // Releasing or disconnecting a pad with an active touchpad finger cancels the contact on
         // the host (including in OnePlayer mode where slot 0 stays active).
@@ -659,11 +1030,86 @@ fn back_as_guide_holds_for_the_menu_and_keeps_the_quit_combo() {
         pads.release(&mut queue);
         assert!(pads.pads[0].touchpad_contacts.is_empty());
         let after_release = queue.len();
-        assert!(after_release > queued_before, "touchpad cancel queued on release");
+        assert!(
+            after_release > queued_before,
+            "touchpad cancel queued on release"
+        );
         pads.one_player = true;
         pads.pads[0].touchpad_contacts.push((0, 3));
         assert_eq!(pads.removed_with(id, Some(&mut queue)), Some(0));
-        assert!(queue.len() > after_release, "touchpad cancel queued on disconnect in OnePlayer mode");
+        assert!(
+            queue.len() > after_release,
+            "touchpad cancel queued on disconnect in OnePlayer mode"
+        );
+
+        pads.close_all();
+        SDL_DetachVirtualJoystick(id);
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    }
+}
+
+/// Steam's sidebar opens in Game Mode while A and a stick are held, and B closes it again
+/// (`nightjar#429`). The gate is the one the stream's event loop uses.
+#[test]
+fn a_steam_overlay_lets_go_of_what_is_held_and_keeps_its_own_presses() {
+    let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
+    use crate::handheld::overlay;
+    // SAFETY: SDL calls on this test's thread; the descriptor outlives the attach.
+    unsafe {
+        assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
+        let desc = pad_desc();
+        let id = SDL_AttachVirtualJoystick(&desc);
+        assert!(id.0 != 0, "{}", crate::sdl::error());
+        let mut pads = Gamepads::default();
+        pads.added(id).unwrap();
+        let mut queue = input_queue();
+        pads.announce_all(&mut queue);
+        let joystick = SDL_GetGamepadJoystick(pads.pads[0].handle);
+        let press = |button: SDL_GamepadButton, down| {
+            SDL_SetJoystickVirtualButton(joystick, button.0, down);
+        };
+        let pump = |pads: &mut Gamepads, queue: &mut InputQueue| {
+            SDL_UpdateJoysticks();
+            let mut event: SDL_Event = std::mem::zeroed();
+            while SDL_PollEvent(&mut event) {
+                if crate::stream::controller_gate(true, true, false).stream {
+                    pads.handle(&event, queue);
+                }
+            }
+            if overlay::take_opened() {
+                pads.release(queue);
+            }
+        };
+
+        press(SDL_GAMEPAD_BUTTON_SOUTH, true);
+        SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY.0, -32768);
+        pump(&mut pads, &mut queue);
+        assert_eq!(pads.pads[0].buttons, button::A);
+
+        overlay::set_for_test(true);
+        let held = queue.len();
+        pump(&mut pads, &mut queue);
+        assert!(queue.len() > held, "the PC sees them let go");
+        assert_eq!((pads.pads[0].buttons, pads.pads[0].ls), (0, (0, 0)));
+
+        // The sidebar's own presses go nowhere, nor does letting go of what was held before.
+        let quiet = queue.len();
+        press(SDL_GAMEPAD_BUTTON_SOUTH, false);
+        SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY.0, 0);
+        press(SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
+        press(SDL_GAMEPAD_BUTTON_EAST, true);
+        pump(&mut pads, &mut queue);
+        assert_eq!((queue.len(), pads.pads[0].raw_buttons), (quiet, 0));
+
+        // It closed on B's press: its release is no press for the PC, and the next one counts.
+        overlay::set_for_test(false);
+        press(SDL_GAMEPAD_BUTTON_EAST, false);
+        press(SDL_GAMEPAD_BUTTON_DPAD_DOWN, false);
+        pump(&mut pads, &mut queue);
+        assert_eq!(pads.pads[0].buttons, 0);
+        press(SDL_GAMEPAD_BUTTON_SOUTH, true);
+        pump(&mut pads, &mut queue);
+        assert_eq!(pads.pads[0].buttons, button::A);
 
         pads.close_all();
         SDL_DetachVirtualJoystick(id);

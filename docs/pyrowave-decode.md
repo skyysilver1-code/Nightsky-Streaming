@@ -3,11 +3,51 @@
 [Nightjar docs](index.md) › [Engineering notes](index.md#engineering-notes)
 
 Status: shipped. The `pyrowave_decoder` setting picks `Cpu` (the Rust
-decoder in `stream/pyrowave.rs`) or `Gpu` (the SDK, this document). Neither falls back to the other:
-with `Gpu` and a failing probe, PyroWave is not offered and the settings screen says why (the probe's
+decoder in `stream/pyrowave.rs`) or `Gpu` (the SDK, this document). On Windows and Linux neither falls back to the other.
+With `Gpu` and a failing probe, PyroWave is not offered and the settings screen says why (the probe's
 error text, "Switch the PyroWave decoder to CPU ..."); with `Cpu` the DLL is never loaded.
 The default is `Gpu` on Windows (every leg of the ABBA below keeps, on this PC and on the 780M
 laptop, and on the NUC under Linux, [below](#linux-brief-g3)). A settings file that says `Cpu` keeps it.
+
+On a Mac with Apple silicon the default is **GPU** too, from 8.1.3 on: the SDK's
+[native Metal decoder](../protocol/desktop/README.md#connect-to-a-pc) in the release app. In the
+[measurements below](#apple-silicon-with-native-metal) it needed less than a third of the CPU decoder's
+time per picture. A CPU saved by an earlier version, whose default it was, becomes GPU once; chosen
+again, it stays. If the GPU probe or decoder startup fails, Nightjar uses the CPU and shows the
+reason. Intel Macs have no GPU decoder and default to **CPU**.
+
+## Apple silicon with native Metal
+
+The decoder writes Y, Cb and Cr into the textures SDL samples. Decode and draw use the
+same Metal queue. A lease keeps the displayed picture available for redraw. When a set
+returns to the decoder, SDL cycles any texture a pending draw still references. This
+removes the decoded picture's readback and upload. The compressed packets still go to
+the GPU. The submit timer ends at commit, so compare receive to present across decoders.
+
+[Karan Misra reported these measurements in PR #301](https://github.com/RamazanKara/Rubylight/pull/301).
+On December 16, 2026 an Apple M6 running macOS 27.3 received 3840 × 2160 PyroWave
+4:4:4 HDR10 at a fixed 1,500 Mbps request, immediate pacing and early decode off.
+An RTX 5090 ran a five-second loop of moving fine detail in scRGB on a 240 Hz virtual
+display. Five blocks rotated decoder order and alternated which frame rate ran first.
+Each 17-second stream contributed ten seconds, starting four seconds after the first
+picture. Each entry is the median of five runs. Times run from receive until present returns.
+They exclude any remaining delay to scanout. CPU is the Nightjar process as a percentage of one core.
+
+| Requested fps | Decoder | Presents/s | Median ms | p95 ms | CPU |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 120 | CPU | 82.5 | 28.91 | 37.99 | 117.5% |
+| 120 | KosmicKrisp | 119.9 | 12.31 | 15.38 | 37.3% |
+| 120 | Metal | 119.9 | 8.27 | 11.12 | 13.2% |
+| 60 | CPU | 43.6 | 54.47 | 71.84 | 109.8% |
+| 60 | KosmicKrisp | 60.0 | 22.07 | 27.49 | 22.6% |
+| 60 | Metal | 60.1 | 15.97 | 21.57 | 13.3% |
+
+CPU and Metal used the same local release build based on `b138e533a`, before the
+SDL pipeline cache and Settings fixes. KosmicKrisp used the installed Nightjar 7.9.4.
+The host was an installed Rubylight 7.9.4 outside the isolated test setup.
+Its send stage limited one 60 fps KosmicKrisp run to 52 fps.
+The host also warned that the bitrate was below the recommendation. These runs measure
+presentation and CPU use on one Mac. They do not establish picture quality at that rate.
 
 ## Route A: the SDK decodes, D3D11 presents
 
@@ -204,17 +244,18 @@ pyrowave_sdk::tests`.
 
 ## In the stream (brief G2)
 
-- **Decoder.** `Pyrowave::{Cpu, Gpu}` in `stream/pyrowave.rs`. The GPU one feeds each record into
-  the SDK as it arrives (early decode), handles partial frames the same way as the CPU one, and
-  CPU-waits (2 s) after `decode` so `ready_us` is honest. A frame that does not decode is a frame
-  failure (counted, the next frame decodes); no free plane set drops or evicts a picture; a lost
-  device or a fence that never signals (`Failure::Device`) ends the stream with the reason, not
-  retryable.
-- **Picture.** `Picture::GpuPlanes { lease, fence_value }`. The plane sets (queue_limit + 2) are a
-  FIFO pool; a `Lease` frees its set when the picture is shown or dropped. The presenter checks
-  `ready_within` (500 ms), queues `Wait`, runs `PlanesPass` (the `planes` entry of `pyrowave.hlsl`:
-  R8 or R16 UNORM planes in t1..t3 through the same `linearRgb` as the CPU path, into the SDL
-  RGBA64F target), signals the reuse fence and flushes.
+- `Pyrowave::{Cpu, Gpu}` in `stream/pyrowave.rs` handle partial frames. The Windows GPU
+  decoder feeds each arriving record to the SDK and hands off a submitted frame with its
+  decode fence value. A damaged frame increments the error count. An empty plane pool
+  causes eviction or a dropped frame. A device failure ends the stream with its reason.
+- `Picture::GpuPlanes { lease, fence_value }` holds one set in a FIFO pool. Windows reserves
+  the queue limit plus two sets, with one more for a direct redraw. A picture dropped
+  before presentation releases its set immediately. The presenter checks fence progress,
+  queues a GPU wait and draws the planes into the back buffer or the SDL texture.
+  The watchdog checks for a stall of more than 500 ms on subsequent draws. It cannot
+  cancel a GPU wait already queued. After the last draw, the presenter signals and
+  flushes the reuse fence. A failed signal retires the pool and prevents decoder reuse
+  on reconnect. A decoder never waits for a reuse value that failed to queue.
 - **Setting.** `pyrowave_decoder` in the settings file and the settings screen, with the probe
   result cached in the background for the settings screen. The overlay and the session summary
   name the decoder ("PyroWave (GPU decode, SDK)" or "PyroWave (Rust, GPU wavelets)").
@@ -244,16 +285,16 @@ pyrowave_sdk::tests`.
 - **Tests.** `cargo test -p nightjar-desktop` has the pipeline policy tests (device loss ends the
   stream, frame failure and ring-full policy, `gpu` mode without a device gives no CPU decoder) and
   the mode tests (`gpu` with a failing probe offers no PyroWave and shows the reason, `cpu` never
-  loads the DLL). The `#[ignore]` GPU tests in `stream/pyrowave/gpu_tests.rs` (run serially:
-  `cargo test -p nightjar-desktop gpu_tests -- --ignored --test-threads=1`, with
-  `NIGHTJAR_PYROWAVE_FRAMES` for the real-frame one) cover picture equality, early chunks with and
-  without lost packets, frame failures then recovery, the ring, eviction and reuse, and a stalled
-  fence.
+  loads the DLL). The Windows GPU tests in `stream/pyrowave/gpu_tests.rs` cover picture equality,
+  early chunks with and without packet loss, recovery, eviction, reuse, a failed reuse signal and
+  an overdue watchdog entry. Set `NIGHTJAR_PYROWAVE_SDK` to the SDK DLL directory and run
+  `cargo test --release -p nightjar-desktop-media --lib stream::pyrowave::gpu_tests:: -- --ignored --test-threads=1 --skip on_dumped_real_frames`
+  from `client/protocol`. Repeat with `NIGHTJAR_DIRECT_PLANES=0` for the texture path. Set
+  `NIGHTJAR_PYROWAVE_FRAMES` and remove the skip to test captured frames too.
 - **Review fixes.** With HostTimes pacing the pacer's queue is shared with the decoder thread
   (`Shared.pacer_backlog`), so a full plane ring evicts the oldest queued picture instead of
   starving the decoder; a sequence header whose size differs from the stream's is a frame failure;
-  `PlanesPass` gives the plane set back when the reuse `Signal` fails and drops the old decoder's
-  sets when it is re-targeted; the settings screen probes only for PyroWave (on the renderer's
+  `PlanesPass` drops the old decoder's sets when it is re-targeted. The settings screen probes only for PyroWave (on the renderer's
   adapter and HDR state); the CPU-mode early/fallback counters are kept on failed frames. The
   accuracy test also bounds the signed mean (0.25/255) and pins the 10-bit UNORM16 scale (code
   over 1023, not code shifted by six).
@@ -286,20 +327,23 @@ decode:
   and the same `linearRgb` as the CPU path. The upload and the draw are the presenter's `upload` and
   `passes` stages. The renderer must be SDL's "gpu" one (Vulkan, SPIR-V); anything else is the same
   loud "PyroWave GPU decoding needs ..." refusal as on Windows.
-- **Shader module.** `pyrowave-planes.spv` is glslang's output (dxc is not used here):
-  `glslangValidator -V -D -e planes -S frag --auto-sampled-textures --target-env vulkan1.0
-  protocol/desktop/src/pyrowave.hlsl -o protocol/desktop/src/pyrowave-planes.spv`. `-V` defines
-  `VULKAN`, which selects the sampler slots t0 to t3 in `space2` that SDL's fragment shaders use
-  (t3 is Frame Warp's HUD mask, a fixed 256 by 2048 texture uploaded when the mask changes), and
-  the uniform block ends with Frame Warp's `float4 warp` row (all zero draws unshifted).
-  Check the result with `spirv-val`. glslang 16.3.0 (MSYS2's; Ubuntu's `glslang-tools` 15.1.0 gave the
-  same module before flag 4096) reproduces the committed module byte for byte; flag 8192 (the
-  gamma 2.2 encode for a compositor's blending space, `stream/wl_scanout.rs`) was built with it. `pyrowave-planes.spv.sha256` beside it records the SHA-256 of
-  `pyrowave.hlsl` (with LF line endings) and of the module, and
-  `pyrowave_gpu::tests::the_planes_module_was_built_from_the_shader_as_it_is` fails when either
-  file changes without the other: after editing the shader, regenerate the module and update
-  both hashes (`sha256sum`). The committed `pyrowave.spv` is a different module and is not
-  regenerated.
+- **Shader modules.** In `client/protocol/desktop-media/src`, regenerate both entry
+  points with glslang 16.7.0. The Vulkan planes path uses sampler slots t0 to t3 in
+  space2. The fourth texture holds the Frame Warp HUD mask. The wavelet variant
+  uses the same HLSL source with `WAVELET` defined.
+
+  ```sh
+  glslangValidator -V -D -e planes -S frag --target-env vulkan1.0 --auto-sampled-textures pyrowave.hlsl -o pyrowave-planes.spv
+  glslangValidator -V -D -e fragment -S frag --target-env vulkan1.0 --auto-sampled-textures -DWAVELET pyrowave.hlsl -o pyrowave.spv
+  spirv-val --target-env vulkan1.0 pyrowave-planes.spv
+  spirv-val --target-env vulkan1.0 pyrowave.spv
+  python3 metal/generate.py
+  ```
+
+  The Metal generator uses SPIRV-Cross `vulkan-sdk-1.4.321.0`. Record the SHA-256
+  of both modules, `pyrowave.hlsl` and `frame_warp.hlsl` in
+  `pyrowave-planes.spv.sha256` using LF source files and the existing filename-first
+  format. The desktop-media tests check the source and artifact hashes.
 - **Probe and the loud failure.** Without the library the client refuses the stream, it does not
   switch to the CPU decoder: `autostream failed: PyroWave GPU decoding unavailable:
   libpyrowave-shared.so not found next to the executable (...). Switch the PyroWave decoder to CPU
@@ -619,19 +663,20 @@ order, the build before against this one:
   10.7% on screen), and the two rules showed the same on screen. No gain is claimed for
   PyroWave on the desktop; what puts those intervals off is not yet known.
 
-## Dropping the CPU wait on the decode fence: measured, not shipped
+## Earlier experiment with the decode fence
 
-The decoder thread's `GpuDecoder::wait` (2 s timeout) after `decode` was removed in a trial build
-(the presenter's GPU `Wait` and the 500 ms `ready_within` check already cover a decode that does
-not finish). GPU decode, ABBA, old (A) against trial (B), two legs each, pooled:
+An earlier trial removed the decoder thread's `GpuDecoder::wait` (2 s timeout) after
+`decode` while keeping the presenter's blocking 500 ms `ready_within` check. The current
+asynchronous presenter has a different watchdog. The trial compared GPU decode in
+ABBA order, pooling two legs each for the old build (A) and trial (B).
 
 | 300 Mbps | receive_to_present p50 A / B | p95 A / B | p99 A / B | decode_to_present p50 A / B |
 |---|---|---|---|---|
 | 1080p | 11.02 / 11.30 | 16.51 / 17.89 | 18.83 / 19.51 | 8.14 / 8.53 |
 | 4K | 11.82 / 11.71 | 18.65 / 18.83 | 20.35 / 20.06 | 8.83 / 9.07 |
 
-p95 was worse in both, and the leg to leg spread (10.9 to 13.3 ms between legs of the same
-variant) is larger than any difference, so there is no gain to keep: reverted. The wait stays.
+The trial increased p95 for both resolutions. Runs of the same build ranged from 10.9 to
+13.3 ms, a larger spread than the measured difference, so that trial was reverted.
 
 ## Decoding on an async compute queue: a Video setting, off by default
 
@@ -903,12 +948,12 @@ ratio says little. `Stages` now adds nanoseconds and rounds once per frame
 video decoder's included, is exact from now on, and push numbers from before the change cannot be
 compared with later ones.
 
-**The push's bookkeeping hashed every record.** The records pushed early were kept in a
-`HashSet<u32>` (SipHash): about 24,300 inserts as the packets arrive and as many lookups when the
-frame completes, at 4K 4:4:4 (one record per 32x32 block of coefficients, three full-size planes).
-It is now a bitmap over the 24-bit block index (`BlockSet` in `stream/pyrowave.rs`; at most 2 MiB,
-and `clear` zeroes only the words the frame touched). This changes Windows and Linux alike. The
-ignored test `pyrowave::tests::block_set_against_a_hash_set` times both for one frame.
+**Early record delivery.** The desktop decoder originally hashed every block index and later
+tracked it in a bitmap. From 8.1.3, the desktop and Android decoders use the count from
+`Records::drain_new`. Once the decoder accepts every received record, `finish_after_drain`
+pushes the header and only the records recovered from the previous picture. The parser
+still checks the frame and rejects duplicate indices before committing the recovery cache.
+A decoder that refused an early record clears its state and retries the whole frame.
 
 Nothing in the push reads mapped GPU memory: the records go from the packet into the records cache
 (`Records`, a `Vec`) and into the SDK's own `std::vector` (`decoder_push_packet` appends the payload
@@ -960,6 +1005,10 @@ shared device it is the switch that already exists for this contention.
 its own submits through the share callbacks. Whether it waits for anything under it is inside the
 SDK, and the `submit` stage measures it.
 
+If a reuse signal fails after SDL accepted the copy, the plane pool retires. A reconnect
+discards that decoder. Teardown must account for the submitted copy even if decoding had
+already completed and no preliminary wait command was needed.
+
 ### Built: the presenter samples the decoder's planes in place (no plane copy on Linux)
 
 The copy existed because of layouts and ownership, not formats. The SDK writes the planes in GENERAL
@@ -985,7 +1034,8 @@ the set back to the decoder right after the copy. It now keeps the set instead, 
   draws (`SDL_FlushRenderer`), so every draw that sampled the old set is submitted, then
   `returned(set)` submits the second transition with a signal of the reuse timeline, and the set
   goes back to the pool behind that value (`release_after`). The decoder's existing reuse wait
-  covers the rest. A set whose return fails (device loss) is abandoned, never reused. At stream end
+  covers the rest. A failed flush or return retires the pool so the decoder reports the failure
+  on its next request and cannot be reused on reconnect. At stream end
   `VideoTexture::destroy` drops the pass first, which gives the held set back the same way and then
   waits for the GPU (`SDL_WaitForGPUIdle`) before releasing the wrapped textures and render states.
 - **Ring.** The decoder's ring gets one more set (`PlaneHandoff::sets`: `queue_limit + 3`), for the
@@ -995,7 +1045,7 @@ the set back to the decoder right after the copy. It now keeps the set instead, 
   the renderer's Vulkan device, without a plane readback; ...` names the path. A pass made for one
   path is made again when a decoder of the other arrives (`PlanesPass::suits`).
 - **Tests.** Unit tests in `gpu_planes` (held until replaced, given back behind the draws that read
-  it, the last set given back at the end, a failed return abandons the set) and
+  it, the last set given back at the end, a failed return retires the pool) and
   `pyrowave_sdk::zero_copy` (the switch); ignored GPU tests in `pyrowave::gpu_tests_unix` (the
   fixtures sampled in place against the copied pictures, a set held until the next picture, a new
   decoder taking the pass over).
@@ -1017,8 +1067,11 @@ linear light (`pq-present.patch`). A frame that draws only the video now skips i
   (`video_only_dropped_draws`), and skips the PQ pass. `video_only_frame` reports what it settled.
 - The planes shader's flag 4096 (`PQ_TARGET_FLAG`) finishes the scRGB direct draw with the PQ
   pass's encode (`pqFromScrgb` in `pyrowave.hlsl`, the same BT.2020 matrix and ST 2084 constants
-  as `pq_present.hlsl`). The module was regenerated with glslang 16.3.0, which reproduced the old
-  module byte for byte before the change.
+  as `pq_present.hlsl`). An unchanged PQ transfer, matching white scale and full
+  opacity allow the encoded values to pass through directly when the channel
+  spread is at most 0.25. More saturated colours retain the matrix round trip
+  because rounding near black can move a channel by several PQ codes. HLG,
+  tone mapping, gamma 2.2 output and fades still go through linear light.
 - `Streaming::clear_window` (`stream/render.rs`) asks for a video-only frame when the output is
   PQ, the plane pass draws the picture straight into the window's target (no upscaler, no AI
   enhancement), nothing else draws that SDL would draw itself (no Remote Input screen) and no

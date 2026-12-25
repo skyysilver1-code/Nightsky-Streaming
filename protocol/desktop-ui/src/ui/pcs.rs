@@ -1,51 +1,127 @@
-//! The PCs page: a large card per PC, with a small screen on a stand, one line of state and one
-//! action. The screen, the word and the action all say the same thing.
+//! The PCs page: a card per PC with its state and its one action, then where the search stands. What
+//! a PC offers and the words for its state live here, for every page that shows a PC.
 
-use super::design_tokens as t;
 use super::first_run::first_run_of;
 use super::*;
-use super::{glass, spring};
-use egui::Shape;
+use nightjar_policy::away::{Advice, Readiness};
 use nightjar_policy::internet_path::InternetPath;
 
-mod glyph;
-pub(super) use glyph::{display_well, well_under};
+pub(super) mod card;
+mod clips;
+pub(super) use card::{action_button, action_width};
+pub use clips::{DvrClipSource, DvrClips};
+pub(super) use clips::{format_clip_duration, format_clip_timestamp};
 
-const PC_CARD_H: f32 = 216.0;
-const PC_CARD_PAD: f32 = 22.0;
-const SCREEN_W: f32 = 132.0;
-const ACTION_H: f32 = 48.0;
-const HOVER_RISE: f32 = 2.0;
-/// Where the PCs' cards start below the page's title.
-const TITLE_GAP: f32 = 18.0;
-/// Art on a PC's screen sits a little below its middle, where a cover's picture is.
-const FACE_ART_Y: f32 = 0.58;
-/// An asleep PC's dark screen, what the stage shows through it.
-const FACE_OFF: Color32 = Color32::from_rgba_premultiplied(26, 27, 31, 56);
-const MORE_DOTS_R: f32 = 1.9;
-const MORE_DOTS_APART: f32 = 6.0;
+/// A manual retry remains associated with the selected PC through discovery and
+/// reordering. A manually entered address may learn its unique ID on first contact.
+pub(super) struct Recheck {
+    id: u64,
+    uid: String,
+    result: Option<(Reach, f64)>,
+}
+
+impl Launcher {
+    /// Called only when the desktop has actually scheduled an offline retry.
+    /// A fast refusal can arrive before any frame has drawn Checking….
+    pub fn pc_recheck_started(&mut self, id: u64, uid: &str) {
+        self.pc_rechecks.retain(|check| check.id != id);
+        self.pc_rechecks.push(Recheck {
+            id,
+            uid: uid.to_owned(),
+            result: None,
+        });
+    }
+
+    pub(super) fn update_pc_rechecks(&mut self, ctx: &egui::Context, hosts: &Hosts) {
+        if self.pc_rechecks.is_empty() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        self.pc_rechecks.retain_mut(|check| {
+            let Some(host) = hosts.get(check.id) else {
+                return false;
+            };
+            if !check.uid.is_empty() && check.uid != host.record.unique_id {
+                return false;
+            }
+            if host.checking || host.reach == Reach::Unknown {
+                return check.result.is_none();
+            }
+            let (answer, until) = *check.result.get_or_insert_with(|| {
+                check.uid.clone_from(&host.record.unique_id);
+                (host.reach, now + 5.0)
+            });
+            if host.reach != answer || now >= until {
+                return false;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+            true
+        });
+    }
+
+    pub(super) fn draw_pc_recheck(&self, ctx: &egui::Context, hosts: &Hosts) {
+        let latest = self
+            .pc_rechecks
+            .iter()
+            .filter_map(|c| c.result.map(|(answer, until)| (c.id, answer, until)))
+            .max_by(|a, b| a.2.total_cmp(&b.2));
+        if let Some((id, answer, _)) = latest
+            && let Some(host) = hosts.get(id)
+        {
+            let name = short_device_name(host.display_name());
+            let message = if answer == Reach::Offline {
+                trf("{} is still offline.", &[&name])
+            } else {
+                trf("{} is online.", &[&name])
+            };
+            Self::paint_toast(ctx, &message);
+        }
+    }
+
+    pub(super) fn pc_status<'a>(&self, id: u64, line: &'a PcLine) -> &'a str {
+        if matches!(line, PcLine::Offline)
+            && self
+                .pc_rechecks
+                .iter()
+                .any(|c| c.id == id && c.result.is_some())
+        {
+            tr("Still offline")
+        } else {
+            line.words()
+        }
+    }
+}
 
 /// The one thing a PC's card offers. Selecting the card itself does what it always did
 /// ([`host_clicked`]), so a quick resume or a look at an asleep PC's covers stays a click away.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(super) enum PcAction {
     Resume(i32),
     Open,
     Wake,
     TryAgain,
     Pair,
+    PairAgain,
 }
 
-pub(super) fn pc_action(host: &Host) -> PcAction {
-    match (host.reach, host.paired()) {
-        (Reach::Offline, _) if host.record.can_wake() => PcAction::Wake,
-        (Reach::Offline, _) => PcAction::TryAgain,
-        (_, false) => PcAction::Pair,
-        (_, true) => running_entry(host).map_or(PcAction::Open, |app| PcAction::Resume(app.id)),
+impl Launcher {
+    pub(super) fn pc_action(&self, host: &Host) -> PcAction {
+        match (host.reach, host.paired()) {
+            (Reach::Offline, _) if replaced(host) => PcAction::PairAgain,
+            (Reach::Offline, _) if self.can_wake(host) => PcAction::Wake,
+            (Reach::Offline, _) => PcAction::TryAgain,
+            (Reach::Unknown, false) => PcAction::TryAgain,
+            (Reach::Online, false) => PcAction::Pair,
+            (_, true) => running_entry(host).map_or(PcAction::Open, |app| PcAction::Resume(app.id)),
+        }
     }
 }
 
 impl PcAction {
+    pub(super) fn checking(self, host: &Host) -> bool {
+        self == Self::TryAgain && host.checking
+    }
+
     pub(super) fn words(self) -> &'static str {
         match self {
             Self::Resume(_) => tr("Resume"),
@@ -53,16 +129,16 @@ impl PcAction {
             Self::Wake => tr("Wake up"),
             Self::TryAgain => tr("Try again"),
             Self::Pair => tr("Pair"),
+            Self::PairAgain => tr("Pair again"),
         }
     }
 
     pub(super) fn icon(self) -> Option<Icon> {
         match self {
             Self::Resume(_) => Some(Icon::Play),
-            Self::Open => Some(Icon::Grid),
             Self::Wake => Some(Icon::Power),
             Self::TryAgain => Some(Icon::Refresh),
-            Self::Pair => None,
+            Self::Open | Self::Pair | Self::PairAgain => None,
         }
     }
 
@@ -77,6 +153,7 @@ impl PcAction {
             Self::Wake => Command::Wake(id),
             Self::TryAgain => Command::Refresh(id),
             Self::Pair => Command::Pair(id),
+            Self::PairAgain => Command::PairAgain(id),
         }
     }
 }
@@ -89,6 +166,8 @@ pub(super) enum PcLine {
     /// Online through the internet rather than the local network: the words name the path.
     Away(String),
     Offline,
+    /// Offline as far as its own addresses go, and still being looked for over the internet.
+    Looking,
     NotPaired,
     Checking,
 }
@@ -96,6 +175,7 @@ pub(super) enum PcLine {
 pub(super) fn pc_line_of(host: &Host) -> PcLine {
     match (host.reach, host.paired()) {
         (Reach::Offline, _) if host.checking => PcLine::Checking,
+        (Reach::Offline, _) if host.away_advice == Some(Advice::Looking) => PcLine::Looking,
         (Reach::Offline, _) => PcLine::Offline,
         (Reach::Unknown, _) => PcLine::Checking,
         (Reach::Online, false) => PcLine::NotPaired,
@@ -111,12 +191,82 @@ pub(super) fn pc_line_of(host: &Host) -> PcLine {
     }
 }
 
-/// Why an offline PC did not answer (the last check's error, with its next step), while it is not
-/// being checked again.
-pub(super) fn offline_reason(host: &Host) -> Option<&str> {
-    (host.reach == Reach::Offline && !host.checking)
-        .then_some(host.error.as_deref())
-        .flatten()
+/// Whether something else answers where a known PC was: that PC with a new installation, or another
+/// one, here or on a network that uses the same addresses.
+fn replaced(host: &Host) -> bool {
+    host.reach == Reach::Offline
+        && !host.checking
+        && (host.paired() || !host.record.unique_id.is_empty())
+        && host.error.as_deref() == Some(crate::hosts::ANOTHER_PC_ANSWERS)
+}
+
+/// What to do about a PC that cannot be reached from the network this device is on.
+fn away_advice_words(advice: Advice) -> &'static str {
+    match advice {
+        Advice::SetUpAtHome => tr(
+            "This device isn’t on this PC’s network, and the PC isn’t set up for playing away from home yet. Once you’re home, open Play away from home for this PC in Nightjar.",
+        ),
+        Advice::CheckVpn => tr(
+            "This device isn’t on this PC’s network. If you use a VPN such as Tailscale, turn it on here and check that it’s running on the PC.",
+        ),
+        Advice::TurnOnHere => tr(
+            "This device isn’t on this PC’s network. Turn on Play over the internet in Nightjar’s settings to reach it from here.",
+        ),
+        Advice::PcSilent => tr(
+            "The PC didn’t answer over the internet. It may be off, asleep or without internet. Wake it or have it turned on, then check again.",
+        ),
+        Advice::NetworkBlocks => tr(
+            "No direct connection to the PC is possible from this network. Try another network or a phone’s hotspot, or use a VPN such as Tailscale.",
+        ),
+        Advice::Looking => tr(
+            "This device isn’t on this PC’s network, so Nightjar is looking for the PC over the internet. This can take a minute or two.",
+        ),
+    }
+}
+
+/// Whether a PC is set up for playing away from home, and the step that is left if not.
+pub(super) fn away_readiness_words(readiness: Readiness) -> &'static str {
+    match readiness {
+        Readiness::Ready => tr(
+            "Ready to play away from home: Nightjar reaches this PC over the internet by itself while the PC is on. Try it once from another network before you need it.",
+        ),
+        Readiness::TurnOnHere => tr(
+            "This PC can be reached over the internet, but that’s off on this device. Turn on Play over the internet in Nightjar’s settings.",
+        ),
+        Readiness::TurnOnPc => tr(
+            "One step is left on the PC: turn on Play over the internet in its web UI, under Settings › Network, and restart its streaming app. Then open Nightjar once at home.",
+        ),
+        Readiness::ConnectAtHome => tr(
+            "Almost ready: open Nightjar once on your home network while the PC is on. After that, this device can reach the PC from other networks.",
+        ),
+        Readiness::NotOffered => tr(
+            "This PC’s streaming app doesn’t offer Play over the internet. To play away from home, use a VPN such as Tailscale on the PC and on this device.",
+        ),
+        Readiness::AddressChosen => tr(
+            "Not ready yet: Nightjar only tries the address you chose for this PC, and that one works only at home. Set Connection address to Automatic.",
+        ),
+    }
+}
+
+/// PC cards and menus give a next step. The worker's exact error belongs in View details.
+pub(super) fn offline_guidance(host: &Host) -> Option<&'static str> {
+    (host.reach == Reach::Offline && !host.checking).then(|| {
+        if replaced(host) {
+            tr("This PC was set up again, or another PC has its address.")
+        } else if host.paired() {
+            host.away_advice.map_or(
+                tr("Check that the PC is awake, connected and running its streaming app."),
+                away_advice_words,
+            )
+        } else {
+            tr("Check the PC’s address and make sure its streaming app is running.")
+        }
+    })
+}
+
+/// Selecting the body of a paired PC still opens its saved library during a check.
+pub(super) fn card_checking(host: &Host) -> bool {
+    !host.paired() && host.reach != Reach::Online && host.checking
 }
 
 /// The words for a path to a PC (`nightjar_core::internet`), to translate where shown.
@@ -136,420 +286,21 @@ impl PcLine {
             Self::Away(words) => words,
             Self::Online => tr("Online"),
             Self::Offline => tr("Offline"),
+            Self::Looking => tr("Offline · Looking over the internet…"),
             Self::NotPaired => tr("Not paired"),
             Self::Checking => tr("Checking…"),
         }
     }
 }
 
-/// The part of art of size `art` a PC's screen shows: all it can, a little below the art's middle.
-pub(super) fn face_uv(art: Vec2, face: Vec2) -> Rect {
-    let uv = cover_uv(art, face);
-    let spare = 1.0 - uv.height();
-    uv.translate(vec2(0.0, spare * FACE_ART_Y - uv.top()))
-}
-
-/// Keeps a point inside a rounded rect: the nearest point of it, for a point outside.
-fn into_rounded(rect: Rect, r: f32, p: Pos2) -> Pos2 {
-    let inner = rect.shrink(r);
-    let nearest = pos2(
-        p.x.clamp(inner.left(), inner.right()),
-        p.y.clamp(inner.top(), inner.bottom()),
-    );
-    let away = p - nearest;
-    if away.length() <= r {
-        p
-    } else {
-        nearest + away.normalized() * r
-    }
-}
-
-/// The game a PC's card shows on its screen, as Android's PC tile does: the one it runs, else the
-/// last this device played there. None for a PC that is away or not paired. The id its cover is
-/// kept under: a library game is found again by its install id, which outlasts a changed app id.
-pub(super) fn card_game(host: &Host, recents: &[crate::config::Recent]) -> Option<i32> {
+/// The game a PC's card shows the cover of: the one that runs there. The id its cover is kept
+/// under is the library's, or the PC's own until the library is here.
+pub(super) fn card_game(host: &Host) -> Option<i32> {
     if host.reach == Reach::Offline || !host.paired() {
         return None;
     }
-    if let Some(app) = host.running_app() {
-        return Some(app);
-    }
-    let unique = host.record.unique_id.as_str();
-    let last = recents
-        .iter()
-        .filter(|r| !unique.is_empty() && r.host == unique)
-        .max_by_key(|r| r.at)?;
-    let listed = host
-        .library()
-        .and_then(|l| {
-            l.games
-                .iter()
-                .find(|g| !last.install_id.is_empty() && g.install_id == last.install_id)
-        })
-        .map(|g| g.app_id as i32);
-    Some(listed.unwrap_or(last.app_id as i32))
-}
-
-/// A small screen on a stand, in the state of its PC, showing `game`'s cover once it is here
-/// ([`card_game`]). `face` is the screen's rect; the stand hangs below it.
-fn monitor(
-    ui: &Ui,
-    out: &mut Vec<Shape>,
-    host: &Host,
-    game: Option<i32>,
-    face: Rect,
-    reveal_id: Id,
-) {
-    use nightjar_policy::tile::{tile_pair, title_hash};
-    let ctx = ui.ctx();
-    let w = face.width();
-    let r = (w * 0.075).max(5.0);
-    let offline = host.reach == Reach::Offline;
-    let flat = high_contrast();
-    if !offline && !flat {
-        glass::soft(
-            out,
-            ctx,
-            face.translate(vec2(0.0, 6.0)),
-            r,
-            16.0,
-            Color32::from_black_alpha(71),
-        );
-    }
-    let art = game
-        .filter(|_| !offline && host.paired())
-        .and_then(|app| host.art.get(&app))
-        .and_then(|art| match art {
-            Art::Ready(texture) => Some(texture),
-            Art::Loading | Art::Missing | Art::Dropped => None,
-        });
-    if let Some(texture) = art {
-        crate::hosts::cover_used(ctx, texture);
-    }
-    let name = host.display_name();
-    if offline {
-        glass::solid(out, ctx, face, r, if flat { *SURFACE } else { FACE_OFF });
-    } else {
-        let (top, bottom) = tile_colors(tile_pair(title_hash(name)));
-        let fill = glass::gradient(face, 165.0, &[(0.0, top), (1.0, bottom)]);
-        glass::shaded(out, ctx, face, r, &[], &fill);
-        // The disc of a no-art tile, cut by the screen's round edge. Under art it never shows.
-        if art.is_none() {
-            let radius = 0.35 * w;
-            let center = pos2(
-                face.left() + 0.42 * w + radius,
-                face.top() + 0.2 * face.height() + radius,
-            );
-            let edge: Vec<Pos2> = (0..96)
-                .map(|i| {
-                    let a = i as f32 / 96.0 * std::f32::consts::TAU;
-                    into_rounded(face, r, center + radius * vec2(a.cos(), a.sin()))
-                })
-                .collect();
-            out.push(Shape::convex_polygon(
-                edge,
-                Color32::WHITE.gamma_multiply(t::TILE_DISC_ALPHA),
-                Stroke::NONE,
-            ));
-        }
-    }
-    if let Some(texture) = art {
-        let seconds = if ui.style().animation_time > 0.0 {
-            t::MOTION_COVER_IN_MS as f32 / 1000.0
-        } else {
-            0.0
-        };
-        let reveal = ctx.animate_bool_with_time(reveal_id, true, seconds);
-        let tint = Color32::WHITE.gamma_multiply(reveal);
-        glass::image(
-            out,
-            ctx,
-            face,
-            r,
-            texture.id(),
-            face_uv(texture.size_vec2(), face.size()),
-            tint,
-        );
-    } else {
-        ctx.animate_bool_with_time(reveal_id, false, 0.0);
-    }
-    let glyph = if offline {
-        Some((Icon::Moon, *ON_SURFACE_VARIANT))
-    } else if !host.paired() {
-        Some((Icon::Lock, Color32::WHITE))
-    } else {
-        None
-    };
-    if let Some((icon, ink)) = glyph {
-        out.extend(icons::shapes(
-            icon,
-            Rect::from_center_size(face.center(), Vec2::splat((0.3 * w).round())),
-            ink,
-        ));
-    }
-    if flat {
-        glass::rim(out, ctx, face, r, 1.5, &|_| t::HC_COLOR_RIM);
-    } else {
-        let rim = if offline {
-            shade::TINT_CONTROL_RIM_BOTTOM.get()
-        } else {
-            Color32::WHITE.gamma_multiply(0.2)
-        };
-        glass::rim(out, ctx, face, r, 1.0, &|_| rim);
-    }
-    // The stand.
-    let neck = Rect::from_min_size(
-        pos2(face.center().x - 0.05 * w, face.bottom()),
-        vec2(0.1 * w, 0.07 * w),
-    );
-    out.push(Shape::rect_filled(
-        neck,
-        CornerRadius::ZERO,
-        shade::TINT_TRACK_FILL.get(),
-    ));
-    let base = Rect::from_min_size(
-        pos2(face.center().x - 0.15 * w, neck.bottom()),
-        vec2(0.3 * w, (0.028 * w).max(2.0)),
-    );
-    out.push(Shape::rect_filled(
-        base,
-        CornerRadius::same(2),
-        ON_SURFACE_VARIANT.gamma_multiply(0.5),
-    ));
-}
-
-/// A word and its icon in a capsule's middle.
-fn action_words(
-    ui: &Ui,
-    out: &mut Vec<Shape>,
-    rect: Rect,
-    icon: Option<Icon>,
-    words: &str,
-    ink: Color32,
-) {
-    const ICON: f32 = 18.0;
-    const GAP: f32 = 8.0;
-    let room = rect.width() - 2.0 * space::M - icon.map_or(0.0, |_| ICON + GAP);
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        words.to_owned(),
-        semibold(t::TYPE_BODY_SIZE),
-        ink,
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
-    let galley = ui.painter().layout_job(job);
-    let total = icon.map_or(0.0, |_| ICON + GAP) + galley.size().x;
-    let mut x = rect.center().x - total / 2.0;
-    if let Some(icon) = icon {
-        out.extend(icons::shapes(
-            icon,
-            Rect::from_min_size(pos2(x, rect.center().y - ICON / 2.0), Vec2::splat(ICON)),
-            ink,
-        ));
-        x += ICON + GAP;
-    }
-    out.push(Shape::galley(
-        pos2(x, rect.center().y - galley.size().y / 2.0),
-        galley,
-        ink,
-    ));
-}
-
-/// How wide a PC's action is: Resume is solid and roomier, Pair has no icon.
-pub(super) fn action_width(ui: &Ui, action: PcAction, most: f32) -> f32 {
-    let words = ui
-        .painter()
-        .layout_no_wrap(
-            action.words().to_owned(),
-            semibold(t::TYPE_BODY_SIZE),
-            Color32::WHITE,
-        )
-        .size()
-        .x;
-    let wanted = match action {
-        PcAction::Resume(_) => 24.0 + 18.0 + 8.0 + words + 24.0,
-        PcAction::Pair => 20.0 + words + 20.0,
-        _ => 20.0 + 18.0 + 8.0 + words + 20.0,
-    };
-    wanted.min(most)
-}
-
-/// A PC's action. Its halo paints after the page so the next card never cuts it.
-pub(super) fn action_button(
-    ui: &mut Ui,
-    rect: Rect,
-    id: Id,
-    action: PcAction,
-    said: &str,
-) -> Response {
-    let response = ui.interact(rect, id, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), said));
-    let ctx = ui.ctx().clone();
-    let feel = glass::feel(&ctx, &response, t::FOCUS_SCALE_CONTROL, 1.0);
-    let shown = glass::scaled_rect(rect, feel.scale);
-    let r = shown.height() / 2.0;
-    let solid = matches!(action, PcAction::Resume(_));
-    let mut out = Vec::new();
-    if solid {
-        glass::play(&mut out, &ctx, shown, r);
-    } else {
-        glass::control(&mut out, &ctx, shown, r);
-    }
-    lift_shapes(&mut out, &ctx, shown, r, feel.hovered, feel.pressed);
-    let ink = match action {
-        PcAction::Resume(_) => glass::on_play(),
-        // The one PC action in ruby text accent, on a smoked surface: never a second filled Play CTA.
-        PcAction::Pair => *ACCENT_TEXT,
-        _ => *ON_SURFACE,
-    };
-    action_words(ui, &mut out, shown, action.icon(), action.words(), ink);
-    ui.painter().extend(out);
-    if feel.focused {
-        let mut ring = Vec::new();
-        glass::focus(&mut ring, &ctx, shown, r, solid);
-        glass::defer_focused(ui, ring);
-    }
-    response
-}
-
-/// Actionable one-click host update pill on a PC card when the host advertises `Feature::HostUpdate`
-/// and an available update: soft ruby tint + rim, download icon, crisp focus ring, and 48 px height.
-fn update_host_button(ui: &mut Ui, rect: Rect, id: Id, words: &str, said: &str) -> Response {
-    let mut response = ui.interact(rect, id, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), said));
-    let ctx = ui.ctx().clone();
-    let feel = glass::feel(&ctx, &response, t::FOCUS_SCALE_CONTROL, 1.0);
-    let shown = glass::scaled_rect(rect, feel.scale);
-    let r = shown.height() / 2.0;
-    let high = high_contrast();
-    let mut out = Vec::new();
-    let fill = *crate::theme::MOON_CONTAINER;
-    glass::solid(&mut out, &ctx, shown, r, fill);
-    lift_shapes(&mut out, &ctx, shown, r, feel.hovered, feel.pressed);
-    let rim_color = if high {
-        t::HC_COLOR_RIM
-    } else {
-        *crate::theme::MOON
-    };
-    let rim_w = if high { 2.0 } else { 1.0 };
-    glass::rim(&mut out, &ctx, shown, r, rim_w, &|_| rim_color);
-    let ink = *crate::theme::ON_MOON_CONTAINER;
-    action_words(ui, &mut out, shown, Some(Icon::Download), words, ink);
-    ui.painter().extend(out);
-    if feel.focused {
-        let mut ring = Vec::new();
-        glass::focus(&mut ring, &ctx, shown, r, false);
-        glass::defer_focused(ui, ring);
-    }
-    response = response.on_hover_text(said);
-    response
-}
-
-fn update_pill_width(ui: &Ui, words: &str, most: f32) -> f32 {
-    let text_w = ui
-        .painter()
-        .layout_no_wrap(
-            words.to_owned(),
-            semibold(t::TYPE_BODY_SIZE),
-            Color32::WHITE,
-        )
-        .size()
-        .x;
-    // Match `action_words` horizontal budget (`2 * space::M` + 18 px icon + 8 px gap + rounding slack).
-    (2.0 * space::M + 18.0 + 8.0 + text_w + 4.0).min(most)
-}
-
-/// The round More at a card's end.
-fn more_button(ui: &mut Ui, rect: Rect, id: Id, said: &str) -> Response {
-    let response = ui
-        .interact(rect, id, Sense::click())
-        .on_hover_text(tr("Options"));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), said));
-    let ctx = ui.ctx().clone();
-    let feel = glass::feel(&ctx, &response, t::FOCUS_SCALE_CONTROL, 1.0);
-    let shown = glass::scaled_rect(rect, feel.scale);
-    let r = shown.height() / 2.0;
-    let mut out = Vec::new();
-    glass::control(&mut out, &ctx, shown, r);
-    lift_shapes(&mut out, &ctx, shown, r, feel.hovered, feel.pressed);
-    for step in [-1.0, 0.0, 1.0] {
-        out.push(Shape::circle_filled(
-            shown.center() + vec2(step * MORE_DOTS_APART, 0.0),
-            MORE_DOTS_R,
-            *ON_SURFACE,
-        ));
-    }
-    ui.painter().extend(out);
-    if feel.focused {
-        let mut ring = Vec::new();
-        glass::focus(&mut ring, &ctx, shown, r, false);
-        glass::defer_focused(ui, ring);
-    }
-    response
-}
-
-/// The dot, or the lock of a PC not paired yet, and the line beside it. True when the line was cut.
-fn status_line(ui: &Ui, out: &mut Vec<Shape>, at: Pos2, room: f32, line: &PcLine) -> bool {
-    status_words(ui, out, at, room, line, line.words())
-}
-
-/// [`status_line`] saying `words`: the line's own, or more after them (where the PC is).
-pub(super) fn status_words(
-    ui: &Ui,
-    out: &mut Vec<Shape>,
-    at: Pos2,
-    room: f32,
-    line: &PcLine,
-    words: &str,
-) -> bool {
-    const FONT: f32 = 15.0;
-    let ctx = ui.ctx();
-    let ink: Color32 = match line {
-        PcLine::Running(_) | PcLine::Online | PcLine::Away(_) => *ON_SURFACE,
-        PcLine::Offline | PcLine::NotPaired | PcLine::Checking => *ON_SURFACE_VARIANT,
-    };
-    let lead = match line {
-        PcLine::NotPaired => {
-            out.extend(icons::shapes(
-                Icon::Lock,
-                Rect::from_center_size(pos2(at.x + 7.5, at.y), Vec2::splat(15.0)),
-                ink,
-            ));
-            15.0
-        }
-        PcLine::Running(_) | PcLine::Online | PcLine::Away(_) => {
-            let dot = pos2(at.x + 4.5, at.y);
-            if !high_contrast() {
-                glass::soft(
-                    out,
-                    ctx,
-                    Rect::from_center_size(dot, Vec2::splat(9.0)),
-                    4.5,
-                    8.0,
-                    shade::COLOR_OK.get(),
-                );
-            }
-            out.push(Shape::circle_filled(dot, 4.5, *OK));
-            9.0
-        }
-        PcLine::Offline | PcLine::Checking => {
-            out.push(Shape::circle_filled(
-                pos2(at.x + 4.5, at.y),
-                4.5,
-                shade::COLOR_OFFLINE.get(),
-            ));
-            9.0
-        }
-    };
-    let mut job = egui::text::LayoutJob::simple_singleline(words.to_owned(), regular(FONT), ink);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(room - lead - 8.0);
-    let galley = ui.painter().layout_job(job);
-    let cut = galley.elided;
-    out.push(Shape::galley(
-        pos2(at.x + lead + 8.0, at.y - galley.size().y / 2.0),
-        galley,
-        ink,
-    ));
-    cut
+    let running = host.running_app()?;
+    Some(running_entry(host).map_or(running, |app| app.id))
 }
 
 impl Launcher {
@@ -558,33 +309,67 @@ impl Launcher {
             self.first_run(ui, view, state, commands);
             return;
         }
+        if self.found_shown
+            && self.restore_key.is_none()
+            && self
+                .focused_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("host:"))
+        {
+            self.restore_key.clone_from(&self.focused_key);
+        }
         self.found_shown = false;
-        ui.horizontal(|ui| {
-            ui.set_min_height(44.0);
-            ui.label(
-                RichText::new(tr("PCs"))
-                    .font(bold(text::LARGE_TITLE))
-                    .color(ON_SURFACE),
-            );
-        });
-        ui.add_space(TITLE_GAP - ui.spacing().item_spacing.y);
-        let (columns, width) = card_grid(ui.available_width(), CARD_GAP);
+        let (columns, width) = card::grid(ui.available_width());
         for (row, chunk) in view.hosts.list.chunks(columns).enumerate() {
-            let (band, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), PC_CARD_H), Sense::hover());
-            for (i, host) in chunk.iter().enumerate() {
-                let slot = Rect::from_min_size(
-                    band.min + vec2(i as f32 * (width + CARD_GAP), 0.0),
-                    vec2(width, PC_CARD_H),
-                );
-                self.pc_card(ui, view, host, slot, row == 0 && i == 0, commands);
+            let heads: Vec<card::Head> = chunk
+                .iter()
+                .map(|host| {
+                    let line = pc_line_of(host);
+                    let status = self.card_status(host, &line).to_owned();
+                    card::Head::new(ui, host, line, &status, None, width)
+                })
+                .collect();
+            let (band, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), card::height(&heads)),
+                Sense::hover(),
+            );
+            // iPhone Duo held sideways: a card at each side of the fold, none across it.
+            let halves = (columns == 2)
+                .then(|| super::safe_area::duo_columns(ui.ctx(), band.left(), band.right()))
+                .flatten();
+            for (i, (host, head)) in chunk.iter().zip(&heads).enumerate() {
+                let slot = match halves {
+                    Some(halves) => Rect::from_x_y_ranges(halves[i], band.y_range()),
+                    None => Rect::from_min_size(
+                        band.min + vec2(i as f32 * (width + CARD_GAP), 0.0),
+                        vec2(width, band.height()),
+                    ),
+                };
+                self.pc_card(ui, view, host, head, slot, row == 0 && i == 0, commands);
             }
             ui.add_space(CARD_GAP - ui.spacing().item_spacing.y);
+        }
+        if let [host] = view.hosts.list.as_slice()
+            && host.reach == Reach::Offline
+            && !host.paired()
+            && !replaced(host)
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                let advice =
+                    tr("Check the PC’s address and make sure its streaming app is running.");
+                ui.label(RichText::new(advice).color(ON_SURFACE_VARIANT));
+                let details = link_button(ui, "View details");
+                self.focus_item(&details, "pc-details", false);
+                if clicked_for(&details, (host.id, &host.record.unique_id)) {
+                    self.open(Screen::HostDetails(host.id));
+                }
+            });
         }
         // A short list may not be all of them: say whether the search goes on (or offer it again
         // when it could not start) and where help is.
         if view.hosts.list.len() <= columns {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
                 let words = if view.hosts.discovering {
                     tr("Looking for other PCs on this network")
@@ -608,217 +393,146 @@ impl Launcher {
         ui.add_space(space::L);
     }
 
+    /// [`Self::pc_status`], or what became of a PC that another one stands in for.
+    fn card_status<'a>(&self, host: &Host, line: &'a PcLine) -> &'a str {
+        let why = offline_guidance(host).filter(|_| replaced(host));
+        why.unwrap_or_else(|| self.pc_status(host.id, line))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn pc_card(
         &mut self,
         ui: &mut Ui,
         view: &View<'_>,
         host: &Host,
+        head: &card::Head,
         slot: Rect,
         first: bool,
         commands: &mut Vec<Command>,
     ) {
-        let id = Id::unique(("pc-card", host.id));
         let line = pc_line_of(host);
-        let action = pc_action(host);
+        let status = self.card_status(host, &line);
+        let replaced = replaced(host);
+        let action = self.pc_action(host);
+        let checking = action.checking(host);
         let name = host.display_name();
-        let ctx = ui.ctx().clone();
         // Clicking the card itself does what it always did; only its action and More take focus.
-        let card = ui.interact(slot, id, Sense::CLICK);
-        let said = format!("{name}, {}", line.words());
-        card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, said.clone()));
-        // Over its action the card is still pointed at.
-        let hovered = card.contains_pointer() && ui.is_enabled();
-        let rise = if spring::motion(&ctx) {
-            spring::animate(
-                &ctx,
-                id.with("rise"),
-                if hovered { HOVER_RISE } else { 0.0 },
-                spring::FOCUS,
-            )
+        let clickable = !card_checking(host);
+        let sense = if clickable {
+            Sense::CLICK
         } else {
-            0.0
+            Sense::hover()
         };
-        let rect = slot.translate(vec2(0.0, -rise));
-        let r = t::RADIUS_PANEL;
-        // The game on its screen: its cover is asked for although no page of it is open.
-        let game = card_game(host, &self.recents);
-        if let Some(app) = game {
+        let card = ui.interact(slot, Id::unique(("pc-card", host.id)), sense);
+        let said = format!("{name}, {status}");
+        card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, clickable, said.clone()));
+        // The game's cover is asked for although no page of it is open; its list comes first when
+        // nothing asked for that yet.
+        if let Some(app) = card_game(host) {
             request_cover_unseen(ui, view, host.id, app as u32, commands);
-        }
-        let inner = rect.shrink(PC_CARD_PAD);
-        let face = Rect::from_min_size(inner.min, vec2(SCREEN_W, (0.62 * SCREEN_W).round()));
-        let stand = 0.07 * SCREEN_W + (0.028 * SCREEN_W).max(2.0);
-        let words_left = face.right() + 18.0;
-        let words_room = inner.right() - words_left;
-        let name_center = face.top() + (face.height() + stand) / 2.0 - 25.0 + 13.0;
-        let line_center = name_center + 13.0 + 4.0 + 10.0;
-        let mut name_cut = false;
-        let mut line_cut = false;
-        if ui.is_rect_visible(slot.expand(40.0)) {
-            let mut out = Vec::new();
-            if rise > 0.01 && !high_contrast() {
-                glass::soft(
-                    &mut out,
-                    &ctx,
-                    rect.translate(vec2(0.0, 14.0)),
-                    r,
-                    34.0,
-                    Color32::from_black_alpha(102).gamma_multiply(rise / HOVER_RISE),
-                );
+            if host.reach == Reach::Online && matches!(host.apps, Apps::NotLoaded) {
+                commands.push(Command::LoadApps(host.id));
             }
-            glass::group(&mut out, &ctx, rect, r, group_fill());
-            lift_shapes(
-                &mut out,
-                &ctx,
-                rect,
-                r,
-                hovered,
-                card.is_pointer_button_down_on(),
-            );
-            monitor(ui, &mut out, host, game, face, id.with("art-in"));
-            // The name takes two lines before it is cut: the card has room above its action, and
-            // two similar names stay apart. The status line moves down by what the second adds.
-            let font = bold(t::TYPE_SECTION_SIZE);
-            let mut job = egui::text::LayoutJob::simple(
-                name.to_owned(),
-                font.clone(),
-                *ON_SURFACE,
-                words_room,
-            );
-            job.wrap.max_rows = 2;
-            let galley = ui.painter().layout_job(job);
-            name_cut = galley.elided;
-            let one_row = ui
-                .painter()
-                .layout_no_wrap("A".to_owned(), font, *ON_SURFACE)
-                .size()
-                .y;
-            let extra = (galley.size().y - one_row).max(0.0);
-            out.push(Shape::galley(
-                pos2(words_left, name_center - one_row / 2.0 - extra / 2.0),
-                galley,
-                *ON_SURFACE,
-            ));
-            line_cut = status_line(
-                ui,
-                &mut out,
-                pos2(words_left, line_center + extra / 2.0),
-                words_room,
-                &line,
-            );
-            ui.painter().extend(out);
+        }
+        if ui.is_rect_visible(slot) {
+            // Over its action the card is still pointed at.
+            let hovered = card.contains_pointer() && ui.is_enabled();
+            let lift = (hovered, card.is_pointer_button_down_on());
+            card::paint(ui, slot, host, head, lift);
         }
         // Why an offline PC did not answer, with its next step, where the card has no room for it.
-        let why = offline_reason(host);
-        if name_cut || line_cut || why.is_some() {
+        let why = offline_guidance(host).filter(|_| !replaced);
+        if head.cut() || why.is_some() {
             let _ = card.clone().on_hover_text(match why {
                 Some(why) => format!("{said}\n{why}"),
                 None => said.clone(),
             });
         }
-        // A running PC's art comes as any cover does; its list comes first when nothing asked yet.
-        if host.reach == Reach::Online && host.paired() && host.running_app().is_some() {
-            match running_entry(host) {
-                Some(app) => request_cover(ui, view, host.id, app.id as u32, &card, commands),
-                None if matches!(host.apps, Apps::NotLoaded) => {
-                    commands.push(Command::LoadApps(host.id))
-                }
-                None => {}
-            }
-        }
-        let foot = pos2(inner.left(), inner.bottom() - ACTION_H);
-        let more_rect = Rect::from_min_size(
-            pos2(inner.right() - ACTION_H, foot.y),
-            Vec2::splat(ACTION_H),
-        );
-        let update_offer = host.update_offer().map(str::to_owned);
-        let avail_buttons = (more_rect.left() - 10.0 - foot.x).max(ACTION_H);
-        let update_label = update_offer
-            .as_deref()
-            .map(|ver| trf("Update to {}", &[&ver]));
-        let (action_w, update_rect) = if let Some(words) = update_label.as_deref() {
-            let act_w = action_width(ui, action, (avail_buttons * 0.45).max(ACTION_H));
-            let ux = foot.x + act_w + 8.0;
-            let rem = (more_rect.left() - 8.0 - ux).max(0.0);
-            let wanted_pill = update_pill_width(ui, words, rem);
-            let pill_rect = (rem >= 88.0)
-                .then(|| Rect::from_min_size(pos2(ux, foot.y), vec2(wanted_pill, ACTION_H)));
-            if pill_rect.is_some() {
-                (act_w, pill_rect)
-            } else {
-                (action_width(ui, action, avail_buttons), None)
-            }
-        } else {
-            (action_width(ui, action, avail_buttons), None)
-        };
-        let action_rect = Rect::from_min_size(foot, vec2(action_w, ACTION_H));
+        let foot = card::Foot::of(slot);
         let action_id = Id::unique(("pc-action", host.id));
+        // Remove always has its place beside Pair again.
+        let remove_w = if replaced {
+            foot.more.left() - foot.settings.left()
+        } else {
+            0.0
+        };
+        let mut end = foot.start.x + action_width(ui, action, foot.room() - remove_w);
         let action_response = action_button(
             ui,
-            action_rect,
+            Rect::from_min_max(foot.start, pos2(end, foot.more.bottom())),
             action_id,
             action,
-            &format!("{}, {name}, {}", action.words(), line.words()),
+            &format!("{}, {name}, {status}", action.words()),
+            checking,
         );
-        let update_response = match (
-            update_rect,
-            update_offer.as_deref(),
-            update_label.as_deref(),
-        ) {
-            (Some(urect), Some(version), Some(words)) => Some(update_host_button(
-                ui,
-                urect,
-                action_id.with("update-host"),
-                words,
-                &trf("Update the streaming app on {} to {}?", &[&name, &version]),
-            )),
-            _ => None,
+        // Focus on any of the card's controls brings the whole card into view, clear of the chrome.
+        let whole = |control: &Response| {
+            let mut whole = control.clone();
+            whole.rect = slot;
+            whole
         };
-        let more = more_button(
-            ui,
-            more_rect,
-            action_id.with("options"),
-            &format!("{}, {name}", tr("Options")),
-        );
-        // Focus on any footer control brings the whole card into view, clear of the chrome.
+        // The card's options also open from its smaller buttons, as the hint beside them says.
+        let mut asked = None;
         let key = format!("host:{}", host.id);
-        let mut whole = action_response.clone();
-        whole.rect = slot;
-        self.focus_item(&whole, &key, first);
-        let update_key = format!("update:{}", host.id);
-        if let Some(ref update_btn) = update_response {
-            let mut whole_update = update_btn.clone();
-            whole_update.rect = slot;
-            self.focus_item(&whole_update, &update_key, false);
-        }
-        let mut whole_more = more.clone();
-        whole_more.rect = slot;
-        self.focus_item(&whole_more, &format!("options:{}", host.id), false);
-        if let Some(ref update_btn) = update_response {
-            if update_btn.has_focus() {
-                hint_here(ui.ctx(), tr("Update host"));
-            }
-            if update_btn.clicked()
-                && let Some(version) = update_offer
+        self.focus_item(&whole(&action_response), &key, first);
+        if let Some(version) = host.update_offer() {
+            let at = pos2(end + space::S, foot.start.y);
+            let room = foot.more.left() - space::S - remove_w - at.x;
+            if let Some((right, menu)) = self.pc_update_button(ui, host, version, at, room, &whole)
             {
-                self.focused_key = Some(update_key);
-                self.dialog = Dialog::ConfirmUpdate {
-                    host: host.id,
-                    name: name.to_owned(),
-                    version,
-                };
-                self.focus_dialog = true;
+                (end, asked) = (right, menu);
             }
         }
-        if action_response.clicked() {
+        // An update keeps priority on a narrow card: its menu always leads to the settings too.
+        if (host.paired() || replaced) && end + space::S <= foot.settings.left() {
+            let (key, icon, label) = if replaced {
+                ("remove", Icon::Trash, tr("Remove PC"))
+            } else {
+                ("settings", Icon::Sliders, tr("Customize for this PC"))
+            };
+            let settings = quiet_icon(ui, foot.settings, action_id.with(key), icon, label, true);
+            settings.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label}, {name}"))
+            });
+            let key = format!("pc-{key}:{}", host.id);
+            self.focus_item(&whole(&settings), &key, false);
+            asked = asked.or_else(|| menu_request_going(ui, &settings, None, label));
+            if clicked_for(&settings, (host.id, &host.record.unique_id, replaced)) {
+                if replaced {
+                    self.focused_key = Some(key);
+                    self.dialog = Dialog::ConfirmRemove {
+                        host: host.id,
+                        name: name.to_owned(),
+                    };
+                    self.focus_dialog = true;
+                } else {
+                    commands.push(Command::HostSettings(host.id));
+                }
+            }
+        }
+        let options = tr("Options");
+        let more = quiet_icon(
+            ui,
+            foot.more,
+            action_id.with("options"),
+            Icon::Dots,
+            options,
+            true,
+        );
+        more.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{options}, {name}"))
+        });
+        self.focus_item(&whole(&more), &format!("options:{}", host.id), false);
+        if clicked_for(&action_response, (action, checking, running_target(host))) && !checking {
             commands.push(action.command(host.id));
-        } else if card.clicked() {
+        } else if pc_card_clicked(&card, host, self.settings.quick_resume) {
             host_clicked(host, self.settings.quick_resume, commands);
         }
         let anchor = menu_request(ui, &card, Some(&more))
-            .or_else(|| menu_request(ui, &action_response, None));
+            .or_else(|| menu_request(ui, &action_response, None))
+            .or(asked);
         if action_response.has_focus() {
-            hint_here(ui.ctx(), pc_action(host).words());
+            hint_here(ui.ctx(), action.words());
         }
         if let Some(anchor) = anchor {
             let beside_card = if matches!(anchor, Anchor::Beside(_)) {
@@ -829,45 +543,45 @@ impl Launcher {
             self.open_menu(Dialog::HostOptions { host: host.id }, beside_card, key);
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_screen_shows_art_a_little_below_its_middle_and_never_outside_it() {
-        // A 3:4 cover on a screen of 1:0.62: the height is what gets cut.
-        let uv = face_uv(vec2(300.0, 400.0), vec2(132.0, 82.0));
-        assert!(
-            uv.left().abs() < 1e-3 && (uv.right() - 1.0).abs() < 1e-3,
-            "{uv:?}"
+    /// Updates the streaming app on a PC that offers it: in words where `room` lets it, else as an
+    /// icon. Says where the button ends and where the card's options open if they were asked for on it,
+    /// or nothing when there is no room for one.
+    fn pc_update_button(
+        &mut self,
+        ui: &mut Ui,
+        host: &Host,
+        version: &str,
+        at: Pos2,
+        room: f32,
+        whole: &impl Fn(&Response) -> Response,
+    ) -> Option<(f32, Option<Anchor>)> {
+        let words = trf("Update to {}", &[&version]);
+        let said = trf(
+            "Update the streaming app on {} to {}?",
+            &[&host.display_name(), &version],
         );
-        let spare = 1.0 - uv.height();
-        assert!((uv.top() - spare * FACE_ART_Y).abs() < 1e-3, "{uv:?}");
-        assert!(uv.bottom() <= 1.0 + 1e-3);
-        // Wide art fills the height whatever the place: nothing to shift.
-        let wide = face_uv(vec2(1600.0, 400.0), vec2(132.0, 82.0));
-        assert!(
-            wide.top().abs() < 1e-3 && (wide.bottom() - 1.0).abs() < 1e-3,
-            "{wide:?}"
-        );
-    }
-
-    #[test]
-    fn the_disc_stays_inside_the_round_screen() {
-        let face = Rect::from_min_size(pos2(10.0, 20.0), vec2(132.0, 82.0));
-        let r = 10.0;
-        assert_eq!(into_rounded(face, r, face.center()), face.center());
-        // Far past the corner it lands on the corner's arc.
-        let corner = into_rounded(face, r, face.right_bottom() + vec2(50.0, 50.0));
-        let arc_center = face.right_bottom() - Vec2::splat(r);
-        assert!(
-            ((corner - arc_center).length() - r).abs() < 1e-3,
-            "{corner:?}"
-        );
-        // Past the right edge it lands on the edge.
-        let side = into_rounded(face, r, pos2(face.right() + 30.0, face.center().y));
-        assert_eq!(side, pos2(face.right(), face.center().y));
+        let look =
+            |words| Face::new(Some(Icon::Download), words, Tone::Quiet, Size::CONTROL).said(&said);
+        let face = [words.as_str(), ""]
+            .map(look)
+            .into_iter()
+            .find(|face| face.width(ui) <= room)?;
+        let rect = Rect::from_min_size(at, vec2(face.width(ui), Size::CONTROL.height));
+        let id = Id::unique(("pc-action", host.id)).with("update-host");
+        let update = button_in(ui, rect, id, face, true).on_hover_text(&said);
+        let key = format!("update:{}", host.id);
+        self.focus_item(&whole(&update), &key, false);
+        let asked = menu_request_going(ui, &update, None, tr("Update host"));
+        if update.clicked() {
+            self.focused_key = Some(key);
+            self.dialog = Dialog::ConfirmUpdate {
+                host: host.id,
+                name: host.display_name().to_owned(),
+                version: version.to_owned(),
+            };
+            self.focus_dialog = true;
+        }
+        Some((rect.right(), asked))
     }
 }

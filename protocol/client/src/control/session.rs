@@ -8,7 +8,7 @@ use rubylight_protocol::capture_latency::CaptureClockRequest;
 use rubylight_protocol::control::ClockSyncRequest;
 
 use super::events::{self, ConnectionStatus, ControlEvent, HdrMetadata};
-use super::messages::{ClientMessage, FrameFecStatus};
+use super::messages::ClientMessage;
 use super::negotiation::HostCapabilities;
 use super::wire::{Delivery, OpenError, Opener, Sealer, channel, ptype};
 use crate::crypto::Key;
@@ -96,12 +96,16 @@ pub struct ControlSession {
     started: bool,
     stopped: bool,
     terminated: Option<i32>,
+    /// The host is just back from a long silence.
+    after_silence: bool,
+    /// The host gave this device up in one ([`ControlSession::gave_up`]).
+    gave_up: bool,
     transmit: VecDeque<Outgoing>,
     events: Vec<ControlEvent>,
 
     idr_requested: bool,
     reference_frames: VecDeque<ReferenceFrameControl>,
-    fec_statuses: VecDeque<FrameFecStatus>,
+    fec_statuses: fec::FecStatuses,
     fec_reports: FecReports,
     fec_summaries: FecSummaries,
     next_ping: Option<Instant>,
@@ -126,8 +130,12 @@ pub struct ControlSession {
     /// Frame Warp's shared state, fed the host's model, tags and mask while requested.
     frame_warp: Option<std::sync::Arc<crate::frame_warp::FrameWarp>>,
     frame_warp_on: bool,
+    /// Motion cover was asked for: its moves go to the same state.
+    motion_cover_on: bool,
     /// Speaker PCM (0x5602) for the controllers the input queue bound, when the ANNOUNCE asked.
     ps_speaker: Option<super::ps_speaker::Receiver>,
+    /// The newest direct-input datagram the host confirmed since the driver last asked.
+    input_confirmed: Option<u32>,
 }
 
 impl ControlSession {
@@ -148,11 +156,13 @@ impl ControlSession {
             started: false,
             stopped: false,
             terminated: None,
+            after_silence: false,
+            gave_up: false,
             transmit: VecDeque::new(),
             events: Vec::new(),
             idr_requested: false,
             reference_frames: VecDeque::new(),
-            fec_statuses: VecDeque::new(),
+            fec_statuses: fec::FecStatuses::default(),
             fec_reports: FecReports::default(),
             fec_summaries: FecSummaries::default(),
             next_ping: None,
@@ -173,7 +183,9 @@ impl ControlSession {
             clock_sync_sequence: 0,
             frame_warp: None,
             frame_warp_on: false,
+            motion_cover_on: false,
             ps_speaker: None,
+            input_confirmed: None,
         }
     }
 
@@ -215,6 +227,19 @@ impl ControlSession {
         self.stopped || self.terminated.is_some()
     }
 
+    /// Whether the host is just back from a silence in which it may have given this device up.
+    /// Its [`HOST_FAILED`](events::termination::HOST_FAILED) then counts as a lost connection,
+    /// which reconnects by itself. Every other reason keeps its meaning.
+    pub(super) fn set_after_silence(&mut self, after_silence: bool) {
+        self.after_silence = after_silence;
+    }
+
+    /// Whether the stream ended with [`HOST_FAILED`](events::termination::HOST_FAILED) after such a
+    /// silence. The host may know another reason than the silence.
+    pub(super) fn gave_up(&self) -> bool {
+        self.gave_up
+    }
+
     /// The termination code, once the stream has ended.
     pub fn terminated(&self) -> Option<i32> {
         self.terminated
@@ -252,10 +277,7 @@ impl ControlSession {
             want_state,
         } = &mut message
         {
-            let (enabled, want_position) = (*enabled, *want_position);
-            // A host before CursorShapeVersion 3 sends positions, not state: ask it for those.
-            *want_state &= enabled && want_position && self.caps.cursor_state;
-            let want_state = *want_state;
+            let (enabled, want_position, requested_state) = (*enabled, *want_position, *want_state);
             if enabled
                 && want_position
                 && !self
@@ -264,17 +286,29 @@ impl ControlSession {
             {
                 return Err(SendError::Unsupported);
             }
+            // Automatic mouse mode needs CursorState (0x5542 v2, CursorShapeVersion 3) to
+            // render its local cursor; fail closed instead of silently stripping `want_state`
+            // while still sending 0x5540, which would make `idd-push` omit the host cursor
+            // while the client stays stuck in Fallback (#222).
+            if enabled && requested_state && (!want_position || !self.caps.cursor_state) {
+                return Err(SendError::Unsupported);
+            }
+            let want_state_out = enabled && want_position && requested_state;
+            *want_state = want_state_out;
             // Shapes and positions are accepted from just before an enable goes out, so the
             // host's first answer is not dropped, and refused from just before a disable.
             // Keep `cursor_position_seq` monotonic across toggles so stale in-flight 0x5542
             // packets from before a disable/re-enable cannot overwrite newer host positions.
             self.cursor_shapes = enabled;
             self.cursor_positions = enabled && want_position;
-            self.cursor_states = want_state;
+            self.cursor_states = want_state_out;
         }
         if let ClientMessage::FrameWarpRequest(request) = message {
             // As for cursor shapes: accepted from just before an enable goes out.
             self.frame_warp_on = request.base.enabled;
+        }
+        if let ClientMessage::MotionCoverRequest(request) = message {
+            self.motion_cover_on = request.enabled;
         }
         if !self.queue(&message) {
             if matches!(message, ClientMessage::CursorShapeRequest { .. }) {
@@ -284,6 +318,9 @@ impl ControlSession {
             }
             if matches!(message, ClientMessage::FrameWarpRequest(_)) {
                 self.frame_warp_on = false;
+            }
+            if matches!(message, ClientMessage::MotionCoverRequest(_)) {
+                self.motion_cover_on = false;
             }
             return Err(SendError::Invalid);
         }
@@ -309,9 +346,10 @@ impl ControlSession {
         }))
     }
 
-    /// Queues an encoded input packet (see [`crate::input`]).
-    pub fn send_input(
+    /// Queues an input packet as `message_type`: `INPUT_DATA`, or `INPUT_REPEAT` with its number.
+    pub(crate) fn send_input_as(
         &mut self,
+        message_type: u16,
         packet: &[u8],
         channel: u8,
         delivery: Delivery,
@@ -319,7 +357,7 @@ impl ControlSession {
         if self.is_stopped() {
             return Err(SendError::Stopped);
         }
-        if self.push(ptype::INPUT_DATA, packet, channel, delivery) {
+        if self.push(message_type, packet, channel, delivery) {
             Ok(())
         } else {
             Err(SendError::Invalid)
@@ -439,7 +477,11 @@ impl ControlSession {
                     ReferenceFrameControl::Invalidate { first, last } => {
                         range = Some(match range {
                             Some((start, end)) => (
-                                if is_before32(first, start) { first } else { start },
+                                if is_before32(first, start) {
+                                    first
+                                } else {
+                                    start
+                                },
                                 if is_before32(end, last) { last } else { end },
                             ),
                             None => (first, last),
@@ -462,18 +504,22 @@ impl ControlSession {
             *next_ping = now + PERIODIC_PING_INTERVAL;
             // V+ sends its summary ahead of the per-frame statuses.
             self.flush_fec_summary(now);
-            while let Some(status) = self.fec_statuses.pop_front() {
-                self.queue(&ClientMessage::FrameFecStatus(status));
-            }
+            self.flush_fec_statuses(true);
             self.flush_fec_report(now, true);
             self.queue(&ClientMessage::PeriodicPing);
         } else {
+            self.flush_fec_statuses(false);
             self.flush_fec_report(now, false);
         }
         match (self.next_ping, self.lost_report_due(now)) {
             (Some(ping), Some(report)) => Some(ping.min(report)),
             (ping, report) => ping.or(report),
         }
+    }
+
+    /// The newest direct-input datagram the host confirmed since the last call.
+    pub(crate) fn take_input_confirmed(&mut self) -> Option<u32> {
+        self.input_confirmed.take()
     }
 
     /// The next datagram to send.
@@ -534,7 +580,12 @@ impl ControlSession {
             }
             ptype::TERMINATION => {
                 if let Some(error) = events::termination_error(p, self.last_seen_frame != 0) {
-                    self.terminate(error);
+                    self.gave_up = self.after_silence && error == events::termination::HOST_FAILED;
+                    self.terminate(if self.gave_up {
+                        events::termination::DISCONNECTED
+                    } else {
+                        error
+                    });
                 }
                 None
             }
@@ -543,7 +594,9 @@ impl ControlSession {
             ptype::SET_MOTION_EVENT => events::motion_event(p),
             ptype::SET_RGB_LED => events::controller_led(p),
             ptype::ADAPTIVE_TRIGGERS => events::adaptive_triggers(p),
-            ptype::STEAM_HAPTIC if extensions => Some(events::steam_haptic(p)),
+            ptype::STEAM_HAPTIC if extensions && p.len() != ptype::PLAYER_LEDS_BYTES => {
+                Some(events::steam_haptic(p))
+            }
             ptype::STEAM_SETTINGS if extensions => Some(events::steam_settings(p)),
             ptype::CONTROLLER_HAPTICS if extensions => events::controller_haptics(p),
             ptype::CONTROLLER_SPEAKER if extensions => events::controller_speaker(p),
@@ -583,9 +636,9 @@ impl ControlSession {
                         ControlEvent::CursorState(state) => state.seq,
                         _ => return false,
                     };
-                    let newer = self.cursor_position_seq.is_none_or(|prev| {
-                        seq.wrapping_sub(prev).wrapping_sub(1) < u32::MAX / 2
-                    });
+                    let newer = self
+                        .cursor_position_seq
+                        .is_none_or(|prev| seq.wrapping_sub(prev).wrapping_sub(1) < u32::MAX / 2);
                     if newer {
                         self.cursor_position_seq = Some(seq);
                     }
@@ -599,6 +652,13 @@ impl ControlSession {
                 if extensions && self.frame_warp_on =>
             {
                 self.frame_warp_message(message_type, p)
+            }
+            ptype::MOTION_COVER if extensions && self.motion_cover_on => {
+                let moves = rubylight_protocol::motion_cover::Moves::decode(p);
+                if let (Some(moves), Some(warp)) = (moves, &self.frame_warp) {
+                    warp.on_moves(&moves);
+                }
+                None
             }
             ptype::USB if extensions && self.caps.supports_control_message(ptype::USB) => {
                 events::usb(p)
@@ -627,6 +687,17 @@ impl ControlSession {
                 if extensions && self.caps.supports_control_message(ptype::PARTY_AUDIO) =>
             {
                 events::party_audio(p)
+            }
+            ptype::INPUT_REPEAT if self.caps.repeats_input() => {
+                if let Ok(seq) = rubylight_protocol::input_repeat::decode_confirmed(p) {
+                    self.input_confirmed = self.input_confirmed.max(Some(seq));
+                }
+                None
+            }
+            ptype::SCREEN_CHANGE
+                if extensions && self.caps.supports_control_message(ptype::SCREEN_CHANGE) =>
+            {
+                events::screen_change(p)
             }
             _ => None,
         };

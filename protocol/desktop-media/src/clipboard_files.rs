@@ -191,7 +191,7 @@ pub fn configure_wayland_data_control() {
 /// helper exited but a grandchild still holds the pipe open) is abandoned with a warning instead
 /// of blocking the caller past the timeout, and the bytes it already read are kept.
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
-fn run_with_timeout(
+pub(crate) fn run_with_timeout(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
@@ -319,7 +319,7 @@ pub(crate) fn has_os_files_with_probe(allow_bg_probe: bool) -> bool {
         let _ = allow_bg_probe;
         has_macos_files()
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let _ = allow_bg_probe;
         false
@@ -341,7 +341,7 @@ pub fn read_os_files() -> Result<Vec<PathBuf>, String> {
     {
         read_macos_files()
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         Ok(Vec::new())
     }
@@ -364,7 +364,7 @@ pub fn write_os_files(paths: &[PathBuf]) -> Result<(), String> {
     {
         write_macos_files(paths)
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let _ = paths;
         Err("File clipboard is not supported on iOS".into())
@@ -372,11 +372,40 @@ pub fn write_os_files(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-struct WinClipboardOpen(windows::Win32::Foundation::HWND);
+pub(crate) struct WinClipboardOpen(windows::Win32::Foundation::HWND);
 
 #[cfg(windows)]
 impl WinClipboardOpen {
-    fn open() -> Result<Self, String> {
+    pub(crate) fn empty(&self) -> Result<(), String> {
+        // SAFETY: the clipboard is open, with this guard's window as its owner.
+        unsafe { windows::Win32::System::DataExchange::EmptyClipboard() }.map_err(|e| e.to_string())
+    }
+
+    /// Adds one format after [`Self::empty`].
+    pub(crate) fn put(&self, format: u32, bytes: &[u8]) -> Result<(), String> {
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::System::DataExchange::SetClipboardData;
+        use windows::Win32::System::Memory::*;
+        // SAFETY: as `empty`; the memory is as long as `bytes` and is Windows' once it is taken.
+        unsafe {
+            let global =
+                GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)).map_err(|e| e.to_string())?;
+            let ptr = GlobalLock(global).cast::<u8>();
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(global));
+                return Err("GlobalLock failed".into());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            let _ = GlobalUnlock(global);
+            if let Err(e) = SetClipboardData(format, Some(HANDLE(global.0))) {
+                let _ = GlobalFree(Some(global));
+                return Err(e.to_string());
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) fn open() -> Result<Self, String> {
         use windows::core::w;
         use windows::Win32::System::DataExchange::OpenClipboard;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -459,30 +488,11 @@ fn read_win32_hdrop() -> Result<Vec<PathBuf>, String> {
 
 #[cfg(windows)]
 fn write_win32_hdrop(paths: &[PathBuf]) -> Result<(), String> {
-    use windows::Win32::Foundation::{GlobalFree, HANDLE};
-    use windows::Win32::System::DataExchange::*;
-    use windows::Win32::System::Memory::*;
     const CF_HDROP: u32 = 15;
     let dropfiles = encode_dropfiles(paths)?;
-    let _open = WinClipboardOpen::open()?;
-    // SAFETY: Clipboard is open with a valid HWND_MESSAGE owner window.
-    unsafe {
-        EmptyClipboard().map_err(|e| e.to_string())?;
-        let global =
-            GlobalAlloc(GMEM_MOVEABLE, dropfiles.len().max(1)).map_err(|e| e.to_string())?;
-        let ptr = GlobalLock(global).cast::<u8>();
-        if ptr.is_null() {
-            let _ = GlobalFree(Some(global));
-            return Err("GlobalLock failed".into());
-        }
-        std::ptr::copy_nonoverlapping(dropfiles.as_ptr(), ptr, dropfiles.len());
-        let _ = GlobalUnlock(global);
-        if let Err(e) = SetClipboardData(CF_HDROP, Some(HANDLE(global.0))) {
-            let _ = GlobalFree(Some(global));
-            return Err(e.to_string());
-        }
-        Ok(())
-    }
+    let clipboard = WinClipboardOpen::open()?;
+    clipboard.empty()?;
+    clipboard.put(CF_HDROP, &dropfiles)
 }
 
 #[cfg(any(windows, test))]
@@ -1297,6 +1307,30 @@ fn verify_staging_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The folder in the temp folder that holds every PC's copied files, one folder each.
+fn staging_base_name() -> String {
+    // Linux & macOS (Unix): namespace staging base directory by effective UID on shared /tmp.
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` is always safe and returns the effective UID of this process.
+        let uid = unsafe { libc::geteuid() };
+        format!("nightjar-clipboard-files-{uid}")
+    }
+    // Windows (non-Unix): %TEMP% is already per-user.
+    #[cfg(not(unix))]
+    "nightjar-clipboard-files".to_owned()
+}
+
+/// Whether these copied files came from a PC: a stream put them here. Split screen does not send
+/// them on, or one PC's files would reach the other.
+pub fn came_from_a_pc(paths: &[PathBuf]) -> bool {
+    let base = staging_base_name();
+    paths.iter().any(|path| {
+        path.ancestors()
+            .any(|folder| folder.file_name() == Some(base.as_ref()))
+    })
+}
+
 /// RAII temp-staging directory on Nightjar Desktop for host-copied files.
 pub struct ClientStagingGuard {
     dir: PathBuf,
@@ -1307,17 +1341,7 @@ impl ClientStagingGuard {
         if !is_hex_id(offer_id, 16, 128) {
             return Err("invalid offer id".into());
         }
-        // Linux & macOS (Unix): namespace staging base directory by effective UID on shared /tmp.
-        #[cfg(unix)]
-        let base_name = {
-            // SAFETY: `geteuid` is always safe and returns the effective UID of this process.
-            let uid = unsafe { libc::geteuid() };
-            format!("nightjar-clipboard-files-{uid}")
-        };
-        // Windows (non-Unix): %TEMP% is already per-user.
-        #[cfg(not(unix))]
-        let base_name = "nightjar-clipboard-files".to_owned();
-        let base = std::env::temp_dir().join(base_name);
+        let base = std::env::temp_dir().join(staging_base_name());
         match create_private_dir(&base) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}

@@ -42,6 +42,20 @@ public class SettingsMigrationsAndChoicesTest {
     }
 
     @Test
+    public void passthroughDefaultsToOffAndUnknownFormatsKeepAutomatic() {
+        Application app = RuntimeEnvironment.getApplication();
+        PreferenceConfiguration defaults = PreferenceConfiguration.readPreferences(app);
+        assertFalse(defaults.audioPassthrough);
+        assertEquals(0, defaults.audioPassthroughCodec);
+        prefs().edit().putBoolean("checkbox_audio_passthrough", true)
+                .putString("list_audio_passthrough_format", "future").commit();
+        assertEquals(0, PreferenceConfiguration.readPreferences(app).audioPassthroughCodec);
+        prefs().edit().putString("list_audio_passthrough_format", "eac3").commit();
+        assertEquals(com.limelight.binding.audio.AudioPassthrough.CODEC_EAC3,
+                PreferenceConfiguration.readPreferences(app).audioPassthroughCodec);
+    }
+
+    @Test
     public void renamedSettingsKeepTheirStoredValueUnderTheNewName() {
         for (String[] rename : PreferenceConfiguration.RENAMED_PREFS) {
             assertTrue(rename[0], RETIRED.contains(rename[0]));
@@ -56,6 +70,61 @@ public class SettingsMigrationsAndChoicesTest {
         assertFalse(PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).autoBitrate);
         assertFalse(prefs().contains("checkbox_auto_bitrate"));
         assertEquals(AutoBitrateChoice.PC, prefs().getString(AutoBitrateChoice.SETTINGS_KEY, null));
+
+        // Direct migrateKeyNames + retireUnusedPrefs must preserve checkbox_auto_bitrate in lower_bitrate.
+        prefs().edit().clear().putBoolean("checkbox_auto_bitrate", true).commit();
+        PreferenceMigrations.migrateKeyNames(prefs());
+        PreferenceMigrations.retireUnusedPrefs(prefs());
+        assertFalse(prefs().contains("checkbox_auto_bitrate"));
+        assertFalse(prefs().contains(AutoBitrateChoice.RETIRED_BUSY));
+        assertEquals(AutoBitrateChoice.SOONER, prefs().getString(AutoBitrateChoice.SETTINGS_KEY, null));
+        assertTrue(PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).autoBitrate);
+    }
+
+    /** Up to 8.1.1 the overlay's opacity was a share of a panel 80% opaque: what a person chose keeps its look, once. */
+    @Test
+    public void anEarlierOverlayOpacityLooksTheSameUnderItsNewNumber() {
+        Application app = RuntimeEnvironment.getApplication();
+        assertEquals("a new install", 80, PreferenceConfiguration.readPreferences(app).overlayOpacity);
+        for (int[] share : new int[][] {{100, 80}, {95, 75}, {75, 60}, {50, 40}, {25, 20}, {20, 20}}) {
+            // The XML default may be written before the first read, and an imported backup brings the old key back.
+            prefs().edit().clear().putInt("performance_overlay_panel_opacity", 80)
+                    .putInt("performance_overlay_opacity", share[0]).commit();
+            for (int read = 1; read <= 2; read++) {
+                assertEquals(share[0] + "%, read " + read, share[1], PreferenceConfiguration.readPreferences(app).overlayOpacity);
+                assertFalse(prefs().contains("performance_overlay_opacity"));
+            }
+        }
+    }
+
+    // nightjar#243: 7.2.0 removed "Low-latency decoding" and deleted a saved Off, which some boxes need for AV1.
+    @Test
+    public void lowLatencyDecodingOffFromBefore720KeepsAv1WithoutItsFlags() {
+        Application app = RuntimeEnvironment.getApplication();
+        Object[][] cases = {
+                {false, false, PreferenceConfiguration.AV1_LOW_LATENCY_OFF},
+                {true, false, PreferenceConfiguration.AV1_LOW_LATENCY_AUTO},
+                {false, true, PreferenceConfiguration.AV1_LOW_LATENCY_AUTO},
+                {true, true, PreferenceConfiguration.AV1_LOW_LATENCY_AUTO},
+        };
+        for (Object[] row : cases) {
+            prefs().edit().clear()
+                    .putInt(SettingsCatalogGen.PREFS_VERSION_PREF_STRING, SettingsCatalogGen.PROFILE_NATIVE_VERSION)
+                    // The XML default may be written before the first read.
+                    .putString("list_av1_low_latency_mode", "auto")
+                    .putBoolean("checkbox_codec_low_latency", (Boolean) row[0])
+                    .putBoolean("checkbox_vendor_low_latency", (Boolean) row[1]).commit();
+            PreferenceConfiguration read = PreferenceConfiguration.readPreferences(app);
+            assertEquals(Arrays.toString(row), row[2], read.av1LowLatencyMode);
+            assertEquals(PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO, read.hevcLowLatency());
+            assertFalse(prefs().contains("checkbox_codec_low_latency"));
+            assertFalse(prefs().contains("checkbox_vendor_low_latency"));
+            assertEquals(row[2], PreferenceConfiguration.readPreferences(app).av1LowLatencyMode);
+        }
+        // A choice made since then stays, also when an older backup brings the switch back.
+        prefs().edit().putString("list_av1_low_latency_mode", "on")
+                .putBoolean("checkbox_codec_low_latency", false).putBoolean("checkbox_vendor_low_latency", false).commit();
+        assertEquals(PreferenceConfiguration.AV1_LOW_LATENCY_ON, PreferenceConfiguration.readPreferences(app).av1LowLatencyMode);
     }
 
     @Test
@@ -515,5 +584,84 @@ public class SettingsMigrationsAndChoicesTest {
         PreferenceConfiguration config = PreferenceConfiguration.readPreferences(app);
         assertFalse(prefs().contains(SettingsCatalogGen.LEGACY_DISABLE_FRAME_DROP_PREF_STRING));
         assertEquals(PreferenceConfiguration.FRAME_PACING_BALANCED, config.framePacing);
+    }
+
+    @Test
+    public void disableWarningsDefaultsOnAndUpgradingUsersMigrateOnce() {
+        Application app = RuntimeEnvironment.getApplication();
+        // New installs default to hiding unsolicited stream warnings/hints.
+        assertTrue(new PreferenceConfiguration().disableWarnings);
+        assertTrue(PreferenceConfiguration.readPreferences(app).disableWarnings);
+
+        // Fresh install applying XML defaults also starts with checkbox_disable_warnings = true.
+        prefs().edit().clear().commit();
+        android.preference.PreferenceManager.setDefaultValues(app, R.xml.preferences, true);
+        assertTrue(prefs().getBoolean("checkbox_disable_warnings", false));
+        assertTrue(PreferenceConfiguration.readPreferences(app).disableWarnings);
+
+        // Upgrading user who stored false from an older version is flipped to true once.
+        prefs().edit().clear().putBoolean("checkbox_disable_warnings", false).commit();
+        assertTrue(PreferenceConfiguration.readPreferences(app).disableWarnings);
+        assertTrue(prefs().getBoolean("checkbox_disable_warnings", false));
+
+        // Explicitly opting back into warnings after upgrade is preserved across future reads.
+        prefs().edit().putBoolean("checkbox_disable_warnings", false).commit();
+        assertFalse(PreferenceConfiguration.readPreferences(app).disableWarnings);
+        assertFalse(PreferenceConfiguration.readPreferences(app).disableWarnings);
+        assertFalse(PreferenceConfiguration.migrateDisableWarningsDefault(prefs()));
+        assertFalse(prefs().getBoolean("checkbox_disable_warnings", true));
+    }
+
+    // 8.0.0 to 8.0.2 had it on, and a first start, a look at the settings or a reset stored every default.
+    @Test
+    public void keepWifiAwakeGoesOffOnceUnlessItWasChosenBeforeItWasTheDefault() {
+        Application app = RuntimeEnvironment.getApplication();
+        // A new install, before and after the defaults are stored.
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        prefs().edit().clear().commit();
+        android.preference.PreferenceManager.setDefaultValues(app, R.xml.preferences, true);
+        assertFalse(prefs().getBoolean("checkbox_wifi_keepawake", true));
+        // The migration tells 8.0.x by this key: every install that stored its defaults has it.
+        assertTrue(prefs().contains("list_work_shortcut_mode"));
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+
+        // 8.0.2, never touched.
+        prefs().edit().clear().putBoolean("checkbox_wifi_keepawake", true)
+                .putString("list_work_shortcut_mode", "smart").commit();
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        assertFalse(prefs().getBoolean("checkbox_wifi_keepawake", true));
+        // Turned on again it stays on.
+        prefs().edit().putBoolean("checkbox_wifi_keepawake", true).commit();
+        assertTrue(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        assertTrue(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+
+        // 7.9.7 had it off and no Work shortcut routing: an "on" was chosen.
+        prefs().edit().clear().putBoolean("checkbox_wifi_keepawake", true).commit();
+        assertTrue(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        prefs().edit().putString("list_work_shortcut_mode", "smart").commit();
+        assertTrue(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+
+        // An install from before 7.9.6 has nothing stored and got it from 8.0.x only by its default.
+        prefs().edit().clear().putString("list_fps", "60").commit();
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+    }
+
+    @Test
+    public void aBackupFrom802BringsKeepWifiAwakeOnlyAsAChoice() throws Exception {
+        Application app = RuntimeEnvironment.getApplication();
+        com.limelight.backup.ClientBackupManager manager = new com.limelight.backup.ClientBackupManager(app);
+        char[] password = "correct-horse-battery".toCharArray();
+        // As 8.0.2 stored its defaults.
+        prefs().edit().clear().putBoolean("checkbox_wifi_keepawake", true)
+                .putString("list_work_shortcut_mode", "smart").commit();
+        String of802 = manager.exportEncrypted(password, false);
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        prefs().edit().putBoolean("checkbox_wifi_keepawake", true).commit();
+        String chosen = manager.exportEncrypted(password, false);
+
+        manager.applyPreparedRestore(manager.prepareRestore(of802, password), false);
+        assertFalse(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
+        manager.applyPreparedRestore(manager.prepareRestore(chosen, password), false);
+        assertTrue(PreferenceConfiguration.readPreferences(app).wifiKeepAwake);
     }
 }

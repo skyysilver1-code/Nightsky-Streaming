@@ -138,18 +138,74 @@ public class ContrastTest {
                 color(theme, com.google.android.material.R.attr.colorOnSurfaceVariant));
     }
 
+    private static final double AA = 4.5;
+
+    /**
+     * nightjar#445: in 8.0.1 the ruby was hard to read on a selected entry. Every word and icon on a selected surface reads at
+     * WCAG AA in every look, and so does the ruby ink where a checked mark stands on one.
+     */
+    private static void assertSelectedSurfacesRead(String look, Context theme, double floor) {
+        int canvas = color(theme, R.attr.glassCanvas), group = over(color(theme, R.attr.glassGroupFill), canvas);
+        int[] selected = {over(color(theme, R.attr.glassSelectedFill), canvas), over(color(theme, R.attr.glassSelectedFill), group)};
+        int[][] inks = {
+                {R.color.shell_item_text, android.R.attr.state_selected}, {R.color.work_segment_text, android.R.attr.state_selected},
+                {R.color.tv_rail_title, android.R.attr.state_activated}, {R.color.tv_rail_icon, android.R.attr.state_activated},
+                {R.color.chip_text, android.R.attr.state_checked}, {R.color.settings_preset_chip_text, android.R.attr.state_checked}};
+        for (int surface : selected) {
+            for (int[] ink : inks) {
+                int shown = androidx.appcompat.content.res.AppCompatResources.getColorStateList(theme, ink[0])
+                        .getColorForState(new int[] {android.R.attr.state_enabled, ink[1]}, 0);
+                assertContrast(look + ": " + theme.getResources().getResourceEntryName(ink[0]) + " on a selected surface", floor, shown, surface);
+            }
+            assertContrast(look + ": a selected entry's second line", floor,
+                    color(theme, com.google.android.material.R.attr.colorOnSurfaceVariant), surface);
+            assertContrast(look + ": the ruby ink on a selected surface", floor, color(theme, androidx.appcompat.R.attr.colorPrimary), surface);
+        }
+        int segment = over(color(theme, R.attr.glassSegmentOn), over(color(theme, R.attr.glassTrack), group));
+        assertContrast(look + ": the chosen segment", floor, color(theme, com.google.android.material.R.attr.colorOnSurface), segment);
+    }
+
+    private static int over(int colour, int under) {
+        return ColorUtils.compositeColors(colour, under | 0xFF000000);
+    }
+
+    private static Context theme(int style) {
+        return new ContextThemeWrapper(RuntimeEnvironment.getApplication(), style);
+    }
+
     @Test
-    public void highContrastThickensEveryRing() {
+    @Config(qualifiers = "night")
+    public void whatStandsOnASelectedSurfaceReadsAtNightAndOnOledBlack() {
+        assertSelectedSurfacesRead("night", theme(R.style.AppTheme), AA);
+        assertSelectedSurfacesRead("OLED black", theme(R.style.OledBlackTheme), AA);
+        assertSelectedSurfacesRead("high contrast", highContrast(R.style.OledBlackTheme, false), BODY);
+    }
+
+    @Test
+    @Config(qualifiers = "notnight")
+    public void whatStandsOnASelectedSurfaceReadsByDay() {
+        assertSelectedSurfacesRead("day", theme(R.style.AppTheme), AA);
+    }
+
+    /** nightjar#445: black groups on the black page showed only as a hairline. */
+    @Test
+    @Config(qualifiers = "night")
+    public void aGroupOfRowsStandsOutFromTheOledPageAsMuchAsAtNight() {
+        Context night = theme(R.style.AppTheme), oled = theme(R.style.OledBlackTheme);
+        assertEquals("the page itself is black", 0xFF000000, color(oled, R.attr.glassCanvas));
+        double apart = ColorUtils.calculateContrast(color(oled, R.attr.glassGroupFill), color(oled, R.attr.glassCanvas));
+        assertTrue("OLED " + apart, apart >= ColorUtils.calculateContrast(over(color(night, R.attr.glassGroupFill), color(night, R.attr.glassCanvas)),
+                color(night, R.attr.glassCanvas) | 0xFF000000));
+    }
+
+    @Test
+    public void highContrastThickensTheRing() {
         Context normal = new ContextThemeWrapper(RuntimeEnvironment.getApplication(), R.style.AppTheme);
         Context thick = highContrast(R.style.OledBlackTheme, false);
-        for (int attr : new int[] {R.attr.nightjarFocusRingWidth, R.attr.nightjarCardFocusRingWidth}) {
-            float before = dimension(normal, attr);
-            float after = dimension(thick, attr);
-            assertTrue(after + " dp after " + before + " dp", after > before);
-        }
-        assertEquals("the moon ring is 4 dp in high contrast", 4f, dimension(thick, R.attr.nightjarFocusRingWidth), 0.01f);
-        assertEquals(4f, dimension(thick, R.attr.nightjarCardFocusRingWidth), 0.01f);
-        assertEquals("cards get a 2 dp outline", 2f, dimension(thick, R.attr.nightjarCardStrokeWidth), 0.01f);
+        float before = dimension(normal, R.attr.nightjarFocusRingWidth);
+        float after = dimension(thick, R.attr.nightjarFocusRingWidth);
+        assertTrue(after + " dp after " + before + " dp", after > before);
+        assertEquals("the moon ring is 4 dp in high contrast", 4f, after, 0.01f);
     }
 
     private static float dimension(Context theme, int attr) {
@@ -158,66 +214,97 @@ public class ContrastTest {
         return value.getDimension(theme.getResources().getDisplayMetrics()) / theme.getResources().getDisplayMetrics().density;
     }
 
-    private static com.google.android.material.button.MaterialButton tonalButton(Context theme) {
-        return new com.google.android.material.button.MaterialButton(theme, null, R.attr.nightjarButtonTonalStyle);
+    private static final int REACH = 12, WIDTH = 200, HEIGHT = 48;
+
+    /** What a button of {@code style} draws on black in {@code states}, with {@link #REACH} px around it for the ring. */
+    private static android.graphics.Bitmap draw(Context theme, int style, int... states) {
+        android.graphics.drawable.Drawable background =
+                new com.google.android.material.button.MaterialButton(theme, null, style).getBackground();
+        background.setState(states);
+        background.jumpToCurrentState();
+        background.setBounds(0, 0, WIDTH, HEIGHT);
+        android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(WIDTH + 2 * REACH, HEIGHT + 2 * REACH,
+                android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas canvas = new android.graphics.Canvas(bitmap);
+        canvas.drawColor(0xFF000000);
+        canvas.translate(REACH, REACH);
+        background.draw(canvas);
+        return bitmap;
     }
 
-    private static int restStroke(com.google.android.material.button.MaterialButton button) {
-        return button.getStrokeColor().getColorForState(new int[] {android.R.attr.state_enabled}, 0);
+    private static int fill(android.graphics.Bitmap button) {
+        return button.getPixel(REACH + WIDTH / 2, REACH + HEIGHT / 2);
     }
+
+    private static int rim(android.graphics.Bitmap button) {
+        return button.getPixel(REACH + WIDTH / 2, REACH);
+    }
+
+    /** Whether the ring's colour stands anywhere over the button's upper edge. */
+    private static boolean ringed(android.graphics.Bitmap button, int ring) {
+        for (int y = 0; y < REACH; y++) if (button.getPixel(REACH + WIDTH / 2, y) == ring) return true;
+        return false;
+    }
+
+    private static final int[] REST = {android.R.attr.state_enabled};
+    private static final int[] FOCUSED = {android.R.attr.state_enabled, android.R.attr.state_focused};
 
     @Test
     @Config(qualifiers = "night")
     public void aTonalButtonHasAnOutlineAtRestOnlyInHighContrast() {
         Context normal = new ContextThemeWrapper(RuntimeEnvironment.getApplication(), R.style.OledBlackTheme);
-        assertEquals("no outline at rest normally", 0, android.graphics.Color.alpha(restStroke(tonalButton(normal))));
+        android.graphics.Bitmap plain = draw(normal, R.attr.nightjarButtonTonalStyle, REST);
+        // The clear stroke leaves the fill's edge half a pixel soft; an outline would stand out from it.
+        assertTrue("no outline at rest normally", ColorUtils.calculateLuminance(rim(plain)) <= ColorUtils.calculateLuminance(fill(plain)));
+        assertEquals("nor inside its edge", fill(plain), plain.getPixel(REACH + WIDTH / 2, REACH + 1));
 
         Context high = highContrast(R.style.OledBlackTheme, false);
-        com.google.android.material.button.MaterialButton button = tonalButton(high);
-        assertContrast("tonal button outline at rest", BODY, restStroke(button), 0xFF000000);
-        assertEquals("disabled: the outline fades like the label", Math.round(0.38f * 255),
-                android.graphics.Color.alpha(button.getStrokeColor().getColorForState(new int[] {-android.R.attr.state_enabled}, 0)));
-        assertEquals("focused: pure-white luminous ring", color(high, R.attr.glassRing),
-                button.getStrokeColor().getColorForState(new int[] {android.R.attr.state_focused}, 0));
+        int ring = color(high, R.attr.glassRing);
+        android.graphics.Bitmap rest = draw(high, R.attr.nightjarButtonTonalStyle, REST);
+        assertContrast("tonal button outline at rest", BODY, rim(rest), 0xFF000000);
+        assertEquals("no ring at rest", false, ringed(rest, ring));
+        android.graphics.Bitmap disabled = draw(high, R.attr.nightjarButtonTonalStyle);
+        assertEquals("disabled: no outline", fill(disabled), rim(disabled));
+        assertTrue("focused: the ring around it", ringed(draw(high, R.attr.nightjarButtonTonalStyle, FOCUSED), ring));
     }
 
     @Test
     @Config(qualifiers = "night")
-    public void destructiveButtonKeepsSoftDangerOutlineAtRestAndShowsLuminousFocusRing() {
-        for (Context theme : new Context[] {
-                new ContextThemeWrapper(RuntimeEnvironment.getApplication(), R.style.AppTheme),
-                highContrast(R.style.OledBlackTheme, false)}) {
-            com.google.android.material.button.MaterialButton button =
-                    new com.google.android.material.button.MaterialButton(theme, null, R.attr.nightjarButtonDestructiveStyle);
-            assertEquals("rest: soft-danger border", color(theme, R.attr.nightjarDangerBorder), restStroke(button));
-            assertEquals("disabled: fades to 38%", Math.round(0.38f * 255),
-                    android.graphics.Color.alpha(button.getStrokeColor().getColorForState(new int[] {-android.R.attr.state_enabled}, 0)));
-            assertEquals("focused: luminous glassRing", color(theme, R.attr.glassRing),
-                    button.getStrokeColor().getColorForState(new int[] {android.R.attr.state_focused}, 0));
-            assertEquals("stroke width follows nightjarFocusRingWidth",
-                    Math.round(dimension(theme, R.attr.nightjarFocusRingWidth) * theme.getResources().getDisplayMetrics().density),
-                    button.getStrokeWidth());
+    public void aDestructiveButtonStandsOnTheSoftDangerFillAndShowsTheRing() {
+        Context night = new ContextThemeWrapper(RuntimeEnvironment.getApplication(), R.style.AppTheme);
+        Context high = highContrast(R.style.OledBlackTheme, false);
+        for (Context theme : new Context[] {night, high}) {
+            android.graphics.Bitmap rest = draw(theme, R.attr.nightjarButtonDestructiveStyle, REST);
+            assertEquals("rest: the soft danger fill", color(theme, R.attr.nightjarDangerFill), fill(rest));
+            assertEquals("rest: outlined in high contrast alone",
+                    color(theme, theme == high ? R.attr.nightjarDangerBorder : R.attr.nightjarDangerFill), rim(rest));
+            android.graphics.Bitmap disabled = draw(theme, R.attr.nightjarButtonDestructiveStyle);
+            assertEquals("disabled: no outline", fill(disabled), rim(disabled));
+            int ring = color(theme, R.attr.glassRing);
+            assertEquals("no ring at rest", false, ringed(rest, ring));
+            assertTrue("focused: the ring around it", ringed(draw(theme, R.attr.nightjarButtonDestructiveStyle, FOCUSED), ring));
+            int ink = new com.google.android.material.button.MaterialButton(theme, null, R.attr.nightjarButtonDestructiveStyle)
+                    .getCurrentTextColor();
+            assertContrast("danger ink on its fill", theme == high ? BODY : 4.5, ink, fill(rest));
         }
     }
 
     @Test
     @Config(qualifiers = "night")
     public void filledCtaButtonsAndTvFabUseRubylightRubyAndLiftToAaaInHighContrast() {
+        int filledStyle = com.google.android.material.R.attr.materialButtonStyle;
         Context night = new ContextThemeWrapper(RuntimeEnvironment.getApplication(), R.style.AppTheme);
-        com.google.android.material.button.MaterialButton filled =
-                new com.google.android.material.button.MaterialButton(night, null, com.google.android.material.R.attr.materialButtonStyle);
-        assertEquals(0xFFCE1E49, filled.getBackgroundTintList().getDefaultColor());
-        assertEquals(0xFFFFFFFF, filled.getCurrentTextColor());
+        assertEquals(0xFFCE1E49, fill(draw(night, filledStyle, REST)));
+        assertEquals(0xFFFFFFFF, new com.google.android.material.button.MaterialButton(night, null, filledStyle).getCurrentTextColor());
         com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton fab =
                 new com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton(night);
         assertEquals(0xFFCE1E49, fab.getBackgroundTintList().getDefaultColor());
         assertEquals(0xFFFFFFFF, fab.getCurrentTextColor());
 
         Context high = highContrast(R.style.OledBlackTheme, false);
-        com.google.android.material.button.MaterialButton hcFilled =
-                new com.google.android.material.button.MaterialButton(high, null, com.google.android.material.R.attr.materialButtonStyle);
         assertContrast("high-contrast filled CTA meets AAA", BODY,
-                hcFilled.getCurrentTextColor(), hcFilled.getBackgroundTintList().getDefaultColor());
+                new com.google.android.material.button.MaterialButton(high, null, filledStyle).getCurrentTextColor(),
+                fill(draw(high, filledStyle, REST)));
         com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton hcFab =
                 new com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton(high);
         assertContrast("high-contrast ExtendedFab meets AAA", BODY,

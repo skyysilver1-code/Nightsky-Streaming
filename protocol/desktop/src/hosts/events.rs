@@ -1,5 +1,8 @@
 //! The workers' answers, applied on the UI thread: `Hosts::drain` and what each answer changes in the list.
 
+use nightjar_policy::hosts::drop_former_addresses;
+
+use super::found::MOST_ADDRESSES;
 use super::*;
 
 impl Hosts {
@@ -11,16 +14,102 @@ impl Hosts {
         (out, changed)
     }
 
+    /// Applies queued events while a stream covers the launcher. Returns those `wanted` and whether
+    /// any came. The others wait for the launcher's next look, as they do while nobody drains; so
+    /// does saving the stored hosts, which no frame of a stream has to wait for.
+    pub fn drain_behind_stream(
+        &mut self,
+        ctx: &egui::Context,
+        wanted: impl Fn(&Event) -> bool,
+    ) -> (Vec<Event>, bool) {
+        let (mut waiting, unsaved) = std::mem::take(&mut self.kept);
+        let (events, changed, drained_any) = self.drain_tracked(ctx);
+        let (taken, others): (Vec<_>, Vec<_>) = events.into_iter().partition(wanted);
+        waiting.extend(others);
+        self.kept = (waiting, unsaved || changed);
+        (taken, drained_any)
+    }
+
     /// Like [`Self::drain`], also returning `drained_any` (`true` whenever any worker event was
     /// processed, including non-persisted updates like `Info`, `Apps`, `Art`, `ArtSharper`,
     /// `ArtFailed`, `ArtAway`, `GameInfo`, `Native`, and `FoundationProbe`).
     pub fn drain_tracked(&mut self, ctx: &egui::Context) -> (Vec<Event>, bool, bool) {
-        let mut out = Vec::new();
-        let mut changed = false;
-        let mut drained_any = false;
+        let (mut out, mut changed) = std::mem::take(&mut self.kept);
+        let mut drained_any = changed || !out.is_empty();
         while let Ok(event) = self.events.try_recv() {
             drained_any = true;
+            let mut resolved = None;
+            let event = match event {
+                Event::Checked(mut selection, event) => {
+                    let strangers = std::mem::take(&mut selection.strangers);
+                    if let Some(from) = selection.source.as_ref().filter(|_| !strangers.is_empty())
+                    {
+                        let port = from.entry.shared.http_port;
+                        changed |= self.pass_on_sighting(from.id, port, strangers);
+                    }
+                    if selection.current(self, &event) {
+                        resolved = selection.key.map(|key| (key, selection.migrate));
+                        *event
+                    } else {
+                        match *event {
+                            Event::Info { id, seq, .. } | Event::LanMiss { id, seq } => {
+                                // Two sightings may have started before either knew
+                                // the server ID. Retry against the new owner, never
+                                // against a replacement for a forgotten record.
+                                let again = self.poll_landed(id, seq);
+                                let forgotten =
+                                    selection.peers.iter().any(|p| self.get(p.id).is_none());
+                                if let Some(host) = self.get_mut(id).filter(|h| seq >= h.poll_seq) {
+                                    host.polling = false;
+                                    host.checking = false;
+                                    if !forgotten && host.record.unique_id.is_empty() {
+                                        self.poll_one(id);
+                                    } else {
+                                        self.fail_pending_pair(id, PAIR_UNVERIFIED);
+                                    }
+                                }
+                                if again {
+                                    self.start_poll(id, Lane::Asked);
+                                }
+                                continue;
+                            }
+                            // What went wrong by itself says more than the change meanwhile.
+                            Event::Paired {
+                                id,
+                                request,
+                                result,
+                            } => Event::Paired {
+                                id,
+                                request,
+                                result: result.and(Err(PAIR_UNVERIFIED.into())),
+                            },
+                            Event::Unpaired { id, .. } => Event::Unpaired {
+                                id,
+                                result: Err(UNPAIR_FAILED.into()),
+                            },
+                            Event::Invited { result, .. } => {
+                                let gone = selection
+                                    .peers
+                                    .iter()
+                                    .any(|p| self.get(self.canonical_id(p.id)).is_none());
+                                let why = if gone {
+                                    tr("This PC is no longer in your list.")
+                                } else {
+                                    tr(INVITE_KNOWN_PC)
+                                };
+                                Event::Invited {
+                                    id: None,
+                                    result: result.and(Err(why.into())),
+                                }
+                            }
+                            _ => continue,
+                        }
+                    }
+                }
+                event => event,
+            };
             match event {
+                Event::Checked(..) => unreachable!("worker envelopes are never nested"),
                 Event::LanMiss { id, seq } => {
                     // A miss must not supersede a slower full poll's answer.
                     if self.poll_landed(id, seq) {
@@ -50,9 +139,32 @@ impl Hosts {
                     };
                     let mut check = false;
                     if let Some(newest) = newest {
-                        changed |= self.apply_info(id, address, path, result);
+                        let answered = result.is_ok();
+                        let wrong_link_id = matches!(&self.pending_pair, Some((target, Secret::Link(link)))
+                            if target.id == id && !link.unique_id.is_empty() && result.as_ref().is_ok_and(|info| link.unique_id != info.unique_id));
+                        if (wrong_link_id
+                            || result.as_deref().is_err_and(|e| e == ANOTHER_PC_ANSWERS))
+                            && self.link_claims.contains_key(&id)
+                            && self.get(id).is_some_and(|h| h.record.unique_id.is_empty())
+                        {
+                            self.drop_link_claiming_known_pc(id);
+                            changed = true;
+                            continue;
+                        }
+                        changed |= self.apply_selected_info(id, address, path, result, resolved);
+                        if answered {
+                            self.resume_pairing(id);
+                        } else if !again {
+                            self.fail_pending_pair(id, PAIR_NETWORK);
+                        }
+                        if answered || !again {
+                            changed |= self.settle_added(id, answered);
+                            changed |= self.beside_usual(id, answered);
+                        }
                         // Taken in for its address only: the pinned check that follows ends Checking….
-                        check = self.get_mut(id).is_some_and(|h| std::mem::take(&mut h.pinned_check));
+                        check = self
+                            .get_mut(id)
+                            .is_some_and(|h| std::mem::take(&mut h.pinned_check));
                         if let Some(host) = self.get_mut(id).filter(|_| newest && !check) {
                             host.polling = false;
                             host.checking = false;
@@ -68,11 +180,20 @@ impl Hosts {
                         self.poll_one(id);
                     }
                 }
-                Event::InternetPlay { id, unique_id, result } => {
-                    let Some(host) = self.get_mut(id) else { continue };
+                Event::InternetPlay {
+                    id,
+                    epoch,
+                    unique_id,
+                    result,
+                } => {
+                    let Some(host) = self.get_mut(id) else {
+                        continue;
+                    };
                     match result {
                         // Another PC answers at this address by now: the reply is not its.
-                        Ok(text) if host.record.unique_id == unique_id => {
+                        Ok(text)
+                            if host.native_epoch == epoch && host.record.unique_id == unique_id =>
+                        {
                             if host.record.internet_play.as_deref() != Some(text.as_str()) {
                                 host.record.internet_play = Some(text);
                                 crate::logfile::add_secrets(&host.record);
@@ -80,14 +201,21 @@ impl Hosts {
                             }
                         }
                         Ok(_) => {}
-                        Err(e) => eprintln!("nightjar: the PC's internet play details could not be read: {e}"),
+                        Err(e) => eprintln!(
+                            "nightjar: the PC's internet play details could not be read: {e}"
+                        ),
                     }
                 }
-                Event::FoundationProbe { id, unique_id, found } => {
+                Event::FoundationProbe {
+                    id,
+                    epoch,
+                    unique_id,
+                    found,
+                } => {
                     if let Some(host) = self.get_mut(id) {
                         host.probing_foundation = false;
                         // Another PC answers at this address by now: the answer is not its.
-                        if host.record.unique_id == unique_id {
+                        if host.native_epoch == epoch && host.record.unique_id == unique_id {
                             host.foundation_probe = found;
                         }
                     }
@@ -97,13 +225,26 @@ impl Hosts {
                     addresses,
                     port,
                 } => changed |= self.apply_discovery(name, addresses, port),
-                Event::Remote { id, result } => match result {
-                    Ok(Some(address)) => changed |= self.apply_remote_address(id, address),
-                    Ok(None) => eprintln!("nightjar: STUN: no answer, the PC has no remote address yet"),
-                    Err(e) => eprintln!("nightjar: STUN failed: {e}"),
-                },
+                Event::Beside { id, port } => changed |= self.beside_answered(id, port),
+                Event::Remote { id, result } => {
+                    let waiting = self.wan_waiting.take().unwrap_or_default();
+                    let answer = result.as_ref().ok().copied().flatten();
+                    self.wan = Some((Instant::now(), answer));
+                    match result {
+                        Ok(Some(address)) => {
+                            for id in std::iter::once(id).chain(waiting) {
+                                changed |= self.apply_remote_address(id, address);
+                            }
+                        }
+                        Ok(None) => {
+                            eprintln!("nightjar: STUN: no answer, the PC has no remote address yet")
+                        }
+                        Err(e) => eprintln!("nightjar: STUN failed: {e}"),
+                    }
+                }
                 Event::Invited { result, .. } => {
-                    let applied = result.and_then(|redeemed| self.apply_invite(&redeemed).map(|id| (redeemed, id)));
+                    let applied = result
+                        .and_then(|redeemed| self.apply_invite(&redeemed).map(|id| (redeemed, id)));
                     let (result, id) = match applied {
                         Ok((redeemed, id)) => {
                             changed = true;
@@ -123,24 +264,32 @@ impl Hosts {
                     }
                     let id = self.canonical_id(id);
                     self.pairing = None;
+                    self.link_claims.remove(&id);
                     if let (Ok(pem), Some(host)) = (&result, self.get_mut(id)) {
                         host.record.server_certificate = Some(pem.clone());
+                        host.invalidate_identity();
                         host.apps = Apps::NotLoaded;
                         changed = true;
                         self.poll_one(id);
                     }
-                    out.push(Event::Paired { id, request, result });
+                    out.push(Event::Paired {
+                        id,
+                        request,
+                        result,
+                    });
                 }
-                Event::Apps { id, result } => {
+                Event::Apps { id, epoch, result } => {
                     let mut save = false;
-                    if let Some(host) = self.get_mut(id) {
+                    if let Some(host) = self.get_mut(id).filter(|h| h.native_epoch == epoch) {
                         host.apps = match result {
                             Ok(mut apps) => {
                                 apps.sort_by_key(|a| a.host_index.unwrap_or(u32::MAX));
                                 // Home shows a paired PC's app list where it has no native library,
                                 // and keeps it for when the PC is away.
                                 if host.record.server_certificate.is_some() && !host.native_api() {
-                                    save = host.set_classic_apps(Some(crate::config::ClassicApps::of(&apps)));
+                                    save = host.set_classic_apps(Some(
+                                        crate::config::ClassicApps::of(&apps),
+                                    ));
                                 } else if host.native_api() {
                                     save = host.set_classic_apps(None);
                                 }
@@ -154,7 +303,10 @@ impl Hosts {
                     }
                 }
                 Event::ArtAway { id, app, version } => {
-                    if let Some(host) = self.get_mut(id).filter(|h| h.art_versions.get(&app) == Some(&version)) {
+                    if let Some(host) = self
+                        .get_mut(id)
+                        .filter(|h| h.art_versions.get(&app) == Some(&version))
+                    {
                         // As a cover that was never asked for: the pages ask when the PC is up.
                         if matches!(host.art.get(&app), Some(Art::Loading)) {
                             Arc::make_mut(&mut host.art).remove(&app);
@@ -162,36 +314,58 @@ impl Hosts {
                     }
                 }
                 Event::ArtFailed { id, app, version } => {
-                    if let Some(host) = self.get_mut(id).filter(|h| h.art_versions.get(&app) == Some(&version)) {
+                    if let Some(host) = self
+                        .get_mut(id)
+                        .filter(|h| h.art_versions.get(&app) == Some(&version))
+                    {
                         // The title for now, and the cover asked for again once the wait is over.
                         if matches!(host.art.get(&app), Some(Art::Loading)) {
                             Arc::make_mut(&mut host.art).insert(app, Art::Missing);
-                            Arc::make_mut(&mut host.art_retry).insert(app, Instant::now() + ART_RETRY_INTERVAL);
+                            Arc::make_mut(&mut host.art_retry)
+                                .insert(app, Instant::now() + ART_RETRY_INTERVAL);
                         }
                     }
                 }
-                Event::ArtSharper { id, app, version, image, sized } => {
+                Event::ArtSharper {
+                    id,
+                    app,
+                    version,
+                    image,
+                    sized,
+                } => {
                     let frame = self.art_frame;
-                    let Some(host) = self.list.iter_mut().find(|h| h.id == id).filter(|h| h.art_versions.get(&app) == Some(&version)) else { continue };
+                    let Some(host) = self
+                        .list
+                        .iter_mut()
+                        .find(|h| h.id == id)
+                        .filter(|h| h.art_versions.get(&app) == Some(&version))
+                    else {
+                        continue;
+                    };
                     // Only the last read asked for lands: `art_sized` names the scale it was asked
                     // for, and none means the cover shows all of its file already. An older read
                     // landing late (behind a newer scale's, or after the cover was loaded again)
                     // would make it blurrier and stay so.
                     if let Some(sized) = sized
-                        && host.art_sized.get(&app).is_none_or(|&asked| sized < asked) {
-                            continue;
-                        }
+                        && host.art_sized.get(&app).is_none_or(|&asked| sized < asked)
+                    {
+                        continue;
+                    }
                     // Still the cover it was loaded again for: one given up or replaced since is not.
                     if !matches!(host.art.get(&app), Some(Art::Ready(_))) {
                         continue;
                     }
-                    let amb_id = host.ambient.get(&app).map(egui::TextureHandle::id);
-                    let Some(Art::Ready(texture)) = Arc::make_mut(&mut host.art).get_mut(&app) else {
+                    let Some(Art::Ready(texture)) = Arc::make_mut(&mut host.art).get_mut(&app)
+                    else {
                         unreachable!()
                     };
                     let old_art_id = texture.id();
-                    let sharp = ctx.load_texture(format!("art-{id}-{app}"), image, egui::TextureOptions::LINEAR);
-                    crate::ambient::rebind_art(ctx, old_art_id, sharp.id(), amb_id);
+                    let sharp = ctx.load_texture(
+                        format!("art-{id}-{app}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    crate::ambient::rebind_art(ctx, old_art_id, sharp.id());
                     *texture = sharp;
                     match sized {
                         Some(sized) => {
@@ -204,7 +378,22 @@ impl Hosts {
                     self.art_used.insert(texture.id(), frame);
                     self.art_landed = true;
                 }
-                Event::HeroArt { id, app, version, image } => {
+                Event::AutomaticArt { id, app, image } => {
+                    let shown = self.automatic.as_mut();
+                    if let Some(shown) = shown.filter(|a| (a.host, a.app) == (id, app)) {
+                        let linear = egui::TextureOptions::LINEAR;
+                        shown.art = image.map_or(Art::Missing, |image| {
+                            Art::Ready(ctx.load_texture("automatic-art", image, linear))
+                        });
+                    }
+                }
+                Event::HeroArt {
+                    id,
+                    app,
+                    version,
+                    image,
+                    prepared,
+                } => {
                     let frame = self.art_frame;
                     let mut landed = None;
                     if let Some(host) = self
@@ -218,6 +407,9 @@ impl Hosts {
                                     image,
                                     egui::TextureOptions::LINEAR,
                                 );
+                                if let Some(prepared) = prepared {
+                                    crate::ambient::register_prepared(ctx, texture.id(), prepared);
+                                }
                                 landed = Some(texture.id());
                                 Art::Ready(texture)
                             }
@@ -251,32 +443,34 @@ impl Hosts {
                     }
                 }
                 Event::GameInfo(record) => self.game_info_landed(*record),
-                Event::Art { id, app, version, image, ambient, prepared, sized } => {
+                Event::Art {
+                    id,
+                    app,
+                    version,
+                    image,
+                    prepared,
+                    sized,
+                } => {
                     let frame = self.art_frame;
                     let mut landed = None;
                     // No cover never replaces one of the same version that landed first (a
                     // SteamGridDB cover for a gap the PC left).
-                    let keeps = |h: &Host| image.is_none() && matches!(h.art.get(&app), Some(Art::Ready(_)));
-                    if let Some(host) = self.get_mut(id).filter(|h| h.art_versions.get(&app) == Some(&version) && !keeps(h)) {
-                        let amb_id = match ambient {
-                            Some(ambient) => {
-                                Arc::make_mut(&mut host.ambient_glow).insert(app, crate::ambient::glow_of(&ambient));
-                                let handle = ctx.load_texture(format!("ambient-{id}-{app}"), ambient, egui::TextureOptions::LINEAR);
-                                let tex_id = handle.id();
-                                Arc::make_mut(&mut host.ambient).insert(app, handle);
-                                Some(tex_id)
-                            }
-                            None => {
-                                Arc::make_mut(&mut host.ambient_glow).remove(&app);
-                                Arc::make_mut(&mut host.ambient).remove(&app);
-                                None
-                            }
-                        };
+                    let keeps = |h: &Host| {
+                        image.is_none() && matches!(h.art.get(&app), Some(Art::Ready(_)))
+                    };
+                    if let Some(host) = self
+                        .get_mut(id)
+                        .filter(|h| h.art_versions.get(&app) == Some(&version) && !keeps(h))
+                    {
                         let art = match image {
                             Some(image) => {
-                                let texture = ctx.load_texture(format!("art-{id}-{app}"), image, egui::TextureOptions::LINEAR);
+                                let texture = ctx.load_texture(
+                                    format!("art-{id}-{app}"),
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                );
                                 if let Some(prepared) = prepared {
-                                    crate::ambient::register_prepared(ctx, Some(texture.id()), amb_id, prepared);
+                                    crate::ambient::register_prepared(ctx, texture.id(), prepared);
                                 }
                                 landed = Some(texture.id());
                                 Art::Ready(texture)
@@ -295,21 +489,36 @@ impl Hosts {
                         self.art_landed = true;
                     }
                 }
-                Event::Native { id, epoch, seq, result } => {
+                Event::Native {
+                    id,
+                    epoch,
+                    seq,
+                    result,
+                } => {
                     let mut reload_apps = false;
                     let mut save = false;
                     let mut wake_relay_sync = None;
                     let mut sync_hub = false;
-                    // A read that started before an unpair says nothing about the PC now.
-                    if let Some(host) = self.get_mut(id).filter(|h| h.native_epoch == epoch && h.record.server_certificate.is_some()) {
+                    let mut work_status_event = None;
+                    // A reply from before an outage cannot re-enable Work or finish a newer check.
+                    if let Some(host) = self.get_mut(id).filter(|h| {
+                        h.native_epoch == epoch
+                            && seq > h.interrupted_native_seq
+                            && h.record.server_certificate.is_some()
+                    }) {
                         host.native.loading = false;
                         let newest = seq > host.action_seq;
+                        let mut read_work_status = None;
                         match result {
                             Ok(read) => {
                                 let read = *read;
+                                read_work_status = read.workstation_status;
                                 host.native.error = None;
                                 host.native.pairing_requests = read.pairing_requests;
                                 if let Some(capabilities) = read.capabilities {
+                                    host.native.work_offered = capabilities
+                                        .offers_workstation_workspaces()
+                                        || capabilities.offers_workstation_control();
                                     host.native.update = read.update;
                                     if let Some(info) = host.info.as_mut() {
                                         merge_native(info, Some(&capabilities));
@@ -322,18 +531,32 @@ impl Hosts {
                                     wake_relay_sync = Some((host.record.unique_id.clone(), sync));
                                 }
                                 if let Some((macs, broadcasts)) = read.wake
-                                    && (host.record.wake_macs != macs || host.record.wake_broadcasts != broadcasts) {
-                                        host.record.wake_macs = macs;
-                                        host.record.wake_broadcasts = broadcasts;
-                                        changed = true;
-                                    }
-                                if let Some(NativeLibrary { library, last_played, playtime_minutes, collections, extra: _ }) = read.library {
+                                    && (host.record.wake_macs != macs
+                                        || host.record.wake_broadcasts != broadcasts)
+                                {
+                                    host.record.wake_macs = macs;
+                                    host.record.wake_broadcasts = broadcasts;
+                                    changed = true;
+                                }
+                                if let Some(NativeLibrary {
+                                    library,
+                                    last_played,
+                                    playtime_minutes,
+                                    collections,
+                                    extra: _,
+                                }) = read.library
+                                {
                                     // The classic list a launch goes through follows the library.
                                     reload_apps = !host.native.library_live
-                                        || host.native.library.as_ref().is_none_or(|old| old.revision != library.revision);
+                                        || host
+                                            .native
+                                            .library
+                                            .as_ref()
+                                            .is_none_or(|old| old.revision != library.revision);
                                     save = host.native.library.as_deref() != Some(&library)
                                         || host.native.last_played.as_ref() != &last_played
-                                        || host.native.playtime_minutes.as_ref() != &playtime_minutes
+                                        || host.native.playtime_minutes.as_ref()
+                                            != &playtime_minutes
                                         || host.native.collections.as_ref() != &collections;
                                     host.native.library = Some(Arc::new(library));
                                     host.native.last_played = Arc::new(last_played);
@@ -348,7 +571,10 @@ impl Hosts {
                                         host.native.session = Some(session);
                                         host.session_seq = seq;
                                     }
-                                    Err(e) => host.native.error = Some(trf("The session could not be read. {}", &[&e])),
+                                    Err(e) => {
+                                        host.native.error =
+                                            Some(trf("The session could not be read. {}", &[&e]))
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -356,6 +582,67 @@ impl Hosts {
                                 host.native.error = Some(e);
                             }
                         }
+                        if host.native.error.is_some()
+                            || host.reach != Reach::Online
+                            || !host.paired()
+                        {
+                            host.native.work_offered = false;
+                            host.native.work = None;
+                        }
+                        if !host.native.work_offered
+                            || !host
+                                .native
+                                .capabilities
+                                .as_ref()
+                                .is_some_and(NativeCapabilities::offers_workstation_workspaces)
+                        {
+                            host.native.workspace = None;
+                        }
+                        // STRICT GATE: Populate `host.native.work` ONLY when the host advertises
+                        // `Feature::WorkstationControl` AND `workstation_status()` succeeds.
+                        let work_control_offered = host.reach == Reach::Online
+                            && host.paired()
+                            && host.native.work_offered
+                            && host.native.error.is_none()
+                            && host
+                                .native
+                                .capabilities
+                                .as_ref()
+                                .is_some_and(NativeCapabilities::offers_workstation_control)
+                            && host.info.as_ref().is_some_and(|info| {
+                                info.capabilities.has(Feature::WorkstationControl)
+                            });
+                        if !work_control_offered {
+                            host.native.work = None;
+                        } else {
+                            match read_work_status {
+                                Some(Ok(status)) => {
+                                    let local_name = device_name();
+                                    let extras =
+                                        crate::workstation::projection::WorkExtras::default();
+                                    host.native.work =
+                                        crate::workstation::projection::project_if_offered(
+                                            true,
+                                            Some(&status),
+                                            host.native.work.as_ref(),
+                                            &extras,
+                                            &local_name,
+                                        );
+                                    work_status_event = Some(Event::Workstation {
+                                        id,
+                                        epoch,
+                                        reply: WorkstationEvent::Status(Ok(status)),
+                                    });
+                                }
+                                Some(Err(_)) => {
+                                    host.native.work = None;
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    if let Some(ev) = work_status_event {
+                        out.push(ev);
                     }
                     if let Some((uid, sync)) = wake_relay_sync {
                         self.wake_relay_keys.apply(&uid, sync);
@@ -386,29 +673,62 @@ impl Hosts {
                     self.refresh_after_exit(id);
                     out.push(Event::Quit { id, result });
                 }
+                event @ Event::GameUpdate { id, .. } => {
+                    // The store takes a few seconds: read the library again for a while.
+                    self.refresh_after_exit(id);
+                    out.push(event);
+                }
                 Event::Wake { id, run, result } => {
                     self.poll_one(id);
                     out.push(Event::Wake { id, run, result });
                 }
                 event @ Event::WakeProgress { .. } => out.push(event),
-                Event::WakeRelayDone { id, run, name, outcome, relays } => {
-                    if self.wake_cancel.as_ref().is_some_and(|(hid, r, _)| *hid == id && *r == run) {
+                Event::WakeRelayDone {
+                    id,
+                    run,
+                    name,
+                    outcome,
+                    relays,
+                } => {
+                    if self
+                        .wake_cancel
+                        .as_ref()
+                        .is_some_and(|(hid, r, _)| *hid == id && *r == run)
+                    {
                         self.wake_cancel = None;
                     }
                     if outcome != super::wake_relay::Outcome::Cancelled {
                         self.poll_one(id);
                     }
-                    out.push(Event::WakeRelayDone { id, run, name, outcome, relays });
+                    out.push(Event::WakeRelayDone {
+                        id,
+                        run,
+                        name,
+                        outcome,
+                        relays,
+                    });
                 }
                 event @ Event::Sleep { .. } => out.push(event),
                 event @ Event::PcPower { .. } => out.push(event),
-                Event::PairingAnswer { id, request, name, denied, result } => {
+                Event::PairingAnswer {
+                    id,
+                    request,
+                    name,
+                    denied,
+                    result,
+                } => {
                     // Whatever the answer, that request is over; the device asks again with a new PIN.
                     if let Some(host) = self.get_mut(id) {
                         host.native.pairing_requests.retain(|r| r.id != request);
                     }
                     self.refresh_native(id, false);
-                    out.push(Event::PairingAnswer { id, request, name, denied, result });
+                    out.push(Event::PairingAnswer {
+                        id,
+                        request,
+                        name,
+                        denied,
+                        result,
+                    });
                 }
                 event @ Event::SelectRead { .. } => out.push(event),
                 event @ Event::StreamMoved { .. } => out.push(event),
@@ -419,9 +739,11 @@ impl Hosts {
                         self.poll_one(id);
                     }
                     // Under way: the menu offers no second install until the next read says.
-                    if let (Ok(UpdateStep::Started(_)), Some(update)) =
-                        (&result, self.get_mut(id).and_then(|host| host.native.update.as_mut()))
-                    {
+                    if let (Ok(UpdateStep::Started(_)), Some(update)) = (
+                        &result,
+                        self.get_mut(id)
+                            .and_then(|host| host.native.update.as_mut()),
+                    ) {
                         update.phase = "installing".into();
                     }
                     out.push(Event::HostUpdate { id, name, result });
@@ -431,21 +753,24 @@ impl Hosts {
                     self.load_apps(id);
                     out.push(Event::Action { id, result });
                 }
-                Event::HubSync { id, epoch, seq, engine, cover_etags, updated_covers } => {
+                Event::HubSync {
+                    id,
+                    epoch,
+                    seq,
+                    engine,
+                    cover_etags,
+                    updated_covers,
+                } => {
                     if !updated_covers.is_empty() {
-                        if let Some(host) = self
-                            .get_mut(id)
-                            .filter(|h| h.native_epoch == epoch && h.record.server_certificate.is_some())
-                        {
+                        if let Some(host) = self.get_mut(id).filter(|h| {
+                            h.native_epoch == epoch && h.record.server_certificate.is_some()
+                        }) {
                             for app_id in &updated_covers {
-                                let in_snapshot = host
-                                    .hub_engine
-                                    .snapshot
-                                    .as_ref()
-                                    .is_some_and(|s| s.covers.iter().any(|c| c.app_id == *app_id));
-                                if in_snapshot
-                                    && let Some(etag) = cover_etags.get(app_id)
-                                {
+                                let in_snapshot =
+                                    host.hub_engine.snapshot.as_ref().is_some_and(|s| {
+                                        s.covers.iter().any(|c| c.app_id == *app_id)
+                                    });
+                                if in_snapshot && let Some(etag) = cover_etags.get(app_id) {
                                     host.hub_cover_etags.insert(*app_id, etag.clone());
                                 }
                             }
@@ -460,7 +785,8 @@ impl Hosts {
                         host.hub_inflight = false;
                         resync = std::mem::take(&mut host.hub_resync_pending);
                         if host.hub_seq == seq && host.record.server_certificate.is_some() {
-                            let conflict_appeared = host.hub_engine.conflict.is_none() && engine.conflict.is_some();
+                            let conflict_appeared =
+                                host.hub_engine.conflict.is_none() && engine.conflict.is_some();
                             let prev_etags = std::mem::take(&mut host.hub_cover_etags);
                             host.hub_engine = *engine;
                             host.hub_cover_etags = cover_etags;
@@ -516,6 +842,14 @@ impl Hosts {
                         out.push(Event::Unpaired { id, result });
                     }
                 }
+                Event::Workstation { id, epoch, reply } => {
+                    let valid = self.get(id).is_some_and(|h| {
+                        h.native_epoch == epoch && h.record.server_certificate.is_some()
+                    });
+                    if valid {
+                        out.push(Event::Workstation { id, epoch, reply });
+                    }
+                }
             }
         }
         (out, changed, drained_any)
@@ -541,7 +875,12 @@ impl Hosts {
     /// so Home shows its games and a start from Home has the list it goes through.
     fn follow_classic(&mut self, id: u64) {
         let Some(host) = self.get(id) else { return };
-        if host.reach == Reach::Online && host.paired() && host.info.is_some() && !host.native_api() && matches!(host.apps, Apps::NotLoaded) {
+        if host.reach == Reach::Online
+            && host.paired()
+            && host.info.is_some()
+            && !host.native_api()
+            && matches!(host.apps, Apps::NotLoaded)
+        {
             self.load_apps(id);
         }
     }
@@ -549,38 +888,62 @@ impl Hosts {
     /// Reads the PC's internet play reply while it is reached on its own network and offers
     /// it, at most every `INTERNET_READ_INTERVAL`: the device keeps it for when it is away.
     fn follow_internet_play(&mut self, id: u64) {
-        let Some(identity) = self.identity.clone() else { return };
+        let Some(identity) = self.identity.clone() else {
+            return;
+        };
         let Some(host) = self.get_mut(id) else { return };
-        let Some(info) = host.info.as_ref() else { return };
+        let Some(info) = host.info.as_ref() else {
+            return;
+        };
         let offered = info.paired && info.capabilities.has(Feature::InternetPlay);
-        let due = host.internet_read.is_none_or(|at| at.elapsed() >= INTERNET_READ_INTERVAL);
+        let due = host
+            .internet_read
+            .is_none_or(|at| at.elapsed() >= INTERNET_READ_INTERVAL);
         if host.reach != Reach::Online || !offered || !due || host.via_remote.is_some() {
             return;
         }
         host.internet_read = Some(Instant::now());
         let capabilities = info.capabilities.clone();
+        let epoch = host.native_epoch;
         let record = host.connect_record();
         self.spawn("internet-play", move || {
             let result = client_for(&identity, &record, &record.address).and_then(|c| {
-                c.internet_play(&capabilities).map(|(text, _)| text).map_err(|e| e.to_string())
+                c.internet_play(&capabilities)
+                    .map(|(text, _)| text)
+                    .map_err(|e| e.to_string())
             });
-            Some(Event::InternetPlay { id, unique_id: record.unique_id.clone(), result })
+            Some(Event::InternetPlay {
+                id,
+                epoch,
+                unique_id: record.unique_id.clone(),
+                result,
+            })
         });
     }
 
     fn check_foundation_probe(&mut self, id: u64) {
-        let Some(identity) = self.identity.clone() else { return };
+        let Some(identity) = self.identity.clone() else {
+            return;
+        };
         let Some(host) = self.get_mut(id) else { return };
         let candidate = host.info.as_ref().is_some_and(|i| {
-            !i.capabilities.has(Feature::PyroWaveBandwidthProbe) && crate::network_test::has_foundation_probe(i)
+            !i.capabilities.has(Feature::PyroWaveBandwidthProbe)
+                && crate::network_test::has_foundation_probe(i)
         });
-        if host.reach != Reach::Online || !candidate || host.foundation_probe.is_some() || host.probing_foundation {
+        if host.reach != Reach::Online
+            || !candidate
+            || host.foundation_probe.is_some()
+            || host.probing_foundation
+        {
             return;
         }
         host.probing_foundation = true;
+        let epoch = host.native_epoch;
         let record = host.connect_record();
         self.spawn("network-capabilities", move || {
-            let found = match client_for(&identity, &record, &record.address).map(|c| c.network_capabilities()) {
+            let found = match client_for(&identity, &record, &record.address)
+                .map(|c| c.network_capabilities())
+            {
                 Ok(Ok(capabilities)) => match capabilities.probe_bytes() {
                     Ok(_) => Some(true),
                     Err(e) => {
@@ -603,11 +966,34 @@ impl Hosts {
                     None
                 }
             };
-            Some(Event::FoundationProbe { id, unique_id: record.unique_id, found })
+            Some(Event::FoundationProbe {
+                id,
+                epoch,
+                unique_id: record.unique_id,
+                found,
+            })
         });
     }
 
-    pub(super) fn apply_info(&mut self, id: u64, address: String, path: InfoPath, result: Result<Box<ServerInfo>, String>) -> bool {
+    #[cfg(test)]
+    pub(super) fn apply_info(
+        &mut self,
+        id: u64,
+        address: String,
+        path: InfoPath,
+        result: Result<Box<ServerInfo>, String>,
+    ) -> bool {
+        self.apply_selected_info(id, address, path, result, None)
+    }
+
+    fn apply_selected_info(
+        &mut self,
+        id: u64,
+        address: String,
+        path: InfoPath,
+        result: Result<Box<ServerInfo>, String>,
+        resolved: Option<(String, bool)>,
+    ) -> bool {
         let mut changed = false;
         let Some(index) = self.list.iter().position(|h| h.id == id) else {
             return false;
@@ -625,29 +1011,45 @@ impl Hosts {
         }
         // A newly found address may belong to a host already listed under another one.
         if let Ok(info) = &result {
+            let record = &self.list[index].record;
+            let key = resolved
+                .as_ref()
+                .map_or_else(
+                    || {
+                        if record.server_id() == info.unique_id {
+                            &record.unique_id
+                        } else {
+                            &info.unique_id
+                        }
+                    },
+                    |(key, _)| key,
+                )
+                .clone();
             if let Some(certificate) = self.link_claims.get(&id)
                 && !info.unique_id.is_empty()
-                    && self.list.iter().any(|h| h.id != id && h.record.unique_id == info.unique_id && pins_another(&h.record, certificate))
-                {
-                    self.drop_link_claiming_known_pc(id);
-                    return true;
-                }
+                && self.list.iter().any(|h| {
+                    h.id != id
+                        && h.record.unique_id == key
+                        && h.record.server_id() == info.unique_id
+                        && pins_another(&h.record, certificate)
+                })
+            {
+                self.drop_link_claiming_known_pc(id);
+                return true;
+            }
             let colliding_certs = |a: &Host, b: &Host| {
                 matches!(
                     (&a.record.server_certificate, &b.record.server_certificate),
                     (Some(ca), Some(cb)) if ca != cb
                 )
             };
-            if let Some(other) = self
-                .list
-                .iter()
-                .position(|h| {
-                    h.id != id
-                        && !h.record.unique_id.is_empty()
-                        && h.record.unique_id == info.unique_id
-                        && !colliding_certs(h, &self.list[index])
-                })
-            {
+            if let Some(other) = self.list.iter().position(|h| {
+                h.id != id
+                    && !h.record.unique_id.is_empty()
+                    && h.record.unique_id == key
+                    && h.record.server_id() == info.unique_id
+                    && !colliding_certs(h, &self.list[index])
+            }) {
                 let (keep, drop) = if self.list[other].record.server_certificate.is_some()
                     || !self.list[index].record.server_certificate.is_some()
                 {
@@ -661,10 +1063,22 @@ impl Hosts {
                 if kept.server_certificate.is_none() {
                     kept.server_certificate = dropped.server_certificate;
                 }
-                // The PC keeps the port it is listed under. It answered on the dropped one's too,
-                // so a sighting there is that PC from now on, also after Nightjar restarts.
+                // Keep a live alias on its listed port. A verified migration
+                // updates the primary and remembers the former port.
+                if resolved.as_ref().is_some_and(|(_, migrate)| *migrate) {
+                    let old = http_port(kept.http_port);
+                    kept.http_port = http_port(dropped.http_port);
+                    kept.other_http_ports.retain(|p| *p != kept.http_port);
+                    if !kept.other_http_ports.contains(&old) {
+                        kept.other_http_ports.push(old);
+                    }
+                    kept.set_primary_endpoint(&address, kept.http_port);
+                }
                 let own = http_port(kept.http_port);
-                for port in std::iter::once(dropped.http_port).chain(dropped.other_http_ports.iter().copied()).map(http_port) {
+                for port in std::iter::once(dropped.http_port)
+                    .chain(dropped.other_http_ports.iter().copied())
+                    .map(http_port)
+                {
                     if port != own && !kept.other_http_ports.contains(&port) {
                         kept.other_http_ports.push(port);
                     }
@@ -673,7 +1087,9 @@ impl Hosts {
                 if kept.alias.is_none() {
                     kept.alias = dropped.alias;
                 }
-                if kept.pace.is_none() { kept.pace = dropped.pace; }
+                if kept.pace.is_none() {
+                    kept.pace = dropped.pace;
+                }
                 if kept.wake_macs.is_empty() && kept.wake_broadcasts.is_empty() {
                     kept.wake_macs = dropped.wake_macs;
                     kept.wake_broadcasts = dropped.wake_broadcasts;
@@ -695,12 +1111,21 @@ impl Hosts {
                         kept.other_addresses.push(a);
                     }
                 }
-                if kept.local_endpoint.is_none() { kept.local_endpoint = dropped.local_endpoint; }
-                if kept.manual_endpoint.is_none() { kept.manual_endpoint = dropped.manual_endpoint; }
-                if kept.ipv6_endpoint.is_none() { kept.ipv6_endpoint = dropped.ipv6_endpoint; }
+                drop_former_addresses(&mut kept.other_addresses, |_| false);
+                if kept.local_endpoint.is_none() {
+                    kept.local_endpoint = dropped.local_endpoint;
+                }
+                if kept.manual_endpoint.is_none() {
+                    kept.manual_endpoint = dropped.manual_endpoint;
+                }
+                if kept.ipv6_endpoint.is_none() {
+                    kept.ipv6_endpoint = dropped.ipv6_endpoint;
+                }
                 if kept.remote_address.is_none() {
                     kept.remote_address = dropped.remote_address;
-                    if kept.remote_endpoint.is_none() { kept.remote_endpoint = dropped.remote_endpoint; }
+                    if kept.remote_endpoint.is_none() {
+                        kept.remote_endpoint = dropped.remote_endpoint;
+                    }
                 }
                 if kept.pinned_endpoint.is_none() && kept.pinned_address.is_some() {
                     kept.pinned_endpoint = dropped.pinned_endpoint;
@@ -719,20 +1144,43 @@ impl Hosts {
                 changed = true;
                 let index = self.list.iter().position(|h| h.id == keep_id).unwrap_or(0);
                 if accepts(&self.list[index]) {
+                    if keep_id != id {
+                        // This answer is newer than a check of the kept PC that is still out: its
+                        // failure must not take the PC offline again.
+                        let kept = &mut self.list[index];
+                        kept.poll_seq += 1;
+                        kept.info_seq = kept.poll_seq;
+                        kept.polling = false;
+                        kept.checking = false;
+                    }
                     changed |= self.store_info(index, address, path, result);
                 }
                 // The sighting's poll is over with it: the kept PC is asked over pinned HTTPS now.
-                if keep_id != id && self.get_mut(keep_id).is_some_and(|h| std::mem::take(&mut h.pinned_check)) {
+                if keep_id != id
+                    && self
+                        .get_mut(keep_id)
+                        .is_some_and(|h| std::mem::take(&mut h.pinned_check))
+                {
                     self.poll_one(keep_id);
                 }
                 return changed;
+            }
+            if self.list[index].record.unique_id.is_empty() && key != info.unique_id {
+                self.list[index].record.set_host_key(key, &info.unique_id);
+                changed = true;
             }
         }
         changed |= self.store_info(index, address, path, result);
         changed
     }
 
-    fn store_info(&mut self, index: usize, address: String, path: InfoPath, result: Result<Box<ServerInfo>, String>) -> bool {
+    fn store_info(
+        &mut self,
+        index: usize,
+        address: String,
+        path: InfoPath,
+        result: Result<Box<ServerInfo>, String>,
+    ) -> bool {
         let mut forget_uid: Option<String> = None;
         let mut clear_hub_id: Option<String> = None;
         let host = &mut self.list[index];
@@ -753,22 +1201,32 @@ impl Hosts {
             Ok(info) => {
                 host.reach = Reach::Online;
                 host.error = None;
+                host.away_advice = None;
                 // The remote address answers only when none of the PC's own did: requests go
                 // there for now, but the PC stays under its own, so the next poll at home finds
                 // it on the LAN again rather than through the router.
                 let remote = away_address(&host.record, &address);
-                host.via_remote = (remote && host.record.address != address && host.record.pinned_address.is_none())
-                    .then(|| address.clone());
+                host.via_remote = (remote
+                    && host.record.address != address
+                    && host.record.pinned_address.is_none())
+                .then(|| address.clone());
                 if !remote {
-                    host.announced.clear();
+                    // Met where it was announced, the PC announced itself. Met elsewhere, another
+                    // PC may have.
+                    if host.announced_left == 0 || host.announced.contains(&address) {
+                        host.announced.clear();
+                    } else {
+                        host.announced_left -= 1;
+                    }
                     changed |= move_to(&mut host.record, &address);
                 }
-                if host.record.unique_id != info.unique_id {
+                if host.record.server_id() != info.unique_id {
                     // Another PC answers at this address: what the old one said and allowed is not its.
                     if !host.record.unique_id.is_empty() {
                         forget_uid = Some(host.record.unique_id.clone());
                         clear_hub_id = Some(host.record.unique_id.clone());
                         host.record.notices.clear();
+                        host.record.last_home_work = false;
                         host.record.other_http_ports.clear();
                         host.record.mac = None;
                         host.record.wake_macs.clear();
@@ -777,12 +1235,16 @@ impl Hosts {
                     }
                     host.native = Native::default();
                     host.reset_hub_state();
+                    host.apps = Apps::NotLoaded;
                     host.set_classic_apps(None);
-                    host.native_epoch += 1;
+                    host.invalidate_identity();
                     host.foundation_probe = None;
                 }
-                if host.record.unique_id != info.unique_id || host.record.name != info.hostname {
-                    host.record.unique_id = info.unique_id.clone();
+                if host.record.server_id() != info.unique_id || host.record.name != info.hostname {
+                    if host.record.server_id() != info.unique_id {
+                        host.record
+                            .set_host_key(info.unique_id.clone(), &info.unique_id);
+                    }
                     host.record.name = info.hostname.clone();
                     changed = true;
                 }
@@ -796,11 +1258,12 @@ impl Hosts {
                 );
                 // The PC's own ExternalIP replaces a STUN answer (Moonlight V+ PC's NvComputer).
                 if let Some(external) = info.external_ip.as_deref().and_then(public_ipv4)
-                    && host.record.remote_address.as_deref() != Some(external.as_str()) {
-                        let port = http_port(host.record.http_port);
-                        host.record.set_remote_endpoint(external, port);
-                        changed = true;
-                    }
+                    && host.record.remote_address.as_deref() != Some(external.as_str())
+                {
+                    let port = http_port(host.record.http_port);
+                    host.record.set_remote_endpoint(external, port);
+                    changed = true;
+                }
                 // The host forgot this client: drop the pin so the user can pair again. Only the
                 // pinned host's own word counts (its HTTPS answer, or its refusal of this client).
                 if host.record.server_certificate.is_some()
@@ -817,12 +1280,13 @@ impl Hosts {
                         clear_hub_id = Some(host.record.unique_id.clone());
                     }
                     host.record.server_certificate = None;
+                    host.record.internet_play = None;
                     host.apps = Apps::NotLoaded;
                     // Its grants (folders, files, USB, co-op) went with the pairing; a read in flight is dropped.
                     host.native = Native::default();
                     host.reset_hub_state();
                     host.set_classic_apps(None);
-                    host.native_epoch += 1;
+                    host.invalidate_identity();
                     changed = true;
                 }
                 host.record.sync_slots_from_shared();
@@ -833,13 +1297,40 @@ impl Hosts {
                 host.info = Some(info);
             }
             Err(e) => {
-                host.reach = Reach::Offline;
-                host.error = Some(e);
+                super::away::unreached(host, e, &super::wake_relay::own_subnets());
             }
+        }
+        let disconnected = host.reach != Reach::Online || !host.paired() || !host.native_api();
+        let has_workspaces = host
+            .info
+            .as_ref()
+            .is_some_and(|info| info.capabilities.has(Feature::WorkstationWorkspaces));
+        let has_control = host
+            .info
+            .as_ref()
+            .is_some_and(|info| info.capabilities.has(Feature::WorkstationControl));
+        if disconnected || (!has_workspaces && !has_control) {
+            // A PC can return before the old read finishes. Let its first new poll
+            // request current permissions without waiting for the usual full-read interval.
+            if host.native.work_offered || (disconnected && host.native.loading) {
+                host.interrupted_native_seq = host.native_seq;
+                host.native.loading = false;
+                host.native.full_at = None;
+            }
+            host.native.work_offered = false;
+        }
+        if disconnected || !has_workspaces {
+            host.native.workspace = None;
+        }
+        if disconnected || !has_control {
+            host.native.work = None;
         }
         host.sync_classic();
         if let Some(uid) = forget_uid
-            && !self.list.iter().any(|h| h.paired() && h.record.unique_id == uid)
+            && !self
+                .list
+                .iter()
+                .any(|h| h.paired() && h.record.unique_id == uid)
         {
             self.wake_relay_keys.forget(&uid);
         }
@@ -850,52 +1341,164 @@ impl Hosts {
     }
 
     /// Takes in an mDNS sighting. True when a listed PC's stored address changed.
-    pub(super) fn apply_discovery(&mut self, name: String, addresses: Vec<IpAddr>, port: u16) -> bool {
-        let Some(first) = addresses.first() else {
+    pub(super) fn apply_discovery(
+        &mut self,
+        name: String,
+        addresses: Vec<IpAddr>,
+        port: u16,
+    ) -> bool {
+        let addresses = addresses.iter().take(MOST_ADDRESSES);
+        let texts = addresses.map(IpAddr::to_string).collect();
+        self.sighted(name, texts, port, None)
+    }
+
+    /// A PC announced itself where a listed PC was, and that one's check found the other there: the
+    /// router gave the address to it, or this is another network with the same addresses. The
+    /// sighting goes to the PC that answered.
+    fn pass_on_sighting(&mut self, from: u64, port: u16, strangers: Vec<Stranger>) -> bool {
+        let Some(Stranger { server, name, .. }) = strangers.first().cloned() else {
             return false;
         };
-        let texts: Vec<String> = addresses.iter().map(IpAddr::to_string).collect();
+        let texts: Vec<String> = strangers
+            .into_iter()
+            .filter(|s| s.server == server)
+            .map(|s| s.address)
+            .collect();
+        if let Some(host) = self.get_mut(from) {
+            // An IPv6 address stays its PC's own. An announcement that names one of this PC's is
+            // its own, and another PC still answers at the address the router has just given it.
+            let own = |a: &String| {
+                a.parse::<std::net::Ipv6Addr>().is_ok()
+                    && !texts.contains(a)
+                    && (host.record.address == *a || host.record.other_addresses.contains(a))
+            };
+            if host.announced.iter().any(own) {
+                return false;
+            }
+            // All of one announcement is one PC's.
+            if host.announced.iter().any(|a| texts.contains(a)) {
+                host.announced.clear();
+            }
+            // A device that gives each check another ID would keep both PCs busy without a pause.
+            if host.passed_on {
+                return false;
+            }
+        }
+        self.sighted(name, texts, port, Some((from, &server)))
+    }
+
+    /// `answered`: the PC the sighting is not, and the server ID that answered there instead.
+    fn sighted(
+        &mut self,
+        name: String,
+        texts: Vec<String>,
+        port: u16,
+        answered: Option<(u64, &str)>,
+    ) -> bool {
+        let Some(first) = texts.first() else {
+            return false;
+        };
+        self.searched_at = None;
         // A PC is an address and a port: another port on the same address is another PC (a
         // second host on that machine, or one added by hand with its own port), until it
         // answers with a listed PC's unique ID.
         let port = http_port(port);
-        let at_address = |h: &Host| texts.contains(&h.record.address) || h.record.other_addresses.iter().any(|a| texts.contains(a));
+        let at_address = |h: &Host| {
+            texts.contains(&h.record.address)
+                || h.record.other_addresses.iter().any(|a| texts.contains(a))
+                || (h.record.unique_id.is_empty() && h.announced.iter().any(|a| texts.contains(a)))
+        };
         let listed = self
             .list
             .iter()
-            .position(|h| http_port(h.record.http_port) == port && at_address(h))
-            .or_else(|| self.list.iter().position(|h| h.record.other_http_ports.contains(&port) && at_address(h)));
+            .enumerate()
+            .filter(|(_, h)| http_port(h.record.http_port) == port)
+            .filter(|(_, h)| match answered {
+                None => at_address(h),
+                Some((not, server)) => {
+                    h.id != not
+                        && (h.record.server_id() == server
+                            || (h.record.unique_id.is_empty() && at_address(h)))
+                }
+            })
+            // Several PCs can be saved under one address, after the router moved them around. The one
+            // that is there now comes first, then one that never said who it is.
+            .min_by_key(|(_, h)| {
+                let current = texts.contains(&h.record.address);
+                match h.reach {
+                    Reach::Online if current && h.via_remote.is_none() => 0,
+                    _ if h.record.unique_id.is_empty() => 1,
+                    _ if current => 2,
+                    _ => 3,
+                }
+            })
+            .map(|(at, _)| at);
+        let room = self.room_for_checks() > 0;
         if let Some(host) = listed.map(|at| &mut self.list[at]) {
             if host.record.name.is_empty() {
                 host.record.name = name;
                 crate::logfile::add_secrets(&host.record);
             }
             let record = &mut host.record;
-            if record.pinned_address.is_none() && record.remote_address.as_ref() == Some(&record.address)
-                && let Some(at) = record.other_addresses.iter().position(|a| texts.contains(a)) {
-                    let promoted = record.other_addresses.remove(at);
-                    let port = http_port(record.http_port);
-                    record.set_primary_endpoint(&promoted, port);
-                    record.address = promoted;
-                    host.via_remote = None;
-                    return true;
-                }
+            if record.pinned_address.is_none()
+                && record.remote_address.as_ref() == Some(&record.address)
+                && let Some(at) = record
+                    .other_addresses
+                    .iter()
+                    .position(|a| texts.contains(a))
+            {
+                let promoted = record.other_addresses.remove(at);
+                let port = http_port(record.http_port);
+                record.set_primary_endpoint(&promoted, port);
+                record.address = promoted;
+                host.via_remote = None;
+                return true;
+            }
             // A stable IPv6 address can identify an existing card while DHCP
             // has changed its IPv4 address. Try the announcement before the
             // stale addresses, but only a verified reply can change the card.
-            if record.pinned_address.is_none()
-                && http_port(record.http_port) == port
-                && (host.reach != Reach::Online
-                    || host.via_remote.is_some()
-                    || !texts.contains(&record.address))
+            // A pinned PC keeps its address, but another one may be there by now.
+            let hint = record
+                .pinned_address
+                .as_ref()
+                .is_none_or(|pinned| texts.contains(pinned))
+                && http_port(record.http_port) == port;
+            if hint
+                && host.reach == Reach::Online
+                && host.via_remote.is_none()
+                && texts.contains(&record.address)
             {
+                // It answered there, so this is nearly always its own announcement. On another
+                // network it can be another PC's, before this one reads as away: the next poll
+                // looks who is there.
+                if answered.is_none() && !record.unique_id.is_empty() && host.announced.is_empty() {
+                    let address = record.address.clone();
+                    host.announce(vec![address], false);
+                }
+            } else if hint {
                 for address in &texts {
                     nightjar_core::report::redact::add_secret(address);
                 }
-                let fresh = host.announced != texts;
-                host.announced = texts;
+                let fresh = if record.unique_id.is_empty() {
+                    // Hold the union until identification so partial answers
+                    // cannot repeatedly displace each other and restart probes.
+                    let before = host.announced.len();
+                    for address in texts {
+                        if host.announced.len() + record.other_addresses.len() < MOST_ADDRESSES
+                            && address != record.address
+                            && !record.other_addresses.contains(&address)
+                            && !host.announced.contains(&address)
+                        {
+                            host.announced.push(address);
+                        }
+                    }
+                    before != host.announced.len()
+                } else {
+                    host.announce(texts, answered.is_some())
+                };
                 let id = host.id;
                 if host.asked_poll.is_none()
+                    && (room || !host.only_found())
                     && (fresh || host.last_poll.is_none_or(|t| t.elapsed() >= POLL_INTERVAL))
                 {
                     self.check_lan(id);
@@ -903,18 +1506,23 @@ impl Hosts {
             }
             return false;
         }
+        if !self.make_place(first) {
+            return false;
+        }
+        let ipv4 = first.parse::<Ipv4Addr>().is_ok();
         let id = self.insert(HostRecord {
             name,
-            address: first.to_string(),
+            address: first.clone(),
             other_addresses: texts[1..].to_vec(),
             http_port: port,
             ..Default::default()
         });
-        if first.is_ipv4() {
-            self.find_remote_address(id);
+        let changed = ipv4 && self.find_remote_address(id);
+        // Without room it is due as soon as there is.
+        if room {
+            self.poll_one(id);
         }
-        self.poll_one(id);
-        false
+        changed
     }
 
     /// Duration until the next host in [`Hosts::due`] or [`Hosts::check_waking_lan`] is due to be
@@ -930,7 +1538,10 @@ impl Hosts {
             return None;
         }
         let mut earliest: Option<Duration> = None;
-        for h in &self.list {
+        // One that waits for room is asked once a check lands, which wakes the window.
+        let room = self.room_for_checks() > 0;
+        let may_ask = |h: &&Host| room || !h.only_found() || Some(h.id) == waking;
+        for h in self.list.iter().filter(may_ask) {
             let candidate = if (shown
                 || Some(h.id) == waking
                 || h.recheck_until.is_some_and(|until| now < until))
@@ -961,8 +1572,9 @@ impl Hosts {
             {
                 Some(match h.last_poll {
                     None => Duration::ZERO,
-                    Some(last) => super::POLL_INTERVAL
-                        .saturating_sub(now.saturating_duration_since(last)),
+                    Some(last) => {
+                        super::POLL_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+                    }
                 })
             } else {
                 None
@@ -979,9 +1591,17 @@ impl Hosts {
 
     /// Takes a STUN answer as the PC's remote address. The PC's own ExternalIP, once it has
     /// answered with one, stays.
-    fn apply_remote_address(&mut self, id: u64, address: Ipv4Addr) -> bool {
-        let Some(host) = self.get_mut(id) else { return false };
-        if host.info.as_ref().and_then(|i| i.external_ip.as_deref()).and_then(public_ipv4).is_some() {
+    pub(super) fn apply_remote_address(&mut self, id: u64, address: Ipv4Addr) -> bool {
+        let Some(host) = self.get_mut(id) else {
+            return false;
+        };
+        if host
+            .info
+            .as_ref()
+            .and_then(|i| i.external_ip.as_deref())
+            .and_then(public_ipv4)
+            .is_some()
+        {
             return false;
         }
         let address = address.to_string();
@@ -1002,8 +1622,6 @@ fn invalidate_host_cover_textures(host: &mut Host, updated_covers: &[u32]) {
     let hero_art = Arc::make_mut(&mut host.hero_art);
     let versions = Arc::make_mut(&mut host.art_versions);
     let hero_versions = Arc::make_mut(&mut host.hero_art_versions);
-    let ambient = Arc::make_mut(&mut host.ambient);
-    let glow = Arc::make_mut(&mut host.ambient_glow);
     let sized = Arc::make_mut(&mut host.art_sized);
     let retry = Arc::make_mut(&mut host.art_retry);
     let hero_retry = Arc::make_mut(&mut host.hero_art_retry);
@@ -1013,8 +1631,6 @@ fn invalidate_host_cover_textures(host: &mut Host, updated_covers: &[u32]) {
         hero_art.remove(&app);
         versions.remove(&app);
         hero_versions.remove(&app);
-        ambient.remove(&app);
-        glow.remove(&app);
         sized.remove(&app);
         retry.remove(&app);
         hero_retry.remove(&app);
@@ -1022,9 +1638,9 @@ fn invalidate_host_cover_textures(host: &mut Host, updated_covers: &[u32]) {
 }
 
 /// Makes `address` the PC's own, keeping the old one among its others. A pinned PC keeps its
-/// address: an answer from another one was still in flight when the user pinned it. True when the
-/// record changed.
-fn move_to(record: &mut HostRecord, address: &str) -> bool {
+/// address: an answer from another one was still in flight when the user pinned it. Only the last
+/// few it had stay ([`nightjar_policy::hosts::drop_former_addresses`]). True when the record changed.
+pub(super) fn move_to(record: &mut HostRecord, address: &str) -> bool {
     if record.address == address || record.pinned_address.is_some() {
         return false;
     }
@@ -1033,6 +1649,7 @@ fn move_to(record: &mut HostRecord, address: &str) -> bool {
     // An older build kept the remote address as the PC's own: it stays the remote one.
     if !record.other_addresses.contains(&old) && record.remote_address.as_ref() != Some(&old) {
         record.other_addresses.push(old);
+        drop_former_addresses(&mut record.other_addresses, |_| false);
     }
     let port = http_port(record.http_port);
     record.set_primary_endpoint(address, port);
@@ -1069,7 +1686,11 @@ mod drain_tracked_tests {
         // and `changed == false`, yet MUST report `drained_any == true` so the launcher repaints.
         hosts
             .sender
-            .send(Event::Apps { id, result: Ok(vec![]) })
+            .send(Event::Apps {
+                id,
+                epoch: hosts.list[0].native_epoch,
+                result: Ok(vec![]),
+            })
             .unwrap();
         let (events, changed, drained_any) = hosts.drain_tracked(&ctx);
         assert!(events.is_empty());
@@ -1080,6 +1701,7 @@ mod drain_tracked_tests {
             .sender
             .send(Event::FoundationProbe {
                 id,
+                epoch: hosts.list[0].native_epoch,
                 unique_id: "uid-1".into(),
                 found: Some(true),
             })
@@ -1105,6 +1727,45 @@ mod drain_tracked_tests {
         // Next drain with empty channel reports drained_any == false again.
         let (_, _, drained_any) = hosts.drain_tracked(&ctx);
         assert!(!drained_any);
+    }
+
+    /// The Control Center's second-PC form reads the PCs' answers while a stream plays: the end of
+    /// a quit the launcher asked for must still reach the launcher.
+    #[test]
+    fn what_a_stream_does_not_want_waits_for_the_launcher() {
+        let ctx = egui::Context::default();
+        let mut hosts = Hosts::without_discovery(
+            vec![HostRecord {
+                unique_id: "uid-1".into(),
+                name: "TestPC".into(),
+                address: "127.0.0.1".into(),
+                http_port: 47989,
+                ..Default::default()
+            }],
+            Arc::new(|| {}),
+        );
+        let id = hosts.list[0].id;
+        let quit = |hosts: &Hosts| {
+            hosts
+                .sender
+                .send(Event::Quit { id, result: Ok(()) })
+                .unwrap();
+        };
+        quit(&hosts);
+        let (taken, news) = hosts.drain_behind_stream(&ctx, |_| false);
+        assert!(taken.is_empty() && news);
+        let (taken, news) = hosts.drain_behind_stream(&ctx, |_| false);
+        assert!(taken.is_empty() && !news, "an answer is news once");
+        // A side that starts waits for its own quit, and takes only what came for it.
+        quit(&hosts);
+        let (taken, _) = hosts.drain_behind_stream(&ctx, |e| matches!(e, Event::Quit { .. }));
+        assert_eq!(taken.len(), 1);
+        hosts.kept.1 = true;
+        let (events, changed, drained_any) = hosts.drain_tracked(&ctx);
+        assert!(matches!(events[..], [Event::Quit { id: of, .. }] if of == id));
+        assert!(changed && drained_any, "the stored hosts are saved now");
+        let (events, changed, drained_any) = hosts.drain_tracked(&ctx);
+        assert!(events.is_empty() && !changed && !drained_any);
     }
 
     #[test]
@@ -1181,10 +1842,7 @@ mod drain_tracked_tests {
         let epoch = hosts.list[0].native_epoch;
         let snap = HubSnapshot {
             snapshot_revision: 3,
-            covers: vec![
-                cover(10, "sha256:new10"),
-                cover(20, "sha256:keep20"),
-            ],
+            covers: vec![cover(10, "sha256:new10"), cover(20, "sha256:keep20")],
             ..Default::default()
         };
         let mut engine = SyncEngine::default();
@@ -1215,7 +1873,10 @@ mod drain_tracked_tests {
         let _ = hosts.drain_tracked(&ctx);
 
         let h = &hosts.list[0];
-        assert!(h.hub_inflight, "cover batch must not clear main sync hub_inflight");
+        assert!(
+            h.hub_inflight,
+            "cover batch must not clear main sync hub_inflight"
+        );
         assert_eq!(
             h.hub_cover_etags.get(&10).map(String::as_str),
             Some("sha256:new10")
@@ -1224,7 +1885,10 @@ mod drain_tracked_tests {
             !h.hub_cover_etags.contains_key(&99),
             "apps outside snapshot must not be inserted"
         );
-        assert!(!h.art_retry.contains_key(&10), "updated cover 10 invalidated");
+        assert!(
+            !h.art_retry.contains_key(&10),
+            "updated cover 10 invalidated"
+        );
         assert!(h.art_retry.contains_key(&20), "untouched cover 20 retained");
 
         // Later main sync_hub_cycle completion (`updated_covers = []`) must preserve concurrently

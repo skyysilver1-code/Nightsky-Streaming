@@ -1,4 +1,5 @@
-//! JNI bridge for `com.limelight.nvstream.jni.NightjarPolicyJni` (ABR, ClientHint, PyroWave).
+//! JNI bridge for `com.limelight.nvstream.jni.NightjarPolicyJni` (ABR, ClientHint, PyroWave, the
+//! loss they judge, the overlay's mark and the router that leaves its channel).
 //!
 //! Quality, Foundation ABR, and PyroWave PaceSearch live in `policy_quality.rs`.
 
@@ -6,9 +7,11 @@ use jni::JNIEnv;
 use jni::objects::JClass;
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jintArray, jlong, jstring};
 use nightjar_policy::bitrate::{AdaptiveBitrateController, Codec, built_in_floor_kbps};
+use nightjar_policy::channel_scan::ChannelScan;
 use nightjar_policy::client_hint::{self, Bitrate as ClientHintBitrate};
+use nightjar_policy::overlay;
 use nightjar_policy::pyrowave::{self, BitrateController as PyroWaveBitrateController};
-use nightjar_policy::stats::Stats;
+use nightjar_policy::stats::{LossWindow, Stats};
 
 use crate::slab::MutexSlab;
 
@@ -21,6 +24,8 @@ struct AbrState {
 static ABR_SLAB: MutexSlab<AbrState> = MutexSlab::new();
 static CLIENT_HINT_SLAB: MutexSlab<ClientHintBitrate> = MutexSlab::new();
 static PYROWAVE_SLAB: MutexSlab<PyroWaveBitrateController> = MutexSlab::new();
+static LOSS_WINDOW_SLAB: MutexSlab<LossWindow> = MutexSlab::new();
+static CHANNEL_SCAN_SLAB: MutexSlab<ChannelScan> = MutexSlab::new();
 
 pub(crate) fn jbool(v: bool) -> jboolean {
     if v { JNI_TRUE } else { JNI_FALSE }
@@ -581,4 +586,147 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_pyroAbr
     handle: jlong,
 ) {
     PYROWAVE_SLAB.with(handle, |c| c.suspend());
+}
+
+// --- ChannelScan ---
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_channelScanCreate(
+    _: JNIEnv,
+    _: JClass,
+) -> jlong {
+    CHANNEL_SCAN_SLAB.insert(ChannelScan::default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_channelScanDestroy(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+) {
+    CHANNEL_SCAN_SLAB.remove(handle);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_channelScanStall(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    due_us: jlong,
+    late_us: jlong,
+) {
+    CHANNEL_SCAN_SLAB.with(handle, |scan| {
+        scan.stall(non_neg_u64(due_us), non_neg_u64(late_us))
+    });
+}
+
+/// The beat as returns, apart and pause in milliseconds, or null.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_channelScanTick(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    now_us: jlong,
+) -> jintArray {
+    let beat = CHANNEL_SCAN_SLAB.with(handle, |scan| {
+        scan.tick(non_neg_u64(now_us));
+        scan.found()
+    });
+    let Some(beat) = beat.flatten() else {
+        return std::ptr::null_mut();
+    };
+    let ms = [beat.returns_ms, beat.apart_ms, beat.pause_ms];
+    int_array(
+        &mut env,
+        &ms.map(|ms| jint::try_from(ms).unwrap_or(jint::MAX)),
+    )
+}
+
+// --- LossWindow, the overlay's mark and its size ---
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_lossWindowCreate(
+    _: JNIEnv,
+    _: JClass,
+) -> jlong {
+    LOSS_WINDOW_SLAB.insert(LossWindow::default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_lossWindowDestroy(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+) {
+    LOSS_WINDOW_SLAB.remove(handle);
+}
+
+/// [`LossWindow::judge_frames`] for one stats window, -1 for a loss that may not be judged.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_lossWindowJudge(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    sent: jint,
+    lost: jint,
+    percent: jfloat,
+) -> jfloat {
+    LOSS_WINDOW_SLAB
+        .with(handle, |window| {
+            window.judge_frames(
+                non_neg_u32(sent).into(),
+                non_neg_u32(lost).into(),
+                Some(percent),
+            )
+        })
+        .flatten()
+        .unwrap_or(-1.0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_overlayUnshownTicks(
+    _: JNIEnv,
+    _: JClass,
+    before: jint,
+    shown_fps: jfloat,
+    received_fps: jfloat,
+) -> jint {
+    let ticks = overlay::unshown_ticks(non_neg_u32(before), Some(shown_fps), Some(received_fps));
+    jint::try_from(ticks).unwrap_or(jint::MAX)
+}
+
+/// The overlay's text size at an Overlay size, 0 for Automatic ([`overlay::text_sp`]).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_overlayTextSp(
+    _: JNIEnv,
+    _: JClass,
+    sp: jfloat,
+    size: jint,
+) -> jfloat {
+    overlay::text_sp(sp, non_neg_u32(size))
+}
+
+/// The mark as the ordinal of `PerformanceOverlay.Health`, whose values have the same order.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_overlayHealth(
+    _: JNIEnv,
+    _: JClass,
+    shown_fps: jfloat,
+    received_fps: jfloat,
+    refresh_hz: jfloat,
+    network_ms: jfloat,
+    loss_percent: jfloat,
+    decode_ms: jfloat,
+    unshown_ticks: jint,
+) -> jint {
+    overlay::health(
+        Some(shown_fps),
+        Some(received_fps),
+        Some(refresh_hz),
+        Some(network_ms),
+        Some(loss_percent),
+        Some(decode_ms),
+        non_neg_u32(unshown_ticks),
+    ) as jint
 }

@@ -1,5 +1,6 @@
 //! Desktop settings choice enums and localized label helpers.
 
+use nightjar_policy::video_pacing::FramePacingMode;
 use serde::{Deserialize, Serialize};
 
 use super::labels;
@@ -87,11 +88,13 @@ pub enum AnalogScrolling {
     Left,
 }
 
-/// The controller chord that leaves the stream (V+ PC's gamepad quit combo, ported as is). The
-/// alternatives are for controllers or games where Start+Select+LB+RB is taken.
+/// The controller chord that leaves the stream (V+ PC's gamepad quit combo). Off by default, as on
+/// Android: Start+Select+LB+RB opens the Control Center on every client unless it is chosen here
+/// ([`crate::gamepad_types::menu_also_mask`]). Settings saved before 8.1 keep it as their choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GamepadQuitCombo {
     #[default]
+    Off,
     StartSelectLbRb,
     SelectLbRbY,
     StartLbRbA,
@@ -101,7 +104,8 @@ pub enum GamepadQuitCombo {
 }
 
 impl GamepadQuitCombo {
-    /// Their names follow the connected controller (`glyphs::Style::quit_combo`).
+    /// Every combination, without Off. Their names follow the connected controller
+    /// (`glyphs::Style::quit_combo`).
     pub const ALL: [Self; 6] = [
         Self::StartSelectLbRb,
         Self::SelectLbRbY,
@@ -180,22 +184,34 @@ pub enum DecoderPreference {
     Software,
 }
 
-/// Where PyroWave frames are reconstructed: on the CPU with the Rust decoder, or on the GPU
-/// by the PyroWave library's Vulkan decoder (docs/pyrowave-decode.md). `Gpu` never falls back
-/// to the CPU: when the library or the adapter cannot do it, PyroWave is not offered and the
-/// reason is shown. The default is `Gpu` on Windows and Linux (the ABBAs in docs/pyrowave-decode.md:
-/// lower `receive_to_present_ms` at p50 and p95 and no lower fps on every leg) and `Cpu` on macOS.
-/// There `Gpu` decodes through the bundled KosmicKrisp Vulkan driver on Apple silicon with macOS 26
-/// or later and falls back to `Cpu` with a notice elsewhere (`pyrowave_mode::mac_choice`); it stays
-/// a choice until a Mac measures it. A Linux client
+/// PyroWave defaults to `Gpu` on a Mac with Apple silicon, the SDK's native Metal decoder in
+/// release builds: less than a third of the CPU decoder's delay at 4K (docs/pyrowave-decode.md). If
+/// the GPU is unavailable, the stream falls back to `Cpu` with a notice (`pyrowave_mode::mac_choice`).
+/// Intel Macs, iOS and tvOS have no GPU decoder and default to `Cpu`.
+/// On Windows and Linux, `Gpu` uses Vulkan and is the default (the ABBAs in docs/pyrowave-decode.md:
+/// lower `receive_to_present_ms` at p50 and p95 and no lower fps on every leg). A Linux client
 /// without `libpyrowave-shared.so` (a source build; `package-linux.sh -s` ships it) fails the probe
 /// like a Windows one without the DLL: PyroWave is not offered, with the reason and the way out
 /// (switch to `Cpu`); every other codec works.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PyroWaveDecoder {
-    #[cfg_attr(any(target_os = "macos", target_os = "ios"), default)]
+    #[cfg_attr(
+        any(
+            all(target_os = "macos", not(target_arch = "aarch64")),
+            target_os = "ios",
+            target_os = "tvos"
+        ),
+        default
+    )]
     Cpu,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), default)]
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", not(target_arch = "aarch64")),
+            target_os = "ios",
+            target_os = "tvos"
+        )),
+        default
+    )]
     Gpu,
 }
 
@@ -294,11 +310,15 @@ pub fn rumble_feel_label(feel: nightjar_policy::rumble::RumbleFeel) -> &'static 
 
 /// Frame pacing without VRR, Android's `frame_pacing` (`FramePacingPolicy`): how decoded pictures
 /// wait for the display. `stream::present` applies it; with VRR it does not apply, as on Android.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FramePacing {
+    /// Like `Latency`, and no picture is ever held back either: not in a queue after repeated
+    /// pictures, not for the one before it, not for Fractional V-Sync. Motion can be less even.
+    /// The files hold it as `Latency` and a key of its own (`migrate::split_ultra`), so that a
+    /// version before 8.1.3 reads that.
+    Ultra,
     /// The pacing before this setting: the newest picture at each refresh, or each picture at once
     /// with V-Sync off. Adds no delay.
-    #[default]
     Latency,
     /// V-Sync whatever the V-Sync setting says: the newest picture at each refresh, no tearing.
     Balanced,
@@ -310,21 +330,84 @@ pub enum FramePacing {
     Smoothness,
 }
 
+impl From<FramePacing> for FramePacingMode {
+    fn from(pacing: FramePacing) -> Self {
+        match pacing {
+            FramePacing::Ultra | FramePacing::Latency => Self::MinLatency,
+            FramePacing::Balanced => Self::Balanced,
+            FramePacing::CapFps => Self::CapFps,
+            FramePacing::Smoothness => Self::MaxSmoothness,
+        }
+    }
+}
+
+impl Default for FramePacing {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
 impl FramePacing {
-    pub const ALL: [Self; 4] = [Self::Latency, Self::Balanced, Self::CapFps, Self::Smoothness];
+    /// What a new install starts with: Balanced on Windows, where it is more even for up to
+    /// half a refresh of delay.
+    /// Low latency elsewhere: on Wayland and with Vulkan its queue is the more even of the two.
+    pub const STANDARD: Self = if cfg!(windows) {
+        Self::Balanced
+    } else {
+        Self::Latency
+    };
+
+    /// The choices on this platform. Apple's displays have no `Ultra`: nothing there tells it from
+    /// `Latency`, which one saved elsewhere reads as.
+    pub const ALL: &'static [Self] = if cfg!(target_vendor = "apple") {
+        &[
+            Self::Latency,
+            Self::Balanced,
+            Self::CapFps,
+            Self::Smoothness,
+        ]
+    } else {
+        &[
+            Self::Ultra,
+            Self::Latency,
+            Self::Balanced,
+            Self::CapFps,
+            Self::Smoothness,
+        ]
+    };
+
+    /// The choice this platform's list marks for it.
+    pub fn offered(self) -> Self {
+        self.among(Self::ALL)
+    }
+
+    /// Itself where `choices` has it, else `Latency`: only `Ultra` is ever missing.
+    pub(crate) fn among(self, choices: &[Self]) -> Self {
+        if choices.contains(&self) {
+            self
+        } else {
+            Self::Latency
+        }
+    }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Latency => labels::LOWEST_LATENCY,
+        match self.offered() {
+            Self::Ultra => labels::ULTRA_LOW_LATENCY,
+            Self::Latency => labels::LOW_LATENCY,
             Self::Balanced => labels::BALANCED,
             Self::CapFps => labels::BALANCED_FPS_LIMIT,
             Self::Smoothness => labels::SMOOTHEST_VIDEO,
         }
     }
 
-    /// Every mode but `Latency` waits for the refresh.
+    /// Every mode but `Ultra` and `Latency` waits for the refresh.
     pub fn forces_vsync(self) -> bool {
-        self != Self::Latency
+        !matches!(self, Self::Ultra | Self::Latency)
+    }
+
+    /// Whether no picture may be held back for another's sake.
+    pub fn never_holds(self) -> bool {
+        self.offered() == Self::Ultra
     }
 }
 
@@ -513,7 +596,12 @@ pub enum OverlayCorner {
 }
 
 impl OverlayCorner {
-    pub const ALL: [Self; 4] = [Self::TopLeft, Self::TopRight, Self::BottomLeft, Self::BottomRight];
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -738,7 +826,8 @@ pub enum ErrorCorrection {
 
 impl ErrorCorrection {
     /// The fixed shares the settings offer; a hand-edited file may hold any 0-255.
-    pub const PERCENTAGES: [u8; 4] = nightjar_policy::settings_catalog_gen::ERROR_CORRECTION_PERCENTAGES;
+    pub const PERCENTAGES: [u8; 4] =
+        nightjar_policy::settings_catalog_gen::ERROR_CORRECTION_PERCENTAGES;
 }
 
 impl From<ErrorCorrection> for rubylight_protocol::fec_report::FecChoice {
@@ -751,6 +840,28 @@ impl From<ErrorCorrection> for rubylight_protocol::fec_report::FecChoice {
     }
 }
 
+/// How workstation keyboard shortcuts are routed between this device and the remote PC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkShortcutMode {
+    Local,
+    Remote,
+    #[default]
+    Smart,
+}
+
+impl WorkShortcutMode {
+    pub const ALL: [Self; 3] = [Self::Smart, Self::Local, Self::Remote];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => labels::WORK_SHORTCUT_LOCAL,
+            Self::Remote => labels::WORK_SHORTCUT_REMOTE,
+            Self::Smart => labels::WORK_SHORTCUT_SMART,
+        }
+    }
+}
+
 #[cfg(test)]
 mod mouse_mode_tests {
     use super::MouseMode;
@@ -759,10 +870,17 @@ mod mouse_mode_tests {
     /// so it does not cost the setting.
     #[test]
     fn mouse_modes_keep_their_names_and_a_newer_value_reads_as_automatic() {
-        for (mode, name) in [(MouseMode::Capture, "\"Capture\""), (MouseMode::Absolute, "\"Absolute\""), (MouseMode::Automatic, "\"Automatic\"")] {
+        for (mode, name) in [
+            (MouseMode::Capture, "\"Capture\""),
+            (MouseMode::Absolute, "\"Absolute\""),
+            (MouseMode::Automatic, "\"Automatic\""),
+        ] {
             assert_eq!(serde_json::to_string(&mode).unwrap(), name);
             assert_eq!(serde_json::from_str::<MouseMode>(name).unwrap(), mode);
         }
-        assert_eq!(serde_json::from_str::<MouseMode>("\"Touchpad\"").unwrap(), MouseMode::Automatic);
+        assert_eq!(
+            serde_json::from_str::<MouseMode>("\"Touchpad\"").unwrap(),
+            MouseMode::Automatic
+        );
     }
 }

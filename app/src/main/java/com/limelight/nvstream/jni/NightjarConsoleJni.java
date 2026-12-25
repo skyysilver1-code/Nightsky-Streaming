@@ -84,24 +84,37 @@ public final class NightjarConsoleJni {
             int appId,
             String installId);
 
-    // Home & GameDetail projections
-    public static native String repoProjectHome(
-            long handle,
-            String hostsJson,
-            String filterJson,
-            String query,
-            String sortBy,
-            String sortOrder);
-    public static native String repoGameDetail(
-            long handle,
-            String hostsJson,
+    // Pictures chosen for the PCs' apps (com.limelight.grid.assets.ChosenPictures)
+    /** The chosen picture's name, empty for Nightjar's own tile, null when nothing was chosen. */
+    public static native String pictureOf(
+            String baseDir,
             String hostId,
+            String installId,
+            String appUuid,
             int appId,
-            boolean nativeApi);
+            String title);
+    /** Keeps an image's bytes, or Nightjar's own tile for null; the name as above, null when it could not be kept. */
+    public static native String pictureChoose(
+            String baseDir,
+            String hostId,
+            String installId,
+            String appUuid,
+            int appId,
+            String title,
+            byte[] picture);
+    public static native boolean pictureAutomatic(
+            String baseDir,
+            String hostId,
+            String installId,
+            String appUuid,
+            int appId,
+            String title);
 
     // Pure JSON / policy helpers
     public static native String parseAdded(String rawJson, String gameId);
     public static native String parseCapabilitiesLenient(String rawJson);
     public static native String coopProblemKind(int status, String code, String message);
     public static native boolean guestsEnded(String reason);
+    /** The place of the PC's words in {@code nightjar_policy::http::GuestNotice}, or -1 when they are no word to a guest. */
+    public static native int guestNotice(String message);
 }

@@ -133,6 +133,14 @@ impl Sc26Manager {
         self.permission_notice.take()
     }
 
+    /// The wake callback installed with [`Self::set_waker`].
+    pub fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        match &self.driver {
+            Sc26Driver::Async { waker, .. } => waker.clone(),
+            Sc26Driver::Sync(_) => None,
+        }
+    }
+
     /// Installs or clears the wake callback invoked when the background worker publishes events
     /// into an empty outbox, calling it immediately if unread events are already queued.
     pub fn set_waker(&mut self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
@@ -213,7 +221,12 @@ impl Sc26Manager {
             .map(|c| c.index)
     }
 
-    pub(super) fn update_slot_context(&mut self, sdl_used_indices: &[u8], one_player: bool, limit: u8) {
+    pub(super) fn update_slot_context(
+        &mut self,
+        sdl_used_indices: &[u8],
+        one_player: bool,
+        limit: u8,
+    ) {
         let mut taken = [false; MAX_PADS];
         for &slot in sdl_used_indices {
             if let Some(entry) = taken.get_mut(usize::from(slot)) {
@@ -292,7 +305,11 @@ impl Sc26Manager {
         c.imu_enabled = false;
         c.prev_local_buttons = 0;
         c.prev_local_axes = [0; 4];
+        c.local_pad_contacts = [None; 2];
+        c.prev_local_pad_clicks = 0;
+        c.suppressed_pad_clicks = 0;
         c.chord = Sc26ChordState::default();
+        eprintln!("nightjar: {}", c.arrival_line());
         drained.linked_any = true;
     }
 
@@ -303,6 +320,7 @@ impl Sc26Manager {
         if !c.linked {
             return;
         }
+        c.release_local_pointer(&mut drained.local_pointer);
         if usize::from(c.index) < MAX_PADS {
             drained
                 .local_events
@@ -331,6 +349,8 @@ impl Sc26Manager {
         c.imu_enabled = false;
         c.prev_local_buttons = 0;
         c.prev_local_axes = [0; 4];
+        c.local_pad_contacts = [None; 2];
+        c.prev_local_pad_clicks = 0;
         c.chord = Sc26ChordState::default();
     }
 
@@ -428,6 +448,14 @@ impl Sc26Manager {
             .iter()
             .filter(|c| c.linked && !c.refused && usize::from(c.sent_as) < MAX_PADS)
             .fold(0, |m, c| m | (1 << c.sent_as))
+    }
+
+    /// The slot each linked controller is sent as, with its name.
+    pub fn players(&self) -> impl Iterator<Item = (u8, &str)> + '_ {
+        self.controllers
+            .iter()
+            .filter(|c| c.linked && !c.refused && usize::from(c.sent_as) < MAX_PADS)
+            .map(|c| (c.sent_as, sc26_hid::product_name(c.info.pid)))
     }
 
     pub fn launch_mask(&self) -> u32 {
@@ -607,7 +635,7 @@ impl Sc26Manager {
         let buttons = sc26_hid::filter_button_flags(
             kind,
             caps,
-            buttons_override & allowed_buttons,
+            (buttons_override & !c.suppressed_pad_clicks) & allowed_buttons,
             queue.controller_identity(),
         );
         let _ = queue.send_controller(
@@ -633,6 +661,7 @@ impl Sc26Manager {
             c.last_accel_at = None;
             c.last_gyro_at = None;
             let _ = c.sync_imu(false);
+            c.local_pad_contacts = [None; 2];
             c.trackpads = TrackpadTracker::default();
         }
         if let Sc26Driver::Async {

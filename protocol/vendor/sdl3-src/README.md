@@ -42,6 +42,37 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   `VkHdrMetadataEXT` the app keeps in the window property `SDL.window.gpu.hdr_metadata_pointer`,
   each time `SDL.window.gpu.hdr_metadata_serial` changes and on each new swapchain. SDL 3.4.20
   never sets HDR metadata.
+- `patches/metal-highlight-shoulder.patch` (Metal renderer, iOS only: `desktop-media/ios-deps.sh`
+  applies it) tone maps HDR pictures without dimming white: up to 60 % of the headroom, and at
+  least up to white, a picture keeps its brightness, and what is brighter bends so that its peak
+  meets the headroom. SDL's own curve takes white to 72 % where the headroom is 2. The renderer
+  compiles the patched shaders from text only for a window with the property
+  `SDL.window.metal.highlight_shoulder` (Nightjar sets it on iPhone Duo) and tells in
+  `SDL.window.metal.highlight_shoulder_used` whether it did; elsewhere it keeps SDL's metallib.
+- `patches/metal-sharp-downscale.patch` (the same patched shaders, so iPhone Duo only) draws a
+  video picture that is made smaller, as on the folded phone's outer screen, through a Catmull-Rom
+  filter of 6x6 texels for its brightness, held between the four nearest texels. SDL's linear
+  filter skips texels there and small text loses strokes. A picture made up to a tenth larger, as
+  2560x1600 on the open phone, goes through the same filter, where the linear one blurs small text.
+  At its own size or larger still nothing changes.
+- `patches/ios-display-rest.patch` (UIKit, iOS only) lets the app slow SDL's callbacks down while
+  nothing moves: it keeps their `CADisplayLink` in the global property
+  `SDL.ios.main_callbacks.display_link`. SDL asks for two thirds of the screen's maximum at least,
+  so a ProMotion screen stayed at 80 to 120 Hz on a still home screen. The view controller's second
+  link, which calls nothing when the app uses SDL's main callbacks, is no longer made then.
+- `patches/ios-dualsense-triggers.patch` (Apple's GameController driver, iOS and tvOS only) keeps
+  the framework's controller in the joystick property `SDL.joystick.ios.gc_controller` while it is
+  connected. SDL sends no controller effects there, so Nightjar sets a DualSense's trigger effects
+  on the framework's own object (`desktop-media/src/ios_bridge.m`).
+- `patches/metal-command-queue.patch` (Metal renderer and Metal GPU backend; macOS, iOS and tvOS)
+  puts the renderer's `MTLCommandQueue` in its property `SDL.renderer.metal.command_queue`, for
+  MetalFX and a connected monitor. Changed 2026-12-22: it also calls the function in the global
+  pointer property `SDL.metal.presenting` with each drawable just before its present. Nightjar asks
+  the drawable there when it was shown (`desktop-media/src/stream/macos_metal_present.m`).
+- `patches/metal-texture-pointer.patch` (Metal renderer, iOS only) puts a texture's `MTLTexture` in
+  its property `SDL.texture.metal.texture`, as SDL's Direct3D and OpenGL renderers do with theirs.
+  A stream on a connected monitor is drawn into a target texture and copied from there into the
+  monitor's own layer.
 - `patches/window-target.patch` (GPU renderer only) draws a frame straight into its swapchain
   image instead of the backbuffer, which SDL 3.4.20 blits to the swapchain at present. The image
   is acquired on the frame's first draw into the window's target (a clear before it is folded into
@@ -63,9 +94,27 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   `SDL.renderer.gpu.video_only_frame` holds the value SDL settled for the latest frame. The output
   colorspace, HDR headroom and SDR white point properties do not change. The comment above
   `GPU_FrameEligible` is the contract.
-- `patches/display-hdr-state.patch` keeps `SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN` true to the
-  display's HDR state. SDL 3.4.20 sets it once, when the display is added, and a Wayland
-  compositor's answer about an output can come later. Drop it once upstream SDL updates it.
+- `patches/event-wakeup-race.patch` (all backends with `WaitEventTimeout`: Linux via `build.rs`
+  and macOS via `desktop-media/macos-deps.sh`) re-checks `SDL_PeepEvents` immediately after
+  publishing `_this->wakeup_window` in `SDL_WaitEventTimeout_Device`, so a cross-thread
+  `SDL_PushEvent` racing before the atomic store cannot strand the render thread in
+  `WaitEventTimeout` until its idle timeout expires.
+- `patches/input-thread.patch` (Wayland, X11 and KMSDRM; dated 2026-12-22, by Nightjar) lets the
+  app read the keyboard and the mouse on a thread of its own while the main thread waits in a
+  present: SDL 3.4.20 reads them in `SDL_PumpEvents` only, so they waited out V-Sync. The app takes
+  a table of functions from the global pointer property `SDL.video.input_thread`; the comment above
+  `SDL_InputThreadInterface` in `SDL_video.c` is the contract, `stream/direct_motion/input_thread.rs`
+  the caller. On Wayland the keyboard and pointer objects move to an event queue of their own for
+  that time, at one point of the event stream and only when the main queue is empty; on X11 the
+  thread takes events off the front of Xlib's queue and stops at the first that is not a key,
+  button or move; on KMSDRM it polls evdev. Focus changes, grabs, keymaps and VT switches call
+  `SDL_ParkInputThread` first, which returns once the main thread stands still. Do not send it to
+  SDL: the project takes no AI-written contributions. Drop it if SDL reads input on another thread.
+- `patches/display-hdr-state.patch` (Linux via `build.rs` and macOS via `desktop-media/macos-deps.sh`)
+  keeps `SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN` true to the display's HDR state when
+  `SDL_SetDisplayHDRProperties` updates it (late Wayland output answers and macOS
+  `Cocoa_UpdateDisplays` HDR toggles). SDL 3.4.20 sets it once, when the display is added. Drop it
+  once upstream SDL updates it.
 - `patches/renderer-sdr-white.patch` lets the app set the SDR white a renderer with `SRGB_LINEAR`
   output draws with, in the float window property `SDL.window.renderer.sdr_white_level` (above
   zero; read where the renderer reads the window's own level, at creation and on each HDR report).
@@ -74,6 +123,21 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   there) and about 2.5 times too bright on Mesa's scRGB swapchain, where 1.0 already is the
   reference white. `handheld::renderer_sdr_white` says which output gets which. Check it again
   when upstream SDL changes what the Wayland backend reports (its `main` sets 1.0 there).
+- `patches/gamesir-hid.patch` (Linux via `build.rs` and macOS via `desktop-media/macos-deps.sh`;
+  dated 2026-12-24) is SDL's own driver for the GameSir G7 Pro 8K in its HID mode (`3537:10b8`),
+  `src/joystick/hidapi/SDL_hidapi_gamesir.c` of SDL's `main` at commit `1c9049e0e`, by Sam Lantinga,
+  chenzw, walle and XRenWu. It reads the buttons, the four back buttons, the share button, the
+  sticks and triggers and the gyro, and sends rumble. SDL 3.4.20 has no gamepad layout for that mode
+  on Linux. Unlike `main`, `SDL_IsJoystickGameSirController` names this one controller only, so the
+  G7 Pro over Bluetooth and the Tarantula 8K keep what SDL 3.4.20 does with them. The driver needs
+  the controller's `/dev/hidraw*` node; the patch also logs, for every controller with a driver of
+  SDL's, when that node cannot be opened. Drop the patch with SDL 3.6, whose driver this is.
+- `patches/texture-headroom.patch` (Linux via `build.rs` and macOS via `desktop-media/macos-deps.sh`)
+  makes a draw read the texture's `SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT` again, so SDL's own tone map
+  follows the peak of each HDR10+ picture. SDL 3.4.20 reads the headroom once, as it makes the
+  texture. sRGB textures and textures made without a headroom are left alone. The renderer property
+  `SDL.renderer.texture_headroom_follows` says the patch is in; without it Nightjar keeps the static
+  metadata's peak (`stream::tone_map`).
 - `patches/wayland-scanout.patch` (Vulkan backend only) adds two window properties for Wayland.
   `SDL.window.gpu.vulkan.hdr10_pass_through` makes an HDR10 swapchain of Mesa's driver take
   `VK_COLOR_SPACE_PASS_THROUGH_EXT`, so Mesa's WSI attaches no colour description and the app

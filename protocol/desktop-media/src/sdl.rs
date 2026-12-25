@@ -1,7 +1,7 @@
 //! Small helpers over sdl3-sys.
 
 use std::collections::VecDeque;
-use std::ffi::{c_char, CStr};
+use std::ffi::{CStr, c_char};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
@@ -18,10 +18,10 @@ pub use hdr::*;
 pub use latency::*;
 pub use renderer::*;
 
-#[cfg(test)]
-use gpu_present::{PQ_FRAGMENT_SPIRV, PQ_VERTEX_SPIRV, SCANOUT_FRAGMENT_SPIRV};
 #[cfg(all(test, target_os = "linux"))]
 use gpu_present::set_pq_present;
+#[cfg(test)]
+use gpu_present::{PQ_FRAGMENT_SPIRV, PQ_VERTEX_SPIRV, SCANOUT_FRAGMENT_SPIRV};
 
 /// A wheel turn as the launcher and the PC take it. SDL 3.4 already applies the system's natural
 /// scrolling to `x` and `y` on macOS and Wayland, where the compositor adjusts the values, and
@@ -30,6 +30,20 @@ use gpu_present::set_pq_present;
 /// Windows and X11 never set the flag.
 pub fn wheel_turn(w: &SDL_MouseWheelEvent) -> (f32, f32) {
     (w.x, w.y)
+}
+
+/// A wheel turn made while Shift is held on macOS, as the wheel was turned. macOS turns a mouse
+/// wheel's vertical notches into horizontal ones while Shift is held, its own shortcut for
+/// sideways scrolling, so the PC would see no vertical turn at all: a game with Shift as walk or
+/// sprint loses every wheel turn meanwhile, and a Windows program never gets the Shift+wheel it
+/// handles itself. SDL negates the horizontal axis, so the notches come back negated. A trackpad's
+/// sideways swipe arrives in fractions of a notch and stays sideways.
+pub fn wheel_turn_under_shift((x, y): (f32, f32)) -> (f32, f32) {
+    if y == 0.0 && x != 0.0 && x.fract() == 0.0 {
+        (0.0, -x)
+    } else {
+        (x, y)
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -41,9 +55,14 @@ pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 pub fn skip_without_display() -> bool {
     let unset = |name: &str| std::env::var_os(name).is_none_or(|v| v.is_empty());
-    let none = cfg!(target_os = "linux") && unset("XDG_RUNTIME_DIR") && unset("DISPLAY") && unset("SDL_VIDEO_DRIVER");
+    let none = cfg!(target_os = "linux")
+        && unset("XDG_RUNTIME_DIR")
+        && unset("DISPLAY")
+        && unset("SDL_VIDEO_DRIVER");
     if none {
-        eprintln!("skipped: no display here (XDG_RUNTIME_DIR, DISPLAY and SDL_VIDEO_DRIVER are all unset); run it in a desktop session");
+        eprintln!(
+            "skipped: no display here (XDG_RUNTIME_DIR, DISPLAY and SDL_VIDEO_DRIVER are all unset); run it in a desktop session"
+        );
     }
     none
 }
@@ -77,6 +96,11 @@ pub fn system_light() -> bool {
 
 /// Opens `url` in the default browser.
 pub fn open_url(url: &str) -> Result<(), String> {
+    // tvOS takes the call and does nothing: there is no browser to give a web page to. Failing here
+    // makes every link show its address instead, to open on another device.
+    if cfg!(target_os = "tvos") {
+        return Err(crate::strings::tr("This Apple TV has no web browser.").to_owned());
+    }
     let url = std::ffi::CString::new(url).map_err(|e| e.to_string())?;
     // SAFETY: a NUL-terminated string that outlives the call.
     if unsafe { SDL_OpenURL(url.as_ptr()) } {
@@ -90,7 +114,9 @@ pub fn open_url(url: &str) -> Result<(), String> {
 /// Drivers without a desktop session (`kmsdrm`, `offscreen`, `dummy`) keep text only in SDL's
 /// in-process fallback clipboard, where `SDL_SetClipboardText` still returns `true`.
 fn driver_has_system_clipboard(driver: Option<&str>) -> bool {
-    !matches!(driver, None | Some("" | "kmsdrm" | "offscreen" | "dummy"))
+    // tvOS has no pasteboard: its UIKit driver keeps text in SDL's own fallback too.
+    !cfg!(target_os = "tvos")
+        && !matches!(driver, None | Some("" | "kmsdrm" | "offscreen" | "dummy"))
 }
 
 /// Puts `text` on the system clipboard, and says whether it got there: a tty session (KMSDRM)
@@ -116,17 +142,79 @@ pub type FileChoice = std::sync::mpsc::Receiver<Result<Option<std::path::PathBuf
 
 /// What a file dialog's callback was given: an error, nothing chosen, or the first path.
 unsafe fn chosen_path(files: *const *const c_char) -> Result<Option<std::path::PathBuf>, String> {
-    if files.is_null() { Err(error()) }
-    else if unsafe { (*files).is_null() } { Ok(None) }
-    else { Ok(Some(std::path::PathBuf::from(unsafe { CStr::from_ptr(*files) }.to_string_lossy().into_owned()))) }
+    if files.is_null() {
+        Err(error())
+    } else if unsafe { (*files).is_null() } {
+        Ok(None)
+    } else {
+        Ok(Some(std::path::PathBuf::from(
+            unsafe { CStr::from_ptr(*files) }
+                .to_string_lossy()
+                .into_owned(),
+        )))
+    }
 }
 
+/// One file from iOS's own picker: SDL has no file dialog there. `extension` as for
+/// [`crate::ios_bridge::pick_files`].
+fn choose_on_ios(extension: Option<&CStr>) -> FileChoice {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    crate::ios_bridge::pick_files(
+        extension,
+        false,
+        Box::new(move |chosen| {
+            let _ = sender.send(chosen.map(|files| files.into_iter().next()));
+        }),
+    );
+    receiver
+}
+
+/// Where an iPhone or iPad saves without asking: `name` in Nightjar's folder of the Files app, or
+/// that folder.
+fn save_on_ios(name: Option<&str>) -> FileChoice {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let _ = sender.send(in_folder(nightjar_desktop_config::downloads_dir(), name));
+    receiver
+}
+
+fn in_folder(folder: Option<PathBuf>, name: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let folder = folder.ok_or("This app has no folder to save files in.")?;
+    Ok(Some(match name {
+        Some(name) => free_path(&folder, name),
+        None => folder,
+    }))
+}
+
+/// `name` in `folder`, numbered when a file there has it: no dialog asks before replacing one.
+fn free_path(folder: &Path, name: &str) -> PathBuf {
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+    let numbered = (2..).map(|n| folder.join(format!("{stem} ({n}).{extension}")));
+    std::iter::once(folder.join(name))
+        .chain(numbered)
+        .find(|path| !path.exists())
+        .expect("some number is free")
+}
+
+/// The name an export of the shortcuts is offered or saved under.
+const SHORTCUTS_FILE: &CStr = c"nightjar-shortcuts.json";
+
 pub fn choose_json_file(window: *mut SDL_Window, save: bool) -> FileChoice {
+    if cfg!(target_os = "ios") {
+        return if save {
+            save_on_ios(SHORTCUTS_FILE.to_str().ok())
+        } else {
+            choose_on_ios(Some(c"json"))
+        };
+    }
     struct Request {
         sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
         filter: SDL_DialogFileFilter,
     }
-    unsafe extern "C" fn chosen(userdata: *mut std::ffi::c_void, files: *const *const c_char, _: i32) {
+    unsafe extern "C" fn chosen(
+        userdata: *mut std::ffi::c_void,
+        files: *const *const c_char,
+        _: i32,
+    ) {
         // SDL calls once; the request keeps the filter alive until this callback.
         let request = unsafe { Box::from_raw(userdata.cast::<Request>()) };
         let _ = request.sender.send(unsafe { chosen_path(files) });
@@ -134,14 +222,95 @@ pub fn choose_json_file(window: *mut SDL_Window, save: bool) -> FileChoice {
     let (sender, receiver) = std::sync::mpsc::channel();
     let request = Box::into_raw(Box::new(Request {
         sender,
-        filter: SDL_DialogFileFilter { name: c"JSON files".as_ptr(), pattern: c"json".as_ptr() },
+        filter: SDL_DialogFileFilter {
+            name: c"JSON files".as_ptr(),
+            pattern: c"json".as_ptr(),
+        },
     }));
     // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
     unsafe {
         if save {
-            SDL_ShowSaveFileDialog(Some(chosen), request.cast(), window, &(*request).filter, 1, c"nightjar-shortcuts.json".as_ptr());
+            SDL_ShowSaveFileDialog(
+                Some(chosen),
+                request.cast(),
+                window,
+                &(*request).filter,
+                1,
+                SHORTCUTS_FILE.as_ptr(),
+            );
         } else {
-            SDL_ShowOpenFileDialog(Some(chosen), request.cast(), window, &(*request).filter, 1, std::ptr::null(), false);
+            SDL_ShowOpenFileDialog(
+                Some(chosen),
+                request.cast(),
+                window,
+                &(*request).filter,
+                1,
+                std::ptr::null(),
+                false,
+            );
+        }
+    }
+    receiver
+}
+
+/// Where a backup goes (`save`), or which one to restore. Android names its file the same.
+pub fn choose_backup_file(window: *mut SDL_Window, save: bool) -> FileChoice {
+    if cfg!(target_os = "ios") {
+        return if save {
+            save_on_ios(Some("nightjar-backup.njbackup"))
+        } else {
+            choose_on_ios(Some(c"njbackup"))
+        };
+    }
+    struct Request {
+        sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
+        filters: [SDL_DialogFileFilter; 2],
+    }
+    unsafe extern "C" fn chosen(
+        userdata: *mut std::ffi::c_void,
+        files: *const *const c_char,
+        _: i32,
+    ) {
+        // SDL calls once; the request keeps the filters alive until this callback.
+        let request = unsafe { Box::from_raw(userdata.cast::<Request>()) };
+        let _ = request.sender.send(unsafe { chosen_path(files) });
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let request = Box::into_raw(Box::new(Request {
+        sender,
+        filters: [
+            SDL_DialogFileFilter {
+                name: c"Nightjar backup".as_ptr(),
+                pattern: c"njbackup".as_ptr(),
+            },
+            // For opening only: a Flatpak's backup has the ending its player gave it, or none.
+            SDL_DialogFileFilter {
+                name: c"All files".as_ptr(),
+                pattern: c"*".as_ptr(),
+            },
+        ],
+    }));
+    // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
+    unsafe {
+        if save {
+            SDL_ShowSaveFileDialog(
+                Some(chosen),
+                request.cast(),
+                window,
+                (&raw const (*request).filters).cast(),
+                1,
+                c"nightjar-backup.njbackup".as_ptr(),
+            );
+        } else {
+            SDL_ShowOpenFileDialog(
+                Some(chosen),
+                request.cast(),
+                window,
+                (&raw const (*request).filters).cast(),
+                2,
+                std::ptr::null(),
+                false,
+            );
         }
     }
     receiver
@@ -150,11 +319,18 @@ pub fn choose_json_file(window: *mut SDL_Window, save: bool) -> FileChoice {
 /// Where to save the latency CSV (Settings → Advanced → Export latency CSV), Android's
 /// `nightjar-latency.csv` offered by name.
 pub fn choose_csv_file(window: *mut SDL_Window) -> FileChoice {
+    if cfg!(target_os = "ios") {
+        return save_on_ios(Some("nightjar-latency.csv"));
+    }
     struct Request {
         sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
         filter: SDL_DialogFileFilter,
     }
-    unsafe extern "C" fn chosen(userdata: *mut std::ffi::c_void, files: *const *const c_char, _: i32) {
+    unsafe extern "C" fn chosen(
+        userdata: *mut std::ffi::c_void,
+        files: *const *const c_char,
+        _: i32,
+    ) {
         // SDL calls once; the request keeps the filter alive until this callback.
         let request = unsafe { Box::from_raw(userdata.cast::<Request>()) };
         let _ = request.sender.send(unsafe { chosen_path(files) });
@@ -162,11 +338,21 @@ pub fn choose_csv_file(window: *mut SDL_Window) -> FileChoice {
     let (sender, receiver) = std::sync::mpsc::channel();
     let request = Box::into_raw(Box::new(Request {
         sender,
-        filter: SDL_DialogFileFilter { name: c"CSV files".as_ptr(), pattern: c"csv".as_ptr() },
+        filter: SDL_DialogFileFilter {
+            name: c"CSV files".as_ptr(),
+            pattern: c"csv".as_ptr(),
+        },
     }));
     // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
     unsafe {
-        SDL_ShowSaveFileDialog(Some(chosen), request.cast(), window, &(*request).filter, 1, c"nightjar-latency.csv".as_ptr());
+        SDL_ShowSaveFileDialog(
+            Some(chosen),
+            request.cast(),
+            window,
+            &(*request).filter,
+            1,
+            c"nightjar-latency.csv".as_ptr(),
+        );
     }
     receiver
 }
@@ -174,11 +360,18 @@ pub fn choose_csv_file(window: *mut SDL_Window) -> FileChoice {
 /// Opens a system file picker filtered to Adobe `.cube` 3D LUT files (`pattern = "cube"`,
 /// matching SDL's extension-only filter syntax without wildcards).
 pub fn choose_cube_file(window: *mut SDL_Window) -> FileChoice {
+    if cfg!(target_os = "ios") {
+        return choose_on_ios(Some(c"cube"));
+    }
     struct Request {
         sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
         filter: SDL_DialogFileFilter,
     }
-    unsafe extern "C" fn chosen(userdata: *mut std::ffi::c_void, files: *const *const c_char, _: i32) {
+    unsafe extern "C" fn chosen(
+        userdata: *mut std::ffi::c_void,
+        files: *const *const c_char,
+        _: i32,
+    ) {
         // SDL calls once; the request keeps the filter alive until this callback.
         let request = unsafe { Box::from_raw(userdata.cast::<Request>()) };
         let _ = request.sender.send(unsafe { chosen_path(files) });
@@ -186,19 +379,135 @@ pub fn choose_cube_file(window: *mut SDL_Window) -> FileChoice {
     let (sender, receiver) = std::sync::mpsc::channel();
     let request = Box::into_raw(Box::new(Request {
         sender,
-        filter: SDL_DialogFileFilter { name: c"3D LUT files".as_ptr(), pattern: c"cube".as_ptr() },
+        filter: SDL_DialogFileFilter {
+            name: c"3D LUT files".as_ptr(),
+            pattern: c"cube".as_ptr(),
+        },
     }));
     // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
     unsafe {
-        SDL_ShowOpenFileDialog(Some(chosen), request.cast(), window, &(*request).filter, 1, std::ptr::null(), false);
+        SDL_ShowOpenFileDialog(
+            Some(chosen),
+            request.cast(),
+            window,
+            &(*request).filter,
+            1,
+            std::ptr::null(),
+            false,
+        );
     }
     receiver
 }
 
-/// A folder (`folder`) or a file of any type, to open.
+/// One picture of this device. `name` is what the dialog calls these files.
+pub fn choose_picture_file(window: *mut SDL_Window, name: &str) -> FileChoice {
+    if cfg!(target_os = "ios") {
+        return choose_on_ios(None);
+    }
+    struct Request {
+        sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
+        filter: SDL_DialogFileFilter,
+        _name: std::ffi::CString,
+    }
+    unsafe extern "C" fn chosen(
+        userdata: *mut std::ffi::c_void,
+        files: *const *const c_char,
+        _: i32,
+    ) {
+        // SDL calls once; the request keeps the filter and its name alive until this callback.
+        let request = unsafe { Box::from_raw(userdata.cast::<Request>()) };
+        let _ = request.sender.send(unsafe { chosen_path(files) });
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let name = std::ffi::CString::new(name).unwrap_or_default();
+    let request = Box::into_raw(Box::new(Request {
+        sender,
+        filter: SDL_DialogFileFilter {
+            name: name.as_ptr(),
+            pattern: c"png;jpg;jpeg;bmp".as_ptr(),
+        },
+        _name: name,
+    }));
+    // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
+    unsafe {
+        SDL_ShowOpenFileDialog(
+            Some(chosen),
+            request.cast(),
+            window,
+            &(*request).filter,
+            1,
+            std::ptr::null(),
+            false,
+        );
+    }
+    receiver
+}
+
+/// Moonlight's settings file, `Moonlight.conf` or a portable copy's `Moonlight.ini`. The dialog
+/// starts in `folder` where the system supports that, even one this process can't see.
+pub fn choose_moonlight_file(window: *mut SDL_Window, folder: Option<&str>) -> FileChoice {
+    if cfg!(target_os = "ios") {
+        return choose_on_ios(None);
+    }
+    struct Request {
+        sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
+        filter: SDL_DialogFileFilter,
+        _folder: Option<std::ffi::CString>,
+    }
+    unsafe extern "C" fn chosen(
+        userdata: *mut std::ffi::c_void,
+        files: *const *const c_char,
+        _: i32,
+    ) {
+        // SDL calls once; the request keeps the filter and the folder alive until this callback.
+        let request = unsafe { Box::from_raw(userdata.cast::<Request>()) };
+        let _ = request.sender.send(unsafe { chosen_path(files) });
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let folder = folder.and_then(|folder| std::ffi::CString::new(folder).ok());
+    // Its text stays where it is when the request takes the string over.
+    let start = folder
+        .as_ref()
+        .map_or(std::ptr::null(), |folder| folder.as_ptr());
+    let request = Box::into_raw(Box::new(Request {
+        sender,
+        filter: SDL_DialogFileFilter {
+            name: c"Moonlight".as_ptr(),
+            pattern: c"conf;ini".as_ptr(),
+        },
+        _folder: folder,
+    }));
+    // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
+    unsafe {
+        SDL_ShowOpenFileDialog(
+            Some(chosen),
+            request.cast(),
+            window,
+            &(*request).filter,
+            1,
+            start,
+            false,
+        );
+    }
+    receiver
+}
+
+/// A folder (`folder`) or a file of any type, to open. On iPhone and iPad the folder is Nightjar's
+/// own in the Files app: another app's is not Nightjar's to write to later.
 pub fn choose_path(window: *mut SDL_Window, folder: bool) -> FileChoice {
+    if cfg!(target_os = "ios") {
+        return if folder {
+            save_on_ios(None)
+        } else {
+            choose_on_ios(None)
+        };
+    }
     type Sender = std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>;
-    unsafe extern "C" fn chosen(userdata: *mut std::ffi::c_void, files: *const *const c_char, _: i32) {
+    unsafe extern "C" fn chosen(
+        userdata: *mut std::ffi::c_void,
+        files: *const *const c_char,
+        _: i32,
+    ) {
         // SDL calls once.
         let sender = unsafe { Box::from_raw(userdata.cast::<Sender>()) };
         let _ = sender.send(unsafe { chosen_path(files) });
@@ -208,9 +517,23 @@ pub fn choose_path(window: *mut SDL_Window, folder: bool) -> FileChoice {
     // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
     unsafe {
         if folder {
-            SDL_ShowOpenFolderDialog(Some(chosen), request.cast(), window, std::ptr::null(), false);
+            SDL_ShowOpenFolderDialog(
+                Some(chosen),
+                request.cast(),
+                window,
+                std::ptr::null(),
+                false,
+            );
         } else {
-            SDL_ShowOpenFileDialog(Some(chosen), request.cast(), window, std::ptr::null(), 0, std::ptr::null(), false);
+            SDL_ShowOpenFileDialog(
+                Some(chosen),
+                request.cast(),
+                window,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                false,
+            );
         }
     }
     receiver
@@ -222,7 +545,15 @@ pub type FilesChosen = Box<dyn FnOnce(Result<Vec<std::path::PathBuf>, String>) +
 /// Shows the system's dialog to open any number of files of any type. `done` gets them, on
 /// whatever thread SDL calls back on.
 pub fn choose_files(window: *mut SDL_Window, done: FilesChosen) {
-    unsafe extern "C" fn chosen(userdata: *mut std::ffi::c_void, files: *const *const c_char, _: i32) {
+    if cfg!(target_os = "ios") {
+        crate::ios_bridge::pick_files(None, true, done);
+        return;
+    }
+    unsafe extern "C" fn chosen(
+        userdata: *mut std::ffi::c_void,
+        files: *const *const c_char,
+        _: i32,
+    ) {
         // SDL calls once: NULL on an error, else a NULL-terminated list (empty when closed).
         let done = unsafe { Box::from_raw(userdata.cast::<FilesChosen>()) };
         let result = if files.is_null() {
@@ -232,7 +563,11 @@ pub fn choose_files(window: *mut SDL_Window, done: FilesChosen) {
             let mut at = files;
             // SAFETY: SDL's list ends with NULL and lives until this callback returns.
             while let Some(file) = unsafe { (*at).as_ref() } {
-                paths.push(std::path::PathBuf::from(unsafe { CStr::from_ptr(file) }.to_string_lossy().into_owned()));
+                paths.push(std::path::PathBuf::from(
+                    unsafe { CStr::from_ptr(file) }
+                        .to_string_lossy()
+                        .into_owned(),
+                ));
                 at = unsafe { at.add(1) };
             }
             Ok(paths)
@@ -241,8 +576,22 @@ pub fn choose_files(window: *mut SDL_Window, done: FilesChosen) {
     }
     let request = Box::into_raw(Box::new(done));
     // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
-    unsafe { SDL_ShowOpenFileDialog(Some(chosen), request.cast(), window, std::ptr::null(), 0, std::ptr::null(), true) };
+    unsafe {
+        SDL_ShowOpenFileDialog(
+            Some(chosen),
+            request.cast(),
+            window,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            true,
+        )
+    };
 }
+
+/// How many samples per channel an audio device takes at once unless its open asks for less
+/// (`SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES`): 10 ms at 48 kHz.
+pub const AUDIO_FRAMES: &CStr = c"480";
 
 pub fn set_hint(name: *const c_char, value: &CStr) {
     // SAFETY: both are NUL-terminated strings.
@@ -305,11 +654,99 @@ impl FullscreenModeCandidate {
             (self.h.max(0) as f32 * density).round() as i32,
         )
     }
+
+    /// Whether the mode counts in points that are not pixels: a scaled desktop's own.
+    fn scaled(self) -> bool {
+        self.pixel_density.is_finite()
+            && self.pixel_density > 0.0
+            && (self.pixel_density - 1.0).abs() > 0.001
+    }
 }
 
-/// Cocoa positions a fullscreen window using the previous desktop height. A mode
-/// that changes the logical size of a scaled desktop can leave a partial window
-/// or destabilize WindowServer. Still allow refresh-rate changes at the same size.
+/// What SDL does with a fullscreen window's display mode here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullscreenModes {
+    /// The display switches to it (Windows, X11).
+    Switch,
+    /// The display switches to it, at a price (`needs_display_mode_switch`).
+    MacSwitch,
+    /// Wayland: no display switches. The window only gets a surface of the mode's `w` x `h`, which
+    /// the compositor enlarges to the screen, at the refresh the desktop has. That surface has
+    /// density 1 whatever the mode says (SDL's `GetBufferSize`): a desktop at 200 % lists its 4K
+    /// screen as 3840x2160 and as 1920x1080 at density 2, and the second gives 1920x1080 pixels.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Surface,
+}
+
+impl FullscreenModes {
+    fn here() -> Self {
+        if cfg!(target_os = "macos") {
+            return Self::MacSwitch;
+        }
+        #[cfg(target_os = "linux")]
+        if video_driver_is("wayland") {
+            return Self::Surface;
+        }
+        Self::Switch
+    }
+}
+
+/// The entry of `modes` a stream of `target` (pixels, refresh) takes for exclusive fullscreen on
+/// `desktop`, or none to stay borderless.
+///
+/// On Wayland a surface as large as a scaled desktop's screen is borderless fullscreen's own, and
+/// that one keeps the desktop's density, so Nightjar's menus and the pointer keep their size.
+fn exclusive_mode(
+    system: FullscreenModes,
+    desktop: Option<FullscreenModeCandidate>,
+    modes: &[FullscreenModeCandidate],
+    target: (i32, i32, f32),
+) -> Option<usize> {
+    let macos = system == FullscreenModes::MacSwitch;
+    let geometry = |mode: FullscreenModeCandidate| (mode.w, mode.h, mode.pixel_density);
+    let (places, eligible): (Vec<usize>, Vec<FullscreenModeCandidate>) = modes
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, mode)| match system {
+            FullscreenModes::Surface => !mode.scaled(),
+            _ => compatible_fullscreen_geometry(macos, desktop.map(geometry), geometry(*mode)),
+        })
+        .unzip();
+    let density = desktop.map(|mode| mode.pixel_density);
+    let picked = pick_exclusive_fullscreen_mode(&eligible, target.0, target.1, target.2, density)?;
+    let chosen = eligible[picked];
+    let worth_it = match system {
+        FullscreenModes::Surface => !fills_scaled_desktop(desktop, chosen),
+        _ => needs_display_mode_switch(macos, desktop, chosen, target),
+    };
+    worth_it.then(|| places[picked])
+}
+
+/// Whether `chosen` has all the pixels of a scaled `desktop`. The desktop's points are rounded, so
+/// its pixels are known to within a point.
+fn fills_scaled_desktop(
+    desktop: Option<FullscreenModeCandidate>,
+    chosen: FullscreenModeCandidate,
+) -> bool {
+    desktop.filter(|mode| mode.scaled()).is_some_and(|mode| {
+        let (w, h) = mode.backing_pixels();
+        let point = mode.pixel_density.ceil() as i32;
+        chosen.w + point >= w && chosen.h + point >= h
+    })
+}
+
+/// Returns whether `candidate` `(w, h, pixel_density)` is eligible for an exclusive
+/// `SDL_SetWindowFullscreenMode` switch on `current`.
+///
+/// On macOS, `SDL_cocoamodes.m` merges duplicate HiDPI `CGDisplayModeRef`s from
+/// `kCGDisplayShowDuplicateLowResolutionModes` without preserving `IOFlags`, display mode IDs,
+/// HDR, or third-party virtual-scaling metadata, and applies the first duplicate via
+/// `CGDisplaySetDisplayMode`. Switching modes on a scaled/HiDPI macOS display (or switching
+/// between unscaled and HiDPI) can misposition the Cocoa window, drop HDR/scaling state, or
+/// trigger a DisplayPort/DCP link retrain that destabilizes WindowServer (nightjar#355).
+/// Keep borderless fullscreen on scaled macOS displays (`pixel_density > 1.0`) and allow
+/// exclusive mode switches only between unscaled `1.0x` modes.
 fn compatible_fullscreen_geometry(
     macos: bool,
     current: Option<(i32, i32, f32)>,
@@ -318,8 +755,69 @@ fn compatible_fullscreen_geometry(
     if !macos {
         return true;
     }
-    let Some((w, h, scale)) = current else { return true };
-    (scale <= 1.0 && candidate.2 <= 1.0) || (w, h, scale) == candidate
+    if candidate.2.is_finite() && candidate.2 > 1.0 {
+        return false;
+    }
+    let Some((_, _, scale)) = current else {
+        return true;
+    };
+    !scale.is_finite() || scale <= 1.0
+}
+
+/// Returns whether applying `chosen` via `SDL_SetWindowFullscreenMode` brings the stream (its
+/// pixels and refresh in `target`) anything, rather than being a switch that should stay borderless.
+///
+/// Non-macOS platforms always apply `chosen` (on Windows, exclusive fullscreen also changes DWM
+/// composition bypass and presentation timing even when the mode matches the desktop).
+/// On macOS, SDL3's `SDL_SetDisplayModeForDisplay` skips `Cocoa_SetDisplayMode` only on pointer
+/// equality (`mode == display->current_mode`), which is always false between
+/// `SDL_GetFullscreenDisplayModes` entries and `&display->desktop_mode`. Passing an already-active
+/// mode still runs `CGDisplayFade` and `CGDisplaySetDisplayMode` on stream start and exit.
+/// Every switch also sets up the link to an external display again. In the report of nightjar#355
+/// that happened three seconds into the stream, the display coprocessor stopped answering within a
+/// minute, and macOS restarted the Mac. So a display keeps a mode that already shows all of the
+/// stream evenly, and switches only for more of its pixels, for a refresh it lacks, or away from a
+/// refresh that is no whole multiple of the stream's rate (60 fps on 144 Hz), where pictures would
+/// stay for two and three refreshes in turn.
+fn needs_display_mode_switch(
+    macos: bool,
+    current: Option<FullscreenModeCandidate>,
+    chosen: FullscreenModeCandidate,
+    target: (i32, i32, f32),
+) -> bool {
+    if !macos {
+        return true;
+    }
+    if chosen.pixel_density.is_finite() && chosen.pixel_density > 1.0 {
+        return false;
+    }
+    let Some(cur) = current else {
+        return true;
+    };
+    if cur.pixel_density.is_finite() && cur.pixel_density > 1.0 {
+        return false;
+    }
+    let (width, height, refresh_hz) = target;
+    let more_pixels = chosen.w.min(width) > cur.w || chosen.h.min(height) > cur.h;
+    // A display that does not tell its refresh (0) is left alone.
+    let faster = cur.refresh_rate > 0.0
+        && cur.refresh_rate + 0.5 < refresh_hz
+        && cur.refresh_rate + 0.5 < chosen.refresh_rate;
+    let evener = cur.refresh_rate > 0.0
+        && !shows_evenly(cur.refresh_rate, refresh_hz)
+        && shows_evenly(chosen.refresh_rate, refresh_hz);
+    more_pixels || faster || evener
+}
+
+/// Whether each picture of a stream at `fps` stays for the same number of a display's refreshes.
+/// `nightjar_policy::vsync::rate_multiple` stops at the 4 a swap chain can hold; a 360 Hz display
+/// shows 60 fps evenly all the same.
+fn shows_evenly(refresh_hz: f32, fps: f32) -> bool {
+    let (refresh_hz, fps) = (f64::from(refresh_hz), f64::from(fps));
+    let multiple = (refresh_hz / fps).round();
+    multiple >= 1.0
+        && (refresh_hz - fps * multiple).abs()
+            <= nightjar_policy::vsync::RATE_TOLERANCE_HZ * multiple
 }
 
 /// Returns whether a fullscreen window's logical position and size cover `display_bounds`
@@ -395,7 +893,14 @@ pub fn pick_exclusive_fullscreen_mode(
                 None => ((density - 1.0).abs() * 100.0).round() as i64,
             };
             Some((
-                (exact_px, excess_px, below_target_hz, hz_delta_chz, density_delta, idx),
+                (
+                    exact_px,
+                    excess_px,
+                    below_target_hz,
+                    hz_delta_chz,
+                    density_delta,
+                    idx,
+                ),
                 idx,
             ))
         })
@@ -438,7 +943,9 @@ fn sdl_error_text() -> String {
 }
 
 /// Applies exclusive fullscreen with density-aware mode selection, falling back to borderless
-/// fullscreen when no compatible mode exists or the transition fails to cover the display.
+/// fullscreen when no compatible mode exists, the active macOS mode is scaled or already matches,
+/// a scaled Wayland desktop's whole screen is what the mode would give ([`exclusive_mode`]), or the
+/// transition fails to cover the display.
 ///
 /// # Safety
 /// Must be called on the main thread with a live `window`.
@@ -451,62 +958,66 @@ pub unsafe fn enter_exclusive_fullscreen(
     // SAFETY: caller guarantees `window` is live on the main thread.
     unsafe {
         let id = SDL_GetDisplayForWindow(window);
-        let current = SDL_GetCurrentDisplayMode(id).as_ref().map(|m| (m.w, m.h, m.pixel_density));
-        let preferred_density = current.map(|(_, _, density)| density);
-        let mut count = 0;
-        let list = SDL_GetFullscreenDisplayModes(id, &mut count);
+        let current = SDL_GetCurrentDisplayMode(id)
+            .as_ref()
+            .map(|m| FullscreenModeCandidate {
+                w: m.w,
+                h: m.h,
+                pixel_density: m.pixel_density,
+                refresh_rate: m.refresh_rate,
+            });
+        let skip_macos_scaled = cfg!(target_os = "macos")
+            && current.is_some_and(|m| m.pixel_density.is_finite() && m.pixel_density > 1.0);
         let mut applied_exclusive = false;
-        if !list.is_null() && count > 0 {
-            let mut mode_ptrs: Vec<*const SDL_DisplayMode> = Vec::with_capacity(count as usize);
-            let mut candidates: Vec<FullscreenModeCandidate> = Vec::with_capacity(count as usize);
-            for i in 0..count as usize {
-                let ptr = *list.add(i);
-                if let Some(m) = ptr.as_ref() {
-                    if !compatible_fullscreen_geometry(
-                        cfg!(target_os = "macos"), current, (m.w, m.h, m.pixel_density),
-                    ) {
-                        continue;
+        if !skip_macos_scaled {
+            let mut count = 0;
+            let list = SDL_GetFullscreenDisplayModes(id, &mut count);
+            if !list.is_null() && count > 0 {
+                let (mode_ptrs, modes): (
+                    Vec<*const SDL_DisplayMode>,
+                    Vec<FullscreenModeCandidate>,
+                ) = (0..count as usize)
+                    .filter_map(|i| {
+                        let ptr: *const SDL_DisplayMode = *list.add(i);
+                        let m = ptr.as_ref()?;
+                        let mode = FullscreenModeCandidate {
+                            w: m.w,
+                            h: m.h,
+                            pixel_density: m.pixel_density,
+                            refresh_rate: m.refresh_rate,
+                        };
+                        Some((ptr, mode))
+                    })
+                    .unzip();
+                if let Some(idx) = exclusive_mode(
+                    FullscreenModes::here(),
+                    current,
+                    &modes,
+                    (target_w_px, target_h_px, target_refresh_hz),
+                ) {
+                    let chosen = modes[idx];
+                    if SDL_SetWindowFullscreenMode(window, mode_ptrs[idx]) {
+                        applied_exclusive = true;
+                    } else {
+                        eprintln!(
+                            "nightjar: SDL_SetWindowFullscreenMode({}x{}@{:.2}x {:.2}Hz) failed: {}; falling back to borderless",
+                            chosen.w,
+                            chosen.h,
+                            chosen.pixel_density,
+                            chosen.refresh_rate,
+                            sdl_error_text()
+                        );
                     }
-                    mode_ptrs.push(ptr);
-                    candidates.push(FullscreenModeCandidate {
-                        w: m.w,
-                        h: m.h,
-                        pixel_density: m.pixel_density,
-                        refresh_rate: m.refresh_rate,
-                    });
                 }
+                SDL_free(list.cast());
+            } else if !list.is_null() {
+                SDL_free(list.cast());
             }
-            if let Some(idx) = pick_exclusive_fullscreen_mode(
-                &candidates,
-                target_w_px,
-                target_h_px,
-                target_refresh_hz,
-                preferred_density,
-            ) {
-                let chosen_ptr = mode_ptrs[idx];
-                let chosen = &candidates[idx];
-                if SDL_SetWindowFullscreenMode(window, chosen_ptr) {
-                    applied_exclusive = true;
-                } else {
-                    eprintln!(
-                        "nightjar: SDL_SetWindowFullscreenMode({}x{}@{:.2}x {:.2}Hz) failed: {}; falling back to borderless",
-                        chosen.w,
-                        chosen.h,
-                        chosen.pixel_density,
-                        chosen.refresh_rate,
-                        sdl_error_text()
-                    );
-                }
-            }
-            SDL_free(list.cast());
-        } else if !list.is_null() {
-            SDL_free(list.cast());
         }
-        if !applied_exclusive && !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
-            eprintln!(
-                "nightjar: SDL_SetWindowFullscreenMode(borderless) failed: {}",
-                sdl_error_text()
-            );
+        if !applied_exclusive {
+            set_window_fullscreen(window, true);
+            sync_window(window);
+            return;
         }
         let entered = SDL_SetWindowFullscreen(window, true);
         if !entered {
@@ -524,9 +1035,18 @@ pub unsafe fn enter_exclusive_fullscreen(
         }
         let is_fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
         // A Wayland compositor need not expose the window's screen position.
-        let misplaced = cfg!(target_os = "macos") && window_covers_display(window) == Some(false);
-        if applied_exclusive && (!entered || !synced || !is_fullscreen || misplaced) {
-            eprintln!("nightjar: exclusive fullscreen did not cover the display; retrying borderless fullscreen");
+        let macos = cfg!(target_os = "macos");
+        let mut misplaced = macos && window_covers_display(window) == Some(false);
+        if misplaced && synced && is_fullscreen {
+            // SDL placed the window by the height the display had before the switch. The same mode
+            // again only places it anew; going back would switch the display a second time at once.
+            SDL_SetWindowFullscreenMode(window, SDL_GetWindowFullscreenMode(window));
+            misplaced = window_covers_display(window) == Some(false);
+        }
+        if !entered || !synced || !is_fullscreen || misplaced {
+            eprintln!(
+                "nightjar: exclusive fullscreen did not cover the display; retrying borderless fullscreen"
+            );
             if !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
                 eprintln!(
                     "nightjar: SDL_SetWindowFullscreenMode(borderless) failed: {}",
@@ -598,7 +1118,10 @@ pub unsafe fn sync_window(window: *mut SDL_Window) {
 /// While streaming, Alt+F4 goes to the PC's game instead of closing Nightjar, as in Moonlight
 /// (and V+): the stream's own quit shortcut and the window's close button still end it.
 pub fn alt_f4_to_host(streaming: bool) {
-    set_hint(SDL_HINT_WINDOWS_CLOSE_ON_ALT_F4, if streaming { c"0" } else { c"1" });
+    set_hint(
+        SDL_HINT_WINDOWS_CLOSE_ON_ALT_F4,
+        if streaming { c"0" } else { c"1" },
+    );
 }
 
 /// Before SDL starts: SDL would keep the screen awake for as long as a window exists ("Playing a
@@ -606,7 +1129,10 @@ pub fn alt_f4_to_host(streaming: bool) {
 /// [`keep_screen_awake`] holds it only while a stream runs.
 pub fn screen_sleeps_outside_streams() {
     set_hint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, c"1");
-    set_hint(SDL_HINT_SCREENSAVER_INHIBIT_ACTIVITY_NAME, c"Streaming a game");
+    set_hint(
+        SDL_HINT_SCREENSAVER_INHIBIT_ACTIVITY_NAME,
+        c"Streaming a game",
+    );
 }
 
 /// While streaming the screen stays awake: the desktop counts no controller input as activity.
@@ -627,7 +1153,7 @@ pub fn keep_screen_awake(streaming: bool) {
 pub const LAUNCHER_AWAKE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// The launcher's hold on the screen: awake for [`LAUNCHER_AWAKE`] after controller input or a
-/// stream, then free to sleep.
+/// stream and while something needs it, then free to sleep.
 #[derive(Default)]
 pub struct LauncherAwake {
     until: Option<std::time::Instant>,
@@ -644,10 +1170,10 @@ impl LauncherAwake {
         self.until.is_some_and(|until| now < until)
     }
 
-    /// Sets SDL's screen saver to [`Self::wants`], on each launcher frame (never during a stream,
-    /// which holds the screen itself).
-    pub fn apply(&self, now: std::time::Instant) {
-        let want = self.wants(now);
+    /// Sets SDL's screen saver to [`Self::wants`], or off while `needed`, on each launcher frame
+    /// (never during a stream, which holds the screen itself).
+    pub fn apply(&self, now: std::time::Instant, needed: bool) {
+        let want = needed || self.wants(now);
         // SAFETY: a plain SDL query.
         if want == unsafe { SDL_ScreenSaverEnabled() } {
             keep_screen_awake(want);
@@ -669,9 +1195,13 @@ pub fn preferred_languages() -> Vec<String> {
         for i in 0..usize::try_from(count).unwrap_or(0) {
             let locale = *list.add(i);
             if !locale.is_null() && !(*locale).language.is_null() {
-                let mut code = CStr::from_ptr((*locale).language).to_string_lossy().to_ascii_lowercase();
+                let mut code = CStr::from_ptr((*locale).language)
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
                 if !(*locale).country.is_null() {
-                    let country = CStr::from_ptr((*locale).country).to_string_lossy().to_ascii_lowercase();
+                    let country = CStr::from_ptr((*locale).country)
+                        .to_string_lossy()
+                        .to_ascii_lowercase();
                     if !country.is_empty() {
                         code = format!("{code}-{country}");
                     }
@@ -691,14 +1221,23 @@ pub fn exclude_from_capture_if_asked(window: *mut SDL_Window) {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
         if !std::env::var_os("NIGHTJAR_EXCLUDE_FROM_CAPTURE").is_some_and(|v| v == "1") {
             return;
         }
         // SAFETY: a live window; the property is its HWND.
-        let hwnd = unsafe { SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, std::ptr::null_mut()) };
+        let hwnd = unsafe {
+            SDL_GetPointerProperty(
+                SDL_GetWindowProperties(window),
+                SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+                std::ptr::null_mut(),
+            )
+        };
         // SAFETY: the window belongs to this process, which is what the call requires.
-        if let Err(error) = unsafe { SetWindowDisplayAffinity(HWND(hwnd), WDA_EXCLUDEFROMCAPTURE) } {
+        if let Err(error) = unsafe { SetWindowDisplayAffinity(HWND(hwnd), WDA_EXCLUDEFROMCAPTURE) }
+        {
             eprintln!("nightjar: could not keep the window out of screen capture: {error}");
         }
     }
@@ -714,7 +1253,12 @@ pub fn exclude_from_capture_if_asked(window: *mut SDL_Window) {
 fn title_bar_attributes(background: [u8; 3], text: [u8; 3]) -> [(i32, u32); 4] {
     let colorref = |c: [u8; 3]| u32::from(c[0]) | u32::from(c[1]) << 8 | u32::from(c[2]) << 16;
     // DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR.
-    [(20, 1), (34, colorref(background)), (35, colorref(background)), (36, colorref(text))]
+    [
+        (20, 1),
+        (34, colorref(background)),
+        (35, colorref(background)),
+        (36, colorref(text)),
+    ]
 }
 
 /// The number an older Windows knows a refused title bar attribute by: Windows 10 1809 to 1909
@@ -727,7 +1271,11 @@ fn title_bar_fallback(attribute: i32) -> Option<i32> {
 /// What a refused title bar attribute needs, for the log.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn title_bar_needs(attribute: i32) -> &'static str {
-    if attribute == 20 { "Windows 10 1809 or later" } else { "Windows 11" }
+    if attribute == 20 {
+        "Windows 10 1809 or later"
+    } else {
+        "Windows 11"
+    }
 }
 
 /// Gives the Windows title bar the launcher's colours: dark mode and the page's background as the
@@ -739,22 +1287,39 @@ pub fn blend_title_bar(window: *mut SDL_Window, background: [u8; 3], text: [u8; 
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+        use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
         // SAFETY: a live window; the property is its HWND.
-        let hwnd = unsafe { SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, std::ptr::null_mut()) };
+        let hwnd = unsafe {
+            SDL_GetPointerProperty(
+                SDL_GetWindowProperties(window),
+                SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+                std::ptr::null_mut(),
+            )
+        };
         if hwnd.is_null() {
             eprintln!("nightjar: title bar colours: the window has no HWND");
             return;
         }
         // SAFETY: the window belongs to this process; the value is a 4-byte BOOL or COLORREF.
-        let apply = |attribute: i32, value: u32| unsafe { DwmSetWindowAttribute(HWND(hwnd), DWMWINDOWATTRIBUTE(attribute), (&raw const value).cast(), 4) };
+        let apply = |attribute: i32, value: u32| unsafe {
+            DwmSetWindowAttribute(
+                HWND(hwnd),
+                DWMWINDOWATTRIBUTE(attribute),
+                (&raw const value).cast(),
+                4,
+            )
+        };
         for (attribute, value) in title_bar_attributes(background, text) {
-            let set = apply(attribute, value).or_else(|error| match title_bar_fallback(attribute) {
-                Some(older) => apply(older, value).map_err(|_| error),
-                None => Err(error),
-            });
+            let set =
+                apply(attribute, value).or_else(|error| match title_bar_fallback(attribute) {
+                    Some(older) => apply(older, value).map_err(|_| error),
+                    None => Err(error),
+                });
             if let Err(error) = set {
-                eprintln!("nightjar: title bar attribute {attribute} not set (needs {}): {error}", title_bar_needs(attribute));
+                eprintln!(
+                    "nightjar: title bar attribute {attribute} not set (needs {}): {error}",
+                    title_bar_needs(attribute)
+                );
             }
         }
     }
@@ -819,7 +1384,19 @@ pub fn capture_screenshot(renderer: *mut SDL_Renderer) -> Result<CapturedScreens
     }
 }
 
-/// Encodes captured pixels as a PNG at `path`, then trims the screenshots folder.
+/// Copies the renderer's current back buffer into a tight RGBA8888 buffer in memory
+/// without encoding PNG or writing to disk. Call before presenting on the render thread.
+pub fn capture_frame_rgba(renderer: *mut SDL_Renderer) -> Result<(u32, u32, Vec<u8>), String> {
+    let CapturedScreenshot {
+        pixels,
+        width,
+        height,
+    } = capture_screenshot(renderer)?;
+    Ok((width, height, pixels))
+}
+
+/// Encodes captured pixels as a PNG at `path`. Scripted demo exports can be
+/// arbitrary filenames, and never trigger cleanup in their destination.
 fn encode_screenshot(captured: CapturedScreenshot, path: &Path) -> Result<PathBuf, String> {
     let CapturedScreenshot {
         mut pixels,
@@ -834,7 +1411,10 @@ fn encode_screenshot(captured: CapturedScreenshot, path: &Path) -> Result<PathBu
     }
     image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
         .map_err(|e| e.to_string())?;
-    if let Some(dir) = path.parent() {
+    if !KEEPS_ALL_SCREENSHOTS
+        && managed_screenshot(path)
+        && let Some(dir) = path.parent()
+    {
         trim_screenshots(dir);
     }
     Ok(path.to_path_buf())
@@ -906,7 +1486,11 @@ pub fn screenshot_async(renderer: *mut SDL_Renderer, path: PathBuf) -> Result<()
     screenshot_async_with_waker(renderer, path, || {})
 }
 
-/// Screenshots kept in the folder: the newest this many, within this total size.
+/// iPhone and iPad: the folder is the player's own, in the Files app, and a picture there goes only
+/// when they delete it.
+const KEEPS_ALL_SCREENSHOTS: bool = cfg!(target_os = "ios");
+
+/// Screenshots kept in the folder elsewhere: the newest this many, within this total size.
 const MAX_SCREENSHOTS: usize = 30;
 const MAX_SCREENSHOT_BYTES: u64 = 512 << 20;
 
@@ -930,7 +1514,19 @@ fn screenshots_to_trim(mut shots: Vec<(PathBuf, SystemTime, u64)>) -> Vec<PathBu
     trim
 }
 
-/// Deletes screenshots past the retention cap in `dir`, oldest first.
+/// The launcher and stream shortcuts both use Unix milliseconds. The
+/// destination may be a shared pictures folder, so leave other PNGs alone.
+fn managed_screenshot(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.strip_prefix("nightjar-launcher-")
+        .or_else(|| name.strip_prefix("nightjar-stream-"))
+        .and_then(|tail| tail.strip_suffix(".png"))
+        .is_some_and(|stamp| stamp.len() == 13 && stamp.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Deletes only Nightjar screenshots past the retention cap in `dir`.
 fn trim_screenshots(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -939,13 +1535,10 @@ fn trim_screenshots(dir: &Path) {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            let png = path
-                .extension()
-                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("png"));
-            let meta = entry.metadata().ok()?;
-            if !png || !meta.is_file() {
+            if !managed_screenshot(&path) || !entry.file_type().ok()?.is_file() {
                 return None;
             }
+            let meta = entry.metadata().ok()?;
             Some((path, meta.modified().ok()?, meta.len()))
         })
         .collect();
@@ -964,3 +1557,7 @@ mod pq_present_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "window_target_tests.rs"]
 mod window_target_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "wayland_fullscreen_tests.rs"]
+mod wayland_fullscreen_tests;

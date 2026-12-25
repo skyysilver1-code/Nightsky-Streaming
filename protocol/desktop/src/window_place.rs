@@ -3,7 +3,9 @@
 
 use sdl3_sys::everything::*;
 
-pub use nightjar_desktop_config::window_place_types::{record, restore, Placement, Rect, Seen};
+pub use nightjar_desktop_config::window_place_types::{
+    Placement, Rect, Seen, record, restore, saved_display, whole,
+};
 
 /// Each display's name and usable bounds (without the taskbar).
 fn displays() -> Vec<(SDL_DisplayID, String, Rect)> {
@@ -23,9 +25,20 @@ fn displays() -> Vec<(SDL_DisplayID, String, Rect)> {
                 let name = if name.is_null() {
                     String::new()
                 } else {
-                    std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned()
+                    std::ffi::CStr::from_ptr(name)
+                        .to_string_lossy()
+                        .into_owned()
                 };
-                (id, name, Rect { x: r.x, y: r.y, w: r.w, h: r.h })
+                (
+                    id,
+                    name,
+                    Rect {
+                        x: r.x,
+                        y: r.y,
+                        w: r.w,
+                        h: r.h,
+                    },
+                )
             })
             .collect();
         SDL_free(ids.cast());
@@ -41,7 +54,15 @@ pub fn display_bounds() -> Vec<(SDL_DisplayID, Rect)> {
             let mut r = SDL_Rect::default();
             // SAFETY: an id SDL just listed; on failure the bounds stay empty.
             unsafe { SDL_GetDisplayBounds(id, &mut r) };
-            (id, Rect { x: r.x, y: r.y, w: r.w, h: r.h })
+            (
+                id,
+                Rect {
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                },
+            )
         })
         .collect()
 }
@@ -68,12 +89,60 @@ pub fn move_to_display_at(window: *mut SDL_Window, point: (i32, i32)) -> bool {
     note_wayland_placement();
     // SAFETY: a live window on the main thread; the point is plain data.
     unsafe {
-        let id = SDL_GetDisplayForPoint(&SDL_Point { x: point.0, y: point.1 });
+        let id = SDL_GetDisplayForPoint(&SDL_Point {
+            x: point.0,
+            y: point.1,
+        });
         if id == 0 {
             return false;
         }
         let centred = SDL_WINDOWPOS_CENTERED_DISPLAY(id);
         SDL_SetWindowPosition(window, centred, centred)
+    }
+}
+
+/// The display the new window is moved to next, by [`move_to_display_at`] (`point`) or [`apply`]
+/// (`saved`). None: it stays on the primary one.
+pub fn opens_on(point: Option<(i32, i32)>, saved: Option<&Placement>) -> Option<SDL_DisplayID> {
+    if let Some((x, y)) = point {
+        // SAFETY: a display query on the main thread; the point is plain data.
+        let id = unsafe { SDL_GetDisplayForPoint(&SDL_Point { x, y }) };
+        return (id != 0).then_some(id);
+    }
+    let (ids, named): (Vec<_>, Vec<_>) = displays()
+        .into_iter()
+        .map(|(id, name, rect)| (id, (name, rect)))
+        .unzip();
+    saved_display(saved?, &named).map(|index| ids[index])
+}
+
+/// `SDL_CreateWindow`, on `display` when one is given. SDL gives a window the HDR state of the display
+/// it is created on and leaves that behind when the window moves, so a window created on the primary
+/// display and then moved never saw the HDR of a second monitor.
+///
+/// # Safety
+/// On the main thread, with SDL's video initialized.
+pub unsafe fn create(
+    title: &std::ffi::CStr,
+    (width, height): (i32, i32),
+    flags: SDL_WindowFlags,
+    display: Option<SDL_DisplayID>,
+) -> *mut SDL_Window {
+    // SAFETY: as the caller promises; SDL copies the title, and the properties are destroyed here.
+    unsafe {
+        let props = SDL_CreateProperties();
+        SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title.as_ptr());
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width.into());
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height.into());
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags.0 as i64);
+        if let Some(display) = display {
+            let centred = SDL_WINDOWPOS_CENTERED_DISPLAY(display).into();
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, centred);
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, centred);
+        }
+        let window = SDL_CreateWindowWithProperties(props);
+        SDL_DestroyProperties(props);
+        window
     }
 }
 
@@ -107,6 +176,46 @@ pub fn apply(window: *mut SDL_Window, saved: Option<&Placement>) {
             SDL_MaximizeWindow(window);
         }
     }
+}
+
+/// Where a new window can be so that all of it is on the display `wanted` lies on ([`whole`]); `wanted`
+/// itself when SDL can't tell.
+pub fn on_screen(window: *mut SDL_Window, wanted: Rect) -> Rect {
+    let place = SDL_Rect {
+        x: wanted.x,
+        y: wanted.y,
+        w: wanted.w,
+        h: wanted.h,
+    };
+    // SAFETY: a display query on the main thread; the rectangle is plain data.
+    within(window, wanted, unsafe { SDL_GetDisplayForRect(&place) })
+}
+
+/// [`on_screen`] for an open window that gets another size. It stays on its display, although the middle
+/// of the new size may lie on the next one.
+pub fn on_its_screen(window: *mut SDL_Window, wanted: Rect) -> Rect {
+    // SAFETY: a live window on the main thread.
+    within(window, wanted, unsafe { SDL_GetDisplayForWindow(window) })
+}
+
+fn within(window: *mut SDL_Window, wanted: Rect, display: SDL_DisplayID) -> Rect {
+    let mut usable = SDL_Rect::default();
+    let (mut top, mut left, mut bottom, mut right) = (0, 0, 0, 0);
+    // SAFETY: a live window on the main thread; on failure the borders stay 0.
+    let known = unsafe {
+        SDL_GetWindowBordersSize(window, &mut top, &mut left, &mut bottom, &mut right);
+        SDL_GetDisplayUsableBounds(display, &mut usable)
+    };
+    if !known {
+        return wanted;
+    }
+    let usable = Rect {
+        x: usable.x,
+        y: usable.y,
+        w: usable.w,
+        h: usable.h,
+    };
+    whole(wanted, usable, (top, left, bottom, right))
 }
 
 /// The window's place now, to save at exit (see [`record`]); None when it is minimized or its
@@ -148,12 +257,19 @@ fn minimum_size(scale: f32, room: Option<(i32, i32)>) -> (i32, i32) {
 }
 
 fn usable_room(window: *mut SDL_Window) -> Option<(i32, i32)> {
-    let mut usable = SDL_Rect { x: 0, y: 0, w: 0, h: 0 };
+    let mut usable = SDL_Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
     let (mut top, mut left, mut bottom, mut right) = (0, 0, 0, 0);
     // SAFETY: the window is alive, on the main thread; all out pointers are live.
     unsafe {
         if !SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &mut usable) {
-            eprintln!("nightjar: the display's usable area is unknown, the window's minimum is not capped");
+            eprintln!(
+                "nightjar: the display's usable area is unknown, the window's minimum is not capped"
+            );
             return None;
         }
         if !SDL_GetWindowBordersSize(window, &mut top, &mut left, &mut bottom, &mut right) {
@@ -203,7 +319,11 @@ mod minimum_tests {
         assert_eq!(minimum_size(1.0, None), (720, 490));
         assert_eq!(minimum_size(1.5, None), (1080, 735));
         assert_eq!(minimum_size(0.0, None), (720, 490), "a failed read");
-        assert_eq!(minimum_size(1.0, Some((1920, 1040))), (720, 490), "room to spare");
+        assert_eq!(
+            minimum_size(1.0, Some((1920, 1040))),
+            (720, 490),
+            "room to spare"
+        );
     }
 
     #[test]
@@ -218,9 +338,25 @@ mod minimum_tests {
 
     #[test]
     fn retina_and_wayland_hidpi_do_not_double_scale_minimum_size() {
-        assert_eq!(minimum_size_scale(2.0, 2.0), 1.0, "macOS Retina / Wayland 2x points");
-        assert_eq!(minimum_size_scale(1.5, 1.5), 1.0, "Wayland 150% fractional points");
-        assert_eq!(minimum_size_scale(1.5, 1.0), 1.5, "Windows 150% physical pixels");
-        assert_eq!(minimum_size_scale(0.0, 2.0), 1.0, "invalid display scale falls back");
+        assert_eq!(
+            minimum_size_scale(2.0, 2.0),
+            1.0,
+            "macOS Retina / Wayland 2x points"
+        );
+        assert_eq!(
+            minimum_size_scale(1.5, 1.5),
+            1.0,
+            "Wayland 150% fractional points"
+        );
+        assert_eq!(
+            minimum_size_scale(1.5, 1.0),
+            1.5,
+            "Windows 150% physical pixels"
+        );
+        assert_eq!(
+            minimum_size_scale(0.0, 2.0),
+            1.0,
+            "invalid display scale falls back"
+        );
     }
 }

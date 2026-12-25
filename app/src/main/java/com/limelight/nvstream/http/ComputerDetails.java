@@ -77,7 +77,15 @@ public class ComputerDetails {
     }
 
     // Persistent attributes
+    /** Local registry key, including any port the host manager assigned. */
     public String uuid;
+    /** Exact serverinfo uniqueid supplied by the registry. Never derive it from a key's spelling. */
+    public String serverId;
+
+    public String serverId() {
+        return serverId != null ? serverId : uuid;
+    }
+
     public String name;
     /**
      * The name this device shows instead of {@link #name}, set by the user and kept in HostNames. It is
@@ -88,6 +96,8 @@ public class ComputerDetails {
     public AddressTuple localAddress;
     public AddressTuple remoteAddress;
     public AddressTuple manualAddress;
+    /** Only while a typed address is added: it named no port, so the ports beside another host are asked too. */
+    public boolean typedWithoutPort;
     public AddressTuple ipv6Address;
     /**
      * The known address the user chose to always connect through, or null for the automatic pick
@@ -123,6 +133,17 @@ public class ComputerDetails {
     public String internetPath;
     /** Why no path reached a PC that gave this device internet play details, in words; null otherwise. Not saved. */
     public String unreachable;
+    /** The PC gave this device its key for Play over the internet. Not saved here: the engine keeps it. */
+    public boolean internetKey;
+    /** The PC has an address outside its network that the player gave it, such as a VPN's (away.rs). Not saved here. */
+    public boolean ownWay;
+    /** The last poll found this PC offline, from another network than the PC's own. Not saved. */
+    public boolean fromAway;
+    /**
+     * What to do about an offline PC from another network, for Away.adviceText; Away.NONE for nothing. A PC that is not
+     * known to be offline yet has it only while it is looked for over the internet. Not saved.
+     */
+    public int awayAdvice = -1;
     /**
      * The last poll reached none of the PC's addresses, and at one of them another certificate than the pinned one
      * answered: another PC or program answers in its place. Not saved.
@@ -212,6 +233,7 @@ public class ComputerDetails {
         this.pinnedAddress = details.pinnedAddress;
         update(details);
         this.alias = details.alias;
+        this.typedWithoutPort = details.typedWithoutPort;
     }
 
     /** The PC's known addresses without repeats, in the automatic pick's order: local, manual, remote, IPv6. */
@@ -244,9 +266,14 @@ public class ComputerDetails {
         this.state = details.state;
         this.internetPath = details.internetPath;
         this.unreachable = details.unreachable;
+        this.internetKey = details.internetKey;
+        this.ownWay = details.ownWay;
+        this.fromAway = details.fromAway;
+        this.awayAdvice = details.awayAdvice;
         this.anotherCertificate = details.anotherCertificate;
         this.name = details.name;
         this.uuid = details.uuid;
+        this.serverId = details.serverId;
         if (details.activeAddress != null) {
             this.activeAddress = details.activeAddress;
         }
@@ -316,14 +343,14 @@ public class ComputerDetails {
      */
     public Object[] fields() {
         return new Object[] {
-                uuid, name, alias, localAddress, remoteAddress, manualAddress, ipv6Address, pinnedAddress,
+                uuid, serverId, name, alias, localAddress, remoteAddress, manualAddress, ipv6Address, pinnedAddress,
                 macAddress, serverCert, state, activeAddress, httpsPort, externalPort, pairState, runningGameId,
                 sessionIdle, runningGameUuid, rawAppList, nvidiaServer, permission, caps, encoderBitrateSupported,
                 encoderBitrateKbps, initialEncoderBitrateKbps, new ArrayList<>(serverCommands), frameLimiterEnabled,
                 virtualDisplayFrameLimiterEnabled, frameLimiterFpsLimitMilliHz, pyroWaveHostLinkMbps,
                 pyroWaveBandwidthProbeBytes, pyroWaveBurstProbe, pyroWaveCriticalFecPercentage,
                 pyroWaveMinParityShards, packed444Modes, hostPlatform, hostLastFailure, internetPath, unreachable,
-                anotherCertificate,
+                anotherCertificate, internetKey, ownWay, fromAway, awayAdvice, typedWithoutPort,
         };
     }
 

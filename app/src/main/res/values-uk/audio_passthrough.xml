@@ -2,4 +2,13 @@
 <resources>
     <string name="title_checkbox_audio_passthrough">Наскрізний вивід звуку</string>
     <string name="summary_checkbox_audio_passthrough">Надсилати нативний Dolby або багатоканальний PCM напряму на сумісні ТВ, саундбари чи ресивери. Dolby додає до ~30 мс затримки; потрібна підтримка ПК.</string>
+    <string name="title_list_audio_passthrough_format">Формат наскрізного виводу</string>
+    <string name="summary_list_audio_passthrough_format">«Автоматично» надає перевагу PCM. Dolby для стерео або 5.1 можна вибрати для наступної трансляції; якщо він недоступний, використовуватиметься Opus.</string>
+    <string name="audio_passthrough_auto">Автоматично</string>
+    <string name="audio_passthrough_ac3">Лише Dolby Digital (AC3)</string>
+    <string name="audio_passthrough_eac3">Лише Dolby Digital Plus (E-AC3)</string>
+    <string name="audio_passthrough_output_fallback">Цей аудіовихід або конфігурація динаміків не підтримує %1$s. Використовується Opus.</string>
+    <string name="audio_passthrough_host_fallback">ПК не підтвердив формат %1$s. Використовується Opus.</string>
+    <string name="audio_output_stereo_only">Цей вихід відтворює лише стерео, тому об’ємний звук зводиться у два канали.</string>
+    <string name="audio_output_dolby_only">Цей вихід приймає об’ємний звук лише в Dolby. Щоб чути 5.1, увімкніть «%1$s» у розділі «Налаштування › Звук».</string>
 </resources>

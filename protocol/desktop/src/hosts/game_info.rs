@@ -7,11 +7,12 @@ use nightjar_policy::game_info::job::{Game, Keys};
 use super::*;
 
 /// A cover the PC left out, for the SteamGridDB worker: it lands as the cover of `app` at
-/// `version`, sized for `scale`.
+/// `version`, sized for `scale`. Without a version the app shows another picture, and what is found
+/// stands beside that one ([`Event::AutomaticArt`]); this alone is answered when nothing is found.
 pub struct CoverJob {
     pub id: u64,
     pub app: i32,
-    pub version: String,
+    pub version: Option<String>,
     pub game: Game,
     pub scale: f32,
 }
@@ -27,31 +28,91 @@ pub(super) struct CoverFallback {
 }
 
 impl CoverFallback {
+    /// SteamGridDB's cover from disk, as the cover of `app` at `version`. None when it was never found, or
+    /// its file is gone.
+    pub(super) fn kept(&self, id: u64, app: i32, version: &str, scale: f32) -> Option<Event> {
+        let kept = self.info.kept_cover(&self.game)?;
+        let (image, prepared, sized) = super::covers::cover_from(Some(kept), scale);
+        image.is_some().then(|| Event::Art {
+            id,
+            app,
+            version: version.to_owned(),
+            image,
+            prepared,
+            sized,
+        })
+    }
+
     /// Fills the gap for `app` at `version`: SteamGridDB's cover from disk when it is there, as the
     /// cover itself; else the PC's answer (`pc`, no cover) now and the cover from the SteamGridDB
     /// worker after it, in that order, so the PC's empty answer never lands over it.
-    pub(super) fn fill(self, id: u64, app: i32, version: String, scale: f32, pc: Option<Vec<u8>>) -> Option<Event> {
-        if let Some(kept) = self.info.kept_cover(&self.game) {
-            let (image, ambient, prepared, sized) = super::covers::art_and_ambient(Some(kept), scale);
-            if image.is_some() {
-                return Some(Event::Art { id, app, version, image, ambient, prepared, sized });
-            }
+    pub(super) fn fill(
+        self,
+        id: u64,
+        app: i32,
+        version: String,
+        scale: f32,
+        pc: Option<Vec<u8>>,
+    ) -> Option<Event> {
+        if let Some(kept) = self.kept(id, app, &version, scale) {
+            return Some(kept);
         }
         if self.offline {
             return Some(Event::ArtAway { id, app, version });
         }
-        let (image, ambient, prepared, sized) = super::covers::art_and_ambient(pc, scale);
-        if self.events.send(Event::Art { id, app, version: version.clone(), image, ambient, prepared, sized }).is_ok() {
+        let (image, prepared, sized) = super::covers::cover_from(pc, scale);
+        if self
+            .events
+            .send(Event::Art {
+                id,
+                app,
+                version: version.clone(),
+                image,
+                prepared,
+                sized,
+            })
+            .is_ok()
+        {
             (self.waker)();
         }
-        let _ = self.worker.send(CoverJob { id, app, version, game: self.game, scale });
+        let _ = self.worker.send(CoverJob {
+            id,
+            app,
+            version: Some(version),
+            game: self.game,
+            scale,
+        });
         None
+    }
+
+    /// SteamGridDB's cover for `app`, which shows another picture: from disk, else from the
+    /// SteamGridDB worker.
+    pub(super) fn preview(self, id: u64, app: i32, scale: f32) -> Option<Event> {
+        let kept = self.info.kept_cover(&self.game);
+        let (image, ..) = super::covers::cover_from(kept, scale);
+        if image.is_none() && !self.offline {
+            let _ = self.worker.send(CoverJob {
+                id,
+                app,
+                version: None,
+                game: self.game,
+                scale,
+            });
+            return None;
+        }
+        Some(Event::AutomaticArt { id, app, image })
     }
 
     /// Asks the SteamGridDB worker for the cover again, sized for `scale`.
     pub(super) fn sharpen(self, id: u64, app: i32, version: String, scale: f32) {
         if !self.offline {
-            let _ = self.worker.send(CoverJob { id, app, version, game: self.game, scale });
+            let _ = self.worker.send(CoverJob {
+                id,
+                app,
+                version: Some(version),
+                game: self.game,
+                scale,
+            });
         }
     }
 }
@@ -64,20 +125,41 @@ impl Hosts {
         let events = self.sender.clone();
         let waker = self.waker.clone();
         let worker = info.clone();
-        let started = std::thread::Builder::new().name("nightjar-game-art".into()).spawn(move || {
-            for CoverJob { id, app, version, game, scale } in jobs {
-                let Some(decoded) = worker.cover(&game) else { continue };
-                let (image, ambient, prepared, sized) =
-                    super::covers::bake_art_and_ambient(super::covers::color_image(decoded), scale);
-                if image.is_none() {
-                    continue;
+        let started = std::thread::Builder::new()
+            .name("nightjar-game-art".into())
+            .spawn(move || {
+                for CoverJob {
+                    id,
+                    app,
+                    version,
+                    game,
+                    scale,
+                } in jobs
+                {
+                    let (image, prepared, sized) = match worker.cover(&game) {
+                        Some(found) => {
+                            super::covers::prepare_cover(super::covers::color_image(found), scale)
+                        }
+                        None => (None, None, None),
+                    };
+                    let event = match version {
+                        None => Event::AutomaticArt { id, app, image },
+                        Some(_) if image.is_none() => continue,
+                        Some(version) => Event::Art {
+                            id,
+                            app,
+                            version,
+                            image,
+                            prepared,
+                            sized,
+                        },
+                    };
+                    if events.send(event).is_err() {
+                        return;
+                    }
+                    waker();
                 }
-                if events.send(Event::Art { id, app, version, image, ambient, prepared, sized }).is_err() {
-                    return;
-                }
-                waker();
-            }
-        });
+            });
         if started.is_ok() {
             self.cover_worker = Some(covers);
         }
@@ -85,16 +167,18 @@ impl Hosts {
         let events = self.sender.clone();
         let waker = self.waker.clone();
         let worker = info.clone();
-        let started = std::thread::Builder::new().name("nightjar-game-info".into()).spawn(move || {
-            for game in games {
-                if let Some(record) = worker.record(&game, false) {
-                    if events.send(Event::GameInfo(Box::new(record))).is_err() {
-                        return;
+        let started = std::thread::Builder::new()
+            .name("nightjar-game-info".into())
+            .spawn(move || {
+                for game in games {
+                    if let Some(record) = worker.record(&game, false) {
+                        if events.send(Event::GameInfo(Box::new(record))).is_err() {
+                            return;
+                        }
+                        waker();
                     }
-                    waker();
                 }
-            }
-        });
+            });
         if started.is_ok() {
             self.facts_worker = Some(sender);
         }
@@ -103,7 +187,10 @@ impl Hosts {
 
     /// The keys in use, empty without any.
     pub fn game_info_keys(&self) -> Keys {
-        self.game_info.as_ref().map(|i| i.keys()).unwrap_or_default()
+        self.game_info
+            .as_ref()
+            .map(|i| i.keys())
+            .unwrap_or_default()
     }
 
     /// Takes new keys: covers that found none are asked for again, and so are facts.
@@ -122,6 +209,7 @@ impl Hosts {
             Arc::make_mut(&mut host.hero_art).retain(|_, art| !matches!(art, Art::Missing));
             Arc::make_mut(&mut host.hero_art_retry).clear();
         }
+        self.automatic = None;
     }
 
     /// Whether facts can be looked up: IGDB has its keys.
@@ -140,10 +228,14 @@ impl Hosts {
         if !self.facts_offered() {
             return;
         }
-        let Some(worker) = &self.facts_worker else { return };
+        let Some(worker) = &self.facts_worker else {
+            return;
+        };
         for game in games {
             let key = nightjar_policy::game_info::names::key(&game.name, game.steam);
-            if Arc::make_mut(&mut self.facts_asked).insert(key.clone()) && worker.send(game).is_err() {
+            if Arc::make_mut(&mut self.facts_asked).insert(key.clone())
+                && worker.send(game).is_err()
+            {
                 Arc::make_mut(&mut self.facts_asked).remove(&key);
                 return;
             }
@@ -172,8 +264,15 @@ impl Hosts {
     pub(super) fn cover_fallback(&self, host: &Host, app: i32) -> Option<CoverFallback> {
         let info = self.game_info.clone().filter(|i| i.keys().art())?;
         let worker = self.cover_worker.clone()?;
-        let game = host.library()?.games.iter().find(|g| g.app_id as i32 == app)?;
-        let store = game.store.as_ref().map(|s| (s.source.as_str(), s.id.as_str()));
+        let game = host
+            .library()?
+            .games
+            .iter()
+            .find(|g| g.app_id as i32 == app)?;
+        let store = game
+            .store
+            .as_ref()
+            .map(|s| (s.source.as_str(), s.id.as_str()));
         Some(CoverFallback {
             info,
             offline: host.reach != Reach::Online,

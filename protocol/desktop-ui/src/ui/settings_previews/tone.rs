@@ -1,7 +1,6 @@
-//! The HDR picture: a highlight ramp. Across, how bright the game draws, dark to the sun at the
-//! right; up, how bright the screen shows it. The dashed line is the whole ramp; the amber curve
-//! follows it as far as the screen goes, to the top with HDR and bending flat where the highlights
-//! are cut off without it.
+//! HDR: what the screen shows of every brightness the game draws, as a curve and as the shades
+//! themselves. Without HDR the brightest part goes flat; with it both are the same. The pointer reads
+//! one brightness off both.
 
 use super::*;
 
@@ -29,40 +28,94 @@ pub(super) fn shown(x: f32, clip: f32) -> f32 {
     }
 }
 
-pub(super) fn paint(pose: &Pose, rect: Rect, ink: &Ink, out: &mut Vec<Shape>) {
+/// The shade of a brightness: from the night canvas to white.
+fn grey(level: f32) -> Color32 {
+    mix_color(
+        design_tokens::COLOR_CANVAS,
+        design_tokens::COLOR_ON_MOON,
+        level,
+    )
+}
+
+/// The shades from dark to bright, as `shown` changes them.
+fn ramp(rect: Rect, shown: impl Fn(f32) -> f32, out: &mut Vec<Shape>) {
+    const STEPS: usize = 24;
+    let mut mesh = Mesh::default();
+    for step in 0..STEPS {
+        let at = |step: usize| step as f32 / STEPS as f32;
+        let (from, to) = (at(step), at(step + 1));
+        push_hgrad(
+            &mut mesh,
+            Rect::from_x_y_ranges(
+                rect.left() + from * rect.width()..=rect.left() + to * rect.width(),
+                rect.y_range(),
+            ),
+            grey(shown(from)),
+            grey(shown(to)),
+        );
+    }
+    out.push(Shape::mesh(mesh));
+}
+
+pub(super) fn paint_interactive(
+    pose: &Pose,
+    rect: Rect,
+    ink: &Ink,
+    interaction: Interaction,
+    out: &mut Vec<Shape>,
+) {
     const STEPS: usize = 40;
+    /// One line of shades, and the gap over it.
+    const RAMP: f32 = 12.0;
+    const GAP: f32 = 3.0;
     let clip = pose[0].clamp(0.2, WHOLE);
-    let scale = egui::Rangef::new(rect.bottom() - 9.0, rect.bottom() - 5.0);
-    let plot = Rect::from_min_max(pos2(rect.left() + 1.0, rect.top() + 4.0), pos2(rect.right() - 12.0, scale.min - 8.0));
-    let at = |x: f32, y: f32| pos2(plot.left() + x * plot.width(), plot.bottom() - y * plot.height());
-    out.push(Shape::line(vec![plot.left_top(), plot.left_bottom(), plot.right_bottom()], Stroke::new(1.0, ink.quiet)));
-    let curve: Vec<Pos2> = (0..=STEPS).map(|step| step as f32 / STEPS as f32).map(|x| at(x, shown(x, clip))).collect();
-    if !ink.high {
-        // What reaches the eye, under the curve.
-        let mut under = curve.clone();
-        under.push(at(1.0, 0.0));
-        out.push(Shape::convex_polygon(under, ink.wash, Stroke::NONE));
-    }
-    out.extend(Shape::dashed_line(&[at(0.0, 0.0), at(1.0, 1.0)], Stroke::new(1.5, ink.reference), 5.0, 4.0));
+    let inner = rect.shrink2(vec2(18.0, 14.0));
+    let ramps = inner.with_min_y(inner.bottom() - 2.0 * RAMP - GAP);
+    let plot = inner.with_max_y(ramps.top() - 10.0);
+    let at = |x: f32, y: f32| {
+        pos2(
+            plot.left() + x * plot.width(),
+            plot.bottom() - y * plot.height(),
+        )
+    };
+
+    out.push(Shape::line_segment(
+        [plot.left_bottom(), plot.right_bottom()],
+        Stroke::new(1.0, ink.quiet),
+    ));
+    let curve: Vec<Pos2> = (0..=STEPS)
+        .map(|step| step as f32 / STEPS as f32)
+        .map(|x| at(x, shown(x, clip)))
+        .collect();
     out.push(Shape::line(curve, Stroke::new(2.5, ink.get)));
-    // Across: dark to bright, with a sun where the highlights are.
-    let (left, right) = (plot.left(), plot.right() - 6.0);
-    if ink.high {
-        out.push(Shape::line_segment([pos2(left, scale.center()), pos2(right, scale.center())], Stroke::new(1.0, ink.quiet)));
-    } else {
-        let mut ramp = egui::Mesh::default();
-        for (x, color) in [(left, Color32::TRANSPARENT), (right, ink.reference)] {
-            ramp.colored_vertex(pos2(x, scale.min), color);
-            ramp.colored_vertex(pos2(x, scale.max), color);
-        }
-        ramp.add_triangle(0, 1, 2);
-        ramp.add_triangle(1, 2, 3);
-        out.push(Shape::mesh(ramp));
+    // Over the curve: where both are the same, both are seen.
+    out.extend(Shape::dashed_line(
+        &[at(0.0, 0.0), at(1.0, 1.0)],
+        Stroke::new(1.5, ink.reference),
+        5.0,
+        5.0,
+    ));
+    if !ink.high {
+        // What the game draws, then what you see of it.
+        ramp(ramps.with_max_y(ramps.top() + RAMP), |x| x, out);
+        ramp(
+            ramps.with_min_y(ramps.bottom() - RAMP),
+            |x| shown(x, clip),
+            out,
+        );
     }
-    let sun = pos2(plot.right() + 6.0, scale.center());
-    out.push(Shape::circle_filled(sun, 2.5, ink.reference));
-    for ray in 0..8 {
-        let way = egui::Vec2::angled(ray as f32 * std::f32::consts::TAU / 8.0);
-        out.push(Shape::line_segment([sun + way * 4.5, sun + way * 6.5], Stroke::new(1.0, ink.reference)));
+
+    let x = interaction.split.clamp(0.0, 1.0);
+    let (drawn, seen) = (at(x, x), at(x, shown(x, clip)));
+    paint_handle(
+        pos2(drawn.x, ramps.center().y),
+        egui::Rangef::new(drawn.y, ramps.bottom()),
+        interaction,
+        ink,
+        out,
+    );
+    if seen.y - drawn.y > 2.0 {
+        out.push(Shape::circle_filled(drawn, 3.5, ink.reference));
     }
+    out.push(Shape::circle_filled(seen, 4.5, ink.get));
 }

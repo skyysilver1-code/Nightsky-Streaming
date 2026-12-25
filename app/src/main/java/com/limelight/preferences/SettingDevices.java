@@ -3,8 +3,11 @@ package com.limelight.preferences;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.hardware.input.InputManager;
+import android.media.AudioManager;
 import android.os.Build;
 import android.view.InputDevice;
+
+import com.limelight.binding.audio.MicRoute;
 
 /**
  * What this device has that some settings act on, for the rows Settings shows only where they can do something
@@ -24,10 +27,13 @@ interface SettingDevices {
     /** A physical keyboard whose Back key KeyboardTranslator.isKeyboardBack takes. */
     boolean keyboard();
 
+    /** Bluetooth LE Audio earbuds or a headset, whose microphone Android can open for a game's sound (AudioOutputSupport.pcmAttributes). */
+    default boolean leAudioEarbuds() { return false; }
+
     /** A hinge (Android 11 and later): its panels are what Ready the decoder for folding sizes for (GameVideoOutput.coveringStreamSize). */
     boolean folds();
 
-    /** A TV (FEATURE_LEANBACK), whose firmware TV display compatibility is for (GameVideoOutput.updateCompositorHeartbeat). */
+    /** A TV, Android TV or Fire TV: its MediaTek decoders know Full frame rate (StreamSettingsRowBindings.updateMtkTuningEntries). */
     boolean television();
 
     /**
@@ -64,13 +70,19 @@ interface SettingDevices {
                         device.supportsSource(InputDevice.SOURCE_KEYBOARD) && (device.getSources() & gameController) == 0);
             }
 
+            @Override public boolean leAudioEarbuds() {
+                AudioManager audio = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+                return audio != null && MicRoute.leHeadsetConnected(audio);
+            }
+
             @Override public boolean folds() {
                 return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
                         app.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE);
             }
 
             @Override public boolean television() {
-                return app.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+                PackageManager pm = app.getPackageManager();
+                return pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK) || pm.hasSystemFeature("amazon.hardware.fire_tv");
             }
         };
     }

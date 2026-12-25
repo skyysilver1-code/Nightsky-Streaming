@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="settings_global_context">Valori predefiniti per tutti i PC. Ogni PC può usare impostazioni di stream proprie.</string>
-    <string name="settings_changes_saved">Le modifiche vengono salvate automaticamente</string>
     <string name="settings_search_results">Risultati della ricerca</string>
     <string name="settings_back_to_search">Torna ai risultati della ricerca</string>
     <string name="settings_back_to_overview">Torna alle impostazioni</string>
@@ -15,5 +13,6 @@
     <string name="settings_profile_saved_context">Le modifiche si applicano a questo PC dopo il salvataggio.</string>
     <string name="settings_profile_unsaved_context">Modifiche non salvate per questo PC</string>
     <string name="settings_profile_reset_message">Usa i valori predefiniti per tutti i PC. Salva per applicare la modifica a questo PC.</string>
-    <string name="settings_profile_display_immediate">La modalità display viene salvata a parte nella relativa finestra.</string>
+    <string name="settings_profile_display_immediate">La modalità schermo viene salvata a parte nella relativa finestra.</string>
+    <string name="settings_search_also">Anche: %1$s</string>
 </resources>

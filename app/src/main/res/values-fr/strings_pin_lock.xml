@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="pin_lock_title">Verrouillage par code PIN</string>
-    <string name="pin_lock_summary">Demande un code PIN pour ouvrir Nightsky ou démarrer un flux.</string>
+    <string name="pin_lock_summary">Demande un code PIN pour ouvrir Nightsky ou démarrer un stream.</string>
     <string name="pin_set">Définir le code PIN</string>
     <string name="pin_change">Modifier le code PIN</string>
     <string name="pin_remove">Supprimer le code PIN</string>
@@ -29,8 +29,6 @@
     <string name="pin_remove_title">Supprimer le code PIN ?</string>
     <string name="pin_remove_message">Nightsky ne demandera plus de code PIN.</string>
     <string name="pin_footer">Si vous oubliez le code PIN, le seul moyen de le réinitialiser est d’effacer les données de Nightsky dans les paramètres d’Android. Cela supprime aussi vos PC associés, que vous devrez associer de nouveau.</string>
-    <string name="pin_saved">Code PIN enregistré</string>
-    <string name="pin_removed">Code PIN supprimé</string>
     <string name="pin_title_app">Nightsky est verrouillé</string>
     <string name="pin_title_enter">Saisissez votre code PIN</string>
     <string name="pin_title_choose">Choisissez un code PIN</string>
@@ -54,4 +52,9 @@
     <string name="pin_dots_description">%1$d chiffre(s) sur %2$d saisi(s)</string>
     <string name="pin_pcs_none_off">Aucun PC sélectionné ; verrouillage désactivé.</string>
     <string name="pin_save_failed">Impossible d’enregistrer le code PIN. Réessayez.</string>
+    <string name="pin_hint">Haut et Bas choisissent une rangée. Gauche, OK et Droite appuient sur ses touches.</string>
+    <string name="pin_row_1">Rangée 1 : 1, 2, 3</string>
+    <string name="pin_row_2">Rangée 2 : 4, 5, 6</string>
+    <string name="pin_row_3">Rangée 3 : 7, 8, 9</string>
+    <string name="pin_row_4">Rangée 4 : Effacer, 0, Confirmer</string>
 </resources>

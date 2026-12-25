@@ -187,13 +187,13 @@ public class HostCapabilitiesTest {
         assertEquals("2.2.21", caps.hostVersion());
         // Everything up to file transfer; the 3.0 extensions came later.
         Set<Feature> expected = EnumSet.range(PERMISSIONS, FILE_DOWNLOAD);
-        expected.removeAll(EnumSet.of(DISPLAY_SCALE, CURSOR_SHAPE, AUTOMATIC_MOUSE, FRAME_WARP, NATIVE_API, SLEEP,
-                FILE_UPLOAD, FILE_DOWNLOAD));
+        expected.removeAll(EnumSet.of(DISPLAY_SCALE, CURSOR_SHAPE, AUTOMATIC_MOUSE, FRAME_WARP, MOTION_COVER, NATIVE_API,
+                SLEEP, FILE_UPLOAD, FILE_DOWNLOAD));
         assertEquals(expected, caps.supported());
         assertReason(caps, DISPLAY_SCALE, Reason.UPDATE_HOST);
         assertNever(caps, DOLBY_VISION, HLG, CLIENT_FEC, BANDWIDTH_PROBE, AUDIO_PASSTHROUGH, SURROUND_714, TEXT_INPUT,
                 CLIENT_KEYBOARD_LAYOUT, PEN_BARREL_ROLL, PIPELINE_RATES);
-        assertNever(caps, CURSOR_SHAPE, AUTOMATIC_MOUSE, FRAME_WARP);
+        assertNever(caps, CURSOR_SHAPE, AUTOMATIC_MOUSE, FRAME_WARP, MOTION_COVER);
         assertReason(caps, NATIVE_API, Reason.UPDATE_HOST);
         assertReason(caps, SLEEP, Reason.UPDATE_HOST);
         // File transfer rides on the native API, which this version lacks.
@@ -648,6 +648,16 @@ public class HostCapabilitiesTest {
         }
     }
 
+    @Test
+    public void aVersionThatNobodyKnowsIsNeverNewEnough() {
+        for (String version : new String[] {"8.1.1", "8.1.2", "8.2.0-rc.1", "9.0.0"}) {
+            assertTrue(version, HostCapabilities.rubylightAtLeast(version, "8.1.1"));
+        }
+        for (String version : new String[] {null, "", "test", "8.1.0", "8.1.1-rc.4", "8.0.12"}) {
+            assertTrue(String.valueOf(version), !HostCapabilities.rubylightAtLeast(version, "8.1.1"));
+        }
+    }
+
     private static HostCapabilities rubylightWithPyroWave(String version) {
         return caps("<RustHostVersion>" + version + "</RustHostVersion><ServerCodecModeSupport>" + 0x07800001 +
                 "</ServerCodecModeSupport>");
@@ -824,6 +834,112 @@ public class HostCapabilitiesTest {
         }
         assertUnknown(caps("<appversion>7.1.431.0</appversion>"), GAMEPAD_OVERRIDE);
         assertUnknown(HostCapabilities.UNKNOWN, GAMEPAD_OVERRIDE);
+    }
+
+    @Test
+    public void pairingGuideComesFromTheExactServerInfoFieldEvenUnpaired() {
+        // Informational guidance copy needs neither pairing nor a permission.
+        HostCapabilities unpaired = caps("<PairStatus>0</PairStatus><Permission>0</Permission>"
+                + "<RustHostVersion>3.1.0</RustHostVersion><PairingGuide>1</PairingGuide>");
+        assertTrue(unpaired.has(PAIRING_GUIDE));
+        assertTrue(HostCapabilities.fromJson(unpaired.toJson()).has(PAIRING_GUIDE));
+        assertEquals(unpaired, HostCapabilities.fromJson(unpaired.toJson()));
+        // The explicit known version alone suffices, without a recognized family beside it.
+        assertTrue(caps("<PairingGuide>1</PairingGuide>").has(PAIRING_GUIDE));
+        // Absent, zero or malformed values stay generic instead of claiming guidance.
+        for (String field : new String[] {"", "<PairingGuide>0</PairingGuide>", "<PairingGuide>-1</PairingGuide>",
+                "<PairingGuide>bad</PairingGuide>", "<PairingGuide></PairingGuide>",
+                "<PairingGuide>65536</PairingGuide>"}) {
+            assertNever(caps("<RustHostVersion>3.1.0</RustHostVersion><PairStatus>1</PairStatus>" + field),
+                    PAIRING_GUIDE);
+        }
+        // A newer version is never inferred as supported by this client.
+        assertNever(caps("<RustHostVersion>3.1.0</RustHostVersion><PairingGuide>2</PairingGuide>"), PAIRING_GUIDE);
+        assertNever(caps("<RustHostVersion>3.1.0</RustHostVersion><PairingGuide>0</PairingGuide>"
+                + "<PairingGuide>1</PairingGuide>"), PAIRING_GUIDE);
+        assertUnknown(caps("<appversion>7.1.431.0</appversion>"), PAIRING_GUIDE);
+        assertFalse(HostCapabilities.UNKNOWN.has(PAIRING_GUIDE));
+    }
+
+    @Test
+    public void wifiKeepAwakeVersionRoundTripsAndIsCapabilityGated() {
+        HostCapabilities offered = caps("<RustHostVersion>7.9.5</RustHostVersion><WifiKeepAwakeVersion>1</WifiKeepAwakeVersion>");
+        assertTrue(offered.has(WIFI_KEEP_AWAKE));
+        assertTrue(HostCapabilities.fromJson(offered.toJson()).has(WIFI_KEEP_AWAKE));
+        assertTrue(caps("<RustHostVersion>7.9.5</RustHostVersion><WifiKeepAwakeVersion>2</WifiKeepAwakeVersion>")
+                .has(WIFI_KEEP_AWAKE));
+
+        for (String version : new String[] {"", "<WifiKeepAwakeVersion>0</WifiKeepAwakeVersion>",
+                "<WifiKeepAwakeVersion>-1</WifiKeepAwakeVersion>",
+                "<WifiKeepAwakeVersion>bad</WifiKeepAwakeVersion>",
+                "<WifiKeepAwakeVersion>65536</WifiKeepAwakeVersion>"}) {
+            assertNever(caps("<RustHostVersion>7.9.4</RustHostVersion>" + version), WIFI_KEEP_AWAKE);
+        }
+        for (String fixture : new String[] {"sunshine-serverinfo.xml", "apollo-serverinfo.xml", "gamestream-serverinfo.xml"}) {
+            assertNever(TestHosts.fixture(fixture), WIFI_KEEP_AWAKE);
+        }
+        assertUnknown(caps("<appversion>7.1.431.0</appversion>"), WIFI_KEEP_AWAKE);
+        assertUnknown(HostCapabilities.UNKNOWN, WIFI_KEEP_AWAKE);
+    }
+
+    @Test
+    public void screenChangeNeedsExactlyTheVersionThisClientSpeaks() {
+        String host = "<RustHostVersion>8.1.0</RustHostVersion>";
+        HostCapabilities offered = caps(host + "<ScreenChangeVersion>1</ScreenChangeVersion>");
+        assertTrue(offered.has(SCREEN_CHANGE));
+        assertTrue(HostCapabilities.fromJson(offered.toJson()).has(SCREEN_CHANGE));
+        assertFalse(caps(host + "<ScreenChangeVersion>2</ScreenChangeVersion>").has(SCREEN_CHANGE));
+        for (String version : new String[] {"", "<ScreenChangeVersion>0</ScreenChangeVersion>",
+                "<ScreenChangeVersion>bad</ScreenChangeVersion>"}) {
+            assertNever(caps(host + version), SCREEN_CHANGE);
+        }
+        assertUnknown(HostCapabilities.UNKNOWN, SCREEN_CHANGE);
+        assertFalse(HostCapabilities.UNKNOWN.has(SCREEN_CHANGE));
+    }
+
+    @Test
+    public void privacyCurtainMonitorSwitchAndDvrDownloadAreCapabilityGated() throws Exception {
+        HostCapabilities base = TestHosts.fixture("rubylight-native-serverinfo.xml");
+        for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, FRAME_GENERATION, DVR_DOWNLOAD}) {
+            assertUnknown(base, f);
+            assertFalse(base.has(f));
+        }
+
+        String offeredJson = "{\"api_version\":1,\"host\":{\"name\":\"RL\",\"version\":\"8.0.0\",\"unique_id\":\"rl\"},"
+                + "\"features\":[\"session.privacy_curtain\",\"session.monitor_switch\",\"session.frame_generation\",\"stream.dvr.download\"],"
+                + "\"permissions\":{\"list\":true,\"view\":true,\"launch\":false,\"host_control\":false}}";
+        HostCapabilities offered = base.withNativeCapabilities(offeredJson);
+        HostCapabilities restored = HostCapabilities.fromJson(offered.toJson());
+        for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, FRAME_GENERATION, DVR_DOWNLOAD}) {
+            assertTrue(offered.has(f));
+            assertTrue(restored.has(f));
+        }
+
+        String listOnlyJson = offeredJson.replace("\"view\":true", "\"view\":false");
+        HostCapabilities listOnly = base.withNativeCapabilities(listOnlyJson);
+        for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, FRAME_GENERATION, DVR_DOWNLOAD}) {
+            assertNever(listOnly, f);
+        }
+
+        for (String fixture : new String[] {"sunshine-serverinfo.xml", "apollo-serverinfo.xml", "gamestream-serverinfo.xml"}) {
+            HostCapabilities other = TestHosts.fixture(fixture);
+            for (Feature f : new Feature[] {PRIVACY_CURTAIN, MONITOR_SWITCH, FRAME_GENERATION, DVR_DOWNLOAD, WORKSTATION_AGENT}) {
+                assertNever(other, f);
+            }
+        }
+
+        // workstation_agent requires view, launch, or host_control alongside the feature string.
+        assertUnknown(base, WORKSTATION_AGENT);
+        assertFalse(base.hasWorkstationAgent());
+        String agentJson = "{\"api_version\":1,\"host\":{\"name\":\"RL\",\"version\":\"8.0.0\",\"unique_id\":\"rl\"},"
+                + "\"features\":[\"workstation_agent\"],"
+                + "\"permissions\":{\"list\":true,\"view\":false,\"launch\":false,\"host_control\":true}}";
+        HostCapabilities agentHost = base.withNativeCapabilities(agentJson);
+        assertTrue(agentHost.hasWorkstationAgent());
+        assertTrue(HostCapabilities.fromJson(agentHost.toJson()).hasWorkstationAgent());
+        HostCapabilities agentListOnly = base.withNativeCapabilities(
+                agentJson.replace("\"host_control\":true", "\"host_control\":false"));
+        assertNever(agentListOnly, WORKSTATION_AGENT);
     }
 
     @Test

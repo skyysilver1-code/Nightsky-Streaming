@@ -9,11 +9,7 @@ fn without_vrr_honors_explicit_vsync_override_across_frame_pacing_modes() {
         vsync: false,
         ..Default::default()
     };
-    assert_eq!(
-        settings.frame_pacing,
-        FramePacing::Latency,
-        "the default keeps today's pacing"
-    );
+    assert_eq!(settings.frame_pacing, FramePacing::STANDARD);
     // Turning V-Sync off explicitly overrides to Immediate even if a pacing mode is selected.
     for mode in [
         FramePacing::Latency,
@@ -22,7 +18,11 @@ fn without_vrr_honors_explicit_vsync_override_across_frame_pacing_modes() {
         FramePacing::Smoothness,
     ] {
         settings.frame_pacing = mode;
-        assert_eq!(pacing(&settings, true).0, PacingMode::Immediate, "{mode:?} with vsync=false");
+        assert_eq!(
+            pacing(&settings, true).0,
+            PacingMode::Immediate,
+            "{mode:?} with vsync=false"
+        );
     }
     // Turning V-Sync on uses V-Sync pacing for every mode when VRR is off.
     settings.vsync = true;
@@ -33,7 +33,11 @@ fn without_vrr_honors_explicit_vsync_override_across_frame_pacing_modes() {
         FramePacing::Smoothness,
     ] {
         settings.frame_pacing = mode;
-        assert_eq!(pacing(&settings, true).0, PacingMode::Vsync, "{mode:?} with vsync=true");
+        assert_eq!(
+            pacing(&settings, true).0,
+            PacingMode::Vsync,
+            "{mode:?} with vsync=true"
+        );
     }
     let vrr = crate::config::Settings {
         frame_pacing: FramePacing::Smoothness,
@@ -54,7 +58,12 @@ fn without_vrr_honors_explicit_vsync_override_across_frame_pacing_modes() {
 fn a_stream_with_no_refreshes_to_spare_skips_instead_of_waiting() {
     let skips =
         |pacing, fps, hz| skips_instead_of_waiting(PacingMode::Vsync, pacing, frame_us(fps), hz);
-    for pacing in [FramePacing::Latency, FramePacing::Balanced] {
+    // Ultra low latency too: where the display has refreshes to spare, skipping would lose pictures.
+    for pacing in [
+        FramePacing::Ultra,
+        FramePacing::Latency,
+        FramePacing::Balanced,
+    ] {
         for (fps, hz) in [
             (120, 120.0),
             (60, 60.0),
@@ -235,6 +244,37 @@ fn a_hold_that_grew_comes_back_once_the_pictures_stop_being_refused() {
         assert_eq!(skipped.shown(), ShownOutcome::Unchanged);
     }
     assert_eq!(skipped.hold(), REFUSED_HOLD, "never below where it started");
+}
+
+#[test]
+fn balanced_takes_four_times_as_long_as_lowest_latency_to_shorten_a_hold() {
+    for (pacing, pictures) in [
+        (FramePacing::Latency, 1_024),
+        (FramePacing::Balanced, 4_096),
+    ] {
+        // One refused in 64 is the most, and one more is too many.
+        for (refused, outcome) in [
+            (pictures / 64, ShownOutcome::Shortened(REFUSED_HOLD)),
+            (pictures / 64 + 1, ShownOutcome::Unchanged),
+        ] {
+            let mut skipped = SkippedPicture::new(REFUSED_HOLD).with_frame_pacing(pacing);
+            while skipped.skipped(0, 8_333, 8_333).is_none() {}
+            for _ in 0..WIDEN_COOLDOWN {
+                skipped.shown();
+            }
+            for _ in 0..refused {
+                skipped.skipped(0, 8_333, 8_333);
+                for _ in 0..15 {
+                    skipped.shown();
+                }
+            }
+            let shown = pictures - WIDEN_COOLDOWN - refused * 16;
+            for _ in 0..shown - 1 {
+                assert_eq!(skipped.shown(), ShownOutcome::Unchanged);
+            }
+            assert_eq!(skipped.shown(), outcome, "{pacing:?}, {refused} refused");
+        }
+    }
 }
 
 /// Regression for Nightjar #226: a single short burst of refusals must not ratchet the hold up
@@ -418,7 +458,33 @@ fn many_missed_refreshes_make_each_picture_wait_its_turn() {
         }
         looks += 1;
     }
-    assert_eq!(looks, 8, "half a minute a step at 120 Hz");
+    assert_eq!(looks, 8, "8.5 seconds a step at 120 Hz");
+}
+
+/// At the display's own rate a hold of a whole refresh lasts over a minute. Ultra low latency goes
+/// without, on a faster display too.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn many_missed_refreshes_never_make_ultra_low_latency_wait() {
+    for (pacing, frame, refresh, waits) in [
+        (FramePacing::Ultra, 8_333, 8_333, false),
+        (FramePacing::Ultra, 16_667, 16_667, false),
+        (FramePacing::Ultra, 8_333, 6_944, false),
+        (FramePacing::Latency, 8_333, 8_333, true),
+        (FramePacing::Latency, 8_333, 6_944, true),
+    ] {
+        let mut skipped = SkippedPicture::new(REFUSED_HOLD).with_frame_pacing(pacing);
+        let mut waited = false;
+        for _ in 0..8 {
+            for _ in 0..MISSED_OF {
+                skipped.shown();
+            }
+            for _ in 0..2 * MISSED_WAIT {
+                waited |= skipped.missed(frame, refresh).is_some();
+            }
+        }
+        assert_eq!(waited, waits, "{pacing:?}, {frame} on {refresh} us");
+    }
 }
 
 #[test]
@@ -496,28 +562,43 @@ fn the_desktop_deadline_stays_under_most_of_a_refresh() {
 
 #[test]
 fn fractional_vsync_stands_aside_while_vrr_is_active_and_engages_on_fallback() {
+    use FramePacing::Latency;
+    use PacingMode::{HostTimes, Immediate, Vsync};
+    for (vrr_wanted, fell_back) in [(false, false), (false, true), (true, true)] {
+        assert!(
+            !fractional_vsync_stands_aside(vrr_wanted, fell_back, Vsync, Latency),
+            "VRR off or fallen back to V-Sync: held"
+        );
+    }
     assert!(
-        !fractional_vsync_stands_aside(false, PacingMode::Vsync, false),
-        "VRR off or fallen back to V-Sync: held"
-    );
-    assert!(
-        fractional_vsync_stands_aside(true, PacingMode::Vsync, false),
+        fractional_vsync_stands_aside(true, false, Vsync, Latency),
         "VRR active: fractional V-Sync stands aside"
     );
     assert!(fractional_vsync_stands_aside(
-        false,
-        PacingMode::Immediate,
-        false
+        false, false, Immediate, Latency
     ));
     assert!(fractional_vsync_stands_aside(
-        true,
-        PacingMode::HostTimes,
-        false
+        true, false, HostTimes, Latency
     ));
-    assert!(
-        fractional_vsync_stands_aside(false, PacingMode::Vsync, true),
-        "the PC's frame times: fractional V-Sync stands aside"
-    );
+}
+
+/// VRR is on by default: where the display doesn't follow it, Ultra low latency still holds nothing.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn fractional_vsync_never_holds_ultra_low_latency() {
+    for vrr_wanted in [false, true] {
+        for fell_back in [false, true] {
+            assert!(
+                fractional_vsync_stands_aside(
+                    vrr_wanted,
+                    fell_back,
+                    PacingMode::Vsync,
+                    FramePacing::Ultra
+                ),
+                "VRR wanted {vrr_wanted}, fallen back {fell_back}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -615,24 +696,70 @@ fn a_hold_before_the_draw_adds_the_draw_time_to_its_margin() {
     assert_eq!(draws.p90_us(), None);
 }
 
+/// Aimed at the refresh itself, a steering host sends most pictures too late for it.
 #[test]
-fn the_phase_lock_aims_at_the_deadline_only_where_a_picture_has_to_make_it() {
-    assert_eq!(phase_lock_aim_us(true, false, None, 120.0), 5_000);
+fn the_phase_lock_aims_at_the_deadline_except_where_it_keeps_the_refresh() {
+    for quickest in [false, true] {
+        assert_eq!(phase_lock_aim_us(quickest, true, false, 5_000), 5_000);
+        for exclusive in [false, true] {
+            assert!(!aims_at_the_refresh(quickest, false, exclusive, true));
+            assert!(!aims_at_the_refresh(quickest, true, exclusive, true));
+            assert_eq!(
+                aims_at_the_refresh(quickest, true, exclusive, false),
+                exclusive
+            );
+            assert_eq!(
+                aims_at_the_refresh(quickest, false, exclusive, false),
+                quickest
+            );
+        }
+    }
+    assert_eq!(phase_lock_aim_us(false, false, false, 5_000), 5_000);
+    assert_eq!(phase_lock_aim_us(false, false, true, 5_000), 5_000);
+}
+
+/// Straight to the display (KMS) and on X11 the default asks a steering host for its pictures when
+/// 8.0.1 did: the earlier aim showed them about 4 ms later on a KMS plane.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn lowest_latency_that_waits_without_a_compositor_keeps_the_aim_of_8_0_1() {
+    for deadline_us in [
+        path_deadline_us(true, Some(4_000), 60.0),
+        path_deadline_us(true, None, 60.0),
+        path_deadline_us(false, None, 60.0),
+    ] {
+        assert_eq!(phase_lock_aim_us(true, false, false, deadline_us), 0);
+    }
+}
+
+#[test]
+fn every_path_needs_its_picture_ahead_of_the_refresh() {
+    assert_eq!(path_deadline_us(false, None, 120.0), 5_000, "a desktop");
+    assert_eq!(path_deadline_us(false, None, 60.0), 7_166);
     assert_eq!(
-        phase_lock_aim_us(true, false, Some(1_000), 120.0),
-        1_000,
-        "a measurement run's"
+        path_deadline_us(true, None, 60.0),
+        2_000,
+        "exclusive fullscreen on Windows, KMS without a video plane"
     );
     assert_eq!(
-        phase_lock_aim_us(false, false, None, 120.0),
-        0,
-        "a present that waits, Linux's among them"
+        path_deadline_us(true, Some(4_000), 60.0),
+        5_200,
+        "a KMS plane: commit and wake-up"
     );
     assert_eq!(
-        phase_lock_aim_us(true, true, None, 120.0),
-        0,
-        "exclusive fullscreen"
+        path_deadline_us(true, Some(1_500), 240.0),
+        2_700,
+        "more than 3/5 of the refresh, or the picture misses the commit"
     );
+    for hz in [48.0, 59.94, 60.0, 90.0, 120.0, 165.0, 240.0, 360.0, 480.0] {
+        for uncomposed in [false, true] {
+            let deadline_us = path_deadline_us(uncomposed, None, hz);
+            assert!(
+                deadline_us > 0 && deadline_us as f64 <= 600_000.0 / f64::from(hz),
+                "{hz} Hz: {deadline_us}"
+            );
+        }
+    }
 }
 
 /// 120 fps on 60 Hz waiting its turn was the 51 ms queue.
@@ -718,6 +845,35 @@ fn the_hold_stops_at_a_refresh_and_never_grows_on_a_stream_faster_than_the_displ
             faster.skipped(0, 8_333, 16_666),
             None,
             "120 fps at 60 Hz is refused by design"
+        );
+    }
+}
+
+/// Refusals that go on past a whole refresh make each picture wait its turn, about a refresh behind.
+/// Ultra low latency never does: its hold stops there and it goes on without waiting.
+#[test]
+fn refusals_never_make_ultra_low_latency_wait_for_each_pictures_turn() {
+    for (pacing, waits) in [
+        (FramePacing::Latency, true),
+        (FramePacing::Balanced, true),
+        // Apple devices don't offer it: a setting brought along from elsewhere is Low latency there.
+        (FramePacing::Ultra, cfg!(target_vendor = "apple")),
+    ] {
+        let mut skipped = SkippedPicture::new(REFUSED_HOLD).with_frame_pacing(pacing);
+        let (frame, refresh) = (8_333, 6_060);
+        let mut waited = false;
+        for _ in 0..10_000 {
+            // Two refused, one shown: never enough in a row for a single present to wait.
+            skipped.skipped(0, frame, refresh);
+            skipped.skipped(0, frame, refresh);
+            waited |= skipped.must_wait();
+            skipped.shown();
+        }
+        assert_eq!(waited, waits, "{pacing:?}");
+        assert!(
+            skipped.hold_us <= refresh + HOLD_STEP_US,
+            "{pacing:?}: {} us",
+            skipped.hold_us
         );
     }
 }
@@ -829,38 +985,32 @@ fn refused_skipped_picture_keeps_uploaded_flag_across_overdue_retry() {
     );
 }
 
-/// Nightjar #175: in-order V-Sync modes (`Smoothness`, `CapFps`, and `Balanced` without
-/// `drop_late_frames`) must present directly via V-Sync `SDL_RenderPresent` rather than
-/// pre-waiting on `EGL_CHROMIUM_sync_control` `sbc` completion (which serialized pipelined
+/// Nightjar #175: in-order V-Sync modes (`Smoothness`, `CapFps`, and `Balanced` under KMS)
+/// must present directly via V-Sync `SDL_RenderPresent` rather than pre-waiting on
+/// `EGL_CHROMIUM_sync_control` `sbc` completion (which serialized pipelined
 /// Xwayland/gamescope swaps and stacked 2-refresh timeouts onto `SDL_RenderPresent`, pushing
 /// Steam Deck OLED 89.89 Hz Smoothness display p95 to ~51 ms and ~35 replaced/min).
-/// Balanced/Latency with `drop_late_frames` still use no-wait presents (`present_without_waiting`).
+/// Latency and Balanced elsewhere still use no-wait presents (`present_without_waiting`).
 #[test]
 fn smoothness_and_in_order_vsync_never_use_no_wait_or_egl_sbc_serialization() {
     let deck_hz = 89.89f32;
     let deck_interval = 11_125i64;
-    for (pacing, drop_late) in [
-        (FramePacing::Smoothness, true),
+    for (pacing, kms) in [
         (FramePacing::Smoothness, false),
-        (FramePacing::CapFps, true),
-        (FramePacing::Balanced, false),
+        (FramePacing::CapFps, false),
+        (FramePacing::Balanced, true),
     ] {
         let pacer = Pacer::new(PacingMode::Vsync, deck_interval)
             .with_frame_pacing(pacing, 90)
-            .with_drop_late_frames(drop_late);
-        assert!(
-            pacer.keeps_every_picture(),
-            "{pacing:?} drop_late={drop_late}"
-        );
+            .with_kms(kms);
+        assert!(pacer.keeps_every_picture(), "{pacing:?}");
         assert!(
             !pacer.skips_instead_of_waiting(deck_hz),
-            "{pacing:?} drop_late={drop_late} must present directly via V-Sync without no-wait/SBC pre-wait"
+            "{pacing:?} must present directly via V-Sync without no-wait/SBC pre-wait"
         );
     }
     for pacing in [FramePacing::Balanced, FramePacing::Latency] {
-        let pacer = Pacer::new(PacingMode::Vsync, deck_interval)
-            .with_frame_pacing(pacing, 90)
-            .with_drop_late_frames(true);
+        let pacer = Pacer::new(PacingMode::Vsync, deck_interval).with_frame_pacing(pacing, 90);
         assert!(!pacer.keeps_every_picture(), "{pacing:?}");
         assert!(
             pacer.skips_instead_of_waiting(deck_hz),

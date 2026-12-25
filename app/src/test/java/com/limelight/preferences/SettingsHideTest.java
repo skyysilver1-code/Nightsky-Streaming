@@ -53,12 +53,13 @@ public class SettingsHideTest {
 
     /** Device facts a test switches. */
     static final class Devices implements SettingDevices {
-        boolean touchpad, mouse, stylus, keyboard, folds, television, touchscreen = true;
+        boolean touchpad, mouse, stylus, keyboard, leAudioEarbuds, folds, television, touchscreen = true;
         @Override public boolean touchscreen() { return touchscreen; }
         @Override public boolean touchpad() { return touchpad; }
         @Override public boolean mouse() { return mouse; }
         @Override public boolean stylus() { return stylus; }
         @Override public boolean keyboard() { return keyboard; }
+        @Override public boolean leAudioEarbuds() { return leAudioEarbuds; }
         @Override public boolean folds() { return folds; }
         @Override public boolean television() { return television; }
     }
@@ -121,6 +122,36 @@ public class SettingsHideTest {
     }
 
     @Test
+    @Config(sdk = {28, 29})
+    public void passthroughFormatFollowsAndroidSupportAndTheMoreSwitch() {
+        String parent = "checkbox_audio_passthrough";
+        String format = "list_audio_passthrough_format";
+        prefs().edit().putString(format, "unknown").commit();
+        boolean available = android.os.Build.VERSION.SDK_INT >= 29;
+        try (ActivityController<StreamSettings> controller = start()) {
+            StreamSettings screen = controller.get();
+            StreamSettings.SettingsFragment audio = open(screen, "audio");
+            assertTrue(StreamSettings.foldsInSection(context(), "audio", format));
+            assertEquals(available, visible(audio).contains(parent));
+            assertFalse(visible(audio).contains(format));
+            ((TwoStatePreference) audio.findPreference(parent)).setChecked(true);
+            settle(screen);
+            assertEquals(available, visible(audio).contains(format));
+            if (available) {
+                assertEquals(visible(audio).indexOf(parent) + 1, visible(audio).indexOf(format));
+                android.preference.ListPreference picker = (android.preference.ListPreference) audio.findPreference(format);
+                assertEquals("auto", picker.getValue());
+                assertArrayEquals(new String[] {"auto", "ac3", "eac3"}, picker.getEntryValues());
+                picker.setValue("ac3");
+                ((TwoStatePreference) audio.findPreference(parent)).setChecked(false);
+                settle(screen);
+                assertFalse(visible(audio).contains(format));
+                assertEquals("ac3", prefs().getString(format, null));
+            }
+        }
+    }
+
+    @Test
     public void showDebugSettingsIsAnAppSwitchOffByDefaultAndItsValueIsKept() {
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
@@ -144,6 +175,7 @@ public class SettingsHideTest {
         StreamSettings.rememberRail(context(), true);
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
+            screen.showSection(null);
             settle(screen);
             assertTrue("More settings is open", listed(screen, "advanced"));
             assertFalse("not by default", listed(screen, "debug"));
@@ -255,10 +287,13 @@ public class SettingsHideTest {
             new Row("stylus_button_tertiary", "input", true, NOTHING, (e, d) -> d.stylus = true, set("stylus_button_tertiary", "key_space")),
             new Row("stylus_button_tail", "input", true, NOTHING, (e, d) -> d.stylus = true, set("stylus_button_tail", "control_center")),
             new Row("checkbox_back_as_meta", "input", true, NOTHING, (e, d) -> d.keyboard = true, on("checkbox_back_as_meta")),
+            new Row("checkbox_sound_as_media", "audio", true, NOTHING, (e, d) -> d.leAudioEarbuds = true, on("checkbox_sound_as_media")),
             new Row("performance_overlay_position", "streaming", NOTHING, (e, d) -> OverlayChoice.save(e, 1),
                     set("performance_overlay_position", "bottom_right")),
-            new Row("performance_overlay_opacity", "streaming", NOTHING, (e, d) -> OverlayChoice.save(e, 1),
-                    number("performance_overlay_opacity", 60)),
+            new Row("performance_overlay_size", "streaming", NOTHING, (e, d) -> OverlayChoice.save(e, 1),
+                    set("performance_overlay_size", "75")),
+            new Row("performance_overlay_panel_opacity", "streaming", NOTHING, (e, d) -> OverlayChoice.save(e, 1),
+                    number("performance_overlay_panel_opacity", 60)),
             new Row("list_resolution_screen2", "streaming", NOTHING, on("checkbox_dual_screen"), set("list_resolution_screen2", "1280x720")),
             new Row("game_info_igdb_client_secret", "advanced", NOTHING,
                     (e, d) -> gameInfoKeys().edit().putString(com.limelight.console.GameInfo.KEY_IGDB_ID, "id").commit(),
@@ -267,7 +302,7 @@ public class SettingsHideTest {
     private void reset(BiConsumer<SharedPreferences.Editor, Devices> state) {
         prefs().edit().clear().commit();
         gameInfoKeys().edit().clear().commit();
-        devices.touchpad = devices.mouse = devices.stylus = devices.keyboard = devices.folds = devices.television = false;
+        devices.touchpad = devices.mouse = devices.stylus = devices.keyboard = devices.leAudioEarbuds = devices.folds = devices.television = false;
         devices.touchscreen = true;
         SharedPreferences.Editor editor = prefs().edit();
         state.accept(editor, devices);
@@ -513,17 +548,20 @@ public class SettingsHideTest {
     }
 
     @Test
-    public void theMoreCountLeavesOutRowsThatDoNothing() {
+    public void aDeviceRowHiddenBecauseItDoesNothingComesBackInItsPlace() {
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
             StreamSettings.SettingsFragment fragment = open(screen, "input");
-            screen.moreOpen.remove("input");
-            fragment.devicesChanged();
-            String without = String.valueOf(fragment.findPreference("more_input").getTitle());
+            assertFalse("no touchpad: its own row is left out",
+                    visible(fragment).contains("checkbox_native_touchpad"));
+            assertEquals(screen.getString(R.string.settings_more),
+                    String.valueOf(fragment.findPreference("more_input").getTitle()));
             devices.touchpad = true;
             fragment.devicesChanged();
-            String with = String.valueOf(fragment.findPreference("more_input").getTitle());
-            assertNotEquals("a touchpad adds its rows to the count", without, with);
+            assertTrue("a touchpad adds its rows", visible(fragment).contains("checkbox_native_touchpad"));
+            assertEquals("the fold keeps its plain label",
+                    screen.getString(R.string.settings_more),
+                    String.valueOf(fragment.findPreference("more_input").getTitle()));
         }
     }
 
@@ -555,7 +593,7 @@ public class SettingsHideTest {
     @Test
     @Config(qualifiers = "en-w1280dp-h720dp-land-mdpi")
     public void repeatedSectionSwitchesNeverDuplicateWhenReasonsOnOffScreenNoteRows() {
-        prefs().edit().putInt("performance_overlay_opacity", 60).commit();
+        prefs().edit().putInt("performance_overlay_panel_opacity", 60).commit();
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
             settle(screen);
@@ -565,7 +603,7 @@ public class SettingsHideTest {
             String adaptiveReason = SettingRules.whenReason(
                     context(), SettingRules.ADAPTIVE_QUALITY_MIN_RESOLUTION, prefs(), devices);
             String overlayReason = SettingRules.whenReason(
-                    context(), "performance_overlay_opacity", prefs(), devices);
+                    context(), "performance_overlay_panel_opacity", prefs(), devices);
             assertNotNull(sharpnessReason);
             assertNotNull(adaptiveReason);
             assertNotNull(overlayReason);
@@ -605,7 +643,7 @@ public class SettingsHideTest {
                     1, countOccurrences(String.valueOf(minFps.getSummary()), adaptiveReason));
 
             StreamSettings.SettingsFragment searchOpacity = search(screen, "Opacity");
-            Preference cachedOpacity = result(searchOpacity, "performance_overlay_opacity");
+            Preference cachedOpacity = result(searchOpacity, "performance_overlay_panel_opacity");
             assertNotNull(cachedOpacity);
             assertEquals(String.valueOf(cachedOpacity.getSummary()),
                     1, countOccurrences(String.valueOf(cachedOpacity.getSummary()), overlayReason));

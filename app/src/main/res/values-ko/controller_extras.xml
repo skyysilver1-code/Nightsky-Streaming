@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">단계별 컨트롤러 마우스</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">컨트롤러 마우스 모드에서 X를 길게 누르면 작은 UI를 맞추기 쉽도록 커서가 고정 픽셀 단위로 이동합니다. Y를 눌러 단계 크기(1-128 px)를 전환합니다.</string>
-    <string name="stream_mouse_step">마우스 단계: %1$d px</string>
     <string name="title_checkbox_capture_system_keys">시스템 키 보내기</string>
     <string name="title_checkbox_back_as_meta">키보드 뒤로 키로 Windows 키 보내기</string>
     <string name="summary_checkbox_back_as_meta">물리 키보드의 Back 키를 Esc 대신 Windows 키로 매핑합니다. Android 뒤로 제스처와 제어 센터 단축키는 그대로 작동합니다.</string>
@@ -33,7 +32,7 @@
     <string name="controller_test_rumble_left_trigger">왼쪽 트리거</string>
     <string name="controller_test_rumble_right_trigger">오른쪽 트리거</string>
     <string name="controller_test_rumble_stop">중지</string>
-    <string name="controller_test_rumble_disabled_note">진동 끄기가 켜져 있어 스트리밍 중에는 진동하지 않습니다. 이 테스트에서는 진동합니다.</string>
+    <string name="controller_test_rumble_disabled_note">‘진동’이 ‘사용 안함’으로 설정되어 스트리밍 중에는 진동하지 않습니다. 이 테스트에서는 진동합니다.</string>
     <string name="controller_test_lights">조명</string>
     <string name="controller_test_light_red">빨강</string>
     <string name="controller_test_light_green">초록</string>
@@ -52,8 +51,29 @@
 
     <!-- USB Switch Pro driver -->
     <string name="title_usb_switch_pro">USB Switch Pro 드라이버</string>
-    <string name="summary_usb_switch_pro">유선 Switch Pro의 자이로, 진동, Home, 캡처 버튼에 Nightsky USB 드라이버를 사용합니다. 블루투스는 기본 Android 입력을 사용합니다.</string>
+    <string name="summary_usb_switch_pro">유선 Switch Pro의 자이로, 진동, Home, 캡처 버튼에 Nightsky USB 드라이버를 사용합니다. Bluetooth는 기본 Android 입력을 사용합니다.</string>
     <string name="usb_switch_pro_denied">USB 접근 권한이 없어 Switch Pro Controller는 Android 입력을 사용합니다.\n다시 시도하려면 케이블을 다시 연결하세요.</string>
     <string name="title_seekbar_mouse_emulation_sensitivity">컨트롤러 마우스 감도</string>
     <string name="summary_seekbar_mouse_emulation_sensitivity">컨트롤러 마우스 모드의 커서 속도입니다. 낮추면 세밀한 조준이 쉬워집니다.</string>
+    <string name="controller_test_rumble_try">진동 시험하기</string>
+    <string name="controller_test_rumble_try_note">Nightsky는 아직 이 컨트롤러의 진동 방식을 모릅니다. 시험하면 컨트롤러가 0.5초 동안 진동합니다. 그런 다음 진동을 느꼈는지 묻습니다.</string>
+    <string name="controller_test_rumble_try_question">컨트롤러가 진동했나요?</string>
+    <string name="controller_test_rumble_try_message">‘예’를 선택하면 이 모델의 컨트롤러가 스트리밍 중에도 진동합니다. 이 페이지에서 다시 끌 수 있습니다.</string>
+    <string name="controller_test_rumble_try_no">아니요</string>
+    <string name="controller_test_rumble_try_refused">이 컨트롤러의 진동을 시험하려면 Android의 USB 접근 권한이 필요합니다.</string>
+    <string name="controller_test_rumble_try_failed">Nightsky가 이 컨트롤러를 진동시킬 방법을 찾지 못했습니다. 진동은 꺼진 상태로 유지됩니다.</string>
+    <string name="controller_test_rumble_try_not_felt">이 컨트롤러의 진동은 꺼진 상태로 유지됩니다. 컨트롤러 자체의 진동 세기가 0이면 높인 뒤 다시 시도하세요.</string>
+    <string name="controller_test_rumble_forget">진동 다시 끄기</string>
+    <string name="controller_test_rumble_try_left">Nightsky가 진동을 시험하는 동안 컨트롤러 연결이 끊겼습니다. 저절로 다시 연결되지 않으면 컨트롤러를 다시 연결하세요. 그런 다음 ‘진동 시험하기’를 다시 선택하세요.</string>
+    <string name="controller_test_rumble_try_not_asked">Android가 USB 접근 권한을 묻는 창을 표시하지 않았습니다. 이 권한이 없으면 진동을 시험할 수 없습니다. 컨트롤러를 다시 연결한 뒤 ‘진동 시험하기’를 다시 선택하세요.</string>
+    <string name="wired_xbox_rumble_title">이 컨트롤러의 진동</string>
+    <string name="wired_xbox_rumble_question">Android는 이 컨트롤러를 진동시킬 수 없습니다. Nightsky는 가능할 수도 있습니다. 플레이하는 동안 시도해 볼까요?\n\n스트리밍하는 동안 Nightsky가 컨트롤러를 직접 다루고, 끝나면 Android에 돌려줍니다. 컨트롤러 연결이 잠시 끊어집니다. Android가 USB 접근 권한을 물을 수 있습니다. 나중에 %1$s에서 바꿀 수 있습니다.</string>
+    <string name="wired_xbox_rumble_yes">Nightsky에 맡기기</string>
+    <string name="wired_xbox_rumble_no">Android에 맡기기</string>
+    <string name="wired_xbox_rumble_denied">USB 접근 권한이 없으면 Nightsky가 이 컨트롤러를 진동시킬 수 없습니다. 나중에 %1$s에서 허용할 수 있습니다.</string>
+    <string name="wired_xbox_rumble_not_returned">Android가 컨트롤러를 돌려받지 못했습니다. 컨트롤러를 뽑았다가 다시 연결하세요.</string>
+    <string name="wired_xbox_rumble_left_to_android">이제 Nightsky가 이 컨트롤러를 진동시키지 않습니다. %1$s에서 바꿀 수 있습니다.</string>
+    <string name="wired_xbox_rumble_note_on">Android는 이 컨트롤러를 진동시킬 수 없습니다. 플레이하는 동안 Nightsky가 시도합니다.</string>
+    <string name="wired_xbox_rumble_note_off">Android는 이 컨트롤러를 진동시킬 수 없습니다. 플레이하는 동안 Nightsky가 대신할 수 있을지도 모릅니다.</string>
+    <string name="wired_xbox_rumble_note_always">Android는 이 컨트롤러를 진동시킬 수 없습니다. Nightsky가 대신하게 하려면 설정에서 ‘%1$s’을(를) 켜고 컨트롤러를 다시 연결하세요.</string>
 </resources>

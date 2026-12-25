@@ -1,15 +1,11 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nvstream.ConnectionContext;
+import com.limelight.nvstream.ConnectionStartup;
 import com.limelight.nvstream.StreamConfiguration;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -17,8 +13,6 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.security.PrivateKey;
-import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -35,8 +29,6 @@ import javax.crypto.spec.SecretKeySpec;
 
 import static org.junit.Assert.*;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NvHTTPParityTest {
     private NvHTTP http() throws IOException {
         return http("192.0.2.1", 47989);
@@ -44,12 +36,7 @@ public class NvHTTPParityTest {
 
     private NvHTTP http(String address, int port) throws IOException {
         return new NvHTTP(new ComputerDetails.AddressTuple(address, port), 47984,
-                "1234567890abcdef", null, new LimelightCryptoProvider() {
-            public X509Certificate getClientCertificate() { return null; }
-            public PrivateKey getClientPrivateKey() { return null; }
-            public byte[] getPemEncodedClientCertificate() { return new byte[0]; }
-            public String encodeBase64String(byte[] data) { return ""; }
-        });
+                "1234567890abcdef", null, ConnectionStartup.crypto());
     }
 
     private String fixture(String name) throws Exception {
@@ -588,7 +575,7 @@ public class NvHTTPParityTest {
             for (String passphrase : new String[] {null, "one-time secret"}) {
                 NvHTTP http = server.newClient("test-device", false, NativeApiFixtures.crypto());
                 String res = com.limelight.nvstream.jni.NightjarHostsJni.hostFlowPair(
-                        http.httpHandle(), 0, passphrase == null ? 0 : 1, "0042",
+                        http.httpHandle(), 0, null, passphrase == null ? 0 : 1, "0042",
                         passphrase == null ? "" : passphrase, "", false, false);
                 assertFalse(new org.json.JSONObject(res).optBoolean("ok"));
                 TestHttpServer.RecordedRequest req = server.requests().get(server.requests().size() - 1);

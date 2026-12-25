@@ -5,6 +5,8 @@
 //!
 //! Ported from moonlight-common-c's `AudioStream.c` (GPL-3.0, Cameron Gutman and
 //! contributors).
+//! Modified 2026-12-24 by RamazanKara and contributors for [Rubylight](https://github.com/RamazanKara/Rubylight)
+//! to measure startup audio progress on the socket read clock.
 
 use std::collections::VecDeque;
 use std::net::UdpSocket;
@@ -14,7 +16,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use super::net::{self, NextSocket};
-use super::shared::{join_bounded, TEARDOWN_JOIN_BUDGET};
+use super::shared::{ends_by, join_bounded, TEARDOWN_JOIN_BUDGET};
 use super::trace::{PacketTrace, Stream};
 use super::{now_us, AudioRenderer, Shared};
 use crate::audio::{AudioOutput, AudioReceiver, AudioStats};
@@ -22,6 +24,9 @@ use crate::audio::{AudioOutput, AudioReceiver, AudioStats};
 /// `packetQueue`'s bound for 5 ms Opus packets (150 ms capacity). Shorter Hi-Res PCM packets
 /// scale proportionally in [`PacketQueue::set_packet_duration_us`] up to [`MAX_AUDIO_QUEUE_BOUND`].
 pub const AUDIO_QUEUE_BOUND: usize = 30;
+/// Low-latency packet count retained (including the incoming packet) when trimming oldest
+/// excess packets on overflow (`4 * 5 ms = 20 ms`).
+const AUDIO_QUEUE_TRIM_TARGET: usize = 4;
 const AUDIO_QUEUE_TARGET_US: usize = AUDIO_QUEUE_BOUND * 5_000;
 const MAX_AUDIO_QUEUE_BOUND: usize = 512;
 
@@ -83,7 +88,8 @@ impl PacketQueue {
         lock(&self.state).bound = scaled;
     }
 
-    /// Queues an item; a full queue is flushed first, as the C does.
+    /// Queues an item; when full, trims the oldest excess packets down to a low-latency target
+    /// rather than flushing the whole queue.
     #[cfg(test)]
     pub fn offer(&self, item: Item) -> bool {
         let mut state = lock(&self.state);
@@ -92,7 +98,12 @@ impl PacketQueue {
         }
         let empty = state.items.is_empty();
         if state.items.len() >= state.bound {
-            state.items.clear();
+            let keep = AUDIO_QUEUE_TRIM_TARGET
+                .saturating_sub(1)
+                .min(state.bound.saturating_sub(1));
+            while state.items.len() > keep {
+                state.items.pop_front();
+            }
             self.overflows.fetch_add(1, Ordering::Relaxed);
         }
         state.items.push_back(item);
@@ -105,8 +116,8 @@ impl PacketQueue {
     }
 
     /// [`PacketQueue::offer`] of a copy of `packet` (`None`: a lost one), in a buffer an earlier
-    /// packet was played from, so steady streaming allocates nothing per packet. A full queue's
-    /// flushed packets become spares too.
+    /// packet was played from, so steady streaming allocates nothing per packet. When full, the
+    /// oldest excess packets are trimmed to a low-latency target and become spares too.
     pub fn offer_copy(&self, packet: Option<&[u8]>) -> bool {
         let mut state = lock(&self.state);
         if state.shutdown {
@@ -114,8 +125,11 @@ impl PacketQueue {
         }
         let empty = state.items.is_empty();
         if state.items.len() >= state.bound {
-            while let Some(flushed) = state.items.pop_front() {
-                if let Some(buffer) = flushed {
+            let keep = AUDIO_QUEUE_TRIM_TARGET
+                .saturating_sub(1)
+                .min(state.bound.saturating_sub(1));
+            while state.items.len() > keep {
+                if let Some(Some(buffer)) = state.items.pop_front() {
                     state.keep_spare(buffer);
                 }
             }
@@ -401,6 +415,8 @@ pub struct AudioStream {
     stop: Arc<AtomicBool>,
     receive: Option<JoinHandle<Option<Box<dyn AudioRenderer>>>>,
     decode: Option<JoinHandle<Option<Box<dyn AudioRenderer>>>>,
+    /// [`AudioRenderer::can_be_left_behind`] of the renderer the threads hold.
+    can_be_left_behind: bool,
 }
 
 impl AudioStream {
@@ -414,6 +430,7 @@ impl AudioStream {
         session: Arc<Shared>,
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
+        let can_be_left_behind = renderer.can_be_left_behind();
         let (mut direct_guard, mut queued_guard) = if direct_submit {
             (
                 RendererCleanupGuard::new(renderer),
@@ -426,12 +443,14 @@ impl AudioStream {
             )
         };
         let socket = socket.try_clone()?;
+        next_socket.prepare(&socket)?;
         let mut stream = Self {
             shared: shared.clone(),
             session: session.clone(),
             stop: stop.clone(),
             receive: None,
             decode: None,
+            can_be_left_behind,
         };
         let receive_shared = shared.clone();
         let decode_session = session.clone();
@@ -488,20 +507,23 @@ impl AudioStream {
         self.shared.queue.shutdown();
         let session = self.session.clone();
         let log = |line: &str| session.warn(line);
-        let mut renderer = None;
-        if let Some(thread) = self.receive.take()
-            && let Some(joined) = join_bounded(thread, "AudioRecv", deadline, &log)
-        {
-            renderer = joined;
-        }
-        if let Some(thread) = self.decode.take()
-            && let Some(Some(joined)) = join_bounded(thread, "AudioDec", deadline, &log)
-        {
-            renderer = Some(joined);
-        }
-        // A thread abandoned at the deadline hands back nothing here, so the renderer it
-        // still holds is never stopped or cleaned up from this side.
-        renderer
+        let (receive, decode) = (self.receive.take(), self.decode.take());
+        let join = |thread: JoinHandle<Option<Box<dyn AudioRenderer>>>, name: &str| {
+            if !self.can_be_left_behind && !ends_by(&thread, deadline) {
+                session.warn(&format!(
+                    "SEVERE: the {name} thread did not end by the teardown deadline; \
+                     the next stream waits for it"
+                ));
+                lock(&session.stuck_audio).push(thread);
+                return None;
+            }
+            join_bounded(thread, name, deadline, &log).flatten()
+        };
+        let received = receive.and_then(|thread| join(thread, "AudioRecv"));
+        let decoded = decode.and_then(|thread| join(thread, "AudioDec"));
+        // A thread still running at the deadline hands back nothing here, so the renderer it
+        // still holds is never stopped or cleaned up while it runs.
+        decoded.or(received)
     }
 
     /// Stops and joins the threads under the caller's teardown deadline, returning the
@@ -538,11 +560,12 @@ fn receive_thread(
         if let Some(trace) = trace.as_mut() {
             trace.waiting();
         }
-        let count = match batch.receive(&socket) {
+        let count = match next_socket.receive(&mut batch, &socket, net::UDP_RECV_POLL_TIMEOUT) {
             Ok(0) => {
                 if let Some(next) = next_socket.take() {
                     session.log("Audio moved to the roam's new socket");
                     socket = next;
+                    continue;
                 }
                 receiver.receive_timeout();
                 continue;
@@ -562,12 +585,14 @@ fn receive_thread(
                     break;
                 }
                 session.log(&format!("Audio receive failed: {e}"));
-                session.terminate(e.raw_os_error().unwrap_or(-1));
+                session.terminate(super::shared::lost_code(&e));
                 break;
             }
         };
+        let pending = receiver.startup_packets();
+        let read_us = (pending != 0).then(now_us);
         session.received((0..count).map(|i| batch.length(i)).sum());
-        let mut fallback_now = None;
+        let mut fallback_now = read_us;
         for i in 0..count {
             let datagram = batch.datagram(i);
             let arrival = batch
@@ -614,6 +639,9 @@ fn receive_thread(
                 }
             });
         }
+        if let Some(read_us) = read_us {
+            receiver.finish_startup_read(pending, read_us);
+        }
         *lock(&shared.stats) = receiver.stats();
     }
     if let Some(trace) = trace {
@@ -628,22 +656,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_full_queue_is_flushed_before_the_next_packet() {
+    fn a_full_queue_trims_oldest_to_low_latency_target() {
         let queue = PacketQueue::default();
         for i in 0..AUDIO_QUEUE_BOUND {
             assert!(queue.offer(Some(vec![i as u8])));
         }
         assert_eq!(queue.len(), AUDIO_QUEUE_BOUND);
         queue.offer(None);
-        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.len(), AUDIO_QUEUE_TRIM_TARGET);
         assert_eq!(queue.overflows.load(Ordering::Relaxed), 1);
+        for expected in (AUDIO_QUEUE_BOUND - (AUDIO_QUEUE_TRIM_TARGET - 1))..AUDIO_QUEUE_BOUND {
+            assert_eq!(queue.wait(), Some(Some(vec![expected as u8])));
+        }
         assert_eq!(queue.wait(), Some(None));
         queue.shutdown();
         assert_eq!(queue.wait(), None);
     }
 
-    /// Copied packets reuse the buffers of played ones, flushed ones included, and a lost packet
-    /// stays a lost one.
+    /// Copied packets reuse the buffers of played ones, trimmed oldest ones included, and a lost
+    /// packet stays a lost one.
     #[test]
     fn copied_packets_reuse_the_buffers_of_played_ones() {
         let queue = PacketQueue::default();
@@ -663,17 +694,23 @@ mod tests {
             (address, capacity),
             "reused, not allocated"
         );
-        // A full queue's flushed buffers are spares too.
+        // A full queue's trimmed oldest buffers are spares too, while the freshest stay queued.
         for i in 0..AUDIO_QUEUE_BOUND {
             assert!(queue.offer_copy(Some(&[i as u8; 8][..])));
         }
         assert!(queue.offer_copy(Some(&[9u8; 8][..])));
         assert_eq!(queue.overflows.load(Ordering::Relaxed), 1);
-        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.len(), AUDIO_QUEUE_TRIM_TARGET);
         {
             let state = lock(&queue.state);
             assert!(state.spare.len() <= state.bound + 1);
-            assert!(!state.spare.is_empty(), "flushed buffers kept");
+            assert!(!state.spare.is_empty(), "trimmed buffers kept");
+        }
+        for expected in (AUDIO_QUEUE_BOUND - (AUDIO_QUEUE_TRIM_TARGET - 1))..AUDIO_QUEUE_BOUND {
+            assert_eq!(
+                queue.wait_returning(None),
+                Some(Some(vec![expected as u8; 8]))
+            );
         }
         assert_eq!(queue.wait_returning(None), Some(Some(vec![9; 8])));
         queue.shutdown();

@@ -3,14 +3,12 @@ package com.limelight.ui;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
-import android.graphics.LinearGradient;
 import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
-import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
 
 import androidx.core.content.res.ResourcesCompat;
@@ -19,17 +17,17 @@ import androidx.core.graphics.ColorUtils;
 import com.limelight.R;
 
 /**
- * The glass panel of a window of its own, a dialog or a sheet: the design's panel recipe over the page's canvas. There is no
- * backdrop to sample from another window, so the fill stands on the canvas, near-opaque, and the rim and sheen say glass.
- * Draws nothing per frame beyond its own three shapes: no blur, no layer.
+ * Flat panels for sheets, dialogs and HUDs. A dialog and a sheet belong to the theme they open over. A panel needs no edge where its
+ * fill already stands apart: only OLED's black, high contrast and what floats over a running game have a rim. Only HUDs honor the
+ * player’s opacity adjustment.
  */
 public final class GlassPanelDrawable extends Drawable {
     private GlassSpec spec;
+    private float rimWidth;
+    private int rimColor;
     private final float[] radii;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint sheen = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint hairline = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path shape = new Path();
     private final Path rimShape = new Path();
     // Set only for the stream menu, whose recipe can change while it is open.
@@ -39,20 +37,29 @@ public final class GlassPanelDrawable extends Drawable {
     private int baseFill;
     /** The user's opacity for the fill, or below 0 for the recipe's own. */
     private float fillOpacity = -1f;
-    /** What the whole panel's alpha is scaled by: fill, sheen, rim and hairline (1 leaves the recipe as it is). */
-    private float opacityScale = 1f;
+    /** The statistics' own opacity over a stream, or below 0 for the recipe's. */
+    private float panelOpacity = -1f;
 
     private GlassPanelDrawable(Context context, float[] radii) {
         this.radii = radii;
-        AppTheme.Look look = AppTheme.look(context);
+        android.content.res.Resources res = context.getResources();
         boolean day = isDay(context);
-        spec = GlassSpec.of(context, "panel", AppTheme.isHighContrast(context) ? GlassTier.SOLID : GlassTier.BAKED, day);
-        fill.setColor(fillOn(canvas(context, look), spec.fill));
+        boolean highContrast = AppTheme.isHighContrast(context);
+        boolean oled = !highContrast && AppTheme.isOledBlack(context);
+        spec = GlassSpec.of(context, "panel", highContrast ? GlassTier.SOLID : GlassTier.BAKED, day);
+        baseFill = highContrast || oled ? 0xFF000000
+                : ResourcesCompat.getColor(res, day ? R.color.nj_day_popover_fill : R.color.nj_popover_fill, null);
+        fill.setColor(baseFill);
+        rim(highContrast ? spec.rimWidth : oled ? Math.max(1f, res.getDisplayMetrics().density) : 0f,
+                highContrast ? spec.rimTop : ResourcesCompat.getColor(res, R.color.nj_tint_separator, null));
+    }
+
+    private void rim(float width, int color) {
+        rimWidth = width;
+        rimColor = color;
         rim.setStyle(Paint.Style.STROKE);
-        rim.setStrokeWidth(spec.rimWidth);
-        hairline.setStyle(Paint.Style.STROKE);
-        hairline.setStrokeWidth(Math.max(1f, context.getResources().getDisplayMetrics().density * 0.5f));
-        hairline.setColor(spec.hairline);
+        rim.setStrokeWidth(width);
+        rim.setColor(shownRim());
     }
 
     private GlassPanelDrawable(Context context, float radius, boolean overBlur) {
@@ -60,20 +67,14 @@ public final class GlassPanelDrawable extends Drawable {
         menuContext = context;
         overStream = true;
         useMenuRecipe(overBlur);
-        rim.setStyle(Paint.Style.STROKE);
-        hairline.setStyle(Paint.Style.STROKE);
     }
 
-    private GlassPanelDrawable(Context context, float[] radii, GlassSpec spec) {
+    private GlassPanelDrawable(GlassSpec spec, float[] radii, float rimWidth, int rimColor) {
         this.radii = radii;
         this.spec = spec;
         overStream = true;
         setFill(spec.fill);
-        rim.setStyle(Paint.Style.STROKE);
-        rim.setStrokeWidth(spec.rimWidth);
-        hairline.setStyle(Paint.Style.STROKE);
-        hairline.setStrokeWidth(Math.max(1f, context.getResources().getDisplayMetrics().density * 0.5f));
-        hairline.setColor(spec.hairline);
+        rim(rimWidth, rimColor);
     }
 
     /**
@@ -81,14 +82,16 @@ public final class GlassPanelDrawable extends Drawable {
      * over a blur, which would compose each stream frame on the GPU; high contrast is solid.
      */
     public static GlassPanelDrawable hud(Context context, float[] radii) {
-        return new GlassPanelDrawable(context, radii, AppTheme.isHighContrast(context)
-                ? GlassSpec.of(context, "menu", GlassTier.SOLID, false) : GlassSpec.hud(context));
+        if (AppTheme.isHighContrast(context)) return stream(context, radii);
+        GlassSpec hud = GlassSpec.hud(context);
+        return new GlassPanelDrawable(hud, radii, hud.rimWidth, ResourcesCompat.getColor(context.getResources(), R.color.nj_surface_hud_rim, null));
     }
 
     /** A modal surface over the stream with no blur of its own, such as the controller editor's panel: the menu's near-opaque glass. */
     public static GlassPanelDrawable stream(Context context, float[] radii) {
-        return new GlassPanelDrawable(context, radii, GlassSpec.of(context, "menu",
-                AppTheme.isHighContrast(context) ? GlassTier.SOLID : GlassTier.BAKED, false));
+        boolean highContrast = AppTheme.isHighContrast(context);
+        GlassSpec menu = GlassSpec.of(context, "menu", highContrast ? GlassTier.SOLID : GlassTier.BAKED, false);
+        return new GlassPanelDrawable(menu, radii, highContrast ? menu.rimWidth : 0f, menu.rimTop);
     }
 
     /** Whether this is a surface over a stream rather than over a page. */
@@ -110,38 +113,34 @@ public final class GlassPanelDrawable extends Drawable {
 
     private void setFill(int color) {
         baseFill = color;
-        int shown = (fillOpacity < 0f || (spec != null && spec.solid)) ? color
-                : ColorUtils.setAlphaComponent(color, Math.round(android.graphics.Color.alpha(color) * fillOpacity));
-        fill.setColor(scaled(shown));
+        if (spec != null && spec.solid) fill.setColor(color);
+        else if (panelOpacity >= 0f) fill.setColor(ColorUtils.setAlphaComponent(color, Math.round(255 * panelOpacity)));
+        else fill.setColor(fillOpacity < 0f ? color : fadedTo(color, fillOpacity));
     }
 
     /**
-     * Scales the whole panel's alpha, its fill, sheen, rim and hairline, by {@code scale} (0 to 1), so a HUD the player keeps
-     * on can let more of the game through. 1 draws the recipe as it is. High Contrast ({@link GlassTier#SOLID}) ignores
-     * reductions so its solid panel never drops below its 7:1 contrast floor.
+     * How opaque the statistics' panel is (0 to 1), whatever its recipe has: at 1 nothing of the game shines through. The rim
+     * keeps its colour down to the recipe's own opacity and fades with the panel below it. High Contrast ({@link GlassTier#SOLID})
+     * ignores it, so its solid panel never drops below its 7:1 contrast floor.
      */
-    public void setOpacityScale(float scale) {
-        opacityScale = Math.max(0f, Math.min(1f, scale));
-        applyOpacityScale();
+    public void setOpacity(float opacity) {
+        panelOpacity = Math.max(0f, Math.min(1f, opacity));
+        applyOpacity();
         invalidateSelf();
     }
 
-    private float effectiveOpacityScale() {
-        return spec != null && spec.solid ? 1f : opacityScale;
-    }
-
-    private void applyOpacityScale() {
+    private void applyOpacity() {
         setFill(baseFill);
-        int alpha = Math.round(255 * effectiveOpacityScale());
-        sheen.setAlpha(alpha);
-        rim.setAlpha(alpha);
-        if (spec != null) hairline.setColor(scaled(spec.hairline));
+        rim.setColor(shownRim());
     }
 
-    private int scaled(int color) {
-        float effective = effectiveOpacityScale();
-        return effective >= 1f ? color
-                : ColorUtils.setAlphaComponent(color, Math.round(android.graphics.Color.alpha(color) * effective));
+    private int shownRim() {
+        if (panelOpacity < 0f || (spec != null && spec.solid)) return rimColor;
+        return fadedTo(rimColor, Math.min(1f, panelOpacity * 255f / Math.max(1, android.graphics.Color.alpha(baseFill))));
+    }
+
+    private static int fadedTo(int color, float share) {
+        return ColorUtils.setAlphaComponent(color, Math.round(android.graphics.Color.alpha(color) * share));
     }
 
     /**
@@ -149,7 +148,7 @@ public final class GlassPanelDrawable extends Drawable {
      * the stream; high contrast is solid.
      */
     public static GlassPanelDrawable menu(Context context, boolean overBlur) {
-        return new GlassPanelDrawable(context, context.getResources().getDimension(R.dimen.nj_radius_panel), overBlur);
+        return new GlassPanelDrawable(context, context.getResources().getDimension(R.dimen.nj_radius_sheet), overBlur);
     }
 
     /** The system turned its blur on or off while the menu is open. */
@@ -161,11 +160,12 @@ public final class GlassPanelDrawable extends Drawable {
     }
 
     private void useMenuRecipe(boolean overBlur) {
-        spec = AppTheme.isHighContrast(menuContext) ? GlassSpec.of(menuContext, "menu", GlassTier.SOLID, false)
+        boolean highContrast = AppTheme.isHighContrast(menuContext);
+        spec = highContrast ? GlassSpec.of(menuContext, "menu", GlassTier.SOLID, false)
                 : overBlur ? GlassSpec.menuWindow(menuContext) : GlassSpec.of(menuContext, "menu", GlassTier.BAKED, false);
         baseFill = spec.fill;
-        applyOpacityScale();
-        rim.setStrokeWidth(spec.rimWidth);
+        rim(highContrast ? spec.rimWidth : 0f, spec.rimTop);
+        applyOpacity();
     }
 
     /** What the panel is filled with now. */
@@ -180,8 +180,19 @@ public final class GlassPanelDrawable extends Drawable {
 
     /** All corners round: a dialog. */
     public static GlassPanelDrawable dialog(Context context) {
-        float r = context.getResources().getDimension(R.dimen.nj_radius_panel);
+        float r = context.getResources().getDimension(R.dimen.nj_radius_sheet);
         return new GlassPanelDrawable(context, new float[] {r, r, r, r, r, r, r, r});
+    }
+
+    /** A small menu dropped on a page, which stays bright around it: a hairline marks its edge. */
+    public static GlassPanelDrawable menuOnPage(Context context) {
+        float r = context.getResources().getDimension(R.dimen.nj_radius_panel);
+        GlassPanelDrawable menu = new GlassPanelDrawable(context, new float[] {r, r, r, r, r, r, r, r});
+        if (menu.rimWidth == 0f) {
+            menu.rim(Math.max(1f, context.getResources().getDisplayMetrics().density), ResourcesCompat.getColor(context.getResources(),
+                    isDay(context) ? R.color.nj_day_popover_separator : R.color.nj_popover_separator, null));
+        }
+        return menu;
     }
 
     /** The top corners round: a sheet along the bottom edge. */
@@ -190,21 +201,11 @@ public final class GlassPanelDrawable extends Drawable {
         return new GlassPanelDrawable(context, new float[] {r, r, r, r, 0, 0, 0, 0});
     }
 
-    private static int canvas(Context context, AppTheme.Look look) {
-        int id = isDay(context) ? R.color.nj_day_color_canvas : R.color.nj_color_canvas;
-        return AppTheme.isOledBlack(context) ? 0xFF000000 : ResourcesCompat.getColor(context.getResources(), id, null);
-    }
-
     /** By day only on a light theme: a stream stays night in every theme, and its dialogs with it. */
     static boolean isDay(Context context) {
         android.util.TypedValue light = new android.util.TypedValue();
         return AppTheme.look(context) == AppTheme.Look.DAY
                 && context.getTheme().resolveAttribute(androidx.appcompat.R.attr.isLightTheme, light, true) && light.data != 0;
-    }
-
-    /** The material's fill, which is translucent over a backdrop, as it stands on a plain canvas. */
-    static int fillOn(int canvas, int materialFill) {
-        return ColorUtils.compositeColors(materialFill, canvas);
     }
 
     /**
@@ -226,7 +227,7 @@ public final class GlassPanelDrawable extends Drawable {
 
     @Override
     protected void onBoundsChange(Rect bounds) {
-        float inset = spec.rimWidth / 2f;
+        float inset = rimWidth / 2f;
         shape.reset();
         shape.addRoundRect(new RectF(bounds), radii, Path.Direction.CW);
         float[] inner = new float[8];
@@ -234,33 +235,17 @@ public final class GlassPanelDrawable extends Drawable {
         rimShape.reset();
         rimShape.addRoundRect(new RectF(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset),
                 inner, Path.Direction.CW);
-        int h = bounds.height();
-        if (h == 0) return;
-        sheen.setShader(spec.sheenEnd <= 0f ? null : new LinearGradient(0, bounds.top, 0, bounds.bottom,
-                new int[] {spec.sheenTop, spec.sheenTop & 0xFFFFFF, spec.sheenTop & 0xFFFFFF}, new float[] {0f, spec.sheenEnd, 1f},
-                Shader.TileMode.CLAMP));
-        // Lit from above and slightly from the left, as the glass surfaces are.
-        double angle = Math.toRadians(168);
-        float dx = (float) Math.sin(angle);
-        float dy = (float) -Math.cos(angle);
-        float length = Math.abs(bounds.width() * dx) + Math.abs(h * dy);
-        float cx = bounds.exactCenterX();
-        float cy = bounds.exactCenterY();
-        rim.setShader(new LinearGradient(cx - dx * length / 2f, cy - dy * length / 2f, cx + dx * length / 2f, cy + dy * length / 2f,
-                new int[] {spec.rimTop, spec.rimMid, spec.rimMid, spec.rimBottom}, new float[] {0f, 0.34f, 0.62f, 1f}, Shader.TileMode.CLAMP));
     }
 
     @Override
     public void draw(Canvas canvas) {
         canvas.drawPath(shape, fill);
-        if (spec.sheenEnd > 0f) canvas.drawPath(shape, sheen);
-        canvas.drawPath(rimShape, rim);
-        if (spec.hairline != 0) canvas.drawPath(shape, hairline);
+        if (rimWidth > 0f) canvas.drawPath(rimShape, rim);
     }
 
-    /** The rim keeps a black panel apart from a black page. */
+    /** The rim keeps a black panel apart from a black page; 0 where the fill does that. */
     float rimWidth() {
-        return spec.rimWidth;
+        return rimWidth;
     }
 
     /** Its shape, so the window's shadow and any clip follow the corners. */

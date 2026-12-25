@@ -1,7 +1,7 @@
 //! Steam Controller (2026) report draining, `InputQueue` flushing, and host-to-hardware
 //! haptics (`0x5504`), settings (`0x5505`), IMU rate (`0x5501`), and release handling.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nightjar_core::input::InputQueue;
 use nightjar_core::input::packets::motion_type;
@@ -15,19 +15,39 @@ use crate::gamepad_types::{
     CTYPE_UNKNOWN, MAX_PADS, drops_motion_and_touchpad_for, effective_connect_as,
 };
 
-use super::controller::{Sc26Drained, Sc26QueuedEvent};
+use super::controller::{Sc26Drained, Sc26PointerEvent, Sc26QueuedEvent};
 use super::manager::{Sc26Driver, Sc26Manager};
 use super::scan::SyncDrainOutcome;
-use super::worker::{WorkerCmd, WorkerEvent, WorkerReport};
+use super::worker::{RUMBLE_LIMIT, WorkerCmd, WorkerEvent, WorkerReport};
 use super::{sc26_arrival_spec, sc26_joystick_id, synth_removed_event};
 
 impl Sc26Manager {
     /// Drains non-blocking HID reports from all open SC26 controllers outside `InputQueue` locks.
     pub fn drain_reports(&mut self, motion: bool) -> Sc26Drained {
-        self.drain_reports_at(motion, Instant::now())
+        self.drain_reports_inner(motion, true, Instant::now())
     }
 
+    /// Drains non-blocking HID reports while controlling whether trackpad motion and pad clicks
+    /// emit local menu pointer deltas (`emit_local_pointer == true` outside live stream input).
+    pub fn drain_reports_with_local_pointer(
+        &mut self,
+        motion: bool,
+        emit_local_pointer: bool,
+    ) -> Sc26Drained {
+        self.drain_reports_inner(motion, emit_local_pointer, Instant::now())
+    }
+
+    #[cfg(test)]
     pub(crate) fn drain_reports_at(&mut self, motion: bool, now: Instant) -> Sc26Drained {
+        self.drain_reports_inner(motion, true, now)
+    }
+
+    fn drain_reports_inner(
+        &mut self,
+        motion: bool,
+        emit_local_pointer: bool,
+        now: Instant,
+    ) -> Sc26Drained {
         if let Sc26Driver::Async {
             worker,
             epoch,
@@ -72,9 +92,9 @@ impl Sc26Manager {
                     _ => break,
                 }
             }
-            let reports: Vec<WorkerReport> = pending_reports.drain(..).collect();
+            let mut reports = std::mem::take(pending_reports);
             let mut drained = Sc26Drained::default();
-            for report in reports {
+            for report in reports.drain(..) {
                 match report {
                     WorkerReport::Linked { path, attributes } => {
                         if let Some(pos) = self.controllers.iter().position(|c| c.info.path == path)
@@ -89,7 +109,10 @@ impl Sc26Manager {
                         }
                     }
                     WorkerReport::Input { path, decoded, at } => {
-                        if let Some(pos) = self.controllers.iter().position(|c| c.info.path == path)
+                        if let Some(pos) = self
+                            .controllers
+                            .iter()
+                            .position(|c| c.info.path.as_str() == path.as_ref())
                         {
                             if self.controllers[pos].is_puck() && !self.controllers[pos].linked {
                                 self.link_controller(pos, None, &mut drained);
@@ -97,9 +120,9 @@ impl Sc26Manager {
                             self.controllers[pos].apply_input_report(
                                 decoded,
                                 motion,
+                                emit_local_pointer,
                                 at,
-                                &mut drained.events,
-                                &mut drained.local_events,
+                                &mut drained,
                             );
                         }
                     }
@@ -112,6 +135,7 @@ impl Sc26Manager {
                         if let Some(pos) = self.controllers.iter().position(|c| c.info.path == path)
                         {
                             let mut gone = self.controllers.remove(pos);
+                            gone.release_local_pointer(&mut drained.local_pointer);
                             if gone.linked && usize::from(gone.index) < MAX_PADS {
                                 drained
                                     .local_events
@@ -123,9 +147,25 @@ impl Sc26Manager {
                                     .extend(gone.take_cancelled_contacts());
                                 drained.removed_slots.push(gone.sent_as);
                             }
+                        } else if drained.local_pointer.last() != Some(&Sc26PointerEvent::Cancel) {
+                            // Controller was already removed during `scan_ex_async` (`Paused` or
+                            // `Vanished`) or `arbitrate_hid`: still emit `Cancel` so any held
+                            // overlay pointer button clears without clicking (`nightjar#418`).
+                            drained.local_pointer.push(Sc26PointerEvent::Cancel);
                         }
                     }
                 }
+            }
+            if !emit_local_pointer {
+                for c in &mut self.controllers {
+                    c.suspend_local_pointer_for_live(&mut drained.local_pointer);
+                }
+            }
+            if let Sc26Driver::Async {
+                pending_reports, ..
+            } = &mut self.driver
+            {
+                *pending_reports = reports;
             }
             return drained;
         }
@@ -133,10 +173,11 @@ impl Sc26Manager {
         let mut drained = Sc26Drained::default();
         let mut i = 0;
         while i < self.controllers.len() {
-            match self.drain_sync_controller(i, motion, now, &mut drained) {
+            match self.drain_sync_controller(i, motion, emit_local_pointer, now, &mut drained) {
                 SyncDrainOutcome::Alive => i += 1,
                 SyncDrainOutcome::Removed => {
                     let mut gone = self.controllers.remove(i);
+                    gone.release_local_pointer(&mut drained.local_pointer);
                     if gone.linked && usize::from(gone.index) < MAX_PADS {
                         drained
                             .local_events
@@ -149,6 +190,11 @@ impl Sc26Manager {
                         drained.removed_slots.push(gone.sent_as);
                     }
                 }
+            }
+        }
+        if !emit_local_pointer {
+            for c in &mut self.controllers {
+                c.suspend_local_pointer_for_live(&mut drained.local_pointer);
             }
         }
         drained
@@ -226,6 +272,27 @@ impl Sc26Manager {
                         decoded.buttons & allowed_buttons,
                         has_identity,
                     );
+                    // Emit trackpad MOVE/UP before send_controller so simultaneous stick/button
+                    // updates never emit a stale-coordinate HID report ~50 us before the new
+                    // touch sample or release (nightjar#395). Keep DOWN after send_controller so
+                    // initial controller state always precedes the first contact.
+                    if !drop_touch_motion {
+                        for touch in touches
+                            .iter()
+                            .flatten()
+                            .filter(|t| t.event != sc26_hid::touch_event::DOWN)
+                        {
+                            let _ = queue.send_controller_touch(
+                                slot,
+                                touch.event,
+                                touch.touchpad,
+                                touch.pointer_id,
+                                touch.x,
+                                touch.y,
+                                touch.pressure,
+                            );
+                        }
+                    }
                     let _ = queue.send_controller(
                         u16::from(slot),
                         active_mask,
@@ -236,7 +303,11 @@ impl Sc26Manager {
                         decoded.right_stick,
                     );
                     if !drop_touch_motion {
-                        for touch in touches.into_iter().flatten() {
+                        for touch in touches
+                            .iter()
+                            .flatten()
+                            .filter(|t| t.event == sc26_hid::touch_event::DOWN)
+                        {
                             let _ = queue.send_controller_touch(
                                 slot,
                                 touch.event,
@@ -325,6 +396,51 @@ impl Sc26Manager {
         delivered
     }
 
+    /// Standard rumble for the controllers sent as `index`, or for every one when `None`. The
+    /// worker keeps it going until zero, for [`RUMBLE_LIMIT`] at most, and leaves it out while the
+    /// host sends `0x5504` haptics.
+    pub fn rumble(&self, index: Option<u16>, low: u16, high: u16) {
+        let Sc26Driver::Async {
+            worker: Some(w), ..
+        } = &self.driver
+        else {
+            return;
+        };
+        for c in &self.controllers {
+            if c.linked && !c.refused && index.is_none_or(|index| u16::from(c.sent_as) == index) {
+                w.send(WorkerCmd::Rumble {
+                    path: c.info.path.clone(),
+                    low,
+                    high,
+                    lasts: RUMBLE_LIMIT,
+                });
+            }
+        }
+    }
+
+    /// One rumble of length `lasts`, for Controller Studio, on the first controller with this key
+    /// ([`Self::pad_entries`]), or on the first of all when `None`. `false` when there is none.
+    pub fn rumble_pulse(&self, key: Option<&str>, low: u16, high: u16, lasts: Duration) -> bool {
+        let Sc26Driver::Async {
+            worker: Some(w), ..
+        } = &self.driver
+        else {
+            return false;
+        };
+        let Some(c) = self.controllers.iter().find(|c| {
+            c.linked && usize::from(c.index) < MAX_PADS && key.is_none_or(|key| c.key() == key)
+        }) else {
+            return false;
+        };
+        w.send(WorkerCmd::Rumble {
+            path: c.info.path.clone(),
+            low,
+            high,
+            lasts,
+        });
+        true
+    }
+
     /// Routes host `0x5505` (`SteamSettings`) directly to matching SC26 hardware via HID feature
     /// report, filtering link-owned registers on Bluetooth LE and restoring link settings after
     /// `LOAD_DEFAULT_SETTINGS` (`0x8E`).
@@ -389,8 +505,11 @@ impl Sc26Manager {
 
     /// Applies host motion rate updates (`0x5501`) and enables/disables hardware IMU streaming.
     pub fn set_motion(&mut self, index: u16, kind: u8, rate_hz: u16, motion_enabled: bool) {
-        let allow_motion =
-            motion_enabled && !drops_motion_and_touchpad_for(effective_connect_as(LI_CTYPE_STEAM, self.forced_ctype));
+        let allow_motion = motion_enabled
+            && !drops_motion_and_touchpad_for(effective_connect_as(
+                LI_CTYPE_STEAM,
+                self.forced_ctype,
+            ));
         let effective = if allow_motion { rate_hz } else { 0 };
         let worker = match &self.driver {
             Sc26Driver::Async { worker, .. } => worker.as_ref(),
@@ -430,6 +549,8 @@ impl Sc26Manager {
             c.chord.raw_buttons = 0;
             c.chord.back_waiting = false;
             c.chord.guide = Guide::Up;
+            // From the buttons really held: a fired combo's stay hidden after the menu too.
+            c.chord.pause_shortcuts();
             c.chord.prev_live_buttons = c.prev_local_buttons;
             if c.linked && !c.refused && c.announced {
                 c.cancel_contacts(queue);

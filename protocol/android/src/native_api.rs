@@ -22,16 +22,18 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use nightjar_core::hosts::client_pool::{HostClientPool, PooledHostClient};
 use nightjar_core::http::native_api::audio::{Audio, AudioWrite};
+use nightjar_core::http::native_api::library::{UpdateReply, UpdateRequest};
 use nightjar_core::http::native_api::radeon::{Radeon, SettingsWrite};
 use nightjar_core::http::native_api::session::{ActionId, CouchMenu, CouchMenuRequest, Session};
 use nightjar_core::http::native_api::wake::Wake;
+use nightjar_core::http::native_api::workstation;
+use nightjar_core::http::native_api::workstation_workspaces as workspaces;
 use nightjar_core::http::{
     AddedGame, ClientIdentity, Coop, CoopJoined, Error, GuestAction, HostClient, HostUpdate,
     InviteCreate, InviteCreated, NativeCapabilities, NativeLibrary, PairingApprove,
     PairingApproved, PairingRequests, PcPower, PcPowerOffer, PowerError, PowerReply, Refusal,
     SessionGuests, StreamMove, pem_decode_certificate, update_arrived, valid_pairing_pin,
 };
-use nightjar_core::http::{Neural, NeuralWrite};
 
 /// What the client of one host needs; Java builds it from the paired host's stored data.
 pub struct Endpoint {
@@ -48,9 +50,45 @@ pub struct Endpoint {
 /// The calls of `HostClient` this module makes, so the dispatch is testable without a host.
 pub trait Host {
     fn capabilities_with_files(&self) -> Result<NativeCapabilities, Error>;
+    fn workstation_workspaces(
+        &self,
+        request: &workspaces::Request,
+    ) -> Result<workspaces::Response, Error>;
+    fn workstation_status(&self) -> Result<workstation::Status, Error>;
+    fn workstation_session(
+        &self,
+        request: &workstation::SessionRequest,
+    ) -> Result<workstation::SessionReply, Error>;
+    fn workstation_viewers(
+        &self,
+        request: &workstation::ViewersRequest,
+    ) -> Result<workstation::Viewers, Error>;
+    fn workstation_displays(
+        &self,
+        request: &workstation::DisplaysRequest,
+    ) -> Result<workstation::Displays, Error>;
+    fn workstation_apps(
+        &self,
+        request: &workstation::AppsRequest,
+    ) -> Result<workstation::Apps, Error>;
+    fn workstation_manage(
+        &self,
+        request: &workstation::ManageRequest,
+    ) -> Result<workstation::Manage, Error>;
+    fn workstation_browser(
+        &self,
+        request: &workstation::BrowserRequest,
+    ) -> Result<workstation::Browser, Error>;
+    fn workstation_files(
+        &self,
+        _request: &workstation::FilesRequest,
+    ) -> Result<workstation::FilesReply, Error> {
+        Err(Error::workspace_access_lost())
+    }
     fn library(&self) -> Result<NativeLibrary, Error>;
     fn library_with_unadded(&self, include_unadded: bool) -> Result<NativeLibrary, Error>;
     fn add_to_library(&self, game_id: &str) -> Result<Option<AddedGame>, Error>;
+    fn update_game(&self, install_id: &str) -> Result<UpdateReply, Error>;
     fn session(&self) -> Result<Session, Error>;
     fn session_action(&self, action: ActionId) -> Result<Session, Error>;
     fn stream_move(&self) -> Result<StreamMove, Error>;
@@ -74,13 +112,62 @@ pub trait Host {
     fn wake(&self) -> Result<Wake, Error>;
     fn coop(&self) -> Result<Coop, Error>;
     fn join_coop(&self, session: u32) -> Result<CoopJoined, Error>;
-    fn neural(&self, app: &str) -> Result<Neural, Error>;
-    fn write_neural(&self, write: &NeuralWrite) -> Result<Neural, Error>;
     fn audio(&self) -> Result<Audio, Error>;
     fn write_audio(&self, write: &AudioWrite) -> Result<Audio, Error>;
 }
 
 impl Host for HostClient {
+    fn workstation_workspaces(
+        &self,
+        request: &workspaces::Request,
+    ) -> Result<workspaces::Response, Error> {
+        HostClient::workstation_workspaces(self, request)
+    }
+    fn workstation_status(&self) -> Result<workstation::Status, Error> {
+        HostClient::workstation_status(self)
+    }
+    fn workstation_session(
+        &self,
+        request: &workstation::SessionRequest,
+    ) -> Result<workstation::SessionReply, Error> {
+        HostClient::workstation_session(self, request)
+    }
+    fn workstation_viewers(
+        &self,
+        request: &workstation::ViewersRequest,
+    ) -> Result<workstation::Viewers, Error> {
+        HostClient::workstation_viewers(self, request)
+    }
+    fn workstation_displays(
+        &self,
+        request: &workstation::DisplaysRequest,
+    ) -> Result<workstation::Displays, Error> {
+        HostClient::workstation_displays(self, request)
+    }
+    fn workstation_apps(
+        &self,
+        request: &workstation::AppsRequest,
+    ) -> Result<workstation::Apps, Error> {
+        HostClient::workstation_apps(self, request)
+    }
+    fn workstation_manage(
+        &self,
+        request: &workstation::ManageRequest,
+    ) -> Result<workstation::Manage, Error> {
+        HostClient::workstation_manage(self, request)
+    }
+    fn workstation_browser(
+        &self,
+        request: &workstation::BrowserRequest,
+    ) -> Result<workstation::Browser, Error> {
+        HostClient::workstation_browser(self, request)
+    }
+    fn workstation_files(
+        &self,
+        request: &workstation::FilesRequest,
+    ) -> Result<workstation::FilesReply, Error> {
+        HostClient::workstation_files(self, request)
+    }
     fn capabilities_with_files(&self) -> Result<NativeCapabilities, Error> {
         self.native_capabilities_with_files()
     }
@@ -92,6 +179,9 @@ impl Host for HostClient {
     }
     fn add_to_library(&self, game_id: &str) -> Result<Option<AddedGame>, Error> {
         HostClient::add_to_library(self, game_id)
+    }
+    fn update_game(&self, install_id: &str) -> Result<UpdateReply, Error> {
+        HostClient::update_game(self, install_id)
     }
     fn session(&self) -> Result<Session, Error> {
         HostClient::session(self)
@@ -162,12 +252,6 @@ impl Host for HostClient {
     fn join_coop(&self, session: u32) -> Result<CoopJoined, Error> {
         HostClient::join_coop(self, session)
     }
-    fn neural(&self, app: &str) -> Result<Neural, Error> {
-        HostClient::neural(self, app)
-    }
-    fn write_neural(&self, write: &NeuralWrite) -> Result<Neural, Error> {
-        HostClient::write_neural(self, write)
-    }
     fn audio(&self) -> Result<Audio, Error> {
         HostClient::audio(self)
     }
@@ -192,10 +276,8 @@ struct CachedIdentity {
 }
 
 impl CachedIdentity {
-    fn matches(&self, endpoint: &Endpoint) -> bool {
-        self.unique_id == endpoint.unique_id
-            && self.cert_der == endpoint.client_certificate_der
-            && self.key_pkcs8 == endpoint.client_private_key_pkcs8
+    fn matches(&self, unique_id: &str, cert_der: &[u8], key_pkcs8: &[u8]) -> bool {
+        self.unique_id == unique_id && self.cert_der == cert_der && self.key_pkcs8 == key_pkcs8
     }
 }
 
@@ -209,9 +291,25 @@ static SERVER_CERT_CACHE: LazyLock<Mutex<Vec<CachedServerCert>>> =
 fn cached_identity_and_pool(
     endpoint: &Endpoint,
 ) -> Result<(Arc<ClientIdentity>, Arc<HostClientPool>), Error> {
+    identity_and_pool(
+        &endpoint.unique_id,
+        &endpoint.client_certificate_der,
+        &endpoint.client_private_key_pkcs8,
+    )
+}
+
+/// The one identity and pool of clients the whole app has for this certificate and key.
+pub(crate) fn identity_and_pool(
+    unique_id: &str,
+    cert_der: &[u8],
+    key_pkcs8: &[u8],
+) -> Result<(Arc<ClientIdentity>, Arc<HostClientPool>), Error> {
     {
         let mut cache = IDENTITY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = cache.iter().position(|entry| entry.matches(endpoint)) {
+        if let Some(pos) = cache
+            .iter()
+            .position(|entry| entry.matches(unique_id, cert_der, key_pkcs8))
+        {
             let last = cache.len() - 1;
             if pos != last {
                 let entry = cache.remove(pos);
@@ -223,23 +321,26 @@ fn cached_identity_and_pool(
     }
 
     let identity = Arc::new(ClientIdentity::from_der(
-        endpoint.unique_id.clone(),
-        endpoint.client_certificate_der.clone(),
-        endpoint.client_private_key_pkcs8.clone(),
+        unique_id.to_owned(),
+        cert_der.to_vec(),
+        key_pkcs8.to_vec(),
     )?);
     let pool = Arc::new(HostClientPool::new(Arc::clone(&identity)));
 
     let mut cache = IDENTITY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = cache.iter().find(|entry| entry.matches(endpoint)) {
+    if let Some(entry) = cache
+        .iter()
+        .find(|entry| entry.matches(unique_id, cert_der, key_pkcs8))
+    {
         return Ok((Arc::clone(&entry.identity), Arc::clone(&entry.pool)));
     }
     if cache.len() >= MAX_CACHED_IDENTITIES {
         cache.remove(0);
     }
     cache.push(CachedIdentity {
-        unique_id: endpoint.unique_id.clone(),
-        cert_der: endpoint.client_certificate_der.clone(),
-        key_pkcs8: endpoint.client_private_key_pkcs8.clone(),
+        unique_id: unique_id.to_owned(),
+        cert_der: cert_der.to_vec(),
+        key_pkcs8: key_pkcs8.to_vec(),
         identity: Arc::clone(&identity),
         pool: Arc::clone(&pool),
     });
@@ -313,7 +414,7 @@ pub fn error_envelope(error: &Error) -> String {
         Error::Io(_) => "network",
         Error::Tls(_) => "tls",
         Error::CertificateMismatch => "certificate_mismatch",
-        Error::Status { .. } => "status",
+        Error::Status { .. } | Error::OtherAccount { .. } => "status",
         Error::NotFound(_) => "not_found",
         Error::Api { .. } => "api",
         Error::Malformed(_) => "malformed",
@@ -403,6 +504,30 @@ fn argument_error(message: String) -> String {
     error_envelope(&Error::InvalidArgument(message))
 }
 
+fn execute_workstation_post<Q, R>(
+    host: &dyn Host,
+    argument: &str,
+    call: impl FnOnce(&Q) -> Result<R, Error>,
+) -> String
+where
+    Q: serde::de::DeserializeOwned,
+    R: Serialize,
+{
+    // Validate strictly before touching the network. Never echo parse errors,
+    // which could contain the caller's opaque attachment token.
+    let Some(request) = (argument.len() <= workstation::MAX_REQUEST_BYTES)
+        .then(|| serde_json::from_str::<Q>(argument).ok())
+        .flatten()
+    else {
+        return argument_error("Invalid workstation request.".into());
+    };
+    match host.capabilities_with_files() {
+        Ok(caps) if caps.offers_workstation_control() => ok(call(&request)),
+        Ok(_) => error_envelope(&Error::workspace_access_lost()),
+        Err(error) => ok::<Value>(Err(error)),
+    }
+}
+
 fn power_json(reply: &PowerReply) -> Value {
     json!({
         "status": reply.status,
@@ -454,8 +579,7 @@ fn power(result: Result<PowerReply, PowerError>) -> String {
 /// (argument: the token from `power.capabilities`), `pc_power`, `pc_power.restart` and
 /// `pc_power.shutdown` (argument: the token from `pc_power`; `{}` once the PC took it), `update`
 /// (argument: the version an install follows, or empty) and `update.install` (both as
-/// [`update_json`]), `coop` and `coop.join` (argument: the session id), `neural` (argument: the
-/// app id) and `neural.write` (argument: the `NeuralWrite` JSON), `audio` and
+/// [`update_json`]), `coop` and `coop.join` (argument: the session id), `audio` and
 /// `audio_write` (argument: the `AudioWrite` JSON). Gate Sleep on `Feature::Sleep`, Restart and
 /// Shut down on the capabilities' `power.restart` and `power.shutdown`, the update ones on
 /// `update`, the co-op ones on `Feature::Coop` and the audio ones on the capabilities'
@@ -480,6 +604,57 @@ pub fn execute(host: &dyn Host, op: &str, argument: &str) -> String {
                 Ok(None) => ok::<Value>(Ok(Value::Null)),
                 Err(e) => ok::<Value>(Err(e)),
             }
+        }
+        "library_update" => match serde_json::from_str::<UpdateRequest>(argument) {
+            Ok(request) => ok(host.update_game(&request.install_id)),
+            Err(e) => argument_error(format!("game update: {e}")),
+        },
+        "workstation.workspaces" => {
+            // Validate before touching the network. A parse error may include private values.
+            let Some(request) = (argument.len() <= workspaces::MAX_REQUEST_BYTES)
+                .then(|| serde_json::from_str::<workspaces::Request>(argument).ok())
+                .flatten()
+            else {
+                return argument_error("Invalid workspace request.".into());
+            };
+            match host.capabilities_with_files() {
+                Ok(caps) if caps.offers_workstation_workspaces() => {
+                    ok(host.workstation_workspaces(&request))
+                }
+                Ok(_) => error_envelope(&Error::workspace_access_lost()),
+                Err(error) => ok::<Value>(Err(error)),
+            }
+        }
+        "workstation.status" => {
+            if !argument.trim().is_empty() {
+                return argument_error("Invalid workstation status request.".into());
+            }
+            match host.capabilities_with_files() {
+                Ok(caps) if caps.offers_workstation_control() => ok(host.workstation_status()),
+                Ok(_) => error_envelope(&Error::workspace_access_lost()),
+                Err(error) => ok::<Value>(Err(error)),
+            }
+        }
+        "workstation.session" => {
+            execute_workstation_post(host, argument, |r| host.workstation_session(r))
+        }
+        "workstation.viewers" => {
+            execute_workstation_post(host, argument, |r| host.workstation_viewers(r))
+        }
+        "workstation.displays" => {
+            execute_workstation_post(host, argument, |r| host.workstation_displays(r))
+        }
+        "workstation.apps" => {
+            execute_workstation_post(host, argument, |r| host.workstation_apps(r))
+        }
+        "workstation.manage" => {
+            execute_workstation_post(host, argument, |r| host.workstation_manage(r))
+        }
+        "workstation.browser" => {
+            execute_workstation_post(host, argument, |r| host.workstation_browser(r))
+        }
+        "workstation.files" => {
+            execute_workstation_post(host, argument, |r| host.workstation_files(r))
         }
         "session" => ok(host.session()),
         "session_move" => ok(host.stream_move()),
@@ -543,12 +718,6 @@ pub fn execute(host: &dyn Host, op: &str, argument: &str) -> String {
             Ok(session) => ok(host.join_coop(session)),
             Err(_) => argument_error(format!("co-op session id: {argument:?}")),
         },
-        "neural" if !argument.trim().is_empty() => ok(host.neural(argument.trim())),
-        "neural" => argument_error("Neural Rendering: name the app".to_owned()),
-        "neural.write" => match serde_json::from_str::<NeuralWrite>(argument) {
-            Ok(write) => ok(host.write_neural(&write)),
-            Err(e) => argument_error(format!("Neural Rendering write: {e}")),
-        },
         "audio" => ok(host.audio()),
         "audio_write" => match serde_json::from_str::<AudioWrite>(argument) {
             Ok(write) => ok(host.write_audio(&write)),
@@ -568,6 +737,11 @@ pub fn request(endpoint: &Endpoint, op: &str, argument: &str) -> String {
         Ok(client) => quick_suspend::execute(client.client(), op)
             .or_else(|| stream_doctor::execute(client.client(), op, argument))
             .or_else(|| party_audio::execute(client.client(), op, argument))
+            .or_else(|| privacy_curtain::execute(client.client(), op, argument))
+            .or_else(|| frame_generation::execute(client.client(), op, argument))
+            .or_else(|| displays::execute(client.client(), op, argument))
+            .or_else(|| dvr::execute(client.client(), op, argument))
+            .or_else(|| workstation_agent::execute(client.client(), op, argument))
             .or_else(|| crate::hub_sync::execute(client.client(), op, argument))
             .unwrap_or_else(|| execute(client.client(), op, argument)),
         Err(error) => error_envelope(&error),
@@ -659,9 +833,14 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_nativeApiRequ
     }
 }
 
+mod displays;
+mod dvr;
+mod frame_generation;
 mod party_audio;
+mod privacy_curtain;
 mod quick_suspend;
 mod stream_doctor;
+mod workstation_agent;
 
 #[cfg(test)]
 mod tests;

@@ -49,6 +49,9 @@ pub enum Feature {
     /// flight. A host that lists only the older `FrameWarpVersion` runs a Frame Warp this client no
     /// longer speaks: [`Reason::UpdateHost`].
     FrameWarp,
+    /// Motion cover (0x5559, `MotionCoverVersion`): the host sends how the camera moved from each
+    /// picture to the next, so the last whole one can keep moving while pictures are missing.
+    MotionCover,
     /// The Rubylight native API (`/api/native/v1`): library, session actions, Radeon state.
     NativeApi,
     /// Sleep PC (`/power-actions/v1`, Vibepollo's wire format): suspend an idle host.
@@ -97,10 +100,6 @@ pub enum Feature {
     /// Nucleus Co-op sessions to list and join (native `coop`). Known only after
     /// [`super::HostCapabilities::with_native`]. Whether this device may take a free slot is per session.
     Coop,
-    /// A game's frame generation, turned from this device (native `neural.frame_generation`).
-    /// Known only after [`super::HostCapabilities::with_native`]; reading needs View streams, a write
-    /// Host control too, which the host's answer says.
-    NeuralFrameGeneration,
     /// Microphone-only sessions (native `session.mic_only`): the PC hears this device's
     /// microphone and nothing else. Known only after [`super::HostCapabilities::with_native`], and
     /// only for a device with the launch permission.
@@ -163,15 +162,66 @@ pub enum Feature {
     AeadAudio,
     /// Client-acknowledged long-term reference frames (`LtrAckVersion >= 1`, `rlLtrAck=1`).
     AckedLtr,
+    /// Numbered input repeated in every direct datagram (`InputRepeatVersion >= 1`,
+    /// `rlInputRepeat=1`).
+    InputRepeat,
     /// Client-calibrated HDR display luminance volume (`HdrCalibrationVersion >= 1`,
     /// `rlHdrMinMillinits`, `rlHdrPeakNits`, `rlHdrMaxFallNits`).
     HdrCalibration,
     /// Per-game emulated controller override (`GamepadOverrideVersion >= 1`, `rlGamepad`).
     GamepadOverride,
+    /// Paired Work controller workspace sync (`workstation.workspaces.v1`): a host whose
+    /// native API lists the feature and whose live native permissions include View streams.
+    /// Gaming grants alone never enable it. Known only after
+    /// [`super::HostCapabilities::with_native`].
+    WorkstationWorkspaces,
+    /// Paired Work session control (`workstation.control.v1`): the seven `/workstation/*`
+    /// routes (status, session, viewers, displays, apps, manage, browser) for a device with
+    /// a live Work grant (view or control) and a registered, verified provider. Gaming
+    /// grants alone never enable it. Known only after [`super::HostCapabilities::with_native`].
+    WorkstationControl,
+    /// Pre-pairing guidance copy for this host's console (`PairingGuide` 1): informational
+    /// only, with no permission, endpoint or authority. Available even unpaired solely from
+    /// the explicit known serverinfo version; absent, malformed or newer fields stay generic.
+    PairingGuide,
+    /// Opt-in Wi-Fi radio keep-awake (`WifiKeepAwakeVersion >= 1`, `x-rl-video.wifiKeepAwake`).
+    WifiKeepAwake,
+    /// Physical monitor privacy curtain (`session.privacy_curtain` in native features): read and
+    /// toggle the host's physical monitor privacy curtain (`off` / `blank` / `poster`). Known
+    /// only after [`super::HostCapabilities::with_native`], and only with View or Launch.
+    PrivacyCurtain,
+    /// Live mid-stream monitor switching (`session.monitor_switch` in native features): list
+    /// active host displays and move the caller's eligible stream between them. Known only after
+    /// [`super::HostCapabilities::with_native`], and only with View or Launch.
+    MonitorSwitch,
+    /// Lossless Scaling's generated frames for the running game (`session.frame_generation` in
+    /// native features): listed only while the PC has Lossless Scaling, with View or Launch.
+    FrameGeneration,
+    /// Stream DVR clip download (`stream.dvr.download` in native features): stream saved MP4
+    /// clips from `GET /dvr/clips/{id}/content` with RFC-9110 byte ranges. Known only after
+    /// [`super::HostCapabilities::with_native`], and only with View or Launch.
+    DvrDownload,
+    /// Host AI agent safety HUD and remote human-supervision controls (`workstation_agent` in
+    /// native features): read live agent state and run `approve`/`deny`/`pause`/`takeover`/`reset`
+    /// over paired HTTPS. Known only after [`super::HostCapabilities::with_native`], and only
+    /// with View, Launch, or Host control.
+    WorkstationAgent,
+    /// A game's waiting or running update (`library.updates` in native features): the library
+    /// says it, and `POST /library/update` asks the store to start it. Known only after
+    /// [`super::HostCapabilities::with_native`], and only with Launch.
+    GameUpdates,
+    /// A foldable's other screen (`ScreenChangeVersion` 1, `rlScreenChange=1`, control message
+    /// 0x555E): the host's virtual display takes the size of the screen the device is used on.
+    /// Only Android asks for it.
+    ScreenChange,
+    /// The PC renders surround for headphones (native `audio.headphone_surround`) and takes the
+    /// launch's choice of it (`audioHeadphoneSurround`), which a host reads as long as it lists
+    /// the feature.
+    HeadphoneSurround,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 72] = [
+    pub const ALL: [Feature; 85] = [
         Feature::Permissions,
         Feature::OtpPairing,
         Feature::Clipboard,
@@ -199,6 +249,7 @@ impl Feature {
         Feature::CursorShape,
         Feature::AutomaticMouse,
         Feature::FrameWarp,
+        Feature::MotionCover,
         Feature::NativeApi,
         Feature::Sleep,
         Feature::FileUpload,
@@ -219,7 +270,6 @@ impl Feature {
         Feature::ImageClipboard,
         Feature::SharedFolders,
         Feature::Coop,
-        Feature::NeuralFrameGeneration,
         Feature::MicOnly,
         Feature::ContinueHere,
         Feature::InternetPlay,
@@ -242,8 +292,21 @@ impl Feature {
         Feature::ChaChaCipher,
         Feature::AeadAudio,
         Feature::AckedLtr,
+        Feature::InputRepeat,
         Feature::HdrCalibration,
         Feature::GamepadOverride,
+        Feature::WorkstationWorkspaces,
+        Feature::WorkstationControl,
+        Feature::PairingGuide,
+        Feature::WifiKeepAwake,
+        Feature::PrivacyCurtain,
+        Feature::MonitorSwitch,
+        Feature::FrameGeneration,
+        Feature::DvrDownload,
+        Feature::WorkstationAgent,
+        Feature::GameUpdates,
+        Feature::ScreenChange,
+        Feature::HeadphoneSurround,
     ];
 }
 
@@ -339,6 +402,8 @@ pub struct Evidence {
     pub frame_warp_version: i32,
     /// `FrameWarpProtocol`: 2 for a host that runs Frame Warp 2.
     pub frame_warp_protocol: i32,
+    /// `MotionCoverVersion`: 1 for a host that sends the picture's moves.
+    pub motion_cover_version: i32,
     /// -1 when the host has no native API, 0 when it has one but not for this request (plain
     /// HTTP or an unpaired certificate), 1 or more for the highest version it serves.
     pub native_api_version: i32,
@@ -396,9 +461,7 @@ pub struct Evidence {
     pub folder_permission: bool,
     /// `coop` in the native features.
     pub coop_offered: bool,
-    /// `neural.frame_generation` in the native features.
-    pub neural_offered: bool,
-    /// The View streams permission, which reading a game's switches needs.
+    /// The View streams permission from the native capabilities.
     pub view_permission: bool,
     /// `session.mic_only` in the native features, with the launch permission.
     pub mic_only_offered: bool,
@@ -428,6 +491,8 @@ pub struct Evidence {
     pub launch_curtain_version: i32,
     /// `session.launch_curtain` in native features.
     pub launch_curtain_offered: bool,
+    /// `audio.headphone_surround` in native features.
+    pub headphone_surround_offered: bool,
     /// `hub.sync` in native features.
     pub hub_sync_offered: bool,
     /// -1 without `PartyAudioVersion`: the host does not offer Couch Party Audio.
@@ -447,8 +512,35 @@ pub struct Evidence {
     pub session_ciphers: i32,
     /// -1 without `LtrAckVersion`: the host does not mark LTR frames for `0x0350` acks.
     pub ltr_ack_version: i32,
+    /// -1 without `InputRepeatVersion`: the host does not take numbered input (`0x5554`).
+    pub input_repeat_version: i32,
     /// -1 without `HdrCalibrationVersion`: the host does not accept `rlHdr*` calibration volume launch params.
     pub hdr_calibration_version: i32,
     /// -1 without `GamepadOverrideVersion`: the host does not accept the `rlGamepad` launch param.
     pub gamepad_override_version: i32,
+    /// `workstation.workspaces.v1` in the current native capabilities listing. Only the
+    /// listing enables it; gaming grant bits on their own never do.
+    pub workstation_workspaces_offered: bool,
+    /// `workstation.control.v1` in the current native capabilities listing. Only the
+    /// listing enables it; gaming grant bits on their own never do.
+    pub workstation_control_offered: bool,
+    /// -1 without `PairingGuide`: the host offers no pre-pairing guidance copy. Only the exact
+    /// version 1 is recognized; absent, malformed or newer values stay generic.
+    pub pairing_guide_version: i32,
+    /// -1 without `WifiKeepAwakeVersion`: the host does not offer opt-in Wi-Fi radio keep-awake.
+    pub wifi_keepawake_version: i32,
+    /// `session.privacy_curtain` in native features, with View or Launch.
+    pub privacy_curtain_offered: bool,
+    /// `session.monitor_switch` in native features, with View or Launch.
+    pub monitor_switch_offered: bool,
+    /// `session.frame_generation` in native features, with View or Launch.
+    pub frame_generation_offered: bool,
+    /// `stream.dvr.download` in native features, with View or Launch.
+    pub dvr_download_offered: bool,
+    /// `workstation_agent` in native features, with View, Launch, or Host control.
+    pub workstation_agent_offered: bool,
+    /// `library.updates` in native features, with Launch.
+    pub game_updates_offered: bool,
+    /// -1 without `ScreenChangeVersion`: the host's virtual display keeps the size it started with.
+    pub screen_change_version: i32,
 }

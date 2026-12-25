@@ -139,7 +139,14 @@ pub(crate) fn ask(
             }
         };
         if asking == Ask::Enroll {
-            match driver::offered(client.native_capabilities()) {
+            let caps = client.native_capabilities();
+            if let Ok(caps) = &caps
+                && let Err(why) = record.check_server_id(&caps.host.unique_id)
+            {
+                last = Outcome::Unreachable(why);
+                continue;
+            }
+            match driver::offered(caps) {
                 Ok(()) => {}
                 Err(outcome @ Outcome::Unreachable(_)) => {
                     last = outcome;
@@ -310,7 +317,10 @@ mod leave_saved_tests {
             "the unpaired PC is reported, not silently dropped: {:?}",
             report.steps.len()
         );
-        assert!(saved::path(&dir).exists(), "the saved assignment stays for a retry");
+        assert!(
+            saved::path(&dir).exists(),
+            "the saved assignment stays for a retry"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

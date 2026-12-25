@@ -59,7 +59,12 @@ final class GameKeyboardInput {
     }
 
     void onHostTextField(int kind, int inputType, int flags, int element) {
-        hostTextInput.onHostTextField(kind, inputType, flags, element);
+        hostTextInput.onHostTextField(kind, inputType, flags, element, -1, -1, -1, -1);
+    }
+
+    void onHostTextField(int kind, int inputType, int flags, int element,
+                         int left, int top, int right, int bottom) {
+        hostTextInput.onHostTextField(kind, inputType, flags, element, left, top, right, bottom);
     }
 
     void noteStreamPress(View view, MotionEvent event) {
@@ -101,6 +106,24 @@ final class GameKeyboardInput {
     private final java.util.Set<Short> floatingPressedKeys = new java.util.HashSet<>();
     private byte floatingModifiers;
     private FloatingKeyboardOverlay floatingKeyboard;
+
+    // The last key sent down was Alt or Win: what would open the PC's menu bar or Start menu if it went up next.
+    private boolean loneModifier;
+
+    boolean hasHardwareKeyboard() {
+        return hostTextInput.hasHardwareKeyboard();
+    }
+
+    // Before a lone Alt or Win goes up while the system keys are kept here, as at Alt+Tab done on this device.
+    private void maskLoneModifier() {
+        if (loneModifier && !game.sendsSystemKeys()) breakLoneModifierTap();
+    }
+
+    /** Lets everything held go as the system keys change hands. */
+    void releaseForSystemKeys() {
+        if (loneModifier) breakLoneModifierTap();
+        releaseKeyboardInput();
+    }
 
     void setMetaKeyCaptureState(boolean enabled) {
         pcKeyboard.setMetaKeyCaptureState(enabled);
@@ -237,6 +260,9 @@ final class GameKeyboardInput {
             case StreamHotkeys.OVERLAY:
                 game.overlays.togglePerformanceOverlay();
                 break;
+            case StreamHotkeys.SYSTEM_KEYS:
+                game.lifecycle.toggleSystemKeys();
+                break;
             case StreamHotkeys.SEND_CLIPBOARD:
                 game.menuActions.transferClipboard(true);
                 break;
@@ -292,7 +318,7 @@ final class GameKeyboardInput {
         if (KeyboardTranslator.altHeld(event.getMetaState(), rightAltAsMeta)) {
             modifier |= KeyboardPacket.MODIFIER_ALT;
         }
-        if (event.isMetaPressed()) {
+        if (event.isMetaPressed() && !Boolean.FALSE.equals(game.systemKeysToggled())) {
             modifier |= KeyboardPacket.MODIFIER_META;
         }
         return applyKeySpecificModifiers(event.getKeyCode(), modifier);
@@ -317,15 +343,15 @@ final class GameKeyboardInput {
     // The keyboard options can turn a physical Back or Right Alt into the Windows key, and sending
     // system keys turns a keyboard's Back (the Esc key of many keyboards made for Android) into Esc.
     // Physical Back opens stream menu is an explicit choice, so it keeps keyboard Back.
-    private int physicalKeyCode(KeyEvent event) {
+    private int physicalKeyCode(KeyEvent event, boolean remote) {
         int keyCode = event.getKeyCode();
-        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER && ControllerHandler.isRemoteControlEvent(event)) {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER && remote) {
             return KeyEvent.KEYCODE_ENTER;
         }
         if (game.prefConfig == null) {
             return keyCode;
         }
-        boolean backAsEscape = game.prefConfig.sendsSystemKeys(game.inWindow()) && !game.prefConfig.backOpensMenu;
+        boolean backAsEscape = game.sendsSystemKeys() && !game.prefConfig.backOpensMenu;
         boolean keyboardBack = false;
         if (keyCode == KeyEvent.KEYCODE_BACK && (game.prefConfig.backAsMeta || backAsEscape)) {
             InputDevice device = event.getDevice();
@@ -341,12 +367,17 @@ final class GameKeyboardInput {
                 game.prefConfig.rightAltAsMeta);
     }
 
-    private boolean handleRemoteMenuKey(KeyEvent event) {
+    private boolean routeAsRemoteKey(KeyEvent event) {
+        return game.controllerHandler == null ? ControllerHandler.isRemoteControlEvent(event)
+                : game.controllerHandler.routeAsRemoteKey(event);
+    }
+
+    private boolean handleRemoteMenuKey(KeyEvent event, boolean remote) {
         int key = event.getKeyCode();
         if (key != KeyEvent.KEYCODE_BACK && key != KeyEvent.KEYCODE_MENU) return false;
         // A composite mouse can advertise the same D-pad as a remote. The source of
         // this particular event distinguishes its side button from a remote Back (#343).
-        if (isMouseNavigationKeyEvent(event) || !ControllerHandler.isRemoteControlEvent(event)) return false;
+        if (isMouseNavigationKeyEvent(event) || !remote) return false;
         // These are local navigation on a TV remote, even while PC input is captured.
         if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
             if (key == KeyEvent.KEYCODE_BACK) game.onBack(true);
@@ -355,11 +386,34 @@ final class GameKeyboardInput {
         return true;
     }
 
+    // The key that went down while a held last picture stood where the stream was; 0 without one.
+    private int heldPictureKey;
+
+    /**
+     * Over a held last picture there is no stream menu to open, and the stream's controller input has stopped: Back and
+     * a controller's menu buttons show the reconnect screen. On release, which would otherwise reach that screen and
+     * close the stream, and only of a press that began over the picture. Every other button was meant for the game.
+     */
+    private boolean handleHeldPictureKey(KeyEvent event) {
+        int key = event.getKeyCode();
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (key != KeyEvent.KEYCODE_BACK && key != KeyEvent.KEYCODE_MENU && key != KeyEvent.KEYCODE_BUTTON_MODE
+                    && key != KeyEvent.KEYCODE_BUTTON_SELECT && key != KeyEvent.KEYCODE_BUTTON_START) return false;
+            if (game.connected || !game.streamRecovery.holdsPicture()) return false;
+            if (event.getRepeatCount() == 0) heldPictureKey = key;
+            return true;
+        }
+        if (heldPictureKey == 0 || heldPictureKey != key) return false;
+        heldPictureKey = 0;
+        if (!event.isCanceled()) game.streamRecovery.endHoldEarly();
+        return true;
+    }
+
     private boolean handlePhysicalBackMenuKey(KeyEvent event) {
         if (!game.connected || game.prefConfig == null || !game.prefConfig.backOpensMenu || event.getKeyCode() != KeyEvent.KEYCODE_BACK) return false;
         // A handheld's dedicated Back can share its gamepad device. Reserve that physical key
         // before controller remapping, while keeping Select/Start and keyboard Windows-key mode.
-        if (physicalKeyCode(event) != KeyEvent.KEYCODE_BACK) return false;
+        if (physicalKeyCode(event, false) != KeyEvent.KEYCODE_BACK) return false;
         // A mouse side button also arrives as KEYCODE_BACK (MotionEvent BUTTON_BACK plus a
         // synthetic or consumer-interface key). It is a host mouse button, never the stream
         // menu: when navigation handling above did not claim it (alphabetic composite mice
@@ -679,9 +733,11 @@ final class GameKeyboardInput {
 
     boolean handleKeyDown(KeyEvent event) {
         if (game.isSteamControllerLizardEvent(event.getDevice())) return true;
-        if (handleRemoteMenuKey(event)) return true;
+        boolean remote = routeAsRemoteKey(event);
+        if (handleRemoteMenuKey(event, remote)) return true;
         // A key the keyboard took keeps being the keyboard's after it closed, so its repeats stay away from the game.
         if ((isPcKeyboardVisible() || pcKeyboardKeys.get(event.getKeyCode())) && handlePcKeyboardKey(event)) return true;
+        if (game.magnifier.takes(event)) return true;
         if (handleStylusButtonKey(event, true)) return true;
         // Pass-through virtual navigation keys
         if ((event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
@@ -693,13 +749,14 @@ final class GameKeyboardInput {
             return true;
         }
 
+        if (handleHeldPictureKey(event)) return true;
         if (handlePhysicalBackMenuKey(event)) return true;
         // Back as Guide for a handheld's Back that is not on its gamepad device
         if (game.connected && game.controllerHandler != null && game.controllerHandler.handleHandheldBackAsGuide(event)) return true;
 
         boolean handled = false;
 
-        if (game.controllerHandler != null && !ControllerHandler.isRemoteControlEvent(event) && ControllerHandler.isGameControllerDevice(event.getDevice())) {
+        if (game.controllerHandler != null && !remote && ControllerHandler.isGameControllerDevice(event.getDevice())) {
             // Always try the controller handler first, unless it's an alphanumeric keyboard device.
             // Otherwise, controller handler will eat keyboard d-pad events.
             handled = game.controllerHandler.handleButtonDown(event);
@@ -707,7 +764,11 @@ final class GameKeyboardInput {
 
         // Try the keyboard handler if it wasn't handled as a game controller
         if (!handled) {
-            int keyCode = physicalKeyCode(event);
+            int keyCode = physicalKeyCode(event, remote);
+            if (Boolean.FALSE.equals(game.systemKeysToggled()) && (event.getKeyCode() == KeyEvent.KEYCODE_META_LEFT
+                    || event.getKeyCode() == KeyEvent.KEYCODE_META_RIGHT)) {
+                return false;
+            }
 
             // Let this method take duplicate key down events
             if (handleSpecialKeys(keyCode, true)) {
@@ -778,8 +839,10 @@ final class GameKeyboardInput {
 
     boolean handleKeyUp(KeyEvent event) {
         if (game.isSteamControllerLizardEvent(event.getDevice())) return true;
-        if (handleRemoteMenuKey(event)) return true;
+        boolean remote = routeAsRemoteKey(event);
+        if (handleRemoteMenuKey(event, remote)) return true;
         if ((pcKeyboardKeys.size() > 0 || isPcKeyboardVisible()) && handlePcKeyboardKey(event)) return true;
+        if (game.magnifier.takes(event)) return true;
         if (handleStylusButtonKey(event, false)) return true;
         // Pass-through virtual navigation keys
         if ((event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
@@ -791,12 +854,13 @@ final class GameKeyboardInput {
             return true;
         }
 
+        if (handleHeldPictureKey(event)) return true;
         if (handlePhysicalBackMenuKey(event)) return true;
         // Back as Guide for a handheld's Back that is not on its gamepad device
         if (game.connected && game.controllerHandler != null && game.controllerHandler.handleHandheldBackAsGuide(event)) return true;
 
         boolean handled = false;
-        if (game.controllerHandler != null && !ControllerHandler.isRemoteControlEvent(event) && ControllerHandler.isGameControllerDevice(event.getDevice())) {
+        if (game.controllerHandler != null && !remote && ControllerHandler.isGameControllerDevice(event.getDevice())) {
             // Always try the controller handler first, unless it's an alphanumeric keyboard device.
             // Otherwise, controller handler will eat keyboard d-pad events.
             handled = game.controllerHandler.handleButtonUp(event);
@@ -804,7 +868,7 @@ final class GameKeyboardInput {
 
         // Try the keyboard handler if it wasn't handled as a game controller
         if (!handled) {
-            int keyCode = physicalKeyCode(event);
+            int keyCode = physicalKeyCode(event, remote);
             if (handleSpecialKeys(keyCode, false)) {
                 return true;
             }
@@ -841,6 +905,8 @@ final class GameKeyboardInput {
                 return (unicodeChar & KeyCharacterMap.COMBINING_ACCENT) == 0 && (unicodeChar & KeyCharacterMap.COMBINING_ACCENT_MASK) != 0;
             }
 
+            // Android cancels a held key when the window loses the keyboard.
+            if (event.isCanceled()) maskLoneModifier();
             sendKeyboardInput(translated, KeyboardPacket.KEY_UP, getModifierState(event),
                     game.keyboardTranslator.hasNormalizedMapping(keyCode, event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
         }
@@ -1065,6 +1131,26 @@ final class GameKeyboardInput {
     }
 
     /**
+     * Whether a controller combo may send a shortcut now: the stream has the focus, and neither the menu, the launch
+     * curtain, an on-screen keyboard nor a layout editor is over it. Read from the USB drivers' threads too.
+     */
+    boolean takesPadShortcuts() {
+        return game.foreground && game.connected && game.grabbedInput && game.desktopWindowFocused
+                && game.streamMenu == null && !hostKeyboard.visible() && !isPcKeyboardVisible()
+                && (game.streamConnection == null || !game.streamConnection.launchCurtain.isDown())
+                && (game.gameTouchControls == null || !game.gameTouchControls.isEditing())
+                && (game.modernController == null || !game.modernController.isEditing());
+    }
+
+    /** The shortcut of a controller combo; it says so when the PC cannot take keys now, as the menu's shortcuts do. */
+    void sendPadShortcut(int... keys) {
+        if (!game.foreground || !game.connected) return;
+        if (!sendKeyboardShortcut(keys)) {
+            android.widget.Toast.makeText(game, R.string.stream_shortcut_not_sent, android.widget.Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /**
      * Presses {@code keys} on the PC, modifiers first whatever order they were saved in (older saved shortcuts kept
      * the typed order), holds them for {@link #SHORTCUT_HOLD_MS} and releases them in reverse; false when the stream
      * cannot take keys now.
@@ -1138,6 +1224,8 @@ final class GameKeyboardInput {
     private void sendKeyboardInput(short key, byte direction, byte modifiers, byte flags) {
         synchronized (pressedKeys) {
             if (direction == KeyboardPacket.KEY_DOWN) {
+                int vk = key & 0xFF;
+                loneModifier = vk == 0xA4 || vk == 0xA5 || vk == 0x5B || vk == 0x5C;
                 pressedKeys.put(key, flags);
             } else {
                 pressedKeys.remove(key);
@@ -1191,6 +1279,8 @@ final class GameKeyboardInput {
         game.thorControls.releaseInputs();
         releaseThorKeys();
         if (floatingKeyboard != null) floatingKeyboard.releaseInputs();
+        maskLoneModifier();
+        loneModifier = false;
         game.stylusButtons.releaseAll();
         if (game.gameTouchControls != null) game.gameTouchControls.releaseInput();
         pcKeyboard.releaseAll();

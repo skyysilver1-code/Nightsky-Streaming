@@ -77,6 +77,7 @@ public final class DemoLauncherActivity extends Activity {
         DemoFixtures.fourthPc = getIntent().getBooleanExtra("fourth", false);
         DemoFixtures.noPcs = getIntent().getBooleanExtra("nopcs", false);
         DemoFixtures.noApps = getIntent().getBooleanExtra("noapps", false);
+        DemoFixtures.apps = getIntent().getIntExtra("apps", DemoFixtures.TITLES.length);
         DemoFixtures.noArt = getIntent().getBooleanExtra("noart", false);
         DemoFixtures.roleTiles = getIntent().getBooleanExtra("roles", false);
         DemoFixtures.sunshineHost = "sunshine".equals(getIntent().getStringExtra("host"));
@@ -86,15 +87,20 @@ public final class DemoLauncherActivity extends Activity {
         // "--ez asleep true": the Laptop is away with a saved library and wakes a few seconds after Wake (DemoAsleep).
         boolean asleep = getIntent().getBooleanExtra("asleep", false);
         DemoFixtures.nativeApiHost = "native".equals(getIntent().getStringExtra("host")) || asleep;
+        DemoConsole.longTitle = getIntent().getBooleanExtra("longtitle", false);
         DemoConsole.hostControl = getIntent().getBooleanExtra("control", true);
         String stars = getIntent().getStringExtra("stars");
         DemoConsole.starred = stars == null || stars.isEmpty() ? new int[0]
                 : java.util.Arrays.stream(stars.split(",")).mapToInt(Integer::parseInt).toArray();
+        DemoConsole.more = getIntent().getIntExtra("games", 0);
         DemoRadeon.reset(getIntent().getStringExtra("radeon"));
         DemoConsole.racingRuns = !"idle".equals(getIntent().getStringExtra("session"));
         try {
             DemoFixtures.prepare(this);
             DemoAsleep.prepare(this, asleep);
+            // "--es covers list" (none, offline, refused): what "Choose picture" finds; "chosen" and "own": what Desktop shows.
+            com.limelight.console.DemoCovers.use(this, getIntent().getStringExtra("covers"), DemoFixtures.PC_UUID,
+                    new com.limelight.nvstream.http.NvApp(DemoConsole.titleOf(1), 1, true));
         } catch (IOException e) {
             throw new IllegalStateException("Demo assets missing; run scripts/demo/generate-assets.ps1", e);
         }
@@ -144,6 +150,7 @@ public final class DemoLauncherActivity extends Activity {
         DemoGameActivity.forceH264 = "h264".equals(getIntent().getStringExtra("codec"));
         Intent intent = new Intent(this, target).putExtra("state", screen).putExtra("fit", getIntent().getStringExtra("fit"))
                 .putExtra("dlg", getIntent().getStringExtra("dlg"))
+                .putExtra("facts", getIntent().getBooleanExtra("facts", false))
                 .putExtra("align", getIntent().getStringExtra("align"))
                 .putExtra("pairwait", getIntent().getBooleanExtra("pairwait", false))
                 .putExtra("setupcard", getIntent().getBooleanExtra("setupcard", false))
@@ -176,6 +183,7 @@ public final class DemoLauncherActivity extends Activity {
                     .putExtra(GameDetailActivity.EXTRA_APP_ID, 11)
                     .putExtra(GameDetailActivity.EXTRA_TITLE, DemoAsleep.LAPTOP_ONLY[0]);
         }
+        DemoLibraryTime.askedAt = android.os.SystemClock.elapsedRealtime();
         startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
         finish();
     }
