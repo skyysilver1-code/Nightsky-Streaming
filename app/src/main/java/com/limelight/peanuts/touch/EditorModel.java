@@ -30,7 +30,7 @@ public final class EditorModel {
     public ControlsDoc.Control get(int i) { return controls.get(i); }
     public int index(String id) { for (int i = 0; i < controls.size(); i++) if (controls.get(i).id.equals(id)) return i; return -1; }
     /** Whether anything was changed since the editor opened (Undo back to the start included: it was edited) */
-    public boolean changed() { return changed; }
+    public boolean changed() { return changed || barStart != null && !barStart.equals(controls); }
     public boolean canUndo() { return !undo.isEmpty() && barStart == null; }
     public int selected() { return selected; }
     public boolean barOpen() { return barStart != null; }
@@ -66,6 +66,7 @@ public final class EditorModel {
     /** Cancel: everything done since the bar opened is put back */
     public void cancelBar() {
         if (barStart == null) return;
+        if (!barStart.equals(controls)) changed = true;   // Nightsky: what the bar did may be kept already, so putting it back is kept too
         controls = barStart;
         barStart = null;
         selected = -1;

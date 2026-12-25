@@ -472,6 +472,18 @@ final class GameThorControls {
         return String.format(java.util.Locale.ROOT, "%016X", h);
     }
 
+    /**
+     * The game's ID for its own gamepad layouts. Home leaves the app's UUID out and gives a stable ID (that UUID when the
+     * game has one), so one game can have been kept under several: the first of them that has a layout, else the first.
+     */
+    static String gamepadGameId(java.util.Set<String> own, String pcUuid, String appUuid, String stableId, int appId) {
+        String first = gamepadGameId(pcUuid, appUuid != null && !appUuid.isEmpty() ? appUuid : stableId, appId);
+        for (String id : new String[] {first, gamepadGameId(pcUuid, stableId, appId), gamepadGameId(pcUuid, null, appId)}) {
+            if (id != null && own.contains(id)) return id;
+        }
+        return first;
+    }
+
     /** One sink for the bottom screen and for Remote Input's keyboard on the top screen. */
     private DesktopControlsPanel.Sink sink;
 
@@ -503,7 +515,8 @@ final class GameThorControls {
             }
             @Override public String gamepadGame(){
                 Intent stream=game.getIntent();
-                return gamepadGameId(stream.getStringExtra(Game.EXTRA_PC_UUID),stream.getStringExtra(Game.EXTRA_APP_UUID),stream.getIntExtra(Game.EXTRA_APP_ID,0));
+                return gamepadGameId(com.limelight.peanuts.TouchControls.gamesWithLayout(game),stream.getStringExtra(Game.EXTRA_PC_UUID),stream.getStringExtra(Game.EXTRA_APP_UUID),
+                        stream.getStringExtra(Game.EXTRA_APP_STABLE_ID),stream.getIntExtra(Game.EXTRA_APP_ID,0));
             }
             @Override public boolean pictureFiltersAvailable() { return game.decoderRenderer!=null && game.decoderRenderer.pictureFiltersAvailable(); }
             @Override public int pictureFilter(String key) { return game.decoderRenderer==null?0:game.decoderRenderer.pictureFilter(key); }

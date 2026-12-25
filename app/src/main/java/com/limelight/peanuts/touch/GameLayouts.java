@@ -42,6 +42,10 @@ public final class GameLayouts {
     /** What a screen draws: the game's own controls for it (useGame false while the editor edits all games), else all games', else null (the default) */
     public static List<ControlsDoc.Control> screen(ControlsDoc game, ControlsDoc all, String shape, boolean useGame) {
         List<ControlsDoc.Control> own = useGame && game != null ? game.screens.get(shape) : null;
+        if (own == null && useGame && game != null) {   // Nightsky: the game's own for a near shape goes before all games' for this one
+            String k = ControlsDoc.nearest(game.screens.keySet(), shape);
+            if (k != null) return game.screens.get(k);
+        }
         return own != null ? own : all.screens.get(shape);
     }
 
@@ -54,10 +58,19 @@ public final class GameLayouts {
         return k == null ? null : all.screens.get(k);
     }
 
+    /**
+     * Nightsky: this screen's controls (a copy) into a layout. What it holds for near shapes goes: the panel's height changes a little with its rows
+     * and bars, and an older layout kept for that height would come back in place of this one; without it they draw this one (near)
+     */
+    public static void put(ControlsDoc d, String shape, List<ControlsDoc.Control> cs) {
+        d.screens.keySet().removeIf(k -> ControlsDoc.nearest(List.of(k), shape) != null);
+        d.screens.put(shape, ControlsDoc.copy(cs));
+    }
+
     /** The game's layout with this screen's controls (a copy); a game without one yet gets a new layout holding this screen only */
     public static ControlsDoc with(ControlsDoc game, String shape, List<ControlsDoc.Control> cs) {
         ControlsDoc g = game != null ? game : new ControlsDoc();
-        g.screens.put(shape, ControlsDoc.copy(cs));
+        put(g, shape, cs);
         return g;
     }
 

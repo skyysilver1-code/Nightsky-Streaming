@@ -455,19 +455,12 @@ final class ControlsPainter {
     }
 
     /** A stick: its base and a large knob with light from above, moved by (sx, sy) of -1..1 (up positive), white while held.
-     *  Nightsky: range, its input radius (1: as Peanuts): the knob goes that much further (or less far), and while a larger one is held a ring shows where full tilt is. The knob stays in the view (w x h) */
+     *  Nightsky: range, its input radius (1: as Peanuts): the knob goes that much further (or less far). The knob stays in the view (w x h) */
     void stick(Canvas c, String id, float x, float y, float r, float sx, float sy, int rgb, float range, int w, int h) {
         boolean held = sx != 0 || sy != 0, pictures = themed() && art.get(PadSkin.stickBase(), Math.round(2 * r)) != null
                 && art.get(PadSkin.stickCap(held), Math.round(2 * r * PadSkin.CAP)) != null;
         float half = r * (pictures ? PadSkin.CAP : 0.52f), far = knobTravel(pictures, r, range);
         float kx = inside(x + sx * far, half, w), ky = inside(y - sy * far, half, h);
-        if (held && range > 1) {
-            wheelLine.setStyle(Paint.Style.STROKE);
-            wheelLine.setShader(null);
-            wheelLine.setStrokeWidth(Math.max(2f, r * 0.03f));
-            wheelLine.setColor(Color.argb(a(110), 255, 255, 255));
-            c.drawCircle(x, y, far + half, wheelLine);
-        }
         if (pictures) {
             themePicture(c, PadSkin.stickBase(), x, y, 2 * r, 2 * r);
             float k = 2 * r * PadSkin.CAP;

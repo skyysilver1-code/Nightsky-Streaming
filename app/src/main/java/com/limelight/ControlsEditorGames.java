@@ -35,7 +35,7 @@ public final class ControlsEditorGames {
                 String raw = CacheHelper.readInputStreamToString(in);
                 if (raw.isEmpty()) continue;
                 for (NvApp app : NvHTTP.getAppListByReader(new StringReader(raw), HostCapabilityCache.load(context, computer.uuid))) {
-                    String id = GameThorControls.gamepadGameId(computer.uuid, app.getAppUuid(), app.getAppId());
+                    String id = GameThorControls.gamepadGameId(own, computer.uuid, app.getAppUuid(), app.getStableId(), app.getAppId());
                     if (own.contains(id)) {
                         out.add(new Entry(computers.size() > 1 ? app.getAppName() + " · " + computer.displayName() : app.getAppName(), id));
                     }

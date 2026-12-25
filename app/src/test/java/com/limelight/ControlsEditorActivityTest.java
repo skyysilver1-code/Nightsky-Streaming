@@ -83,4 +83,16 @@ public class ControlsEditorActivityTest {
         assertEquals("Desktop", games.get(0).name());
         assertEquals(id, games.get(0).id());
     }
+
+    /** Home starts a game without its UUID, the PC's list with it: one game, one set of layouts. */
+    @Test
+    public void aGameKeepsItsLayoutHoweverItIsStarted() {
+        java.util.Set<String> none = java.util.Set.of();
+        String fromList = GameThorControls.gamepadGameId(none, "pc", "uuid", "uuid", 42);
+        assertEquals(fromList, GameThorControls.gamepadGameId(none, "pc", "", "uuid", 42));
+        String old = GameThorControls.gamepadGameId("pc", null, 42);
+        assertEquals("what an earlier build kept by number is found", old,
+                GameThorControls.gamepadGameId(java.util.Set.of(old), "pc", "uuid", "uuid", 42));
+        assertEquals(old, GameThorControls.gamepadGameId(none, "pc", "", null, 42));
+    }
 }

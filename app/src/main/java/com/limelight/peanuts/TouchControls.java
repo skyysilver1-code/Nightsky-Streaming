@@ -131,6 +131,7 @@ public final class TouchControls extends View {
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         com.limelight.peanuts.ui.Sheet.anchor = new java.lang.ref.WeakReference<>(this);
+        if (prof != null) refreshPrefs();   // Nightsky: another panel may have changed the layout meanwhile
     }
 
     @Override protected void onDetachedFromWindow() {
@@ -687,7 +688,7 @@ public final class TouchControls extends View {
     /** This screen's controls into the layout for all games, read again first so what another process kept for other screens stays */
     private void saveScreen(List<ControlsDoc.Control> cs) {
         ControlsDoc d = readDoc(GameLayouts.ALL);
-        d.screens.put(prof, ControlsDoc.copy(cs));
+        GameLayouts.put(d, prof, cs);
         prefs().edit().putString(GameLayouts.ALL, d.write()).commit();   // commit: the game process may end right after (Stop)
         doc = d;
         layoutRead = prefs().getString("layout", null);
@@ -704,6 +705,7 @@ public final class TouchControls extends View {
         button = prefs().getBoolean(own(prefs(), "button"), true);
         doc = readDoc(GameLayouts.ALL);
         game = gameKey == null ? null : readDoc(gameKey);
+        shareOwn();
         legacy = null;
         if (!doc.screens.containsKey(prof)) {   // the groups of the layout before: only a screen where one was moved or scaled is moved over
             float[][] g = new float[LegacyLayout.GROUPS][];
@@ -713,6 +715,21 @@ public final class TouchControls extends View {
         }
         String[] v = prefs().getString("picture@" + prof, "0.5 " + defY()).split(" ");
         try { placeX = Float.parseFloat(v[0]); placeY = Float.parseFloat(v[1]); } catch (RuntimeException e) { placeX = 0.5f; placeY = defY(); }
+    }
+
+    /** Nightsky: whether this game draws a layout of its own; without one the editor edits the layout for all games */
+    private boolean hasOwn() { return gameKey != null && game != null && !game.screens.isEmpty(); }
+
+    /**
+     * Nightsky: earlier builds kept every edit made in a stream for that game alone, so it was missing in every other one. While there is no layout for
+     * all games, the first such layout becomes it. One the player named (Save as…) stays the game's
+     */
+    private void shareOwn() {
+        if (!hasOwn() || unreadable || !doc.screens.isEmpty() || !game.name.equals(new ControlsDoc().name) || prefs().contains(Presets.key(titleId))) return;
+        doc.screens.putAll(game.screens);
+        prefs().edit().putString(GameLayouts.ALL, doc.write()).remove(gameKey).commit();
+        layoutRead = prefs().getString(GameLayouts.ALL, null);
+        game = null; gameRead = null;
     }
 
     private void savePicture() {
@@ -745,7 +762,7 @@ public final class TouchControls extends View {
     void startEditLayout() {
         if (editing || prof == null) return;
         if (onEditStart != null) onEditStart.run();
-        forGame = gameKey != null;   // in a game: This game first
+        forGame = hasOwn();   // Nightsky: This game only when it has its own; else what is changed is there in every game
         editor = new EditorModel(start(), prefs().getBoolean("grid", ControllerSettings.GRID)); editor.wheel = wheel;
         editor.defaultBand = defaultBand(getWidth(), getHeight());   // the default's band for this view (Fit to screen included)
         gridDp = prefs().getInt("grid_size", ControllerSettings.GRID_DP);
@@ -881,7 +898,7 @@ public final class TouchControls extends View {
         SharedPreferences.Editor e = prefs().edit();
         (game == null ? e.remove(gameKey) : e.putString(gameKey, game.write())).commit();   // only the game's own layout: nothing of all games' or the old keys
         gameRead = prefs().getString(gameKey, null);
-        forGame = true;
+        forGame = hasOwn();
         restartEditor();
         note("on-screen controls: screen " + prof + " draws the layout for all games again in this game");
     }
@@ -1080,7 +1097,7 @@ public final class TouchControls extends View {
     /** Settings' Buttons shown: the Buttons list over this screen's controls, each switch kept at once; closed runs when it closes */
     void buttons(Runnable closed) {
         if (prof == null || editor != null) return;
-        forGame = gameKey != null;   // a game's page: the switches go into its own layout
+        forGame = hasOwn();   // as the editor
         editor = new EditorModel(start(), false); editor.wheel = wheel;
         buttonsDialog(() -> { editor = null; relayout(); closed.run(); });
     }
@@ -1130,7 +1147,7 @@ public final class TouchControls extends View {
         else if (k < T_RESET) { placeY = (k - T_TOP) * 0.5f; relayout(); savePicture(); }
         else if (k == T_RESET) {
             if (!com.limelight.peanuts.ui.Sheet.canOpen(getContext())) return;
-            if (gameKey == null)
+            if (!hasOwn())
                 Ui.confirmDanger(getContext(), "Reset the layout?", "Every control on this screen goes back to its default place and size. The picture goes back to its default place.", "Reset", this::resetLayout);
             else new com.limelight.peanuts.ui.Sheet(getContext()).setTitle("Reset the layout?")   // in a game: which layout
                     .setMessage("This game: this screen goes back to the layout for all games.\n\nAll games: the layout for all games goes back to the default on this screen, and the picture to its default place. Games with their own layout keep it.")
