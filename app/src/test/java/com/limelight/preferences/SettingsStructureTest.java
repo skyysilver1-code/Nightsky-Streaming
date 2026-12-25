@@ -313,7 +313,7 @@ public class SettingsStructureTest {
             assertTrue(keys(video).contains(StreamSettings.SHARP_COLOR_KEY));
             assertNull(open(screen, "display").findPreference("checkbox_yuv444"));
             PreferenceScreen advanced = open(screen, "advanced").getPreferenceScreen();
-            assertEquals(Arrays.asList("checkbox_phone_performance_hints"),
+            assertEquals(Arrays.asList("nightsky_vendor_low_latency", "checkbox_phone_performance_hints"),
                     keys((PreferenceGroup) advanced.getPreference(0)));
         }
     }
