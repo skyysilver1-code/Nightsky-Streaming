@@ -147,7 +147,7 @@ public class StreamPresetTest {
         assertEquals(PreferenceConfiguration.getDefaultBitrate(PHONE, "120"), values.get("seekbar_bitrate_kbps"));
         // The migrated bitrate is a default, so it keeps following resolution and frame rate.
         assertEquals(false, values.get(PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING));
-        assertEquals("balanced", values.get("frame_pacing"));
+        assertEquals("latency", values.get("frame_pacing"));
         assertEquals("forceav1", values.get("video_format"));
         assertEquals(true, values.get("checkbox_enable_hdr"));
         assertEquals(true, values.get("checkbox_vrr"));
@@ -162,7 +162,7 @@ public class StreamPresetTest {
         assertEquals(false, values.get(HINTS));
     }
 
-    /** The stored value can't say whether it was chosen, so it stays for BalancedPacingNotice to ask about. */
+    /** The stored value can't say whether it was chosen, so it stays. */
     @Test
     public void migrationKeepsAStoredLowestLatency() {
         Map<String, Object> values = new HashMap<>();
@@ -172,7 +172,7 @@ public class StreamPresetTest {
 
         values.clear();
         assertTrue(PreferenceConfiguration.migrateToNativeDefaults(preferences(values, new int[1]), PHONE, 120));
-        assertEquals("a new install", "balanced", values.get("frame_pacing"));
+        assertEquals("a new install", "latency", values.get("frame_pacing"));
     }
 
     @Test

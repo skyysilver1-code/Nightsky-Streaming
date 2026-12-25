@@ -170,6 +170,7 @@ public class AwayTest {
         assertEquals("a VPN leaves no step", Away.NONE, NightjarPolicyJni.awayReadiness(true, true, 0, false, false));
 
         Context context = RuntimeEnvironment.getApplication();
+        android.preference.PreferenceManager.getDefaultSharedPreferences(context).edit().putBoolean(com.limelight.preferences.PreferenceConfiguration.INTERNET_PLAY_PREF_STRING, true).commit();
         ComputerDetails pc = new ComputerDetails();
         pc.internetKey = true;
         assertEquals("not paired: pairing comes first", 0, Away.readinessText(context, pc));

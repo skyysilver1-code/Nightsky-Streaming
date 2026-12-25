@@ -128,7 +128,7 @@ public class SimpleProfileTest {
         assertTrue(SimpleProfile.applyRecommended(context));
         assertFalse(SimpleProfile.custom(context, SimpleProfile.SMOOTHNESS));
         assertFalse(SimpleProfile.custom(context, SimpleProfile.PICTURE));
-        assertEquals("balanced", prefs.getString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, null));
+        assertEquals("latency", prefs.getString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, null));
     }
 
     /** An install from before Balanced was the default keeps Low latency, and its row still reads Auto. */
@@ -176,7 +176,7 @@ public class SimpleProfileTest {
         row.setValue("auto");
 
         // The framework skips persisting a value equal to the remembered one; the pick must apply anyway.
-        assertEquals("balanced", prefs.getString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, null));
+        assertEquals("latency", prefs.getString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, null));
         assertFalse(SimpleProfile.custom(context, SimpleProfile.SMOOTHNESS));
     }
 
@@ -198,7 +198,7 @@ public class SimpleProfileTest {
         SimpleProfileModel.Current current = SimpleProfile.current(context);
         assertTrue(current.nativeResolution);
         assertNull("the screen's rate is the unstored default", current.fps);
-        assertEquals("balanced", current.pacing);
+        assertEquals("latency", current.pacing);
         assertFalse(current.vrr);
         assertNull(current.bitrateMilli);
         assertEquals("auto", current.codec);

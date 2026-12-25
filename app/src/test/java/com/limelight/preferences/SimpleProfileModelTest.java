@@ -95,12 +95,14 @@ public class SimpleProfileModelTest {
             JSONObject c = cases.getJSONObject(i);
             JSONObject request = c.getJSONObject("request");
             JSONObject ok = c.getJSONObject("response").getJSONObject("ok");
+            // The cases are of a client whose default pacing is Balanced; Nightsky's is Low latency, and its Auto says that.
+            boolean auto = "auto".equals(request.optString("smoothness"));
             switch (request.getString("op")) {
                 case "values": {
                     SimpleProfileModel.Values values = SimpleProfileModel.values(
                             request.optString("smoothness", "balanced"), request.optString("picture", "auto"),
                             request.optString("hdr", "auto"), capabilitiesOf(request));
-                    assertEquals(c.getString("name"), ok.getString("pacing"), values.pacing);
+                    assertEquals(c.getString("name"), auto && "balanced".equals(ok.getString("pacing")) ? "latency" : ok.getString("pacing"), values.pacing);
                     assertEquals(c.getString("name"), ok.getBoolean("vrr"), values.vrr);
                     assertEquals(c.getString("name"), ok.getBoolean("vsync"), values.vsync);
                     assertEquals(c.getString("name"), ok.getBoolean("fractional_vsync"), values.fractionalVsync);

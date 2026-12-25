@@ -33,8 +33,8 @@ public final class DemoFixtures {
     public static final String PC_UUID = "d3e00000-0000-4000-8000-000000000001";
     public static final String[] TITLES = {"Desktop", "Racing Game", "Open World", "Space Sim",
             "Puzzle Night", "Retro Arcade", "Strategy", "Music Studio", "Ocean Explorer", "Skybound"};
-    /** Living-room PC runs the app's own version, so no picture offers an update. */
-    public static final String HOST_VERSION = com.limelight.BuildConfig.VERSION_NAME;
+    /** Living-room PC runs the current host, so no picture offers an update. Nightsky's own version name is no host version. */
+    public static final String HOST_VERSION = "8.1.3";
     // Living-room PC's host: a Rubylight with every permission, so the stream menu and the PC settings
     // show their full layouts. It has no PyroWave, and nothing here is ever sent to or read from a host.
     private static final String HOST = "{\"v\":1,\"gameStream\":false,\"sunshineVersion\":true,\"paired\":true," +

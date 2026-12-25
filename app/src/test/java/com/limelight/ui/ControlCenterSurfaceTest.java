@@ -75,6 +75,7 @@ public class ControlCenterSurfaceTest {
             return next;
         };
         MenuBlurWindow.enabledForTest = true;
+        ControlCenterSurface.nightskyNoBlur = false;
         GlassSpec.menuWindowBlurForTest = 40f;
     }
 
@@ -82,6 +83,7 @@ public class ControlCenterSurfaceTest {
     public void forget() {
         ControlCenterSurface.signalsForTest = null;
         MenuBlurWindow.enabledForTest = null;
+        ControlCenterSurface.nightskyNoBlur = true;
         GlassSpec.menuWindowBlurForTest = null;
         highContrast(false);
     }

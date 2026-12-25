@@ -502,19 +502,19 @@ public class HomeShellNavigationTest extends HomeShellCase {
             com.limelight.ui.ShellBar.onPicker(home.findViewById(R.id.home_pc));
             layOut(home);
             View at = home.findViewById(R.id.shell_settings);
-            for (int id : new int[] {R.id.home_search, R.id.home_pc}) {
+            for (int id : new int[] {R.id.home_search, R.id.custom_presets_button, R.id.home_pc}) {
                 View next = at.focusSearch(View.FOCUS_RIGHT);
                 assertEquals(home.findViewById(id), next);
                 at = next;
             }
             assertEquals("a wall", at, at.focusSearch(View.FOCUS_RIGHT));
-            // With two PCs paired, split screen stands between Search and the PC picker.
+            // With two PCs paired, split screen stands between Presets and the PC picker.
             View split = home.findViewById(R.id.home_split), search = home.findViewById(R.id.home_search);
             assertEquals(View.GONE, split.getVisibility());
             split.setVisibility(View.VISIBLE);
             com.limelight.ui.ShellBar.onPicker(split);
             layOut(home);
-            assertEquals(split, search.focusSearch(View.FOCUS_RIGHT));
+            assertEquals(split, home.findViewById(R.id.custom_presets_button).focusSearch(View.FOCUS_RIGHT));
             assertEquals(home.findViewById(R.id.home_pc), split.focusSearch(View.FOCUS_RIGHT));
             assertEquals(split, home.findViewById(R.id.home_pc).focusSearch(View.FOCUS_LEFT));
             assertTrue("beside the picker", split.getLeft() >= search.getRight() && split.getRight() <= home.findViewById(R.id.home_pc).getLeft());

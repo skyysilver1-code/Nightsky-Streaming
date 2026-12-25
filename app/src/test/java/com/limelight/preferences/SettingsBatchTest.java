@@ -125,11 +125,11 @@ public class SettingsBatchTest {
             // A main row, beside Variable refresh rate.
             java.util.List<String> keys = SettingsStructureTest.keys(groupOf(display, "frame_pacing"));
             assertEquals(keys.indexOf("checkbox_vrr") + 1, keys.indexOf("frame_pacing"));
-            assertEquals("balanced", pacing.getValue());
+            assertEquals("latency", pacing.getValue());
             prefs().edit().putBoolean("checkbox_vrr", true).commit();
             assertNull(display.findPreference("frame_pacing"));
             // Hiding it never changes the stored choice.
-            assertEquals("balanced", prefs().getString("frame_pacing", null));
+            assertEquals("latency", prefs().getString("frame_pacing", null));
             // Retired switches have no row anywhere.
             for (String name : StreamSettings.SECTIONS.keySet()) {
                 assertNull(name, section(controller, name).findPreference("checkbox_host_frame_times"));

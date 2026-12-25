@@ -670,6 +670,8 @@ public class ComputerManagerLifecycleTest {
 
     @Test
     public void pollComputerTriesInternetPlayMappedWhileStateIsUnknown() throws Exception {
+        // Off by default in Nightsky.
+        android.preference.PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication()).edit().putBoolean(com.limelight.preferences.PreferenceConfiguration.INTERNET_PLAY_PREF_STRING, true).commit();
         String xml = "<root status_code=\"200\"><hostname>WanPC</hostname><uniqueid>wan-pc</uniqueid>"
                 + "<state>MJ_SERVER_FREE</state><PairStatus>0</PairStatus></root>";
         try (FakeServerInfoServer srv = new FakeServerInfoServer(xml)) {
@@ -697,6 +699,8 @@ public class ComputerManagerLifecycleTest {
 
     @Test
     public void playOverTheInternetIsTakenInAtStartAndTurningItOffEndsTheTunnelsAtOnce() throws Exception {
+        // Off by default in Nightsky.
+        android.preference.PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication()).edit().putBoolean(com.limelight.preferences.PreferenceConfiguration.INTERNET_PLAY_PREF_STRING, true).commit();
         String enabledReply = "{\"version\":1,\"enabled\":true,\"portMapping\":false,\"externalIpv4\":null,"
                 + "\"mappedPorts\":false,\"ipv6\":[],\"ports\":{\"http\":47989,\"https\":47984,\"rtsp\":48010,"
                 + "\"video\":47998,\"audio\":48000,\"control\":47999,\"mic\":48002}}";
@@ -726,6 +730,8 @@ public class ComputerManagerLifecycleTest {
     /** Nightjar #440: the row said "Checking…" until the PC read as offline, some 20 seconds after the start. */
     @Test
     public void awayFromHomeTheFirstCheckWithoutAnAnswerSaysThatThePcIsLookedForOverTheInternet() throws Exception {
+        // Off by default in Nightsky.
+        android.preference.PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication()).edit().putBoolean(com.limelight.preferences.PreferenceConfiguration.INTERNET_PLAY_PREF_STRING, true).commit();
         ComputerDetails stored = new ComputerDetails();
         stored.uuid = "away-pc";
         stored.name = "Studio";
