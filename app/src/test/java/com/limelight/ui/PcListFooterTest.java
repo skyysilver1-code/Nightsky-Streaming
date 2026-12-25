@@ -4,11 +4,11 @@ import static org.junit.Assert.*;
 
 import android.app.Activity;
 import android.app.Application;
-import android.view.View;
+import android.graphics.Color;
 import android.view.LayoutInflater;
 import android.widget.FrameLayout;
 
-import android.widget.TextView;
+import com.google.android.material.progressindicator.CircularProgressIndicator;
 import com.limelight.R;
 
 import org.junit.Test;
@@ -21,21 +21,21 @@ import org.robolectric.annotation.Config;
         instrumentedPackages = "com.limelight.nvstream.jni")
 public class PcListFooterTest {
     @Test
-    public void discoveryShowsAnAnimatedRingBesidePlainStatusText() {
+    public void theSearchingSpinnerAlwaysShowsAWholeRingNeverADot() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
             Activity activity = controller.get();
             FrameLayout host = new FrameLayout(activity);
-            View root = LayoutInflater.from(activity).inflate(R.layout.activity_pc_view, host, false);
-            View popup = root.findViewById(R.id.pc_discovery_popup);
-            TextView status = root.findViewById(R.id.pc_discovery_status);
-            var spinner = (com.google.android.material.progressindicator.CircularProgressIndicator)
-                    root.findViewById(R.id.pc_discovery_spinner);
-            assertNull(popup.getBackground());
-            assertTrue(spinner.isIndeterminate());
-            assertTrue(spinner.getIndicatorSize() > 0);
-            assertNull(status.getBackground());
-            assertFalse(status.isClickable());
-            assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, status.getAccessibilityLiveRegion());
+            CircularProgressIndicator spinner = LayoutInflater.from(activity).inflate(R.layout.activity_pc_view, host, false)
+                    .findViewById(R.id.pc_list_spinner);
+            float dp = activity.getResources().getDisplayMetrics().density;
+            assertTrue("at least 16dp across", spinner.getIndicatorSize() >= Math.round(16 * dp));
+            // The running arc can be caught at its shortest; the track under it is drawn the whole time.
+            assertNotEquals("the track is drawn", Color.TRANSPARENT, spinner.getTrackColor());
+            assertTrue("the track is visible", Color.alpha(spinner.getTrackColor()) > 0);
+            assertEquals("no gap cuts the ring", 0, spinner.getIndicatorTrackGapSize());
+            Object spec = org.robolectric.util.ReflectionHelpers.getField(spinner, "spec");
+            assertTrue("the track shows while the spinner runs",
+                    (boolean) org.robolectric.util.ReflectionHelpers.getField(spec, "indeterminateTrackVisible"));
         }
     }
 }
