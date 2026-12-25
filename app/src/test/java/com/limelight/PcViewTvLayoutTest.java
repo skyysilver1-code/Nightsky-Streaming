@@ -286,6 +286,8 @@ public class PcViewTvLayoutTest {
             assertEquals(game.getAppName(), playing.getText().toString());
             assertEquals("a single PC stands at the page's start", grid.getPaddingLeft(), grid.getSelectedView().getLeft());
             if (!suffix.isEmpty()) {
+                // Nightsky builds have no in-app updater, and the PC's update notice goes with it.
+                org.junit.Assume.assumeTrue(com.limelight.BuildConfig.GITHUB_UPDATES);
                 screen.getSharedPreferences("host_update_state", 0).edit().putString("latest_version", "2.5.11").apply();
                 screen.findComputer("studio").details.caps = TestHosts.caps("<root><RustHostVersion>2.5.10</RustHostVersion></root>");
                 screen.pcGridAdapter.notifyDataSetChanged();

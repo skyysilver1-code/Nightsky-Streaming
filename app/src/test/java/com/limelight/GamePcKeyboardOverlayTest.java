@@ -75,7 +75,9 @@ public class GamePcKeyboardOverlayTest {
         Game game = pcKeyboardGame(new RecordingConnection());
         Object fingers = ReflectionHelpers.getField(game.touchInput, "fingerTouch");
         ReflectionHelpers.callInstanceMethod(fingers, "onFingerTap",
-                ReflectionHelpers.ClassParameter.from(String.class, "pc_keyboard"));
+                ReflectionHelpers.ClassParameter.from(String.class, "pc_keyboard"),
+                // Nightsky: how many fingers, for their own shortcut.
+                ReflectionHelpers.ClassParameter.from(int.class, 3));
         assertTrue(pcKeyboardVisible(game));
     }
 

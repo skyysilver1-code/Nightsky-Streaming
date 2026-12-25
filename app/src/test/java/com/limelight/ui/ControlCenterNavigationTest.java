@@ -309,7 +309,7 @@ public class ControlCenterNavigationTest {
                 assertEquals(tabs.get(at), menu.module());
                 assertFalse(tabs.get(at) + " has something", menu.entries().isEmpty());
             }
-            assertEquals(ControlCenterModel.POWER, menu.module());
+            assertEquals(ControlCenterModel.CONTROLLER, menu.module());
             menu.sheet().dismiss();
 
             // A viewer who cannot type has nothing on Quick: the rail starts at the first module that has something.

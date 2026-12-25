@@ -75,6 +75,8 @@ public class UiNavigationTest {
     @Test
     @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
     public void computerUpdateNoticeDoesNotOverlapTheNextGridRow() {
+        // Nightsky builds have no in-app updater, and the PC's update notice goes with it.
+        org.junit.Assume.assumeTrue(com.limelight.BuildConfig.GITHUB_UPDATES);
         ActivityController<Screen> controller = Robolectric.buildActivity(Screen.class).setup().visible();
         try {
             Screen screen = controller.get();

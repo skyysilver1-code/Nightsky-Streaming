@@ -374,7 +374,7 @@ public class HomeSetupCardTest {
     private static String place(HomeShellTest.Home home, View at) {
         if (inside(home.findViewById(R.id.shell_bar), at)) return at.isSelected() ? "tab" : "another tab";
         if (at.getId() == R.id.home_setup_dismiss || inside(home.findViewById(R.id.stream_tip_card), at)) return "close";
-        if (at.getId() == R.id.home_search || at.getId() == R.id.home_pc) return "top row";
+        if (at.getId() == R.id.home_search || at.getId() == R.id.home_pc || at.getId() == R.id.custom_presets_button) return "top row";
         if (inside(home.findViewById(R.id.home_stage), at)) return "stage";
         return inside(home.findViewById(R.id.console_list), at) ? "games" : at.toString();
     }

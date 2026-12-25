@@ -61,6 +61,8 @@ public class StreamTipsTest {
     public void setUp() {
         context = RuntimeEnvironment.getApplication();
         clear();
+        // Off by default in Nightsky.
+        PreferenceManager.getDefaultSharedPreferences(context).edit().putBoolean(TipBook.SETTING, true).commit();
     }
 
     @After

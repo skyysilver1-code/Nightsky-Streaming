@@ -175,7 +175,8 @@ public abstract class SettingsRootFragment extends PreferenceFragment {
         super.onActivityCreated(savedInstanceState);
         StreamSettings activity = (StreamSettings) getActivity();
         ListView list = (ListView) getView().findViewById(android.R.id.list);
-        StreamSettings.restoreScroll(activity, activity.twoPane ? "rail" : "overview", getView());
+        // Beside its section the list shows the section's own row; scrolling it here would select another.
+        if (!activity.twoPane) StreamSettings.restoreScroll(activity, "overview", getView());
         android.widget.AdapterView.OnItemClickListener inner = list.getOnItemClickListener();
         if (!activity.twoPane || inner == null) return;
         // The list marks whatever row was clicked; the highlight belongs to the section shown on the right.
@@ -227,7 +228,7 @@ public abstract class SettingsRootFragment extends PreferenceFragment {
     @Override
     public void onPause() {
         StreamSettings activity = (StreamSettings) getActivity();
-        StreamSettings.rememberScroll(activity, activity.twoPane ? "rail" : "overview", getView());
+        if (!activity.twoPane) StreamSettings.rememberScroll(activity, "overview", getView());
         getPreferenceManager().getSharedPreferences().unregisterOnSharedPreferenceChangeListener(summaryUpdater);
         super.onPause();
     }
