@@ -272,7 +272,7 @@ final class PcViewChrome {
         presets.setOnClickListener(v -> com.limelight.ui.CustomStreamPresetDialog.show(view));
         presets.setOnFocusChangeListener(back);
         view.findViewById(R.id.discovery_search).setOnFocusChangeListener(back);
-        if (form == GlassForm.PHONE && view.getResources().getConfiguration().screenHeightDp < LOW_PHONE_DP) {
+        if (form != GlassForm.TELEVISION && view.getResources().getConfiguration().screenHeightDp < LOW_PHONE_DP) {
             // Beside the scan the three actions keep one line, or the words would have to scroll.
             GlassButton plus = view.findViewById(R.id.discovery_add);
             plus.setText(null);
