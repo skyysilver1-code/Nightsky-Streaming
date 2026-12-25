@@ -381,6 +381,8 @@ public class CustomStreamPresetsTest {
         Context context = RuntimeEnvironment.getApplication();
         SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
         SharedPreferences presets = context.getSharedPreferences("NightskyCustomPresets", Context.MODE_PRIVATE);
+        // As in the app, whose start reads the settings and writes the first-run ones.
+        PreferenceConfiguration.readPreferences(context);
         CustomStreamPresets.save(context, "407");
         JSONObject old = new JSONObject(presets.getString("preset.407", ""));
         old.getJSONArray("settingsKeys").put("nightsky_vendor_low_latency").put("nightsky_decode_queue_frames")
