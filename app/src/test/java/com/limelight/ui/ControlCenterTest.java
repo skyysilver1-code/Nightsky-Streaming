@@ -269,7 +269,8 @@ public class ControlCenterTest {
                     assertSame(menu.sheet().primary(), menu.row(CLOSE));
                     assertSame(exits, menu.row(DISCONNECT).getParent());
                     assertEquals(role + " " + module, role == NvApp.Role.STREAM ? 1 : 0, danger(exits));
-                    assertEquals(role + " " + module, role == NvApp.Role.STREAM ? 2 : 1, exits.getChildCount());
+                    assertEquals(role + " " + module, // Nightsky's Reconnect among them.
+                            role == NvApp.Role.STREAM ? 3 : 2, exits.getChildCount());
                 }
                 menu.sheet().dismiss();
             }
@@ -322,7 +323,8 @@ public class ControlCenterTest {
                 assertEquals("type at " + type, type > 1f, inPage);
                 assertTrue(dock.primary().isShown());
                 float density = activity.getResources().getDisplayMetrics().density;
-                assertTrue("the page has room, " + scroll.getHeight() / density + "dp at " + type, scroll.getHeight() >= 200 * density);
+                assertTrue("the page has room, " + scroll.getHeight() / density + "dp at " + type, // Nightsky's Reconnect takes a line of the ways out.
+                        scroll.getHeight() >= 180 * density);
                 android.text.Layout facts = dock.subtitle().getLayout();
                 for (int line = 0; line < facts.getLineCount(); line++) assertEquals("the facts are whole", 0, facts.getEllipsisCount(line));
                 menu.sheet().dismiss();

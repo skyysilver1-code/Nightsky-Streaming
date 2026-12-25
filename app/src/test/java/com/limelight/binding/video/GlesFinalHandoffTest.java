@@ -64,7 +64,7 @@ public class GlesFinalHandoffTest {
             ReflectionHelpers.setField(g,"frames",queue);
             g.setPictureCrop(new float[] {1, 1, 0, 0});
             ReflectionHelpers.setField(g,"frame",new long[]{0,0,0,Long.MIN_VALUE});
-            ReflectionHelpers.setField(g,"texture",new SurfaceTexture(1));
+            ReflectionHelpers.setField(g,"texture",new SurfaceTexture(1));ReflectionHelpers.setField(g,"lens",com.limelight.binding.video.MagnifierLens.CLOSED);
             ReflectionHelpers.setField(g,"size",new int[2]);ReflectionHelpers.setField(g,"transform",new float[16]);
             ReflectionHelpers.setField(g,"surfaceWidth",640);ReflectionHelpers.setField(g,"surfaceHeight",480);
             ReflectionHelpers.setField(g,"viewport",new int[]{0,0,640,480});
@@ -84,7 +84,7 @@ public class GlesFinalHandoffTest {
         ReflectionHelpers.setField(g,"frames",new UpscalingFrameQueue());
         g.setPictureCrop(new float[] {1, 1, 0, 0});
         ReflectionHelpers.setField(g,"frame",new long[]{0,0,0,Long.MIN_VALUE});
-        ReflectionHelpers.setField(g,"texture",new SurfaceTexture(1));
+        ReflectionHelpers.setField(g,"texture",new SurfaceTexture(1));ReflectionHelpers.setField(g,"lens",com.limelight.binding.video.MagnifierLens.CLOSED);
         ReflectionHelpers.setField(g,"size",new int[2]);ReflectionHelpers.setField(g,"transform",new float[16]);
         ReflectionHelpers.setField(g,"surfaceWidth",640);ReflectionHelpers.setField(g,"surfaceHeight",480);
         ReflectionHelpers.setField(g,"viewport",new int[]{0,0,640,480});ReflectionHelpers.setField(g,"mode",mode);

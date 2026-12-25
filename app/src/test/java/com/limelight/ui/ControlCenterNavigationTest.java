@@ -296,8 +296,9 @@ public class ControlCenterNavigationTest {
             // Without mic or host audio, Audio is left out and Picture steps straight to the next module.
             StreamMenu menu = open(activity, options("rubylight-serverinfo.xml", NvApp.Role.STREAM), new ArrayList<>(), null);
             List<String> tabs = menu.modules();
+            // Nightsky: Reconnect stands beside Disconnect, which leaves Power with nothing here.
             assertEquals(Arrays.asList(ControlCenterModel.QUICK, ControlCenterModel.PICTURE, ControlCenterModel.PC,
-                    ControlCenterModel.CONTROLLER, ControlCenterModel.POWER), tabs);
+                    ControlCenterModel.CONTROLLER), tabs);
             assertFalse(tabs.contains(ControlCenterModel.AUDIO));
             assertNull(menu.sheet().railEntry(ControlCenterModel.AUDIO));
             assertEquals(tabs.size(), ((ViewGroup) menu.sheet().railEntry(tabs.get(0)).getParent()).getChildCount());

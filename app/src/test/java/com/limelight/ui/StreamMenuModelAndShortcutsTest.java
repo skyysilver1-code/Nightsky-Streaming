@@ -281,7 +281,7 @@ public class StreamMenuModelAndShortcutsTest {
             StreamMenu menu = new StreamMenu(activity, () -> state, item -> { }, null, new SavedShortcuts());
             menu.show();
             for (StreamMenu.Item item : new StreamMenu.Item[] {MOUSE_CURSOR, KEYBOARD_KEYS, MIC_BUTTON, MENU_BUTTON, ZOOM_RESET, PICTURE_IN_PICTURE,
-                    HOST_MENU, IMAGE_CLIPBOARD_SEND, IMAGE_CLIPBOARD_RECEIVE, RECONNECT, END_HOST_SESSION}) {
+                    HOST_MENU, IMAGE_CLIPBOARD_SEND, IMAGE_CLIPBOARD_RECEIVE, END_HOST_SESSION}) {
                 com.google.android.material.button.MaterialButton view = menu.reveal(item);
                 assertTrue(item + " is a tile", view instanceof TileGrid.Tile);
                 assertSame(item + " stands with the others", menu.grid(), view.getParent());

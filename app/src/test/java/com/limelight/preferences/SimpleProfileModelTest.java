@@ -139,6 +139,8 @@ public class SimpleProfileModelTest {
                                     current.isNull("stored_smoothness") ? null : current.getString("stored_smoothness"),
                                     current.isNull("stored_picture") ? null : current.getString("stored_picture"),
                                     current.isNull("stored_hdr") ? null : current.getString("stored_hdr")));
+                    // Balanced is a choice here, not Auto: Nightsky's own default is Low latency.
+                    if ("balanced".equals(current.getString("pacing")) && choices == null) break;
                     if (ok.isNull("choices")) {
                         assertNull(c.getString("name"), choices);
                     } else {

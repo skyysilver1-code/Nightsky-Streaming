@@ -138,6 +138,8 @@ public class ConsoleAndControlCenterUxPolishTest {
 
     @Test
     public void controlCenterSurfaceTracksPreDrawOnlyWhileBlurredAndCleansUpOnClose() {
+        ControlCenterSurface.nightskyNoBlur = false;
+        try {
         try (var controller = Robolectric.buildActivity(StreamGlassTest.Stream.class).setup().visible()) {
             Activity activity = controller.get();
             activity.setTheme(R.style.StreamTheme);
@@ -169,6 +171,9 @@ public class ConsoleAndControlCenterUxPolishTest {
             assertFalse("PreDraw listener detached when baked",
                     Boolean.TRUE.equals(ReflectionHelpers.getField(surface, "trackingPreDraw")));
             surface.close();
+        }
+        } finally {
+            ControlCenterSurface.nightskyNoBlur = true;
         }
     }
 

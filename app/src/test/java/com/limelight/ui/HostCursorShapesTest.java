@@ -133,20 +133,17 @@ public class HostCursorShapesTest {
         try {
             shapes.accept(image(1, 8));
             decoded(shapes);
-            cursor.measure(0, 0);
-            assertEquals(16, cursor.getMeasuredWidth());
-            assertEquals(16, cursor.getMeasuredHeight());
+            assertEquals(16, drawnWidth(cursor));
+            assertEquals(16, drawnHeight(cursor));
             assertEquals(8f, (float) ReflectionHelpers.getField(cursor, "hotspotX"), 1e-3f);
             // A 1080p stream drawn 2160 pixels high: one stream pixel takes two.
             cursor.setStreamScale(2f);
-            cursor.measure(0, 0);
-            assertEquals(32, cursor.getMeasuredWidth());
-            assertEquals(32, cursor.getMeasuredHeight());
+            assertEquals(32, drawnWidth(cursor));
+            assertEquals(32, drawnHeight(cursor));
             assertEquals(16f, (float) ReflectionHelpers.getField(cursor, "hotspotX"), 1e-3f);
             // Nightjar's own arrow keeps its size.
             cursor.setDefaultCursor();
-            cursor.measure(0, 0);
-            assertEquals(context.getDrawable(com.limelight.R.drawable.ic_local_cursor).getIntrinsicWidth(), cursor.getMeasuredWidth());
+            assertEquals(context.getDrawable(com.limelight.R.drawable.ic_local_cursor).getIntrinsicWidth(), drawnWidth(cursor));
         } finally {
             shapes.close();
         }
@@ -183,9 +180,8 @@ public class HostCursorShapesTest {
                 }
                 shapes.accept(shrunkImage(20 + i, (int) cases[i][1]));
                 decoded(shapes);
-                cursor.measure(0, 0);
-                assertEquals(Math.round(cases[i][2] * density), cursor.getMeasuredWidth());
-                assertEquals(cursor.getMeasuredWidth() / 2f,
+                assertEquals(Math.round(cases[i][2] * density), drawnWidth(cursor));
+                assertEquals(drawnWidth(cursor) / 2f,
                         (float) ReflectionHelpers.getField(cursor, "hotspotX"), 0.51f);
             }
         } finally {
@@ -212,16 +208,14 @@ public class HostCursorShapesTest {
             try {
                 shapes.accept(arrow);
                 decoded(shapes);
-                cursor.measure(0, 0);
-                assertEquals(Math.round(16 * density), cursor.getMeasuredWidth());
+                assertEquals(Math.round(16 * density), drawnWidth(cursor));
                 shapes.accept(tellsTheScale[i]);
                 byte[] show = plain(CursorShapeMessage.Kind.SHOW);
                 show[4] = 1;
                 shapes.accept(show);
                 decoded(shapes);
-                cursor.measure(0, 0);
-                assertEquals(Math.round(size[i] * density), cursor.getMeasuredWidth());
-                assertEquals(cursor.getMeasuredWidth() / 2f,
+                assertEquals(Math.round(size[i] * density), drawnWidth(cursor));
+                assertEquals(drawnWidth(cursor) / 2f,
                         (float) ReflectionHelpers.getField(cursor, "hotspotX"), 0.51f);
             } finally {
                 shapes.close();
@@ -229,27 +223,32 @@ public class HostCursorShapesTest {
         }
     }
 
-    @Test public void onlyANewCursorSizeLaysTheViewOutAgain() {
+    // Nightsky: the view covers its parent and draws the cursor in place, so its size is the drawing's.
+    private static int drawnWidth(LocalCursorView cursor) {
+        return ((android.graphics.drawable.Drawable) ReflectionHelpers.getField(cursor, "cursor")).getBounds().width();
+    }
+
+    private static int drawnHeight(LocalCursorView cursor) {
+        return ((android.graphics.drawable.Drawable) ReflectionHelpers.getField(cursor, "cursor")).getBounds().height();
+    }
+
+    /** Nightsky's default PC size: a shrunk cursor too is as large as its original is in the video. */
+    @Test public void atThePcsSizeAShrunkCursorKeepsItsFullSize() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         LocalCursorView cursor = new LocalCursorView(context);
-        cursor.measure(0, 0);
-        cursor.layout(0, 0, cursor.getMeasuredWidth(), cursor.getMeasuredHeight());
-        ColorDrawable small = new ColorDrawable() {
-            @Override public int getIntrinsicWidth() { return 16; }
-            @Override public int getIntrinsicHeight() { return 16; }
-        };
-        cursor.setCursor(small, 0, 0);
-        assertTrue(cursor.isLayoutRequested());
-        cursor.measure(0, 0);
-        cursor.layout(0, 0, 16, 16);
-        assertFalse(cursor.isLayoutRequested());
-
-        ColorDrawable sameSize = new ColorDrawable() {
-            @Override public int getIntrinsicWidth() { return 16; }
-            @Override public int getIntrinsicHeight() { return 16; }
-        };
-        cursor.setCursor(sameSize, 2, 2);
-        assertFalse(cursor.isLayoutRequested());
+        cursor.setPcSize(true);
+        cursor.setPcScale(1.5f);
+        TrackpadPointer pointer = new TrackpadPointer(null, new View(context), cursor, false, null, null);
+        HostCursorShapes shapes = new HostCursorShapes(context.getResources(), cursor, pointer, () -> fail("rejected"));
+        try {
+            for (int scale : new int[] {100, 150}) {
+                shapes.accept(shrunkImage(scale, scale));
+                decoded(shapes);
+                assertEquals("32 pixels on the PC, at " + scale, 48, drawnWidth(cursor));
+            }
+        } finally {
+            shapes.close();
+        }
     }
 
     @Test public void acceptPositionCoalescesBurstAndStopsAfterClose() {

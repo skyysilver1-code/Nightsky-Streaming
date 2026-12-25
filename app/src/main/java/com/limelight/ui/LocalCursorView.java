@@ -94,6 +94,7 @@ public class LocalCursorView extends View {
     /** {@link #setCursor(Drawable, float, float)}, drawn {@code width} by {@code height} view pixels large. */
     public void setCursor(Drawable cursor, int width, int height, float hotspotX, float hotspotY) {
         streamSized = false;
+        showingDefault = false;
         show(cursor, width, height, hotspotX, hotspotY);
     }
 

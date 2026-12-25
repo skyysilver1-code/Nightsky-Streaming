@@ -91,6 +91,9 @@ public class LocalCursorViewTest {
             assertFalse(cursor.isLayoutRequested());
             int[] moved = new int[2];
             cursor.getLocationInWindow(moved);
+            // Nightsky: the view stays and draws the cursor where it is.
+            moved[0] += Math.round(cursor.drawX());
+            moved[1] += Math.round(cursor.drawY());
             assertEquals(origin[0] + 238, moved[0]);
             assertEquals(origin[1] + 117, moved[1]);
             assertFalse("the moved pointer must still be composited over the video",

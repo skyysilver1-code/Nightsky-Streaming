@@ -129,6 +129,9 @@ public class RemoteSetupActivityTest {
     /** A PC that Play over the internet reaches needs no VPN: the guide says so and goes on to the test. */
     @Test
     public void aPcThatIsReadyForPlayingAwaySkipsTheVpnStep() throws Exception {
+        // Off by default in Nightsky.
+        android.preference.PreferenceManager.getDefaultSharedPreferences(org.robolectric.RuntimeEnvironment.getApplication()).edit()
+                .putBoolean(com.limelight.preferences.PreferenceConfiguration.INTERNET_PLAY_PREF_STRING, true).commit();
         ComputerDetails pc = new ComputerDetails();
         pc.uuid = "test-pc";
         pc.serverCert = com.limelight.nativeapi.NativeApiFixtures.certificate();
