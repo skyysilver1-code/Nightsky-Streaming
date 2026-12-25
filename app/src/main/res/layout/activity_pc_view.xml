@@ -51,8 +51,13 @@
                         android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurfaceVariant" />
                     <com.limelight.ui.WrapRow android:id="@+id/first_run_actions" android:layout_width="match_parent" android:layout_height="wrap_content"
                         android:layout_marginTop="@dimen/first_run_actions_top" android:clipChildren="false" android:clipToPadding="false">
-                        <com.limelight.ui.GlassButton android:id="@+id/discovery_add"
+                        <!-- Nightsky: PCs are looked for when this is chosen. -->
+                        <com.limelight.ui.GlassButton android:id="@+id/discovery_search"
                             style="@style/Widget.Nightjar.Glass.Play" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                            android:nextFocusDown="@+id/discovery_add" android:text="@string/pc_search_start" app:icon="@drawable/ic_find_pcs" />
+                        <com.limelight.ui.GlassButton android:id="@id/discovery_add"
+                            style="@style/Widget.Nightjar.Glass.Control" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                            android:minHeight="@dimen/stage_action" android:layout_marginStart="@dimen/nj_space_s"
                             android:nextFocusDown="@+id/discovery_help" android:text="@string/title_add_pc" app:icon="@drawable/ic_glass_plus" />
                         <com.limelight.ui.GlassButton android:id="@id/discovery_help"
                             style="@style/Widget.Nightjar.Glass.Link" android:layout_width="wrap_content" android:layout_height="wrap_content"
@@ -86,8 +91,12 @@
                 <!-- Nightsky: Presets. A wide window has it in its bar. -->
                 <include android:id="@+id/pc_presets_button" layout="@layout/view_custom_presets" android:visibility="gone"
                     android:layout_width="@dimen/touch_target" android:layout_height="@dimen/touch_target" android:layout_marginStart="@dimen/nj_space_s" />
+                <com.limelight.ui.GlassButton android:id="@+id/find_network_pcs" style="@style/Widget.Nightjar.Glass.Control"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="@dimen/nj_space_s"
+                    android:maxLines="1" android:text="@string/pc_search_start" android:contentDescription="@string/pc_search_start"
+                    android:nextFocusDown="@id/fragmentView" app:icon="@drawable/ic_find_pcs" />
                 <com.limelight.ui.GlassButton android:id="@+id/manuallyAddPc" style="@style/Widget.Nightjar.Glass.Control"
-                    android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="@dimen/nj_space_l"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="@dimen/nj_space_s"
                     android:maxLines="1" android:text="@string/title_add_pc" android:contentDescription="@string/title_add_pc"
                     android:nextFocusDown="@id/fragmentView" app:icon="@drawable/ic_glass_plus" />
             </LinearLayout>

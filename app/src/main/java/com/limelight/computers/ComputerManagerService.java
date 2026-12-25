@@ -102,6 +102,8 @@ public class ComputerManagerService extends Service {
     private volatile boolean pollingActive;
     private volatile boolean destroyed;
     private boolean discoveryServiceBound;
+    // Nightsky: discovery runs only while the player searches (PcView's Find PCs), not whenever the list is polled.
+    private boolean discoveryRequested;
     private static final class HubSyncClientFactory implements com.limelight.nativeapi.HubSyncController.ClientFactory {
         private final java.lang.ref.WeakReference<ComputerManagerService> serviceRef;
         private volatile Context appContext;
@@ -153,7 +155,7 @@ public class ComputerManagerService extends Service {
                 DiscoveryService.DiscoveryBinder privateBinder = (DiscoveryService.DiscoveryBinder) binder;
                 privateBinder.setListener(createDiscoveryListener());
                 discoveryBinder = privateBinder;
-                if (pollingActive) privateBinder.startDiscovery(MDNS_QUERY_PERIOD_MS);
+                if (discoveryRequested) privateBinder.startDiscovery(MDNS_QUERY_PERIOD_MS);
                 discoveryServiceConnection.notifyAll();
             }
         }
@@ -255,8 +257,23 @@ public class ComputerManagerService extends Service {
                     NightjarHostsJni.hostManagerStartPolling(hostManagerHandle);
                 }
             }
-            DiscoveryService.DiscoveryBinder discovery = discoveryBinder;
-            if (discovery != null) discovery.startDiscovery(MDNS_QUERY_PERIOD_MS);
+        }
+
+        /** Nightsky: looks for new PCs on the network. Polling only follows the ones already in the list. */
+        public void startDiscovery() {
+            synchronized (discoveryServiceConnection) {
+                if (destroyed || discoveryRequested) return;
+                discoveryRequested = true;
+                if (discoveryBinder != null) discoveryBinder.startDiscovery(MDNS_QUERY_PERIOD_MS);
+            }
+        }
+
+        public void stopDiscovery() {
+            synchronized (discoveryServiceConnection) {
+                if (!discoveryRequested) return;
+                discoveryRequested = false;
+                if (discoveryBinder != null) discoveryBinder.stopDiscovery();
+            }
         }
 
         public boolean waitForReady() {
@@ -405,8 +422,7 @@ public class ComputerManagerService extends Service {
 
     @Override
     public boolean onUnbind(Intent intent) {
-        DiscoveryService.DiscoveryBinder discovery = discoveryBinder;
-        if (discovery != null) discovery.stopDiscovery();
+        binder.stopDiscovery();
         synchronized (hostManagerLock) {
             pollingActive = false;
             if (hostManagerHandle != 0) {

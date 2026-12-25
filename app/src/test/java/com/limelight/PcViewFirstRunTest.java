@@ -103,7 +103,7 @@ public class PcViewFirstRunTest {
     @Test
     @Config(qualifiers = PHONE + "-night-xhdpi")
     public void thePulseStandsOverTheWordWhilePcsAreLookedForAndRestsOnceOneIsFound() {
-        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             Library screen = controller.get();
             ScreenShots.fit(screen, 824, 1830);
@@ -145,7 +145,7 @@ public class PcViewFirstRunTest {
     @Test
     @Config(qualifiers = PHONE + "-night-xhdpi")
     public void delayedDiscoveryOffersHelpAndRestartsWithoutStaleInstructions() {
-        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             Library screen = controller.get();
             TextView title = screen.findViewById(R.id.discovery_message);
@@ -168,6 +168,7 @@ public class PcViewFirstRunTest {
             assertEquals("with a PC to pair with, the words say how", screen.getString(R.string.guide_text), hint.getText().toString());
             screen.dropRemovedComputers();
             assertTrue(hint.isShown());
+            screen.findViewById(R.id.discovery_search).performClick();
             assertEquals(screen.getString(R.string.searching_pc), title.getText().toString());
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(9));
             assertEquals(screen.getString(R.string.discovery_still_looking), hint.getText().toString());
@@ -179,7 +180,7 @@ public class PcViewFirstRunTest {
     @Test
     @Config(qualifiers = PHONE + "-night-xhdpi")
     public void thePulseRestsWhileDiscoveryIsStopped() {
-        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             ScanPulseView pulse = controller.get().findViewById(R.id.first_run_pulse);
             ScreenShots.fit(controller.get(), 824, 1830);
@@ -187,6 +188,8 @@ public class PcViewFirstRunTest {
             controller.pause();
             assertFalse("the page left the foreground and stopped looking", pulse.isPulsing());
             controller.resume();
+            assertFalse("it looks again only when asked", pulse.isPulsing());
+            controller.get().findViewById(R.id.discovery_search).performClick();
             assertTrue(pulse.isPulsing());
         } finally {
             controller.pause().stop().destroy();
@@ -197,7 +200,7 @@ public class PcViewFirstRunTest {
     @Config(qualifiers = PHONE + "-night-xhdpi")
     public void withReducedMotionThePulseStandsStill() {
         set(Motion.REDUCE_MOTION, Motion.REDUCE);
-        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             ScreenShots.fit(controller.get(), 824, 1830);
             ScanPulseView pulse = controller.get().findViewById(R.id.first_run_pulse);
@@ -212,7 +215,7 @@ public class PcViewFirstRunTest {
     @Test
     @Config(qualifiers = "w640dp-h360dp-land-night-xhdpi")
     public void aShortWindowKeepsItsActionsInView() {
-        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             Library screen = controller.get();
             ScreenShots.fit(screen, 1280, 720);
@@ -240,7 +243,7 @@ public class PcViewFirstRunTest {
     @Test
     @Config(qualifiers = PHONE + "-night-xhdpi")
     public void theWordsScrollAwayWithTheFirstPcs() {
-        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             Library screen = controller.get();
             for (String name : new String[] {"Alpha", "Beta", "Gamma"}) support.report(unpaired(name, name));
@@ -261,19 +264,19 @@ public class PcViewFirstRunTest {
         }
     }
 
-    /** Down from the words goes to the first PC and Up from it back to Add PC, though the list has the whole page behind them. */
+    /** Down from the words goes to the first PC and Up from it back to Find PCs, though the list has the whole page behind them. */
     @Test
     @Config(qualifiers = TV + "-night-xhdpi")
     public void theDpadGoesFromTheWordsToTheFirstPcAndBack() {
-        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             Library screen = controller.get();
             com.limelight.ui.TvScreensPreviewTest.leaveTouchMode(screen);
             support.report(unpaired("a", "Alpha"));
             ScreenShots.fit(screen, 1920, 1080);
             AbsListView list = screen.findViewById(R.id.fragmentView);
-            View add = screen.findViewById(R.id.discovery_add);
-            assertTrue("the first PC took the focus from Add PC", list.hasFocus());
+            View add = screen.findViewById(R.id.discovery_search);
+            assertTrue("the first PC took the focus from Find PCs", list.hasFocus());
             com.limelight.ui.TvScreensPreviewTest.key(screen, android.view.KeyEvent.KEYCODE_DPAD_UP);
             assertTrue(add.isFocused());
             com.limelight.ui.TvScreensPreviewTest.key(screen, android.view.KeyEvent.KEYCODE_DPAD_DOWN);
@@ -287,7 +290,7 @@ public class PcViewFirstRunTest {
     @Test
     @Config(qualifiers = PHONE + "-night-xhdpi")
     public void everyPcThatIsUpHasTheRubyActionAndAnAwayOneNever() {
-        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             Library screen = controller.get();
             support.report(unpaired("p", "Laptop"));
@@ -297,7 +300,7 @@ public class PcViewFirstRunTest {
             assertEquals(screen.getString(R.string.pcview_menu_pair_pc), amber(only).getText().toString());
             assertNull("the play mark is Resume's", amber(only).getIcon());
             assertEquals(View.GONE, quiet(only).getVisibility());
-            assertFalse("Add PC steps down", org.robolectric.util.ReflectionHelpers.<Boolean>getField(screen.findViewById(R.id.discovery_add), "moon"));
+            assertFalse("Find PCs steps down", org.robolectric.util.ReflectionHelpers.<Boolean>getField(screen.findViewById(R.id.discovery_search), "moon"));
 
             // A paired PC that is up sorts before one that is not paired; both are up, so both actions are ruby.
             support.report(ready("r", "Desk"));
@@ -322,7 +325,7 @@ public class PcViewFirstRunTest {
     @Test
     @Config(qualifiers = TV + "-night-xhdpi")
     public void onATelevisionTheFirstPcStandsWholeUnderTheWords() {
-        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             Library screen = controller.get();
             ScreenShots.fit(screen, 1920, 1080);
@@ -344,7 +347,7 @@ public class PcViewFirstRunTest {
     @Test
     @Config(qualifiers = PHONE + "-night-xhdpi")
     public void aFoundPcStandsInItsPlaceAtOnce() {
-        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             Library screen = controller.get();
             ScreenShots.fit(screen, 824, 1830);
@@ -359,7 +362,7 @@ public class PcViewFirstRunTest {
 
     private void picture(String name, int w, int h, ComputerDetails... found) throws Exception {
         File directory = ScreenShots.directory("first-run");
-        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             ScreenShots.fit(controller.get(), w, h);
             for (ComputerDetails computer : found) support.report(computer);

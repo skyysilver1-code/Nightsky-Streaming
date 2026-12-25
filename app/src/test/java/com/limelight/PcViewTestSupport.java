@@ -54,6 +54,15 @@ final class PcViewTestSupport {
         return controller;
     }
 
+    int discoveryStarts, discoveryStops;
+
+    /** The empty page after Find PCs: Nightsky looks for PCs only when asked. */
+    ActivityController<Library> searchingScreen(CountDownLatch pollingStopped) {
+        ActivityController<Library> controller = emptyScreen(pollingStopped);
+        controller.get().findViewById(com.limelight.R.id.discovery_search).performClick();
+        return controller;
+    }
+
     /** The PCs page, polling a manager that has reported no PC yet. */
     ActivityController<Library> emptyScreen(CountDownLatch pollingStopped) {
         Application application = RuntimeEnvironment.getApplication();
@@ -68,6 +77,8 @@ final class PcViewTestSupport {
             @Override public boolean isPersistent() { return false; }
             @Override public void startPolling(ComputerManagerListener listener) { polling[0] = listener; }
             @Override public void stopPolling() { }
+            @Override public void startDiscovery() { discoveryStarts++; }
+            @Override public void stopDiscovery() { discoveryStops++; }
             @Override public void renameComputer(String uuid, String alias) { renamed.put(uuid, alias); }
             @Override public void removeComputer(ComputerDetails computer) { removed.add(computer); }
             @Override public void invalidateStateForComputer(String uuid) { invalidated.add(uuid); }

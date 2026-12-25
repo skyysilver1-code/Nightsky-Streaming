@@ -67,7 +67,10 @@ final class PcViewChrome {
     private TextView discoveryMessage;
     private TextView discoveryHint;
     private GlassButton discoveryAdd;
-    /** PCs are being looked for: the poller runs. */
+    /** Nightsky: Find PCs, the first of the words' actions, and the same beside Add PC over the list. */
+    private GlassButton discoverySearch, findPcs;
+    private boolean findPcsNamed;
+    /** PCs are being looked for: the player chose Find PCs. */
     private boolean discovering;
     /** The search has run for a while and found nothing. */
     private boolean settled;
@@ -115,6 +118,7 @@ final class PcViewChrome {
         discoveryMessage = view.findViewById(R.id.discovery_message);
         discoveryHint = view.findViewById(R.id.discovery_hint);
         discoveryAdd = view.findViewById(R.id.discovery_add);
+        discoverySearch = view.findViewById(R.id.discovery_search);
         HomeHints.fade(view.findViewById(R.id.pc_options_hint));
         // A sentence of its own size in each form; the scan beside it needs the room on a wide window.
         TextViewCompat.setTextAppearance(discoveryMessage, form == GlassForm.PHONE ? R.style.TextAppearance_Nightjar_Stage_Phone
@@ -150,10 +154,28 @@ final class PcViewChrome {
             Resources res = view.getResources();
             startMargin(R.id.pc_list_searching, spins ? res.getDimensionPixelSize(R.dimen.nj_space_m) : 0);
             startMargin(R.id.pc_list_help, res.getDimensionPixelSize(spins ? R.dimen.pc_list_help_start : R.dimen.pair_link_start));
+            ((TextView) view.findViewById(R.id.pc_list_searching)).setText(discovering ? R.string.pc_list_searching : R.string.pc_search_idle);
+            writeSearch(discoverySearch, true);
+            writeSearch(findPcs, findPcsNamed);
             view.findViewById(R.id.first_run_searching).setVisibility(discovering ? View.VISIBLE : View.GONE);
         }
         showScan();
         if (discovering && count() == 0) handler.postDelayed(stillLooking, STILL_LOOKING_MS);
+    }
+
+    /** Find PCs, or Stop while PCs are looked for. */
+    private void writeSearch(GlassButton button, boolean named) {
+        String action = view.getString(discovering ? R.string.pc_search_stop : R.string.pc_search_start);
+        if (named) button.setText(action);
+        button.setContentDescription(action);
+        androidx.appcompat.widget.TooltipCompat.setTooltipText(button, named ? null : action);
+        button.setIconResource(discovering ? R.drawable.ic_stop : R.drawable.ic_find_pcs);
+    }
+
+    /** The search has ended without a PC: the words say what the PC needs. */
+    void searchFoundNothing() {
+        settled = true;
+        writeWords();
     }
 
     private int count() {
@@ -236,11 +258,20 @@ final class PcViewChrome {
             if (focused && !v.isInTouchMode()) bringHeadBack();
         };
         add.setOnFocusChangeListener(back);
+        // Nightsky: a phone's Find PCs has its icon alone, so the title keeps its room.
+        findPcs = view.findViewById(R.id.find_network_pcs);
+        findPcsNamed = form != GlassForm.PHONE && add.length() > 0;
+        if (!findPcsNamed) {
+            findPcs.setText(null);
+            findPcs.setIconPadding(0);
+        }
+        findPcs.setOnFocusChangeListener(back);
         // Nightsky: a phone's bar is at its foot, so its Presets stands beside Add PC.
         View presets = view.findViewById(R.id.pc_presets_button);
         presets.setVisibility(form == GlassForm.PHONE ? View.VISIBLE : View.GONE);
         presets.setOnClickListener(v -> com.limelight.ui.CustomStreamPresetDialog.show(view));
         presets.setOnFocusChangeListener(back);
+        view.findViewById(R.id.discovery_search).setOnFocusChangeListener(back);
         view.findViewById(R.id.discovery_add).setOnFocusChangeListener(back);
         view.findViewById(R.id.discovery_help).setOnFocusChangeListener(back);
         setUpTip();
@@ -433,20 +464,22 @@ final class PcViewChrome {
         page = next;
         View add = view.findViewById(R.id.manuallyAddPc);
         boolean onAdd = add.isFocused() || discoveryAdd.isFocused();
+        boolean onSearch = findPcs.isFocused() || discoverySearch.isFocused();
         boolean words = next != Page.LIST;
         noPcFoundLayout.setHead(next == Page.FOUND);
         noPcFoundLayout.setVisibility(words ? View.VISIBLE : View.GONE);
         pulse.setVisibility(words ? View.VISIBLE : View.GONE);
         view.findViewById(R.id.first_run_found).setVisibility(next == Page.FOUND ? View.VISIBLE : View.GONE);
-        // Once there is a PC its Pair is ruby, and Add PC steps down.
-        discoveryAdd.setMoon(next == Page.SEARCHING);
+        // Once there is a PC its Pair is ruby, and Find PCs steps down.
+        discoverySearch.setMoon(next == Page.SEARCHING);
         head.setVisibility(words ? View.GONE : View.VISIBLE);
         add.setVisibility(words ? View.GONE : View.VISIBLE);
+        findPcs.setVisibility(words ? View.GONE : View.VISIBLE);
         view.findViewById(R.id.pcFragmentContainer).setVisibility(next == Page.SEARCHING ? View.GONE : View.VISIBLE);
-        if (form != GlassForm.PHONE) ShellFocus.setTabsNextFocusDown(view, words ? R.id.discovery_add : R.id.fragmentView);
+        if (form != GlassForm.PHONE) ShellFocus.setTabsNextFocusDown(view, words ? R.id.discovery_search : R.id.fragmentView);
         orderForReader();
         if (next == Page.SEARCHING && before != null) {
-            // Removing the last PC starts a fresh search with the same help as first run.
+            // Removing the last PC brings back the first run's words.
             setDiscovering(discovering);
         } else {
             if (next != Page.SEARCHING) {
@@ -460,6 +493,7 @@ final class PcViewChrome {
         place();
         // Add PC is another button on the other page: it keeps the focus.
         if (onAdd && before != null && before != Page.SEARCHING) (words ? discoveryAdd : add).requestFocus();
+        if (onSearch && before != null && before != Page.SEARCHING) (words ? discoverySearch : findPcs).requestFocus();
     }
 
     /** A screen reader reads the page's head before its PCs. */
@@ -527,7 +561,7 @@ final class PcViewChrome {
         View bar = frame.topRow(), list = pcList != null ? pcList : view.findViewById(R.id.fragmentView);
         // Words that have scrolled come back first.
         if (!noPcFoundLayout.canScrollVertically(-1) && ShellFocus.upToCurrentTab(view, event, noPcFoundLayout, bar)) return true;
-        if (page != Page.LIST) return ShellFocus.downFromTopRow(event, bar, discoveryAdd);
+        if (page != Page.LIST) return ShellFocus.downFromTopRow(event, bar, discoverySearch);
         return ShellFocus.upToCurrentTab(view, event, list, bar) || ShellFocus.upToCurrentTab(view, event, head, bar)
                 || ShellFocus.downFromTopRow(event, bar, list) || ShellFocus.downFromHead(event, head, list);
     }
@@ -537,8 +571,9 @@ final class PcViewChrome {
         if (page != Page.FOUND || pcList == null || event.getAction() != KeyEvent.ACTION_DOWN || !event.hasNoModifiers()) return false;
         if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_DOWN && noPcFoundLayout.hasFocus()) {
             View help = view.findViewById(R.id.discovery_help);
-            // In large type the two actions stand under each other.
-            if (discoveryAdd.isFocused() && help.getTop() > discoveryAdd.getTop()) return help.requestFocus();
+            // In large type the actions stand under each other.
+            if (discoverySearch.isFocused() && discoveryAdd.getTop() > discoverySearch.getTop()) return discoveryAdd.requestFocus();
+            if (!help.isFocused() && help.getTop() > discoveryAdd.getTop()) return help.requestFocus();
             if (!pcList.requestFocus()) return false;
             pcList.setSelection(0);
             return true;
@@ -546,7 +581,7 @@ final class PcViewChrome {
         if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_UP && pcList.hasFocus()
                 && pcList.getSelectedItemPosition() < Math.max(1, ((GridView) pcList).getNumColumns())) {
             if (pcList instanceof AdaptiveGridView) ((AdaptiveGridView) pcList).clearMarkedAction();
-            return discoveryAdd.requestFocus();
+            return discoverySearch.requestFocus();
         }
         return false;
     }
@@ -562,7 +597,7 @@ final class PcViewChrome {
             View line = tip.nextLine(up);
             return (line != null ? line : up ? add : pcList).requestFocus();
         }
-        if (!up) return (add.isFocused() || form != GlassForm.PHONE && scrolledAway() == 0 && frame.topRow().hasFocus()) && entry.requestFocus();
+        if (!up) return (add.isFocused() || findPcs.isFocused() || form != GlassForm.PHONE && scrolledAway() == 0 && frame.topRow().hasFocus()) && entry.requestFocus();
         if (!pcList.hasFocus() || pcList.getSelectedItemPosition() >= (pcList instanceof GridView ? Math.max(1, ((GridView) pcList).getNumColumns()) : 1)) {
             return false;
         }
@@ -749,7 +784,7 @@ final class PcViewChrome {
                 placeListFooter();
             }
         });
-        if (view.pcGridAdapter.getCount() == 0) view.findViewById(R.id.discovery_add).requestFocus();
+        if (view.pcGridAdapter.getCount() == 0) view.findViewById(R.id.discovery_search).requestFocus();
         else if (!listView.isInTouchMode()) listView.requestFocus(); // content first, not the shell bar
     }
 }

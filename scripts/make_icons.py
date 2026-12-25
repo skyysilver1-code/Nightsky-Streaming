@@ -112,13 +112,13 @@ def banner(size):
         width, height = size[0] * scale, size[1] * scale
         pen.rectangle((0, 0, width, height), fill=GROUND)
         font = ImageFont.truetype(str(FONT), round(height * 0.27))
-        left, top, right, bottom = pen.textbbox((0, 0), 'Nightjar', font=font, anchor='ls')
+        left, top, right, bottom = pen.textbbox((0, 0), 'Nightsky', font=font, anchor='ls')
         mark, gap = height * 0.38, height * 0.09
         start = (width - mark - gap - (right - left)) / 2
         bird(pen, (start + mark / 2, height / 2), mark / WIDTH)
         # The capital's middle, not the middle of its tails, stands on the bird's.
         capital = pen.textbbox((0, 0), 'N', font=font, anchor='ls')[1]
-        pen.text((start + mark + gap - left, height / 2 - capital / 2), 'Nightjar', font=font, fill=INK, anchor='ls')
+        pen.text((start + mark + gap - left, height / 2 - capital / 2), 'Nightsky', font=font, fill=INK, anchor='ls')
     return draw(size, shapes)
 
 

@@ -26,6 +26,11 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
 
+## Changes in Build 410
+
+- **Find PCs is back** on the PCs page, beside Add PC and first among the actions while there is no PC. The network is searched only when it is chosen, for ten seconds (`PcView.toggleDiscovery`, `ComputerManagerBinder.startDiscovery`); it reads Stop meanwhile, and leaving the page ends it. Polling alone no longer searches.
+- **Nightjar's new icon**: launcher, themed icon, the mark in the app and the TV banner, which says Nightsky (`scripts/make_icons.py`).
+
 ## Changes in Build 409
 
 - **Nightsky's latency and PyroWave tuning is gone**; Nightjar's own code runs in its place. Removed: Android low-latency decoder mode, Decoder performance hints, Group incoming video packets, Video data straight to the decoder, Decoder priority for receiving, Instant mouse and pen input, Prioritize stream traffic, Frames waiting for the decoder, Boost GPU performance for PyroWave, Steadier PyroWave bitrate recovery, and the game's own rate for Lower refresh rate on PyroWave. Their keys are retired and stored values are cleared.

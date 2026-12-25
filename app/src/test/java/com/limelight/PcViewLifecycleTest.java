@@ -106,6 +106,42 @@ public class PcViewLifecycleTest {
         }
     }
 
+    // Nightsky: PCs are looked for only when asked, for ten seconds, and not once the page is left.
+    @Test
+    public void findPcsLooksOnRequestAndEndsAfterItsTimeOnStopOrOnPause() {
+        ActivityController<Library> controller = support.pairingScreen(new CountDownLatch(0), 47989);
+        try {
+            Library screen = controller.get();
+            support.report(PcViewTestSupport.pc("host-uuid", "PC", ComputerDetails.State.ONLINE, PairingManager.PairState.PAIRED));
+            android.view.View search = screen.findViewById(R.id.find_network_pcs);
+            android.widget.TextView footer = screen.findViewById(R.id.pc_list_searching);
+            assertEquals(android.view.View.VISIBLE, search.getVisibility());
+            assertEquals(0, support.discoveryStarts);
+            assertEquals(screen.getString(R.string.pc_search_idle), footer.getText().toString());
+
+            search.performClick();
+            assertEquals(1, support.discoveryStarts);
+            assertEquals(screen.getString(R.string.pc_search_stop), String.valueOf(search.getContentDescription()));
+            assertEquals(screen.getString(R.string.pc_list_searching), footer.getText().toString());
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(10));
+            assertEquals(1, support.discoveryStops);
+            assertEquals(screen.getString(R.string.pc_search_start), String.valueOf(search.getContentDescription()));
+            assertEquals(screen.getString(R.string.pc_search_complete), org.robolectric.shadows.ShadowToast.getTextOfLatestToast());
+
+            search.performClick();
+            search.performClick();
+            assertEquals(2, support.discoveryStops);
+            search.performClick();
+            controller.pause();
+            assertEquals(3, support.discoveryStarts);
+            assertEquals(3, support.discoveryStops);
+            controller.resume();
+            assertEquals(3, support.discoveryStarts);
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
     @Test
     public void rowsListRunningThenReadyThenUnpairedThenOfflinePcs() {
         ActivityController<Library> controller = support.pairingScreen(new CountDownLatch(0), 47989);

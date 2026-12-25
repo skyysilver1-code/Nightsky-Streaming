@@ -57,6 +57,11 @@ import javax.microedition.khronos.opengles.GL10;
  * capability probing, and host shortcuts.
  */
 public class PcView extends NightjarActivity implements AdapterFragmentCallbacks {
+    // Nightsky: PCs are looked for only when the player asks (Find PCs), and for a while.
+    private static final long DISCOVERY_WINDOW_MS = 10_000;
+    private final android.os.Handler discoveryHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable discoveryTimeout = () -> finishDiscovery(true);
+    private boolean searchingNetwork;
     private final PcViewChrome viewChrome = new PcViewChrome(this);
     private final PcViewActions viewActions = new PcViewActions(this);
 
@@ -146,7 +151,7 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
         public void onServiceDisconnected(ComponentName className) {
             managerBinder = null;
             runningPolling = false;
-            viewChrome.setDiscovering(false);
+            finishDiscovery(false);
         }
     };
 
@@ -196,12 +201,39 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
             .commitAllowingStateLoss();
 
         viewChrome.bindViews();
+        findViewById(R.id.discovery_search).setOnClickListener(v -> toggleDiscovery());
+        findViewById(R.id.find_network_pcs).setOnClickListener(v -> toggleDiscovery());
         findViewById(R.id.discovery_add).setOnClickListener(v -> viewActions.offerAddPc());
         findViewById(R.id.discovery_help).setOnClickListener(v -> viewActions.showPairingGuide());
         findViewById(R.id.pc_list_help).setOnClickListener(v -> viewActions.showPairingGuide());
         viewChrome.updateEmptyState();
         pcGridAdapter.notifyDataSetChanged();
         if (inForeground) viewChrome.resumeTip();
+    }
+
+    private void toggleDiscovery() {
+        if (searchingNetwork) {
+            finishDiscovery(false);
+            return;
+        }
+        searchingNetwork = true;
+        ComputerManagerService.ComputerManagerBinder binder = managerBinder;
+        if (runningPolling && binder != null) binder.startDiscovery();
+        discoveryHandler.postDelayed(discoveryTimeout, DISCOVERY_WINDOW_MS);
+        viewChrome.setDiscovering(true);
+    }
+
+    /** The search ends: after its time (`completed`), by Stop, or because the page leaves the foreground. */
+    private void finishDiscovery(boolean completed) {
+        if (!searchingNetwork) return;
+        discoveryHandler.removeCallbacks(discoveryTimeout);
+        searchingNetwork = false;
+        ComputerManagerService.ComputerManagerBinder binder = managerBinder;
+        if (binder != null) binder.stopDiscovery();
+        viewChrome.setDiscovering(false);
+        if (!completed) return;
+        if (pcGridAdapter.getCount() == 0) viewChrome.searchFoundNothing();
+        else android.widget.Toast.makeText(this, R.string.pc_search_complete, android.widget.Toast.LENGTH_SHORT).show();
     }
 
     /** Its chrome follows the form: a rotation into another form lays it out again. */
@@ -402,11 +434,12 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
                 }
             });
             runningPolling = true;
-            viewChrome.setDiscovering(true);
+            if (searchingNetwork) managerBinder.startDiscovery();
         }
     }
 
     private void stopComputerUpdates(boolean wait) {
+        finishDiscovery(false);
         if (managerBinder != null) {
             if (!runningPolling) {
                 return;
@@ -421,13 +454,13 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
             }
 
             runningPolling = false;
-            viewChrome.setDiscovering(false);
         }
     }
 
     @Override
     public void onDestroy() {
         super.onDestroy();
+        finishDiscovery(false);
 
         if (pcMenu != null) {
             if (pcMenu.isShowing()) pcMenu.dismiss();
