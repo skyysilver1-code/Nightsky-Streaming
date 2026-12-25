@@ -132,7 +132,7 @@ public final class KeyboardShortcutsActivity extends NightjarActivity {
                 .putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/json", "text/plain", "application/octet-stream"}), IMPORT)).setEnabled(!busy);
         page.button(buttons, R.string.keyboard_shortcuts_export, false, () -> chooseFile(new Intent(Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("application/json")
-                .putExtra(Intent.EXTRA_TITLE, "nightjar-keyboard-shortcuts.json"), EXPORT)).setEnabled(!busy);
+                .putExtra(Intent.EXTRA_TITLE, "nightsky-keyboard-shortcuts.json"), EXPORT)).setEnabled(!busy);
         if (work.message.getValue() != null) {
             page.text(work.message.getValue()).setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         }

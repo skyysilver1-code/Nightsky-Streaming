@@ -1163,7 +1163,7 @@ public final class StreamMenu {
                 (card ? moved : pinned).remove(key);
                 (card ? pinned : moved).add(key);
                 prefs.edit().putStringSet(PINNED_BUTTONS, pinned).putStringSet(MORE_BUTTONS, moved).apply();
-                row.setValue(buttonLocation(card));
+                row.setValue(activity.getString(buttonLocation(card)));
             });
         }
         view.addAction(R.drawable.ic_refresh, activity.getString(R.string.stream_customize_buttons_reset))
