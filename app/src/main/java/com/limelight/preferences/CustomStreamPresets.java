@@ -62,6 +62,8 @@ public final class CustomStreamPresets {
     private static final Set<String> GLOBAL_CATEGORIES = Set.of("category_stream_menu", "category_app_main",
             "category_more_app", "category_ui_settings", "category_game_info");
     private static final Set<String> GLOBAL_KEYS = Set.of(AppTheme.THEME, "checkbox_small_icon_mode",
+            // What this device's decoder can take, not what a stream looks like: a preset never turns it back on.
+            "nightsky_vendor_low_latency",
             // The menu's buttons: on the Controller page since Nightjar 8.1, still the menu's own.
             "back_button", "list_gamepad_menu_combo", "list_guide_menu_hold", "list_stream_menu_button_x",
             "list_stream_menu_button_y", "list_stream_menu_button_lb", "list_stream_menu_button_rb");

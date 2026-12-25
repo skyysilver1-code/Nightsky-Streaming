@@ -375,4 +375,25 @@ public class CustomStreamPresetsTest {
         assertEquals("the menu's button is no part of a preset", "off", settings.getString("list_guide_menu_hold", ""));
         assertFalse(CustomStreamPresets.selection(context).modified());
     }
+
+    /** Build 409: a preset saved with the chipset keys on does not bring them back on a device that glitches with them. */
+    @Test public void aPresetLeavesChipsetLowLatencyAndDropsTheRemovedTuning() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(context);
+        SharedPreferences presets = context.getSharedPreferences("NightskyCustomPresets", Context.MODE_PRIVATE);
+        CustomStreamPresets.save(context, "407");
+        JSONObject old = new JSONObject(presets.getString("preset.407", ""));
+        old.getJSONArray("settingsKeys").put("nightsky_vendor_low_latency").put("nightsky_decode_queue_frames")
+                .put("nightsky_gpu_max_clocks");
+        old.getJSONObject("settings").put("nightsky_vendor_low_latency", true)
+                .put("nightsky_decode_queue_frames", "3").put("nightsky_gpu_max_clocks", true);
+        presets.edit().putString("preset.407", old.toString()).apply();
+        settings.edit().putBoolean("nightsky_vendor_low_latency", false).apply();
+
+        CustomStreamPresets.load(context, "407");
+        assertFalse("still off", PreferenceConfiguration.readPreferences(context).chipsetLowLatency);
+        assertFalse(settings.contains("nightsky_decode_queue_frames"));
+        assertFalse(settings.contains("nightsky_gpu_max_clocks"));
+        assertFalse("the switch is no change to the preset", CustomStreamPresets.selection(context).modified());
+    }
 }

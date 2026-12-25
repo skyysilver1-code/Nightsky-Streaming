@@ -84,8 +84,6 @@ public final class NightjarPolicyJni {
                                            int thermalLevel);
     public static native void pyroAbrApplied(long handle, int requestedKbps, int appliedKbps, long nowMs);
     public static native void pyroAbrSuspend(long handle);
-    /** Nightsky: "Steadier PyroWave bitrate recovery". */
-    public static native void pyroAbrSetSteady(long handle, boolean steady);
 
     // LossWindow, the overlay's mark and its size
     public static native long lossWindowCreate();

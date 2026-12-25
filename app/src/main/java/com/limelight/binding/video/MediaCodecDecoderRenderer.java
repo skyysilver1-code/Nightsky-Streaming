@@ -495,7 +495,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             if (stopping) return false;
             boolean ready = pyroWaveRenderer.setup(renderTarget, candidate, width, height, fps, displayRefreshRate,
                     topRefreshRate, pyroWavePacing, prefs.fullRange, prefs.stretchVideo,
-                    prefs.upscalingMode, prefs.upscalingSharpness, context, prefs.nightskyGpuMaxClocks, false,
+                    prefs.upscalingMode, prefs.upscalingSharpness, context, false, false,
                     MediaCodecVulkanHelper.wantsFrontBuffer(prefs, true)) && !stopping;
             // Nightsky: the picture filters and the live CAS strength.
             if (ready) {

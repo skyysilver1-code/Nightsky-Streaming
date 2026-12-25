@@ -2,8 +2,6 @@
 <resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
     <string name="nightsky_apply_preset">Apply preset and reconnect</string>
     <string name="nightsky_apply_preset_failed">Could not apply the stream preset.</string>
-    <string name="nightsky_steady_pyrowave_bitrate">Steadier PyroWave bitrate recovery</string>
-    <string name="nightsky_steady_pyrowave_bitrate_summary">With automatic bitrate enabled, wait for sustained congestion before reducing bitrate and recover in smaller steps. Reconnect to apply.</string>
     <string name="nightsky_hotkey_backups">Thor hotkey backups</string>
     <string name="nightsky_hotkey_backups_summary">Save or restore a profile with its labels, images, and live crops.</string>
     <string name="nightsky_export_hotkeys">Export a profile</string>

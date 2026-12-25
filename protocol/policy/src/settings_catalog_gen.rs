@@ -4,7 +4,7 @@
 use std::ops::RangeInclusive;
 
 /// Total Android settings rows documented in `settings.toml`.
-pub const ANDROID_SETTING_COUNT: usize = 250;
+pub const ANDROID_SETTING_COUNT: usize = 240;
 /// Total Desktop `Settings` fields declared in `settings.toml`.
 pub const DESKTOP_SETTING_COUNT: usize = 191;
 
@@ -134,6 +134,16 @@ pub const ANDROID_RETIRED_KEYS: &[RetiredKey] = &[
     RetiredKey { key: "nightsky_hevc_low_latency", replacement: "list_hevc_low_latency_mode" },
     RetiredKey { key: "checkbox_ui_sounds", replacement: "" },
     RetiredKey { key: "nightsky_look", replacement: "" },
+    RetiredKey { key: "steady_pyrowave_bitrate", replacement: "" },
+    RetiredKey { key: "nightsky_receive_coalescing", replacement: "" },
+    RetiredKey { key: "nightsky_codec_direct", replacement: "" },
+    RetiredKey { key: "nightsky_receive_decode_priority", replacement: "" },
+    RetiredKey { key: "nightsky_unbatched_input", replacement: "" },
+    RetiredKey { key: "nightsky_network_priority", replacement: "" },
+    RetiredKey { key: "nightsky_decode_queue_frames", replacement: "" },
+    RetiredKey { key: "nightsky_gpu_max_clocks", replacement: "" },
+    RetiredKey { key: "nightsky_android_low_latency", replacement: "" },
+    RetiredKey { key: "nightsky_performance_hints", replacement: "" },
 ];
 
 /// Retired Desktop JSON setting keys.

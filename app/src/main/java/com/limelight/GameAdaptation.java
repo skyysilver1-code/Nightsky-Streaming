@@ -577,7 +577,7 @@ final class GameAdaptation {
             game.healthOriginalBitrate = game.healthTrialBitrate = 0;
             if ((game.decoderRenderer.getActiveVideoFormat() & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0) {
                 game.pyroWaveBitrate = new PyroWaveBitrateController(0, 0, game.streamFps,
-                        SystemClock.uptimeMillis(), game.prefConfig.steadyPyroWaveBitrate);
+                        SystemClock.uptimeMillis());
             } else {
                 game.adaptiveBitrate = new AdaptiveBitrateController(0, 0, game.streamFps, SystemClock.uptimeMillis(),
                         game.prefConfig.width, game.prefConfig.height, adaptiveBitrateCodec());
@@ -636,8 +636,7 @@ final class GameAdaptation {
                                 }
                                 if (pyroController != null) {
                                     pyroController.close();
-                                    game.pyroWaveBitrate = new PyroWaveBitrateController(ceiling, applied, game.streamFps, now,
-                                            game.prefConfig.steadyPyroWaveBitrate);
+                                    game.pyroWaveBitrate = new PyroWaveBitrateController(ceiling, applied, game.streamFps, now);
                                 }
                             } else {
                                 if (controller != null) controller.applied(target, applied, now);

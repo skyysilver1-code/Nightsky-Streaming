@@ -409,22 +409,10 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public int upscalingSharpness = 50;
     // Nightsky: each sharpening and upscaling mode keeps its own strength (SharpeningStrengthPreference).
     int[] sharpeningDefaults;
-    // Nightsky: PyroWave's bitrate held steady instead of following the network (Advanced).
-    public boolean steadyPyroWaveBitrate;
     /** Nightsky: the local cursor at Nightjar's larger size instead of the PC cursor's size in the video. */
     public boolean largeLocalCursor;
-    // Nightsky: engine tuning that Nightjar 7.3 made constant; the defaults are what 7.3 does.
-    public boolean nightskyReceiveCoalescing = true;
-    public boolean nightskyCodecDirect = true;
-    public boolean nightskyReceiveDecodePriority = true;
-    public boolean nightskyUnbatchedInput = true;
-    public boolean nightskyNetworkPriority = true;
-    public int nightskyDecodeQueueFrames = 15;
-    public boolean nightskyGpuMaxClocks;
-    // Nightsky: decoder low-latency choices (0 Auto, 1 On, 2 Off; HEVC uses HEVC_LOW_LATENCY_*, the same numbers).
-    public int nightskyAndroidLowLatency;
-    public boolean nightskyVendorLowLatency = true;
-    public boolean nightskyPerformanceHints = true;
+    /** Nightsky: the chipset maker's own low-latency keys go to the decoder; off for devices whose picture they break. */
+    public boolean chipsetLowLatency = true;
 
     int defaultSharpness(UpscalingPolicy.Mode mode) {
         return sharpeningDefaults == null ? upscalingSharpness : sharpeningDefaults[mode.ordinal()];

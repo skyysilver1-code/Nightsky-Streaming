@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 407
+# Nightsky Streaming Build 409
 
-Based on Nightjar 8.1.3, tag `v8.1.3`. Android package `com.butterpollo.client.nightskystreaming`, version `nightsky407`, version code 1749. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 8.1.3, tag `v8.1.3`. Android package `com.butterpollo.client.nightskystreaming`, version `nightsky409`, version code 1750. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,11 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 409
+
+- **Nightsky's latency and PyroWave tuning is gone**; Nightjar's own code runs in its place. Removed: Android low-latency decoder mode, Decoder performance hints, Group incoming video packets, Video data straight to the decoder, Decoder priority for receiving, Instant mouse and pen input, Prioritize stream traffic, Frames waiting for the decoder, Boost GPU performance for PyroWave, Steadier PyroWave bitrate recovery, and the game's own rate for Lower refresh rate on PyroWave. Their keys are retired and stored values are cleared.
+- **Chipset low latency** (`nightsky_vendor_low_latency`, on by default) stays, now a main row at the top of Advanced. Off, the decoder gets none of the chipset's keys, for devices whose picture glitches with them. Presets neither save nor load it.
 
 ## Changes in Build 407
 

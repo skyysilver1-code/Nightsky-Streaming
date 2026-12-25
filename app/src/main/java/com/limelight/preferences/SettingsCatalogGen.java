@@ -338,6 +338,16 @@ public class SettingsCatalogGen {
             "nightsky_hevc_low_latency",
             "checkbox_ui_sounds",
             "nightsky_look",
+            "steady_pyrowave_bitrate",
+            "nightsky_receive_coalescing",
+            "nightsky_codec_direct",
+            "nightsky_receive_decode_priority",
+            "nightsky_unbatched_input",
+            "nightsky_network_priority",
+            "nightsky_decode_queue_frames",
+            "nightsky_gpu_max_clocks",
+            "nightsky_android_low_latency",
+            "nightsky_performance_hints",
     };
     /** Words a settings search ignores as long as another word is left. */
     static final String[] SEARCH_FILLER = {

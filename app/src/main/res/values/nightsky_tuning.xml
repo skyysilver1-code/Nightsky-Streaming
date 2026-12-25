@@ -1,34 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
-    <string name="nightsky_receive_coalescing">Group incoming video packets</string>
-    <string name="nightsky_receive_coalescing_summary">Read several video packets at once to save work at high bitrates. Turn off if the picture turns blocky. Reconnect to apply.</string>
-    <string name="nightsky_codec_direct">Video data straight to the decoder</string>
-    <string name="nightsky_codec_direct_summary">Skip one copy of each frame to lower decode latency. Turn off if video stops or shows errors. Reconnect to apply.</string>
-    <string name="nightsky_receive_decode_priority">Decoder priority for receiving</string>
-    <string name="nightsky_receive_decode_priority_summary">Give the receive thread the decoder\'s priority for steadier latency when the CPU is busy. Reconnect to apply.</string>
-    <string name="nightsky_unbatched_input">Instant mouse and pen input</string>
-    <string name="nightsky_unbatched_input_summary">Send mouse and pen input as it happens for lower input latency, at more CPU and network load. Reconnect to apply.</string>
-    <string name="nightsky_network_priority">Prioritize stream traffic</string>
-    <string name="nightsky_network_priority_summary">Ask for a higher priority for the streaming threads and socket to keep latency steady under load. Reconnect to apply.</string>
-    <string name="nightsky_decode_queue_frames">Frames waiting for the decoder</string>
-    <string name="nightsky_decode_queue_frames_summary">How many frames may wait for a slow decoder before they are dropped. Fewer stops delay building up, at the cost of more stutters. Reconnect to apply.</string>
-    <string name="nightsky_decode_queue_frames_3">3 frames</string>
-    <string name="nightsky_decode_queue_frames_5">5 frames</string>
-    <string name="nightsky_decode_queue_frames_8">8 frames</string>
-    <string name="nightsky_decode_queue_frames_15">15 frames (default)</string>
-    <string-array name="nightsky_decode_queue_frames_names"><item>@string/nightsky_decode_queue_frames_3</item><item>@string/nightsky_decode_queue_frames_5</item><item>@string/nightsky_decode_queue_frames_8</item><item>@string/nightsky_decode_queue_frames_15</item></string-array>
-    <string-array name="nightsky_decode_queue_frames_values" translatable="false"><item>3</item><item>5</item><item>8</item><item>15</item></string-array>
-    <string name="nightsky_gpu_max_clocks">Boost GPU performance for PyroWave</string>
-    <string name="nightsky_gpu_max_clocks_summary">Ask an Adreno GPU for higher clocks while streaming with PyroWave to shorten decode time, at more power and heat. Reconnect to apply.</string>
-    <string name="nightsky_android_low_latency">Android low-latency decoder mode</string>
-    <string name="nightsky_android_low_latency_summary">Ask the decoder for Android\'s low-latency mode. Auto skips devices known to corrupt with it. Reconnect to apply.</string>
-    <string name="nightsky_vendor_low_latency">Chipset low-latency keys</string>
-    <string name="nightsky_vendor_low_latency_summary">Add the chipset maker\'s own low-latency keys to the decoder. Turn off if video stops or freezes. Reconnect to apply.</string>
-    <string name="nightsky_performance_hints">Decoder performance hints</string>
-    <string name="nightsky_performance_hints_summary">Ask the decoder for a high operating rate and priority. Turn off to save power or if the device throttles. Reconnect to apply.</string>
-    <string name="nightsky_low_latency_auto">Auto (default)</string>
-    <string name="nightsky_low_latency_on">On</string>
-    <string name="nightsky_low_latency_off">Off</string>
-    <string-array name="nightsky_low_latency_names"><item>@string/nightsky_low_latency_auto</item><item>@string/nightsky_low_latency_on</item><item>@string/nightsky_low_latency_off</item></string-array>
-    <string-array name="nightsky_low_latency_values" translatable="false"><item>auto</item><item>on</item><item>off</item></string-array>
+    <string name="nightsky_vendor_low_latency">Chipset low latency</string>
+    <string name="nightsky_vendor_low_latency_summary">Use the chipset maker\'s own low-latency decoder keys. Turn off if the picture glitches, freezes or stops. Reconnect to apply.</string>
 </resources>

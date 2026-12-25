@@ -715,8 +715,6 @@ final class MediaCodecDecodeLoop {
         lastTimestampUs = ptsUs;
         r.frameLatencyStats.onPyroWaveInput(frameNumber, ptsUs, receiveTimeNs, enqueueTimeNs, inputNs,
                 frameHostProcessingLatency, presentationTimeUs, inputNs);
-        // Every frame the PC sent counts for the game's rate, also one replaced below before decode.
-        if (r.session.trackContentRate) r.hostFrameClock.onQueued(ptsUs, presentationTimeUs);
         if (MoonBridge.getPendingVideoFrames() > 0) {
             r.activeWindowVideoStats.totalFrames++;
             r.activeWindowVideoStats.totalFramesReceived++;

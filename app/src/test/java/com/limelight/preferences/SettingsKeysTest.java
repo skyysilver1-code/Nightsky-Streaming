@@ -158,6 +158,16 @@ public class SettingsKeysTest {
             "checkbox_immediate_release",
             "checkbox_fast_vsync",
             "nightsky_hevc_low_latency",
+            "steady_pyrowave_bitrate",
+            "nightsky_receive_coalescing",
+            "nightsky_codec_direct",
+            "nightsky_receive_decode_priority",
+            "nightsky_unbatched_input",
+            "nightsky_network_priority",
+            "nightsky_decode_queue_frames",
+            "nightsky_gpu_max_clocks",
+            "nightsky_android_low_latency",
+            "nightsky_performance_hints",
             "checkbox_ui_sounds",
             "nightsky_look"));
 
@@ -438,18 +448,8 @@ public class SettingsKeysTest {
         reads.put("list_languages", new Read("default", "de", c -> c.language));
         reads.put("checkbox_small_icon_mode", new Read(false, true, c -> c.smallIconMode));
         reads.put("checkbox_quick_resume", new Read(false, true, c -> c.quickResume));
-        reads.put("steady_pyrowave_bitrate", new Read(false, true, c -> c.steadyPyroWaveBitrate));
         reads.put("nightsky_large_local_cursor", new Read(false, true, c -> c.largeLocalCursor));
-        reads.put("nightsky_receive_coalescing", new Read(true, false, c -> c.nightskyReceiveCoalescing));
-        reads.put("nightsky_codec_direct", new Read(true, false, c -> c.nightskyCodecDirect));
-        reads.put("nightsky_receive_decode_priority", new Read(true, false, c -> c.nightskyReceiveDecodePriority));
-        reads.put("nightsky_unbatched_input", new Read(true, false, c -> c.nightskyUnbatchedInput));
-        reads.put("nightsky_network_priority", new Read(true, false, c -> c.nightskyNetworkPriority));
-        reads.put("nightsky_decode_queue_frames", new Read("15", "3", c -> c.nightskyDecodeQueueFrames));
-        reads.put("nightsky_android_low_latency", new Read("on", "off", c -> c.nightskyAndroidLowLatency));
-        reads.put("nightsky_vendor_low_latency", new Read(true, false, c -> c.nightskyVendorLowLatency));
-        reads.put("nightsky_performance_hints", new Read(true, false, c -> c.nightskyPerformanceHints));
-        reads.put("nightsky_gpu_max_clocks", new Read(false, true, c -> c.nightskyGpuMaxClocks));
+        reads.put("nightsky_vendor_low_latency", new Read(true, false, c -> c.chipsetLowLatency));
         reads.put("list_hevc_low_latency_mode", new Read("auto", "on", c -> c.hevcLowLatencyMode));
         reads.put("list_av1_low_latency_mode", new Read("auto", "off", c -> c.av1LowLatencyMode));
         reads.put("list_mtk_low_latency_mode", new Read("auto", "boost", c -> c.mtkLowLatencyMode));

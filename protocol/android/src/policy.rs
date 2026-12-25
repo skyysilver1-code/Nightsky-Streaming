@@ -570,16 +570,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_pyroAbr
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_pyroAbrSetSteady(
-    _: JNIEnv,
-    _: JClass,
-    handle: jlong,
-    steady: jboolean,
-) {
-    PYROWAVE_SLAB.with(handle, |c| c.set_steady_recovery(steady != JNI_FALSE));
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_pyroAbrSuspend(
     _: JNIEnv,
     _: JClass,

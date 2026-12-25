@@ -12,14 +12,8 @@ public final class PyroWaveBitrateController implements AutoCloseable {
     private int thermalLevel;
 
     public PyroWaveBitrateController(int ceilingKbps, int currentKbps, int fps, long nowMs) {
-        this(ceilingKbps, currentKbps, fps, nowMs, false);
-    }
-
-    /** {@code steadyRecovery}: Nightsky's "Steadier PyroWave bitrate recovery" setting. */
-    public PyroWaveBitrateController(int ceilingKbps, int currentKbps, int fps, long nowMs, boolean steadyRecovery) {
         this.handle = NightjarPolicyJni.pyroAbrCreate(ceilingKbps, currentKbps, fps, nowMs);
         this.reaper = HandleReaper.register(this, handle, NightjarPolicyJni::pyroAbrDestroy);
-        if (steadyRecovery) NightjarPolicyJni.pyroAbrSetSteady(handle, true);
     }
 
     public int sample(long nowMs, boolean recentVideo, boolean poorConnection, float lossPercent, float queueMs, float decodeMs) {

@@ -418,8 +418,8 @@ final class MediaCodecSession {
         int hevcLowLatencyMode = prefs != null ? prefs.hevcLowLatency() : PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO;
         int mtkLowLatencyMode = prefs != null ? prefs.mtkLowLatencyMode : PreferenceConfiguration.MTK_LOW_LATENCY_AUTO;
         return MediaCodecHelper.setDecoderLowLatencyOptions(format, decoder, tryNumber,
-                androidLowLatency && NightskyLowLatency.android(prefs),
-                vendorLowLatency, NightskyLowLatency.performanceHints(prefs), hevcLowLatencyMode, mtkLowLatencyMode);
+                androidLowLatency && !MediaCodecHelper.hasLowLatencyCorruptingDecoder(),
+                vendorLowLatency, true, hevcLowLatencyMode, mtkLowLatencyMode);
     }
 
     private List<String> vendorAddedKeys(List<String> triedKeys, String mimeType, MediaCodecInfo decoder, int tryNumber,
@@ -427,7 +427,7 @@ final class MediaCodecSession {
         int hevcLowLatencyMode = r.prefs != null ? r.prefs.hevcLowLatency() : PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO;
         int mtkLowLatencyMode = r.prefs != null ? r.prefs.mtkLowLatencyMode : PreferenceConfiguration.MTK_LOW_LATENCY_AUTO;
         return MediaCodecHelper.vendorAddedKeys(triedKeys, createBaseMediaFormat(mimeType), decoder, tryNumber,
-                NightskyLowLatency.android(r.prefs), NightskyLowLatency.performanceHints(r.prefs),
+                !MediaCodecHelper.hasLowLatencyCorruptingDecoder(), true,
                 hevcLowLatencyMode, mtkLowLatencyMode, vendorParams);
     }
 
@@ -581,14 +581,16 @@ final class MediaCodecSession {
     }
 
     boolean prepareVendorLowLatency(MediaCodecInfo selectedDecoderInfo, String mimeType) {
-        boolean vendorLowLatency = MediaCodecHelper.usesVendorLowLatency(NightskyLowLatency.vendor(r.prefs),
+        // Nightsky: the Chipset low latency switch.
+        boolean wanted = r.prefs == null || r.prefs.chipsetLowLatency;
+        boolean vendorLowLatency = MediaCodecHelper.usesVendorLowLatency(wanted,
                 selectedDecoderInfo.getName(), r.wantVulkan);
         vendorLowLatencyOffReason = null;
         vendorKeysRequestedOnTry = false;
         if (!vendorLowLatency) {
-            vendorLowLatencyOffReason = "vulkan";
+            vendorLowLatencyOffReason = wanted ? "vulkan" : "setting";
             LimeLog.info("Decoder " + selectedDecoderInfo.getName() +
-                    " gets no vendor low-latency keys: switched off, or the Vulkan renderer draws its frames");
+                    " gets no vendor low-latency keys: " + (wanted ? "the Vulkan renderer draws its frames" : "Chipset low latency is off"));
         }
         String decoderKey = VendorKeyHangs.key(selectedDecoderInfo.getName(), mimeType);
         if (!decoderKey.equals(lowLatencyKeysDecoder)) {
@@ -801,13 +803,9 @@ final class MediaCodecSession {
     }
 
     void startPyroWave() {
-        // Clock sync for the timing CSV, and the game's frame rate for Lower refresh rate's
-        // "matched to the game" (preparePyroWaveFrame notes each frame's host time). With Real VRR
-        // the PyroWave presenter shows frames at the PC's frame times from a clock of its own
-        // (FramePacingPolicy.pyroWaveMode).
-        boolean trackContentRate = r.prefs.contentRateFrameRate && hostAnnouncesClockSync();
-        this.trackContentRate = trackContentRate;
-        r.hostFrameClock.start(0, false, hostAnnouncesClockSync(), trackContentRate);
+        // Clock sync for the timing CSV only. With Real VRR the PyroWave presenter shows frames
+        // at the PC's frame times from a clock of its own (FramePacingPolicy.pyroWaveMode).
+        r.hostFrameClock.start(0, false, hostAnnouncesClockSync());
         if (r.usesPyroWaveDisplayClock()) {
             r.vsyncPacer.startChoreographerThread();
         }

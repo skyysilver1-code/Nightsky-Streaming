@@ -58,13 +58,13 @@ public class NativeDecodeSwitchesTest {
         assertTrue(disable > 0 && retry > disable && dropShared > retry);
     }
 
-    // Nightsky: the GPU boost is the nightsky_gpu_max_clocks setting. PyroWave early screen image was retired as a UI setting; the renderer receives false by
+    // PyroWave early screen image was retired as a UI setting; the renderer receives false by
     // default while the debug.nightjar.pyro_preacquire system property can still override it.
     @Test
     public void thePyroWavePreacquireSettingIsRetiredAndThePropertyStillOverridesIt() throws Exception {
         String renderer = read("src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java");
         assertTrue(renderer.replaceAll("\\s+", " ").contains(
-                "prefs.upscalingMode, prefs.upscalingSharpness, context, prefs.nightskyGpuMaxClocks, false, " +
+                "prefs.upscalingMode, prefs.upscalingSharpness, context, false, false, " +
                 "MediaCodecVulkanHelper.wantsFrontBuffer(prefs, true)"));
         String pyroWave = read("src/main/java/com/limelight/binding/video/PyroWaveDecoderRenderer.java");
         assertTrue(pyroWave.contains("Context context, boolean maxClocks, boolean preacquire, boolean frontBuffer) {"));
