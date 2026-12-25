@@ -542,7 +542,8 @@ public class UiNavigationTest {
             grid.setSelection(0);
             layout(screen);
             // On a phone Add PC is above the list and the tabs below it.
-            assertSame(screen.findViewById(R.id.manuallyAddPc), grid.focusSearch(View.FOCUS_UP));
+            // Nightsky: Find PCs stands before Add PC.
+            assertSame(screen.findViewById(R.id.find_network_pcs), grid.focusSearch(View.FOCUS_UP));
             View down = grid.focusSearch(View.FOCUS_DOWN);
             assertNotNull("DOWN from the PC list found nothing", down);
             assertSame(screen.findViewById(R.id.shell_bar_items), down.getParent());

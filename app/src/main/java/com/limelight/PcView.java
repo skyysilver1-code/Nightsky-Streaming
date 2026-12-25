@@ -454,6 +454,8 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
             }
 
             runningPolling = false;
+            // Back on the page, the words start over instead of repeating an old search's result.
+            viewChrome.setDiscovering(false);
         }
     }
 
