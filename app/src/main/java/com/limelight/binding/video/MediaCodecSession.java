@@ -588,7 +588,7 @@ final class MediaCodecSession {
         vendorLowLatencyOffReason = null;
         vendorKeysRequestedOnTry = false;
         if (!vendorLowLatency) {
-            vendorLowLatencyOffReason = wanted ? "vulkan" : "setting";
+            vendorLowLatencyOffReason = wanted ? "vulkan" : "switched off";
             LimeLog.info("Decoder " + selectedDecoderInfo.getName() +
                     " gets no vendor low-latency keys: " + (wanted ? "the Vulkan renderer draws its frames" : "Chipset low latency is off"));
         }

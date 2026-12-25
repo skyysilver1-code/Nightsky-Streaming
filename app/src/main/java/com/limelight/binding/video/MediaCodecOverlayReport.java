@@ -598,6 +598,9 @@ final class MediaCodecOverlayReport {
                 appendLine(out, "Vendor low-latency keys: off on " + decoder +
                         " (configured for Vulkan rendering)");
             }
+        } else if ("switched off".equals(offReason)) {
+            // Nightsky: the player's own switch.
+            appendLine(out, "Vendor low-latency keys: off on " + decoder + " (Settings > Advanced > Chipset low latency)");
         } else if ("hang".equals(offReason) || (offReason == null && hung != null)) {
             appendLine(out, (hung != null && hung.withAndroidFlag() ? "Low-latency keys" : "Vendor low-latency keys") +
                     ": off after an earlier hang on " + decoder +

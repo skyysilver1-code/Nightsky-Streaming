@@ -827,6 +827,29 @@ public class RecentStreamRowTest {
         assertTrue(renderer.diagnosticSummary().contains("configure fallback"));
     }
 
+    /** Nightsky: with Chipset low latency off no chipset gets its keys, and Android's own low-latency flag stays. */
+    @Test
+    public void chipsetLowLatencyOffSendsNoChipsetKeys() {
+        stream("Tablet", "c2.qti.hevc.decoder", 512);
+        for (String name : new String[] {"c2.qti.hevc.decoder", "c2.mtk.hevc.decoder", "OMX.hisi.video.decoder.hevc"}) {
+            MediaCodecInfo decoder = MediaCodecInfoBuilder.newBuilder().setName(name).build();
+            renderer.prefs.chipsetLowLatency = true;
+            assertTrue(name, renderer.session.prepareVendorLowLatency(decoder, "video/hevc"));
+
+            renderer.prefs.chipsetLowLatency = false;
+            boolean vendor = renderer.session.prepareVendorLowLatency(decoder, "video/hevc");
+            assertFalse(name, vendor);
+            assertEquals("off (switched off)", MediaCodecOverlayReport.describeVendor(renderer));
+            assertTrue(renderer.diagnosticSummary().contains("Chipset low latency"));
+            MediaFormat format = MediaFormat.createVideoFormat("video/hevc", 1920, 1080);
+            MediaCodecSession.lowLatencyOptions(format, decoder, 0, renderer.prefs, vendor);
+            for (String key : format.getKeys()) {
+                assertFalse(name + " " + key, key.startsWith("vendor.") || key.startsWith("vdec-"));
+            }
+            assertEquals(name, 1, format.getInteger(MediaFormat.KEY_LOW_LATENCY, 0));
+        }
+    }
+
     @Test
     public void aStreamThatNeverStartedLeavesNoRow() {
         ShadowBuild.setModel("AFTMM");

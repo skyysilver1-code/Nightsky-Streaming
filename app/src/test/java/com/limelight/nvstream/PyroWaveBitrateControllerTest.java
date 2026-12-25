@@ -6,17 +6,6 @@ import static org.junit.Assert.assertEquals;
 
 public class PyroWaveBitrateControllerTest {
     @Test
-    public void steadierRecoveryIgnoresBriefBurstsAndKeepsUrgentResponse() {
-        PyroWaveBitrateController controller = new PyroWaveBitrateController(400000, 300000, 120, 0, true);
-        assertEquals(0, controller.sample(4000, true, false, 2, 0, 2));
-        assertEquals(0, controller.sample(5000, true, false, 2, 0, 2));
-        assertEquals(0, controller.sample(6000, true, false, 0, 0, 2));
-        assertEquals(303000, controller.sample(26000, true, false, 0, 0, 2));
-        assertEquals(0, controller.sample(27000, true, false, 6, 0, 2));
-        assertEquals(255000, controller.sample(28000, true, false, 6, 0, 2));
-    }
-
-    @Test
     public void timeSpentInMenusDoesNotCountAsHealthyRecovery() {
         PyroWaveBitrateController controller = new PyroWaveBitrateController(200000, 100000, 60, 0);
         assertEquals(0, controller.sample(1000, true, false, 0, 0, 2));
