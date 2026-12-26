@@ -31,6 +31,7 @@ Always, before a new Nightjar release becomes the base: (1) audit the upstream d
 - **CAS and Luma work with Balanced and the phase lock as an unfiltered picture does.** Everything that gives a frame a refresh of its own was left out while a presenter was in use, so two sharpened frames could land on one refresh and leave the next empty. Now they are planned onto the screen's refreshes too, with the time the presenter needs added to Android's deadline (`MediaCodecVsyncPacer.presenterLeadNs`): Balanced and Smoothest at the screen's rate, Low latency's turns, Fractional V-Sync's holds and PC frame times. The upscalers (Smooth, FSR, SGSR) stay as they were.
 - Balanced's vsync queue (60 fps on 120 Hz, or a PC without the phase lock) stamps a sharpened frame for the refresh its draw surely makes (`sharpenedTurnNs`), and no longer asks the PC for it earlier by the draw, which only starts after the callback.
 - The presenter's lead is measured better (`GlesUpscaler.noteLead`): one slow frame, a wait for a free screen buffer or the magnifier's redraw no longer push it to 8 ms, the draw is no longer counted twice, and it stays put until it is 1 ms shorter.
+- One vibration for each tap on a phone's panel (`ThorControlsLayout.vibrate`). Since Build 341 a press there played the view's touch feedback and the panel's own pulse; only the pulse stays, which follows Vibration strength. The scroll ticks had the same.
 
 ## Changes in Build 419
 

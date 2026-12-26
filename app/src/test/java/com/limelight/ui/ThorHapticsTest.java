@@ -81,6 +81,20 @@ public class ThorHapticsTest {
             touch(p,0,MotionEvent.ACTION_DOWN,638,80);touch(p,20,MotionEvent.ACTION_CANCEL,638,80);assertEquals(6,Recorder.effects.size());
         }
     }
+    /** Under a phone's video the panel buzzes by default, and once a tap: the view's own touch feedback made it two. */
+    @Test public void aPhonesPanelPulsesOnceForEachTapUntilTurnedOff(){
+        try(ActivityController<UiNavigationTest.Screen> c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
+            Sink phone=new Sink(){@Override public boolean phoneHaptics(){return true;}};
+            DesktopControlsPanel p=panel(c.get(),phone,false);View layout=find(p,ThorControlsLayout.class);
+            tap(labeled(p,"w"));assertEquals(1,Recorder.effects.size());tap(labeled(p,"Space"));assertEquals(2,Recorder.effects.size());
+            labeled(p,"!#").performClick();assertEquals(3,Recorder.effects.size());
+            ReflectionHelpers.callInstanceMethod(layout,"scrollTick");assertEquals(4,Recorder.effects.size());
+            p.setMode(DesktopControlsPanel.Mode.TRACKPAD);layout(p);tap(labeled(p,"Left click"));assertEquals(5,Recorder.effects.size());
+            assertEquals("no touch feedback on top of the pulse",-1,shadowOf(layout).lastHapticFeedbackPerformed());
+            ThorBindings b=ThorBindings.load(c.get());b.haptics=false;b.hapticsChosen=true;b.save(c.get());p.reloadConfiguration();
+            tap(labeled(p,"Left click"));assertEquals(5,Recorder.effects.size());
+        }
+    }
     @Test public void modifiersSymbolsAndAccessibleKeyClicksHaveSingleFeedback(){
         try(ActivityController<UiNavigationTest.Screen> c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
             DesktopControlsPanel p=panel(c.get(),new Sink(),true);described(p,"Show or hide hotkeys").performClick();Recorder.effects.clear();View keyboard=find(p,android.widget.ScrollView.class);labeled(keyboard,"Ctrl").performClick();labeled(p,"w").performClick();assertEquals(2,Recorder.effects.size());

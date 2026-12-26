@@ -40,7 +40,7 @@ public class DesktopControlsPanel extends LinearLayout {
 
     public interface Sink {
         void sendKeys(int[] keys);
-        /** The panel sits on a phone, under the video: its buzz uses the touch-feedback channel and is on unless turned off. */
+        /** The panel sits on a phone, under the video: its buzz is on unless turned off. */
         default boolean phoneHaptics() { return false; }
         /** Nightsky: the settings were saved; the invisible trackpad over the video follows its switch. */
         default void screenPadChanged() { }

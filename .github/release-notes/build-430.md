@@ -8,4 +8,8 @@
 
 Display phase lock needs a PC that supports it, such as Rubylight. It stays off with Smooth, FSR, SGSR and PyroWave.
 
+**One vibration for each key**
+
+- On a phone, with the controls under the video, every key, button and scroll tick vibrated twice. Now it vibrates once, at the strength you set under Vibration strength.
+
 Installs over earlier Nightsky builds. Your PCs, settings, layouts and presets stay.

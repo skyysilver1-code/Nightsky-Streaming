@@ -443,10 +443,15 @@ final class ThorControlsLayout extends LinearLayout {
 
     /** A scroll tick felt on the panel, without the click sound a press makes. */
     private void scrollTick() {
-        if (!bindings.scrollHaptics) return;
-        if (sink.phoneHaptics()) {
-            if (bindings.haptics || !bindings.hapticsChosen) { Haptics.perform(this, Haptics.Kind.STEP); haptics.pulse(true, bindings.hapticIntensity); }
-        } else haptics.pulse(bindings.haptics, bindings.hapticIntensity);
+        if (bindings.scrollHaptics) vibrate();
+    }
+
+    /**
+     * The one vibration of a press or tick, at the chosen strength. On a phone it is on until turned off. Never together
+     * with the view's own touch feedback: two effects for one tap are felt as two taps.
+     */
+    private void vibrate() {
+        haptics.pulse(bindings.haptics || sink.phoneHaptics() && !bindings.hapticsChosen, bindings.hapticIntensity);
     }
 
     private View fullscreenPad() {
@@ -788,13 +793,10 @@ final class ThorControlsLayout extends LinearLayout {
         if(owner instanceof View)((View)owner).setPressed(false);if(modifierOwner)refreshModifiers();
     }
     private boolean mouseHeld(int button){return buttonHeld[button]||padHeld[button]||actionMouse.containsValue(button);}
-    private void feedback(){feedback(Haptics.Kind.KEY);}
-    /** A press felt on every control; on a phone it uses the touch channel and the buzz channel, on unless turned off. */
-    private void feedback(Haptics.Kind kind){
+    /** A press felt and heard on every control. */
+    private void feedback(){
         if(feedbackInClick)return;
-        if(sink.phoneHaptics()){
-            if(bindings.haptics||!bindings.hapticsChosen){Haptics.perform(this,kind);haptics.pulse(true,bindings.hapticIntensity);}
-        }else haptics.pulse(bindings.haptics,bindings.hapticIntensity);
+        vibrate();
         sounds.play(bindings.sounds,bindings.soundVolume);
     }
 
@@ -1043,7 +1045,7 @@ final class ThorControlsLayout extends LinearLayout {
     }
     private void mouse(int b,boolean down,boolean fromPad){
         if(down)noteModifierUse();
-        if(b>=1&&b<6&&down&&!(fromPad?padHeld[b]:buttonHeld[b]))feedback(Haptics.Kind.CLICK);
+        if(b>=1&&b<6&&down&&!(fromPad?padHeld[b]:buttonHeld[b]))feedback();
         if(b<1||b>=6)return;boolean before=mouseHeld(b);(fromPad?padHeld:buttonHeld)[b]=down;
         boolean after=mouseHeld(b);
         // Nightsky: a Shift armed on the keyboard goes down with the click and up after it, as a real Shift+click.
