@@ -11,13 +11,13 @@ import static org.junit.Assert.*;
 public class WheelFeelTest {
     private final List<Integer> played = new ArrayList<>();
     private final List<Float> strengths = new ArrayList<>();
-    private final WheelFeel feel = new WheelFeel((effect, strength) -> { played.add(effect); strengths.add(strength); });
+    private final WheelFeel feel = new WheelFeel((effect, strength) -> { played.add(effect); strengths.add(strength); return 14; });
     private boolean rumble;
     private long now = 1000;
 
     public WheelFeelTest() { feel.wheel = 0.4f; feel.pedals = 0.6f; }
 
-    private void turn(float degrees) { feel.update(degrees, 90, true, 0, 0, now += 100, () -> rumble); }
+    private void turn(float degrees) { feel.update(degrees, 90, true, 0, 0, now += 200, () -> rumble); }
     private void press(float brake, float gas) { feel.update(0, 90, false, brake, gas, now += 100, () -> rumble); }
     private List<Integer> took() { List<Integer> p = new ArrayList<>(played); played.clear(); return p; }
 
@@ -74,11 +74,15 @@ public class WheelFeelTest {
     @Test
     public void aFastTurnIsNotMoreThanTheMotorCanPlayAndRumbleAndTheSwitchSilenceIt() {
         for (int k = 1; k <= 40; k++) feel.update(k * 2, 90, true, 0, 0, 5000 + k * 5, () -> false);
-        assertTrue(played.size() <= 200 / WheelFeel.TICK_GAP_MS + 1);
-        took();
+        int close = took().size();
+        assertTrue("fast, but not faster than the motor", close >= 6 && close <= 200 / (14 + WheelFeel.TICK_REST_MS) + 1);
+        feel.wheelNotch = 10; feel.reset();
+        for (int k = 1; k <= 40; k++) feel.update(k * 2, 90, true, 0, 0, 7000 + k * 5, () -> false);
+        assertTrue("wide notches are still single ticks", took().size() <= 3);
+        feel.wheelNotch = 2; feel.reset();
         rumble = true; now = 9000; turn(0); turn(20);
         assertEquals("the game's rumble goes on", List.of(), took());
-        rumble = false; feel.on = false; turn(40); feel.sample(WheelFeel.TICK, 1);
+        rumble = false; feel.on = false; turn(40); feel.sample(WheelFeel.TICK, 1, now);
         assertEquals(List.of(), took());
         feel.on = true; feel.wheel = 0; turn(60);
         assertEquals("at 0", List.of(), took());

@@ -138,6 +138,49 @@ public class CruiseTest {
         }
     }
 
+    /** What the motor is told follows the sliders and the switch: how long a pulse is, since not every motor has strengths */
+    @Test
+    public void theHapticsSettingsChangeWhatTheMotorPlays() {
+        try (var c = Robolectric.buildActivity(Activity.class).setup()) {
+            TouchControls page = open(c.get(), new Pc());
+            LinearLayout rows = new LinearLayout(c.get());
+            page.settingsRows(c.get(), rows, () -> { });
+            android.widget.SeekBar strength = null;
+            for (int i = 0; i < rows.getChildCount(); i++) if (rows.getChildAt(i) instanceof android.widget.SeekBar b && "Wheel vibration".contentEquals(String.valueOf(b.getContentDescription()))) strength = b;
+            assertNotNull(strength);
+            strength.setProgress(10);
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(1));
+            long weak = turn(c.get(), page);
+            strength.setProgress(100);
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(1));
+            long strong = turn(c.get(), page);
+            assertTrue(weak + " and " + strong, weak > 0 && strong >= weak * 1.5);
+            assertTrue(WheelMotor.level(1f) >= 2 * WheelMotor.level(0.3f));
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(1));
+            box(page, c.get(), "Wheel and pedal haptics").setChecked(false);
+            org.robolectric.shadows.ShadowVibrator v = vibrator(c.get());
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(1, java.util.concurrent.TimeUnit.SECONDS);
+            assertFalse(v.isVibrating());
+            turn(c.get(), page);
+            assertFalse("off", v.isVibrating());
+        }
+    }
+
+    private static org.robolectric.shadows.ShadowVibrator vibrator(Context c) { return org.robolectric.Shadows.shadowOf((android.os.Vibrator) c.getSystemService(Context.VIBRATOR_SERVICE)); }
+
+    /** A few degrees of the wheel; the length of the last pulse */
+    private static long turn(Context c, TouchControls page) {
+        float[] mid = at(page, "stick_l");
+        float r = 60;
+        touch(page, MotionEvent.ACTION_DOWN, new float[] {mid[0], mid[1] - r});
+        double a = Math.toRadians(5);
+        touch(page, MotionEvent.ACTION_MOVE, new float[] {mid[0] + r * (float) Math.sin(a), mid[1] - r * (float) Math.cos(a)});
+        long ms = vibrator(c).getMilliseconds();
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(1));
+        touch(page, MotionEvent.ACTION_UP, new float[] {mid[0], mid[1] - r});
+        return ms;
+    }
+
     private static CheckBox box(TouchControls page, Context c, String name) {
         LinearLayout rows = new LinearLayout(c);
         page.settingsRows(c, rows, () -> { });

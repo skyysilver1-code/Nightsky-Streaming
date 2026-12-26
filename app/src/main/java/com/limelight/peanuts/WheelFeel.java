@@ -11,10 +11,13 @@ import java.util.function.BooleanSupplier;
 final class WheelFeel {
     /** What the motor plays: a light tick, a light but deeper one (the brake), a click and a thud */
     static final int NONE = 0, TICK = 1, LOW_TICK = 2, CLICK = 3, THUD = 4;
-    interface Motor { void play(int effect, float strength); }
+    /** Plays an effect; its length in ms */
+    interface Motor { int play(int effect, float strength); }
 
-    /** The shortest time after a tick until the next light one, and after a click or a thud, which is felt whole */
-    static final long TICK_GAP_MS = 22, STRONG_GAP_MS = 45;
+    /** The motor's rest after a tick until the next light one, and after a click or a thud, which is felt whole */
+    static final int TICK_REST_MS = 10, STRONG_REST_MS = 25;
+    /** However fast the turn, ticks are at least this far apart for each degree (and each hundredth of a pedal) between notches: wide notches stay single ticks */
+    static final float WHEEL_MS = 8, PEDAL_MS = 6;
     /** From here on a pedal's notches are half as far apart */
     private static final float STIFF = 0.8f;
 
@@ -32,7 +35,8 @@ final class WheelFeel {
     private final int[] step = new int[2];
     private final boolean[] down = new boolean[2];
     private int best;
-    private float bestStrength;
+    private float bestStrength, bestGap;
+    private long sampleAt = Long.MIN_VALUE;
     private long quietUntil;
 
     WheelFeel(Motor motor) { this.motor = motor; }
@@ -44,7 +48,11 @@ final class WheelFeel {
     }
 
     /** One tick to try a strength by */
-    void sample(int effect, float strength) { if (on && strength > 0) motor.play(effect, strength); }
+    void sample(int effect, float strength, long now) {
+        if (!on || strength <= 0 || sampleAt != Long.MIN_VALUE && now - sampleAt < 90) return;
+        sampleAt = now;
+        motor.play(effect, strength);
+    }
 
     /** The wheel's turn in degrees (right positive), its lock each way, whether a finger is on it, and how far the brake and the gas are pressed; rumble: the device plays the game's rumble, which a tick would end */
     void update(float degrees, float lock, boolean held, float brake, float gas, long now, BooleanSupplier rumble) {
@@ -56,16 +64,17 @@ final class WheelFeel {
         boolean strong = best >= CLICK;
         if (!strong && now < quietUntil) return;
         if (rumble.getAsBoolean()) return;
-        quietUntil = now + (strong ? STRONG_GAP_MS : TICK_GAP_MS);
-        motor.play(best, Math.min(1, bestStrength));
+        int length = motor.play(best, Math.min(1, bestStrength));
+        quietUntil = now + Math.max(length + (strong ? STRONG_REST_MS : TICK_REST_MS), strong ? 0 : Math.round(bestGap));
     }
 
     /** One of an update's effects is played: a click or a thud before a tick, then the stronger */
-    private void offer(int effect, float strength) {
+    private void offer(int effect, float strength) { offer(effect, strength, 0); }
+    private void offer(int effect, float strength, float gap) {
         if (strength <= 0) return;
         boolean strong = effect >= CLICK, has = best >= CLICK;
         if (best != NONE && (has && !strong || has == strong && strength <= bestStrength)) return;
-        best = effect; bestStrength = strength;
+        best = effect; bestStrength = strength; bestGap = gap;
     }
 
     private void steer(float degrees, float lock, boolean held) {
@@ -89,7 +98,7 @@ final class WheelFeel {
         int passed = (int) (degrees / wheelNotch - notch + Math.copySign(1e-3f, degrees - turn));
         if (passed != 0) {
             notch += passed;
-            offer(TICK, wheel * (0.7f + 0.3f * far / Math.max(1, lock)));
+            offer(TICK, wheel * (0.7f + 0.3f * far / Math.max(1, lock)), WHEEL_MS * wheelNotch);
         }
         turn = degrees;
     }
@@ -108,6 +117,6 @@ final class WheelFeel {
         if (passed == 0) return;
         step[i] += passed;
         boolean quarter = (int) (value * 4) != (int) (was * 4);   // 25, 50 and 75 %
-        offer(tick, pedals * (0.6f + 0.4f * value) * (quarter ? 1.35f : 1));
+        offer(tick, pedals * (0.6f + 0.4f * value) * (quarter ? 1.35f : 1), PEDAL_MS * 100 * pedalNotch);
     }
 }

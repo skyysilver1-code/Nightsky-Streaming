@@ -140,7 +140,8 @@ public final class TouchControls extends View {
 
     /** Nightsky: what a finger feels of the wheel and the pedals (the wheel page's own switch and sliders) */
     private WheelFeel feel;
-    static final int WHEEL_FEEL = 40, PEDAL_FEEL = 60, WHEEL_NOTCH = 2, WHEEL_NOTCH_MAX = 15, PEDAL_NOTCH = 3, PEDAL_NOTCH_MAX = 20;
+    private WheelMotor motor;
+    static final int WHEEL_FEEL = 50, PEDAL_FEEL = 60, WHEEL_NOTCH = 2, WHEEL_NOTCH_MAX = 15, PEDAL_NOTCH = 3, PEDAL_NOTCH_MAX = 20;
 
     private void feel() {
         if (!wheel || feel == null) return;
@@ -357,7 +358,7 @@ public final class TouchControls extends View {
         nat.wheelStart = percent(p, "wheel_start", WHEEL_START_DEFAULT, DEAD_MAX) / 100f;
         usbWheel = p.getBoolean("wheel_usb", false);
         if (wheel) {
-            if (feel == null) feel = new WheelFeel(new WheelMotor(getContext()));
+            if (feel == null) { motor = new WheelMotor(getContext()); feel = new WheelFeel(motor); }
             feel.on = p.getBoolean("wheel_haptics", true);
             feel.wheel = percent(p, "wheel_feel", WHEEL_FEEL, 100) / 100f;
             feel.pedals = percent(p, "pedal_feel", PEDAL_FEEL, 100) / 100f;
@@ -1782,7 +1783,7 @@ public final class TouchControls extends View {
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar b, int v, boolean user) { text.run(); p.edit().putInt(key, v + min).apply(); use.accept(v + min); }
             @Override public void onStartTrackingTouch(SeekBar b) {}
-            @Override public void onStopTrackingTouch(SeekBar b) {}
+            @Override public void onStopTrackingTouch(SeekBar b) { use.accept(b.getProgress() + min); }   // felt once more where it stays
         });
         box.addView(label); box.addView(bar);
         return bar;
@@ -1799,12 +1800,12 @@ public final class TouchControls extends View {
         box.addView(cr); box.addView(ch);
 
         CheckBox hx = new CheckBox(ctx);
-        hx.setText("Wheel and pedal haptics");
+        hx.setText(motor.there() ? "Wheel and pedal haptics" : "Wheel and pedal haptics (this device has no vibration motor)");
         hx.setChecked(feel.on);
         SeekBar[] rows = {
-            slideRow(ctx, box, "Wheel vibration", 0, 100, v -> v + " %", prefs(), "wheel_feel", WHEEL_FEEL, v -> { feel.wheel = v / 100f; feel.sample(WheelFeel.TICK, feel.wheel); }),
+            slideRow(ctx, box, "Wheel vibration", 0, 100, v -> v + " %", prefs(), "wheel_feel", WHEEL_FEEL, v -> { feel.wheel = v / 100f; feel.sample(WheelFeel.TICK, feel.wheel, android.os.SystemClock.uptimeMillis()); }),
             slideRow(ctx, box, "Wheel notches", 1, WHEEL_NOTCH_MAX, v -> "every " + v + "\u00b0", prefs(), "wheel_notch", WHEEL_NOTCH, v -> { feel.wheelNotch = v; feel.reset(); }),
-            slideRow(ctx, box, "Pedal vibration", 0, 100, v -> v + " %", prefs(), "pedal_feel", PEDAL_FEEL, v -> { feel.pedals = v / 100f; feel.sample(WheelFeel.LOW_TICK, feel.pedals); }),
+            slideRow(ctx, box, "Pedal vibration", 0, 100, v -> v + " %", prefs(), "pedal_feel", PEDAL_FEEL, v -> { feel.pedals = v / 100f; feel.sample(WheelFeel.LOW_TICK, feel.pedals, android.os.SystemClock.uptimeMillis()); }),
             slideRow(ctx, box, "Pedal notches", 1, PEDAL_NOTCH_MAX, v -> "every " + v + " %", prefs(), "pedal_notch", PEDAL_NOTCH, v -> { feel.pedalNotch = v / 100f; feel.reset(); }),
         };
         for (SeekBar row : rows) row.setEnabled(feel.on);

@@ -26,6 +26,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
 
+## Changes in Build 419
+
+- The wheel page's haptics settings are felt on any motor. `WheelMotor` no longer plays the motor maker's own ticks, which some devices play at one strength whatever is asked: a stronger tick is now a longer and harder pulse, sent as the panel's other touch feedback is. Wide notches stay single ticks in a fast turn (`WheelFeel.WHEEL_MS`, `PEDAL_MS`); before, the motor's limit made every spacing the same buzz. Letting go of a strength slider plays a tick.
+
 ## Changes in Build 417
 
 - **Cruise** on the wheel page (`PadInput.cruise`): holds the gas where the finger left it until the brake is touched (this page's or a controller's left trigger, `ThorGamepad.onBrake`), it is tapped again, or the panel lets go of everything (another page, the stream's end, the window losing focus). A control of the layout like the others (`ControlsDoc.CRUISE`); a wheel layout kept before gets it on a free spot (`Defaults.withCruise`). The settings' **Cruise button** is the same switch as the editor's Hide.
