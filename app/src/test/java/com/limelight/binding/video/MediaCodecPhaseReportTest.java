@@ -792,7 +792,8 @@ public class MediaCodecPhaseReportTest {
                 ReflectionHelpers.setField(renderer, "videoDecoder", codec);
                 sharpen(renderer, 1_500_000L);
                 IntRing queue = ReflectionHelpers.getField(renderer, "outputBufferQueue");
-                long cbNs = 1_000_000_000L;
+                // Ahead of the real clock, which the release reads: the callback ran on time.
+                long cbNs = System.nanoTime() + 60_000_000_000L;
                 long readyNs = cbNs - 5_000_000L;
                 renderer.frameLatencyStats.onDecoderInput(10, 10L, readyNs - 1_000_000L,
                         readyNs - 1_000_000L, readyNs - 1_000_000L, (char) 0);
