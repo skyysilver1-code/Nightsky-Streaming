@@ -95,6 +95,22 @@ public class ThorHapticsTest {
             tap(labeled(p,"Left click"));assertEquals(5,Recorder.effects.size());
         }
     }
+    /** The pad's own touch feedback came on top of the panel's pulse for the same click, on every device. */
+    @Test public void aTapAndAHoldOnThePadPulseOnceEach(){
+        for(boolean phone:new boolean[]{false,true})for(boolean enabled:new boolean[]{true,false})try(ActivityController<UiNavigationTest.Screen> c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
+            Recorder.clear();PreferenceManager.getDefaultSharedPreferences(c.get()).edit().remove(ThorBindings.PREF).apply();
+            Sink sink=new Sink(){@Override public boolean phoneHaptics(){return phone;}};
+            DesktopControlsPanel p=panel(c.get(),sink,enabled);p.setMode(DesktopControlsPanel.Mode.TRACKPAD);layout(p);View pad=find(p,DesktopTrackpad.class);
+            // A phone's panel vibrates until it is turned off.
+            int each=enabled||phone?1:0;
+            touch(pad,0,MotionEvent.ACTION_DOWN,60,60);assertEquals(0,Recorder.effects.size());touch(pad,20,MotionEvent.ACTION_UP,60,60);
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600));assertEquals("tap",each,Recorder.effects.size());
+            touch(pad,1000,MotionEvent.ACTION_DOWN,60,60);shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1500));assertEquals("hold",2*each,Recorder.effects.size());
+            touch(pad,2500,MotionEvent.ACTION_UP,60,60);shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600));assertEquals("lift",2*each,Recorder.effects.size());
+            assertEquals("the pad adds none of its own",-1,shadowOf(pad).lastHapticFeedbackPerformed());
+            assertTrue("a tap and a drag still click",sink.buttons.size()>=4);
+        }
+    }
     @Test public void modifiersSymbolsAndAccessibleKeyClicksHaveSingleFeedback(){
         try(ActivityController<UiNavigationTest.Screen> c=Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()){
             DesktopControlsPanel p=panel(c.get(),new Sink(),true);described(p,"Show or hide hotkeys").performClick();Recorder.effects.clear();View keyboard=find(p,android.widget.ScrollView.class);labeled(keyboard,"Ctrl").performClick();labeled(p,"w").performClick();assertEquals(2,Recorder.effects.size());

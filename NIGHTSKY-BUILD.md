@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 430
+# Nightsky Streaming Build 431
 
-Based on Nightjar 8.1.3, tag `v8.1.3`. Android package `com.butterpollo.client.nightskystreaming`, version `nightsky430`, version code 1770. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 8.1.3, tag `v8.1.3`. Android package `com.butterpollo.client.nightskystreaming`, version `nightsky431`, version code 1771. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 431
+
+- One vibration for each tap and hold on the panel's trackpad, on every device. The pad (`DesktopTrackpad`) played its own touch feedback, a click for a tap and a long press for a hold, on top of the panel's pulse for the same mouse button, also with Vibrate on input off. The panel's pad now leaves it to the panel (`setHaptics(false)`), and `setHaptics` covers a hold too.
 
 ## Changes in Build 430
 

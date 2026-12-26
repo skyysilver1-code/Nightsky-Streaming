@@ -52,7 +52,7 @@ public final class DesktopTrackpad extends View {
             releases[1].run();
             dragging = true;
             sink.mouseButton(1, true);
-            performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            if (haptics) performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
         }
     }
     private float lastX, lastY, distance;
@@ -103,7 +103,7 @@ public final class DesktopTrackpad extends View {
         }
     }
 
-    /** Whether a tap's click vibrates: the stream's Vibrate on press. */
+    /** Whether a tap's click and a hold vibrate here: the stream's Vibrate on press, off where the sink vibrates for its clicks. */
     public void setHaptics(boolean haptics) {
         this.haptics = haptics;
     }

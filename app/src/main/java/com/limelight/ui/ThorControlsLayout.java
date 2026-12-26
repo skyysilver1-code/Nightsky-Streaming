@@ -253,6 +253,7 @@ final class ThorControlsLayout extends LinearLayout {
             public void scroll(float v,float h){sink.scroll(v,h);}
             public void mouseButton(int b,boolean down){mouse(b,down,true);}
         },true);
+        pad.setHaptics(false); // mouse() vibrates for the pad's clicks and holds, as for every press of this panel.
         pad.setScrollOptions(bindings.twoFingerSpeed,bindings.scrollMomentum);
         hotkeyGrid=null;if(hotkeysShown()){hotkeyGrid=buildHotkeys();padRow.addView(hotkeyGrid,new LayoutParams(-2,-1));}
         scrollStrip = new ScrollStrip(getContext());
