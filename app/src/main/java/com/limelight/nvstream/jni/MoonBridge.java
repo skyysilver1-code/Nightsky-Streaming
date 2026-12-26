@@ -694,6 +694,11 @@ public class MoonBridge implements MoonBridgeConstants {
                 host.clientPrivateKeyPkcs8);
     }
 
+    /** Nightsky: turns the steering wheel usbAttach made: each 0..65535, the steering's middle 32768, a pedal's rest 0. */
+    public static void wheelInput(int steering, int gas, int brake) {
+        if (NightjarJni.isAvailable()) NightjarJni.wheelInput(steering, gas, brake);
+    }
+
     /** Detaches an attachment of this stream; false when it is not attached. */
     public static boolean usbDetach(int requestId) {
         return NightjarJni.isAvailable() && NightjarJni.usbDetach(requestId);

@@ -220,7 +220,11 @@ final class ThorControlsLayout extends LinearLayout {
             view.release();
             if (view.getParent() instanceof ViewGroup) ((ViewGroup) view.getParent()).removeView(view);
         } else {
-            view = com.limelight.peanuts.TouchControls.forPanel(getContext(), sink::gamepadPad, sink.gamepadGame(), wheel);
+            view = com.limelight.peanuts.TouchControls.forPanel(getContext(), new com.limelight.peanuts.TouchControls.Sink() {
+                @Override public void pad(int buttons, byte lt, byte rt, short lx, short ly, short rx, short ry) { sink.gamepadPad(buttons, lt, rt, lx, ly, rx, ry); }
+                @Override public void wheelMode(boolean usb) { sink.steeringWheel(usb); }
+                @Override public boolean wheel(float steering, float gas, float brake) { return sink.steer(steering, gas, brake); }
+            }, sink.gamepadGame(), wheel);
             view.setContentDescription(wheel ? "Wheel" : "Gamepad");
             if (wheel) wheelView = view; else gamepadView = view;
         }

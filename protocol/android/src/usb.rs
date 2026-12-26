@@ -263,6 +263,35 @@ fn to_json(attachments: &[Attachment]) -> Value {
     Value::Array(list)
 }
 
+/// Nightsky: the path Java attaches the wheel page's steering wheel at, instead of a usbfs node.
+const WHEEL_PATH: &str = "nightsky:wheel";
+
+/// Nightsky: the steering wheel attached last, which `wheelInput` turns.
+static WHEEL: Mutex<Option<nightjar_core::usb::wheel::Wheel>> = Mutex::new(None);
+
+fn plug_wheel() -> Arc<dyn UsbDevice> {
+    let wheel = nightjar_core::usb::wheel::Wheel::new();
+    let device = wheel.device();
+    *WHEEL.lock().unwrap_or_else(|p| p.into_inner()) = Some(wheel);
+    Arc::new(device)
+}
+
+/// Turns the steering wheel `usbAttach` made for Java: each 0 to 65535, the steering's middle
+/// 32768 and a pedal's rest 0.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_wheelInput(
+    _: JNIEnv,
+    _: JClass,
+    steering: jint,
+    gas: jint,
+    brake: jint,
+) {
+    let axis = |value: jint| value.clamp(0, 0xffff) as u16;
+    if let Some(wheel) = WHEEL.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        wheel.turn(axis(steering), axis(gas), axis(brake));
+    }
+}
+
 /// Opens the device Java's `UsbDeviceConnection` has open at `path`; `fd` stays Java's.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn open(fd: i32, path: &str) -> Result<Arc<dyn UsbDevice>, String> {
@@ -320,7 +349,12 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_usbAttach(
     };
     // Register the diagnostic hook before opening usbfs so open/claim diagnostics are captured on the first attach.
     nightjar_core::usb::warn_with(record_diagnostic);
-    let device = match open(fd, &path) {
+    let opened = if path == WHEEL_PATH {
+        Ok(plug_wheel())
+    } else {
+        open(fd, &path)
+    };
+    let device = match opened {
         Ok(device) => device,
         Err(e) => {
             record_diagnostic(&format!("USB: {path} did not open: {e}"));

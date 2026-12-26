@@ -702,6 +702,7 @@ final class GameConnection {
             startHostLossWatch();
             game.conn.refreshNativeHostControl(() -> game.runOnUiThread(() -> {
                 game.menuActions.startUsbAutoForwarding();
+                game.thorControls.plugWheel();
                 startStreamGuests();
                 startStreamDvr();
             }));

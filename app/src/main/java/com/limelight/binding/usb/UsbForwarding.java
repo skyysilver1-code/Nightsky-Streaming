@@ -52,6 +52,8 @@ public final class UsbForwarding {
     // Not the input drivers' "com.limelight.USB_PERMISSION": their receiver would open the device too.
     static final String ACTION_PERMISSION = "com.limelight.USB_FORWARDING_PERMISSION";
     private static final int PENDING = -1;
+    // Nightsky: what the engine attaches its own steering wheel at (usb.rs WHEEL_PATH), no usbfs node.
+    static final String WHEEL_PATH = "nightsky:wheel";
     // The devices forwarded whenever they are plugged in during a stream, and devices hidden from
     // forwarding (never offered or auto-attached), both keyed by autoKey (vid:pid).
     public static final String AUTO_PREFS = "usb_forwarding";
@@ -165,6 +167,10 @@ public final class UsbForwarding {
     private final Set<String> ignored;
     private volatile boolean started;
     private volatile boolean stopped;
+    // Nightsky: the wheel page's steering wheel. Wanted by the page; its request while the PC has it or is asked.
+    private boolean wheelWanted, wheelAttaching, wheelAttached;
+    private int wheelRequest = PENDING;
+    private String wheelName;
     // Once the PC is known to take USB devices: auto's devices are attached as they are plugged in.
     private volatile boolean autoActive;
 
@@ -495,11 +501,70 @@ public final class UsbForwarding {
         }
     }
 
+    /**
+     * Nightsky: plugs the wheel page's steering wheel into the PC, or unplugs it. Wanted once, it is asked for once: a
+     * PC that refuses is not asked again until it is wanted anew.
+     */
+    public void setWheel(boolean on, String name) {
+        if (stopped || wheelWanted == on) return;
+        wheelWanted = on;
+        if (!on) {
+            unplugWheel();
+            return;
+        }
+        if (wheelAttaching) return;   // still being unplugged from before: wheelReady keeps it
+        start();
+        wheelName = name;
+        wheelAttaching = true;
+        say(R.string.usb_forwarding_asking, name);
+        worker.execute(() -> {
+            int result = bridge.attach(PENDING, WHEEL_PATH, name);
+            main.post(() -> wheelReady(result));
+        });
+    }
+
+    private void wheelReady(int result) {
+        wheelAttaching = false;
+        if (result < 0) {
+            if (wheelWanted && !stopped) say(R.string.usb_forwarding_failed, wheelName, context.getString(codeReason(result)));
+            return;
+        }
+        wheelRequest = result;
+        if (stopped || !wheelWanted) unplugWheel();
+        else refresh();
+    }
+
+    private void unplugWheel() {
+        wheelAttached = false;
+        if (wheelRequest == PENDING) return;
+        int request = wheelRequest;
+        wheelRequest = PENDING;
+        detach(request, null);
+    }
+
+    /** Nightsky: the PC has the steering wheel now, so the wheel page turns that instead of a gamepad's stick. */
+    public boolean wheelAttached() { return wheelAttached && !stopped; }
+
+    private void refreshWheel(List<Attachment> list) {
+        for (Attachment attachment : list) {
+            if (wheelRequest == PENDING || attachment.requestId != wheelRequest) continue;
+            if ("attached".equals(attachment.phase)) {
+                if (!wheelAttached) say(R.string.usb_forwarding_attached, wheelName);
+                wheelAttached = true;
+            } else if (attachment.ended()) {
+                wheelAttached = false;
+                wheelRequest = PENDING;
+                announceEnd(wheelName, attachment);
+            }
+        }
+    }
+
     /** The stream ends: detaches everything and closes this side's connections. */
     public void stop() {
         if (stopped) return;
         stopped = true;
         activeInstances.remove(this);
+        unplugWheel();
         if (started) {
             bridge.setListener(null);
             context.unregisterReceiver(receiver);
@@ -650,7 +715,7 @@ public final class UsbForwarding {
 
     // Says what changed in the forwarder's list.
     private void refresh() {
-        if (stopped || forwarded.isEmpty()) return;
+        if (stopped || forwarded.isEmpty() && wheelRequest == PENDING) return;
         List<Attachment> list;
         try {
             list = Attachment.parseList(bridge.list());
@@ -659,6 +724,7 @@ public final class UsbForwarding {
             messages.show(context.getText(R.string.usb_forwarding_list_failed));
             return;
         }
+        refreshWheel(list);
         for (Attachment attachment : list) {
             for (Map.Entry<String, Forwarded> e : new ArrayList<>(forwarded.entrySet())) {
                 Forwarded entry = e.getValue();

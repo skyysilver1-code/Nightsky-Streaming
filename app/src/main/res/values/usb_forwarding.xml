@@ -8,6 +8,9 @@
     <string name="usb_forwarding_auto_title">Forward whenever plugged in</string>
     <string name="usb_forwarding_none">No USB device to forward. Hubs and the controllers this app drives itself are not listed.</string>
     <string name="usb_forwarding_detach">Detach %1$s</string>
+    <!-- Nightsky: the wheel page's steering wheel -->
+    <string name="usb_wheel_name" translatable="false">Nightsky Steering Wheel</string>
+    <string name="usb_wheel_unavailable" translatable="false">This PC takes no USB steering wheel, so the wheel works as a gamepad. It needs Rubylight with USB forwarding on for this device.</string>
     <string name="usb_forwarding_asking">Asking the PC to attach %1$s…</string>
     <string name="usb_forwarding_attached">%1$s is attached to the PC</string>
     <string name="usb_forwarding_detached">%1$s is detached from the PC</string>

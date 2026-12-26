@@ -154,6 +154,18 @@ public class PadInputTest {
     }
 
     @Test
+    public void aRealWheelIsSteeredEvenlyAndOnlyTheStickMakesUpForTheGamesDeadzone() {
+        PadInput p = wheel();
+        p.wheelStart = 0.24f;
+        p.event(PadInput.AM_DOWN, 0, 0.30f, 0.30f, 0);
+        p.event(PadInput.AM_MOVE, 0, 0.30f + 0.2f * (float) Math.sin(Math.toRadians(45)), 0.50f - 0.2f * (float) Math.cos(Math.toRadians(45)), 0);
+        assertEquals(0.5f, p.steering, 1e-3f);
+        assertEquals(0.24f + 0.76f / 2, p.sx[0], 1e-3f);
+        p.event(PadInput.AM_UP, 0, 0.30f, 0.30f, 0);
+        assertEquals(0f, p.steering, 0f);
+    }
+
+    @Test
     public void aLargerLockTurnsLessForTheSameTurnOfTheFinger() {
         PadInput p = wheel();
         p.wheelLock = (float) Math.toRadians(360);

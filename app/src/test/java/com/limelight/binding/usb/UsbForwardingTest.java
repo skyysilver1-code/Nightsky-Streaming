@@ -284,6 +284,45 @@ public class UsbForwardingTest {
         assertEquals(1, connections.get(0).closes);
     }
 
+    // Nightsky: the wheel page's steering wheel goes the same way, without a device plugged in here.
+    @Test
+    public void theSteeringWheelIsAttachedOnceAndUnpluggedWhenNoLongerWanted() {
+        forwarding.setWheel(true, "Wheel");
+        forwarding.setWheel(true, "Wheel");
+        worker.runAll();
+        assertEquals(List.of("-1 " + UsbForwarding.WHEEL_PATH + " Wheel"), bridge.attached);
+        assertFalse("the PC is still asked", forwarding.wheelAttached());
+        bridge.changed("[" + entry(7, "attached", null) + "]");
+        assertTrue(forwarding.wheelAttached());
+        assertEquals(text(R.string.usb_forwarding_attached, "Wheel"), messages.get(messages.size() - 1));
+        forwarding.setWheel(false, null);
+        assertFalse(forwarding.wheelAttached());
+        worker.runAll();
+        assertEquals(List.of(7), bridge.detached);
+        // Unplugged while the PC is still asked: it goes as soon as it is there.
+        forwarding.setWheel(true, "Wheel");
+        forwarding.setWheel(false, null);
+        worker.runAll();
+        worker.runAll();
+        assertEquals(List.of(7, 7), bridge.detached);
+        forwarding.setWheel(true, "Wheel");
+        worker.runAll();
+        forwarding.stop();
+        worker.runAll();
+        assertEquals("the stream's end unplugs it", List.of(7, 7, 7), bridge.detached);
+    }
+
+    @Test
+    public void aRefusedSteeringWheelSaysWhyAndLeavesTheGamepad() {
+        forwarding.setWheel(true, "Wheel");
+        worker.runAll();
+        bridge.changed("[" + entry(7, "ended", "\"state\":\"refused\",\"reason\":\"driver\"") + "]");
+        assertFalse(forwarding.wheelAttached());
+        assertEquals(text(R.string.usb_forwarding_refused, "Wheel", text(R.string.usb_forwarding_reason_driver)), messages.get(messages.size() - 1));
+        forwarding.setWheel(true, "Wheel");
+        assertEquals("not asked again by itself", 1, bridge.attached.size());
+    }
+
     @Test
     public void anAttachTheEngineRefusesSaysWhyAndCloses() {
         bridge.result = MoonBridge.USB_UNSUPPORTED;

@@ -67,6 +67,10 @@ public class DesktopControlsPanel extends LinearLayout {
         default void gamepad(int control,boolean down) { }
         /** Nightsky: the panel's on-screen gamepad (Peanuts'), its whole state as an Xbox pad's. */
         default void gamepadPad(int buttons, byte leftTrigger, byte rightTrigger, short leftX, short leftY, short rightX, short rightY) { }
+        /** Nightsky: the wheel page is to be a USB steering wheel on the PC, or a gamepad again. */
+        default void steeringWheel(boolean usb) { }
+        /** Nightsky: steering -1..1, pedals 0..1, to the PC's steering wheel; false while it has none. */
+        default boolean steer(float steering, float gas, float brake) { return false; }
         /** Nightsky: the game streaming now, as 16 hex digits, for the gamepad's own layouts per game; null for none. */
         default String gamepadGame() { return null; }
         default boolean pictureFiltersAvailable() { return false; }

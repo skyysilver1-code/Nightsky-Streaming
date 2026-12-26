@@ -26,6 +26,11 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
 
+## Changes in Build 415
+
+- **The wheel page can be a USB steering wheel** ([docs/steering-wheel.md](docs/steering-wheel.md)): its settings choose Gamepad (the default) or USB steering wheel. The engine serves a virtual HID joystick (`usb/wheel.rs`) through Nightjar's USB forwarding (`UsbForwarding.setWheel`); without a PC that takes it the page stays a gamepad.
+- As a gamepad, **Cancel the game's deadzone** now starts at 24 %, what GTA VI ignores of a stick, so the least turn steers. A value set before stays.
+
 ## Changes in Build 414
 
 - Settings no longer says Display phase lock is not used while CAS or Luma sharpening is chosen: the stream keeps it with both (since Build 159; Balanced and PC frame times since 391). The upscalers (Smooth, FSR, SGSR) still turn it off, and so does PyroWave, which has its own display clock (`SettingRules.unusedReason`).

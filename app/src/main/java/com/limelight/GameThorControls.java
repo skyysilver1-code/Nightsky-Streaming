@@ -484,6 +484,29 @@ final class GameThorControls {
         return first;
     }
 
+    /** The wheel page is set to be a USB steering wheel; said once in a stream when the PC takes none. */
+    private boolean wheelWanted, wheelSaid;
+    private static final long WHEEL_WAIT_MS = 6000;
+    private final Runnable wheelMissing = this::sayWheelMissing;
+
+    private void sayWheelMissing() {
+        if (!wheelWanted || !game.connected || game.isFinishing() || game.conn == null || game.conn.offersUsbForwarding()) return;
+        wheelSaid = true;
+        game.messages.alert(game.getText(R.string.usb_wheel_unavailable), Toast.LENGTH_LONG);
+    }
+
+    /** Plugs the USB steering wheel in when it is wanted and the PC takes USB devices; also once the PC has said so. */
+    void plugWheel() {
+        if (!wheelWanted || !game.connected || game.isFinishing() || game.conn == null || !game.conn.offersUsbForwarding()) return;
+        game.menuActions.usbForwarding().setWheel(true, game.getString(R.string.usb_wheel_name));
+    }
+
+    /** Steering -1..1 as the USB wheel's 0..65535, 32768 in the middle */
+    static int wheelAxis(float steering) {
+        float t = Math.max(-1, Math.min(1, steering));
+        return 32768 + Math.round(t * (t < 0 ? 32768 : 32767));
+    }
+
     /** One sink for the bottom screen and for Remote Input's keyboard on the top screen. */
     private DesktopControlsPanel.Sink sink;
 
@@ -512,6 +535,22 @@ final class GameThorControls {
             @Override public void gamepadPad(int buttons,byte lt,byte rt,short lx,short ly,short rx,short ry){
                 boolean any=buttons!=0||lt!=0||rt!=0||lx!=0||ly!=0||rx!=0||ry!=0;
                 if(game.conn!=null&&(!any||game.touchInput.canSendDesktopInput()))game.conn.setThorPad(buttons,lt,rt,lx,ly,rx,ry);
+            }
+            // Nightsky: the wheel page as a USB steering wheel, for PCs that take USB devices (Rubylight).
+            @Override public void steeringWheel(boolean usb){
+                boolean asked=wheelWanted;
+                wheelWanted=usb;
+                game.bitrateHandler.removeCallbacks(wheelMissing);
+                if(!usb){if(game.usbForwarding!=null)game.usbForwarding.setWheel(false,null);return;}
+                plugWheel();
+                // The panel can open before the PC said what it takes.
+                if(!asked&&!wheelSaid)game.bitrateHandler.postDelayed(wheelMissing,WHEEL_WAIT_MS);
+            }
+            @Override public boolean steer(float steering,float gas,float brake){
+                if(game.usbForwarding==null||!game.usbForwarding.wheelAttached())return false;
+                boolean idle=steering==0&&gas==0&&brake==0;
+                if(idle||game.touchInput.canSendDesktopInput())com.limelight.nvstream.jni.MoonBridge.wheelInput(wheelAxis(steering),Math.round(gas*65535),Math.round(brake*65535));
+                return true;
             }
             @Override public String gamepadGame(){
                 Intent stream=game.getIntent();

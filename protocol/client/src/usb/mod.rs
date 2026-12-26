@@ -14,6 +14,7 @@ pub mod fake;
 mod forwarder;
 mod server;
 pub mod usbfs;
+pub mod wheel;
 
 pub use blocking::{Blocking, BlockingDevice};
 pub use forwarder::{AttachError, Attachment, Forwarder, Phase};

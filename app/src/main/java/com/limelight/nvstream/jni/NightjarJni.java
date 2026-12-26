@@ -391,6 +391,9 @@ public final class NightjarJni {
 
     public static native boolean usbDetach(int requestId);
 
+    /** Nightsky: turns the USB steering wheel (UsbForwarding.WHEEL_PATH); each 0..65535. */
+    public static native void wheelInput(int steering, int gas, int brake);
+
     public static native String usbList();
 
     public static native String usbDiagnostics();

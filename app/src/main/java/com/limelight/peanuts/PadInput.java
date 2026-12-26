@@ -58,6 +58,8 @@ final class PadInput {
     /** Nightsky: the wheel's deadzone, as a part of its turn to full steering, and how strong the steering is as it starts (over a game's own deadzone) */
     float wheelDead = 0, wheelStart = 0;
     final float[] pedal = new float[2];
+    /** Nightsky: the steering without wheelStart (-1..1), for a real wheel: only a gamepad's stick has a game's deadzone to make up for */
+    float steering;
 
     PadInput() {
         for (int i = 0; i < NXT_MAX; i++) c[i] = new Control();
@@ -78,7 +80,7 @@ final class PadInput {
             k.x = f[6 * i + 3]; k.y = f[6 * i + 4]; k.r = f[6 * i + 5];
         }
         java.util.Arrays.fill(pressed, 0); sx[0] = sy[0] = sx[1] = sy[1] = 0;
-        wheelTurn = 0; pedal[0] = pedal[1] = 0;
+        wheelTurn = steering = 0; pedal[0] = pedal[1] = 0;
         return n;
     }
 
@@ -224,13 +226,14 @@ final class PadInput {
             if (c[q.ctl].kind == NXT_WHEEL) {
                 wheelHeld = true;
                 float half = wheelLock / 2;
-                sx[c[q.ctl].stick] = half > 0 ? steer(Math.max(-1, Math.min(1, wheelTurn / half)), wheelDead, wheelStart) : 0;
+                float to = half > 0 ? Math.max(-1, Math.min(1, wheelTurn / half)) : 0;
+                sx[c[q.ctl].stick] = steer(to, wheelDead, wheelStart); steering = steer(to, wheelDead, 0);
                 continue;
             }
             if (c[q.ctl].kind == NXT_PEDAL) { Control e = c[q.ctl]; pedals[e.stick] = Math.max(pedals[e.stick], press(e, q.y)); continue; }
             for (int i = 0; i < n; i++) if ((q.on >> i & 1) != 0) pressed[i] |= c[i].kind == NXT_DPAD ? q.dir : c[i].buttons;
         }
-        if (!wheelHeld) wheelTurn = 0;   // let go: back to the middle
+        if (!wheelHeld) wheelTurn = steering = 0;   // let go: back to the middle
         pedal[0] = pedals[0]; pedal[1] = pedals[1];
     }
 

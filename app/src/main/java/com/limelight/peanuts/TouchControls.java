@@ -71,7 +71,12 @@ import com.limelight.peanuts.touch.Presets;
  */
 public final class TouchControls extends View {
     /** Nightsky: where the controls' state goes: an Xbox pad's buttons (ControllerPacket flags), triggers and sticks */
-    public interface Sink { void pad(int buttons, byte leftTrigger, byte rightTrigger, short leftX, short leftY, short rightX, short rightY); }
+    public interface Sink { void pad(int buttons, byte leftTrigger, byte rightTrigger, short leftX, short leftY, short rightX, short rightY);
+        /** Nightsky: the wheel page wants to be a USB steering wheel on the PC (or a gamepad again) */
+        default void wheelMode(boolean usb) {}
+        /** Nightsky: steering -1..1 and pedals 0..1 to that wheel; false while the PC has none, and the gamepad steers */
+        default boolean wheel(float steering, float gas, float brake) { return false; }
+    }
     private final PadInput nat = new PadInput();
     private Sink sink;
     private int sentButtons; private byte sentLt, sentRt; private short sentLx, sentLy, sentRx, sentRy;
@@ -113,10 +118,20 @@ public final class TouchControls extends View {
         byte lt = (b & PadInput.BTN_ZL) != 0 ? (byte) 0xFF : (byte) Math.round(nat.pedal[0] * 255),
                 rt = (b & PadInput.BTN_ZR) != 0 ? (byte) 0xFF : (byte) Math.round(nat.pedal[1] * 255);   // the wheel page's pedals: as far as they are pressed
         short lx = PadInput.axis(nat.sx[0]), ly = PadInput.axis(nat.sy[0]), rx = PadInput.axis(nat.sx[1]), ry = PadInput.axis(nat.sy[1]);
+        if (wheel && usbWheel) {
+            if (sink.wheel(nat.steering, (b & PadInput.BTN_ZR) != 0 ? 1 : nat.pedal[1], (b & PadInput.BTN_ZL) != 0 ? 1 : nat.pedal[0])) { lx = ly = 0; lt = rt = 0; }
+        }
         if (flags == sentButtons && lt == sentLt && rt == sentRt && lx == sentLx && ly == sentLy && rx == sentRx && ry == sentRy) return;
         sentButtons = flags; sentLt = lt; sentRt = rt; sentLx = lx; sentLy = ly; sentRx = rx; sentRy = ry;
         sink.pad(flags, lt, rt, lx, ly, rx, ry);
     }
+
+    /** Nightsky: the wheel page as a USB steering wheel on the PC (the wheel's own setting), not a gamepad's stick and triggers */
+    private boolean usbWheel;
+    static final int WHEEL_AS_PAD = 4350, WHEEL_AS_USB = 4351;
+
+    /** The page is on: the PC gets the wheel it is set to be. It stays plugged in until the stream ends, as a real one would */
+    private void askForWheel() { if (wheel && usbWheel && sink != null) sink.wheelMode(true); }
 
     /** Nightsky: every finger let go and the PC told nothing is held (the panel closes, the gamepad is switched off) */
     public void release() {
@@ -132,6 +147,7 @@ public final class TouchControls extends View {
         super.onAttachedToWindow();
         com.limelight.peanuts.ui.Sheet.anchor = new java.lang.ref.WeakReference<>(this);
         if (prof != null) refreshPrefs();   // Nightsky: another panel may have changed the layout meanwhile
+        askForWheel();
     }
 
     @Override protected void onDetachedFromWindow() {
@@ -283,7 +299,8 @@ public final class TouchControls extends View {
         nat.wheelLock = (float) Math.toRadians(wheelLock());
         for (int s = 0; s < 2; s++) { nat.stickRange[s] = stickRange(s) / 100f; nat.stickDead[s] = percent(mp, stickDeadKey(s), STICK_DEAD_DEFAULT, DEAD_MAX) / 100f; }
         nat.wheelDead = percent(p, "wheel_deadzone", 0, DEAD_MAX) / 100f;
-        nat.wheelStart = percent(p, "wheel_start", 0, DEAD_MAX) / 100f;
+        nat.wheelStart = percent(p, "wheel_start", WHEEL_START_DEFAULT, DEAD_MAX) / 100f;
+        usbWheel = p.getBoolean("wheel_usb", false);
         painter.skin = Skins.load(getContext(), p.getString(own(p, "skin"), ""));   // "": the default look; a skin that cannot be read draws as none
     }
 
@@ -1653,6 +1670,8 @@ public final class TouchControls extends View {
 
     /** Nightsky: the deadzones in percent: each stick's (for both pages), the wheel's, and the wheel's start strength, which makes up for a game's own */
     static final int DEAD_MAX = 50, STICK_DEAD_DEFAULT = 10;
+    /** GTA VI ignores about the first 24 % of a stick: the least turn of the wheel steers past it */
+    static final int WHEEL_START_DEFAULT = 24;
     static String stickDeadKey(int s) { return s == 1 ? "stick_deadzone_r" : "stick_deadzone_l"; }
     private static int percent(SharedPreferences p, String key, int usual, int max) { return Math.max(0, Math.min(max, p.getInt(key, usual))); }
 
@@ -1792,6 +1811,25 @@ public final class TouchControls extends View {
         hp.setOnCheckedChangeListener((b, v) -> { haptics = v; prefs().edit().putBoolean(ControllerSettings.gameKey("haptics", titleId), v).commit(); });
         box.addView(hp);
 
+        if (wheel) {   // Nightsky: what the PC sees
+            TextView ul = new TextView(ctx);
+            ul.setText("On the PC this is a");
+            RadioGroup ug = new RadioGroup(ctx);
+            ug.setOrientation(RadioGroup.HORIZONTAL);
+            RadioButton pad = new RadioButton(ctx), usb = new RadioButton(ctx);
+            pad.setId(WHEEL_AS_PAD); pad.setText("Gamepad"); usb.setId(WHEEL_AS_USB); usb.setText("USB steering wheel");
+            ug.addView(pad); ug.addView(usb);
+            ug.check(usbWheel ? WHEEL_AS_USB : WHEEL_AS_PAD);
+            TextView uh = new TextView(ctx);
+            uh.setText("A USB wheel has its own steering, gas and brake, for games with wheel support. It needs Rubylight with USB forwarding on; without it the wheel stays a gamepad.");
+            ug.setOnCheckedChangeListener((gr, id) -> {
+                release();
+                usbWheel = id == WHEEL_AS_USB;
+                prefs().edit().putBoolean("wheel_usb", usbWheel).apply();
+                if (sink != null) sink.wheelMode(usbWheel);
+            });
+            box.addView(ul); box.addView(ug); box.addView(uh);
+        }
         if (wheel) {   // Nightsky: the steering ratio: how far the wheel turns for full lock, lock to lock
             TextView wl = new TextView(ctx);
             SeekBar ws = new SeekBar(ctx);
@@ -1814,7 +1852,7 @@ public final class TouchControls extends View {
             });
             box.addView(wl); box.addView(ws);
             percentRow(ctx, box, "Wheel center deadzone", "0: steers from the smallest turn", prefs(), "wheel_deadzone", 0, v -> nat.wheelDead = v / 100f);
-            percentRow(ctx, box, "Cancel the game's deadzone", "raise it until the smallest turn steers", prefs(), "wheel_start", 0, v -> nat.wheelStart = v / 100f);
+            percentRow(ctx, box, "Cancel the game's deadzone", "gamepad only; GTA VI needs about 24, 0 is off", prefs(), "wheel_start", WHEEL_START_DEFAULT, v -> nat.wheelStart = v / 100f);
         }
 
         for (int side = 0; side < 2; side++) {
