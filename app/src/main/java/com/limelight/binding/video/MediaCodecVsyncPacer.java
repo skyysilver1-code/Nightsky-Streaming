@@ -224,6 +224,8 @@ final class MediaCodecVsyncPacer implements WrittenTimes.Screen {
      * comes earlier, and by a model about half a millisecond over whole passes.
      */
     static final long TURN_HANDOFF_NS = 500_000L;
+    /** Nightsky: how long after its vsync the display's callback has usually released a picture. */
+    static final long CALLBACK_ROOM_NS = 1_000_000L;
     private volatile long reportedRoomNs;
 
     private static final long SAFE_LATCH_BOUND = 1L << 59;
@@ -535,6 +537,19 @@ final class MediaCodecVsyncPacer implements WrittenTimes.Screen {
     }
 
     /**
+     * Nightsky: what a frame needs between its release and the screen, on top of Android's deadline: 0 straight from the
+     * decoder, the measured draw for CAS and Luma, whose presenter keeps the time a frame is given, and -1 with an
+     * upscaler, whose frames are not planned onto refreshes. Any thread.
+     */
+    private long presenterLeadNs() {
+        GlesUpscaler upscaler = r.upscaler;
+        if (upscaler == null) return 0;
+        UpscalingPolicy policy = r.upscalingPolicy;
+        return upscaler.tracksSharpeningHandoff() && policy != null && policy.getReason() == UpscalingPolicy.Reason.NONE ?
+                upscaler.phaseLeadNs() : -1;
+    }
+
+    /**
      * When a frame the decoder returned at readyNs can go to the screen, or -1 with phase lock off for it. Nightsky: CAS
      * and Luma sharpen at the picture's size and keep the host's phase lock; their frame is ready when the presenter's
      * draw is, not when the decoder returns it. Upscalers still turn it off.
@@ -560,8 +575,9 @@ final class MediaCodecVsyncPacer implements WrittenTimes.Screen {
         if (readyNs <= 0 || callbackFrameTimeNs <= 0 || r.stopping || !r.outputVsyncAvailable || !r.hostPhaseLock) {
             return;
         }
-        readyNs = displayReadyNs(readyNs);
-        if (readyNs < 0) return;
+        // Nightsky: CAS and Luma draw after the callback has taken the picture, so it only has to be decoded by then. The
+        // draw is in the refresh it is planned for (sharpenedTurnNs).
+        if (displayReadyNs(readyNs) < 0) return;
         long slackNs, intervalNs;
         synchronized (r.vsyncMonitor) {
             if (callbackGen != displayTimingGen) return;
@@ -738,7 +754,8 @@ final class MediaCodecVsyncPacer implements WrittenTimes.Screen {
                         // The cadence goes on as if it was shown: the screen keeps the previous frame.
                         r.framePresenter.dropForDisplayQueue(nextOutputBuffer, releaseNs);
                     } else {
-                        long displayAtNs = planRefreshSlot(releaseNs, vsyncRefreshSlot, false);
+                        long displayAtNs = presenterLeadNs() > 0 ? sharpenedTurnNs(releaseNs, frameTimeNanos) :
+                                planRefreshSlot(releaseNs, vsyncRefreshSlot, false);
                         long handoffAtNs = vsyncRefreshSlot.vsyncNs != 0 ?
                                 releaseNs + vsyncRefreshSlot.holdNs : displayAtNs;
                         r.framePresenter.presentOutputFrame(nextOutputBuffer, releaseNs, handoffAtNs, displayAtNs);
@@ -770,6 +787,27 @@ final class MediaCodecVsyncPacer implements WrittenTimes.Screen {
 
         // Request another callback for next frame
         postVsyncCallback();
+    }
+
+    /**
+     * Nightsky: Balanced's vsync queue with CAS or Luma. Drawn at once and shown whenever it was done, a frame that took
+     * a little longer missed its refresh and the next one didn't: each gets the refresh its draw surely makes instead.
+     * Planned from the callback's own time and not from when it ran, so that a late one doesn't change the refresh.
+     */
+    private long sharpenedTurnNs(long releaseNs, long frameTimeNs) {
+        long readyNs = releaseNs - frameTimeNs < CALLBACK_ROOM_NS ? frameTimeNs + CALLBACK_ROOM_NS : releaseNs;
+        long planned = planRefreshSlot(readyNs, vsyncRefreshSlot, false);
+        if (vsyncRefreshSlot.vsyncNs != 0) return planned;
+        // A stream slower than the screen: the callback already spaces its frames.
+        long vsyncNs, intervalNs, dueNs;
+        synchronized (r.vsyncMonitor) {
+            if (!r.refreshSlotsEnabled || !r.outputVsyncAvailable || r.prefs.vrr || adaptiveInUse() ||
+                    r.vsyncTimeNs == 0 || r.vsyncIntervalNs <= 0) return releaseNs;
+            vsyncNs = r.vsyncTimeNs;
+            intervalNs = r.vsyncIntervalNs;
+            dueNs = r.vsyncPresentationDeadlineNs + Math.max(0, presenterLeadNs());
+        }
+        return RefreshSlots.firstVsyncNs(readyNs, vsyncNs, intervalNs, dueNs) - intervalNs / 2;
     }
 
     /** Asks for the next vsync, with its frame timeline on Android 13 and newer. Choreographer thread only. */
@@ -1000,6 +1038,7 @@ final class MediaCodecVsyncPacer implements WrittenTimes.Screen {
         if (r.prefs.ultraLowLatency) return ultraDisplayNs(releaseNs);
         int fpsMilliHz = r.streamFrameRateMilliHz;
         long vsyncNs, intervalNs, recoveryLeadNs = 0;
+        long presenterLeadNs = presenterLeadNs();
         boolean fast = false, restart = false;
         synchronized (r.vsyncMonitor) {
             // A decoded burst has already shed its stale frames. Start a fresh
@@ -1009,10 +1048,10 @@ final class MediaCodecVsyncPacer implements WrittenTimes.Screen {
             intervalNs = r.vsyncIntervalNs;
             if (liveDeadline && r.refreshSlotsEnabled && r.outputVsyncAvailable &&
                     fpsMilliHz >= 1000 && fpsMilliHz <= 1_000_000 &&
-                    !r.prefs.vrr && !adaptiveInUse() && r.upscaler == null && r.vulkanRenderer == null &&
+                    !r.prefs.vrr && !adaptiveInUse() && presenterLeadNs >= 0 && r.vulkanRenderer == null &&
                     AvSyncOffset.appliedOffsetMs() == 0) {
                 long frameNs = cachedFrameIntervalNs(fpsMilliHz);
-                long leadNs = r.vsyncPresentationDeadlineNs;
+                long leadNs = r.vsyncPresentationDeadlineNs + presenterLeadNs;
                 // The grid anchor can be nearly a refresh older than the callback
                 // it came from. Age the sample by its frame time instead.
                 if (intervalNs <= VsyncTimeline.MAX_SHORT_TURN_NS && releaseNs >= vsyncNs &&
@@ -1161,7 +1200,7 @@ final class MediaCodecVsyncPacer implements WrittenTimes.Screen {
         synchronized (r.vsyncMonitor) {
             vsyncNs = r.vsyncTimeNs;
             intervalNs = r.vsyncIntervalNs;
-            deadlineNs = r.vsyncPresentationDeadlineNs;
+            deadlineNs = r.vsyncPresentationDeadlineNs + Math.max(0, presenterLeadNs());
             gen = displayTimingGen;
             canHold = refreshes > 1 && vsyncNs != 0 && intervalNs > 0 && r.outputVsyncAvailable;
             if (!canHold && !holdStampActive) {
@@ -1217,12 +1256,13 @@ final class MediaCodecVsyncPacer implements WrittenTimes.Screen {
         }
         long vsyncNs, intervalNs, deadlineNs;
         boolean grid;
+        long presenterLeadNs = presenterLeadNs();
         synchronized (r.vsyncMonitor) {
-            grid = r.refreshSlotsEnabled && r.outputVsyncAvailable && r.upscaler == null && !r.prefs.vrr &&
+            grid = r.refreshSlotsEnabled && r.outputVsyncAvailable && presenterLeadNs >= 0 && !r.prefs.vrr &&
                     r.vsyncTimeNs != 0 && r.vsyncIntervalNs > 0;
             vsyncNs = r.vsyncTimeNs;
             intervalNs = r.vsyncIntervalNs;
-            deadlineNs = r.vsyncPresentationDeadlineNs + turnHandoffNs(intervalNs);
+            deadlineNs = r.vsyncPresentationDeadlineNs + turnHandoffNs(intervalNs) + Math.max(0, presenterLeadNs);
         }
         int fpsMilliHz = r.streamFrameRateMilliHz;
         if (!grid || fpsMilliHz < 1000 || fpsMilliHz > 1_000_000 ||
@@ -1243,13 +1283,15 @@ final class MediaCodecVsyncPacer implements WrittenTimes.Screen {
     private long planRefreshSlot(long releaseNs, RefreshSlots.Slot slot, boolean allowHold) {
         long vsyncNs, intervalNs, deadlineNs;
         boolean grid;
+        long presenterLeadNs = presenterLeadNs();
         synchronized (r.vsyncMonitor) {
             // VRR off votes a fixed-source refresh even on Android 16 ARR panels; FrameData gives live timing.
-            grid = r.refreshSlotsEnabled && r.outputVsyncAvailable && r.upscaler == null && !r.prefs.vrr &&
+            grid = r.refreshSlotsEnabled && r.outputVsyncAvailable && presenterLeadNs >= 0 && !r.prefs.vrr &&
                     r.vsyncTimeNs != 0 && r.vsyncIntervalNs > 0;
             vsyncNs = r.vsyncTimeNs;
             intervalNs = r.vsyncIntervalNs;
-            deadlineNs = r.vsyncPresentationDeadlineNs + (slot == refreshSlot ? turnHandoffNs(intervalNs) : 0);
+            deadlineNs = r.vsyncPresentationDeadlineNs + (slot == refreshSlot ? turnHandoffNs(intervalNs) : 0) +
+                    Math.max(0, presenterLeadNs);
         }
         int fpsMilliHz = r.streamFrameRateMilliHz;
         if (!grid || fpsMilliHz < 1000 || fpsMilliHz > 1_000_000 ||
@@ -1398,12 +1440,13 @@ final class MediaCodecVsyncPacer implements WrittenTimes.Screen {
 
         @Override public void timing(ScheduledRelease.Timing out) {
             synchronized (r.vsyncMonitor) {
-                out.grid = r.outputVsyncAvailable && r.upscaler == null && !adaptiveInUse() &&
+                long presenterLeadNs = presenterLeadNs();
+                out.grid = r.outputVsyncAvailable && presenterLeadNs >= 0 && !adaptiveInUse() &&
                         r.vsyncTimeNs != 0 && r.vsyncIntervalNs > 0 &&
                         !streamExceedsDisplayRefresh(r.streamFrameRateMilliHz, r.vsyncIntervalNs);
                 out.vsyncNs = r.vsyncTimeNs;
                 out.intervalNs = r.vsyncIntervalNs;
-                out.deadlineNs = r.vsyncPresentationDeadlineNs;
+                out.deadlineNs = r.vsyncPresentationDeadlineNs + Math.max(0, presenterLeadNs);
             }
         }
 

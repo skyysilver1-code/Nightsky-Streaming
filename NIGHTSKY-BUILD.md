@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 409
+# Nightsky Streaming Build 430
 
-Based on Nightjar 8.1.3, tag `v8.1.3`. Android package `com.butterpollo.client.nightskystreaming`, version `nightsky409`, version code 1750. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 8.1.3, tag `v8.1.3`. Android package `com.butterpollo.client.nightskystreaming`, version `nightsky430`, version code 1770. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,12 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 430
+
+- **CAS and Luma work with Balanced and the phase lock as an unfiltered picture does.** Everything that gives a frame a refresh of its own was left out while a presenter was in use, so two sharpened frames could land on one refresh and leave the next empty. Now they are planned onto the screen's refreshes too, with the time the presenter needs added to Android's deadline (`MediaCodecVsyncPacer.presenterLeadNs`): Balanced and Smoothest at the screen's rate, Low latency's turns, Fractional V-Sync's holds and PC frame times. The upscalers (Smooth, FSR, SGSR) stay as they were.
+- Balanced's vsync queue (60 fps on 120 Hz, or a PC without the phase lock) stamps a sharpened frame for the refresh its draw surely makes (`sharpenedTurnNs`), and no longer asks the PC for it earlier by the draw, which only starts after the callback.
+- The presenter's lead is measured better (`GlesUpscaler.noteLead`): one slow frame, a wait for a free screen buffer or the magnifier's redraw no longer push it to 8 ms, the draw is no longer counted twice, and it stays put until it is 1 ms shorter.
 
 ## Changes in Build 419
 

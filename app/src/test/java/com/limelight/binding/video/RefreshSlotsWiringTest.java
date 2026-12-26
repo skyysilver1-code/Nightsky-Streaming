@@ -162,6 +162,37 @@ public class RefreshSlotsWiringTest {
         }
     }
 
+    /**
+     * Nightsky: CAS and Luma draw a frame after its release. It is planned for the refresh it makes after that, and
+     * never shares one with the frame before it. Upscalers stay off the grid.
+     */
+    @Test public void aSharpenedFrameIsPlannedForTheRefreshItReachesOnceDrawn() throws Exception {
+        for (long before : new long[] {2_000_000L, 3_200_000L}) {
+            MediaCodecDecoderRenderer renderer = renderer(120_000, INTERVAL, true);
+            MediaCodecPhaseReportTest.sharpen(renderer, 3_000_000L);
+            assertEquals("released " + before + " before the deadline",
+                    SLOT + (before < 3_000_000L ? INTERVAL : 0) - INTERVAL / 2,
+                    renderer.vsyncPacer.planRefreshSlot(SLOT - LEAD - before));
+        }
+        MediaCodecDecoderRenderer renderer = renderer(120_000, INTERVAL, true);
+        MediaCodecPhaseReportTest.sharpen(renderer, 3_000_000L);
+        renderer.vsyncPacer.planRefreshSlot(SLOT - LEAD - 4_000_000L);
+        assertTrue("the second of two is kept for the refresh after", renderer.vsyncPacer.keepsBurstForRefreshSlot(SLOT - LEAD - 2_000_000L));
+        renderer.refreshSlots.reset();
+        long last = 0;
+        for (int i = 0; i < 40; i++) {
+            long tick = VSYNC + i * INTERVAL;
+            ReflectionHelpers.setField(renderer, "vsyncTimeNs", tick);
+            // Either side of the last moment, frame by frame.
+            long stamp = renderer.vsyncPacer.planRefreshSlot(
+                    tick + 2 * INTERVAL - LEAD - 3_000_000L + (i % 2 == 0 ? 400_000L : -400_000L));
+            if (i > 0 && i < 30) assertEquals("one refresh each, frame " + i, INTERVAL, stamp - last);
+            last = stamp;
+        }
+        ReflectionHelpers.setField(ReflectionHelpers.getField(renderer, "upscaler"), "mode", UpscalingPolicy.Mode.FSR1);
+        assertEquals("an upscaler goes on without", RELEASE, plan(renderer));
+    }
+
     /** The vsync queue (other PCs) always releases as far ahead of the latch: slips must not stay for good (nightjar#7). */
     @Test public void theVsyncQueueGivesItBackByTheClock() {
         MediaCodecDecoderRenderer renderer = renderer(120_000, INTERVAL, true);

@@ -734,7 +734,7 @@ public class MediaCodecPhaseReportTest {
     }
 
     /** A CAS presenter that takes frames and needs leadNs to draw them. */
-    private static void sharpen(MediaCodecDecoderRenderer renderer, long leadNs) throws Exception {
+    static void sharpen(MediaCodecDecoderRenderer renderer, long leadNs) throws Exception {
         GlesUpscaler cas = unconstructed(GlesUpscaler.class);
         ReflectionHelpers.setField(cas, "mode", UpscalingPolicy.Mode.SHARPEN);
         ReflectionHelpers.setField(cas, "phaseLeadNs", leadNs);
@@ -745,7 +745,38 @@ public class MediaCodecPhaseReportTest {
         ReflectionHelpers.setField(renderer, "upscaler", cas);
     }
 
-    @Test public void balancedReportsTheHeldGridWithCasLessItsLead() throws Exception {
+    /** Two CAS frames whose draws would end before the same refresh get one each, as without CAS. */
+    @Test public void fastPanelGivesSharpenedFramesTheirOwnRefresh() throws Exception {
+        long lead = 1_500_000L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            for (int rate : new int[] {119_880, 120_000, 144_000}) {
+                MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+                renderer.setStreamFrameRateMilliHz(rate);
+                renderer.refreshSlotsEnabled = true;
+                long period = 1_000_000_000_000L / rate;
+                renderer.vsyncIntervalNs = period;
+                sharpen(renderer, lead);
+                try {
+                    long lastStamp = 0;
+                    for (int i = 0; i < 120; i++) {
+                        long tick = VSYNC_NS + (i + 1) * period, anchor = tick - period;
+                        boolean late = i % 2 == 0;
+                        renderer.onFrameTimeline(anchor, anchor + 2 * period, anchor + period);
+                        long stamp = renderer.vsyncPacer.latencyDisplayNs(tick + (late ? 200_000 : -700_000) - lead);
+                        assertTrue("timestamps must advance", stamp > lastStamp);
+                        lastStamp = stamp;
+                        long earliest = tick + (late ? 2 : 1) * period;
+                        assertEquals("one turn per frame at " + rate + ", frame " + i, tick + 2 * period,
+                                Math.max(earliest, RefreshSlots.firstVsyncNs(stamp, anchor, period, 0)));
+                    }
+                } finally {
+                    ReflectionHelpers.setField(renderer, "upscaler", null);
+                }
+            }
+        }
+    }
+
+    @Test public void balancedReportsTheHeldGridWithCasAndPlansItsRefresh() throws Exception {
         long iv120 = 8_333_333L;
         try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
             MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
@@ -767,9 +798,17 @@ public class MediaCodecPhaseReportTest {
                         readyNs - 1_000_000L, readyNs - 1_000_000L, (char) 0);
                 renderer.frameLatencyStats.onDecoderOutput(10, 10L, readyNs);
                 queue.add(10);
+                renderer.refreshSlotsEnabled = true;
                 renderer.onFrameTimeline(cbNs, cbNs + 11_333_333L, cbNs + 1_000_000L);
-                assertEquals(Collections.singletonList(
-                        5_000_000L - 1_500_000L - MediaCodecDecoderRenderer.SCHEDULED_LATCH_ROOM_NS), SlackBridge.slacks);
+                assertEquals("it only has to be decoded by the callback, which starts the draw", Collections.singletonList(
+                        5_000_000L - MediaCodecDecoderRenderer.SCHEDULED_LATCH_ROOM_NS), SlackBridge.slacks);
+                // Android's 10.3 ms, the callback's 1 ms and the draw's 1.5 ms: too late for the refresh at 11.3 ms.
+                GlesUpscaler cas = ReflectionHelpers.getField(renderer, "upscaler");
+                UpscalingFrameQueue frames = ReflectionHelpers.getField(cas, "frames");
+                long[] frame = new long[4];
+                long token = ReflectionHelpers.getField(frames, "lastTimestamp");
+                assertTrue(frames.consume(token, frame));
+                assertEquals(cbNs + 11_333_333L + iv120 - iv120 / 2, frame[1]);
             } finally {
                 ReflectionHelpers.setField(renderer, "upscaler", null);
                 ReflectionHelpers.setField(renderer, "stopping", true);

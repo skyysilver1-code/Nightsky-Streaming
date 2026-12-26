@@ -284,22 +284,72 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
     // Nightsky: how long CAS and Luma take from the decoder's release to the present being queued, over the last
     // frames, so the host's phase lock can count a sharpened frame ready when it is (MediaCodecVsyncPacer).
     static final long PHASE_LEAD_MIN_NS = 2_000_000L, PHASE_LEAD_MAX_NS = 8_000_000L, PHASE_LEAD_MARGIN_NS = 1_000_000L;
+    // Swapping can wait for a free buffer of the screen's. The picture is on its way by then, so only this much counts.
+    static final long SWAP_COUNTS_NS = 1_500_000L;
+    /** The lead stays put until it could be this much shorter: each change moves the refresh frames are planned for. */
+    static final long PHASE_LEAD_KEEP_NS = 1_000_000L;
+    static final int LEAD_SAMPLES = 16;
+    private static final int GPU_SAMPLE_EVERY = 8;
     private long[] leadSamplesNs;
-    private int leadSampleIndex;
+    private int leadSampleIndex, leadFrames;
+    private long gpuTailNs, lastSwapEndNs;
     private volatile long phaseLeadNs = PHASE_LEAD_MIN_NS;
 
-    /** The time to add to a sharpened frame's decode to have it ready on screen: never under 2 ms or over 8 ms. */
+    /**
+     * The time to add to a sharpened frame's decode to have it ready on screen: never under 2 ms or over 8 ms. The
+     * phase lock and the refresh a frame is planned for (MediaCodecVsyncPacer.presenterLeadNs) both go by it.
+     */
     long phaseLeadNs() {
         return phaseLeadNs;
     }
 
-    /** The lead from the slowest of the last samples (release to queued present, ns) plus a margin. */
+    /**
+     * The lead from the second slowest of the last samples (release to queued present, ns), what the GPU still needs
+     * after that, and a margin. One slow frame alone is a hiccup and must not move all the others.
+     */
     static long phaseLead(long[] samplesNs, long gpuNs) {
-        long slowest = 0;
-        for (long sample : samplesNs) slowest = Math.max(slowest, sample);
+        long slowest = 0, second = 0;
+        for (long sample : samplesNs) {
+            if (sample > slowest) {
+                second = slowest;
+                slowest = sample;
+            } else {
+                second = Math.max(second, sample);
+            }
+        }
         if (slowest == 0) return PHASE_LEAD_MIN_NS;
-        long lead = slowest + Math.max(0, gpuNs) + PHASE_LEAD_MARGIN_NS;
+        long lead = (second > 0 ? second : slowest) + Math.max(0, gpuNs) + PHASE_LEAD_MARGIN_NS;
         return Math.max(PHASE_LEAD_MIN_NS, Math.min(PHASE_LEAD_MAX_NS, lead));
+    }
+
+    /** The lead to go on with: a longer one counts at once, a shorter one only when it is clearly shorter. */
+    static long steadyLead(long currentNs, long wantedNs) {
+        return wantedNs > currentNs || currentNs - wantedNs > PHASE_LEAD_KEEP_NS ? wantedNs : currentNs;
+    }
+
+    /**
+     * One frame's way through this presenter. Frames held for a later refresh keep the screen's buffers, and the swap
+     * before this one may have waited for them: such a wait is no work, and counted it would hold frames ever longer.
+     */
+    static long leadSample(long releasedNs, long previousSwapEndNs, long swapStartNs, long swapEndNs) {
+        return Math.max(1, swapStartNs - Math.max(releasedNs, previousSwapEndNs)) +
+                Math.min(SWAP_COUNTS_NS, Math.max(0, swapEndNs - swapStartNs));
+    }
+
+    /** Takes the frame just queued into the lead. GL thread. */
+    private void noteLead(long releasedNs, long swapStartNs, long swapEndNs) {
+        if (leadSamplesNs == null) leadSamplesNs = new long[LEAD_SAMPLES];
+        leadSamplesNs[leadSampleIndex] = leadSample(releasedNs, lastSwapEndNs, swapStartNs, swapEndNs);
+        leadSampleIndex = (leadSampleIndex + 1) % LEAD_SAMPLES;
+        // The picture is queued, and the next one has to wait for this draw anyway: now and then, see how long it takes.
+        if (leadFrames++ % GPU_SAMPLE_EVERY == 0 && fence != 0) {
+            int status = GLES30.glClientWaitSync(fence, GLES30.GL_SYNC_FLUSH_COMMANDS_BIT, FENCE_WAIT_NS);
+            if (status != GLES30.GL_WAIT_FAILED) {
+                long tailNs = System.nanoTime() - swapEndNs;
+                gpuTailNs = tailNs > gpuTailNs ? tailNs : gpuTailNs - (gpuTailNs - tailNs) / 4;
+            }
+        }
+        phaseLeadNs = steadyLead(phaseLeadNs, phaseLead(leadSamplesNs, gpuTailNs));
     }
 
     /** Whether drawing looks something up by the frame's presentation time: Frame Warp's shift, HDR10+. */
@@ -1154,20 +1204,21 @@ final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailab
         PackedHdr10Plus metadata = hdr10Plus;
         // The LUT changes the PQ values HDR10+ describes, as in VulkanRenderer::passHdr10Plus.
         if (metadata != null) metadata.present(ptsUs, hdr && !colorLutActive);
+        long swapStartNs = System.nanoTime();
         require(EGL14.eglSwapBuffers(display, window), "EGL swap");
-        submitDurationNs = System.nanoTime() - gpuStartNs;
+        long swapEndNs = System.nanoTime();
+        submitDurationNs = swapEndNs - gpuStartNs;
         FrameLatencyStats stats = frameStats;
         if (stats != null && tracksSharpeningHandoff() && frame[3] == ptsUs && ptsUs >= 0) {
             stats.onPresenterHandedOff(ptsUs, System.nanoTime(), presentNs);
             frame[3] = -1;
         }
         if (tracksSharpeningHandoff() && frame[0] > 0) {
-            long queuedNs = System.nanoTime();
-            if (leadSamplesNs == null) leadSamplesNs = new long[8];
-            leadSamplesNs[leadSampleIndex] = Math.max(0, queuedNs - frame[0]);
-            leadSampleIndex = (leadSampleIndex + 1) % leadSamplesNs.length;
-            phaseLeadNs = phaseLead(leadSamplesNs, (long) (policy.getAddedMs() * 1_000_000f));
+            noteLead(frame[0], swapStartNs, swapEndNs);
+            // The magnifier draws the same picture again: its age says nothing about the presenter.
+            frame[0] = 0;
         }
+        lastSwapEndNs = swapEndNs;
         // Pipeline fence retirement 1 frame deep; fallback timer retires static frames before STALL_LIMIT_NS.
         handler.postDelayed(pollCompletion, IDLE_FENCE_POLL_MS);
     }
