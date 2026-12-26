@@ -26,6 +26,10 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
 
+## Changes in Build 414
+
+- Settings no longer says Display phase lock is not used while CAS or Luma sharpening is chosen: the stream keeps it with both (since Build 159; Balanced and PC frame times since 391). The upscalers (Smooth, FSR, SGSR) still turn it off, and so does PyroWave, which has its own display clock (`SettingRules.unusedReason`).
+
 ## Changes in Build 411
 
 - **Gamepad and wheel layouts stay**: the editor in a stream edits the layout for all games unless the game has its own (Save as… under the editor's All games button makes one); before, every edit was kept for that game alone. While there is no layout for all games, the first unnamed one kept for a game becomes it (`TouchControls.shareOwn`). A game started from Home and from the PC's list has one ID (`GameThorControls.gamepadGameId` with the stable ID). Saving drops the older layouts of near panel shapes (`GameLayouts.put`), which came back when the panel's height changed a little. A size still in the open bar counts as changed.

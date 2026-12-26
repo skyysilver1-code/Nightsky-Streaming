@@ -134,7 +134,10 @@ final class SettingRules {
                 int phaseVulkan = vulkanPathTitle(prefs);
                 if (phaseVulkan != 0) return unusedWith(context, phaseVulkan);
                 if (pyroWaveChosen(prefs)) return context.getString(R.string.tag_unused_with, PYROWAVE);
-                if (!"off".equals(prefs.getString("upscaling_mode", "off"))) {
+                // Nightsky: CAS and Luma sharpening keep the phase lock (MediaCodecVsyncPacer.displayReadyNs); upscalers don't.
+                com.limelight.binding.video.UpscalingPolicy.Mode upscaling =
+                        com.limelight.binding.video.UpscalingPolicy.Mode.fromPreference(prefs.getString("upscaling_mode", "off"));
+                if (upscaling != com.limelight.binding.video.UpscalingPolicy.Mode.OFF && !upscaling.isSharpening()) {
                     return unusedWith(context, R.string.title_upscaling);
                 }
                 int phaseRelease = activeNonStandardReleaseMode(context, prefs);

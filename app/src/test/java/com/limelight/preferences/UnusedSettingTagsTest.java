@@ -206,6 +206,11 @@ public class UnusedSettingTagsTest {
         assertNull(reason(key));
         prefs.edit().putString("upscaling_mode", "fsr1").commit();
         assertTrue(reason(key).startsWith("Not used with "));
+        // Nightsky: CAS and Luma sharpening keep the phase lock.
+        for (String sharpening : new String[] {"sharpen", "lumasharpen"}) {
+            prefs.edit().putString("upscaling_mode", sharpening).commit();
+            assertNull(sharpening, reason(key));
+        }
         prefs.edit().putString("upscaling_mode", "off")
                 .putString("video_format", "forcepyrowave").commit();
         assertEquals("Not used with PyroWave", reason(key));
