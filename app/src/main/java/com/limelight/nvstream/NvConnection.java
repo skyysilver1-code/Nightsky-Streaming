@@ -913,6 +913,9 @@ public class NvConnection {
         }
     }
 
+    /** Nightsky: run when a controller's brake (its left trigger) goes down; null for nothing. */
+    public void setPadBrakeListener(Runnable listener) { thorGamepad.onBrake = listener; }
+
     public void sendControllerInput(final short n, final short mask, final int flags, final byte lt,
             final byte rt, final short lx, final short ly, final short rx, final short ry) {
         synchronized (thorGamepad) {

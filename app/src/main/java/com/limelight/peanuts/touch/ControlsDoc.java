@@ -33,6 +33,8 @@ public final class ControlsDoc {
     public static final float OPACITY_MIN = 0.1f;
 
     public static final String BUTTON = "button", DPAD = "dpad", STICK = "stick", HOME = "home", CAPTURE = "capture";
+    /** Nightsky's wheel page: cruise, which holds the gas; the PC hears only of the gas */
+    public static final String CRUISE = "cruise";
     public static final String[] MODES = {"fixed", "floating", "hidden", "swipe"};
     /** The D-pad's styles: a disc (the default) or a cross, a "+" of four arms */
     public static final String ROUND = "round", CROSS = "cross";
@@ -118,6 +120,7 @@ public final class ControlsDoc {
             case "stick_l": case "stick_r": return STICK;
             case "home": return HOME;
             case "capture": return CAPTURE;
+            case "cruise": return CRUISE;
             default: return Arrays.asList(IDS).contains(id) || EXTRA.matcher(id).matches() ? BUTTON : null;
         }
     }

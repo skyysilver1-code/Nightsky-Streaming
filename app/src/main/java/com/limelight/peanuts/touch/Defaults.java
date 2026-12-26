@@ -80,6 +80,7 @@ public final class Defaults {
             {"dpad", 0.532f, 0.870f, 0.68f, 0.140f, 0.900f, 0.75f},
             {"home", 0.340f, 0.930f, 0.9f, 0.330f, 0.940f, 1f},
             {"capture", 0.070f, 0.930f, 0.9f, 0.450f, 0.940f, 1f},
+            {"cruise", 0.780f, 0.090f, 0.9f, 0.515f, 0.915f, 0.85f},
     };
 
     private static ControlsDoc.Control makeWheel(Object[] p, boolean landscape) {
@@ -94,6 +95,44 @@ public final class Defaults {
     public static ControlsDoc.Control wheelControl(String id, boolean landscape) {
         for (Object[] p : WHEEL) if (p[0].equals(id)) return makeWheel(p, landscape);
         return null;
+    }
+
+    /**
+     * Nightsky: a wheel layout kept before the page had cruise, with it: where the default has it, or as near to that as it
+     * is clear of the controls the player placed (w x h: the view, d: pixels per unit). cs itself when it has one
+     */
+    public static List<ControlsDoc.Control> withCruise(List<ControlsDoc.Control> cs, int w, int h, float d, float pedal) {
+        for (ControlsDoc.Control c : cs) if (ControlsDoc.CRUISE.equals(c.kind)) return cs;
+        ControlsDoc.Control add = wheelControl(ControlsDoc.CRUISE, w >= h);
+        List<ControlsDoc.Control> out = ControlsDoc.copy(cs);
+        out.add(add);
+        if (w <= 0 || h <= 0) return out;
+        float[][] at = ControlsDoc.place(cs, w, h, d, false);
+        float r = ControlsDoc.baseRadius(add.id) * add.size * d, homeX = add.x * w, homeY = add.y * h, most = clear(cs, at, homeX, homeY, r, pedal);
+        if (most >= 0) return out;
+        float bestX = homeX, bestY = homeY, near = Float.MAX_VALUE;
+        for (int i = 0; i <= 24; i++) for (int j = 0; j <= 24; j++) {
+            float x = r + (w - 2 * r) * i / 24, y = r + (h - 2 * r) * j / 24, room = clear(cs, at, x, y, r, pedal), far = (float) Math.hypot(x - homeX, y - homeY);
+            if (room >= 0 ? far < near : near == Float.MAX_VALUE && room > most) {
+                if (room >= 0) near = far; else most = room;
+                bestX = x; bestY = y;
+            }
+        }
+        add.x = Math.max(0, Math.min(1, bestX / w)); add.y = Math.max(0, Math.min(1, bestY / h));
+        return out;
+    }
+
+    /** How far a circle of radius r at (x, y) is from the nearest shown control; the pedals (zl, zr) are pedal times as high as wide */
+    private static float clear(List<ControlsDoc.Control> cs, float[][] at, float x, float y, float r, float pedal) {
+        float least = Float.MAX_VALUE;
+        for (int i = 0; i < cs.size(); i++) {
+            if (at[2][i] <= 0) continue;
+            float dx = Math.abs(x - at[0][i]), dy = Math.abs(y - at[1][i]), of = at[2][i];
+            String id = cs.get(i).id;
+            float gap = id.equals("zl") || id.equals("zr") ? (float) Math.hypot(Math.max(0, dx - of), Math.max(0, dy - of * pedal)) - r : (float) Math.hypot(dx, dy) - of - r;
+            least = Math.min(least, gap);
+        }
+        return least;
     }
 
     /** Nightsky: the wheel page's layout before the player moves anything */

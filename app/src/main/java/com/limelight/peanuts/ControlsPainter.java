@@ -280,6 +280,28 @@ final class ControlsPainter {
         pedalText(c, x, y, r, value, gas);
     }
 
+    /** Cruise: a speedometer on a round button, green while it holds the gas, with its name under it and how much gas it holds */
+    void cruise(Canvas c, float x, float y, float r, boolean on, float gas, int rgb) {
+        int tint = on ? 0x1FA65A : rgb;
+        base(tint, false);
+        if (on) fill.setColor(argb(clear(), tint));
+        c.drawCircle(x, y, r, fill);
+        c.drawCircle(x, y, r, edge);
+        int col = inkFor(tint, false);
+        bar.setColor(col);
+        bar.setStrokeWidth(Math.max(2f, 0.1f * r));
+        float k = r * 0.52f, cy = y + r * 0.12f;
+        rect.set(x - k, cy - k, x + k, cy + k);
+        c.drawArc(rect, 150, 240, false, bar);
+        double at = Math.toRadians(150 + 240 * (on ? Math.max(0, Math.min(1, gas)) : 0.5f));
+        c.drawLine(x, cy, x + (float) Math.cos(at) * k * 0.62f, cy + (float) Math.sin(at) * k * 0.62f, bar);
+        ink.setTextAlign(Paint.Align.CENTER);
+        ink.setTypeface(Typeface.DEFAULT_BOLD);
+        ink.setTextSize(r * 0.44f);
+        ink.setColor(Color.argb(a(230), 0xE6, 0xE8, 0xEC));
+        c.drawText(on ? "CRUISE " + Math.round(gas * 100) + "%" : "CRUISE", x, y + r * 1.5f, ink);
+    }
+
     /** How far the pedal is pressed and its name, under it */
     private void pedalText(Canvas c, float x, float y, float r, float value, boolean gas) {
         float hh = r * PadInput.PEDAL_H;

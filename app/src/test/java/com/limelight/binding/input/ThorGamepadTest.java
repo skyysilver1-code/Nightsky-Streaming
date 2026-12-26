@@ -14,4 +14,13 @@ public class ThorGamepadTest {
         ThorGamepad pad=new ThorGamepad();pad.physical(physical(0,3,0,60,0));assertEquals(255,Byte.toUnsignedInt(pad.control(15,true).lt));assertEquals(60,Byte.toUnsignedInt(pad.control(15,false).lt));assertEquals(32767,pad.control(20,true).lx);assertEquals(0,pad.control(19,true).lx);assertEquals(-32767,pad.control(20,false).lx);
         ThorGamepad.Report r=pad.physical(physical(1,3,ControllerPacket.Y_FLAG,80,1000));assertEquals(1,r.slot);assertEquals(ControllerPacket.Y_FLAG,r.buttons);assertEquals(1000,r.lx);assertEquals(3,r.mask);assertNull(pad.control(100,true));
     }
+
+    @org.junit.Test public void aControllersBrakeIsToldOnceAsItGoesDown() {
+        ThorGamepad pad = new ThorGamepad();
+        int[] told = {0};
+        pad.onBrake = () -> told[0]++;
+        for (int lt : new int[] {0, 10, 80, 255, 255, 5, 60})
+            pad.physical(new ThorGamepad.Report((short) 0, (short) 1, 0, (byte) lt, (byte) 0, (short) 0, (short) 0, (short) 0, (short) 0));
+        org.junit.Assert.assertEquals(2, told[0]);
+    }
 }

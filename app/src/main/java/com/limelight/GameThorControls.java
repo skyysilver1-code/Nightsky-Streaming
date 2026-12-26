@@ -552,6 +552,8 @@ final class GameThorControls {
                 if(idle||game.touchInput.canSendDesktopInput())com.limelight.nvstream.jni.MoonBridge.wheelInput(wheelAxis(steering),Math.round(gas*65535),Math.round(brake*65535));
                 return true;
             }
+            @Override public void cruising(boolean on){if(game.conn!=null)game.conn.setPadBrakeListener(on?()->game.runOnUiThread(GameThorControls.this::cruiseOff):null);}
+            @Override public boolean rumbling(){return game.controllerHandler!=null&&game.controllerHandler.isDeviceHostRumbleActive();}
             @Override public String gamepadGame(){
                 Intent stream=game.getIntent();
                 return gamepadGameId(com.limelight.peanuts.TouchControls.gamesWithLayout(game),stream.getStringExtra(Game.EXTRA_PC_UUID),stream.getStringExtra(Game.EXTRA_APP_UUID),
@@ -727,6 +729,11 @@ final class GameThorControls {
                 !presentation.getDisplay().isValid())) dismiss();
         autoShow();
         updateStatus();
+    }
+
+    private void cruiseOff() {
+        if (inlinePanel != null) inlinePanel.cruiseOff();
+        if (presentation != null && presentation.panel() != null) presentation.panel().cruiseOff();
     }
 
     void releaseInputs() {

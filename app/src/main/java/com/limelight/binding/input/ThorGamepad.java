@@ -17,7 +17,11 @@ public final class ThorGamepad {
     private short mask;private boolean attached;
     public synchronized boolean attached(){return attached;}
     public synchronized boolean physicalActive(){return (mask&1)!=0;}
-    public synchronized Report physical(Report next){mask=next.mask;if(next.slot==0)physical=next;return merge(next);}
+    /** Nightsky: run as a controller's left trigger goes past a tenth, on the thread its input came on; null for nothing. */
+    public volatile Runnable onBrake;
+    private boolean braking;
+    private void brake(byte lt){boolean now=(lt&0xff)>25;Runnable run=onBrake;if(now&&!braking&&run!=null)run.run();braking=now;}
+    public synchronized Report physical(Report next){brake(next.lt);mask=next.mask;if(next.slot==0)physical=next;return merge(next);}
     public synchronized Report control(int control,boolean down){if(!valid(control))return null;controls[control]=down;if(down)attached=true;return merge(physical);}
     // Nightsky: the panel's on-screen gamepad (Peanuts' layout): its whole state, merged into player 1 as the controls are.
     private int padButtons;private byte padLt,padRt;private short padLx,padLy,padRx,padRy;

@@ -224,6 +224,8 @@ final class ThorControlsLayout extends LinearLayout {
                 @Override public void pad(int buttons, byte lt, byte rt, short lx, short ly, short rx, short ry) { sink.gamepadPad(buttons, lt, rt, lx, ly, rx, ry); }
                 @Override public void wheelMode(boolean usb) { sink.steeringWheel(usb); }
                 @Override public boolean wheel(float steering, float gas, float brake) { return sink.steer(steering, gas, brake); }
+                @Override public void cruising(boolean on) { sink.cruising(on); }
+                @Override public boolean rumbling() { return sink.rumbling(); }
             }, sink.gamepadGame(), wheel);
             view.setContentDescription(wheel ? "Wheel" : "Gamepad");
             if (wheel) wheelView = view; else gamepadView = view;
@@ -1055,6 +1057,7 @@ final class ThorControlsLayout extends LinearLayout {
     private boolean shiftForClick;
     private int clickShiftCode=KeyEvent.KEYCODE_SHIFT_LEFT;
     private void releaseClickShift(){if(shiftForClick){shiftForClick=false;sink.key(clickShiftCode,false);}}
+    void cruiseOff(){if(wheelView!=null)wheelView.cruiseOff();}
     void releaseInputs(){
         releaseClickShift();
         lastShiftTap=-1;

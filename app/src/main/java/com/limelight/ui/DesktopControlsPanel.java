@@ -71,6 +71,10 @@ public class DesktopControlsPanel extends LinearLayout {
         default void steeringWheel(boolean usb) { }
         /** Nightsky: steering -1..1, pedals 0..1, to the PC's steering wheel; false while it has none. */
         default boolean steer(float steering, float gas, float brake) { return false; }
+        /** Nightsky: the wheel page's cruise holds the gas now, or no longer: a controller's brake ends it ({@link #cruiseOff}). */
+        default void cruising(boolean on) { }
+        /** Nightsky: this device's motor plays the game's rumble now, so the wheel page's ticks wait. */
+        default boolean rumbling() { return false; }
         /** Nightsky: the game streaming now, as 16 hex digits, for the gamepad's own layouts per game; null for none. */
         default String gamepadGame() { return null; }
         default boolean pictureFiltersAvailable() { return false; }
@@ -668,6 +672,9 @@ public class DesktopControlsPanel extends LinearLayout {
         this.haptics = haptics;
         if (trackpad != null) trackpad.setHaptics(haptics);
     }
+
+    /** Nightsky: a brake was pressed on a controller. */
+    public void cruiseOff() { if (thorLayout != null) thorLayout.cruiseOff(); }
 
     public void releaseInputs() {
         if (thorLayout != null) thorLayout.releaseInputs();

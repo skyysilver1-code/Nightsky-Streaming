@@ -76,6 +76,10 @@ public final class TouchControls extends View {
         default void wheelMode(boolean usb) {}
         /** Nightsky: steering -1..1 and pedals 0..1 to that wheel; false while the PC has none, and the gamepad steers */
         default boolean wheel(float steering, float gas, float brake) { return false; }
+        /** Nightsky: cruise holds the gas now, or no longer; a brake pressed elsewhere is to end it (cruiseOff) */
+        default void cruising(boolean on) {}
+        /** Nightsky: this device's motor plays the game's rumble now */
+        default boolean rumbling() { return false; }
     }
     private final PadInput nat = new PadInput();
     private Sink sink;
@@ -111,9 +115,10 @@ public final class TouchControls extends View {
     /** What the controls hold now, to the PC when it changed (Home and Capture: the Xbox button and Share) */
     private void publish() {
         if (sink == null) return;
+        if (nat.cruise != cruising) { cruising = nat.cruise; sink.cruising(cruising); }
         long b = nat.buttons();
         int flags = PadInput.xboxFlags(b);
-        for (int i = nHost; i < n; i++) if (held[i]) flags |= kind[i] == HOME ? com.limelight.nvstream.input.ControllerPacket.SPECIAL_BUTTON_FLAG
+        for (int i = nHost; i < n; i++) if (held[i] && kind[i] != CRUISE) flags |= kind[i] == HOME ? com.limelight.nvstream.input.ControllerPacket.SPECIAL_BUTTON_FLAG
                 : com.limelight.nvstream.input.ControllerPacket.MISC_FLAG;
         byte lt = (b & PadInput.BTN_ZL) != 0 ? (byte) 0xFF : (byte) Math.round(nat.pedal[0] * 255),
                 rt = (b & PadInput.BTN_ZR) != 0 ? (byte) 0xFF : (byte) Math.round(nat.pedal[1] * 255);   // the wheel page's pedals: as far as they are pressed
@@ -133,8 +138,55 @@ public final class TouchControls extends View {
     /** The page is on: the PC gets the wheel it is set to be. It stays plugged in until the stream ends, as a real one would */
     private void askForWheel() { if (wheel && usbWheel && sink != null) sink.wheelMode(true); }
 
+    /** Nightsky: what a finger feels of the wheel and the pedals (the wheel page's own switch and sliders) */
+    private WheelFeel feel;
+    static final int WHEEL_FEEL = 40, PEDAL_FEEL = 60, WHEEL_NOTCH = 2, WHEEL_NOTCH_MAX = 15, PEDAL_NOTCH = 3, PEDAL_NOTCH_MAX = 20;
+
+    private void feel() {
+        if (!wheel || feel == null) return;
+        feel.update((float) Math.toDegrees(nat.wheelTurn), (float) Math.toDegrees(nat.wheelLock) / 2, nat.wheelHeld, nat.pedal[0], nat.pedal[1],
+                android.os.SystemClock.uptimeMillis(), () -> sink != null && sink.rumbling());
+    }
+
+    // ---- Nightsky: cruise ----
+    private boolean cruising;     // as the sink was told
+    private boolean gasWas; private long gasLeft = Long.MIN_VALUE;   // a finger was on the gas at the last event, and when the last one left it
+    /** The thumb that presses the gas is the one that reaches for Cruise: the gas it had counts this long after it left */
+    static final long CRUISE_KEEPS_MS = 3000;
+
+    private void cruise(long now) {
+        boolean on = !nat.cruise;
+        nat.setCruise(on, nat.gasHeld ? nat.pedal[1] : gasLeft != Long.MIN_VALUE && now - gasLeft <= CRUISE_KEEPS_MS ? nat.lastGas : 0);
+        publish(); invalidate(); scheduleHide();
+    }
+
+    /** Cruise off, by a brake that is not this page's (a controller's trigger) */
+    public void cruiseOff() {
+        if (!nat.cruise) return;
+        nat.setCruise(false, 0);
+        publish(); invalidate(); scheduleHide();
+    }
+
+    /** Whether this screen's layout shows Cruise: one switch with the editor's Hide and Buttons */
+    private boolean cruiseShown() {
+        for (ControlsDoc.Control c : list) if (ControlsDoc.CRUISE.equals(c.kind)) return c.shown;
+        return true;
+    }
+
+    private void showCruise(boolean on) {
+        if (prof == null) return;
+        boolean own = editor == null;   // no editor open: one for this change, as the Buttons list has
+        if (own) { forGame = hasOwn(); editor = new EditorModel(start(), false); editor.wheel = wheel; }
+        int i = editor.index(ControlsDoc.CRUISE);
+        if (i >= 0 && editor.get(i).shown != on) { editor.begin(); editor.setShown(i, on); saveEdits(); }
+        if (own) editor = null;
+        relayout();
+    }
+
     /** Nightsky: every finger let go and the PC told nothing is held (the panel closes, the gamepad is switched off) */
     public void release() {
+        nat.cruise = false; gasWas = false; gasLeft = Long.MIN_VALUE;
+        if (feel != null) feel.reset();
         nat.event(PadInput.AM_CANCEL, 0, 0, 0, 0);
         java.util.Arrays.fill(held, false); ownPtr.clear(); java.util.Arrays.fill(floatId, -1);
         for (int s = 0; s < 2; s++) { if (tapUp[s] != null) { removeCallbacks(tapUp[s]); tapUp[s] = null; } removeCallbacks(rest[s]); waitT[s] = -1; }
@@ -157,14 +209,17 @@ public final class TouchControls extends View {
     }
 
     private void touch2(int action, int id, float x, float y, float size) {
-        if ((nat.event(action, id, x, y, size) & 1) != 0) publish();
+        if ((nat.event(action, id, x, y, size) & 1) == 0) return;
+        if (gasWas && !nat.gasHeld) gasLeft = android.os.SystemClock.uptimeMillis();
+        gasWas = nat.gasHeld;
+        publish();
     }
     // DM_BTN_* of the D-pad (dm/host/dm_input.h, nn::hid::NpadButton order; ControlsDoc.PRESS has them all)
     private static final long LEFT = 1 << 12, UP = 1 << 13, RIGHT = 1 << 14, DOWN = 1 << 15;
     private static final int BUTTON = 0, STICK = 1, DPAD = 2, MAX = 24;   // input_map.h NXT_*, NXT_MAX
-    private static final int HOME = 3, CAPTURE = 4, ALL = MAX + 2;
+    private static final int HOME = 3, CAPTURE = 4, ALL = MAX + 3;
     /** Nightsky's wheel page: the left stick drawn and turned as a steering wheel, LT and RT as the brake and gas pedals (PadInput) */
-    private static final int WHEEL = 5, PEDAL = 6;   // Home and Capture: the launcher's own, after the host's controls, never sent to it
+    private static final int WHEEL = 5, PEDAL = 6, CRUISE = 7;   // Home and Capture: the launcher's own, after the host's controls, never sent to it
     private static final int SHAPE_ROUND = 0, SHAPE_SHOULDER = 1;
     /** Nightsky: a shoulder's half height in radii: twice Peanuts' pill (0.62), and the pictures' (as high as wide) */
     static final float SHOULDER_PILL = 0.62f, SHOULDER_TALL = 2 * SHOULDER_PILL;
@@ -301,6 +356,14 @@ public final class TouchControls extends View {
         nat.wheelDead = percent(p, "wheel_deadzone", 0, DEAD_MAX) / 100f;
         nat.wheelStart = percent(p, "wheel_start", WHEEL_START_DEFAULT, DEAD_MAX) / 100f;
         usbWheel = p.getBoolean("wheel_usb", false);
+        if (wheel) {
+            if (feel == null) feel = new WheelFeel(new WheelMotor(getContext()));
+            feel.on = p.getBoolean("wheel_haptics", true);
+            feel.wheel = percent(p, "wheel_feel", WHEEL_FEEL, 100) / 100f;
+            feel.pedals = percent(p, "pedal_feel", PEDAL_FEEL, 100) / 100f;
+            feel.wheelNotch = Math.max(1, percent(p, "wheel_notch", WHEEL_NOTCH, WHEEL_NOTCH_MAX));
+            feel.pedalNotch = Math.max(1, percent(p, "pedal_notch", PEDAL_NOTCH, PEDAL_NOTCH_MAX)) / 100f;
+        }
         painter.skin = Skins.load(getContext(), p.getString(own(p, "skin"), ""));   // "": the default look; a skin that cannot be read draws as none
     }
 
@@ -452,13 +515,13 @@ public final class TouchControls extends View {
 
     /** Hide after no touch: checked when the time since the last touch is up (never while a finger is down: its lift checks again) */
     private final Runnable hideCheck = () -> {
-        if (editing || !wouldShow()) return;
+        if (editing || !wouldShow() || nat.cruise) return;   // cruise: nobody touches, and the controls stay
         if (rule.tick(android.os.SystemClock.uptimeMillis(), hideAfter * 1000L)) { note("on-screen controls hidden after " + hideAfter + " s without a touch"); apply(); }
         else if (!rule.idle() && !rule.fingers()) scheduleHide();
     };
     private void scheduleHide() {
         removeCallbacks(hideCheck);
-        if (host && hideAfter > 0 && !editing && wouldShow() && !rule.idle() && !rule.fingers())
+        if (host && hideAfter > 0 && !nat.cruise && !editing && wouldShow() && !rule.idle() && !rule.fingers())
             postDelayed(hideCheck, Math.max(0, rule.due(hideAfter * 1000L) - android.os.SystemClock.uptimeMillis()) + 20);
     }
 
@@ -550,6 +613,7 @@ public final class TouchControls extends View {
         }
         float d = unitSize(w, h), m = 14 * u;
         list = controls(w, h, u);
+        if (wheel && editor == null) list = Defaults.withCruise(list, w, h, d, PadInput.PEDAL_H);   // Nightsky: a layout kept before the page had cruise
         for (ControlsDoc.Control c : list) {
             if (!ControlsDoc.STICK.equals(c.kind)) continue;
             boolean right = c.id.equals("stick_r");
@@ -566,7 +630,7 @@ public final class TouchControls extends View {
                 ControlsDoc.Control c = list.get(i);
                 if (at[2][i] <= 0 || c.host() == (pass == 1)) continue;   // hidden
                 int k = ControlsDoc.STICK.equals(c.kind) ? STICK : ControlsDoc.DPAD.equals(c.kind) ? DPAD : ControlsDoc.HOME.equals(c.kind) ? HOME
-                        : ControlsDoc.CAPTURE.equals(c.kind) ? CAPTURE : BUTTON;
+                        : ControlsDoc.CAPTURE.equals(c.kind) ? CAPTURE : ControlsDoc.CRUISE.equals(c.kind) ? CRUISE : BUTTON;
                 int sh = c.id.equals("zl") || c.id.equals("l") || c.id.equals("zr") || c.id.equals("r") ? SHAPE_SHOULDER : SHAPE_ROUND;
                 int si = c.id.equals("stick_r") ? 1 : 0;
                 if (wheel && c.id.equals("stick_l")) k = WHEEL;   // Nightsky's wheel page
@@ -586,7 +650,14 @@ public final class TouchControls extends View {
             f[6 * i + 1] = kind[i] == WHEEL || kind[i] == PEDAL ? 0 : buttons[i]; f[6 * i + 2] = kind[i] == BUTTON ? tall[i] : stick[i];
             f[6 * i + 3] = cx[i] / w - (kind[i] == STICK && smode[stick[i]] != StickFloat.FIXED ? PARK : 0); f[6 * i + 4] = cy[i] / h; f[6 * i + 5] = r[i] / h;
         }
+        if (nat.cruise) {   // it holds on over a new layout, unless that has no Cruise to end it with
+            boolean there = false;
+            for (int i = nHost; i < n; i++) there |= kind[i] == CRUISE;
+            if (!there) nat.cruise = false;
+        }
         int kept = input ? nat.setLayout(f) : host ? -1 : nHost;
+        gasWas = false;
+        if (feel != null) feel.reset();
         if (input) publish();   // without a host nothing is handed over, and everything is drawn
         Arrays.fill(floatId, -1);   // a new layout: the host let go of every pointer
         boolean was = available;
@@ -619,6 +690,7 @@ public final class TouchControls extends View {
             case "dpad": return "D-pad";
             case "home": return ControlsDoc.homeName();
             case "capture": return ControlsDoc.captureName();
+            case "cruise": return "Cruise";
             default: return ControlsDoc.label(c);
         }
     }
@@ -1270,7 +1342,8 @@ public final class TouchControls extends View {
                 }
                 int own = active() ? ownHit(e.getX(i), e.getY(i)) : -1;
                 if (own >= 0) {   // Home or Capture: pressed here, done when it lifts on it
-                    ownPtr.put(id, own); held[own] = true; publish();
+                    ownPtr.put(id, own);
+                    if (kind[own] == CRUISE) cruise(android.os.SystemClock.uptimeMillis()); else { held[own] = true; publish(); }
                     if (haptics) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     invalidate();
                     break;
@@ -1304,7 +1377,7 @@ public final class TouchControls extends View {
                 Integer own = ownPtr.remove(id);
                 if (own != null) {
                     held[own] = false; publish(); invalidate();
-                    if (ownHit(e.getX(i), e.getY(i)) == own) {
+                    if (kind[own] != CRUISE && ownHit(e.getX(i), e.getY(i)) == own) {
                         note("on-screen controls: " + (kind[own] == HOME ? "Home" : "Capture") + " pressed");
                         Runnable r0 = kind[own] == HOME ? onHome : onCapture;
                         if (r0 != null) r0.run();
@@ -1331,7 +1404,7 @@ public final class TouchControls extends View {
     }
 
     private final float[] drawnPedal = new float[2];
-    private float drawnTurn;
+    private float drawnTurn; private boolean drawnCruise;
 
     /** What the controls hold after a touch: a tick for each new press, a redraw when anything changed */
     private void poll(MotionEvent e) {
@@ -1339,7 +1412,9 @@ public final class TouchControls extends View {
         float s0 = sticks[0], s1 = sticks[1], s2 = sticks[2], s3 = sticks[3];
         if (host) nat.state(pressed, sticks);
         else light(e);
-        boolean raced = nat.pedal[0] != drawnPedal[0] || nat.pedal[1] != drawnPedal[1] || nat.wheelTurn != drawnTurn;   // Nightsky: the wheel page's pictures move too
+        boolean raced = nat.pedal[0] != drawnPedal[0] || nat.pedal[1] != drawnPedal[1] || nat.wheelTurn != drawnTurn || nat.cruise != drawnCruise;   // Nightsky: the wheel page's pictures move too
+        drawnCruise = nat.cruise;
+        if (host) feel();
         drawnPedal[0] = nat.pedal[0]; drawnPedal[1] = nat.pedal[1]; drawnTurn = nat.wheelTurn;
         boolean changed = raced || s0 != sticks[0] || s1 != sticks[1] || s2 != sticks[2] || s3 != sticks[3], tick = false;
         for (int s = 0; s < 2; s++) {   // a floated stick's first tilt past 0.3, as the host has it: the log says each mode works
@@ -1442,7 +1517,8 @@ public final class TouchControls extends View {
             else if (kind[i] == DPAD) {
                 for (int k = 0; k < 4; k++) dir[k] = (pressed[i] & dirs[k]) != 0;
                 painter.dpad(c, cx[i], cy[i], r[i], dir, rgb, ControlsDoc.CROSS.equals(list.get(src[i]).style));
-            } else if (kind[i] == HOME || kind[i] == CAPTURE) painter.icon(c, cx[i], cy[i], r[i], kind[i] == HOME, held[i], rgb);
+            } else if (kind[i] == CRUISE) painter.cruise(c, cx[i], cy[i], r[i], nat.cruise, nat.pedal[1], rgb);
+            else if (kind[i] == HOME || kind[i] == CAPTURE) painter.icon(c, cx[i], cy[i], r[i], kind[i] == HOME, held[i], rgb);
             else painter.button(c, list.get(src[i]).id, cx[i], cy[i], r[i], label[i], tall[i], pressed[i] != 0, rgb);
         }
     }
@@ -1693,6 +1769,49 @@ public final class TouchControls extends View {
         box.addView(label); box.addView(bar);
     }
 
+    /** Nightsky: a slider from min to max with its label, kept under key as it moves */
+    private static SeekBar slideRow(Context ctx, LinearLayout box, String name, int min, int max, java.util.function.IntFunction<String> says, SharedPreferences p, String key, int usual, java.util.function.IntConsumer use) {
+        TextView label = new TextView(ctx);
+        SeekBar bar = new SeekBar(ctx);
+        bar.setContentDescription(name);
+        bar.setMax(max - min);
+        bar.setProgress(Math.max(min, percent(p, key, usual, max)) - min);
+        bar.setKeyProgressIncrement(1);
+        Runnable text = () -> label.setText(name + " " + says.apply(bar.getProgress() + min));
+        text.run();
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar b, int v, boolean user) { text.run(); p.edit().putInt(key, v + min).apply(); use.accept(v + min); }
+            @Override public void onStartTrackingTouch(SeekBar b) {}
+            @Override public void onStopTrackingTouch(SeekBar b) {}
+        });
+        box.addView(label); box.addView(bar);
+        return bar;
+    }
+
+    /** Nightsky: Cruise and the haptics in the wheel page's settings */
+    private void wheelRows(Context ctx, LinearLayout box) {
+        CheckBox cr = new CheckBox(ctx);
+        cr.setText("Cruise button");
+        cr.setChecked(cruiseShown());
+        cr.setOnCheckedChangeListener((b, v) -> showCruise(v));
+        TextView ch = new TextView(ctx);
+        ch.setText("Tap it to hold the gas where it is. It stays on until you brake or tap it again.");
+        box.addView(cr); box.addView(ch);
+
+        CheckBox hx = new CheckBox(ctx);
+        hx.setText("Wheel and pedal haptics");
+        hx.setChecked(feel.on);
+        SeekBar[] rows = {
+            slideRow(ctx, box, "Wheel vibration", 0, 100, v -> v + " %", prefs(), "wheel_feel", WHEEL_FEEL, v -> { feel.wheel = v / 100f; feel.sample(WheelFeel.TICK, feel.wheel); }),
+            slideRow(ctx, box, "Wheel notches", 1, WHEEL_NOTCH_MAX, v -> "every " + v + "\u00b0", prefs(), "wheel_notch", WHEEL_NOTCH, v -> { feel.wheelNotch = v; feel.reset(); }),
+            slideRow(ctx, box, "Pedal vibration", 0, 100, v -> v + " %", prefs(), "pedal_feel", PEDAL_FEEL, v -> { feel.pedals = v / 100f; feel.sample(WheelFeel.LOW_TICK, feel.pedals); }),
+            slideRow(ctx, box, "Pedal notches", 1, PEDAL_NOTCH_MAX, v -> "every " + v + " %", prefs(), "pedal_notch", PEDAL_NOTCH, v -> { feel.pedalNotch = v / 100f; feel.reset(); }),
+        };
+        for (SeekBar row : rows) row.setEnabled(feel.on);
+        hx.setOnCheckedChangeListener((b, v) -> { feel.on = v; prefs().edit().putBoolean("wheel_haptics", v).apply(); for (SeekBar row : rows) row.setEnabled(v); });
+        box.addView(hx, box.getChildCount() - 2 * rows.length);   // above its sliders
+    }
+
     int wheelLock() {
         int v = prefs().getInt("wheel_lock", WHEEL_LOCK_DEFAULT);
         return Math.max(WHEEL_LOCK_MIN, Math.min(WHEEL_LOCK_MAX, v));
@@ -1854,6 +1973,8 @@ public final class TouchControls extends View {
             percentRow(ctx, box, "Wheel center deadzone", "0: steers from the smallest turn", prefs(), "wheel_deadzone", 0, v -> nat.wheelDead = v / 100f);
             percentRow(ctx, box, "Cancel the game's deadzone", "gamepad only; GTA VI needs about 24, 0 is off", prefs(), "wheel_start", WHEEL_START_DEFAULT, v -> nat.wheelStart = v / 100f);
         }
+
+        if (wheel) wheelRows(ctx, box);
 
         for (int side = 0; side < 2; side++) {
             boolean right = side == 1;

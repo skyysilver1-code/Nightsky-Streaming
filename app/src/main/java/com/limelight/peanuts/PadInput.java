@@ -60,6 +60,16 @@ final class PadInput {
     final float[] pedal = new float[2];
     /** Nightsky: the steering without wheelStart (-1..1), for a real wheel: only a gamepad's stick has a game's deadzone to make up for */
     float steering;
+    /** Nightsky: a finger is on the wheel, and on the gas */
+    boolean wheelHeld, gasHeld;
+    /** Nightsky's cruise: while on, the gas stays where the finger left it, until the brake is touched or it is switched off */
+    boolean cruise;
+    private float cruiseGas;
+    /** The gas as a finger pressed it last */
+    float lastGas;
+
+    /** Cruise on at a gas of level (0..1; a finger on the gas sets it anew), or off */
+    void setCruise(boolean on, float level) { cruise = on; cruiseGas = on ? Math.max(0, Math.min(1, level)) : 0; update(); }
 
     PadInput() {
         for (int i = 0; i < NXT_MAX; i++) c[i] = new Control();
@@ -80,7 +90,7 @@ final class PadInput {
             k.x = f[6 * i + 3]; k.y = f[6 * i + 4]; k.r = f[6 * i + 5];
         }
         java.util.Arrays.fill(pressed, 0); sx[0] = sy[0] = sx[1] = sy[1] = 0;
-        wheelTurn = steering = 0; pedal[0] = pedal[1] = 0;
+        wheelTurn = steering = 0; pedal[0] = 0; pedal[1] = cruise ? cruiseGas : 0; wheelHeld = gasHeld = false;
         return n;
     }
 
@@ -88,7 +98,7 @@ final class PadInput {
     void enable(boolean on) {
         if (enabled == on) return;
         enabled = on;
-        if (!on) { np = 0; update(); }
+        if (!on) { np = 0; cruise = false; update(); }
     }
 
     /** Native.touchLayout: the view's size and the game's picture in it (normalized) */
@@ -219,7 +229,7 @@ final class PadInput {
 
     private void update() {
         java.util.Arrays.fill(pressed, 0); sx[0] = sy[0] = sx[1] = sy[1] = 0;
-        boolean wheelHeld = false; float[] pedals = new float[2];
+        wheelHeld = gasHeld = false; float[] pedals = new float[2]; boolean brake = false;
         for (int k = 0; k < np; k++) {
             Pointer q = p[k]; if (q.ctl < 0) continue;
             if (c[q.ctl].kind == NXT_STICK) { tilt(q); continue; }
@@ -230,10 +240,17 @@ final class PadInput {
                 sx[c[q.ctl].stick] = steer(to, wheelDead, wheelStart); steering = steer(to, wheelDead, 0);
                 continue;
             }
-            if (c[q.ctl].kind == NXT_PEDAL) { Control e = c[q.ctl]; pedals[e.stick] = Math.max(pedals[e.stick], press(e, q.y)); continue; }
+            if (c[q.ctl].kind == NXT_PEDAL) {
+                Control e = c[q.ctl]; pedals[e.stick] = Math.max(pedals[e.stick], press(e, q.y));
+                if (e.stick == 1) gasHeld = true; else brake = true;
+                continue;
+            }
             for (int i = 0; i < n; i++) if ((q.on >> i & 1) != 0) pressed[i] |= c[i].kind == NXT_DPAD ? q.dir : c[i].buttons;
         }
         if (!wheelHeld) wheelTurn = steering = 0;   // let go: back to the middle
+        if (brake || (buttons() & BTN_ZL) != 0) cruise = false;
+        if (gasHeld) { lastGas = pedals[1]; if (cruise) cruiseGas = lastGas; }
+        else if (cruise) pedals[1] = cruiseGas;
         pedal[0] = pedals[0]; pedal[1] = pedals[1];
     }
 
