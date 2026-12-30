@@ -144,7 +144,7 @@ public class HostActionsWakeTest {
         wake(pc);
         Shadows.shadowOf(Looper.getMainLooper()).idle();
         assertEquals(Arrays.asList("sent pc", "ended pc"), events);
-        HostFailureDialog.check(latestError(), "Nightjar couldn’t send the wake signal.",
+        HostFailureDialog.check(latestError(), "Nightsky couldn’t send the wake signal.",
                 controller.get().getString(R.string.wol_fail));
         pass(TIMEOUT_MS);
         assertEquals(1, sent.size());
@@ -183,7 +183,7 @@ public class HostActionsWakeTest {
         ComputerDetails unknown = pc("den", "Den");
         unknown.macAddress = null;
         wake(unknown);
-        HostFailureDialog.check(latestError(), "Nightjar can’t wake this PC yet.",
+        HostFailureDialog.check(latestError(), "Nightsky can’t wake this PC yet.",
                 controller.get().getString(R.string.wol_no_mac));
         assertTrue(sent.isEmpty());
         assertTrue(events.isEmpty());

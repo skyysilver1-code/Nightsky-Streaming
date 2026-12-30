@@ -229,7 +229,7 @@ public class StreamPresetTest {
             SharedPreferences preferences = preferences(values, new int[1]);
             values.put("list_resolution", PHONE);
             values.put("list_fps", Integer.toString(Math.round(rate)));
-            values.put("frame_pacing", "balanced");
+            values.put("frame_pacing", "latency"); // Nightsky's default
             assertTrue(rate + " untouched", StreamPreset.NATIVE.matches(preferences, PHONE, rate, true));
             assertFalse(rate + " untouched", StreamPreset.DESKTOP_TEXT.matches(preferences, PHONE, rate, true));
 

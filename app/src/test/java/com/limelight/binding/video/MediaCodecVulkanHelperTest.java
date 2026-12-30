@@ -37,6 +37,8 @@ public class MediaCodecVulkanHelperTest {
     public void pyroWaveGoesStraightToTheScreenUnlessTheSettingSaysOtherwise() {
         PreferenceConfiguration prefs = new PreferenceConfiguration();
         prefs.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+        assertEquals("Nightsky: off unless chosen", PyroWaveDecoderRenderer.SCREEN_QUEUED, MediaCodecVulkanHelper.pyroWaveScreen(prefs));
+        prefs.directToScreen = DirectToScreen.ON;
         assertEquals(PyroWaveDecoderRenderer.SCREEN_DIRECT, MediaCodecVulkanHelper.pyroWaveScreen(prefs));
         // Drawing into the picture on screen needs the lowest delay; the other pacings go straight to the screen.
         prefs.directToScreen = DirectToScreen.FASTEST;

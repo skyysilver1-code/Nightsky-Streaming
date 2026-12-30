@@ -46,7 +46,7 @@ public class GameDeviceFrameGenerationTest {
         CharSequence[] items = GameDeviceFrameGeneration.items(context,
                 java.util.Arrays.asList(FrameGenerationChoice.OFF, FrameGenerationChoice.OWN), choice -> !choice.on());
         assertEquals("Off (reconnects stream)", items[0].toString());
-        assertEquals("Nightjar’s own", items[1].toString());
+        assertEquals("Nightsky’s own", items[1].toString());
     }
 
     @Test

@@ -23,7 +23,7 @@ public class LaunchWarningLocaleTest {
                 + "and select a different controller in each game.";
         String hint = app.getString(R.string.launch_warning_split_controllers);
         String shown = LaunchWarning.text("split_game_controllers", host, "u", "d", hint);
-        assertEquals("Für zwei Controller wähle in Nightjar unter „Controller“ die Option „Getrennte Spieler“ "
+        assertEquals("Für zwei Controller wähle in Nightsky unter „Controller“ die Option „Getrennte Spieler“ "
                 + "und in jedem Spiel einen anderen Controller.", shown);
         assertTrue(shown.contains(app.getResources().getStringArray(R.array.controllers_names)[2]));
         assertEquals(host, LaunchWarning.text("future_code", host, "u", "d", hint));
