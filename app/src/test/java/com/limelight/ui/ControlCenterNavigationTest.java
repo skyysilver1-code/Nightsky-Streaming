@@ -68,7 +68,9 @@ public class ControlCenterNavigationTest {
                     // The ways out are the last of the row, and More is right before them.
                     int exits = role == NvApp.Role.STREAM && menu.row(QUIT_GAME) != null ? 2 : 1;
                     assertSame(what, menu.row(DISCONNECT), row.get(row.size() - exits));
-                    assertSame(what, menu.row(MORE), row.get(row.size() - exits - 1));
+                    // Nightsky: Reconnect may stand between More and the ways out.
+                    int again = row.contains(menu.row(RECONNECT)) ? 1 : 0;
+                    assertSame(what, menu.row(MORE), row.get(row.size() - exits - again - 1));
                     assertEquals("Leave", menu.row(DISCONNECT).getText().toString());
                     assertNull(menu.row(SUSPEND_GAME));
                     assertNull(menu.row(RESUME_GAME));

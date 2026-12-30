@@ -69,6 +69,13 @@ public class StreamTipsTest {
         PreferenceManager.getDefaultSharedPreferences(context).edit().putBoolean(TipBook.SETTING, true).commit();
     }
 
+    /** A new install's seeded defaults, with the tips switched on afterwards. */
+    private void newInstall() {
+        PreferenceManager.getDefaultSharedPreferences(context).edit().clear().commit();
+        com.limelight.preferences.PreferenceConfiguration.keepEarlierPacing(context);
+        PreferenceManager.getDefaultSharedPreferences(context).edit().putBoolean(TipBook.SETTING, true).commit();
+    }
+
     @After
     public void clear() {
         PreferenceManager.getDefaultSharedPreferences(context).edit().clear().commit();
@@ -152,6 +159,7 @@ public class StreamTipsTest {
 
     @Test
     public void freshDefaultsAllowAMeasuredPacingChangeAndUndoRestoresAuto() throws Exception {
+        newInstall();
         savePc();
         long end = StreamTips.now();
         TipCalls.Here here = TipSettings.here(context, PC);

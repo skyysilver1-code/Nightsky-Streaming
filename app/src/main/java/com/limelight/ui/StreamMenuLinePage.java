@@ -221,7 +221,11 @@ final class StreamMenuLinePage {
         after(clipboard != null ? clipboard : pause, clipboard != null ? CLIPBOARD : PAUSE);
         after(StreamMenuCatalog.action(Section.QUICK, Item.MORE, R.string.stream_tile_more, R.drawable.ic_glass_more), MORE);
         // Nightsky: left of the ways out, as in the footer of the other pages.
-        if (reconnect != null && StreamMenu.reconnectBesideDisconnect(offered)) after(reconnect, RECONNECT);
+        if (reconnect != null && StreamMenu.reconnectBesideDisconnect(offered)) {
+            TileGrid.Tile again = tile(reconnect, activity.getString(R.string.stream_tile_reconnect));
+            again.setContentDescription(activity.getString(R.string.stream_reconnect));
+            dock.line().addEnd(again, RECONNECT);
+        }
         refresh(o);
     }
 

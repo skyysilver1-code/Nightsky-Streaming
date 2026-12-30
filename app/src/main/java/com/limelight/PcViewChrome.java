@@ -70,6 +70,7 @@ final class PcViewChrome {
     /** Nightsky: Find PCs, the first of the words' actions, and the same beside Add PC over the list. */
     private GlassButton discoverySearch, findPcs;
     private boolean findPcsNamed;
+    private int addIconPadding = -1;
     /** PCs are being looked for: the player chose Find PCs. */
     private boolean discovering;
     /** The search has run for a while and found nothing. */
@@ -657,8 +658,18 @@ final class PcViewChrome {
         }
     }
 
+    /** Nightsky: on a TV the reveal's button needs Add PC's words' room, or the four actions take a second line and push the PCs out. */
+    private void nameAdd(boolean named) {
+        if (form != GlassForm.TELEVISION) return;
+        if (addIconPadding < 0) addIconPadding = discoveryAdd.getIconPadding();
+        discoveryAdd.setText(named ? view.getString(R.string.title_add_pc) : null);
+        discoveryAdd.setIconPadding(named ? addIconPadding : 0);
+        discoveryAdd.setContentDescription(view.getString(R.string.title_add_pc));
+    }
+
     void updateEmptyState() {
         int hidden = view.hiddenCount();
+        nameAdd(hidden == 0);
         updateReveal(view.findViewById(R.id.show_hidden_devices), hidden);
         updateReveal(view.findViewById(R.id.discovery_reveal), hidden);
         view.findViewById(R.id.manuallyAddPc).setNextFocusDownId(hidden == 0 ? R.id.fragmentView : R.id.show_hidden_devices);

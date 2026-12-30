@@ -45,8 +45,9 @@ public class SettingsRowCountTest {
         context().getSharedPreferences("SettingsScreenState", Context.MODE_PRIVATE).edit().clear().commit();
     }
 
-    /** Count a shared quick control once. The default HUD editor leaves with the rest of the overlay appearance controls. */
-    static final int ROWS_AT_DEFAULTS = 151;
+    /** Nightsky: upstream's 135, its own six rows and the automatic connection test's switch. */
+    // Count a shared quick control once. The default HUD editor leaves with the rest of the overlay appearance controls.
+    static final int ROWS_AT_DEFAULTS = 142;
 
     @Test
     @Config(qualifiers = "en-television")

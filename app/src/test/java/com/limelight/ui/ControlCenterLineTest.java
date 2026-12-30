@@ -62,8 +62,9 @@ public class ControlCenterLineTest {
             PHONE_SIDE = "w915dp-h412dp-land-xhdpi", PHONE_SIDE_LOW = "w800dp-h360dp-land-xhdpi";
     private static final String[] EVERY = {TABLET, HANDHELD, TELEVISION, PHONE, PHONE_UPRIGHT, PHONE_SMALL, PHONE_SIDE, PHONE_SIDE_LOW};
     /** The row as the design has it, from the start to the end. */
+    // Nightsky: Reconnect stands beside Disconnect, in the clipboard's place; the clipboard is behind More.
     private static final List<StreamMenu.Item> ROW = Arrays.asList(KEYBOARD, SCREENSHOT, OVERLAY, MICROPHONE, STREAM_MUTE, CLOSE,
-            RATE_CHANGE, CLIPBOARD_SEND, MORE, DISCONNECT, QUIT_GAME);
+            RATE_CHANGE, MORE, RECONNECT, DISCONNECT, QUIT_GAME);
 
     /** A stream that can do all the row has, and the menu over it. */
     private static final class Stream implements AutoCloseable {
@@ -309,8 +310,8 @@ public class ControlCenterLineTest {
     public void theRowHasReturnInItsExactMiddleAndEverythingInTheDesignsOrder() throws Exception {
         // A TV has room for four beside Return, a small handheld for three before it; what is needed least stays behind More.
         List<StreamMenu.Item> tv = new ArrayList<>(ROW), small = new ArrayList<>(ROW);
-        tv.removeAll(Arrays.asList(KEYBOARD, CLIPBOARD_SEND));
-        small.removeAll(Arrays.asList(KEYBOARD, SCREENSHOT, CLIPBOARD_SEND));
+        tv.removeAll(Arrays.asList(KEYBOARD, RECONNECT));
+        small.removeAll(Arrays.asList(KEYBOARD, SCREENSHOT, RECONNECT));
         for (String screen : new String[] {TABLET, TELEVISION, HANDHELD}) {
             RuntimeEnvironment.setQualifiers(screen);
             try (Stream stream = new Stream()) {
@@ -367,7 +368,7 @@ public class ControlCenterLineTest {
         StreamMenu.Options bare = Stream.full();
         bare.screenshotAvailable = bare.streamMuteAvailable = bare.microphoneOffered = false;
         try (Stream stream = new Stream(bare)) {
-            assertEquals(Arrays.asList(KEYBOARD, OVERLAY, CLOSE, RATE_CHANGE, CLIPBOARD_SEND, MORE, DISCONNECT, QUIT_GAME), itemsOf(stream));
+            assertEquals(Arrays.asList(KEYBOARD, OVERLAY, CLOSE, RATE_CHANGE, MORE, RECONNECT, DISCONNECT, QUIT_GAME), itemsOf(stream));
             float middle = inWindow(stream.dock().primary())[0] + stream.dock().primary().getWidth() / 2f;
             assertEquals("with fewer at one side it is still the middle", stream.dock().frame().getWidth() / 2f, middle, 1.5f);
         }
@@ -384,7 +385,7 @@ public class ControlCenterLineTest {
             stream.menu.refresh();
             stream.layOut();
             assertEquals("beside the way back to it, in the last quick control's place", Arrays.asList(SCREENSHOT, OVERLAY, MICROPHONE,
-                    STREAM_MUTE, RESUME_GAME, CLOSE, RATE_CHANGE, CLIPBOARD_SEND, MORE, DISCONNECT, QUIT_GAME), itemsOf(stream));
+                    STREAM_MUTE, RESUME_GAME, CLOSE, RATE_CHANGE, MORE, RECONNECT, DISCONNECT, QUIT_GAME), itemsOf(stream));
             state.quickSuspendPaused = state.screenshotAvailable = false;
             stream.menu.refresh();
             stream.layOut();

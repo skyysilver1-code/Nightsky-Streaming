@@ -137,7 +137,7 @@ public class SwitchPairChoiceTest {
             assertTrue("Expected current value in summary: " + summary, summary.startsWith("Always\n"));
             assertTrue("Expected OS clarity note in summary: " + summary,
                     summary.contains(RuntimeEnvironment.getApplication().getString(
-                            com.limelight.R.string.system_keys_needs_android_16_1_or_accessibility)));
+                            com.limelight.R.string.system_keys_needs_android_16_1)));
         }
     }
 }

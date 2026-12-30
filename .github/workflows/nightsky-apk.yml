@@ -124,6 +124,10 @@ jobs:
             echo "::error::The APK certificate does not match the Nightsky signing certificate."
             exit 1
           fi
+          # What the APK declares, readable from the run's log.
+          aapt2="${apksigner%apksigner}aapt2"
+          "$aapt2" dump badging "$signed" | grep -E "^package|^sdkVersion|^targetSdkVersion|^uses-permission|native-code"
+          "$aapt2" dump xmltree --file AndroidManifest.xml "$signed" | grep -E "E: (service|receiver|provider|activity) |:name\(.*=\"com" || true
           echo "Signed and verified with the Nightsky key."
 
       - uses: actions/upload-artifact@v4
