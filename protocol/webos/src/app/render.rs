@@ -14,6 +14,7 @@ use super::{App, MAX_COVER_TEXTURES, MAX_WIDE_TEXTURES};
 impl<'a> App<'a> {
     fn wait_schedule(&self) -> WaitSchedule {
         WaitSchedule {
+            background: self.background,
             dirty: self.dirty,
             has_input: !self.input.is_empty(),
             has_waker: crate::sdl::has_waker(),
@@ -23,7 +24,7 @@ impl<'a> App<'a> {
                 .toast
                 .as_ref()
                 .map(|(text, at)| *at + notice_shown(text)),
-            shortcut_at: self.overlay.shortcut_held.as_ref().map(|(_, at)| *at),
+            shortcut_at: self.overlay.shortcut_held.as_ref().map(|p| p.deadline()),
             streaming: self.streaming(),
             launcher_awake_until: self.launcher_awake_until,
             in_controller_test: self.in_controller_test(),
@@ -48,6 +49,10 @@ impl<'a> App<'a> {
     /// `repaint_at` deadline, or an active Controller Test — never redrawing an idle launcher at
     /// 60 FPS or static overlays at 10 Hz.
     pub fn needs_frame(&mut self) -> bool {
+        // Keep processing changes, but stop animating a launcher covered by another app.
+        if self.background && !self.dirty && self.input.is_empty() {
+            return false;
+        }
         let in_controller_test = self.in_controller_test();
         should_draw_frame(
             &mut self.dirty,
@@ -89,7 +94,13 @@ impl<'a> App<'a> {
                 .map(|id| WakingView::new(self.host_name(id))),
         };
         self.launcher.reconnecting = self.connecting.as_ref().is_some_and(|c| c.recovering);
+        self.launcher
+            .set_pointer_context(ui.ctx(), Default::default());
         let commands = self.launcher.ui(ui, view);
+        if self.launcher.clicked {
+            // The stream's Control Center uses this same egui context.
+            nightjar_desktop_ui::ui::safe_area::set_mobile_context(ui.ctx(), Default::default());
+        }
         self.commands.extend(commands);
     }
 
@@ -189,6 +200,7 @@ impl<'a> App<'a> {
 /// Inputs driving the main loop's next sleep budget (`App::wait_ms`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct WaitSchedule {
+    pub(super) background: bool,
     pub(super) dirty: bool,
     pub(super) has_input: bool,
     pub(super) has_waker: bool,
@@ -219,6 +231,9 @@ impl WaitSchedule {
         } else {
             Duration::from_millis(50)
         };
+        if self.background {
+            return duration_to_wait_ms(wait);
+        }
         let mut cap = |d: Duration| wait = wait.min(d);
         if let Some(at) = self.repaint_at {
             cap(at.saturating_duration_since(now));
@@ -230,7 +245,7 @@ impl WaitSchedule {
             cap(until.saturating_duration_since(now));
         }
         if let Some(at) = self.shortcut_at {
-            cap(Duration::from_millis(80).saturating_sub(now.saturating_duration_since(at)));
+            cap(at.saturating_duration_since(now));
         }
         if !self.streaming
             && let Some(until) = self.launcher_awake_until

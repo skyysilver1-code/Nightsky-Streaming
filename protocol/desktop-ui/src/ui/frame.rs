@@ -122,6 +122,29 @@ pub(super) fn bar_end(ctx: &Context) -> f32 {
     bar_band(ctx).max + BAR_PAD
 }
 
+fn bar_slides_id() -> Id {
+    Id::unique("frame-bar-slides")
+}
+
+/// Says for this frame whether the bar scrolls away with the page.
+pub(super) fn let_bar_slide(ctx: &Context, slides: bool) {
+    ctx.data_mut(|d| d.insert_temp(bar_slides_id(), slides));
+}
+
+pub(super) fn bar_slides(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp(bar_slides_id())).unwrap_or(false)
+}
+
+/// Where the room for what has scrolled starts: under the bar, or where the bar goes with the page, at the
+/// end of the overscan.
+pub(super) fn room_top(ctx: &Context) -> f32 {
+    if bar_slides(ctx) {
+        bar_band(ctx).min
+    } else {
+        bar_end(ctx)
+    }
+}
+
 /// Where a page without a stage starts: under the bar, or on a phone, which has its destinations at the
 /// bottom, in the row where the bar would be.
 pub(super) fn page_top(ctx: &Context) -> f32 {
@@ -142,9 +165,11 @@ pub(super) fn has_bottom_bar(ctx: &Context) -> bool {
 const HINTS_H: f32 = 38.0;
 /// Between the hints' line and the window's bottom.
 const HINTS_AT: f32 = 18.0;
-/// The last of the page over the hints, in which what goes on below dissolves: a line of text, so none is
-/// cut in half right over them.
+/// The last of a TV's page over the hints, in which what goes on beneath them darkens.
 pub(super) const HINTS_FADE: f32 = 24.0;
+/// The last of any other page over the hints, in which what goes on below dissolves: most of a line of
+/// text, so none is cut in half right over them.
+pub(super) const FOOT_FADE: f32 = 16.0;
 
 fn hints_id() -> Id {
     Id::unique("frame-hints")
@@ -163,16 +188,83 @@ pub(super) fn hints_at(ctx: &Context) -> Option<f32> {
     (keep && !has_bottom_bar(ctx)).then(|| safe_area::safe_area(ctx).bottom.max(HINTS_AT) + 10.0)
 }
 
+/// Whether the page is drawn on beneath the button hints to the window's bottom. A TV's overscan makes their
+/// room so high that a page ending over it looks cut off. High contrast keeps plain ground under them.
+pub(super) fn runs_under_hints(ctx: &Context) -> bool {
+    Form::of(ctx) == Form::Tv && hints_at(ctx).is_some() && !crate::theme::high_contrast()
+}
+
+/// How far over the page's end what has the focus comes to rest, so its own words are never in the fade
+/// over the button hints.
+pub(crate) fn focus_foot(ctx: &Context) -> f32 {
+    if hints_at(ctx).is_none() {
+        0.0
+    } else if runs_under_hints(ctx) {
+        HINTS_FADE
+    } else {
+        FOOT_FADE
+    }
+}
+
+/// Where the fade over a controller's button hints starts, from the window's top. A handheld plans its first
+/// shelf for them whether they show or not, so nothing moves when a controller is picked up.
+pub(super) fn over_hints(ctx: &Context) -> f32 {
+    ctx.content_rect().height() - hints_foot(ctx) - FOOT_FADE
+}
+
+/// Whether words that end at `bottom` are drawn. Covers go on beneath a TV's button hints, words do not: a
+/// heading or a fact there would only run into them.
+pub(super) fn shows_words(ctx: &Context, bottom: f32) -> bool {
+    !runs_under_hints(ctx) || bottom <= page_rect(ctx).bottom() + 0.5
+}
+
+/// Between a TV's last names and the button hints.
+pub(super) const NAMES_AIR: f32 = 28.0;
+
+fn names_end_id() -> Id {
+    Id::unique("frame-names-end")
+}
+
+/// Says whether what the page has drawn last are covers with their names under them.
+pub(super) fn ends_in_names(ctx: &Context, names: bool) {
+    ctx.data_mut(|d| d.insert_temp(names_end_id(), names));
+}
+
+/// Whether a page that ends now keeps only [`NAMES_AIR`] past its last row: the names under a TV's covers
+/// have no focus ring to keep clear, and with more room the last two rows would not both show whole.
+pub(super) fn take_names_end(ctx: &Context) -> bool {
+    let names = ctx.data_mut(|d| d.remove_temp::<bool>(names_end_id()));
+    names == Some(true) && Form::of(ctx) == Form::Tv && hints_at(ctx).is_some()
+}
+
+fn under_hints_id() -> Id {
+    Id::unique("frame-under-hints")
+}
+
+/// Says how much of the page is left beneath a TV's button hints: 1, and down to 0 at its end.
+pub(super) fn set_under_hints(ctx: &Context, left: f32) {
+    ctx.data_mut(|d| d.insert_temp(under_hints_id(), left));
+}
+
+pub(super) fn under_hints(ctx: &Context) -> f32 {
+    ctx.data(|d| d.get_temp(under_hints_id())).unwrap_or(1.0)
+}
+
 /// What is fixed at the window's bottom: a phone's destinations, or the button hints.
 pub(crate) fn foot(ctx: &Context) -> f32 {
     let safe = safe_area::safe_area(ctx).bottom;
     if has_bottom_bar(ctx) {
         t::SIZE_TAB_BAR_HEIGHT + safe
     } else if hints_at(ctx).is_some() {
-        HINTS_H - HINTS_AT + safe.max(HINTS_AT)
+        hints_foot(ctx)
     } else {
         0.0
     }
+}
+
+/// What the button hints take of the window's bottom.
+fn hints_foot(ctx: &Context) -> f32 {
+    HINTS_H - HINTS_AT + safe_area::safe_area(ctx).bottom.max(HINTS_AT)
 }
 
 /// The part of the window a page scrolls in: all of it but what is fixed at the foot.

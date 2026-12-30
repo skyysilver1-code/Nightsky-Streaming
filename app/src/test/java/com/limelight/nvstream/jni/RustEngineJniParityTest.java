@@ -396,6 +396,7 @@ public class RustEngineJniParityTest {
         passedAs.put("codecDirectRequested", "codecDirect");
         passedAs.put("receiveDecodePriorityRequested", "receiveDecodePriority");
         passedAs.put("receiveCoalescingRequested", "receiveCoalescing");
+        passedAs.put("controllerSpeakerRequested", "psSpeakerPcm");
         List<String> jniDeclared = new ArrayList<>();
         for (String parameter : splitParameters(jniDecl.group(1))) {
             String[] words = parameter.trim().split("\\s+");
@@ -411,7 +412,7 @@ public class RustEngineJniParityTest {
 
     /** The natives of the slim C library (libmoonlight-core): everything else streaming is RustBridge's. */
     private static final TreeSet<String> SLIM_NATIVES = new TreeSet<>(Arrays.asList(
-            "openUsbMicrophone", "readUsbMicrophone", "openUsbHaptics", "writeUsbHaptics", "closeUsbHaptics",
+            "openUsbMicrophone", "readUsbMicrophone", "openUsbHaptics", "isUsbSpeedKnown", "writeUsbHaptics", "closeUsbHaptics",
             "restoreUsbAudio", "guessControllerType", "guessControllerHasPaddles", "guessControllerHasShareButton"));
 
     @Test public void moonBridgeKeepsOnlyTheSlimLibrarysNatives() throws Exception {
@@ -495,7 +496,7 @@ public class RustEngineJniParityTest {
         // [kx, ky, h00, h11], then the shader row [edge, probe, h01, h10]. A renderer that read them in
         // another order would turn the picture by its shift in pixels.
         String rust = read("frame_warp.rs");
-        assertTrue(rust.contains("pub const API_VERSION: u32 = 4;"));
+        assertTrue(rust.contains("pub const API_VERSION: u32 = 5;"));
         assertTrue(rust.contains("pub const WARP_FLOATS: usize = 12;"));
         String rustCompact = rust.replaceAll("\\s+", " ");
         assertTrue(rustCompact.contains("pub const WARP_STILL: [f32; WARP_FLOATS] = [ "
@@ -555,26 +556,40 @@ public class RustEngineJniParityTest {
     }
 
     @Test public void frameWarpTableHasTheSameFieldsInTheSameOrderInRustAndC() throws IOException {
-        // The renderers call through this table by offset: a field out of order calls the wrong function.
-        String rust = read("frame_warp.rs");
-        int rustStart = rust.indexOf("pub struct FrameWarpApi {");
+        assertTableFields("FrameWarpApi", "frame_warp.rs", "frame_warp_api.h",
+                "version", "frame_for_pts", "warp", "mask", "peek", "input_seq", "stick_deflected", "leads");
+    }
+
+    @Test public void frameGenerationTableHasTheSameFieldsInTheSameOrderInRustAndC() throws IOException {
+        assertTableFields("FrameGenApi", "frame_gen.rs", "frame_gen_api.h",
+                "version", "search_sizes", "phase", "worth_it", "test_pictures", "test_size", "score", "choose",
+                "wants", "search_name", "repeats_new", "repeats_free", "repeats_expects", "repeats_came",
+                "repeats_told", "repeats_go_on", "repeats_any", "is_new", "cover_scale", "cover_changed");
+        assertTableFields("FrameGenTrial", "frame_gen.rs", "frame_gen_api.h", "search", "right", "took_ns");
+    }
+
+    // The renderers call through these tables by offset: a field out of order calls the wrong function.
+    private static void assertTableFields(String type, String rustFile, String header, String... expected)
+            throws IOException {
+        String rust = read(rustFile);
+        int rustStart = rust.indexOf("pub struct " + type + " {");
         assertTrue(rustStart >= 0);
         String rustBody = rust.substring(rustStart, rust.indexOf("\n}", rustStart));
         List<String> rustFields = new ArrayList<>();
         Matcher rustField = Pattern.compile("\\n\\s*pub (\\w+):").matcher(rustBody);
         while (rustField.find()) rustFields.add(rustField.group(1));
 
-        String c = new String(Files.readAllBytes(new File("src/main/jni/frame_warp_api.h").toPath()),
+        String c = new String(Files.readAllBytes(new File("src/main/jni/" + header).toPath()),
                 StandardCharsets.UTF_8);
-        int cStart = c.indexOf("typedef struct FrameWarpApi {");
+        int cStart = c.indexOf("typedef struct " + type + " {");
         assertTrue(cStart >= 0);
-        String cBody = c.substring(cStart, c.indexOf("} FrameWarpApi;", cStart));
+        String cBody = c.substring(cStart, c.indexOf("} " + type + ";", cStart));
         List<String> cFields = new ArrayList<>();
-        Matcher cField = Pattern.compile("\\n\\s*(?:uint32_t (\\w+);|[\\w ]+\\(\\*(\\w+)\\)\\()").matcher(cBody);
+        Matcher cField = Pattern.compile("\\n\\s*(?:(?:u?int\\d+_t|float) (\\w+);|[\\w ]+\\*? ?\\(\\*(\\w+)\\)\\()")
+                .matcher(cBody);
         while (cField.find()) cFields.add(cField.group(1) != null ? cField.group(1) : cField.group(2));
 
-        assertEquals(Arrays.asList("version", "frame_for_pts", "warp", "mask", "peek", "input_seq", "stick_deflected"),
-                rustFields);
+        assertEquals(Arrays.asList(expected), rustFields);
         assertEquals(rustFields, cFields);
     }
 

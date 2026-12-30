@@ -14,6 +14,7 @@ import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.jni.Json;
 import com.limelight.nvstream.jni.NightjarConsoleJni;
 import com.limelight.nvstream.wol.WakeTargets;
+import com.limelight.utils.FrontendExportStore;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -48,6 +49,7 @@ public final class ConsoleRepository {
     private static final Set<String> MIGRATED_DIRS = ConcurrentHashMap.newKeySet();
 
     private final long handle;
+    private final Context app;
     private final NativeApiTransport transport;
     private final EndpointFactory endpoints;
     private final ClassicAppSource classic;
@@ -57,16 +59,18 @@ public final class ConsoleRepository {
     private final byte[] keyPkcs8;
     private final String uniqueId;
     private final boolean useRustTransport;
+    private boolean aggregate;
 
     public ConsoleRepository(File baseDir, NativeApiTransport transport, EndpointFactory endpoints,
                              ClassicAppSource classic, Clock clock, WakeTargets wakeTargets) {
-        this(handleFor(baseDir), transport, endpoints, classic, clock, wakeTargets, null, null, "", false);
+        this(handleFor(baseDir), null, transport, endpoints, classic, clock, wakeTargets, null, null, "", false);
     }
 
-    private ConsoleRepository(long handle, NativeApiTransport transport, EndpointFactory endpoints,
+    private ConsoleRepository(long handle, Context app, NativeApiTransport transport, EndpointFactory endpoints,
                               ClassicAppSource classic, Clock clock, WakeTargets wakeTargets,
                               byte[] certDer, byte[] keyPkcs8, String uniqueId, boolean useRustTransport) {
         this.handle = handle;
+        this.app = app;
         this.transport = transport;
         this.endpoints = endpoints;
         this.classic = classic;
@@ -124,17 +128,59 @@ public final class ConsoleRepository {
         com.limelight.nvstream.http.LimelightCryptoProvider crypto = PlatformBinding.getCryptoProvider(app);
         byte[] cert = crypto.getClientCertificate() != null ? derCert(crypto) : null;
         byte[] key = crypto.getClientPrivateKey() != null ? crypto.getClientPrivateKey().getEncoded() : null;
-        return new ConsoleRepository(h, new JniNativeApiTransport(),
+        return new ConsoleRepository(h, app, new JniNativeApiTransport(),
                 computer -> HostEndpoint.of(computer, uniqueId, crypto),
                 new CachedAppListSource(app.getCacheDir()), System::currentTimeMillis,
                 new WakeTargets(app), cert, key, uniqueId, cert != null && key != null);
     }
 
+    /** Home and All games can resume a hidden PC’s session. Direct game reads still need its full app list. */
+    public static ConsoleRepository forLibrary(Context context, String uniqueId) {
+        ConsoleRepository repo = create(context, uniqueId);
+        repo.aggregate = true;
+        return repo;
+    }
+
     /** The saved games of {@code computers}, for a reader that talks to no PC. */
     public static ConsoleSnapshot saved(Context context, List<ComputerDetails> computers) {
         Context app = context.getApplicationContext();
-        return new ConsoleRepository(openAndMigrate(app), null, null, new CachedAppListSource(app.getCacheDir()),
-                System::currentTimeMillis, null, null, null, "", false).cached(computers);
+        return new ConsoleRepository(openAndMigrate(app), app, null, null,
+                new CachedAppListSource(app.getCacheDir()), System::currentTimeMillis, null, null, null, "", false)
+                .cached(computers);
+    }
+
+    /** True when ready, false when the first empty export needs confirmation, null on read failure. */
+    public static Boolean prepareFavouritesExport(Context context, boolean confirmEmpty) {
+        try {
+            long h = openAndMigrate(context.getApplicationContext());
+            int status = NightjarConsoleJni.repoPrepareFavouritesExport(h, confirmEmpty);
+            if (status >= 0) return status == 1;
+        } catch (RuntimeException | UnsatisfiedLinkError e) {
+            LimeLog.warning("Cannot prepare favourites export: " + e.getMessage());
+        }
+        return null;
+    }
+
+    /** Those of {@code apps}, from the PC's own list, that have a star; null when the stars cannot be read. */
+    public static List<NvApp> starred(Context context, String hostUuid, List<NvApp> apps) {
+        List<NvApp> starred = new ArrayList<>();
+        try {
+            long h = openAndMigrate(context.getApplicationContext());
+            if (h == 0L) return null;
+            Json.Arr candidates = Json.arr();
+            for (NvApp app : apps) {
+                candidates.add(Json.obj().put("host", hostUuid).put("install_id", app.getStableId())
+                        .put("app_id", app.getAppId()).put("title", app.getAppName()));
+            }
+            String raw = NightjarConsoleJni.repoStarredIndices(h, candidates.toString());
+            if (raw == null) return null;
+            Json.Arr indices = Json.parseArray(raw);
+            for (int i = 0; i < indices.length(); i++) starred.add(apps.get(indices.getInt(i)));
+        } catch (RuntimeException | UnsatisfiedLinkError e) {
+            LimeLog.warning("Console starred failed: " + e.getMessage());
+            return null;
+        }
+        return starred;
     }
 
     private static byte[] derCert(com.limelight.nvstream.http.LimelightCryptoProvider crypto) {
@@ -228,7 +274,16 @@ public final class ConsoleRepository {
     }
 
     public static boolean hasAnyLibrary(Context context) {
-        return NightjarConsoleJni.repoHasAnyLibrary(context.getApplicationContext().getFilesDir().getAbsolutePath());
+        return NightjarConsoleJni.repoHasAnyLibrary(context.getApplicationContext().getFilesDir().getAbsolutePath(), null);
+    }
+
+    /** Startup should not land on an empty Home just because a hidden PC has a saved library. */
+    public static boolean hasVisibleLibrary(Context context) {
+        Set<String> hidden = com.limelight.computers.HiddenDevices.keys(context);
+        if (hidden.isEmpty()) return hasAnyLibrary(context);
+        Json.Arr excluded = Json.arr();
+        for (String uuid : hidden) excluded.add(uuid);
+        return NightjarConsoleJni.repoHasAnyLibrary(context.getApplicationContext().getFilesDir().getAbsolutePath(), excluded.toString());
     }
 
     public static boolean hasClassicAppList(Context context) {
@@ -535,14 +590,20 @@ public final class ConsoleRepository {
     public void setHidden(List<ConsoleSnapshot.Source> copies, boolean hide) {
         if (handle == 0L) return;
         Json.Arr keys = Json.arr();
-        for (ConsoleSnapshot.Source copy : copies) {
-            keys.add(Json.obj()
-                    .put("host", copy.hostUuid)
-                    .put("install_id", copy.stableId())
-                    .put("app_id", copy.appId)
-                    .put("title", copy.title));
-        }
         try {
+            for (ConsoleSnapshot.Source copy : copies) {
+                if (app != null && copy != null && copy.hostUuid != null
+                        && FrontendExportStore.hasPendingLegacy(app, copy.hostUuid)) {
+                    Set<Integer> hidden = HiddenStore.Preferences.parseIntSet(
+                            NightjarConsoleJni.repoHiddenOf(handle, copy.hostUuid));
+                    FrontendExportStore.rememberLegacyHidden(app, copy.hostUuid, hidden);
+                }
+                keys.add(Json.obj()
+                        .put("host", copy.hostUuid)
+                        .put("install_id", copy.stableId())
+                        .put("app_id", copy.appId)
+                        .put("title", copy.title));
+            }
             NightjarConsoleJni.repoSetHidden(handle, keys.toString(), hide);
         } catch (RuntimeException | UnsatisfiedLinkError e) {
             LimeLog.warning("Console setHidden failed: " + e.getMessage());
@@ -552,11 +613,16 @@ public final class ConsoleRepository {
     private String hostsJson(List<ComputerDetails> computers, boolean network,
                              Map<String, HostEndpoint> endpointMap, Map<String, List<NvApp>> classicHdrOut) {
         Json.Arr arr = Json.arr();
+        Set<String> hidden = aggregate ? com.limelight.computers.HiddenDevices.keys(app) : Collections.emptySet();
         if (computers != null) {
             for (ComputerDetails c : computers) {
                 if (c == null || c.uuid == null) continue;
                 HostEndpoint ep = network && endpointMap != null ? endpointMap.get(c.uuid) : null;
-                arr.add(hostDescriptor(c, ep, network, classicHdrOut));
+                Json.Obj host = hostDescriptor(c, ep, network, classicHdrOut);
+                if (hidden.contains(c.uuid)) {
+                    host.put("resume_only", true);
+                }
+                arr.add(host);
             }
         }
         return arr.toString();

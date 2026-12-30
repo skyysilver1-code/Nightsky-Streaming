@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from joemossjr16/artemis-android-pyrowave 387d3a5c.
+// Modified 2026-12-30 for RamazanKara/Rubylight to share the HDR light level fallback.
 // PyroWave image preacquire, display clock, HDR window dataspace/metadata, timing & stats.
 
 #include "pyrowave_renderer_internal.h"
+#include "../vulkan/output_format.h"
 
 namespace pyrowave_renderer {
 
@@ -149,7 +151,17 @@ void Renderer::drain() {
 // Present thread only: it owns the swapchain. One driver query per call, two only when
 // more times are waiting than pastTimings holds.
 void Renderer::pollRenderedFrames() {
-    presentPoll.polled(nowNs());
+    const int64_t askedNs = nowNs();
+    presentPoll.polled(askedNs);
+    directScreen.collect(askedNs, [this](const DirectScreen::Picture &picture, int64_t shownNs) {
+        presentTiming.observeShown(picture.targetNs, shownNs);
+        if (picture.ptsUs == 0) return;
+        presentationDiagnostics.record(picture.completedNs, picture.releasedNs, uint64_t(shownNs));
+        std::lock_guard<std::mutex> lock(eventsMutex);
+        renderedFrames.push_back(picture.ptsUs);
+        renderedFrames.push_back(shownNs);
+    });
+    presentationDiagnostics.reportIfDue(uint64_t(askedNs) / 1000);
     if (!displayTimingSupported || swapchain == VK_NULL_HANDLE || pendingPresents.empty()) return;
     if (pastTimings.empty()) pastTimings.resize(32);
     for (int round = 0; round < 4; ++round) {
@@ -194,10 +206,9 @@ void Renderer::setHdrMode(bool enabled, const uint8_t *metadata) {
         parsed.whitePoint = {word(12) / 50000, word(14) / 50000};
         parsed.maxLuminance = word(16);
         parsed.minLuminance = word(18) / 10000;
-        // Windows reports no MaxCLL or MaxFALL for the desktop (0); as 0 nits a TV takes the
-        // content as unknown and tone maps it washed out, so they fall back to the peak.
-        parsed.maxContentLightLevel = word(20) > 0 ? word(20) : parsed.maxLuminance;
-        parsed.maxFrameAverageLightLevel = word(22) > 0 ? word(22) : parsed.maxLuminance;
+        const auto levels = vkr::hdrLightLevels(parsed.maxLuminance, word(20), word(22));
+        parsed.maxContentLightLevel = levels.maxCll;
+        parsed.maxFrameAverageLightLevel = levels.maxFall;
     }
     // The present thread applies it before its next frame.
     std::lock_guard<std::mutex> lock(slotMutex);
@@ -370,6 +381,12 @@ void Renderer::logPresentStatsIfDue(uint64_t now) {
     const float imageWaitMs = float(stats.acquireWaitUs / double(stats.frames) / 1000.0);
     LOGI("%.1f fps presented: wait for swapchain image %.2f ms, replaced while waiting %u",
          stats.frames / seconds, imageWaitMs, stats.replaced);
+    if (directScreen.shown()) {
+        LOGI("Direct to screen: %.1f ms from ready to shown at least, %.1f ms more for the network",
+             presentTiming.leadNs() / 1e6, presentTiming.networkHoldNs() / 1e6);
+    } else if (directPossible() && !directAtOnce && !presentTiming.layerBetter()) {
+        LOGI("Direct to screen: the window's queue is the better way for now");
+    }
     lastWaitImageMs = imageWaitMs;
     if (framePacingMode == HOST_TIMES_MODE) {
         // A frame without a host time is shown as it arrives and is not counted.

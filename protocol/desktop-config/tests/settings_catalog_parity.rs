@@ -74,7 +74,6 @@ fn mcp_safety_settings_default_fail_closed_and_are_global_only() {
     assert!(defaults.mcp_require_session_approval);
     assert_eq!(defaults.mcp_human_takeover_cooldown_ms, 5_000);
     assert_eq!(defaults.mcp_max_actions_per_sec, 10);
-    assert!(defaults.mcp_spectator_virtual_display);
     assert_eq!(
         defaults.work_shortcut_mode,
         nightjar_desktop_config::config::WorkShortcutMode::Smart
@@ -87,10 +86,52 @@ fn mcp_safety_settings_default_fail_closed_and_are_global_only() {
         "mcp_require_session_approval",
         "mcp_human_takeover_cooldown_ms",
         "mcp_max_actions_per_sec",
-        "mcp_spectator_virtual_display",
     ] {
         assert!(!DESKTOP_OVERRIDE_KEYS.contains(&key), "{key} must stay global-only");
     }
+
+    // Retired keys fold/drop cleanly across main settings and override layers.
+    let temp_dir = std::env::temp_dir().join(format!(
+        "nightjar_retired_settings_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    std::fs::write(
+        temp_dir.join("settings.json"),
+        r#"{"disable_rumble":true,"rumble_feel":"strong","cursor_shapes":false,"mcp_spectator_virtual_display":false}"#,
+    )
+    .unwrap();
+    let store = nightjar_desktop_config::config::Store::at(temp_dir.clone()).unwrap();
+    let migrated = store.settings();
+    assert_eq!(
+        migrated.rumble_feel,
+        nightjar_policy::rumble::RumbleFeel::Off
+    );
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let ov: nightjar_desktop_config::config::Overrides = serde_json::from_str(
+        r#"{"disable_rumble":true,"rumble_feel":"subtle","cursor_shapes":false,"mcp_spectator_virtual_display":false}"#,
+    )
+    .unwrap();
+    let applied = ov.apply(&Settings::default());
+    assert_eq!(applied.rumble_feel, nightjar_policy::rumble::RumbleFeel::Off);
+    let ov_false: nightjar_desktop_config::config::Overrides =
+        serde_json::from_str(r#"{"disable_rumble":false,"rumble_feel":"subtle"}"#).unwrap();
+    assert_eq!(
+        ov_false.apply(&Settings::default()).rumble_feel,
+        nightjar_policy::rumble::RumbleFeel::Subtle
+    );
+    let ov_reenable: nightjar_desktop_config::config::Overrides =
+        serde_json::from_str(r#"{"disable_rumble":false}"#).unwrap();
+    let off_base = Settings {
+        rumble_feel: nightjar_policy::rumble::RumbleFeel::Off,
+        ..Settings::default()
+    };
+    assert_eq!(
+        ov_reenable.apply(&off_base).rumble_feel,
+        nightjar_policy::rumble::RumbleFeel::Standard
+    );
 
     assert_eq!(
         defaults.mcp_guard_config(),
@@ -106,4 +147,21 @@ fn mcp_safety_settings_default_fail_closed_and_are_global_only() {
     assert_eq!(clamped.mcp_max_actions_per_sec, 60);
     assert_eq!(clamped.mcp_guard_config().human_takeover_cooldown_ms, 500);
     assert_eq!(clamped.mcp_guard_config().max_actions_per_sec, 60);
+}
+
+#[test]
+fn trackpad_exclusivity_is_an_opt_in_saved_with_native_gestures() {
+    use nightjar_desktop_config::config::{Overrides, SETTINGS_TOGETHER};
+    let old: Settings = serde_json::from_str(r#"{"native_touchpad":true}"#).unwrap();
+    assert!(old.native_touchpad && !old.exclusive_trackpad);
+    let keys = &["native_touchpad", "exclusive_trackpad"][..];
+    assert!(SETTINGS_TOGETHER.contains(&keys));
+    assert!(keys.iter().all(|key| DESKTOP_OVERRIDE_KEYS.contains(key)));
+    let mut game = Overrides::default();
+    let mut settings = old.clone();
+    settings.exclusive_trackpad = true;
+    game.capture(&settings, keys);
+    assert_eq!(game.apply(&Settings::default()), settings);
+    game.clear(keys);
+    assert_eq!(game.apply(&old), old);
 }

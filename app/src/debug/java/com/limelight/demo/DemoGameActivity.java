@@ -43,9 +43,9 @@ import java.io.IOException;
  * Offline demo stream activity playing bundled video samples with scripted metrics, overlays,
  * on-screen controls, and stream menus.
  */
-public final class DemoGameActivity extends Activity implements SurfaceHolder.Callback, PerfOverlayListener,
+public class DemoGameActivity extends Activity implements SurfaceHolder.Callback, PerfOverlayListener,
         StreamWindow {
-    static volatile boolean forceH264;
+    protected static volatile boolean forceH264;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private StreamView stream;
     private TextView overlay, label;
@@ -122,7 +122,7 @@ public final class DemoGameActivity extends Activity implements SurfaceHolder.Ca
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         }
         AdaptiveLayout.attach(this, findViewById(android.R.id.content));
-        stream.initializeSurface(false);
+        stream.initializeSurface();
         stream.getHolder().addCallback(this);
         overlay = findViewById(R.id.performanceOverlay);
         com.limelight.ui.StreamGlass.dressHud(findViewById(R.id.performanceOverlayScroll), findViewById(R.id.streamMenuHint),
@@ -311,7 +311,12 @@ public final class DemoGameActivity extends Activity implements SurfaceHolder.Ca
         options.streamHeight = SAMPLE_HEIGHT;
         options.streamFps = 120;
         options.videoFormat = MoonBridge.VIDEO_FORMAT_H265_MAIN10;
-        options.bitrateKbps = 80_000;
+        options.bitrateKbps = demoBitrate;
+        options.bitrateChange = kbps -> demoBitrate = kbps;
+        // Without Auto here, Undo brings back only a rate.
+        options.bitrateRestore = (setBy, kbps) -> {
+            if (kbps > 0) demoBitrate = kbps;
+        };
         options.overlayMode = mode;
         options.overlayPosition = corner.key;
         options.onscreenControls = showControls;
@@ -331,6 +336,7 @@ public final class DemoGameActivity extends Activity implements SurfaceHolder.Ca
         return options;
     }
 
+    private int demoBitrate = 80_000;
     private android.graphics.Bitmap demoCoverArt;
 
     // The sample game's own cover, as a real stream takes the one it showed while connecting.

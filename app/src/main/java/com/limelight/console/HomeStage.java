@@ -46,6 +46,7 @@ final class HomeStage {
     private HomeModel.GameCard game;
     private HomeModel.HostCard host;
     private boolean destroyed;
+    private boolean searching;
 
     HomeStage(GameStage view, ConsoleHomeAdapter.Listener listener, Supplier<CoverLoaders> covers, Function<String, ComputerDetails> hosts) {
         this.view = view;
@@ -89,7 +90,7 @@ final class HomeStage {
     void show(HomeModel.GameCard card, boolean settled, boolean animate) {
         game = card;
         host = null;
-        view.setVisibility(View.VISIBLE);
+        updateVisibility();
         words();
         ComputerDetails pc = hosts.apply(card.hostUuid);
         HomeHero.bindAction(view.play(), listener, card, pc, OfflineLook.allAway(card.hostUuids, hosts));
@@ -103,7 +104,7 @@ final class HomeStage {
     void show(HomeModel.HostCard card, boolean animate) {
         game = null;
         host = card;
-        view.setVisibility(View.VISIBLE);
+        updateVisibility();
         view.setStatus(ShelfAdapter.CardHolder.hostLine(context, card), card.online ? R.attr.glassOk : R.attr.glassOffline);
         view.setTitle(card.name);
         view.setFacts(null, 0);
@@ -128,7 +129,17 @@ final class HomeStage {
         game = null;
         host = null;
         picture.clear(false);
-        view.setVisibility(View.INVISIBLE);
+        updateVisibility();
+    }
+
+    /** A delayed cover update must not put Play back into the remote's focus path behind Search. */
+    void setSearching(boolean searching) {
+        this.searching = searching;
+        updateVisibility();
+    }
+
+    private void updateVisibility() {
+        view.setVisibility(!searching && (game != null || host != null) ? View.VISIBLE : View.INVISIBLE);
     }
 
     private void words() {
@@ -136,7 +147,9 @@ final class HomeStage {
         view.setTitle(card.title);
         boolean away = OfflineLook.allAway(card.hostUuids, hosts);
         boolean running = card.badge == HomeModel.Badge.RUNNING;
-        CharSequence state = away ? join(context.getString(R.string.console_host_offline), card.hostName)
+        String device = running && !away ? listener.playingOn(card) : null;
+        CharSequence state = device != null ? context.getString(R.string.home_playing_on, device)
+                : away ? join(context.getString(R.string.console_host_offline), card.hostName)
                 : card.badge == HomeModel.Badge.NONE ? null
                 : context.getString(running ? R.string.console_running_on : R.string.console_suspended_on, card.hostName);
         CharSequence missing = ShelfAdapter.CardHolder.availabilityOf(context, card);

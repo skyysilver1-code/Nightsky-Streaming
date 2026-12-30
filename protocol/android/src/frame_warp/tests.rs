@@ -318,6 +318,45 @@ fn model_lines_name_the_lock_and_numbers() {
 }
 
 #[test]
+fn panel_changes_reach_both_native_draw_and_peek_and_reset_on_stop() {
+    use nightjar_core::frame_warp::{Tag, Tags};
+    let _serial = crate::engine::tests_serial();
+    let warp = FrameWarp::new(Some(CONTROLLER), MASK_MAX_WIDTH);
+    begin(Some(warp.clone()));
+    warp.on_model(Model {
+        max_offset: [400.0, 200.0],
+        stick_exponent: 1.0,
+        ..model(false, true)
+    });
+    warp.note_controller(0, (32767, 0));
+    warp.on_tags(&Tags {
+        model_generation: 2,
+        tags: vec![Tag {
+            frame: 7,
+            controller_seq: 1,
+            controller_held_us: 0,
+            ..Tag::default()
+        }],
+    });
+    let now = Instant::now();
+    warp.warp_at(7, now);
+    warp.warp_at(7, now + Duration::from_millis(200));
+    set_display(120.0, 0);
+    let peek = peek_for(Some(7)).1;
+    assert!(peek[10] < 0.0);
+    assert_eq!(warp_for(Some(7)).1[10], peek[10]);
+    set_display(90.0, 1);
+    let turned = warp_for(Some(7)).1;
+    assert!(turned[6] < 1.0);
+    assert_eq!(turned[10], 0.0);
+    set_display(60.0, -1);
+    assert_eq!(warp_for(Some(7)).1[6..8], [1.0, 1.0]);
+    end();
+    assert_eq!(read_current().scanout.rotation, None);
+    assert_eq!(read_current().scanout.lead, Duration::ZERO);
+}
+
+#[test]
 fn peeking_is_not_drawing() {
     let _serial = crate::engine::tests_serial();
     let warp = FrameWarp::new(Some(CONTROLLER), MASK_MAX_WIDTH);
@@ -523,4 +562,57 @@ fn pack_r8_matches_bit_reference_across_word_and_tail_widths() {
         }
         assert_eq!(actual, expected, "mismatch for {width}x{height}");
     }
+}
+
+#[test]
+fn the_c_table_reports_leads_only_where_frame_warp_moves_the_camera() {
+    let _serial = crate::engine::tests_serial();
+    end();
+    assert_eq!((API.leads)(), 0, "no stream, no leads");
+
+    // Smooth over lost frames alone: armed for redraws, but never less-camera.
+    let cover = FrameWarp::asking(None, MASK_MAX_WIDTH, false, true);
+    begin(Some(cover.clone()));
+    cover.on_model(model(true, false));
+    let drawn = cover.warp_at(1, Instant::now() + Duration::from_secs(10));
+    assert_eq!(encode_warp(&drawn).0, WARP_NO_MASK, "redraws stay armed");
+    assert_eq!((API.leads)(), 0, "cover alone never leads");
+
+    // Learning does not lead; stick or mouse lock does.
+    let warp = FrameWarp::asking(Some(0), MASK_MAX_WIDTH, true, false);
+    begin(Some(warp.clone()));
+    warp.request(true);
+    warp.on_model(model(false, false));
+    assert_eq!((API.leads)(), 0, "learning");
+    warp.on_model(model(true, false));
+    assert_eq!((API.leads)(), 1, "mouse lock");
+
+    // Gyro-only lock leads once a model is present.
+    let gyro = FrameWarp::asking(Some(0), MASK_MAX_WIDTH, true, false);
+    begin(Some(gyro.clone()));
+    gyro.request(true);
+    gyro.on_meta(FrameWarpV2Meta {
+        flags: meta_flags::GYRO_LOCKED,
+        frame: 1,
+        ..FrameWarpV2Meta::default()
+    });
+    assert_eq!((API.leads)(), 0, "no model to shift");
+    gyro.on_model(model(false, false));
+    assert_eq!((API.leads)(), 1, "gyro lock");
+
+    // Losing the lock keeps the rule through the fade, then drops it at zero.
+    let base = Instant::now() + Duration::from_secs(10);
+    gyro.warp_at(2, base);
+    gyro.warp_at(2, base + Duration::from_millis(200));
+    gyro.on_meta(FrameWarpV2Meta {
+        flags: 0,
+        frame: 3,
+        ..FrameWarpV2Meta::default()
+    });
+    gyro.warp_at(2, base + Duration::from_millis(300));
+    assert_eq!((API.leads)(), 1, "still fading, still leads");
+    gyro.warp_at(2, base + Duration::from_millis(400));
+    assert_eq!((API.leads)(), 0, "fade over, no longer leads");
+    end();
+    assert_eq!((API.leads)(), 0);
 }

@@ -104,6 +104,23 @@ impl Launcher {
         apps: &Arc<Vec<App>>,
         commands: &mut Vec<Command>,
     ) {
+        // A TV keeps captions even when the heading scrolls away. If the heading and a full
+        // row would no longer fit together, try one more column before scrolling the page.
+        // Measure from the start of the page, independent of scrolling and the pairing card.
+        let mut grid = CoverGrid::on(ui, self.grid_cover(ui.ctx()));
+        if self.tv {
+            let above = ui.cursor().top() - ui.max_rect().top();
+            let caption = Caption { lines: 2 };
+            let room = frame::page_rect(ui.ctx()).height() - above - caption.height() - space::S;
+            if cover_height(grid.width) > room {
+                let width = (ui.available_width() - POSTER_GAP * grid.columns as f32)
+                    / (grid.columns + 1) as f32;
+                let next = CoverGrid::on(ui, width.floor().max(1.0));
+                if next.columns == grid.columns + 1 && cover_height(next.width) <= room {
+                    grid = next;
+                }
+            }
+        }
         // The first pairing opens this page: here is where its player reads that they can start.
         if self.settings.setup_card_host == Some(host.id) && self.setup_card(ui, view) {
             commands.push(Command::SaveSettings);
@@ -118,7 +135,6 @@ impl Launcher {
                 standing(host, app, running == Some(app.id), hidden)
             })
             .collect();
-        let grid = CoverGrid::on(ui, self.grid_cover(ui.ctx()));
         let default = self.focus_screen.then(|| {
             running
                 .and_then(|id| shown.iter().position(|app| app.id == id))
@@ -135,10 +151,9 @@ impl Launcher {
                 .and_then(|id| shown.iter().position(|app| app.id == id));
             push_pinned_row(&mut pinned, at.map(|at| at / grid.columns));
         }
-        let tv = self.tv;
         let caption = |row: usize| {
             let badges = standings[grid.row(row, shown.len())].iter();
-            Caption::for_row(tv, badges.map(|(badge, _)| *badge))
+            Caption::for_row(badges.map(|(badge, _)| *badge))
         };
         ui.spacing_mut().item_spacing.y = grid.row_gap;
         draw_culled_rows(
@@ -147,6 +162,7 @@ impl Launcher {
             |row| cover_height(grid.width) + caption(row).height(),
             &pinned,
             |ui, row| {
+                let before = self.focused_key.clone();
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = grid.gap;
                     for at in grid.row(row, shown.len()) {
@@ -164,6 +180,7 @@ impl Launcher {
                         );
                     }
                 });
+                self.centre_page_line(ui, before.as_deref(), row == 0);
             },
         );
         if list.any_hidden {
@@ -235,7 +252,7 @@ impl Launcher {
         if saved.is_empty() {
             let words = tr("Loading the library…");
             let least = self.grid_cover(ui.ctx());
-            loading_covers(ui, words, LOADING_ROWS, !self.tv, least);
+            loading_covers(ui, words, LOADING_ROWS, least);
         } else {
             self.saved_list(ui, view, host.id, &saved, commands);
         }
@@ -356,7 +373,7 @@ impl Launcher {
                 let said = Badge::Running.said(&running.name);
                 egui::WidgetInfo::labeled(egui::Role::Label, true, said)
             });
-        paint_line(ui, words, &running.line, running.words.clone());
+        paint_line(ui.painter(), words, &running.line, running.words.clone());
         let mut left = buttons.x;
         if let Some(app) = running.resume {
             // A phone's buttons share its width.
@@ -458,7 +475,7 @@ fn standing(host: &Host, app: &App, running: bool, hidden: bool) -> (Badge, &'st
         return says(tr("Hidden"));
     }
     match app.control {
-        AppControl::DisconnectMonitor | AppControl::DisconnectInput => says(tr("Disconnect")),
+        AppControl::DisconnectMonitor | AppControl::DisconnectInput => says(tr("Leave")),
         AppControl::Terminate => says(tr("Quit game")),
         _ if app.role(false) == AppRole::RemoteMonitor => says(tr("View only")),
         AppControl::Input => says(tr("Input-only")),

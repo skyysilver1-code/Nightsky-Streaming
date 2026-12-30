@@ -265,7 +265,12 @@ public class StreamMenuModelAndShortcutsTest {
         // dock() refuses unknown tile IDs, holding every StreamMenu.Item to protocol/policy/src/stream_menu.rs.
         ControlCenterModel.Dock dock = ControlCenterModel.dock(allOffers, null, Collections.emptyMap(), Collections.emptySet());
         assertTrue(dock.page(ControlCenterModel.POWER).rows.contains("end_host_session"));
-        for (String id : Arrays.asList("disconnect", "quit_game", "close_game")) assertTrue(id + " in footer", dock.footer.contains(id));
+        assertTrue(dock.footer.contains("disconnect"));
+        assertTrue(dock.footer.contains("close_game"));
+        assertFalse("only one Quit game on a native host", dock.footer.contains("quit_game"));
+        allOffers.removeIf(offer -> offer.id.equals("close_game"));
+        dock = ControlCenterModel.dock(allOffers, null, Collections.emptyMap(), Collections.emptySet());
+        assertTrue("classic hosts still offer Quit game", dock.footer.contains("quit_game"));
     }
 
     /** Every line says what it is: a switch or something done at once is a tile with its icon, and a row always leads on. */
@@ -280,8 +285,8 @@ public class StreamMenuModelAndShortcutsTest {
             state.zoomEnabled = state.pictureInPicture = state.scalingAvailable = true;
             StreamMenu menu = new StreamMenu(activity, () -> state, item -> { }, null, new SavedShortcuts());
             menu.show();
-            for (StreamMenu.Item item : new StreamMenu.Item[] {MOUSE_CURSOR, KEYBOARD_KEYS, MIC_BUTTON, MENU_BUTTON, ZOOM_RESET, PICTURE_IN_PICTURE,
-                    HOST_MENU, IMAGE_CLIPBOARD_SEND, IMAGE_CLIPBOARD_RECEIVE, END_HOST_SESSION}) {
+            for (StreamMenu.Item item : new StreamMenu.Item[] {MOUSE_CURSOR, KEYBOARD_KEYS, MIC_BUTTON, MENU_BUTTON, PICTURE_IN_PICTURE,
+                    HOST_MENU, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, END_HOST_SESSION}) {
                 com.google.android.material.button.MaterialButton view = menu.reveal(item);
                 assertTrue(item + " is a tile", view instanceof TileGrid.Tile);
                 assertSame(item + " stands with the others", menu.grid(), view.getParent());
@@ -313,6 +318,11 @@ public class StreamMenuModelAndShortcutsTest {
                 List<StreamMenu.Item> chosen = new ArrayList<>();
                 StreamMenu menu = new StreamMenu(activity, () -> state, chosen::add);
                 menu.show();
+                assertEquals("the row ends with the same two", Arrays.asList(menu.row(DISCONNECT), menu.row(quit)),
+                        menu.sheet().line().endTiles().subList(menu.sheet().line().endTiles().size() - 2, menu.sheet().line().endTiles().size()));
+                assertNull(menu.row(END_HOST_SESSION));
+                menu.row(StreamMenu.Item.MORE).performClick();
+                menu.sheet().railEntry(menu.module()).performClick();
                 android.view.ViewGroup footer = (android.view.ViewGroup) menu.row(DISCONNECT).getParent();
                 assertTrue(footer instanceof ActionSheet.FooterBar);
                 assertSame(footer, menu.row(quit).getParent());
@@ -384,6 +394,7 @@ public class StreamMenuModelAndShortcutsTest {
             assertEquals(Arrays.asList("Switch", activity.getString(R.string.keyboard_task_manager), activity.getString(R.string.keyboard_close_window),
                     activity.getString(R.string.stream_menu_start_menu), activity.getString(R.string.desktop_controls_shortcut_desktop),
                     activity.getString(R.string.keyboard_game_bar), activity.getString(R.string.keyboard_record_that),
+                    activity.getString(R.string.keyboard_security_screen),
                     activity.getString(R.string.keyboard_shortcuts_add)), labels);
             tiles.getChildAt(0).performClick();
             assertArrayEquals(KeyboardShortcuts.parseChord("ALT+TAB"), saved.sent.get(0));

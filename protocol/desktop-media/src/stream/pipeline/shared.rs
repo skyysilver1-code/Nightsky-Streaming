@@ -10,8 +10,38 @@ use super::{GuardedList, lock};
 use crate::hosts::Waker;
 use crate::media::Picture;
 use nightjar_core::control::ControlEvent;
+use nightjar_core::http::native_api::session::GameTarget;
 use nightjar_core::route::WaitingFor;
 use nightjar_core::session::{Listener, Stage, VideoSetup};
+
+use crate::stream::macos_vt::VtAcceleration;
+
+/// Decoder name and VideoToolbox status published together by the pipeline.
+#[derive(Clone, Debug, Default)]
+pub(in crate::stream) struct DecoderDescription {
+    pub name: String,
+    pub vt_acceleration: Option<VtAcceleration>,
+}
+
+impl Shared {
+    pub(in crate::stream) fn set_decoder(
+        &self,
+        name: String,
+        vt_acceleration: Option<VtAcceleration>,
+    ) {
+        *lock(&self.decoder) = DecoderDescription {
+            name,
+            vt_acceleration,
+        };
+    }
+
+    pub(super) fn clear_vt_decoder(&self) {
+        let mut decoder = lock(&self.decoder);
+        if decoder.vt_acceleration.is_some() {
+            *decoder = DecoderDescription::default();
+        }
+    }
+}
 
 /// A decoded picture waiting to be shown.
 pub struct Decoded {
@@ -43,6 +73,28 @@ pub struct Decoded {
     pub visible: Option<(i32, i32)>,
 }
 
+/// How many bytes the last frames took, by their number, for frame generation (`frame_gen`) and the
+/// pointer's refreshes (`pointer_refresh`), which know repeats by them.
+#[derive(Debug, Default)]
+pub struct FrameSizes([AtomicU64; 16]);
+
+impl FrameSizes {
+    pub fn note(&self, number: u32, bytes: usize) {
+        let value = u64::from(number) << 32 | bytes.min(u32::MAX as usize) as u64;
+        self.0[number as usize % self.0.len()].store(value, Ordering::Relaxed);
+    }
+
+    /// 0 when it is not known any more.
+    pub fn of(&self, number: u32) -> u32 {
+        let value = self.0[number as usize % self.0.len()].load(Ordering::Relaxed);
+        if (value >> 32) as u32 == number {
+            value as u32
+        } else {
+            0
+        }
+    }
+}
+
 /// Something the UI should know about.
 pub enum Notice {
     Reconnecting(usize),
@@ -58,6 +110,8 @@ pub enum Notice {
     DecoderFallback(String),
     /// Hardware still decodes the stream, but another decoder or on a longer way: a toast only.
     DecoderChanged(String),
+    /// Automatic's GPU check left this stream to FFmpeg: a toast, always shown once.
+    NativeFallback(String),
     /// The GPU PyroWave decoder broke, or a decoder kept failing with no picture; the stream
     /// ends with this message (nothing falls back).
     DecoderFailed(String),
@@ -102,7 +156,7 @@ pub enum Notice {
     /// A Foundation PC's answer to a network report; None when the report failed.
     HostAbrAction(Option<nightjar_core::http::foundation::AbrAction>),
     /// A step of the stream doctor's bitrate trial came back.
-    HealthTrial(super::super::doctor::TrialOutcome),
+    HealthTrial(super::super::doctor::TrialOutcome, bool),
     /// The Stream Doctor's read of the host's doctor, or the host's answer to a remedy.
     Doctor(super::super::doctor_v2::Answer),
     /// The network watcher saw this device change networks; true when it came back after the
@@ -115,6 +169,8 @@ pub enum Notice {
         generation: u32,
         result: Result<nightjar_core::http::HardwareMetrics, nightjar_core::http::HostApiError>,
     },
+    /// A client start or end command failed or did not finish; the text is the short notice.
+    ClientCommand(String),
 }
 
 #[derive(Default)]
@@ -191,7 +247,10 @@ pub struct Shared {
     pub fps_millihz: AtomicU32,
     pub decode_window: Mutex<DecodeWindow>,
     pub host_client: Mutex<Option<Arc<nightjar_core::http::HostClient>>>,
+    /// The launch reply identifies this stream's game, even after a Home poll finds another.
+    pub game_target: Mutex<(bool, Option<GameTarget>)>,
     pub frames: Mutex<VecDeque<Decoded>>,
+    pub frame_sizes: FrameSizes,
     /// The pacer's queue (`Pacer::with_backlog`), reachable from the decoder thread for `evict_oldest`.
     pub pacer_backlog: Arc<Mutex<VecDeque<super::super::present::Pending>>>,
     pub notices: Mutex<Vec<Notice>>,
@@ -203,10 +262,13 @@ pub struct Shared {
     pub host_reason: Mutex<Option<String>>,
     /// The game another device plays, which this start would close: named in the question.
     pub replaces: Mutex<Option<nightjar_core::http::PlayingOn>>,
+    /// The named game and generation for this particular replacement question.
+    pub pause_offer: Mutex<Option<nightjar_policy::quick_suspend::PauseOffer>>,
     /// The connect attempt whose listener may still end the stream; changed only with
     /// `notices` locked, so a late termination of an earlier attempt is dropped, not queued.
     attempt: AtomicU32,
-    pub decoder_name: Mutex<String>,
+    pub(in crate::stream) decoder: Mutex<DecoderDescription>,
+    pub native_fallback: std::sync::atomic::AtomicBool,
     /// The coded size of a packed full chroma stream whose pictures are rebuilt from memory
     /// (`packed_from_memory`), for the stream doctor.
     pub packed_from_memory: Mutex<Option<(i32, i32)>>,
@@ -244,6 +306,9 @@ pub struct Shared {
     /// Another sound output picked during the stream, by the name the pickers list it under (empty:
     /// the system's default), until the audio thread has moved the sound there.
     pub audio_output_picked: Mutex<Option<String>>,
+    /// What "Sound buffer: Automatic" settled on, and the way the sound takes
+    /// (`audio_memory::way`), until the app has kept it with the PC.
+    pub sound_settled: Mutex<Option<(String, nightjar_policy::audio_memory::Settled)>>,
     /// The output places the stream's surround around the player right now (Spatial sound).
     pub sound_placed: Arc<std::sync::atomic::AtomicBool>,
     /// SDL opened a microphone in this stream. On iOS SDL then owns the audio session and gives it
@@ -279,19 +344,34 @@ pub struct DecodeWindow {
 }
 
 impl Shared {
+    pub fn quit_target(&self) -> Result<Option<GameTarget>, nightjar_core::http::Error> {
+        let (targeted, game) = lock(&self.game_target).clone();
+        if targeted && game.is_none() {
+            return Err(nightjar_core::http::Error::Status {
+                code: 409,
+                message: crate::strings::tr("The running app changed").into(),
+            });
+        }
+        Ok(game)
+    }
+
     pub fn new(waker: Waker, queue_limit: usize) -> Arc<Self> {
         Arc::new(Self {
             fps_millihz: AtomicU32::new(60_000),
             decode_window: Mutex::new(DecodeWindow::default()),
             host_client: Mutex::new(None),
+            game_target: Mutex::new((true, None)),
             frames: Mutex::new(VecDeque::new()),
+            frame_sizes: FrameSizes::default(),
             pacer_backlog: Default::default(),
             notices: Mutex::new(Vec::new()),
             last_failure: Mutex::new(None),
             host_reason: Mutex::new(None),
             replaces: Mutex::new(None),
+            pause_offer: Mutex::new(None),
             attempt: AtomicU32::new(0),
-            decoder_name: Mutex::new(String::new()),
+            decoder: Mutex::default(),
+            native_fallback: std::sync::atomic::AtomicBool::new(false),
             packed_from_memory: Mutex::new(None),
             controller_audio: GuardedList::new(),
             counters: Counters::default(),
@@ -307,6 +387,7 @@ impl Shared {
             render_device_lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio_devices_changed: AtomicU64::new(0),
             audio_output_picked: Mutex::new(None),
+            sound_settled: Mutex::new(None),
             sound_placed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sdl_microphone: std::sync::atomic::AtomicBool::new(false),
             keep_decoder: std::sync::atomic::AtomicBool::new(false),
@@ -552,6 +633,19 @@ impl Listener for Events {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_quit_keeps_the_launch_target_and_never_promotes_a_guest() {
+        let shared = Shared::new(Arc::new(|| {}), 8);
+        let target = GameTarget::parse("7.321cc676-7410-4bdf-bd40-ad077d399d19.1").unwrap();
+        *lock(&shared.game_target) = (true, Some(target.clone()));
+        let queued = shared.quit_target().unwrap();
+        *lock(&shared.game_target) = (true, None);
+        assert!(shared.quit_target().is_err());
+        assert_eq!(queued, Some(target));
+        *lock(&shared.game_target) = (false, None);
+        assert_eq!(shared.quit_target().unwrap(), None);
+    }
 
     #[test]
     fn decode_totals_never_split_duration_from_sample_count() {

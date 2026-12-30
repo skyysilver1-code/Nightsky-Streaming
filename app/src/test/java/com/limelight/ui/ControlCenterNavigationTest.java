@@ -44,6 +44,145 @@ import static org.junit.Assert.*;
 @Config(sdk = 34, application = Application.class, qualifiers = ControlCenterTest.HANDHELD)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class ControlCenterNavigationTest {
+    @Test
+    public void theFirstPageIsOneRowOfFourToTenActionsPlusMoreOnEveryKindOfStream() {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            for (NvApp.Role role : NvApp.Role.values()) {
+                for (String fixture : List.of("rubylight-serverinfo.xml", "sunshine-serverinfo.xml",
+                        "butterpollo-viewer-serverinfo.xml")) {
+                    StreamMenu.Options state = options(fixture, role);
+                    List<StreamMenu.Item> chosen = new ArrayList<>();
+                    StreamMenu menu = new StreamMenu(activity, () -> state, chosen::add);
+                    menu.show();
+                    String what = role + " on " + fixture;
+                    assertNull(what + ": the modules are not made yet", menu.sheet().railView());
+                    assertSame(what + ": the focus starts on Return", menu.row(CLOSE), menu.sheet().page().firstAction());
+                    List<View> row = new ArrayList<>(menu.sheet().line().startTiles());
+                    row.add(menu.sheet().line().middle());
+                    row.addAll(menu.sheet().line().endTiles());
+                    // More is excluded, Return to stream is included.
+                    int actions = row.size() - 1;
+                    assertTrue(what + " has " + actions, actions >= 4 && actions <= 10);
+                    // The ways out are the last of the row, and More is right before them.
+                    int exits = role == NvApp.Role.STREAM && menu.row(QUIT_GAME) != null ? 2 : 1;
+                    assertSame(what, menu.row(DISCONNECT), row.get(row.size() - exits));
+                    assertSame(what, menu.row(MORE), row.get(row.size() - exits - 1));
+                    assertEquals("Leave", menu.row(DISCONNECT).getText().toString());
+                    assertNull(menu.row(SUSPEND_GAME));
+                    assertNull(menu.row(RESUME_GAME));
+                    menu.row(MORE).performClick();
+                    assertEquals(View.VISIBLE, menu.sheet().railView().getVisibility());
+                    menu.back();
+                    assertNotNull(menu.row(MORE));
+                    menu.back();
+                    assertFalse(menu.sheet().isShowing());
+                    assertTrue(chosen.isEmpty());
+                }
+            }
+        }
+    }
+
+    @Test @Config(qualifiers = "w852dp-h393dp-land-xxhdpi")
+    public void compactDockKeepsTheNetworkDelayOnScreenWithControllerHints() throws Exception {
+        assertCompactHeader("Network");
+    }
+
+    @Test @Config(qualifiers = "de-w852dp-h393dp-land-xxhdpi")
+    public void compactDockKeepsTheLocalizedNetworkDelayOnScreen() throws Exception {
+        assertCompactHeader("Netzwerk");
+    }
+
+    private static void assertCompactHeader(String network) throws Exception {
+        StreamMenu.gamepadForTest = true;
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            StreamMenu.Options state = everything(NvApp.Role.STREAM);
+            state.streamWidth = 2560;
+            state.streamHeight = 1440;
+            state.streamFps = 144;
+            state.videoFormat = 0x0200;
+            state.hdr = true;
+            state.connection = new com.limelight.console.ConnectionInfo("Gaming PC", 0x0200, 2560, 1440, 144, 40000, null, 84);
+            StreamMenu menu = new StreamMenu(activity, () -> state, item -> { });
+            menu.show();
+            layOut(activity, menu);
+            ControlCenterDock dock = menu.sheet();
+            String facts = network + " 84 ms · 2560 × 1440 · 144 fps";
+            // The row's own line has the figures alone, whole, and a screen reader hears all of them.
+            assertFalse(dock.hint(true).isShown());
+            MaterialButton pill = menu.row(OVERLAY_PAGE);
+            assertTrue(pill.isShown());
+            assertTrue(pill.getText().toString(), pill.getText().toString().contains("144 fps") && pill.getText().toString().contains("84 ms"));
+            for (int line = 0; line < pill.getLayout().getLineCount(); line++) assertEquals(0, pill.getLayout().getEllipsisCount(line));
+            assertTrue(String.valueOf(pill.getContentDescription()), pill.getContentDescription().toString().contains(facts + " · HEVC HDR"));
+            for (boolean page : new boolean[] {false, true}) {
+                if (page) dock.railEntry(menu.module()).performClick();
+                else menu.row(MORE).performClick();
+                layOut(activity, menu);
+                assertEquals("a page is stepped on from", page, dock.hint(true).isShown());
+                assertTrue(dock.subtitle().isShown());
+                assertEquals(facts + " · HEVC HDR", dock.subtitle().getText().toString());
+                android.text.Layout line = dock.subtitle().getLayout();
+                // Whole, the codec too. Beside Return's own button the grid's title is narrower, and may take one line more.
+                int last = line.getLineCount() - 1;
+                assertTrue(last <= (page ? 1 : 2));
+                for (int i = 0; i <= last; i++) assertEquals("cut on " + (page ? "a page" : "More") + ": " + line.getText(), 0, line.getEllipsisCount(i));
+                assertEquals((facts + " · HEVC HDR").length(), line.getLineEnd(last));
+            }
+            menu.sheet().dismiss();
+        }
+    }
+
+    @Test
+    public void qualityAndMoreReturnFocusToTheirOwnShortcut() throws Exception {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            StreamMenu.Options state = everything(NvApp.Role.STREAM);
+            state.rateChange = true;
+            state.quickSuspendOffered = true;
+            state.gates = java.util.Collections.singleton("quick_suspend");
+            List<StreamMenu.Item> chosen = new ArrayList<>();
+            StreamMenu menu = new StreamMenu(activity, () -> state, chosen::add);
+            menu.show();
+            settle();
+            byKeys(menu.sheet().panel());
+            layOut(activity, menu);
+            assertEquals("Pause", menu.row(SUSPEND_GAME).getText().toString());
+            state.quickSuspendPaused = true;
+            menu.refresh();
+            assertNull(menu.row(SUSPEND_GAME));
+            assertNotNull(menu.row(RESUME_GAME));
+            assertNull(menu.row(BITRATE));
+            menu.row(RATE_CHANGE).performClick();
+            settle();
+            assertEquals(ControlCenterModel.PICTURE, menu.module());
+            // The row is the one slider now, and Back returns to the tile it was opened from.
+            assertSame(menu.track().slider, menu.bitrateSlider());
+            assertSame(menu.sheet().line().middle(), menu.track());
+            assertSame(menu.bitrateSlider(), menu.sheet().getCurrentFocus());
+            menu.back();
+            assertSame(menu.row(RATE_CHANGE), menu.sheet().getCurrentFocus());
+            // A wheel shortcut opens the page, where the exact value stands over the slider in one tile.
+            menu.openQuality(RATE_CHANGE);
+            settle();
+            assertEquals(ControlCenterModel.PICTURE, menu.module());
+            assertNull(menu.track());
+            assertSame(menu.bitrateSlider(), menu.sheet().getCurrentFocus());
+            assertSame(menu.row(RATE_CHANGE).getParent().getParent(), menu.bitrateSlider().getParent().getParent());
+            menu.back();
+            assertSame(menu.row(RATE_CHANGE), menu.sheet().getCurrentFocus());
+            menu.row(MORE).performClick();
+            menu.back();
+            assertSame(menu.row(MORE), menu.sheet().getCurrentFocus());
+            assertTrue(chosen.isEmpty());
+            menu.sheet().dismiss();
+        }
+    }
+
     @Before
     public void aDeviceThatDoesNotBlur() {
         quietDevice();
@@ -78,7 +217,8 @@ public class ControlCenterNavigationTest {
 
     /**
      * Over a split screen the Control Center is where it is over one stream: a dock on a sideways phone, although each side
-     * is an upright half, which a sheet from the bottom would fit; and the side switch takes the title's place, not the page's.
+     * is an upright half, which a sheet from the bottom would fit; and the side switch stands on the row, which has no title, and
+     * under a module's.
      */
     @Test
     @Config(qualifiers = "w320dp-h360dp-port-xxhdpi")
@@ -96,17 +236,30 @@ public class ControlCenterNavigationTest {
             float density = half.getResources().getDisplayMetrics().density;
             half.over.getDecorView().layout(0, 0, Math.round(640 * density), Math.round(360 * density));
             state.split = split(1, tab -> { });
-            ControlCenterDock dock = open(half, state, new ArrayList<>(), null).sheet();
+            StreamMenu menu = open(half, state, new ArrayList<>(), null);
+            ControlCenterDock dock = menu.sheet();
             assertEquals(ControlCenterModel.DOCK, dock.placement());
-            assertEquals("Hades and Celeste are named in the switch", View.GONE, header(dock).getVisibility());
+            ViewGroup column = (ViewGroup) dock.side(0).getParent().getParent();
+            assertSame(dock.panel(), column);
+            assertSame("the title says which module it is", title(dock), column.getChildAt(0));
+            assertEquals(View.VISIBLE, title(dock).getVisibility());
+            assertSame("the sides under it", dock.side(0).getParent(), column.getChildAt(1));
+            assertEquals(View.VISIBLE, ((View) dock.side(0).getParent()).getVisibility());
+
+            menu.back();
+            assertEquals(View.VISIBLE, ((View) dock.side(0).getParent()).getVisibility());
+            menu.back();
+            assertEquals("Hades and Celeste are named in the switch", View.GONE, title(dock).getVisibility());
+            assertSame("over the row", dock.line().pill.notes, dock.side(0).getParent().getParent());
             assertEquals(View.VISIBLE, ((View) dock.side(0).getParent()).getVisibility());
         }
     }
 
-    // The title's row, over the side switch in the panel's column.
-    private static View header(ControlCenterDock dock) {
-        ViewGroup column = (ViewGroup) dock.side(0).getParent().getParent();
-        return column.getChildAt(0);
+    // The title's row, at the top of the panel's column.
+    private static View title(ControlCenterDock dock) {
+        View at = dock.subtitle();
+        while (at.getParent() != dock.panel()) at = (View) at.getParent();
+        return at;
     }
 
     /** One Control Center for both sides: it names them, and the left stick's click, F6 or the other's pill shows that one. */
@@ -167,8 +320,11 @@ public class ControlCenterNavigationTest {
             assertSame("not on what ends the side", side.row(SPLIT_LAYOUT), share.focusSearch(View.FOCUS_DOWN));
             side.row(SPLIT_SELECTOR).performClick();
             side.row(SPLIT_LAYOUT).performClick();
-            side.row(SPLIT_END).performClick();
-            assertEquals(Arrays.asList(SPLIT_SELECTOR, SPLIT_LAYOUT, SPLIT_END), chosen);
+            ArrayList<View> leaves = new ArrayList<>();
+            side.sheet().panel().findViewsWithText(leaves, "Leave", View.FIND_VIEWS_WITH_TEXT);
+            assertEquals("only the shared footer may leave the side", List.of(side.row(DISCONNECT)), leaves);
+            side.row(DISCONNECT).performClick();
+            assertEquals(Arrays.asList(SPLIT_SELECTOR, SPLIT_LAYOUT, DISCONNECT), chosen);
         }
     }
 
@@ -199,8 +355,7 @@ public class ControlCenterNavigationTest {
                 press(menu, KeyEvent.KEYCODE_BUTTON_R2);
                 assertEquals(tabs.get(at), menu.module());
                 assertEquals("as the policy steps", menu.dock().step(tabs.get(at - 1), true), menu.module());
-                assertTrue(dock.railEntry(tabs.get(at)).isSelected());
-                assertFalse(dock.railEntry(tabs.get(at - 1)).isSelected());
+                assertEquals("the title says so", activity.getString(ControlCenterCards.label(tabs.get(at))), dock.heading().toString());
                 assertFalse(tabs.get(at) + " has something to choose", menu.entries().isEmpty());
             }
             press(menu, KeyEvent.KEYCODE_BUTTON_R2);
@@ -289,7 +444,7 @@ public class ControlCenterNavigationTest {
     }
 
     @Test
-    public void aModuleWithNothingIsLeftOffTheRailAndSteppedOver() throws Exception {
+    public void aModuleWithNothingIsLeftOutOfTheGridAndSteppedOver() throws Exception {
         StreamMenu.gamepadForTest = true;
         try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
             Activity activity = controller.get();
@@ -332,7 +487,7 @@ public class ControlCenterNavigationTest {
     }
 
     @Test @Config(qualifiers = TELEVISION)
-    public void aRemoteReachesTheRailStepsAlongItAndEntersThePage() throws Exception {
+    public void aRemoteReachesTheModulesMovesAmongThemAndEntersThePage() throws Exception {
         StreamMenu.gamepadForTest = false;
         try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
             Activity activity = controller.get();
@@ -347,29 +502,31 @@ public class ControlCenterNavigationTest {
             dock.focusFirstAction();
             View card = dock.getCurrentFocus();
             assertSame(menu.grid().getChildAt(0), card);
-            MaterialButton entry = dock.railEntry(modules.get(0));
-            assertSame("Up from the top row reaches the chosen module", entry, card.focusSearch(View.FOCUS_UP));
-            assertTrue(entry.requestFocus());
-            assertTrue(dock.railFocused());
+            View arrow = dock.panel().findViewById(R.id.action_sheet_back);
+            assertSame("Up from the top row reaches the way back to the modules", arrow, card.focusSearch(View.FOCUS_UP));
+            assertTrue(arrow.requestFocus());
+            press(menu, KeyEvent.KEYCODE_DPAD_CENTER);
+            layOut(activity, menu);
+            assertEquals("on the module it came from", modules.get(0), dock.focusedModule());
 
-            // On the modules, Left and Right step along them and keep the focus on the chosen one.
-            press(menu, KeyEvent.KEYCODE_DPAD_LEFT);
-            assertEquals("it stops at the first", modules.get(0), menu.module());
-            press(menu, KeyEvent.KEYCODE_DPAD_RIGHT);
+            // Among the modules the arrows move the focus alone, three to a row, and hold at the first.
+            assertNull("nothing before the first", within(dock, dock.getCurrentFocus().focusSearch(View.FOCUS_LEFT)));
+            assertSame(dock.railEntry(modules.get(1)), dock.getCurrentFocus().focusSearch(View.FOCUS_RIGHT));
+            assertTrue(dock.railEntry(modules.get(1)).requestFocus());
+            assertSame(dock.railEntry(modules.get(2)), dock.getCurrentFocus().focusSearch(View.FOCUS_RIGHT));
+            assertSame(dock.railEntry(modules.get(4)), dock.getCurrentFocus().focusSearch(View.FOCUS_DOWN));
+            assertSame(dock.railEntry(modules.get(0)), dock.getCurrentFocus().focusSearch(View.FOCUS_LEFT));
+            for (String module : modules) assertTrue("every module is a stop for the D-pad", dock.railEntry(module).isFocusable());
+            assertEquals("and opens nothing", modules.get(0), menu.module());
+            // OK enters the module's page on its first card or row, and Back is on that module again.
+            press(menu, KeyEvent.KEYCODE_DPAD_CENTER);
+            layOut(activity, menu);
             assertEquals(modules.get(1), menu.module());
-            assertSame(dock.railEntry(modules.get(1)), dock.getCurrentFocus());
-            assertFalse("only the chosen module is a stop for the D-pad", dock.railEntry(modules.get(0)).isFocusable());
-            press(menu, KeyEvent.KEYCODE_DPAD_RIGHT);
-            assertEquals(modules.get(2), menu.module());
-            press(menu, KeyEvent.KEYCODE_DPAD_LEFT);
-            assertEquals(modules.get(1), menu.module());
-            assertTrue(dock.railFocused());
-            // Down or OK enters the tab's page on its first card or row.
-            press(menu, KeyEvent.KEYCODE_DPAD_DOWN);
-            assertFalse(dock.railFocused());
+            assertNull(dock.focusedModule());
             assertNotNull(dock.page().firstAction());
             assertSame(dock.page().firstAction(), dock.getCurrentFocus());
-            assertTrue(dock.railEntry(modules.get(1)).requestFocus());
+            dock.onBackPressed();
+            assertEquals(modules.get(1), dock.focusedModule());
             press(menu, KeyEvent.KEYCODE_DPAD_CENTER);
             assertSame(dock.page().firstAction(), dock.getCurrentFocus());
             assertEquals(modules.get(1), menu.module());
@@ -382,10 +539,20 @@ public class ControlCenterNavigationTest {
             assertEquals(StreamMenu.Page.MAIN, menu.page());
             assertTrue(dock.isShowing());
             dock.onBackPressed();
+            assertEquals(ControlCenterModel.PICTURE, dock.focusedModule());
+            dock.onBackPressed();
+            assertNotNull(menu.row(MORE));
+            assertSame("where the modules were opened", menu.row(MORE), dock.getCurrentFocus());
+            dock.onBackPressed();
             settle();
             assertFalse(dock.isShowing());
             assertTrue(chosen.isEmpty());
         }
+    }
+
+    /** A module's tile, or null for anything else. */
+    private static View within(ControlCenterDock dock, View view) {
+        return view != null && view.getParent() == dock.railView() ? view : null;
     }
 
     @Test
@@ -412,13 +579,13 @@ public class ControlCenterNavigationTest {
 
             StreamMenu again = open(activity, state, chosen, session);
             assertEquals(ControlCenterModel.PC, again.module());
-            assertTrue(again.sheet().railEntry(ControlCenterModel.PC).isSelected());
+            assertEquals(activity.getString(ControlCenterCards.label(ControlCenterModel.PC)), again.sheet().heading().toString());
             again.sheet().onWindowFocusChanged(true);
             assertSame("the focus is back where it was", again.row(HOST_STATUS), again.sheet().getCurrentFocus());
             // Left on a way out, it never opens there: OK right after opening must not disconnect.
             byKeys(again.sheet().panel());
             assertTrue(again.row(DISCONNECT).requestFocus());
-            again.sheet().onBackPressed();
+            again.sheet().dismiss();
             settle();
             assertEquals(ControlCenterModel.PC, session.module);
             assertNull(session.focused);

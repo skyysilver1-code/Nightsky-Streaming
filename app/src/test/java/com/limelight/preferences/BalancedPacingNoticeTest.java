@@ -32,6 +32,9 @@ import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowDialog;
 import org.robolectric.shadows.ShadowLooper;
+import org.robolectric.util.ReflectionHelpers;
+
+import java.lang.ref.WeakReference;
 
 /** Nightsky keeps Low latency as its default pacing, so nobody is asked about Balanced. */
 @RunWith(RobolectricTestRunner.class)
@@ -51,8 +54,15 @@ public class BalancedPacingNoticeTest {
         }
     }
 
+    private static WeakReference<AlertDialog> shown() {
+        return ReflectionHelpers.getStaticField(BalancedPacingNotice.class, "shown");
+    }
+
     @Before
     public void setUp() {
+        // ShadowDialog.reset() leaves app statics from other screens in the same sandbox intact.
+        shown().clear();
+        DisplayFrameRatePolicy.vrrOfferedOverride = null;
         context = RuntimeEnvironment.getApplication();
         prefs = PreferenceManager.getDefaultSharedPreferences(context);
         clear();
@@ -63,6 +73,8 @@ public class BalancedPacingNoticeTest {
     public void tearDown() {
         DisplayFrameRatePolicy.vrrOfferedOverride = null;
         controller.pause().stop().destroy();
+        ShadowLooper.idleMainLooper();
+        assertNull("destroy releases the notice", shown().get());
         clear();
     }
 

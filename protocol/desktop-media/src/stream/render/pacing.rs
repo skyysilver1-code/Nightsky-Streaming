@@ -86,9 +86,9 @@ impl Streaming {
 
     /// Refreshes each V-Sync picture is held for (fractional V-Sync,
     /// `nightjar_policy::vsync::refreshes_per_frame`): the multiple the display's refresh is of the
-    /// stream's rate, with the setting on, V-Sync pacing and VRR not actively driving the display
-    /// (when VRR falls back to V-Sync on a fixed-refresh or windowed display, fractional V-Sync
-    /// engages). The stream holds each picture itself (`hold_for_turn`), whatever the swap chain's
+    /// stream's rate, with the setting on, frame generation not filling them, V-Sync pacing and VRR
+    /// not actively driving the display (when VRR falls back to V-Sync on a fixed-refresh or windowed
+    /// display, fractional V-Sync engages). The stream holds each picture itself (`hold_for_turn`), whatever the swap chain's
     /// sync interval.
     pub(super) fn vsync_refreshes(&mut self) -> u32 {
         let Some(refresh_hz) = self.active_display().reported_refresh_hz() else {
@@ -112,6 +112,11 @@ impl Streaming {
         if refreshes <= 1 {
             return refreshes;
         }
+        // The refreshes between go to generated pictures: each of the stream's own is shown at the next
+        // refresh, so none later than held for its turn.
+        if self.frame_gen_takes_refreshes() {
+            return 1;
+        }
         match self.held_times() {
             phase::HeldTimes::Told => refreshes,
             // Wayland's feedback before its first answer was due: nothing to say yet.
@@ -130,12 +135,15 @@ impl Streaming {
     /// The sync interval the renderer gets for `interval`, the pacing's. Balanced's grid hands over
     /// one picture a refresh: V-Sync's queue would keep a late one, and all after it, a refresh
     /// behind, so where it can, the display takes the newest picture instead (`sdl::shows_newest`).
+    /// So it does while frame generation fills the refreshes (`frame_gen_wants_newest`).
     /// Under gamescope a V-Sync stream whose presents were found held in gamescope's FIFO queue asks
     /// for MAILBOX with V-Sync off (`watch_gamescope_fifo`, Nightjar #181), and the other modes take
     /// IMMEDIATE again (`present::prefers_immediate`). Elsewhere, and until then, it is `interval`.
     #[cfg(target_os = "linux")]
     pub(super) fn linux_interval(&self, renderer: *mut SDL_Renderer, interval: i32) -> i32 {
-        if self.pacer.host_grid() && crate::sdl::shows_newest(renderer) {
+        let newest = (self.pacer.host_grid() || self.frame_gen_wants_newest())
+            && crate::sdl::shows_newest(renderer);
+        if newest {
             crate::sdl::prefer_mailbox(renderer);
             return 0;
         }
@@ -480,8 +488,13 @@ impl Streaming {
                 );
             }
         }
-        if !syncs && (self.pacer.mode != PacingMode::HostTimes || !self.keeper_repeats) {
+        if !syncs && (self.pacer.mode != PacingMode::HostTimes || !self.repeats.by_stream()) {
             return false;
+        }
+        // The one before may be for the desktop's pointer and still wait to be on the screen.
+        #[cfg(windows)]
+        if self.pointer_goes_first() {
+            return true;
         }
         // A picture that has to wait has its drawing finished meanwhile, bounded by the wait we
         // already owe (the rest of the active scan or a predecessor flip on its way) and the
@@ -578,7 +591,11 @@ impl Streaming {
     /// How long ago the present before this one was issued (ns), while it is still on its way to a
     /// display that `sample` reads as idle (`scan_sync::on_its_way`); None once it has started its
     /// scan, or `scan_sync::LANDING_LIMIT_NS` after it.
-    fn flip_on_its_way(&self, beam: &scanline::Beam, sample: &scanline::Sample) -> Option<u64> {
+    pub(in crate::stream) fn flip_on_its_way(
+        &self,
+        beam: &scanline::Beam,
+        sample: &scanline::Sample,
+    ) -> Option<u64> {
         let since_present_ns =
             session::now_us().saturating_sub(self.flip_guard.last_flip_us?) * 1000;
         let idle = beam.scan_left_ns(sample).is_none();
@@ -724,8 +741,50 @@ impl Streaming {
         }
     }
 
+    /// Whether each present waits until the screen took the one before (`glass_turn`): on a Wayland
+    /// desktop. gamescope has a queue of its own to keep short, tearing presents do not queue, the
+    /// pacings that show every picture keep theirs, and Balanced on the refresh grid and generated
+    /// pictures are timed to the refresh. V-Sync takes turns only while its pictures come fast enough
+    /// to queue; under VRR they also tell when the screen refreshed (`even_refresh`).
+    #[cfg(target_os = "linux")]
+    pub(super) fn sync_turns(&mut self, renderer: *mut SDL_Renderer) {
+        let refresh_us = refresh_period_us(self.active_refresh_hz());
+        self.turns = self.on_wayland
+            && self.glass.answers()
+            && self.split.is_none()
+            && (self.pacer).may_take_turns(self.glass.turn.as_fast_as(refresh_us))
+            && !self.frame_gen_takes_refreshes()
+            && !self.kms_engaged()
+            && !crate::sdl::tears(renderer)
+            && self.active_display().reported_refresh_hz().is_some()
+            && self.glass.turn.at_a_time().is_some()
+            && super::super::wl_scanout::env_on(super::super::glass_turn::GLASS_TURN_ENV);
+        if self.turns && !std::mem::replace(&mut self.turns_said, true) {
+            eprintln!("nightjar: pacing: each present waits until the screen took the last one");
+        }
+        self.pacer.set_turns(self.turns);
+    }
+
+    /// This side of a split screen presents no more, so it waits for no answer.
+    pub fn steps_aside(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.turns = false;
+            self.pacer.set_turns(false);
+        }
+    }
+
+    /// Until when a present waits for that.
+    #[cfg(target_os = "linux")]
+    pub(in crate::stream) fn glass_turn_us(&self, now_us: u64) -> Option<u64> {
+        let refresh_us = refresh_period_us(self.active_refresh_hz());
+        (self.turns)
+            .then(|| self.glass.turn.waits_until_us(refresh_us, now_us))
+            .flatten()
+    }
+
     /// When the next picture that already waits is due.
-    pub(super) fn next_picture_us(&self) -> Option<u64> {
+    pub(in crate::stream) fn next_picture_us(&self) -> Option<u64> {
         match (self.pacer.next_due(), self.skipped.due_us()) {
             (Some(due), Some(skipped)) => Some(due.min(skipped)),
             (due, skipped) => due.or(skipped),
@@ -736,10 +795,7 @@ impl Streaming {
     /// refreshing on present and whose scan it calibrated, and off otherwise (`lfc::Keeper`).
     pub(in crate::stream) fn sync_keeper(&mut self) {
         let scan_us = (self.vrr.lfc
-            && matches!(
-                self.pacer.mode,
-                PacingMode::Immediate | PacingMode::HostTimes
-            )
+            && self.repeats.runs(self.pacer.mode, self.vrr.sync)
             && self.vrr.display_vrr())
         .then(|| {
             self.race_probe
@@ -755,31 +811,70 @@ impl Streaming {
             (None, Some(keeper)) if self.keeper_on => keeper.forget(),
             (None, _) => {}
         }
+        // A move drops the beam, but so does measuring the same display again.
+        if let (Some(keeper), Some(probe)) = (self.keeper.as_mut(), self.race_probe.as_ref()) {
+            keeper.on_monitor(probe.moves());
+        }
         if scan_us.is_some() != self.keeper_on {
             self.keeper_on = scan_us.is_some();
             match scan_us {
-                Some(scan_us) if self.keeper_repeats => eprintln!(
-                    "nightjar: VRR low frame rate: the stream repeats pictures before the panel does (NIGHTJAR_VRR_LFC=1; a scan takes {:.2} ms)",
+                Some(scan_us) if self.repeats.by_stream() => eprintln!(
+                    "nightjar: VRR low frame rate: the stream repeats pictures before the panel does (a scan takes {:.2} ms)",
                     scan_us as f64 / 1e3
                 ),
                 Some(_) => eprintln!(
                     "nightjar: VRR low frame rate: counting the pictures that meet a scan (NIGHTJAR_VRR_LFC=count), the display repeats pictures itself"
                 ),
                 None => {
-                    eprintln!("nightjar: VRR low frame rate: off, the display's scan is not known")
+                    eprintln!(
+                        "nightjar: VRR low frame rate: off, the display's scan is not known or the pacing changed"
+                    )
                 }
             }
         }
+    }
+
+    /// When the held picture goes to a VRR panel again. Not with frame generation, whose pictures
+    /// fill the same gaps, nor in split screen, where two streams share one present.
+    fn lfc_due_us(&self, now_us: u64) -> Option<u64> {
+        self.lfc_times_us(now_us).map(|(due, _)| due)
+    }
+
+    /// When the wait before that repeat looks at its time again (`lfc::Keeper::look_us`).
+    pub(super) fn lfc_look_us(&self, now_us: u64) -> Option<u64> {
+        self.lfc_times_us(now_us).map(|(_, look)| look)
+    }
+
+    fn lfc_times_us(&self, now_us: u64) -> Option<(u64, u64)> {
+        if !self.keeper_on
+            || !self.repeats.by_stream()
+            || !self.first_frame
+            || self.split.is_some()
+            || self.frame_gen_takes_refreshes()
+        {
+            return None;
+        }
+        let keeper = self.keeper.as_ref()?;
+        #[cfg(windows)]
+        let incoming = self.session.incoming_video_timestamp();
+        #[cfg(not(windows))]
+        let incoming = None;
+        let waiting = self.next_picture_us();
+        let due = keeper.repeat_due_us(waiting, incoming, now_us)?;
+        let look = match waiting {
+            Some(_) => due,
+            None => keeper.look_us(due, incoming, now_us),
+        };
+        Some((due, look))
     }
 
     /// Whether the held picture goes to the display again now, so a VRR panel does not refresh
     /// by itself into the next picture (`lfc::Keeper`). The scan line is read first: a scan under
     /// way, the panel's own or one that began late, is the refresh already.
     pub(super) fn lfc_repeat(&mut self, now: u64) -> bool {
-        if !self.keeper_on || !self.keeper_repeats || !self.first_frame {
+        if !self.lfc_due_us(now).is_some_and(|due| now >= due) {
             return false;
         }
-        let next = self.next_picture_us();
         let reading = self
             .race_probe
             .as_ref()
@@ -787,14 +882,13 @@ impl Streaming {
         let Some(keeper) = self.keeper.as_mut() else {
             return false;
         };
-        if !keeper.due_us(next).is_some_and(|due| now >= due) {
-            return false;
-        }
         let Some((beam, sample)) = reading else {
             // The scan line is gone: nothing says when the panel refreshes.
             keeper.forget();
             return false;
         };
+        #[cfg(windows)]
+        let read_us = session::now_us();
         let since_scan_us = beam.since_scan_ns(&sample) / 1000;
         let scanning = beam.row_of(&sample).is_some();
         let seen = keeper.observe(now, since_scan_us, scanning, false);
@@ -808,7 +902,15 @@ impl Streaming {
             keeper.scan_under_way(now, since_scan_us);
             return false;
         }
-        !seen.foreign
+        if seen.foreign {
+            return false;
+        }
+        #[cfg(windows)]
+        self.screen_times.before_repeat(
+            read_us,
+            crate::stream::screen_times::Reading::new(&beam, sample.line),
+        );
+        true
     }
 
     /// Whether Frame Warp shows the held picture again now, its shift having moved
@@ -821,6 +923,10 @@ impl Streaming {
         let next_picture_us = self.next_picture_us();
         let refresh_hz = self.active_refresh_hz();
         let timing = frame_warp::Timing {
+            residual_shown: self
+                .frame_gen
+                .as_ref()
+                .and_then(|own| own.residual_shown(now)),
             refresh_us: refresh_period_us(refresh_hz),
             vsync: self.pacer.mode == PacingMode::Vsync,
             next_picture_us,

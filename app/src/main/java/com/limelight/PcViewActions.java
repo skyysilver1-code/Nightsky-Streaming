@@ -114,6 +114,11 @@ final class PcViewActions {
 
     private boolean onOtherAction(PcView.ComputerObject computer, int action) {
         switch (action) {
+            case HostMenu.HIDE_DEVICE:
+            case HostMenu.UNHIDE_DEVICE:
+                view.setDeviceHidden(computer, action == HostMenu.HIDE_DEVICE);
+                return true;
+
             case HostMenu.PAIR:
                 view.hostActions.pair(computer.details);
                 return true;
@@ -166,6 +171,14 @@ final class PcViewActions {
 
             case HostMenu.COOP:
                 view.hostActions.joinCoop(computer.details);
+                return true;
+
+            case HostMenu.STOP_SPEAKERS:
+                view.hostActions.stopSpeakers(computer.details);
+                return true;
+
+            case HostMenu.SPEAKERS_ONLY:
+                view.hostActions.speakersOnly(computer.details);
                 return true;
 
             case HostMenu.MIC_ONLY:

@@ -160,6 +160,46 @@ pub fn overlay_size_on(interface: f32, screen: &Screen) -> SizeOn {
     }
 }
 
+/// Sample the window once per visit to the settings page and again when
+/// its display changes. Return whether the page needs fresh display facts.
+pub fn sync_settings_display(
+    ctx: &egui::Context,
+    page: super::Screen,
+    visiting: &mut bool,
+    changed: bool,
+    probe: impl FnOnce() -> Option<Screen>,
+) -> bool {
+    let was_visiting = *visiting;
+    use super::Screen as Page;
+    *visiting = matches!(
+        page,
+        Page::Settings | Page::HostSettings(_) | Page::AppSettings(_) | Page::ProfileSettings(_)
+    );
+    if !*visiting || (was_visiting && !changed) {
+        return false;
+    }
+    if let Some(screen) = probe() {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("nightjar-overlay-screen"), screen));
+    }
+    true
+}
+
+/// Fit Interface scale to the same window before choosing an overlay size.
+pub fn overlay_for_window(ui_zoom: u32, screen: &Screen, window: Option<Vec2>) -> SizeOn {
+    let percent = zoom_percent(ui_zoom, screen.height_points, screen.os_scale);
+    overlay_size_on(fitted(percent, || window) as f32, screen)
+}
+
+pub(super) fn preview_size(ctx: &egui::Context, ui_zoom: u32) -> SizeOn {
+    let screen = ctx
+        .data(|d| d.get_temp::<Screen>(egui::Id::unique("nightjar-overlay-screen")))
+        .unwrap_or_else(|| {
+            let (height, scale) = super::monitor_height(ctx);
+            Screen::new(height, scale)
+        });
+    overlay_for_window(ui_zoom, &screen, super::window_size(ctx))
+}
+
 /// The same for a page of the launcher, which draws at Interface scale itself: `tv` in the TV's app.
 pub fn overlay_size_here(ctx: &egui::Context, tv: bool) -> SizeOn {
     let screen = Screen::new(None, ctx.native_pixels_per_point().unwrap_or(1.0));

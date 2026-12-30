@@ -2,6 +2,7 @@ package com.limelight.console;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ShortcutInfo;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -33,6 +34,7 @@ import com.limelight.utils.UiHelper;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -59,6 +61,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     static final String EXTRA_QUIET = "com.limelight.console.QUIET";
 
     private static final long DEBOUNCE_MS = 250;
+    private static final long TOUCH_CLOSES_MS = 500;
     /** As long as Pair stays off on a pairing link's question ({@code nightjar_policy::play_link}). */
     static final long LINK_PRESS_GUARD_MS = 1000;
     /** A store takes a moment to start the update it was asked for; the page then reads the PC again. */
@@ -73,6 +76,12 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         thread.setDaemon(true);
         return thread;
     });
+    /** Makes shortcuts, one at a time: a read of the PC can hold {@link #worker} for seconds. It has no thread until the first. */
+    private final ExecutorService shortcuts = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "console-shortcut");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final GameDetailView views = new GameDetailView(this);
     private final GameDetailOpenPlay openPlay = new GameDetailOpenPlay(this, handler);
     private final PictureSheet pictures = new PictureSheet(this, new PictureSheet.Screen() {
@@ -82,15 +91,25 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     });
 
     private HostFeed feed;
+    private GameClips clips;
     CoverLoaders covers;
     private volatile ConsoleRepository repository;
+    private boolean savedDrawn;
+    /** An automatic start closed the page: the stream comes up, no cover goes back. */
+    private boolean leftForStream;
     String hostUuid;
     int appId;
     String titleExtra;
     String hostNameExtra;
     private int generation;
+    /** Counts what ends a pressed Create shortcut: a pause, another game, a removed PC. */
+    private int shortcutGeneration;
+    /** A Create shortcut of this {@link #shortcutGeneration} is still on its way to the launcher. */
+    private boolean shortcutPending;
     /** When the page first came to the front, in the time of input events; 0 before that. */
     private long shownAt;
+    /** When a finger last left the page, or 0: the button or the pull that closes it. */
+    private long touchedAt;
     /** A link opened this page, whatever has moved on it since. */
     private boolean openedByLink;
     String loadedSignature;
@@ -102,10 +121,12 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     /** Waking an offline PC to play: the wait, and the Play that follows once the PC answers and the page is fresh. */
     private HostWaker waker;
     private boolean playWhenReady;
+    /** While the Play that waited for the PC to wake carries on by itself. */
+    private boolean playsAfterWake;
     /** The press on Home that opened this page, until the page knows how its PC is ({@link #actOnHomeWake}). */
     private boolean wakePressedOnHome;
     private NvApp wakeGame;
-    private GameAction wakeTarget;
+    private GameAction startTarget;
     Auto auto = Auto.OFF;
     /** The way the device was held when the page was laid out. */
     private int laidOutFor;
@@ -115,6 +136,8 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     String stableId;
     /** The UUID a start from the PC's app list knows {@link #model}'s game by, or "": a native library entry has none. */
     String listedUuid = "";
+    /** {@link #model}'s entry in the PC's app list, read with it off the UI thread, or null: its library has the game or no list does. */
+    NvApp listedApp;
     /** {@link #model} comes from a finished read of the PC, not from what was saved or a poll's redraw of it. */
     boolean modelLive;
 
@@ -170,9 +193,16 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     protected void play(NvApp app, ComputerDetails computer) {
         boolean automatic = auto == Auto.GOING;
         openPlay.endAuto();
+        // Only a start somebody pressed for just now is felt.
+        if (!automatic && !playsAfterWake) {
+            com.limelight.ui.Haptics.feedback(getWindow().getDecorView(), com.limelight.ui.Haptics.Event.LAUNCH_START);
+        }
         ServerHelper.doStart(this, app, computer, feed.binder(), automatic ? LaunchSource.OPEN_PLAY : LaunchSource.CONSOLE_PLAY);
         // The stream's end lands on Home, not on this page.
-        if (automatic) finish();
+        if (automatic) {
+            leftForStream = true;
+            finish();
+        }
     }
 
     /** Sends the wake packets to an offline host (off the UI thread); the debug demo and tests override this. */
@@ -235,12 +265,37 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         UiHelper.notifyNewRootView(this);
         ShellBar.install(this, ShellBar.Destination.HOME);
         views.bind(this::onEnd, this::onFavourite, this::onUpdate);
+        CoverGlide.Carried cover = state == null ? CoverGlide.take(gameKey()) : null;
+        if (cover != null) views.arrive(cover);
 
         feed = new HostFeed(this, this);
+        clips = new GameClips(this, feed, findViewById(R.id.detail_clips));
         feed.bind();
         // Only the start that opened this page: a page recreated later does nothing by itself.
         if (state == null && getIntent().getBooleanExtra(EXTRA_OPEN_PLAY, false)) auto = Auto.WAITING;
         wakePressedOnHome = state == null && auto == Auto.OFF && getIntent().getBooleanExtra(EXTRA_WAKE_PLAY, false);
+    }
+
+    private String gameKey() {
+        return HomeAmbience.gameKey(hostUuid, appId, titleExtra);
+    }
+
+    /**
+     * Whether closing the page now sends its cover back to its card. The system's own back gesture shows Home behind a shrinking page
+     * from Android 15 on, and closes it that way.
+     */
+    boolean coverGoesBack() {
+        if (!shown || hostUuid == null || leftForStream || auto != Auto.OFF || !CoverGlide.returns(this, gameKey())) return false;
+        if (android.os.Build.VERSION.SDK_INT < 35 || SystemClock.uptimeMillis() - touchedAt < TOUCH_CLOSES_MS) return true;
+        androidx.core.view.WindowInsetsCompat insets = androidx.core.view.ViewCompat.getRootWindowInsets(getWindow().getDecorView());
+        return insets == null || insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemGestures()).left == 0;
+    }
+
+    @Override
+    public void finish() {
+        boolean glides = !isFinishing() && coverGoesBack() && views.leave(gameKey());
+        super.finish();
+        if (glides) overridePendingTransition(R.anim.cover_page_still, R.anim.cover_page_out);
     }
 
     void stopAutoLimit() {
@@ -268,6 +323,8 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     public boolean dispatchTouchEvent(android.view.MotionEvent event) {
         if (tooSoon(event.getDownTime())) return true;
         if (event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) remember(InputSource.of(event), 0);
+        // The system takes a back gesture's touch away; one that ends here was meant for the page.
+        touchedAt = event.getActionMasked() == android.view.MotionEvent.ACTION_UP ? SystemClock.uptimeMillis() : 0;
         return super.dispatchTouchEvent(event);
     }
 
@@ -318,14 +375,16 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     @Override
     protected void onPause() {
         shown = false;
+        cancelShortcut();
+        CoverGlide.end(this);
         wakePressedOnHome = false;
         openPlay.onPause();
+        pauseAndPlay.cancel();
         // The feed stops polling with the screen, so a wait could not see the PC come up: it ends here.
         cancelWake();
         if (feed != null) {
             feed.pause();
         }
-        handler.removeCallbacks(reload);
         handler.removeCallbacks(stopWaiting);
         super.onPause();
     }
@@ -352,6 +411,8 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
 
     @Override
     protected void onDestroy() {
+        cancelShortcut();
+        shortcuts.shutdownNow();
         views.destroy();
         com.limelight.utils.Dialog.closeDialogs(this);
         handler.removeCallbacksAndMessages(null);
@@ -372,18 +433,26 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
 
     @Override
     public void onHostsChanged() {
-        if (currentHost() == null) {
+        ComputerDetails current = currentHost();
+        if (current == null) {
             // Drop even a pending read, and redraw if a PC with the same details is paired again.
             generation++;
             drawn.forget();
             loadedSignature = null;
+            listedApp = null;
+            cancelShortcut();
+            clips.clear();
             if (model != null) views.pcRemoved();
             return;
         }
-        // An automatic start and a wake wait on the polls themselves, so each one reloads as long as they last.
-        // Otherwise every poll reports the PC, changed or not, and only news is worth reading the page again for.
-        boolean waitsOnPolls = auto != Auto.OFF || playWhenReady || wakePressedOnHome || isWakeWaiting();
-        if (waitsOnPolls || drawn.changed(drawnFrom(feed.host(hostUuid)), feed.checking(hostUuid))) {
+        // onOnline starts a fresh read now. Don't queue another one behind it.
+        if (waker != null && waker.finishIfOnline()) return;
+        // An unchanged poll must not supersede a slow read after the countdown or wake.
+        // redrawAtNextPoll lets the next poll redraw once the refresh has finished.
+        List<ComputerDetails> hosts = drawnFrom(current);
+        boolean checking = feed.checking(hostUuid);
+        boolean starting = auto != Auto.OFF || playWhenReady || wakePressedOnHome;
+        if (starting ? drawn.hostsChanged(hosts, checking) : drawn.changed(hosts, checking)) {
             scheduleReload();
         }
     }
@@ -393,7 +462,48 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     }
 
     void scheduleReload() {
+        drawSaved();
         scheduleReloadDelayed(DEBOUNCE_MS);
+    }
+
+    /**
+     * The page opens with what is saved of the game, without the wait that bundles the news of a PC: its words and buttons are there
+     * while it comes in, not a moment later. Only the first drawing; a reload drops it if that comes first.
+     */
+    private void drawSaved() {
+        if (savedDrawn || model != null || !shown || isFinishing() || isDestroyed()) return;
+        // A start or a wake under way acts on what the page shows: it waits for the reload.
+        if (auto != Auto.OFF || wakePressedOnHome || playWhenReady || isWakeWaiting()) return;
+        String uniqueId = feed.uniqueId();
+        ComputerDetails current = feed.host(hostUuid);
+        if (uniqueId == null || current == null) return;
+        savedDrawn = true;
+        loadCovers(uniqueId);
+        final ComputerDetails computer = new ComputerDetails(current);
+        final int mine = generation, starVersion = favouriteVersion, hideVersion = hiddenVersion;
+        final boolean online = computer.state == ComputerDetails.State.ONLINE;
+        final boolean nativeHost = computer.caps.has(HostCapabilities.Feature.NATIVE_API);
+        worker.execute(() -> {
+            try {
+                ConsoleRepository repo = openRepository(uniqueId);
+                ConsoleSnapshot snapshot = repo.cached(Collections.singletonList(computer));
+                Boolean starred = repo.isFavourite(hostUuid, keyIn(snapshot), appId);
+                // A game the saved library does not know waits for the PC's answer, as it did.
+                if (modelOf(snapshot, computer, online, nativeHost, false).source == null) return;
+                show(mine, computer, online, nativeHost, snapshot, false, false, false, starVersion, starred, hideVersion);
+            } catch (RuntimeException e) {
+                LimeLog.warning("Saved game detail could not load: " + e);
+            }
+        });
+    }
+
+    private void loadCovers(String uniqueId) {
+        if (covers != null) return;
+        covers = new CoverLoaders(this, uniqueId, LibraryActivity.COVER_WIDTH_DP);
+        covers.setArtListener(app -> {
+            if (app.getAppId() == appId) views.refreshPicture();
+        });
+        views.refreshPicture();
     }
 
     void scheduleReloadDelayed(long delayMs) {
@@ -403,6 +513,8 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
 
     void forceLiveReload() {
         generation++;
+        // If the service isn't ready for the read yet, the next poll must try again.
+        drawn.forget();
         modelLive = false;
         handler.removeCallbacks(reload);
         reloadNow();
@@ -424,23 +536,24 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         if (uniqueId == null || current == null) {
             return;
         }
-        if (covers == null) {
-            covers = new CoverLoaders(this, uniqueId, ConsoleHomeActivity.COVER_WIDTH_DP);
-            covers.setArtListener(app -> {
-                if (app.getAppId() == appId) views.refreshPicture();
-            });
-            views.refreshPicture();
-        }
+        loadCovers(uniqueId);
         final ComputerDetails computer = new ComputerDetails(current);
         drawn.set(drawnFrom(current), feed.checking(hostUuid));
-        final String signature = ConsoleHomeActivity.signature(Collections.singletonList(computer));
+        final String signature = LibraryActivity.signature(Collections.singletonList(computer));
+        final boolean changed = !signature.equals(loadedSignature);
+        // A poll of another PC must not replace the live recovery read with a cached redraw.
+        if (auto == Auto.NETWORK && !changed) return;
         // An automatic start acts only on a live page: a redraw of what the page has will not do.
-        final boolean refresh = !quiet() && (!signature.equals(loadedSignature) || (auto == Auto.GOING && !modelLive));
+        final boolean refresh = !quiet() && (changed || (auto == Auto.GOING && !modelLive));
         loadedSignature = signature;
         final int mine = ++generation;
         final int starVersion = favouriteVersion, hideVersion = hiddenVersion;
         final boolean online = computer.state == ComputerDetails.State.ONLINE;
         final boolean nativeHost = computer.caps.has(HostCapabilities.Feature.NATIVE_API);
+        // A session retry must still refer to the pairing that began the automatic read.
+        if (refresh && online && auto == Auto.GOING && startTarget == null) {
+            startTarget = new GameAction(computer, feed.binder());
+        }
         if (refresh) {
             views.setLoading(true);
         }
@@ -521,13 +634,17 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         GameDetailModel next = modelOf(snapshot, computer, online, nativeHost, control);
         String listed = next.source == null ? ""
                 : new com.limelight.nativeapi.CachedAppListSource(getCacheDir()).uuidOf(computer, next.source.installId, next.appId);
+        NvApp inList = next.source == null
+                ? GameShortcut.listed(this, computer, shortcutApp(next)) : null;
         runOnUiThread(() -> {
             if (mine != generation || !shown || isFinishing() || isDestroyed()
                     || !HostFeed.samePc(computer, currentHost())) {
                 return;
             }
+            if (model != null && !GameAction.sameApp(shortcutApp(model), shortcutApp(next))) cancelShortcut();
             model = next;
             listedUuid = listed;
+            listedApp = inList;
             com.limelight.preferences.AppStreamSettings.adoptIdOnly(this, hostUuid, listed, next.appId);
             com.limelight.preferences.AppQuitOnLeave.adoptIdOnly(this, hostUuid, listed, next.appId);
             modelLive = live;
@@ -539,19 +656,34 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
             actOnHomeWake();
             if (done) {
                 views.setLoading(false);
-                if (auto == Auto.GOING && !openPlay.autoActed) {
-                    if (live) openPlay.actOnAuto();
-                } else if (playWhenReady && !isWakeWaiting() && (auto != Auto.GOING || live)) {
-                    // The PC woke and the page is fresh from it: the Play that started the wait carries on, once.
+                if (auto == Auto.NETWORK && live) {
+                    openPlay.onNetworkRead(snapshot.host(hostUuid));
+                }
+                if (isWakeWaiting() || (auto == Auto.GOING && !live)) return;
+                boolean actOnAuto = auto == Auto.GOING && !openPlay.autoActed;
+                if (playWhenReady || actOnAuto) {
+                    int issue = 0;
+                    if (startTarget != null) {
+                        // Open Play can still wait for a poll or wake the same PC.
+                        issue = actOnAuto && !playWhenReady
+                                ? startTarget.pairingProblem(currentHost(), feed.binder())
+                                : startTarget.problem(currentHost(), feed.binder(), false);
+                    }
                     playWhenReady = false;
-                    if (auto == Auto.GOING) {
+                    if (issue != 0) {
+                        openPlay.wakeFailed(issue, null);
+                    } else if (actOnAuto) {
+                        openPlay.actOnAuto();
+                    } else if (auto == Auto.GOING) {
                         openPlay.startAuto(next);
+                    } else if (!GameAction.sameApp(wakeGame, next.app())) {
+                        openPlay.wakeFailed(R.string.startup_app_missing, null);
+                    } else if (next.canStart()) {
+                        playsAfterWake = true;
+                        onPlay();
+                        playsAfterWake = false;
                     } else {
-                        int issue = wakeTarget.problem(currentHost(), feed.binder(), false);
-                        if (issue != 0) openPlay.wakeFailed(issue, null);
-                        else if (!GameAction.sameApp(wakeGame, next.app())) openPlay.wakeFailed(R.string.startup_app_missing, null);
-                        else if (next.canStart()) onPlay();
-                        else WakeFeedback.said(this, next.hostName, whyNot(next));
+                        WakeFeedback.said(this, next.hostName, whyNot(next));
                     }
                 }
             }
@@ -564,6 +696,54 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         // A wake or a start that ended is drawn here: a turn it kept waiting is followed now.
         if (heldNow != laidOutFor) followTurnSoon();
         views.render(m, computer);
+        if (!quiet()) clips.load(m, computer);
+    }
+
+    /** The game a shortcut to the page of {@code m} starts. */
+    NvApp shortcutApp(GameDetailModel m) {
+        NvApp app = CoverLoaders.appOf(m.title, m.appId, m.source);
+        if (m.source == null && !stableId.isEmpty()) app.setAppUuid(stableId);
+        return app;
+    }
+
+    /**
+     * Create shortcut. The PC's app list may have changed after the page was drawn, so the game is looked up there once
+     * more. A second press while that runs does nothing, and the page is not held by it.
+     */
+    void createShortcut(ComputerDetails pc) {
+        if (shortcutPending || !shown || model == null) return;
+        shortcutPending = true;
+        final int mine = shortcutGeneration;
+        ComputerDetails latest = currentHost();
+        final ComputerDetails asked = new ComputerDetails(HostFeed.samePc(pc, latest) ? latest : pc);
+        final NvApp app = shortcutApp(model);
+        final ConsoleSnapshot.Source source = model.source;
+        final Context context = getApplicationContext();
+        final Handler ui = handler;
+        final WeakReference<GameDetailActivity> page = new WeakReference<>(this);
+        shortcuts.execute(() -> {
+            ShortcutInfo shortcut = GameShortcut.prepare(context, asked, app, source);
+            ui.post(() -> {
+                GameDetailActivity open = page.get();
+                if (open != null) open.askForShortcut(mine, asked, app, shortcut);
+            });
+        });
+    }
+
+    private void askForShortcut(int mine, ComputerDetails asked, NvApp app, ShortcutInfo shortcut) {
+        if (mine != shortcutGeneration) return;
+        shortcutPending = false;
+        ComputerDetails current = currentHost();
+        if (!shown || isFinishing() || isDestroyed() || !HostFeed.samePc(asked, current)
+                || model == null || !GameAction.sameApp(app, shortcutApp(model))) return;
+        // The PC may have taken the permission away meanwhile: this asks for it again.
+        GameShortcut.ask(this, current, shortcut);
+    }
+
+    /** What a Create shortcut under way finds is no longer wanted. */
+    private void cancelShortcut() {
+        shortcutGeneration++;
+        shortcutPending = false;
     }
 
     static boolean offersQuitOnLeave(GameDetailModel m, ComputerDetails computer) {
@@ -577,12 +757,14 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
 
     /** What IGDB knows of {@code game}, kept on disk or looked up; {@code show} runs on the main thread, or never. The debug demo has its own. */
     protected void lookUpFacts(GameInfo.Game game, Consumer<JSONObject> show) {
-        if (!GameInfo.factsWanted(this)) return;
+        boolean online = GameInfo.factsWanted(this);
+        Long steam = GameInfo.steamId(game);
+        if (!online && steam == null) return;
         GameInfo info = GameInfo.get(this);
         Thread thread = new Thread(() -> {
-            JSONObject kept = info.cachedFacts(game);
+            JSONObject kept = online ? info.cachedFacts(game) : info.cachedSteam(steam);
             if (kept != null) runOnUiThread(() -> show.accept(kept));
-            else info.facts(game, show);
+            else if (online) info.facts(game, show);
         }, "game-info-facts");
         thread.setDaemon(true);
         thread.start();
@@ -624,6 +806,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         if (model != null && computer != null) {
             render(model, computer);
         } else if (model != null) {
+            clips.clear();
             views.pcRemoved();
         }
     }
@@ -638,8 +821,12 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         if (views.offersWake(model)) wakeAndPlay();
     }
 
-    private void cancelWake() {
+    void cancelWake() {
+        // A late answer must not start a game once the wait has ended.
+        generation++;
+        handler.removeCallbacks(reload);
         playWhenReady = false;
+        startTarget = null;
         if (waker != null) {
             waker.cancel();
         }
@@ -662,6 +849,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
             openPlay.wakeFailed(R.string.error_pc_offline, null);
             return;
         }
+        startTarget = new GameAction(computer, feed.binder());
         if (computer.state == ComputerDetails.State.ONLINE) {
             // It woke by itself since the page was drawn: refresh, then the second press plays.
             // An automatic start has no second press: it plays once the page is fresh.
@@ -696,10 +884,8 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
                     // Reload at once: the page needs the PC's library and its running game before it plays.
                     // The wake's limit ended with the wake; a read that never comes back needs its own.
                     if (auto == Auto.GOING) openPlay.startAutoLimit();
-                    modelLive = false;
                     loadedSignature = null;
-                    handler.removeCallbacks(reload);
-                    reloadNow();
+                    forceLiveReload();
                 }
 
                 @Override
@@ -720,7 +906,6 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
             });
         }
         wakeGame = model.app();
-        wakeTarget = new GameAction(computer, feed.binder());
         playWhenReady = true;
         waker.start();
         render(model, computer);
@@ -781,7 +966,11 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         String starTitle = model.title;
         String starHost = model.hostName;
         String starKey = model.source != null ? model.source.stableId() : "";
-        worker.execute(() -> repo.setFavourite(hostUuid, starHost, starKey, appId, starTitle, starred));
+        ComputerDetails starPc = feed.host(hostUuid);
+        worker.execute(() -> {
+            repo.setFavourite(hostUuid, starHost, starKey, appId, starTitle, starred);
+            FrontendSync.favouritesChanged(this, starPc);
+        });
     }
 
     /** Hides the game on this device or shows it again, on every PC that has it: Home shows them as one game. */
@@ -833,7 +1022,11 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         return feed.host(hostUuid);
     }
 
-    void onPlay() {
+    private final PauseAndPlay pauseAndPlay = new PauseAndPlay();
+
+    void onPlay() { onPlay(true); }
+
+    private void onPlay(boolean offerPause) {
         ComputerDetails computer = currentHost();
         if (model != null && wakeable(model)) {
             wakeAndPlay();
@@ -860,6 +1053,8 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
             openPlay.wakeFailed(issue, null);
             return;
         }
+        if (offerPause && auto != Auto.GOING && pauseAndPlay.ask(this, feed, worker, computer, app,
+                model.otherRunningTitle, () -> model == null ? null : model.app(), () -> onPlay(false))) return;
         boolean confirms = computer.caps.has(HostCapabilities.Feature.HOST_CONFIRMS_REPLACEMENT);
         boolean launch = computer.hasPermission(ComputerDetails.PERMISSION_LAUNCH);
         boolean nativeHost = computer.caps.has(HostCapabilities.Feature.NATIVE_API);
@@ -926,7 +1121,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
                 .setPositiveButton(action, (dialog, which) -> {
                     ComputerDetails current = currentHost();
                     int issue = actionShown.problem(current, feed.binder(), true);
-                    if (issue == 0 && (!actionShown.sameSession(current) || model == null
+                    if (issue == 0 && (!actionShown.sameQuit(current, app) || model == null
                             || !model.stillRunning(app, current))) issue = R.string.library_replace_changed;
                     if (issue == 0 && RunningGameRead.needed(current)) {
                         RunningGameRead.start(this, worker, repository, app, current,
@@ -943,7 +1138,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         ComputerDetails current = currentHost();
         int issue = actionShown.problem(current, feed.binder(), true);
         if (issue == 0) {
-            issue = !actionShown.sameSession(current) ? R.string.library_replace_changed : modelOf(read, current, true,
+            issue = !actionShown.sameQuit(current, app) ? R.string.library_replace_changed : modelOf(read, current, true,
                     current.caps.has(HostCapabilities.Feature.NATIVE_API), controlCache).quitProblem(app, current);
         }
         endUnless(issue, app, current);

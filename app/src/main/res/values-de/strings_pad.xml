@@ -127,7 +127,7 @@
     <string name="pad_picker_gamepad">Gamepad-Tasten</string>
     <string name="pad_edit_auto_hide_desktop">Bei Desktop-Streams automatisch ausblenden</string>
     <string name="pad_haptic_title">Haptik</string>
-    <string name="pad_haptic_inherit">Standard</string>
+    <string name="pad_haptic_inherit">Standard verwenden</string>
     <string name="pad_haptic_off">Aus</string>
     <string name="pad_haptic_light">Leicht</string>
     <string name="pad_haptic_medium">Mittel</string>
@@ -191,4 +191,19 @@
     <string name="pad_preset_history_landscape">Querformat</string>
     <string name="pad_preset_history_portrait">Hochformat</string>
     <string name="pad_preset_undo_delete">Löschen von „%1$s“ rückgängig machen</string>
+    <string name="pad_group">Tastengruppe</string>
+    <string name="pad_group_press">Gruppe öffnen und nach einem Tastendruck schließen</string>
+    <string name="pad_group_outside">Gruppe öffnen und erst beim Tippen außerhalb schließen</string>
+    <string name="pad_group_close">Gruppe schließen</string>
+    <string name="pad_picture">Bild</string>
+    <string name="pad_picture_choose">Bild auswählen</string>
+    <string name="pad_picture_after_stream">Wähle nach dem Stream ein Bild im Layout-Editor aus.</string>
+    <string name="pad_picture_warning">Speichere zuerst dein Layout. Ein App-Wechsel kann den Stream beenden.</string>
+    <string name="pad_picture_failed">Dieses Bild lässt sich nicht verwenden. Versuche ein kleineres JPEG oder PNG.</string>
+    <string name="pad_picture_full">Kein Platz für weitere Tastenbilder.</string>
+    <string name="pad_slider">Schieberegler</string>
+    <string name="pad_slider_vertical">Senkrechter Schieberegler</string>
+    <string name="pad_slider_spring">Beim Loslassen zurückspringen</string>
+    <string name="pad_slider_lt">Linker Trigger</string>
+    <string name="pad_slider_rt">Rechter Trigger</string>
 </resources>

@@ -142,3 +142,263 @@ fn a_device_without_ports_for_a_path_says_what_helps() {
     };
     assert!(words.starts_with(PORTS_TAKEN), "{words}");
 }
+
+impl ClientTunnel {
+    /// Drive the same timeout as the tunnel timer without waiting through 45 seconds of silence.
+    pub(crate) fn expire_peer_for_test(&self) {
+        let tunnel = self.shared.tunnel.lock().unwrap().clone().unwrap();
+        tunnel.close(tunnel::PEER_TIMEOUT);
+    }
+
+    pub(crate) fn peer_shutdown_for_test(
+        targets: &[Destination],
+        failed_at: Instant,
+        cancel_before_poll: bool,
+    ) -> Self {
+        close_before_poll(10, true, &[], targets, Some(failed_at), cancel_before_poll)
+    }
+}
+
+#[test]
+fn fallback_keeps_the_live_session_against_a_stale_signed_directory() {
+    let keys = Keys::new([0x5a; 32]);
+    let mut known = config(
+        "session-refresh",
+        Ports {
+            http: 47989,
+            https: 47984,
+            ..Default::default()
+        },
+    )
+    .known
+    .unwrap();
+    let native = known.endpoints.clone();
+    let old = known.session.unwrap();
+    let reply = Record {
+        role: Role::Host,
+        time: 123_456,
+        session: [0x22; 16],
+        peer_session: [9; 16],
+        nat: Nat::Unknown,
+        endpoints: vec!["[100::abcd]:47998".parse().unwrap()],
+        ports: Some(Ports {
+            http: 48001,
+            https: 48002,
+            ..known.ports
+        }),
+    };
+    let live = LiveSession::learn(&reply, Some(&mut known));
+    let target = Target::known(&known).unwrap();
+    assert_eq!(target.session, reply.session);
+    assert_eq!(target.endpoints, native);
+    assert_eq!(target.ports, reply.ports.unwrap());
+
+    let window = record::window(reply.time);
+    let entry = |session, time| Record {
+        role: Role::Host,
+        time,
+        session,
+        peer_session: [0; 16],
+        nat: Nat::None,
+        endpoints: native.clone(),
+        ports: Some(known.ports),
+    };
+    for time in [reply.time - 1, reply.time] {
+        let stale = entry(old, time);
+        let value = stale.stored_value(&keys, crate::crypto::random());
+        assert_eq!(
+            directory_record(&keys, window, std::slice::from_ref(&value), None),
+            Some(stale.clone())
+        );
+        assert!(directory_record(&keys, window, &[value], Some(live)).is_none());
+    }
+    // Same-session candidates remain useful. A later PC restart must win.
+    for record in [
+        entry(reply.session, reply.time - 1),
+        entry([0x33; 16], reply.time + 1),
+    ] {
+        let value = record.stored_value(&keys, crate::crypto::random());
+        assert_eq!(
+            directory_record(&keys, window, &[value], Some(live)),
+            Some(record)
+        );
+    }
+}
+
+#[test]
+fn authenticated_close_before_first_connected_poll_does_not_retry_native() {
+    check_close_before_poll(8, &[]);
+}
+
+#[test]
+fn private_retry_close_before_first_poll_recovers_only_an_established_path() {
+    check_close_before_poll(9, crate::overlay::RETRY);
+}
+
+#[test]
+fn cancelling_as_the_receiver_opens_keeps_the_first_result() {
+    use crate::wire::{Kind, Sealer};
+    let earlier = Instant::now() - Duration::from_secs(55);
+    let targets = Destination::parse(&serde_json::json!([{
+        "id": "11111111111111111111111111111111", "address": "192.0.2.1:47998"
+    }]));
+    let keys = Keys::new([0x5a; 32]);
+    let local = tunnel::bindable_loopback(ClientConfig::loopback_for("receiver"));
+    for cancel_first in [true, false] {
+        let (_held, ports) = held(11);
+        let node = Node::bind("127.0.0.1:0".parse().unwrap(), vec![]).unwrap();
+        let (client, _) = ClientTunnel::prepare_discovery(Discovery {
+            reserved: Some(targets[0].clone()),
+            targets: targets.clone(),
+            public_failure: Some((earlier, UDP_BLOCKED.into())),
+            ..Default::default()
+        });
+        *client.shared.node.lock().unwrap() = Some(node.clone());
+        let target = Target {
+            session: [2; 16],
+            endpoints: vec![],
+            nat: Nat::Unknown,
+            ports,
+        };
+        let session = [1; 16];
+        let path_keys = keys.path(&target.session, &session);
+        let sealer = Sealer::new(&path_keys.host_to_client, path_keys.tag, session);
+        let deliver = node.overlay_receiver();
+        let peer = "[100::abcd]:47998".parse().unwrap();
+        let shutdown = || {
+            for kind in [Kind::PunchAck, Kind::Close] {
+                assert_eq!(deliver(&mut sealer.seal(kind, 0, &[]), peer), !cancel_first);
+            }
+        };
+        // Run inside handler installation, before open_path returns to the worker.
+        let path = client
+            .open_path(&node, &keys, session, local, target, |handler| {
+                node.set_handler(handler);
+                if !cancel_first {
+                    shutdown();
+                }
+                if let Some(prior) = client.take_retry_failure() {
+                    client.stop();
+                    assert_eq!(prior.retry_since(), Some(earlier));
+                    assert!(ClientTunnel::prepare_for_poll(&targets, Some(&prior)).is_none());
+                }
+                if cancel_first {
+                    shutdown();
+                }
+            })
+            .unwrap();
+        assert_eq!(client.lookup_count(), 0);
+        assert_eq!(path.tunnel.outer_revision() != 0, !cancel_first);
+        if cancel_first {
+            assert_eq!(client.status(), Status::Stopped);
+        } else {
+            assert!(matches!(client.status(), Status::Failed(reason)
+                if reason.contains("the other side ended the connection")));
+            assert_eq!(client.retry_since(), client.ended_at());
+        }
+        client.stop();
+    }
+}
+
+fn check_close_before_poll(place: u16, close: &[u8]) {
+    let targets = Destination::parse(&serde_json::json!([{
+        "id": "11111111111111111111111111111111", "address": "192.0.2.1:47998"
+    }]));
+    let earlier = Instant::now() - Duration::from_secs(5);
+    for failure in [None, Some(earlier)] {
+        for ack in [false, true] {
+            let client = close_before_poll(place, ack, close, &targets, failure, false);
+            let inherited = failure.is_some() && !ack;
+            let recover = close == crate::overlay::RETRY && !inherited;
+            assert_eq!(client.lookup_count(), usize::from(recover));
+            if close.is_empty() {
+                assert!(matches!(client.status(), Status::Failed(reason)
+                    if reason.contains("the other side ended the connection")));
+            } else {
+                assert_eq!(client.status(), Status::Failed(UDP_BLOCKED.into()));
+            }
+            assert_eq!(
+                client.retry_since().unwrap() == earlier,
+                inherited,
+                "ack={ack}, previous failure={failure:?}, close={close:?}"
+            );
+            client.stop();
+        }
+    }
+}
+
+fn close_before_poll(
+    place: u16,
+    acknowledge: bool,
+    close: &[u8],
+    targets: &[Destination],
+    failed_at: Option<Instant>,
+    cancel_before_poll: bool,
+) -> ClientTunnel {
+    use crate::wire::{Kind, Sealer};
+    let slot = "close-before-poll";
+    let local = tunnel::bindable_loopback(ClientConfig::loopback_for(slot));
+    let (_held, ports) = held(place);
+    let node = Node::bind("127.0.0.1:0".parse().unwrap(), vec![]).unwrap();
+    // One provider already answered. A late continuation is still under
+    // the first public failure's cooldown until a path connects.
+    let mut discovery = Discovery {
+        targets: targets.to_vec(),
+        reserved: failed_at.map(|_| targets[0].clone()),
+        public_failure: failed_at.map(|at| (at, UDP_BLOCKED.into())),
+        ..Default::default()
+    };
+    discovery.tried.lock().unwrap().push(targets[0].clone());
+    let (client, _launch) = ClientTunnel::prepare_discovery(discovery.clone());
+    let keys = Keys::new([0x5a; 32]);
+    let session = [1; 16];
+    let peer = "[100::abcd]:47998".parse().unwrap();
+    let target = Target {
+        session: [2; 16],
+        endpoints: vec![peer],
+        nat: Nat::Unknown,
+        ports,
+    };
+    let path_keys = keys.path(&target.session, &session);
+    let sealer = Sealer::new(&path_keys.host_to_client, path_keys.tag, session);
+    let path = client
+        .open_path_retrying(&node, &keys, session, local, target)
+        .unwrap();
+    if acknowledge {
+        path.tunnel
+            .receive(&mut sealer.seal(Kind::PunchAck, 0, &[]), peer);
+        assert!(matches!(path.tunnel.state(), State::Connected(_)));
+    }
+    path.tunnel
+        .receive(&mut sealer.seal(Kind::Close, 0, close), peer);
+    assert_eq!(client.status(), Status::Punching);
+    if cancel_before_poll {
+        assert!(client.take_retry_failure().is_none());
+        assert!(!client.is_active());
+    }
+    let reason = match client.wait_for_fallback(&path, local, None) {
+        Ok(true) => {
+            assert_eq!(close, crate::overlay::RETRY);
+            client.resume_discovery(&node, &path, &mut discovery);
+            assert_eq!(client.retry_since(), failed_at.filter(|_| !acknowledge));
+            let mut offline = config(slot, ports);
+            offline.known = None;
+            client
+                .discover(&node, &keys, local, &mut offline, discovery)
+                .unwrap_err()
+        }
+        Ok(false) => panic!("the path was not cancelled"),
+        Err(reason) => {
+            if acknowledge {
+                // A cancellation here must already see the terminal close,
+                // before the worker returns its error to the launcher.
+                assert_eq!(client.status(), Status::Failed(reason.clone()));
+                assert!(client.take_retry_failure().is_none());
+            }
+            reason
+        }
+    };
+    client.set(Status::Failed(reason));
+    node.stop();
+    client
+}

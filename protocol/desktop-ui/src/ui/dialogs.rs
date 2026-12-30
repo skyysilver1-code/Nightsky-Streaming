@@ -39,11 +39,14 @@ pub enum HostOption {
     Settings,
     Details,
     Rename,
+    HideDevice,
+    UnhideDevice,
     Unpair,
     PairingHelp,
     CheckAgain,
     Remove,
     MicOnly,
+    SpeakersOnly,
     Manage,
     Power,
     Back,
@@ -68,11 +71,14 @@ impl HostOption {
             Self::Settings => Icon::Gear,
             Self::Details => Icon::Info,
             Self::Rename => Icon::Pencil,
+            Self::HideDevice => Icon::EyeOff,
+            Self::UnhideDevice => Icon::Eye,
             Self::Unpair => Icon::Unlink,
             Self::PairingHelp => Icon::Help,
             Self::CheckAgain => Icon::Refresh,
             Self::Remove => Icon::Trash,
             Self::MicOnly => Icon::Mic,
+            Self::SpeakersOnly => Icon::Speaker,
             Self::Manage => Icon::Sliders,
             Self::Power => Icon::Power,
             Self::Back => Icon::Back,
@@ -154,11 +160,14 @@ impl HostOption {
             Self::Settings => en("Customize for this PC"),
             Self::Details => en("View details"),
             Self::Rename => en("Rename"),
+            Self::HideDevice => en("Hide device"),
+            Self::UnhideDevice => en("Unhide device"),
             Self::Unpair => en("Unpair"),
             Self::PairingHelp => en("Pairing help"),
             Self::CheckAgain => en("Check again"),
             Self::Remove => en("Remove PC"),
             Self::MicOnly => en("Microphone only"),
+            Self::SpeakersOnly => en("Speakers only"),
             Self::Manage => en("Manage PC"),
             Self::Power => en("Power"),
             Self::Back => en("Back"),
@@ -220,6 +229,19 @@ impl Launcher {
     /// The options of `page`, without what a TV has no part for (files, a microphone).
     pub(super) fn menu_options(&self, page: HostMenuPage, host: &Host) -> Vec<HostOption> {
         let mut options = page.options(host);
+        if page == HostMenuPage::Manage
+            && self.screen == Screen::Hosts
+            && !host.record.unique_id.is_empty()
+        {
+            options.insert(
+                2,
+                if !self.in_library(host) {
+                    HostOption::UnhideDevice
+                } else {
+                    HostOption::HideDevice
+                },
+            );
+        }
         if self.tv {
             options.retain(|o| !matches!(o, HostOption::Files | HostOption::MicOnly));
         }
@@ -287,8 +309,17 @@ pub fn host_options(host: &Host) -> Vec<HostOption> {
     if !online {
         options.push(HostOption::Details);
     }
-    if crate::device::HAS_MICROPHONE && offers_mic_only(host) {
-        options.push(HostOption::MicOnly);
+    if online
+        && host.paired()
+        && let Some(info) = &host.info
+    {
+        use nightjar_policy::http::Feature;
+        if crate::device::HAS_MICROPHONE && info.capabilities.has(Feature::MicOnly) {
+            options.push(HostOption::MicOnly);
+        }
+        if info.capabilities.has(Feature::SpeakersOnly) {
+            options.push(HostOption::SpeakersOnly);
+        }
     }
     if crate::device::HAS_FILES && files::offers_files(host) {
         options.push(HostOption::Files);
@@ -304,16 +335,6 @@ pub fn host_options(host: &Host) -> Vec<HostOption> {
         options.push(HostOption::QuitApp);
     }
     options
-}
-
-/// Microphone only on a paired, online PC whose native capabilities offer it to this device.
-pub fn offers_mic_only(host: &Host) -> bool {
-    host.paired()
-        && host.reach == Reach::Online
-        && host
-            .info
-            .as_ref()
-            .is_some_and(|i| i.capabilities.has(nightjar_policy::http::Feature::MicOnly))
 }
 
 /// The option that selecting the PC's card does ([`host_clicked`]): its row shows Enter.
@@ -333,7 +354,7 @@ pub fn enter_option(host: &Host, quick_resume: bool) -> HostOption {
 }
 
 /// Which game a game menu is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GameTarget {
     /// A game of a PC's native library (Home, All games): `app` is its library id.
     /// `favourite` when opened on the Favourites row, where Delete takes the star off.
@@ -349,6 +370,8 @@ pub enum GameAction {
     Open,
     Play,
     Resume,
+    /// Choose the monitor of the PC, then play.
+    PlayOn,
     End,
     Star,
     Unstar,
@@ -374,6 +397,7 @@ impl GameAction {
             Self::Open => (Icon::Info, en("Game details")),
             Self::Play => (Icon::Play, en("Play")),
             Self::Resume => (Icon::Play, en("Resume")),
+            Self::PlayOn => (Icon::Monitor, en("Play on monitor…")),
             Self::End => (Icon::Power, en("Quit game")),
             Self::Star => (Icon::Star, en("Add to favourites")),
             Self::Unstar => (Icon::StarOff, en("Remove from favourites")),
@@ -383,6 +407,7 @@ impl GameAction {
             Self::Library => (Icon::Grid, en("Open library")),
             Self::OpenOnStart => (Icon::Play, en("Open this when Nightjar starts")),
             Self::StopOpenOnStart => (Icon::Stop, en("Stop opening this when Nightjar starts")),
+            Self::CopyLink if cfg!(target_os = "ios") => (Icon::Link, en("Share")),
             Self::CopyLink => (Icon::Link, en("Copy link")),
             Self::Picture => (Icon::Picture, en("Choose picture")),
         };
@@ -543,6 +568,9 @@ impl Launcher {
     /// Closes the dialog. Those opened from a PC's card or a page's row give focus back to it, the
     /// rest to the screen's first item.
     pub(super) fn close_dialog(&mut self) {
+        if let Dialog::NewClips { host, .. } = self.dialog {
+            self.dvr_clips.forget_share(host);
+        }
         if matches!(self.dialog, Dialog::HostOptions { .. })
             && let Some(opener) = self.host_menu_page.opener()
         {
@@ -583,6 +611,7 @@ impl Launcher {
             // Treat returning from this prompt like a settings subpage. Initial screen focus
             // would clear the search, collapse previews and jump to the first row.
             self.dialog = Dialog::None;
+            self.focus_dialog = false;
             self.restore_key = Some(key.to_owned());
             return;
         }
@@ -591,6 +620,7 @@ impl Launcher {
             Dialog::HostOptions { .. }
                 | Dialog::PcSheet { .. }
                 | Dialog::GameMenu { .. }
+                | Dialog::MonitorMenu { .. }
                 | Dialog::Rename { .. }
                 | Dialog::ConfirmRemove { .. }
                 | Dialog::ConfirmUnpair { .. }
@@ -619,6 +649,7 @@ impl Launcher {
                 | Dialog::Picture(_)
         );
         self.dialog = Dialog::None;
+        self.focus_dialog = false;
         // The first item takes the focus where the one it came from has gone (a deleted profile).
         self.focus_screen = true;
         if let Some(key) = self.focused_key.clone().filter(|_| from_item) {
@@ -745,6 +776,12 @@ impl Launcher {
                 commands.push(Command::HostSettings(id));
             }
             HostOption::Details => self.open(Screen::HostDetails(id)),
+            HostOption::HideDevice | HostOption::UnhideDevice => {
+                commands.push(Command::SetDeviceHidden {
+                    key: host.record.unique_id.clone(),
+                    hidden: option == HostOption::HideDevice,
+                });
+            }
             HostOption::Rename => {
                 return Some(Dialog::Rename {
                     host: id,
@@ -760,6 +797,7 @@ impl Launcher {
             }
             HostOption::Remove => return Some(Dialog::ConfirmRemove { host: id, name }),
             HostOption::MicOnly => commands.push(Command::MicOnly { host: id }),
+            HostOption::SpeakersOnly => commands.push(Command::SpeakersOnly { host: id }),
         }
         None
     }
@@ -800,6 +838,13 @@ impl Launcher {
                 }
             }
             (GameAction::End, _) => return self.end_game_prompt(host, game),
+            (GameAction::PlayOn, _) => {
+                return Some(Dialog::MonitorMenu {
+                    host: id,
+                    game,
+                    play: true,
+                });
+            }
             (GameAction::Library, _) => commands.push(Command::OpenApps(id)),
             (GameAction::OpenOnStart, _) => {
                 if let Some(chosen) = open_game_of(host, game, &self.favourites) {
@@ -1051,8 +1096,10 @@ impl Launcher {
 }
 
 mod backup_dialogs;
+pub(super) mod error_details;
 mod host_dialogs;
 mod menus;
+mod monitor_menu;
 mod pair_dialogs;
 pub(super) mod pairing_panel;
 mod parts;
@@ -1065,13 +1112,14 @@ pub(super) use menus::menu_fill;
 #[cfg(test)]
 pub use menus::place;
 pub use menus::{Anchor, MenuOutcome, MenuRow, pc_sheet};
+pub(super) use menus::{
+    ChoiceSearch, SheetChoice, approve_dialog, choice_sheet, classic_of, game_menu, hide_keys_of,
+    hover_takes_focus, open_game_of, open_on_start_action, short_device_name, waking,
+};
 use menus::{
     PIN_LENGTH, PopoverOptions, next_of, pin_pad, popover, short_window, stored_favourite,
 };
-pub(super) use menus::{
-    SheetChoice, approve_dialog, choice_sheet, classic_of, game_menu, hide_keys_of,
-    hover_takes_focus, open_game_of, open_on_start_action, short_device_name, waking,
-};
+use monitor_menu::monitor_sheet;
 use parts::{asking_line, choice_row, name_dialog, two_rows, waiting_line, waiting_width};
 pub(super) use parts::{
     dialog_buttons, dialog_field, dialog_title, fit_width, ring_shapes, waiting_row,

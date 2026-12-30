@@ -24,6 +24,7 @@ UNREAD_DESKTOP = {
 }
 # Rows an LG TV shows whose value the app's own source does not name: where the shared code reads it.
 WEBOS_READ_IN = {
+    "show_debug_settings": "desktop-ui/src/ui/settings.rs",
     "theme": "desktop-ui/src/ui/navigation.rs",
     "high_contrast": "desktop-ui/src/ui/navigation.rs",
     "reduce_motion": "desktop-ui/src/ui/navigation.rs",
@@ -85,8 +86,14 @@ def rows_by_section():
         [re.findall(r'"(\w+)"', keys) for keys in re.findall(r"&\[(\s*\"[^\]]+)\]", part)]
         for part in re.split(r"\n    &\[", body)[1:]
     ]
+    # Quick settings shares its translated label with navigation and the page itself.
+    essentials = (SETTINGS_UI / "settings/essentials.rs").read_text(encoding="utf-8")
+    labels = dict(re.findall(r'const (\w+): &str = en\("([^"]+)"\);', essentials))
     names = text[text.index("SETTINGS_SECTIONS: ["):]
-    names = re.findall(r'en\("([^"]+)"\)', names[: names.index("];")])
+    names = [
+        title or labels[symbol]
+        for title, symbol in re.findall(r'^\s*(?:en\("([^"]+)"\)|(\w+)),', names[: names.index("];")], re.M)
+    ]
     assert len(names) == len(sections), "SETTINGS_SECTIONS and SECTION_KEYS differ"
     return dict(zip(names, sections))
 
@@ -111,13 +118,14 @@ class SettingsAreReadTest(unittest.TestCase):
         hidden = set(list_of(tv, "HIDDEN"))
         hidden_sections = set(list_of(tv, "HIDDEN_SECTIONS"))
         ios_only = set(list_of(SETTINGS_UI / "settings/ios.rs", "IOS_ONLY_KEYS"))
+        apple_tv_only = set(list_of(tv, "APPLE_TV_ONLY"))
         read = reads(rust("webos").values())
         unread = set()
         for section, rows in rows_by_section().items():
             if section in hidden_sections:
                 continue
             for keys in rows:
-                if keys[0] in hidden | ios_only or keys[0].startswith("simple_"):
+                if keys[0] in hidden | ios_only | apple_tv_only or keys[0].startswith("simple_"):
                     continue
                 if not read & set(keys):
                     unread.add(keys[0])
@@ -180,14 +188,18 @@ class SettingsReferenceTest(unittest.TestCase):
         ios_only = set(list_of(SETTINGS_UI / "settings/ios.rs", "IOS_ONLY_KEYS"))
         # A computer with a touch screen has these two of an iPhone's rows.
         ios_only -= set(list_of(SETTINGS_UI / "settings/finger_tap_rows.rs", "KEYS"))
+        # An Apple TV's own rows are in docs/tvos.md.
+        ios_only |= set(list_of(SETTINGS_UI / "settings/tv.rs", "APPLE_TV_ONLY"))
         for section, rows in rows_by_section().items():
             part = text[text.index(f"\n### {section}\n"):]
             part = part[: part.index("\n### ", 5)]
-            listed = re.findall(r"^\| [^|]*<br>`(\w+)` \| \w+ \| ([^|]*) \|", part, re.M)
+            listed = re.findall(r"^\| [^|]*<br>`(\w+)`(?: and `(\w+)`)? \| \w+ \| ([^|]*) \|", part, re.M)
             # The side bar's side is offered on an iPhone Duo alone.
-            drawn = [k[0] for k in rows if k[0] not in ios_only and k[0] != "duo_rail_right"]
-            self.assertEqual([key for key, _ in listed], drawn, section)
-            for key, default in listed:
+            drawn = [k for k in rows if k[0] not in ios_only and k[0] != "duo_rail_right"]
+            self.assertEqual([key for key, _, _ in listed], [keys[0] for keys in drawn], section)
+            for (key, second, default), keys in zip(listed, drawn):
+                if second:
+                    self.assertEqual([key, second], keys, section)
                 value = defaults[key]["default_expr"]
                 if defaults[key]["rust_type"] == "bool" and default in ("On", "Off"):
                     self.assertEqual(default, {"true": "On", "false": "Off"}.get(value, default), key)

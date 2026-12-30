@@ -54,6 +54,7 @@ pub struct Source<'a> {
     pub(crate) shared_collections: Option<&'a Arc<BTreeMap<String, Vec<String>>>>,
     pub session: Option<&'a Session>,
     pub host_control: bool,
+    pub resume_only: bool,
 }
 
 impl<'a> Source<'a> {
@@ -83,6 +84,7 @@ impl<'a> Source<'a> {
             collections: (!host.native.collections.is_empty())
                 .then_some(host.native.collections.as_ref()),
             session: host.native.session.as_ref(),
+            resume_only: false,
             host_control: host
                 .native
                 .capabilities
@@ -105,6 +107,7 @@ impl<'a> Source<'a> {
             collections: self.collections,
             session: self.session,
             host_control: self.host_control,
+            resume_only: self.resume_only,
         }
     }
 }
@@ -363,6 +366,7 @@ struct SourceSig {
     paired: bool,
     classic: bool,
     host_control: bool,
+    resume_only: bool,
     library: Option<Arc<Library>>,
     last_played: Option<Arc<BTreeMap<String, u64>>>,
     playtime_minutes: Option<Arc<BTreeMap<String, u64>>>,
@@ -392,6 +396,7 @@ impl SourceSig {
             paired: s.paired,
             classic: s.classic,
             host_control: s.host_control,
+            resume_only: s.resume_only,
             library: s
                 .shared_library
                 .cloned()
@@ -420,6 +425,7 @@ impl SourceSig {
             && self.paired == s.paired
             && self.classic == s.classic
             && self.host_control == s.host_control
+            && self.resume_only == s.resume_only
             && self.session.as_ref() == s.session
             && arc_opt_eq(&self.library, s.shared_library, s.library)
             && arc_opt_eq(&self.last_played, s.shared_last_played, s.last_played)
@@ -486,9 +492,17 @@ struct PcAppsKey {
     hidden: Vec<Favourite>,
 }
 
+/// The open game page and its menu need every copy, even on PCs where the game is hidden.
+pub(crate) struct GameCopies {
+    target: (u64, u32),
+    pub copies: Vec<Copy>,
+    pub keys: Vec<Favourite>,
+}
+
 #[derive(Default)]
 pub struct LibraryMemo {
     cached: std::cell::RefCell<Option<(MemoKey, Rc<Merged>)>>,
+    game: std::cell::RefCell<Option<Rc<GameCopies>>>,
     merges: std::cell::RefCell<u64>,
     home_cached: std::cell::RefCell<Option<(HomeKey, Rc<HomeSlices>)>>,
     home_computes: std::cell::RefCell<u64>,
@@ -505,9 +519,47 @@ impl LibraryMemo {
         }
         let key = MemoKey::from_sources(sources, hidden);
         let merged = Rc::new(Merged::of(sources, hidden));
+        self.game.take();
         *self.merges.borrow_mut() += 1;
         *self.cached.borrow_mut() = Some((key, Rc::clone(&merged)));
         merged
+    }
+
+    pub(crate) fn game_copies(
+        &self,
+        sources: &[Source<'_>],
+        hidden: &[Favourite],
+        host: u64,
+        app_id: u32,
+    ) -> Rc<GameCopies> {
+        // Refresh the snapshot first. Rebuilding it also discards the previous game's keys.
+        let merged = self.get(sources, hidden);
+        if let Some(game) = self.game.borrow().as_ref()
+            && game.target == (host, app_id)
+        {
+            return Rc::clone(game);
+        }
+        let entry = if merged.hidden().is_empty() {
+            merged.shown_entry_for(host, app_id)
+        } else {
+            merged.all().iter().find(|e| {
+                e.copies
+                    .iter()
+                    .any(|c| c.host == host && c.app_id == app_id)
+            })
+        };
+        let game = Rc::new(GameCopies {
+            target: (host, app_id),
+            copies: entry.map_or_else(Vec::new, |e| e.copies.clone()),
+            keys: policy::hidden::hide_keys_in(
+                entry.map_or(&[], std::slice::from_ref),
+                &to_policy(sources),
+                host,
+                app_id,
+            ),
+        });
+        *self.game.borrow_mut() = Some(Rc::clone(&game));
+        game
     }
 
     pub fn merges(&self) -> u64 {
@@ -850,23 +902,23 @@ pub(crate) fn list_line_with_day(
     now: u64,
     local_day: fn(u64) -> i64,
 ) -> String {
-    let when = played.map(|at| {
-        if at == 0 {
-            tr("Not played yet").to_owned()
-        } else {
-            let days = (local_day(now) - local_day(at)).max(0);
-            match days {
-                0 => tr("Played today").to_owned(),
-                1 => tr("Played yesterday").to_owned(),
-                n => trf("Played {} days ago", &[&n.to_string()]),
-            }
-        }
-    });
+    let when = played.map(|at| played_when(at, now, local_day));
     match (entry.store_name(), when) {
         (Some(s), Some(w)) => format!("{s} · {w}"),
         (Some(s), None) => s.to_owned(),
         (None, Some(w)) => w,
         (None, None) => String::new(),
+    }
+}
+
+pub(crate) fn played_when(at: u64, now: u64, local_day: fn(u64) -> i64) -> String {
+    if at == 0 {
+        return tr("Not played yet").to_owned();
+    }
+    match (local_day(now) - local_day(at)).max(0) {
+        0 => tr("Played today").to_owned(),
+        1 => tr("Played yesterday").to_owned(),
+        n => trf("Played {} days ago", &[&n.to_string()]),
     }
 }
 

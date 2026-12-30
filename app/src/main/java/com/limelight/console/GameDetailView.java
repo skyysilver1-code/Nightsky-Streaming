@@ -53,6 +53,9 @@ final class GameDetailView {
     private HomeHints hints;
     private GameInfoModel.Details known;
     private String knownFor;
+    private Long steamId;
+    private boolean fromSteam;
+    private boolean loadingSteam;
     private ComputerDetails shownComputer;
     private ActionSheet profileSheet;
     /** Play could not take the focus at the start, so another button holds it until Play can or a key says otherwise. */
@@ -77,13 +80,14 @@ final class GameDetailView {
         activity.findViewById(R.id.detail_back).setOnClickListener(v -> activity.getOnBackPressedDispatcher().onBackPressed());
         picture = new StagePicture(stage, () -> activity.quiet() ? null : activity.covers, uuid -> shownComputer);
         bindStage(onEnd, onFavourite, onUpdate);
-        rows = new GameDetailRows(activity, activity.findViewById(R.id.detail_rows), () -> openStreamOptions(activity.model), this::chooseProfile);
+        rows = new GameDetailRows(activity, activity.findViewById(R.id.detail_rows), focusKey -> openStreamOptions(activity.model, focusKey), this::chooseProfile);
         about = new GameAbout(activity.findViewById(R.id.detail_about));
         bindHints(activity.findViewById(R.id.detail_hints));
         frame.setSafeAreaListener(this::place);
         scroll.setOnScrolled(frame::setScroll);
         stage.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> scroll.setFirst(b - t));
         clearGameActions();
+        if (!metrics.phone()) holdBar(true);
     }
 
     private void bindStage(Runnable onEnd, Runnable onFavourite, Runnable onUpdate) {
@@ -176,12 +180,25 @@ final class GameDetailView {
 
     /** Whoever uses the page has chosen where the focus is: a Play that becomes possible later does not take it. */
     void onInteraction() {
+        holdBar(false);
         if (stoodIn) activity.focusPending = false;
         stoodIn = false;
     }
 
     /** With keys something has the focus from the start: Play, or while the game cannot start what stands beside it. */
     private void focusStart() {
+        takeFocus();
+        if (!activity.focusPending || stoodIn || loading.getVisibility() != View.VISIBLE) holdBar(false);
+    }
+
+    /** A page that still loads has nothing to press: Android would give the bar the focus until Play is there. A key has it at once. */
+    private void holdBar(boolean hold) {
+        if (frame.topRow() instanceof ViewGroup) {
+            ((ViewGroup) frame.topRow()).setDescendantFocusability(hold ? ViewGroup.FOCUS_BLOCK_DESCENDANTS : ViewGroup.FOCUS_BEFORE_DESCENDANTS);
+        }
+    }
+
+    private void takeFocus() {
         if (!activity.focusPending || play.isInTouchMode()) return;
         if (play.isEnabled()) {
             activity.focusPending = false;
@@ -215,6 +232,17 @@ final class GameDetailView {
         focusStart();
     }
 
+    /** The cover pressed on Home comes along: its picture is on the stage from the first frame (CoverGlide). */
+    void arrive(CoverGlide.Carried cover) {
+        picture.arrive(cover, activity.titleExtra == null ? "" : activity.titleExtra);
+        CoverGlide.arrive(activity, cover, cover.sharp ? stage.cover() : null, stage::coverSlot);
+    }
+
+    /** The page leaves: its cover goes back to the card it came from. */
+    boolean leave(String key) {
+        return CoverGlide.leave(activity, key, stage.coverImage(), stage.coverShown(), stage::coverSlot);
+    }
+
     /** A cover that was still loading has arrived, or the PC has none. */
     void refreshPicture() {
         picture.refresh();
@@ -228,6 +256,7 @@ final class GameDetailView {
         picture.show(new StagePicture.Subject(HomeAmbience.gameKey(activity.hostUuid, m.appId, m.title), m.title, activity.hostUuid,
                 m.appId, m.source), false);
         lookUp(m);
+        renderAbout(m);
         renderWords(m);
         renderPlay(m);
         renderUpdate(m);
@@ -292,16 +321,44 @@ final class GameDetailView {
         String id = game.name + "\n" + game.gameId + "\n" + game.storeSource + "\n" + game.storeId;
         if (id.equals(knownFor)) return;
         knownFor = id;
+        steamId = GameInfo.steamId(game);
+        loadingSteam = false;
+        about.loading(false);
         applyFacts(null);
         activity.lookUpFacts(game, found -> {
-            if (!activity.isFinishing() && !activity.isDestroyed() && id.equals(knownFor)) applyFacts(found);
+            // A late background answer must not replace the store entry the player chose.
+            if (!fromSteam && !activity.isFinishing() && !activity.isDestroyed() && id.equals(knownFor)) applyFacts(found);
         });
     }
 
     void applyFacts(JSONObject found) {
         known = GameInfoModel.details(found);
-        about.show(known);
+        fromSteam = found != null && "steam".equals(found.optString("nightjar_source"));
+        renderAbout(activity.model);
         if (activity.model != null && found != null && shownComputer != null) renderWords(activity.model);
+    }
+
+    private void renderAbout(GameDetailModel game) {
+        about.show(known, game == null ? null : game.source, fromSteam,
+                steamId == null || game == null || activity.quiet() ? null : this::fetchSteam);
+    }
+
+    private void fetchSteam() {
+        if (loadingSteam || steamId == null || !com.limelight.computers.GameAction.inFront(activity)) return;
+        String key = knownFor;
+        loadingSteam = true;
+        about.loading(true);
+        GameInfo.get(activity).requestSteam(steamId, facts -> {
+            if (activity.isFinishing() || activity.isDestroyed() || !key.equals(knownFor)) return;
+            loadingSteam = false;
+            about.loading(false);
+            if (facts != null) applyFacts(facts);
+            else if (com.limelight.computers.GameAction.inFront(activity)) {
+                UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
+                        .setMessage(R.string.game_info_steam_unavailable)
+                        .setPositiveButton(R.string.library_retry, (dialog, which) -> fetchSteam()).create());
+            }
+        });
     }
 
     void renderFavourite(boolean starred) {
@@ -387,15 +444,15 @@ final class GameDetailView {
                 && (m.appId > 0 || m.source != null && !TextUtils.isEmpty(m.source.appUuid));
     }
 
-    private void openStreamOptions(GameDetailModel m) {
+    private void openStreamOptions(GameDetailModel m, String focusKey) {
         if (activity.model != m || !configurable(m) || activity.isFinishing() || activity.isDestroyed()) return;
         ComputerDetails current = activity.currentHost();
         // A PC that was removed meanwhile has no settings to open.
         if (!options.isEnabled() || current != null && !HostFeed.samePc(shownComputer, current)) return;
         if (m.source != null && !TextUtils.isEmpty(m.source.appUuid)) {
-            HostStreamSettings.showGame(activity, m.hostUuid, m.hostName, m.source.appUuid, m.appId, m.title);
+            HostStreamSettings.showGame(activity, m.hostUuid, m.hostName, m.source.appUuid, m.appId, m.title, focusKey);
         } else {
-            HostStreamSettings.showLibraryGame(activity, m.hostUuid, m.hostName, activity.listedUuid, m.appId, m.title);
+            HostStreamSettings.showLibraryGame(activity, m.hostUuid, m.hostName, activity.listedUuid, m.appId, m.title, focusKey);
         }
     }
 
@@ -410,8 +467,6 @@ final class GameDetailView {
             actions.add(end::performClick);
         }
         if (configurable(m)) {
-            labels.add(text(R.string.game_settings_action));
-            actions.add(() -> openStreamOptions(activity.model));
             String key = m.source == null ? "" : m.source.stableId();
             labels.add(OpenPlay.menuLabel(activity, m.hostUuid, m.appId, key));
             actions.add(() -> OpenPlay.toggle(activity, m.hostUuid, m.hostName, m.appId, key, m.title));

@@ -20,6 +20,7 @@ import com.limelight.binding.input.haptics.GameSirRumbleChoice;
 import com.limelight.binding.input.haptics.WaveformBackendRegistry;
 import com.limelight.binding.usb.UsbForwarding;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.ControllerMapLayers;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.ArrayList;
@@ -88,7 +89,7 @@ public final class WiredXboxRumble {
         return device != null && config != null && config.usbDriver && !config.bindAllUsb
                 && isWiredXbox(device)
                 && !UsbForwarding.isForwardingDevice(device)
-                && !(config.usbForwarding && UsbForwarding.isAutoForwarded(context, device))
+                && !UsbForwarding.reservedForAuto(context, device, config)
                 && androidCannotVibrate(device);
     }
 
@@ -133,8 +134,7 @@ public final class WiredXboxRumble {
         List<InputDevice> listed = new ArrayList<>();
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice input = InputDevice.getDevice(id);
-            if (input != null && input.getVendorId() == device.getVendorId()
-                    && input.getProductId() == device.getProductId()) {
+            if (UsbDriverService.matchesController(device, input)) {
                 listed.add(input);
             }
         }
@@ -173,8 +173,8 @@ public final class WiredXboxRumble {
         }
         return !MoonBridge.guessControllerHasPaddles(device.getVendorId(), device.getProductId())
                 && !losesShare(device)
-                && ControllerButtonMap.load(context, ControllerButtonMap.deviceKey(
-                        device.getVendorId(), device.getProductId(), null)).worksOverUsbReports();
+                && ControllerMapLayers.allWorkOverUsbReports(context, ControllerButtonMap.deviceKey(
+                        device.getVendorId(), device.getProductId(), null));
     }
 
     private static boolean losesShare(UsbDevice device) {

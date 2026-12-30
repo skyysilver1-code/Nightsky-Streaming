@@ -110,6 +110,23 @@ impl Streaming {
         self.settings.flip_screen && !self.mobile.on_monitor
     }
 
+    /// Full brightness while this screen shows an HDR picture, the player's own again otherwise:
+    /// an SDR fallback or the PC switching HDR off says so only once the stream runs.
+    fn follow_brightness(&mut self, window: *mut SDL_Window) {
+        let boost = boosts_brightness(
+            self.settings.hdr && self.settings.hdr_max_brightness,
+            self.first_frame
+                && self.texture.hdr_on()
+                && self.hdr_output.is_none_or(|output| output.shown),
+            self.on_monitor(),
+            self.shared.background_muted.load(Ordering::Relaxed),
+        );
+        if boost != self.mobile.brightness_boosted {
+            self.mobile.brightness_boosted = boost;
+            crate::ios_bridge::set_hdr_brightness(crate::ios_bridge::uikit_window(window), boost);
+        }
+    }
+
     /// Once a pass, before [`Self::follow_display`]: the picture goes to a monitor that came and
     /// returns from one that left. `device` is the device's own screen.
     pub fn follow_monitor(
@@ -121,12 +138,29 @@ impl Streaming {
         if !cfg!(target_os = "ios") {
             return;
         }
+        #[cfg(target_os = "ios")]
+        if self
+            .mobile
+            .resize_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(300))
+        {
+            self.mobile.resize_at = None;
+            if self.focused
+                && self.captured
+                && !self.overlay_capture.any_open()
+                && !self.agent_approval_holds_cursor
+            {
+                self.set_capture(window, true);
+            }
+        }
+        self.follow_brightness(window);
         let setting = self.settings.external_display;
         if !setting {
             // Switched on again, a buried monitor gets another chance.
             self.monitor.buried = Buried::default();
+            self.monitor.failed = false;
         }
-        let has_video = self.facts.role != AppRole::InputOnly && !self.mic_only();
+        let has_video = self.facts.role != AppRole::InputOnly && !self.audio_only();
         let now = self.started.elapsed().as_millis() as u64;
         let ui_window = crate::ios_bridge::uikit_window(window);
         // Said at once, so a reconnect this pass asks for starts at the size of the right screen.
@@ -134,8 +168,8 @@ impl Streaming {
         let scene = bridge::scene(ui_window);
         // Switched off, iOS 27 no longer says whether there is one: the choice stays to switch back.
         self.monitor.offered = has_video
-            && !self.monitor.failed
-            && ((self.monitor.offered && !setting)
+            && (self.monitor.failed
+                || self.monitor.offered && !setting
                 || scene.map_or_else(bridge::available, |scene| !scene.app_window_on_it));
         let still_there = setting && scene.is_some();
         let buried = &mut self.monitor.buried;
@@ -156,6 +190,15 @@ impl Streaming {
         match change {
             Some(Change::Show(monitor)) => {
                 if bridge::show() {
+                    self.add_toast(format!(
+                        "{} · {}",
+                        tr("Active monitor"),
+                        trf(
+                            "{0} × {1} at {2} Hz",
+                            &[&monitor.width, &monitor.height, &monitor.refresh_hz]
+                        )
+                    ));
+
                     eprintln!(
                         "nightjar: the picture goes to a monitor, {}x{} at {} Hz",
                         monitor.width, monitor.height, monitor.refresh_hz
@@ -163,6 +206,7 @@ impl Streaming {
                 } else {
                     eprintln!("nightjar: iOS took the monitor away before the picture was on it");
                     self.monitor.follow.refused();
+                    self.add_toast(tr("Video is back on this device."));
                 }
                 self.picture_moved(window, renderer, device);
             }
@@ -173,7 +217,7 @@ impl Streaming {
                 // Hidden behind another app, or put back between two passes: a new connection would
                 // start on that monitor again, and again. The stream goes on as it is, scaled.
                 self.monitor.asks &= !still_there;
-                self.show_toast(tr("Video is back on this device."));
+                self.add_toast(tr("Video is back on this device."));
             }
             // The window a reconnect kept, with the monitor or the setting gone meanwhile.
             None if settled => {
@@ -240,9 +284,6 @@ impl Streaming {
         self.display_changed(renderer);
         // The cursor: iOS shows none on a monitor (`cursor_ask`).
         self.set_capture(window, self.captured);
-        if self.settings.hdr && self.settings.hdr_max_brightness {
-            crate::ios_bridge::set_hdr_brightness(crate::ios_bridge::uikit_window(window), !on);
-        }
         self.needs_redraw = true;
     }
 
@@ -369,12 +410,13 @@ impl Streaming {
         );
         let mut issued_us = session::now_us();
         if pass.monitor {
+            let draws = self.frame_gen_draws();
             // SAFETY: a live renderer and its own target texture. Leaving the target commits what was
             // drawn, so the copy comes after it on the same queue.
             let aimed = unsafe { SDL_SetRenderTarget(renderer, texture) };
             if aimed {
                 // SAFETY: as above.
-                unsafe { self.draw_picture(renderer, fresh, true) };
+                unsafe { self.draw_stream(renderer, picture, fresh) };
             }
             // SAFETY: as above.
             let left = unsafe { SDL_SetRenderTarget(renderer, std::ptr::null_mut()) };
@@ -382,6 +424,7 @@ impl Streaming {
                 self.give_up_monitor(&crate::sdl::error());
                 return None;
             }
+            self.frame_gen_drew(draws);
             // With Frame Warp the hold came before its shift (`present`).
             if picture && self.frame_warp.is_none() {
                 // SAFETY: a live renderer.
@@ -412,6 +455,10 @@ impl Streaming {
             pass.refused = picture && !shown && worth_it;
             pass.again = !picture && !shown && worth_it;
         }
+        if self.frame_gen_fills() {
+            // A refresh that was not filled is not made up for.
+            pass.refused |= std::mem::take(&mut pass.again);
+        }
         let returned_us = session::now_us();
         if pass.device || self.capture_wanted {
             self.draw_device(renderer, texture, canvas, draw_overlay);
@@ -423,6 +470,7 @@ impl Streaming {
             warp.presented(returned_us);
         }
         Some(Flipped {
+            kms_displayed: false,
             issued_us,
             returned_us,
             scan: None,
@@ -464,6 +512,9 @@ impl Streaming {
     fn give_up_monitor(&mut self, why: &str) {
         eprintln!("nightjar: the picture cannot go to the monitor: {why}");
         self.monitor.failed = true;
+        self.add_toast(tr(
+            "Monitor unavailable. Turn Video output off and on to retry.",
+        ));
         // `follow_monitor` takes the window away on the next pass.
         self.needs_redraw = true;
     }
@@ -557,5 +608,33 @@ mod tests {
             headroom: 1.0,
             ..sdr
         }));
+    }
+}
+
+/// `on_monitor`: the device shows no picture then; `away`: the app is in the background.
+fn boosts_brightness(asked: bool, hdr_shown: bool, on_monitor: bool, away: bool) -> bool {
+    asked && hdr_shown && !on_monitor && !away
+}
+
+#[cfg(test)]
+mod brightness_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_hdr_picture_on_this_screen_turns_it_all_the_way_up() {
+        let mut texture = crate::stream::present::VideoTexture::new(false, false);
+        assert!(
+            !boosts_brightness(true, texture.hdr_on(), false, false),
+            "asked for HDR, got SDR"
+        );
+        texture.set_hdr_mode(true, None);
+        assert!(boosts_brightness(true, texture.hdr_on(), false, false));
+        assert!(!boosts_brightness(true, texture.hdr_on(), true, false));
+        assert!(!boosts_brightness(true, texture.hdr_on(), false, true));
+        texture.set_hdr_mode(false, None);
+        assert!(
+            !boosts_brightness(true, texture.hdr_on(), false, false),
+            "the PC switched HDR off"
+        );
     }
 }

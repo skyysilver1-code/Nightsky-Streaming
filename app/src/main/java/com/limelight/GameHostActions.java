@@ -22,6 +22,7 @@ import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
+import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.utils.ClipboardImages;
 import com.limelight.utils.ServerHelper;
@@ -989,8 +990,10 @@ final class GameHostActions {
             for (int i = 0; i < labels.length; i++) labels[i] = forwarding.label(devices.get(i));
             builder.setItems(labels, (dialog, which) -> forwarding.choose(devices.get(which)))
                     .setPositiveButton(R.string.usb_forwarding_hidden_button, (dialog, which) -> showUsbIgnored(allDevices))
-                    .setNeutralButton(R.string.usb_forwarding_auto_button, (dialog, which) -> showUsbAuto(devices))
                     .setNegativeButton(android.R.string.cancel, null);
+            if (game.prefConfig.usbAutoForwarding) {
+                builder.setNeutralButton(R.string.usb_forwarding_auto_button, (dialog, which) -> showUsbAuto(devices));
+            }
         }
         menu.showStreamDialog(builder.create());
     }
@@ -999,16 +1002,17 @@ final class GameHostActions {
     private void showUsbAuto(java.util.List<android.hardware.usb.UsbDevice> devices) {
         if (!game.connected) return;
         com.limelight.binding.usb.UsbForwarding forwarding = usbForwarding();
-        CharSequence[] labels = new CharSequence[devices.size()];
-        boolean[] ticked = new boolean[devices.size()];
+        java.util.List<android.hardware.usb.UsbDevice> models = forwarding.models(devices);
+        CharSequence[] labels = new CharSequence[models.size()];
+        boolean[] ticked = new boolean[models.size()];
         for (int i = 0; i < labels.length; i++) {
-            labels[i] = com.limelight.binding.usb.UsbForwarding.name(devices.get(i));
-            ticked[i] = forwarding.isAuto(devices.get(i));
+            labels[i] = forwarding.modelLabel(models.get(i));
+            ticked[i] = forwarding.isAuto(models.get(i));
         }
         menu.showStreamDialog(new NavigationDialogBuilder(game)
                 .setTitle(R.string.usb_forwarding_auto_title)
                 .setMultiChoiceItems(labels, ticked, (dialog, which, on) -> ticked[which] = on)
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> forwarding.setAuto(devices, ticked))
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> forwarding.setAuto(models, ticked))
                 .setNegativeButton(android.R.string.cancel, null)
                 .create());
     }
@@ -1017,15 +1021,11 @@ final class GameHostActions {
     private void showUsbIgnored(java.util.List<android.hardware.usb.UsbDevice> devices) {
         if (!game.connected) return;
         com.limelight.binding.usb.UsbForwarding forwarding = usbForwarding();
-        java.util.LinkedHashMap<String, android.hardware.usb.UsbDevice> uniqueByModel = new java.util.LinkedHashMap<>();
-        for (android.hardware.usb.UsbDevice device : devices) {
-            uniqueByModel.putIfAbsent(com.limelight.binding.usb.UsbForwarding.modelKey(device), device);
-        }
-        java.util.List<android.hardware.usb.UsbDevice> models = new java.util.ArrayList<>(uniqueByModel.values());
+        java.util.List<android.hardware.usb.UsbDevice> models = forwarding.models(devices);
         CharSequence[] labels = new CharSequence[models.size()];
         boolean[] ticked = new boolean[models.size()];
         for (int i = 0; i < labels.length; i++) {
-            labels[i] = com.limelight.binding.usb.UsbForwarding.name(models.get(i));
+            labels[i] = forwarding.modelLabel(models.get(i));
             ticked[i] = forwarding.isIgnored(models.get(i));
         }
         menu.showStreamDialog(new NavigationDialogBuilder(game)
@@ -1054,35 +1054,97 @@ final class GameHostActions {
         usbForwarding().startAuto();
     }
 
+    /**
+     * Unified clipboard transfer: a copy that holds text goes as its text, as spreadsheet cells come with a picture
+     * of themselves. An image goes when the host offers {@link HostCapabilities.Feature#IMAGE_CLIPBOARD} and the
+     * text is empty or only the image's link.
+     */
     void transferClipboard(boolean send) {
         if (game.hostActionInProgress || !game.foreground || !game.connected) {
             return;
         }
         ClipboardManager clipboard = (ClipboardManager) game.getSystemService(Context.CLIPBOARD_SERVICE);
+        final boolean imageSupported = game.conn != null && game.conn.hasImageClipboard();
+        ClipData current = null;
         String text = null;
         if (send) {
-            final ClipData clip;
             try {
-                clip = clipboard.getPrimaryClip();
+                current = clipboard.getPrimaryClip();
             } catch (RuntimeException e) {
                 game.adaptation.showHostActionError(e, game.foregroundGeneration);
                 return;
             }
-            if (clip == null || clip.getItemCount() == 0 || clip.getItemAt(0).getText() == null) {
+            if (current == null || current.getItemCount() == 0) {
                 game.messages.alert(R.string.stream_clipboard_empty, Toast.LENGTH_SHORT);
                 return;
             }
-            text = clip.getItemAt(0).getText().toString();
+            CharSequence seq = current.getItemAt(0).getText();
+            text = seq == null ? null : seq.toString();
+            if (!imageSupported && text == null) {
+                game.messages.alert(R.string.stream_clipboard_empty, Toast.LENGTH_SHORT);
+                return;
+            }
         }
-        final String outgoing = text;
+        final ClipData outgoingClip = current;
+        final String outgoingText = text;
         final int generation = game.foregroundGeneration;
         final Object actionToken = GameAdaptation.beginHostAction(game);
         new Thread(() -> {
+            java.io.File staged = null;
+            String hostText = null;
+            Exception textFailure = null;
             try {
                 if (send) {
-                    game.conn.sendClipboard(outgoing);
+                    if (imageSupported && !NightjarPolicyJni.clipboardGoesAsText(outgoingText)) {
+                        android.net.Uri image = ClipboardImages.imageUri(outgoingClip, game.getContentResolver());
+                        if (image != null) {
+                            staged = ClipboardImages.readPng(game, image);
+                            game.conn.sendClipboardImage(staged);
+                            showClipboardImageResult(R.string.stream_clipboard_image_sent, generation);
+                            return;
+                        }
+                    }
+                    if (outgoingText == null) {
+                        game.runOnUiThread(() -> game.messages.alert(R.string.stream_clipboard_empty, Toast.LENGTH_SHORT));
+                        return;
+                    }
+                    game.conn.sendClipboard(outgoingText);
+                } else {
+                    try {
+                        hostText = game.conn.getClipboard();
+                    } catch (IOException | XmlPullParserException | RuntimeException e) {
+                        // A picture on the host's clipboard may still come; without one this is what went wrong.
+                        if (!imageSupported) {
+                            throw e;
+                        }
+                        textFailure = e;
+                    }
+                    if (imageSupported && !NightjarPolicyJni.clipboardGoesAsText(hostText)) {
+                        staged = ClipboardImages.newIncoming(game);
+                        boolean found = false;
+                        try (java.io.OutputStream out = new java.io.FileOutputStream(staged)) {
+                            found = game.conn.getClipboardImage(out);
+                        } catch (IOException | XmlPullParserException | RuntimeException e) {
+                            if (hostText == null || hostText.isEmpty()) {
+                                throw e;
+                            }
+                            LimeLog.warning("Clipboard image not fetched, using its text: " + e.getMessage());
+                        }
+                        if (found) {
+                            java.io.File incomingImage = staged;
+                            staged = null;
+                            game.runOnUiThread(() -> placeClipboardImage(clipboard, incomingImage, generation));
+                            return;
+                        }
+                        ClipboardImages.discard(staged);
+                        staged = null;
+                    }
+                    if (textFailure != null) {
+                        game.adaptation.showHostActionError(textFailure, generation);
+                        return;
+                    }
                 }
-                String incoming = send ? null : game.conn.getClipboard();
+                final String incoming = hostText;
                 game.runOnUiThread(() -> {
                     // Window focus is not asked: a toast or the stream menu's dialog holds it while the stream stays.
                     if (!game.foreground || generation != game.foregroundGeneration || !game.connected || game.isFinishing()) {
@@ -1103,9 +1165,19 @@ final class GameHostActions {
                     }
                     game.messages.alert(send ? R.string.stream_clipboard_sent : R.string.stream_clipboard_received, Toast.LENGTH_SHORT);
                 });
+            } catch (ClipboardImageException e) {
+                LimeLog.warning("Clipboard image refused: " + e.getMessage());
+                showClipboardImageResult(ClipboardImages.message(e.reason, send), generation);
+            } catch (OutOfMemoryError e) {
+                LimeLog.warning("Clipboard image out of memory: " + e);
+                showClipboardImageResult(ClipboardImages.message(ClipboardImageException.Reason.TOO_LARGE, send),
+                        generation);
             } catch (IOException | XmlPullParserException | RuntimeException e) {
                 game.adaptation.showHostActionError(e, generation);
             } finally {
+                if (staged != null) {
+                    ClipboardImages.discard(staged);
+                }
                 GameAdaptation.endHostAction(game, actionToken);
             }
         }, "Clipboard transfer").start();
@@ -1235,7 +1307,7 @@ final class GameHostActions {
                     game.getString(details.frameLimiterEnabled ? R.string.stream_enabled : R.string.stream_disabled),
                     game.getString(details.virtualDisplayFrameLimiterEnabled ? R.string.stream_enabled : R.string.stream_disabled),
                     details.frameLimiterFpsLimitMilliHz == 0 ? game.getString(R.string.stream_limiter_stream_rate) :
-                            String.format(Locale.getDefault(), "%.3f FPS", details.frameLimiterFpsLimitMilliHz / 1000.0)));
+                            String.format(Locale.getDefault(), "%.3f fps", details.frameLimiterFpsLimitMilliHz / 1000.0)));
         }
         status.append("\n\n").append(game.getString(!game.prefConfig.vrr ? R.string.stream_android_pacing :
                 game.useArr ? R.string.stream_android_arr : R.string.stream_android_max_refresh));

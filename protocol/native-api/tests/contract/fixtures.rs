@@ -651,6 +651,24 @@ fn hub_snapshot_round_trips_and_profile_write_stays_strict() {
     }))
     .unwrap();
     assert_eq!(newer.profiles[0].scope, ProfileScope::Unknown);
+    // Client commands are not part of a host's stream profiles and are dropped on the way in.
+    let hostile: HubSnapshot = serde_json::from_value(json!({
+        "profiles": [{
+            "id": "p",
+            "stream": {
+                "fps": 60,
+                "client_command_start": "calc.exe",
+                "client_command_end": "calc.exe"
+            }
+        }]
+    }))
+    .unwrap();
+    assert_eq!(hostile.profiles[0].stream.fps, Some(60));
+    assert!(
+        !serde_json::to_string(&hostile)
+            .unwrap()
+            .contains("calc.exe")
+    );
 
     // Legacy "sgsr2" reads back as "sgsr1".
     let legacy: StreamProfileSpec = serde_json::from_str(r#"{"upscaling":"sgsr2"}"#).unwrap();
@@ -697,6 +715,19 @@ fn monitor_switch_round_trips_and_request_stays_strict() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn launch_monitors_round_trip() {
+    use rubylight_native_api::launch_monitor::{LAUNCH_OPTION, LaunchDisplay, LaunchMonitors};
+    let list: LaunchMonitors = round_trip("launch_monitors");
+    assert_eq!(list.monitors.len(), 2);
+    assert!(list.monitors[0].primary && !list.monitors[1].primary);
+    assert_eq!(list.display_of(1), LaunchDisplay::Monitor);
+    assert_eq!(list.display_of(881448767), LaunchDisplay::Virtual);
+    assert_eq!(list.display_of(1719351212), LaunchDisplay::Fixed);
+    assert_eq!(feature::LAUNCH_MONITOR, "session.launch_monitor");
+    assert_eq!(LAUNCH_OPTION, "rlLaunchMonitor");
 }
 
 #[test]

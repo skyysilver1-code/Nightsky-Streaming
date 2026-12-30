@@ -40,7 +40,7 @@ final class PreferenceReader {
 
     static StreamLayers.Input layerInput(Context context, PreferenceConfiguration main, String hostUuid,
                                          String appUuid, int appId) {
-        return layerInput(context, main, hostUuid, appUuid, null, appId);
+        return layerInput(context, main, hostUuid, appUuid, null, appId, null);
     }
 
     /**
@@ -50,10 +50,11 @@ final class PreferenceReader {
      */
     static volatile String pinnedProfile;
 
-    static StreamLayers.Input layerInput(Context context, PreferenceConfiguration main, String hostUuid,
-                                         String appUuid, String stableId, int appId) {
+    private static StreamLayers.Input layerInput(Context context, PreferenceConfiguration main, String hostUuid,
+                                                 String appUuid, String stableId, int appId, String startProfile) {
         StreamLayers.Input input = new StreamLayers.Input();
-        input.profiles = StreamProfiles.load(context).pinned(pinnedProfile);
+        input.profiles = startProfile == null ? StreamProfiles.load(context).pinned(pinnedProfile)
+                : StreamProfiles.saved(context).forStream(startProfile);
         input.pcValues = HostStreamProfile.raw(context, hostUuid);
         input.gameValues = AppStreamSettings.raw(context, hostUuid, appUuid, stableId, appId);
         input.mobileLimitKbps = main.mobileBitrateLimit;
@@ -70,18 +71,18 @@ final class PreferenceReader {
     static PreferenceConfiguration readLayered(Context context, String hostUuid, HostCapabilities caps,
                                                String appUuid, int appId, StreamLayers.Network network,
                                                StreamScreen screen) {
-        return readLayered(context, hostUuid, caps, appUuid, null, appId, network, screen);
+        return readLayered(context, hostUuid, caps, appUuid, null, appId, network, screen, null);
     }
 
     static PreferenceConfiguration readLayered(Context context, String hostUuid, HostCapabilities caps,
                                                String appUuid, String stableId, int appId,
-                                               StreamLayers.Network network, StreamScreen screen) {
+                                               StreamLayers.Network network, StreamScreen screen, String startProfile) {
         PreferenceConfiguration config = readGlobal(context);
         if (hostUuid != null) config.applyLowerBitrate(AutoBitrateChoice.forPc(context, hostUuid));
         PreferenceConfiguration.FormatOption allPcsFormat = config.videoFormat;
         PreferenceMigrations.migratePcProfilesToOverrides(context);
         config.hostDisplay = hostUuid == null ? null : HostDisplayChoice.load(context, hostUuid);
-        StreamLayers.Input input = layerInput(context, config, hostUuid, appUuid, stableId, appId);
+        StreamLayers.Input input = layerInput(context, config, hostUuid, appUuid, stableId, appId, startProfile);
         if (network == null) {
             StreamNetwork.fill(context, input);
         } else {
@@ -134,7 +135,7 @@ final class PreferenceReader {
         config.contentRateFrameRate = com.limelight.binding.video.DisplayFrameRatePolicy.tracksContentRate(
                 PreferenceManager.getDefaultSharedPreferences(context)
                         .getBoolean(CONTENT_RATE_FRAME_RATE_PREF_STRING, false), config.reduceRefreshRate,
-                config.vrr, false);
+                config.vrr);
         return config;
     }
 
@@ -183,6 +184,7 @@ final class PreferenceReader {
         PreferenceMigrations.retireOscStyle(context, prefs);
         PreferenceMigrations.migratePacked444ToYuv444(prefs);
         PreferenceMigrations.migrateLowLatencyReleaseMode(prefs);
+        PreferenceMigrations.migrateVulkanFrontBuffer(prefs);
         PreferenceMigrations.migrateAv1LowLatencyOff(prefs);
         if (prefs.contains(LEGACY_ENABLE_51_SURROUND_PREF_STRING)) {
             if (prefs.getBoolean(LEGACY_ENABLE_51_SURROUND_PREF_STRING, false)) {
@@ -318,6 +320,8 @@ final class PreferenceReader {
             config.audioConfiguration = MoonBridge.AUDIO_CONFIGURATION_STEREO;
         }
         config.audioOutputDevice = prefs.getString(AUDIO_OUTPUT_DEVICE_PREF_STRING, "auto");
+        config.soundBufferMs = PreferenceConfiguration.parseSoundBufferMs(
+                prefs.getString(SOUND_BUFFER_PREF_STRING, "auto"));
     }
 
     private static void readStreamAndControlPrefs(Context context, SharedPreferences prefs, PreferenceConfiguration config) {
@@ -367,6 +371,7 @@ final class PreferenceReader {
         config.waveformRumbleFallback = prefs.getBoolean(WAVEFORM_RUMBLE_FALLBACK_PREF_STRING, false);
         config.usbSwitchPro = prefs.getBoolean(USB_SWITCH_PRO_PREF_STRING, false);
         config.usbForwarding = prefs.getBoolean(USB_FORWARDING_PREF_STRING, false);
+        config.usbAutoForwarding = prefs.getBoolean(USB_AUTO_FORWARDING_PREF_STRING, true);
         config.onscreenController = prefs.getBoolean(ONSCREEN_CONTROLLER_PREF_STRING, ONSCREEN_CONTROLLER_DEFAULT);
         config.oscAutoHideOnController = prefs.getBoolean(OSC_AUTO_HIDE_PREF_STRING, OSC_AUTO_HIDE_DEFAULT);
         config.onlyL3R3 = prefs.getBoolean(ONLY_L3_R3_PREF_STRING, ONLY_L3_R3_DEFAULT);
@@ -377,6 +382,7 @@ final class PreferenceReader {
         config.enableHdr = prefs.getBoolean(ENABLE_HDR_PREF_STRING, DEFAULT_ENABLE_HDR)
                 && !PreferenceConfiguration.isShieldAtvFirmwareWithBrokenHdr();
         config.hdrMaxBrightness = prefs.getBoolean(HDR_MAX_BRIGHTNESS_PREF_STRING, false);
+        config.hdrWindowColorMode = prefs.getBoolean(HDR_WINDOW_COLOR_MODE_PREF_STRING, false);
         config.hdrFormat = HdrFormatChoice.fromPreference(
                 prefs.getString(HdrFormatChoice.PREF_KEY, HdrFormatChoice.AUTO.value));
         config.enableSdr10Bit = prefs.getBoolean(ENABLE_SDR10_PREF_STRING, DEFAULT_ENABLE_SDR10);
@@ -408,6 +414,8 @@ final class PreferenceReader {
         config.bindAllUsb = prefs.getBoolean(BIND_ALL_USB_STRING, DEFAULT_BIND_ALL_USB);
         config.mouseEmulation = prefs.getBoolean(MOUSE_EMULATION_STRING, DEFAULT_MOUSE_EMULATION);
         config.gamepadRadialWheel = prefs.getBoolean(GAMEPAD_RADIAL_WHEEL_PREF_STRING, false);
+        config.gamepadRadialWheelButton = "guide".equals(
+                prefs.getString(GAMEPAD_RADIAL_WHEEL_BUTTON_PREF_STRING, "start")) ? "guide" : "start";
         config.mouseEmulationFixedStep = prefs.getBoolean(MOUSE_EMULATION_FIXED_STEP_STRING, false);
         config.mouseEmulationSensitivity = Math.max(25, Math.min(200,
                 prefs.getInt(MOUSE_EMULATION_SENSITIVITY_PREF_STRING, DEFAULT_MOUSE_EMULATION_SENSITIVITY)));
@@ -433,6 +441,7 @@ final class PreferenceReader {
         config.unlockFps = prefs.getBoolean(UNLOCK_FPS_STRING, DEFAULT_UNLOCK_FPS);
         config.vibrateOsc = prefs.getBoolean(VIBRATE_OSC_PREF_STRING, DEFAULT_VIBRATE_OSC);
         config.vibrateFallbackToDevice = prefs.getBoolean(VIBRATE_FALLBACK_PREF_STRING, DEFAULT_VIBRATE_FALLBACK);
+        config.vibrateAlways = prefs.getBoolean(VIBRATE_ALWAYS_PREF_STRING, DEFAULT_VIBRATE_ALWAYS);
         config.vibrateFallbackToDeviceStrength = prefs.getInt(VIBRATE_FALLBACK_STRENGTH_PREF_STRING, DEFAULT_VIBRATE_FALLBACK_STRENGTH);
         config.steamHapticsTarget = PreferenceConfiguration.normalizeSteamHapticsTarget(
                 prefs.getString(STEAM_HAPTICS_TARGET_PREF_STRING, DEFAULT_STEAM_HAPTICS_TARGET));
@@ -497,13 +506,16 @@ final class PreferenceReader {
         config.packed444 = config.enableYuv444;
         config.frameWarp = prefs.getBoolean(FRAME_WARP_PREF_STRING, false);
         config.motionCover = prefs.getBoolean(MOTION_COVER_PREF_STRING, false);
+        config.frameGeneration = FrameGenerationChoice.fromPreference(
+                prefs.getString(FRAME_GENERATION_PREF_STRING, FrameGenerationChoice.OFF.value));
         config.mouseMode = MouseModeChoice.resolve(context, prefs.getString(MouseModeChoice.PREF, null),
                 prefs.getBoolean(ABSOLUTE_MOUSE_MODE_PREF_STRING, DEFAULT_ABSOLUTE_MOUSE_MODE));
         config.absoluteMouseMode = config.mouseMode == MouseModeChoice.DESKTOP;
         config.enableAudioFx = prefs.getBoolean(ENABLE_AUDIO_FX_PREF_STRING, DEFAULT_ENABLE_AUDIO_FX);
-        config.audioPassthrough = prefs.getBoolean(AUDIO_PASSTHROUGH_PREF_STRING, false);
-        config.audioPassthroughCodec = AudioPassthrough.selectedCodec(
-                prefs.getString(AUDIO_PASSTHROUGH_FORMAT_PREF_STRING, "auto"));
+        config.audioPassthrough = !FoldedChoice.AUDIO_PASSTHROUGH.isOff(prefs);
+        config.audioPassthroughCodec = config.audioPassthrough
+                ? AudioPassthrough.selectedCodec(FoldedChoice.AUDIO_PASSTHROUGH.valueWhileOn(prefs))
+                : 0;
         config.muteAudio = prefs.getBoolean(MUTE_AUDIO_PREF_STRING, false);
         config.muteOnFocusLoss = prefs.getBoolean(MUTE_ON_FOCUS_LOSS_PREF_STRING, false);
         // Anything but the chosen value pauses: nobody's private call reaches the PC by accident.
@@ -525,6 +537,7 @@ final class PreferenceReader {
         config.av1LowLatencyMode = PreferenceConfiguration.readAv1LowLatencyMode(prefs);
         config.mtkLowLatencyMode = PreferenceConfiguration.readMtkLowLatencyMode(prefs);
         config.lowLatencyReleaseMode = PreferenceConfiguration.readLowLatencyReleaseMode(prefs);
+        config.customDecoderFlags = PreferenceConfiguration.readCustomDecoderFlags(prefs);
         config.phonePerformanceHints = prefs.getBoolean(PHONE_PERFORMANCE_HINTS_PREF_STRING, false);
         config.decoderCpuWarmup = prefs.getString(DECODER_CPU_WARMUP_PREF_STRING, "off");
         config.fractionalVsync = prefs.getBoolean(FRACTIONAL_VSYNC_PREF_STRING, DEFAULT_FRACTIONAL_VSYNC);
@@ -556,7 +569,7 @@ final class PreferenceReader {
         config.largeLocalCursor = prefs.getBoolean("nightsky_large_local_cursor", false);
         config.chipsetLowLatency = prefs.getBoolean("nightsky_vendor_low_latency", true);
         config.vulkanRender = prefs.getBoolean(VULKAN_RENDER_PREF_STRING, false);
-        config.vulkanFrontBuffer = prefs.getBoolean(VULKAN_FRONT_BUFFER_PREF_STRING, false);
+        config.directToScreen = PreferenceConfiguration.readDirectToScreen(prefs);
         config.debugHdrHlgOnly = prefs.getBoolean(DEBUG_HDR_HLG_ONLY_PREF_STRING, false);
         config.applyVrrAvailability(com.limelight.binding.video.DisplayFrameRatePolicy.vrrOffered(context));
     }

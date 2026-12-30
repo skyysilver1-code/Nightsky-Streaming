@@ -164,6 +164,31 @@ fn an_unknown_pc_at_a_saved_address_joins_the_list_once() {
     }
 }
 
+/// A PC that was set up again is another one to Nightjar until the user says so. It then has the
+/// controller remaps made for it before, beside those it got since.
+#[test]
+fn a_pc_set_up_again_gets_its_controller_remaps_back() {
+    let remaps = |json| serde_json::from_value(json).unwrap();
+    let mut before = pc("before", HERE);
+    let mut since = pc("since", ELSEWHERE);
+    (before.name, since.name) = ("Desk".into(), "Desk".into());
+    before.controller_maps = remaps(serde_json::json!({
+        "pc": { "usb:1": { "b16": 1 } },
+        "id:7": { "usb:1": { "b17": "own" } },
+    }));
+    since.controller_maps = remaps(serde_json::json!({ "pc": { "usb:1": { "b16": 2 } } }));
+    let mut hosts = away(vec![before, since]);
+    let (old, new) = (hosts.list[0].id, hosts.list[1].id);
+    assert_eq!(hosts.take_over(old, new), None, "nobody else answers there");
+    hosts.get_mut(old).unwrap().error = Some(ANOTHER_PC_ANSWERS.into());
+    assert!(hosts.take_over(old, new).is_some());
+    let both = remaps(serde_json::json!({
+        "pc": { "usb:1": { "b16": 2 } },
+        "id:7": { "usb:1": { "b17": "own" } },
+    }));
+    assert_eq!(hosts.get(new).unwrap().record.controller_maps, both);
+}
+
 /// A PC on this computer that answers as `server`, named `name`. Returns its port.
 fn answers_as(server: &str, name: &str) -> u16 {
     use std::io::{BufRead, BufReader, Write};
@@ -397,6 +422,10 @@ fn an_older_failed_check_does_not_take_a_pc_offline_that_answered_as_a_new_one()
     assert_eq!(hosts.list.len(), 1);
     let host = &hosts.list[0];
     assert_eq!((host.reach, host.checking), (Reach::Online, false));
+    assert!(
+        !host.latest_poll().paired,
+        "the answer was to a different card's poll"
+    );
     let late = Event::Info {
         id,
         seq: 1,
@@ -411,6 +440,10 @@ fn an_older_failed_check_does_not_take_a_pc_offline_that_answered_as_a_new_one()
         !host.polling && host.background_poll.is_none(),
         "asked again when due"
     );
+    hosts.list[0].poll_seq += 1;
+    assert!(!hosts.list[0].latest_poll().paired, "still waiting");
+    info_lands(&mut hosts, id, native_info_of("desk", true));
+    assert!(hosts.list[0].latest_poll().paired);
 }
 
 /// A router that gives the PC another address every day: each poll and each wake asks all the

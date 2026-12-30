@@ -8,10 +8,11 @@ use nightjar_desktop_config::config::MouseMode;
 use nightjar_desktop_config::strings::{tr, trf};
 use nightjar_desktop_ui::input_source::InputSource;
 use nightjar_desktop_ui::nav_repeat;
+use nightjar_desktop_ui::ui::control_center::View;
 use nightjar_desktop_ui::ui::{Launcher, Screen};
 use rubylight_protocol::text_input::NoticeKind;
 
-use crate::input::{self, Nav};
+use crate::input::{self, ButtonSource, Nav, StreamKey};
 use crate::logf;
 use crate::pads::Action as PadAction;
 use crate::sdl::{self, Event as SdlEvent};
@@ -32,6 +33,102 @@ pub(super) fn launcher_button(launcher: &mut Launcher, button: u8) -> Option<boo
     }
 }
 
+/// The USB keyboard's printable fallback until SDL supplies its own text.
+fn printable(key: &sdl::Key) -> Option<char> {
+    if !(0x20..0x7f).contains(&key.keycode) {
+        return None;
+    }
+    let c = char::from(key.keycode as u8);
+    Some(if key.modifiers & sdl::KMOD_SHIFT != 0 {
+        match c {
+            'a'..='z' => c.to_ascii_uppercase(),
+            '0' => ')',
+            '1' => '!',
+            '2' => '@',
+            '3' => '#',
+            '4' => '$',
+            '5' => '%',
+            '6' => '^',
+            '7' => '&',
+            '8' => '*',
+            '9' => '(',
+            ';' => ':',
+            '-' => '_',
+            '/' => '?',
+            '.' => '>',
+            ',' => '<',
+            '\'' => '"',
+            '[' => '{',
+            ']' => '}',
+            '\\' => '|',
+            '=' => '+',
+            '`' => '~',
+            _ => c,
+        }
+    } else {
+        c
+    })
+}
+
+/// Only an input that actually takes control changes which focus cues are shown.
+enum LauncherInput {
+    Motion,
+    Click,
+    Key { device: InputSource, down: bool },
+    Pad(InputSource),
+    Repeat(InputSource),
+}
+
+impl LauncherInput {
+    /// A physical keyboard can type spaces. Back and OK never act twice on a hold.
+    fn key(
+        key: &sdl::Key,
+        down: bool,
+        typing: bool,
+        device: &mut InputSource,
+    ) -> Option<(Self, Option<Nav>)> {
+        let mut nav = input::nav_for_key(key);
+        if nav == Some(Nav::Ok) && key.keycode == 0x20 && typing {
+            nav = None;
+        }
+        // An ignored repeat must not claim focus or change the device hints.
+        if key.repeat
+            && (matches!(nav, Some(Nav::Back | Nav::Ok))
+                || (nav.is_none() && printable(key).is_none()))
+        {
+            return None;
+        }
+        // The TV's own keyboard may send letters as keys too.
+        if down && !typing {
+            *device = input::key_device(key, *device);
+        }
+        Some((
+            Self::Key {
+                device: *device,
+                down,
+            },
+            nav,
+        ))
+    }
+
+    fn apply(self, launcher: &mut Launcher) -> Option<InputSource> {
+        let source = match self {
+            Self::Motion => InputSource::None,
+            Self::Click => {
+                launcher.clicked = true;
+                InputSource::None
+            }
+            // Letting go of a key held over a click doesn't move the focus.
+            Self::Key { down: false, .. } => return None,
+            Self::Key { device, down: true } | Self::Pad(device) | Self::Repeat(device) => device,
+        };
+        launcher.input_source = source;
+        // A remote press and a pointer move may arrive before the same draw.
+        launcher.clicked &= source == InputSource::None;
+        Some(source)
+    }
+}
+
 impl<'a> App<'a> {
     /// Synchronises SDL's pointer visibility, relative mouse mode, and webOS Meta-key policy
     /// with whether input is currently going to the streamed game (pausing cleanly while the
@@ -43,6 +140,7 @@ impl<'a> App<'a> {
             self.streaming_input() && !keyboard_up,
             self.stream_mouse_mode,
             self.stream_capture_system_keys,
+            self.avoid_sdl_cursor_hide,
         );
         let current = self.applied_input_mode;
         if desired == current {
@@ -57,17 +155,31 @@ impl<'a> App<'a> {
         }
         if desired.cursor_hidden && !current.cursor_hidden {
             self.sdl.show_cursor(false);
-            self.sdl.hide_pointer();
         }
-        if desired.relative_mouse && !current.relative_mouse
-            && !self.sdl.set_relative_mouse_mode(true)
-        {
-            logf!("SDL_SetRelativeMouseMode(true) failed: {}", self.sdl.error());
+        if desired.relative_mouse && !current.relative_mouse {
+            if self.avoid_sdl_cursor_hide {
+                self.sdl.hint("SDL_MOUSE_RELATIVE_CURSOR_VISIBLE", "1");
+            }
+            if !self.sdl.set_relative_mouse_mode(true) {
+                logf!(
+                    "SDL_SetRelativeMouseMode(true) failed: {}",
+                    self.sdl.error()
+                );
+            }
+        }
+        // SDL_SetRelativeMouseMode redraws the cursor and can warp it to the centre.
+        // Send webOS's set_cursor_visibility request after those operations.
+        if desired.needs_pointer_hide(current) {
+            self.sdl.hide_pointer();
         }
         if desired.capture_meta != current.capture_meta {
             self.sdl.hint(
                 "SDL_WEBOS_ACCESS_POLICY_KEYS_META",
-                if desired.capture_meta { "true" } else { "false" },
+                if desired.capture_meta {
+                    "true"
+                } else {
+                    "false"
+                },
             );
         }
         self.applied_input_mode = desired;
@@ -84,11 +196,12 @@ impl<'a> App<'a> {
         self.dirty = true;
     }
 
-    fn set_input_source(&mut self, source: InputSource) {
-        // A pointer that only moves over the PC list leaves the start to go on to Home.
-        self.just_started &= source == InputSource::None;
-        self.input_source = source;
-        self.launcher.input_source = source;
+    fn note_input(&mut self, input: LauncherInput) {
+        if let Some(source) = input.apply(&mut self.launcher) {
+            // Merely moving over the PC list leaves the start to go on to Home.
+            self.just_started &= source == InputSource::None;
+            self.input_source = source;
+        }
     }
 
     fn pad_input_source(&self, instance_id: i32) -> InputSource {
@@ -100,15 +213,15 @@ impl<'a> App<'a> {
         InputSource::Pad(style)
     }
 
+    /// A controller test runs: what the controllers send is shown and moves nothing.
     pub(super) fn in_controller_test(&self) -> bool {
-        !self.streaming()
-            && self.launcher.screen == Screen::Controllers
-            && self.launcher.controller_test
+        !self.streaming() && self.launcher.controllers_captured()
     }
 
     /// Restores the launcher's global controller settings (undoing any per-PC/per-game override
     /// applied while launching or streaming) and refreshes the UI's controller view.
     pub(super) fn restore_pads(&mut self) {
+        self.pads.set_layers(Default::default());
         self.pads.configure(&self.launcher.settings);
         self.pads_view = self.pads.view();
     }
@@ -118,7 +231,6 @@ impl<'a> App<'a> {
     pub(super) fn release_stream_inputs(&mut self) {
         self.release_shortcut();
         let keys = std::mem::take(&mut self.held_keys);
-        let mouse = std::mem::take(&mut self.held_mouse_buttons);
         if let Some(running) = &self.running {
             let pads = &mut self.pads;
             running.session.input(|q| {
@@ -126,10 +238,9 @@ impl<'a> App<'a> {
                 for vk in keys {
                     let _ = q.send_keyboard(0x8000 | vk, false, 0, 0);
                 }
-                for button in mouse {
-                    let _ = q.send_mouse_button(button, false);
-                }
             });
+        } else {
+            self.pads.held_mouse_buttons.clear();
         }
         self.pads.stop_rumble(self.sdl);
     }
@@ -145,6 +256,7 @@ impl<'a> App<'a> {
                     Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Enter
                 )
                 && self.egui.memory(|m| m.focused().is_none())
+                && !nightjar_desktop_ui::ui::numpad::is_open(&self.egui)
                 && !egui::Popup::is_any_open(&self.egui);
             if lost {
                 self.overlay.focus_first = true;
@@ -175,11 +287,17 @@ impl<'a> App<'a> {
     }
 
     pub fn sdl_event(&mut self, e: &SdlEvent) {
-        self.background = background_after(self.background, e);
+        let background = background_after(self.background, e);
+        if self.background != background {
+            self.background = background;
+            super::network_background(background);
+        }
         match e.kind() {
             sdl::USEREVENT => {}
             sdl::QUIT | sdl::APP_TERMINATING => self.quit = true,
-            sdl::APP_WILL_ENTER_BACKGROUND => self.went_to_background(),
+            sdl::APP_WILL_ENTER_BACKGROUND | sdl::APP_DID_ENTER_BACKGROUND => {
+                self.went_to_background();
+            }
             sdl::APP_DID_ENTER_FOREGROUND => {
                 self.dirty = true;
                 // It may have changed in the TV's settings.
@@ -192,6 +310,14 @@ impl<'a> App<'a> {
                 sdl::WINDOWEVENT_HIDDEN | sdl::WINDOWEVENT_MINIMIZED => self.went_to_background(),
                 sdl::WINDOWEVENT_CLOSE => self.quit = true,
                 sdl::WINDOWEVENT_SIZE_CHANGED => self.dirty = true,
+                sdl::WINDOWEVENT_ENTER => {
+                    // SDL-webOS 2.30.12 pointer_handle_enter calls SDL_SetCursor(NULL)
+                    // again after SDL_SetMouseFocus queues this event.
+                    if !self.background && self.applied_input_mode.rehide_on_enter() {
+                        self.sdl.hide_pointer();
+                    }
+                    self.dirty = true;
+                }
                 _ => self.dirty = true,
             },
             sdl::KEYDOWN => {
@@ -214,14 +340,13 @@ impl<'a> App<'a> {
                             });
                         }
                     } else {
-                        let (w, h) = self.window;
-                        let (cx, cy, cw, ch) = clamp_abs_mouse(x, y, w, h);
+                        let (cx, cy, cw, ch) = self.pointer_on_picture(x, y);
                         self.with_input(|q| {
                             let _ = q.send_mouse_position(cx, cy, cw, ch);
                         });
                     }
                 } else {
-                    self.set_input_source(InputSource::None);
+                    self.note_input(LauncherInput::Motion);
                     let at = self.point(x, y);
                     self.input.push(egui::Event::PointerMoved(at));
                     self.dirty = true;
@@ -232,21 +357,22 @@ impl<'a> App<'a> {
                 self.just_started &= !down;
                 let (b, x, y) = e.mouse_button();
                 if self.streaming_input() {
-                    let (w, h) = self.window;
                     if let Some(button) = input::mouse_button_for(b, self.stream_mouse_nav_buttons)
                     {
-                        if down {
-                            self.held_mouse_buttons.insert(button);
-                        } else {
-                            self.held_mouse_buttons.remove(&button);
-                        }
+                        let changed = ButtonSource::Mouse.changed(
+                            &mut self.pads.held_mouse_buttons,
+                            button,
+                            down,
+                        );
                         let send_abs = self.stream_mouse_mode == MouseMode::Absolute;
-                        let (cx, cy, cw, ch) = clamp_abs_mouse(x, y, w, h);
+                        let (cx, cy, cw, ch) = self.pointer_on_picture(x, y);
                         self.with_input(|q| {
                             if send_abs {
                                 let _ = q.send_mouse_position(cx, cy, cw, ch);
                             }
-                            let _ = q.send_mouse_button(button, down);
+                            if changed {
+                                let _ = q.send_mouse_button(button, down);
+                            }
                         });
                     }
                 } else {
@@ -258,6 +384,9 @@ impl<'a> App<'a> {
                     let pos = self.point(x, y);
                     if !down {
                         self.keyboard.clicked(pos);
+                    } else if !self.streaming() {
+                        // The Magic Remote can click without sending motion first.
+                        self.note_input(LauncherInput::Click);
                     }
                     self.input.push(egui::Event::PointerButton {
                         pos,
@@ -326,7 +455,7 @@ impl<'a> App<'a> {
                 }
                 if self.running.is_some() && !self.overlay.open && self.curtain_down() {
                     if down {
-                        self.set_input_source(self.pad_input_source(which));
+                        self.note_input(LauncherInput::Pad(self.pad_input_source(which)));
                         let swap = self.pads.swap_face_buttons();
                         let (ok, back) = if swap {
                             (sdl::pad::B, sdl::pad::A)
@@ -346,15 +475,23 @@ impl<'a> App<'a> {
                     let mut action = None;
                     if let Some(running) = &self.running {
                         let pads = &mut self.pads;
-                        action = running.session.input(|q| pads.button(q, which, button, down));
+                        action = running
+                            .session
+                            .input(|q| pads.button(q, which, button, down));
                     }
                     self.pad_action(action);
                 } else {
                     // The Controller test page shows what the controller sends.
                     self.pads.observe_button(which, button, down);
-                    if down && !self.in_controller_test() {
+                    let tuning = self.overlay.open
+                        && self.overlay.page == MenuPage::Grid
+                        && self.overlay.center.view() == View::Tune;
+                    if down && tuning && button == sdl::pad::X {
+                        self.note_input(LauncherInput::Pad(self.pad_input_source(which)));
+                        self.overlay.center.request_undo();
+                    } else if down && !self.in_controller_test() {
                         let step = launcher_button(&mut self.launcher, button);
-                        self.set_input_source(self.pad_input_source(which));
+                        self.note_input(LauncherInput::Pad(self.pad_input_source(which)));
                         if let Some(forward) = step {
                             if self.overlay.open {
                                 if self.overlay.page == MenuPage::Grid {
@@ -403,31 +540,39 @@ impl<'a> App<'a> {
                 } else {
                     self.pads.observe_axis(which, axis, value);
                     if self.overlay.open
-                        && matches!(axis, sdl::pad::AXIS_TRIGGERLEFT | sdl::pad::AXIS_TRIGGERRIGHT)
+                        && matches!(
+                            axis,
+                            sdl::pad::AXIS_TRIGGERLEFT | sdl::pad::AXIS_TRIGGERRIGHT
+                        )
                     {
                         let right = axis == sdl::pad::AXIS_TRIGGERRIGHT;
                         if let Some(forward) = self.overlay.triggers.pull(right, value)
                             && self.overlay.page == MenuPage::Grid
                         {
-                            self.set_input_source(self.pad_input_source(which));
+                            self.note_input(LauncherInput::Pad(self.pad_input_source(which)));
                             self.overlay.center.request_step(forward);
                             self.dirty = true;
                         }
-                    } else if !self.in_controller_test()
-                        && let Some(key) =
-                            self.pads.stick_nav(which, axis, value).and_then(Self::nav_key)
+                    // Asked during a test too, so that a stick let go in it counts as let go after it.
+                    } else if let Some(key) = self
+                        .pads
+                        .stick_nav(which, axis, value)
+                        .and_then(Self::nav_key)
+                        && !self.in_controller_test()
                     {
-                        self.set_input_source(self.pad_input_source(which));
+                        self.note_input(LauncherInput::Pad(self.pad_input_source(which)));
                         self.nav(key);
                         let input = nav_repeat::Input::Axis(axis, value > 0);
                         self.hold_navigation(which, input, key);
                     }
-                    if self.launcher.screen == Screen::Controllers {
+                    if self.launcher.screen == Screen::Controllers || self.in_controller_test() {
                         self.dirty = true;
                     }
                 }
             }
-            sdl::CONTROLLERTOUCHPADDOWN | sdl::CONTROLLERTOUCHPADMOTION | sdl::CONTROLLERTOUCHPADUP => {
+            sdl::CONTROLLERTOUCHPADDOWN
+            | sdl::CONTROLLERTOUCHPADMOTION
+            | sdl::CONTROLLERTOUCHPADUP => {
                 if self.streaming_input()
                     && let Some(running) = &self.running
                 {
@@ -471,7 +616,15 @@ impl<'a> App<'a> {
 
     /// A window position in the interface's points.
     fn point(&self, x: i32, y: i32) -> Pos2 {
-        Pos2::new(x as f32 * self.points_per_pixel, y as f32 * self.points_per_pixel)
+        Pos2::new(
+            x as f32 * self.points_per_pixel,
+            y as f32 * self.points_per_pixel,
+        )
+    }
+
+    fn pointer_on_picture(&self, x: i32, y: i32) -> (i16, i16, i16, i16) {
+        let area = self.running.as_ref().and_then(|r| r.media.video_area());
+        on_picture((x, y), self.window, area)
     }
 
     pub(super) fn with_input(&self, f: impl FnOnce(&mut nightjar_core::input::InputQueue)) {
@@ -492,82 +645,38 @@ impl<'a> App<'a> {
             return;
         }
         if self.streaming_input() {
-            if self.stream_keyboard_up() {
-                // Back closes the keyboard, not the stream: the Control Center stays shut.
-                if input::is_back_key(&key) {
-                    if down && !key.repeat {
-                        self.close_stream_keyboard();
+            let keyboard_up = self.stream_keyboard_up();
+            let sends_back = self.stream_capture_system_keys;
+            match input::stream_key(&key, down, keyboard_up, sends_back, &mut self.held_keys) {
+                StreamKey::Send(vk) => {
+                    if down {
+                        self.key_device = input::key_device(&key, self.key_device);
                     }
-                    return;
+                    let modifiers = input::modifiers(key.modifiers);
+                    self.with_input(|q| {
+                        let _ = q.send_keyboard(0x8000 | vk, down, modifiers, 0);
+                    });
                 }
-                // Its text arrives as TEXTINPUT; Backspace, Enter and shortcuts stay keys.
-                if input::types_text(&key) {
-                    return;
-                }
-            }
-            if input::is_exit_key(&key) || input::is_menu_chord(&key) {
-                // Long-press Back (Exit) or Ctrl+Alt+Shift+Tab always opens the Control Center.
-                if down && !key.repeat {
-                    self.open_menu();
-                }
-                return;
-            }
-            if input::is_back_key(&key) {
-                if self.stream_capture_system_keys {
-                    // SDL-webOS delivers USB keyboard Esc and TV remote BACK identically as
-                    // SCANCODE_WEBOS_BACK / SCANCODE_AC_BACK with no device id on SDL_KeyboardEvent.
-                    // Forward as Esc when Send system keys is on; only send release if pressed
-                    // while streaming so closing the on-screen keyboard never leaks a stray Esc up.
-                    let send = if down {
-                        self.held_keys.insert(input::VK_ESCAPE);
-                        true
-                    } else {
-                        self.held_keys.remove(&input::VK_ESCAPE)
-                    };
-                    if send {
-                        let modifiers = input::modifiers(key.modifiers);
+                StreamKey::Mouse(button) => {
+                    if ButtonSource::Remote.changed(&mut self.pads.held_mouse_buttons, button, down)
+                    {
                         self.with_input(|q| {
-                            let _ = q.send_keyboard(0x8000 | input::VK_ESCAPE, down, modifiers, 0);
+                            let _ = q.send_mouse_button(button, down);
                         });
                     }
-                } else if down && !key.repeat {
-                    // A held Back repeats; only its first press opens the Control Center.
-                    self.open_menu();
                 }
-                return;
-            }
-            if let Some(vk) = input::virtual_key_for(&key) {
-                if down {
-                    self.key_device = input::key_device(&key, self.key_device);
-                    self.held_keys.insert(vk);
-                } else {
-                    self.held_keys.remove(&vk);
-                }
-                let modifiers = input::modifiers(key.modifiers);
-                self.with_input(|q| {
-                    let _ = q.send_keyboard(0x8000 | vk, down, modifiers, 0);
-                });
+                StreamKey::CloseKeyboard => self.close_stream_keyboard(),
+                StreamKey::OpenMenu => self.open_menu(),
+                StreamKey::Nothing => {}
             }
             return;
         }
-        // The TV's own keyboard may send letters as keys too: typing says nothing of the device.
-        if down && !self.keyboard.typing() {
-            self.key_device = input::key_device(&key, self.key_device);
-        }
-        self.set_input_source(self.key_device);
-        let mut nav = input::nav_for_key(&key);
-        // A held Back must not close what its first press opened.
-        if key.repeat && matches!(nav, Some(Nav::Back)) {
+        let Some((source, nav)) =
+            LauncherInput::key(&key, down, self.keyboard.typing(), &mut self.key_device)
+        else {
             return;
-        }
-        // In a text field a keyboard's Space types a space rather than choosing.
-        if nav == Some(Nav::Ok) && key.keycode == 0x20 && self.keyboard.typing() {
-            nav = None;
-        }
-        // An OK held since the game presses nothing that comes up under it.
-        if key.repeat && nav == Some(Nav::Ok) {
-            return;
-        }
+        };
+        self.note_input(source);
         match nav {
             Some(Nav::Digit(d)) => {
                 if down {
@@ -610,7 +719,9 @@ impl<'a> App<'a> {
                 }
                 if down {
                     if self.overlay.open && nav == Nav::Back {
-                        self.menu_back();
+                        if !key.repeat {
+                            self.menu_back();
+                        }
                         return;
                     }
                     if key.repeat {
@@ -621,13 +732,7 @@ impl<'a> App<'a> {
                 }
             }
             None => {
-                // A USB keyboard's letters and signs, for the address and name fields.
-                let k = key.keycode;
-                if down && (0x20..0x7F).contains(&k) {
-                    let mut c = (k as u8) as char;
-                    if key.modifiers & sdl::KMOD_SHIFT != 0 {
-                        c = c.to_ascii_uppercase();
-                    }
+                if down && let Some(c) = printable(&key) {
                     self.key_text(c.to_string());
                 }
             }
@@ -665,6 +770,7 @@ impl<'a> App<'a> {
             self.toast(tr("This TV has no on-screen keyboard.").to_owned());
             return;
         }
+        self.text_follow.opened_by_hand();
         self.show_stream_keyboard();
         self.explain_stream_keyboard();
     }
@@ -734,7 +840,10 @@ impl<'a> App<'a> {
     }
 
     fn nav(&mut self, key: Key) {
-        if matches!(key, Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight) {
+        if matches!(
+            key,
+            Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
+        ) {
             self.keyboard.arrowed();
         }
         if self.overlay.open && key == Key::Escape {
@@ -746,8 +855,12 @@ impl<'a> App<'a> {
 
     /// A controller's direction went down in the interface and steps again while held.
     fn hold_navigation(&mut self, instance_id: i32, input: nav_repeat::Input, key: Key) {
-        if matches!(key, Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight) {
-            self.nav_repeat.hold(instance_id as u32, input, key, Instant::now());
+        if matches!(
+            key,
+            Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
+        ) {
+            self.nav_repeat
+                .hold(instance_id as u32, input, key, Instant::now());
         }
     }
 
@@ -762,10 +875,13 @@ impl<'a> App<'a> {
             return;
         }
         let pads = &self.pads;
-        let keys = self
-            .nav_repeat
-            .due(Instant::now(), |pad, input| pads.nav_held(pad as i32, input));
-        for key in keys {
+        let steps = self.nav_repeat.due_with(
+            Instant::now(),
+            |pad, input| pads.nav_held(pad as i32, input),
+            |pad, key| (pad as i32, key),
+        );
+        for (pad, key) in steps {
+            self.note_input(LauncherInput::Repeat(self.pad_input_source(pad)));
             self.nav(key);
         }
     }
@@ -775,7 +891,9 @@ impl<'a> App<'a> {
 /// a running game, most often for an empty battery.
 pub(super) fn controller_lost(last: bool) -> &'static str {
     if last {
-        tr("The controller disconnected. Check its battery and switch it on again, or connect another one.")
+        tr(
+            "The controller disconnected. Check its battery and switch it on again, or connect another one.",
+        )
     } else {
         tr("Controller disconnected")
     }
@@ -785,13 +903,13 @@ pub(super) fn controller_lost(last: bool) -> &'static str {
 /// and app events; a key or click only reaches the app in front, so it also ends the background.
 pub(crate) fn background_after(background: bool, e: &SdlEvent) -> bool {
     match e.kind() {
-        sdl::APP_DID_ENTER_BACKGROUND => true,
+        sdl::APP_WILL_ENTER_BACKGROUND | sdl::APP_DID_ENTER_BACKGROUND => true,
         sdl::APP_DID_ENTER_FOREGROUND | sdl::KEYDOWN | sdl::MOUSEBUTTONDOWN => false,
         sdl::WINDOWEVENT => match e.window_event() {
             sdl::WINDOWEVENT_HIDDEN | sdl::WINDOWEVENT_MINIMIZED => true,
-            sdl::WINDOWEVENT_SHOWN
-            | sdl::WINDOWEVENT_RESTORED
-            | sdl::WINDOWEVENT_FOCUS_GAINED => false,
+            sdl::WINDOWEVENT_SHOWN | sdl::WINDOWEVENT_RESTORED | sdl::WINDOWEVENT_FOCUS_GAINED => {
+                false
+            }
             _ => background,
         },
         _ => background,
@@ -802,18 +920,37 @@ pub(crate) fn background_after(background: bool, e: &SdlEvent) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct StreamInputMode {
     pub(super) cursor_hidden: bool,
+    pub(super) pointer_hidden: bool,
     pub(super) relative_mouse: bool,
     pub(super) capture_meta: bool,
 }
 
 impl StreamInputMode {
+    /// On webOS 24+ SDL redraws the normal cursor on mouse focus and mode changes.
+    /// Older TVs retain their transparent cursor across those redraws.
+    pub(super) fn rehide_on_enter(self) -> bool {
+        self.pointer_hidden && !self.cursor_hidden
+    }
+
+    pub(super) fn needs_pointer_hide(self, previous: Self) -> bool {
+        self.pointer_hidden
+            && (!previous.pointer_hidden
+                || (!self.cursor_hidden && self.relative_mouse != previous.relative_mouse))
+    }
+
     /// Computes the desired SDL input mode for whether input is actively reaching the stream.
-    pub(super) fn for_state(active: bool, mouse_mode: MouseMode, capture_system_keys: bool) -> Self {
+    pub(super) fn for_state(
+        active: bool,
+        mouse_mode: MouseMode,
+        capture_system_keys: bool,
+        avoid_sdl_cursor_hide: bool,
+    ) -> Self {
         if !active {
             return Self::default();
         }
         Self {
-            cursor_hidden: true,
+            cursor_hidden: !avoid_sdl_cursor_hide,
+            pointer_hidden: true,
             relative_mouse: mouse_mode != MouseMode::Absolute,
             capture_meta: capture_system_keys,
         }
@@ -843,9 +980,26 @@ pub(super) fn clamp_abs_mouse(x: i32, y: i32, w: i32, h: i32) -> (i16, i16, i16,
     )
 }
 
+/// The pointer at `x`, `y` of a `window`, measured against the picture: `area` on the 1080p plane,
+/// or the whole window. The sender clamps what falls beside it.
+pub(super) fn on_picture(
+    (x, y): (i32, i32),
+    (w, h): (i32, i32),
+    area: Option<(i32, i32, i32, i32)>,
+) -> (i16, i16, i16, i16) {
+    let (left, top, width, height) = area.unwrap_or((0, 0, 1920, 1080));
+    let across = |v: i32| (i64::from(v) * i64::from(w) / 1920) as i32;
+    let down = |v: i32| (i64::from(v) * i64::from(h) / 1080) as i32;
+    clamp_abs_mouse(x - across(left), y - down(top), across(width), down(height))
+}
+
 /// Applies an `SDL_TEXTINPUT` payload into `input`, replacing the pending `KEYDOWN` fallback slot
 /// when present.
-pub(super) fn apply_text_input(input: &mut Vec<egui::Event>, text: String, key_text: Option<usize>) -> bool {
+pub(super) fn apply_text_input(
+    input: &mut Vec<egui::Event>,
+    text: String,
+    key_text: Option<usize>,
+) -> bool {
     let text: String = text.chars().filter(|c| !c.is_control()).collect();
     if text.is_empty() {
         return false;
@@ -855,4 +1009,250 @@ pub(super) fn apply_text_input(input: &mut Vec<egui::Event>, text: String, key_t
         _ => input.push(egui::Event::Text(text)),
     }
     true
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use nightjar_desktop_ui::ui::safe_area::shows_ring;
+
+    fn launcher() -> Launcher {
+        let mut launcher = Launcher::new(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            super::super::Display {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60.0,
+                refresh_reported: true,
+            },
+        );
+        launcher.tv = true;
+        launcher
+    }
+
+    #[test]
+    fn shift_released_after_a_pointer_click_leaves_the_ring_hidden() {
+        let mut launcher = launcher();
+        let ctx = egui::Context::default();
+        let key = sdl::Key {
+            scancode: 225,
+            keycode: 0x4000_0000 | 225,
+            modifiers: sdl::KMOD_SHIFT,
+            repeat: false,
+        };
+        let device = input::key_device(&key, InputSource::Remote);
+        assert_eq!(device, InputSource::Keyboard);
+        let shift = |down| LauncherInput::Key { device, down };
+        shift(true).apply(&mut launcher);
+        LauncherInput::Click.apply(&mut launcher);
+        launcher.set_pointer_context(&ctx, Default::default());
+        assert!(!shows_ring(&ctx));
+        let released = shift(false).apply(&mut launcher);
+        launcher.set_pointer_context(&ctx, Default::default());
+        assert!(!shows_ring(&ctx));
+        assert_eq!(launcher.input_source, InputSource::None);
+        assert_eq!(released, None);
+    }
+
+    #[test]
+    fn a_held_direction_restores_the_ring_when_it_steps_after_a_click() {
+        let mut launcher = launcher();
+        let ctx = egui::Context::default();
+        let mut repeat = nav_repeat::NavRepeat::default();
+        let now = Instant::now();
+        let pad = InputSource::Pad(nightjar_desktop_ui::glyphs::Style::Xbox);
+        LauncherInput::Pad(pad).apply(&mut launcher);
+        repeat.hold(7, nav_repeat::Input::Button(12), Key::ArrowDown, now);
+        LauncherInput::Click.apply(&mut launcher);
+        launcher.set_pointer_context(&ctx, Default::default());
+        assert!(!shows_ring(&ctx));
+        let due = repeat.due_with(
+            now + Duration::from_millis(401),
+            |_, _| true,
+            |id, key| (id, key),
+        );
+        assert_eq!(due, [(7, Key::ArrowDown)]);
+        LauncherInput::Repeat(pad).apply(&mut launcher);
+        LauncherInput::Motion.apply(&mut launcher);
+        launcher.set_pointer_context(&ctx, Default::default());
+        assert!(shows_ring(&ctx));
+    }
+    #[test]
+    fn discarded_repeats_leave_the_pointer_or_controller_in_charge() {
+        let mut launcher = launcher();
+        let ctx = egui::Context::default();
+        for (scancode, keycode, typing) in [
+            (41, 27, false),
+            (40, 13, false),
+            (40, 13, true),
+            (44, 32, false),
+            (43, 9, false), // Tab
+            (43, 9, true),
+            (225, 0x4000_0000 | 225, false), // Shift
+            (69, 0x4000_0000 | 69, false),   // F12
+            (0, 0, true),
+        ] {
+            let key = sdl::Key {
+                scancode,
+                keycode,
+                modifiers: 0,
+                repeat: true,
+            };
+            LauncherInput::Click.apply(&mut launcher);
+            let dispatch = |launcher: &mut Launcher| {
+                let mut device = InputSource::Remote;
+                if let Some((event, _)) = LauncherInput::key(&key, true, typing, &mut device) {
+                    event.apply(launcher);
+                }
+                assert_eq!(device, InputSource::Remote);
+            };
+            dispatch(&mut launcher);
+            launcher.set_pointer_context(&ctx, Default::default());
+            assert!(!shows_ring(&ctx), "{key:?}");
+            let pad = InputSource::Pad(nightjar_desktop_ui::glyphs::Style::Xbox);
+            LauncherInput::Pad(pad).apply(&mut launcher);
+            dispatch(&mut launcher);
+            assert_eq!(launcher.input_source, pad);
+        }
+    }
+
+    #[test]
+    fn printable_repeats_reach_the_text_field() {
+        let mut device = InputSource::Keyboard;
+        for (scancode, keycode, expected) in [(4, 97, 'A'), (44, 32, ' '), (45, 45, '_')] {
+            let key = sdl::Key {
+                scancode,
+                keycode,
+                modifiers: sdl::KMOD_SHIFT,
+                repeat: true,
+            };
+            let (event, nav) = LauncherInput::key(&key, true, true, &mut device).unwrap();
+            assert_eq!(nav, None);
+            assert_eq!(printable(&key), Some(expected));
+            assert_eq!(event.apply(&mut launcher()), Some(InputSource::Keyboard));
+        }
+    }
+
+    #[test]
+    fn printable_maps_shifted_ascii_punctuation_and_digits_for_urls() {
+        let cases = [
+            (';', ':'),
+            ('-', '_'),
+            ('/', '?'),
+            ('.', '>'),
+            (',', '<'),
+            ('\'', '"'),
+            ('[', '{'),
+            (']', '}'),
+            ('\\', '|'),
+            ('=', '+'),
+            ('`', '~'),
+            ('0', ')'),
+            ('1', '!'),
+            ('2', '@'),
+            ('3', '#'),
+            ('4', '$'),
+            ('5', '%'),
+            ('6', '^'),
+            ('7', '&'),
+            ('8', '*'),
+            ('9', '('),
+            ('a', 'A'),
+            (' ', ' '),
+        ];
+        for (raw, shifted) in cases {
+            let unshifted_key = sdl::Key {
+                scancode: 0,
+                keycode: i32::from(raw as u8),
+                modifiers: 0,
+                repeat: false,
+            };
+            assert_eq!(printable(&unshifted_key), Some(raw), "unshifted {raw:?}");
+            let shifted_key = sdl::Key {
+                modifiers: sdl::KMOD_SHIFT,
+                ..unshifted_key
+            };
+            assert_eq!(printable(&shifted_key), Some(shifted), "shifted {raw:?}");
+        }
+    }
+
+    #[test]
+    fn held_space_still_types_and_arrows_still_repeat() {
+        let mut device = InputSource::Keyboard;
+        let space = sdl::Key {
+            scancode: 44,
+            keycode: 32,
+            modifiers: 0,
+            repeat: true,
+        };
+        let arrow = sdl::Key {
+            scancode: 81,
+            keycode: 0x4000_0000 | 81,
+            ..space
+        };
+        assert_eq!(
+            LauncherInput::key(&space, true, true, &mut device)
+                .unwrap()
+                .1,
+            None
+        );
+        assert_eq!(
+            LauncherInput::key(&arrow, true, false, &mut device)
+                .unwrap()
+                .1,
+            Some(Nav::Down)
+        );
+        let release = sdl::Key {
+            scancode: 40,
+            keycode: 13,
+            repeat: false,
+            ..space
+        };
+        assert_eq!(
+            LauncherInput::key(&release, false, false, &mut device)
+                .unwrap()
+                .1,
+            Some(Nav::Ok)
+        );
+    }
+
+    #[test]
+    fn held_directions_keep_each_controllers_hints_across_a_keyboard_press() {
+        use nightjar_desktop_config::pads_view::PadBrand;
+        use nightjar_desktop_ui::glyphs::Style;
+        let mut launcher = launcher();
+        let mut repeat = nav_repeat::NavRepeat::default();
+        let now = Instant::now();
+        let brands = [PadBrand::Xbox, PadBrand::Nintendo];
+        let aggregate = Style::of_brands(brands);
+        let source = |id: u32| InputSource::Pad(Style::of_brands([brands[id as usize]]));
+        assert_ne!(InputSource::Pad(aggregate), source(0));
+        repeat.hold(0, nav_repeat::Input::Button(12), Key::ArrowDown, now);
+        repeat.hold(1, nav_repeat::Input::Button(14), Key::ArrowRight, now);
+        LauncherInput::Key {
+            device: InputSource::Keyboard,
+            down: true,
+        }
+        .apply(&mut launcher);
+        let steps = repeat.due_with(
+            now + Duration::from_millis(401),
+            |_, _| true,
+            |id, key| (source(id), key),
+        );
+        assert_eq!(
+            steps,
+            [(source(0), Key::ArrowDown), (source(1), Key::ArrowRight)]
+        );
+        for (pad, _) in steps {
+            LauncherInput::Repeat(pad).apply(&mut launcher);
+            LauncherInput::Key {
+                device: InputSource::Keyboard,
+                down: false,
+            }
+            .apply(&mut launcher);
+            assert_eq!(launcher.input_source, pad);
+        }
+    }
 }

@@ -168,6 +168,16 @@ public class AllGamesScreenTest {
         return grid.findViewById(R.id.all_games_grid);
     }
 
+    @Test
+    @Config(shadows = {PcViewLifecycleTest.NoNativeMoonBridge.class, GameShortcutTest.Launcher.class})
+    public void allGamesChecksTheCurrentPcWhenCreateShortcutIsPressed() {
+        tower(PORTAL);
+        Grid grid = open(null);
+        HostFeed feed = ReflectionHelpers.getField(grid, "feed");
+        GameShortcutTest.checkOpenMenu(grid, feed, tower,
+                () -> assertTrue(list(grid).getChildAt(0).performLongClick()), "Portal", 3);
+    }
+
     private static String focusedTitle(Grid grid) {
         RecyclerView list = list(grid);
         View focused = list.getFocusedChild();
@@ -202,6 +212,28 @@ public class AllGamesScreenTest {
             if (v == parent) return true;
         }
         return false;
+    }
+
+    @Test
+    public void aNewWindowKeepsThePagesOwnFiltersAndSort() {
+        tower(DOOM, HADES);
+        Grid grid = open(null);
+        AllGamesFactFilter facts = ReflectionHelpers.getField(grid, "factFilter");
+        facts.selectGenre("Adventure");
+        facts.selectLength("medium");
+        HomeView picked = HomeView.defaults(true).with(HomeView.Sort.TITLE).with(HomeView.Order.DESCENDING);
+        ReflectionHelpers.setField(grid, "unaddedSortOverride", picked);
+        android.os.Bundle state = new android.os.Bundle();
+        controller.saveInstanceState(state).pause().stop().destroy();
+
+        Grid restored = open(null, state);
+        AllGamesFactFilter again = ReflectionHelpers.getField(restored, "factFilter");
+        assertEquals("Adventure", again.genreTriggerLabel());
+        assertEquals(restored.getString(R.string.game_info_length_medium), again.lengthTriggerLabel());
+        HomeView order = ReflectionHelpers.getField(restored, "unaddedSortOverride");
+        assertNotNull(order);
+        assertEquals(picked.sort, order.sort);
+        assertEquals(picked.order, order.order);
     }
 
     @Test
@@ -310,6 +342,39 @@ public class AllGamesScreenTest {
             }
         }
         assertTrue("the grid scrolled at all", scrolled);
+    }
+
+    /** Back far down the grid goes to its top and to Games in the bar; the next one leaves. */
+    @Test
+    public void onATelevisionBackGoesToTheTopBeforeItLeaves() {
+        backFromGrid(false);
+    }
+
+    @Test
+    public void aSecondBackLeavesWhileTheGridIsStillScrolling() {
+        backFromGrid(true);
+    }
+
+    private void backFromGrid(boolean rapid) {
+        String[] games = new String[40];
+        for (int i = 0; i < games.length; i++) games[i] = game(i + 1, "Game " + (i + 1), "steam", true, null);
+        tower(games);
+        Grid grid = open(null);
+        RecyclerView list = list(grid);
+        for (int step = 0; step < 4; step++) {
+            HomeShellTest.focusAfter(grid, list.getFocusedChild(), View.FOCUS_DOWN).requestFocus();
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        }
+        assertTrue("the grid has scrolled", list.canScrollVertically(-1));
+        grid.getOnBackPressedDispatcher().onBackPressed();
+        assertFalse("the first press stays", grid.isFinishing());
+        if (!rapid) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(3));
+            assertFalse("at the top", list.canScrollVertically(-1));
+        }
+        assertTrue("Games has the focus", grid.findViewById(R.id.shell_home).isFocused());
+        grid.getOnBackPressedDispatcher().onBackPressed();
+        assertTrue("the second one leaves", grid.isFinishing());
     }
 
     /** A handheld in the forced TV layout rotates without the page being made again: the grid takes the new window. */

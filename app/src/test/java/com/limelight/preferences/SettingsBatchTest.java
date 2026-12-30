@@ -76,13 +76,13 @@ public class SettingsBatchTest {
         assertTrue(SettingRules.framePacingApplies(RuntimeEnvironment.getApplication(), p));
         p.edit().putBoolean("checkbox_vrr", true).commit();
         assertFalse(SettingRules.framePacingApplies(RuntimeEnvironment.getApplication(), p));
-        assertFalse(SettingRules.upscalingUsesSharpness(p));
+        assertFalse(SettingRules.upscalingUsesSharpness(RuntimeEnvironment.getApplication(), p));
         p.edit().putString("upscaling_mode", "bilinear").commit();
-        assertFalse(SettingRules.upscalingUsesSharpness(p));
+        assertFalse(SettingRules.upscalingUsesSharpness(RuntimeEnvironment.getApplication(), p));
         p.edit().putString("upscaling_mode", "fsr1").commit();
-        assertTrue(SettingRules.upscalingUsesSharpness(p));
+        assertTrue(SettingRules.upscalingUsesSharpness(RuntimeEnvironment.getApplication(), p));
         p.edit().putString("upscaling_mode", "sgsr1").commit();
-        assertTrue(SettingRules.upscalingUsesSharpness(p));
+        assertTrue(SettingRules.upscalingUsesSharpness(RuntimeEnvironment.getApplication(), p));
         assertFalse(SettingRules.qualityLimitsApply(p));
         p.edit().putString("adaptive_quality_mode", "balanced").commit();
         assertTrue(SettingRules.qualityLimitsApply(p));
@@ -108,8 +108,8 @@ public class SettingsBatchTest {
     public void sharperColoredTextIsShownWithPyroWaveChosen() {
         prefs().edit().putString("video_format", "forcepyrowave").commit();
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
-            PreferenceScreen video = section(controller, "video");
-            assertNotNull(video.findPreference(StreamSettings.SHARP_COLOR_KEY));
+            PreferenceScreen expert = section(controller, "advanced");
+            assertNotNull(expert.findPreference(StreamSettings.SHARP_COLOR_KEY));
             // The choice reaches the stream settings, which ask for PyroWave 4:4:4 when it is on.
             prefs().edit().putBoolean("checkbox_yuv444", true).commit();
             assertTrue(PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).enableYuv444);
@@ -246,10 +246,10 @@ public class SettingsBatchTest {
             android.widget.EditText input = editor.findViewById(android.R.id.edit);
             input.setText("5");
             editor.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick();
-            assertTrue("below 10 FPS stays open", editor.isShowing());
+            assertTrue("below 10 fps stays open", editor.isShowing());
             input.setText("501");
             editor.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick();
-            assertTrue("above 500 FPS stays open", editor.isShowing());
+            assertTrue("above 500 fps stays open", editor.isShowing());
 
             input.setText("75");
             editor.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick();
@@ -260,7 +260,7 @@ public class SettingsBatchTest {
         try (ActivityController<StreamSettings> reopened = Robolectric.buildActivity(StreamSettings.class).setup()) {
             FpsPreference fps = (FpsPreference) section(reopened, "video").findPreference("list_fps");
             assertEquals("75", fps.getValue());
-            assertTrue("saved custom FPS entry restored on reopen", fps.findIndexOfValue("75") >= 0);
+            assertTrue("saved custom fps entry restored on reopen", fps.findIndexOfValue("75") >= 0);
         }
     }
 
@@ -300,18 +300,15 @@ public class SettingsBatchTest {
     // Image
 
     @Test
-    public void sharpnessIsAlwaysShownAndSaysWhenOnlyTheSharpUpscalersUseIt() {
-        // A PC's, game's or profile's upscaler may sharpen with it, so it never leaves the list (SettingRules.NOTE_ROWS).
+    public void sharpnessIsShownOnlyWithTheSharpUpscalers() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             PreferenceScreen display = section(controller, "display");
             for (String mode : new String[] {"off", "bilinear", "fsr1", "sgsr1", "sharpen", "lumasharpen", "off"}) {
                 prefs().edit().putString("upscaling_mode", mode).commit();
                 org.robolectric.shadows.ShadowLooper.idleMainLooper();
                 android.preference.Preference row = display.findPreference("upscaling_sharpness");
-                assertNotNull(mode, row);
                 boolean sharp = mode.startsWith("fsr") || mode.startsWith("sgsr") || mode.endsWith("sharpen");
-                String summary = String.valueOf(row.getSummary());
-                assertEquals(mode + ": " + summary, !sharp, summary.contains("Not used"));
+                assertEquals(mode, sharp, row != null);
             }
         }
     }
@@ -333,6 +330,7 @@ public class SettingsBatchTest {
     }
 
     @Test
+    @Config(sdk = 30)
     public void vulkanRenderingSitsInAdvancedAndFullRangeInDisplayImage() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             PreferenceScreen display = section(controller, "display");

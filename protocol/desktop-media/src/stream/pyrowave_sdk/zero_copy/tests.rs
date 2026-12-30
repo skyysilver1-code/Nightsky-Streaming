@@ -1,3 +1,4 @@
+use super::share::flow_of;
 use super::*;
 
 fn caps(name: &str, kind: vk::PhysicalDeviceType, supported: Features) -> DeviceCaps {
@@ -8,6 +9,7 @@ fn caps(name: &str, kind: vk::PhysicalDeviceType, supported: Features) -> Device
         subgroup_ops: SUBGROUP_OPS,
         supported,
         video: Default::default(),
+        flow: false,
     }
 }
 
@@ -498,6 +500,7 @@ fn the_share_info_points_into_itself_and_claims_exactly_the_device_features() {
         lock: ptr::null_mut(),
         features: Features(Features::required().0 | with(&["shaderInt8"]).0),
         compute: super::super::queue::RendererCompute::NotAsked,
+        flow: None,
     };
     unsafe extern "system" fn loader(
         _: vk::Instance,
@@ -569,6 +572,7 @@ fn the_share_info_lists_the_compute_queue_the_decodes_run_on() {
         lock: ptr::null_mut(),
         features: Features::required(),
         compute: RendererCompute::NotAsked,
+        flow: None,
     };
     unsafe extern "system" fn loader(
         _: vk::Instance,
@@ -700,6 +704,92 @@ fn the_renderers_compute_queue_is_read_from_sdls_properties() {
             "no index the patch hands out"
         );
         SDL_DestroyProperties(props);
+    }
+}
+
+#[test]
+fn the_renderers_optical_flow_queue_is_read_from_sdls_properties() {
+    // SAFETY: A properties group made and destroyed here.
+    unsafe {
+        let props = SDL_CreateProperties();
+        assert!(flow_of(props).is_none(), "not asked for, or none there");
+        let mut fake = 0u8;
+        SDL_SetPointerProperty(props, FLOW_QUEUE.as_ptr(), (&raw mut fake).cast());
+        assert!(flow_of(props).is_none(), "a queue of no family");
+        SDL_SetNumberProperty(props, FLOW_FAMILY.as_ptr(), 5);
+        let flow = flow_of(props).unwrap();
+        assert_eq!(
+            (flow.queue, flow.family),
+            (vk::Queue::from_raw((&raw mut fake) as u64), 5)
+        );
+        SDL_DestroyProperties(props);
+    }
+}
+
+#[test]
+fn optical_flow_is_asked_for_only_when_every_card_sdl_could_pick_has_it() {
+    let card = |kind, flow| DeviceCaps {
+        flow,
+        ..caps("a card", kind, Features::all())
+    };
+    let (own, built_in) = (
+        vk::PhysicalDeviceType::DISCRETE_GPU,
+        vk::PhysicalDeviceType::INTEGRATED_GPU,
+    );
+    assert!(plan_flow(&[card(own, true)]));
+    assert!(plan_flow(&[card(own, true), card(built_in, false)]));
+    assert!(!plan_flow(&[card(own, true), card(own, false)]));
+    assert!(!plan_flow(&[card(own, false), card(built_in, true)]));
+    assert!(!plan_flow(&[]));
+    // Its commands need Vulkan 1.3, which the decoders' halves of a request asked about before.
+    let old = DeviceCaps {
+        api: vk::API_VERSION_1_2,
+        ..card(own, true)
+    };
+    assert!(!plan_flow(&[old]));
+    let without = DeviceCaps {
+        supported: Features::all().without(Features::flow()),
+        ..card(own, true)
+    };
+    assert!(!plan_flow(&[without]));
+}
+
+/// With software decoding and without PyroWave's library no decoder needs anything of the renderer's
+/// device, and the frame generation still does.
+#[test]
+fn optical_flow_is_asked_for_without_either_decoder() {
+    let card = |flow| DeviceCaps {
+        flow,
+        ..caps(
+            "a card",
+            vk::PhysicalDeviceType::DISCRETE_GPU,
+            Features::all(),
+        )
+    };
+    let request = RendererRequest::of(&[card(true)], false, false, true).unwrap();
+    assert!(request.flow() && !request.pyrowave() && request.video().usable().is_empty());
+    assert_eq!(request.features(), Features::flow());
+    assert_eq!(request.options.device_extension_count, 1);
+    // SAFETY: a static name.
+    let asked = unsafe { CStr::from_ptr(request.extensions[0]) };
+    assert_eq!(asked, crate::motion_search::vk_nv::EXTENSION);
+    assert!(RendererRequest::of(&[card(false)], false, false, true).is_err());
+    // PyroWave's half fails on a card without its shaders' operations: the engine is there all the same.
+    let weak = DeviceCaps {
+        subgroup_ops: vk::SubgroupFeatureFlags::empty(),
+        ..card(true)
+    };
+    let request = RendererRequest::of(std::slice::from_ref(&weak), true, false, true).unwrap();
+    assert!(request.flow() && !request.pyrowave());
+    assert!(RendererRequest::of(&[weak], true, false, false).is_err());
+}
+
+#[test]
+fn the_sdl_patch_has_the_optical_flow_properties() {
+    let patch = include_str!("../../../../../vendor/sdl3-src/patches/vulkan-interop.patch");
+    for name in [OPTICAL_FLOW_PROPERTY, FLOW_QUEUE, FLOW_FAMILY] {
+        let name = format!("\"{}\"", name.to_str().unwrap());
+        assert!(patch.contains(&name), "{name}");
     }
 }
 

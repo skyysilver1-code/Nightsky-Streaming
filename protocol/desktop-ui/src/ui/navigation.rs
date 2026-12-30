@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// The rows of a game's page that open its settings, by key.
+const SETTINGS_ROWS: [&str; 2] = ["settings", "controller-editor"];
+
+/// Where Back leads from a PC's, game's or profile's settings: the page they opened from, and the row of a
+/// game's page that did. Play has the focus there otherwise, and one more press would start the game.
+#[derive(Clone, Copy)]
+pub(super) struct SettingsReturn {
+    pub(super) screen: Screen,
+    pub(super) row: Option<&'static str>,
+}
+
+/// Whether the focus stays on `response` when it is given. A button that is off for now senses no clicks,
+/// yet reads as enabled: egui would drop the focus, and the one turn to hand it out would be spent.
+pub(super) fn takes_focus(response: &Response) -> bool {
+    response.enabled() && response.sense.is_focusable()
+}
+
 impl Launcher {
     /// Brings egui's style, the zoom and the language in line with the settings. Cheap when
     /// nothing changed: the style is rebuilt only for a new palette or motion setting.
@@ -85,15 +102,29 @@ impl Launcher {
     }
 
     pub fn go(&mut self, screen: Screen) {
-        if self.screen == Screen::Controllers && screen != Screen::Controllers {
-            self.controller_test = false;
-            self.test_exit_hold = None;
+        if screen != self.screen
+            && let Screen::Game { host, .. } = self.screen
+        {
+            self.dvr_clips.forget_share(host);
+        }
+        if screen != self.screen && screen != Screen::Controllers {
+            self.controller_test.finish();
+            self.controller_editor.cancel();
         }
         if matches!(
             screen,
             Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_)
         ) {
-            self.settings_return = self.screen;
+            let row = match self.screen {
+                Screen::Game { .. } => SETTINGS_ROWS
+                    .into_iter()
+                    .find(|row| self.focused_key.as_deref() == Some(row)),
+                _ => None,
+            };
+            self.settings_return = SettingsReturn {
+                screen: self.screen,
+                row,
+            };
         }
         if self.screen == Screen::Settings && screen != Screen::Settings && self.settings_dirty {
             self.settings_dirty = false;
@@ -117,10 +148,45 @@ impl Launcher {
         self.restore_key = None;
     }
 
+    /// Whether a controller test keeps the controllers from the menus: what they send is only shown.
+    /// Mouse, touch, keyboard and a remote go on as ever.
+    pub fn controllers_captured(&self) -> bool {
+        self.controller_test.captures()
+    }
+
+    /// Ends the controller test when the app goes behind another. What is held moves nothing yet.
+    pub fn end_controller_test(&mut self) {
+        self.controller_test.finish();
+    }
+
+    /// A stream begins: it has the controllers from here on, with what is held on them.
+    pub fn stream_takes_controllers(&mut self) {
+        self.controller_test.cancel();
+    }
+
+    pub(super) fn follow_controller_test(&mut self, ctx: &egui::Context, view: &View<'_>) {
+        let covered = !matches!(self.dialog, Dialog::None)
+            || view.connecting.is_some()
+            || view.waking.is_some()
+            || numpad::is_open(ctx);
+        let was_running = self.controller_test.running();
+        let swap = self.settings.swap_face_buttons;
+        let held_back = self.controller_test.step(ctx, view.pads, swap, covered);
+        let ended_on_page = was_running && !self.controller_test.running() && !covered;
+        if (held_back || ended_on_page) && self.screen == Screen::Controllers {
+            self.focus_screen = true;
+        }
+    }
+
     /// Start button and the Settings link: Settings from anywhere, once.
     pub fn open_settings(&mut self) {
         match self.screen {
             Screen::Settings => {}
+            // Its way back leads to the PC's or game's settings.
+            Screen::Controllers if self.scoped_controllers() => {
+                self.trail.pop();
+                self.go(Screen::Settings);
+            }
             Screen::Profiles
             | Screen::Controllers
             | Screen::Shortcuts
@@ -178,9 +244,16 @@ impl Launcher {
     }
 
     /// Back from a Settings page (Profiles, Controllers, Shortcuts) to the Settings row that
-    /// opened it.
+    /// opened it, in the main settings or a PC's or game's.
     pub(super) fn leave_subpage(&mut self) {
-        if self
+        if self.scoped_controllers()
+            && let Some(&(screen, _)) = self.trail.last()
+        {
+            // Opening the settings again would make this page their way back.
+            let back = self.settings_return;
+            self.pop(screen);
+            self.settings_return = back;
+        } else if self
             .trail
             .last()
             .is_some_and(|(screen, _)| *screen == Screen::Settings)
@@ -199,7 +272,8 @@ impl Launcher {
         if self.trail.len() >= 16 {
             self.trail.remove(0);
         }
-        self.trail.push((self.screen, self.focused_key.take()));
+        let left = self.pressed_key.take().or(self.focused_key.take());
+        self.trail.push((self.screen, left));
         self.go(screen);
     }
 
@@ -246,9 +320,10 @@ impl Launcher {
         if response.gained_focus() {
             self.reveal(response);
         }
-        // A button that is off for now senses no clicks, yet reads as enabled: egui would drop the focus it
-        // is given, and the page's one turn to hand it out would be spent.
-        if !response.enabled() || !response.sense.is_focusable() {
+        if response.clicked() {
+            self.pressed_key = Some(key.to_owned());
+        }
+        if !takes_focus(response) {
             return;
         }
         if self.restore_key.as_deref() == Some(key) {
@@ -289,7 +364,7 @@ impl Launcher {
         let below = if safe > 0.0 && frame::foot(&response.ctx) == 0.0 {
             safe + 16.0
         } else {
-            0.0
+            frame::focus_foot(&response.ctx)
         };
         clear.rect = clear
             .rect
@@ -301,6 +376,27 @@ impl Launcher {
     /// Gives the screen's first item focus again (after a stream or a dialog).
     pub fn refocus(&mut self) {
         self.focus_screen = true;
+    }
+
+    /// Recovers living-room focus after returning from sleep or background (tvOS / TV layout).
+    /// Keeps an open dialog focused, or returns to the item the player was last on (falling back
+    /// to the screen's first item if that item disappeared while asleep).
+    pub fn resume_from_foreground(&mut self) {
+        if !(self.tv || self.apple_tv) || self.screen == Screen::HdrCalibration {
+            return;
+        }
+        if !matches!(self.dialog, Dialog::None) {
+            self.focus_dialog = true;
+            return;
+        }
+        if self.searching() {
+            self.search_focus = true;
+            return;
+        }
+        self.focus_screen = true;
+        if let Some(key) = self.focused_key.clone() {
+            self.restore_key = Some(key);
+        }
     }
 
     /// The events a controller's D-pad, stick or A (as `key`) gives egui. With nothing focused (the
@@ -446,8 +542,83 @@ impl Launcher {
             .profile(self.network.kind(&self.profiles.home_wifi))
     }
 
+    /// Whether the controller page is open over a PC's or game's settings.
+    fn scoped_controllers(&self) -> bool {
+        self.screen == Screen::Controllers
+            && self.controller_scope != ControllerScope::Main
+            && matches!(
+                self.trail.last(),
+                Some((Screen::HostSettings(_) | Screen::AppSettings(_), _))
+            )
+    }
+
+    /// Opens the controller page for `scope`, on the controller chosen there last, else the first
+    /// one connected.
+    pub fn open_controllers(&mut self, scope: ControllerScope, pads: &crate::pads_view::PadsView) {
+        self.controller_scope = scope;
+        self.controller_held.clear();
+        self.controller_find = None;
+        self.open(Screen::Controllers);
+        let chosen = if self.controller_key.is_empty() {
+            pads.pads.first().map(|p| (p.key.clone(), p.name.clone()))
+        } else {
+            Some((
+                self.controller_key.clone(),
+                self.controller_mapping.name.clone(),
+            ))
+        };
+        if let Some((key, name)) = chosen {
+            let main = pads.mappings.get(&key).cloned();
+            self.edit_controller(key, name, main);
+        }
+    }
+
+    /// Puts a controller model on the controller page. `main` is its main mapping, if it has one.
+    pub fn edit_controller(
+        &mut self,
+        key: String,
+        name: String,
+        main: Option<crate::gamepad_types::Mapping>,
+    ) {
+        self.controller_editor.cancel();
+        self.controller_mapping = main.unwrap_or_default();
+        self.controller_mapping.name = name;
+        self.controller_key = key;
+    }
+
+    /// The remaps of the open PC or game over the main ones, on its settings page and the
+    /// controller page opened from there.
+    pub(super) fn edit_layers(&self) -> crate::controller_layers::MappingLayers {
+        let (pc, game) = match (self.screen, self.controller_scope) {
+            (Screen::AppSettings(_), _) | (Screen::Controllers, ControllerScope::Game(_)) => {
+                (&self.inherited_maps, Some(&self.edit_maps))
+            }
+            (Screen::HostSettings(_), _) | (Screen::Controllers, ControllerScope::Pc(_)) => {
+                (&self.edit_maps, None)
+            }
+            _ => return Default::default(),
+        };
+        crate::controller_layers::MappingLayers {
+            pc: pc.clone(),
+            game: game.cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Takes the controller remaps of the PC or game whose settings open now. A controller page of
+    /// the ones before has nothing to save any more.
+    fn open_maps(
+        &mut self,
+        own: Option<&crate::controller_layers::ScopeMaps>,
+        pc: Option<&crate::controller_layers::ScopeMaps>,
+    ) {
+        self.edit_maps = own.cloned().unwrap_or_default();
+        self.inherited_maps = pc.cloned().unwrap_or_default();
+        self.controller_scope = ControllerScope::Main;
+    }
+
     /// A PC's own settings, over the profile in use and the main settings.
     pub fn open_host_settings(&mut self, id: u64, host: &Host) {
+        self.open_maps(host.record.pc_maps(), None);
         self.inherited_settings = self
             .profiles
             .settings(&self.settings, self.network.kind(&self.profiles.home_wifi));
@@ -460,6 +631,8 @@ impl Launcher {
 
     /// A game's own settings, over its PC's, the profile in use and the main settings.
     pub fn open_app_settings(&mut self, id: u64, host: &Host, app: nightjar_policy::http::App) {
+        let own = host.record.game_maps(&app.uuid, app.id);
+        self.open_maps(own, host.record.pc_maps());
         self.inherited_settings = host.record.settings(
             &self
                 .profiles
@@ -552,16 +725,33 @@ impl Launcher {
             ctx.request_repaint();
             return;
         };
-        Self::paint_toast(ctx, notice);
-        ctx.request_repaint_after(left);
+        // It fades in with its area, and out over the last moment of its time.
+        let fade = std::time::Duration::from_millis(design_tokens::MOTION_TOAST_MS.into());
+        let alpha = if spring::motion(ctx) {
+            (left.as_secs_f32() / fade.as_secs_f32()).min(1.0)
+        } else {
+            1.0
+        };
+        Self::paint_toast(ctx, notice, alpha);
+        if alpha < 1.0 {
+            ctx.request_repaint();
+        } else if !spring::motion(ctx) {
+            ctx.request_repaint_after(left);
+        } else {
+            ctx.request_repaint_after(
+                left.saturating_sub(fade)
+                    .max(std::time::Duration::from_millis(1)),
+            );
+        }
     }
 
-    pub(super) fn paint_toast(ctx: &egui::Context, notice: &str) {
+    pub(super) fn paint_toast(ctx: &egui::Context, notice: &str, alpha: f32) {
         egui::Area::new(Id::unique("launcher-toast"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -40.0))
             .interactable(false)
             .show(ctx, |ui| {
+                ui.multiply_opacity(alpha);
                 ui.set_max_width((ctx.content_rect().width() - 24.0).max(64.0));
                 let place = ui.painter().add(egui::Shape::Noop);
                 let shown = Frame::new()
@@ -619,6 +809,9 @@ impl Launcher {
 
     /// Back: Escape, the Back button or the controller's B button (`_pad`).
     pub(super) fn back(&mut self, commands: &mut Vec<Command>, _pad: bool) {
+        if matches!(self.dialog, Dialog::None) && self.back_to_top() {
+            return;
+        }
         match &self.dialog {
             Dialog::None => match self.screen {
                 // The end of the line: Escape or B asks to close Nightjar.
@@ -648,7 +841,9 @@ impl Launcher {
                 }
                 Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_) => {
                     commands.extend(self.screen.save_command());
-                    self.go(self.settings_return);
+                    let back = self.settings_return;
+                    self.go(back.screen);
+                    self.restore_key = back.row.map(str::to_owned);
                 }
                 // A network or screen rule sends the game's profile row here. Back returns to
                 // that row, even if a pointer opened it while Play still had keyboard focus.
@@ -664,6 +859,9 @@ impl Launcher {
                 | Screen::LatencyBenchmark
                 | Screen::HdrCalibration => self.leave_subpage(),
                 Screen::Controllers => {
+                    if self.controller_editor.cancel() {
+                        return;
+                    }
                     commands.push(Command::SaveControllerMapping);
                     self.leave_subpage();
                 }
@@ -683,6 +881,29 @@ impl Launcher {
             }
             _ => self.close_dialog(),
         }
+    }
+
+    /// Whether Back has nowhere left to go in Nightjar.
+    pub(super) fn on_first_page(&self) -> bool {
+        let first = match self.screen {
+            Screen::Home => true,
+            Screen::Hosts => self.trail.is_empty() && self.root() != Screen::Home,
+            _ => false,
+        };
+        first && !(self.lets_bar_slide() && self.page_scrolled >= 1.0)
+    }
+
+    /// On a TV, Back on games that have scrolled brings them back to their top, with the focus on Games in
+    /// the bar. The next press leaves the page. True when it took the key.
+    fn back_to_top(&mut self) -> bool {
+        if !self.lets_bar_slide() || self.page_scrolled < 1.0 {
+            return false;
+        }
+        // The next Back must leave even when it arrives on the very next frame.
+        self.restore_key = Some(chrome::Place::Games.focus_key());
+        self.page_scrolled = 0.0;
+        self.page_to_top = ToTop::Now;
+        true
     }
 
     /// Whether the page leads back: anything below the top level. Help is one of the bar's own pages, but a
@@ -736,7 +957,7 @@ impl Launcher {
             // The app checks the offer again before it keeps the choice. The next frame reads it and drops
             // the other side's private panel state.
             self.pending_play = None;
-            self.page_to_top = true;
+            self.page_to_top = ToTop::Glide;
             commands.push(Command::RememberHome { host, work });
             ctx.request_repaint();
         } else {
@@ -904,11 +1125,17 @@ fn collect_title_scripts(hosts: &Hosts) -> crate::theme::ScriptSet {
         if let Some(lib) = &host.native.library {
             for game in &lib.games {
                 set.merge(crate::theme::scripts_for_text(&game.title));
+                for name in &game.collections {
+                    set.merge(crate::theme::scripts_for_text(name));
+                }
             }
         }
         if let Some(lib) = &host.classic {
             for game in &lib.games {
                 set.merge(crate::theme::scripts_for_text(&game.title));
+                for name in &game.collections {
+                    set.merge(crate::theme::scripts_for_text(name));
+                }
             }
         }
     }

@@ -29,6 +29,15 @@ public class AddComputerInputTest {
         @Override public boolean bindService(Intent intent, ServiceConnection connection, int flags) { return false; }
     }
 
+    @Test public void tailscalePeersNeedNoLocalDiscoveryOrExplicitPort() {
+        for (String host : new String[]{"100.64.1.2", "fd7a:115c:a1e0::17", "my-pc.tail1234.ts.net", "my-pc"}) {
+            AddComputerManually.HostPort parsed = AddComputerManually.parseHostInput(host);
+            assertNotNull(host, parsed);
+            assertEquals(host, parsed.host.replace("[", "").replace("]", ""));
+            assertEquals(-1, parsed.port);
+        }
+    }
+
     @Test public void unavailableDiscoveryDoesNotLeaveSubmitDisabled() {
         try (var controller = Robolectric.buildActivity(UnavailableScreen.class).setup()) {
             UnavailableScreen activity = controller.get();
@@ -562,10 +571,16 @@ public class AddComputerInputTest {
         try (var controller = Robolectric.buildActivity(Screen.class).setup()) {
             Screen activity = controller.get();
             java.util.concurrent.CountDownLatch asked = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch answer = new java.util.concurrent.CountDownLatch(1);
             ReflectionHelpers.setField(activity, "managerBinder", manager.new ComputerManagerBinder() {
                 @Override public com.limelight.computers.ComputerManagerService.LinkAdd addTypedComputer(
                         com.limelight.nvstream.http.ComputerDetails details) {
                     asked.countDown();
+                    try {
+                        answer.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
                     return com.limelight.computers.ComputerManagerService.LinkAdd.CERTIFICATE_MISMATCH;
                 }
             });
@@ -573,14 +588,27 @@ public class AddComputerInputTest {
             activity.<TextView>findViewById(R.id.hostTextView).setText("pc.local");
             activity.findViewById(R.id.addPcButton).performClick();
             assertTrue(asked.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            controller.pause().stop().restart().resume();
+            android.app.Dialog connecting = org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            assertTrue(connecting.isShowing());
+            answer.countDown();
             String words = activity.getString(R.string.pc_another_answers);
+            String summary = "Another PC or program answers at this PC’s address.";
+            awaitMessage(summary);
+            android.app.Dialog explanation = org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            explanation.findViewById(R.id.conn_error_details).performClick();
             awaitMessage(words);
+            assertFalse("the reply closes the replacement spinner", connecting.isShowing());
             assertFalse(activity.isFinishing());
             // Turned before it was read: the screen in its place says it again.
             android.app.Dialog first = org.robolectric.shadows.ShadowDialog.getLatestDialog();
             controller.recreate();
+            awaitMessage(summary);
+            android.app.Dialog recreated = org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            assertNotSame(first, recreated);
+            recreated.findViewById(R.id.conn_error_details).performClick();
             awaitMessage(words);
-            assertNotSame(first, org.robolectric.shadows.ShadowDialog.getLatestDialog());
         }
     }
 
@@ -643,6 +671,8 @@ public class AddComputerInputTest {
 
             android.app.Dialog spinner = org.robolectric.shadows.ShadowDialog.getLatestDialog();
             assertTrue(spinner.isShowing());
+            controller.pause().resume();
+            assertSame("a pause alone keeps the same spinner", spinner, org.robolectric.shadows.ShadowDialog.getLatestDialog());
             spinner.onBackPressed();
             org.robolectric.shadows.ShadowLooper.idleMainLooper();
             assertFalse(spinner.isShowing());

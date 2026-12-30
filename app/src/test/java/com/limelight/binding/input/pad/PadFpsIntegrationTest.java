@@ -815,6 +815,79 @@ public class PadFpsIntegrationTest {
         assertEquals(0, aim.activeCount());
     }
 
+    /** Two aiming fingers share one camera stick: lifting one neither stops the other's turn nor ticks it twice. */
+    @Test public void endingADragAimWithASecondFingerActiveLeavesItsTurnAlone() {
+        android.app.Application app = org.robolectric.RuntimeEnvironment.getApplication();
+        View host = new View(app);
+        PadTouchZoneHandler.AimForwarder aim = new PadTouchZoneHandler.AimForwarder();
+        PadCameraTicker.drive(aim);
+        float[] lastStick = {0f, 0f};
+        aim.setSinks(null, (right, x, y) -> {
+            lastStick[0] = x;
+            lastStick[1] = y;
+        });
+        aim.reconfigure(com.limelight.binding.input.touch.PointerAcceleration.LINEAR, 100, false, true);
+
+        // Token 1 (touch zone) and token 77 (drag-aim helper) are both active in LOOK_STICK mode.
+        assertTrue(aim.begin(1, 100f, 100f));
+        assertTrue(aim.move(1, 102f, 100f, 100_000_000L, 2f, false));
+        assertTrue(aim.move(1, 104f, 100f, 116_000_000L, 2f, false));
+        PadDragAimHelper helper = new PadDragAimHelper(host, 2f, aim, 77);
+        assertTrue(helper.begin(10f, 10f));
+        helper.move(12f, 10f, 132_000_000L, false);
+        aim.move(1, 104f, 100f, 132_000_000L, 2f, false);
+        float both = lastStick[0];
+        assertTrue(both > 0f);
+
+        helper.end();
+        assertFalse(helper.isAiming());
+        assertEquals("The finger left aiming keeps its turn", both, lastStick[0], 0f);
+        assertFalse(aim.isDecaying());
+        // A subsequent cancel on the already-ended helper must leave token 1 active and turning.
+        helper.cancel();
+        assertEquals(1, aim.activeCount());
+        assertEquals(both, lastStick[0], 0f);
+
+        ShadowLooper.idleMainLooper(8, java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEquals("One tick is not a pause", both, lastStick[0], 0f);
+        ShadowLooper.idleMainLooper(200, java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEquals("A resting finger stops the camera", 0f, lastStick[0], 0f);
+        aim.cancelAll();
+    }
+
+    /** Nightjar #497: pressing a button that aims stops the last flick, whether or not another finger is held. */
+    @Test public void pressingAnAimButtonStopsTheLastFlickButNotASwipeStillGoing() {
+        View host = new View(org.robolectric.RuntimeEnvironment.getApplication());
+        for (boolean held : new boolean[] {false, true}) {
+            PadTouchZoneHandler.AimForwarder aim = new PadTouchZoneHandler.AimForwarder();
+            float[] stick = {0f};
+            aim.setSinks(null, (right, x, y) -> stick[0] = x);
+            aim.reconfigure(null, 100, false, true);
+            PadDragAimHelper fire = new PadDragAimHelper(host, 2f, aim, 77);
+            if (held) assertTrue(aim.begin(2, 0f, 0f));
+
+            assertTrue(aim.begin(1, 0f, 0f));
+            for (int i = 1; i <= 4; i++) aim.move(1, 80f * i, 0f, 100_000_000L + i * 8_000_000L, 2f);
+            if (!held) {
+                // The Look finger is still down, so what its swipe has yet to turn is no left-over.
+                assertTrue(fire.begin(10f, 10f));
+                assertTrue(aim.tickDecay(60_000_000L));
+                assertTrue("Tapping Fire leaves a swipe alone", stick[0] > .9f);
+                fire.end();
+                assertTrue(stick[0] > .9f);
+            }
+            aim.end(1);
+            assertTrue("The flick still turns", stick[0] > .9f);
+
+            assertTrue(fire.begin(10f, 10f));
+            int after = 0;
+            while (after < 1000 && aim.tickDecay(1_000_000L)) after++;
+            assertTrue("The button catches the camera, " + after + " ms, another finger held " + held, after < 60);
+            assertEquals(0f, stick[0], 0f);
+            aim.cancelAll();
+        }
+    }
+
     private static PadCustomButtonView findButton(ModernController mc, String id) {
         for (PadCustomButtonView bv : mc.customOverlay().buttonViews()) {
             if (id.equals(bv.button.id)) return bv;

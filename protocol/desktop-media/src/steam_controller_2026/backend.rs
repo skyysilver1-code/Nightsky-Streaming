@@ -1,9 +1,14 @@
 //! OS-specific Steam Controller (2026) HID backends: cross-platform `SDL_hid_*` (Windows and
-//! macOS) and native Linux `/sys/class/hidraw` + `/dev/hidraw*`.
+//! macOS) and native Linux `/sys/class/hidraw` + `/dev/hidraw*`, which reads a node's usage page
+//! from its report descriptor.
 
 use std::ffi::{CStr, CString};
 
+#[cfg(any(target_os = "linux", test))]
+use nightjar_policy::sc26_hid::HID_VENDOR_USAGE_PAGE;
 use nightjar_policy::sc26_hid::VALVE_VENDOR_ID;
+#[cfg(target_os = "linux")]
+use nightjar_policy::sc26_hid::{SC26_USB_PRODUCT_ID, is_sc26};
 use sdl3_sys::everything::*;
 
 use crate::usb_arbitration;
@@ -139,6 +144,86 @@ pub(crate) fn parse_hid_id_uevent(uevent: &str) -> Option<(u16, u16)> {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn parse_hex_interface(text: &str) -> Option<i32> {
     i32::from_str_radix(text.trim(), 16).ok()
+}
+
+/// Returns whether a HID report descriptor has a top-level collection on the vendor usage page
+/// `0xFF00`, the one the controller's own reports belong to. The controller on its cable has one
+/// USB interface whose descriptor lists a mouse, a keyboard and that vendor collection.
+///
+/// Reads HID short items only as far as needed: the Usage Page in effect (with Push and Pop), the
+/// first Usage before a Collection (four bytes carry their own page) and how deep the collections
+/// nest. A descriptor that ends in the middle of an item counts up to there.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn report_descriptor_has_vendor_collection(descriptor: &[u8]) -> bool {
+    const LONG_ITEM: u8 = 0xFE;
+    const USAGE_PAGE: u8 = 0x04;
+    const USAGE: u8 = 0x08;
+    const COLLECTION: u8 = 0xA0;
+    const END_COLLECTION: u8 = 0xC0;
+    const PUSH: u8 = 0xA4;
+    const POP: u8 = 0xB4;
+
+    let mut usage_page = 0u32;
+    let mut pushed_pages: Vec<u32> = Vec::new();
+    // A short Usage takes the page in effect when the Usage appears.
+    let mut first_usage = None;
+    let mut depth = 0u32;
+    let mut at = 0usize;
+    while let Some(&prefix) = descriptor.get(at) {
+        if prefix == LONG_ITEM {
+            let Some(&size) = descriptor.get(at + 1) else {
+                break;
+            };
+            at += 3 + usize::from(size);
+            continue;
+        }
+        let size = match prefix & 0x03 {
+            3 => 4,
+            n => usize::from(n),
+        };
+        let Some(data) = descriptor.get(at + 1..at + 1 + size) else {
+            break;
+        };
+        let value = data
+            .iter()
+            .rev()
+            .fold(0u32, |acc, byte| (acc << 8) | u32::from(*byte));
+        match prefix & 0xFC {
+            USAGE_PAGE => usage_page = value,
+            PUSH => pushed_pages.push(usage_page),
+            POP => usage_page = pushed_pages.pop().unwrap_or(usage_page),
+            USAGE if first_usage.is_none() => {
+                first_usage = Some(if size == 4 { value >> 16 } else { usage_page });
+            }
+            COLLECTION => {
+                let page = first_usage.unwrap_or(usage_page);
+                if depth == 0 && page == u32::from(HID_VENDOR_USAGE_PAGE) {
+                    return true;
+                }
+                depth += 1;
+            }
+            END_COLLECTION => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if prefix & 0x0C == 0 {
+            // A main item uses up the usages named before it.
+            first_usage = None;
+        }
+        at += 1 + size;
+    }
+    false
+}
+
+/// A wired interface without a readable descriptor can fall back to its number. A
+/// readable keyboard or mouse descriptor is evidence against claiming that interface.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_hidraw_usage_page(report_descriptor: Option<&[u8]>) -> Option<u16> {
+    match report_descriptor {
+        None | Some([]) => Some(0),
+        Some(descriptor) => {
+            report_descriptor_has_vendor_collection(descriptor).then_some(HID_VENDOR_USAGE_PAGE)
+        }
+    }
 }
 
 /// Encodes Linux `HIDIOCSFEATURE(len)` (`_IOC(_IOC_WRITE|_IOC_READ, 'H', 0x06, len)`).
@@ -286,16 +371,30 @@ impl HidBackend for LinuxHidrawBackend {
             let Some((vid, pid)) = parse_hid_id_uevent(&uevent) else {
                 continue;
             };
+            if !is_sc26(vid, pid) {
+                continue;
+            }
             let interface_number =
                 std::fs::read_to_string(sys_dev.join("..").join("bInterfaceNumber"))
                     .ok()
                     .and_then(|s| parse_hex_interface(&s))
                     .unwrap_or(-1);
+            // Only a wired controller needs the new single-interface fallback.
+            // Keep the puck's boot interfaces and Bluetooth enumeration unchanged.
+            let usage_page = if pid == SC26_USB_PRODUCT_ID && interface_number <= 0 {
+                let descriptor = std::fs::read(sys_dev.join("report_descriptor")).ok();
+                let Some(page) = linux_hidraw_usage_page(descriptor.as_deref()) else {
+                    continue;
+                };
+                page
+            } else {
+                0
+            };
             collect_sc26_candidate(
                 &mut found,
                 vid,
                 pid,
-                0,
+                usage_page,
                 interface_number,
                 || Some(format!("/dev/{name}")),
                 usb_arbitration::busid_of_path,

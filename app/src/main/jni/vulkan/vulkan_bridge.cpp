@@ -1,3 +1,4 @@
+// Modified 2026-12-30 for RamazanKara/Rubylight to report HDR dataspace mismatches and remove duplicate latency counters.
 #include <jni.h>
 #include <android/native_window_jni.h>
 #include <vector>
@@ -64,6 +65,7 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeCreate(
         jint framePacing, jint jitterBuffer, jint ditherMode, jint colorspace, jboolean fullRange, jboolean tenBit,
         jboolean hlg, jfloat displayRefreshHz, jstring codec, jstring decoderName, jstring traceDirectory,
         jboolean frontBuffer, jstring linearMark, jint appVersion, jlong frameWarpApi,
+        jlong frameGenApi,
         jstring customHooksDir, jstring customDriverDir, jstring customDriverName) {
     if (!outputSurface) {
         return 0;
@@ -90,6 +92,7 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeCreate(
     config.appVersion = appVersion;
     // Null unless the stream draws Frame Warp (and the table is one this build knows)
     config.frameWarp = frameWarpApiFrom(frameWarpApi);
+    config.frameGen = frameGenApiFrom(frameGenApi);
     config.codec = toStdString(env, codec);
     config.decoderName = toStdString(env, decoderName);
     config.traceDirectory = toStdString(env, traceDirectory);
@@ -173,11 +176,12 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetVsyncOffset(JNIEn
 extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_VulkanRendererBridge_nativeNoteReceived(
         JNIEnv*, jclass, jlong handle, jlong hostPtsUs, jlong receiveUs, jlong enqueueUs, jchar hostProcessingLatency,
-        jlong sessionNowUs) {
+        jlong sessionNowUs, jint bytes) {
     VulkanRenderer* renderer = fromHandle(handle);
     if (renderer) {
         renderer->noteReceived(hostPtsUs * 1000, receiveUs * 1000, enqueueUs * 1000,
-                               static_cast<int64_t>(hostProcessingLatency) * 100'000, sessionNowUs * 1000);
+                               static_cast<int64_t>(hostProcessingLatency) * 100'000, sessionNowUs * 1000,
+                               static_cast<uint32_t>(bytes));
     }
 }
 
@@ -218,6 +222,20 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeTakePresentedFrames(
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeTakeDrawCounts(JNIEnv* env, jclass, jlong handle,
+                                                                           jlongArray out) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (!renderer || !out || env->GetArrayLength(out) < 5) {
+        return JNI_FALSE;
+    }
+    const vkr::DrawCounts::Taken counts = renderer->takeDrawCounts();
+    const jlong values[5] = {counts.queueOverflows, counts.pacerSkips, counts.failedDraws, counts.acquireTimeouts,
+                             renderer->presentsTimed()};
+    env->SetLongArrayRegion(out, 0, 5, values);
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
 Java_com_limelight_binding_video_VulkanRendererBridge_nativeIsFrontBufferUnavailable(JNIEnv*, jclass, jlong handle) {
     VulkanRenderer* renderer = fromHandle(handle);
     return renderer && renderer->frontBufferUnavailable() ? JNI_TRUE : JNI_FALSE;
@@ -249,9 +267,47 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeIsHdrToneMapped(JNIE
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeHasHdrDataspaceMismatch(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer && renderer->hdrDataspaceMismatch() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
 Java_com_limelight_binding_video_VulkanRendererBridge_nativeDrawsFrameWarp(JNIEnv*, jclass, jlong handle) {
     VulkanRenderer* renderer = fromHandle(handle);
     return renderer && renderer->drawsFrameWarp() ? JNI_TRUE : JNI_FALSE;
+}
+
+// {state, why it is off, search, GPU time a picture in ns, predicted pictures since the last call, whether the
+// screen has refreshes for them (-1 unknown), width and height searched,
+// 1 when that search stands in for the one asked for}: DeviceFrameGeneration.java reads them
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeTakeFrameGen(JNIEnv* env, jclass, jlong handle,
+                                                                         jlongArray out) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (!renderer || !out || env->GetArrayLength(out) < 9) {
+        return JNI_FALSE;
+    }
+    const framegen::Status status = renderer->frameGenStatus();
+    const jlong values[9] = {static_cast<jlong>(status.state), static_cast<jlong>(status.why), status.search,
+                             status.costNs, renderer->takePredictedFrames(), renderer->frameGenFits(),
+                             status.searched.width, status.searched.height, status.standsIn};
+    env->SetLongArrayRegion(out, 0, 9, values);
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetFrameGenPaused(JNIEnv*, jclass, jlong handle,
+                                                                              jboolean paused) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (renderer) renderer->setFrameGenPaused(paused);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetFrameGenMethod(JNIEnv*, jclass, jlong handle,
+                                                                              jint method) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (renderer) renderer->setFrameGenMethod(method);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -346,21 +402,6 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_com_limelight_binding_video_VulkanRendererBridge_nativeOutputDomainEpoch(JNIEnv*, jclass, jlong handle) {
     VulkanRenderer* renderer = fromHandle(handle);
     return renderer ? static_cast<jlong>(renderer->outputDomainEpoch()) : 0;
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_limelight_binding_video_VulkanRendererBridge_nativeTakeCaptureLatency(JNIEnv* env, jclass, jlong handle,
-                                                                              jlongArray out) {
-    VulkanRenderer* renderer = fromHandle(handle);
-    if (!renderer || !out || env->GetArrayLength(out) < 6) {
-        return;
-    }
-    const VulkanRenderer::CaptureLatency latency = renderer->takeCaptureLatency();
-    const jlong values[6] = {
-            latency.decoded.totalNs, latency.decoded.frames, latency.decoded.unsynced,
-            latency.presented.totalNs, latency.presented.frames, latency.presented.unsynced,
-    };
-    env->SetLongArrayRegion(out, 0, 6, values);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

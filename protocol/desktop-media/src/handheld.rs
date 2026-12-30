@@ -569,16 +569,13 @@ pub fn describe_levels(white: f32, headroom: f32, drawn: Option<f32>) -> String 
     format!("SDR white {:.0} nits, headroom {headroom:.2}{drawn}", white * 80.0)
 }
 
-/// An HDR stream asked for where the output is SDR: outside gamescope the launcher refuses it as
-/// before (the desktop can turn HDR on); under gamescope the stream plays in SDR with a note,
-/// so a controller-only session never ends at a dialog it cannot fix. So does HDR at Auto
-/// straight to the display (`kms_auto`, 2026-12-22), where no desktop can turn HDR on; HDR
-/// turned on by hand is still refused there, with the reason.
-pub fn hdr_stream(asked: bool, output_hdr: bool, gamescope: bool, kms_auto: bool) -> HdrStream {
+/// Under gamescope, or when the platform allows an SDR fallback (Auto on KMS and Apple TV,
+/// or a shader renderer on Apple TV), a missing HDR output gets a note instead of a refusal.
+pub fn hdr_stream(asked: bool, output_hdr: bool, gamescope: bool, allow_sdr: bool) -> HdrStream {
     match (asked, output_hdr) {
         (false, _) => HdrStream::Sdr,
         (true, true) => HdrStream::Hdr,
-        (true, false) if gamescope || kms_auto => HdrStream::SdrWithNote,
+        (true, false) if gamescope || allow_sdr => HdrStream::SdrWithNote,
         (true, false) => HdrStream::Refuse,
     }
 }
@@ -650,6 +647,9 @@ pub struct RendererNow {
     /// PQ failed this run and the swapchain offers no scRGB: making it again for HDR would land on
     /// SDR again, so an HDR stream keeps it.
     pub hdr_unreachable: bool,
+    /// The stream wants NVIDIA's optical flow, which its device has only when made for it
+    /// (`sdl::optical_flow_missing`).
+    pub flow_missing: bool,
 }
 
 /// Why a stream's start makes Linux's renderer again on the same window, before its checks.
@@ -666,6 +666,9 @@ pub enum RendererSwitch {
     /// The GPU renderer again, for SDR: an SDR stream must step back from a previous HDR swapchain
     /// (scRGB or PQ) so Wayland and gamescope do not stay in HDR mode (`nightjar#216`).
     ForSdr,
+    /// The GPU renderer again, for the optical flow of frame generation: it was chosen after the
+    /// renderer was made. The stream plays without it too, with Nightjar's own search.
+    ForFlow,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -675,7 +678,13 @@ impl RendererSwitch {
             Self::ToGpu(why) => why,
             Self::ForHdr => "HDR",
             Self::ForSdr => "SDR",
+            Self::ForFlow => "optical flow",
         }
+    }
+
+    /// Whether the stream cannot start as it is set without it.
+    pub fn needed(self) -> bool {
+        self != Self::ForFlow
     }
 }
 
@@ -685,7 +694,8 @@ impl RendererSwitch {
 /// settings needs the GPU renderer; `hdr`: it asks for HDR; `display_hdr`: a display has HDR on;
 /// `busy`: a stream or a launch may use the renderer's device. On the GPU renderer, an SDR stream
 /// steps back from an HDR swapchain (`RendererSwitch::ForSdr`) so Wayland and gamescope leave HDR
-/// (`nightjar#216`), matching macOS and Linux KMS. HDR alone with no display's HDR on keeps OpenGL:
+/// (`nightjar#216`), matching macOS and Linux KMS. Whatever it is made again for, it gets optical
+/// flow when that is wanted; for that alone it is made again last. HDR alone with no display's HDR on keeps OpenGL:
 /// the stream is refused either way, and the zero-copy path stays for the next SDR stream. The
 /// Renderer setting at OpenGL (`choice`) never switches: the stream's check refuses it, naming the
 /// setting.
@@ -697,13 +707,18 @@ pub fn renderer_switch(choice: Renderer, now: RendererNow, need: Option<&'static
     if now.gpu && !hdr && now.hdr_swapchain {
         return Some(RendererSwitch::ForSdr);
     }
-    if now.gpu && now.hdr_unreachable {
-        return None;
-    }
     if !now.gpu {
         return need.filter(|&why| why != "HDR" || display_hdr).map(RendererSwitch::ToGpu);
     }
-    (hdr && display_hdr && (!now.hdr_swapchain || now.pq_unused) && !now.made_for_hdr).then_some(RendererSwitch::ForHdr)
+    if hdr
+        && display_hdr
+        && (!now.hdr_swapchain || now.pq_unused)
+        && !now.made_for_hdr
+        && !now.hdr_unreachable
+    {
+        return Some(RendererSwitch::ForHdr);
+    }
+    now.flow_missing.then_some(RendererSwitch::ForFlow)
 }
 
 /// Whether a stream goes back from the GPU renderer to OpenGL for video planes. Straight to the

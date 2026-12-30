@@ -92,7 +92,7 @@ final class MediaCodecFramePresenter {
     private boolean displayQueueConfigured;
     private boolean lastDqConfiguredEnabled;
     private long lastDqConfiguredRefreshNs;
-    private boolean lastDqConfiguredRelativeOnly;
+    private DisplayQueueWatch.Mode lastDqConfiguredMode;
 
     MediaCodecFramePresenter(MediaCodecDecoderRenderer renderer) {
         this.r = renderer;
@@ -290,7 +290,7 @@ final class MediaCodecFramePresenter {
             displayQueueConfigured = true;
             lastDqConfiguredEnabled = false;
             lastDqConfiguredRefreshNs = 0L;
-            lastDqConfiguredRelativeOnly = false;
+            lastDqConfiguredMode = DisplayQueueWatch.Mode.BALANCED;
         }
     }
 
@@ -361,6 +361,7 @@ final class MediaCodecFramePresenter {
         boolean sameOutput = checkedDecoder == r.videoDecoder && checkedUpscaler == r.upscaler;
         r.outputFormat = format;
         MediaCodecHdrControl.checkOutputHdr10Plus(r, format);
+        MediaCodecHdrControl.noteOutputHdrStaticInfo(r, format);
         // MediaTek's TV decoders announce each picture's HDR10+ data as a new format, up to 60 times a second.
         if (sameOutput && MediaCodecHdrControl.onlyHdr10PlusDiffers(last, format)) return;
         checkedDecoder = r.videoDecoder;
@@ -472,6 +473,7 @@ final class MediaCodecFramePresenter {
             if (r.stopping) return;
             r.wantVulkan = r.rebuildForVulkan = true;
             r.fullRangeVulkanPending = true;
+            r.vulkanHelper.report.chosenBy(VulkanStreamReport.FULL_RANGE);
             r.fullRangeVulkanActive = false;
             r.codecRecoveryAttempts = 0;
             LimeLog.warning("Decoder " + decoderName + " " + reason + "; switching this stream to the Vulkan renderer");
@@ -868,12 +870,13 @@ final class MediaCodecFramePresenter {
         long refreshNs = r.vsyncIntervalNs;
         boolean arr = r.vsyncPacer.adaptiveInUse();
         boolean settingOn = true;
-        boolean latencyOrBalanced = r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY ||
-                r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED;
+        boolean lowLatency = r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
+        boolean latencyOrBalanced = lowLatency || r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED;
         boolean smoothest = r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
                 r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS;
         boolean modeEligible = latencyOrBalanced || smoothest;
-        boolean relativeOnly = smoothest;
+        DisplayQueueWatch.Mode mode = smoothest ? DisplayQueueWatch.Mode.RELATIVE_ONLY :
+                lowLatency ? DisplayQueueWatch.Mode.LOW_LATENCY : DisplayQueueWatch.Mode.BALANCED;
         boolean scheduled = r.hostFrameTimes || cachedSchedulesFrames();
         boolean renderCallbacks = r.session.frameRenderedListenerSet && r.upscaler == null && r.vulkanRenderer == null;
         boolean vrr = r.prefs.vrr || arr;
@@ -908,13 +911,13 @@ final class MediaCodecFramePresenter {
             boolean reconfigured = !displayQueueConfigured
                     || watched != lastDqConfiguredEnabled
                     || refreshNs != lastDqConfiguredRefreshNs
-                    || relativeOnly != lastDqConfiguredRelativeOnly;
+                    || mode != lastDqConfiguredMode;
             if (reconfigured) {
-                displayQueue.configure(watched, refreshNs, relativeOnly);
+                displayQueue.configure(watched, refreshNs, mode);
                 displayQueueConfigured = true;
                 lastDqConfiguredEnabled = watched;
                 lastDqConfiguredRefreshNs = refreshNs;
-                lastDqConfiguredRelativeOnly = relativeOnly;
+                lastDqConfiguredMode = mode;
                 reconfigEvent = displayQueue.takeEvent();
             }
             drop = watched && displayQueue.takeDrop(nowNs);
@@ -932,7 +935,8 @@ final class MediaCodecFramePresenter {
         r.frameLatencyStats.onOutputDropped(index, "display_queue", nowNs, reportsRenderTimes());
         r.videoDecoder.releaseOutputBuffer(index, false);
         // Smoothest planned this output already. Its refresh stays empty, so the queue moves up by one, and the
-        // reserve the next outputs count on stays.
+        // reserve the next outputs count on stays. Balanced drops before planning the output,
+        // so reset its old claims and let the next output take the earliest available turn.
         if (r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS) resetSlotsAfterDrop();
     }
 

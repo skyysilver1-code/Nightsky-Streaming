@@ -11,9 +11,28 @@ final class AudioBufferPolicy {
     private static final int HEADROOM_STEPS = 6;
     // Audio may wait this long beyond the output's reserve before a decoded packet is dropped.
     static final int LATE_BOUND_MS = 40;
-    // The most a reserve grows for network jitter. A longer stall, such as the TCL C6K's Wi-Fi going quiet
-    // for up to 130 ms every 1.2 s, is concealed (aaudio_output.c) rather than buffered for.
+    // The most the usual reserve grows for network jitter. A longer stall, such as the TCL C6K's Wi-Fi going quiet
+    // for up to 130 ms every 1.2 s, is concealed (aaudio_output.c) rather than buffered for, unless long pauses keep
+    // coming back.
     static final int MAX_RESERVE_MS = 40;
+    // Mirrors nightjar_policy::audio_reserve::{LONG_COVER_US, LONG_WINDOW_US, LONG_GAPS}:
+    // three pauses above the usual limit within 20 s let the reserve grow up to 80 ms; it
+    // stays on while another long pause comes within 20 s, and shrinks a burst at a time once
+    // they stop.
+    static final int LONG_RESERVE_MS = 80;
+    static final long LONG_WINDOW_MS = 20_000;
+    static final int LONG_GAPS = 3;
+    // One long pause this soon after long mode ended switches it on again; after ten quiet
+    // minutes three are needed again.
+    static final long REACTIVATE_WINDOW_MS = 600_000;
+    // Mirrors nightjar_policy::audio_reserve::KNOWN_US: how long a stream holds the level the last ones
+    // settled on. One long pause until then shows that it still takes it.
+    static final long KNOWN_MS = 2 * LONG_WINDOW_MS;
+    // Above the usual limit, give the extra reserve back one burst every 2 s instead of 30 s.
+    static final long GIVEBACK_MS = 2_000;
+    static final int FILL_HISTORY = 20;
+    // The largest fixed Sound buffer (SoundBuffer::Fixed120 in audio_reserve.rs).
+    static final int MAX_SOUND_BUFFER_MS = 120;
     private static final long CLEAN_MS = 30_000;
     // How often a host sends audio: Windows hands its loopback capture over every 10 ms, and the
     // packets of that period go out at once (Sunshine and Rubylight alike).
@@ -21,13 +40,29 @@ final class AudioBufferPolicy {
 
     private final int burst;
     private final int minimum;
-    private final int maximum;
+    final int maximum;
+    private final boolean longPauses;
+    final int longMaximum;
+    private final int usualLimit;
     private int frames;
     private int lastUnderruns;
     private long lastSampleMs;
     private long cleanSinceMs;
     private long lastStarvationMs = -CLEAN_MS;
     private int limitUnderruns;
+    // Reserve only: the long pauses seen across samples.
+    private final long[] recentLong = new long[LONG_GAPS];
+    private int recentLongCount;
+    private boolean longActive;
+    private long lastLongAtMs;
+    private long reactivateUntilMs;
+    private boolean sawLongPause;
+    // Where the stream would have started, while nothing in it needed the level it started at instead; 0 otherwise.
+    private int unprovenStart;
+    // What the lowest fill left of the reserve, which is what giving it back stops at.
+    private final Lately fills = new Lately();
+    // What the pauses really took, for the next streams (neededFrames).
+    private final Lately needs = new Lately();
 
     AudioBufferPolicy(int burst, int capacity, int initial, int underruns, long nowMs) {
         this(burst, Math.min(capacity, Math.max(burst * 2, initial)), initial, underruns, nowMs,
@@ -35,10 +70,18 @@ final class AudioBufferPolicy {
     }
 
     private AudioBufferPolicy(int burst, int minimum, int initial, int underruns, long nowMs, int limit) {
+        this(burst, minimum, initial, underruns, nowMs, limit, false, 0, 0);
+    }
+
+    private AudioBufferPolicy(int burst, int minimum, int initial, int underruns, long nowMs, int limit,
+                              boolean longPauses, int longMaximum, int usualLimit) {
         this.burst = burst;
         this.minimum = minimum;
-        maximum = Math.max(minimum, limit);
-        frames = Math.max(minimum, Math.min(maximum, initial));
+        this.maximum = Math.max(minimum, limit);
+        this.longPauses = longPauses;
+        this.longMaximum = Math.max(this.maximum, longMaximum);
+        this.usualLimit = Math.max(0, usualLimit);
+        frames = Math.max(minimum, Math.min(this.maximum, initial));
         lastUnderruns = underruns;
         lastSampleMs = cleanSinceMs = nowMs;
     }
@@ -57,14 +100,63 @@ final class AudioBufferPolicy {
     /**
      * The network reserve is separate from the hardware buffer. Its growth budget is time based:
      * eight 2 ms callbacks allowed only 4 ms of growth beyond the 12 ms start. Count only gaps the
-     * ring can cover within MAX_RESERVE_MS. Longer stalls still use concealment.
+     * ring can cover within MAX_RESERVE_MS; three longer pauses within 20 s let it grow to
+     * LONG_RESERVE_MS, and a fixed Sound buffer is a floor from the first packet.
      */
     static AudioBufferPolicy forReserve(int burst, int capacity, int initial, int underruns, long nowMs,
                                         int sampleRate) {
+        return forReserve(burst, capacity, initial, underruns, nowMs, sampleRate, 0);
+    }
+
+    static AudioBufferPolicy forReserve(int burst, int capacity, int initial, int underruns, long nowMs,
+                                        int sampleRate, int floorMs) {
         int start = Math.max(2 * burst, initial);
         int limit = Math.max(start, maxReserveFrames(sampleRate) / burst * burst);
-        return new AudioBufferPolicy(burst, Math.min(capacity, 2 * burst), start, underruns,
-                nowMs, Math.min(capacity / burst * burst, limit));
+        int baseMaximum = Math.min(capacity / burst * burst, limit);
+        int floorFrames = Math.min(capacity, soundBufferFrames(sampleRate, floorMs, burst));
+        int minimum = Math.min(capacity, Math.max(2 * burst, floorFrames));
+        int maximum = Math.max(baseMaximum, floorFrames);
+        int longMaximum = Math.min(capacity,
+                Math.max(0, sampleRate) / 1000 * LONG_RESERVE_MS + Math.max(0, burst));
+        return new AudioBufferPolicy(burst, minimum, start, underruns, nowMs,
+                maximum, true, longMaximum, maxReserveFrames(sampleRate));
+    }
+
+    /**
+     * The last streams settled on levelMs for this PC, output and network (HostSoundMemory): hold it
+     * from now on for KNOWN_MS. Nothing below the usual limit is taken: a stream learns that in seconds.
+     */
+    void startAt(int levelMs, int sampleRate, long nowMs) {
+        int known = Math.min(longMaximum, (Math.max(0, sampleRate) / 1000 * levelMs + burst - 1) / burst * burst);
+        if (!longPauses || known <= maximum) return;
+        // Told again, as when the output is known only later: the stream still started where it did.
+        if (unprovenStart == 0) unprovenStart = frames;
+        frames = Math.max(frames, known);
+        longActive = true;
+        lastLongAtMs = nowMs + KNOWN_MS - LONG_WINDOW_MS;
+        cleanSinceMs = nowMs;
+    }
+
+    /**
+     * The most the last 20 s needed, whatever the stream started with. Like nightjar_policy::audio_reserve,
+     * no more than the reserve may hold now: pauses that come too rarely to buffer for are concealed.
+     */
+    int neededFrames(long nowMs) {
+        return Math.min(needs.most(nowMs), allowedMaximum());
+    }
+
+    /** Whether the last sample had a pause above the usual limit, covered or not. */
+    boolean sawLongPause() {
+        return sawLongPause;
+    }
+
+    /**
+     * Sound held for the fixed Sound buffer value in ms, plus one device period so the queue
+     * always holds the chosen value even across a callback. Zero for Automatic.
+     */
+    static int soundBufferFrames(int sampleRate, int floorMs, int devicePeriodFrames) {
+        if (floorMs <= 0) return 0;
+        return Math.max(0, sampleRate) / 1000 * floorMs + Math.max(0, devicePeriodFrames);
     }
 
     /**
@@ -206,32 +298,166 @@ final class AudioBufferPolicy {
      * Only the AAudio ring supplies this measurement. Hardware buffers keep their single step.
      */
     int sample(int underruns, long nowMs, int jitterTargetFrames) {
-        if (nowMs - lastSampleMs < 1000) return frames;
+        return sample(underruns, nowMs, jitterTargetFrames, 0, 0, 0, -1, 0);
+    }
+
+    boolean sampleDue(long nowMs) {
+        return nowMs - lastSampleMs >= 1000;
+    }
+
+    /**
+     * The first two qualifying pauses in this window and the peak from the third on (see
+     * audioRecordPause). A low fill also shows when the extra reserve covered a pause. The highest
+     * fill is what the ring really held, which only the memory of the next streams asks for.
+     */
+    int sample(int underruns, long nowMs, int jitterTargetFrames, int firstPause, int secondPause,
+               int laterPeak, int lowestFillFrames, int highestFillFrames) {
+        if (!sampleDue(nowMs)) return frames;
         lastSampleMs = nowMs;
-        if (underruns < 0 || lastUnderruns < 0 || underruns < lastUnderruns) {
+        sawLongPause = false;
+        if (longPauses) expireLong(nowMs);
+        boolean reset = underruns < 0 || lastUnderruns < 0 || underruns < lastUnderruns;
+        if (reset) {
             limitUnderruns = 0;
             lastStarvationMs = -CLEAN_MS;
             cleanSinceMs = nowMs;
-        } else if (underruns > lastUnderruns) {
-            if (frames >= maximum) limitUnderruns++;
-            int next = frames + burst;
-            boolean repeated = underruns - lastUnderruns > 1 || nowMs - lastStarvationMs < CLEAN_MS;
-            if (jitterTargetFrames > 0 && jitterTargetFrames <= frames) {
-                // A short refill ran dry before reaching the target. Native playback now waits
-                // for the full reserve, which already covers this measured gap.
-                next = frames;
-            } else if (repeated && jitterTargetFrames > next) {
-                next = (Math.min(jitterTargetFrames, maximum) + burst - 1) / burst * burst;
+            if (longPauses) {
+                longActive = false;
+                recentLongCount = 0;
+                lastLongAtMs = 0;
+                reactivateUntilMs = 0;
+                unprovenStart = 0;
+                fills.clear();
+                needs.clear();
             }
-            frames = Math.min(maximum, next);
-            lastStarvationMs = cleanSinceMs = nowMs;
-        } else if (nowMs - cleanSinceMs >= CLEAN_MS) {
-            limitUnderruns = 0;
-            frames = Math.max(minimum, frames - burst);
-            cleanSinceMs = nowMs;
+        }
+        if (longPauses && lowestFillFrames >= 0) {
+            fills.add(nowMs, Math.max(0, frames - lowestFillFrames));
+            // What a fixed Sound buffer holds is no extra
+            if (longActive && lowestFillFrames < Math.max(0, frames - Math.max(usualLimit, maximum))) {
+                longPauseCame(nowMs);
+            }
+        }
+        if (longPauses && !reset) {
+            noteNeed(nowMs, Math.max(firstPause, Math.max(secondPause, laterPeak)), lowestFillFrames, highestFillFrames);
+        }
+        if (!reset) {
+            if (underruns > lastUnderruns) {
+                unprovenStart = 0;
+                int allowed = allowedMaximum();
+                if (frames >= allowed) limitUnderruns++;
+                int next = frames + burst;
+                boolean repeated = underruns - lastUnderruns > 1 || nowMs - lastStarvationMs < CLEAN_MS;
+                if (jitterTargetFrames > 0 && jitterTargetFrames <= frames) {
+                    // A short refill ran dry before reaching the target. Native playback now waits
+                    // for the full reserve, which already covers this measured gap.
+                    next = frames;
+                } else if (repeated && jitterTargetFrames > next) {
+                    next = (Math.min(jitterTargetFrames, allowed) + burst - 1) / burst * burst;
+                }
+                frames = Math.min(Math.max(allowed, frames), next);
+                lastStarvationMs = cleanSinceMs = nowMs;
+            } else if (longPauses && !longActive && frames > giveBackTo()
+                    && nowMs - cleanSinceMs >= GIVEBACK_MS) {
+                giveBack(nowMs);
+            } else if ((!longPauses || !longActive) && nowMs - cleanSinceMs >= CLEAN_MS) {
+                limitUnderruns = 0;
+                frames = Math.max(minimum, frames - burst);
+                cleanSinceMs = nowMs;
+            }
+        }
+        if (longPauses && !reset && firstPause > 0) {
+            noteLongPause(nowMs, firstPause);
+            if (secondPause > 0) noteLongPause(nowMs, secondPause);
+            if (laterPeak > 0) noteLongPause(nowMs, laterPeak);
         }
         lastUnderruns = underruns;
         return frames;
+    }
+
+    private int allowedMaximum() {
+        return longPauses && longActive ? Math.max(maximum, longMaximum) : maximum;
+    }
+
+    private void expireLong(long nowMs) {
+        if (longActive && nowMs - lastLongAtMs > LONG_WINDOW_MS) {
+            longActive = false;
+            recentLongCount = 0;
+            // The network is fine today: like any other stream, it takes three.
+            reactivateUntilMs = unprovenStart > 0 ? 0 : lastLongAtMs + LONG_WINDOW_MS + REACTIVATE_WINDOW_MS;
+        }
+    }
+
+    private void longPauseCame(long nowMs) {
+        // Not earlier than what a known level is held for.
+        lastLongAtMs = Math.max(lastLongAtMs, nowMs);
+        cleanSinceMs = nowMs;
+        unprovenStart = 0;
+    }
+
+    /** What the extra reserve goes back to at once: all of it, where no pause of this stream needed any. */
+    private int giveBackTo() {
+        return unprovenStart > 0 ? unprovenStart : maximum;
+    }
+
+    /**
+     * What this second's pauses took: the longest one heard, or what a covered one left the ring short of what
+     * it held. Not short of its level: raising that does not refill a ring that is playing, so on a network
+     * that has become quiet the missing part would look like a pause every second.
+     */
+    private void noteNeed(long nowMs, int heardFrames, int lowestFillFrames, int highestFillFrames) {
+        int covered = lowestFillFrames < 0 ? 0 : Math.min(frames, highestFillFrames) - lowestFillFrames;
+        int needed = Math.max(heardFrames <= longMaximum ? heardFrames : 0, covered);
+        needs.add(nowMs, Math.max(0, needed));
+        sawLongPause = needed > Math.max(usualLimit, maximum);
+    }
+
+    private void giveBack(long nowMs) {
+        int stop = Math.max(giveBackTo(), fills.most(nowMs));
+        if (stop > frames) stop = frames;
+        frames = Math.max(frames - burst, stop);
+        if (frames <= unprovenStart) unprovenStart = 0;
+        cleanSinceMs = nowMs;
+    }
+
+    /**
+     * A pause above the usual limit was concealed. Three within LONG_WINDOW_MS switch long-pause
+     * mode on; while it is on, another long pause within LONG_WINDOW_MS keeps it on and grows the
+     * reserve toward the needed target, capped at LONG_RESERVE_MS plus one device period. After
+     * long mode ends, one long pause within REACTIVATE_WINDOW_MS turns it on again by itself.
+     */
+    private void noteLongPause(long nowMs, int neededFrames) {
+        if (neededFrames <= maximum || neededFrames > longMaximum) return;
+        if (longActive && nowMs - lastLongAtMs > LONG_WINDOW_MS) {
+            longActive = false;
+            recentLongCount = 0;
+            reactivateUntilMs = lastLongAtMs + LONG_WINDOW_MS + REACTIVATE_WINDOW_MS;
+        }
+        if (!longActive) {
+            boolean oneMore = reactivateUntilMs > 0 && nowMs <= reactivateUntilMs;
+            if (reactivateUntilMs > 0 && nowMs > reactivateUntilMs) reactivateUntilMs = 0;
+            if (oneMore) {
+                longActive = true;
+                recentLongCount = 0;
+                reactivateUntilMs = 0;
+            } else {
+                if (recentLongCount == LONG_GAPS) {
+                    System.arraycopy(recentLong, 1, recentLong, 0, LONG_GAPS - 1);
+                    recentLongCount--;
+                }
+                recentLong[recentLongCount++] = nowMs;
+                if (recentLongCount < LONG_GAPS || nowMs - recentLong[0] > LONG_WINDOW_MS) return;
+                longActive = true;
+                recentLongCount = 0;
+                reactivateUntilMs = 0;
+            }
+        }
+        longPauseCame(nowMs);
+        int wanted = Math.max(frames, neededFrames);
+        int rounded = (wanted + burst - 1) / burst * burst;
+        int cap = allowedMaximum();
+        if (rounded > cap) rounded = cap;
+        if (rounded > frames) frames = Math.max(minimum, rounded);
     }
 
     void applied(int actualFrames) {
@@ -248,7 +474,33 @@ final class AudioBufferPolicy {
     }
 
     int limit() {
-        return maximum;
+        return allowedMaximum();
+    }
+
+    /** The most the samples of the last LONG_WINDOW_MS showed, one a second. */
+    private static final class Lately {
+        private final long[] atMs = new long[FILL_HISTORY];
+        private final int[] frames = new int[FILL_HISTORY];
+        private int count, next;
+
+        void add(long nowMs, int needed) {
+            atMs[next] = nowMs;
+            frames[next] = needed;
+            next = (next + 1) % FILL_HISTORY;
+            if (count < FILL_HISTORY) count++;
+        }
+
+        int most(long nowMs) {
+            int most = 0;
+            for (int i = 0; i < count; i++) {
+                if (atMs[i] <= nowMs && nowMs - atMs[i] <= LONG_WINDOW_MS) most = Math.max(most, frames[i]);
+            }
+            return most;
+        }
+
+        void clear() {
+            count = next = 0;
+        }
     }
 
     /**

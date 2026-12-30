@@ -6,7 +6,7 @@
     <string name="refresh_diag_battery_saver">Экран остаётся на %2$s Гц вместо запрошенных %1$s Гц: её ограничивает режим энергосбережения.</string>
     <string name="refresh_diag_thermal">Экран остаётся на %2$s Гц вместо запрошенных %1$s Гц: устройство нагрето и ограничивает её до 60 Гц.</string>
     <string name="refresh_diag_unexplained">Экран остаётся на %2$s Гц вместо запрошенных %1$s Гц. Android не называет причину (режимы: %3$s Гц).</string>
-    <string name="stream_vrr_arr_half_rate">Экран показывает только %1$d из %2$d FPS: Android ограничивает его половиной частоты кадров трансляции.</string>
+    <string name="stream_vrr_arr_half_rate">Экран показывает только %1$d из %2$d fps: Android ограничивает его половиной частоты кадров трансляции.</string>
     <string name="stream_hdr_mode_unsupported">Этот режим экрана не поддерживает HDR, поэтому трансляция идёт в SDR.</string>
     <string name="stream_hdr_not_negotiated">HDR запрошен, но ПК не прислал HDR-видео, поэтому трансляция идёт в SDR.</string>
     <string name="stream_hdr_host_sdr">HDR запрошен, но ПК сообщает SDR. Включите HDR в Windows для транслируемого дисплея.</string>
@@ -24,4 +24,5 @@
     <string name="stream_hdr_pq_on_hlg_screen_display_refused">Этот экран показывает HDR только как HLG, но отклонил HLG от PyroWave, поэтому ПК отправляет HDR10, и яркость и цвета могут выглядеть неправильно.</string>
     <string name="stream_hdr_pyrowave_hlg_lost">Этот экран принял HLG от PyroWave до начала трансляции, но затем не показал трансляцию как HLG.</string>
     <string name="stream_hdr_motion_cover_no_dolby_vision">Для Dolby Vision нужно отключить «Сглаживать потерянные кадры», поэтому трансляция идёт в HDR10.</string>
+    <string name="stream_hdr_frame_generation_no_dolby_vision">Для Dolby Vision нужно отключить «Генерация кадров», поэтому трансляция идёт в HDR10.</string>
 </resources>

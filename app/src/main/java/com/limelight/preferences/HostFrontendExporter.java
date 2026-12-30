@@ -17,6 +17,8 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.computers.IdentityManager;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvApp;
+import com.limelight.outside.GamesOutside;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.utils.FrontendExportStore;
 import com.limelight.utils.FrontendExporter;
@@ -54,6 +56,10 @@ final class HostFrontendExporter {
     private static final Map<String, PendingResult> PENDING_RESULTS = new ConcurrentHashMap<>();
     private static final Map<String, WeakReference<HostFrontendExporter>> ACTIVE_BY_HOST = new ConcurrentHashMap<>();
     private static final Set<String> RUNNING_HOSTS = ConcurrentHashMap.newKeySet();
+
+    static boolean hasExport(Context context, String hostUuid) {
+        return RUNNING_HOSTS.contains(hostUuid) || !FrontendExportStore.exported(context, hostUuid).isEmpty();
+    }
 
     private final HostStreamSettings activity;
     private final Runnable refreshActions;
@@ -122,8 +128,8 @@ final class HostFrontendExporter {
     }
 
     void start() {
-        String hostUuid = activity.computer != null ? activity.computer.uuid : null;
-        if (exportRunning || (hostUuid != null && RUNNING_HOSTS.contains(hostUuid))) return;
+        if (exportRunning || !GamesOutside.canPublishShortcuts(activity.computer)
+                || RUNNING_HOSTS.contains(activity.computer.uuid)) return;
         FrontendLauncher[] launchers = FrontendLauncher.values();
         String[] labels = new String[launchers.length];
         for (int i = 0; i < labels.length; i++) labels[i] = launchers[i].label;
@@ -176,8 +182,14 @@ final class HostFrontendExporter {
     }
 
     private void chooseFrontendFolder() {
-        if (new FrontendExporter(activity, activity.computer).loadApps().isEmpty()) {
-            Toast.makeText(activity, R.string.frontend_export_no_apps, Toast.LENGTH_LONG).show();
+        FrontendExporter exporter = new FrontendExporter(activity, activity.computer);
+        FrontendExporter.Selection selection = exporter.selection();
+        if (selection.error != 0) {
+            Toast.makeText(activity, selection.error, Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (selection.apps.isEmpty() && frontendStore().romsTree() == null) {
+            Toast.makeText(activity, R.string.frontend_export_no_favourites, Toast.LENGTH_LONG).show();
             return;
         }
         exporting = true;
@@ -252,7 +264,26 @@ final class HostFrontendExporter {
         if (romsTree == null) {
             return;
         }
-        if (hostUuid != null) RUNNING_HOSTS.add(hostUuid);
+        if (store.sameFolders(romsTree, esdeTree) && FrontendExportStore.onlyFavourites(activity, hostUuid)) {
+            FrontendExporter exporter = new FrontendExporter(activity, target);
+            List<NvApp> chosen = exporter.selection().apps;
+            if (chosen != null && chosen.isEmpty()) {
+                UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
+                        .setTitle(launcher.label)
+                        .setMessage(R.string.frontend_favourites_clear)
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(android.R.string.ok, (dialog, which) ->
+                                export(target, launcher, store, romsTree, esdeTree, true)).create());
+                return;
+            }
+        }
+        export(target, launcher, store, romsTree, esdeTree, false);
+    }
+
+    private void export(ComputerDetails target, FrontendLauncher launcher, FrontendExportStore store,
+                        Uri romsTree, Uri esdeTree, boolean confirmedEmpty) {
+        final String hostUuid = target.uuid;
+        if (exportRunning || (hostUuid != null && !RUNNING_HOSTS.add(hostUuid))) return;
         exportRunning = true;
         final Context appContext = activity.getApplicationContext();
         Toast.makeText(appContext, R.string.frontend_export_working, Toast.LENGTH_SHORT).show();
@@ -262,18 +293,27 @@ final class HostFrontendExporter {
             try {
                 FrontendExporter exporter = new FrontendExporter(appContext, target);
                 exporter.downloadMissingCovers(new IdentityManager(appContext).getUniqueId());
-                List<com.limelight.nvstream.http.NvApp> apps = exporter.loadApps();
-                if (apps.isEmpty()) message = appContext.getString(R.string.frontend_export_no_apps);
+                FrontendExporter.Selection selection = exporter.selection();
+                List<NvApp> apps = selection.apps;
+                if (selection.error != 0) message = appContext.getString(selection.error);
+                else if (apps.isEmpty() && (!confirmedEmpty || !store.sameFolders(romsTree, esdeTree))) {
+                    message = appContext.getString(R.string.frontend_export_no_favourites);
+                }
                 else {
                     int count;
                     boolean lasting = FrontendSync.hasAccess(appContext, romsTree) &&
                             (esdeTree == null || FrontendSync.hasAccess(appContext, esdeTree));
+                    boolean first = store.romsTree() == null;
                     synchronized (FrontendSync.EXPORT_LOCK) {
                         Map<String, String> covers = store.covers(esdeTree);
-                        count = exporter.export(apps, romsTree, esdeTree, covers);
-                        store.save(romsTree, esdeTree, FrontendSync.fingerprint(target.name, apps, exporter::artKey), covers);
+                        count = exporter.export(selection, romsTree, esdeTree, covers, store);
+                        String fingerprint = FrontendSync.fingerprint(target.name, apps, exporter::artKey);
+                        exporter.checkShortcutAccess();
+                        store.save(romsTree, esdeTree, fingerprint, covers);
                         if (!lasting) store.markFailed(romsTree, esdeTree);
                     }
+                    // Changes during a first export had no saved destination to notify.
+                    if (first && lasting) FrontendSync.appListChanged(appContext, target);
                     succeeded = true;
                     message = appContext.getResources().getQuantityString(R.plurals.frontend_export_done, count, count) +
                             "\n" + appContext.getString(lasting ? R.string.frontend_sync_note : R.string.frontend_sync_unavailable,

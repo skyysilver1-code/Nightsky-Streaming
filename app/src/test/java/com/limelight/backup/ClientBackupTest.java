@@ -13,6 +13,9 @@ import android.net.Uri;
 import android.preference.PreferenceManager;
 
 import com.limelight.R;
+import com.limelight.binding.input.pad.PadCustomButton;
+import com.limelight.binding.input.pad.PadLayout;
+import com.limelight.binding.input.pad.PadPictures;
 import com.limelight.binding.input.GamepadStickCalibration;
 import com.limelight.preferences.PreferenceConfiguration;
 
@@ -74,6 +77,51 @@ public class ClientBackupTest {
         if (idFile.exists()) {
             //noinspection ResultOfMethodCallIgnored
             idFile.delete();
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void fullBackupRestoresButtonPictureAlongsideLayout() throws Exception {
+        SharedPreferences store = context.getSharedPreferences("osc_modern", Context.MODE_PRIVATE);
+        android.graphics.Bitmap image = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.ARGB_8888);
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, bytes);
+        String encoded = Base64.getEncoder().encodeToString(bytes.toByteArray());
+        PadCustomButton button = new PadCustomButton("fire");
+        button.setPicture(PadPictures.id(encoded));
+        PadLayout layout = new PadLayout();
+        layout.addCustomButton(button);
+        String key = PadPictures.PREFIX + button.pictureId();
+        store.edit().putString(key, encoded).putString("layout", layout.serialize()).commit();
+        char[] password = "test-backup".toCharArray();
+        String encrypted = manager.exportEncrypted(password, false, FAST_TEST_ITERATIONS);
+        store.edit().clear().commit();
+        manager.restoreEncrypted(encrypted, password, false);
+        String id = PadLayout.parse(store.getString("layout", null)).customButton("fire").pictureId();
+        assertNotNull(PadPictures.decode(id, store.getString(key, null)));
+    }
+
+    @Test
+    public void manualBackupLeavesTheWakeRelaySecretAndOptInOut() throws Exception {
+        String secret = "ab".repeat(32);
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putBoolean("checkbox_wake_relay", true).commit();
+        File relay = new File(context.getFilesDir(), "wake-relay/wake-relay.json");
+        Files.createDirectories(relay.getParentFile().toPath());
+        Files.write(relay.toPath(),
+                ("{\"hosts\":[{\"host\":\"pc\",\"name\":\"Desk\",\"assignment\":{\"secret\":\""
+                        + secret + "\"}}]}").getBytes(StandardCharsets.UTF_8));
+        try {
+            String encrypted = manager.exportEncrypted("backup-pass".toCharArray(), true, FAST_TEST_ITERATIONS);
+            String payload = new String(BackupCrypto.decrypt(encrypted,
+                    "backup-pass".toCharArray()), StandardCharsets.UTF_8);
+            assertFalse("relay opt-in stays on this TV", payload.contains("checkbox_wake_relay"));
+            assertFalse("wake-relay.json is never in the manual backup", payload.contains("wake-relay"));
+            assertFalse("relay assignment secrets never reach a backup", payload.contains(secret));
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            relay.delete();
         }
     }
 
@@ -481,9 +529,128 @@ public class ClientBackupTest {
         }
     }
 
-    /** An export that cannot be written leaves nothing that looks like a backup, and never deletes an older one. */
+    /** A value of another type than the app reads it with would crash it, the theme at every start. */
     @Test
-    public void aFailedExportRemovesOnlyTheDocumentMadeForIt() throws Exception {
+    public void aSettingOfTheWrongTypeRefusesTheWholeBackup() throws Exception {
+        char[] password = "pass".toCharArray();
+        SharedPreferences defaults = PreferenceManager.getDefaultSharedPreferences(context);
+        defaults.edit().putString("video_format", "hevc").commit();
+        JSONObject root = new JSONObject(new String(BackupCrypto.decrypt(
+                manager.exportEncrypted(password, false, FAST_TEST_ITERATIONS), password), StandardCharsets.UTF_8));
+        // A key this device has no value of, one it has, a store it has nothing in, and a value that is not its type's.
+        String[][] wrong = {
+                {"defaultPreferences", null, "theme", "i", "3"},
+                {"defaultPreferences", null, "video_format", "b", "true"},
+                {"profileStores", "HostStreamProfiles", "pc-1", "i", "3"},
+                {"profileStores", "ControllerMapLayers", "pc-1", "i", "3"},
+                {"defaultPreferences", null, "seekbar_deadzone", "i", "\"seven\""},
+        };
+        for (String[] bad : wrong) {
+            JSONObject copy = new JSONObject(root.toString());
+            JSONObject target = copy.getJSONObject("sections").getJSONObject(bad[0]);
+            if (bad[1] != null) {
+                if (!target.has(bad[1])) target.put(bad[1], new JSONObject());
+                target = target.getJSONObject(bad[1]);
+            }
+            target.put(bad[2], new JSONObject("{\"t\":\"" + bad[3] + "\",\"v\":" + bad[4] + "}"));
+            String file = BackupCrypto.encrypt(copy.toString().getBytes(StandardCharsets.UTF_8),
+                    password, FAST_TEST_ITERATIONS);
+            assertThrows(bad[2], BackupCrypto.InvalidBackupFormatException.class,
+                    () -> manager.restoreEncrypted(file, password, false));
+            assertEquals("hevc", defaults.getString("video_format", null));
+            assertFalse(defaults.contains("theme"));
+        }
+        // A theme stored with another type by an earlier restore no longer throws.
+        defaults.edit().putInt("theme", 3).commit();
+        assertEquals("system", com.limelight.ui.AppTheme.theme(defaults));
+    }
+
+    /** A folder with just these two files; writing the backup can be made to fail after it has been truncated. */
+    public static final class Folder extends android.provider.DocumentsProvider {
+        static boolean failing;
+        boolean loading;
+        File dir() { return new File(getContext().getCacheDir(), "folder"); }
+        @Override public boolean onCreate() { return true; }
+        @Override public android.database.Cursor queryRoots(String[] projection) { return null; }
+        @Override public android.database.Cursor queryDocument(String id, String[] projection) { return null; }
+        @Override public boolean isChildDocument(String parent, String id) { return true; }
+        @Override public android.database.Cursor queryChildDocuments(String parent, String[] projection, String order) {
+            android.database.MatrixCursor rows = new android.database.MatrixCursor(projection);
+            if (loading) {
+                android.os.Bundle extras = new android.os.Bundle();
+                extras.putBoolean(android.provider.DocumentsContract.EXTRA_LOADING, true);
+                rows.setExtras(extras);
+                return rows;
+            }
+            for (File file : dir().listFiles()) rows.addRow(new Object[] {file.getName(), file.getName()});
+            return rows;
+        }
+        @Override public String createDocument(String parent, String mime, String name) {
+            try {
+                new File(dir(), name).createNewFile();
+            } catch (java.io.IOException e) {
+                throw new AssertionError(e);
+            }
+            return name;
+        }
+        @Override public android.os.ParcelFileDescriptor openDocument(String id, String mode,
+                android.os.CancellationSignal signal) throws java.io.FileNotFoundException {
+            File file = new File(dir(), id);
+            if (failing && mode.contains("w") && ClientBackupManager.BACKUP_FILENAME.equals(id)) {
+                try (java.io.FileOutputStream cut = new java.io.FileOutputStream(file)) {
+                    cut.write('{');
+                } catch (java.io.IOException e) {
+                    throw new AssertionError(e);
+                }
+                throw new java.io.FileNotFoundException("No space left");
+            }
+            return android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.parseMode(mode));
+        }
+    }
+
+    @Test
+    public void aFailedFolderWriteKeepsTheLastBackupRestorable() throws Exception {
+        Folder provider = new Folder();
+        android.content.pm.ProviderInfo info = new android.content.pm.ProviderInfo();
+        info.authority = "backup.folder";
+        info.exported = true;
+        info.grantUriPermissions = true;
+        info.readPermission = "android.permission.MANAGE_DOCUMENTS";
+        info.writePermission = "android.permission.MANAGE_DOCUMENTS";
+        provider.attachInfo(context, info);
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(info.authority, provider);
+        provider.dir().mkdirs();
+        // Robolectric does not route createDocument to the provider, so both files are there already.
+        new File(provider.dir(), ClientBackupManager.BACKUP_FILENAME).createNewFile();
+        new File(provider.dir(), ClientBackupManager.PREVIOUS_BACKUP_FILENAME).createNewFile();
+        Folder.failing = false;
+
+        char[] password = "pass".toCharArray();
+        ClientBackupManager sync = new ClientBackupManager(context, null, null, FAST_TEST_ITERATIONS);
+        sync.saveBackupFolder(android.provider.DocumentsContract.buildTreeDocumentUri(info.authority, "root"));
+        SharedPreferences defaults = PreferenceManager.getDefaultSharedPreferences(context);
+        defaults.edit().putString("video_format", "hevc").commit();
+        sync.syncBackupToConfiguredFolder(password, false);
+        String good = sync.readBackupFromConfiguredFolder();
+
+        provider.loading = true;
+        assertThrows(java.io.IOException.class, () -> sync.syncBackupToConfiguredFolder(password, false));
+        provider.loading = false;
+        assertEquals(good, sync.readBackupFromConfiguredFolder());
+
+        Folder.failing = true;
+        defaults.edit().putString("video_format", "av1").commit();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThrows(java.io.IOException.class, () -> sync.syncBackupToConfiguredFolder(password, false));
+            assertEquals(good, sync.readBackupFromConfiguredFolder());
+        }
+        Folder.failing = false;
+        sync.syncBackupToConfiguredFolder(password, false);
+        assertNotEquals(good, sync.readBackupFromConfiguredFolder());
+    }
+
+    @Test
+    public void onlyAReadyExportReplacesThePickedDocument() throws Exception {
         Documents provider = new Documents();
         android.content.pm.ProviderInfo info = new android.content.pm.ProviderInfo();
         info.authority = "backup.documents";
@@ -499,8 +666,11 @@ public class ClientBackupTest {
             Uri uri = android.provider.DocumentsContract.buildDocumentUri(info.authority, file.getName());
             // Android cleared the cache while the document was picked.
             assertThrows(java.io.IOException.class, () -> manager.writeExport(uri, PresetDocument.create(context)));
-            assertEquals(!before.isEmpty(), file.exists());
-            if (file.exists()) assertEquals(before, Files.readString(file.toPath()));
+            assertEquals(before, Files.readString(file.toPath()));
+            PresetDocument ready = PresetDocument.create(context);
+            ready.write("new backup");
+            manager.writeExport(uri, ready);
+            assertEquals("new backup", Files.readString(file.toPath()));
         }
     }
 
@@ -661,18 +831,25 @@ public class ClientBackupTest {
         JSONObject stores = root.getJSONObject("sections").getJSONObject("profileStores");
         display.edit().putString("pc-1", "EXCLUSIVE").commit();
         own.edit().putString("pc-1", "keep").commit();
+        SharedPreferences remaps = context.getSharedPreferences("ControllerMapLayers", Context.MODE_PRIVATE);
+        remaps.edit().putString("pc-1", "{\"usb:28de:1302\":{\"b96\":97}}").commit();
 
         // As this version writes it, an empty store says that there is no choice.
         assertTrue(stores.has("HostDisplayChoices"));
-        for (String store : new String[] {"HostDisplayChoices", "AdaptiveQuality", "open_play"}) stores.remove(store);
+        for (String store : new String[] {"HostDisplayChoices", "AdaptiveQuality", "open_play", "ControllerMapLayers"}) {
+            assertTrue(store, stores.has(store));
+            stores.remove(store);
+        }
         String older = BackupCrypto.encrypt(root.toString().getBytes(StandardCharsets.UTF_8),
                 "pass".toCharArray(), FAST_TEST_ITERATIONS);
         manager.restoreEncrypted(older, "pass".toCharArray(), false);
         assertEquals("EXCLUSIVE", display.getString("pc-1", null));
+        assertTrue(remaps.contains("pc-1"));
         assertFalse(own.contains("pc-1"));
 
         manager.restoreEncrypted(empty, "pass".toCharArray(), false);
         assertFalse(display.contains("pc-1"));
+        assertFalse(remaps.contains("pc-1"));
     }
 
     @Test

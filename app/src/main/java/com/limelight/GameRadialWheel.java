@@ -46,7 +46,7 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
             int place = state.selectedSector();
             if (state.pollDisconnectCountdownComplete(now)) {
                 hideView();
-                if (game.foreground && !game.isFinishing() && !game.isDestroyed()) {
+                if (game.foreground && game.connected && !game.isFinishing() && !game.isDestroyed()) {
                     leaveBy(place);
                 }
                 return;
@@ -121,6 +121,11 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
         return state.isDisconnectCountdownActive();
     }
 
+    @Override
+    public boolean continuingDismissedStart(Object owner, boolean repeat) {
+        return state.continuingDismissedStart(owner, repeat);
+    }
+
     /** Called by {@link com.limelight.binding.input.ControllerHandler} when Start goes down. */
     @Override
     public StartRadialWheelState.StartDownAction onStartDown(Object owner, boolean repeat) {
@@ -173,7 +178,8 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
     /** Called when Start is released. */
     @Override
     public StartRadialWheelState.StartUpAction onStartUp(Object owner) {
-        cancelHoldTimer();
+        // Another controller's Start leaves the hold of the one that waits for the wheel alone.
+        if (state.isOwner(owner)) cancelHoldTimer();
         StartRadialWheelState.StartUpAction action = state.onStartUp(owner);
         if (action == StartRadialWheelState.StartUpAction.COMMIT_SECTOR) {
             int place = state.lastCommittedPlace();
@@ -214,7 +220,9 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
             if (down && (keyCode == KeyEvent.KEYCODE_BUTTON_B
                     || keyCode == KeyEvent.KEYCODE_BACK
                     || keyCode == KeyEvent.KEYCODE_ESCAPE
-                    || keyCode == KeyEvent.KEYCODE_BUTTON_START)) {
+                    || keyCode == KeyEvent.KEYCODE_BUTTON_START
+                    || (game.prefConfig != null && game.prefConfig.radialWheelUsesGuide()
+                        && keyCode == KeyEvent.KEYCODE_BUTTON_MODE))) {
                 cancelDisconnectCountdown();
             }
             return true;
@@ -257,6 +265,12 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
         hideView();
     }
 
+    /** The controller whose Start holds the wheel left: nothing lets that Start go any more. */
+    @Override
+    public void onOwnerGone(Object owner) {
+        if (state.isOwner(owner)) dismiss(false);
+    }
+
     private void openWheelUi() {
         // The hold timer runs on main. Clear touch slots and their resends before neutralizing the host.
         if (game.modernController != null) game.modernController.releaseInput();
@@ -268,17 +282,16 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
             if (view == null || !state.isWheelOpen()) {
                 return;
             }
-            boolean screenshotAvailable = isSectorAvailable(StartRadialWheelState.Sector.SCREENSHOT);
-            boolean dvrAvailable = isSectorAvailable(StartRadialWheelState.Sector.SAVE_CLIP);
-            boolean micAvailable = isSectorAvailable(StartRadialWheelState.Sector.MIC_MUTE);
-            boolean micMuted = game.conn != null && game.conn.isMicrophoneMuted();
             WheelSlots.Seat[] own = places;
             boolean[] available = placesAvailable;
             if (own == null || available == null) {
-                view.refreshDefaultLabels(screenshotAvailable, dvrAvailable, micAvailable, micMuted);
-            } else {
-                view.showPlaces(own, available, micMuted);
+                own = WheelSlots.usual();
+                available = new boolean[own.length];
+                for (int i = 0; i < own.length; i++) available[i] = isSectorAvailable(own[i].action);
             }
+            boolean micMuted = game.conn != null && game.conn.isMicrophoneMuted();
+            view.setHoldButton(game.prefConfig != null && game.prefConfig.radialWheelUsesGuide());
+            view.showPlaces(own, available, micMuted, game.menuActions.quitsOnLeave());
             view.setSelectedSector(state.selectedSector());
             view.setVisibility(View.VISIBLE);
             view.bringToFront();
@@ -350,8 +363,9 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
             }
             if (seat.kind == WheelSlots.Kind.TILE) {
                 game.menuActions.runWheelTile(seat.id);
-            } else if (seat.keys() != null) {
-                game.keyboardInput.sendMenuShortcut(seat.keys());
+            } else if (seat.keys() != null && game.conn != null && game.conn.canSendInput()) {
+                if (seat.shortcut != null) game.keyboardInput.sendMenuShortcut(seat.shortcut);
+                else game.keyboardInput.sendMenuShortcut(seat.keys());
             }
         });
     }
@@ -362,13 +376,20 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
         if (own != null && place >= 0 && place < own.length && own[place].kind == WheelSlots.Kind.TILE) {
             game.menuActions.quitGameFromWheel();
         } else {
-            game.menuActions.leaveStreamFromController();
+            game.menuActions.runMenuShortcut(StreamMenu.Item.DISCONNECT);
         }
     }
 
     private boolean isSectorAvailable(StartRadialWheelState.Sector sector) {
         if (sector == null) return false;
         switch (sector) {
+            case MOUSE_EMULATION:
+                return game.conn != null && game.conn.canSendInput() && game.controllerHandler != null
+                        && game.controllerHandler.hasControllers();
+            case KEYBOARD:
+                return game.conn != null && game.conn.canSendInput();
+            case HUD_CYCLE:
+                return game.app != null && game.app.getRole() != com.limelight.nvstream.http.NvApp.Role.INPUT_ONLY;
             case SCREENSHOT:
                 return game.app != null
                         && game.app.getRole() != com.limelight.nvstream.http.NvApp.Role.INPUT_ONLY
@@ -402,40 +423,19 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
             if (!game.foreground || !game.connected || game.isFinishing() || game.isDestroyed()) {
                 return;
             }
+            if (!isSectorAvailable(sector)) return;
+            StreamMenu.Item item;
             switch (sector) {
-                case CONTROL_CENTER:
-                    game.showStreamMenuFromController();
-                    break;
-                case MOUSE_EMULATION:
-                    if (game.controllerHandler != null) {
-                        game.controllerHandler.toggleMouseEmulationFromMenu();
-                    }
-                    break;
-                case KEYBOARD:
-                    game.keyboardInput.togglePcKeyboard();
-                    break;
-                case HUD_CYCLE:
-                    game.overlays.cyclePerformanceOverlay();
-                    break;
-                case SCREENSHOT:
-                    if (isSectorAvailable(StartRadialWheelState.Sector.SCREENSHOT)) {
-                        game.menuActions.captureStreamScreenshot();
-                    }
-                    break;
-                case SAVE_CLIP:
-                    if (game.streamDvr != null && game.streamDvr.isActive()) {
-                        game.streamDvr.choose(StreamMenu.Item.SAVE_CLIP);
-                    }
-                    break;
-                case MIC_MUTE:
-                    if (game.conn != null && game.conn.getMicrophoneStatus().canMute()) {
-                        game.menuActions.toggleMicrophoneMuteFromWheel();
-                    }
-                    break;
-                case DISCONNECT:
-                    startDisconnectCountdown(StartRadialWheelState.Sector.DISCONNECT.index);
-                    break;
+                case CONTROL_CENTER: game.showStreamMenuFromController(); return;
+                case MOUSE_EMULATION: item = StreamMenu.Item.CONTROLLER_MOUSE; break;
+                case KEYBOARD: item = StreamMenu.Item.PC_KEYBOARD; break;
+                case HUD_CYCLE: item = StreamMenu.Item.OVERLAY; break;
+                case SCREENSHOT: item = StreamMenu.Item.SCREENSHOT; break;
+                case SAVE_CLIP: item = StreamMenu.Item.SAVE_CLIP; break;
+                case MIC_MUTE: item = StreamMenu.Item.MICROPHONE; break;
+                default: return; // A way out has its own countdown before leaveBy.
             }
+            game.menuActions.runMenuShortcut(item);
         });
     }
 

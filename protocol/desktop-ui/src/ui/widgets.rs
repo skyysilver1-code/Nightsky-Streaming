@@ -9,12 +9,12 @@ mod rows;
 mod words;
 pub use buttons::Tone;
 pub(crate) use buttons::{
-    Face, Size, button, button_at_least, button_in, button_with, danger_button, pin_key,
-    primary_button, quiet_button, round_button, segments,
+    Face, Size, button, button_at_least, button_in, button_with, clicked_for, danger_button,
+    pin_key, primary_button, quiet_button, round_button, segments,
 };
-pub(super) use buttons::{cover_page, link_button, quiet_icon, text_button};
+pub(super) use buttons::{cover_page, link_button, quiet_icon, quiet_icon_inset, text_button};
 pub(crate) use rows::{Sharing, WordLine, name_width, row, words_and_control};
-pub(super) use words::cut_after_a_word;
+pub(super) use words::{cut_after_a_word, longest_word};
 
 /// A switch, ruby when on; returns whether it changed.
 pub(crate) fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
@@ -31,12 +31,18 @@ pub(crate) fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     // A switch with its state for screen readers; the row names it (name_for_readers).
     response
         .widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, ""));
-    let along = ui.ctx().animate_bool_responsive(response.id, *on);
+    let along = switch_along(ui.ctx(), response.id, *on);
     let mut shapes = Vec::new();
     switch_shapes(&mut shapes, ui.ctx(), rect, along);
     ui.painter().extend(shapes);
     focus_ring(ui, rect, &response, (rect.height() / 2.0) as u8);
     response
+}
+
+/// How far the switch `id` is on its way from off (0) to on (1), the same motion on every page.
+pub(crate) fn switch_along(ctx: &egui::Context, id: Id, on: bool) -> f32 {
+    let to = if on { 1.0 } else { 0.0 };
+    spring::animate(ctx, id.with("switch"), to, spring::SWITCH)
 }
 
 /// A switch on `rect`, `along` its way from off (0) to on (1). Off is a quiet track with a grey
@@ -48,6 +54,8 @@ pub(crate) fn switch_shapes(
     rect: Rect,
     along: f32,
 ) {
+    // The knob may swing a little past its end, within the track's margin; the colours do not.
+    let knob = along.clamp(-0.1, 1.1);
     let along = along.clamp(0.0, 1.0);
     let round = rect.height() / 2.0;
     let high = high_contrast();
@@ -64,7 +72,7 @@ pub(crate) fn switch_shapes(
             design_tokens::HC_COLOR_RIM.gamma_multiply(1.0 - along)
         });
     }
-    let knob_x = egui::lerp(rect.left() + round..=rect.right() - round, along);
+    let knob_x = egui::lerp(rect.left() + round..=rect.right() - round, knob);
     out.push(egui::Shape::circle_filled(
         Pos2::new(knob_x, rect.center().y),
         round - SWITCH_MARGIN,
@@ -170,13 +178,14 @@ pub(crate) fn dialog_scrim() -> Color32 {
 pub(crate) fn modal(ctx: &egui::Context, name: &str, add: impl FnOnce(&mut Ui)) {
     let id = egui::Id::unique(name);
     let mut dialog = egui::Modal::new(id);
-    if super::safe_area::duo(ctx).is_some() {
+    let mobile = super::safe_area::mobile_context(ctx);
+    if mobile.touch_device || mobile.duo.is_some() {
         // Where it was drawn last, for its size; a dialog's first pass is not shown.
         let size = ctx
             .memory(|m| m.area_rect(id))
             .map_or(Vec2::ZERO, |r| r.size());
         let middle =
-            super::safe_area::duo_dialog_room(ctx, size).center() - ctx.content_rect().center();
+            super::safe_area::mobile_dialog_room(ctx, size).center() - ctx.content_rect().center();
         dialog =
             dialog.area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, middle));
     }
@@ -194,11 +203,12 @@ pub(crate) fn modal(ctx: &egui::Context, name: &str, add: impl FnOnce(&mut Ui)) 
         });
 }
 
-/// Makes a dialog `width` wide. iPhone Duo's outer screen is narrower than most dialogs: there one
-/// is as wide as the screen leaves room for, so its text and its buttons stay on it.
+/// Keep the dialog frame and its outer margin inside the current mobile safe area.
 pub(crate) fn dialog_width(ui: &mut Ui, width: f32) {
-    let width = if super::safe_area::duo(ui.ctx()).is_some() {
-        width.min(ui.ctx().content_rect().width() - 2.0 * (DIALOG_MARGIN + space::M))
+    let mobile = super::safe_area::mobile_context(ui.ctx());
+    let width = if mobile.touch_device || mobile.duo.is_some() {
+        let room = mobile.safe.inset_rect(ui.ctx().content_rect());
+        width.min((room.width() - 2.0 * (DIALOG_MARGIN + space::M)).max(1.0))
     } else {
         width
     };
@@ -435,7 +445,12 @@ pub(super) fn page_scroll(
 ) -> f32 {
     let area = frame::page_rect(ui.ctx());
     let top = frame::page_top(ui.ctx());
-    scroll_area(ui, id, to_top, area, top, top, add)
+    let under = if frame::bar_slides(ui.ctx()) {
+        frame::room_top(ui.ctx())
+    } else {
+        top
+    };
+    scroll_area(ui, id, to_top, area, top, under, add)
 }
 
 /// [`page_scroll`] for a page with a stage, which goes up behind the bar: it starts at the window's top.
@@ -446,7 +461,7 @@ pub(super) fn stage_scroll(
     add: impl FnOnce(&mut Ui),
 ) -> f32 {
     let area = frame::page_rect(ui.ctx());
-    let under = frame::bar_end(ui.ctx());
+    let under = frame::room_top(ui.ctx());
     scroll_area(ui, id, to_top, area, 0.0, under, add)
 }
 
@@ -506,7 +521,13 @@ pub(super) fn scroll_area(
                 Pos2::new(page.right() - right, page.bottom()),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(inside), |ui| {
+                if frame::runs_under_hints(ui.ctx()) {
+                    // What is drawn only: the focus still comes to rest over the hints.
+                    let window = ui.ctx().content_rect();
+                    ui.set_clip_rect(ui.clip_rect().with_max_y(window.bottom()));
+                }
                 ui.add_space(top);
+                frame::ends_in_names(ui.ctx(), false);
                 // Replace the outgoing page immediately, including revoked Work content.
                 // Only the incoming page settles. Hit targets stay at their final positions.
                 let arrival = Id::unique("route-arrival");
@@ -529,13 +550,23 @@ pub(super) fn scroll_area(
                 } else {
                     safe_area::safe_area(ui.ctx()).bottom
                 };
-                ui.add_space(space::XXL + safe);
+                ui.add_space(if frame::take_names_end(ui.ctx()) {
+                    frame::NAMES_AIR
+                } else {
+                    space::XXL + safe
+                });
             });
+            super::coast::stop_under_finger(ui);
         });
+        super::coast::note(ui, &list);
+        super::coast::take_from_row(ui, &list);
         ui.spacing_mut().scroll.bar_outer_margin = bar_margin;
-        // A page runs off the window and beneath a phone's bar. Over the button hints it dissolves.
-        if frame::hints_at(ui.ctx()).is_some() {
-            scroll_bottom_fade(ui, &list, frame::canvas(ui.ctx()), frame::HINTS_FADE);
+        // A page runs off the window and beneath a phone's bar. Over the button hints it dissolves, on a TV
+        // only so far that they stay readable.
+        if frame::runs_under_hints(ui.ctx()) {
+            hints_shade(ui, &list, frame::canvas(ui.ctx()));
+        } else if frame::hints_at(ui.ctx()).is_some() {
+            scroll_bottom_fade(ui, &list, frame::canvas(ui.ctx()), frame::FOOT_FADE);
         }
         list.state.clamped_offset().y
     })
@@ -603,6 +634,9 @@ pub(super) fn scroll_fades<R>(
     scroll_bottom_fade(ui, list, fill, space::XL);
 }
 
+/// How much of the canvas lies over the covers beneath a TV's button hints.
+const HINTS_SHADE: f32 = 0.6;
+
 /// Shades only the bottom edge of a scroll area, `height` high, when more content lies below
 /// `list.inner_rect`.
 fn scroll_bottom_fade<R>(
@@ -625,6 +659,38 @@ fn scroll_bottom_fade<R>(
         mesh.add_triangle(1, 3, 2);
         ui.painter().add(mesh);
     }
+}
+
+/// Shades what goes on beneath a TV's button hints, from over their line to the window's bottom. The shade
+/// goes as the page comes to its end, where it would only dim the last row's names.
+fn hints_shade<R>(ui: &Ui, list: &egui::scroll_area::ScrollAreaOutput<R>, canvas: Color32) {
+    let window = ui.ctx().content_rect();
+    let hidden = list.content_size.y - list.inner_rect.height();
+    let left = ((hidden - list.state.clamped_offset().y) / frame::HINTS_FADE).clamp(0.0, 1.0);
+    frame::set_under_hints(ui.ctx(), left);
+    let shade = canvas.gamma_multiply(HINTS_SHADE * left);
+    let line = list.inner_rect.bottom();
+    // The widened clip also extends hit targets. Keep the footer out of the focus
+    // order and catch pointer presses before they reach a cover underneath.
+    ui.interact(
+        window.with_min_y(line),
+        ui.scope_id().with("hint-footer"),
+        Sense::CLICK | Sense::DRAG,
+    );
+    let mut mesh = egui::Mesh::default();
+    for (y, colour) in [
+        (line - frame::HINTS_FADE, Color32::TRANSPARENT),
+        (line, shade),
+        (window.bottom(), shade),
+    ] {
+        mesh.colored_vertex(Pos2::new(window.left(), y), colour);
+        mesh.colored_vertex(Pos2::new(window.right(), y), colour);
+    }
+    for at in [0, 2] {
+        mesh.add_triangle(at, at + 1, at + 2);
+        mesh.add_triangle(at + 1, at + 3, at + 2);
+    }
+    ui.painter().add(mesh);
 }
 
 /// Dissolves the right end of a line that scrolls sideways into the page, while the line has more beyond it.
@@ -922,10 +988,34 @@ impl<'a> Combo<'a> {
         ui: &mut Ui,
         add: impl FnOnce(&mut Ui) -> R,
     ) -> egui::InnerResponse<Option<R>> {
+        self.show(ui, None, add)
+    }
+
+    /// [`Self::show_ui`] with a search over its options: `add` lists those that `words` finds, and closes
+    /// the list ([`Ui::close`]) when one is clicked, as a click in the field leaves it open.
+    pub fn show_search_ui<R>(
+        self,
+        ui: &mut Ui,
+        words: &mut String,
+        add: impl FnOnce(&mut Ui, &str) -> R,
+    ) -> egui::InnerResponse<Option<R>> {
+        let typed = std::cell::RefCell::new(words);
+        let outside = egui::PopupCloseBehavior::CloseOnClickOutside;
+        Self(self.0.close_behavior(outside))
+            .show(ui, Some(&typed), |ui| add(ui, typed.borrow().as_str()))
+    }
+
+    fn show<R>(
+        self,
+        ui: &mut Ui,
+        search: Option<&std::cell::RefCell<&mut String>>,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>> {
         let under = ui.painter().add(egui::Shape::Noop);
         // The id egui will give the list's first option, read before it is drawn so a controller
         // or the keyboard can land on it the moment the list opens (`combo_focus`).
         let mut first_option = None;
+        let mut typing = false;
         let shown = ui.scope(|ui| {
             ui.spacing_mut().interact_size.y = COMBO_HEIGHT;
             ui.spacing_mut().button_padding = vec2(14.0, 8.0);
@@ -946,6 +1036,17 @@ impl<'a> Combo<'a> {
             // arrow keys or a controller moved to, as the pages and menus do.
             self.0.show_ui(ui, |ui| {
                 combo_list_style(ui);
+                let field = Id::unique("combo-search");
+                let mut to_options = false;
+                if let Some(words) = search {
+                    let size = vec2(ui.available_width(), COMBO_HEIGHT);
+                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let (words, hint) = (&mut words.borrow_mut(), tr("Search"));
+                    let (response, asked) =
+                        super::search::field(ui, field, rect, words, &mut false, hint, true);
+                    to_options = asked.is_some();
+                    typing = response.has_focus() || to_options;
+                }
                 first_option = Some(ui.next_auto_id());
                 // egui treats Left in a menu as "return to the parent menu". A combo has
                 // no parent menu. Keep the option focused while the list is still open.
@@ -954,7 +1055,20 @@ impl<'a> Combo<'a> {
                 }
                 crate::gui::follow_focus_under(ui, "combo-list", 0.0);
                 let contents = add(ui);
-                let focused = ui.memory(|m| m.focused()).and_then(|id| {
+                if let Some(first) = first_option.filter(|_| to_options)
+                    && let Some(option) = ui.ctx().read_response(first)
+                    && option.sense.senses_click()
+                {
+                    ui.memory_mut(|m| {
+                        m.request_focus(first);
+                        m.move_focus(egui::FocusDirection::None);
+                    });
+                }
+                // Enter and Space are the field's own while it has the focus.
+                let focused = ui
+                    .memory(|m| m.focused())
+                    .filter(|id| *id != field && !typing);
+                let focused = focused.and_then(|id| {
                     ui.ctx()
                         .read_response(id)
                         .filter(|r| r.layer_id == ui.layer_id())
@@ -974,7 +1088,7 @@ impl<'a> Combo<'a> {
             })
         });
         let response = &shown.inner.response;
-        combo_focus(ui, response, first_option);
+        combo_focus(ui, response, first_option, typing);
         if super::safe_area::duo(ui.ctx()).is_some()
             && ui.layer_id().order == egui::Order::Background
             && egui::ComboBox::is_open(ui.ctx(), response.id)
@@ -1028,7 +1142,8 @@ fn combo_list_style(ui: &mut Ui) {
 /// to press Down once before the first option is highlighted, as if an empty option sat above it.
 /// When the list opens from a key press (not a pointer click), move focus onto its first option at
 /// once. On Escape or acceptance, return to the button before the focused option disappears.
-fn combo_focus(ui: &Ui, button: &Response, first_option: Option<egui::Id>) {
+/// `typing`: the keys were for the search over the options.
+fn combo_focus(ui: &Ui, button: &Response, first_option: Option<egui::Id>, typing: bool) {
     let open = egui::ComboBox::is_open(ui.ctx(), button.id);
     let was_open = ui.data_mut(|d| {
         let key = button.id.with("combo-was-open");
@@ -1036,7 +1151,9 @@ fn combo_focus(ui: &Ui, button: &Response, first_option: Option<egui::Id>) {
         d.insert_temp(key, open);
         was
     });
-    let Some(first) = first_option else { return };
+    let Some(first) = first_option.filter(|_| !(open && typing)) else {
+        return;
+    };
     let by_key = ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
     if open && !was_open && by_key {
         ui.ctx().memory_mut(|m| m.request_focus(first));
@@ -1088,6 +1205,79 @@ pub(crate) fn name_for_readers(ui: &Ui, response: &Response, label: &str, descri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_dialog_and_cover_grid_follow_each_window_change() {
+        use crate::ui::{covers::CoverGrid, frame, safe_area::*};
+        use nightjar_policy::viewport_scale::FormFactor;
+        let ctx = egui::Context::default();
+        for (w, h, foldable, columns, form) in [
+            (390., 844., false, 2, FormFactor::Phone),
+            (320., 850., false, 2, FormFactor::Phone),
+            // The same narrow window beside another app needs room for the Duo's rail.
+            (320., 850., true, 1, FormFactor::Phone),
+            (469., 669., true, 2, FormFactor::Phone),
+            (780., 840., true, 4, FormFactor::Desktop),
+            (840., 780., true, 5, FormFactor::Desktop),
+            (850., 320., true, 5, FormFactor::Phone),
+            (320., 850., true, 1, FormFactor::Phone),
+            (320., 850., false, 2, FormFactor::Phone),
+        ] {
+            let size = vec2(w, h);
+            let mobile = MobileContext {
+                safe: SafeAreaInsets {
+                    top: 24.,
+                    bottom: 20.,
+                    left: if h < 400. { 60. } else { 0. },
+                    right: 0.,
+                },
+                keyboard_bottom: 130.,
+                touch_device: true,
+                form: classify_form_factor(true, false, w, h),
+                duo: foldable.then(Duo::default),
+                ..Default::default()
+            }
+            .with_rail_room(size, false);
+            set_mobile_context(&ctx, mobile);
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                assert_eq!(form_factor(&ctx), form);
+                let center =
+                    crate::ui::control_center::geometry_for(screen, form, mobile.safe, None);
+                assert!(mobile.safe.inset_rect(screen).contains_rect(center.panel));
+                assert_eq!(
+                    center.placement == nightjar_policy::control_center::Placement::Sheet,
+                    w < 560.
+                );
+                let (left, right) = frame::margins(&ctx);
+                if let Some(duo) = mobile.duo {
+                    let rail = nav_rail_rect(screen, mobile.safe, duo, 4);
+                    assert!(left >= rail.right(), "{size:?}: rail covers the grid");
+                }
+                let width = w - left - right;
+                let grid = CoverGrid::of(frame::Form::of(&ctx), width, 128.);
+                assert_eq!(grid.columns, columns, "{size:?}");
+                assert!(grid.width >= 128., "{size:?}");
+                assert!(
+                    grid.width * columns as f32 + grid.gap * (columns - 1) as f32 <= width + 0.01
+                );
+                let room = mobile_dialog_room(&ctx, Vec2::ZERO);
+                assert_eq!(room.left(), mobile.safe.left);
+                assert_eq!(room.bottom(), h - 130.);
+                dialog_width(ui, 800.);
+                assert!(
+                    (ui.available_width() + 2. * (DIALOG_MARGIN + space::M) - room.width()).abs()
+                        < 0.01
+                );
+            })
+            .textures_delta
+            .clear();
+        }
+    }
 
     #[test]
     fn a_spinner_turns_as_evenly_after_a_month_as_at_the_start() {

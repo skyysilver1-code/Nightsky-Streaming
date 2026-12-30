@@ -8,6 +8,9 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use super::overlay::Wording;
+use crate::strings::en;
+
 use nightjar_policy::cursor_mode::{AutomaticMouse, Decision, HostState, Mode, Source};
 use rubylight_protocol::cursor_shape::{CursorPosition, CursorState};
 
@@ -42,6 +45,9 @@ pub(super) struct CursorAsk {
     pub host_position: bool,
     /// SDL's cursor reaches the display (not KMS straight to a display without one).
     pub sdl_cursor_shows: bool,
+    /// The system draws no pointer (Apple TV): the sprite is this device's cursor in absolute
+    /// input too. Not the same as `sdl_cursor_shows` off, which ends automatic mouse mode.
+    pub overlay_only: bool,
     /// The pictures go straight to a display plane, past the sprite's drawing.
     pub kms_engaged: bool,
     /// Automatic mouse mode is the setting and the PC reports its cursor's state
@@ -53,7 +59,8 @@ pub(super) struct CursorAsk {
 /// while this device can draw both of its cursors; otherwise an OS cursor in Desktop pointer mode
 /// (when SDL's cursor can reach the display), or an overlay sprite in Captured mouse mode when the
 /// host also streams cursor positions (`0x5542`) and KMS direct scanout is not bypassing the
-/// renderer. Otherwise the host keeps the cursor in the video.
+/// renderer. Where the system draws no pointer, the sprite serves Desktop pointer mode too, on the
+/// same terms. Otherwise the host keeps the cursor in the video.
 pub(super) fn cursor_mode_asked(ask: CursorAsk) -> CursorMode {
     if !ask.captured || !ask.setting || !ask.host_shapes {
         return CursorMode::Off;
@@ -61,7 +68,7 @@ pub(super) fn cursor_mode_asked(ask: CursorAsk) -> CursorMode {
     if automatic_blocked(ask).is_none() {
         return CursorMode::Automatic;
     }
-    if ask.absolute {
+    if ask.absolute && !ask.overlay_only {
         if ask.sdl_cursor_shows {
             CursorMode::OsCursor
         } else {
@@ -295,10 +302,27 @@ impl PointerMap {
     }
 }
 
+/// Keep the SDL window ID, never a borrowed window pointer. Synthetic
+/// releases can run without the window argument of a physical button-up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CameraPress {
+    pub window: u32,
+    pub origin: (f32, f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum CameraDrag {
+    Idle,
+    Pressed(CameraPress),
+    Captured(CameraPress),
+}
+
 /// Automatic mouse mode for one stream: the shared state machine and what the desktop keeps
 /// around it.
 pub(super) struct AutoMouse {
     pub policy: AutomaticMouse,
+    /// The physical right press in window units. A click alone never captures or warps.
+    pub camera: CameraDrag,
     /// The picture the policy normalizes across, as last told.
     pub picture: (u32, u32),
     /// States from the PC not applied yet: `Streaming::follow_mouse` applies them, in order, with
@@ -325,6 +349,7 @@ impl AutoMouse {
         policy.restore_lock(lock);
         Self {
             policy,
+            camera: CameraDrag::Idle,
             picture,
             pending: Vec::new(),
             confined: None,
@@ -332,6 +357,75 @@ impl AutoMouse {
             resume: None,
             after_clicks: VecDeque::new(),
         }
+    }
+
+    /// Only a new physical press in unlocked desktop pointer mode can start a drag.
+    pub fn press_right(&mut self, press: CameraPress) {
+        if self.policy.locked().is_none() && self.policy.decision().mode == Mode::Absolute {
+            self.camera = CameraDrag::Pressed(press);
+        }
+    }
+
+    /// Only the first non-zero motion starts capture. SDL keeps later events
+    /// in order, even when it refuses the switch.
+    pub fn start_drag(
+        &mut self,
+        now: u64,
+        delta: (f32, f32),
+        capture: impl FnOnce() -> bool,
+    ) -> Option<(f32, f32)> {
+        let CameraDrag::Pressed(press) = self.camera else {
+            return None;
+        };
+        if self.policy.awaiting_relative(now) {
+            // The game took the mouse itself. Let its usual switch handle the motion.
+            self.camera = CameraDrag::Idle;
+            return None;
+        }
+        if delta == (0.0, 0.0) {
+            return None;
+        }
+        self.camera = CameraDrag::Idle;
+        if !capture() {
+            return None;
+        }
+        self.camera = CameraDrag::Captured(press);
+        self.policy.camera_drag(now, true);
+        Some(delta)
+    }
+
+    /// Fullscreen, the menu and other synthetic releases end a camera
+    /// gesture exactly once, including a press that has not moved yet.
+    pub fn release_buttons(&mut self, now: u64) -> Option<CameraPress> {
+        self.policy.set_buttons_held(now, false);
+        self.finish_drag(now)
+    }
+
+    /// Reapplying capture to the same focused window keeps the drag. Opening
+    /// the menu or leaving the window frees it even without a button-up event.
+    pub fn capture_changed(
+        &mut self,
+        now: u64,
+        captured: bool,
+        focused: bool,
+        menu: bool,
+    ) -> Option<CameraPress> {
+        if captured && focused && !menu {
+            return None;
+        }
+        self.finish_drag(now)
+    }
+
+    /// Release, a manual lock or an interruption ends the gesture. A game that has
+    /// since taken the mouse keeps it, as does a manual Captured lock.
+    pub fn finish_drag(&mut self, now: u64) -> Option<CameraPress> {
+        let previous = std::mem::replace(&mut self.camera, CameraDrag::Idle);
+        if let CameraDrag::Captured(press) = previous
+            && self.policy.camera_drag(now, false).mode == Mode::Absolute
+        {
+            return Some(press);
+        }
+        None
     }
 
     /// A state from the PC, applied with the window in the next pass.
@@ -469,56 +563,56 @@ impl MouseLine {
     }
 }
 
-/// The overlay's Mouse line (English, as the other overlay lines).
-pub(super) fn mouse_line(line: MouseLine) -> &'static str {
-    match line {
+/// The overlay's Mouse line for the screen or for a report.
+pub(super) fn mouse_line(say: Wording, line: MouseLine) -> &'static str {
+    say.word(match line {
         MouseLine::Automatic(Decision {
             mode: Mode::Fallback,
             ..
-        }) => "captured (waiting for the PC)",
+        }) => en("captured (waiting for the PC)"),
         MouseLine::Automatic(Decision {
             mode: Mode::Absolute,
             source: Source::Locked,
             ..
-        }) => "desktop pointer (locked)",
+        }) => en("desktop pointer (locked)"),
         MouseLine::Automatic(Decision {
             mode: Mode::Relative,
             source: Source::Locked,
             ..
-        }) => "captured (locked)",
+        }) => en("captured (locked)"),
         MouseLine::Automatic(Decision {
             mode: Mode::Absolute,
             ..
-        }) => "automatic, desktop pointer",
+        }) => en("automatic, desktop pointer"),
         MouseLine::Automatic(Decision {
             mode: Mode::Relative,
             ..
-        }) => "automatic, captured",
+        }) => en("automatic, captured"),
         MouseLine::Plain {
             absolute: false,
             why: Blocked::Pc,
-        } => "captured (this PC can't switch it)",
+        } => en("captured (this PC can't switch it)"),
         MouseLine::Plain {
             absolute: true,
             why: Blocked::Pc,
-        } => "desktop pointer (this PC can't switch it)",
+        } => en("desktop pointer (this PC can't switch it)"),
         MouseLine::Plain {
             absolute: false,
             why: Blocked::LocalCursorOff,
-        } => "captured (Local cursor is off)",
+        } => en("captured (Local cursor is off)"),
         MouseLine::Plain {
             absolute: true,
             why: Blocked::LocalCursorOff,
-        } => "desktop pointer (Local cursor is off)",
+        } => en("desktop pointer (Local cursor is off)"),
         MouseLine::Plain {
             absolute: false,
             why: Blocked::DirectScanout,
-        } => "captured (no cursor straight to the display)",
+        } => en("captured (no cursor straight to the display)"),
         MouseLine::Plain {
             absolute: true,
             why: Blocked::DirectScanout,
-        } => "desktop pointer (no cursor straight to the display)",
-    }
+        } => en("desktop pointer (no cursor straight to the display)"),
+    })
 }
 
 /// The lock of a stream that reconnects on its own ("Recover interrupted streams"), for the

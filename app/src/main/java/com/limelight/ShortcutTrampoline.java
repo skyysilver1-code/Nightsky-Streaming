@@ -19,6 +19,7 @@ import com.limelight.computers.ComputerDatabaseManager;
 import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.computers.HostCapabilityCache;
+import com.limelight.computers.HostNames;
 import com.limelight.computers.RelaySender;
 import com.limelight.console.HomeSettings;
 import com.limelight.console.HostWaker;
@@ -58,6 +59,9 @@ import java.util.Map;
  * when needed, and launching {@link Game}.
  */
 public class ShortcutTrampoline extends Activity {
+    /** Opens the PC's library even while a game runs there: the widget's Library button. */
+    public static final String EXTRA_LIBRARY_ONLY = "LibraryOnly";
+
     private String uuidString;
     // A shortcut's or frontend's start, and the app that sent it: the stream logs it.
     private String launchSource = LaunchSource.SHORTCUT;
@@ -247,6 +251,8 @@ public class ShortcutTrampoline extends Activity {
     private Intent createGameStartIntent(ComputerDetails details) {
         Intent startIntent = ServerHelper.createStartIntent(ShortcutTrampoline.this, app, details,
                 managerBinder, launchSource);
+        // Preserve the saved title separately from the stream UI's placeholder for unnamed apps.
+        startIntent.putExtra(Game.EXTRA_SHORTCUT_TITLE, app.getAppName() == null ? "" : app.getAppName());
         if (appArtKey != null && !appArtKey.isEmpty()) {
             startIntent.putExtra(Game.EXTRA_APP_ART_KEY, appArtKey);
         }
@@ -279,7 +285,10 @@ public class ShortcutTrampoline extends Activity {
         if (details.state == ComputerDetails.State.ONLINE && details.pairState == PairingManager.PairState.PAIRED) {
 
             // Launch game if provided app ID, otherwise launch app view
-            if (app != null) {
+            if (app != null && !details.allowsGameShortcuts()) {
+                Dialog.displayDialog(this, getString(R.string.conn_error_title),
+                        getString(R.string.host_launch_permission_denied), true);
+            } else if (app != null) {
                 if (details.runningGameId == 0 || app.getControl() != NvApp.Control.NONE ||
                         details.caps.has(HostCapabilities.Feature.HOST_CONFIRMS_REPLACEMENT) ||
                         app.matchesRunningApp(details.runningGameId, details.runningGameUuid)) {
@@ -332,6 +341,7 @@ public class ShortcutTrampoline extends Activity {
 
                 // If a game is running, we'll make the stream the top level activity
                 if (details.runningGameId != 0
+                        && !getIntent().getBooleanExtra(EXTRA_LIBRARY_ONLY, false)
                         && !PinGate.needsPinForStream(ShortcutTrampoline.this, uuidString)) {
                     intentStack.add(ServerHelper.createStartIntent(ShortcutTrampoline.this,
                             new NvApp(null, details.runningGameId, false), details, managerBinder,
@@ -421,6 +431,25 @@ public class ShortcutTrampoline extends Activity {
                 .show();
     }
 
+    /** Several PCs go by the name in the shortcut: the player picks one, and the shortcut runs again with its UUID. */
+    private void askWhichPc(List<ComputerDetails> named) {
+        CharSequence[] labels = new CharSequence[named.size()];
+        for (int i = 0; i < labels.length; i++) {
+            ComputerDetails pc = named.get(i);
+            pc.alias = HostNames.get(this, pc.uuid);
+            List<ComputerDetails.AddressTuple> known = pc.knownAddresses();
+            labels[i] = known.isEmpty() ? pc.displayName() : pc.displayName() + " · " + known.get(0).address;
+        }
+        // The pick's start runs before the dismissal that closes this screen.
+        new NavigationDialogBuilder(this)
+                .setTitle(R.string.scut_which_pc)
+                .setItems(labels, (dialog, which) -> startActivity(new Intent(this, ShortcutTrampoline.class)
+                        .putExtras(getIntent()).putExtra(AppView.UUID_EXTRA, named.get(which).uuid)))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setOnDismissListener(dialog -> finish())
+                .show();
+    }
+
     protected boolean validateInput(String uuidString, String appIdString, String nameString) {
         // Validate PC UUID/Name
         if (uuidString == null && nameString == null) {
@@ -491,20 +520,24 @@ public class ShortcutTrampoline extends Activity {
 
         if (uuidString == null || uuidString.isEmpty()) {
             // Use nameString to find the corresponding UUID
-            ComputerDetails _computer;
+            List<ComputerDetails> named;
             ComputerDatabaseManager dbManager = new ComputerDatabaseManager(this);
             try {
-                _computer = dbManager.getComputerByName(nameString);
+                named = dbManager.getComputersByName(nameString);
             } finally {
                 dbManager.close();
             }
 
-            if (_computer == null) {
+            if (named.isEmpty()) {
                 pcGone();
                 return;
             }
+            if (named.size() > 1) {
+                askWhichPc(named);
+                return;
+            }
 
-            uuidString = _computer.uuid;
+            uuidString = named.get(0).uuid;
 
             // Set the AppView UUID intent, since it wasn't provided
             setIntent(new Intent(getIntent()).putExtra(AppView.UUID_EXTRA, uuidString));

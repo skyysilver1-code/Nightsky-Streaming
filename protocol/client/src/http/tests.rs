@@ -2,6 +2,7 @@
 
 use super::*;
 use std::io::{Read, Write};
+use std::time::Instant;
 
 // Nightjar #88: a launch waited for the PC's answer without any limit.
 #[test]
@@ -131,9 +132,25 @@ fn the_pictures_a_host_brings_itself_are_no_covers() {
 
 /// A paired PC on loopback: answers `requests` HTTPS requests, one a connection, with the status
 /// and body `answer` gives for the request head.
-fn https_host(
+pub(super) fn https_host(
     requests: usize,
     answer: impl Fn(&str) -> (&'static str, String) + Send + 'static,
+) -> (HostClient, std::thread::JoinHandle<()>) {
+    https_host_that_sends(std::net::Ipv4Addr::LOCALHOST, requests, move |head, tls| {
+        let (status, body) = answer(head);
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tls.write_all(reply.as_bytes())
+    })
+}
+
+/// The same with an answer that `send` writes itself, for the request head it gets.
+pub(super) fn https_host_that_sends(
+    bind: std::net::Ipv4Addr,
+    requests: usize,
+    send: impl Fn(&str, &mut dyn std::io::Write) -> std::io::Result<()> + Send + 'static,
 ) -> (HostClient, std::thread::JoinHandle<()>) {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let identity = Arc::new(identity::tests::fixture());
@@ -150,11 +167,15 @@ fn https_host(
         )
         .unwrap();
     let config = Arc::new(config);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::bind((bind, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         for _ in 0..requests {
-            let (socket, _) = listener.accept().unwrap();
+            let (socket, source) = listener.accept().unwrap();
+            if !bind.is_loopback() {
+                let peer = rubylight_traverse::host::pairing_peer(source);
+                assert!(rubylight_traverse::peers::is_tunnelled(peer));
+            }
             let session = rustls::ServerConnection::new(config.clone()).unwrap();
             let mut tls = rustls::StreamOwned::new(session, socket);
             let mut head = Vec::new();
@@ -163,22 +184,77 @@ fn https_host(
                 tls.read_exact(&mut byte).unwrap();
                 head.push(byte[0]);
             }
-            let (status, body) = answer(&String::from_utf8_lossy(&head));
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
             // A client that gave up has closed: its own result says so.
-            let _ = tls.write_all(reply.as_bytes());
+            let _ = send(&String::from_utf8_lossy(&head), &mut tls);
             tls.conn.send_close_notify();
             let _ = tls.flush();
         }
     });
-    let client = HostClient::new("127.0.0.1", 47989, identity)
+    let client = HostClient::new(&bind.to_string(), 47989, identity)
         .unwrap()
         .with_https_port(port);
     client.pin_server_certificate_der(Some(certificate));
     (client, server)
+}
+
+/// The PC's bandwidth test of `bytes`: all of it, or `parts` of so many bytes with a pause (ms) after
+/// each.
+fn bandwidth_host(
+    bytes: usize,
+    parts: Vec<(usize, u64)>,
+) -> (HostClient, std::thread::JoinHandle<()>) {
+    https_host_that_sends(std::net::Ipv4Addr::LOCALHOST, 1, move |head, tls| {
+        assert!(head.starts_with("GET /pyrowave-bandwidth-probe"), "{head}");
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+             Content-Length: {bytes}\r\nConnection: close\r\n\r\n"
+        )?;
+        tls.flush()?;
+        for &(part, pause) in &parts {
+            tls.write_all(&vec![7; part])?;
+            tls.flush()?;
+            std::thread::sleep(Duration::from_millis(pause));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn the_path_test_tells_a_speed_or_whether_the_pc_had_begun() {
+    const LONG: Duration = Duration::from_secs(20);
+    const MIB: usize = 1 << 20;
+    // All of it.
+    let (client, server) = bandwidth_host(12 * MIB, vec![(12 * MIB, 0)]);
+    assert!(client.time_path(12 * MIB, LONG).unwrap() > 1.0);
+    server.join().unwrap();
+    // Slower than that: 32 KiB every 20 ms are 13 Mbit/s at the most, and the rest is left.
+    let (client, server) = bandwidth_host(12 * MIB, vec![(32 << 10, 20); 384]);
+    let begun = Instant::now();
+    let found = client.time_path(12 * MIB, LONG).unwrap();
+    assert!((0.1..20.0).contains(&found), "{found}");
+    assert!(begun.elapsed() < Duration::from_secs(6));
+    server.join().unwrap();
+    // The PC streams already, or was asked too often.
+    let (client, server) = https_host(1, |_| ("409 Conflict", String::new()));
+    let refused = client.time_path(MIB, LONG).unwrap_err();
+    assert!(!refused.began && matches!(refused.err, Error::Status { code: 409, .. }));
+    server.join().unwrap();
+    // It begins and nothing more comes: at all, after a first part, and after enough of it.
+    let hangs = |first: usize| {
+        let (client, server) = bandwidth_host(32 * MIB, vec![(first, 5_000)]);
+        let begun = Instant::now();
+        let hung = client.time_path(32 * MIB, Duration::from_secs(2));
+        assert!(begun.elapsed() < Duration::from_secs(4), "{first}");
+        server.join().unwrap();
+        hung
+    };
+    std::thread::scope(|scope| {
+        for first in [0, MIB] {
+            scope.spawn(move || assert!(hangs(first).unwrap_err().began));
+        }
+        scope.spawn(move || assert!(hangs(14 * MIB).unwrap() > 1.0));
+    });
 }
 
 #[test]
@@ -198,6 +274,58 @@ thread_local! {
     /// The path and timeouts of every request `HostClient::request` built on this thread.
     pub(super) static SENT: std::cell::RefCell<Vec<(String, Timeouts)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[test]
+fn targeted_quit_accepts_only_the_confirmed_ack_and_never_cancels_the_restored_game() {
+    use rubylight_native_api::session::GameTarget;
+    const GAME: &str = "42.30e6ba23-1050-46c1-8c28-994183afe3e0.2";
+    let target = GameTarget::parse(GAME).unwrap();
+    for echo in [GAME, "42.30e6ba23-1050-46c1-8c28-994183afe3e0.3", ""] {
+        SENT.take();
+        let (client, server) = https_host(1, move |head| {
+            assert!(head.starts_with("GET /cancel-game?"));
+            assert!(head.contains(&format!("target={GAME}")));
+            let body = format!(
+                r#"<root status_code="200"><cancel>1</cancel><GameQuitTarget>{echo}</GameQuitTarget><currentgame>18</currentgame></root>"#
+            );
+            ("200 OK", body)
+        });
+        let result = client.cancel_game(Some(&target));
+        server.join().unwrap();
+        assert_eq!(result.is_ok_and(|ack| ack), echo == GAME);
+        let sent = SENT.take();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "cancel-game");
+        assert_eq!(sent[0].1.read, None);
+    }
+    let (client, server) = https_host(1, |_| ("404 Not Found", String::new()));
+    assert!(client.cancel_game(Some(&target)).is_err());
+    server.join().unwrap();
+    assert_eq!(SENT.take().len(), 1);
+    let mut invalid = target;
+    invalid.generation.push_str("&target=wrong");
+    assert!(matches!(
+        client.cancel_game(Some(&invalid)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(SENT.take().is_empty());
+}
+
+#[test]
+fn quitting_a_separate_game_after_teardown_cannot_cancel_the_foreground() {
+    use rubylight_native_api::session::GameTarget;
+    let game = GameTarget::for_stream(42, "30e6ba23-1050-46c1-8c28-994183afe3e0");
+    SENT.take();
+    let (client, server) = https_host(1, |head| {
+        assert!(head.starts_with("GET /cancel-game?"));
+        assert!(head.contains("target=42.30e6ba23-1050-46c1-8c28-994183afe3e0.stream"));
+        let body = r#"<root status_code="200"><cancel>1</cancel><GameQuitTarget>42.30e6ba23-1050-46c1-8c28-994183afe3e0.stream</GameQuitTarget><currentgame>18</currentgame></root>"#;
+        ("200 OK", body.into())
+    });
+    assert!(client.cancel_game(Some(&game)).unwrap());
+    server.join().unwrap();
+    assert_eq!(SENT.take().len(), 1);
 }
 
 // The PC answers once the game has closed, which may take longer than any read timeout.
@@ -294,7 +422,11 @@ fn keeping_host(
                         break;
                     }
                 }
-                let body = serverinfo::tests::RUBYLIGHT;
+                let body = if head.starts_with("GET /launch?") || head.starts_with("GET /resume?") {
+                    r#"<root status_code="200"><gamesession>1</gamesession><resume>1</resume></root>"#
+                } else {
+                    serverinfo::tests::RUBYLIGHT
+                };
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{keep_alive}\r\n{body}",
                     body.len()
@@ -322,6 +454,32 @@ fn classic(client: &HostClient, path: &str) -> Result<String, Error> {
 
 fn seen(connection: usize, path: &str, field: &str) -> Seen {
     (connection, path.into(), field.into())
+}
+
+#[test]
+fn launch_and_resume_use_the_address_that_answered_https() {
+    // dual-stack.test resolves to ::1 first, but the TLS listener is IPv4 only.
+    let (mut client, server) = keeping_host("Keep-Alive: timeout=10\r\n", &[Answers; 4]);
+    client.host = transport::Host::parse("dual-stack.test").unwrap();
+    for verb in ["launch", "resume"] {
+        if verb == "resume" {
+            classic(&client, "serverinfo").unwrap();
+            classic(&client, "serverinfo").unwrap();
+        }
+        let launched = client
+            .launch_with_capabilities(
+                verb,
+                &LaunchRequest::default(),
+                &HostCapabilities::UNKNOWN,
+                false,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(launched.stream_address.as_deref(), Some("127.0.0.1"));
+    }
+    let requests = server.join().unwrap();
+    assert_eq!(requests[2].0, requests[3].0, "resume reused the connection");
 }
 
 #[test]

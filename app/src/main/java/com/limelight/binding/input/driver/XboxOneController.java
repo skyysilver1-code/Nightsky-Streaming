@@ -3,6 +3,7 @@ package com.limelight.binding.input.driver;
 import android.hardware.usb.UsbConstants;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
+import android.hardware.usb.UsbInterface;
 
 import com.limelight.LimeLog;
 import com.limelight.nvstream.input.ControllerPacket;
@@ -47,13 +48,13 @@ public class XboxOneController extends AbstractXboxController {
             {0x3537, 0x109c, 18}, // GameSir G7 Pro
     };
 
-    private static final byte[] FW2015_INIT = {0x05, 0x20, 0x00, 0x01, 0x00};
+    static final byte[] FW2015_INIT = {0x05, 0x20, 0x00, 0x01, 0x00};
     private static final byte[] ONE_S_INIT = {0x05, 0x20, 0x00, 0x0f, 0x06};
     private static final byte[] SERIES_S_INIT = {0x05, 0x20, 0x00, 0x0f, 0x06};
     private static final byte[] HORI_INIT = {0x01, 0x20, 0x00, 0x09, 0x00, 0x04, 0x20, 0x3a,
             0x00, 0x00, 0x00, (byte)0x80, 0x00};
-    private static final byte[] PDP_INIT1 = {0x0a, 0x20, 0x00, 0x03, 0x00, 0x01, 0x14};
-    private static final byte[] PDP_INIT2 = {0x06, 0x20, 0x00, 0x02, 0x01, 0x00};
+    static final byte[] PDP_INIT1 = {0x0a, 0x20, 0x00, 0x03, 0x00, 0x01, 0x14};
+    static final byte[] PDP_INIT2 = {0x06, 0x20, 0x00, 0x02, 0x01, 0x00};
     private static final byte[] RUMBLE_INIT1 = {0x09, 0x00, 0x00, 0x09, 0x00, 0x0F, 0x00, 0x00,
             0x1D, 0x1D, (byte)0xFF, 0x00, 0x00};
     private static final byte[] RUMBLE_INIT2 = {0x09, 0x00, 0x00, 0x09, 0x00, 0x0F, 0x00, 0x00,
@@ -69,8 +70,10 @@ public class XboxOneController extends AbstractXboxController {
             new InitPacket(0x045e, 0x0b05, SERIES_S_INIT),
             new InitPacket(0x045e, 0x0b12, SERIES_S_INIT),
             new InitPacket(0x045e, 0x0b13, SERIES_S_INIT),
-            new InitPacket(0x0e6f, 0x0000, PDP_INIT1),
-            new InitPacket(0x0e6f, 0x0000, PDP_INIT2),
+            // "LED on" and "authentication done" go to every pad, as in the Linux xpad driver:
+            // licensed third-party pads (8BitDo's 2.4G dongle) send no input until they get the second one
+            new InitPacket(0x0000, 0x0000, PDP_INIT1),
+            new InitPacket(0x0000, 0x0000, PDP_INIT2),
             new InitPacket(0x24c6, 0x541a, RUMBLE_INIT1),
             new InitPacket(0x24c6, 0x542a, RUMBLE_INIT1),
             new InitPacket(0x24c6, 0x543a, RUMBLE_INIT1),
@@ -204,8 +207,26 @@ public class XboxOneController extends AbstractXboxController {
         return false;
     }
 
+    /** "LED on" and "authentication done" are needed by PDP pads; another pad may work without them. */
+    static boolean mayMiss(byte[] init, int vendorId) {
+        return vendorId != 0x0e6f && (init == PDP_INIT1 || init == PDP_INIT2);
+    }
+
     @Override
     protected boolean doInit() {
+        // Select alt setting 0 on the audio interface, as the Linux xpad driver does
+        // (https://github.com/torvalds/linux/commit/cf5950187319). Without this, some
+        // PowerA Xbox Series X|S wired controllers report the Guide button as stuck down.
+        for (int i = 0; i < device.getInterfaceCount(); i++) {
+            UsbInterface iface = device.getInterface(i);
+            if (iface.getId() == 1 && iface.getAlternateSetting() == 0) {
+                if (!connection.setInterface(iface)) {
+                    LimeLog.warning("Unable to disable audio interface");
+                }
+                break;
+            }
+        }
+
         // Send all applicable init packets
         for (InitPacket pkt : INIT_PKTS) {
             if (pkt.vendorId != 0 && device.getVendorId() != pkt.vendorId) {
@@ -225,7 +246,7 @@ public class XboxOneController extends AbstractXboxController {
             int res = connection.bulkTransfer(outEndpt, data, data.length, 3000);
             if (res != data.length) {
                 LimeLog.warning("Initialization transfer failed: "+res);
-                return false;
+                if (!mayMiss(pkt.data, device.getVendorId())) return false;
             }
         }
 

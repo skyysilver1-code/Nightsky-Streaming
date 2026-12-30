@@ -92,6 +92,18 @@ public class HomeTvGridFocusTest {
         games.add(HomeLibraryRowsTest.game(2, "Playnite", "steam", true, null));
         games.add(HomeLibraryRowsTest.game(3, "Steam Big Picture", "steam", true, null));
         for (int i = 0; i < 30; i++) games.add(HomeLibraryRowsTest.game(10 + i, "Game " + i, "epic", true, null));
+        return model(rig, games);
+    }
+
+    /** Five games on each of six stores: as rows, more of them than a screen holds. */
+    private static HomeModel stores(ConsoleRig rig) throws Exception {
+        String[] stores = {"steam", "epic", "gog", "xbox", "ubisoft", "ea"};
+        List<String> games = new ArrayList<>();
+        for (int i = 0; i < 30; i++) games.add(HomeLibraryRowsTest.game(10 + i, "Game " + i, stores[i % stores.length], true, null));
+        return model(rig, games);
+    }
+
+    private static HomeModel model(ConsoleRig rig, List<String> games) throws Exception {
         rig.transport.reply("tower", "capabilities", ok("{\"api_version\":1,\"features\":[\"library\"],"
                 + "\"permissions\":{\"list\":true,\"view\":true,\"launch\":true}}"));
         rig.transport.reply("tower", "library", ok(library("t", games.toArray(new String[0]))));
@@ -109,7 +121,8 @@ public class HomeTvGridFocusTest {
         // Past the settle and the wait for the PCs, so Home's own reload does not replace the model below.
         ShadowLooper.idleMainLooper(12, TimeUnit.SECONDS);
         ConsoleHomeListAdapter adapter = ReflectionHelpers.getField(home, "adapter");
-        adapter.submit(model, home.view().group);
+        if (adapter != null) adapter.submit(model, home.view().group);
+        else ReflectionHelpers.<ConsoleHomeAdapter>getField(home, "shelves").submit(model);
         layOut(home);
         ShadowLooper.idleMainLooper(600, TimeUnit.MILLISECONDS);
         layOut(home);
@@ -199,7 +212,9 @@ public class HomeTvGridFocusTest {
             assertRingOverFoot(list, first);
             View heading = laidOut(list, 0);
             assertNotNull(where + "the heading is laid out", heading);
-            int words = heading.getTop() + heading.findViewById(R.id.section_title).getTop();
+            android.graphics.Rect title = new android.graphics.Rect();
+            list.offsetDescendantRectToMyCoords(heading.findViewById(R.id.section_title), title);
+            int words = title.top;
             float gone = HomeChrome.HEADING_FADE_DP * home.getResources().getDisplayMetrics().density;
             assertEquals(where + "the heading's words start at " + words, words >= -gone / 2 ? 1f : HomeChrome.HEADING_GONE, heading.getAlpha(), .0001f);
             return first.getHeight();
@@ -252,6 +267,36 @@ public class HomeTvGridFocusTest {
         } finally {
             rig.close();
             controller.pause().stop().destroy();
+        }
+    }
+
+    /** Back far down the games goes to their top and to Games in the bar; the next one leaves. */
+    @Test
+    public void backGoesToTheTopBeforeItLeaves() throws Exception {
+        for (String layout : new String[] {"rows", "grid", "list"}) {
+            prefs.edit().putString(HomeView.KEY_LAYOUT, layout).putString(HomeView.KEY_GROUP, "store").commit();
+            ActivityController<HomeShellTest.Home> controller = Robolectric.buildActivity(HomeShellTest.Home.class).setup().visible();
+            ConsoleRig rig = new ConsoleRig(temporary.newFolder());
+            try {
+                HomeShellTest.Home home = open(controller, layout.equals("rows") ? stores(rig) : model(rig));
+                RecyclerView list = home.findViewById(R.id.console_list);
+                ConsoleHomeListAdapter adapter = ReflectionHelpers.getField(home, "adapter");
+                ConsoleHomeAdapter shelves = ReflectionHelpers.getField(home, "shelves");
+                View first = layout.equals("rows") ? shelves.cardView(list, shelves.firstCard()) : laidOut(list, adapter.firstCard());
+                assertTrue(first.requestFocus());
+                for (int row = 0; row < 6; row++) press(list, View.FOCUS_DOWN);
+                assertTrue(layout + " has scrolled", list.canScrollVertically(-1));
+                home.getOnBackPressedDispatcher().onBackPressed();
+                ShadowLooper.idleMainLooper(3, TimeUnit.SECONDS);
+                assertFalse(layout + ": the first press stays", home.isFinishing());
+                assertFalse(layout + " is at its top", list.canScrollVertically(-1));
+                assertTrue(layout + ": Games has the focus", home.findViewById(R.id.shell_home).isFocused());
+                home.getOnBackPressedDispatcher().onBackPressed();
+                assertTrue(layout + ": the second one leaves", home.isFinishing());
+            } finally {
+                rig.close();
+                controller.pause().stop().destroy();
+            }
         }
     }
 

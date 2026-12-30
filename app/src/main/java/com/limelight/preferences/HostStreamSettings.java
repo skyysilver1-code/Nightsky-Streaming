@@ -76,8 +76,12 @@ public class HostStreamSettings extends NightjarActivity {
     static final String EXTRA_FOCUS_KEY = "focus_key";
     /** The first of the network tests, as Settings' Network tests row opens them. */
     static final String NETWORK_TESTS_ROW = "connection_test";
+    /** The first row under Controller, as the Controller row of a game's page and menu opens them. */
+    public static final String CONTROLLER_ROW = "emulated_controller";
     private static final String STATE_DETAILS_OPEN = "details_open";
     private static final String STATE_MORE_VIDEO = "more_video";
+    private static final String STATE_CLEAR_REMAPS = "clear_remaps";
+    private static final String STATE_REMAPS_BEFORE = "remaps_before";
 
     /** Whose values this screen edits. */
     enum Mode { PC, PROFILE, GAME }
@@ -119,6 +123,10 @@ public class HostStreamSettings extends NightjarActivity {
     private boolean detailsOpen;
     private boolean moreVideo;
     boolean showsSetOnPc;
+    /** Reset overrides also takes the controller remaps back, on Save like the rest of the draft. */
+    private boolean clearRemaps;
+    /** The remaps from before a reset the editor had to go ahead with, for Discard; null without one. */
+    private String remapsBefore;
 
     private final ServiceConnection managerConnection = new ServiceConnection() {
         @Override
@@ -163,7 +171,14 @@ public class HostStreamSettings extends NightjarActivity {
     /** One game's values on one PC. */
     public static void showGame(Activity activity, String hostUuid, String hostName, String appUuid, int appId,
                                 String appName) {
-        activity.startActivity(intentForGame(activity, hostUuid, hostName, appUuid, appId, appName));
+        showGame(activity, hostUuid, hostName, appUuid, appId, appName, null);
+    }
+
+    /** As above, opened at the row {@code focusKey}, or at the top for null. */
+    public static void showGame(Activity activity, String hostUuid, String hostName, String appUuid, int appId,
+                                String appName, String focusKey) {
+        activity.startActivity(intentForGame(activity, hostUuid, hostName, appUuid, appId, appName)
+                .putExtra(EXTRA_FOCUS_KEY, focusKey));
     }
 
     /**
@@ -171,9 +186,9 @@ public class HostStreamSettings extends NightjarActivity {
      * gives it. Earlier versions saved such a game under its numeric ID alone, so that is read until the next Save.
      */
     public static void showLibraryGame(Activity activity, String hostUuid, String hostName, String listedUuid,
-                                       int appId, String appName) {
+                                       int appId, String appName, String focusKey) {
         activity.startActivity(intentForGame(activity, hostUuid, hostName, null, appId, appName)
-                .putExtra(EXTRA_APP_STABLE_ID, listedUuid));
+                .putExtra(EXTRA_APP_STABLE_ID, listedUuid).putExtra(EXTRA_FOCUS_KEY, focusKey));
     }
 
     static Intent intentForGame(android.content.Context context, String hostUuid, String hostName, String appUuid,
@@ -241,6 +256,8 @@ public class HostStreamSettings extends NightjarActivity {
         if (state != null) {
             detailsOpen = state.getBoolean(STATE_DETAILS_OPEN);
             moreVideo = state.getBoolean(STATE_MORE_VIDEO);
+            clearRemaps = state.getBoolean(STATE_CLEAR_REMAPS);
+            remapsBefore = state.getString(STATE_REMAPS_BEFORE);
         }
         setContentView(R.layout.activity_host_stream_settings);
         String title = mode == Mode.PROFILE ? profiles.name(profileId) : mode == Mode.GAME ? appName : computer.displayName();
@@ -324,7 +341,41 @@ public class HostStreamSettings extends NightjarActivity {
         savedProfile = saved.serialize();
     }
 
+    /** Whose controller remaps this page has; null for a profile, which has none. */
+    ControllerMapLayers.Scope mapScope() {
+        return mode == Mode.PC ? ControllerMapLayers.Scope.pc(hostUuid) : mode == Mode.GAME ?
+                ControllerMapLayers.Scope.game(hostUuid, appUuid, appStableId, appId) : null;
+    }
+
+    /** Whether this PC or game has controller remaps of its own, as far as the draft keeps them. */
+    boolean remaps() {
+        return !clearRemaps && ControllerMapLayers.remaps(this, mapScope());
+    }
+
+    /** The editor saves at once, so a reset of the remaps that waits for Save comes first. Discard still takes it back. */
+    private void showRemaps() {
+        if (clearRemaps) {
+            if (remapsBefore == null) remapsBefore = ControllerMapLayers.snapshot(this, mapScope());
+            ControllerMapLayers.clear(this, mapScope());
+            clearRemaps = false;
+        }
+        ControllerMappingActivity.show(this, mapScope(), mode == Mode.GAME ? appName : computer.displayName());
+    }
+
+    private boolean isChanged() {
+        return clearRemaps || remapsBefore != null || !savedProfile.equals(overrides.serialize());
+    }
+
+    /** Takes back a reset of the remaps, with what was set in the editor after it. */
+    private void discardRemaps() {
+        if (remapsBefore != null) ControllerMapLayers.restore(this, mapScope(), remapsBefore);
+        remapsBefore = null;
+        clearRemaps = false;
+    }
+
     private void saveOwn() {
+        if (clearRemaps) ControllerMapLayers.clear(this, mapScope());
+        remapsBefore = null;
         switch (mode) {
             case PROFILE: StreamProfiles.saveValues(this, profileId, overrides); break;
             case GAME:
@@ -569,7 +620,7 @@ public class HostStreamSettings extends NightjarActivity {
 
     /** Goes on with {@code then} at once, or after the question about changes that are not saved. */
     private void leaveSettings(Runnable then) {
-        if (savedProfile.equals(overrides.serialize())) {
+        if (!isChanged()) {
             then.run();
             return;
         }
@@ -579,12 +630,15 @@ public class HostStreamSettings extends NightjarActivity {
                     saveOwn();
                     then.run();
                 })
-                .setNegativeButton(R.string.host_profile_discard, (dialog, which) -> then.run())
+                .setNegativeButton(R.string.host_profile_discard, (dialog, which) -> {
+                    discardRemaps();
+                    then.run();
+                })
                 .setNeutralButton(android.R.string.cancel, null).create());
     }
 
     void updateSaveState() {
-        boolean changed = !savedProfile.equals(overrides.serialize());
+        boolean changed = isChanged();
         findViewById(R.id.host_profile_save).setEnabled(changed);
         int foot = changed ? View.VISIBLE : View.GONE;
         findViewById(R.id.host_profile_save).setVisibility(foot);
@@ -615,6 +669,8 @@ public class HostStreamSettings extends NightjarActivity {
         if (overrides != null) state.putString("draft", overrides.serialize());
         state.putBoolean(STATE_DETAILS_OPEN, detailsOpen);
         state.putBoolean(STATE_MORE_VIDEO, moreVideo);
+        state.putBoolean(STATE_CLEAR_REMAPS, clearRemaps);
+        state.putString(STATE_REMAPS_BEFORE, remapsBefore);
         frontendExporter.saveState(state);
         if (editorDialog != null && editorDialog.isShowing()) {
             state.putString("editor_key", editorKey);
@@ -630,6 +686,8 @@ public class HostStreamSettings extends NightjarActivity {
         private FoldPreference scope;
         private FoldPreference more;
         private final Map<String, HostStreamRow> advanced = new LinkedHashMap<>();
+        /** The row a link opened this page for: it shows even while it does nothing. */
+        private String opened;
 
         // Like the main settings screen, keep folded rows available to summary and capability updates.
         @Override
@@ -650,6 +708,7 @@ public class HostStreamSettings extends NightjarActivity {
             buildPreferenceScreen();
             if (focus != null && advanced.containsKey(focus)) {
                 activity.moreVideo = true;
+                opened = focus;
                 placeVideoRows();
             }
             View root = getView();
@@ -773,6 +832,7 @@ public class HostStreamSettings extends NightjarActivity {
             row(video, "pacing", R.string.title_frame_pacing, this::showPacing);
             row(video, "yuv444", R.string.title_sharp_color, () -> showSwitch("yuv444", R.string.title_sharp_color));
             row(video, "full_range", R.string.title_full_range, () -> showSwitch("full_range", R.string.title_full_range));
+            row(video, "frame_generation", R.string.title_frame_generation, this::showFrameGeneration);
             row(video, "vulkan_render", R.string.title_vulkan_render, () -> showSwitch("vulkan_render", R.string.title_vulkan_render));
             if (activity.showsEnhancement(HostCapabilities.RTX_HDR)) {
                 row(video, "rtx_hdr", R.string.title_rtx_hdr, () -> showEnhancement(HostStreamProfile.Field.RTX_HDR, R.string.title_rtx_hdr));
@@ -786,6 +846,8 @@ public class HostStreamSettings extends NightjarActivity {
                     new NavigationDialogBuilder(activity).startOnCancel().setTitle(reset)
                             .setMessage(pc ? R.string.settings_profile_reset_message : R.string.layers_reset_message)
                             .setPositiveButton(reset, (dialog, which) -> {
+                                activity.clearRemaps |= activity.remaps()
+                                        || ControllerMapLayers.mayReturn(activity, activity.mapScope());
                                 activity.overrides = new HostStreamProfile();
                                 updateSummaries();
                             }).setNegativeButton(android.R.string.cancel, null).create()));
@@ -824,7 +886,15 @@ public class HostStreamSettings extends NightjarActivity {
             row(audio, "mute_audio", R.string.title_checkbox_mute_audio,
                     () -> showSwitch("mute_audio", R.string.title_checkbox_mute_audio));
             PreferenceCategory controller = category(screen, R.string.settings_section_controller);
-            row(controller, "emulated_controller", R.string.title_list_emulated_controller, this::showEmulatedController);
+            row(controller, CONTROLLER_ROW, R.string.title_list_emulated_controller, this::showEmulatedController);
+            if (activity.global.usbForwarding && activity.getPackageManager()
+                    .hasSystemFeature(android.content.pm.PackageManager.FEATURE_USB_HOST)) {
+                row(controller, "usb_auto_forwarding", R.string.title_usb_auto_forwarding,
+                        () -> showSwitch("usb_auto_forwarding", R.string.title_usb_auto_forwarding));
+            }
+            if (activity.mapScope() != null) {
+                row(controller, "controller_buttons", R.string.controller_mapping_title, activity::showRemaps);
+            }
             if (pc) {
                 host = category(screen, R.string.pc_settings_host);
                 showActions();
@@ -852,7 +922,14 @@ public class HostStreamSettings extends NightjarActivity {
             int hidden = 0;
             boolean foldColor = setting("yuv444").followsMain() && setting("full_range").followsMain();
             boolean foldUpscaling = setting("upscaling").followsMain() && setting("sharpness").followsMain();
+            PreferenceConfiguration config = activity.effective();
             for (HostStreamRow row : advanced.values()) {
+                // As in the main settings, a row that does nothing leaves unless a value was chosen for it.
+                if (row.followsMain() && !row.getKey().equals(opened)
+                        && !HostStreamProfileSummary.applies(activity, config, row.getKey())) {
+                    video.removePreference(row);
+                    continue;
+                }
                 boolean optional;
                 switch (row.getKey()) {
                     case "yuv444": case "full_range": optional = foldColor; break;
@@ -928,6 +1005,8 @@ public class HostStreamSettings extends NightjarActivity {
         @Override
         public void onResume() {
             super.onResume();
+            // The remaps' own page saves at once.
+            if (activity.mapScope() != null) updateSummaries();
             String key = activity.restoredEditorKey;
             if (key == null) return;
             switch (key) {
@@ -953,6 +1032,7 @@ public class HostStreamSettings extends NightjarActivity {
         private void showDisplayScale() { HostStreamSettingDialogs.showDisplayScale(this, activity); }
         private void showCodec() { HostStreamSettingDialogs.showCodec(this, activity); }
         private void showHdrFormat() { HostStreamSettingDialogs.showHdrFormat(this, activity); }
+        private void showFrameGeneration() { HostStreamSettingDialogs.showFrameGeneration(this, activity); }
         private void showUpscaling() { HostStreamSettingDialogs.showUpscaling(this, activity); }
         private void showDisplay() { HostStreamSettingDialogs.showDisplay(this, activity); }
         private void showSharpness() { HostStreamSettingDialogs.showSharpness(this, activity); }

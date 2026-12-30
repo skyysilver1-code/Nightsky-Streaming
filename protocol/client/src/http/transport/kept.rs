@@ -91,6 +91,7 @@ pub(crate) struct Kept(Mutex<Option<Connection>>);
 
 struct Connection {
     stream: TlsStream,
+    peer: SocketAddr,
     port: u16,
     tls: Arc<ClientConfig>,
     /// When it is too old for another request.
@@ -105,6 +106,8 @@ pub(crate) enum After {
     Keep(Duration),
     /// The host closes it after the answer. The request goes once, whatever happens.
     Close,
+    /// Like Close, but wait out early socket timeouts while reading the launch reply.
+    Launch,
 }
 
 impl Kept {
@@ -130,7 +133,7 @@ impl Kept {
         tls: &Arc<ClientConfig>,
         cancel: &Cancel,
         after: After,
-    ) -> Result<Response, Error> {
+    ) -> Result<(Response, SocketAddr), Error> {
         let deadline = request
             .timeouts
             .read
@@ -139,12 +142,14 @@ impl Kept {
             kept.stream.sock.start(request, deadline)?;
             let answered = match after {
                 After::Keep(_) => patient(kept, request, tls, cancel, after, deadline),
-                After::Close => exchange(&mut kept.stream, request, &[cancel], after)
-                    .map(|(response, reusable)| (response, reusable.then_some(kept))),
+                After::Close | After::Launch => {
+                    exchange(&mut kept.stream, request, &[cancel], after)
+                        .map(|(response, reusable)| (response, kept.peer, reusable.then_some(kept)))
+                }
             };
             match answered {
                 Err(_) if cancel.is_cancelled() => return Err(Error::Cancelled),
-                Err(_) if after != After::Close => {}
+                Err(_) if matches!(after, After::Keep(_)) => {}
                 answered => return self.answered(answered?, after),
             }
         }
@@ -153,17 +158,21 @@ impl Kept {
     }
 
     /// Keeps the connection the answer left usable.
-    fn answered(&self, (response, connection): Answered, after: After) -> Result<Response, Error> {
+    fn answered(
+        &self,
+        (response, peer, connection): Answered,
+        after: After,
+    ) -> Result<(Response, SocketAddr), Error> {
         if let (After::Keep(idle), Some(mut connection)) = (after, connection) {
             connection.until = Instant::now() + idle;
             *lock(&self.0) = Some(connection);
         }
-        Ok(response)
+        Ok((response, peer))
     }
 }
 
 /// An answer, and its connection if that takes another request.
-type Answered = (Response, Option<Connection>);
+type Answered = (Response, SocketAddr, Option<Connection>);
 
 /// A request that only reads, over a kept connection and, once that stays silent for
 /// [`PATIENCE`], over a new one as well. The first answer ends the other.
@@ -185,11 +194,11 @@ fn patient(
         Ok(kept.stream.sock.arrives_within(patience)?)
     })?;
     // The address it answered at, so a slow name lookup can't hold up the race's end.
-    let peer = kept.stream.sock.socket.peer_addr();
+    let peer = kept.peer;
     let (end_kept, end_new) = (&Cancel::default(), &Cancel::default());
     std::thread::scope(|scope| {
-        let new = match (answers, peer) {
-            (false, Ok(peer)) => std::thread::Builder::new()
+        let new = match answers {
+            false => std::thread::Builder::new()
                 .name("second-connection".into())
                 .spawn_scoped(scope, move || {
                     let cancels = [cancel, end_new];
@@ -200,7 +209,7 @@ fn patient(
                     answered
                 })
                 .ok(),
-            _ => None,
+            true => None,
         };
         let answered = abortable(&abort, &[cancel, end_kept], || {
             answer(&mut kept.stream, request)
@@ -212,7 +221,7 @@ fn patient(
         match (answered, new) {
             (Err(_), Some(Ok(answered))) => Ok(answered),
             (answered, _) => {
-                answered.map(|(response, reusable)| (response, reusable.then_some(kept)))
+                answered.map(|(response, reusable)| (response, kept.peer, reusable.then_some(kept)))
             }
         }
     })
@@ -237,19 +246,20 @@ fn afresh(
     }?;
     let abort = Abort::new(&tcp)?;
     let limit = deadline.map_or(Deadline::None, Deadline::At);
-    let mut stream = abortable(&abort.clone(), cancels, || {
+    let (mut stream, peer) = abortable(&abort.clone(), cancels, || {
         let writes = Some(write_timeout(request));
         let (tcp, peer) = socket(request, tcp, abort, limit, writes, None)?;
-        handshake(tls, request.host, peer, tcp)
+        Ok((handshake(tls, request.host, peer, tcp)?, peer))
     })?;
     let (response, reusable) = exchange(&mut stream, request, cancels, after)?;
     let connection = Connection {
         stream,
+        peer,
         port: request.port,
         tls: tls.clone(),
         until: Instant::now(),
     };
-    Ok((response, reusable.then_some(connection)))
+    Ok((response, peer, reusable.then_some(connection)))
 }
 
 /// Whether nothing arrived on an idle connection: a host that closed it, or bytes no request
@@ -271,6 +281,7 @@ fn exchange(
 ) -> Result<(Response, bool), Error> {
     abortable(&stream.sock.abort.clone(), cancels, || {
         ask(stream, request, after)?;
+        stream.sock.launch_response = after == After::Launch;
         answer(stream, request)
     })
 }
@@ -278,7 +289,7 @@ fn exchange(
 fn ask(stream: &mut TlsStream, request: &Request<'_>, after: After) -> Result<(), Error> {
     let connection = match after {
         After::Keep(_) => "keep-alive",
-        After::Close => "close",
+        After::Close | After::Launch => "close",
     };
     let head = head_on(connection, "GET", request, &[], None)?;
     stream.write_all(head.as_bytes()).map_err(io_tls_error)?;

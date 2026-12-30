@@ -132,6 +132,7 @@ impl Handshake {
         // faked as 0.0.0.0 unless high-quality audio is wanted.
         let high_quality_audio = config.bitrate_kbps >= sdp::HIGH_AUDIO_BITRATE_THRESHOLD
             && config.audio_capabilities & sdp::CAPABILITY_SLOW_OPUS_DECODER == 0
+            && !(channels > 2 && config.standard_surround_opus)
             && (config.location != sdp::StreamLocation::Remote || channels <= 2);
         let (url_address, target_url) = match (
             high_quality_audio,
@@ -328,6 +329,13 @@ impl Handshake {
             Some(cipher) => cipher.seal(&plain).map(Some),
             None => Ok(Some(plain)),
         }
+    }
+
+    /// On a parallel host, a standalone microphone SETUP can open the ANNOUNCE
+    /// socket early, and ANNOUNCE can open PLAY. Never add a socket to a SETUP batch.
+    pub(crate) fn prepare_next(&self) -> bool {
+        matches!(self.stage, Stage::SetupMic | Stage::Announce)
+            && self.describe.as_ref().is_some_and(|d| d.parallel_setup)
     }
 
     /// The wire bytes of the requests to send now, each on its own connection: every SETUP at once
@@ -547,8 +555,7 @@ impl Handshake {
                 let text = response
                     .payload_text()
                     .ok_or_else(|| RtspError::Malformed("DESCRIBE has no content".into()))?;
-                self.handle_describe(&text)?;
-                Stage::SetupAudio
+                self.handle_describe(&text, response)?
             }
             Stage::SetupAudio => {
                 if !ok {
@@ -656,7 +663,7 @@ impl Handshake {
         }
     }
 
-    fn handle_describe(&mut self, text: &str) -> Result<(), RtspError> {
+    fn handle_describe(&mut self, text: &str, response: &RtspResponse) -> Result<Stage, RtspError> {
         let info = DescribeInfo::parse(text);
         let rubylight = !info.control_messages.is_empty()
             || info.roaming
@@ -739,8 +746,24 @@ impl Handshake {
             }
         }
         self.out.opus = parse_opus_configs(text, config.audio.channel_count)?;
+        let setup = crate::control::HostCapabilities::rtsp_setup(
+            self.encrypted(),
+            info.parallel_setup,
+            &response.options,
+        );
         self.describe = Some(info);
-        Ok(())
+        let Some(setup) = setup else {
+            return Ok(Stage::SetupAudio);
+        };
+        self.out.session_id = rubylight_protocol::rtsp_parallel::SESSION.into();
+        self.has_session = true;
+        self.out.audio_port = setup.audio;
+        self.out.video_port = setup.video;
+        self.out.control_port = setup.control;
+        self.out.audio_ping_payload = Some(setup.ping);
+        self.out.video_ping_payload = Some(setup.ping);
+        self.out.control_connect_data = setup.connect_data;
+        Ok(self.after_setup())
     }
 
     pub fn finish(self) -> Result<RtspOutcome, RtspError> {

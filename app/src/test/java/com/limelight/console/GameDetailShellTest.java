@@ -21,7 +21,6 @@ import com.limelight.nativeapi.ConsoleSnapshot;
 import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.preferences.GlPreferences;
-import com.limelight.preferences.StreamSettings;
 
 import org.junit.After;
 import org.junit.Before;
@@ -158,6 +157,17 @@ public class GameDetailShellTest {
         }
     }
 
+    /** Portal by its name alone: the PC lists no such game. */
+    private GameDetailModel unlisted() throws Exception {
+        ConsoleRig rig = new ConsoleRig(temporary.newFolder());
+        try {
+            return GameDetailModel.of(rig.repository.refresh(Collections.singletonList(NativeApiFixtures.classicHost("tower", "Tower"))),
+                    "tower", 0, "Portal", "Tower", true, false, false);
+        } finally {
+            rig.close();
+        }
+    }
+
     private static ComputerDetails towerRunning() {
         ComputerDetails host = tower();
         host.runningGameId = 11;
@@ -194,21 +204,92 @@ public class GameDetailShellTest {
         }
     }
 
-    /** The game's page opens the controller editor: Settings at its Controller section. */
+    private static void expandControls(Detail page) {
+        View expand = page.findViewById(R.id.detail_stream_controls);
+        assertTrue(expand.isShown() && expand.isFocusable());
+        assertFalse(page.findViewById(R.id.detail_controller).isShown());
+        assertTrue(expand.performClick());
+        assertTrue(page.findViewById(R.id.detail_controller).isShown());
+    }
+
     @Test
-    public void theControllerRowOpensTheControllerEditor() {
+    public void libraryFactsAndPlayTimeComeBeforeTheClosedControlsWithoutAnyKeys() throws Exception {
+        ActivityController<Detail> controller = detail();
+        try {
+            Detail page = loaded(controller);
+            GameDetailModel game = portal(",\"installed\":true,\"playtime_minutes\":150,"
+                    + "\"collections\":[\"Puzzle night\"],\"last_played\":1761300000");
+            page.render(game, tower());
+            layOut(page);
+            assertTrue(text(page, R.id.stage_status).contains("2.5"));
+            assertTrue(page.findViewById(R.id.detail_about).isShown());
+            java.util.ArrayList<View> found = new java.util.ArrayList<>();
+            page.findViewById(R.id.detail_facts).findViewsWithText(found, "Puzzle night", View.FIND_VIEWS_WITH_TEXT);
+            assertEquals(1, found.size());
+            assertFalse(page.findViewById(R.id.detail_profile).isShown());
+            expandControls(page);
+            page.render(game, tower());
+            assertTrue("a new reading preserves the choice", page.findViewById(R.id.detail_profile).isShown());
+            assertTrue(page.findViewById(R.id.detail_stream_controls).performClick());
+            assertFalse(page.findViewById(R.id.detail_profile).isShown());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    /** A game that cannot be told has no Controller row, as it has no Stream settings: the main settings would change every game. */
+    @Test
+    public void theControllerRowNeverOpensTheMainSettings() throws Exception {
+        ActivityController<Detail> controller = detail();
+        try {
+            Detail page = loaded(controller);
+            View row = page.findViewById(R.id.detail_controller), settings = page.findViewById(R.id.detail_profile);
+            page.render(portal(",\"installed\":true"), tower());
+            expandControls(page);
+            assertTrue(row.isShown() && row.isEnabled());
+            page.render(unlisted(), tower());
+            assertEquals(View.GONE, settings.getVisibility());
+            assertEquals(View.GONE, row.getVisibility());
+            row.performClick();
+            assertNull(shadowOf(page).getNextStartedActivity());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void beforeTheGameIsKnownThePageOffersNoRows() {
         ActivityController<Detail> controller = detail();
         try {
             Detail page = controller.get();
+            assertFalse(page.findViewById(R.id.detail_stream_controls).isShown());
             View row = page.findViewById(R.id.detail_controller);
-            assertEquals(View.VISIBLE, row.getVisibility());
-            assertTrue(row.isFocusable());
+            assertFalse(row.isShown() || row.isEnabled());
+            assertEquals("no heading over nothing", View.INVISIBLE, page.findViewById(R.id.detail_rows).getVisibility());
             row.performClick();
-            Intent settings = shadowOf(page).getNextStartedActivity();
-            assertEquals(StreamSettings.class.getName(), settings.getComponent().getClassName());
-            assertEquals(StreamSettings.CONTROLLER_SECTION, settings.getStringExtra(StreamSettings.EXTRA_SECTION));
+            assertNull(shadowOf(page).getNextStartedActivity());
         } finally {
             controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "television")
+    public void theBarTakesTheFocusOfALoadingPageOnlyForAKey() {
+        for (boolean key : new boolean[] {true, false}) {
+            ActivityController<Detail> controller = detail();
+            try {
+                Detail page = controller.get();
+                View games = page.findViewById(R.id.shell_home);
+                GameDetailView views = org.robolectric.util.ReflectionHelpers.getField(page, "views");
+                views.setLoading(true);
+                assertFalse(games.requestFocus());
+                if (key) page.onUserInteraction();
+                else views.setLoading(false);
+                assertTrue("key " + key, games.requestFocus());
+            } finally {
+                controller.pause().stop().destroy();
+            }
         }
     }
 
@@ -228,7 +309,7 @@ public class GameDetailShellTest {
                 assertSame("right of action " + i, right, HomeShellTest.focusAfter(page, left, View.FOCUS_RIGHT));
                 assertSame("and back", left, HomeShellTest.focusAfter(page, right, View.FOCUS_LEFT));
             }
-            View settings = page.findViewById(R.id.detail_profile);
+            View settings = page.findViewById(R.id.detail_stream_controls);
             for (int id : order) {
                 assertSame("down from any action are the rows", settings, HomeShellTest.focusAfter(page, page.findViewById(id), View.FOCUS_DOWN));
             }
@@ -377,6 +458,7 @@ public class GameDetailShellTest {
         try {
             Detail page = loaded(controller);
             page.render(model, tower());
+            expandControls(page);
             View row = page.findViewById(R.id.detail_quit_on_leave);
             com.google.android.material.materialswitch.MaterialSwitch toggle =
                     page.findViewById(R.id.detail_quit_on_leave).findViewById(R.id.preference_switch);
@@ -414,25 +496,39 @@ public class GameDetailShellTest {
             Detail page = loaded(controller);
             page.render(model, tower());
             assertEquals(View.GONE, page.findViewById(R.id.detail_profile_choose).getVisibility());
+            expandControls(page);
             View row = page.findViewById(R.id.detail_profile);
             assertTrue(((android.widget.TextView) row.findViewById(android.R.id.summary)).getText().toString()
                     .contains(page.getString(R.string.game_uses_defaults)));
             assertTrue(row.isShown() && row.isFocusable());
             assertTrue(row.getContentDescription().toString().contains(page.getString(R.string.game_settings_action)));
             assertTrue(row.performClick());
-            assertOpensGameSettings(page, model);
-            // The same from Options, where a remote's Menu key and a long press lead.
-            choose(page, page.getString(R.string.game_settings_action));
-            assertOpensGameSettings(page, model);
+            assertNull(assertOpensGameSettings(page, model).getStringExtra("focus_key"));
+            assertFalse("a single way into stream settings", labels(options(page)).contains(page.getString(R.string.game_settings_action)));
             View controls = page.findViewById(R.id.detail_controller);
             assertEquals(android.widget.Button.class.getName(), controls.createAccessibilityNodeInfo().getClassName());
-            assertTrue(controls.getContentDescription().toString().contains(page.getString(R.string.controller_editor_summary)));
+            assertEquals(page.getString(R.string.game_uses_defaults), line(controls));
+            assertEquals(page.getString(R.string.settings_joined, page.getString(R.string.settings_section_controller),
+                    page.getString(R.string.game_uses_defaults)), controls.getContentDescription().toString());
+            // The Controller row opens the same settings at their Controller rows.
+            assertTrue(controls.performClick());
+            assertEquals("emulated_controller", assertOpensGameSettings(page, model).getStringExtra("focus_key"));
+
+            com.limelight.preferences.HostStreamProfile own = new com.limelight.preferences.HostStreamProfile();
+            own.emulatedController = "xbox";
+            com.limelight.preferences.AppStreamSettings.save(page, "tower", model.source.appUuid, model.appId, own);
+            page.render(model, tower());
+            assertEquals(page.getString(R.string.game_uses_overrides), line(controls));
         } finally {
             controller.pause().stop().destroy();
         }
     }
 
-    private static void assertOpensGameSettings(Detail page, GameDetailModel model) {
+    private static String line(View row) {
+        return ((android.widget.TextView) row.findViewById(android.R.id.summary)).getText().toString();
+    }
+
+    private static Intent assertOpensGameSettings(Detail page, GameDetailModel model) {
         Intent next = shadowOf(page).getNextStartedActivity();
         assertEquals(com.limelight.preferences.HostStreamSettings.class.getName(), next.getComponent().getClassName());
         assertEquals("GAME", next.getStringExtra("mode"));
@@ -441,6 +537,7 @@ public class GameDetailShellTest {
         assertEquals(model.source.appUuid, next.getStringExtra("app_uuid"));
         assertEquals(model.title, next.getStringExtra("app_name"));
         assertNull(shadowOf(page).getNextStartedActivity());
+        return next;
     }
 
     /** The page's Options, opened with its button. */
@@ -496,7 +593,7 @@ public class GameDetailShellTest {
             assertEquals(View.GONE, page.findViewById(R.id.detail_hide).getVisibility());
             java.util.List<String> labels = labels(options(page));
             assertEquals(page.getString(R.string.applist_menu_quit), labels.get(0));
-            assertTrue(labels.contains(page.getString(R.string.game_settings_action)));
+            assertFalse(labels.contains(page.getString(R.string.game_settings_action)));
             assertEquals(page.getString(R.string.applist_menu_hide_app), labels.get(labels.size() - 1));
         } finally {
             controller.pause().stop().destroy();
@@ -517,6 +614,7 @@ public class GameDetailShellTest {
             HostFeed feed = org.robolectric.util.ReflectionHelpers.getField(page, "feed");
             feed.update(host);
             page.render(GameDetailModel.of(snapshot, "tower", 11, "Portal", "Tower", true, true, true), host);
+            expandControls(page);
             View row = page.findViewById(R.id.detail_hide);
             assertTrue(row.isShown());
             for (boolean hidden : new boolean[] {true, false}) {
@@ -556,8 +654,11 @@ public class GameDetailShellTest {
         try {
             Detail page = loaded(controller);
             page.listedUuid = "T-PORTAL";
+            context.getSharedPreferences("ControllerMapLayers", Context.MODE_PRIVATE).edit()
+                    .putString("tower/uuid:T-PORTAL", "{\"pad\":{\"b96\":0}}").commit();
             com.limelight.preferences.AppQuitOnLeave.setEnabled(page, "tower", "T-PORTAL", 99, true);
             page.render(model, launches);
+            expandControls(page);
             com.google.android.material.materialswitch.MaterialSwitch toggle =
                     page.findViewById(R.id.detail_quit_on_leave).findViewById(R.id.preference_switch);
             assertTrue("set in the PC's list, before the game's id moved", toggle.isChecked());
@@ -567,7 +668,12 @@ public class GameDetailShellTest {
             assertTrue(com.limelight.preferences.AppQuitOnLeave.isEnabled(page, "tower", "T-PORTAL", 11));
             assertTrue(page.findViewById(R.id.detail_profile).performClick());
             assertEquals("T-PORTAL", shadowOf(page).getNextStartedActivity().getStringExtra("app_stable_id"));
+            View controls = page.findViewById(R.id.detail_controller);
+            assertEquals(page.getString(R.string.game_uses_overrides), line(controls));
+            assertTrue(controls.performClick());
+            assertEquals("T-PORTAL", shadowOf(page).getNextStartedActivity().getStringExtra("app_stable_id"));
         } finally {
+            context.getSharedPreferences("ControllerMapLayers", Context.MODE_PRIVATE).edit().clear().commit();
             context.getSharedPreferences("AppQuitOnLeave", Context.MODE_PRIVATE).edit().clear().commit();
             controller.pause().stop().destroy();
         }
@@ -587,6 +693,7 @@ public class GameDetailShellTest {
             page.render(model, tower());
             View favourite = page.findViewById(R.id.detail_favourite), options = page.findViewById(R.id.detail_options);
             View end = page.findViewById(R.id.detail_end);
+            View expand = page.findViewById(R.id.detail_stream_controls);
             View settings = page.findViewById(R.id.detail_profile), quitOnLeave = page.findViewById(R.id.detail_quit_on_leave);
             assertEquals(View.GONE, end.getVisibility());
             assertEquals(View.VISIBLE, quitOnLeave.getVisibility());
@@ -594,8 +701,11 @@ public class GameDetailShellTest {
             for (View action : new View[] {favourite, options}) {
                 assertEquals(View.NO_ID, action.getNextFocusDownId());
                 assertEquals(View.NO_ID, action.getNextFocusRightId());
-                assertSame(settings, action.focusSearch(View.FOCUS_DOWN));
+                assertSame(expand, action.focusSearch(View.FOCUS_DOWN));
             }
+            expandControls(page);
+            layOut(page);
+            assertSame(settings, expand.focusSearch(View.FOCUS_DOWN));
             assertSame(page.findViewById(R.id.detail_controller), settings.focusSearch(View.FOCUS_DOWN));
             assertSame(quitOnLeave, page.findViewById(R.id.detail_controller).focusSearch(View.FOCUS_DOWN));
 
@@ -603,18 +713,47 @@ public class GameDetailShellTest {
             layOut(page);
             assertSame(options, favourite.focusSearch(View.FOCUS_RIGHT));
             assertSame(end, options.focusSearch(View.FOCUS_RIGHT));
-            assertSame(settings, end.focusSearch(View.FOCUS_DOWN));
+            // This wide window puts the opt-in Steam action beside the stream controls.
+            View lookup = end.focusSearch(View.FOCUS_DOWN);
+            android.widget.TextView label = lookup.findViewById(android.R.id.title);
+            assertEquals(page.getString(R.string.game_info_steam_get), label.getText().toString());
+            assertSame(settings, lookup.focusSearch(View.FOCUS_DOWN));
+            // Collapse the settings again. Left reaches the single button in the other column.
+            expand.performClick();
+            layOut(page);
+            assertFalse(settings.isShown());
+            assertSame(expand, lookup.focusSearch(View.FOCUS_LEFT));
+            // A narrow window stacks the same action over the stream controls.
+            layOut(page, 460);
+            assertSame(lookup, end.focusSearch(View.FOCUS_DOWN));
+            assertSame(expand, lookup.focusSearch(View.FOCUS_DOWN));
         } finally {
             controller.pause().stop().destroy();
         }
     }
 
+    @Test
+    public void aSavedAccountDoesNotHideTheChoiceToLoadSteamDetails() throws Exception {
+        try (ActivityController<Detail> controller = detail()) {
+            Detail page = loaded(controller);
+            page.render(running(), towerRunning());
+            page.bindFactsForTest(new org.json.JSONObject().put("summary", "Existing account"));
+            assertEquals(View.VISIBLE, page.findViewById(R.id.detail_steam).getVisibility());
+            page.bindFactsForTest(new org.json.JSONObject().put("nightjar_source", "steam").put("summary", "Store entry"));
+            assertEquals(View.GONE, page.findViewById(R.id.detail_steam).getVisibility());
+        }
+    }
+
     /** All of it anew, as the window does when something asks for it while it is laid out. */
     private static void layOut(Detail page) {
+        layOut(page, 1080);
+    }
+
+    private static void layOut(Detail page, int width) {
         View decor = page.getWindow().getDecorView();
         forceLayout(decor);
-        decor.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(4000, View.MeasureSpec.EXACTLY));
-        decor.layout(0, 0, 1080, 4000);
+        decor.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(4000, View.MeasureSpec.EXACTLY));
+        decor.layout(0, 0, width, 4000);
     }
 
     private static void forceLayout(View view) {
@@ -645,8 +784,10 @@ public class GameDetailShellTest {
         ActivityController<Detail> controller = detail();
         try {
             Detail page = loaded(controller);
+            assertFalse(page.findViewById(R.id.detail_stream_controls).isShown());
             View row = page.findViewById(R.id.detail_quit_on_leave);
             page.render(model, viewOnly);
+            expandControls(page);
             assertEquals(View.GONE, row.getVisibility());
             page.render(unlisted, tower());
             assertEquals(View.GONE, row.getVisibility());

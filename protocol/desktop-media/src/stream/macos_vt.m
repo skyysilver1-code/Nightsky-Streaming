@@ -25,6 +25,8 @@ typedef void (*NJVTOutputCallback)(
     CMVideoFormatDescriptionRef formatDesc;
     NJVTOutputCallback callback;
     void *callbackCtx;
+    // NJVT_ACCELERATION_*, read once after the session is created.
+    int32_t acceleration;
 }
 @end
 
@@ -60,9 +62,13 @@ static void nj_vt_output_trampoline(
     }
     uint64_t pts_us = 0;
     if (CMTIME_IS_NUMERIC(presentationTimeStamp) && presentationTimeStamp.value >= 0) {
-        CMTime scaled = CMTimeConvertScale(presentationTimeStamp, 1000000, kCMTimeRoundingMethod_Default);
-        if (scaled.value > 0) {
-            pts_us = (uint64_t)scaled.value;
+        if (presentationTimeStamp.timescale == 1000000) {
+            pts_us = (uint64_t)presentationTimeStamp.value;
+        } else {
+            CMTime scaled = CMTimeConvertScale(presentationTimeStamp, 1000000, kCMTimeRoundingMethod_Default);
+            if (scaled.value > 0) {
+                pts_us = (uint64_t)scaled.value;
+            }
         }
     }
     if (status == noErr && imageBuffer != NULL) {
@@ -71,6 +77,38 @@ static void nj_vt_output_trampoline(
     } else {
         s->callback(s->callbackCtx, NULL, pts_us, (int32_t)status, (uint32_t)infoFlags);
     }
+}
+
+// Mirrors `VtAcceleration::from_code` in `macos_vt.rs`.
+enum {
+    NJVT_ACCELERATION_UNKNOWN = 0,
+    NJVT_ACCELERATION_HARDWARE = 1,
+    NJVT_ACCELERATION_SOFTWARE = 2,
+};
+
+/// Whether VideoToolbox says `session` decodes in hardware. Unknown when the property cannot be
+/// read (iOS and tvOS before 17) or is not a boolean.
+static int32_t nj_vt_query_acceleration(VTDecompressionSessionRef session) {
+    int32_t acceleration = NJVT_ACCELERATION_UNKNOWN;
+    if (@available(iOS 17.0, tvOS 17.0, *)) {
+        CFTypeRef value = NULL;
+        OSStatus status = VTSessionCopyProperty(
+            session,
+            kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+            kCFAllocatorDefault,
+            &value
+        );
+        if (status == noErr && value && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+            acceleration = CFBooleanGetValue((CFBooleanRef)value)
+                ? NJVT_ACCELERATION_HARDWARE
+                : NJVT_ACCELERATION_SOFTWARE;
+        } else {
+            NSLog(@"VideoToolbox decoder acceleration unavailable (OSStatus %d, value type %@)",
+                (int)status, value ? @"unexpected" : @"missing");
+        }
+        if (value) CFRelease(value);
+    }
+    return acceleration;
 }
 
 static void *nj_vt_finish_session(
@@ -98,8 +136,7 @@ static void *nj_vt_finish_session(
     CFDictionaryRef decoderSpecRef = (__bridge CFDictionaryRef)decoderSpec;
 #else
     (void)require_hw;
-    // iOS VideoToolbox always prefers hardware acceleration; the macOS specification keys are
-    // unavailable in the iOS SDK.
+    // Keep automatic selection on iOS and tvOS, including when diagnostics are available.
     CFDictionaryRef decoderSpecRef = NULL;
 #endif
 
@@ -122,6 +159,8 @@ static void *nj_vt_finish_session(
         &s->session
     );
     if (status != noErr || s->session == NULL) {
+        NSLog(@"VTDecompressionSessionCreate failed: OSStatus %d (hardware required: %d)",
+            (int)status, (int)(require_hw && decoderSpecRef != NULL));
         // Release the ARC-owned session object instead of leaking it (and its
         // formatDesc) for the process lifetime: nil-ing the strong local releases
         // the [NJVTSession new] reference now, and its dealloc releases formatDesc
@@ -134,6 +173,23 @@ static void *nj_vt_finish_session(
     }
 
     VTSessionSetProperty(s->session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    // Keep at least 4 IOSurfaces warm in VideoToolbox's output pool (displayed + held +
+    // frame-gen/present + decoding) to avoid per-frame IOSurface allocation and texture-cache
+    // churn without adding decode queue depth.
+    VTSessionSetProperty(
+        s->session,
+        kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount,
+        (__bridge CFNumberRef)@4
+    );
+#if TARGET_OS_OSX
+    // Keep hardware decode at lowest latency on battery instead of power-efficiency throttling.
+    VTSessionSetProperty(
+        s->session,
+        kVTDecompressionPropertyKey_MaximizePowerEfficiency,
+        kCFBooleanFalse
+    );
+#endif
+    s->acceleration = nj_vt_query_acceleration(s->session);
     return (__bridge_retained void *)s;
 }
 
@@ -318,6 +374,13 @@ void *nj_vt_create_av1(
     }
 }
 
+int32_t nj_vt_acceleration(void *session) {
+    if (!session) {
+        return NJVT_ACCELERATION_UNKNOWN;
+    }
+    return ((__bridge NJVTSession *)session)->acceleration;
+}
+
 int32_t nj_vt_decode(void *session, const uint8_t *data, size_t len, uint64_t pts_us) {
     @autoreleasepool {
         if (!session || !data || len == 0) {
@@ -416,11 +479,12 @@ void nj_vt_pixel_buffer_color(
         return;
     }
     CVPixelBufferRef pb = (CVPixelBufferRef)pixel_buffer;
+    uint32_t fmt = (uint32_t)CVPixelBufferGetPixelFormatType(pb);
     *color_space = 0;
     *color_range = 0;
     *color_trc = 0;
     *ten_bit = -1;
-    *pixel_format = (uint32_t)CVPixelBufferGetPixelFormatType(pb);
+    *pixel_format = fmt;
 
     CFTypeRef matrix = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
     if (matrix) {
@@ -466,7 +530,6 @@ void nj_vt_pixel_buffer_color(
         CFRelease(transfer);
     }
 
-    uint32_t fmt = (uint32_t)CVPixelBufferGetPixelFormatType(pb);
     switch (fmt) {
         case 0x34323066u: // '420f'
         case 0x34343466u: // '444f'

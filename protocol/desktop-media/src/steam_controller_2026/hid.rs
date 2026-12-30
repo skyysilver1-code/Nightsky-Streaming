@@ -21,7 +21,13 @@ pub struct HidDeviceInfo {
 /// Returns whether raw HID identifiers belong to the SC26 vendor controller collection (excluding
 /// non-SC26 Valve devices and lizard mouse/keyboard boot collections).
 pub fn is_sc26_hid_ids(vid: u16, pid: u16, usage_page: u16, interface_number: i32) -> bool {
-    is_sc26_hid_ids_for_os(vid, pid, usage_page, interface_number, cfg!(target_os = "macos"))
+    is_sc26_hid_ids_for_os(
+        vid,
+        pid,
+        usage_page,
+        interface_number,
+        cfg!(target_os = "macos"),
+    )
 }
 
 pub(super) fn is_sc26_hid_ids_for_os(
@@ -32,6 +38,14 @@ pub(super) fn is_sc26_hid_ids_for_os(
     is_macos: bool,
 ) -> bool {
     if !sc26_hid::is_sc26(vid, pid) {
+        return false;
+    }
+    // Proteus and Nereid have four controller interfaces. Reject the receiver's own
+    // interface even when no controller interface or USB bus ID was found yet.
+    if sc26_hid::is_sc26_puck(vid, pid)
+        && interface_number >= 0
+        && !(2..=5).contains(&interface_number)
+    {
         return false;
     }
     if usage_page == HID_VENDOR_USAGE_PAGE {
@@ -48,9 +62,28 @@ pub(super) fn is_sc26_hid_ids_for_os(
             // Linux hidraw/uhid exposes a BLE HID-over-GATT device with interface -1 or 0.
             return interface_number <= 0;
         }
+        if cfg!(target_os = "linux")
+            && !is_macos
+            && is_wired_single_interface(vid, pid, usage_page, interface_number)
+        {
+            return true;
+        }
         return interface_number >= 2;
     }
     false
+}
+
+/// A controller on its cable (`28de:1302`) whose usage page could not be read, on interface 0 (or
+/// -1 where the platform cannot tell). The cable-connected controller has one USB interface, with
+/// its mouse, keyboard and controller collections all behind it, as in
+/// `jlobue10/moonlight-qt` (`steamcontrollerlink.cpp`, GPL-3.0). A puck never matches: its
+/// interfaces 0 and 1 are not controllers.
+fn is_wired_single_interface(vid: u16, pid: u16, usage_page: u16, interface_number: i32) -> bool {
+    usage_page == 0
+        && interface_number <= 0
+        && sc26_hid::is_sc26(vid, pid)
+        && !sc26_hid::is_sc26_ble(vid, pid)
+        && !sc26_hid::is_sc26_puck(vid, pid)
 }
 
 /// Returns whether an enumerated HID interface belongs to the SC26 vendor controller collection
@@ -97,7 +130,7 @@ pub(super) fn collect_sc26_candidate(
 /// The controller a wireless puck's interface belongs to: it has one interface for each controller
 /// paired to it, at the numbers SDL's `SDL_hidapi_steam_triton.c` (zlib) lists.
 fn puck_controller_interface(info: &HidDeviceInfo) -> Option<i32> {
-    (sc26_hid::is_sc26_puck(info.vid, info.pid) && (2..=5).contains(&info.interface_number))
+    (sc26_hid::is_sc26_puck(info.vid, info.pid) && info.interface_number >= 0)
         .then_some(info.interface_number)
 }
 
@@ -131,8 +164,15 @@ pub fn select_sc26_interfaces(devices: Vec<HidDeviceInfo>) -> Vec<HidDeviceInfo>
         {
             let existing_slot = puck_controller_interface(existing).is_some();
             let new_slot = puck_controller_interface(&info).is_some();
+            let single = |d: &HidDeviceInfo| {
+                is_wired_single_interface(d.vid, d.pid, d.usage_page, d.interface_number)
+            };
             let prefer_new = if existing_slot != new_slot {
                 new_slot
+            } else if single(existing) != single(&info) {
+                // Interface 0 without a usage page is the last choice: a node that was chosen
+                // before it counted stays chosen.
+                single(existing)
             } else {
                 (info.usage_page == HID_VENDOR_USAGE_PAGE
                     && existing.usage_page != HID_VENDOR_USAGE_PAGE)

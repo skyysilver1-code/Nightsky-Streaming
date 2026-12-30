@@ -14,6 +14,8 @@ use std::collections::VecDeque;
 
 use rubylight_protocol::motion_cover::{Move, Moves, Step};
 
+use crate::reprojection::{Plan, Rejection};
+
 /// The longest a picture is moved on past its own time.
 const MAX_COVER_US: u64 = 250_000;
 /// For how long the last move known is carried on while the next ones have not come.
@@ -56,6 +58,19 @@ pub struct Status {
     pub heard: u64,
 }
 
+/// Session totals. Count one decision per covered draw, never a peek or a present.
+#[derive(Clone, Copy, Debug, Default)]
+struct Diagnostics {
+    /// Frames from the message to its newest measured step, grouped as 0, 1, 2 and 3+.
+    skip: [u64; 4],
+    eligible: u64,
+    nonconsecutive: u64,
+    stale: u64,
+    target: u64,
+    pair: u64,
+    perspective: u64,
+}
+
 /// The state behind it, on microseconds of one clock.
 #[derive(Debug)]
 pub struct Cover {
@@ -69,9 +84,12 @@ pub struct Cover {
     usual_us: Option<u64>,
     /// The picture on the screen and when it was first drawn.
     shown: Option<(u32, u64)>,
+    consecutive: bool,
     /// The frame the last draw showed, while it was another than the picture's own.
     covering: Option<u32>,
+    plan: Plan,
     status: Status,
+    diagnostics: Diagnostics,
 }
 
 impl Default for Cover {
@@ -83,8 +101,11 @@ impl Default for Cover {
             delays: VecDeque::with_capacity(DELAYS),
             usual_us: None,
             shown: None,
+            consecutive: false,
             covering: None,
+            plan: Plan::default(),
             status: Status::default(),
+            diagnostics: Diagnostics::default(),
         }
     }
 }
@@ -105,8 +126,24 @@ impl Cover {
         self.status
     }
 
+    pub(crate) fn summary(&self) -> String {
+        let Status {
+            heard,
+            pictures,
+            gaps,
+        } = self.status;
+        let d = &self.diagnostics;
+        format!(
+            "{heard} messages (step lag 0/1/2/3+ frames {:?}), {pictures} covered in {gaps} gaps, \
+             residual plans, {} eligible, {} nonconsecutive, {} stale, \
+             {} missing target, {} missing or cut pair, {} perspective",
+            d.skip, d.eligible, d.nonconsecutive, d.stale, d.target, d.pair, d.perspective
+        )
+    }
+
     pub fn on_moves(&mut self, moves: &Moves, now_us: u64) {
         self.status.heard += 1;
+        self.diagnostics.skip[usize::from(moves.skip.min(3))] += 1;
         let newest = self.arrivals.back().map(|&(frame, _)| frame);
         if newest.is_some_and(|newest| {
             !after(moves.frame, newest) && newest.wrapping_sub(moves.frame) >= STEP_SLOTS as u32
@@ -115,6 +152,7 @@ impl Cover {
             *self = Self {
                 period_us: self.period_us,
                 status: self.status,
+                diagnostics: self.diagnostics,
                 ..Self::default()
             };
         }
@@ -153,6 +191,9 @@ impl Cover {
         if self.shown.is_some_and(|(shown, _)| shown == frame) {
             return;
         }
+        self.consecutive = self
+            .shown
+            .is_some_and(|(previous, _)| previous.wrapping_add(1) == frame);
         self.shown = Some((frame, now_us));
         let Some(&(_, came_us)) = self.arrivals.iter().find(|&&(number, _)| number == frame) else {
             return;
@@ -182,22 +223,24 @@ impl Cover {
         Some(frame.wrapping_add(u32::try_from(since).unwrap_or(u32::MAX).min(lost)))
     }
 
+    /// Whether the last draw moved its picture on.
+    pub fn covering(&self) -> bool {
+        self.covering.is_some()
+    }
+
+    /// Object motion for the same draw as the camera transform. A peek or a late
+    /// control packet must not change this until another picture is drawn.
+    pub fn reprojection(&self) -> Plan {
+        self.plan
+    }
+
     /// Where picture `frame` goes when it is drawn at `now_us`; `None` where it belongs. `drawn`
     /// for a draw that goes to the screen, not one that only looks.
     pub fn place(&mut self, frame: u32, now_us: u64, drawn: bool) -> Option<Placed> {
         if drawn {
             self.note_drawn(frame, now_us);
         }
-        // It takes half a frame more to begin with, so that a picture a little late is not moved
-        // for a moment.
-        let start_us = match self.covering {
-            Some(_) => now_us,
-            None => now_us.saturating_sub(self.period_us / 2),
-        };
-        let placed = self
-            .due(start_us)
-            .filter(|&due| after(due, frame))
-            .and_then(|due| self.reach(frame, due));
+        let placed = self.placement(frame, now_us);
         if drawn {
             if let Some(placed) = placed {
                 let since = match self.covering {
@@ -213,8 +256,62 @@ impl Cover {
                 }
             }
             self.covering = placed.map(|placed| placed.target);
+            let decision = self.plan_for(frame, now_us, placed);
+            let d = &mut self.diagnostics;
+            match decision {
+                Ok(Plan::Residual(_)) => d.eligible += 1,
+                Ok(_) => (),
+                Err(Rejection::Nonconsecutive) => d.nonconsecutive += 1,
+                Err(Rejection::Stale) => d.stale += 1,
+                Err(Rejection::Target) => d.target += 1,
+                Err(Rejection::Pair) => d.pair += 1,
+                Err(Rejection::Perspective) => d.perspective += 1,
+            }
+            self.plan = decision.unwrap_or(Plan::CameraOnly);
         }
         placed
+    }
+
+    fn placement(&self, frame: u32, now_us: u64) -> Option<Placed> {
+        // It takes half a frame more to begin with, so that a picture a little late is not moved
+        // for a moment.
+        let start_us = match self.covering {
+            Some(_) => now_us,
+            None => now_us.saturating_sub(self.period_us / 2),
+        };
+        self.due(start_us)
+            .filter(|&due| after(due, frame))
+            .and_then(|due| self.reach(frame, due))
+    }
+
+    fn plan_for(&self, frame: u32, now_us: u64, placed: Option<Placed>) -> Result<Plan, Rejection> {
+        let (Some(placed), Some((_, shown))) = (placed, self.shown) else {
+            return Ok(Plan::Ordinary);
+        };
+        if !self.consecutive {
+            return Err(Rejection::Nonconsecutive);
+        }
+        Plan::cover(
+            now_us.saturating_sub(shown),
+            u64::from(placed.target.wrapping_sub(frame)) * self.period_us,
+            self.step(frame),
+            self.step(placed.target),
+        )
+    }
+
+    /// Weight the next draw would use, including the final return to zero.
+    pub(crate) fn residual_at(&self, now_us: u64) -> f32 {
+        let Some((frame, _)) = self.shown else {
+            return 0.0;
+        };
+        self.plan_for(frame, now_us, self.placement(frame, now_us))
+            .unwrap_or(Plan::CameraOnly)
+            .scale()
+            .max(0.0)
+    }
+
+    pub(crate) fn residual_changed(&self, now_us: u64) -> bool {
+        self.residual_at(now_us) != self.plan.scale().max(0.0)
     }
 
     /// `frame` moved on as far toward `due` as the moves known lead.

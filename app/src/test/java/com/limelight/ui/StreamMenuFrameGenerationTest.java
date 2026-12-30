@@ -15,6 +15,7 @@ import android.app.Application;
 import android.content.Context;
 import android.view.View;
 
+import com.google.android.material.button.MaterialButton;
 import com.limelight.R;
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.KnownCapabilities;
@@ -69,6 +70,8 @@ public class StreamMenuFrameGenerationTest {
     /** Runs what is due at once on the test's thread, keeps what waits, and what the stream would show. */
     private final class FakeHost implements StreamMenuFrameGeneration.Host {
         boolean offered = true;
+        // The PC takes its time with everything.
+        boolean slow;
         final List<String> said = new ArrayList<>();
         final ArrayDeque<Runnable> later = new ArrayDeque<>();
         CharSequence[] names;
@@ -84,7 +87,7 @@ public class StreamMenuFrameGenerationTest {
         }
 
         @Override public boolean background(Runnable task, long delayMs) {
-            if (delayMs == 0) task.run();
+            if (delayMs == 0 && !slow) task.run();
             else later.add(task);
             return true;
         }
@@ -131,10 +134,11 @@ public class StreamMenuFrameGenerationTest {
 
     private Boolean switchState(NvApp.Role role) {
         StreamMenu.Options options = StreamMenuTestSupport.options(StreamMenuTestSupport.nativeApiHost(), role);
+        options.deviceFrameGeneration = false;
         options.frameGeneration = section;
         List<StreamMenu.Entry> entries = new ArrayList<>();
         StreamMenuFrameGeneration.addTo(entries, options);
-        return entries.isEmpty() ? null : entries.get(0).checked;
+        return entries.isEmpty() ? null : section.on();
     }
 
     @Test
@@ -169,6 +173,212 @@ public class StreamMenuFrameGenerationTest {
         assertEquals(Arrays.asList("{\"enabled\":true}", "{\"enabled\":true,\"base_fps\":90}", "{\"enabled\":true}",
                 "{\"enabled\":false,\"base_fps\":60}"), sent);
         assertTrue(host.said.isEmpty());
+    }
+
+    private StreamMenu openSlider(Activity activity) throws Exception {
+        activity.setTheme(R.style.StreamTheme);
+        StreamMenu.Options state = ControlCenterTest.everything(NvApp.Role.STREAM);
+        state.rateChange = state.rateChangeBitrate = true;
+        state.bitrateModeChange = mode -> { };
+        state.frameGeneration = section;
+        StreamMenu menu = new StreamMenu(activity, () -> state, item -> { });
+        menu.show();
+        ControlCenterTest.layOut(activity, menu);
+        menu.row(StreamMenu.Item.RATE_CHANGE).performClick();
+        ControlCenterTest.layOut(activity, menu);
+        return menu;
+    }
+
+    /** Beside the first page's slider the switch asks the PC at once, and Undo asks for what it was as the slider opened. */
+    @Test @Config(sdk = 34, qualifiers = ControlCenterLineTest.PHONE) @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void theFirstPagesSliderHasTheSwitchAndUndoBringsItBack() throws Exception {
+        read(OFF);
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            StreamMenu menu = openSlider(controller.get());
+
+            MaterialButton frames = menu.row(FRAME_GENERATION);
+            List<MaterialButton> row = new ArrayList<>(menu.sheet().line().startTiles());
+            row.addAll(menu.sheet().line().endTiles());
+            assertEquals("Auto, the generated frames, Undo and Done", 4, row.size());
+            assertEquals(frames, row.get(1));
+            for (MaterialButton tile : row) assertEquals("in one row under the slider", row.get(0).getTop(), tile.getTop());
+            MaterialButton undo = row.get(2);
+            assertFalse(frames.isChecked());
+            assertFalse("nothing to bring back yet", undo.isEnabled());
+
+            transport.reply("pc", "session.frame_generation.set", ON);
+            frames.performClick();
+            assertTrue(frames.isChecked());
+            assertTrue(undo.isEnabled());
+            transport.reply("pc", "session.frame_generation.set", OFF);
+            undo.performClick();
+            assertFalse(frames.isChecked());
+            assertFalse(undo.isEnabled());
+            List<String> sent = new ArrayList<>(transport.arguments);
+            sent.removeIf(String::isEmpty);
+            assertEquals("each asked once", 2, sent.size());
+            assertTrue(sent.toString(), sent.get(0).contains("\"enabled\":true") && sent.get(1).contains("\"enabled\":false"));
+
+            // Undo before the PC has answered: the switch goes back at once and stays there.
+            host.slow = true;
+            frames.performClick();
+            assertTrue(frames.isChecked());
+            undo.performClick();
+            assertFalse(frames.isChecked());
+            assertFalse(undo.isEnabled());
+            transport.reply("pc", "session.frame_generation.set", ON);
+            host.later.remove().run();
+            menu.refresh();
+            assertFalse("the change lands after Undo", frames.isChecked());
+            assertFalse(undo.isEnabled());
+            transport.reply("pc", "session.frame_generation.set", OFF);
+            host.later.remove().run();
+            menu.refresh();
+            assertFalse(frames.isChecked());
+            host.slow = false;
+
+            // A PC that does not let this device change it keeps the switch on its page, with why.
+            menu.back();
+            read(status(true, false, "on", 60, BASES, ""));
+            menu.row(StreamMenu.Item.RATE_CHANGE).performClick();
+            assertNull(menu.row(FRAME_GENERATION));
+            menu.sheet().dismiss();
+        }
+    }
+
+    /** The PC's answer to the switch, and the menu after it. */
+    private void answer(StreamMenu menu, String status) {
+        transport.reply("pc", "session.frame_generation.set", status);
+        host.later.remove().run();
+        menu.refresh();
+    }
+
+    /** The switch beside the slider is pressed while the PC still has to answer: each press counts, and the last one stays. */
+    @Test @Config(sdk = 34, qualifiers = ControlCenterLineTest.PHONE) @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void theSwitchIsPressedAgainWhileUndoIsOnItsWay() throws Exception {
+        read(OFF);
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            StreamMenu menu = openSlider(controller.get());
+            MaterialButton frames = menu.row(FRAME_GENERATION), undo = menu.sheet().line().endTiles().get(0);
+            host.slow = true;
+
+            // On, Undo, on again: the first question asked for just that.
+            frames.performClick();
+            undo.performClick();
+            assertFalse(frames.isChecked());
+            frames.performClick();
+            assertTrue("shown at once", frames.isChecked());
+            assertTrue(undo.isEnabled());
+            answer(menu, ON);
+            assertTrue(frames.isChecked());
+            assertEquals(1, sent().size());
+            assertTrue("nothing more waits", host.later.isEmpty());
+
+            // Undo itself is on its way: the switch goes out after it.
+            undo.performClick();
+            assertFalse(frames.isChecked());
+            frames.performClick();
+            assertTrue(frames.isChecked());
+            assertTrue(undo.isEnabled());
+            assertEquals("one at a time", 1, host.later.size());
+            answer(menu, OFF);
+            assertTrue("Undo lands, and what came after it is still shown", frames.isChecked());
+            answer(menu, ON);
+            assertTrue(frames.isChecked());
+            assertTrue(host.later.isEmpty());
+
+            // Pressed twice, it is what Undo asked for.
+            undo.performClick();
+            frames.performClick();
+            frames.performClick();
+            assertFalse(frames.isChecked());
+            assertFalse(undo.isEnabled());
+            answer(menu, OFF);
+            assertFalse(frames.isChecked());
+            assertTrue(host.later.isEmpty());
+
+            // Without Undo between, too.
+            frames.performClick();
+            frames.performClick();
+            assertFalse(frames.isChecked());
+            answer(menu, ON);
+            answer(menu, OFF);
+            assertFalse(frames.isChecked());
+            assertTrue(host.later.isEmpty());
+            List<Boolean> asked = new ArrayList<>();
+            for (String question : sent()) asked.add(question.contains("\"enabled\":true"));
+            assertEquals(Arrays.asList(true, false, true, false, true, false), asked);
+            assertTrue(host.said.isEmpty());
+            menu.sheet().dismiss();
+        }
+    }
+
+    private List<String> sent() {
+        List<String> sent = new ArrayList<>(transport.arguments);
+        sent.removeIf(String::isEmpty);
+        return sent;
+    }
+
+    @Test
+    public void undoCountsOverAChangeThePcHasNotAnsweredYet() {
+        read(OFF);
+        host.slow = true;
+        section.toggle();
+        assertTrue(section.on());
+        section.setEnabled(false);
+        assertFalse("shown at once", section.on());
+        assertEquals("one at a time", 1, host.later.size());
+        int refreshed = host.refreshed;
+        transport.reply("pc", "session.frame_generation.set", ON);
+        host.later.remove().run();
+        assertFalse("the change lands after Undo", section.on());
+        assertTrue(host.refreshed > refreshed);
+        transport.reply("pc", "session.frame_generation.set", OFF);
+        host.later.remove().run();
+        assertFalse(section.on());
+        assertEquals(2, sent().size());
+        assertTrue(sent().toString(), sent().get(0).contains("\"enabled\":true") && sent().get(1).contains("\"enabled\":false"));
+        assertTrue("nothing more waits", host.later.isEmpty());
+        section.toggle();
+        assertTrue("and the switch works on", section.on());
+    }
+
+    @Test
+    public void anUndoTakenBackBeforeTheAnswerAsksForNothing() {
+        read(OFF);
+        host.slow = true;
+        section.toggle();
+        section.setEnabled(false);
+        section.setEnabled(true);
+        assertTrue(section.on());
+        transport.reply("pc", "session.frame_generation.set", ON);
+        host.later.remove().run();
+        assertTrue(section.on());
+        assertEquals(1, sent().size());
+        assertTrue(host.later.isEmpty());
+    }
+
+    @Test
+    public void undoGoesOutAlsoAfterAChangeWithoutAnAnswerAndEndsWithItsStream() {
+        read(OFF);
+        host.slow = true;
+        section.toggle();
+        section.setEnabled(false);
+        // Nobody knows whether the PC did it.
+        transport.reply("pc", "session.frame_generation.set", NativeApiFixtures.error("network", "timeout"));
+        host.later.remove().run();
+        transport.reply("pc", "session.frame_generation.set", OFF);
+        host.later.remove().run();
+        assertFalse(section.on());
+        assertEquals(2, sent().size());
+
+        section.toggle();
+        section.setEnabled(false);
+        section.reset();
+        transport.reply("pc", "session.frame_generation.set", ON);
+        host.later.remove().run();
+        assertFalse("another stream's answer", section.shown());
+        assertTrue("asks nothing of this one", host.later.isEmpty());
     }
 
     @Test
@@ -254,10 +464,11 @@ public class StreamMenuFrameGenerationTest {
     }
 
     @Test
-    public void picturePageHasTheSwitchTheRateAndHowItStands() throws Exception {
+    public void picturePageHasTheUnifiedRowTheRateAndHowItStands() throws Exception {
         try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
             Activity activity = controller.get();
             StreamMenu.Options state = StreamMenuTestSupport.options(StreamMenuTestSupport.nativeApiHost(), NvApp.Role.STREAM);
+            state.deviceFrameGeneration = false;
             state.frameGeneration = section;
             List<StreamMenu.Item> chosen = new ArrayList<>();
             StreamMenu menu = open(activity, state, chosen, null);
@@ -276,6 +487,14 @@ public class StreamMenuFrameGenerationTest {
             menu.refresh();
             assertNotNull(menu.reveal(FRAME_GENERATION));
             assertNull("no rate to choose while it is off", menu.reveal(GAME_FRAME_RATE));
+
+            // When This device is active, the device method sub-row shows and Game frame rate stays hidden.
+            state.deviceFrameGeneration = true;
+            state.deviceFrameGenerationChoice = com.limelight.preferences.FrameGenerationChoice.OWN;
+            menu.refresh();
+            assertNotNull(menu.reveal(FRAME_GENERATION));
+            assertNotNull(menu.reveal(StreamMenu.Item.DEVICE_FRAME_GENERATION));
+            assertNull("Game frame rate shows only when The PC is active", menu.reveal(GAME_FRAME_RATE));
             menu.sheet().dismiss();
         }
     }
@@ -318,6 +537,6 @@ public class StreamMenuFrameGenerationTest {
             assertTrue("no string for " + words.group(1), id != 0);
             assertEquals(words.group(2), context.getResources().getText(id).toString().replaceAll("%1\\$[sd]", "{}"));
         }
-        assertEquals(15, seen);
+        assertEquals(19, seen);
     }
 }

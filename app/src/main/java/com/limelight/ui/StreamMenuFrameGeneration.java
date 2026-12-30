@@ -59,6 +59,8 @@ public final class StreamMenuFrameGeneration {
     private NativeFrameGeneration state;
     // The switch as asked for, until the PC answers.
     private Boolean asked;
+    // What it is to be once that answer is there, where Undo or the switch was pressed before it.
+    private Boolean next;
     // The newest question: an older one's answer, or another stream's, is not heard any more.
     private long newest;
 
@@ -71,7 +73,7 @@ public final class StreamMenuFrameGeneration {
     public void reset() {
         newest++;
         state = null;
-        asked = null;
+        asked = next = null;
     }
 
     /** The menu has the switch. */
@@ -79,18 +81,43 @@ public final class StreamMenuFrameGeneration {
         return state != null && state.shown;
     }
 
-    private boolean on() {
-        return asked != null ? asked : state != null && state.on;
+    /** The PC generates frames, or was asked to. */
+    public boolean on() {
+        return next != null ? next : asked != null ? asked : state != null && state.on;
     }
 
-    /** Adds the switch, once the PC said there is something to switch. */
+    /** Whether the PC allows toggling Lossless Scaling from this device. */
+    public boolean canChange() {
+        return state != null && state.canChange;
+    }
+
+    // A device-only choice changes local display output, even on hosts without quality controls.
+    private static Entry entry(boolean pcOffered) {
+        return StreamMenuCatalog.action(pcOffered ? Section.QUALITY : Section.DISPLAY, Item.FRAME_GENERATION,
+                R.string.frame_generation_menu_title, R.drawable.ic_view_rows);
+    }
+
+    /** Adds the unified Frame generation entry when either this device or the PC can generate frames. */
     static void addTo(List<Entry> entries, Options o) {
-        if (o.role != NvApp.Role.STREAM || o.frameGeneration == null || !o.frameGeneration.shown()) return;
-        entries.add(StreamMenuCatalog.entry(Section.QUALITY, Item.FRAME_GENERATION, R.string.frame_generation_title,
-                R.drawable.ic_speed, o.frameGeneration.on()));
+        if (o.role != NvApp.Role.STREAM) return;
+        boolean pcOffered = o.frameGeneration != null && o.frameGeneration.shown();
+        if (!o.deviceFrameGeneration && !pcOffered) return;
+        entries.add(entry(pcOffered));
     }
 
-    /** What stands under the page's other rows; a page showing something else is drawn again. */
+    /** What stands under the page's unified Frame generation group; a page showing something else is drawn again. */
+    static String unifiedRowsKey(Context context, Options o) {
+        if (o.role != NvApp.Role.STREAM) return null;
+        boolean pcOffered = o.frameGeneration != null && o.frameGeneration.shown();
+        if (!o.deviceFrameGeneration && !pcOffered) return null;
+        com.limelight.preferences.FrameGenerationChoice deviceChoice = o.deviceFrameGenerationChoice != null
+                ? o.deviceFrameGenerationChoice : com.limelight.preferences.FrameGenerationChoice.OFF;
+        String deviceKey = o.deviceFrameGeneration ? deviceChoice.value : "-";
+        String pcKey = pcOffered ? (o.frameGeneration.on() + ":" + o.frameGeneration.rowsKey()) : "-";
+        return deviceKey + "||" + pcKey;
+    }
+
+    /** What stands under the PC part of the section. */
     String rowsKey() {
         return shown() ? note() + '|' + base() : null;
     }
@@ -143,21 +170,53 @@ public final class StreamMenuFrameGeneration {
                 R.string.frame_generation_base, R.drawable.ic_speed);
     }
 
-    /** Draws how it stands and the game's own frame rate; {@code host} runs the row. */
-    void addRows(ControlCenterPage view, StreamMenuModulePage.Host page) {
-        String note = note();
-        Entry entry = baseRow();
-        if (note.isEmpty() && entry == null) return;
+    /** Draws the unified Frame generation row, sub-choices and notes; {@code page} runs the rows. */
+    static void addUnifiedRows(Context context, ControlCenterPage view, StreamMenuModulePage.Host page, Options o) {
+        if (o.role != NvApp.Role.STREAM) return;
+        StreamMenuFrameGeneration pc = o.frameGeneration;
+        boolean pcOffered = pc != null && pc.shown();
+        if (!o.deviceFrameGeneration && !pcOffered) return;
+        com.limelight.preferences.FrameGenerationChoice deviceChoice = o.deviceFrameGenerationChoice != null
+                ? o.deviceFrameGenerationChoice : com.limelight.preferences.FrameGenerationChoice.OFF;
+        boolean deviceOn = o.deviceFrameGeneration && deviceChoice.on();
+        boolean pcOn = pcOffered && pc.on();
+        String sourceLabel = deviceOn
+                ? context.getString(R.string.frame_generation_source_device)
+                : pcOn
+                        ? context.getString(R.string.frame_generation_source_pc)
+                        : context.getString(R.string.settings_choice_off);
         LinearLayout group = view.addRowGroup();
-        if (entry != null) {
-            MenuRow row = view.addStatusRow(group, context.getString(R.string.frame_generation_base), base(), null);
-            // Half says what it is half of: too long to stand beside the name on a phone.
-            if (state.baseFps == NativeFrameGeneration.HALF) row.setDetail(context.getString(R.string.frame_generation_base), base());
-            page.put(entry, row);
-            row.setOnClickListener(pressed -> page.choose(entry));
-            view.addNote(group, context.getString(R.string.frame_generation_base_hint), false);
+        Entry topEntry = entry(pcOffered);
+        MenuRow topRow = view.addStatusRow(group, context.getString(R.string.frame_generation_menu_title), sourceLabel, null);
+        page.put(topEntry, topRow);
+        topRow.setOnClickListener(pressed -> page.choose(topEntry));
+        if (deviceOn) {
+            String[] names = context.getResources().getStringArray(R.array.frame_generation_choice_names);
+            String methodName = deviceChoice.ordinal() < names.length ? names[deviceChoice.ordinal()] : deviceChoice.value;
+            Entry methodEntry = StreamMenuCatalog.action(Section.DISPLAY, Item.DEVICE_FRAME_GENERATION,
+                    R.string.frame_generation_source_device, R.drawable.ic_view_rows);
+            MenuRow methodRow = view.addStatusRow(group, context.getString(R.string.frame_generation_source_device), methodName, null);
+            page.put(methodEntry, methodRow);
+            methodRow.setOnClickListener(pressed -> page.choose(methodEntry));
         }
-        if (!note.isEmpty()) view.addNote(group, note, state.failed());
+        if (pcOffered) {
+            Entry baseEntry = pcOn ? pc.baseRow() : null;
+            if (baseEntry != null) {
+                MenuRow row = view.addStatusRow(group, context.getString(R.string.frame_generation_base), pc.base(), null);
+                // Half says what it is half of: too long to stand beside the name on a phone.
+                if (pc.state.baseFps == NativeFrameGeneration.HALF) {
+                    row.setDetail(context.getString(R.string.frame_generation_base), pc.base());
+                }
+                page.put(baseEntry, row);
+                row.setOnClickListener(pressed -> page.choose(baseEntry));
+                view.addNote(group, context.getString(R.string.frame_generation_base_hint), false);
+            }
+            if (deviceOn && pcOn) {
+                view.addNote(group, context.getString(R.string.frame_generation_both), false);
+            }
+            String note = pc.note();
+            if (!note.isEmpty()) view.addNote(group, note, pc.state.failed());
+        }
     }
 
     /** Reads how it stands, as the menu opens. Not while a change is on its way: its answer comes. */
@@ -165,10 +224,20 @@ public final class StreamMenuFrameGeneration {
         if (host.offered() && asked == null) ask(null, 0, LOOKS);
     }
 
-    /** The switch, pressed. */
+    /** Sets Lossless Scaling on the PC on or off, after a change that is still on its way. */
+    public void setEnabled(boolean on) {
+        if (!shown() || on == on()) return;
+        if (asked != null) {
+            next = on == asked ? null : on;
+            host.refreshMenu();
+            return;
+        }
+        change(on, state.baseFps);
+    }
+
+    /** The switch, pressed: the other way from what it shows, also while the PC still has to answer. */
     public void toggle() {
-        if (!shown() || asked != null) return;
-        change(!on(), state.baseFps);
+        setEnabled(!on());
     }
 
     /** The game's own frame rate, pressed. */
@@ -225,7 +294,8 @@ public final class StreamMenuFrameGeneration {
 
     private void answered(NativeFrameGeneration answer, String failure, int looks) {
         boolean changed = asked != null;
-        asked = null;
+        Boolean then = next;
+        asked = next = null;
         if (answer == null) {
             LimeLog.warning("Generated frames: " + failure);
             // The menu stays as it was last known.
@@ -236,6 +306,8 @@ public final class StreamMenuFrameGeneration {
             if (waited && answer.failed()) host.say(context.getString(R.string.frame_generation_failed));
             if (answer.starting() && looks > 0) ask(null, LOOK_MS, looks - 1);
         }
-        host.refreshMenu();
+        // Without an answer the PC may have changed it all the same.
+        if (then != null && (answer == null || state.on != then)) change(then, state.baseFps);
+        else host.refreshMenu();
     }
 }

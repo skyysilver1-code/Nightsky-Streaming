@@ -332,6 +332,7 @@ fn the_30_extensions_follow_their_serverinfo_bits() {
         Feature::SharedFolders,
         Feature::Coop,
         Feature::MicOnly,
+        Feature::SpeakersOnly,
         Feature::ContinueHere,
         Feature::PcRestart,
         Feature::PcShutdown,
@@ -379,6 +380,41 @@ fn reading_the_native_capabilities_again_drops_what_the_host_stopped_offering() 
         .push(serde_json::Value::String("neural.frame_generation".into()));
     let merged = caps.with_native(&serde_json::from_value(legacy_caps).unwrap());
     assert!(merged.has(Feature::FileUpload) && merged.has(Feature::FileDownload));
+}
+
+#[test]
+fn quit_uses_paired_evidence_and_never_chooses_another_game() {
+    let identity = "42.30e6ba23-1050-46c1-8c28-994183afe3e0.2";
+    let caps = |paired: u8, value: &str| {
+        let xml = format!(
+            r#"<root status_code="200"><PairStatus>{paired}</PairStatus><GameQuitTarget>{value}</GameQuitTarget></root>"#
+        );
+        HostCapabilities::from_server_info_xml(&xml).unwrap()
+    };
+    assert_eq!(HostCapabilities::UNKNOWN.confirmed_quit(42).unwrap(), None);
+    assert!(!caps(0, identity).targeted_quit());
+    assert_eq!(caps(0, identity).quit_target(), None);
+    let known = caps(1, identity);
+    assert_eq!(
+        known.confirmed_quit(42).unwrap().unwrap().to_string(),
+        identity
+    );
+    assert!(known.confirmed_quit(43).is_err());
+    let saved = known.to_versioned_json().unwrap();
+    assert_eq!(HostCapabilities::from_versioned_json(&saved), known);
+    for unavailable in [
+        "none",
+        "",
+        "separate",
+        "42.30e6ba23-1050-46c1-8c28-994183afe3e0.stream",
+        "42.no-run.0",
+        "42.30e6ba23-1050-46c1-8c28-994183afe3e0.2x",
+    ] {
+        let supported = caps(1, unavailable);
+        assert!(supported.targeted_quit());
+        assert!(supported.quit_target().is_none());
+        assert!(supported.confirmed_quit(42).is_err());
+    }
 }
 
 #[test]
@@ -582,6 +618,45 @@ fn quick_suspend_needs_the_serverinfo_field_the_native_feature_and_launch_or_hos
     assert!(
         !on.with_native(&native("", true, true))
             .has(Feature::QuickSuspend)
+    );
+    let targeted = r#""session.targeted_quit""#;
+    let announced = HostCapabilities::from_server_info_xml(
+        &xml.replace("</root>", "<GameQuitTarget>none</GameQuitTarget></root>"),
+    )
+    .unwrap();
+    let supports = |caps: &HostCapabilities, features, launch, control| {
+        caps.with_native(&native(features, launch, control))
+            .has(Feature::TargetedQuit)
+    };
+    assert!(supports(&announced, targeted, true, true));
+    assert!(!supports(&off, targeted, true, true));
+    let incomplete = off.with_native(&native(targeted, true, true));
+    assert!(incomplete.targeted_quit());
+    assert!(incomplete.confirmed_quit(42).is_err());
+    assert!(!supports(&announced, targeted, true, false));
+    assert!(!supports(&announced, targeted, false, true));
+    assert!(!supports(&announced, "", true, true));
+    let end = r#""session.targeted_end""#;
+    let restore = |caps: &HostCapabilities, features, launch, control| {
+        caps.with_native(&native(features, launch, control))
+            .has(Feature::TargetedEnd)
+    };
+    assert!(restore(&announced, end, true, false));
+    assert!(!restore(&announced, end, false, true));
+    assert!(!restore(&announced, targeted, true, true));
+    assert!(!restore(&off, end, true, true));
+    let both = r#""session.quick_suspend","session.pause_and_play""#;
+    let switch = |features, launch, control| {
+        on.with_native(&native(features, launch, control))
+            .has(Feature::PauseAndPlay)
+    };
+    assert!(switch(both, true, false));
+    assert!(!switch(both, false, true));
+    assert!(!switch(listed, true, true));
+    assert!(!switch(r#""session.pause_and_play""#, true, false));
+    assert!(
+        !off.with_native(&native(both, true, true))
+            .has(Feature::PauseAndPlay)
     );
     // The cache keeps it.
     let cached = on.with_native(&native(listed, true, false));
@@ -1283,6 +1358,40 @@ fn screen_change_needs_exactly_the_version_this_client_speaks() {
         HostCapabilities::UNKNOWN.availability(Feature::ScreenChange),
         Availability::Unknown
     );
+}
+
+#[test]
+fn picking_the_monitor_a_stream_starts_on_needs_the_pc_to_list_it_and_launch() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let host = HostCapabilities::from_server_info_xml(xml).unwrap();
+    let native = |feature: &str, launch: bool| -> NativeCapabilities {
+        serde_json::from_str(&format!(
+            r#"{{"api_version":1,"host":{{"name":"RL","version":"8.0.0","unique_id":"rl"}},"features":["{feature}"],"permissions":{{"list":true,"view":true,"launch":{launch},"host_control":false}}}}"#
+        ))
+        .unwrap()
+    };
+    // Unknown until the PC's native capabilities answer: nothing is shown on a guess.
+    assert_eq!(
+        host.availability(Feature::LaunchMonitor),
+        Availability::Unknown
+    );
+    let offered = host.with_native(&native("session.launch_monitor", true));
+    assert!(offered.has(Feature::LaunchMonitor));
+    assert_eq!(
+        HostCapabilities::from_versioned_json(&offered.to_versioned_json().unwrap()),
+        offered
+    );
+    // Watching is not launching, and switching in a stream is another feature.
+    for caps in [
+        host.with_native(&native("session.launch_monitor", false)),
+        host.with_native(&native("session.monitor_switch", true)),
+    ] {
+        assert_eq!(
+            caps.availability(Feature::LaunchMonitor),
+            Availability::NEVER
+        );
+    }
 }
 
 #[test]

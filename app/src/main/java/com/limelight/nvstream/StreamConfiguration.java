@@ -29,6 +29,7 @@ public class StreamConfiguration {
     }
     
     private NvApp app;
+    private String pauseAndPlay;
     private int width, height;
     private int refreshRate;
     private int launchRefreshRate;
@@ -69,6 +70,7 @@ public class StreamConfiguration {
     private boolean probeFirstBitrate;
     // The user did not choose the bitrate, so a PyroWave stream starts at PyroWave's own default.
     private boolean automaticBitrate;
+    boolean measuredStart;
     // This client's cap on the bitrate (the mobile data limit), 0 for none; PyroWave's start stays under it.
     private int bitrateLimitKbps;
     private boolean sops;
@@ -94,6 +96,7 @@ public class StreamConfiguration {
     private int colorSpace;
     private boolean persistGamepadsAfterDisconnect;
     private boolean resumeOnly;
+    String shortcutTitle;
     private boolean joinRunning;
     private boolean allowIdleSessionEnd = true;
     private boolean automaticReconnect;
@@ -103,8 +106,20 @@ public class StreamConfiguration {
     public static class Builder {
         private StreamConfiguration config = new StreamConfiguration();
         
+        /** Opaque offer for this one launch, never a setting or permission to replace a game. */
+        public StreamConfiguration.Builder setPauseAndPlay(String generation) {
+            config.pauseAndPlay = generation;
+            return this;
+        }
+
         public StreamConfiguration.Builder setApp(NvApp app) {
             config.app = app;
+            return this;
+        }
+
+        /** Null for ordinary starts, empty for a shortcut without a name, which starts by its UUID or its number alone. */
+        public StreamConfiguration.Builder setShortcutTitle(String title) {
+            config.shortcutTitle = title;
             return this;
         }
 
@@ -195,6 +210,12 @@ public class StreamConfiguration {
         /** The bitrate above is the automatic one for a conventional codec; PyroWave starts at its own. */
         public StreamConfiguration.Builder setAutomaticBitrate(boolean automatic) {
             config.automaticBitrate = automatic;
+            return this;
+        }
+
+        /** The stream may use earlier speed measurements. This never runs a new probe. */
+        public StreamConfiguration.Builder setMeasuredStart(boolean measured) {
+            config.measuredStart = measured;
             return this;
         }
 
@@ -486,6 +507,8 @@ public class StreamConfiguration {
     public int getMaxPacketSize() {
         return maxPacketSize;
     }
+
+    public String getPauseAndPlay() { return pauseAndPlay; }
 
     public NvApp getApp() {
         return app;

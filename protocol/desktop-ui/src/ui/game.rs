@@ -1,8 +1,8 @@
-//! A game's page: the stage with its state, Play, Favourite and Options, then how it streams beside what it
-//! is.
+//! A game's page puts the artwork, time played and game information first. Stream controls
+//! stay together under a single disclosure.
 
 use super::design_tokens as t;
-use super::dialogs::{hide_keys_of, open_game_of, picture_of};
+use super::dialogs::{open_game_of, picture_of};
 use super::frame::Form;
 use super::glass;
 use super::home::{Known, MainAction, game_lines, live_running};
@@ -11,10 +11,16 @@ use super::*;
 use egui::Shape;
 
 mod about;
+pub(super) mod monitor;
 mod rows;
 
 /// What a row of the page does when chosen.
 enum RowAct {
+    Streams {
+        panel: Id,
+        open: bool,
+    },
+    Store(u32),
     Settings(nightjar_policy::http::App),
     QuitOnLeave {
         uuid: String,
@@ -48,8 +54,8 @@ enum RowAct {
     Update {
         app: u32,
     },
-    /// Settings' Controller section, the controller editor every game shares.
-    ControllerEditor,
+    /// The Controller section of the game's settings.
+    ControllerEditor(nightjar_policy::http::App),
     Nothing,
 }
 
@@ -79,6 +85,9 @@ impl GameRow {
     fn mark(&self) -> Option<Icon> {
         match self.act {
             RowAct::Nothing => None,
+            RowAct::Streams { open: true, .. } => Some(Icon::Up),
+            RowAct::Streams { open: false, .. } => Some(Icon::Down),
+            RowAct::Store(_) => Some(Icon::Download),
             RowAct::CopyLink(_) => Some(Icon::Link),
             RowAct::Picture(_) => Some(Icon::Picture),
             RowAct::Shortcut(_) => Some(Icon::Plus),
@@ -107,7 +116,7 @@ impl Launcher {
             self.leave();
             return;
         };
-        let sources: Vec<Source> = view.hosts.list.iter().map(Source::of).collect();
+        let sources = self.library_sources(view.hosts);
         let source = sources
             .iter()
             .find(|s| s.id == host_id)
@@ -130,6 +139,10 @@ impl Launcher {
             .map(|s| (s.source.as_str(), s.id.as_str()));
         let looked_up = crate::hosts::game_of(&game.title, game.game_id.as_deref(), store_ref);
         let facts_key = nightjar_policy::game_info::names::key(&looked_up.name, looked_up.steam);
+        let steam = looked_up
+            .steam
+            .and_then(|id| u32::try_from(id).ok())
+            .filter(|&id| id > 0);
         if view.hosts.facts_offered() && !view.hosts.facts_asked(&facts_key) {
             commands.push(Command::WantFacts(vec![looked_up]));
         }
@@ -149,10 +162,18 @@ impl Launcher {
             .as_ref()
             .filter(|_| problem.is_none() && state.detail.can_start)
             .map(|other| {
-                let words = trf(
-                    "{} is running. Playing this game quits it.",
-                    &[&at_sentence_start(other)],
-                );
+                // Only the PC can tell us during launch whether it can keep this game open.
+                let words = if host.info.as_ref().is_some_and(|info| {
+                    info.capabilities
+                        .has(nightjar_policy::http::Feature::PauseAndPlay)
+                }) {
+                    trf("{}, running", &[&at_sentence_start(other)])
+                } else {
+                    trf(
+                        "{} is running. Playing this game quits it.",
+                        &[&at_sentence_start(other)],
+                    )
+                };
                 Line::new(words, *ON_SURFACE_VARIANT).dot(*WARN).rows(2)
             });
         // That it ends another game is the one fact that matters then.
@@ -174,6 +195,7 @@ impl Launcher {
         let heading = ui.interact(placed.title, Id::unique("game-title"), Sense::hover());
         heading.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, &game.title));
         self.way_back(ui, view, placed.stage.top());
+        self.read_monitors(ui.ctx(), host, "page", commands);
         self.game_actions(
             ui,
             host,
@@ -196,16 +218,34 @@ impl Launcher {
         ui.add_space(match form {
             _ if placed.upright => space::XXL,
             Form::Desktop => space::L,
-            _ => space::S,
+            _ => space::XS,
         });
-        let facts = view.hosts.facts(&facts_key);
+        let facts = view
+            .hosts
+            .facts(&facts_key)
+            .filter(|f| about::says_something(f));
+        let personal = about::personal(source, game, steam);
+        let store = if facts.is_none_or(|f| f.steam_id.is_none())
+            && host.paired()
+            && library::has_list_access(host)
+        {
+            steam.and_then(|id| rows::store_lookup(view.hosts, id, &facts_key, commands))
+        } else {
+            None
+        };
         let page = ui.available_rect_before_wrap();
         let gap = if form == Form::Desktop {
             space::XXXL
         } else {
             space::XXL
         };
-        let about = facts.is_some_and(about::says_something);
+        let clips = self.dvr_clips.state_for(host_id).is_some_and(|open| {
+            open.clips.iter().any(|clip| {
+                clip.app_title == game.title && rubylight_native_api::dvr::valid_clip_id(&clip.id)
+            })
+        });
+        let info = facts.is_some() || !personal.is_empty() || store.is_some();
+        let about = info || clips;
         let beside = about && page.width() >= COLUMNS_FROM && !frame::is_narrow(ui.ctx());
         // iPhone Duo open and held sideways: a column at each side of its fold.
         let columns = safe_area::duo_columns(ui.ctx(), page.left(), page.right());
@@ -229,10 +269,54 @@ impl Launcher {
                 .max_rect(rect)
                 .layout(Layout::top_down(Align::Min))
         };
-        ui.scope_builder(room(left), |ui| {
-            ui.set_max_width(left.width().min(ROWS_MOST));
-            column_heading(ui, tr("Stream & controls"));
-            let rows = self.game_rows(host, source, game, &state, update, &sources);
+        if about {
+            ui.scope_builder(room(left), |ui| {
+                ui.set_max_width(left.width().min(ROWS_MOST));
+                if clips {
+                    column_heading(ui, tr("Clips"));
+                    self.clip_rows(ui, host_id, |clip| clip.app_title == game.title);
+                    ui.add_space(space::XL);
+                }
+                if info {
+                    about::show(ui, facts, personal, self.tv);
+                }
+                if let Some(store) = store {
+                    self.paint_rows(ui, &[store], host, commands);
+                    flush_group_run(ui.ctx());
+                }
+                bottom = ui.cursor().top();
+            });
+        }
+        let controls = if about && !beside {
+            right.with_min_y(bottom + space::XXL)
+        } else {
+            right
+        };
+        ui.scope_builder(room(controls), |ui| {
+            ui.set_max_width(controls.width().min(ROWS_MOST));
+            column_heading(ui, tr("Options"));
+            let mut rows = self.game_rows(host, source, game, &state, update, &sources);
+            let panel = Id::unique(("game-streams", host_id, app_id, &game.install_id));
+            let open = ui.data(|d| d.get_temp::<bool>(panel)).unwrap_or_default();
+            let at = usize::from(
+                rows.first()
+                    .is_some_and(|row| matches!(row.act, RowAct::Update { .. })),
+            );
+            rows.insert(
+                at,
+                GameRow {
+                    key: "stream".into(),
+                    label: tr("Stream settings").to_owned(),
+                    sub: None,
+                    brief: None,
+                    said: None,
+                    enabled: true,
+                    act: RowAct::Streams { panel, open },
+                },
+            );
+            if open {
+                rows.splice(at + 1..at + 1, self.stream_controls(host, &state));
+            }
             self.paint_rows(ui, &rows, host, commands);
             flush_group_run(ui.ctx());
             let end = ui.cursor().top();
@@ -240,23 +324,12 @@ impl Launcher {
                 ui,
                 &host.native.hub,
                 game.app_id,
-                left.left(),
-                left.left() + ui.available_width(),
+                controls.left(),
+                controls.left() + ui.available_width(),
                 end,
             );
-            bottom = notice.max(end);
+            bottom = bottom.max(notice.max(end));
         });
-        if let Some(facts) = facts.filter(|_| about) {
-            let right = if beside {
-                right
-            } else {
-                right.with_min_y(bottom + space::XXL)
-            };
-            ui.scope_builder(room(right), |ui| {
-                about::show(ui, facts, self.tv);
-                bottom = bottom.max(ui.min_rect().bottom());
-            });
-        }
         ui.advance_cursor_after_rect(Rect::from_min_max(page.min, pos2(page.right(), bottom)));
     }
 
@@ -293,8 +366,9 @@ impl Launcher {
         }
     }
 
-    /// Resume or Play, or what the PC needs first, then Favourite and Options. Where there is no room for
-    /// their words the two are icons, and on a phone they go under a main button that needs the width.
+    /// Resume or Play, or what the PC needs first, then the monitor it starts on where there is a
+    /// choice, Favourite and Options. Where there is no room for their words these are icons, and on
+    /// a phone they go under a main button that needs the width.
     #[allow(clippy::too_many_arguments)]
     fn game_actions(
         &mut self,
@@ -318,52 +392,73 @@ impl Launcher {
         };
         let star_said = tr(star_does);
         let star_icon = if starred { Icon::StarOn } else { Icon::Star };
-        let quiet = |icon: Icon, words: &'static str, said: &'static str| {
-            Face::new(Some(icon), words, Tone::Quiet, Size::STAGE)
-                .said(said)
-                .on_art(placed.over_art)
-        };
-        let retry = quiet(Icon::Refresh, tr("Try again"), tr("Try again"));
+        let retry = quiet(Icon::Refresh, tr("Try again"), tr("Try again"), placed);
         let retry_w = if problem {
             retry.width(ui) + ACTION_GAP
         } else {
             0.0
         };
-        let worded = [
-            quiet(star_icon, tr("Favourite"), star_said),
-            quiet(Icon::Sliders, tr("Options"), tr("Options")),
+        let target = GameTarget::Library {
+            app: game.app_id,
+            favourite: false,
+        };
+        // Nothing to choose while Play is off.
+        let monitors = if state.can_play {
+            self.monitors_for(host, target)
+        } else {
+            &[]
+        };
+        let picked = host.record.launch_monitor.as_deref();
+        let monitor = (!monitors.is_empty()).then(|| monitor::pill(ui, monitors, picked));
+        let monitor_face = |worded: bool| {
+            monitor.as_ref().map(|pill| {
+                let words = if worded { pill.words.as_str() } else { "" };
+                quiet(Icon::Monitor, words, &pill.said, placed)
+            })
+        };
+        let words = [
+            quiet(star_icon, tr("Favourite"), star_said, placed),
+            quiet(Icon::Sliders, tr("Options"), tr("Options"), placed),
         ];
-        let words_w = worded.map(|face| face.width(ui));
+        let icons = [
+            quiet(star_icon, "", star_said, placed),
+            quiet(Icon::Sliders, "", tr("Options"), placed),
+        ];
+        // From the most words to none. The monitor keeps its name the longest: the others' icons
+        // say what they do.
+        let mut ways: Vec<Vec<Face<'_>>> = Vec::new();
+        for (worded, rest) in [(true, words), (true, icons), (false, icons)] {
+            ways.push(monitor_face(worded).into_iter().chain(rest).collect());
+        }
+        let count = ways[0].len() as f32;
         let phone = Form::of(ui.ctx()) == Form::Phone;
         let whole = room.width() - retry_w;
-        let beside_icons = whole - 2.0 * (height + ACTION_GAP);
+        let beside_icons = whole - count * (height + ACTION_GAP);
         let most = if phone { whole } else { beside_icons };
         let main: MainAction = self.main_action(ui, host, game, state, most);
         let main_w = main.face().width(ui);
         let under = phone && MainAction::least_width(ui, main.label) > beside_icons;
-        let half = (room.width() - ACTION_GAP) / 2.0;
-        let fits = if under {
-            words_w.iter().all(|width| *width <= half)
-        } else {
-            !phone && main_w + words_w.iter().sum::<f32>() + 2.0 * ACTION_GAP <= whole
+        let share = (room.width() - (count - 1.0) * ACTION_GAP) / count;
+        let fits = |faces: &[Face<'_>]| {
+            let mut widths = faces.iter().map(|face| face.width(ui));
+            if under {
+                widths.all(|width| width <= share)
+            } else {
+                !phone && main_w + widths.sum::<f32>() + count * ACTION_GAP <= whole
+            }
         };
-        let faces = if fits {
-            worded
-        } else {
-            [
-                quiet(star_icon, "", star_said),
-                quiet(Icon::Sliders, "", tr("Options")),
-            ]
-        };
-        let widths = if under {
-            [half; 2]
-        } else {
-            faces.map(|face| face.width(ui))
-        };
+        let faces = ways
+            .iter()
+            .find(|faces| fits(faces))
+            .unwrap_or_else(|| ways.last().expect("the icons"));
+        let widths: Vec<f32> = faces
+            .iter()
+            .map(|face| if under { share } else { face.width(ui) })
+            .collect();
         let width = if under {
             whole
         } else {
-            let left = (whole - widths[0] - widths[1] - 2.0 * ACTION_GAP).max(height);
+            let left = (whole - widths.iter().sum::<f32>() - count * ACTION_GAP).max(height);
             if phone { left } else { main_w.min(left) }
         };
         let mut next = room.min;
@@ -405,8 +500,26 @@ impl Launcher {
                 commands.push(Command::ReadAppsAgain(host.id));
             }
         }
-        let rect = place(widths[0], under);
-        let r = button_in(ui, rect, Id::unique("game-star"), faces[0], star.is_some())
+        let mut buttons = faces.iter().zip(&widths);
+        let mut next_row = under;
+        if let Some(pill) = &monitor {
+            let (face, width) = buttons.next().expect("the monitor's face");
+            let rect = place(*width, std::mem::take(&mut next_row));
+            let r = button_in(ui, rect, Id::unique("game-monitor"), *face, true)
+                .on_hover_text(&pill.said);
+            self.focus_item(&r, "monitor", std::mem::take(&mut first));
+            if r.clicked() {
+                let menu = Dialog::MonitorMenu {
+                    host: host.id,
+                    game: target,
+                    play: false,
+                };
+                self.open_menu(menu, Anchor::Under(rect), "monitor".into());
+            }
+        }
+        let (face, width) = buttons.next().expect("Favourite's face");
+        let rect = place(*width, next_row);
+        let r = button_in(ui, rect, Id::unique("game-star"), *face, star.is_some())
             .on_hover_text(star_said);
         self.focus_item(
             &r,
@@ -421,8 +534,9 @@ impl Launcher {
         if let Some(anchor) = menu_request_going(ui, &r, None, star_does) {
             self.open_menu(options(), anchor, "favourite".into());
         }
-        let rect = place(widths[1], false);
-        let r = button_in(ui, rect, Id::unique("game-options"), faces[1], true);
+        let (face, width) = buttons.next().expect("Options' face");
+        let rect = place(*width, false);
+        let r = button_in(ui, rect, Id::unique("game-options"), *face, true);
         self.focus_item(&r, "options", std::mem::take(&mut first));
         if r.clicked() {
             self.open_menu(options(), Anchor::Below(rect), "options".into());
@@ -431,6 +545,13 @@ impl Launcher {
             ui.advance_cursor_after_rect(Rect::from_min_max(room.min, rect.max));
         }
     }
+}
+
+/// A button beside the main one.
+fn quiet<'a>(icon: Icon, words: &'a str, said: &'a str, placed: &Placed) -> Face<'a> {
+    Face::new(Some(icon), words, Tone::Quiet, Size::STAGE)
+        .said(said)
+        .on_art(placed.over_art)
 }
 
 /// The menu with everything else a game offers.
@@ -444,7 +565,7 @@ fn options_of(host: u64, app: u32) -> Dialog {
     }
 }
 
-/// The heading of one of the page's columns, 12 over what it names.
+/// The heading of one of the page's columns, 12 over what it names, and 8 where the screen is low.
 fn column_heading(ui: &mut Ui, words: &str) -> Rect {
     let galley =
         ui.painter()
@@ -454,6 +575,10 @@ fn column_heading(ui: &mut Ui, words: &str) -> Rect {
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, words));
     let at = pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(at, galley, *ON_SURFACE);
-    ui.add_space(space::M);
+    ui.add_space(if Form::of(ui.ctx()).is_low() {
+        space::S
+    } else {
+        space::M
+    });
     rect
 }

@@ -2,11 +2,34 @@
 
 use super::*;
 
+/// A reconnect keeps the new ceiling and requests the previous step once video arrives.
+fn initial_quality(
+    reconfigure: bool,
+    settings: &Settings,
+    ceiling: Reconfigure,
+    resume: Option<Reconfigure>,
+) -> Result<Option<quality::Quality>, nightjar_policy::quality::QualityError> {
+    if !reconfigure || settings.adaptive_quality == QualityMode::Off {
+        return Ok(None);
+    }
+    let mut policy = quality::Quality::new(
+        settings.adaptive_quality,
+        ceiling,
+        settings.quality_min_short_edge,
+        settings.quality_min_fps,
+        0,
+    )?;
+    if let Some(step) = resume {
+        policy.resume_at(step);
+    }
+    Ok(Some(policy))
+}
+
 impl Streaming {
     /// `locked`: the computer is locked as the stream begins (a reconnect during it), so it is
     /// silent and its microphone stays closed until the unlock.
     pub fn new(
-        connecting: Connecting,
+        mut connecting: Connecting,
         mut session: Session,
         facts: Facts,
         display: Display,
@@ -54,7 +77,7 @@ impl Streaming {
             eprintln!("nightjar: text field: could not ask for notices: {error}");
         }
         let settings = connecting.settings.clone();
-        let mic_refused = connecting.plan.mic_only && !session.microphone_available();
+        let mic_refused = connecting.plan.mic_only() && !session.microphone_available();
         let facts_host = facts.host_name.clone();
         let mut muted_before_lock = None;
         let microphone_muted = input::lock_mutes(
@@ -68,14 +91,17 @@ impl Streaming {
                 .background_muted
                 .store(true, Ordering::Relaxed);
         }
-        let microphone = if settings.microphone
+        let microphone = if !connecting.plan.speakers_only()
+            && settings.microphone
             && !microphone_muted
             && facts.role != AppRole::RemoteMonitor
+            && !(cfg!(any(target_os = "ios", target_os = "tvos"))
+                && crate::ios_bridge::audio_is_interrupted())
         {
             if session.microphone_available() {
                 match microphone::Microphone::open(
                     connecting.shared.clone(),
-                    microphone::echo_for(connecting.plan.mic_only, settings.mic_echo_cancel),
+                    microphone::echo_for(connecting.plan.mic_only(), settings.mic_echo_cancel),
                     settings.mic_gain,
                     mic_dsp::Choice::of(&settings),
                     &settings.mic_input_device,
@@ -103,47 +129,29 @@ impl Streaming {
             height: facts.height as u16,
             fps_millihz: facts.fps as u32 * 1000,
         };
-        let mut quality_mode = if facts.reconfigure {
-            settings.adaptive_quality
-        } else {
-            QualityMode::Off
-        };
-        let mut quality_failed = false;
-        let quality_policy = match quality_mode {
-            QualityMode::Off => None,
-            _ => match quality::Quality::new(
-                quality_mode,
-                mode,
-                settings.quality_min_short_edge,
-                settings.quality_min_fps,
-                0,
-            ) {
-                Ok(mut policy) => {
-                    // After an automatic reconnect it returns to the step it had reached.
-                    if let Some(step) = connecting.plan.resume_quality {
-                        policy.resume_at(step);
-                    }
-                    Some(policy)
-                }
-                Err(error) => {
-                    eprintln!(
-                        "nightjar: automatic quality off for {}x{}@{}: {error}",
-                        facts.width, facts.height, facts.fps
-                    );
-                    quality_mode = QualityMode::Off;
-                    quality_failed = true;
-                    None
-                }
-            },
+        let (quality_policy, quality_failed) = match initial_quality(
+            facts.reconfigure,
+            &settings,
+            mode,
+            connecting.plan.resume_quality,
+        ) {
+            Ok(policy) => (policy, false),
+            Err(error) => {
+                eprintln!(
+                    "nightjar: automatic quality off for {}x{}@{}: {error}",
+                    facts.width, facts.height, facts.fps
+                );
+                (None, true)
+            }
         };
         let rate_change = facts.rate_change.then(|| {
-            let hint = settings.lower_bitrate.client_hints();
-            let mut rates = rate_change::RateChange::new(
+            let mut rates = rate_change::RateChange::for_session(
                 bitrate_kbps,
                 facts.fps.max(1) as u32 * 1000,
-                hint,
+                settings.lower_bitrate,
                 connecting.plan.bitrate_limit_kbps,
-                0,
+                connecting.plan.bitrate_before_manual.is_some(),
+                connecting.plan.resume_bitrate_kbps,
             );
             if facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
                 rates.set_hint_floor_kbps(nightjar_policy::pyrowave::minimum_kbps(
@@ -151,23 +159,6 @@ impl Streaming {
                     facts.height.max(1) as u32,
                     facts.fps.max(1) as u32,
                 ));
-            }
-            // A reconnect is a new session on the PC, whose controllers lower the bitrate again: Never,
-            // and a bitrate the player chose before it, are sent once more.
-            if rate_change::takeover_at_start(
-                settings.lower_bitrate.keeps(),
-                connecting.plan.bitrate_before_manual.is_some(),
-                hint,
-            ) {
-                rates.keep_bitrate();
-            }
-            // The player's bitrate came from this PC's answers: Keep my bitrate keeps it, whatever the query answers.
-            if connecting.plan.bitrate_before_manual.is_some() {
-                rates.chosen_before(bitrate_kbps);
-            }
-            // After an automatic reconnect the client-hint controller returns to the rate it had cut to.
-            if let Some(kbps) = connecting.plan.resume_bitrate_kbps {
-                rates.resume_hint(kbps);
             }
             rates
         });
@@ -233,20 +224,11 @@ impl Streaming {
                 vrr_sync.label()
             );
         }
-        // `NIGHTJAR_VRR_LFC=1` has the stream repeat pictures for a VRR panel itself
-        // (`lfc::Keeper`), `count` only counts the pictures that meet a scan under way; without
-        // it the stream reads no scan line for this. The scan line is read on Windows.
-        let lfc_mode = std::env::var("NIGHTJAR_VRR_LFC").ok();
-        let lfc_repeats = lfc_mode
-            .as_deref()
-            .is_some_and(|mode| connect::flag_value(mode) == Some(true));
-        let lfc_counts = lfc_mode
-            .as_deref()
-            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("count"));
-        let vrr_lfc = cfg!(windows)
-            && connecting.plan.vrr
-            && connecting.pacing != PacingMode::Vsync
-            && (lfc_repeats || lfc_counts);
+        // Whether the stream repeats pictures for a VRR panel itself (`lfc::Repeats`), from the
+        // scan line, which is read on Windows.
+        let repeats = lfc::Repeats::choose(std::env::var("NIGHTJAR_VRR_LFC").ok().as_deref());
+        let vrr_lfc =
+            cfg!(windows) && connecting.plan.vrr && repeats.runs(connecting.pacing, vrr_sync);
         if matches!(vrr_sync, present::VrrSync::Scan | present::VrrSync::Blank) && !vrr_check {
             eprintln!(
                 "nightjar: VRR sync {} reads the scan line; the display check's verdict changes no pacing on this stream",
@@ -279,6 +261,7 @@ impl Streaming {
         let direct_motion = direct_motion::DirectMotion::new(
             session.input_handle(),
             facts.touch || cfg!(target_os = "ios"),
+            cfg!(target_os = "macos") && settings.raw_mouse,
         );
         let warp_presenter = facts.frame_warp.clone().map(|warp| {
             if facts.fps > 0 {
@@ -302,6 +285,13 @@ impl Streaming {
                 auto.policy.locked() == Some(nightjar_policy::cursor_mode::Mode::Absolute)
             });
         let reconnect_recovery = connecting.plan.recovery.is_some();
+        let remote_pointer = remote_pointer::RemotePointer::start(
+            cfg!(target_os = "tvos"),
+            settings.siri_remote_pointer,
+            connecting.host_id,
+            connecting.plan.app.id,
+            reconnect_recovery,
+        );
         let dvr = facts.stream_dvr.then(dvr::Dvr::default);
         let spatial_sound = spatial_sound::Live::new(
             &facts.spatial_sound,
@@ -344,6 +334,8 @@ impl Streaming {
             connecting.plan.display_name.clone(),
         );
         let mut streaming = Self {
+            remote_pointer,
+            audio_session: connecting.audio_session.take(),
             usb,
             usb_refused,
             direct_motion,
@@ -435,7 +427,7 @@ impl Streaming {
             #[cfg(target_os = "linux")]
             gamescope_fifo: present::FifoWatch::default(),
             #[cfg(target_os = "linux")]
-            grid_presents: false,
+            newest_presents: false,
             phase_steady_windows: std::env::var("NIGHTJAR_PHASE_STEADY_WINDOWS").ok().and_then(|windows| windows.parse().ok()).unwrap_or(phase::STEADY_WINDOWS),
             scan_waits: (0, 0),
             scan_tally: scan_sync::Tally::default(),
@@ -445,7 +437,7 @@ impl Streaming {
             scan_settles: env_flag("NIGHTJAR_VRR_SETTLE") != Some(false),
             keeper: None,
             keeper_on: false,
-            keeper_repeats: lfc_repeats,
+            repeats,
             flip_guard: present::FlipGuard::default(),
             overlay_visible: settings.overlay,
             virtual_keyboard_visible: false,
@@ -492,7 +484,7 @@ impl Streaming {
             confined_rect: None,
             settings,
             microphone,
-            cursor: cursor::Cursor::default(),
+            cursor: cursor::Cursor::for_system(),
             cursor_warning: false,
             text_field: text_field::TextField::default(),
             ime_guard: ime_guard::StreamImeGuard::default(),
@@ -500,8 +492,7 @@ impl Streaming {
             clipboard_busy: false,
             clipboard_sync: None,
             clipboard_async_tx: None,
-            command_busy: false,
-            last_command: None,
+            command: Default::default(),
             audio_status: ([0; 16], Instant::now() - Duration::from_secs(1)),
             controller_mouse_active: false,
             controller_mouse_next_tick: None,
@@ -531,7 +522,6 @@ impl Streaming {
             rate_change,
             dvr,
             party_audio,
-            quality_mode,
             quality_policy,
             quality_ceiling: mode,
             decode_window_us: session::now_us(),
@@ -558,16 +548,20 @@ impl Streaming {
             settings_after: None,
             settings_asked: false,
             closes_app: false,
+            sound_unsaved: false,
             statistics: VecDeque::new(),
             menu_visible: false,
+            menu_turn: MenuTurn::default(),
             session_page_open: false,
             session_page_busy: false,
             close_session_page_requested: false,
             quit_on_leave: false,
             shortcut_sheet: None,
             keys_down: HashSet::new(),
+            pending_macro: Default::default(),
             shortcut_held: None,
             mouse_down: HashSet::new(),
+            physical_left_in_mouse_down: false,
             touch: touch::Touch::default(),
             taps_kept: finger_taps::system_keeps_taps(),
             touchpad: touchpad::Touchpad::default(),
@@ -612,11 +606,23 @@ impl Streaming {
             surface_line: render::SurfaceLine::default(),
             capture_wanted: false,
             needs_redraw: true,
+            #[cfg(any(windows, target_os = "linux"))]
+            pointer_refresh: pointer_refresh::PointerRefresh::new(cfg!(windows)),
+            #[cfg(target_os = "linux")]
+            even_refresh: Default::default(),
+            #[cfg(target_os = "linux")]
+            on_wayland: super::pointer_refresh::on_wayland(),
+            #[cfg(target_os = "linux")]
+            turns: false,
+            #[cfg(target_os = "linux")]
+            turns_said: false,
             overlay_redraw_at: None,
             hdr_output: hdr_stream.then(|| HdrOutput::new(true)),
             reported_on_planes: false,
             timings: VecDeque::new(),
             frame_warp: warp_presenter,
+            // By the first pass of the loop, as the setting says (`frame_gen::setting`).
+            frame_gen: None,
             lut: color_lut,
             split: None,
             lens: render::Lens::default(),
@@ -659,7 +665,9 @@ impl Streaming {
             client.cancel_pending_requests();
         }
         self.raise_all_keys_with_pad_mask(pads.active_mask());
-        self.session.input(|q| pads.release(q));
+        if !self.audio_only() {
+            self.session.input(|q| pads.release(q));
+        }
         self.text_field.stop(window);
         self.set_capture(window, false);
         self.ime_guard.restore();
@@ -678,12 +686,14 @@ impl Streaming {
         self.cursor.clear();
         crate::sdl::alt_f4_to_host(false);
         crate::sdl::keep_screen_awake(false);
-        for controller in 0..16 {
-            if self.audio_status.0[usize::from(controller)] != 0 {
-                let _ = self.session.send(ClientMessage::ControllerAudioStatus {
-                    controller,
-                    flags: 0,
-                });
+        if self.sends_controllers() {
+            for controller in 0..16 {
+                if self.audio_status.0[usize::from(controller)] != 0 {
+                    let _ = self.session.send(ClientMessage::ControllerAudioStatus {
+                        controller,
+                        flags: 0,
+                    });
+                }
             }
         }
         // SAFETY: a live window.
@@ -694,6 +704,11 @@ impl Streaming {
         phase::reset_display_timing();
         self.taken_frames.clear();
         clear_shared_pictures(&self.shared);
+        // What it keeps on the renderer's device goes before the renderer. On Linux that waits for its
+        // thread. On Windows threads of their own let go, and hold the device until they are done.
+        if let Some(own) = self.frame_gen.take() {
+            eprintln!("nightjar: frame generation: {}", own.summary());
+        }
         self.upscaler = None;
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
@@ -706,7 +721,7 @@ impl Streaming {
             crate::ios_bridge::stop_haptics();
             crate::ios_bridge::set_device_motion_enabled(false);
             crate::ios_bridge::set_hdr_brightness(ui_win, false);
-            crate::ios_bridge::deactivate_audio_session();
+            self.audio_session = None;
         }
         #[cfg(windows)]
         {
@@ -716,15 +731,20 @@ impl Streaming {
         self.monitor.drop_canvas();
         self.texture.destroy();
         watch.next("reading the stream's last numbers");
+        if let Some(warp) = &self.facts.frame_warp
+            && let Some(summary) = warp.cover_summary()
+        {
+            eprintln!("nightjar: motion cover: {summary}");
+        }
         if self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
-            eprintln!("nightjar: decoder {}", lock(&self.shared.decoder_name));
+            eprintln!("nightjar: decoder {}", lock(&self.shared.decoder).name);
         }
         if let Some(summary) = self.texture.pyrowave_stages.summary() {
             eprintln!("nightjar: PyroWave presenter stages {summary} (CPU submit time)");
         }
         #[cfg(target_os = "linux")]
         {
-            self.glass.poll(session::now_us());
+            self.take_glass_answers();
             for line in self.glass.lines() {
                 eprintln!("nightjar: {line}");
             }
@@ -732,6 +752,17 @@ impl Streaming {
         #[cfg(any(target_os = "linux", windows))]
         if let Some(line) = self.evenness_line() {
             eprintln!("nightjar: evenness: {line}");
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.pointer_refresh.count > 0 {
+            eprintln!(
+                "nightjar: pointer: submitted {} refreshes for pointer movement on this VRR screen",
+                self.pointer_refresh.count
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(line) = self.even_refresh.line() {
+            eprintln!("nightjar: {line}");
         }
         #[cfg(target_os = "linux")]
         {
@@ -826,6 +857,14 @@ impl Streaming {
                 .audio_devices_changed
                 .fetch_add(1, Ordering::AcqRel);
         }
+        if route_gen != self.mobile.last_mic_route_gen
+            && !crate::ios_bridge::audio_is_interrupted()
+        {
+            self.mobile.last_mic_route_gen = route_gen;
+            if let Some(mic) = &mut self.microphone {
+                mic.note_audio_devices_changed();
+            }
+        }
         let pencil_taps = crate::ios_bridge::take_pencil_taps();
         for _ in 0..pencil_taps {
             self.mobile
@@ -846,6 +885,7 @@ impl Streaming {
         let onscreen_motion = crate::gamepad::device_motion(&self.settings)
             && !physical_pad_has_gyro
             && self.onscreen_pad_shown(pads);
+        let device_gyro = !physical_pad_has_gyro && !self.menu_visible && self.sends_controllers();
         let host_touch = self.facts.touch;
         let rumble_allowed = self.rumble_allowed();
         let settings = &self.settings;
@@ -858,7 +898,7 @@ impl Streaming {
                 viewport,
                 ref_size,
                 host_touch,
-                physical_pad_has_gyro,
+                device_gyro,
                 rumble_allowed,
                 pads,
                 q,
@@ -879,42 +919,65 @@ impl Streaming {
     /// Suspends stream input, mic/audio session, and device haptics/sensors when iOS enters the
     /// background so no keys, buttons, touches, or GPU/audio resources hang while suspended.
     pub fn suspend_for_background(&mut self, window: *mut SDL_Window, pads: &mut Gamepads) {
+        self.remote_pointer.suspended = true;
         self.microphone = None;
         self.mobile.ios_audio_mic_state = None;
         pads.stop_rumble();
         self.raise_all_keys_with_pad_mask(pads.active_mask());
-        self.session.input(|q| pads.release(q));
+        if !self.audio_only() {
+            self.session.input(|q| pads.release(q));
+        }
         self.text_field.stop(window);
         self.shared.background_muted.store(true, Ordering::Relaxed);
         let ui_window = crate::ios_bridge::uikit_window(window);
         crate::ios_bridge::stop_haptics();
         crate::ios_bridge::set_device_motion_enabled(false);
         crate::ios_bridge::set_hdr_brightness(ui_window, false);
-        crate::ios_bridge::deactivate_audio_session();
+        self.mobile.brightness_boosted = false;
+        if let Some(hold) = &mut self.audio_session {
+            hold.release();
+        }
     }
 
-    /// Resumes stream sensors, audio session/playback, mic, HDR brightness, and requests a fresh
+    /// Resumes stream sensors, audio session/playback and mic, and requests a fresh
     /// IDR keyframe when iOS returns to the foreground.
     pub fn resume_from_foreground(&mut self, window: *mut SDL_Window) {
+        self.remote_pointer.suspended = false;
         self.shared.background_muted.store(false, Ordering::Relaxed);
         self.mobile.resumed_at = Some(Instant::now());
+        #[cfg(target_os = "ios")]
+        {
+            self.mobile.awaiting_picture =
+                !self.audio_only() && self.facts.role != AppRole::InputOnly;
+            if self.focused
+                && self.captured
+                && !self.overlay_capture.any_open()
+                && !self.agent_approval_holds_cursor
+            {
+                self.set_capture(window, true);
+            }
+        }
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let with_mic = self.settings.microphone
                 && !self.microphone_muted
                 && self.facts.role != AppRole::RemoteMonitor
                 && self.session.microphone_available();
-            crate::ios_bridge::configure_audio_session(with_mic, self.settings.mic_allow_bluetooth);
+            match &mut self.audio_session {
+                Some(hold) => hold.reconfigure(with_mic, self.settings.mic_allow_bluetooth),
+                None => {
+                    self.audio_session = Some(crate::ios_bridge::AudioSessionGuard::acquire(
+                        with_mic,
+                        self.settings.mic_allow_bluetooth,
+                    ));
+                }
+            }
             self.mobile.ios_audio_mic_state = Some((with_mic, self.settings.mic_allow_bluetooth));
         }
         self.shared
             .audio_devices_changed
             .fetch_add(1, Ordering::AcqRel);
         let ui_window = crate::ios_bridge::uikit_window(window);
-        // The device shows no picture while a monitor has it.
-        if self.settings.hdr && self.settings.hdr_max_brightness && !self.on_monitor() {
-            crate::ios_bridge::set_hdr_brightness(ui_window, true);
-        }
         if self.settings.gamepad_motion_fallback && self.settings.controller_motion {
             crate::ios_bridge::set_device_motion_enabled(true);
         }
@@ -934,6 +997,65 @@ fn clear_shared_pictures(shared: &Shared) {
 }
 
 #[cfg(test)]
+mod quality_start_tests {
+    use super::*;
+
+    fn detail() -> Settings {
+        Settings {
+            adaptive_quality: QualityMode::Detail,
+            quality_min_short_edge: 720,
+            quality_min_fps: 30,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn invalid_mode_is_only_an_error_when_automatic_quality_can_run() {
+        let mut settings = detail();
+        let invalid = Reconfigure {
+            width: 0,
+            height: 0,
+            fps_millihz: 0,
+        };
+        assert!(matches!(
+            initial_quality(false, &settings, invalid, None),
+            Ok(None)
+        ));
+        assert!(matches!(
+            initial_quality(true, &settings, invalid, None),
+            Err(nightjar_policy::quality::QualityError::InvalidStream)
+        ));
+        settings.adaptive_quality = QualityMode::Off;
+        assert!(matches!(
+            initial_quality(true, &settings, invalid, None),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn reconnect_requests_the_previous_step_once_after_video_arrives() {
+        let ceiling = quality::target(1920, 1080, 60_000).unwrap();
+        let step = quality::target(1920, 1080, 45_000).unwrap();
+        let mut policy = initial_quality(true, &detail(), ceiling, Some(step))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(policy.sample(&Stats::default(), true, None), None);
+        let mut video = Stats {
+            recent_video: true,
+            now_ms: 1000,
+            ..Stats::default()
+        };
+        assert_eq!(policy.sample(&video, true, None), Some(step));
+        assert_eq!(policy.current(), Some(ceiling));
+        policy.applied(step, 1000).unwrap();
+        assert_eq!(policy.current(), Some(step));
+        video.now_ms = 2000;
+        assert_eq!(policy.sample(&video, true, None), None);
+    }
+}
+
+#[cfg(test)]
 mod pipeline_finish_cleanup_tests {
     use super::*;
 
@@ -949,6 +1071,7 @@ mod pipeline_finish_cleanup_tests {
             late: false,
             uploaded: false,
             phase_sampled: false,
+            host_timed: false,
         });
 
         clear_shared_pictures(&shared);

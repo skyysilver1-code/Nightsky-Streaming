@@ -1,6 +1,7 @@
 package com.limelight.console;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.res.Configuration;
 import android.view.View;
 import android.view.ViewParent;
@@ -10,6 +11,7 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.limelight.R;
+import com.limelight.ui.GlassForm;
 import com.limelight.ui.InputSource;
 import com.limelight.ui.Motion;
 import com.limelight.ui.PageMetrics;
@@ -53,6 +55,7 @@ final class HomeFocusManager {
     private final Host host;
     private int columns = 2;
     private int lastWidthPx;
+    private int modelVersion;
 
     HomeFocusManager(Host host) {
         this.host = host;
@@ -74,6 +77,18 @@ final class HomeFocusManager {
         }
     }
 
+    /**
+     * How wide a grid's card should be for a cover {@code scale} times a shelf's, the space to its neighbours included. Where names stand
+     * under the covers, large type gets the next size up, at a shelf's width one long word would break. No cover grows past a large one:
+     * a taller one and its focus ring would not fit a low window.
+     */
+    static int cardWidth(Context context, float scale) {
+        PageMetrics metrics = PageMetrics.of(context);
+        float large = HomeView.Size.LARGE.scale;
+        if (metrics.form != GlassForm.TELEVISION && ShelfAdapter.largeType(context)) scale = Math.min(large, scale * large);
+        return metrics.px(metrics.cover * scale) + 2 * context.getResources().getDimensionPixelSize(R.dimen.cover_inset);
+    }
+
     /** As many columns as come closest to a shelf's covers at the chosen size, at least two. A cover fills its column. */
     static int columnsFor(int contentPx, int cardPx) {
         return Math.max(2, Math.round((float) contentPx / Math.max(1, cardPx)));
@@ -83,11 +98,13 @@ final class HomeFocusManager {
     HomeSearch setUpSearch(androidx.activity.ComponentActivity activity, ShelfAdapter.Env searchEnv,
                            java.util.function.Supplier<HomeModel> model, HomeDestinations destinations) {
         HomeSearch search = new HomeSearch(activity, searchEnv, model, () -> {
+            host.ambience().setSearching(true);
             View empty = activity.findViewById(R.id.console_empty);
             if (empty.getVisibility() == View.VISIBLE) empty.setVisibility(View.INVISIBLE);
             if (host.hints() != null) host.hints().onFocus(null, null);
             host.chrome().fitSetupCard();
         }, () -> {
+            host.ambience().setSearching(false);
             View empty = activity.findViewById(R.id.console_empty);
             if (empty.getVisibility() == View.INVISIBLE) {
                 empty.setVisibility(View.VISIBLE);
@@ -121,9 +138,9 @@ final class HomeFocusManager {
         host.setGrid(grid);
         list.setLayoutManager(grid);
         list.setItemAnimator(null);
-        // Without names under them a TV's covers would touch the next row's, which drew over the foot of the focus ring. The list ends
-        // with its last row: more under that is a way to scroll no key goes.
-        if (host.isTelevision()) list.addItemDecoration(new RecyclerView.ItemDecoration() {
+        // A TV's covers would touch the next row's, which drew over the foot of the focus ring, and elsewhere what stands under a cover
+        // would. The list ends with its last row: more under that is a way to scroll no key goes.
+        list.addItemDecoration(new RecyclerView.ItemDecoration() {
             private final int between = PageMetrics.of(activity).px(AllGamesFrame.BETWEEN_ROWS_DP);
 
             @Override public void getItemOffsets(android.graphics.Rect out, View view, RecyclerView parent, RecyclerView.State state) {
@@ -250,9 +267,7 @@ final class HomeFocusManager {
         Activity activity = host.activity();
         RecyclerView list = host.list();
         int content = widthPx - list.getPaddingLeft() - list.getPaddingRight();
-        PageMetrics metrics = PageMetrics.of(activity);
-        int card = metrics.px(metrics.cover * host.view().coverScale(activity)) + 2 * activity.getResources().getDimensionPixelSize(R.dimen.cover_inset);
-        int count = columnsFor(content, card);
+        int count = columnsFor(content, cardWidth(activity, host.view().coverScale(activity)));
         int columnWidth = content / count;
         list.post(() -> {
             if (count != columns) {
@@ -306,9 +321,19 @@ final class HomeFocusManager {
         if (list.isInTouchMode()) return;
         host.setFocusPending(false);
         if (front != null || start.game != null && start.game.badge != HomeModel.Badge.NONE) {
-            list.post(() -> {
-                View play = stagePlay();
-                if (play == null || !play.requestFocus()) host.setFocusPending(true);
+            // The first post can beat the TV's stage frame or the layout of a handheld's stage row.
+            list.post(new Runnable() {
+                private final int version = modelVersion;
+                private final boolean initial = host.isAtStart();
+                private int attempts;
+
+                @Override public void run() {
+                    if (version != modelVersion || initial && !host.isAtStart()
+                            || !list.isShown() || list.isInTouchMode()) return;
+                    if (focusPlay()) return;
+                    if (initial && ++attempts < FOCUS_TRIES) list.postOnAnimation(this);
+                    else host.setFocusPending(true);
+                }
             });
         } else if (shelves != null) {
             restoreFocus(shelves.initialFocus(), 0);
@@ -421,6 +446,7 @@ final class HomeFocusManager {
 
     /** Submits the model; when a card had focus, the same card (by its stable id) has it afterwards. */
     void submitKeepingFocus(HomeModel model) {
+        modelVersion++;
         ConsoleHomeAdapter shelves = host.shelves();
         if (shelves == null) {
             submitGridKeepingFocus(model);

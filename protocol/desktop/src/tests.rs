@@ -17,6 +17,7 @@ fn hdr_enabled_at_startup_still_prepares_hdr10_for_the_first_stream() {
             gpu_failed: state.gpu_failed.is_some(),
             pq_unused: handheld::pq_unused(false, Some(Ok(Output::Scrgb)), true, false),
             hdr_unreachable: false,
+            flow_missing: false,
         };
         assert_eq!(
             handheld::renderer_switch(
@@ -165,6 +166,38 @@ fn hardware_decoding_counts_every_override_of_the_decoder_setting() {
     );
 }
 
+/// Linux's renderer is made for the graphics chip's own search from the start where a PC, a game or
+/// a profile alone chose it, too.
+#[test]
+fn the_chips_own_search_counts_every_override_of_frame_generation() {
+    use super::{
+        any_chip_search,
+        config::{FrameGeneration, Overrides, Settings},
+    };
+    let set = |frame_generation| Settings {
+        frame_generation,
+        ..Default::default()
+    };
+    let own = |frame_generation| {
+        let mut own = Overrides::default();
+        own.capture(&set(frame_generation), &["frame_generation"]);
+        own
+    };
+    let (off, chip) = (set(FrameGeneration::Off), set(FrameGeneration::Chip));
+    assert!(!any_chip_search(&off, []));
+    let others = [
+        &Overrides::default(),
+        &own(FrameGeneration::Automatic),
+        &own(FrameGeneration::Own),
+    ];
+    assert!(!any_chip_search(&off, others), "nobody chose it");
+    assert!(any_chip_search(
+        &off,
+        [others[0], &own(FrameGeneration::Chip)]
+    ));
+    assert!(any_chip_search(&chip, [&own(FrameGeneration::Off)]));
+}
+
 /// The GPU renderer's device gets Vulkan video's extensions and decode queues, or the DMA-BUF
 /// import ones VAAPI's pictures are mapped with, only when a stream can use them: on Linux,
 /// with hardware decoding somewhere and `NIGHTJAR_VULKAN_VIDEO` or `NIGHTJAR_VAAPI_VULKAN_MAP`
@@ -213,6 +246,7 @@ fn input_only_through_a_small_stream_asks_for_the_smallest_stream_and_leaves_the
     settings.upscaling = config::Upscaling::Fsr1;
     settings.frame_warp = true;
     settings.motion_cover = true;
+    settings.frame_generation = config::FrameGeneration::Automatic;
     super::small_stream(&mut settings);
     assert!(
         !settings.prefer_yuv444 && !settings.sdr_10bit,
@@ -224,8 +258,8 @@ fn input_only_through_a_small_stream_asks_for_the_smallest_stream_and_leaves_the
         "nor upscaling"
     );
     assert!(
-        !settings.frame_warp && !settings.motion_cover,
-        "nor Frame Warp or Smooth over lost frames"
+        !settings.frame_warp && !settings.motion_cover && !settings.frame_generation.on(),
+        "nor Frame Warp, Smooth over lost frames or Frame generation"
     );
     assert_eq!(
         (
@@ -255,14 +289,15 @@ fn a_session_nobody_sees_needs_no_gpu_renderer() {
         codec: config::CodecPreference::PyroWave,
         frame_warp: true,
         motion_cover: true,
+        frame_generation: config::FrameGeneration::Automatic,
         ..Default::default()
     };
     assert!(settings.needs_gpu());
     super::input_only_settings(&mut settings);
     assert_eq!(settings.gpu_need(), None);
     assert!(
-        !settings.frame_warp && !settings.motion_cover,
-        "no picture to shift"
+        !settings.frame_warp && !settings.motion_cover && !settings.frame_generation.on(),
+        "no picture to shift or to predict"
     );
     assert_eq!(
         (
@@ -276,6 +311,38 @@ fn a_session_nobody_sees_needs_no_gpu_renderer() {
 }
 
 #[test]
+fn speakers_only_plays_in_the_background_without_microphone_input_or_display_changes() {
+    let direction = super::stream::AudioOnly::Speakers;
+    let mut settings = config::Settings {
+        microphone: true,
+        mute_audio: true,
+        mute_on_focus_loss: true,
+        controllers: true,
+        clipboard_sync: true,
+        usb_forwarding: true,
+        virtual_display: true,
+        vrr: true,
+        host_display: config::HostDisplay::Exclusive,
+        audio_output_device: "Headphones".into(),
+        ..Default::default()
+    };
+    super::audio_only_settings(&mut settings, direction);
+    assert!(!settings.microphone && !settings.mute_audio && !settings.mute_on_focus_loss);
+    assert!(!settings.controllers && !settings.clipboard_sync && !settings.usb_forwarding);
+    assert!(!settings.virtual_display && !settings.vrr);
+    assert_eq!(settings.host_display, config::HostDisplay::HostDefault);
+    assert!(settings.play_audio_on_host);
+    assert_eq!(settings.audio_output_device, "Headphones");
+    let app = super::audio_only_app(direction);
+    assert_eq!(app.id, 0);
+    assert!(!app.is_control_action());
+    assert_eq!(
+        super::LaunchKind::of_plan(false, false, Some(direction)),
+        super::LaunchKind::AudioOnly(direction)
+    );
+}
+
+#[test]
 fn microphone_only_sends_the_microphone_and_names_no_app() {
     let mut settings = config::Settings {
         microphone: false,
@@ -283,37 +350,40 @@ fn microphone_only_sends_the_microphone_and_names_no_app() {
         clipboard_sync: true,
         ..Default::default()
     };
-    super::mic_only_settings(&mut settings);
+    super::audio_only_settings(&mut settings, super::stream::AudioOnly::Microphone);
     assert!(
         settings.microphone,
         "the microphone goes, whatever the stream setting says"
     );
     assert!(!settings.controllers && !settings.clipboard_sync && !settings.usb_forwarding);
     assert!(settings.play_audio_on_host, "the PC keeps its sound");
-    let app = super::mic_only_app();
-    assert_eq!(app.id, super::MIC_ONLY_APP_ID);
+    let app = super::audio_only_app(super::stream::AudioOnly::Microphone);
+    assert_eq!(app.id, super::AUDIO_ONLY_APP_ID);
     assert!(!app.is_control_action());
-    assert_eq!(super::LaunchKind::MicOnly.log_suffix(), ", microphone only");
+    assert_eq!(
+        super::LaunchKind::AudioOnly(super::stream::AudioOnly::Microphone).log_suffix(),
+        ", microphone only"
+    );
     assert_eq!(
         super::LaunchKind::JoinRunning.log_suffix(),
         ", joining the running game"
     );
     // A start made again (full chroma refused after its launch) keeps its kind.
     assert_eq!(
-        super::LaunchKind::of_plan(false, false, false),
+        super::LaunchKind::of_plan(false, false, None),
         super::LaunchKind::Stream
     );
     assert_eq!(
-        super::LaunchKind::of_plan(true, false, false),
+        super::LaunchKind::of_plan(true, false, None),
         super::LaunchKind::JoinRunning
     );
     assert_eq!(
-        super::LaunchKind::of_plan(false, true, false),
+        super::LaunchKind::of_plan(false, true, None),
         super::LaunchKind::SmallInputOnly
     );
     assert_eq!(
-        super::LaunchKind::of_plan(false, false, true),
-        super::LaunchKind::MicOnly
+        super::LaunchKind::of_plan(false, false, Some(super::stream::AudioOnly::Microphone)),
+        super::LaunchKind::AudioOnly(super::stream::AudioOnly::Microphone)
     );
     assert_eq!(super::mic_only_title(false, false, false), "Microphone on");
     assert_eq!(
@@ -441,6 +511,202 @@ fn the_overlay_sits_in_its_corner() {
         super::overlay_anchor(OverlayCorner::TopLeft, camera, look),
         (egui::Align2::LEFT_TOP, egui::vec2(100.0, 16.0))
     );
+}
+
+/// Exercise the real faces and galleys on both sides, including the HDR title,
+/// long readings and the absence of a reading. No renderer or stream is needed.
+#[test]
+fn translated_debug_overlay_wraps_inside_each_side_with_real_glyphs() {
+    use egui::{Align2, Pos2, Rect, Vec2, vec2};
+    use nightjar_desktop_config::{
+        performance::Readings,
+        strings::{Lang, with_lang},
+    };
+    use nightjar_desktop_ui::theme;
+    use ui::stream_hud::{Stats, StatsLook, stats_in};
+    crate::startup::register_hooks();
+    for lang in [Lang::ZhHans, Lang::ZhHant, Lang::Ko, Lang::De, Lang::En] {
+        with_lang(lang, || {
+            let ctx = egui::Context::default();
+            let system = crate::font_loader::system_fonts(lang);
+            if theme::needs_fallback(lang) && system.regular.is_none() {
+                eprintln!("skipped {lang:?}: system font unavailable");
+                return;
+            }
+            theme::apply(&ctx);
+            ctx.set_fonts(theme::definitions(system));
+            let mut rows = Readings::new(Vec::new(), true);
+            rows.frames(12345.0, 12344.0, 12343.0);
+            rows.plain("Host processing", "7.0 ms".into());
+            rows.host_to_network(1234.5, 987.6);
+            rows.plain("Host waits for drawing", "—".into());
+            let title = "7680 × 4320 120 fps, AV1 · HDR10+";
+            let panel = Stats::Debug {
+                title,
+                lines: &rows.rows,
+            };
+            let compact = Stats::Compact {
+                mark: "●",
+                health: [255; 3],
+                text: "12345.0 fps · 12345 ms RTT · 100.0% · 100% · 18:30",
+                notice: None,
+            };
+            for (width, scale) in [(240.0, 1.0), (315.0, 1.5)] {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(width * 2.0, 900.0));
+                for what in [panel, compact] {
+                    for pass in 0..3 {
+                        let mut rects = [Rect::NOTHING; 2];
+                        let mut output = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            },
+                            |ui| {
+                                for (i, rect) in rects.iter_mut().enumerate() {
+                                    let area = Rect::from_min_size(
+                                        egui::pos2(i as f32 * width, 0.0),
+                                        vec2(width, screen.height()),
+                                    );
+                                    let (corner, offset) = if i == 0 {
+                                        (Align2::LEFT_TOP, Vec2::splat(8.0))
+                                    } else {
+                                        (Align2::RIGHT_TOP, vec2(-8.0, 8.0))
+                                    };
+                                    *rect = stats_in(
+                                        ui.ctx(),
+                                        (area, i),
+                                        corner,
+                                        offset,
+                                        what,
+                                        StatsLook::new(80, scale),
+                                    );
+                                    if pass == 2 {
+                                        assert!(
+                                            area.contains_rect(*rect),
+                                            "{lang:?} {area:?} {rect:?}"
+                                        );
+                                    }
+                                }
+                            },
+                        );
+                        output.textures_delta.clear();
+                        if pass != 2 {
+                            continue;
+                        }
+                        let mut drawn = 0;
+                        for shape in output.shapes {
+                            let egui::Shape::Text(t) = shape.shape else {
+                                continue;
+                            };
+                            let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                            if !ink.is_finite() {
+                                continue;
+                            }
+                            assert!(
+                                shape.clip_rect.expand(1.0).contains_rect(ink),
+                                "{lang:?} {ink:?} {:?}",
+                                shape.clip_rect
+                            );
+                            assert!(
+                                rects.iter().any(|r| r.expand(1.0).contains_rect(ink)),
+                                "{lang:?} {ink:?} {rects:?}"
+                            );
+                            for section in &t.galley.job.sections {
+                                let text = &t.galley.job.text
+                                    [section.byte_range.start.0..section.byte_range.end.0];
+                                assert!(
+                                    ctx.fonts_mut(|f| f.has_glyphs(&section.format.font_id, text)),
+                                    "{lang:?}: {text}"
+                                );
+                            }
+                            drawn += 1;
+                        }
+                        assert_eq!(
+                            drawn,
+                            if matches!(what, Stats::Debug { .. }) {
+                                18
+                            } else {
+                                4
+                            }
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Long languages: Statistics and the Compact line stay on the screen.
+#[test]
+fn the_translated_overlay_fits_the_screen() {
+    use nightjar_desktop_config::strings::{Lang, with_lang};
+    use nightjar_desktop_media::stream::overlay::{Measures, compact, statistics};
+    use ui::stream_hud::{Stats, StatsLook, stats};
+    let measures = Measures {
+        rendered_fps: Some(60.0),
+        received_fps: Some(120.0),
+        refresh_hz: Some(60.0),
+        video_mbps: Some(198.2),
+        wire_mbps: Some(218.4),
+        loss_percent: Some(10.55),
+        network_ms: Some(118.0),
+        variance_ms: Some(12.0),
+        host_ms: Some(14.4),
+        host_to_network_ms: Some(16.8),
+        capture_ms: Some(12.1),
+        decode_ms: Some(10.15),
+        render_ms: Some(10.42),
+        decoder_sw: Some(true),
+        decoder_drops: Some(125),
+        bit_depth: Some(10),
+        chroma: Some("4:4:4"),
+        ..Measures::default()
+    };
+    for lang in [Lang::De, Lang::Ru, Lang::Pl] {
+        with_lang(lang, || {
+            let lines = statistics("3840x2160 120 fps, AV1", &measures);
+            let line = compact(&measures);
+            let title = &lines[0].1;
+            let ctx = egui::Context::default();
+            nightjar_desktop_ui::theme::apply(&ctx);
+            for (size, what) in [
+                (
+                    egui::vec2(640.0, 480.0),
+                    Stats::Lines {
+                        title,
+                        lines: &lines[1..],
+                    },
+                ),
+                (
+                    egui::vec2(1280.0, 720.0),
+                    Stats::Compact {
+                        mark: "●",
+                        health: [255; 3],
+                        text: &line.text,
+                        notice: None,
+                    },
+                ),
+            ] {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                let mut rect = egui::Rect::NOTHING;
+                for _ in 0..3 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    ctx.run_ui(input, |ui| {
+                        let ctx = ui.ctx().clone();
+                        let corner = egui::Align2::LEFT_TOP;
+                        let gap = egui::Vec2::splat(8.0);
+                        rect = stats(&ctx, corner, gap, what, StatsLook::default());
+                    })
+                    .textures_delta
+                    .clear();
+                }
+                assert!(screen.contains_rect(rect), "{lang:?}: {rect:?} in {size}");
+            }
+        });
+    }
 }
 
 /// The Control Center is drawn at a size of its own, with the overlay in the same pass: opening it
@@ -637,6 +903,34 @@ fn the_color_probe_runs_once_per_decoder() {
 }
 
 #[test]
+fn pyrowave_fallback_stays_visible_with_connection_warnings_hidden() {
+    let fallback = "This PC doesn’t offer PyroWave, so Nightjar uses HEVC Main10.";
+    let toast = |hide, hdr| {
+        stream_start_toast(
+            hide,
+            Some("Network"),
+            Some(fallback),
+            None,
+            true,
+            (hdr, Some(fallback)),
+        )
+    };
+    let hidden = toast(true, None).unwrap();
+    assert_eq!(hidden, fallback);
+    // Dual screen can fail in the same pass, before the stream's first draw.
+    let error = "The second screen could not be opened.";
+    assert_eq!(
+        nightjar_desktop_media::stream::joined_toast(Some((&hidden, std::time::Duration::ZERO)), error),
+        format!("{fallback}\n{error}")
+    );
+    assert_eq!(
+        toast(true, Some("No HDR")),
+        Some(format!("No HDR\n{fallback}"))
+    );
+    assert_eq!(toast(false, None), Some(format!("Network\n{fallback}")));
+}
+
+#[test]
 fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     shortcuts::isolate_thread_hotkeys_for_test();
     let prefix = if cfg!(any(
@@ -659,7 +953,9 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     };
     assert_eq!(
         start_toast(None, None, None, true),
-        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Z frees the mouse")
+        format!(
+            "{prefix}+Tab opens controls, {prefix}+Q leaves the stream, {prefix}+Z frees the mouse"
+        )
     );
     // It names the key the layout has there: the key labelled Y on QWERTZ.
     crate::shortcuts_runtime::use_layout(&[(
@@ -668,7 +964,9 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     )]);
     assert_eq!(
         start_toast(None, None, None, true),
-        format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Y frees the mouse")
+        format!(
+            "{prefix}+Tab opens controls, {prefix}+Q leaves the stream, {prefix}+Y frees the mouse"
+        )
     );
     crate::shortcuts_runtime::use_layout(&[]);
     // The hint follows the hotkeys as bound.
@@ -676,7 +974,7 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     shortcuts::turn_off_hotkey("capture").unwrap();
     assert_eq!(
         start_toast(None, None, None, true),
-        format!("{prefix}+Tab opens controls, {ctrl}+F9 disconnects")
+        format!("{prefix}+Tab opens controls, {ctrl}+F9 leaves the stream")
     );
     assert_eq!(
         start_toast(None, Some("Streaming in YUV 4:4:4."), None, true),
@@ -695,8 +993,7 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
         start_toast(Some("Wi-Fi name unavailable."), None, None, true),
         "Wi-Fi name unavailable."
     );
-    // Default Settings::hide_connection_warnings == true suppresses every unsolicited
-    // stream-start hint, notice, and host-update toast while opt-in restores them.
+    // Ordinary hints and update notices are hidden by default.
     let defaults = crate::config::Settings::default();
     assert!(defaults.hide_connection_warnings);
     assert_eq!(
@@ -706,11 +1003,13 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
             Some("Streaming in YUV 4:4:4."),
             Some("Start+Back opens the Control Center".into()),
             true,
+            (None, None),
         ),
         None
     );
     assert_eq!(
-        stream_start_toast(false, None, Some("Streaming in YUV 4:4:4."), None, true).as_deref(),
+        stream_start_toast(false, None, Some("Streaming in YUV 4:4:4."), None, true, (None, None))
+            .as_deref(),
         Some("Streaming in YUV 4:4:4.")
     );
     assert_eq!(
@@ -945,7 +1244,7 @@ fn an_hdr_stream_straight_to_the_display_says_what_keeps_it_in_sdr() {
     );
     assert_eq!(
         kms_no_hdr(None, false),
-        "The GPU renderer has no HDR output here. Set Renderer to Automatic for HDR."
+        "HDR is unavailable on this display with the current renderer."
     );
 }
 
@@ -1038,9 +1337,70 @@ fn a_launch_waits_for_an_app_list_being_read_again_instead_of_dropping() {
 
 #[test]
 fn the_window_on_another_display_or_mode_is_told_apart() {
-    assert!(another_display(SDL_EVENT_WINDOW_DISPLAY_CHANGED));
-    assert!(another_display(SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED));
+    for kind in [
+        SDL_EVENT_WINDOW_DISPLAY_CHANGED,
+        SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_ADDED,
+        SDL_EVENT_DISPLAY_REMOVED,
+        SDL_EVENT_DISPLAY_MOVED,
+    ] {
+        assert!(another_display(kind), "{:#x}", kind.0);
+    }
     assert!(!another_display(SDL_EVENT_WINDOW_MOVED) && !another_display(SDL_EVENT_WINDOW_RESIZED));
+}
+
+#[test]
+fn mac_display_reconfigured_covers_hotplug_clamshell_scale_notch_and_hdr_events() {
+    for kind in [
+        SDL_EVENT_WINDOW_DISPLAY_CHANGED,
+        SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED,
+        SDL_EVENT_WINDOW_HDR_STATE_CHANGED,
+        SDL_EVENT_WINDOW_ICCPROF_CHANGED,
+        SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED,
+        SDL_EVENT_DISPLAY_USABLE_BOUNDS_CHANGED,
+        SDL_EVENT_DISPLAY_ORIENTATION,
+        SDL_EVENT_DISPLAY_ADDED,
+        SDL_EVENT_DISPLAY_REMOVED,
+        SDL_EVENT_DISPLAY_MOVED,
+    ] {
+        assert!(mac_display_reconfigured(kind), "{:#x}", kind.0);
+    }
+    for kind in [
+        SDL_EVENT_WINDOW_MOVED,
+        SDL_EVENT_WINDOW_RESIZED,
+        SDL_EVENT_MOUSE_MOTION,
+        SDL_EVENT_KEY_DOWN,
+    ] {
+        assert!(!mac_display_reconfigured(kind), "{:#x}", kind.0);
+    }
+}
+
+// #315: on a Mac an SDR picture's layer names its display's color space, which display/mode/profile events change.
+#[test]
+fn a_new_color_profile_counts_as_other_display_colors_like_another_display_or_mode() {
+    for kind in [
+        SDL_EVENT_WINDOW_ICCPROF_CHANGED,
+        SDL_EVENT_WINDOW_DISPLAY_CHANGED,
+        SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED,
+        SDL_EVENT_DISPLAY_ADDED,
+        SDL_EVENT_DISPLAY_REMOVED,
+        SDL_EVENT_DISPLAY_MOVED,
+    ] {
+        assert!(other_display_colors(kind), "{:#x}", kind.0);
+    }
+    for kind in [
+        SDL_EVENT_WINDOW_MOVED,
+        SDL_EVENT_WINDOW_RESIZED,
+        SDL_EVENT_WINDOW_FOCUS_GAINED,
+        SDL_EVENT_WINDOW_HDR_STATE_CHANGED,
+        SDL_EVENT_MOUSE_MOTION,
+    ] {
+        assert!(!other_display_colors(kind), "{:#x}", kind.0);
+    }
 }
 
 #[test]
@@ -1052,8 +1412,12 @@ fn hdr_display_refreshes_on_hdr_display_hotplug_and_focus_events() {
     assert!(app::refreshes_hdr_display(
         SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
     ));
+    assert!(app::refreshes_hdr_display(
+        SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED
+    ));
     assert!(app::refreshes_hdr_display(SDL_EVENT_DISPLAY_ADDED));
     assert!(app::refreshes_hdr_display(SDL_EVENT_DISPLAY_REMOVED));
+    assert!(app::refreshes_hdr_display(SDL_EVENT_DISPLAY_MOVED));
     assert!(app::refreshes_hdr_display(SDL_EVENT_WINDOW_FOCUS_GAINED));
     assert!(!app::refreshes_hdr_display(SDL_EVENT_WINDOW_MOVED));
     assert!(!app::refreshes_hdr_display(SDL_EVENT_KEY_DOWN));
@@ -1129,6 +1493,77 @@ fn record(unique_id: &str) -> config::HostRecord {
         manual: true,
         ..Default::default()
     }
+}
+
+/// A private directory owned by one test. Never reuse or remove a previous
+/// process's directory, even if its process id has been recycled.
+pub(crate) struct Folder(std::path::PathBuf);
+
+impl Folder {
+    pub(crate) fn new(name: &str) -> Self {
+        Self::new_in(&std::env::temp_dir(), name)
+    }
+
+    pub(crate) fn new_in(base: &std::path::Path, name: &str) -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let base = base.canonicalize().unwrap();
+        let builder = &mut std::fs::DirBuilder::new();
+        // On Linux and macOS only this user may enter the test socket directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("nj-{name}-{}-{n}", std::process::id()));
+            match builder.create(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("creating {}: {e}", dir.display()),
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for Folder {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for Folder {
+    fn as_ref(&self) -> &std::path::Path {
+        self
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0)
+            && e.kind() != std::io::ErrorKind::NotFound
+            && !std::thread::panicking()
+        {
+            panic!("cleaning {}: {e}", self.0.display());
+        }
+    }
+}
+
+#[test]
+fn temporary_folders_keep_other_cases_intact_and_clean_up_on_unwind() {
+    let other = Folder::new("scope");
+    let dir = Folder::new("scope");
+    let path = dir.to_path_buf();
+    std::fs::write(dir.join("leftover"), b"partial download").unwrap();
+    let result = std::panic::catch_unwind(move || {
+        let _dir = dir;
+        panic!("test interrupted");
+    });
+    assert!(result.is_err());
+    assert!(!path.exists());
+    assert!(other.is_dir());
 }
 
 fn temp_store(tag: &str) -> (config::Store, std::path::PathBuf) {
@@ -1937,12 +2372,12 @@ fn startup_hooks_propagate_internet_play_setting_to_core() {
 fn overlay_diagnostics_has_single_report_a_problem_control() {
     let pages = include_str!("app/control_center/pages.rs");
     let start = pages
-        .find("\"export_statistics\" =>")
-        .expect("export_statistics arm");
+        .find("fn overlay_diagnostics(")
+        .expect("overlay_diagnostics method");
     let rest = &pages[start..];
     let end = rest
-        .find("\"help\" =>")
-        .expect("help arm follows export_statistics");
+        .find("fn doctor(")
+        .expect("doctor follows overlay_diagnostics");
     let arm = &rest[..end];
     assert_eq!(
         arm.matches("tr(\"Copy diagnostics\")").count(),

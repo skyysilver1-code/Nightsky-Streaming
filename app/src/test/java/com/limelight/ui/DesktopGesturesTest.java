@@ -55,7 +55,7 @@ public class DesktopGesturesTest {
     private static DesktopGestures newGestures(AtomicInteger cancels, AtomicInteger rightClicks) {
         Application app = RuntimeEnvironment.getApplication();
         StreamView view = new StreamView(app);
-        view.initializeSurface(false);
+        view.initializeSurface();
         view.layout(0, 0, 800, 400);
         DesktopGestures gestures = new DesktopGestures(app, view, cancels::incrementAndGet, rightClicks::incrementAndGet);
         gestures.viewport().resize(800, 400);
@@ -155,17 +155,15 @@ public class DesktopGesturesTest {
     }
 
     @Test
-    public void zoomedStreamMenuShowsZoomResetEvenWhenZoomToggleIsOff() {
+    public void zoomedStreamMenuMarksUnifiedZoomTileActiveEvenWhenZoomToggleIsOff() {
         StreamMenu.Options options = StreamMenuTestSupport.options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
         options.localOutput = true;
         options.zoomEnabled = false;
         options.zoomed = false;
-        assertFalse(StreamMenuTestSupport.items(StreamMenu.mainPage(options)).contains(StreamMenu.Item.ZOOM_RESET));
+        assertEquals(Boolean.FALSE, StreamMenuTestSupport.entry(StreamMenu.mainPage(options), StreamMenu.Item.ZOOM).checked);
 
         options.zoomed = true;
-        List<StreamMenu.Item> items = StreamMenuTestSupport.items(StreamMenu.mainPage(options));
-        assertTrue(items.contains(StreamMenu.Item.ZOOM_RESET));
-        assertEquals(Boolean.FALSE, StreamMenuTestSupport.entry(StreamMenu.mainPage(options), StreamMenu.Item.ZOOM).checked);
+        assertEquals(Boolean.TRUE, StreamMenuTestSupport.entry(StreamMenu.mainPage(options), StreamMenu.Item.ZOOM).checked);
     }
 
     @Test
@@ -247,7 +245,7 @@ public class DesktopGesturesTest {
         Application app = RuntimeEnvironment.getApplication();
         android.widget.FrameLayout parent = new android.widget.FrameLayout(app);
         StreamView view = new StreamView(app);
-        view.initializeSurface(false);
+        view.initializeSurface();
         assertFalse(view.getClipChildren());
         assertFalse(view.getClipToPadding());
         parent.addView(view);
@@ -397,7 +395,7 @@ public class DesktopGesturesTest {
         Application app = RuntimeEnvironment.getApplication();
         android.widget.FrameLayout parent = new android.widget.FrameLayout(app);
         StreamView view = new StreamView(app);
-        view.initializeSurface(false);
+        view.initializeSurface();
         parent.addView(view, new android.widget.FrameLayout.LayoutParams(1920, 1080));
         parent.measure(android.view.View.MeasureSpec.makeMeasureSpec(2400, android.view.View.MeasureSpec.EXACTLY),
                 android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY));

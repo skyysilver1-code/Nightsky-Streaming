@@ -9,13 +9,15 @@
 //! [`VideoReceiver`] has no sockets or threads. Feed it each datagram with its receive time;
 //! it hands completed frames and control-stream signals to a [`VideoSink`].
 //! Modified 2026-12-21 for in-place receive buffers in RamazanKara's
-//! Rubylight (<https://github.com/RamazanKara/Rubylight>).
+//! Rubylight (<https://github.com/RamazanKara/Rubylight>). On 2026-12-29, add the decoded
+//! key frame signal for paced recovery.
 
 pub mod crop;
 mod decrypt;
 mod depacketizer;
 mod queue;
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -216,10 +218,7 @@ impl FrameBytes {
     /// The unshared `storage`, with the padding written after its bytes. Storage that is shared
     /// after all (never the pool's) is copied rather than written.
     fn seal(mut storage: Arc<Vec<u8>>) -> Self {
-        if Arc::get_mut(&mut storage).is_none() {
-            storage = Arc::new(storage.as_ref().clone());
-        }
-        let bytes = Arc::get_mut(&mut storage).expect("unshared above");
+        let bytes = Arc::make_mut(&mut storage);
         bytes.reserve(FRAME_PADDING);
         bytes.spare_capacity_mut()[..FRAME_PADDING].fill(std::mem::MaybeUninit::new(0));
         Self(storage)
@@ -314,6 +313,9 @@ pub use rubylight_protocol::fec_report::FecBlock;
 pub enum VideoSignal {
     /// `LiRequestIdrFrame`: drop pending invalidations and request a key frame.
     RequestIdr,
+    /// The decoder successfully decoded key frame `frame`: cancels any earlier deferred IDR
+    /// request while keeping the outbound IDR rate-limit window intact.
+    IdrDecoded { frame: u32 },
     /// `connectionDetectedFrameLoss`: invalidate these reference frames (RFI), or request a key
     /// frame when RFI is unavailable or the control stream's invalidation queue is full.
     InvalidateFrames { first: u32, last: u32 },
@@ -334,6 +336,9 @@ pub enum VideoSignal {
 /// Receives the receiver's output. Calls happen inside [`VideoReceiver::receive`] and the
 /// decoder feedback methods.
 pub trait VideoSink {
+    /// The first accepted packet of a block, before any early chunks or complete frame.
+    /// Several blocks can belong to one frame. The timestamp is the raw 90 kHz RTP clock.
+    fn incoming_frame(&mut self, _frame: u32, _rtp_timestamp: u32) {}
     /// Takes a completed frame, or hands it back when the decode queue is full. A full queue
     /// makes the receiver call [`VideoSink::flush_frames`], drop its state and request a key
     /// frame, as the C core does when its 15-frame queue overflows.
@@ -431,7 +436,6 @@ struct Packet {
     buf: Box<[u8]>,
     len: usize,
     seq: u16,
-    timestamp: u32,
     receive_time_us: u64,
     presentation_time_us: u64,
     rtp_timestamp: u32,
@@ -525,8 +529,10 @@ struct Io<'a, S: VideoSink> {
 /// turning into false `NOT_RECEIVED` (`0xFFFF`) entries.
 const ENCRYPTED_FEEDBACK_TRAILING_FRAMES: u32 = 16;
 
-/// One ordinary socket batch at most, with a fixed deadline across short reads.
-const LOOKAHEAD_PACKETS: usize = 64;
+/// A millisecond at 2.5 Gbps is about 222 normal packets, often several socket
+/// reads. Bound the held burst by packet count and by 64 jumbo payloads.
+const LOOKAHEAD_PACKETS: usize = 256;
+const LOOKAHEAD_BYTES: usize = 64 * rubylight_protocol::video_packet::MAX_VIDEO_PACKET as usize;
 const REORDER_GRACE_US: u64 = 1_000;
 
 /// Per-stream GF(2^16) reassembly state when `x-rl-video.fecGf16:1` was negotiated.
@@ -576,14 +582,15 @@ pub struct VideoReceiver {
     depacketizer: Depacketizer,
     decryptor: Option<decrypt::Decryptor>,
     gf16: Option<Gf16Receive>,
-    /// Authenticated packets that would retire an unfinished block or frame, kept sorted in
-    /// descending `(frame, block)` order (with earlier arrivals closer to the back) so popping
-    /// the next packet to feed is O(1) with exact FIFO tie-breaking.
-    /// Count and tally each only on arrival, never again when draining it.
-    lookahead: Vec<Packet>,
-    /// Earliest `receive_time_us` currently in `lookahead`, and how many packets share it.
-    lookahead_oldest_us: Option<u64>,
-    lookahead_oldest_count: usize,
+    /// Later packets that would retire an unfinished block or frame. Keep them in
+    /// (frame, block) order, FIFO within each block. Tally only on arrival.
+    lookahead: VecDeque<Packet>,
+    lookahead_limit: usize,
+    /// The front is the oldest unless an earlier block or timestamp arrived late.
+    lookahead_by_time: bool,
+    /// Cached minimum `receive_time_us` across `lookahead` when non-empty, invalidated to
+    /// `None` only when popping an element equal to the cached minimum under out-of-order mode.
+    lookahead_oldest: Option<u64>,
     pools: Pools,
     stats: VideoStats,
     /// Arrival feedback (0x5547) while the host takes it.
@@ -597,9 +604,10 @@ impl VideoReceiver {
             depacketizer: Depacketizer::new(&config),
             decryptor: config.encryption_key.as_ref().map(decrypt::Decryptor::new),
             gf16: None,
-            lookahead: Vec::with_capacity(LOOKAHEAD_PACKETS),
-            lookahead_oldest_us: None,
-            lookahead_oldest_count: 0,
+            lookahead: VecDeque::new(),
+            lookahead_limit: (LOOKAHEAD_BYTES / config.packet_size.max(1)).min(LOOKAHEAD_PACKETS),
+            lookahead_by_time: true,
+            lookahead_oldest: None,
             pools: Pools {
                 packet_size: config.packet_size,
                 packets: Vec::new(),
@@ -676,8 +684,9 @@ impl VideoReceiver {
     /// The next deadline on the receive clock, if any. An idle desktop must still
     /// release a held recovery frame and report a persistent gap promptly.
     pub fn reorder_deadline_us(&self) -> Option<u64> {
-        self.lookahead_oldest_us
-            .map(|t| t.saturating_add(REORDER_GRACE_US))
+        self.lookahead
+            .front()
+            .map(|first| self.oldest_arrival(first).saturating_add(REORDER_GRACE_US))
             .into_iter()
             .chain(self.queue.recovery_deadline_us())
             .min()
@@ -714,52 +723,58 @@ impl VideoReceiver {
         let current = self.current_frame_number();
         let is_gf16 = self.gf16.is_some();
         let order = Self::packet_order(&packet, current, is_gf16);
-        let recv_us = packet.receive_time_us;
-        // Descending order: equal keys insert to the left of older arrivals so `pop()`
-        // returns the earliest `(frame, block)` and preserves FIFO order within each.
-        let pos = self
-            .lookahead
-            .partition_point(|p| Self::packet_order(p, current, is_gf16) > order);
-        self.lookahead.insert(pos, packet);
-        match self.lookahead_oldest_us {
-            Some(old) if recv_us < old => {
-                self.lookahead_oldest_us = Some(recv_us);
-                self.lookahead_oldest_count = 1;
+        let arrival = packet.receive_time_us;
+        // A whole burst from the next block just appends, without moving earlier packets.
+        let key = |p: &Packet| Self::packet_order(p, current, is_gf16);
+        if let Some(last) = self.lookahead.back() {
+            if let Some(oldest) = self.lookahead_oldest.as_mut()
+                && arrival < *oldest
+            {
+                *oldest = arrival;
             }
-            Some(old) if recv_us == old => {
-                self.lookahead_oldest_count += 1;
+            if key(last) > order {
+                self.lookahead_by_time = false;
+                let pos = self.lookahead.partition_point(|p| key(p) <= order);
+                self.lookahead.insert(pos, packet);
+                return;
             }
-            None => {
-                self.lookahead_oldest_us = Some(recv_us);
-                self.lookahead_oldest_count = 1;
-            }
-            _ => {}
+            self.lookahead_by_time &= arrival >= last.receive_time_us;
+        } else {
+            self.lookahead_by_time = true;
+            self.lookahead_oldest = Some(arrival);
         }
+        self.lookahead.push_back(packet);
     }
 
-    fn pop_lookahead(&mut self) -> Option<Packet> {
-        let packet = self.lookahead.pop()?;
-        if self.lookahead.is_empty() {
-            self.lookahead_oldest_us = None;
-            self.lookahead_oldest_count = 0;
-        } else if self.lookahead_oldest_us == Some(packet.receive_time_us) {
-            self.lookahead_oldest_count -= 1;
-            if self.lookahead_oldest_count == 0 {
-                let mut oldest = u64::MAX;
-                let mut count = 0usize;
-                for p in &self.lookahead {
-                    if p.receive_time_us < oldest {
-                        oldest = p.receive_time_us;
-                        count = 1;
-                    } else if p.receive_time_us == oldest {
-                        count += 1;
-                    }
-                }
-                self.lookahead_oldest_us = Some(oldest);
-                self.lookahead_oldest_count = count;
-            }
+    fn oldest_arrival(&self, first: &Packet) -> u64 {
+        if self.lookahead_by_time {
+            return first.receive_time_us;
         }
-        Some(packet)
+        if let Some(oldest) = self.lookahead_oldest {
+            return oldest;
+        }
+        self.lookahead
+            .iter()
+            .map(|p| p.receive_time_us)
+            .min()
+            .expect("non-empty")
+    }
+
+    fn oldest_arrival_cached(&mut self, first_ts: u64) -> u64 {
+        if self.lookahead_by_time {
+            return first_ts;
+        }
+        if let Some(oldest) = self.lookahead_oldest {
+            return oldest;
+        }
+        let oldest = self
+            .lookahead
+            .iter()
+            .map(|p| p.receive_time_us)
+            .min()
+            .expect("non-empty");
+        self.lookahead_oldest = Some(oldest);
+        oldest
     }
 
     /// Pause at a frame boundary so the session can apply decoder feedback before
@@ -776,36 +791,54 @@ impl VideoReceiver {
         if let Some(datagram) = datagram {
             self.receive_packet(datagram, now_us, sink);
         }
-        while let Some(oldest_us) = self.lookahead_oldest_us {
+        while let Some(packet) = self.lookahead.front() {
             if self.stats.frames_completed != completed {
                 return true;
             }
-            let packet = self.lookahead.last().expect("non-empty with oldest_us");
-            if self.lookahead.len() < LOOKAHEAD_PACKETS
-                && (!last || now_us.saturating_sub(oldest_us) < REORDER_GRACE_US)
-                && self.would_retire(&packet.buf[..packet.len])
+            let first_ts = packet.receive_time_us;
+            let should_hold = self.lookahead.len() < self.lookahead_limit
+                && self.would_retire(&packet.buf[..packet.len]);
+            if should_hold
+                && (!last
+                    || now_us.saturating_sub(self.oldest_arrival_cached(first_ts))
+                        < REORDER_GRACE_US)
             {
                 break;
             }
-            let packet = self.pop_lookahead().expect("checked non-empty");
+            let packet = self.lookahead.pop_front().expect("checked non-empty");
+            if let Some(next_front) = self.lookahead.front() {
+                if self.lookahead_by_time {
+                    self.lookahead_oldest = Some(next_front.receive_time_us);
+                } else if self.lookahead_oldest == Some(packet.receive_time_us) {
+                    self.lookahead_oldest = None;
+                }
+            } else {
+                self.lookahead_by_time = true;
+                self.lookahead_oldest = None;
+            }
             self.submit_packet(packet, now_us, sink);
         }
-        if last {
-            // Give datagrams stamped exactly at the deadline priority over the timer.
-            self.predict_loss(now_us, REORDER_GRACE_US + u64::from(!idle), sink);
-        }
-        false
+        // Give datagrams stamped exactly at the deadline priority over the timer.
+        last && self.expire_gaps(now_us, REORDER_GRACE_US + u64::from(!idle), sink)
     }
 
-    fn predict_loss(&mut self, now_us: u64, grace_us: u64, sink: &mut impl VideoSink) {
+    /// Whether a frame ended here: packets behind it no longer have to wait for it.
+    fn expire_gaps(&mut self, now_us: u64, grace_us: u64, sink: &mut impl VideoSink) -> bool {
         let mut io = Io {
             sink,
             pools: &mut self.pools,
             stats: &mut self.stats,
             now_us,
         };
+        if self
+            .queue
+            .finish_overdue_records(&mut self.depacketizer, &mut io, grace_us)
+        {
+            return true;
+        }
         self.queue
             .predict_loss(&mut self.depacketizer, &mut io, grace_us);
+        false
     }
 
     pub(crate) fn can_decrypt_in_slot(&self) -> bool {
@@ -934,12 +967,11 @@ impl VideoReceiver {
         };
         let packet = Packet {
             seq: u16::from_be_bytes([buf[2], buf[3]]),
-            timestamp: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            rtp_timestamp: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
             buf,
             len,
             receive_time_us: now_us,
             presentation_time_us: 0,
-            rtp_timestamp: 0,
             is_parity: false,
         };
         if self.would_retire(&packet.buf[..len]) {
@@ -1081,17 +1113,6 @@ impl VideoReceiver {
         };
         let prev_frame = gf16.current_frame;
         let prev_dropped = gf16.assembler.frames_dropped;
-        let prev_block_count = gf16.block_count;
-        let prev_blocks_seen = gf16.blocks_seen;
-        let prev_data = gf16.data_shards;
-        let prev_parity = gf16.parity_shards;
-        let prev_received_data = gf16.received_data_shards;
-        let prev_received_parity = gf16.received_parity_shards;
-        let prev_arrived = gf16.arrived_shards;
-        let prev_fec_percentage = gf16.fec_percentage;
-        let prev_highest_seq = gf16.highest_seq;
-        let prev_next_contiguous = gf16.next_contiguous_seq;
-        let prev_missing = gf16.missing_before_highest;
         let mut parsed_header = None;
         // Validate and ingest the shard BEFORE mutating `Gf16Receive` metadata so a malformed
         // or bogus-frame packet cannot poison `current_frame`, timestamps, or `extra_flags`.
@@ -1112,35 +1133,36 @@ impl VideoReceiver {
         if assembler_frame == Some(frame_index)
             && prev_frame.is_none_or(|cur| is_before32(cur, frame_index))
         {
+            // Only the assembler has advanced. The counters still describe the old frame.
             if gf16.assembler.frames_dropped > prev_dropped {
                 if let Some(dropped_frame) = prev_frame {
-                    if prev_data > 0 {
+                    if gf16.data_shards > 0 {
                         io.sink
                             .signal(VideoSignal::FecStatus(Self::build_gf16_fec_status(
                                 dropped_frame,
-                                prev_data,
-                                prev_parity,
-                                prev_received_data,
-                                prev_received_parity,
-                                prev_blocks_seen,
-                                prev_block_count,
-                                prev_missing,
-                                prev_highest_seq,
-                                prev_next_contiguous,
-                                prev_fec_percentage,
+                                gf16.data_shards,
+                                gf16.parity_shards,
+                                gf16.received_data_shards,
+                                gf16.received_parity_shards,
+                                gf16.blocks_seen,
+                                gf16.block_count,
+                                gf16.missing_before_highest,
+                                gf16.highest_seq,
+                                gf16.next_contiguous_seq,
+                                gf16.fec_percentage,
                                 0,
                                 true,
                             )));
                     }
-                    let total = prev_data.saturating_add(prev_parity);
+                    let total = gf16.data_shards.saturating_add(gf16.parity_shards);
                     io.sink.signal(VideoSignal::FecBlock(FecBlock {
                         frame: dropped_frame,
                         block_index: 0,
                         block_count: 1,
-                        data_shards: prev_data,
-                        parity_shards: prev_parity,
-                        arrived_shards: prev_arrived,
-                        missing_shards: total.saturating_sub(prev_arrived),
+                        data_shards: gf16.data_shards,
+                        parity_shards: gf16.parity_shards,
+                        arrived_shards: gf16.arrived_shards,
+                        missing_shards: total.saturating_sub(gf16.arrived_shards),
                         unrecovered: true,
                     }));
                     self.depacketizer.notify_frame_lost(
@@ -1173,6 +1195,9 @@ impl VideoReceiver {
             gf16.has_seq = false;
             gf16.fast_seq_path = false;
             io.stats.newest_frame = frame_index;
+            if pushed.is_ok() {
+                io.sink.incoming_frame(frame_index, gf16.rtp_timestamp);
+            }
             io.sink
                 .signal(VideoSignal::FrameSeen { frame: frame_index });
         }

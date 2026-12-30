@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import android.app.ActivityManager;
 import android.content.Context;
 import android.media.MediaFormat;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Process;
@@ -44,6 +45,22 @@ final class MediaCodecTelemetry {
 
     VideoStats lastWindowVideoStats;
     volatile VideoStatsFps overlayFps;
+
+    // Retained by the problem report after shutdown. Never capture the renderer or Activity.
+    static final class InputPressure {
+        final AtomicLong misses = new AtomicLong();
+        final AtomicLong missMs = new AtomicLong();
+        final AtomicLong fetchMs = new AtomicLong();
+        final AtomicLong copies = new AtomicLong();
+
+        String summary() {
+            return "Decoder input: receive misses=" + misses.get()
+                    + ", receive miss ms=" + missMs.get() + ", buffer fetch ms=" + fetchMs.get()
+                    + ", handoff copies=" + copies.get();
+        }
+    }
+
+    final InputPressure inputPressure = new InputPressure();
     final InputStallLine inputStalls = new InputStallLine();
     volatile int keyframesReceived;
     volatile int largestKeyframeBytes;
@@ -189,6 +206,7 @@ final class MediaCodecTelemetry {
         r.pyroWaveRenderer.pollRenderedFrames(r.frameLatencyStats);
         if ((r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0) {
             r.colorLut.pollPyroWaveStatus(r.pyroWaveRenderer);
+            r.vulkanHelper.pollFrameGeneration(r.pyroWaveRenderer::takeFrameGen, r.pyroWaveRenderer::setFrameGenPaused);
         }
         r.vulkanHelper.pollVulkan();
         r.recovery.recordVendorKeyHang();
@@ -278,18 +296,7 @@ final class MediaCodecTelemetry {
                         ensureLatencyCsvOpen(true);
                     }
                     flushLatencyCsv();
-                    File dir = r.context.getFilesDir();
-                    File tmp = new File(dir, MediaCodecDecoderRenderer.LATENCY_CSV_NAME + ".tmp");
-                    File prev = new File(dir, MediaCodecDecoderRenderer.LATENCY_CSV_NAME + ".prev");
-                    File out = new File(dir, MediaCodecDecoderRenderer.LATENCY_CSV_NAME);
-                    if (closeLatencyCsv()) {
-                        File source = r.latencyCsvBytes <= FrameLatencyStats.CSV_HEADER.length() && prev.isFile() ? prev : tmp;
-                        if (!source.renameTo(out)) {
-                            LimeLog.warning("Unable to save completed latency CSV");
-                        }
-                    }
-                    tmp.delete();
-                    prev.delete();
+                    publishLatencyCsv();
                     latencyThread.quitSafely();
                 }
             });
@@ -308,17 +315,47 @@ final class MediaCodecTelemetry {
         }
     }
 
+    // Split streams share filesDir across processes. Only the last completed recording has a shared name.
+    private final String recording = MediaCodecDecoderRenderer.LATENCY_CSV_NAME + "." + java.util.UUID.randomUUID();
+
+    File recordingFile(String suffix) {
+        // Process death can skip publication. Keep abandoned rotations reclaimable.
+        return new File(r.context.getCacheDir(), recording + suffix);
+    }
+
+    void publishLatencyCsv() {
+        File tmp = recordingFile(".tmp");
+        File prev = recordingFile(".prev");
+        if (closeLatencyCsv()) {
+            File source = r.latencyCsvBytes <= FrameLatencyStats.CSV_HEADER.length() && prev.isFile() ? prev : tmp;
+            File target = new File(r.context.getFilesDir(), MediaCodecDecoderRenderer.LATENCY_CSV_NAME);
+            // File.renameTo need not replace an existing file on every platform.
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    java.nio.file.Files.move(source.toPath(), target.toPath(),
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } else if (!source.renameTo(target)) {
+                    throw new IOException("Unable to replace the previous recording");
+                }
+            } catch (IOException e) {
+                LimeLog.warning("Unable to save completed latency CSV: " + e);
+            }
+        }
+        tmp.delete();
+        prev.delete();
+    }
+
     void openLatencyCsv() throws IOException {
         openLatencyCsv(false);
     }
 
     private void openLatencyCsv(boolean resetPrev) throws IOException {
-        File dir = r.context.getFilesDir();
         if (resetPrev) {
-            new File(dir, MediaCodecDecoderRenderer.LATENCY_CSV_NAME + ".prev").delete();
+            recordingFile(".prev").delete();
         }
         r.latencyCsv = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(
-                new File(dir, MediaCodecDecoderRenderer.LATENCY_CSV_NAME + ".tmp")), StandardCharsets.UTF_8));
+                recordingFile(".tmp")), StandardCharsets.UTF_8));
         r.latencyCsv.write(FrameLatencyStats.CSV_HEADER);
         r.latencyCsvBytes = FrameLatencyStats.CSV_HEADER.length();
     }
@@ -328,9 +365,8 @@ final class MediaCodecTelemetry {
             try {
                 if (r.frameLatencyStats.hasCompletedFrames() && r.latencyCsvBytes >= MAX_LATENCY_CSV_BYTES) {
                     closeLatencyCsv();
-                    File dir = r.context.getFilesDir();
-                    File tmp = new File(dir, MediaCodecDecoderRenderer.LATENCY_CSV_NAME + ".tmp");
-                    File prev = new File(dir, MediaCodecDecoderRenderer.LATENCY_CSV_NAME + ".prev");
+                    File tmp = recordingFile(".tmp");
+                    File prev = recordingFile(".prev");
                     if (prev.exists()) prev.delete();
                     if (!tmp.renameTo(prev)) {
                         LimeLog.warning("Unable to rotate previous latency CSV");
@@ -365,8 +401,6 @@ final class MediaCodecTelemetry {
         synchronized (r.codecRecoveryMonitor) {
             reason = markDecoderFailed(reason);
             if (reason == null) return;
-            r.codecRecoveryThreadQuiescedFlags = 0;
-            r.codecRecoveryMonitor.notifyAll();
         }
         reportDecoderFailure(reason, cause);
     }
@@ -380,8 +414,7 @@ final class MediaCodecTelemetry {
             }
             r.decoderFailure = reason;
             decoderFailedWithVulkan = r.vulkanRenderer != null;
-            r.stopping = true;
-            r.codecRecoveryType.set(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE);
+            r.recovery.stop();
             return reason;
         }
     }
@@ -590,6 +623,12 @@ final class MediaCodecTelemetry {
                     r.context.getString(R.string.perf_overlay_low_latency, r.context.getString(mode)) + '\n' +
                     r.context.getString(R.string.perf_overlay_low_latency_keys, options[0]) + '\n' +
                     r.context.getString(R.string.perf_overlay_low_latency_unconfirmed, options[1]);
+            if (!r.session.customDecoderFlagsApplied.isEmpty()) {
+                decoderDiagnostics += '\n' + r.context.getString(R.string.perf_overlay_custom_decoder_flags,
+                        describeKeys(r.session.customDecoderFlagsApplied));
+            } else if (!r.session.customDecoderFlagsDropped.isEmpty()) {
+                decoderDiagnostics += '\n' + r.context.getString(R.string.perf_overlay_custom_decoder_flags_dropped);
+            }
         }
         decoderDiagnostics += '\n' + r.context.getString(R.string.perf_overlay_phone_hints,
                 r.context.getString(r.prefs.phonePerformanceHints ? R.string.stream_enabled : R.string.stream_disabled));
@@ -601,10 +640,17 @@ final class MediaCodecTelemetry {
                         (hung != null ? "\nTuning keys dropped after a hang" +
                                 (hung.earlierStream ? " in an earlier stream" : "") + ": " +
                                 describeKeys(hung.keys) : "") +
+                        (!r.session.customDecoderFlagsApplied.isEmpty()
+                                ? "\nCustom decoder flags applied: " + describeKeys(r.session.customDecoderFlagsApplied) : "") +
+                        (!r.session.customDecoderFlagsDropped.isEmpty()
+                                ? "\nCustom decoder flags dropped after rejected configures: " +
+                                        describeKeys(r.session.customDecoderFlagsDropped) : "") +
+                        (!r.session.customDecoderFlagsSkipped.isEmpty()
+                                ? "\nCustom decoder flags skipped: " + describeKeys(r.session.customDecoderFlagsSkipped) : "") +
                         (r.session.lowLatencyKeysExperimental
                                 ? "\nVendor keys not run on this hardware" : "");
         ProblemReport.setDecoderDiagnostics(r.initialWidth + "x" + r.initialHeight + " @ " + r.refreshRate + " FPS\n" +
-                decoderDiagnostics + keyReport + '\n' + r.codecSelector.partialFrames);
+                decoderDiagnostics + keyReport + '\n' + r.codecSelector.partialFrames, inputPressure::summary);
     }
 
     static String describeKeys(List<String> keys) {

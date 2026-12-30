@@ -87,7 +87,8 @@ public class PyroWaveFrameWarpWiringTest {
         String warp = read("src/main/jni/pyrowave-renderer/shaders/frame_warp.glsl");
         int zero = warp.indexOf("if (frameWarp.shift.x == 0.0 && frameWarp.shift.y == 0.0\n"
                 + "        && frameWarp.v2.z == 0.0 && frameWarp.v2.w == 0.0) return uv;");
-        int masked = warp.indexOf("if (frameWarp.shift.z > 0.5) {\n        if (texture(u_hud, uv).r > 0.5) return uv;");
+        int masked = warp.indexOf("if (frameWarp.shift.z > 0.5) {\n        if (texture(u_hud, uv).r > 0.5) {\n"
+                + "#ifdef FRAME_GEN_SET\n            frameWarpHud = true;\n#endif\n            return uv;\n        }\n    }");
         assertTrue(zero > 0 && masked > zero);
         // From the picture's centre through the exact 3x3 rotational homography
         int centred = warp.indexOf("vec2 q = uv - 0.5;");
@@ -263,13 +264,35 @@ public class PyroWaveFrameWarpWiringTest {
         }
     }
 
+    // Frame generation leaves the camera to Frame Warp only where its shared rule really moves it;
+    // the drawn-picture flag stays on active for present redraws.
+    @Test
+    public void frameGenerationUsesTheSharedLeadsRuleInBothRenderers() throws Exception {
+        String vulkanGen = read("src/main/jni/vulkan/vulkan_renderer_frame_gen.cpp");
+        assertTrue(vulkanGen.contains("picture.frameWarp = warpDrawn_.leads;"));
+        assertFalse(vulkanGen.contains("picture.frameWarp = warpDrawn_.active;"));
+        String pyroGen = read("src/main/jni/pyrowave-renderer/pyrowave_frame_gen.cpp");
+        assertTrue(pyroGen.contains("picture.frameWarp = warpDrawn.leads;"));
+        assertFalse(pyroGen.contains("picture.frameWarp = warpDrawn.active;"));
+        String vulkanFrame = read("src/main/jni/vulkan/vulkan_renderer_frame.cpp");
+        assertTrue(vulkanFrame.contains("warpLeads = warpApi_->leads() != 0;"));
+        assertTrue(vulkanFrame.contains("warpDrawn_.note(warpCode, warpOut, warpSeq, warpLeads);"));
+        String pyroWarp = read("src/main/jni/pyrowave-renderer/pyrowave_warp.cpp");
+        assertTrue(pyroWarp.contains("*leads = warp->leads() != 0;"));
+        assertTrue(pyroWarp.contains("warpDrawn.note(code, out, seq, leads);"));
+    }
+
     // Without Frame Warp nothing new runs: the plain pipelines, no set 1, no redraws
     @Test
     public void withoutFrameWarpThePlainPassesDraw() throws Exception {
         String cpp = readSources(NATIVE_DIR, "pyrowave_");
         assertTrue(cpp.contains("warp == nullptr ? upscalePipeline : warpUpscalePipeline"));
         assertTrue(cpp.contains("warp == nullptr ? pipeline : warpPipeline"));
-        assertTrue(cpp.contains("if (schedule.held() >= 0 && warpRedraws() && warpWantsVsync()) {"));
+        assertTrue(cpp.contains("const bool redraws = schedule.held() >= 0 && warpRedraws();"));
+        assertTrue(cpp.contains("if (redraws && (warpWantsVsync() || fill.shownNs != 0)) {"));
+        // Without frame generation no refresh is asked about and no picture is held for one
+        assertTrue(cpp.contains("if (redraws && generation) fill = genNext(nowNs());"));
+        assertTrue(cpp.contains("if (generation && shown) {\n        genPicture("));
         // Woken at a vsync only with a locked model, and then only while the view turns
         assertTrue(cpp.contains("return warp != nullptr && warpDrawn.active && (warpLookAfterPicture || warpDrawn.mayMove(warp));"));
         assertTrue(cpp.contains("if (!warpDrawn.mayMove(warp)) return true;"));
@@ -303,6 +326,8 @@ public class PyroWaveFrameWarpWiringTest {
         String bridge = read("src/main/jni/vulkan/vulkan_bridge.cpp");
         assertTrue(bridge.contains("if (!outputSurface) {\n        return 0;\n    }"));
         assertTrue(bridge.contains("if (bytes) {\n            renderer->setHdrMode("));
-        assertTrue(bridge.contains("if (!renderer || !out || env->GetArrayLength(out) < 6) {"));
+        // The counters each of these copies out must fit the array it was given.
+        assertTrue(bridge.contains("if (!renderer || !out || env->GetArrayLength(out) < 5) {"));
+        assertTrue(bridge.contains("if (!renderer || !out || env->GetArrayLength(out) < 9) {"));
     }
 }

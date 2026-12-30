@@ -535,7 +535,7 @@ pub fn follow(ctx: &egui::Context, scripts: ScriptSet) {
         apply_style(ctx, now.0, now.1);
         ctx.data_mut(|d| d.insert_temp(key, now));
     }
-    fonts_for_scripts(ctx, crate::strings::current(), scripts);
+    fonts_before_pass(ctx, crate::strings::current(), scripts);
 }
 
 /// egui's style for `look`, which the roles already have.
@@ -665,7 +665,7 @@ pub use controls::{
 };
 pub use fonts::{
     FontLoaderFn, FontValidateFn, LOADED, LOADING, Loading, ScriptSet, SystemFonts, apply, bold,
-    definitions, fallback_ahead, fonts_for, fonts_for_scripts, fonts_key, needs_fallback, regular,
+    definitions, fallback_ahead, fonts_before_pass, fonts_for, fonts_for_scripts, fonts_key, needs_fallback, regular,
     scripts_for_text, semibold,
 };
 

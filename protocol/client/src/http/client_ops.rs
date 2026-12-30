@@ -164,6 +164,7 @@ impl HostClient {
         passphrase: Option<&str>,
         fingerprint: Option<[u8; 32]>,
     ) -> Result<PairResult, Error> {
+        let _route = self.host.pin_route();
         self.take_pairing_refusal();
         let major = server_info.major_version()?;
         if major < 7 {
@@ -465,6 +466,7 @@ impl HostClient {
             Some(READ_TIMEOUT),
             MAX_BOX_ART_BYTES,
         )
+        .map(|(body, _)| body)
     }
 
     /// Wide hero artwork (PNG or JPEG bytes) when the host advertises `artwork.hero`.
@@ -477,6 +479,7 @@ impl HostClient {
             Some(READ_TIMEOUT),
             MAX_BOX_ART_BYTES,
         )
+        .map(|(body, _)| body)
     }
 
     /// The box art URL; fetching it needs this client's certificate and the pinned host's.
@@ -487,6 +490,39 @@ impl HostClient {
             self.host.url_host(),
             self.url_target("appasset", Some(&Self::box_art_query(app_id)))
         ))
+    }
+
+    /// Quit only the launch the player confirmed. A restored game can already
+    /// be running when this returns, so check the acknowledgement itself.
+    /// Never retry a targeted request as an unconditional Moonlight cancel.
+    pub fn cancel_game(
+        &self,
+        target: Option<&rubylight_native_api::session::GameTarget>,
+    ) -> Result<bool, Error> {
+        let Some(target) = target else {
+            return self.cancel();
+        };
+        let value = target.to_string();
+        if !target.is_valid() {
+            return Err(Error::InvalidArgument("Invalid game to quit".into()));
+        }
+        let raw = self.request_text(
+            Scheme::Https,
+            "cancel-game",
+            Some(&format!("target={value}")),
+            LONG_CONNECT_TIMEOUT,
+            None,
+        )?;
+        let root = xml::parse_reply(&raw)?;
+        if root.required_text("cancel")? != "1" {
+            return Ok(false);
+        }
+        if root.required_text("GameQuitTarget")? != value {
+            return Err(Error::Malformed(
+                "The PC acknowledged a different game".into(),
+            ));
+        }
+        Ok(true)
     }
 
     /// Quits the running app. Ok(false) when the host declined; a 599 status when the host

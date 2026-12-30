@@ -318,6 +318,23 @@ fn passive_controller_events_use_the_time_left_before_the_next_picture() {
     assert_eq!(remaining(frame, None, Some(repaint)), repaint);
 }
 
+/// A plain sleep before the picture held a key, a click or a move for up to 1.5 ms. What the wait
+/// leaves to the main loop is read right after it, before the picture is drawn.
+#[test]
+fn the_last_wait_before_a_picture_lends_the_input() {
+    let source = include_str!("../app.rs");
+    let body = &source[source.find("fn wait_stream_events(").unwrap()..];
+    let arm = &body[body.find("StreamSleep::DelayNs(ns) =>").unwrap()..];
+    let lends = arm
+        .find("streaming.delay_lending(self.window, ns)")
+        .unwrap();
+    let plain = arm.find("None => SDL_DelayNS(ns)").unwrap();
+    let ends = arm.find("if Instant::now() >= deadline").unwrap();
+    assert!(lends < plain && plain < ends);
+    assert_eq!(body.matches("SDL_DelayNS(").count(), 1, "without a stream");
+    assert!(arm[ends..].contains("while SDL_PollEvent(&mut event)"));
+}
+
 #[test]
 fn stream_sleep_avoids_busy_spin() {
     // Sub-1.5 ms pacing tail uses kernel timer SDL_DelayNS, clamped to an earlier pad_wait deadline.
@@ -356,6 +373,42 @@ fn stream_sleep_avoids_busy_spin() {
     assert_eq!(
         stream_sleep(Duration::from_millis(8), Some(Duration::from_millis(16))),
         StreamSleep::EventTimeoutMs(7)
+    );
+}
+
+#[test]
+fn background_controller_polling_follows_the_stream_override() {
+    for enabled in [true, false] {
+        let main = config::Settings {
+            background_controllers: !enabled,
+            ..Default::default()
+        };
+        let mut own = config::Overrides::default();
+        own.set("background_controllers", Some(enabled.into()));
+        let stream = own.apply(&main);
+        assert!(controller_focus_allows(&stream, true));
+        assert_eq!(controller_focus_allows(&stream, false), enabled);
+        assert_eq!(controller_focus_allows(&main, false), !enabled);
+    }
+}
+
+#[test]
+fn pad_poll_follows_a_controller_on_the_other_side_alone() {
+    let now = Instant::now();
+    let mut poll = PadPoll::default();
+    let (active, last) = PadPoll::for_sides((false, 0), Some((true, 123)));
+    poll.sync_direct(last, now);
+    assert_eq!(
+        poll.interval(now, true, true, active, true),
+        PadPoll::STREAM_ACTIVE_INTERVAL
+    );
+    assert_eq!(
+        PadPoll::for_sides((true, 456), Some((true, 123))),
+        (true, 456)
+    );
+    assert_eq!(
+        PadPoll::for_sides((false, 0), Some((false, 123))),
+        (false, 0)
     );
 }
 
@@ -765,11 +818,67 @@ fn pyrowave_probe_error_logs_once_per_distinct_reason() {
 
 #[test]
 fn amd_decode_note_formats_enabled_and_disabled_for_logfile() {
-    let enabled = startup::amd_decode_note(None, Some("mem"), None, Some("dcc"));
+    use config::AmdLowLatencyDecode::{Automatic, Off, On};
+    let enabled = startup::amd_decode_note(Automatic, None, false, Some("mem"), None, Some("dcc"));
     assert!(enabled.contains("AMD_DEBUG=") && enabled.contains("RADV_PERFTEST="));
-    assert!(enabled.contains("lowlatencydec"));
-    let disabled = startup::amd_decode_note(Some("0"), Some("mem"), None, Some("dcc"));
+    assert!(enabled.contains("lowlatencydec") && enabled.contains("no system battery"));
+    let battery_skipped =
+        startup::amd_decode_note(Automatic, None, true, Some("mem"), None, Some("dcc"));
+    assert!(battery_skipped.contains("system battery present"));
+    let forced_on = startup::amd_decode_note(On, None, true, Some("mem"), None, Some("dcc"));
+    assert!(forced_on.contains("enabled in settings") && forced_on.contains("lowlatencydec"));
+    let forced_off = startup::amd_decode_note(Off, None, false, Some("mem"), None, Some("dcc"));
+    assert!(forced_off.contains("disabled in settings"));
+    let disabled =
+        startup::amd_decode_note(On, Some("0"), false, Some("mem"), None, Some("dcc"));
     assert!(disabled.contains("NIGHTJAR_AMD_LOW_LATENCY_DECODE=0"));
+}
+
+#[test]
+fn saved_amd_low_latency_decode_in_handles_missing_valid_and_malformed_files() {
+    use config::AmdLowLatencyDecode::{Automatic, Off, On};
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("nightjar-saved-amd-decode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Missing directory returns Automatic and does not create the directory.
+    let missing = root.join("nonexistent");
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&missing), Automatic);
+    assert!(!missing.exists());
+
+    std::fs::create_dir_all(&root).unwrap();
+    let settings = root.join("settings.json");
+
+    std::fs::write(&settings, r#"{"amd_low_latency_decode":"On"}"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), On);
+
+    std::fs::write(&settings, r#"{"amd_low_latency_decode":"Off"}"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), Off);
+
+    std::fs::write(&settings, r#"{"amd_low_latency_decode":"Automatic"}"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), Automatic);
+
+    // Valid setting survives an unknown/invalid sibling field in settings.json.
+    std::fs::write(
+        &settings,
+        r#"{"amd_low_latency_decode":"On","future_setting":"UnknownVariant"}"#,
+    )
+    .unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), On);
+
+    // Missing field, invalid variant, and malformed JSON all fall back to Automatic.
+    std::fs::write(&settings, r#"{}"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), Automatic);
+
+    std::fs::write(&settings, r#"{"amd_low_latency_decode":"Bogus"}"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), Automatic);
+
+    std::fs::write(&settings, r#"{not json"#).unwrap();
+    assert_eq!(startup::saved_amd_low_latency_decode_in(&root), Automatic);
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -862,7 +971,12 @@ fn retry_reads_a_failed_list_only_when_the_same_launch_needs_it() {
         "the PC already reports this running session"
     );
     assert!(!retry_needs_apps(pc, 7, true, LaunchKind::JoinRunning));
-    assert!(!retry_needs_apps(pc, 0, false, LaunchKind::MicOnly));
+    assert!(!retry_needs_apps(
+        pc,
+        0,
+        false,
+        LaunchKind::AudioOnly(stream::AudioOnly::Microphone)
+    ));
     pc.apps = Apps::Loading;
     assert!(!retry_needs_apps(pc, 7, false, LaunchKind::Stream));
     pc.apps = Apps::Loaded(Arc::new(Vec::new()));
@@ -1119,6 +1233,7 @@ fn away_wake_outcome_awake_waits_for_online_reach_without_disarming_open_play() 
         }),
         waking,
         network: true,
+        poll: Default::default(),
         busy: false,
         streaming: false,
         left_by_player: false,
@@ -1338,6 +1453,7 @@ pub(super) fn launch_plan(settings: config::Settings) -> LaunchPlan {
     let (pacing, vrr) = stream::present::pacing_for(&settings, true, false);
     LaunchPlan {
         host_id: 1,
+        profile_id: None,
         record: Default::default(),
         host_name: "PC".into(),
         info: nightjar_core::http::ServerInfo::parse(xml, 47989).expect("valid xml"),
@@ -1354,12 +1470,14 @@ pub(super) fn launch_plan(settings: config::Settings) -> LaunchPlan {
             monitor_resume: false,
         },
         resume: false,
+        launch_monitor: None,
         reconnecting: false,
+        pyrowave_fallback_shown: false,
         negotiated_packet_size: 0,
         join: false,
         joined: false,
         small_stream_input_only: false,
-        mic_only: false,
+        audio_only: None,
         settings,
         identity: Arc::new(ClientIdentity::generate().expect("identity")),
         display: Display {
@@ -1382,8 +1500,7 @@ pub(super) fn launch_plan(settings: config::Settings) -> LaunchPlan {
         pacing,
         vrr,
         gamepad_mask: 0,
-        playstation_mask: 0,
-        prepared_controllers: String::new(),
+        launch_controllers: Default::default(),
         controllers_from: Default::default(),
         microphone_muted: false,
         bitrate_limit_kbps: 0,
@@ -1393,6 +1510,7 @@ pub(super) fn launch_plan(settings: config::Settings) -> LaunchPlan {
         recovery: None,
         video_shown: false,
         confirm_replace: false,
+        pause_and_play: None,
         display_luminance: None,
         hdr_calibration: None,
         color_lut_store: Default::default(),
@@ -1403,6 +1521,7 @@ pub(super) fn launch_plan(settings: config::Settings) -> LaunchPlan {
         start_or_resume: false,
         resume_bitrate_kbps: None,
         resume_quality: None,
+        client_commands: Default::default(),
     }
 }
 

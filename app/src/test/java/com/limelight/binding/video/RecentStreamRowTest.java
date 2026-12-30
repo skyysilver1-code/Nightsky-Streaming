@@ -82,6 +82,47 @@ public class RecentStreamRowTest {
         }
     }
 
+    /** Vulkan's renderer itself, but for what only its native side can say. */
+    @Implements(value = VulkanRendererBridge.class, isInAndroidSdk = false)
+    public static class CountingVulkan {
+        @Implementation protected int getHdr10PlusState() { return VulkanRendererBridge.HDR10_PLUS_NONE; }
+        @Implementation protected String getDiagnosticsText() { return "Vulkan output test"; }
+    }
+
+    /** Its native side, which still shows a picture, drops some and misses an image while it stops. */
+    private static final class CountingOps implements VulkanRendererBridge.NativeOps {
+        private int presented = 89;
+        private long[] counts = {3, 2, 1, 0, 1};
+
+        @Override public void stop(long handle) {
+            presented++;
+            for (int i = 0; i < 4; i++) counts[i]++;
+        }
+        @Override public int takePresentedFrames(long handle) {
+            int taken = presented;
+            presented = 0;
+            return taken;
+        }
+        @Override public boolean takeDrawCounts(long handle, long[] out) {
+            System.arraycopy(counts, 0, out, 0, counts.length);
+            counts = new long[] {0, 0, 0, 0, 1};
+            return true;
+        }
+        @Override public void loadLibrary() { }
+        @Override public boolean probe(String hooksDir, String driverDir, String driverName) { return true; }
+        @Override public boolean probedHdrColorSpaces() { return false; }
+        @Override public String lastError() { return ""; }
+        @Override public long create(Surface output, int streamWidth, int streamHeight, int streamFps, int framePacing,
+                                     int jitterBuffer, int ditherMode, int colorspace, boolean fullRange, boolean tenBit,
+                                     boolean hlg, float displayRefreshHz, String codec, String decoderName,
+                                     String traceDirectory, boolean frontBuffer, long frameWarpApi, long frameGenApi,
+                                     String customHooksDir, String customDriverDir, String customDriverName) {
+            return 1;
+        }
+        @Override public Surface getDecoderSurface(long handle) { return null; }
+        @Override public void destroy(long handle) { }
+    }
+
     private ActivityController<Activity> activity;
     private SurfaceTexture texture;
     private Surface surface;
@@ -97,6 +138,7 @@ public class RecentStreamRowTest {
         parameters.clear();
         RecentStreams.clear();
         BufferBridge.info = -1;
+        VulkanRendererBridge.nativeOps = VulkanRendererBridge.DEFAULT_NATIVE_OPS;
         activity = Robolectric.buildActivity(Activity.class).create();
         texture = new SurfaceTexture(0);
         surface = new Surface(texture);
@@ -104,6 +146,7 @@ public class RecentStreamRowTest {
 
     @After
     public void tearDown() {
+        VulkanRendererBridge.nativeOps = VulkanRendererBridge.DEFAULT_NATIVE_OPS;
         surface.release();
         texture.release();
         activity.close();
@@ -155,6 +198,27 @@ public class RecentStreamRowTest {
                 "gap frames 0", "held 0 frames 0 ms", "input waits 0", "input buffer 4096 B", "receive buffer unknown",
                 "hottest normal, thermal protection off", "link wired 1000 Mbps"}) {
             assertTrue(part + " in " + section, section.contains(part));
+        }
+        assertFalse("SDR row omits HDR display diagnostics", section.contains(" | display hdr "));
+        assertFalse("SDR row omits HDR metadata state", section.contains(" | hdr meta "));
+    }
+
+    @Test
+    public void hdrRowIncludesDisplayHdrSnapshotAndMetadataStateWithinWrapBudget() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        screen(Display.HdrCapabilities.HDR_TYPE_HDR10, Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS);
+        renderer.prefs.enableHdr = true;
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265_MAIN10;
+        renderer.currentHdrMode = true;
+        renderer.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.PARAM_SEEN);
+        renderer.sampleHdrDisplay(renderer.outputDisplay, activity.get().getWindow());
+        renderer.cleanup();
+        String section = RecentStreams.section();
+        assertTrue(section, section.contains(" | display hdr HDR10/HDR10+ nits 1000/500/0.05"));
+        assertTrue(section, section.contains("window default brightness system"));
+        assertTrue(section, section.contains(" | hdr meta parameter sent (seen in decoder output)"));
+        for (String part : section.split(" \\| ")) {
+            assertTrue("part exceeds 250-char budget (" + part.length() + "): " + part, part.length() < 250);
         }
     }
 
@@ -307,9 +371,12 @@ public class RecentStreamRowTest {
     @Test
     public void theRowNamesTheHdrAStreamHadBeforeThePcEndedItInSdr() {
         directHdr10PlusStream();
+        renderer.hdrStaticMetadataState.set(HdrDisplayDiagnostics.StaticMetadataState.PARAM_SEEN);
         assertEquals("4:2:0 10-bit, HDR10+, SDR at the end", pictureAfterTheSwitchToSdr());
+        assertTrue(RecentStreams.section().contains("hdr meta parameter sent (seen in decoder output), SDR at the end"));
         // Only of its own stream: this one never had HDR.
         assertEquals("4:2:0 10-bit, SDR (the PC reports SDR)", picture());
+        assertFalse(RecentStreams.section().contains("hdr meta parameter sent"));
         assertTrue(RecentStreams.section(), RecentStreams.section().contains(" 60 fps HDR off"));
 
         // The reason why it was not HDR10+ is what a report is read for.
@@ -408,6 +475,51 @@ public class RecentStreamRowTest {
         assertEquals("4:2:0 10-bit, HDR10+", picture());
         renderer.vulkanRenderer = null;
         renderer.cleanup();
+    }
+
+    @Test
+    @Config(shadows = CountingVulkan.class)
+    public void theRowSaysWhyVulkanWasChosenAndWhatItNeverShowed() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        renderer.numFramesOut = 100;
+        VulkanRendererBridge.nativeOps = new CountingOps();
+        VulkanRendererBridge vulkan = renderer.vulkanRenderer = new VulkanRendererBridge(1);
+        renderer.vulkanHelper.report.chosenBy(VulkanStreamReport.reasons(true, true, false, false, false, false));
+        assertEquals("setting + Frame Warp", renderer.vulkanHelper.report.started(true));
+        renderer.prepareForStop();
+        // A second stop takes what the first one left, and nothing is counted twice.
+        renderer.prepareForStop();
+        assertFalse(vulkan.takeDrawCounts(new long[VulkanStreamReport.COUNTS]));
+        picture();
+        String section = RecentStreams.section();
+        for (String part : new String[] {" out 100 rendered 90 ",
+                " | dropped failed_draw 2, pacer_skip 3, queue_overflow 4, other 1 | ",
+                " | Vulkan chosen by setting + Frame Warp, VK_GOOGLE_display_timing active, acquire timeouts 1 | " +
+                        "Vulkan output test | "}) {
+            assertTrue(part + " in " + section, section.contains(part));
+        }
+        renderer.vulkanRenderer = null;
+        // Only of its own stream.
+        picture();
+        assertFalse(RecentStreams.section(), RecentStreams.section().contains("Vulkan"));
+        renderer.cleanup();
+    }
+
+    @Test
+    public void vulkansReasonsAndDisplayTimingAreNamed() {
+        assertEquals("setting", VulkanStreamReport.reasons(true, false, false, false, false, true));
+        assertEquals("motion cover + frame generation + HDR color LUT",
+                VulkanStreamReport.reasons(false, false, true, true, true, true));
+        assertEquals("color LUT", VulkanStreamReport.reasons(false, false, false, false, true, false));
+
+        VulkanStreamReport report = new VulkanStreamReport();
+        report.chosenBy(VulkanStreamReport.FULL_RANGE);
+        assertNull("Chosen, but it never ran", report.takeRowPart());
+        report.started(false);
+        assertEquals("Vulkan chosen by SDR full range fallback, VK_GOOGLE_display_timing unavailable, acquire timeouts 0",
+                report.takeRowPart());
+        report.started(true);
+        assertTrue(report.takeRowPart().contains("VK_GOOGLE_display_timing available, not used"));
     }
 
     @Test

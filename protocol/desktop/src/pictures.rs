@@ -12,6 +12,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use nightjar_core::console::pictures::{ChosenPictures, PcApp};
+use nightjar_core::http::is_placeholder_box_art;
 use nightjar_desktop_ui::cover_choice::{CoverService, CoverSource, PickFailed, Picked};
 use nightjar_policy::game_info::choices::own_picture;
 use nightjar_policy::game_info::job::{Reply, Request, Service};
@@ -219,6 +220,24 @@ fn kept_form(file: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The size of a cover shown outside the app, on the Apple TV's Top Shelf.
+pub(crate) const POSTER: (u32, u32) = (808, 1216);
+
+/// A cover as the Top Shelf shows it: 2:3 like every cover in the app, cut at the sides or at top and
+/// bottom. None when `file` holds no picture, or only the PC's stand-in for one.
+pub(crate) fn poster(file: &[u8]) -> Option<Vec<u8>> {
+    if is_placeholder_box_art(file) {
+        return None;
+    }
+    let picture = DynamicImage::from_decoder(opened(file)?).ok()?;
+    let picture = picture.resize_to_fill(POSTER.0, POSTER.1, FilterType::Lanczos3);
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, QUALITY)
+        .encode_image(&picture.to_rgb8())
+        .ok()?;
+    Some(out)
+}
+
 /// Changes what was chosen while no other window of Nightjar does, and shows it.
 pub(crate) fn change(
     hosts: &mut Hosts,
@@ -229,10 +248,12 @@ pub(crate) fn change(
         return Err("this window changes no files".into());
     }
     let pictures = ChosenPictures::open(store.dir());
-    let done = store.alone(|| {
-        pictures.read_again();
-        change(&pictures)
-    });
+    let done = store
+        .alone(|| {
+            pictures.read_again();
+            change(&pictures).map_err(std::io::Error::other)
+        })
+        .map_err(|error| error.to_string());
     hosts.set_chosen(pictures.list());
     done
 }

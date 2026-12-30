@@ -63,19 +63,24 @@ final class PreferenceMigrations {
                 .remove(RESOLUTION_PREF_STRING)
                 .remove(RESOLUTION_FOLLOWS_SCREEN_PREF_STRING)
                 .remove(FPS_PREF_STRING)
+                .remove(TipSettings.AUTO_FPS)
+                .remove(TipSettings.AUTO_PACING)
+                .remove(TipSettings.AUTO_HDR)
                 .remove(VIDEO_FORMAT_PREF_STRING)
                 .remove(ENABLE_HDR_PREF_STRING)
                 .remove(ENABLE_SDR10_PREF_STRING)
                 .remove(HdrFormatChoice.PREF_KEY)
+                .remove(HDR_WINDOW_COLOR_MODE_PREF_STRING)
                 .remove(DEBUG_HDR_HLG_ONLY_PREF_STRING)
                 .remove(UNLOCK_FPS_STRING)
                 .remove(FULL_RANGE_PREF_STRING)
                 .remove(VULKAN_RENDER_PREF_STRING)
-                .remove(VULKAN_FRONT_BUFFER_PREF_STRING)
+                .remove(DIRECT_TO_SCREEN_PREF_STRING)
                 .remove(UPSCALING_PREF_STRING)
                 .remove(UPSCALING_SHARPNESS_PREF_STRING)
                 .remove(FRAME_WARP_PREF_STRING)
                 .remove(MOTION_COVER_PREF_STRING)
+                .remove(FRAME_GENERATION_PREF_STRING)
                 .remove(YUV444_PREF_STRING)
                 .remove(PACKED_444_PREF_STRING)
                 .remove(VRR_PREF_STRING)
@@ -91,6 +96,7 @@ final class PreferenceMigrations {
                 .remove(HEVC_LOW_LATENCY_MODE_PREF_STRING)
                 .remove(DISABLE_HEVC_LOW_LATENCY_PREF_STRING)
                 .remove(PreferenceConfiguration.AV1_LOW_LATENCY_MODE_PREF_STRING)
+                .remove(PreferenceConfiguration.CUSTOM_DECODER_FLAGS_PREF_STRING)
                 .putBoolean(PHONE_PERFORMANCE_HINTS_PREF_STRING, false)
                 .remove(DECODER_CPU_WARMUP_PREF_STRING)
                 .apply();
@@ -127,6 +133,7 @@ final class PreferenceMigrations {
             String pacing = FramePacingChoice.LATENCY.equals(prefs.getString(FRAME_PACING_PREF_STRING, null))
                     ? FramePacingChoice.LATENCY : DEFAULT_FRAME_PACING;
             String fps = Integer.toString(DisplayFrameRatePolicy.streamFrameRate(panelMaxHz));
+            if (prefs.contains(TipSettings.AUTO_FPS)) editor.putString(TipSettings.AUTO_FPS, fps);
             editor.putString(RESOLUTION_PREF_STRING, nativeResolution)
                     .putString(FPS_PREF_STRING, fps)
                     .putInt(BITRATE_PREF_STRING, PreferenceResolution.getDefaultBitrate(nativeResolution, fps))
@@ -145,13 +152,19 @@ final class PreferenceMigrations {
     }
 
     /**
-     * Balanced is the default of new installs alone. One without any settings is new: it gets Balanced here, whatever
-     * else can't be read yet, and there is nothing to ask. Every other keeps the Low latency it streamed with ({@link #keepPacingOfSettings}).
+     * Only a new install starts on Balanced and HDR Auto. Seed both before Android fills in the XML defaults.
+     * An older install or a restored backup keeps its settings, including an implicit HDR Off.
      */
     static void keepEarlierPacing(Context context) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
         if (prefs.getAll().isEmpty()) {
-            prefs.edit().putString(FRAME_PACING_PREF_STRING, DEFAULT_FRAME_PACING).apply();
+            boolean hdr = SimpleProfile.automaticHdr(context);
+            prefs.edit().putString(FRAME_PACING_PREF_STRING, DEFAULT_FRAME_PACING)
+                    .putBoolean(ENABLE_HDR_PREF_STRING, hdr)
+                    .putString(TipSettings.AUTO_FPS, DEFAULT_FPS)
+                    .putString(TipSettings.AUTO_PACING, DEFAULT_FRAME_PACING)
+                    .putBoolean(TipSettings.AUTO_HDR, hdr)
+                    .apply();
             BalancedPacingNotice.nothingToAsk(context);
         } else {
             keepPacingOfSettings(context);
@@ -299,6 +312,13 @@ final class PreferenceMigrations {
             } else if (fastVsync) {
                 prefs.edit().putString(PreferenceConfiguration.LOW_LATENCY_RELEASE_MODE_PREF_STRING, "fast_vsync").apply();
             }
+        }
+    }
+
+    /** Who had the Vulkan front buffer on keeps drawing into the picture on screen; for everyone else it is On. */
+    static void migrateVulkanFrontBuffer(SharedPreferences prefs) {
+        if (prefs.getBoolean("checkbox_vulkan_front_buffer", false) && !prefs.contains(DIRECT_TO_SCREEN_PREF_STRING)) {
+            prefs.edit().putString(DIRECT_TO_SCREEN_PREF_STRING, DirectToScreen.FASTEST.value).apply();
         }
     }
 

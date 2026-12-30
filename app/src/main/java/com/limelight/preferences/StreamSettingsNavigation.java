@@ -47,6 +47,7 @@ final class StreamSettingsNavigation {
     /** The row each section's pane had selected when focus last left it, so entering it again returns there. */
     private final Map<String, Integer> paneSelection = new HashMap<>();
     String returnSearchSection;
+    String returnQuickRow;
     /** The section Back just left for a phone's list, whose row takes the focus there. */
     String leftSection;
     /** The query search showed last, which opening search again brings back with its results; empty once cleared. */
@@ -286,8 +287,13 @@ final class StreamSettingsNavigation {
 
     /** Moves focus into the right pane, onto the row it was left on or else its first focusable row. */
     void focusContentPane(ListView list) {
-        list.requestFocus();
         android.widget.ListAdapter adapter = list.getAdapter();
+        // Customized settings with nothing changed has no row to stand on: the focus stays where it shows.
+        if (SettingsCustomized.showing(activity) && adapter != null
+                && PaneFocus.target(-1, adapter.getCount(), adapter::isEnabled) < 0) return;
+        // Taking the focus may scroll the list already: where it stood counts.
+        boolean atTop = list.getFirstVisiblePosition() == 0;
+        list.requestFocus();
         if (adapter == null) return;
         Integer remembered = activity.section == null ? null : paneSelection.get(activity.section);
         int position = PaneFocus.target(remembered == null ? -1 : remembered, adapter.getCount(), adapter::isEnabled);
@@ -299,9 +305,11 @@ final class StreamSettingsNavigation {
             int fade = list.getVerticalFadingEdgeLength();
             int offset = fade;
             View row = list.getChildAt(position - list.getFirstVisiblePosition());
-            if (list.getFirstVisiblePosition() == 0 && row != null
-                    && row.getBottom() <= list.getHeight() - list.getListPaddingBottom()) {
-                offset = Math.max(fade, row.getTop() - list.getListPaddingTop());
+            // A row the header leaves too little room for comes up just far enough to show whole.
+            if (atTop && list.getFirstVisiblePosition() == 0 && row != null) {
+                offset = Math.max(fade, Math.min(row.getTop() - list.getListPaddingTop(), StreamSettingsFragment.lowest(list, position)));
+            } else if (atTop && list.isLaidOut() && position == PaneFocus.target(-1, adapter.getCount(), adapter::isEnabled)) {
+                offset = StreamSettingsFragment.lowest(list, position);
             }
             list.setSelectionFromTop(position, offset);
             // ListView may apply its own selection after the initial focus transfer.
@@ -347,6 +355,7 @@ final class StreamSettingsNavigation {
 
     /** Opens a section from its row; {@code enter} moves focus into it, which is what Center does after the D-pad. */
     void activateSection(String key, boolean enter) {
+        returnQuickRow = null;
         navigationHandler.removeCallbacks(sectionPreview);
         activity.previewSection = null;
         if (activity.twoPane && enter) {
@@ -418,6 +427,7 @@ final class StreamSettingsNavigation {
     }
 
     void openSearchResult(String targetSection, String key) {
+        returnQuickRow = null;
         activity.returnSearchQuery = activity.searchQuery;
         returnSearchSection = activity.section;
         unpicked = false;
@@ -428,7 +438,7 @@ final class StreamSettingsNavigation {
             activity.section = defaultSection();
         }
         activity.searchResultKey = key;
-        if (SettingRules.WHEN_ROWS.contains(key)) activity.revealed.add(key);
+        if (SettingRules.leavesWhenIdle(key)) activity.revealed.add(key);
         unfoldFor(targetSection, key);
         // A result that is a row of the overview itself (the presets) shows there.
         if (targetSection == null) unfoldRailFor(key);
@@ -495,14 +505,27 @@ final class StreamSettingsNavigation {
         state.edit().putStringSet(MORE_STATE_OPEN, remembered).apply();
     }
 
-    /** A search result or a link that lands on a folded row opens its section's More row first. */
+    /**
+     * What a search result or a link lands on has to be in the list: a row of a part of the controller chooses that part,
+     * whether or not it folds, and any other folded row opens its section's More row.
+     */
     void unfoldFor(String keySection, String key) {
-        if (keySection != null && StreamSettings.foldsInSection(activity, keySection, key)) {
-            activity.moreOpen.add(keySection);
-        }
+        com.limelight.ui.ControllerPart part = StreamSettings.CONTROLLER_SECTION.equals(keySection)
+                ? com.limelight.ui.ControllerPart.of(key) : null;
+        if (part != null) activity.controllerPart = part;
+        else if (keySection != null && StreamSettings.foldsInSection(activity, keySection, key)) activity.moreOpen.add(keySection);
+    }
+
+    void openQuickDetail(String section, String row) {
+        boolean fromQuick = SettingsEssentials.SECTION.equals(activity.section) && activity.searchQuery.isEmpty();
+        enterPane = activity.twoPane && inContentPane(focusOwner());
+        showSection(section);
+        if (fromQuick) returnQuickRow = row;
     }
 
     void showSection(String newSection) {
+        returnQuickRow = null;
+        newSection = StreamSettings.normalizeSection(newSection);
         if (!java.util.Objects.equals(newSection, activity.section)) unpicked = false;
         if (!java.util.Objects.equals(newSection, activity.linkedSection)) {
             StreamSettings.navigationState(activity).edit().putString(StreamSettings.LAST_SECTION, newSection).apply();
@@ -527,6 +550,10 @@ final class StreamSettingsNavigation {
             activity.findViewById(R.id.settings_search_button).requestFocus();
         } else if (!activity.searchQuery.isEmpty()) {
             setSearchQuery("");
+        } else if (returnQuickRow != null) {
+            activity.searchResultKey = returnQuickRow;
+            activity.focusRow = activity.twoPane && !activity.findViewById(R.id.stream_settings).isInTouchMode();
+            showSection(SettingsEssentials.SECTION);
         } else if (activity.returnSearchQuery != null) {
             String query = activity.returnSearchQuery;
             activity.section = returnSearchSection;
@@ -581,10 +608,12 @@ final class StreamSettingsNavigation {
         outState.putString("search", activity.searchQuery);
         outState.putString("return_search", activity.returnSearchQuery);
         outState.putString("return_section", returnSearchSection);
+        outState.putString("return_quick_row", returnQuickRow);
         outState.putString("last_search", lastSearchQuery);
         outState.putString("search_result", activity.searchResultKey);
         outState.putStringArrayList(stateMoreOpen, new ArrayList<>(activity.moreOpen));
         outState.putStringArrayList("revealed", new ArrayList<>(activity.revealed));
+        outState.putInt("controller_part", activity.controllerPart.ordinal());
     }
 
     void onDestroy() {

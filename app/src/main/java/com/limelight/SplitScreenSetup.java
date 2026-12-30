@@ -9,8 +9,13 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Display;
+import android.view.KeyEvent;
 import android.view.View;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import com.limelight.binding.input.ControllerHandler;
@@ -58,6 +63,7 @@ public final class SplitScreenSetup {
     static final class Side {
         ComputerDetails pc;
         NvApp app;
+        boolean fromCache;
         String profile;
         String audioOutput = "auto";
         String microphone = "auto";
@@ -75,6 +81,7 @@ public final class SplitScreenSetup {
     private final Runnable closed;
     /** The PCs being asked. */
     private final Set<String> asking = new HashSet<>();
+    private final Set<ComputerDetails> checkingGames = new HashSet<>();
     private final HomeWake wake;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable askAgain = new Runnable() {
@@ -208,6 +215,8 @@ public final class SplitScreenSetup {
     }
 
     private void showAnswers() {
+        if (ended) return;
+        for (Side side : sides) checkWakingGame(side);
         showSides.forEach(Runnable::run);
         showPcs.run();
     }
@@ -249,7 +258,7 @@ public final class SplitScreenSetup {
     private void showStart() {
         boolean there = true;
         for (Side side : sides) {
-            there &= side.pc == null || side.pc.state == ComputerDetails.State.ONLINE
+            there &= side.pc == null || side.pc.state == ComputerDetails.State.ONLINE && !side.fromCache
                     || side.pc.state == ComputerDetails.State.OFFLINE && HostWaker.canWake(activity, side.pc);
         }
         start.setEnabled(there);
@@ -483,16 +492,58 @@ public final class SplitScreenSetup {
         if (trades && there.pc != null && there.pc.uuid.equals(pc.uuid)) {
             ComputerDetails otherPc = here.pc;
             NvApp otherApp = here.app;
+            boolean otherFromCache = here.fromCache;
             String otherProfile = here.profile;
             here.app = there.app;
+            here.fromCache = there.fromCache;
             here.profile = there.profile;
             there.pc = otherPc;
             there.app = otherApp;
+            there.fromCache = otherFromCache;
             there.profile = otherProfile;
         } else {
             here.app = null;
+            here.fromCache = false;
         }
         here.pc = pc;
+    }
+
+    /** An offline PC can be picked before it wakes. Once it answers, its list takes precedence:
+     * even a game with the same name can now have a different launch ID. */
+    static List<NvApp> gamesWhileWaking(android.content.Context context, ComputerDetails pc) {
+        return pc.state != ComputerDetails.State.ONLINE || pc.activeAddress == null
+                ? ServerHelper.cachedAppList(context, pc) : null;
+    }
+
+    /** Keep a choice made while waking only if the PC still offers that exact game.
+     * A late answer may update the matching side after a swap, but can never start a stream. */
+    private void checkWakingGame(Side side) {
+        ComputerDetails pc = side.pc;
+        if (!side.fromCache || pc == null || pc.state != ComputerDetails.State.ONLINE) return;
+        if (pc.pairState == PairingManager.PairState.NOT_PAIRED) {
+            side.app = null;
+            side.fromCache = false;
+            Toast.makeText(activity, R.string.scut_not_paired, Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (pc.activeAddress == null || !checkingGames.add(pc)) return;
+        NvApp picked = side.app;
+        readGames(pc, games -> {
+            checkingGames.remove(pc);
+            if (ended) return;
+            for (Side current : sides) {
+                if (current.pc != pc || current.app != picked || !current.fromCache) continue;
+                current.app = games == null ? null : games.stream()
+                        .filter(game -> com.limelight.computers.GameAction.sameApp(picked, game))
+                        .findFirst().orElse(null);
+                current.fromCache = false;
+                if (current.app == null) {
+                    Toast.makeText(activity, games == null ? R.string.native_error_unreachable
+                            : R.string.startup_app_missing, Toast.LENGTH_LONG).show();
+                }
+            }
+            showAnswers();
+        });
     }
 
     /** Asks {@code pc} for its games beside the UI and keeps them as the PC's own page does; null when it did not answer. */
@@ -520,6 +571,72 @@ public final class SplitScreenSetup {
             CacheHelper.writeStringToOutputStream(out, raw);
         }
         return games;
+    }
+
+    /** The games of {@code side}'s PC to choose from, under a search where there are many. */
+    private void showGames(List<NvApp> apps, Side side, boolean fromCache) {
+        List<NvApp> games = new ArrayList<>();
+        List<String> titles = new ArrayList<>();
+        for (NvApp app : apps) {
+            if (app.isControlAction()) continue;
+            games.add(app);
+            titles.add(app.getAppName());
+        }
+        // The search comes first on the page, and the focus starts on the first game: no keyboard opens by itself.
+        EditText search = SplitScreen.findGames(titles, "") == null ? null : addSearch();
+        List<MenuRow> rows = new ArrayList<>();
+        for (NvApp app : games) {
+            boolean current = side.app != null && side.app.getAppId() == app.getAppId();
+            MenuRow row = sheet.addChoice(app.getAppName(), null, current);
+            row.setOnClickListener(c -> {
+                if (search != null) hideKeyboard(search);
+                side.app = app;
+                side.fromCache = fromCache;
+                sheet.back();
+                showAnswers();
+            });
+            rows.add(row);
+        }
+        if (search == null) return;
+        TextView none = sheet.addNote(sheet.addGroup(), activity.getString(R.string.library_no_matches), false);
+        none.setVisibility(View.GONE);
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence text, int start, int before, int count) {}
+            @Override public void afterTextChanged(android.text.Editable text) {
+                Set<Integer> found = SplitScreen.findGames(titles, text.toString());
+                for (int i = 0; i < rows.size(); i++) rows.get(i).setVisibility(found.contains(i) ? View.VISIBLE : View.GONE);
+                none.setVisibility(found.isEmpty() ? View.VISIBLE : View.GONE);
+            }
+        });
+        search.setOnEditorActionListener((view, action, event) -> {
+            // A real Enter key comes with its press, its repeats and its release.
+            boolean done = event == null ? action == EditorInfo.IME_ACTION_SEARCH
+                    : event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0;
+            if (!done) return event != null;
+            hideKeyboard(search);
+            for (MenuRow row : rows) {
+                if (row.getVisibility() != View.VISIBLE) continue;
+                row.requestFocus();
+                break;
+            }
+            return true;
+        });
+    }
+
+    private EditText addSearch() {
+        EditText search = new EditText(sheet.getContext());
+        search.setSingleLine(true);
+        search.setHint(R.string.library_search);
+        search.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        search.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        com.limelight.ui.FieldLook.add(sheet.addGroup(), search);
+        return search;
+    }
+
+    private void hideKeyboard(View field) {
+        InputMethodManager keyboard = activity.getSystemService(InputMethodManager.class);
+        if (keyboard != null) keyboard.hideSoftInputFromWindow(field.getWindowToken(), 0);
     }
 
     private void fillSide(int index) {
@@ -557,34 +674,23 @@ public final class SplitScreenSetup {
                 }
                 sheet.showActionPage(v, activity.getString(R.string.audio_haptics_scene_game), () -> {
                     sheet.setSubtitle(activity.getString(R.string.split_screen_game_help));
-                    java.util.function.Consumer<List<NvApp>> showGames = apps -> {
-                        for (NvApp app : apps) {
-                            if (app.isControlAction()) continue;
-                            boolean current = side.app != null && side.app.getAppId() == app.getAppId();
-                            sheet.addChoice(app.getAppName(), null, current).setOnClickListener(c -> {
-                                side.app = app;
-                                sheet.back();
-                                gameRow.setValue(app.getAppName());
-                            });
-                        }
-                    };
-                    List<NvApp> apps = ServerHelper.cachedAppList(activity, side.pc);
+                    ComputerDetails requested = side.pc;
+                    List<NvApp> apps = gamesWhileWaking(activity, requested);
                     if (apps != null && !apps.isEmpty()) {
-                        showGames.accept(apps);
+                        showGames(apps, side, true);
                         return;
                     }
-                    // This device never opened the PC's games: ask it now. The note is on this page only, so an
-                    // answer after the page was left changes nothing on screen, and the next opening has the list.
+                    // Ignore a late reply if the player left the page or changed PCs.
                     android.widget.TextView note = sheet.addNote(sheet.addGroup(),
                             activity.getString(R.string.split_screen_reading_games), false);
-                    readGames(side.pc, games -> {
-                        if (!note.isAttachedToWindow()) return;
+                    readGames(requested, games -> {
+                        if (side.pc != requested || !note.isAttachedToWindow()) return;
                         if (games == null) {
                             note.setText(R.string.native_error_unreachable);
                             return;
                         }
                         note.setVisibility(View.GONE);
-                        showGames.accept(games);
+                        showGames(games, side, false);
                         sheet.focusFirstAction();
                     });
                 });
@@ -713,6 +819,8 @@ public final class SplitScreenSetup {
                 return;
             }
         }
+        // The current stream must stay open while either saved selection is being checked.
+        if (sides[0].fromCache || sides[1].fromCache) return;
         String placed = placedAtStart();
         boolean selector = anyPad();
         long started = SystemClock.elapsedRealtime();

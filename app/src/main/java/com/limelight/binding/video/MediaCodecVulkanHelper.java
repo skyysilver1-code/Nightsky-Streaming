@@ -1,7 +1,9 @@
 package com.limelight.binding.video;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.function.IntConsumer;
 
 import android.media.MediaFormat;
 import android.os.Build;
@@ -12,6 +14,8 @@ import android.widget.Toast;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.DirectToScreen;
+import com.limelight.preferences.FrameGenerationChoice;
 import com.limelight.preferences.HdrFormatChoice;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.StreamMessages;
@@ -67,11 +71,14 @@ final class MediaCodecVulkanHelper {
     private long lastVulkanDiagnosticsNs;
     // The Vulkan renderer's last diagnostics line, for this stream's row in the problem report
     volatile String vulkanDiagnostics;
+    // Why Vulkan draws this stream and what it never showed, for the same row
+    final VulkanStreamReport report = new VulkanStreamReport();
     // Whether HDR10+ reached the screen at some time in this stream, for the same row
     volatile boolean hdr10PlusSeen;
     // The HDR format this stream had before the PC switched to SDR, for the same row
     volatile String hdrBeforeSdr;
-    private volatile boolean vulkanHandoverPending;
+    volatile HdrDisplayDiagnostics.StaticMetadataState metadataBeforeSdr;
+    volatile boolean vulkanHandoverPending;
     // The renderer such a stream was handed back from: stopped, freed with the decoder
     volatile VulkanRendererBridge handedBackVulkan;
     // The Vulkan notice (why it is unused, or that it replaces the upscaler) is shown once per stream
@@ -82,6 +89,10 @@ final class MediaCodecVulkanHelper {
     // False with the setting off, and then none of the Frame Warp code below runs.
     volatile boolean frameWarp;
     private boolean frameWarpNoticeShown;
+    // Frame generation on this device; null with the setting off, and then none of its code runs.
+    volatile DeviceFrameGeneration frameGeneration;
+    // This stream was set up for it: its HDR format, its renderer in place of an upscaler, its buffers and its votes.
+    private volatile boolean setUpForFrameGeneration;
     // The full-range notice, shown once a stream like the Frame Warp one.
     private boolean fullRangeNoticeShown;
     // The decoder's presentation time per output buffer index, for the GLES presenter's Frame Warp.
@@ -108,8 +119,114 @@ final class MediaCodecVulkanHelper {
         }
         logVulkanDiagnostics(vulkan);
         r.colorLut.pollVulkanDomainAndStatus(vulkan);
-        handBackToneMappedHdr(vulkan);
+        handBackFailedHdr(vulkan);
         drainVulkanPresentReports(vulkan);
+        pollFrameGeneration(vulkan::takeFrameGen, vulkan::setFrameGenPaused);
+    }
+
+    private boolean generatesFrames() {
+        return r.prefs.generatesFrames(drawnByPyroWave());
+    }
+
+    private boolean drawnByPyroWave() {
+        return (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0;
+    }
+
+    /**
+     * The engine's calls for a renderer that predicts frames, 0 for a stream without. PyroWave's renderer asks before
+     * the stream has its format.
+     */
+    long frameGenApi(boolean pyroWave) { return r.prefs.generatesFrames(pyroWave) ? MoonBridge.frameGenApi() : 0; }
+
+    /** Tells a renderer just made how the user wants the motion found. */
+    void askFrameGeneration(boolean pyroWave, IntConsumer renderer) {
+        if (r.prefs.generatesFrames(pyroWave)) renderer.accept(r.prefs.frameGeneration.method());
+    }
+
+    interface FrameGenNumbers { boolean take(long[] numbers); }
+    interface FrameGenPause { void set(boolean paused); }
+
+    /** Once a second, from the renderer that draws this stream. */
+    void pollFrameGeneration(FrameGenNumbers numbersOf, FrameGenPause pause) {
+        DeviceFrameGeneration generation = frameGeneration;
+        if (generation == null) return;
+        synchronized (generation) {  // with changeFrameGeneration(): the renderer keeps the last word
+            if (generation.heat(ThermalMonitor.forAdaptation(r.prefs.thermalProtection, r.thermalLevel))) {
+                pause.set(generation.rests());
+            }
+        }
+        long[] numbers = new long[DeviceFrameGeneration.NUMBERS];
+        if (numbersOf.take(numbers)) generation.update(SystemClock.uptimeMillis(), numbers);
+        sayFrameGeneration(generation);
+    }
+
+    /**
+     * Whether only a new connection brings this choice: on where the stream was made without and could have it, Off
+     * where it was made with it, so that nothing of it stays.
+     */
+    boolean frameGenerationReconnects(FrameGenerationChoice choice) {
+        if (!choice.on()) return setUpForFrameGeneration;
+        return frameGeneration == null && r.prefs.canGenerateFrames(drawnByPyroWave());
+    }
+
+    /**
+     * The setting changed during the stream and stands in the preferences already. False where only a new connection
+     * brings it ({@link #frameGenerationReconnects}).
+     */
+    boolean changeFrameGeneration(FrameGenerationChoice choice) {
+        if (frameGenerationReconnects(choice)) return false;
+        boolean on = choice.on();
+        DeviceFrameGeneration generation = frameGeneration;
+        if (generation == null) {
+            if (!on) return true;
+            frameGeneration = new DeviceFrameGeneration();
+            declineUnlessGenerates();
+            return true;
+        }
+        VulkanRendererBridge vulkan = r.vulkanRenderer;
+        synchronized (generation) {
+            generation.choose(on);
+            if (vulkan != null) {
+                if (on) vulkan.setFrameGenMethod(choice.method());
+                vulkan.setFrameGenPaused(generation.rests());
+            } else {
+                if (on) r.pyroWaveRenderer.setFrameGenMethod(choice.method());
+                r.pyroWaveRenderer.setFrameGenPaused(generation.rests());
+            }
+        }
+        sayFrameGeneration(generation);
+        return true;
+    }
+
+    /** Names what of this stream leaves no room for predicted pictures, whatever draws it. */
+    private void declineUnlessGenerates() {
+        if (r.prefs.splitScreen) declineFrameGeneration(R.string.frame_generation_reason_split);
+        else if (r.prefs.upscalingMode.isSharpening()) declineFrameGeneration(R.string.frame_generation_reason_sharpening);
+        else if (!generatesFrames()) declineFrameGeneration(r.prefs.vrr ? R.string.frame_generation_reason_refreshes :
+                R.string.frame_generation_needs_pacing);
+    }
+
+    /** The stream draws without frame generation, though it is asked for: the user is told why. */
+    void declineFrameGeneration(int reason) {
+        DeviceFrameGeneration generation = frameGeneration;
+        if (generation == null) return;
+        generation.decline(reason);
+        sayFrameGeneration(generation);
+    }
+
+    private void sayFrameGeneration(DeviceFrameGeneration generation) {
+        int reason = generation.takeNotice();
+        if (reason == 0) return;
+        String text;
+        if (reason == R.string.frame_generation_needs_pacing) {
+            text = r.context.getString(reason, r.context.getString(r.prefs.frameGenerationRestsWith()));
+        } else if (reason == R.string.frame_generation_instead_own || reason == R.string.frame_generation_instead_chip) {
+            text = r.context.getString(reason);
+        } else {
+            text = r.context.getString(R.string.frame_generation_unavailable, r.context.getString(reason));
+        }
+        LimeLog.warning(text);
+        showNotice(text);
     }
 
     // Drains Vulkan present timings into FrameLatencyStats (display wait to queue time; scanout
@@ -117,15 +234,21 @@ final class MediaCodecVulkanHelper {
     void drainVulkanPresentReports(VulkanRendererBridge vulkan) {
         if (vulkan == null || !vulkanPresentReports) return;
         synchronized (vulkanReports) {
-            long nowNs = System.nanoTime();
-            for (int n; (n = vulkan.takePresentReports(vulkanReports)) > 0; ) {
-                for (int i = 0; i < n; i++) {
-                    long ptsUs = vulkanReports[3 * i], queuedNs = vulkanReports[3 * i + 1], scanoutNs = vulkanReports[3 * i + 2];
-                    if (scanoutNs == 0) r.frameLatencyStats.onFrameReplaced(ptsUs);
-                    else r.frameLatencyStats.onFrameShown(ptsUs, queuedNs, scanoutNs, nowNs);
-                }
-                if (n < vulkanReports.length / 3) break;
+            drainPresentReports(r.frameLatencyStats, vulkan, vulkanReports);
+        }
+    }
+
+    static void drainPresentReports(FrameLatencyStats stats, VulkanRendererBridge vulkan, long[] reports) {
+        for (int n; (n = vulkan.takePresentReports(reports)) > 0; ) {
+            // A picture may have reached the screen while the previous batch was being processed.
+            long receivedNs = System.nanoTime();
+            for (int i = 0; i < n; i++) {
+                long ptsUs = reports[3 * i], queuedNs = reports[3 * i + 1], scanoutNs = reports[3 * i + 2];
+                if (ptsUs == 0 && queuedNs == 0 && scanoutNs == 0) stats.onPresentReportsLost();
+                else if (scanoutNs == 0) stats.onFrameReplaced(ptsUs);
+                else stats.onFrameShown(ptsUs, queuedNs, scanoutNs, receivedNs);
             }
+            if (n < reports.length / 3) break;
         }
     }
 
@@ -158,32 +281,23 @@ final class MediaCodecVulkanHelper {
         LimeLog.info(text);
     }
 
-    // An HDR stream the Vulkan renderer can only tone map looks washed out, while the standard
-    // renderer shows the same HDR on this screen (its own surface refused the dataspace or format).
-    // Hand the stream back once, on the next decoder restart, and log why. A stream the PC reports
-    // as SDR is never handed back.
-    private void handBackToneMappedHdr(VulkanRendererBridge vulkan) {
-        if (r.vulkanHandedBack || vulkanFailure != null ||
-                !HdrPolicy.handsBackFromVulkan(Boolean.TRUE.equals(r.currentHdrMode), vulkan.isHdrToneMapped())) {
-            return;
-        }
-        synchronized (r.codecRecoveryMonitor) {
-            if (r.stopping) return;
-            r.vulkanHandedBack = true;
-            vulkanHandoverPending = true;
-            // A planned restart, not a recovery from a failure.
-            r.codecRecoveryAttempts = 0;
-            // The renderer is let go at the handover: this line keeps the reason in the problem report.
-            String diagnostics = vulkan.getDiagnosticsText();
-            if (diagnostics != null) vulkanDiagnostics = diagnostics;
-            LimeLog.warning("Vulkan HDR can only be shown as SDR" +
-                    (diagnostics == null ? "" : " (" + diagnostics + ")") +
-                    "; handing this stream to the standard renderer");
-            r.session.requestRestart("HDR shown as SDR");
-        }
+    // Hand back once on a decoder restart. A successful HDR swapchain can still
+    // receive SDR buffers or lose its HDR tag on the way to the compositor.
+    private void handBackFailedHdr(VulkanRendererBridge vulkan) {
+        if (r.vulkanHandedBack || vulkanFailure != null) return;
+        boolean toneMapped = vulkan.isHdrToneMapped();
+        if (!HdrPolicy.handsBackFromVulkan(Boolean.TRUE.equals(r.currentHdrMode),
+                toneMapped || vulkan.hasHdrDataspaceMismatch())) return;
+        String diagnostics = vulkan.getDiagnosticsText();
+        if (!r.recovery.requestHdrHandback(vulkan)) return;
+        // The renderer is let go at the handover: keep the reason in the problem report.
+        if (diagnostics != null) vulkanDiagnostics = diagnostics;
+        LimeLog.warning((toneMapped ? "Vulkan HDR can only be shown as SDR" : "Vulkan HDR dataspace mismatch") +
+                (diagnostics == null ? "" : " (" + diagnostics + ")") +
+                "; handing this stream to the standard renderer");
     }
 
-    // The configure of the restart a tone-mapped HDR stream asked for: the codec has let go of the
+    // The configure of the restart an HDR handover asked for: the codec has let go of the
     // Vulkan renderer's surface (stop, reset or recreate), so the renderer stops presenting here and,
     // once its stop finished, the decoder draws on the standard (direct/GL) path from this configure
     // on. The stopped renderer waits for cleanup rather than being freed on a recovery thread.
@@ -195,14 +309,16 @@ final class MediaCodecVulkanHelper {
             return false;
         }
         VulkanRendererBridge vulkan = r.vulkanRenderer;
+        report.drain(r, vulkan);
         boolean stopFinished = vulkan == null || vulkan.stop();
+        report.drain(r, vulkan);
         // A stop that gave up after RendererGate.STOP_WAIT_MS is still running, and its native part
         // may not have let go of the output window: MediaCodec must not configure onto that same
         // window then. The gate stays closed, so the Vulkan path cannot be kept either (it would
         // freeze on its last frame): end the stream and say why.
         if (!HdrPolicy.handOverAfterVulkanStop(vulkan != null, stopFinished)) {
             vulkanHandoverPending = false;
-            r.stopping = true;
+            r.recovery.stop();
             failVulkan("the renderer did not stop within " + RendererGate.STOP_WAIT_MS +
                     " ms while handing an HDR stream to the standard renderer");
             return false;
@@ -213,6 +329,7 @@ final class MediaCodecVulkanHelper {
         r.fullRangeVulkanActive = false;
         vulkanForFrameWarp = false;
         if (frameWarp) declineFrameWarp(R.string.frame_warp_reason_renderer);
+        declineFrameGeneration(R.string.frame_warp_reason_hdr);
         r.reconfigure.publishVulkanRenderer(null);
         if (vulkan != null) handedBackVulkan = vulkan;
         r.colorLut.onPresenterHandedBackToDirect();
@@ -275,9 +392,21 @@ final class MediaCodecVulkanHelper {
         UpscalingPolicy.Mode choiceUpscaling = effectiveUpscalingForChoice(
                 r.prefs.upscalingMode, r.initialWidth, r.initialHeight, r.renderWidth, r.renderHeight,
                 r.prefs.stretchVideo, hdrOrTenBit, pyroWave, r.packing != null, colorLutRequested);
+        // Predicted pictures are drawn like Frame Warp's, but by the Vulkan renderers alone (PyroWave's is one).
+        frameGeneration = r.prefs.frameGeneration.on() ? new DeviceFrameGeneration(frameGeneration) : null;
+        boolean generates = generatesFrames();
+        setUpForFrameGeneration |= generates;
+        declineUnlessGenerates();
         VideoRendererChoice choice = VideoRendererChoice.choose(r.prefs.vulkanRender, pyroWave, Build.VERSION.SDK_INT,
-                VulkanRendererBridge::isSupported, r.packing != null, choiceUpscaling, warpOffered,
-                hdrOrTenBit, colorLutRequested);
+                VulkanRendererBridge::isSupported, r.packing != null, choiceUpscaling,
+                warpOffered || generates && !pyroWave, hdrOrTenBit, colorLutRequested);
+        if (generates && !pyroWave && choice.renderer != VideoRendererChoice.Renderer.VULKAN) {
+            declineFrameGeneration(r.packing != null ? R.string.frame_warp_reason_full_chroma :
+                    R.string.frame_warp_reason_renderer);
+            choice = VideoRendererChoice.choose(r.prefs.vulkanRender, false, Build.VERSION.SDK_INT,
+                    VulkanRendererBridge::isSupported, r.packing != null, choiceUpscaling, warpOffered, hdrOrTenBit,
+                    colorLutRequested);
+        }
         if (choice.frameWarpReason == VideoRendererChoice.FrameWarpReason.HDR) {
             declineFrameWarp(R.string.frame_warp_reason_hdr);
         } else if (choice.frameWarpReason == VideoRendererChoice.FrameWarpReason.FULL_CHROMA) {
@@ -288,7 +417,10 @@ final class MediaCodecVulkanHelper {
         }
         if (choice.renderer == VideoRendererChoice.Renderer.VULKAN) {
             r.wantVulkan = true;
-            frameWarp = choice.frameWarp;
+            frameWarp = choice.frameWarp && warpOffered;
+            report.chosenBy(VulkanStreamReport.reasons(r.prefs.vulkanRender, warpOffered && r.prefs.frameWarp,
+                    warpOffered && r.prefs.motionCover, generates,
+                    colorLutRequested && (hdrOrTenBit || choiceUpscaling == UpscalingPolicy.Mode.OFF), hdrOrTenBit));
             r.upscalingPolicy.fail(UpscalingPolicy.Reason.DISABLED);
             if (choice.upscalingOverridden) {
                 notifyVulkan(r.context.getString(R.string.vulkan_overrides_upscaling));
@@ -491,7 +623,7 @@ final class MediaCodecVulkanHelper {
     }
 
     /**
-     * Shown once per stream when the user opted into Vulkan front buffer and the GPU driver did
+     * Shown once per stream when the user chose "Fastest, may tear" and the GPU driver did
      * not confirm disabling framebuffer compression (nightjar#399). Not muted by quiet connection
      * warnings because it guides the user on a hardware-dependent setting they explicitly enabled.
      */
@@ -521,8 +653,15 @@ final class MediaCodecVulkanHelper {
     // range, Frame Warp or a LUT must never opt a stream into tearing.
     static boolean wantsFrontBuffer(PreferenceConfiguration prefs, boolean pyroWave) {
         // PyroWave always draws through Vulkan, independently of the MediaCodec switch.
-        return (pyroWave || prefs.vulkanRender) && prefs.vulkanFrontBuffer && !prefs.vrr &&
+        return (pyroWave || prefs.vulkanRender) && prefs.directToScreen == DirectToScreen.FASTEST && !prefs.vrr &&
                 prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
+    }
+
+    /** How PyroWave shows its pictures, one of {@link PyroWaveDecoderRenderer}'s SCREEN_*. */
+    static int pyroWaveScreen(PreferenceConfiguration prefs) {
+        if (wantsFrontBuffer(prefs, true)) return PyroWaveDecoderRenderer.SCREEN_FRONT_BUFFER;
+        return prefs.directToScreen == DirectToScreen.OFF ? PyroWaveDecoderRenderer.SCREEN_QUEUED
+                : PyroWaveDecoderRenderer.SCREEN_DIRECT;
     }
 
     void configureVulkanHdr10Plus() {
@@ -549,16 +688,20 @@ final class MediaCodecVulkanHelper {
                 (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0,
                 r.getStreamTransfer() == MediaFormat.COLOR_TRANSFER_HLG,
                 r.outputDisplay.getMode().getRefreshRate(),
-                vulkanCodecName(), r.videoDecoder.getName(), null, wantsFrontBuffer(r.prefs, false),
-                frameWarp ? MoonBridge.frameWarpApi() : 0);
+                vulkanCodecName(), r.videoDecoder.getName(),
+                // Written only with debug.moonlight.pacer_trace set
+                new File(r.context.getFilesDir(), "pacer").getPath(), wantsFrontBuffer(r.prefs, false),
+                frameWarp ? MoonBridge.frameWarpApi() : 0, frameGenApi(false));
         if (renderer != null && frameWarp && !renderer.drawsFrameWarp()) {
             declineFrameWarp(R.string.frame_warp_reason_renderer);
         }
         if (renderer != null) {
+            askFrameGeneration(false, renderer::setFrameGenMethod);
             configureVulkanHdr10Plus();
             vulkanPresentReports = renderer.reportsPresentTimes();
             LimeLog.info("Using Vulkan renderer, presentation timing " +
-                    (vulkanPresentReports ? "supported for queued frames" : "unavailable"));
+                    (vulkanPresentReports ? "supported for queued frames" : "unavailable") +
+                    ", chosen by " + report.started(vulkanPresentReports));
             renderer.setVsyncOffset(r.outputDisplay.getAppVsyncOffsetNanos());
             renderer.setAdaptiveRefresh(r.vsyncPacer.holdsNothingForVrr());
             if (r.streamFrameRateMilliHz >= FramePacingPolicy.MIN_FPS_MILLI_HZ
@@ -874,12 +1017,19 @@ final class MediaCodecVulkanHelper {
         return hdr10Plus != null && hdr10Plus.state() == PackedHdr10Plus.State.PASSED;
     }
 
-    // The frame's HDR10+ payload, when it differs from the last one: a frame without one keeps it.
+    // The frame's HDR10+ payload when it differs from the last one; a frame without one ends it.
     void noteVulkanHdr10Plus(VulkanRendererBridge vulkan, long timestampUs, ByteBuffer direct,
                              byte[] data, int length) {
-        byte[] t35 = hdr10PlusIfChanged(direct, data, length, r.vulkanHdr10PlusNoted);
-        if (t35 == null || t35 == r.vulkanHdr10PlusNoted) return;
-        if (r.vulkanHdr10PlusNoted == null) LimeLog.info("HDR10+ metadata in the stream (" + t35.length + " bytes)");
+        byte[] previous = r.vulkanHdr10PlusNoted;
+        byte[] t35 = hdr10PlusIfChanged(direct, data, length, previous);
+        if (t35 == previous) return;
+        if (t35 == null) {
+            // The PC stopped measuring and carries static HDR10 only from here on.
+            r.vulkanHdr10PlusNoted = null;
+            vulkan.noteHdr10Plus(timestampUs, null);
+            return;
+        }
+        if (previous == null) LimeLog.info("HDR10+ metadata in the stream (" + t35.length + " bytes)");
         r.vulkanHdr10PlusNoted = t35;
         vulkan.noteHdr10Plus(timestampUs, t35);
     }

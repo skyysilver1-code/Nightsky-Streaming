@@ -10,7 +10,7 @@ covers the desktop client. On iPhone, iPad, Apple TV and LG TVs the app works
 as on a computer; what is different there is on the
 [website's privacy page](https://rubylight.de/privacy/#nightjar).
 
-Nightjar streams your PC's desktop, apps, video and audio directly to your
+Nightjar streams your PC's desktop, apps, video and audio to your
 device. Your controls and any clipboard text you choose to send go to your PC.
 Nightjar does not operate a streaming relay, advertising service, analytics
 service or automatic crash-report upload service, and has no user accounts.
@@ -36,10 +36,21 @@ settings at any time, and remove listed names under **Settings → Profiles**.
 its length, codec, resolution, frame rate and bitrate, how quickly and evenly
 pictures came, and whether pictures were lost or the device got hot. The
 network, screen and decoder are stored as short marks instead of names or
-addresses. The PC is stored as a mark on a computer and by its identifier on
-Android, beside the setting a tip changed so that it can be undone. The records
+addresses. Stream measurements identify the PC by a short mark on desktop
+and webOS, and by its identifier on Android. To offer **Undo**, Nightjar
+keeps the PC identifier alongside the setting a tip changed. The records
 stay on this device for at most 90 days and are never sent, backed up, synced or
-put into reports. Turning **Stream tips** off deletes them.
+put into reports. Turning **Stream tips** off stops recording and deletes the
+history. If Nightjar is still testing an automatic change, it restores the
+previous setting first. If it cannot save that setting, it keeps the local
+file and tries again the next time it starts.
+
+To pick a starting bitrate, Nightjar can keep the latest successful connection
+test alongside those records. It saves the measured speed, time and the PC and
+network identifiers described above. Auto uses the test for up to one hour.
+It can also use recent measurements from large video frames for up to a day.
+Those measurements contain no pictures. Turning **Stream tips** off clears
+this history too.
 
 A short, redacted event log is kept in memory. A redacted record of the latest
 crash or abnormal exit is saved locally. Android also saves one line about each
@@ -126,7 +137,7 @@ PC gives the key over the encrypted connection the two paired with, at home
 and also through a VPN such as Tailscale. An invite link from a friend brings
 one along.
 
-To find such a PC, Nightjar asks public servers. It doesn't wait until every
+For the direct punch, Nightjar asks public servers. It doesn't wait until every
 other way has failed: from another network than the PC's, it asks them as
 early as one second after it starts looking, while the PC's own addresses
 (local network, VPN, IPv6 or a forwarded port) are still being tried. If the
@@ -137,25 +148,50 @@ answer, so the servers are asked for it too, at home as well, and again about
 every two minutes while Nightjar is open and looking for it.
 
 The servers are `stun.moonlight-stream.org` and `stun.cloudflare.com`, which
-tell this device its public address, and the Mainline DHT, where it meets the
-PC: a public peer-to-peer directory that BitTorrent apps also use (joined
-through `router.bittorrent.com`, `dht.transmissionbt.com`,
-`router.utorrent.com` and `dht.libtorrent.org`). Nightjar only reads and
-leaves encrypted notes there; nothing is downloaded or shared through it.
-Directory nodes, run by anyone, see your public IP address and store notes
-encrypted with keys only this device and the PC hold; they cannot read them.
-A node that sees a note published can link that device's notes within the
-same hour, but not across hours: the signing key changes every hour and
-only this device and the PC can derive the next one. Notes published by
-older versions keep their one static signing key until they expire, so
-those stay linkable across hours until then. The stream then goes directly
-between this device and the PC, sealed with those keys. No server of the
-Nightjar project is involved. Turn the setting off to never contact them.
+tell this device its public address, and OpenDHT, where it meets the PC: a
+public peer-to-peer directory also used by Jami and other OpenDHT apps (joined
+through `bootstrap.jami.net:4222`). Nightjar runs in client/read-only mode
+(it does not store data for others or route queries) and only reads and leaves
+opaque encrypted notes there. Third-party OpenDHT nodes, run by volunteers and
+others, see your public IP address and port, queries for hashes that change
+every hour, and encrypted notes sealed with keys only this device and the PC
+hold; they cannot read their contents. Notes refresh while online and expire
+shortly after going offline. A node that sees a note published can link
+refreshes within the same hour, but not across hours: the target hash changes
+every hour and only this device and the PC can derive the next one. On a
+punched path the encrypted stream travels directly between this device and the
+PC. Turn the setting off to stop these lookups.
+
+### Private networks
+
+To [join a private network in Nightjar](remote-setup.md#private-networks),
+sign in through Tailscale or your own coordination server, or authorize the
+device in your ZeroTier controller. The provider handles device identity,
+membership and IP addresses, even between streams. Nightjar gets the PC's
+private network addresses over paired HTTPS. They stay out of the public
+directory. Nightjar can try the private network alongside the direct punch.
+A relay may carry the encrypted stream and see its timing and volume.
+
+Turning off **Play over the internet** suspends memberships and keeps their
+identities on this device. Remove the profile to delete its local identity
+once the provider shuts down. Revoke the device separately with the provider.
+On Apple TV, deleting the app may leave its saved sign-in in the Apple TV's
+Keychain, so remove private networks in Nightjar first.
+
+### Other connections
 
 Opening a help or source link contacts the website you choose to visit. The
 site and your browser apply their own privacy practices.
 
-**Artwork and game info** (Settings → Advanced, off until you enter a key).
+**Get game info from Steam** is optional. For a known Steam game, choosing
+this action sends its numeric game ID directly to `store.steampowered.com`.
+Steam sees your public IP address and that ID. Nightjar caches the returned
+details locally. This lookup needs no developer key and uses no Rubylight
+cloud service.
+
+Background lookups are off by default. Search Settings for **SteamGridDB** or
+**IGDB** to set up an optional service. Services you've already set up appear
+under **Settings → Expert → Artwork and game info**.
 With a SteamGridDB API key, Nightjar sends the names (or Steam app ids) of
 games your PC has no cover for to `www.steamgriddb.com` and downloads the cover
 it finds. With an IGDB client ID and secret (a Twitch developer app), it asks
@@ -167,7 +203,8 @@ profiles or logs, and the token only in memory. What came back is kept in the
 app's cache folder (`game-info`) for up to 30 days; on computers its pictures
 take at most 512 MB. Those services see your
 public IP address and the game names; their own terms and privacy policies
-apply. Clear the fields to stop it.
+apply. Clear the service's fields to stop its background lookups. Choosing
+**Get game info from Steam** remains available independently.
 
 **Choose picture** in a game's options asks SteamGridDB for the covers of that
 game when you open it, with your key: it sends the game's name or Steam app id,
@@ -235,12 +272,22 @@ controller layouts, cached app lists and cover art, and its logs in
 (`~/.var/app/io.github.ramazankara.nightjar/config/nightjar` in the Flatpak)
 or `~/Library/Application Support/Nightjar` on macOS.
 Screenshots you take with F12 and statistics you export are saved there too.
-**Stream tips** keep their records in `tips.json` there, as described for Android
-above; turning the setting off deletes the file.
+**Stream tips** keep their records in `tips.json` there. Turning tips off
+restores any pending automatic change and deletes the file as described above.
 The log keeps the last two runs and stays on the computer until you attach it
 to a report yourself. If you list a home Wi-Fi for named profiles, its name is
 stored in the settings and compared on this computer when a stream starts; it
 is never sent.
+
+**Start and end commands** on this computer are stored only in this computer's
+own settings, per PC and per game as typed here. They are never taken from a
+PC, a link, a command line, a profile, a backup, another device or Hub Sync,
+and they are left out of problem reports, logs, backups and restored backups.
+The log records only that a command ran, its layer and its exit code. While a
+stream runs, a locked file in the config folder holds a fingerprint of the end command.
+After a crash, Nightjar runs only a matching command still saved on this computer. These rows are not offered
+in a Flatpak, where the sandbox would run a command against its own files, nor
+on phones, tablets or TVs.
 
 Stream content, input, clipboard text, files, shared-folder transfers, USB
 traffic and the microphone go only between this computer and the PC you
@@ -268,6 +315,7 @@ on for this access; it usually passes those to its provider too. Apart from your
 - The servers and the public directory named above under **Play over the
   internet**, only while that setting is on, to find a PC that does not answer
   directly, as described there.
+- The [private network providers](#private-networks) you join in Nightjar.
 - `qt.conntest.moonlight-stream.org`, Moonlight's port-test server, only when
   you choose **Test the network** on the card of a stream that could not
   start; never during a stream. It tries TCP ports 47984, 47989 and 48010 and

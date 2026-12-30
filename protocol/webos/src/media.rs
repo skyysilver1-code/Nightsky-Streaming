@@ -104,6 +104,16 @@ const NEVER_TAKEN: &str = en(
     "The TV’s decoder took no picture of this stream. Close other apps that play video, or choose another Video codec in Settings.",
 );
 
+/// One deadline covers the key frame and, for large modes with callbacks, its display.
+/// Ordinary modes recover as soon as the replacement takes the key frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyRecovery {
+    Idle,
+    KeyFrame { reporting_owner: Option<u64> },
+    Picture(u64),
+    Failed,
+}
+
 #[derive(Clone, Copy, Default)]
 struct PendingHdr {
     info: Option<HdrInfo>,
@@ -116,6 +126,13 @@ struct AppliedHdr {
     info: Option<HdrInfo>,
 }
 
+/// Only a local decoder failure can justify retrying with a different picture.
+/// Audio failures and losing the video plane to another app must stay separate.
+pub enum MediaFailure {
+    Video(String),
+    Other(String),
+}
+
 /// What the decoder, the audio output and the stream's listener share.
 pub struct MediaShared {
     /// The legacy NDL v1 path: no HDR, no render buffer, no shared load to unload.
@@ -123,11 +140,15 @@ pub struct MediaShared {
     channels: u8,
     hdr_asked: bool,
     load_gen: AtomicU64,
-    error: Mutex<String>,
+    error: Mutex<Option<MediaFailure>>,
     error_pending: AtomicBool,
     codec: Mutex<&'static str>,
     /// The `VIDEO_FORMAT_*` the PC chose.
     pub format: AtomicU32,
+    /// Where the legacy path draws the picture on the 1080p plane; None when it fills the screen.
+    video_area: Mutex<Option<(i32, i32, i32, i32)>>,
+    /// Query durations in microseconds, bounded even if the UI stops polling.
+    queries: Mutex<Vec<u64>>,
     /// Whether the TV's player was ready for the first pictures.
     load_watch: LoadWatch,
     hdr_active: AtomicBool,
@@ -141,9 +162,11 @@ pub struct MediaShared {
     /// Instant Replay …).
     pub control_messages: Mutex<Vec<u16>>,
     pub video_errors: AtomicU64,
-    /// When to load the decoder again if the TV still refuses every frame, in the session's
-    /// microseconds; 0 while it takes them.
+    /// When to load the decoder again, or after a v1 restart, when to give up waiting
+    /// for the picture. In the session's microseconds, zero while playing normally.
     load_again_at_us: AtomicU64,
+    /// Only armed after a successful v1 reopen. No NDL calls under this lock.
+    legacy_recovery: Mutex<LegacyRecovery>,
     /// Times the decoder was due to load again before the TV took a first frame.
     due_without_a_frame: AtomicU32,
     /// The TV has taken no frame for [`LOAD_AGAIN_US`]; the stream goes on.
@@ -165,10 +188,12 @@ impl MediaShared {
             channels: audio.channel_count,
             hdr_asked,
             load_gen: AtomicU64::new(0),
-            error: Mutex::new(String::new()),
+            error: Mutex::new(None),
             error_pending: AtomicBool::new(false),
             codec: Mutex::new("?"),
             format: AtomicU32::new(0),
+            video_area: Mutex::new(None),
+            queries: Mutex::new(Vec::with_capacity(120)),
             load_watch: LoadWatch::default(),
             hdr_active: AtomicBool::new(false),
             pending_hdr: Mutex::new(PendingHdr::default()),
@@ -178,6 +203,7 @@ impl MediaShared {
             control_messages: Mutex::new(Vec::new()),
             video_errors: AtomicU64::new(0),
             load_again_at_us: AtomicU64::new(0),
+            legacy_recovery: Mutex::new(LegacyRecovery::Idle),
             due_without_a_frame: AtomicU32::new(0),
             stalled: AtomicBool::new(false),
             audio_errors: AtomicU64::new(0),
@@ -186,6 +212,10 @@ impl MediaShared {
             render_max: AtomicI32::new(-1),
             timing: Mutex::new(Timing::default()),
         })
+    }
+
+    pub fn video_area(&self) -> Option<(i32, i32, i32, i32)> {
+        *self.video_area.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The TV took a packet of sound, or refused it.
@@ -204,30 +234,39 @@ impl MediaShared {
 
     /// The TV cannot show the stream: what the player can do about it, with NDL's own words.
     fn fail_video(&self, detail: impl std::fmt::Display) {
-        self.fail_with_detail(
-            tr("Video could not start on this device. Choose a lower resolution or another video codec in the settings, then try again."),
+        self.fail(MediaFailure::Video(Self::detail(
+            tr("Video could not start on this device."),
             &detail,
-        );
+        )));
+    }
+
+    /// A vanished backend or invalid negotiation cannot be repaired by resizing frames.
+    fn unsupported_video(&self, detail: impl std::fmt::Display) {
+        self.fail(MediaFailure::Other(Self::detail(
+            tr("Video could not start on this device."),
+            &detail,
+        )));
     }
 
     /// [`Self::fail_video`] for the sound.
     fn fail_audio(&self, detail: impl std::fmt::Display) {
-        self.fail_with_detail(
+        self.fail(MediaFailure::Other(Self::detail(
             tr("Audio could not start on this device. Check its sound output, then try again."),
             &detail,
-        );
+        )));
     }
 
-    fn fail_with_detail(&self, advice: &str, detail: &dyn std::fmt::Display) {
+    fn detail(advice: &str, detail: &dyn std::fmt::Display) -> String {
         let detail = trf("Technical details: {}", &[detail]);
-        self.fail(format!("{advice}\n\n{detail}"));
+        format!("{advice}\n\n{detail}")
     }
 
     /// Ends the stream with `message`, in the player's language.
-    fn fail(&self, message: String) {
+    fn fail(&self, failure: MediaFailure) {
+        let (MediaFailure::Video(message) | MediaFailure::Other(message)) = &failure;
         logf!("media: {message}");
         let mut error = self.error.lock().unwrap_or_else(|p| p.into_inner());
-        *error = message;
+        *error = Some(failure);
         self.error_pending.store(true, Ordering::Release);
     }
 
@@ -249,6 +288,29 @@ impl MediaShared {
         };
         let mut timing = self.timing.lock().unwrap_or_else(|p| p.into_inner());
         std::mem::swap(&mut *timing, sample);
+    }
+
+    fn queried(&self, took_us: u64) {
+        let mut q = self.queries.lock().unwrap_or_else(|p| p.into_inner());
+        if q.len() < 120 {
+            q.push(took_us);
+        }
+    }
+
+    /// A log line about the queries, once enough came together (half a minute at 4 a second).
+    /// Written by the thread that asks for it, not the decoder's.
+    pub fn take_query_report(&self) -> Option<String> {
+        let mut q = self.queries.lock().unwrap_or_else(|p| p.into_inner());
+        if q.len() < 120 {
+            return None;
+        }
+        let mut samples = std::mem::replace(&mut *q, Vec::with_capacity(120));
+        drop(q);
+        samples.sort_unstable();
+        Some(format!(
+            "video: 120 render buffer queries (us): p50 {}, p95 {}, p99 {}, max {}",
+            samples[59], samples[113], samples[118], samples[119]
+        ))
     }
 
     /// Records one submitted frame's timings and returns the running frame count.
@@ -287,7 +349,7 @@ impl MediaShared {
             && self.frames.load(Ordering::Relaxed) == 0
             && self.due_without_a_frame.fetch_add(1, Ordering::Relaxed) >= LOADS_WITHOUT_A_FRAME
         {
-            self.fail(tr(NEVER_TAKEN).to_owned());
+            self.fail(MediaFailure::Video(tr(NEVER_TAKEN).to_owned()));
             crate::sdl::wake();
             return false;
         }
@@ -352,15 +414,77 @@ impl MediaShared {
         }
     }
 
-    pub fn take_error(&self) -> String {
+    fn watch_reopened_plane(&self, reporting_owner: Option<u64>) {
+        let mut recovery = self
+            .legacy_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.load_again_at_us
+            .store(now_us().saturating_add(LOAD_AGAIN_US), Ordering::Relaxed);
+        *recovery = LegacyRecovery::KeyFrame { reporting_owner };
+    }
+
+    /// The app pump checks even when the stream stops delivering frames. A successful
+    /// play permits subsequent delta frames while the TV is still preparing its picture.
+    fn poll_legacy_recovery(&self, played: Option<&Result<(), String>>) -> LegacyRecovery {
+        let mut recovery = self
+            .legacy_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if matches!(*recovery, LegacyRecovery::Idle | LegacyRecovery::Failed) {
+            return *recovery;
+        }
+        if let LegacyRecovery::KeyFrame { reporting_owner } = *recovery
+            && matches!(played, Some(Ok(())))
+        {
+            *recovery = reporting_owner.map_or(LegacyRecovery::Idle, LegacyRecovery::Picture);
+        }
+        if *recovery == LegacyRecovery::Idle
+            || matches!(*recovery, LegacyRecovery::Picture(owner) if ndl::picture_reported(owner))
+        {
+            *recovery = LegacyRecovery::Idle;
+            self.frame_taken();
+        } else if now_us() >= self.load_again_at_us.load(Ordering::Relaxed) {
+            *recovery = LegacyRecovery::Failed;
+            self.legacy_stopped(played.and_then(|result| result.as_ref().err()));
+        }
+        *recovery
+    }
+
+    /// The decoder already played this size. Retrying smaller after a mid-stream stall
+    /// starts the same cycle again on webOS 4.4 (Nightjar #472).
+    fn legacy_stopped(&self, error: Option<&String>) {
+        let message = trf(
+            "The video decoder stopped working: no picture for {} s.",
+            &[&(LOAD_AGAIN_US / 1_000_000)],
+        );
+        self.fail(MediaFailure::Other(match error {
+            Some(error) => Self::detail(&message, error),
+            None => message,
+        }));
+        crate::sdl::wake();
+    }
+
+    pub fn take_failure(&self) -> Option<MediaFailure> {
+        if self.stalled() && !self.error_pending.load(Ordering::Acquire) {
+            self.poll_legacy_recovery(None);
+        }
         if !self.error_pending.load(Ordering::Acquire) {
-            return String::new();
+            return None;
         }
         let mut error = self.error.lock().unwrap_or_else(|p| p.into_inner());
         // Both stores are under the same mutex, so a concurrent failure cannot
         // lose its notification while the previous message is being consumed.
         self.error_pending.store(false, Ordering::Relaxed);
-        std::mem::take(&mut *error)
+        error.take()
+    }
+
+    #[cfg(test)]
+    fn take_error(&self) -> String {
+        match self.take_failure() {
+            Some(MediaFailure::Video(message) | MediaFailure::Other(message)) => message,
+            None => String::new(),
+        }
     }
 
     pub fn codec_name(&self) -> &'static str {
@@ -541,8 +665,8 @@ struct NdlVideo {
 impl VideoDecoder for NdlVideo {
     fn setup(&mut self, setup: &VideoSetup) -> Result<(), i32> {
         if setup.width <= 0 || setup.height <= 0 {
-            self.shared.fail_video(format!(
-                "the PC chose invalid video dimensions ({}x{})",
+            self.shared.unsupported_video(format!(
+                "the PC chose invalid video dimensions ({} × {})",
                 setup.width, setup.height
             ));
             return Err(-1);
@@ -554,7 +678,7 @@ impl VideoDecoder for NdlVideo {
         } else if setup.format & VIDEO_FORMAT_MASK_H264 != 0 {
             (ndl::VIDEO_H264, "H.264")
         } else {
-            self.shared.fail_video(format!(
+            self.shared.unsupported_video(format!(
                 "the PC chose a format the TV cannot decode (0x{:x})",
                 setup.format
             ));
@@ -563,7 +687,7 @@ impl VideoDecoder for NdlVideo {
         *self.shared.codec.lock().unwrap_or_else(|p| p.into_inner()) = name;
         self.shared.format.store(setup.format, Ordering::Relaxed);
         let ndl = ndl::ndl().map_err(|e| {
-            self.shared.fail_video(e);
+            self.shared.unsupported_video(e);
             -1
         })?;
         let generation = ndl
@@ -590,9 +714,8 @@ impl VideoDecoder for NdlVideo {
         self.submit_with(ndl, frame)
     }
 
-    /// A lost frame is recovered with reference frame invalidation (HEVC and AV1, announced in
-    /// `stream.rs`), as Aurora does on the same decoder: the PC sends a frame from an older
-    /// reference instead of a full key frame, 4 to 8 times larger, that stalls the stream.
+    /// Allows RFI when negotiated (AV1, announced in `stream.rs`); HEVC and H.264 omit RFI
+    /// in `video_capabilities` so they recover with key frames instead.
     fn recovers_with_rfi(&self) -> bool {
         true
     }
@@ -633,11 +756,14 @@ impl NdlVideo {
                     .record_frame(frame, start, end, data.len() as u64);
                 // Poll NDL render-buffer depth at ~4 Hz (every 30 frames) instead of every frame
                 // to avoid per-frame uMediaServer IPC overhead on the video decode thread.
-                if frame_count.is_multiple_of(30)
-                    && let Some(length) = ndl.render_buffer()
-                {
-                    self.shared.render_now.store(length, Ordering::Relaxed);
-                    self.shared.render_max.fetch_max(length, Ordering::Relaxed);
+                if frame_count.is_multiple_of(30) {
+                    let asked = nightjar_core::session::now_us();
+                    if let Some(length) = ndl.render_buffer() {
+                        let took = nightjar_core::session::now_us().saturating_sub(asked);
+                        self.shared.queried(took);
+                        self.shared.render_now.store(length, Ordering::Relaxed);
+                        self.shared.render_max.fetch_max(length, Ordering::Relaxed);
+                    }
                 }
                 self.shared.load_answer(ndl, is_idr, end)
             }
@@ -871,12 +997,48 @@ impl AudioRenderer for NdlAudio {
 struct LegacyVideo {
     shared: Arc<MediaShared>,
     owner: Option<u64>,
-    /// A stream above 1080p60, watched until its first picture.
-    watched: Option<(Mode, PictureWatch)>,
+    /// A single picture from the replacement must not buy another restart.
+    reopened: bool,
+    /// Retain the mode after the first picture so a restart uses the same reporting rule.
+    large_mode: Option<Mode>,
+    startup_watch: Option<PictureWatch>,
+    /// What the plane now open has done, for the log.
+    plane: PlaneLog,
     /// The bitrate the stream was started with.
     kbps: u32,
     /// Remembers what the TV shows nothing of.
     refuse: fn(Refused),
+}
+
+/// What a legacy video plane took since it opened. A decoder that freezes says no more than
+/// "refused", so the log needs how far it came.
+#[derive(Default)]
+struct PlaneLog {
+    opened_us: u64,
+    frames: u64,
+    bytes: u64,
+    /// The TV has reported a picture.
+    shown: bool,
+}
+
+impl PlaneLog {
+    /// The TV took a frame of `size` bytes.
+    fn taken(&mut self, size: usize) {
+        self.frames += 1;
+        self.bytes += size as u64;
+    }
+
+    /// The line for a frame of `size` bytes the TV refused.
+    fn refused(&self, number: u32, kind: FrameType, size: usize, error: &str) -> String {
+        let kind = match kind {
+            FrameType::Idr => "key frame",
+            FrameType::P => "P-frame",
+        };
+        format!(
+            "video: legacy NDL refused frame {number} ({kind}, {size} bytes) after taking {} frames, {} bytes since it opened: {error}",
+            self.frames, self.bytes
+        )
+    }
 }
 
 /// Whether the legacy path takes this setup, and if not, why not in words for the user.
@@ -885,13 +1047,13 @@ fn legacy_video_refusal(setup: &VideoSetup, limit: Limit) -> Option<String> {
         || setup.format & (VIDEO_FORMAT_MASK_H265 | VIDEO_FORMAT_MASK_AV1) != 0
     {
         return Some(format!(
-            "this TV decodes H.264 only (the PC chose format 0x{:x}); pick H.264 in Settings",
+            "this TV decodes H.264 only (the PC chose format 0x{:x})",
             setup.format
         ));
     }
     if !Mode::of(setup).is_some_and(|picture| limit.holds(picture)) {
         return Some(format!(
-            "this TV's decoder doesn't take {}x{}; pick 1080p or lower in Settings",
+            "this TV's decoder doesn't take {} × {}",
             setup.width, setup.height
         ));
     }
@@ -906,6 +1068,17 @@ fn fit_area(width: i32, height: i32) -> (i32, i32, i32, i32) {
 }
 
 impl LegacyVideo {
+    /// `owner`'s plane is open: its log starts anew, so that an earlier plane's refusals do not
+    /// use up the lines for its own.
+    fn plane_opened(&mut self, owner: u64) {
+        self.owner = Some(owner);
+        self.plane = PlaneLog {
+            opened_us: now_us(),
+            ..Default::default()
+        };
+        self.shared.video_errors.store(0, Ordering::Relaxed);
+    }
+
     /// The TV shows nothing in `mode`: ends the stream with the reason, and the next one asks for
     /// less of what was `refused`.
     fn give_up(&mut self, legacy: &ndl::LegacyNdl, mode: Mode, refused: Refused) {
@@ -914,11 +1087,11 @@ impl LegacyVideo {
             self.kbps
         );
         (self.refuse)(refused);
-        self.watched = None;
+        self.startup_watch = None;
         if let Some(owner) = self.owner.take() {
             legacy.close_video_if_owner(owner);
         }
-        self.shared.fail(match refused {
+        self.shared.fail(MediaFailure::Video(match refused {
             Refused::Picture(_) => trf(
                 "This TV showed no picture at {}×{} and {} fps. Start the stream again: it will use a smaller picture.",
                 &[&mode.width, &mode.height, &mode.fps],
@@ -927,7 +1100,7 @@ impl LegacyVideo {
                 "This TV showed no picture at {} Mbps. Start the stream again: it will use at most {} Mbps.",
                 &[&copy::mbps(self.kbps), &copy::mbps(LARGE_PICTURE_KBPS)],
             ),
-        });
+        }));
         crate::sdl::wake();
     }
 
@@ -943,17 +1116,29 @@ impl LegacyVideo {
         }
         *self.shared.codec.lock().unwrap_or_else(|p| p.into_inner()) = "H.264";
         let large = Mode::of(setup).filter(|mode| mode.above_safe());
+        let area = fit_area(setup.width, setup.height);
         let opened = legacy.open_video(
             crate::APP_ID,
             setup.width,
             setup.height,
-            fit_area(setup.width, setup.height),
-            large.is_some(),
+            area,
+            // Use the callback feed from the first frame, as on Moonlight TV, to learn what
+            // the TV shows. The freeze after some 290 frames on webOS 4 (Nightjar #472) comes
+            // with either feed; `vdec_guard` deals with its known cause.
+            true,
         );
         match (opened, large) {
             (Ok(owner), _) => {
-                self.owner = Some(owner);
-                self.watched = large.map(|mode| (mode, PictureWatch::default()));
+                self.plane_opened(owner);
+                *self
+                    .shared
+                    .video_area
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(area);
+                // Ordinary playback can be healthy even when a registered callback stays
+                // silent. Only sustained play errors trigger recovery in those modes.
+                self.large_mode = large;
+                self.startup_watch = large.map(|_| PictureWatch::default());
             }
             (Err(e), Some(mode)) if legacy.opens_1080p(crate::APP_ID) => {
                 logf!("video: {e}");
@@ -977,16 +1162,18 @@ impl LegacyVideo {
         Ok(())
     }
 
-    /// Follows whether the TV shows a large stream, after it `taken` or refused a picture at
+    /// Checks whether the TV shows the stream after accepting or refusing a picture at
     /// `now_us`. True once it shows nothing and the stream has ended.
     fn stays_black(&mut self, legacy: &ndl::LegacyNdl, taken: bool, now_us: u64) -> bool {
-        let (Some(owner), Some((mode, watch))) = (self.owner, &mut self.watched) else {
+        let (Some(owner), Some(mode), Some(watch)) =
+            (self.owner, self.large_mode, &mut self.startup_watch)
+        else {
             return false;
         };
-        let mode = *mode;
         match watch.given(taken, legacy.shows_pictures(owner), now_us) {
             Screen::Unchanged => false,
             Screen::Lit(us) => {
+                self.startup_watch = None;
                 logf!(
                     "video: the TV reported a picture {} ms after it was given the first one",
                     us / 1000
@@ -1004,20 +1191,9 @@ impl LegacyVideo {
             }
         }
     }
-}
 
-impl VideoDecoder for LegacyVideo {
-    fn setup(&mut self, setup: &VideoSetup) -> Result<(), i32> {
-        let Some(legacy) = ndl::legacy() else {
-            self.shared.fail_video("the legacy NDL v1 is not available");
-            return Err(-1);
-        };
-        let limit = decoder_limit::older_path(legacy.reports_pictures());
-        self.setup_with(legacy, limit, setup)
-    }
-
-    fn submit(&mut self, frame: &Frame) -> DecodeStatus {
-        let (Some(legacy), Some(owner)) = (ndl::legacy(), self.owner) else {
+    fn submit_with(&mut self, legacy: &ndl::LegacyNdl, frame: &Frame) -> DecodeStatus {
+        let Some(owner) = self.owner else {
             return DecodeStatus::Ok;
         };
         if legacy.resource_lost(owner) {
@@ -1026,35 +1202,109 @@ impl VideoDecoder for LegacyVideo {
             // sitting frozen with continuing audio.
             self.owner = None;
             legacy.close_video_if_owner(owner);
-            self.shared.fail(
+            self.shared.fail(MediaFailure::Other(
                 tr("Another app or a menu of the TV took the video decoder. Reconnect to go on playing.")
                     .to_owned(),
-            );
+            ));
             crate::sdl::wake();
             return DecodeStatus::Ok;
+        }
+        if self.shared.stalled() && frame.frame_type != FrameType::Idr {
+            match self.shared.poll_legacy_recovery(None) {
+                LegacyRecovery::KeyFrame { .. } => return DecodeStatus::NeedIdr,
+                LegacyRecovery::Failed => return DecodeStatus::Ok,
+                _ => {}
+            }
         }
         let data = frame.data();
         let start = nightjar_core::session::now_us();
         let played = legacy.play_video(owner, data);
         let end = nightjar_core::session::now_us();
-        if let Err(e) = &played
-            && self.shared.video_errors.fetch_add(1, Ordering::Relaxed) < 10
-        {
-            logf!("video: legacy NDL refused frame {}: {e}", frame.number);
+        match &played {
+            Ok(()) => self.plane.taken(data.len()),
+            Err(e) if self.shared.video_errors.fetch_add(1, Ordering::Relaxed) < 10 => {
+                let line = self
+                    .plane
+                    .refused(frame.number, frame.frame_type, data.len(), e);
+                logf!("{line}");
+            }
+            Err(_) => {}
+        }
+        if !self.plane.shown && ndl::picture_reported(owner) {
+            self.plane.shown = true;
+            logf!(
+                "video: legacy NDL reported its first picture within {} ms of opening, after taking {} frames, {} bytes",
+                end.saturating_sub(self.plane.opened_us) / 1000,
+                self.plane.frames,
+                self.plane.bytes
+            );
         }
         if self.stays_black(legacy, played.is_ok(), end) {
             return DecodeStatus::Ok;
         }
-        if played.is_ok() {
-            self.shared.frame_taken();
-            self.shared
-                .record_frame(frame, start, end, data.len() as u64);
-            DecodeStatus::Ok
+        let recovery = if self.shared.stalled() {
+            self.shared.poll_legacy_recovery(Some(&played))
         } else {
-            // This NDL reports a lost plane itself (`resource_lost`): only say so here.
-            let _ = self.shared.frame_refused(start);
-            DecodeStatus::NeedIdr
+            LegacyRecovery::Idle
+        };
+        if recovery == LegacyRecovery::Failed {
+            self.owner = None;
+            legacy.close_video_if_owner(owner);
+            return DecodeStatus::Ok;
         }
+        if played.is_err() {
+            // Leave streams that never started to the existing first-picture checks.
+            if recovery == LegacyRecovery::Idle
+                && self.shared.frame_refused(start)
+                && self.shared.frames.load(Ordering::Relaxed) != 0
+            {
+                if self.reopened {
+                    self.owner = None;
+                    legacy.close_video_if_owner(owner);
+                    self.shared.legacy_stopped(played.as_ref().err());
+                    return DecodeStatus::Ok;
+                }
+                match legacy.reopen_video(owner, crate::APP_ID) {
+                    Ok(Some(next)) => {
+                        self.reopened = true;
+                        self.plane_opened(next);
+                        self.startup_watch = None;
+                        let require_report =
+                            self.large_mode.is_some() && legacy.shows_pictures(next).is_some();
+                        self.shared.watch_reopened_plane(require_report.then_some(next));
+                        logf!("video: reopened legacy NDL, waiting for a key frame");
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.owner = None;
+                        self.shared.legacy_stopped(Some(&e));
+                    }
+                }
+            }
+            return DecodeStatus::NeedIdr;
+        }
+        if recovery == LegacyRecovery::Idle {
+            self.shared.frame_taken();
+        }
+        self.shared
+            .record_frame(frame, start, end, data.len() as u64);
+        DecodeStatus::Ok
+    }
+}
+
+impl VideoDecoder for LegacyVideo {
+    fn setup(&mut self, setup: &VideoSetup) -> Result<(), i32> {
+        let Some(legacy) = ndl::legacy() else {
+            self.shared
+                .unsupported_video("the legacy NDL v1 is not available");
+            return Err(-1);
+        };
+        let limit = decoder_limit::older_path(legacy.reports_pictures());
+        self.setup_with(legacy, limit, setup)
+    }
+
+    fn submit(&mut self, frame: &Frame) -> DecodeStatus {
+        ndl::legacy().map_or(DecodeStatus::Ok, |legacy| self.submit_with(legacy, frame))
     }
 
     /// H.264 recovers with key frames; the v1 decoder has no reference frame invalidation.
@@ -1073,6 +1323,8 @@ impl VideoDecoder for LegacyVideo {
 /// how much).
 struct AudioOut {
     device: u32,
+    /// Repeat at shutdown beside the queue totals in case the TV rotated the log.
+    report: String,
     pause: unsafe extern "C" fn(u32, std::ffi::c_int),
     queue: unsafe extern "C" fn(u32, *const std::ffi::c_void, u32) -> std::ffi::c_int,
     queued: unsafe extern "C" fn(u32) -> u32,
@@ -1082,6 +1334,7 @@ struct AudioOut {
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct AudioSpec {
     freq: std::ffi::c_int,
     format: u16,
@@ -1098,8 +1351,42 @@ const SDL_INIT_AUDIO: u32 = 0x10;
 /// `AUDIO_S16SYS` on the TV's little-endian ARM.
 const SDL_AUDIO_S16: u16 = 0x8010;
 
+impl AudioSpec {
+    fn open_queue(
+        rate: u32,
+        opus_channels: usize,
+        open: impl FnOnce(&Self, &mut Self) -> u32,
+    ) -> Option<(u32, String)> {
+        let desired = Self {
+            freq: rate as std::ffi::c_int,
+            format: SDL_AUDIO_S16,
+            channels: 2,
+            samples: SDL_PERIOD,
+            ..Self::default()
+        };
+        let mut obtained = Self::default();
+        let device = open(&desired, &mut obtained);
+        (device != 0).then(|| (device, obtained.report(opus_channels)))
+    }
+
+    /// SDL2 reports the application side of the queue. With allowed changes
+    /// set to zero it can still convert to a different device format internally.
+    fn report(&self, opus_channels: usize) -> String {
+        format!(
+            "legacy SDL returned {} Hz, format {:#06x}, {} channels, {} samples, \
+             Opus {opus_channels} channels, Nightjar stereo conversion {}, \
+             SDL device conversion unknown",
+            self.freq,
+            self.format,
+            self.channels,
+            self.samples,
+            if opus_channels == 2 { "no" } else { "yes" },
+        )
+    }
+}
+
 impl AudioOut {
-    fn open(rate: u32) -> Result<Self, String> {
+    fn open(rate: u32, opus_channels: usize) -> Result<Self, String> {
         let Some(_sdl_guard) = crate::sdl::audio_guard() else {
             return Err("SDL is shutting down".into());
         };
@@ -1149,28 +1436,21 @@ impl AudioOut {
         if unsafe { init(SDL_INIT_AUDIO) } != 0 {
             return Err(format!("SDL audio could not start: {}", error()));
         }
-        let desired = AudioSpec {
-            freq: rate as std::ffi::c_int,
-            format: SDL_AUDIO_S16,
-            channels: 2,
-            silence: 0,
-            samples: SDL_PERIOD,
-            padding: 0,
-            size: 0,
-            callback: None,
-            userdata: std::ptr::null_mut(),
-        };
-        // SAFETY: `desired` is a complete SDL_AudioSpec; no obtained spec is asked for, so SDL
-        // converts to the device's format itself.
-        let device = unsafe { open(std::ptr::null(), 0, &desired, std::ptr::null_mut(), 0) };
-        if device == 0 {
+        let Some((device, report)) =
+            AudioSpec::open_queue(rate, opus_channels, |desired, obtained| {
+                // SAFETY: both specs live through the call. Keep allowed changes at zero:
+                // the queue still takes stereo S16 at the decoder's rate.
+                unsafe { open(std::ptr::null(), 0, desired, obtained, 0) }
+            })
+        else {
             let message = format!("SDL audio device could not open: {}", error());
             // SAFETY: balances the init above.
             unsafe { quit_subsystem(SDL_INIT_AUDIO) };
             return Err(message);
-        }
+        };
         Ok(Self {
             device,
+            report,
             pause,
             queue,
             queued,
@@ -1382,14 +1662,14 @@ impl AudioRenderer for SdlAudio {
                 self.shared.fail_audio(e);
                 -1
             })?;
-        let out = AudioOut::open(setup.opus.sample_rate).map_err(|e| {
+        let out = AudioOut::open(setup.opus.sample_rate, decoder.channels).map_err(|e| {
             self.shared.fail_audio(e);
             -1
         })?;
         logf!(
-            "audio: opus {} channels -> stereo SDL at {} Hz, legacy path",
-            setup.opus.channel_count,
-            setup.opus.sample_rate
+            "audio: requested {} Hz stereo S16, {SDL_PERIOD} samples, {}",
+            setup.opus.sample_rate,
+            out.report
         );
         self.rate = setup.opus.sample_rate.max(1);
         self.level = QueueLevel::new(setup.samples_per_frame, self.rate);
@@ -1446,8 +1726,10 @@ impl AudioRenderer for SdlAudio {
     }
 
     fn cleanup(&mut self) {
-        if self.started {
-            logf!("{}", self.level.summary());
+        if self.started
+            && let Some(out) = &self.out
+        {
+            logf!("{}, {}", self.level.summary(), out.report);
         }
         self.out = None;
         self.decoder = None;
@@ -1461,7 +1743,10 @@ pub fn video_decoder(shared: Arc<MediaShared>, kbps: u32) -> Box<dyn VideoDecode
         Box::new(LegacyVideo {
             shared,
             owner: None,
-            watched: None,
+            reopened: false,
+            large_mode: None,
+            startup_watch: None,
+            plane: PlaneLog::default(),
             kbps,
             refuse: decoder_limit::refuse,
         })
@@ -1498,6 +1783,29 @@ pub fn audio_renderer(shared: Arc<MediaShared>) -> Box<dyn AudioRenderer> {
 mod tests {
     use super::*;
     use crate::ndl::test_support::*;
+
+    #[test]
+    fn only_a_video_failure_requests_a_simpler_picture() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let shared = MediaShared::new(AudioConfiguration::STEREO, false);
+        shared.unsupported_video("the backend is not available");
+        assert!(matches!(
+            shared.take_failure(),
+            Some(MediaFailure::Other(_))
+        ));
+        shared.fail_audio("decoder refused");
+        assert!(matches!(
+            shared.take_failure(),
+            Some(MediaFailure::Other(_))
+        ));
+        assert!(shared.take_failure().is_none());
+        shared.fail_video("decoder refused");
+        assert!(matches!(
+            shared.take_failure(),
+            Some(MediaFailure::Video(_))
+        ));
+        assert!(shared.take_failure().is_none());
+    }
 
     #[test]
     fn early_hdr_mode_before_ndl_load_is_persisted_and_applied_on_load_and_channel_reload() {
@@ -1888,7 +2196,10 @@ mod tests {
         let video = LegacyVideo {
             shared: MediaShared::new(AudioConfiguration::STEREO, false),
             owner: None,
-            watched: None,
+            reopened: false,
+            large_mode: None,
+            startup_watch: None,
+            plane: PlaneLog::default(),
             kbps,
             refuse: |what| REFUSED.lock().unwrap_or_else(|p| p.into_inner()).push(what),
         };
@@ -1984,7 +2295,7 @@ mod tests {
         assert_eq!(legacy.play_video(owner, &[0; 8]), Err("not open".into()));
         assert!(!video.stays_black(&legacy, false, 60_000_000), "only once");
 
-        // Up to 1080p60 nothing is watched: every one of these TVs shows it.
+        // Up to 1080p60, refusals stay with the ordinary startup timeout.
         let (mut video, setup, limit) = large_legacy_stream(LARGE_PICTURE_KBPS);
         let small = VideoSetup {
             width: 1920,
@@ -1997,11 +2308,480 @@ mod tests {
         assert!(refused().is_empty());
     }
 
+    fn legacy_1080p_stream(legacy: &ndl::LegacyNdl) -> LegacyVideo {
+        let (mut video, mut setup, limit) = large_legacy_stream(20_000);
+        setup.width = 1920;
+        setup.height = 1080;
+        video.setup_with(legacy, limit, &setup).unwrap();
+        video
+    }
+
+    #[test]
+    fn large_legacy_streams_still_require_a_picture_report_when_available() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let legacy = fake_legacy(3840);
+        let (mut video, setup, limit) = large_legacy_stream(20_000);
+        video.setup_with(&legacy, limit, &setup).unwrap();
+        let owner = video.owner.unwrap();
+        for n in 0..60 {
+            legacy.play_video(owner, &[1]).unwrap();
+            assert!(!video.stays_black(&legacy, true, n * 16_667));
+        }
+        assert!(video.stays_black(&legacy, true, 5_000_000));
+        assert_eq!(refused(), ["3840x2160@60"]);
+        assert!(matches!(video.shared.take_failure(), Some(MediaFailure::Video(_))));
+    }
+
+    #[test]
+    fn ordinary_legacy_streams_survive_silent_and_late_picture_reports() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        for (width, height) in [(1280, 720), (1920, 1080)] {
+            for late_report in [false, true] {
+                let legacy = fake_legacy(1920);
+                let (mut video, mut setup, limit) = large_legacy_stream(20_000);
+                setup.width = width;
+                setup.height = height;
+                video.setup_with(&legacy, limit, &setup).unwrap();
+                let owner = video.owner.unwrap();
+                assert_eq!(legacy.shows_pictures(owner), Some(false));
+                // Keep feeding past both the picture count and the five-second deadline.
+                for n in 0..420 {
+                    legacy.play_video(owner, &[1]).unwrap();
+                    if late_report && n == 360 {
+                        report_picture(owner);
+                    }
+                    assert!(!video.stays_black(&legacy, true, n * 16_667));
+                }
+                assert_eq!(legacy.shows_pictures(owner), Some(late_report));
+                assert_eq!(video.owner, Some(owner));
+                assert!(!video.reopened && !video.shared.stalled());
+                assert!(video.shared.take_failure().is_none());
+                assert!(refused().is_empty());
+
+                // Actual sustained refusals still get one restart after a silent startup.
+                if !late_report {
+                    let mut frame = Frame::default();
+                    frame.frame_type = FrameType::Idr;
+                    assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+                    let replacement = reopen_stalled(&mut video, &legacy);
+                    assert!(video.reopened);
+                    assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+                    report_picture(replacement);
+                    assert!(video.shared.take_failure().is_none());
+                    assert!(!video.shared.stalled());
+                    assert!(refused().is_empty());
+                }
+                legacy.close_video();
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_1080p_keeps_playing_after_a_report_or_without_callback_support() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        for legacy in [fake_legacy(1920), legacy_without_reports()] {
+            let mut video = legacy_1080p_stream(&legacy);
+            let owner = video.owner.unwrap();
+            for n in 0..60 {
+                legacy.play_video(owner, &[1]).unwrap();
+                if n == 5 && legacy.reports_pictures() {
+                    report_picture(owner);
+                }
+                assert!(!video.stays_black(&legacy, true, n * 100_000));
+            }
+            assert!(video.shared.take_failure().is_none());
+            legacy.close_video();
+        }
+    }
+
+    #[test]
+    fn legacy_play_failure_reopens_once_per_stream_and_waits_for_a_key_frame() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let legacy = fake_legacy(1920);
+        let mut video = legacy_1080p_stream(&legacy);
+        let first = video.owner.unwrap();
+        let shared = Arc::clone(&video.shared);
+        let five_seconds_pass = || shared.load_again_at_us.store(1, Ordering::Relaxed);
+        let mut frame = Frame::default();
+        frame.frame_type = FrameType::Idr;
+        for number in 1..288 {
+            frame.number = number;
+            assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+            frame.frame_type = FrameType::P;
+        }
+
+        assert_eq!(legacy.shows_pictures(first), Some(false));
+        // Nightjar #472: the decoder starts refusing every frame, including requested IDRs.
+        LEGACY_PLAY_FAIL.store(true, Ordering::SeqCst);
+        frame.number = 288;
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::NeedIdr);
+        assert_eq!(video.owner, Some(first));
+        assert!(!shared.stalled());
+        five_seconds_pass();
+        frame.frame_type = FrameType::Idr;
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::NeedIdr);
+        let second = video.owner.unwrap();
+        assert_ne!(second, first);
+        assert!(shared.stalled());
+        assert_eq!(legacy.shows_pictures(second), Some(false));
+        assert!(legacy.play_video(first, &[1]).is_err());
+
+        // An already queued P-frame cannot start the fresh decoder.
+        LEGACY_PLAY_FAIL.store(false, Ordering::SeqCst);
+        frame.frame_type = FrameType::P;
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::NeedIdr);
+        assert_eq!(shared.frames.load(Ordering::Relaxed), 287);
+        frame.frame_type = FrameType::Idr;
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+        assert!(!shared.stalled(), "ordinary playback recovered on the IDR");
+        assert_eq!(legacy.shows_pictures(second), Some(false));
+        assert!(
+            shared.take_error().is_empty(),
+            "the app polls even on a still desktop"
+        );
+        assert!(!shared.stalled());
+        assert_eq!(shared.frames.load(Ordering::Relaxed), 288);
+
+        // A brief recovery followed by another stall must not reopen or relaunch at 720p.
+        LEGACY_PLAY_FAIL.store(true, Ordering::SeqCst);
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::NeedIdr);
+        five_seconds_pass();
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+        assert!(video.owner.is_none());
+        assert!(legacy.play_video(second, &[1]).is_err());
+        assert!(matches!(
+            shared.take_failure(),
+            Some(MediaFailure::Other(message)) if message.contains("fake error")
+        ));
+        assert!(shared.take_failure().is_none());
+        assert!(refused().is_empty());
+    }
+
+    #[test]
+    fn a_refused_frame_is_logged_with_what_the_plane_took_before() {
+        let mut plane = PlaneLog::default();
+        plane.taken(700);
+        plane.taken(60);
+        assert_eq!(
+            plane.refused(288, FrameType::Idr, 512, "why"),
+            "video: legacy NDL refused frame 288 (key frame, 512 bytes) after taking 2 frames, 760 bytes since it opened: why"
+        );
+        let delta = plane.refused(289, FrameType::P, 30, "why");
+        assert!(delta.contains("frame 289 (P-frame, 30 bytes)"), "{delta}");
+    }
+
+    #[test]
+    fn a_reopened_legacy_plane_starts_its_log_anew() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let legacy = fake_legacy(1920);
+        let mut video = legacy_1080p_stream(&legacy);
+        let mut frame = Frame::default();
+        frame.frame_type = FrameType::Idr;
+        for _ in 0..3 {
+            assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+        }
+        assert!(!video.plane.shown);
+        report_picture(video.owner.unwrap());
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+        assert!(video.plane.shown);
+        LEGACY_PLAY_FAIL.store(true, Ordering::SeqCst);
+        for _ in 0..12 {
+            assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::NeedIdr);
+        }
+        assert_eq!(video.plane.frames, 4, "refused frames do not count");
+        assert_eq!(video.shared.video_errors.load(Ordering::Relaxed), 12);
+
+        let next = reopen_stalled(&mut video, &legacy);
+        assert_eq!(video.shared.video_errors.load(Ordering::Relaxed), 0);
+        assert_eq!(video.plane.frames, 0);
+        assert!(!video.plane.shown);
+        report_picture(next);
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+        assert_eq!(video.plane.frames, 1);
+        assert!(video.plane.shown);
+        legacy.close_video();
+    }
+
+    #[test]
+    fn legacy_replacement_refusing_every_key_frame_closes_once() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let legacy = fake_legacy(1920);
+        let mut video = legacy_1080p_stream(&legacy);
+        let mut frame = Frame::default();
+        frame.frame_type = FrameType::Idr;
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+        let owner = reopen_stalled(&mut video, &legacy);
+        LEGACY_PLAY_FAIL.store(true, Ordering::SeqCst);
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::NeedIdr);
+        assert_eq!(video.owner, Some(owner));
+        video.shared.load_again_at_us.store(1, Ordering::Relaxed);
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+        assert!(video.owner.is_none());
+        assert!(legacy.play_video(owner, &[1]).is_err());
+        assert!(matches!(
+            video.shared.take_failure(),
+            Some(MediaFailure::Other(message)) if message.contains("fake error")
+        ));
+        assert!(video.shared.take_failure().is_none());
+    }
+
+    #[test]
+    fn legacy_recovery_times_out_in_the_app_without_any_more_submissions() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        for deltas in [0, 3] {
+            let legacy = fake_legacy(1920);
+            let mut video = legacy_1080p_stream(&legacy);
+            let mut frame = Frame::default();
+            frame.frame_type = FrameType::Idr;
+            assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+            let owner = reopen_stalled(&mut video, &legacy);
+            frame.frame_type = FrameType::P;
+            for _ in 0..deltas {
+                assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::NeedIdr);
+            }
+            assert_eq!(video.shared.frames.load(Ordering::Relaxed), 1);
+            assert_eq!(video.owner, Some(owner));
+            assert!(video.shared.take_error().is_empty());
+            video.shared.load_again_at_us.store(1, Ordering::Relaxed);
+            assert!(matches!(
+                video.shared.take_failure(),
+                Some(MediaFailure::Other(_))
+            ));
+            assert!(video.shared.take_error().is_empty());
+            assert!(refused().is_empty());
+            legacy.close_video();
+        }
+    }
+
+    fn reopen_stalled(video: &mut LegacyVideo, legacy: &ndl::LegacyNdl) -> u64 {
+        let old = video.owner.unwrap();
+        let mut frame = Frame::default();
+        frame.frame_type = FrameType::Idr;
+        LEGACY_PLAY_FAIL.store(true, Ordering::SeqCst);
+        assert_eq!(video.submit_with(legacy, &frame), DecodeStatus::NeedIdr);
+        video.shared.load_again_at_us.store(1, Ordering::Relaxed);
+        assert_eq!(video.submit_with(legacy, &frame), DecodeStatus::NeedIdr);
+        LEGACY_PLAY_FAIL.store(false, Ordering::SeqCst);
+        assert!(video.shared.stalled());
+        let next = video.owner.unwrap();
+        assert_ne!(old, next);
+        next
+    }
+
+    #[test]
+    fn ordinary_replacements_keep_playing_through_silent_or_late_callbacks() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        for (width, height) in [(1280, 720), (1920, 1080)] {
+            for late_report in [false, true] {
+                let legacy = fake_legacy(1920);
+                let (mut video, mut setup, limit) = large_legacy_stream(20_000);
+                setup.width = width;
+                setup.height = height;
+                video.setup_with(&legacy, limit, &setup).unwrap();
+                let mut frame = Frame::default();
+                frame.frame_type = FrameType::Idr;
+                assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+                let owner = reopen_stalled(&mut video, &legacy);
+                assert_eq!(legacy.shows_pictures(owner), Some(false));
+                frame.frame_type = FrameType::P;
+                assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::NeedIdr);
+                frame.frame_type = FrameType::Idr;
+                assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+                frame.frame_type = FrameType::P;
+                for n in 0..420 {
+                    if n == 300 {
+                        // Expire the original five-second deadline only if still armed.
+                        let deadline = &video.shared.load_again_at_us;
+                        if deadline.load(Ordering::Relaxed) != 0 {
+                            deadline.store(1, Ordering::Relaxed);
+                        }
+                        assert!(video.shared.take_failure().is_none());
+                    }
+                    if late_report && n == 360 {
+                        report_picture(owner);
+                    }
+                    assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+                }
+                assert_eq!(video.shared.frames.load(Ordering::Relaxed), 422);
+                assert_eq!(legacy.shows_pictures(owner), Some(late_report));
+                assert!(!video.shared.stalled());
+                assert_eq!(video.shared.load_again_at_us.load(Ordering::Relaxed), 0);
+                assert_eq!(video.owner, Some(owner));
+
+                // A new refusal must get its own full timeout, but no second restart.
+                LEGACY_PLAY_FAIL.store(true, Ordering::SeqCst);
+                assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::NeedIdr);
+                assert!(video.shared.take_failure().is_none());
+                video.shared.load_again_at_us.store(1, Ordering::Relaxed);
+                frame.frame_type = FrameType::Idr;
+                assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+                assert!(video.owner.is_none());
+                assert!(matches!(
+                    video.shared.take_failure(),
+                    Some(MediaFailure::Other(_))
+                ));
+                assert!(refused().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_recovery_without_reports_finishes_on_the_first_accepted_key_frame() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let legacy = legacy_without_reports();
+        let mut video = legacy_1080p_stream(&legacy);
+        let mut frame = Frame::default();
+        frame.frame_type = FrameType::Idr;
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+        let owner = reopen_stalled(&mut video, &legacy);
+        assert_eq!(legacy.shows_pictures(owner), None);
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+        assert!(!video.shared.stalled());
+        assert_eq!(video.shared.load_again_at_us.load(Ordering::Relaxed), 0);
+        legacy.close_video();
+    }
+
+    #[test]
+    fn legacy_recovery_requires_a_new_picture_even_after_a_successful_large_stream() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        for reports in [false, true] {
+            let legacy = fake_legacy(3840);
+            let (mut video, setup, limit) = large_legacy_stream(20_000);
+            video.setup_with(&legacy, limit, &setup).unwrap();
+            report_picture(video.owner.unwrap());
+            let mut frame = Frame::default();
+            frame.frame_type = FrameType::Idr;
+            assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+            let first = video.owner.unwrap();
+            let second = reopen_stalled(&mut video, &legacy);
+            let deadline = video.shared.load_again_at_us.load(Ordering::Relaxed);
+            assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+            frame.frame_type = FrameType::P;
+            assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+            report_picture(first);
+            assert!(video.shared.take_error().is_empty());
+            assert!(video.shared.stalled());
+            LEGACY_PLAY_FAIL.store(true, Ordering::SeqCst);
+            assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::NeedIdr);
+            LEGACY_PLAY_FAIL.store(false, Ordering::SeqCst);
+            frame.frame_type = FrameType::Idr;
+            assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+            assert_eq!(
+                video.shared.load_again_at_us.load(Ordering::Relaxed),
+                deadline
+            );
+            assert_eq!(video.owner, Some(second));
+            if reports {
+                report_picture(second);
+                assert!(video.shared.take_failure().is_none());
+                assert!(!video.shared.stalled());
+            } else {
+                video.shared.load_again_at_us.store(1, Ordering::Relaxed);
+                assert!(matches!(
+                    video.shared.take_failure(),
+                    Some(MediaFailure::Other(_))
+                ));
+            }
+            assert!(refused().is_empty());
+            legacy.close_video();
+        }
+    }
+
+    #[test]
+    fn legacy_stream_without_a_first_frame_keeps_its_startup_timeout() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let legacy = fake_legacy(1920);
+        let mut video = legacy_1080p_stream(&legacy);
+        let first = video.owner;
+        let mut frame = Frame::default();
+        frame.frame_type = FrameType::Idr;
+        LEGACY_PLAY_FAIL.store(true, Ordering::SeqCst);
+        video.submit_with(&legacy, &frame);
+        for _ in 0..=LOADS_WITHOUT_A_FRAME {
+            assert!(video.shared.take_error().is_empty());
+            video.shared.load_again_at_us.store(1, Ordering::Relaxed);
+            video.submit_with(&legacy, &frame);
+            assert_eq!(video.owner, first);
+        }
+        assert_eq!(video.shared.take_error(), tr(NEVER_TAKEN));
+        legacy.close_video();
+    }
+
+    #[test]
+    fn legacy_failed_reopen_quits_the_decoder_and_ends_the_stream() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let legacy = fake_legacy(1920);
+        let mut video = legacy_1080p_stream(&legacy);
+        let first = video.owner.unwrap();
+        let mut frame = Frame::default();
+        frame.frame_type = FrameType::Idr;
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::Ok);
+        LEGACY_PLAY_FAIL.store(true, Ordering::SeqCst);
+        LEGACY_OPENS.store(0, Ordering::SeqCst);
+        assert_eq!(video.submit_with(&legacy, &frame), DecodeStatus::NeedIdr);
+        let quits = QUIT_CALLS.load(Ordering::SeqCst);
+        video.shared.load_again_at_us.store(1, Ordering::Relaxed);
+        video.submit_with(&legacy, &frame);
+        assert!(video.owner.is_none());
+        assert!(legacy.play_video(first, &[1]).is_err());
+        assert!(video.shared.take_error().contains("fake error"));
+        assert_eq!(QUIT_CALLS.load(Ordering::SeqCst), quits + 2);
+        video.submit_with(&legacy, &frame);
+        legacy.close_video();
+        assert_eq!(QUIT_CALLS.load(Ordering::SeqCst), quits + 2);
+        assert!(refused().is_empty());
+    }
+
+    #[test]
+    fn the_render_buffer_queries_are_reported_now_and_then() {
+        let shared = MediaShared::new(AudioConfiguration::STEREO, false);
+        for _ in 0..119 {
+            shared.queried(1_000);
+        }
+        assert_eq!(shared.take_query_report(), None);
+        shared.queried(13_000);
+        let report = shared.take_query_report().unwrap();
+        assert!(
+            report.contains("120 ") && report.contains("p50 1000, p95 1000, p99 1000"),
+            "{report}"
+        );
+        assert!(report.contains("max 13000"), "{report}");
+        assert_eq!(shared.take_query_report(), None);
+    }
+
     #[test]
     fn legacy_video_is_centered_and_keeps_aspect_ratio() {
         assert_eq!(fit_area(1920, 1080), (0, 0, 1920, 1080));
         assert_eq!(fit_area(640, 480), (240, 0, 1440, 1080));
         assert_eq!(fit_area(1920, 800), (0, 140, 1920, 800));
+    }
+
+    #[test]
+    fn legacy_audio_reports_the_returned_spec_and_only_known_conversions() {
+        let (_, stereo) = AudioSpec::open_queue(48_000, 2, |request, obtained| {
+            assert_eq!(request.samples, 512);
+            obtained.freq = request.freq;
+            obtained.format = request.format;
+            obtained.channels = request.channels;
+            obtained.samples = request.samples;
+            1
+        })
+        .unwrap();
+        assert!(stereo.contains("48000 Hz, format 0x8010, 2 channels, 512 samples"));
+        assert!(stereo.contains("Nightjar stereo conversion no"));
+        assert!(stereo.contains("SDL device conversion unknown"));
+
+        let (_, report) = AudioSpec::open_queue(48_000, 6, |_, obtained| {
+            obtained.freq = 44_100;
+            obtained.format = 0x8120;
+            obtained.channels = 4;
+            obtained.samples = 1024;
+            2
+        })
+        .unwrap();
+        assert!(report.contains("44100 Hz, format 0x8120, 4 channels, 1024 samples"));
+        assert!(report.contains("Opus 6 channels, Nightjar stereo conversion yes"));
+        assert!(AudioSpec::open_queue(48_000, 2, |_, _| 0).is_none());
     }
 
     #[test]

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_list_sound_buffer">Ses arabelleği</string>
+    <string name="summary_list_sound_buffer">Otomatik’te bırakın. Ses hâlâ çıtırdıyorsa önce 40 ms’yi, sonra daha yükseğini deneyin. Daha büyük arabellek sesi geciktirir. Dolby doğrudan aktarım bunu atlar. Sonraki yayında geçerlidir.</string>
+    <string name="sound_buffer_auto">Otomatik</string>
+    <string name="sound_buffer_20">20 ms</string>
+    <string name="sound_buffer_40">40 ms</string>
+    <string name="sound_buffer_60">60 ms</string>
+    <string name="sound_buffer_80">80 ms</string>
+    <string name="sound_buffer_120">120 ms</string>
+</resources>

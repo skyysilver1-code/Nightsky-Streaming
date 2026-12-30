@@ -48,6 +48,11 @@ final class MediaCodecAsyncMode {
     // already inside onInputBufferAvailable/onOutputBufferAvailable cannot enqueue a stale buffer
     // index after clear() + MediaCodec.flush(). Lock order: lifecycleLock -> callbackFenceLock -> pendingOutputs.
     private final Object callbackFenceLock = new Object();
+    // A replacement codec can fail synchronously in start(), before recovery retires the old
+    // request. Keep at most one error and one overflow for the current callback fence.
+    private boolean recovering;
+    private CodecException startError;
+    private boolean startOverflow;
 
     private volatile boolean active;
     private volatile boolean modeCommitted;
@@ -182,6 +187,7 @@ final class MediaCodecAsyncMode {
             }
             synchronized (callbackFenceLock) {
                 generation = codecGeneration.incrementAndGet();
+                clearStartFailures();
                 pendingFlushCount.set(0);
                 ArrayBlockingQueue<Integer> inputQueue = availableInputBuffers;
                 if (inputQueue != null) {
@@ -194,26 +200,21 @@ final class MediaCodecAsyncMode {
             codec.setCallback(new MediaCodec.Callback() {
                 @Override
                 public void onInputBufferAvailable(MediaCodec mc, int index) {
-                    boolean overflow = false;
+                    long recovery;
                     synchronized (callbackFenceLock) {
                         if (!active || r.stopping || pendingFlushCount.get() > 0 ||
                                 generation != codecGeneration.get() || mc != r.videoDecoder) {
                             return;
                         }
                         ArrayBlockingQueue<Integer> queue = availableInputBuffers;
-                        if (queue != null && !queue.offer(index)) {
-                            overflow = true;
+                        if (queue == null || queue.offer(index)) return;
+                        if (recovering) {
+                            startOverflow = true;
+                            return;
                         }
+                        recovery = r.recovery.generation();
                     }
-                    if (overflow) {
-                        LimeLog.warning("Async input buffer queue overflow; flushing decoder");
-                        if (r.codecRecoveryType.compareAndSet(
-                                MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE,
-                                MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH)) {
-                            requestQuiesce();
-                            wakeInputWaiters();
-                        }
-                    }
+                    reportOverflow(recovery);
                 }
 
                 @Override
@@ -231,13 +232,19 @@ final class MediaCodecAsyncMode {
 
                 @Override
                 public void onError(MediaCodec mc, CodecException e) {
+                    long recovery;
                     synchronized (callbackFenceLock) {
                         if (!active || r.stopping || pendingFlushCount.get() > 0 ||
                                 generation != codecGeneration.get() || mc != r.videoDecoder) {
                             return;
                         }
+                        if (recovering) {
+                            if (!e.isTransient() && (startError == null || startError.isRecoverable())) startError = e;
+                            return;
+                        }
+                        recovery = r.recovery.generation();
                     }
-                    r.recovery.handleDecoderException(e);
+                    r.recovery.handleDecoderException(e, recovery);
                 }
 
                 @Override
@@ -394,10 +401,61 @@ final class MediaCodecAsyncMode {
                 ? lastPolledOutputNs : fallbackNs;
     }
 
+    private void reportOverflow(long recovery) {
+        LimeLog.warning("Async input buffer queue overflow; flushing decoder");
+        if (r.recovery.promote(recovery, MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE,
+                MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH)) {
+            requestQuiesce();
+            wakeInputWaiters();
+        }
+    }
+
+    private void clearStartFailures() {
+        startError = null;
+        startOverflow = false;
+    }
+
+    // Called under codecRecoveryMonitor. Keep the fence through publication, so an error
+    // either participates in this handoff or enters the new generation itself.
+    void completeRecovery(long current) {
+        CodecException error;
+        int next;
+        synchronized (callbackFenceLock) {
+            recovering = false;
+            error = startError;
+            next = startOverflow ? MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH
+                    : MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE;
+            clearStartFailures();
+            if (r.stopping) return;
+            if (error != null) {
+                r.session.vendorKeyHangUnrecorded.set(false);
+                if (r.recovery.recoveryAttemptsLeft()) {
+                    next = error.isRecoverable() ? MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESTART
+                            : MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESET;
+                } else {
+                    if (availableInputBuffers != null) availableInputBuffers.clear();
+                    clearPendingOutputsLocked();
+                }
+            }
+            if (!r.recovery.finishGeneration(current, next)) return;
+        }
+        if (error != null) {
+            if (next == MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE) {
+                // Out of retries. Use the usual persistent failure reporting path.
+                r.recovery.handleDecoderException(error, current + 1);
+            } else LimeLog.severe(error.getDiagnosticInfo());
+        }
+        if (next != MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE) {
+            requestQuiesce();
+            wakeInputWaiters();
+        }
+    }
+
     /** Clears invalidated async buffers during codec recovery (called with threads quiesced). */
     void clearBuffersForRecovery() {
         if (!active) return;
         synchronized (callbackFenceLock) {
+            recovering = true;
             ArrayBlockingQueue<Integer> queue = availableInputBuffers;
             if (queue != null) {
                 queue.clear();
@@ -420,6 +478,7 @@ final class MediaCodecAsyncMode {
         Handler handler = callbackHandler;
         boolean fenced = false;
         synchronized (callbackFenceLock) {
+            clearStartFailures();
             if (handler != null) {
                 pendingFlushCount.incrementAndGet();
                 fenced = true;
@@ -432,6 +491,7 @@ final class MediaCodecAsyncMode {
         }
         try {
             codec.flush();
+            if (r.stopping || codec != r.videoDecoder) return;
             if (fenced) {
                 // Posted after synchronous flush() and before start(): executes after all pre-flush
                 // messages already in callbackHandler's queue and before any post-start callbacks.
@@ -446,7 +506,7 @@ final class MediaCodecAsyncMode {
                 }
                 fenced = false;
             }
-            codec.start();
+            if (!r.stopping && codec == r.videoDecoder) codec.start();
         } finally {
             if (fenced) {
                 synchronized (callbackFenceLock) {
@@ -512,6 +572,8 @@ final class MediaCodecAsyncMode {
                 active = false;
                 modeCommitted = false;
                 codecGeneration.incrementAndGet();
+                recovering = false;
+                clearStartFailures();
                 pendingFlushCount.set(0);
                 wakeInputWaiters();
                 availableInputBuffers = null;

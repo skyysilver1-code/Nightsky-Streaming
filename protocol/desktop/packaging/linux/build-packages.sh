@@ -63,7 +63,9 @@ stage=$work/$name
 
 # The libraries the binaries link that the archive does not carry, and the newest glibc symbol.
 binaries=("$stage/nightjar")
-while IFS= read -r -d '' lib; do binaries+=("$lib"); done < <(find "$stage" -name '*.so*' -type f -print0)
+while IFS= read -r -d '' lib; do binaries+=("$lib"); done < <(
+	find "$stage" -name '*.so*' ! -name '*.so.notices.txt' -type f -print0
+)
 needed=$(for file in "${binaries[@]}"; do readelf -d "$file"; done |
 	sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\].*/\1/p' | sort -u |
 	while read -r lib; do [[ -e $stage/lib/$lib || -e $stage/$lib ]] || echo "$lib"; done)
@@ -105,7 +107,8 @@ yaml_list() { local item; for item in "$@"; do printf '    - "%s"\n' "$item"; do
 deb_depends=("libc6 (>= $glibc)")
 rpm_depends=("libc.so.6(GLIBC_$glibc)(64bit)")
 for lib in $needed; do
-	[[ $lib =~ ^(libc|libm|libdl|libpthread|librt)\.so ]] && continue
+	# tsnet also links the resolver supplied by glibc.
+	[[ $lib =~ ^(libc|libm|libdl|libpthread|librt|libresolv)\.so ]] && continue
 	[[ $lib == ld-linux* ]] && continue
 	owner=$(deb_owner "$lib")
 	[[ -n $owner ]] || { echo "error: no Debian package owns $lib, which the package links; install it on the build machine" >&2; exit 1; }
@@ -247,7 +250,7 @@ lib_path() { ldconfig -p | sed -n "s|^[[:space:]]*${1//./\\.} (libc6,$ldconfig_a
 # where it is not installed. libva and libdrm go to lib/fallback, which AppRun puts on the library
 # path only where the system has no copy: the system's libva finds its VA-API drivers, and Mesa
 # needs the system's libdrm.
-for lib in libopus.so.0:lib libva.so.2:lib/fallback/libva libva-drm.so.2:lib/fallback/libva libdrm.so.2:lib/fallback/libdrm; do
+for lib in libopus.so.0:lib libva.so.2:lib/fallback/libva libva-drm.so.2:lib/fallback/libva-drm libdrm.so.2:lib/fallback/libdrm; do
 	path=$(lib_path "${lib%%:*}")
 	[[ -n $path ]] || { echo "error: ${lib%%:*} is not installed on this machine" >&2; exit 1; }
 	mkdir -p "$appdir/${lib#*:}"

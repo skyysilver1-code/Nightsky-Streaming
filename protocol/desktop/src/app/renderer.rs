@@ -308,6 +308,18 @@ pub(crate) fn any_hardware_decoding<'a>(
             .any(|own| own.apply(settings).decoder != DecoderPreference::Software)
 }
 
+/// `settings` or an override of it (`any_hardware_decoding`) asks for the graphics chip's own search
+/// for frame generation, which on Linux a renderer has to be made for.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn any_chip_search<'a>(
+    settings: &config::Settings,
+    overrides: impl IntoIterator<Item = &'a config::Overrides>,
+) -> bool {
+    let chip =
+        |settings: &config::Settings| settings.frame_generation == config::FrameGeneration::Chip;
+    chip(settings) || overrides.into_iter().any(|own| chip(&own.apply(settings)))
+}
+
 /// `settings` or an override of it (`any_hardware_decoding`) asks for HDR.
 pub(crate) fn any_hdr_asked<'a>(
     settings: &config::Settings,
@@ -329,14 +341,17 @@ impl App {
     /// at OpenGL is why; None otherwise (Windows, or the GPU renderer is there).
     pub(crate) fn gpu_missing(&self, need: &'static str) -> Option<String> {
         if let Some(why) = &self.gpu_failure {
-            return Some(trf("The GPU renderer could not be made: {}.", &[why]));
+            return Some(trf(
+                "Nightjar couldn’t start the graphics renderer. {}",
+                &[why],
+            ));
         }
         (cfg!(target_os = "linux")
             && self.launcher.settings.renderer == config::Renderer::OpenGl
             && sdl::renderer_name(self.renderer) != "gpu")
             .then(|| {
                 trf(
-                    "{} needs the GPU renderer. Set Renderer to Automatic or GPU (Vulkan).",
+                    "{} needs the GPU renderer.",
                     &[&tr(config::gpu_need_label(need))],
                 )
             })
@@ -461,6 +476,8 @@ impl App {
         let state = self.renderer_state.clone();
         // A GPU renderer that failed this run: the checks that refuse the stream say why.
         self.gpu_failure.clone_from(&state.gpu_failed);
+        let flow = settings.frame_generation == config::FrameGeneration::Chip;
+        sdl::want_optical_flow(flow);
         let now = handheld::RendererNow {
             gpu,
             hdr_swapchain: sdl::swapchain_takes_hdr(self.renderer),
@@ -474,6 +491,10 @@ impl App {
                     sdl::pq_failed(),
                 ),
             hdr_unreachable: gpu && sdl::pq_failed() && !sdl::scrgb_offered(self.renderer),
+            flow_missing: gpu
+                && flow
+                && !settings.frame_generation_rests(settings.vrr)
+                && sdl::optical_flow_missing(),
         };
         let vulkan_choice = vulkan_video::Choice::from_environment();
         let vulkan_video = state.vulkan_video
@@ -506,10 +527,19 @@ impl App {
             })
             .or_else(|| {
                 (!gpu && state.choice == config::Renderer::Auto && has_lut).then_some("color LUT")
+            })
+            // Its shaders run on Vulkan only. Without it the stream plays and says so.
+            .or_else(|| {
+                (!gpu
+                    && state.choice == config::Renderer::Auto
+                    && settings.frame_generation.on()
+                    && !settings.frame_generation_rests(settings.vrr))
+                .then_some("frame generation")
             });
         // A stream that still stops on the old device: wait for it before a switch this stream
         // needs, and refuse the start when it does not end in time instead of skipping the switch
-        // silently. A switch the stream does not need waits for nothing.
+        // silently. For optical flow it waits too, or a reconnect would never get it, but starts
+        // without it then.
         let teardowns_busy = self.teardowns_busy();
         let wanted = handheld::renderer_switch(
             state.choice,
@@ -519,8 +549,12 @@ impl App {
             display_hdr && !planes,
             false,
         );
-        if teardowns_busy && wanted.is_some() && !self.join_teardowns(stream::LEAVE_WAIT) {
-            self.gpu_failure = Some(teardown_switch_text().to_owned());
+        if let Some(switch) = wanted.filter(|_| teardowns_busy)
+            && !self.join_teardowns(stream::LEAVE_WAIT)
+        {
+            if switch.needed() {
+                self.gpu_failure = Some(teardown_switch_text().to_owned());
+            }
             return;
         }
         // The quit-and-start prompt's plan holds the renderer's device, and a launch's checks may
@@ -549,7 +583,10 @@ impl App {
             switch.reason(),
         ) {
             // A busy device refuses this stream only; the next one asks again.
-            self.gpu_failure = Some(self.renderer_state.rebuild_refused(&error));
+            let why = self.renderer_state.rebuild_refused(&error);
+            if switch.needed() || matches!(error, Rebuild::Failed(_)) {
+                self.gpu_failure = Some(why);
+            }
         }
     }
 
@@ -684,9 +721,17 @@ impl App {
             let _ = self.teardown_kms_hdr_calibration();
         }
         let swapchain_hdr = sdl::swapchain_takes_hdr(self.renderer);
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let (display_hdr, can_use_hdr_backend, target_gpu_for_hdr, vulkan_video) =
             (sdl::window_display_hdr(self.window), true, is_gpu, false);
+        // Only Metal can show HDR on Apple TV. Leave AVPlayer alone on ordinary launcher frames.
+        #[cfg(target_os = "tvos")]
+        let (display_hdr, can_use_hdr_backend, target_gpu_for_hdr, vulkan_video) = (
+            calibrating && !swapchain_hdr && sdl::window_display_hdr(self.window),
+            true,
+            false,
+            false,
+        );
         #[cfg(target_os = "linux")]
         let (display_hdr, can_use_hdr_backend, target_gpu_for_hdr, vulkan_video) = (
             handheld::hdr_display(handheld::gamescope(), sdl::display_hdr_for(self.window)),
@@ -774,8 +819,11 @@ impl App {
                 && (settings.hdr || settings.sdr_10bit))
             || (settings.hdr && stream::hlg_requested())
             || has_lut;
+        // Apple TV has no HDR renderer for a stream that needs shaders or a TV that can't show it.
+        let hdr = settings.hdr
+            && (!cfg!(target_os = "tvos") || (!shaders && sdl::window_display_hdr(self.window)));
         let wanted = (sdl::renderer_name(self.renderer) == "gpu") != shaders
-            || sdl::swapchain_takes_hdr(self.renderer) != settings.hdr;
+            || sdl::swapchain_takes_hdr(self.renderer) != hdr;
         if wanted {
             // As on Linux: wait for the session still stopping, and refuse the start when it does
             // not end in time rather than skip the switch silently.
@@ -784,7 +832,7 @@ impl App {
                 return;
             }
             self.gpu_failure = self
-                .rebuild_renderer(shaders, settings.hdr, true, false, "the stream format")
+                .rebuild_renderer(shaders, hdr, true, false, "the stream format")
                 .err()
                 .map(|error| error.text().to_owned());
         }
@@ -839,6 +887,37 @@ impl App {
             self.store.dir(),
         ) {
             self.running = false;
+        }
+    }
+
+    /// Back in the launcher on Apple TV, the renderer made for an HDR stream is made again for
+    /// SDR, which gives the TV's display mode back (`sdl::create_renderer_with`).
+    #[cfg(target_os = "tvos")]
+    pub(crate) fn leave_hdr_after_stream(&mut self) {
+        let hdr = self.launcher.screen != Screen::HdrCalibration
+            && sdl::renderer_is(self.renderer, "metal")
+            && sdl::swapchain_takes_hdr(self.renderer);
+        if !hdr || self.hdr_leave_retry.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        // A start on its way, or one that waits for an answer, keeps the mode it was made for.
+        let busy = self.stream_comes()
+            || self.stream_holds_renderer()
+            || self.attempts.is_busy()
+            || !self.ending_probes.is_empty()
+            || self.teardowns_busy();
+        if busy {
+            self.hdr_leave_retry = Some(Instant::now() + Duration::from_secs(1));
+            return;
+        }
+        self.hdr_leave_retry = None;
+        match self.rebuild_renderer(false, false, false, false, "the launcher in SDR") {
+            Ok(()) => {}
+            Err(Rebuild::Busy(_)) => self.hdr_leave_retry = Some(Instant::now() + Duration::from_secs(1)),
+            Err(error @ Rebuild::Failed(_)) => eprintln!(
+                "nightjar: the SDR renderer after an HDR stream could not be made: {}",
+                error.text()
+            ),
         }
     }
 
@@ -1138,6 +1217,16 @@ impl App {
         let _ = gone;
     }
 
+    /// Intel Macs: an SDR picture's color space follows its display, in the launcher and in a stream.
+    pub(crate) fn note_display_colors(&self, kind: SDL_EventType) {
+        #[cfg(target_os = "macos")]
+        if crate::startup::other_display_colors(kind) {
+            sdl::follow_display_colors(self.renderer);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = kind;
+    }
+
     /// Whether the renderer's device is known to be lost or has a pending SDL render-device event.
     /// Always false on Apple targets, where `recover_renderer` does not apply.
     pub(crate) fn is_renderer_lost(&self) -> bool {
@@ -1413,7 +1502,7 @@ impl App {
                         }
                         self.launcher.notify(
                             tr("Renderer"),
-                            trf("The GPU renderer could not be made: {}.", &[&why]),
+                            trf("Nightjar couldn’t start the graphics renderer. {}", &[&why]),
                         );
                     } else {
                         no_renderer(&format!(
@@ -1726,6 +1815,18 @@ mod hdr_calibration_swapchain_tests {
     use super::{UnixCalibrationSwitch, UnixHdrCalibrationSwapchain};
 
     #[test]
+    fn apple_tv_calibration_borrows_metal_and_returns_to_the_sdr_shader_renderer() {
+        let mut state = UnixHdrCalibrationSwapchain::default();
+        let switch = |state: &mut UnixHdrCalibrationSwapchain, calibrating, display, gpu, hdr| {
+            state.decide(calibrating, display, gpu, hdr, true, false).map(|s| (s.gpu, s.hdr))
+        };
+        assert_eq!(switch(&mut state, true, false, true, false), None, "SDR TV");
+        assert_eq!(switch(&mut state, true, true, true, false), Some((false, true)));
+        assert_eq!(switch(&mut state, false, true, false, true), Some((true, false)));
+        assert_eq!(switch(&mut state, false, true, true, false), None);
+    }
+
+    #[test]
     fn macos_metal_calibration_switches_to_hdr_once_and_restores_sdr_on_exit() {
         let mut state = UnixHdrCalibrationSwapchain::default();
         // Entering calibration on HDR display upgrades Metal to linear HDR.
@@ -1846,7 +1947,7 @@ pub(crate) fn release_pending_replace(
     if let Some(lost) = lost_devices {
         lost.push(plan.device.clone());
     }
-    let kind = LaunchKind::of_plan(plan.join, plan.small_stream_input_only, plan.mic_only);
+    let kind = LaunchKind::of_plan(plan.join, plan.small_stream_input_only, plan.audio_only);
     Some((
         (plan.host_id, plan.app.id, plan.resume, kind),
         plan.app.name,
@@ -1864,6 +1965,7 @@ mod device_loss_tests {
         let (pacing, vrr) = stream::present::pacing_for(&settings, false, false);
         let plan = LaunchPlan {
             host_id: 42,
+            profile_id: None,
             record: Default::default(),
             host_name: "PC".into(),
             info: nightjar_core::http::ServerInfo::parse(xml, 47989).expect("valid xml"),
@@ -1880,12 +1982,14 @@ mod device_loss_tests {
                 monitor_resume: false,
             },
             resume: false,
+            launch_monitor: None,
             reconnecting: false,
+            pyrowave_fallback_shown: false,
             negotiated_packet_size: 0,
             join: false,
             joined: false,
             small_stream_input_only: false,
-            mic_only: false,
+            audio_only: None,
             settings,
             identity: Arc::new(ClientIdentity::generate().expect("identity")),
             display: Display {
@@ -1908,8 +2012,7 @@ mod device_loss_tests {
             pacing,
             vrr,
             gamepad_mask: 0,
-            playstation_mask: 0,
-            prepared_controllers: String::new(),
+            launch_controllers: Default::default(),
             controllers_from: Default::default(),
             microphone_muted: false,
             bitrate_limit_kbps: 0,
@@ -1919,6 +2022,7 @@ mod device_loss_tests {
             recovery: None,
             video_shown: false,
             confirm_replace: false,
+            pause_and_play: None,
             display_luminance: None,
             hdr_calibration: None,
             color_lut_store: Default::default(),
@@ -1929,12 +2033,14 @@ mod device_loss_tests {
             start_or_resume: false,
             resume_bitrate_kbps: None,
             resume_quality: None,
+            client_commands: Default::default(),
         };
         let mut pending = Some(Box::new(plan));
         let mut dialog = Dialog::ConfirmReplace {
             app: "Elden Ring".into(),
             running: "Desktop".into(),
             played_on: None,
+            can_pause: false,
         };
         let mut lost = Vec::new();
 

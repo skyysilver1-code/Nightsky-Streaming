@@ -96,7 +96,7 @@ public class HubProfileSheetTest {
             Activity activity = controller.get();
             // A game's settings for this device and for every device are two entries. A game the list doesn't have keeps its number, and
             // so does a setting Nightjar doesn't have the PC's name.
-            sync(HOST_UUID, overrides(1042, "dd_hdr_option max_bitrate", 1042, "hevc_mode av1_mode", 77, "gamepad", 1043, "capture", 0, "stream_preset"));
+            sync(HOST_UUID, overrides(1042, "dd_hdr_option max_bitrate bitrate_adaptation", 1042, "hevc_mode av1_mode", 77, "gamepad", 1043, "capture", 0, "stream_preset"));
             assertTrue(HubProfileSheet.hasContent(activity, HOST_UUID));
 
             ActionSheet sheet = HubProfileSheet.buildSheet(activity, pc());
@@ -126,6 +126,20 @@ public class HubProfileSheetTest {
             sheet.show();
             assertEquals("Alle Spiele\nAuflösung, Bildwiederholrate, Audio, Videocodec, mouse_mode",
                     buttons(sheet.getWindow().getDecorView()).get(0).getText().toString());
+            sheet.dismiss();
+        }
+    }
+
+    /** PCs up to 8.1.7 send the force switch, later ones the setting it became. */
+    @Test
+    public void aVirtualDisplayHasItsNameFromAnOlderAndANewerPc() {
+        try (var controller = Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
+            sync(HOST_UUID, overrides(1042, "dd_activate_virtual_display", 1043, "virtual_display_mode"));
+            ActionSheet sheet = HubProfileSheet.buildSheet(controller.get(), pc());
+            sheet.show();
+            List<String> rows = new ArrayList<>();
+            for (MaterialButton button : buttons(sheet.getWindow().getDecorView())) rows.add(button.getText().toString());
+            assertEquals(List.of("Adventure\nVirtual display", "Racing Game\nVirtual display"), rows);
             sheet.dismiss();
         }
     }

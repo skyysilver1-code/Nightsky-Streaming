@@ -53,6 +53,69 @@ impl Launcher {
         self.back_takes_a_line(&ctx)
     }
 
+    /// A finger moved in from the window's left edge goes back, as everywhere on an iPhone or iPad. `covered`
+    /// says that something over the page has the touches.
+    pub(in crate::ui) fn swipe_back(&mut self, ctx: &egui::Context, covered: bool) {
+        const EDGE: f32 = 24.0;
+        const FAR: f32 = 60.0;
+        let section = self.section_over_list();
+        if !self.ios || !ctx.input(|i| i.focused) {
+            self.edge_finger = None;
+            self.swipe_contacts.clear();
+            return;
+        }
+        let allowed =
+            !covered && matches!(self.dialog, Dialog::None) && (section || self.has_back(ctx));
+        if !allowed {
+            self.edge_finger = None;
+        }
+        let edge = ctx.content_rect().left() + EDGE;
+        let touches: Vec<_> = ctx.input(|i| {
+            let touch = |event: &egui::Event| match event {
+                egui::Event::Touch { id, phase, pos, .. } => Some((*id, *phase, *pos)),
+                _ => None,
+            };
+            i.events.iter().filter_map(touch).collect()
+        });
+        for (id, phase, pos) in touches {
+            if phase == egui::TouchPhase::Start {
+                // A second finger makes it something else.
+                let alone = self.swipe_contacts.is_empty();
+                if !self.swipe_contacts.contains(&id) {
+                    self.swipe_contacts.push(id);
+                }
+                self.edge_finger = (allowed && alone && pos.x <= edge).then_some((id, pos));
+                continue;
+            }
+            if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
+                self.swipe_contacts.retain(|finger| *finger != id);
+            }
+            let Some((_, from)) = self.edge_finger.filter(|(finger, _)| *finger == id) else {
+                continue;
+            };
+            let moved = pos - from;
+            match phase {
+                egui::TouchPhase::End => {
+                    self.edge_finger = None;
+                    // A settings section normally goes to its list. A link goes back to its source.
+                    if moved.x >= FAR
+                        && moved.x > 2.0 * moved.y.abs()
+                        && (!section || !self.escape_search())
+                    {
+                        self.back_pressed = true;
+                    }
+                }
+                egui::TouchPhase::Cancel => self.edge_finger = None,
+                _ => {}
+            }
+        }
+        // A launch scene can consume a lift while the page is hidden.
+        if !self.swipe_contacts.is_empty() && !ctx.input(|i| i.any_touches()) {
+            self.swipe_contacts.clear();
+            self.edge_finger = None;
+        }
+    }
+
     /// Whether this page has its way back on a line of its own under the bar.
     pub(in crate::ui) fn back_takes_a_line(&self, ctx: &egui::Context) -> bool {
         !self.tv
@@ -62,13 +125,13 @@ impl Launcher {
     }
 
     /// iPhone Duo's Back: it stands under the rail, in an area over the page.
-    fn rail_back(&mut self, page: &mut Ui, id: Id, said: &str) -> Response {
+    pub(in crate::ui) fn rail_back(&mut self, page: &mut Ui, id: Id, said: &str) -> Response {
         let ctx = page.ctx().clone();
         let screen = ctx.content_rect();
         let duo = safe_area::duo(&ctx).unwrap_or_default();
         let safe = safe_area::safe_area(&ctx);
         let rail = safe_area::nav_rail_rect(screen, safe, duo, self.places().len());
-        let rect = safe_area::rail_back_rect(rail, BACK_SIZE);
+        let rect = safe_area::rail_back_rect(rail, duo, BACK_SIZE);
         let touch = safe_area::rail_touch_rect(screen, rail, rect);
         // The page passes beneath it, and the pointer reaches it first.
         let mut ui = Ui::new(
@@ -95,7 +158,7 @@ impl Launcher {
     }
 
     /// What the page above is called, for the way back to it.
-    fn back_words(&self, view: &View<'_>) -> String {
+    pub(in crate::ui) fn back_words(&self, view: &View<'_>) -> String {
         let pc = |id: u64| {
             view.hosts
                 .get(id)
@@ -106,9 +169,12 @@ impl Launcher {
         if self.searching() && !self.search_pushed {
             return tr("All games").to_owned();
         }
-        let above = match self.trail.last() {
-            Some((screen, _)) => *screen,
-            None => match self.screen {
+        let above = match (self.screen, self.trail.last()) {
+            (Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_), _) => {
+                self.settings_return.screen
+            }
+            (_, Some((screen, _))) => *screen,
+            (_, None) => match self.screen {
                 Screen::Game { .. } | Screen::AllGames | Screen::SplitScreen => Screen::Home,
                 Screen::Apps(_) | Screen::HostDetails(_) | Screen::Files(_) => Screen::Hosts,
                 _ => Screen::Settings,
@@ -119,6 +185,7 @@ impl Launcher {
             Screen::AllGames => tr("All games").to_owned(),
             Screen::Hosts => tr("PCs").to_owned(),
             Screen::Help => tr("Help").to_owned(),
+            Screen::Profiles => tr("Profiles").to_owned(),
             Screen::Apps(id) | Screen::HostDetails(id) | Screen::Files(id) => pc(id),
             Screen::Game { host, app } => view
                 .hosts

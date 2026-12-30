@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.preference.Preference;
 import android.preference.PreferenceCategory;
 import android.view.View;
+import android.widget.Toast;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
@@ -13,17 +14,24 @@ import com.limelight.binding.video.DisplayFrameRatePolicy;
 import com.limelight.binding.video.UpscalingPolicy;
 import com.limelight.computers.ComputerDatabaseManager;
 import com.limelight.computers.HostCapabilityCache;
+import com.limelight.nativeapi.ConsoleRepository;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.wol.WakeOnLanSender;
 import com.limelight.nvstream.wol.WakeTargets;
+import com.limelight.outside.GamesOutside;
 import com.limelight.preferences.HostStreamProfile.Field;
 import com.limelight.ui.HostFeatureGate;
+import com.limelight.ui.NavigationDialogBuilder;
+import com.limelight.utils.FrontendExportStore;
+import com.limelight.utils.FrontendExporter;
+import com.limelight.utils.FrontendSync;
 import com.limelight.utils.HelpLauncher;
 import com.limelight.utils.HostDetailsDialog;
 import com.limelight.utils.PyroWavePaceStore;
 import com.limelight.utils.ServerHelper;
+import com.limelight.utils.UiHelper;
 
 import java.util.List;
 
@@ -83,8 +91,11 @@ final class HostStreamProfileSummary {
                 actionRow(screen, host, "set_on_pc", R.string.hub_sync_sheet_title, () -> com.limelight.ui.HubProfileSheet.show(screen, pc))
                         .setSummary(R.string.hub_sync_sheet_summary);
             }
-            actionRow(screen, host, "frontend_export", R.string.frontend_export_menu, screen::startFrontendExport)
-                    .setSummary(HostFrontendExporter.exportSummary(screen, pc));
+            if (GamesOutside.canPublishShortcuts(pc)) {
+                actionRow(screen, host, "frontend_export", R.string.frontend_export_menu, screen::startFrontendExport)
+                        .setSummary(HostFrontendExporter.exportSummary(screen, pc));
+                host.addPreference(onlyFavouritesRow(screen, pc));
+            }
             if (screen.canPinShortcuts()) {
                 actionRow(screen, host, "shortcut", R.string.pc_settings_shortcut, screen::pinShortcut)
                         .setSummary(R.string.pc_settings_shortcut_summary);
@@ -98,6 +109,56 @@ final class HostStreamProfileSummary {
             actionRow(screen, host, "unpair", R.string.pcview_menu_unpair_pc, () -> screen.hostActions.confirmUnpair(screen.computer));
         }
         actionRow(screen, host, "remove", R.string.pcview_menu_delete_pc, () -> screen.hostActions.confirmRemove(screen.computer));
+    }
+
+    private static Preference onlyFavouritesRow(HostStreamSettings screen, ComputerDetails pc) {
+        MaterialSwitchPreference row = new MaterialSwitchPreference(screen, null);
+        row.setKey("frontend_favourites");
+        row.setLayoutResource(R.layout.settings_preference);
+        row.setPersistent(false);
+        row.setTitle(R.string.frontend_only_favourites);
+        row.setSummaryOn(R.string.frontend_only_favourites_on);
+        row.setSummaryOff(R.string.frontend_only_favourites_off);
+        row.setChecked(FrontendExportStore.onlyFavourites(screen, pc.uuid));
+        row.setOnPreferenceChangeListener((preference, on) -> {
+            if (Boolean.TRUE.equals(on)) {
+                Boolean ready = ConsoleRepository.prepareFavouritesExport(screen, false);
+                if (ready == null) {
+                    Toast.makeText(screen, R.string.frontend_favourites_unreadable, Toast.LENGTH_LONG).show();
+                    return false;
+                }
+                boolean confirm = !ready;
+                if (ready && HostFrontendExporter.hasExport(screen, pc.uuid)) {
+                    FrontendExporter.Selection proposed = new FrontendExporter(screen, pc).selection(true);
+                    if (proposed.error != 0) {
+                        Toast.makeText(screen, proposed.error, Toast.LENGTH_LONG).show();
+                        return false;
+                    }
+                    confirm = proposed.apps.isEmpty();
+                }
+                if (confirm) {
+                    UiHelper.showDialog(screen, new NavigationDialogBuilder(screen)
+                            .setTitle(R.string.frontend_only_favourites)
+                            .setMessage(R.string.frontend_favourites_first)
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                                // Only a missing list at first use may be initialized by this prompt.
+                                if (Boolean.TRUE.equals(ConsoleRepository.prepareFavouritesExport(screen, !ready))) {
+                                    FrontendExportStore.setOnlyFavourites(screen, pc.uuid, true);
+                                    row.setChecked(true);
+                                    FrontendSync.appListChanged(screen, pc);
+                                } else {
+                                    Toast.makeText(screen, R.string.frontend_favourites_unreadable, Toast.LENGTH_LONG).show();
+                                }
+                            }).create());
+                    return false;
+                }
+            }
+            FrontendExportStore.setOnlyFavourites(screen, pc.uuid, (Boolean) on);
+            FrontendSync.appListChanged(screen, pc);
+            return true;
+        });
+        return row;
     }
 
     /** Whether {@code pc} has set something for this device or a game: it may do so, or take it back, with each sync. */
@@ -153,15 +214,16 @@ final class HostStreamProfileSummary {
         // Nightsky: the strength of the mode that runs (CAS and Luma keep their own).
         Field strengthField = activity.below.sharpeningSourceField(config.upscalingMode);
         HostStreamRow sharpness = fragment.setting("sharpness");
-        boolean vulkanDisablesUpscaling = config.vulkanRender
-                && config.videoFormat != PreferenceConfiguration.FormatOption.FORCE_PYROWAVE;
-        sharpness.setEnabled(!vulkanDisablesUpscaling && config.upscalingMode.usesSharpness());
+        sharpness.setEnabled(applies(activity, config, "sharpness"));
         sharpness.setValue(strengthField,
                 activity.getString(R.string.upscaling_sharpness_value, config.upscalingSharpness),
                 sharpness.isEnabled() ? null : activity.getString(R.string.summary_upscaling_sharpness));
         for (String key : new String[] {"hdr", "yuv444", "full_range"}) {
             fragment.setting(key).setValue(switchField(key), switchText(activity, key, switchValue(config, key)), null);
         }
+        fragment.setting("frame_generation").setValue(Field.FRAME_GENERATION,
+                activity.getResources().getStringArray(R.array.frame_generation_choice_names)[config.frameGeneration.ordinal()],
+                activity.getString(R.string.summary_frame_generation));
         fragment.setting("vulkan_render").setValue(Field.VULKAN_RENDER, onOff(activity, config.vulkanRender),
                 activity.getString(R.string.summary_vulkan_render));
         HostStreamRow hdrFormat = fragment.setting("hdr_format");
@@ -198,9 +260,11 @@ final class HostStreamProfileSummary {
             if (own.isEmpty()) preset.setChoice(activity.getString(R.string.game_settings_note_none), null);
             else preset.setChoice(activity.getString(current.title), activity.getString(current.summary));
         }
-        fragment.findPreference("reset").setEnabled(!own.isEmpty());
+        boolean remaps = activity.mapScope() != null && activity.remaps();
+        boolean nothing = own.isEmpty() && !remaps;
+        fragment.findPreference("reset").setEnabled(!nothing);
         boolean pc = activity.mode == HostStreamSettings.Mode.PC;
-        fragment.findPreference("reset").setSummary(own.isEmpty() ?
+        fragment.findPreference("reset").setSummary(nothing ?
                 activity.getString(pc ? R.string.host_profile_status_global : R.string.layers_status_empty) :
                 activity.getString(pc ? R.string.host_profile_status_custom : R.string.layers_status_custom));
         fragment.setting("mute_audio").setValue(Field.MUTE_AUDIO, onOff(activity, config.muteAudio),
@@ -209,6 +273,17 @@ final class HostStreamProfileSummary {
                 activity.getString(R.string.hint_host_audio));
         fragment.setting("emulated_controller").setValue(Field.EMULATED_CONTROLLER,
                 emulatedControllerText(activity, config.emulatedController), activity.getString(R.string.summary_list_emulated_controller));
+        HostStreamRow automaticUsb = fragment.setting("usb_auto_forwarding");
+        if (automaticUsb != null) {
+            automaticUsb.setValue(Field.USB_AUTO_FORWARDING, onOff(activity, config.usbAutoForwarding),
+                    activity.getString(R.string.summary_usb_auto_forwarding));
+        }
+        HostStreamRow buttons = fragment.setting("controller_buttons");
+        if (buttons != null) {
+            boolean fromPc = !pc && ControllerMapLayers.remaps(activity, ControllerMapLayers.Scope.pc(activity.hostUuid));
+            buttons.setChoice(activity.getString(remaps ? R.string.settings_custom : fromPc ? R.string.controller_remaps_from_pc :
+                    R.string.settings_from_main), activity.getString(R.string.controller_remaps_summary));
+        }
 
         HostDisplayChoice displayChoice = pc && activity.caps.mayHave(HostCapabilities.Feature.HOST_DISPLAY_MODES) ?
                 HostDisplayChoice.load(activity, activity.hostUuid) : HostDisplayChoice.HOST_DEFAULT;
@@ -288,6 +363,7 @@ final class HostStreamProfileSummary {
             case "yuv444": return HostStreamProfile.Field.YUV444;
             case "host_audio": return HostStreamProfile.Field.PLAY_HOST_AUDIO;
             case "mute_audio": return HostStreamProfile.Field.MUTE_AUDIO;
+            case "usb_auto_forwarding": return HostStreamProfile.Field.USB_AUTO_FORWARDING;
             case "vulkan_render": return HostStreamProfile.Field.VULKAN_RENDER;
             default: return HostStreamProfile.Field.FULL_RANGE;
         }
@@ -319,10 +395,44 @@ final class HostStreamProfileSummary {
         return percent == 0 ? activity.getString(R.string.virtual_display_dpi_pc_own) : percent + "%";
     }
 
+    /** Render through Vulkan needs Android 10; the main settings leave the row out before it too. */
+    private static boolean vulkanOffered() {
+        return android.os.Build.VERSION.SDK_INT >= com.limelight.binding.video.VideoRendererChoice.MIN_SDK;
+    }
+
+    /**
+     * Whether the stream is drawn through Vulkan, which has no upscaler: by the choice in effect or for frame generation, not
+     * before Android 10 (VideoRendererChoice), and never with PyroWave, which has its own renderer.
+     */
+    private static boolean rendersThroughVulkan(PreferenceConfiguration config) {
+        return vulkanOffered() && (config.vulkanRender || config.generatesFrames(false))
+                && config.videoFormat != PreferenceConfiguration.FormatOption.FORCE_PYROWAVE;
+    }
+
+    /** Whether a video row can do something with the values in effect here. */
+    static boolean applies(HostStreamSettings activity, PreferenceConfiguration config, String key) {
+        boolean vulkan = rendersThroughVulkan(config);
+        switch (key) {
+            case "upscaling":
+                return !vulkan;
+            case "sharpness":
+                return !vulkan && config.upscalingMode.usesSharpness();
+            case "vulkan_render":
+                return vulkanOffered();
+            case "hdr_format":
+                return config.enableHdr;
+            case "pacing":
+                return !(config.vrr && DisplayFrameRatePolicy.vrrOffered(activity));
+            default:
+                return true;
+        }
+    }
+
     private static String upscalingNote(HostStreamSettings activity, PreferenceConfiguration config) {
         if (config.upscalingMode != UpscalingPolicy.Mode.OFF) {
-            if (config.vulkanRender && config.videoFormat != PreferenceConfiguration.FormatOption.FORCE_PYROWAVE) {
-                return activity.getString(R.string.vulkan_overrides_upscaling);
+            if (rendersThroughVulkan(config)) {
+                return config.vulkanRender ? activity.getString(R.string.vulkan_overrides_upscaling)
+                        : SettingRules.unusedWith(activity, R.string.title_frame_generation);
             } else if (config.enableHdr) {
                 return activity.getString(R.string.upscaling_hdr);
             } else if (config.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE &&
@@ -342,6 +452,7 @@ final class HostStreamProfileSummary {
             case "yuv444": return config.enableYuv444;
             case "host_audio": return config.playHostAudio;
             case "mute_audio": return config.muteAudio;
+            case "usb_auto_forwarding": return config.usbAutoForwarding;
             case "vulkan_render": return config.vulkanRender;
             default: return config.fullRange;
         }
@@ -355,6 +466,7 @@ final class HostStreamProfileSummary {
             case "yuv444": return own.yuv444;
             case "host_audio": return own.playHostAudio;
             case "mute_audio": return own.muteAudio;
+            case "usb_auto_forwarding": return own.usbAutoForwarding;
             case "vulkan_render": return own.vulkanRender;
             default: return own.fullRange;
         }
@@ -368,6 +480,7 @@ final class HostStreamProfileSummary {
             case "yuv444": own.yuv444 = value; break;
             case "host_audio": own.playHostAudio = value; break;
             case "mute_audio": own.muteAudio = value; break;
+            case "usb_auto_forwarding": own.usbAutoForwarding = value; break;
             case "vulkan_render": own.vulkanRender = value; break;
             default: own.fullRange = value; break;
         }

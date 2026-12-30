@@ -10,6 +10,7 @@ import android.preference.PreferenceManager;
 import android.preference.PreferenceScreen;
 
 import com.limelight.R;
+import com.limelight.ui.ControllerPart;
 
 import org.junit.After;
 import org.junit.Test;
@@ -21,6 +22,7 @@ import org.robolectric.annotation.Config;
 import org.xmlpull.v1.XmlPullParser;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -108,8 +110,8 @@ public class SettingsTiersTest {
             }
             // The main rows come first, in the tier's order (Customize's switches sit among them), then the More row.
             List<String> rows = sections.get(section);
-            if (section.equals("simple")) {
-                // The simple layer has no More row: all six of its rows are main.
+            if (SettingsEssentials.SECTION.equals(section)) {
+                // Quick settings also borrows controls from their primary sections.
                 assertEquals(section + " shows its main rows", main, rows);
                 continue;
             }
@@ -123,6 +125,25 @@ public class SettingsTiersTest {
         Map<String, String> dependencies = new LinkedHashMap<>();
         sectionKeys(dependencies);
         assertEquals("rows hide through SettingRules instead of greying", new LinkedHashMap<>(), dependencies);
+    }
+
+    @Test
+    public void turningOnTheOverlayMakesItsAppearanceReachableUnderMore() {
+        android.content.SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context());
+        prefs.edit().putBoolean("checkbox_enable_perf_overlay", true).commit();
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            StreamSettings.SettingsFragment streaming = openFolded(screen, "streaming");
+            List<String> folded = visible(streaming);
+            assertTrue(folded.contains("checkbox_enable_perf_overlay"));
+            click(streaming.findPreference("more_streaming"));
+            settle(screen);
+            List<String> open = visible(streaming);
+            for (String key : new String[]{SettingRules.OVERLAY_POSITION, SettingRules.OVERLAY_SIZE, SettingRules.OVERLAY_OPACITY}) {
+                assertFalse(key, folded.contains(key));
+                assertTrue(key, open.contains(key));
+            }
+        }
     }
 
     /** A row hidden because its switch is off leaves the More count, and comes back in its place when it is on. */
@@ -147,6 +168,65 @@ public class SettingsTiersTest {
         }
     }
 
+    /**
+     * Every row a section's page has to show, in order: on the Controller page first those of the chosen part, whichever tier they
+     * are of, in the part's order; then the section's rows in the order of preferences.xml, the folded ones only while More is
+     * open. Only what this device cannot use, or what does not apply with these values, is left out.
+     */
+    private static List<String> expected(StreamSettings screen, String section, List<String> all, boolean open) {
+        StreamSettings.SettingsFragment fragment = (StreamSettings.SettingsFragment) shown(screen);
+        List<String> part = StreamSettings.CONTROLLER_SECTION.equals(section) ? screen.controllerPart.keys : new ArrayList<>();
+        List<String> rows = new ArrayList<>(part);
+        for (String key : all) {
+            if (!part.contains(key) && (open || !StreamSettings.foldsInSection(context(), section, key))) rows.add(key);
+        }
+        rows.removeIf(key -> !fragment.allPreferences.containsKey(key) || fragment.hidden.contains(key) || fragment.idle.contains(key));
+        return rows;
+    }
+
+    /** Which rows stand with each part, and which stay below, written out: nothing here is asked of the page itself. */
+    @Test
+    @Config(sdk = 34)
+    public void everyPartOfTheControllerShowsExactlyItsRowsAndTheRestStaysInPlace() throws Exception {
+        for (String feature : new String[] {PackageManager.FEATURE_TOUCHSCREEN, PackageManager.FEATURE_SENSOR_ACCELEROMETER, PackageManager.FEATURE_SENSOR_GYROSCOPE}) {
+            shadowOf(context().getPackageManager()).setSystemFeature(feature, true);
+        }
+        List<String> all = sectionKeys(new LinkedHashMap<>()).get(StreamSettings.CONTROLLER_SECTION);
+        Map<ControllerPart, List<String>> parts = new LinkedHashMap<>();
+        parts.put(ControllerPart.STICKS, Arrays.asList("seekbar_deadzone", "seekbar_stick_outer_deadzone", "controller_stick_calibration"));
+        parts.put(ControllerPart.TRIGGERS, Arrays.asList("seekbar_trigger_deadzone"));
+        parts.put(ControllerPart.BUTTONS, Arrays.asList("checkbox_flip_face_buttons", "list_emulated_controller", "controller_button_mapping"));
+        parts.put(ControllerPart.VIBRATION, Arrays.asList("list_rumble_feel", "checkbox_vibrate_fallback"));
+        parts.put(ControllerPart.MOTION, Arrays.asList("checkbox_gamepad_motion_sensors", "list_gyro_button", "gyro_mapping_profiles",
+                "checkbox_gamepad_motion_fallback"));
+        parts.put(ControllerPart.SHORTCUTS, Arrays.asList("list_gamepad_menu_combo", "list_guide_menu_hold", "checkbox_mouse_emulation",
+                "gamepad_radial_wheel"));
+        assertEquals("every part", new HashSet<>(Arrays.asList(ControllerPart.values())), parts.keySet());
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            for (Map.Entry<ControllerPart, List<String>> entry : parts.entrySet()) {
+                screen.controllerPart = entry.getKey();
+                StreamSettings.SettingsFragment fragment = openFolded(screen, StreamSettings.CONTROLLER_SECTION);
+                String part = entry.getKey().name();
+                List<String> main = new ArrayList<>(Arrays.asList("controllers", "controller_button_mapping", "controller_test",
+                        "list_rumble_feel", "more_controller"));
+                main.removeAll(entry.getValue());
+                List<String> folded = new ArrayList<>(entry.getValue());
+                folded.addAll(main);
+                for (boolean open : new boolean[] {false, true, false}) {
+                    PreferenceGroup group = (PreferenceGroup) fragment.getPreferenceScreen().getPreference(0);
+                    assertEquals(part, StreamSettingsFragment.PART_GROUP, group.getKey());
+                    assertEquals(part + "'s own rows, More open: " + open, entry.getValue(), SettingsStructureTest.keys(group));
+                    assertEquals(part + "'s page, More open: " + open,
+                            open ? expected(screen, StreamSettings.CONTROLLER_SECTION, all, true) : folded, visible(fragment));
+                    if (open) assertTrue(visible(fragment).size() > folded.size());
+                    click(fragment.findPreference("more_controller"));
+                    settle(screen);
+                }
+            }
+        }
+    }
+
     @Test
     public void eachSectionOpensOnItsMainRowsAndItsMoreRowShowsEveryOtherInPlace() throws Exception {
         shadowOf(context().getPackageManager()).setSystemFeature(PackageManager.FEATURE_TOUCHSCREEN, true);
@@ -158,6 +238,15 @@ public class SettingsTiersTest {
                 StreamSettings.SettingsFragment fragment = openFolded(screen, section);
                 List<String> folded = visible(fragment);
                 Preference more = fragment.findPreference(moreKey);
+                if (SettingsEssentials.SECTION.equals(section)) {
+                    assertNull(more);
+                    List<String> expected = new ArrayList<>(SettingsEssentials.KEYS);
+                    expected.retainAll(folded);
+                    assertEquals("quick controls retain their order without duplicates", expected, folded);
+                    assertTrue(folded.contains(PreferenceConfiguration.BITRATE_PREF_STRING));
+                    assertEquals(4, fragment.getPreferenceScreen().getPreferenceCount());
+                    continue;
+                }
                 if (sections.get(section).stream().noneMatch(key -> !key.equals(moreKey) &&
                         StreamSettings.foldsInSection(context(), section, key))) {
                     // Debug: every row is main, so nothing folds and the More row stays hidden.
@@ -171,8 +260,10 @@ public class SettingsTiersTest {
                 assertTrue("a D-pad reaches the More row", more.isSelectable() && more.isEnabled());
                 assertEquals("the fold has one plain label, never the section name again",
                         screen.getString(R.string.settings_more), String.valueOf(more.getTitle()));
+                assertEquals(section + " shows its main rows, all and in order", expected(screen, section, sections.get(section), false), folded);
+                List<String> part = StreamSettings.CONTROLLER_SECTION.equals(section) ? screen.controllerPart.keys : new ArrayList<>();
                 for (String key : folded) {
-                    assertFalse(key + " folds in " + section, StreamSettings.foldsInSection(context(), section, key));
+                    assertTrue(key + " folds in " + section, part.contains(key) || !StreamSettings.foldsInSection(context(), section, key));
                 }
 
                 click(more);
@@ -189,9 +280,7 @@ public class SettingsTiersTest {
                 assertEquals("the label stays plain when the rows unfold",
                         screen.getString(R.string.settings_more), String.valueOf(more.getTitle()));
                 // In place: the rows keep the order of preferences.xml.
-                List<String> order = new ArrayList<>(sections.get(section));
-                order.retainAll(open);
-                assertEquals(section + " keeps its order", order, open);
+                assertEquals(section + " keeps its order", expected(screen, section, sections.get(section), true), open);
 
                 click(more);
                 settle(screen);
@@ -334,34 +423,22 @@ public class SettingsTiersTest {
     }
 
     @Test
-    public void lowerBitrateSaysThePcAdaptsWhileItIsOff() {
+    public void oldSearchTermsOpenTheCombinedBitrateEditor() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();
-            String line = "PC default";
             StreamSettings.SettingsFragment video = SettingsStructureTest.open(screen, "video");
-            android.preference.ListPreference lower =
-                    (android.preference.ListPreference) video.findPreference(AutoBitrateChoice.SETTINGS_KEY);
-            assertEquals(line, String.valueOf(lower.getEntry()));
-
-            Preference result = search(screen, "Adaptive bitrate").getPreferenceScreen()
-                    .findPreference("search_result_" + AutoBitrateChoice.SETTINGS_KEY);
-            assertNotNull(result);
-        }
-    }
-
-    @Test
-    public void lowerBitrateIsOneRowForBothControllersAndSearchFindsIt() {
-        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
-            StreamSettings screen = controller.get();
-            assertNull("the loss-based switch left Debug",
-                    SettingsStructureTest.open(screen, "debug").findPreference("checkbox_rate_change_bitrate"));
-            assertArrayEquals(new String[] {"PC default", "Aggressive", "Off (fixed bitrate)"},
-                    screen.getResources().getStringArray(R.array.lower_bitrate_names));
-            PreferenceScreen results = search(screen, "bitrate").getPreferenceScreen();
-            Preference lower = results.findPreference("search_result_" + AutoBitrateChoice.SETTINGS_KEY);
-            assertNotNull(lower);
-            assertEquals("Adaptive bitrate", String.valueOf(lower.getTitle()));
-            assertNull(results.findPreference("search_result_checkbox_rate_change_bitrate"));
+            BitrateSeekBarPreference bitrate = (BitrateSeekBarPreference) video.findPreference("seekbar_bitrate_kbps");
+            assertEquals(screen.getString(R.string.bitrate_mode_auto), bitrate.getValueText());
+            for (String query : new String[] {"Adaptive bitrate", "Automatic bitrate", "Bitrate"}) {
+                PreferenceScreen results = search(screen, query).getPreferenceScreen();
+                Preference result = results.findPreference("search_result_seekbar_bitrate_kbps");
+                assertNotNull(query, result);
+                assertEquals(screen.getString(R.string.title_seekbar_bitrate), String.valueOf(result.getTitle()));
+                assertNull(results.findPreference("search_result_automatic_bitrate"));
+                assertNull(results.findPreference("search_result_lower_bitrate"));
+                assertNull(results.findPreference("search_result_checkbox_rate_change_bitrate"));
+            }
+            assertNull(SettingsStructureTest.open(screen, "debug").findPreference("checkbox_rate_change_bitrate"));
         }
     }
 
@@ -394,7 +471,7 @@ public class SettingsTiersTest {
     }
 
     @Test
-    public void searchFindsAFoldedRowOfVideo() {
+    public void searchFindsThePixelFormatInExpert() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();
             StreamSettings.SettingsFragment results = search(screen, screen.getString(R.string.title_enable_sdr10));
@@ -443,7 +520,7 @@ public class SettingsTiersTest {
         prefs.edit().putBoolean(PreferenceConfiguration.YUV444_PREF_STRING, true).commit();
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();
-            StreamSettings.SettingsFragment fragment = openFolded(screen, "video");
+            StreamSettings.SettingsFragment fragment = openFolded(screen, "advanced");
             assertTrue("customized sharp_color stays visible",
                     visible(fragment).contains(StreamSettings.SHARP_COLOR_KEY));
             prefs.edit().putBoolean(PreferenceConfiguration.YUV444_PREF_STRING, false).commit();

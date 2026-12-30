@@ -48,6 +48,8 @@ ffmpeg_patches=("$here"/ffmpeg-patches/macos/*.patch)
 sdl_patches=(
   "$here"/../vendor/sdl3-src/patches/metal-command-queue.patch
   "$here"/../vendor/sdl3-src/patches/ios-dualsense-triggers.patch
+  "$here"/../vendor/sdl3-src/patches/mfi-back-buttons.patch
+  "$here"/../vendor/sdl3-src/patches/ios-audio-session-close.patch
 )
 if [[ "$cmake_sys" == iOS ]]; then
   sdl_patches+=(
@@ -55,6 +57,13 @@ if [[ "$cmake_sys" == iOS ]]; then
     "$here"/../vendor/sdl3-src/patches/metal-sharp-downscale.patch
     "$here"/../vendor/sdl3-src/patches/ios-display-rest.patch
     "$here"/../vendor/sdl3-src/patches/metal-texture-pointer.patch
+  )
+else
+  # HDR10 out of the Metal renderer: tvOS has no extended-range layer.
+  sdl_patches+=(
+    "$here"/../vendor/sdl3-src/patches/tvos-pq-present.patch
+    "$here"/../vendor/sdl3-src/patches/tvos-back-leaves.patch
+    "$here"/../vendor/sdl3-src/patches/tvos-remote-keys.patch
   )
 fi
 stamp=$(cat "$0" "${ffmpeg_patches[@]}" "${sdl_patches[@]}" | shasum -a 256 | cut -c1-12)

@@ -7,21 +7,30 @@ import android.content.Intent;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.drawable.Icon;
 import android.os.Build;
 
 import com.limelight.AppView;
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.grid.assets.PlaceholderArt;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.outside.GamesOutside;
 
+import java.io.File;
 import java.util.Collections;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -31,6 +40,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class ShortcutHelper {
     public static final String CONTINUE_SUFFIX = ":continue";
+    /** An adaptive icon is 108 dp wide, which is 432 px on the sharpest screens. */
+    private static final int ICON_PX = 432;
 
     private final ShortcutManager sm;
     private final Activity context;
@@ -104,6 +115,8 @@ public class ShortcutHelper {
 
     /** {@code artKey}: the launch's cover key ({@code Game.EXTRA_APP_ART_KEY}), or null. */
     public void reportGameLaunched(ComputerDetails computer, NvApp app, String artKey) {
+        GamesOutside.hostAnswered(context, computer);
+        if (!GamesOutside.canPublishShortcuts(computer)) return;
         tvChannelHelper.createTvChannel(computer);
         String resolvedArtKey = tvChannelHelper.addGameToChannel(computer, app, artKey);
         if (app.getRole() == NvApp.Role.STREAM) {
@@ -125,7 +138,7 @@ public class ShortcutHelper {
      * no game: a player who lets the names show outside the app gets the last games instead ({@code IconGames}).
      */
     void reportContinue(ComputerDetails computer, NvApp app, String artKey) {
-        if (sm == null || GamesOutside.allowed(context)) return;
+        if (sm == null || !GamesOutside.canPublishShortcuts(computer) || GamesOutside.allowed(context)) return;
         String id = computer.uuid + CONTINUE_SUFFIX;
         List<String> others = new ArrayList<>();
         for (ShortcutInfo info : sm.getDynamicShortcuts()) {
@@ -273,9 +286,29 @@ public class ShortcutHelper {
         return computer.uuid + (computer.uuid.contains("#") ? ":id:" : "") + app.getAppId();
     }
 
+    /** The middle of the cover, which is taller than an icon; the app's PC icon without one. */
+    public static Icon gameIcon(Context context, File file) {
+        Bitmap cover = PlaceholderArt.isCover(file) ? BitmapFactory.decodeFile(file.getPath()) : null;
+        if (cover == null) return Icon.createWithResource(context, R.mipmap.ic_pc_scut);
+        int side = Math.min(cover.getWidth(), cover.getHeight());
+        int left = (cover.getWidth() - side) / 2;
+        int top = (cover.getHeight() - side) / 2;
+        Bitmap square = Bitmap.createBitmap(ICON_PX, ICON_PX, Bitmap.Config.ARGB_8888);
+        new Canvas(square).drawBitmap(cover, new Rect(left, top, left + side, top + side),
+                new Rect(0, 0, ICON_PX, ICON_PX), new Paint(Paint.FILTER_BITMAP_FLAG));
+        cover.recycle();
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? Icon.createWithAdaptiveBitmap(square)
+                : Icon.createWithBitmap(square);
+    }
+
+    public boolean canPinGame(ComputerDetails computer) {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && GamesOutside.canPublishShortcuts(computer)
+                && sm != null && sm.isRequestPinShortcutSupported();
+    }
+
     @TargetApi(Build.VERSION_CODES.O)
     public boolean createPinnedGameShortcut(ComputerDetails computer, NvApp app, Bitmap iconBits) {
-        if (sm != null && sm.isRequestPinShortcutSupported()) {
+        if (canPinGame(computer)) {
             Icon appIcon;
 
             if (iconBits != null) {
@@ -319,20 +352,28 @@ public class ShortcutHelper {
         sm.disableShortcuts(appShortcutIds, reason);
     }
 
-    public void disableAppShortcut(ComputerDetails computer, NvApp app, CharSequence reason) {
-        tvChannelHelper.deleteProgram(computer, app);
-        if (sm == null) return;
-        String id = getShortcutIdForGame(computer, app);
-        if (getInfoForId(id) != null) {
-            sm.disableShortcuts(Collections.singletonList(id), reason);
-        }
+    /** Takes the pins of games that left the PC out of use. One question to the system, however many left. */
+    public void disableAppShortcuts(ComputerDetails computer, List<NvApp> apps, CharSequence reason) {
+        for (NvApp app : apps) tvChannelHelper.deleteProgram(computer, app);
+        List<String> ids = existingShortcutIds(computer, apps);
+        if (!ids.isEmpty()) sm.disableShortcuts(ids, reason);
     }
 
-    public void enableAppShortcut(ComputerDetails computer, NvApp app) {
-        if (sm == null) return;
-        String id = getShortcutIdForGame(computer, app);
-        if (getInfoForId(id) != null) {
-            sm.enableShortcuts(Collections.singletonList(id));
+    /** Puts the pins of games that are back into use, as {@link #disableAppShortcuts}. */
+    public void enableAppShortcuts(ComputerDetails computer, List<NvApp> apps) {
+        if (!GamesOutside.canPublishShortcuts(computer)) return;
+        List<String> ids = existingShortcutIds(computer, apps);
+        if (!ids.isEmpty()) sm.enableShortcuts(ids);
+    }
+
+    private List<String> existingShortcutIds(ComputerDetails computer, List<NvApp> apps) {
+        if (sm == null || apps.isEmpty()) return Collections.emptyList();
+        Set<String> wanted = new HashSet<>();
+        for (NvApp app : apps) wanted.add(getShortcutIdForGame(computer, app));
+        Set<String> found = new LinkedHashSet<>();
+        for (ShortcutInfo info : getAllShortcuts()) {
+            if (wanted.contains(info.getId())) found.add(info.getId());
         }
+        return new ArrayList<>(found);
     }
 }

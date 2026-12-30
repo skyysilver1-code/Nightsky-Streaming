@@ -339,6 +339,8 @@ impl TouchStateMachine {
         self.peak_fingers = 0;
         self.gesture_moved = false;
         self.tap_drag_active = false;
+        self.last_single_tap_ms = None;
+        self.last_single_tap_pos = (0.0, 0.0);
         self.direct_button_held = false;
         self.pinch_initial_dist_pt = None;
         self.pinch_engaged = false;
@@ -630,8 +632,8 @@ impl TouchStateMachine {
             let duration = now_ms.saturating_sub(self.gesture_start_ms);
             let was_quick_tap = !canceled && !self.gesture_moved && duration <= TAP_MAX_MS;
 
-            if self.tap_drag_active {
-                self.tap_drag_active = false;
+            let tap_dragged = std::mem::take(&mut self.tap_drag_active);
+            if tap_dragged {
                 out.push(TouchAction::MouseButton {
                     button: TouchMouseButton::Left,
                     pressed: false,
@@ -656,11 +658,14 @@ impl TouchStateMachine {
                     {
                         self.last_single_tap_ms = Some(now_ms);
                         self.last_single_tap_pos = (wx, wy);
-                        out.push(TouchAction::MouseButton {
-                            button: TouchMouseButton::Left,
-                            pressed: true,
-                        });
-                        self.pending_release = Some((TouchMouseButton::Left, now_ms + 45));
+                        // The second tap of two pressed as its finger came down: that was its click.
+                        if !tap_dragged {
+                            out.push(TouchAction::MouseButton {
+                                button: TouchMouseButton::Left,
+                                pressed: true,
+                            });
+                            self.pending_release = Some((TouchMouseButton::Left, now_ms + 45));
+                        }
                     }
                     2 if !matches!(mode, TouchMode::Off | TouchMode::MultiTouch) => {
                         out.push(TouchAction::MouseButton {
@@ -853,6 +858,53 @@ mod tests {
         );
     }
 
+    /// The left button's presses and releases while a finger taps at each `(down, up)`.
+    fn left_clicks(taps: &[(u64, u64)]) -> Vec<bool> {
+        let cfg = TouchConfig {
+            mode: TouchMode::Touchpad,
+            ..TouchConfig::default()
+        };
+        let vp = VideoViewport::default();
+        let (mut sm, mut out) = (TouchStateMachine::new(), Vec::new());
+        for now in 0..1000 {
+            for &(down, up) in taps {
+                if now == down {
+                    sm.finger_down(1, 0.5, 0.5, now, &cfg, vp, &mut out);
+                } else if now == up {
+                    sm.finger_up(1, 0.5, 0.5, now, false, &cfg, &mut out);
+                }
+            }
+            sm.tick(now, 1, &cfg, vp, &mut out);
+        }
+        out.iter()
+            .map(|action| match action {
+                TouchAction::MouseButton {
+                    button: TouchMouseButton::Left,
+                    pressed,
+                } => *pressed,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_tap_on_the_touchpad_is_one_click() {
+        assert_eq!(left_clicks(&[(100, 150)]), [true, false]);
+        assert_eq!(
+            left_clicks(&[(100, 150), (250, 300)]),
+            [true, false].repeat(2)
+        );
+        // The second finger comes down before the first click's own release.
+        assert_eq!(
+            left_clicks(&[(100, 150), (170, 220)]),
+            [true, false].repeat(2)
+        );
+        assert_eq!(
+            left_clicks(&[(100, 150), (250, 300), (400, 450)]),
+            [true, false].repeat(3)
+        );
+    }
+
     #[test]
     fn three_and_four_finger_taps_fire_configured_gestures() {
         let mut sm = TouchStateMachine::new();
@@ -973,6 +1025,38 @@ mod tests {
             TouchMode::MultiTouch
         );
         assert!(TouchStateMachine::forwards_native_multi_touch(&cfg));
+    }
+
+    #[test]
+    fn reset_contacts_clears_the_pending_double_tap() {
+        let mut sm = TouchStateMachine::new();
+        let cfg = TouchConfig {
+            mode: TouchMode::Touchpad,
+            ..TouchConfig::default()
+        };
+        let vp = VideoViewport::default();
+        let mut out = Vec::new();
+        sm.finger_down(1, 0.5, 0.5, 100, &cfg, vp, &mut out);
+        sm.finger_up(1, 0.5, 0.5, 150, false, &cfg, &mut out);
+        sm.tick(200, 16, &cfg, vp, &mut out);
+        out.clear();
+        sm.reset_contacts(&mut out);
+        out.clear();
+        // Within the double-tap window, this is a fresh tap, not tap-and-a-half drag.
+        sm.finger_down(2, 0.5, 0.5, 250, &cfg, vp, &mut out);
+        assert!(out.is_empty(), "a tap after reset starts fresh: {out:?}");
+        sm.finger_up(2, 0.5, 0.5, 280, false, &cfg, &mut out);
+        assert_eq!(
+            out,
+            vec![TouchAction::MouseButton {
+                button: TouchMouseButton::Left,
+                pressed: true,
+            }]
+        );
+        assert!(
+            sm.pending_release.is_some(),
+            "the tap's delayed release is still a normal one"
+        );
     }
 
     #[test]

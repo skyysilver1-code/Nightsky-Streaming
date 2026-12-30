@@ -168,6 +168,9 @@ pub fn is_site_local_host(host: &str) -> bool {
     if let Ok(ip) = without_scope.parse::<IpAddr>() {
         return is_site_local_ip(ip);
     }
+    if rubylight_traverse::overlay::tailscale_peer(unbracketed).is_some() {
+        return false;
+    }
     let Ok(addrs) = (trimmed, 0).to_socket_addrs() else {
         return false;
     };
@@ -198,7 +201,10 @@ fn is_at_home_with(host: &str, on_link: impl Fn(IpAddr) -> bool) -> bool {
 /// they are read only over HTTPS from the certificate this device paired with, and the PC gives
 /// them only to the certificate of a paired device.
 pub(super) fn gives_details_at(host: &str) -> bool {
-    is_at_home(host) || is_vpn_host(host)
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    rubylight_traverse::overlay::tailscale_peer(bare).is_some()
+        || is_at_home(host)
+        || is_vpn_host(host)
 }
 
 /// Whether `host` is an address of a VPN such as Tailscale, or a name for one.
@@ -851,17 +857,18 @@ pub(super) fn poll_through_the_path(
     likely_online: bool,
     cancel: Option<&PollCancel>,
 ) -> Result<(SocketAddr, PollIpSuccess), InternetPollFailure> {
-    let addr = internet::punch_for_poll(uuid, reply, tried, cancel).map_err(|reason| {
-        InternetPollFailure {
-            reason,
-            another_certificate: false,
-        }
-    })?;
+    let (addr, https_port) =
+        internet::punch_for_poll(uuid, reply, tried, cancel).map_err(|reason| {
+            InternetPollFailure {
+                reason,
+                another_certificate: false,
+            }
+        })?;
     let candidate = ProbeCandidate {
         slot: CandidateSlot::Remote,
         address: addr.ip().to_string(),
         port: addr.port(),
-        https_port: reply.ports.https,
+        https_port,
     };
     match poll_answer(try_poll_ip_cancellable(
         pool,
@@ -883,9 +890,10 @@ pub(super) fn poll_through_the_path(
     }
 }
 
-/// Computes `"lan"`, `"ipv6"`, `"mapped"`, or `"punched"` for an active endpoint given
+/// Computes the path key for an active endpoint given
 /// local/manual LAN endpoints and stored `/internet-play/v1` reply.
 pub fn compute_internet_path(
+    host_id: &str,
     active: Option<&nightjar_policy::hosts::EndpointSlot>,
     local: Option<&nightjar_policy::hosts::EndpointSlot>,
     manual: Option<&nightjar_policy::hosts::EndpointSlot>,
@@ -897,7 +905,11 @@ pub fn compute_internet_path(
         .chain(manual)
         .filter_map(|ep| ep.address.parse::<IpAddr>().ok())
         .collect();
-    Some(internet::path_of(active_addr, &lan, reply).key().to_owned())
+    Some(
+        internet::path_for_host(Some(host_id), active_addr, &lan, reply)
+            .key()
+            .to_owned(),
+    )
 }
 
 /// Fetches a fresh `/internet-play/v1` reply from the host over HTTPS.

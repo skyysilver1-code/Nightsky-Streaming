@@ -31,9 +31,11 @@ public final class PadTouchZoneHandler {
     /**
      * Two-slot primitive aim arbitrator shared between {@code LOOK_*} zones and {@code dragAim}
      * custom buttons so simultaneous aiming and pointer lift hand off cleanly with zero camera jump.
+     * Both fingers' movements add up, as mouse counts or on the one {@link PadCameraStick}, which is sent once for
+     * each touch event.
      */
     public static final class AimForwarder {
-        private static final int SLOTS = 2;
+        private static final int SLOTS = PadCameraStick.FINGERS;
 
         private final int[] tokens = {-1, -1};
         private final float[] lastX = new float[SLOTS];
@@ -41,9 +43,9 @@ public final class PadTouchZoneHandler {
         private final MouseDeltaAccumulator accumX = new MouseDeltaAccumulator();
         private final MouseDeltaAccumulator accumY = new MouseDeltaAccumulator();
         private final PointerAcceleration[] accels = new PointerAcceleration[SLOTS];
-        private final PadPointerMotion[] cameraMotions = new PadPointerMotion[SLOTS];
-        private final boolean[] pendingStickEmit = new boolean[SLOTS];
-        private final int[] scratchDelta = new int[2];
+        private final PadCameraStick camera = new PadCameraStick();
+        /** Keeps {@link #tickDecay} running while the camera stick is pushed; null where a test does. */
+        private Runnable ticker;
 
         private String curve = PointerAcceleration.LINEAR;
         private int sensitivityPercent = PadTouchZone.DEFAULT_SENSITIVITY;
@@ -51,8 +53,15 @@ public final class PadTouchZoneHandler {
         private boolean stickMode;
         private PointerOut pointerOut;
         private StickSink stickSink;
-        private int primarySlot = -1;
-        private int decayingSlot = -1;
+        /** The last finger to move the stick, whose cancelled touch also ends the turn it left behind. */
+        private int turnToken = -1;
+        /** The stick has a movement that was not sent yet. */
+        private boolean pendingStick;
+        /** The touch event being read, and the slots that have reported it, as bits. */
+        private long eventNs;
+        private int reported;
+        /** The slot whose finger landed last, as a bit, until the event it landed in is read. */
+        private int landed;
         private int pendingOutX;
         private int pendingOutY;
 
@@ -65,54 +74,51 @@ public final class PadTouchZoneHandler {
             this.stickSink = stickSink;
         }
 
+        void setTicker(Runnable ticker) {
+            this.ticker = ticker;
+        }
+
         void mergeSinks(PointerOut pointerOut, StickSink stickSink) {
             if (pointerOut != null) this.pointerOut = pointerOut;
-            if (stickSink != null) this.stickSink = stickSink;
+            if (stickSink != null && stickSink != this.stickSink) {
+                // Another zone's stick takes over; the one before must not stay pushed.
+                if (this.stickSink != null && maybePushed()) this.stickSink.onStick(true, 0f, 0f);
+                this.stickSink = stickSink;
+            }
         }
 
         public void reconfigure(String curve, int sensitivityPercent, boolean invertY, boolean stickMode) {
             String normalized = PadTouchZone.normalizeCurve(curve);
             int clampedSens = Math.max(PadTouchZone.MIN_SENSITIVITY,
                     Math.min(PadTouchZone.MAX_SENSITIVITY, sensitivityPercent));
-            boolean changedCurve = !normalized.equals(this.curve) || clampedSens != this.sensitivityPercent;
+            boolean changedCurve = !normalized.equals(this.curve);
             this.curve = normalized;
             this.sensitivityPercent = clampedSens;
             this.invertY = invertY;
-            if (this.stickMode && !stickMode) {
-                pendingStickEmit[0] = false;
-                pendingStickEmit[1] = false;
-                if (this.stickSink != null) {
-                    this.stickSink.onStick(true, 0f, 0f);
-                }
-            }
+            if (this.stickMode && !stickMode) centerCamera();
             this.stickMode = stickMode;
             for (int i = 0; i < SLOTS; i++) {
-                if (accels[i] == null || changedCurve) {
-                    accels[i] = PointerAcceleration.forCurve(normalized);
-                    cameraMotions[i] = new PadPointerMotion(PointerAcceleration.forCurve(normalized), clampedSens);
-                }
+                if (accels[i] == null || changedCurve) accels[i] = PointerAcceleration.forCurve(normalized);
             }
         }
 
+        /** A finger lands to aim. It catches the turn a lifted finger left behind, but no swipe still going on. */
         public boolean begin(int token, float frameX, float frameY) {
-            int existing = slotOf(token);
-            if (existing >= 0) {
-                lastX[existing] = frameX;
-                lastY[existing] = frameY;
-                pendingStickEmit[existing] = false;
-                return true;
+            int slot = slotOf(token);
+            if (slot < 0) {
+                slot = tokens[0] == -1 ? 0 : tokens[1] == -1 ? 1 : -1;
+                if (slot < 0) return false;
+                tokens[slot] = token;
+                accels[slot].reset();
+                // What was reported before there was this finger to wait for says nothing about the events to come.
+                reported = 0;
+                landed = 1 << slot;
             }
-            int free = tokens[0] == -1 ? 0 : (tokens[1] == -1 ? 1 : -1);
-            if (free < 0) return false;
-            tokens[free] = token;
-            lastX[free] = frameX;
-            lastY[free] = frameY;
-            pendingStickEmit[free] = false;
-            accels[free].reset();
-            cameraMotions[free].reset();
-            if (primarySlot < 0) {
-                primarySlot = free;
-                decayingSlot = -1;
+            lastX[slot] = frameX;
+            lastY[slot] = frameY;
+            if (stickMode && camera.isTurning()) {
+                camera.land();
+                pushStick();
             }
             return true;
         }
@@ -121,152 +127,121 @@ public final class PadTouchZoneHandler {
             return move(token, frameX, frameY, eventTimeNs, density, false);
         }
 
+        /**
+         * A historical sample only adds up; the touch event's last sample sends what they came to. The camera stick
+         * waits for the other finger's report of the same event: each control gets its own part of it, one after the
+         * other, and the push of the first alone may point anywhere.
+         */
         public boolean move(int token, float frameX, float frameY, long eventTimeNs, float density, boolean historical) {
             int slot = slotOf(token);
             if (slot < 0) return false;
-            if (!Float.isFinite(frameX) || !Float.isFinite(frameY)) {
-                return flushNonHistoricalOnZeroDelta(slot, historical);
+            boolean moved = false;
+            if (Float.isFinite(frameX) && Float.isFinite(frameY)) {
+                float dx = frameX - lastX[slot];
+                float dy = frameY - lastY[slot];
+                lastX[slot] = frameX;
+                lastY[slot] = frameY;
+                moved = (dx != 0f || dy != 0f) && Float.isFinite(dx) && Float.isFinite(dy);
+                if (moved) add(slot, dx, invertY ? -dy : dy, eventTimeNs, density);
             }
-            float dx = frameX - lastX[slot];
-            float dy = frameY - lastY[slot];
-            lastX[slot] = frameX;
-            lastY[slot] = frameY;
-            if ((dx != 0f || dy != 0f) && Float.isFinite(dx) && Float.isFinite(dy)) {
-                float effectiveDy = invertY ? -dy : dy;
-                primarySlot = slot;
-                decayingSlot = -1;
-                if (stickMode) {
-                    cameraMotions[slot].move(dx, effectiveDy, eventTimeNs, density, scratchDelta);
-                    if (historical) {
-                        pendingStickEmit[slot] = true;
-                    } else {
-                        pendingStickEmit[slot] = false;
-                        if (stickSink != null) {
-                            stickSink.onStick(true, cameraMotions[slot].cameraX(), cameraMotions[slot].cameraY());
-                        }
-                    }
-                    return true;
-                }
-                float gain = accels[slot].gain(dx, effectiveDy, eventTimeNs, density);
-                float scale = gain * (sensitivityPercent / 100f);
-                pendingOutX += accumX.scale(dx, scale);
-                pendingOutY += accumY.scale(effectiveDy, scale);
-                if (!historical) {
-                    if ((pendingOutX != 0 || pendingOutY != 0) && pointerOut != null) {
-                        pointerOut.move(pendingOutX, pendingOutY);
-                    }
-                    pendingOutX = 0;
-                    pendingOutY = 0;
-                }
-                return true;
-            }
-            return flushNonHistoricalOnZeroDelta(slot, historical);
+            return historical ? moved : flush(slot, eventTimeNs) || moved;
         }
 
-        private boolean flushNonHistoricalOnZeroDelta(int slot, boolean historical) {
-            if (historical) {
-                return false;
-            }
+        private void add(int slot, float dx, float dy, long eventTimeNs, float density) {
+            float scale = accels[slot].gain(dx, dy, eventTimeNs, density) * (sensitivityPercent / 100f);
             if (stickMode) {
-                if (!pendingStickEmit[slot]) {
-                    return false;
-                }
-                pendingStickEmit[slot] = false;
-                if (stickSink != null) {
-                    stickSink.onStick(true, cameraMotions[slot].cameraX(), cameraMotions[slot].cameraY());
-                }
+                if (density > 0) scale /= density;
+                camera.move(dx * scale, dy * scale);
+                turnToken = tokens[slot];
+                pendingStick = true;
+            } else {
+                pendingOutX += accumX.scale(dx, scale);
+                pendingOutY += accumY.scale(dy, scale);
+            }
+        }
+
+        private boolean flush(int slot, long eventTimeNs) {
+            if (stickMode) {
+                boolean complete = report(slot, eventTimeNs);
+                if (!pendingStick) return false;
+                camera.aim(slot, eventTimeNs);
+                if (complete) pushStick();
+                else if (ticker != null) ticker.run();
                 return true;
             }
-            if (pendingOutX == 0 && pendingOutY == 0) {
-                return false;
-            }
-            if (pointerOut != null) {
-                pointerOut.move(pendingOutX, pendingOutY);
-            }
+            if (pendingOutX == 0 && pendingOutY == 0) return false;
+            if (pointerOut != null) pointerOut.move(pendingOutX, pendingOutY);
             pendingOutX = 0;
             pendingOutY = 0;
             return true;
         }
 
-        public boolean end(int token) {
-            int slot = slotOf(token);
-            if (slot < 0) return false;
-            tokens[slot] = -1;
-            lastX[slot] = 0f;
-            lastY[slot] = 0f;
-            pendingStickEmit[slot] = false;
-            int other = 1 - slot;
-            if (tokens[other] != -1) {
-                primarySlot = other;
-                decayingSlot = -1;
-                return false;
-            }
-            primarySlot = -1;
-            if (stickMode && cameraMotions[slot].cameraMagnitude() > PadPointerMotion.CAMERA_STOP) {
-                decayingSlot = slot;
-                return true;
-            }
-            decayingSlot = -1;
-            if (stickMode && stickSink != null) {
-                cameraMotions[slot].stopCamera();
-                stickSink.onStick(true, 0f, 0f);
-            }
-            return false;
-        }
-
-        /** Advances release decay for {@code LOOK_STICK}; returns true while further ticks are needed. */
-        public boolean tickDecay(long elapsedNs) {
-            if (!stickMode || decayingSlot < 0) return false;
-            PadPointerMotion motion = cameraMotions[decayingSlot];
-            motion.tick(elapsedNs);
-            if (motion.cameraMagnitude() <= PadPointerMotion.CAMERA_STOP) {
-                motion.stopCamera();
-                if (stickSink != null) {
-                    stickSink.onStick(true, 0f, 0f);
-                }
-                decayingSlot = -1;
-                return false;
-            }
-            if (stickSink != null) {
-                stickSink.onStick(true, motion.cameraX(), motion.cameraY());
+        /** Notes a finger's report of a touch event. Returns whether every finger that aims has reported it now. */
+        private boolean report(int slot, long eventTimeNs) {
+            // Before Android 14 times are whole milliseconds, but no finger reports the same event twice.
+            if (eventTimeNs != eventNs || (reported & 1 << slot) != 0) reported = 0;
+            eventNs = eventTimeNs;
+            reported |= 1 << slot;
+            // The event a finger lands in also tells the other finger's control that its finger rests. Landing was the
+            // new one's part of it.
+            if (!pendingStick) reported |= landed;
+            landed = 0;
+            for (int i = 0; i < SLOTS; i++) {
+                if (tokens[i] != -1 && (reported & 1 << i) == 0) return false;
             }
             return true;
         }
 
-        /** Immediately cancels {@code token} and zeroes {@code LOOK_STICK} if no aim finger remains. */
+        /** Lifts a finger. Returns true while the camera stick still turns what the last one left. */
+        public boolean end(int token) {
+            int slot = slotOf(token);
+            if (slot < 0) return false;
+            tokens[slot] = -1;
+            if (!stickMode) return false;
+            camera.lift(slot, activeCount() == 0);
+            pushStick();
+            return isDecaying();
+        }
+
+        /**
+         * Lets {@code elapsedNs} pass since the last move or tick, so the camera stick finishes its turn after the
+         * finger lifts or rests on the screen; returns true while further ticks are needed.
+         */
+        public boolean tickDecay(long elapsedNs) {
+            if (pendingStick) {
+                // The other finger's control sent no report of the last event. The movement waits no longer.
+                pushStick();
+                return camera.isTurning();
+            }
+            if (!camera.isTurning()) return false;
+            float x = camera.x(), y = camera.y();
+            camera.tick(elapsedNs);
+            if ((x != camera.x() || y != camera.y()) && stickSink != null) {
+                stickSink.onStick(true, camera.x(), camera.y());
+            }
+            return camera.isTurning();
+        }
+
+        /** Takes a finger away with the turn it left behind. The camera stick centers at once if no other finger aims. */
         public void cancel(int token) {
             int slot = slotOf(token);
+            if (slot < 0 && token != turnToken) return;
             if (slot >= 0) {
                 tokens[slot] = -1;
-                lastX[slot] = 0f;
-                lastY[slot] = 0f;
-                pendingStickEmit[slot] = false;
-                if (accels[slot] != null) accels[slot].reset();
-                if (cameraMotions[slot] != null) cameraMotions[slot].reset();
-                int other = 1 - slot;
-                if (tokens[other] != -1) {
-                    primarySlot = other;
-                    decayingSlot = -1;
-                    return;
-                }
-                primarySlot = -1;
-                decayingSlot = -1;
-                if (stickMode && stickSink != null) {
-                    stickSink.onStick(true, 0f, 0f);
-                }
-                return;
+                accels[slot].reset();
             }
-            if (stickMode && decayingSlot >= 0 && activeCount() == 0) {
-                if (cameraMotions[decayingSlot] != null) cameraMotions[decayingSlot].stopCamera();
-                decayingSlot = -1;
-                if (stickSink != null) {
-                    stickSink.onStick(true, 0f, 0f);
-                }
+            if (activeCount() == 0) {
+                centerCamera();
+            } else if (stickMode && camera.isTurning()) {
+                if (slot >= 0) camera.lift(slot, false);
+                camera.land();
+                pushStick();
             }
         }
 
+        /** Whether the camera stick still turns with every finger lifted. */
         public boolean isDecaying() {
-            return stickMode && decayingSlot >= 0;
+            return activeCount() == 0 && camera.isTurning();
         }
 
         public int activeCount() {
@@ -274,30 +249,35 @@ public final class PadTouchZoneHandler {
         }
 
         public void cancelAll() {
-            boolean wasStick = stickMode && (activeCount() > 0 || decayingSlot >= 0);
             tokens[0] = tokens[1] = -1;
-            lastX[0] = lastY[0] = lastX[1] = lastY[1] = 0f;
-            pendingStickEmit[0] = pendingStickEmit[1] = false;
-            primarySlot = -1;
-            decayingSlot = -1;
             pendingOutX = 0;
             pendingOutY = 0;
             accumX.reset();
             accumY.reset();
-            for (int i = 0; i < SLOTS; i++) {
-                if (accels[i] != null) accels[i].reset();
-                if (cameraMotions[i] != null) cameraMotions[i].reset();
-            }
-            if (wasStick && stickSink != null) {
-                stickSink.onStick(true, 0f, 0f);
-            }
+            for (PointerAcceleration accel : accels) accel.reset();
+            centerCamera();
+        }
+
+        private void pushStick() {
+            pendingStick = false;
+            if (stickSink != null) stickSink.onStick(true, camera.x(), camera.y());
+            if (ticker != null && camera.isTurning()) ticker.run();
+        }
+
+        /** Whether the game may see the stick pushed: what it was sent last can differ until an event is complete. */
+        private boolean maybePushed() {
+            return pendingStick || camera.isTurning();
+        }
+
+        private void centerCamera() {
+            boolean pushed = maybePushed();
+            camera.stop();
+            pendingStick = false;
+            if (pushed && stickSink != null) stickSink.onStick(true, 0f, 0f);
         }
 
         private int slotOf(int token) {
-            if (token == -1) return -1;
-            if (tokens[0] == token) return 0;
-            if (tokens[1] == token) return 1;
-            return -1;
+            return token == -1 ? -1 : tokens[0] == token ? 0 : tokens[1] == token ? 1 : -1;
         }
     }
 
@@ -315,7 +295,6 @@ public final class PadTouchZoneHandler {
     private long downTimeMs;
     private float travelPx;
     private boolean tapEligible;
-    private boolean decayActive;
 
     public PadTouchZoneHandler(PadTouchZone zone, PadHeldInputs heldInputs, AimForwarder aim, int aimToken) {
         this.zone = zone;
@@ -351,7 +330,6 @@ public final class PadTouchZoneHandler {
                      float width, float height, float travelRadiusPx, long timeMs) {
         if (activePointer != -1) return;
         activePointer = pointerId;
-        decayActive = false;
         downLocalX = localX;
         downLocalY = localY;
         originLocalX = localX;
@@ -411,7 +389,7 @@ public final class PadTouchZoneHandler {
             }
             return;
         }
-        decayActive = aim.end(aimToken);
+        aim.end(aimToken);
         if (tapEligible && zone.tapAction != PadTouchZone.TapAction.NONE && pointerOut != null
                 && timeMs >= downTimeMs && timeMs - downTimeMs <= PadInput.TOUCHPAD_TAP_MS) {
             int button = zone.tapAction == PadTouchZone.TapAction.RIGHT_CLICK
@@ -421,16 +399,9 @@ public final class PadTouchZoneHandler {
         tapEligible = false;
     }
 
-    public boolean tickDecay(long elapsedNs) {
-        if (!decayActive) return false;
-        decayActive = aim.tickDecay(elapsedNs);
-        return decayActive;
-    }
-
     public void release() {
         activePointer = -1;
         tapEligible = false;
-        decayActive = false;
         stick.release();
         setSprinting(false);
         if (wasd != null) wasd.release();
@@ -492,10 +463,6 @@ public final class PadTouchZoneHandler {
 
     public boolean isActive() {
         return activePointer != -1;
-    }
-
-    public boolean isDecayActive() {
-        return decayActive;
     }
 
     public boolean isSprinting() {

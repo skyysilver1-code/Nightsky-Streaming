@@ -3,6 +3,7 @@
 //! Copyright (c) 2026 Hans-Kristian Arntzen; app/src/main/assets/pyrowave_notices.txt).
 //! Modified 2026-12-21 for batch timing and bitplane unpacking in RamazanKara's
 //! Rubylight (<https://github.com/RamazanKara/Rubylight>).
+//! Modified 2026-12-29 to skip inactive 4:2:0 chroma when packing for Metal.
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -475,6 +476,14 @@ impl Decoder {
                 let start = y * self.stride;
                 let end = start + self.stride;
                 if y < chroma_rows {
+                    // 4:2:0 skips level zero for chroma. Its bands occupy only
+                    // the top-left quadrant of the padded planes.
+                    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+                    let (row, tail) = row.split_at_mut(if self.chroma444 {
+                        self.stride
+                    } else {
+                        self.stride / 2
+                    });
                     pack::pack_row(
                         row,
                         [
@@ -484,6 +493,14 @@ impl Decoder {
                         ],
                         fast_half,
                     );
+                    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+                    if !tail.is_empty() {
+                        pack::pack_luma_row(
+                            tail,
+                            &self.planes[0][start + row.len()..end],
+                            fast_half,
+                        );
+                    }
                 } else {
                     pack::pack_luma_row(row, &self.planes[0][start..end], fast_half);
                 }

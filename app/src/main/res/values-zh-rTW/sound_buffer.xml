@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_list_sound_buffer">聲音緩衝</string>
+    <string name="summary_list_sound_buffer">保持自動即可。如果聲音仍有爆音，請先嘗試 40 ms，再視需要調大。緩衝越大，聲音延遲越高。Dolby 直通會略過緩衝。從下次串流起生效。</string>
+    <string name="sound_buffer_auto">自動</string>
+    <string name="sound_buffer_20">20 ms</string>
+    <string name="sound_buffer_40">40 ms</string>
+    <string name="sound_buffer_60">60 ms</string>
+    <string name="sound_buffer_80">80 ms</string>
+    <string name="sound_buffer_120">120 ms</string>
+</resources>

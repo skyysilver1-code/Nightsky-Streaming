@@ -173,9 +173,9 @@ public class PadTouchZoneHandlerTest {
         h.up(0, 140L);
         assertEquals(0f, h.stickX(), 1e-4f);
         assertEquals(0f, h.stickY(), 1e-4f);
-        assertTrue(h.isDecayActive());
-        h.tickDecay(500_000_000L);
-        assertFalse(h.isDecayActive());
+        assertTrue(aim.isDecaying());
+        aim.tickDecay(500_000_000L);
+        assertFalse(aim.isDecaying());
         assertEquals(0f, sink.lastStickX, 0f);
         assertEquals(0f, sink.lastStickY, 0f);
     }
@@ -273,6 +273,8 @@ public class PadTouchZoneHandlerTest {
         assertEquals("Historical stick samples wait for non-historical flush", eventsBefore, sink.stickEvents.size());
         assertTrue("Final same-coord sample flushes coalesced stick motion",
                 aim.move(2, 1460f, 500f, 180_000_000L, 2f, false));
+        assertEquals("but the other finger's part of the event may still come", eventsBefore, sink.stickEvents.size());
+        look.move(0, 980f, 360f, 980f, 360f, 180_000_000L, 2f, false);
         assertEquals(eventsBefore + 1, sink.stickEvents.size());
         assertTrue(sink.lastStickX > 0f);
 
@@ -280,5 +282,311 @@ public class PadTouchZoneHandlerTest {
         assertFalse(aim.move(2, 1460f, 500f, 188_000_000L, 2f, false));
         assertEquals(eventsBefore + 1, sink.stickEvents.size());
         aim.cancelAll();
+    }
+
+    @Test
+    public void lookStickDecaysWhenFingerPausesStationaryWithoutLifting() {
+        RecordingSink sink = new RecordingSink();
+        PadTouchZoneHandler.AimForwarder aim = new PadTouchZoneHandler.AimForwarder();
+        aim.setSinks(sink, sink);
+        PadTouchZone zone = new PadTouchZone("ls", PadTouchZone.Kind.LOOK_STICK, 0.5f, 0f, 1f, 1f);
+        PadTouchZoneHandler h = new PadTouchZoneHandler(zone, new PadHeldInputs(sink), aim, 1);
+        h.setSinks(sink, sink);
+
+        float travel = PadTouchZoneHandler.defaultTravelRadius(800f, 720f, 2f);
+        h.down(0, 900f, 360f, 900f, 360f, 800f, 720f, travel, 100L);
+        h.move(0, 940f, 360f, 940f, 360f, 116_000_000L, 2f, false);
+        h.move(0, 980f, 360f, 980f, 360f, 132_000_000L, 2f, false);
+        float peakX = sink.lastStickX;
+        assertTrue("LOOK_STICK must deflect right during drag", peakX > 0f);
+
+        // Finger pauses without lifting: the camera finishes the swipe's turn, then the stick eases to the center.
+        assertTrue("The turn is not over with the last report", aim.tickDecay(20_000_000L));
+        assertTrue(sink.lastStickX > 0f);
+        assertFalse(aim.tickDecay(200_000_000L));
+        assertTrue("Finger remains active after pausing", h.isActive());
+        assertEquals(0f, sink.lastStickX, 0f);
+        assertEquals(0f, sink.lastStickY, 0f);
+
+        // Resuming drag with the same finger deflects the camera again cleanly.
+        h.move(0, 940f, 360f, 940f, 360f, 400_000_000L, 2f, false);
+        h.move(0, 900f, 360f, 900f, 360f, 416_000_000L, 2f, false);
+        assertTrue("Resuming drag left deflects stick negative", sink.lastStickX < 0f);
+        h.up(0, 420L);
+    }
+
+    /** Every Look (Stick) zone pushes a stick of its own in the report, so one that hands over must let go first. */
+    @Test
+    public void aSecondLookStickZoneLetsTheFirstOnesStickGo() {
+        RecordingSink firstSink = new RecordingSink(), secondSink = new RecordingSink();
+        PadTouchZoneHandler.AimForwarder aim = new PadTouchZoneHandler.AimForwarder();
+        PadTouchZoneHandler first = new PadTouchZoneHandler(
+                new PadTouchZone("a", PadTouchZone.Kind.LOOK_STICK, 0f, 0f, 0.5f, 1f), new PadHeldInputs(firstSink), aim, 1);
+        PadTouchZoneHandler second = new PadTouchZoneHandler(
+                new PadTouchZone("b", PadTouchZone.Kind.LOOK_STICK, 0.5f, 0f, 1f, 1f), new PadHeldInputs(secondSink), aim, 2);
+        first.setSinks(null, firstSink);
+        second.setSinks(null, secondSink);
+
+        first.down(0, 100f, 360f, 100f, 360f, 800f, 720f, 100f, 100L);
+        first.move(0, 200f, 360f, 200f, 360f, 108_000_000L, 2f);
+        first.move(0, 300f, 360f, 300f, 360f, 116_000_000L, 2f);
+        first.up(0, 117L);
+        assertTrue("The swipe still turns", firstSink.lastStickX > 0f && aim.isDecaying());
+
+        second.down(1, 100f, 360f, 900f, 360f, 800f, 720f, 100f, 130L);
+        assertEquals(0f, firstSink.lastStickX, 0f);
+        assertFalse(aim.tickDecay(300_000_000L));
+        assertEquals(0f, secondSink.lastStickX, 0f);
+        second.up(1, 500L);
+    }
+
+    /** Hiding another button cancels its touch; that must not cut short a swipe it had no part in. */
+    @Test
+    public void cancellingAnotherControlLeavesTheTurnAlone() {
+        RecordingSink sink = new RecordingSink();
+        PadTouchZoneHandler.AimForwarder aim = new PadTouchZoneHandler.AimForwarder();
+        aim.setSinks(sink, sink);
+        aim.reconfigure(null, 100, false, true);
+        aim.begin(1, 100f, 100f);
+        aim.move(1, 200f, 100f, 108_000_000L, 2f);
+        aim.move(1, 300f, 100f, 116_000_000L, 2f);
+        assertTrue(aim.end(1));
+        aim.cancel(2);
+        assertTrue(aim.isDecaying());
+        aim.cancel(1);
+        assertFalse(aim.isDecaying());
+        assertEquals(0f, sink.lastStickX, 0f);
+    }
+
+    /** An aim whose camera stick {@code sink} records, at 100 % and without a curve. */
+    private static PadTouchZoneHandler.AimForwarder stickAim(RecordingSink sink) {
+        PadTouchZoneHandler.AimForwarder aim = new PadTouchZoneHandler.AimForwarder();
+        aim.setSinks(sink, sink);
+        aim.reconfigure(null, 100, false, true);
+        return aim;
+    }
+
+    private static PadTouchZoneHandler lookStick(RecordingSink sink, PadTouchZoneHandler.AimForwarder aim) {
+        PadTouchZoneHandler look = new PadTouchZoneHandler(
+                new PadTouchZone("ls", PadTouchZone.Kind.LOOK_STICK, 0.5f, 0f, 1f, 1f), new PadHeldInputs(sink), aim, 1);
+        look.setSinks(sink, sink);
+        return look;
+    }
+
+    /** Ticks a millisecond at a time and returns how long the stick stayed pushed. */
+    private static int coast(PadTouchZoneHandler.AimForwarder aim) {
+        int ms = 0;
+        while (ms < 1000 && aim.tickDecay(1_000_000L)) ms++;
+        return ms;
+    }
+
+    /** A flick of 160 dp in 32 ms on the Look zone that starts at {@code ms}, lifted at its end. */
+    private static void flick(PadTouchZoneHandler look, long ms) {
+        look.down(0, 900f, 360f, 900f, 360f, 800f, 720f, 100f, ms);
+        for (int i = 1; i <= 4; i++) {
+            look.move(0, 900f + 80 * i, 360f, 900f + 80 * i, 360f, (ms + 8 * i) * 1_000_000L, 2f);
+        }
+        look.up(0, ms + 32);
+    }
+
+    /** Nightjar #497: landing again on the Look zone stops the last flick, also with a finger held on Fire. */
+    @Test
+    public void landingOnLookAgainStopsTheFlickWhileFireIsHeld() {
+        for (boolean trembling : new boolean[] {false, true}) {
+            RecordingSink sink = new RecordingSink();
+            PadTouchZoneHandler.AimForwarder aim = stickAim(sink);
+            PadTouchZoneHandler look = lookStick(sink, aim);
+            assertTrue(aim.begin(2, 1400f, 500f));
+            flick(look, 100);
+            aim.tickDecay(8_000_000L);
+            // A thumb that holds a button is never quite still.
+            if (trembling) aim.move(2, 1400.5f, 500f, 140_000_000L, 2f);
+            assertTrue("The flick still turns", sink.lastStickX > .9f);
+
+            look.down(0, 900f, 360f, 900f, 360f, 800f, 720f, 100f, 141L);
+            int after = coast(aim);
+            assertTrue("The new touch catches the camera, " + after + " ms, trembling " + trembling, after < 60);
+            assertEquals(0f, sink.lastStickX, 0f);
+            assertEquals("Both fingers still aim", 2, aim.activeCount());
+            aim.cancelAll();
+        }
+    }
+
+    /** A touch taken away takes what it left of its flick along, also while another finger stays down. */
+    @Test
+    public void cancellingLookStopsItsFlickWhileFireIsHeld() {
+        RecordingSink sink = new RecordingSink();
+        PadTouchZoneHandler.AimForwarder aim = stickAim(sink);
+        PadTouchZoneHandler look = lookStick(sink, aim);
+        assertTrue(aim.begin(2, 1400f, 500f));
+        flick(look, 100);
+        look.release();
+        int after = coast(aim);
+        assertTrue("Only the easing off is left: " + after + " ms", after < 60);
+        assertEquals(1, aim.activeCount());
+    }
+
+    /**
+     * Three touch events move both fingers, and their controls report each one after the other. Returns where the
+     * stick was sent, which is once for each event.
+     */
+    private static List<float[]> moveBoth(boolean lookFirst, float look, float fire, int batch) {
+        RecordingSink sink = new RecordingSink();
+        PadTouchZoneHandler.AimForwarder aim = stickAim(sink);
+        aim.begin(1, 0f, 0f);
+        aim.begin(2, 0f, 0f);
+        for (int event = 0; event < 3; event++) {
+            for (int finger = 0; finger < 2; finger++) {
+                boolean isLook = lookFirst == (finger == 0);
+                for (int i = 1; i <= batch; i++) {
+                    float at = event + i / (float) batch;
+                    aim.move(isLook ? 1 : 2, at * (isLook ? look : fire) * 2f, 0f,
+                            100_000_000L + (long) (at * 16_000_000L), 2f, i < batch);
+                }
+                assertEquals("The stick waits for both fingers' part of an event",
+                        event + finger, sink.stickEvents.size());
+            }
+        }
+        return sink.stickEvents;
+    }
+
+    private static void assertNeutral(String what, List<float[]> sent) {
+        for (float[] at : sent) {
+            assertEquals(what, 0f, at[0], 1e-4f);
+            assertEquals(what, 0f, at[1], 0f);
+        }
+    }
+
+    @Test
+    public void movementsOfOneTouchEventAddUpBeforeTheyTurnTheCamera() {
+        for (int batch : new int[] {1, 4}) {
+            String what = " in batches of " + batch;
+            assertNeutral("Opposite movements cancel out" + what, moveBoth(true, 8f, -8f, batch));
+            assertNeutral("whoever reports first" + what, moveBoth(false, 8f, -8f, batch));
+            for (float[] dp : new float[][] {{8, -5}, {-3, 2}, {2, 1}, {40, -1}}) {
+                List<float[]> sent = moveBoth(true, dp[0], dp[1], batch);
+                List<float[]> other = moveBoth(false, dp[0], dp[1], batch);
+                for (int event = 0; event < 3; event++) {
+                    float turn = sent.get(event)[0];
+                    assertEquals("The order makes no difference at " + dp[0] + " and " + dp[1] + what,
+                            turn, other.get(event)[0], 1e-4f);
+                    assertEquals("and the greater movement wins" + what,
+                            Math.signum(dp[0] + dp[1]), Math.signum(turn), 0f);
+                }
+            }
+        }
+    }
+
+    /** Before Android 14 two events can carry the same millisecond, and each still waits for both fingers. */
+    @Test
+    public void twoTouchEventsOfTheSameMillisecondAreStillTwo() {
+        RecordingSink sink = new RecordingSink();
+        PadTouchZoneHandler.AimForwarder aim = stickAim(sink);
+        aim.begin(1, 0f, 0f);
+        aim.begin(2, 0f, 0f);
+        for (int event = 1; event <= 4; event++) {
+            long time = 100_000_000L + event / 3 * 8_000_000L;
+            aim.move(1, 16f * event, 0f, time, 2f);
+            aim.move(2, -16f * event, 0f, time, 2f);
+        }
+        assertEquals(4, sink.stickEvents.size());
+        assertNeutral("Opposite movements cancel out", sink.stickEvents);
+    }
+
+    /** What a finger reported while it aimed alone is no part of the events for both, even in the same millisecond. */
+    @Test
+    public void aFingerThatJoinsWithinAMillisecondIsWaitedFor() {
+        for (int variant = 0; variant < 8; variant++) {
+            boolean moved = (variant & 1) != 0, toldOfLanding = (variant & 2) != 0, newFirst = (variant & 4) == 0;
+            String what = "moved before " + moved + ", told of landing " + toldOfLanding + ", new first " + newFirst;
+            RecordingSink sink = new RecordingSink();
+            PadTouchZoneHandler.AimForwarder aim = stickAim(sink);
+            long time = 100_000_000L;
+            float from = moved ? 4f : 0f;
+            aim.begin(1, 0f, 0f);
+            aim.move(1, from, 0f, time, 2f);
+            aim.begin(2, 0f, 0f);
+            // Android tells the first finger's control of the landing as of a move, though its finger rests.
+            if (toldOfLanding) aim.move(1, from, 0f, time, 2f);
+            int sent = sink.stickEvents.size();
+            for (int event = 1; event <= 2; event++) {
+                for (boolean isNew : new boolean[] {newFirst, !newFirst}) {
+                    assertEquals("No push of one finger alone, " + what, sent, sink.stickEvents.size());
+                    aim.move(isNew ? 2 : 1, isNew ? -16f * event : from + 16f * event, 0f, time, 2f);
+                }
+                assertEquals("One for both, " + what, ++sent, sink.stickEvents.size());
+            }
+            if (!moved) assertNeutral("Opposite movements cancel out, " + what, sink.stickEvents);
+        }
+    }
+
+    /** What one finger moved goes out without the other one's report once that cannot or did not come. */
+    @Test
+    public void aMovementDoesNotWaitForAFingerThatReportsNothing() {
+        for (String end : new String[] {"tick", "lift", "cancel"}) {
+            RecordingSink sink = new RecordingSink();
+            PadTouchZoneHandler.AimForwarder aim = stickAim(sink);
+            int[] ticker = {0};
+            aim.setTicker(() -> ticker[0]++);
+            aim.begin(1, 0f, 0f);
+            aim.begin(2, 0f, 0f);
+            aim.move(1, 60f, 0f, 100_000_000L, 2f);
+            assertEquals(0, sink.stickEvents.size());
+            assertEquals("The next tick is on its way", 1, ticker[0]);
+            if (end.equals("tick")) assertTrue(aim.tickDecay(8_000_000L));
+            else if (end.equals("lift")) aim.end(2);
+            else aim.cancel(2);
+            assertEquals(end, 1, sink.stickEvents.size());
+            assertTrue(end, sink.lastStickX > .9f);
+            aim.cancelAll();
+            assertEquals(end, 0f, sink.lastStickX, 0f);
+        }
+    }
+
+    /**
+     * Input taken away in the middle of an event that came late, after a pause without a tick: the turn is over by
+     * then, but the push was the last the game heard of it.
+     */
+    @Test
+    public void cancellingHalfwayThroughAnEventCentersTheStick() {
+        RecordingSink sink = new RecordingSink();
+        PadTouchZoneHandler.AimForwarder aim = stickAim(sink);
+        aim.begin(1, 0f, 0f);
+        aim.move(1, 16f, 0f, 100_000_000L, 2f);
+        aim.move(1, 32f, 0f, 108_000_000L, 2f);
+        assertTrue(sink.lastStickX > .9f);
+        aim.begin(2, 0f, 0f);
+        aim.move(1, 32.1f, 0f, 400_000_000L, 2f);
+        assertTrue("Still what was sent last", sink.lastStickX > .9f);
+        aim.cancelAll();
+        assertEquals(0f, sink.lastStickX, 0f);
+    }
+
+    /** What a swipe at 240 Hz leaves to turn once its finger lifts, with the reports handed over {@code batch} at a time. */
+    private static int leftOver(int batch) {
+        RecordingSink sink = new RecordingSink();
+        PadTouchZoneHandler.AimForwarder aim = stickAim(sink);
+        aim.begin(1, 0f, 0f);
+        for (int i = batch; i <= 16; i += batch) {
+            // The camera turned while the reports were still on their way.
+            for (int waited = 0; waited < batch; waited++) aim.tickDecay(4_000_000L);
+            for (int sample = i - batch + 1; sample <= i; sample++) {
+                aim.move(1, sample * 5f, 0f, 100_000_000L + sample * 4_000_000L, 2f, sample < i);
+            }
+        }
+        aim.end(1);
+        return coast(aim);
+    }
+
+    /** Time the camera has turned already must not be charged again for the reports a batch brings afterwards. */
+    @Test
+    public void aBatchOfReportsOwesTheSameTurnAsTheReportsOneByOne() {
+        int single = leftOver(1);
+        assertTrue("The swipe outruns the stick: " + single + " ms", single > 40);
+        for (int batch : new int[] {2, 4}) {
+            int batched = leftOver(batch);
+            assertEquals("In batches of " + batch + " the turn goes on as long: " + batched + " and " + single,
+                    single, batched, single * .15f);
+        }
     }
 }

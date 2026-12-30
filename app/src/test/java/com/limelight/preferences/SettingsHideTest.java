@@ -11,6 +11,7 @@ import android.preference.PreferenceGroup;
 import android.preference.PreferenceManager;
 import android.preference.PreferenceScreen;
 import android.preference.TwoStatePreference;
+import android.view.InputDevice;
 
 import com.limelight.R;
 import com.limelight.binding.input.touch.TouchMode;
@@ -40,7 +41,7 @@ import static org.robolectric.Shadows.shadowOf;
 
 /**
  * Settings shows the rows that can do something: Debug only with Show debug settings or a changed Debug setting, and the
- * rows of SettingRules.WHEN_ROWS only in the mode or on the device they act in, or while they hold a changed value.
+ * rows that can leave (SettingRules.leavesWhenIdle) only in the mode or on the device they act in, or while they hold a changed value.
  * Search finds every one of them.
  */
 @RunWith(org.robolectric.RobolectricTestRunner.class)
@@ -94,6 +95,10 @@ public class SettingsHideTest {
     }
 
     private ActivityController<StreamSettings> start() {
+        return SettingsStructureTest.startPreferences(devices);
+    }
+
+    private ActivityController<StreamSettings> startVisible() {
         ActivityController<StreamSettings> built = Robolectric.buildActivity(StreamSettings.class);
         built.get().devices = devices;
         built.get().savedPcReader = task -> { };
@@ -124,7 +129,6 @@ public class SettingsHideTest {
     @Test
     @Config(sdk = {28, 29})
     public void passthroughFormatFollowsAndroidSupportAndTheMoreSwitch() {
-        String parent = "checkbox_audio_passthrough";
         String format = "list_audio_passthrough_format";
         prefs().edit().putString(format, "unknown").commit();
         boolean available = android.os.Build.VERSION.SDK_INT >= 29;
@@ -132,21 +136,14 @@ public class SettingsHideTest {
             StreamSettings screen = controller.get();
             StreamSettings.SettingsFragment audio = open(screen, "audio");
             assertTrue(StreamSettings.foldsInSection(context(), "audio", format));
-            assertEquals(available, visible(audio).contains(parent));
-            assertFalse(visible(audio).contains(format));
-            ((TwoStatePreference) audio.findPreference(parent)).setChecked(true);
-            settle(screen);
             assertEquals(available, visible(audio).contains(format));
             if (available) {
-                assertEquals(visible(audio).indexOf(parent) + 1, visible(audio).indexOf(format));
                 android.preference.ListPreference picker = (android.preference.ListPreference) audio.findPreference(format);
-                assertEquals("auto", picker.getValue());
-                assertArrayEquals(new String[] {"auto", "ac3", "eac3"}, picker.getEntryValues());
+                assertArrayEquals(new String[] {"off", "auto", "ac3", "eac3"}, picker.getEntryValues());
                 picker.setValue("ac3");
-                ((TwoStatePreference) audio.findPreference(parent)).setChecked(false);
-                settle(screen);
-                assertFalse(visible(audio).contains(format));
                 assertEquals("ac3", prefs().getString(format, null));
+                picker.setValue("off");
+                assertEquals("off", prefs().getString(format, null));
             }
         }
     }
@@ -265,6 +262,7 @@ public class SettingsHideTest {
     }
 
     private static final List<Row> ROWS = Arrays.asList(
+            new Row("checkbox_vibrate_always", "controller", NOTHING, on("checkbox_vibrate_fallback"), on("checkbox_vibrate_always")),
             new Row("seekbar_mouse_speed", "input", true, NOTHING, (e, d) -> d.mouse = true, number("seekbar_mouse_speed", 150)),
             new Row("checkbox_mouse_nav_buttons", "input", true, NOTHING, (e, d) -> d.mouse = true, on("checkbox_mouse_nav_buttons")),
             new Row("checkbox_local_mouse_cursor", "input", true, NOTHING, (e, d) -> d.mouse = true, on("checkbox_local_mouse_cursor")),
@@ -277,6 +275,10 @@ public class SettingsHideTest {
             new Row("list_trackpad_area", "input", true, NO_TOUCH_SCREEN, TOUCH_SCREEN, untouchable(set("list_trackpad_area", "right"))),
             new Row("checkbox_multi_touch_finger_taps", "input", true, NO_TOUCH_SCREEN, TOUCH_SCREEN, untouchable(on("checkbox_multi_touch_finger_taps"))),
             new Row("checkbox_finger_tap_on_cancel", "input", true, NO_TOUCH_SCREEN, TOUCH_SCREEN, untouchable(on("checkbox_finger_tap_on_cancel"))),
+            new Row("list_three_finger_tap", "input", true, NO_TOUCH_SCREEN, TOUCH_SCREEN, untouchable(set("list_three_finger_tap", "middle_click"))),
+            new Row("list_four_finger_tap", "input", true, NO_TOUCH_SCREEN, TOUCH_SCREEN, untouchable(set("list_four_finger_tap", "desktop_controls"))),
+            new Row("seekbar_trackpad_scroll_speed", "input", true, NO_TOUCH_SCREEN, TOUCH_SCREEN, untouchable(number("seekbar_trackpad_scroll_speed", 100))),
+            new Row("checkbox_right_alt_as_meta", "input", true, NOTHING, (e, d) -> d.keyboard = true, on("checkbox_right_alt_as_meta")),
             new Row("checkbox_pinch_to_zoom", "input", true, NO_TOUCH_SCREEN, TOUCH_SCREEN, untouchable(on("checkbox_pinch_to_zoom"))),
             new Row("seekbar_trackpad_sensitivity_x", "input", true, NOTHING, (e, d) -> d.touchpad = true, number("seekbar_trackpad_sensitivity_x", 150)),
             new Row("seekbar_trackpad_sensitivity_y", "input", true, NOTHING, (e, d) -> d.touchpad = true, number("seekbar_trackpad_sensitivity_y", 150)),
@@ -295,6 +297,9 @@ public class SettingsHideTest {
             new Row("performance_overlay_panel_opacity", "streaming", NOTHING, (e, d) -> OverlayChoice.save(e, 1),
                     number("performance_overlay_panel_opacity", 60)),
             new Row("list_resolution_screen2", "streaming", NOTHING, on("checkbox_dual_screen"), set("list_resolution_screen2", "1280x720")),
+            new Row("upscaling_sharpness", "display", NOTHING, set("upscaling_mode", "fsr1"), number("upscaling_sharpness", 70)),
+            new Row(PreferenceConfiguration.COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING, "streaming", NOTHING,
+                    (e, d) -> OverlayChoice.save(e, 2), on(PreferenceConfiguration.COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING)),
             new Row("game_info_igdb_client_secret", "advanced", NOTHING,
                     (e, d) -> gameInfoKeys().edit().putString(com.limelight.console.GameInfo.KEY_IGDB_ID, "id").commit(),
                     (e, d) -> gameInfoKeys().edit().putString(com.limelight.console.GameInfo.KEY_IGDB_SECRET, "secret").commit()));
@@ -377,6 +382,37 @@ public class SettingsHideTest {
     }
 
     @Test
+    public void automaticallyNegotiatedControlsLeaveTheListButRemainReachable() {
+        String hevc = PreferenceConfiguration.HEVC_LOW_LATENCY_MODE_PREF_STRING;
+        try (ActivityController<StreamSettings> controller = start()) {
+            StreamSettings screen = controller.get();
+            screen.hasAv1Decoder = screen.hasMediaTekDecoder = true;
+            for (String section : new String[] {"display", "advanced"}) {
+                List<String> rows = visible(open(screen, section));
+                for (String key : SettingRules.AUTOMATIC_ROWS) assertFalse(key, rows.contains(key));
+            }
+            StreamSettings.SettingsFragment expert = open(screen, "advanced");
+            String title = expert.findPreference(hevc).getTitle().toString();
+            Preference found = result(search(screen, title), hevc);
+            assertNotNull(found);
+            found.getOnPreferenceClickListener().onPreferenceClick(found);
+            settle(screen);
+            assertTrue(visible((StreamSettings.SettingsFragment) shown(screen)).contains(hevc));
+            SharedPreferences.Editor editor = prefs().edit();
+            PreferenceConfiguration.writeHevcLowLatencyMode(editor, PreferenceConfiguration.HEVC_LOW_LATENCY_OFF);
+            assertTrue(editor.putBoolean(SettingRules.PHASE_LOCK, false).commit());
+        }
+        try (ActivityController<StreamSettings> controller = start()) {
+            StreamSettings screen = controller.get();
+            assertTrue(visible(open(screen, "advanced")).contains(hevc));
+            assertTrue(visible(open(screen, "display")).contains(SettingRules.PHASE_LOCK));
+            prefs().edit().putBoolean(SettingRules.SHOW_DEBUG, true).commit();
+            settle(screen);
+            assertTrue(visible(open(screen, "display")).contains(SettingRules.FRACTIONAL_VSYNC));
+        }
+    }
+
+    @Test
     public void aRowSetBackToItsDefaultStaysForThisVisit() {
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
@@ -418,43 +454,180 @@ public class SettingsHideTest {
     }
 
     /**
-     * The rows the stream menu or a PC's, game's or profile's settings can make act are always shown, and say why while
-     * the main settings leave them nothing to do; Thermal protection keeps its own tag. Settings reads no PC's, game's
-     * or profile's values to decide this.
+     * What the stream menu or a PC's, game's or profile's settings can make act, without showing the row there, stays in
+     * the main settings with its reason.
      */
     @Test
+    @Config(sdk = 30)
     public void rowsAStreamOrAPcCanMakeActAreAlwaysShownWithTheirReason() {
-        prefs().edit().putBoolean(SettingRules.SHOW_DEBUG, true).commit();
-        String[][] rows = {
-                {"video", "adaptive_quality_min_resolution", "adaptive_quality_mode", "motion"},
-                {"video", "adaptive_quality_min_fps", "adaptive_quality_mode", "motion"},
-                {"display", "upscaling_sharpness", "upscaling_mode", "fsr1"},
-                {"streaming", PreferenceConfiguration.COMPACT_OVERLAY_DEVICE_INFO_PREF_STRING,
-                        PreferenceConfiguration.ENABLE_PERF_OVERLAY_STRING, "bool:true"}};
-        assertEquals(rows.length, SettingRules.NOTE_ROWS.size());
+        SimpleProfileTest.hdrDisplay(context());
+        Object[][] rows = {
+                {"video", "adaptive_quality_min_resolution", NOTHING},
+                {"video", "adaptive_quality_min_fps", NOTHING},
+                {"display", SettingRules.FRACTIONAL_VSYNC, set("frame_pacing", "ultra").andThen(off(SettingRules.FRACTIONAL_VSYNC))},
+                {"video", PreferenceConfiguration.HDR_MAX_BRIGHTNESS_PREF_STRING, off("checkbox_enable_hdr")},
+                {"display", SettingRules.PHASE_LOCK, set("upscaling_mode", "fsr1").andThen(off(SettingRules.PHASE_LOCK))},
+                {"advanced", PreferenceConfiguration.DIRECT_TO_SCREEN_PREF_STRING, NOTHING},
+                {"audio", "checkbox_mute_on_focus_loss", on("checkbox_mute_audio")}};
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
-            assertTrue(visible(open(screen, "video")).contains(PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING));
-            for (String[] row : rows) {
-                assertTrue(row[1], SettingRules.NOTE_ROWS.contains(row[1]));
-                StreamSettings.SettingsFragment fragment = open(screen, row[0]);
-                assertTrue(row[1] + " is shown", visible(fragment).contains(row[1]));
-                String reason = SettingRules.whenReason(context(), row[1], prefs(), devices);
-                assertNotNull(row[1], reason);
-                CharSequence summary = fragment.findPreference(row[1]).getSummary();
-                assertTrue(row[1] + ": " + summary, summary != null && summary.toString().contains(reason));
-                // Its mode comes on: still shown, without the reason.
-                if ("bool:true".equals(row[3])) {
-                    prefs().edit().putBoolean(row[2], true).commit();
-                } else {
-                    prefs().edit().putString(row[2], row[3]).commit();
-                }
-                settle(screen);
-                assertTrue(visible(fragment).contains(row[1]));
-                assertNull(row[1], SettingRules.whenReason(context(), row[1], prefs(), devices));
-                prefs().edit().remove(row[2]).commit();
-                settle(screen);
+            for (Object[] row : rows) {
+                String key = (String) row[1];
+                @SuppressWarnings("unchecked") BiConsumer<SharedPreferences.Editor, Devices> idle = (BiConsumer<SharedPreferences.Editor, Devices>) row[2];
+                reset(idle);
+                StreamSettings.SettingsFragment fragment = open(screen, (String) row[0]);
+                assertTrue(key + " is shown", visible(fragment).contains(key));
+                String reason = SettingRules.NOTE_ROWS.contains(key) ? SettingRules.whenReason(context(), key, prefs(), devices)
+                        : SettingRules.unusedReason(context(), key, prefs());
+                assertNotNull(key, reason);
+                assertTrue(key, String.valueOf(fragment.findPreference(key).getSummary()).contains(reason));
             }
+        }
+    }
+
+    /** PyroWave upscales in its own renderer, whatever Render through Vulkan says. */
+    @Test
+    @Config(sdk = 30)
+    public void pyroWaveKeepsTheUpscalingRowsWithVulkan() {
+        try (ActivityController<StreamSettings> controller = start()) {
+            StreamSettings screen = controller.get();
+            reset(on("checkbox_vulkan_render"));
+            assertFalse(visible(open(screen, "display")).contains("upscaling_mode"));
+            reset(on("checkbox_vulkan_render").andThen(set("upscaling_mode", "fsr1")).andThen(set("video_format", "forcepyrowave")));
+            List<String> shown = visible(open(screen, "display"));
+            assertTrue(shown.contains("upscaling_mode") && shown.contains("upscaling_sharpness"));
+        }
+    }
+
+    /** With FSR chosen Upscaling and Sharpness stay and say why: a stream that cannot use Vulkan falls back and uses both. */
+    @Test
+    @Config(sdk = 30)
+    public void aChosenUpscalerStaysWithItsReasonWhileVulkanTakesOver() {
+        try (ActivityController<StreamSettings> controller = start()) {
+            StreamSettings screen = controller.get();
+            for (String vulkan : new String[] {"checkbox_vulkan_render", PreferenceConfiguration.FRAME_WARP_PREF_STRING}) {
+                reset(on(vulkan).andThen(set("upscaling_mode", "fsr1")));
+                StreamSettings.SettingsFragment display = open(screen, "display");
+                assertTrue(vulkan, visible(display).contains("upscaling_mode") && visible(display).contains("upscaling_sharpness"));
+                assertTrue(vulkan, String.valueOf(display.findPreference("upscaling_mode").getSummary())
+                        .contains(context().getString(com.limelight.R.string.upscaling_vulkan_short)));
+                String reason = SettingRules.whenReason(context(), "upscaling_sharpness", prefs(), devices);
+                assertNotNull(vulkan, reason);
+                assertTrue(vulkan, String.valueOf(display.findPreference("upscaling_sharpness").getSummary()).contains(reason));
+                // Without a mode that sharpens there is nothing to adjust, whatever renders.
+                reset(on(vulkan).andThen(set("upscaling_mode", "bilinear")));
+                assertFalse(vulkan, visible(open(screen, "display")).contains("upscaling_sharpness"));
+            }
+        }
+    }
+
+    /** The rows that belong to another row come and go with it; a changed one stays with the reason its tag gives. */
+    @Test
+    @Config(sdk = 30)
+    public void aRowThatBelongsToAnotherComesAndGoesWithIt() {
+        SimpleProfileTest.hdrDisplay(context());
+        // Section, row, what makes it act, a changed value.
+        Object[][] rows = {
+                {"advanced", HdrFormatChoice.PREF_KEY, on("checkbox_enable_hdr"), off("checkbox_enable_hdr"),
+                        set(HdrFormatChoice.PREF_KEY, "hdr10")},
+                {"input", "checkbox_onscreen_own_player",
+                        on("checkbox_show_onscreen_controls").andThen(off("checkbox_only_show_L3R3")),
+                        on("checkbox_show_onscreen_controls").andThen(on("checkbox_only_show_L3R3")), on("checkbox_onscreen_own_player")}};
+        try (ActivityController<StreamSettings> controller = start()) {
+            StreamSettings screen = controller.get();
+            for (Object[] row : rows) {
+                String key = (String) row[1];
+                @SuppressWarnings("unchecked") BiConsumer<SharedPreferences.Editor, Devices> acts = (BiConsumer<SharedPreferences.Editor, Devices>) row[2];
+                @SuppressWarnings("unchecked") BiConsumer<SharedPreferences.Editor, Devices> idle = (BiConsumer<SharedPreferences.Editor, Devices>) row[3];
+                @SuppressWarnings("unchecked") BiConsumer<SharedPreferences.Editor, Devices> changed = (BiConsumer<SharedPreferences.Editor, Devices>) row[4];
+                reset(acts);
+                StreamSettings.SettingsFragment fragment = open(screen, (String) row[0]);
+                assertTrue(key + " acts", visible(fragment).contains(key));
+                store(idle);
+                settle(screen);
+                if ("checkbox_onscreen_own_player".equals(key)) {
+                    assertTrue("Own player stays visible", visible(fragment).contains(key));
+                    assertFalse(fragment.findPreference(key).isEnabled());
+                } else {
+                    assertFalse(key + " does nothing now", visible(fragment).contains(key));
+                }
+                reset(idle.andThen(changed));
+                fragment = open(screen, (String) row[0]);
+                assertTrue(key + " holds a changed value", visible(fragment).contains(key));
+                String reason = SettingRules.whenReason(context(), key, prefs(), devices);
+                assertNotNull(key, reason);
+                assertTrue(key, String.valueOf(fragment.findPreference(key).getSummary()).contains(reason));
+            }
+        }
+    }
+
+    /** HDR window color mode (Android 14+) comes and goes with HDR, and stays with its reason when turned on. */
+    @Test
+    @Config(sdk = 34)
+    public void hdrWindowColorModeFollowsHdrOnAndroid14AndKeepsChangedValueVisible() {
+        SimpleProfileTest.hdrDisplay(context());
+        String key = "checkbox_hdr_window_color_mode";
+        try (ActivityController<StreamSettings> controller = start()) {
+            StreamSettings screen = controller.get();
+            reset(on("checkbox_enable_hdr"));
+            StreamSettings.SettingsFragment fragment = open(screen, "advanced");
+            assertTrue(key + " acts with HDR on", visible(fragment).contains(key));
+
+            store(off("checkbox_enable_hdr"));
+            settle(screen);
+            assertFalse(key + " hides when HDR is off and default", visible(fragment).contains(key));
+
+            reset(off("checkbox_enable_hdr").andThen(on(key)));
+            fragment = open(screen, "advanced");
+            assertTrue(key + " stays visible when changed", visible(fragment).contains(key));
+            String reason = SettingRules.whenReason(context(), key, prefs(), devices);
+            assertNotNull(key, reason);
+            assertTrue(key, String.valueOf(fragment.findPreference(key).getSummary()).contains(reason));
+        }
+    }
+
+    /** What a cancelled tap does matters only while a tap with three or four fingers does something. */
+    @Test
+    public void theCancelledTapFollowsTheTapsItBelongsTo() {
+        try (ActivityController<StreamSettings> controller = start()) {
+            StreamSettings screen = controller.get();
+            reset(TOUCH_SCREEN);
+            assertTrue(visible(open(screen, "input")).contains("checkbox_finger_tap_on_cancel"));
+            reset(TOUCH_SCREEN.andThen(set("list_three_finger_tap", "none")));
+            assertFalse(visible(open(screen, "input")).contains("checkbox_finger_tap_on_cancel"));
+            reset(TOUCH_SCREEN.andThen(set("list_three_finger_tap", "none")).andThen(set("list_four_finger_tap", "keyboard")));
+            assertTrue(visible(open(screen, "input")).contains("checkbox_finger_tap_on_cancel"));
+        }
+    }
+
+    private void store(BiConsumer<SharedPreferences.Editor, Devices> state) {
+        SharedPreferences.Editor editor = prefs().edit();
+        state.accept(editor, devices);
+        editor.commit();
+    }
+
+    private static BiConsumer<SharedPreferences.Editor, Devices> off(String key) {
+        return (e, d) -> e.putBoolean(key, false);
+    }
+
+    @Test
+    public void aPhysicalKeyboardIsNotMistakenForAGamepad() throws Exception {
+        android.hardware.input.InputManager input =
+                (android.hardware.input.InputManager) context().getSystemService(Context.INPUT_SERVICE);
+        InputDevice keyboard = org.robolectric.shadows.ShadowInputDevice.makeInputDeviceNamed("Keyboard");
+        org.robolectric.util.ReflectionHelpers.setField(keyboard, "mId", 42);
+        org.robolectric.util.ReflectionHelpers.setField(keyboard, "mKeyboardType", InputDevice.KEYBOARD_TYPE_ALPHABETIC);
+        org.robolectric.util.ReflectionHelpers.setField(keyboard, "mSources", InputDevice.SOURCE_KEYBOARD);
+        shadowOf(input).addInputDevice(keyboard);
+        try {
+            SettingDevices attached = SettingDevices.of(context());
+            assertTrue(attached.keyboard());
+            for (int source : new int[]{InputDevice.SOURCE_GAMEPAD, InputDevice.SOURCE_JOYSTICK}) {
+                org.robolectric.util.ReflectionHelpers.setField(keyboard, "mSources", InputDevice.SOURCE_KEYBOARD | source);
+                assertFalse(attached.keyboard());
+            }
+        } finally {
+            removeDevice(input, 42);
         }
     }
 
@@ -519,11 +692,25 @@ public class SettingsHideTest {
 
     @Test
     public void anIgdbClientIdSetInItsDialogShowsTheSecretAtOnce() {
-        try (ActivityController<StreamSettings> controller = start()) {
+        try (ActivityController<StreamSettings> controller = startVisible()) {
             StreamSettings screen = controller.get();
             StreamSettings.SettingsFragment fragment = open(screen, "advanced");
+            List<String> rows = visible(fragment);
+            assertFalse(rows.contains(SettingRules.IGDB_SECRET));
+            assertFalse(rows.contains(SettingRules.IGDB_ID));
+            assertFalse(rows.contains(SettingRules.STEAMGRIDDB));
+            StreamSettings.SettingsFragment generic = search(screen, "game info");
+            assertNull(result(generic, SettingRules.IGDB_ID));
+            assertNull(result(generic, SettingRules.STEAMGRIDDB));
+            assertNotNull(result(search(screen, "steamgriddb"), SettingRules.STEAMGRIDDB));
+            Preference found = result(search(screen, "IGDB"), SettingRules.IGDB_ID);
+            assertNotNull(found);
+            found.getOnPreferenceClickListener().onPreferenceClick(found);
+            settle(screen);
+            fragment = (StreamSettings.SettingsFragment) shown(screen);
+            assertTrue(visible(fragment).contains(SettingRules.IGDB_ID));
             assertFalse(visible(fragment).contains(SettingRules.IGDB_SECRET));
-            Preference id = fragment.findPreference("game_info_igdb_client_id");
+            Preference id = fragment.findPreference(SettingRules.IGDB_ID);
             id.getOnPreferenceClickListener().onPreferenceClick(id);
             androidx.appcompat.app.AlertDialog dialog =
                     (androidx.appcompat.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
@@ -575,7 +762,8 @@ public class SettingsHideTest {
                 Preference fullRange = fragment.findPreference("full_range");
                 assertNotNull(fullRange);
                 assertSame(fragment.findPreference("yuv444").getParent(), fullRange.getParent());
-                assertNotNull("always: a layer above may choose an upscaler that sharpens", fragment.findPreference("sharpness"));
+                // Listed or not, the fragment knows it: another choice on this page can bring it back.
+                assertNotNull(fragment.findPreference("sharpness"));
             }
         }
     }
@@ -592,8 +780,10 @@ public class SettingsHideTest {
 
     @Test
     @Config(qualifiers = "en-w1280dp-h720dp-land-mdpi")
-    public void repeatedSectionSwitchesNeverDuplicateWhenReasonsOnOffScreenNoteRows() {
-        prefs().edit().putInt("performance_overlay_panel_opacity", 60).commit();
+    public void repeatedSectionSwitchesNeverDuplicateWhenReasonsOnOffScreenRows() {
+        // Changed values, so each row stays in its list and says why it does nothing.
+        prefs().edit().putInt("performance_overlay_panel_opacity", 60).putInt("upscaling_sharpness", 70)
+                .putString("adaptive_quality_min_resolution", "1080").putString("adaptive_quality_min_fps", "60").commit();
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
             settle(screen);
@@ -608,7 +798,7 @@ public class SettingsHideTest {
             assertNotNull(adaptiveReason);
             assertNotNull(overlayReason);
 
-            // Unfold Display and Video (or open them via More) so their NOTE_ROWS stay active off-screen.
+            // Unfold Display and Video (or open them via More) so their rows stay active off-screen.
             open(screen, "display");
             open(screen, "video");
 
@@ -619,7 +809,7 @@ public class SettingsHideTest {
             assertEquals(1, countOccurrences(String.valueOf(initialSharpness.getSummary()), sharpnessReason));
 
             // Switch across unrelated sections (switchSectionInPlace(..., false) keeps searchSummariesStale == false)
-            // and trigger refreshState() while off-screen NOTE_ROWS / WHEN_ROWS live outside getPreferenceScreen().
+            // and trigger refreshState() while off-screen rows live outside getPreferenceScreen().
             for (String section : new String[]{"audio", "input", "app", "audio", "controller"}) {
                 StreamSettings.SettingsFragment switched = open(screen, section);
                 switched.refreshState();

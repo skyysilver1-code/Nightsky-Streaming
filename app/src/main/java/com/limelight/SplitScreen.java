@@ -12,7 +12,7 @@ import org.json.JSONObject;
 
 /**
  * Split screen: two streams from two different PCs share one screen, side by side or one above
- * the other ({@code docs/split-screen.md}). {@link SplitScreenActivity} holds the window; each
+ * the other ({@code docs/split-screen.md}). Both are one task, cut in two by {@link GameSplitSide}; each
  * side's stream runs in a process of its own ({@link GameSplitFirst}, {@link GameSplitSecond}).
  * The sizes, bitrates, pairs and assignments are the shared rules ({@code nightjar_policy::split_screen}),
  * the same desktop Nightjar uses.
@@ -52,6 +52,8 @@ final class SplitScreen {
                 // A trip away ages: a minute later the new stream would give up without ever connecting.
                 || key.startsWith("rubylight.trip") || key.equals("rubylight.outputResumeOnly") || key.equals("Reconnect")
                 || key.equals(Game.EXTRA_REPLACED_APP_NAME) || key.equals(Game.EXTRA_STREAM_NETWORK)
+                || key.equals(Game.EXTRA_STREAM_PROFILE)
+                || key.equals(Game.EXTRA_SHORTCUT_TITLE)
                 // The system keys' choice holds until its stream ends; a new one follows the setting again.
                 || key.equals(Game.EXTRA_SYSTEM_KEYS);
     }
@@ -66,6 +68,7 @@ final class SplitScreen {
         for (String key : side.getExtras().keySet()) {
             if (ofTheStartBefore(key)) own.removeExtra(key);
         }
+        GameRecovery.consumePauseAndPlay(own);
         return own.putExtra(Game.EXTRA_JOIN_RUNNING, true).putExtra(EXTRA_OPEN_SETUP, true);
     }
 
@@ -147,6 +150,20 @@ final class SplitScreen {
         }
     }
 
+    /** The places in {@code titles} of the games a search leaves in a PC's list; null where the list is too short to have a search. */
+    static java.util.Set<Integer> findGames(java.util.List<String> titles, String query) {
+        try {
+            JSONObject answer = ask(new JSONObject().put("op", "find_games").put("titles", new JSONArray(titles)).put("query", query));
+            if (!answer.getBoolean("offered")) return null;
+            JSONArray found = answer.getJSONArray("found");
+            java.util.Set<Integer> places = new java.util.HashSet<>();
+            for (int i = 0; i < found.length(); i++) places.add(found.getInt(i));
+            return places;
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     /** The side whose inputs drive the one Control Center now that it shows {@code shown}, or closed (-1); -1 for none. */
     static int panelDriver(int driver, int shown) {
         try {
@@ -188,6 +205,7 @@ final class SplitScreen {
         if (output != null) config.audioOutputDevice = output;
         String microphone = intent.getStringExtra(EXTRA_MICROPHONE);
         if (microphone != null) config.micInputDevice = microphone;
+        config.splitScreen = true;
         config.dualScreen = false;
         config.onscreenController = false;
         config.usbDriver = false;

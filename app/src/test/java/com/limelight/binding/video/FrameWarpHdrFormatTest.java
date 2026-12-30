@@ -9,7 +9,9 @@ import android.media.MediaFormat;
 import android.view.Display;
 import android.view.Surface;
 
+import com.limelight.R;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.FrameGenerationChoice;
 import com.limelight.preferences.HdrFormatChoice;
 import com.limelight.preferences.PreferenceConfiguration;
 
@@ -53,7 +55,7 @@ public class FrameWarpHdrFormatTest {
         @Override public long create(Surface output, int streamWidth, int streamHeight, int streamFps,
                 int framePacing, int jitterBuffer, int ditherMode, int colorspace, boolean fullRange,
                 boolean tenBit, boolean hlg, float displayRefreshHz, String codec, String decoderName,
-                String traceDirectory, boolean frontBuffer, long frameWarpApi,
+                String traceDirectory, boolean frontBuffer, long frameWarpApi, long frameGenApi,
                 String customHooksDir, String customDriverDir, String customDriverName) { return 0; }
         @Override public Surface getDecoderSurface(long handle) { return null; }
         @Override public void destroy(long handle) {}
@@ -106,6 +108,84 @@ public class FrameWarpHdrFormatTest {
         assertTrue(renderer.vulkanForFrameWarp());
         assertEquals("the PC does not offer it", HdrFormatPolicy.DV_81,
                 renderer(prefs).pickHdrFormat(OFFERED, MoonBridge.VIDEO_FORMAT_H265_MAIN10, false, false));
+    }
+
+    @Test
+    public void frameGenerationIsDrawnThroughVulkanWithAnyPc() {
+        PreferenceConfiguration prefs = prefs(false, false);
+        prefs.frameGeneration = FrameGenerationChoice.AUTOMATIC;
+        prefs.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+        MediaCodecDecoderRenderer renderer = renderer(prefs);
+        assertEquals("predicted pictures are drawn: HDR10, never Dolby Vision", 0,
+                renderer.pickHdrFormat(OFFERED, MoonBridge.VIDEO_FORMAT_H265_MAIN10, false, false));
+        assertTrue(renderer.vulkanForFrameWarp());
+
+        // Low latency has none: the stream is drawn as with the setting off
+        prefs.framePacing = PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
+        MediaCodecDecoderRenderer lowLatency = renderer(prefs);
+        assertEquals(HdrFormatPolicy.DV_81,
+                lowLatency.pickHdrFormat(OFFERED, MoonBridge.VIDEO_FORMAT_H265_MAIN10, false, false));
+        assertFalse(lowLatency.vulkanForFrameWarp());
+        // Neither has a picture shown as it comes on a variable refresh rate; PyroWave paces those itself
+        prefs.vrr = true;
+        assertFalse(prefs.generatesFrames(false));
+        assertTrue(prefs.generatesFrames(true));
+    }
+
+    @Test
+    public void aSplitScreenKeepsDolbyVisionWithFrameGenerationOn() {
+        PreferenceConfiguration prefs = prefs(false, false);
+        prefs.frameGeneration = FrameGenerationChoice.AUTOMATIC;
+        prefs.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+        prefs.splitScreen = true;  // SplitScreen.configureSide()
+        MediaCodecDecoderRenderer renderer = renderer(prefs);
+        assertEquals("neither side has predicted pictures, so nothing draws through Vulkan", HdrFormatPolicy.DV_81,
+                renderer.pickHdrFormat(OFFERED, MoonBridge.VIDEO_FORMAT_H265_MAIN10, false, false));
+        assertFalse(renderer.vulkanForFrameWarp());
+        assertEquals("nor does the check of the screen count on it", HdrFormatPolicy.DrawnSurface.NONE,
+                MediaCodecDecoderRenderer.vulkanSurface(prefs, false));
+        assertFalse("PyroWave votes for no second refresh a picture either", prefs.generatesFrames(true));
+        assertEquals("the setting itself stays", FrameGenerationChoice.AUTOMATIC, prefs.frameGeneration);
+    }
+
+    @Test
+    public void onlyAStreamThatCouldHaveFrameGenerationConnectsAnewForIt() {
+        PreferenceConfiguration prefs = prefs(false, false);
+        prefs.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+        MediaCodecDecoderRenderer renderer = renderer(prefs);
+        assertTrue("it has none", renderer.changeFrameGeneration(FrameGenerationChoice.OFF));
+        prefs.frameGeneration = FrameGenerationChoice.OWN;
+        assertFalse("its renderer was made without", renderer.changeFrameGeneration(FrameGenerationChoice.OWN));
+        prefs.splitScreen = true;
+        assertTrue("a new connection would not bring it either", renderer.changeFrameGeneration(FrameGenerationChoice.OWN));
+        assertEquals(renderer.context.getString(R.string.frame_generation_overlay_off),
+                renderer.vulkanHelper.frameGeneration.overlayLine(renderer.context, 60f));
+        assertTrue("Off lets it rest", renderer.changeFrameGeneration(FrameGenerationChoice.OFF));
+        assertTrue(renderer.vulkanHelper.frameGeneration.rests());
+    }
+
+    @Test
+    public void offInAStreamMadeWithFrameGenerationBringsBackWhatItReplaced() {
+        PreferenceConfiguration prefs = prefs(false, false);
+        prefs.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+        prefs.upscalingMode = UpscalingPolicy.Mode.SGSR1;
+        prefs.frameGeneration = FrameGenerationChoice.AUTOMATIC;
+        MediaCodecDecoderRenderer renderer = renderer(prefs);
+        renderer.vulkanHelper.setupUpscaling();
+        assertTrue("it alone brought the Vulkan renderer, which has no upscaler", renderer.wantVulkan);
+        assertFalse(renderer.frameGenerationReconnects(FrameGenerationChoice.OWN));
+        assertTrue(renderer.frameGenerationReconnects(FrameGenerationChoice.OFF));
+
+        prefs.frameGeneration = FrameGenerationChoice.OFF;
+        assertFalse("only a new connection has the upscaler again", renderer.changeFrameGeneration(FrameGenerationChoice.OFF));
+        MediaCodecDecoderRenderer next = renderer(prefs);
+        next.initialWidth = next.renderWidth = 1920;
+        next.initialHeight = next.renderHeight = 1080;
+        next.vulkanHelper.setupUpscaling();
+        assertFalse(next.wantVulkan);
+        assertEquals("the upscaler is asked again", UpscalingPolicy.Reason.NO_UPSCALE, next.upscalingPolicy.getReason());
+        assertTrue("on takes one too, and the menu says so", next.frameGenerationReconnects(FrameGenerationChoice.OWN));
+        assertFalse(next.frameGenerationReconnects(FrameGenerationChoice.OFF));
     }
 
     @Test

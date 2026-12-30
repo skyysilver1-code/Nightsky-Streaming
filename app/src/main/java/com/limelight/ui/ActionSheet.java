@@ -46,7 +46,7 @@ public final class ActionSheet extends BottomSheetDialog {
     // Enabled only while a page is shown, so Back returns to the page before instead of closing.
     private final OnBackPressedCallback pageBack = new OnBackPressedCallback(false) {
         @Override public void handleOnBackPressed() {
-            if (backHandler != null) backHandler.run();
+            back();
         }
     };
 
@@ -182,7 +182,7 @@ public final class ActionSheet extends BottomSheetDialog {
 
     /** Returns from a page of the sheet to the one before it, as Back does. */
     public void back() {
-        if (pageBack.isEnabled()) pageBack.handleOnBackPressed();
+        if (pageBack.isEnabled() && backHandler != null) backHandler.run();
     }
 
     @Override

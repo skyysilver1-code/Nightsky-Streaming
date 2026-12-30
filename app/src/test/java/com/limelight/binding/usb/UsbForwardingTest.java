@@ -238,6 +238,9 @@ public class UsbForwardingTest {
         assertFalse(UsbForwarding.isForwardingDevice(pad));
         prefs.usbForwarding = true;
         assertFalse(com.limelight.binding.input.driver.UsbDriverService.shouldClaimDevice(context, pad, prefs));
+        prefs.usbAutoForwarding = false;
+        assertTrue(com.limelight.binding.input.driver.UsbDriverService.shouldClaimDevice(context, pad, prefs));
+        prefs.usbAutoForwarding = true;
         prefs.usbForwarding = false;
         assertTrue(com.limelight.binding.input.driver.UsbDriverService.shouldClaimDevice(context, pad, prefs));
         context.getSharedPreferences(UsbForwarding.AUTO_PREFS, Context.MODE_PRIVATE).edit().clear().commit();
@@ -446,6 +449,28 @@ public class UsbForwardingTest {
     }
 
     @Test
+    public void pausedAutomaticListKeepsManualAccessAndTheSavedModel() {
+        UsbDevice tablet = tablet();
+        shadowUsb().addOrUpdateUsbDevice(tablet, true);
+        context.getSharedPreferences(UsbForwarding.AUTO_PREFS, Context.MODE_PRIVATE).edit()
+                .putStringSet(UsbForwarding.AUTO_KEY, Collections.singleton(UsbForwarding.autoKey(tablet))).commit();
+        prefs.usbForwarding = true;
+        prefs.usbAutoForwarding = false;
+        forwarding = new UsbForwarding(context, usbManager, prefs, bridge, device -> new FakeConnection(40),
+                worker, text -> messages.add(text.toString()));
+        forwarding.startAuto();
+        plugIn(tablet);
+        worker.runAll();
+        assertTrue(bridge.attached.isEmpty());
+        assertFalse(UsbForwarding.isForwardingDevice(tablet));
+        forwarding.choose(tablet);
+        worker.runAll();
+        assertEquals(1, bridge.attached.size());
+        forwarding.stop();
+        assertTrue(UsbForwarding.isAutoForwarded(context, tablet));
+    }
+
+    @Test
     public void aDeniedPermissionSaysSo() {
         UsbDevice tablet = tablet();
         shadowUsb().addOrUpdateUsbDevice(tablet, false);
@@ -462,6 +487,30 @@ public class UsbForwardingTest {
         context.sendBroadcast(new Intent(UsbManager.ACTION_USB_DEVICE_ATTACHED).setPackage(context.getPackageName())
                 .putExtra(UsbManager.EXTRA_DEVICE, device));
         shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    @Test
+    public void modelPickerSeparatesIdenticalNamesAndKeepsOneChoicePerModel() {
+        UsbDevice tablet = tablet();
+        ReflectionHelpers.setField(tablet, "mManufacturerName", "Wacom");
+        UsbDevice twin = device("/dev/bus/usb/001/005", "Drawing Tablet", 0, 0x056A, 0x0374);
+        UsbDevice other = device("/dev/bus/usb/001/006", "Drawing Tablet", 0, 0x056A, 0x0375);
+        UsbDevice hub = device("/dev/bus/usb/001/007", "Hub", UsbConstants.USB_CLASS_HUB, 0x056A, 0x0374);
+        for (UsbDevice device : java.util.Arrays.asList(tablet, twin, other, hub)) {
+            shadowUsb().addOrUpdateUsbDevice(device, true);
+        }
+        List<UsbDevice> models = forwarding.models(forwarding.candidates());
+        assertEquals(java.util.Arrays.asList(tablet, other), models);
+        assertEquals("Wacom Drawing Tablet · 056a:0374", forwarding.modelLabel(tablet));
+        assertEquals("Drawing Tablet · 056a:0375", forwarding.modelLabel(other));
+        forwarding.setAuto(models, new boolean[] {true, false});
+        assertTrue(forwarding.isForwarded(tablet));
+        assertTrue(forwarding.isForwarded(twin));
+        assertFalse(forwarding.isForwarded(other));
+        assertFalse(forwarding.isForwarded(hub));
+        assertTrue(forwarding.isAuto(twin));
+        assertFalse(forwarding.isAuto(other));
+        assertTrue(forwarding.label(twin).toString().contains(text(R.string.usb_forwarding_auto_button)));
     }
 
     @Test

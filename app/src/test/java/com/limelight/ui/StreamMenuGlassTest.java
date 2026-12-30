@@ -135,6 +135,15 @@ public class StreamMenuGlassTest {
     public void theLastWayOutThatEndsSomethingIsTheOneRedControl() {
         try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
             StreamMenu menu = open(controller.get(), null);
+            // On the first page's row it is the last tile.
+            java.util.List<MaterialButton> row = new java.util.ArrayList<>(menu.sheet().line().startTiles());
+            row.addAll(menu.sheet().line().endTiles());
+            java.util.List<MaterialButton> ending = new java.util.ArrayList<>(row);
+            ending.removeIf(tile -> !(tile.getBackground() instanceof GlassControlDrawable glass) || glass.kind() != GlassControlDrawable.Kind.DANGER);
+            assertEquals(java.util.List.of(row.get(row.size() - 1)), ending);
+            // Under a module's page it is the last of the ways out.
+            menu.row(StreamMenu.Item.MORE).performClick();
+            menu.sheet().railEntry(menu.module()).performClick();
             int red = 0;
             MaterialButton last = null;
             android.view.ViewGroup footer = (android.view.ViewGroup) menu.row(DISCONNECT).getParent();
@@ -158,7 +167,7 @@ public class StreamMenuGlassTest {
             });
             assertEquals("Skybound", menu.sheet().heading().toString());
             assertEquals(View.VISIBLE, menu.sheet().subtitle().getVisibility());
-            assertTrue(menu.sheet().subtitle().getText().toString().contains("120 FPS"));
+            assertTrue(menu.sheet().subtitle().getText().toString().contains("120 fps"));
             menu.row(CLOSE).performClick();
             assertFalse(menu.sheet().isShowing());
         }
@@ -297,6 +306,23 @@ public class StreamMenuGlassTest {
             ShadowLooper.idleMainLooper(5, TimeUnit.SECONDS);
             assertEquals(at, slider.getPosition());
             assertEquals(BitrateSlider.progress(40000), slider.getPosition());
+            menu.sheet().dismiss();
+        }
+    }
+
+    @Test
+    public void theSliderEndsAtTheMobileDataLimitAndSaysSo() {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            StreamMenu menu = open(controller.get(), o -> {
+                o.bitrateKbps = 4000;
+                o.bitrateLimitKbps = 5000;
+                o.bitrateChange = kbps -> kbps;
+            });
+            menu.reveal(BITRATE);
+            assertEquals(5000, BitrateSlider.kbps(menu.bitrateSlider().getMax()));
+            String said = controller.get().getString(R.string.title_mobile_bitrate) + ": 5 Mbps";
+            assertTrue(walk(menu.sheet().getWindow().getDecorView()).stream()
+                    .anyMatch(v -> v instanceof android.widget.TextView text && said.contentEquals(text.getText())));
             menu.sheet().dismiss();
         }
     }

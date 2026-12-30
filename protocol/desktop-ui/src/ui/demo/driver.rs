@@ -399,17 +399,17 @@ impl Launcher {
 }
 
 impl Launcher {
-    /// The Control Center over a still of the Racing Game, as `draw_overlay` draws it: the real dock,
-    /// cards and footer, with what a stream offers as a literal.
+    /// The Control Center over a still of the Racing Game, as `draw_overlay` draws it: the real row, tuning
+    /// line and pages, with what a stream offers as a literal.
     pub fn demo_stream_menu(&mut self, ui: &mut egui::Ui, menu: DemoMenu) {
-        use crate::glyphs::Icon as Glyph;
-        use crate::menu_style;
         use crate::session_page::HostExit;
         use crate::stream_menu;
+        use crate::stream_overlay_widgets::live_bitrate::{Action, Editor};
         use crate::strings::tr;
         use crate::ui::control_center as center;
-        use crate::ui::control_center_cards as cards;
         use nightjar_policy::control_center::{Gates, Module, Surface};
+        use nightjar_policy::overlay::Health;
+        use nightjar_policy::stream_menu::{BitrateEditor, LiveBitrate};
         let ctx = ui.ctx().clone();
         let full = ctx.content_rect();
         if menu == DemoMenu::White {
@@ -419,7 +419,7 @@ impl Launcher {
             paint_still(&ctx, ui.painter(), still);
         }
         let available = stream_menu::Available {
-            keyboard: false,
+            pc_keyboard: true,
             mouse: Some(true),
             overlay: true,
             shortcuts: true,
@@ -435,7 +435,7 @@ impl Launcher {
             guests: true,
             suspend: Some(false),
             dvr: Some(false),
-            // Disconnect and Quit game in the footer; End session is More's last row.
+            // Leave and Quit game are on the row. Leave and restore PC is under Power.
             exits: vec![HostExit::End, HostExit::QuitApp],
             ..Default::default()
         };
@@ -445,106 +445,129 @@ impl Launcher {
             &Default::default(),
             &Gates {
                 stream_dvr: true,
+                quick_suspend: available.suspend.is_some(),
                 ..Gates::default()
             },
         );
-        let tab = match menu {
-            DemoMenu::Quality => Module::Picture,
-            DemoMenu::More => Module::Pc,
-            DemoMenu::Grid | DemoMenu::White | DemoMenu::Confirm => Module::Quick,
+        // A fresh State on every frame restarts the entrance fade and loses focus.
+        let state_id = egui::Id::unique("demo-control-center");
+        let mut state = match ctx.data(|d| d.get_temp::<(DemoMenu, center::State)>(state_id)) {
+            Some((shown, state)) if shown == menu => state,
+            _ => {
+                let mut state = center::State::default();
+                match menu {
+                    DemoMenu::Quality => state.go(&ctx, center::View::Tune),
+                    DemoMenu::More => state.go(&ctx, center::View::More),
+                    DemoMenu::Grid | DemoMenu::White | DemoMenu::Confirm => {}
+                }
+                state
+            }
         };
-        let question = menu == DemoMenu::Confirm;
-        let mut state = center::State::default();
-        state.tab = tab;
+        let more = menu == DemoMenu::More;
         let frame = center::Frame {
-            title: if question {
-                tr(HostExit::QuitApp.label())
+            title: if more {
+                tr("More")
             } else {
-                "Racing Game"
+                "Racing Game · DEMO"
             },
-            line: if question {
-                "Racing Game · Living Room PC"
-            } else {
-                "120 FPS · 4 ms · 1080p HEVC HDR"
-            },
-            telemetry_dot: (!question).then_some([0x45, 0xE0, 0xA0]),
+            line: "120 fps · 4 ms · HEVC 10-bit",
+            telemetry_dot: Some([0x45, 0xE0, 0xA0]),
             surface: Surface::Baked,
             input: crate::input_source::InputSource::Pad(crate::glyphs::Style::Xbox),
-            sub_page: question,
+            sub_page: false,
             side: None,
             sides: None,
         };
-        let saved = &self.shortcuts;
-        let focus_first = ctx.memory(|m| m.focused().is_none());
-        center::show(
-            &ctx,
-            &mut state,
-            &dock,
-            &frame,
-            |ui, tab| {
-                if question {
-                    stream_menu::confirm(ui, HostExit::QuitApp, focus_first);
-                    return;
-                }
-                let screenshot = stream_menu::AppTile {
-                    id: "screenshot",
-                    icon: Glyph::Image,
-                    label: tr("Screenshot"),
-                    state: None,
-                    on: None,
-                    enabled: true,
+        let vitals = center::Vitals {
+            health: Health::Good,
+            battery: Some(76),
+            can_ease: false,
+        };
+        let bitrate_id = egui::Id::unique("demo-live-bitrate");
+        let (mut kbps, mut mode) = ctx
+            .data(|d| d.get_temp(bitrate_id))
+            .unwrap_or((80_000, LiveBitrate::Manual));
+        let editor = Editor {
+            modes: BitrateEditor::new(
+                true,
+                mode == LiveBitrate::Auto,
+                Some(mode == LiveBitrate::Keep),
+            ),
+            max_kbps: nightjar_policy::bitrate::MAX_BITRATE_KBPS,
+            limit_kbps: 0,
+            waiting: false,
+            busy: false,
+            start: None,
+        };
+        match menu {
+            DemoMenu::Grid | DemoMenu::White => {
+                let now = stream_menu::Now {
+                    sound: Some((false, "80%".to_owned())),
+                    screenshot: true,
+                    picture: Some(editor.standing(kbps)),
                 };
-                let own = if tab == Module::Quick {
-                    std::slice::from_ref(&screenshot)
-                } else {
-                    &[]
+                let row = center::Row {
+                    vitals,
+                    ..stream_menu::row(&ctx, &dock, &now, false, Some("B"))
                 };
-                stream_menu::tab_cards_for_platform(
-                    ui,
-                    &dock,
-                    tab,
-                    saved,
-                    None,
-                    focus_first,
-                    nightjar_policy::http::HostPlatform::Windows,
-                    own,
-                );
-                if tab == Module::Picture {
-                    let mut kbps = 80_000;
-                    cards::wide(ui, Glyph::Gauge, tr("Bitrate"), None, |ui| {
-                        crate::stream_overlay_widgets::bitrate_slider_bar(ui, &mut kbps, true)
-                    });
-                    let mut adaptive = true;
-                    menu_style::switch(ui, Glyph::Gauge, tr("Adaptive bitrate"), &mut adaptive);
-                    let rate = tr("Change bitrate / frame rate");
-                    menu_style::fold(ui, "rate-change", rate, |_| {});
-                    let stutter = tr("Why did my stream stutter?");
-                    menu_style::fold(ui, "stream-health", stutter, |_| {});
-                    menu_style::caption(ui, tr("Active monitor"));
-                    for (n, size) in ["2560×1440", "3840×2160"].into_iter().enumerate() {
-                        let state = (n == 0).then(|| tr("Active"));
-                        let id = egui::Id::unique(("demo-monitor", n));
-                        cards::option(
-                            ui,
-                            id,
-                            &format!("Monitor {} · {size}", n + 1),
-                            state,
-                            n == 0,
-                        );
+                center::row(&ctx, &mut state, &frame, &row);
+            }
+            DemoMenu::Quality => {
+                let tuning = center::Tuning {
+                    settings: &[
+                        ("bitrate", tr("Bitrate")),
+                        ("scaling", tr("Video scaling")),
+                        ("frame_generation", tr("Frame generation")),
+                    ],
+                    can_undo: true,
+                    undo: Some("X"),
+                    back: Some("B"),
+                    notice: None,
+                    vitals,
+                };
+                center::line(&ctx, &mut state, &frame, &tuning, |ui, id, focus_first| {
+                    let named = |name| center::Value {
+                        name,
+                        enabled: true,
+                    };
+                    match id {
+                        "bitrate" => {
+                            if let Some(Action::Mode(choice)) =
+                                editor.on_line(ui, &mut kbps, focus_first)
+                            {
+                                mode = choice;
+                            }
+                        }
+                        "scaling" => {
+                            let names = [tr("Fit"), tr("Fill (crop)"), tr("Stretch")].map(named);
+                            center::values(ui, &names, 0, true, focus_first);
+                        }
+                        _ => {
+                            let names = [tr("Off"), tr("This device"), tr("The PC")].map(named);
+                            center::values(ui, &names, 1, false, focus_first);
+                        }
                     }
+                });
+            }
+            DemoMenu::More => {
+                center::page(&ctx, &mut state, &dock, &frame, Some("B"), |ui, _| {
+                    center::grid(ui, &dock, |module| match module {
+                        Module::Picture => Some(editor.standing(kbps).into()),
+                        Module::Audio => Some("80%".into()),
+                        _ => None,
+                    });
+                });
+            }
+            DemoMenu::Confirm => {
+                let page = stream_menu::Page::Confirm(HostExit::QuitApp);
+                if let Some(question) = page.question(false) {
+                    center::question(&ctx, &mut state, &frame, &question.ask(Some("B")));
                 }
-            },
-            |ui| {
-                if question {
-                    menu_style::primary(ui, tr("Return to stream"), None);
-                } else {
-                    stream_menu::dock_footer(
-                        ui,
-                        &dock,
-                        Some(crate::shortcuts::Key::Escape.cap().as_ref()),
-                    );
-                }
-            },
-        );
+            }
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(bitrate_id, (kbps, mode));
+            d.insert_temp(state_id, (menu, state));
+        });
     }
 }

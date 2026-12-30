@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use nightjar_policy::hosts::poll::{filter_probe_plan_for_vpn_with_failures, vpn_wan_re_admitted};
 use nightjar_policy::hosts::{
     CandidateSlot, HostReachState, ProbeCandidate, Whereabouts, has_non_wan_candidate,
-    is_internet_play_read_due, path_plan, probe_plan_with_extras,
+    is_internet_play_read_due_with_pending, path_plan, probe_plan_with_extras,
 };
 
 use crate::http::{Error, HostApiError};
@@ -124,6 +124,7 @@ impl HostManager {
             Arc::clone(&t.network_lock)
         };
 
+        self.read_internet_play_after_network_online();
         let mut net_guard = Some(network_lock.lock().unwrap_or_else(|e| e.into_inner()));
         let epoch_before = self.inner.network_epoch.load(Ordering::Acquire);
         if self.inner.resetting_network.load(Ordering::Acquire) > 0 {
@@ -143,7 +144,6 @@ impl HostManager {
         let (
             initial_state,
             snap_before,
-            last_internet_read_ms,
             displaced_cancel,
             consecutive_poll_failures,
             failed_rounds,
@@ -167,7 +167,6 @@ impl HostManager {
             (
                 t.snapshot.state,
                 t.snapshot.clone(),
-                t.last_internet_read_ms,
                 displaced,
                 t.poll_state.consecutive_poll_failures,
                 t.poll_state.failed_rounds,
@@ -500,10 +499,21 @@ impl HostManager {
                 }
             }
         }
+        let last_internet_read_ms = arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_internet_read_ms;
+        let internet_pending =
+            parse_internet_reply(snap_before.entry.shared.internet_play.as_deref())
+                .is_some_and(|reply| reply.networks_pending);
         if win.paired()
             && !win.should_clear_cert
             && !is_cancelled()
-            && is_internet_play_read_due(last_internet_read_ms, now_ms)
+            && is_internet_play_read_due_with_pending(
+                last_internet_read_ms,
+                internet_pending,
+                now_ms,
+            )
             && self.gives_details_at(&win.candidate.address)
             && let Some(ref cert) = cert_der
         {
@@ -518,7 +528,10 @@ impl HostManager {
                 Some(&pass_cancel),
             );
             let ip_update = match ip_res {
-                Ok(raw) => Some(Some(raw)),
+                Ok(raw) => Some(Some(crate::http::merge_pending_networks(
+                    snap_before.entry.shared.internet_play.as_deref(),
+                    raw,
+                ))),
                 Err(HostApiError::Host(Error::NotFound(_))) => Some(None),
                 Err(_) => None,
             };
@@ -540,6 +553,7 @@ impl HostManager {
                     let reply =
                         parse_internet_reply(t.snapshot.entry.shared.internet_play.as_deref());
                     t.snapshot.internet_path = compute_internet_path(
+                        &t.snapshot.entry.shared.unique_id,
                         t.snapshot.active_endpoint.as_ref(),
                         t.snapshot.entry.local_endpoint.as_ref(),
                         t.snapshot.entry.manual_endpoint.as_ref(),
@@ -557,5 +571,27 @@ impl HostManager {
             }
         }
         changed_any
+    }
+
+    /// Clears every host's last internet-play read when this device's provider membership came online.
+    fn read_internet_play_after_network_online(&self) {
+        let now = rubylight_traverse::overlay::online_epoch();
+        let before = self.inner.online_epoch.swap(now, Ordering::AcqRel);
+        if now == before {
+            return;
+        }
+        let arcs: Vec<_> = self
+            .inner
+            .tuples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for arc in arcs {
+            arc.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_internet_read_ms = None;
+        }
     }
 }

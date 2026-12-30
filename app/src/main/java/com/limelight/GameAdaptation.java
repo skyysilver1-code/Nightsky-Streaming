@@ -26,6 +26,7 @@ import android.text.InputType;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Toast;
+import com.limelight.ui.StreamMenuModel.LiveBitrate;
 import org.xmlpull.v1.XmlPullParserException;
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -72,11 +73,19 @@ final class GameAdaptation {
             }
             game.hostActionInProgress = remaining;
         }
+        if (!game.hostActionInProgress && game.adaptation != null) game.adaptation.finishRestore();
     }
 
     private int adaptiveBitrateClaimFailures;
     // Set once any client bitrate write succeeded on this RTSP session, making the PC's 0x5538 controllers stand back.
     boolean clientTookBitrate;
+    private boolean triedSmootherRate;
+    // The stream menu's Undo while it waits for the PC's answer to what was set before it: who is to set the bitrate, and the rate that
+    // is still to go out (0 for none). Null for nothing waiting.
+    private LiveBitrate undoMode;
+    private int undoKbps;
+    // A bitrate set over HTTP that the PC has not answered.
+    private boolean manualSending;
     // A Foundation Sunshine PC's own bitrate controller, on in place of this device's.
     private com.limelight.nvstream.http.FoundationAbr foundationAbr;
 
@@ -105,6 +114,7 @@ final class GameAdaptation {
                 }, sample -> {
                     game.streamHealth.add(sample);
                     game.streamTips.sample(sample);
+                    if (sample.fresh && sample.lossPercent > 0) smoothNetworkLoss();
                 })) {
                     renderer.skipHealthSample();
                     LimeLog.info("Stream health: the last sample is still running; this one is skipped");
@@ -232,25 +242,100 @@ final class GameAdaptation {
         return hostLinkHasRoom(game.linkNotice);
     }
 
-    void toggleAdaptiveBitrateFromMenu() {
-        // Automatic bitrate on this device turns on and off for this stream only; the setting stays.
-        if (isRateChangeBitrateOn() || (!isAdaptiveBitrateEnabled() && game.rateChanges != null && game.prefConfig.rateChangeBitrate)) {
-            boolean enable = !isRateChangeBitrateOn();
-            rateChange.setRateChangeBitrateEnabled(enable);
-            // The setting's own explanation, as the settings screen shows it.
-            if (enable) game.messages.alert(R.string.summary_rate_change_bitrate, Toast.LENGTH_LONG);
+    boolean automaticBitrateOn() {
+        return isAdaptiveBitrateEnabled() || isRateChangeBitrateOn();
+    }
+
+    /** A selection is applied to the live controller, never to the last state drawn by the menu. */
+    void chooseLiveBitrate(LiveBitrate mode) {
+        if (!game.connected || game.conn == null || game.isFinishing() || game.streamConnection.streamEnding()
+                || game.app.getRole() == NvApp.Role.INPUT_ONLY) return;
+        boolean nativeRates = game.rateChanges != null && game.app.getRole() == NvApp.Role.STREAM;
+        if (undoMode != null) {
+            // Newer than the Undo that still waits: who sets the bitrate is this choice's now. Keep sends a rate of its own.
+            undoMode = mode == LiveBitrate.KEEP ? null : mode;
+            if (undoMode != null) {
+                finishRestore();
+                return;
+            }
+        }
+        if (mode == LiveBitrate.KEEP) {
+            if (nativeRates && !keepBitrateShown()) keepBitrateFromMenu(true);
             return;
         }
-        boolean enable = !isAdaptiveBitrateEnabled();
-        if (!enable || !game.hostActionInProgress) {
-            setAdaptiveBitrateEnabled(enable, true);
-            if (enable) {
-                game.messages.alert(game.pyroWaveBitrate != null ? R.string.stream_pyrowave_bitrate_help :
-                        R.string.stream_auto_bitrate_help, Toast.LENGTH_LONG);
-            }
-        } else {
-            game.messages.alert(R.string.stream_bitrate_busy, Toast.LENGTH_SHORT);
+        if (mode == LiveBitrate.MANUAL) {
+            if (isRateChangeBitrateOn()) rateChange.setRateChangeBitrateEnabled(false);
+            if (isAdaptiveBitrateEnabled()) setAdaptiveBitrateEnabled(false, true);
+            if (nativeRates && bitrateHeld()) keepBitrateFromMenu(false);
+            return;
         }
+        if (automaticBitrateOn()) return;
+        boolean hint = nativeRates && game.prefConfig.rateChangeBitrate;
+        if (!hint && !supportsAdaptiveBitrate()) return;
+        if ((!hint && game.hostActionInProgress) || (nativeRates && game.rateChanges.menuBusy())) {
+            game.messages.alert(R.string.stream_bitrate_busy, Toast.LENGTH_SHORT);
+            return;
+        }
+        if (nativeRates && bitrateHeld()) rateChange.releaseForAuto();
+        if (hint) {
+            // The client hint follows this stream only.
+            rateChange.setRateChangeBitrateEnabled(true);
+            game.messages.alert(R.string.summary_rate_change_bitrate, Toast.LENGTH_LONG);
+        } else {
+            setAdaptiveBitrateEnabled(true, true);
+            game.messages.alert(game.pyroWaveBitrate != null ? R.string.stream_pyrowave_bitrate_help :
+                    R.string.stream_auto_bitrate_help, Toast.LENGTH_LONG);
+        }
+    }
+
+    /**
+     * The stream menu's Undo: who sets the bitrate, and the rate they had ({@code kbps}, 0 to leave it to them). It counts over a change
+     * the PC has not answered yet. What cannot go out before that answer goes out with it, whether the menu is still open or not.
+     */
+    void restoreLiveBitrate(LiveBitrate mode, int kbps) {
+        undoMode = null;
+        if (mode != LiveBitrate.AUTO && (automaticBitrateOn() || keepBitrateShown() != (mode == LiveBitrate.KEEP))) {
+            chooseLiveBitrate(mode);
+        }
+        // With a request on its way the rate shown now may not stay: the one to bring back goes out after it all the same.
+        boolean onItsWay = game.rateChanges != null ? game.rateChanges.nextExpiryMs() > 0 : game.hostActionInProgress;
+        int now = game.currentBitrate == 0 ? game.prefConfig.bitrate : game.currentBitrate;
+        undoKbps = onItsWay || kbps != now ? Math.min(kbps, mostKbps()) : 0;
+        undoMode = mode;
+        finishRestore();
+    }
+
+    /** Goes on with an Undo that waits, once the PC is done with what was asked before it. */
+    void finishRestore() {
+        LiveBitrate mode = undoMode;
+        // Live rate changes run in the order they went out, so one need not wait for another. Over HTTP it does.
+        if (mode == null || (game.rateChanges == null && game.hostActionInProgress)) return;
+        undoMode = null;
+        if (!game.connected || game.conn == null || game.isFinishing() || game.streamConnection.streamEnding()) return;
+        int kbps = undoKbps;
+        undoKbps = 0;
+        if (kbps > 0 && game.rateChanges != null) rateChange.applyBitrateFromMenu(kbps);
+        else if (kbps > 0) sendManualBitrate(kbps);
+        if (mode == LiveBitrate.AUTO) {
+            boolean hint = game.rateChanges != null && game.prefConfig.rateChangeBitrate;
+            if ((!hint && game.hostActionInProgress) || (game.rateChanges != null && game.rateChanges.menuBusy())) {
+                // Automatic bitrate starts from the rate the PC answers.
+                undoMode = mode;
+                return;
+            }
+            chooseLiveBitrate(mode);
+        }
+        game.menuActions.refreshBitrate();
+    }
+
+    /** Something else set the bitrate, or the stream started again: an Undo that still waits is out of date. */
+    void dropRestore() {
+        undoMode = null;
+    }
+
+    /** A bitrate the player set, or an Undo of one, is still on its way: the stream's own may be about to change. */
+    boolean bitrateBusy() {
+        return undoMode != null || manualSending || (game.rateChanges != null && game.rateChanges.menuBusy());
     }
 
     /**
@@ -260,13 +345,46 @@ final class GameAdaptation {
     void bitrateOverHttp(int kbps) {
         game.currentBitrate = kbps;
         if (game.rateChanges != null) game.rateChanges.bitrateSet();
+        game.menuActions.refreshBitrate();
     }
 
     void applyHealthBitrate(boolean undo) {
+        applyHealthBitrate(undo, false);
+    }
+
+    /** A PC with live changes but no controller can use the doctor's reversible step once. */
+    private void smoothNetworkLoss() {
+        if (triedSmootherRate || clientTookBitrate || !game.connected || !game.foreground
+                || game.conn == null || game.isFinishing() || game.hostActionInProgress
+                || game.menuActions.streamMenuOpen() || !game.prefConfig.automaticBitrate
+                || game.streamRecovery.isRecoveryAttempt() || game.streamRecovery.isJoinRunningStream()
+                || game.app.getRole() != NvApp.Role.STREAM || game.app.isMicOnly() || pyroWave()
+                || DualScreen.isSecond(game.getIntent()) || SplitScreen.isSide(game.getIntent())
+                || hostRunsAbr() || game.adaptiveQuality != null || game.healthOriginalBitrate > 0) return;
+        if (qualityTakesBitrate(bitrateHeld(), supportsAdaptiveBitrate(),
+                isAdaptiveBitrateEnabled(), isRateChangeBitrateOn(), game.sessionManualBitrate,
+                MoonBridge.hostSupportsControlMessage(MoonBridge.CONTROL_MESSAGE_LINK_NOTICE))
+                && game.streamHealth.sustainedLoss(SystemClock.uptimeMillis())) {
+            applyHealthBitrate(false, true);
+        }
+    }
+
+    /** Only the first confirmed reduction, independent of warnings about a poor connection. */
+    void noteSmootherRate(int before, int applied) {
+        if (applied <= 0 || applied >= before || !game.foreground || !game.connected || game.isFinishing()) return;
+        boolean overlay = game.performanceOverlayScroll != null
+                && game.performanceOverlayScroll.getVisibility() == android.view.View.VISIBLE;
+        if (!tellLinkLowered(game.linkLoweredTold, overlay, bitrateHeld())) return;
+        game.linkLoweredTold = true;
+        game.messages.alert(game.getString(R.string.stream_auto_smoother, applied / 1000.0), Toast.LENGTH_SHORT);
+    }
+
+    private void applyHealthBitrate(boolean undo, boolean automatic) {
         if (!game.foreground || !game.connected || game.hostActionInProgress || !supportsAdaptiveBitrate() ||
                 !Game.healthTrialAllowed(isAdaptiveBitrateEnabled(), isRateChangeBitrateOn(), game.adaptiveQuality != null)) return;
         if (undo && (game.healthOriginalBitrate <= 0 || game.currentBitrate != game.healthTrialBitrate)) return;
         final int original = game.healthOriginalBitrate;
+        triedSmootherRate = true;
         final int expectedTrial = game.healthTrialBitrate;
         final int generation = game.foregroundGeneration;
         final NvConnection connection = game.conn;
@@ -277,6 +395,9 @@ final class GameAdaptation {
                 // FEC/audio, or may predate host adaptation. Only the live encoder rate is a baseline.
                 int previous = connection.refreshHostDetails().encoderBitrateKbps;
                 if (previous <= 0) throw new IOException(game.getString(R.string.health_bitrate_unavailable));
+                if (automatic && (previous <= 500 || !game.foreground || generation != game.foregroundGeneration
+                        || game.sessionManualBitrate > 0 || bitrateHeld() || clientTookBitrate
+                        || game.adaptiveQuality != null || isAdaptiveBitrateEnabled() || isRateChangeBitrateOn())) return;
                 if ((undo && previous != expectedTrial) || (!undo && previous <= 500)) {
                     game.runOnUiThread(() -> {
                         if (!game.connected || game.conn != connection || game.isFinishing() || isAdaptiveBitrateEnabled() || game.adaptiveQuality != null) return;
@@ -299,11 +420,13 @@ final class GameAdaptation {
                     game.healthOriginalBitrate = undo ? 0 : previous;
                     game.healthTrialBitrate = undo ? 0 : applied;
                     if (game.foreground && generation == game.foregroundGeneration) {
-                        game.messages.alert(game.getString(R.string.stream_bitrate_applied, applied / 1000.0), Toast.LENGTH_LONG);
+                        if (automatic) noteSmootherRate(previous, applied);
+                        else game.messages.alert(game.getString(R.string.stream_bitrate_applied, applied / 1000.0), Toast.LENGTH_LONG);
                     }
                 });
             } catch (IOException | XmlPullParserException | RuntimeException e) {
-                showHostActionError(e, generation);
+                if (automatic) LimeLog.warning("Automatic bitrate trial skipped: " + e);
+                else showHostActionError(e, generation);
             } finally {
                 endHostAction(game, actionToken);
             }
@@ -332,19 +455,21 @@ final class GameAdaptation {
         int bitrateKbps = game.currentBitrate == 0 ? game.prefConfig.bitrate : game.currentBitrate;
         input.setText(BigDecimal.valueOf(bitrateKbps, 3).stripTrailingZeros().toPlainString());
         input.selectAll();
-        boolean pyrowave = game.decoderRenderer != null
-                && (game.decoderRenderer.getActiveVideoFormat() & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0;
         AlertDialog bitrateDialog = new NavigationDialogBuilder(game).setTitle(R.string.stream_bitrate)
                 .setMessage(R.string.stream_bitrate_help).setView(fields)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, null).create();
+        // Nightsky: releasing the slider sends the bitrate at once and keeps the dialog open.
         int[] settledBitrate = {0};
-        fields.addView(BitrateSlider.forBitrateField(game, input, bitrateKbps, pyrowave, value -> {
+        com.limelight.ui.StepSlider slider = BitrateSlider.forBitrateField(game, input, bitrateKbps, pyroWave(), value -> {
             if (!bitrateDialog.isShowing() || !game.foreground || !game.connected || game.hostActionInProgress) return;
             if (value == game.currentBitrate) return;
             settledBitrate[0] = value;
             sendManualBitrate(value);
-        }));
+        });
+        BitrateSlider.limit(slider, bitrateLimitKbps());
+        fields.addView(slider);
+        field.setHelperText(BitrateSlider.limitText(game, bitrateLimitKbps()));
         fields.addView(field);
         game.menuActions.showStreamDialog(bitrateDialog);
         bitrateDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
@@ -352,11 +477,11 @@ final class GameAdaptation {
             try {
                 kbps = new BigDecimal(input.getText().toString().trim().replace(',', '.'))
                         .movePointRight(3).intValueExact();
-                if (kbps < 500 || kbps > StreamConfiguration.maxBitrateKbps(pyrowave)) {
+                if (kbps < 500 || kbps > mostKbps()) {
                     throw new NumberFormatException();
                 }
             } catch (NumberFormatException | ArithmeticException e) {
-                field.setError(game.getString(R.string.stream_bitrate_invalid, StreamConfiguration.maxBitrateKbps(pyrowave) / 1000));
+                field.setError(game.getString(R.string.stream_bitrate_invalid, mostKbps() / 1000));
                 return;
             }
             if (game.hostActionInProgress) {
@@ -371,13 +496,36 @@ final class GameAdaptation {
         });
     }
 
+    /** This device's limit on the stream's bitrate: the one for mobile data where the stream started on it, else 0 for none. */
+    int bitrateLimitKbps() {
+        return StreamRateChanges.clientLimitKbps(game.prefConfig.layers == null ? null : game.prefConfig.layers.network,
+                game.prefConfig.mobileBitrateLimit);
+    }
+
+    /** The highest bitrate the stream menu and its dialogs take: the codec's, within {@link #bitrateLimitKbps}. */
+    int mostKbps() {
+        int most = StreamConfiguration.maxBitrateKbps(pyroWave()), limit = bitrateLimitKbps();
+        return limit > 0 ? Math.min(limit, most) : most;
+    }
+
     // The stream menu's slider settled: as the matching dialog's OK, on whichever path this stream changes its bitrate.
-    // Answers the rate the slider is to show: a rate not sent snaps it back to the one applied.
+    // Answers the rate the slider is to show: a rate not sent snaps it back to the one applied. The PC does not know this
+    // device's limit for mobile data, so no more than that goes out.
     int applyBitrateFromMenu(int kbps) {
+        int applied = game.currentBitrate == 0 ? game.prefConfig.bitrate : game.currentBitrate;
+        // A step from a page that has since closed must never displace a newly selected controller.
+        if (automaticBitrateOn()) return applied;
+        kbps = Math.min(kbps, mostKbps());
+        if (undoMode != null && game.rateChanges == null && game.hostActionInProgress) {
+            // Newer than the Undo that still waits, so it goes out in its place.
+            undoMode = LiveBitrate.MANUAL;
+            undoKbps = kbps;
+            return kbps;
+        }
+        undoMode = null;
         if (game.rateChanges != null) {
             return rateChange.applyBitrateFromMenu(kbps);
         }
-        int applied = game.currentBitrate == 0 ? game.prefConfig.bitrate : game.currentBitrate;
         if (game.hostActionInProgress) {
             game.messages.alert(R.string.stream_bitrate_busy, Toast.LENGTH_SHORT);
             return applied;
@@ -388,13 +536,13 @@ final class GameAdaptation {
     }
 
     /** The settings the next start of this game would use, on the network and screen this stream started on. */
-    private PreferenceConfiguration nextStart() {
+    PreferenceConfiguration nextStart() {
         String pc = game.getIntent().getStringExtra(Game.EXTRA_PC_UUID);
         StreamLayers.Result started = game.prefConfig.layers;
         return PreferenceConfiguration.readPreferences(game, pc, HostCapabilityCache.load(game, pc),
                 AppStreamSettings.profileUuid(game.app), AppStreamSettings.profileStableId(game.app),
                 AppStreamSettings.profileId(game.app), started == null ? null : started.network,
-                started == null ? null : started.screen);
+                started == null ? null : started.screen, started == null ? null : started.startProfile());
     }
 
     /**
@@ -421,7 +569,7 @@ final class GameAdaptation {
                 + next.layers.bitrateLayer);
     }
 
-    private boolean pyroWave() {
+    boolean pyroWave() {
         return game.decoderRenderer != null
                 && (game.decoderRenderer.getActiveVideoFormat() & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0;
     }
@@ -435,10 +583,12 @@ final class GameAdaptation {
         game.qualityAutoBitrate = false;
         final Object actionToken = beginHostAction(game);
         final int generation = game.foregroundGeneration;
+        manualSending = true;
         new Thread(() -> {
             try {
                 int applied = connection.setBitrate(kbps);
                 game.runOnUiThread(() -> {
+                    manualSending = false;
                     if (!game.connected || game.conn != connection || game.isFinishing()) {
                         return;
                     }
@@ -447,7 +597,7 @@ final class GameAdaptation {
                     game.sessionManualBitrate = applied;
                     game.menuActions.refreshPresetLabel();
                     game.healthOriginalBitrate = game.healthTrialBitrate = 0;
-                    game.menuActions.showStartBitrate();
+                    game.menuActions.refreshBitrate();
                     // The open menu's slider shows the rate it asked for; one the host changed is news.
                     boolean onSlider = applied == kbps && game.menuActions.streamMenuOpen();
                     if (game.foreground && generation == game.foregroundGeneration && !onSlider) {
@@ -456,11 +606,13 @@ final class GameAdaptation {
                 });
             } catch (IOException | XmlPullParserException | RuntimeException e) {
                 game.runOnUiThread(() -> {
+                    manualSending = false;
                     if (game.connected && game.conn == connection && !game.isFinishing()
                             && restoreAuto && !isAdaptiveBitrateEnabled() && game.sessionManualBitrate == 0) {
                         game.qualityAutoBitrate = prevQualityAuto;
                         setAdaptiveBitrateEnabled(true, false);
                     }
+                    if (game.connected && game.conn == connection && !game.isFinishing()) game.menuActions.refreshBitrate();
                 });
                 showHostActionError(e, generation);
             } finally {
@@ -621,6 +773,7 @@ final class GameAdaptation {
                     if (game.connected && game.conn == connection && !game.isFinishing()) {
                         clientTookBitrate = true;
                         if (game.adaptiveBitrate == controller && game.pyroWaveBitrate == pyroController) {
+                            if (details == null) noteSmootherRate(game.currentBitrate, applied);
                             bitrateOverHttp(applied);
                             game.adaptiveBitrateRetryAt = 0;
                             adaptiveBitrateClaimFailures = 0;
@@ -657,6 +810,7 @@ final class GameAdaptation {
                             LimeLog.warning("Automatic bitrate: the host reports no encoder bitrate; off for this stream");
                             game.qualityAutoBitrate = false;
                             setAdaptiveBitrateEnabled(false, false);
+                            game.menuActions.refreshBitrate();
                             if (game.foreground && game.connected && !game.isFinishing()) {
                                 game.messages.alert(R.string.stream_auto_bitrate_unavailable, Toast.LENGTH_LONG);
                             }

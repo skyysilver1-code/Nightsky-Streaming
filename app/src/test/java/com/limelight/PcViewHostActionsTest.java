@@ -11,6 +11,7 @@ import androidx.appcompat.app.AlertDialog;
 
 import com.limelight.PcViewLifecycleTest.Library;
 import com.limelight.PcViewTestSupport.Input;
+import com.limelight.computers.HostFailureDialog;
 import com.limelight.computers.HostMenuFixture;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.PairingManager;
@@ -145,7 +146,7 @@ public class PcViewHostActionsTest {
             String reason = screen.getString(R.string.pair_incorrect_pin);
             showResult(actions, attempt, false, reason, pc);
             AlertDialog failure = (AlertDialog) ShadowDialog.getLatestDialog();
-            assertEquals(reason, text(failure, android.R.id.message));
+            HostFailureDialog.check(failure, reason);
             failure.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             AlertDialog retry = ReflectionHelpers.getField(actions, "pairingDialog");
@@ -419,8 +420,7 @@ public class PcViewHostActionsTest {
                 assertFalse(pinDialog.isShowing());
                 AlertDialog failure = (AlertDialog) ShadowDialog.getLatestDialog();
                 assertTrue(failure.isShowing());
-                assertEquals(screen.getString(R.string.pair_connection_fix),
-                        ((TextView) failure.findViewById(android.R.id.message)).getText().toString());
+                HostFailureDialog.check(failure, screen.getString(R.string.pair_connection_fix));
                 assertTrue(ReflectionHelpers.<Boolean>getField(screen, "runningPolling"));
 
                 failure.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
@@ -451,8 +451,7 @@ public class PcViewHostActionsTest {
                 AlertDialog again = (AlertDialog) ShadowDialog.getLatestDialog();
                 assertNotSame(failure, again);
                 assertTrue(again.isShowing());
-                assertEquals(screen.getString(R.string.pair_connection_fix),
-                        ((TextView) again.findViewById(android.R.id.message)).getText().toString());
+                HostFailureDialog.check(again, screen.getString(R.string.pair_connection_fix));
                 assertNull(ReflectionHelpers.getField(screen.hostActions(), "pairingRequest"));
                 assertTrue(ReflectionHelpers.<Boolean>getField(screen, "runningPolling"));
             } finally {
@@ -460,6 +459,59 @@ public class PcViewHostActionsTest {
                 if (worker != null) worker.join(5000);
             }
         }
+    }
+
+    @Test
+    public void hiddenDevicesReturnByKeyAndCanAlwaysBeRevealed() {
+        ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+        try {
+            Library screen = controller.get();
+            ComputerDetails paired = pc("a", "Office", ComputerDetails.State.ONLINE, PairingManager.PairState.PAIRED);
+            ComputerDetails found = pc("b", "Office", ComputerDetails.State.ONLINE, PairingManager.PairState.NOT_PAIRED);
+            support.report(paired);
+            support.report(found);
+            GridView grid = screen.findViewById(R.id.fragmentView);
+            assertEquals(2, grid.getCount());
+            changeVisibility(screen, "b", R.string.hide_device);
+            assertEquals(1, grid.getCount());
+            assertSame(screen.findComputer("a"), grid.getItemAtPosition(0));
+            changeVisibility(screen, "a", R.string.hide_device);
+            assertEquals(0, grid.getCount());
+            assertEquals(PairingManager.PairState.PAIRED, paired.pairState);
+            controller.pause().stop().destroy();
+            controller = support.emptyScreen(new CountDownLatch(0));
+            screen = controller.get();
+            found.name = "Renamed";
+            found.activeAddress = new ComputerDetails.AddressTuple("192.0.2.9", 47989);
+            support.report(found);
+            support.report(paired);
+            support.report(found);
+            grid = screen.findViewById(R.id.fragmentView);
+            assertEquals(0, grid.getCount());
+            TextView reveal = screen.findViewById(R.id.show_hidden_devices);
+            assertTrue(reveal.isShown());
+            assertEquals(screen.getString(R.string.show_hidden_devices, 2), reveal.getText().toString());
+            reveal.performClick();
+            assertEquals(2, grid.getCount());
+            changeVisibility(screen, "b", R.string.unhide_device);
+            reveal.performClick();
+            assertEquals(1, grid.getCount());
+            assertSame(screen.findComputer("b"), grid.getItemAtPosition(0));
+            reveal.performClick();
+            changeVisibility(screen, "a", R.string.unhide_device);
+            assertFalse(reveal.isShown());
+            assertEquals(2, grid.getCount());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    private static void changeVisibility(Library screen, String key, int action) {
+        screen.showComputerMenu(screen.findComputer(key));
+        com.limelight.ui.ActionSheet menu = (com.limelight.ui.ActionSheet) ShadowDialog.getLatestDialog();
+        HostMenuFixture.open(menu, R.string.host_menu_manage);
+        assertTrue(HostMenuFixture.button(menu, action).performClick());
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
     }
 
     @Test
@@ -606,6 +658,7 @@ public class PcViewHostActionsTest {
                     java.util.List<String> actions = new java.util.ArrayList<>();
                     collectActions(sheet.findViewById(android.R.id.content), actions);
                     assertTrue(where + ": " + actions, actions.contains(screen.getString(R.string.host_menu_rename)));
+                    assertTrue(where + ": " + actions, actions.contains(screen.getString(R.string.hide_device)));
                     assertTrue(where + ": " + actions, actions.contains(screen.getString(R.string.pcview_menu_delete_pc)));
                     sheet.dismiss();
                     Shadows.shadowOf(Looper.getMainLooper()).idle();
@@ -757,8 +810,7 @@ public class PcViewHostActionsTest {
             AlertDialog offline = ReflectionHelpers.getField(actions, "errorDialog");
             assertNotSame(failure, offline);
             assertTrue(offline.isShowing());
-            assertEquals(screen.getString(R.string.pair_pc_offline),
-                    ((android.widget.TextView) offline.findViewById(android.R.id.message)).getText().toString());
+            HostFailureDialog.check(offline, screen.getString(R.string.pair_pc_offline));
         } finally {
             controller.pause().stop().destroy();
             if (worker != null) worker.join(5000);

@@ -120,6 +120,11 @@ impl LibraryCacheStore {
     }
 
     pub fn has_any(&self) -> bool {
+        self.has_any_except(&[])
+    }
+
+    pub fn has_any_except(&self, excluded: &[String]) -> bool {
+        let excluded: std::collections::HashSet<_> = excluded.iter().map(|id| self.path_for(id)).collect();
         let _guard = self.lock.lock();
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return false;
@@ -127,6 +132,7 @@ impl LibraryCacheStore {
         entries.flatten().any(|entry| {
             let path = entry.path();
             path.extension().and_then(|e| e.to_str()) == Some("json")
+                && !excluded.contains(&path)
                 && fs::read_to_string(&path)
                     .ok()
                     .and_then(|text| parse_cached_entry(&text))
@@ -303,6 +309,32 @@ impl FavouritesStore {
     pub fn list(&self) -> Vec<Favourite> {
         let _guard = self.file.lock();
         self.read_locked()
+    }
+
+    /// Only a complete snapshot may remove launcher entries. A missing file is not an explicit [].
+    pub fn export_snapshot(&self) -> Option<Vec<Favourite>> {
+        let _guard = self.file.try_lock().ok()?;
+        serde_json::from_str(&self.file.read_text()?).ok()
+    }
+
+    /// False requests confirmation before the first empty export. Never replace
+    /// unreadable stars, a recovery copy, or stars added while the prompt was up.
+    pub fn prepare_export(&self, confirm_empty: bool) -> Result<bool, String> {
+        let _guard = self.file.try_lock()?;
+        if let Some(text) = self.file.read_text() {
+            serde_json::from_str::<Vec<Favourite>>(&text).map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        for path in [self.file.path(), &self.backup_path()] {
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err("Favourites unavailable".into()),
+            }
+        }
+        if confirm_empty {
+            self.write_locked(&[])?;
+        }
+        Ok(confirm_empty)
     }
 
     /// Keep a concurrent toggle from being overwritten by a stale repair.

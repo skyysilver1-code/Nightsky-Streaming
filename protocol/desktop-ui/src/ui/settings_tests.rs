@@ -43,12 +43,7 @@ fn open_page(f: &mut Frames, section: &str) {
 /// The entries of the list of sections, beside the rows or a page of its own, top to bottom: the
 /// sections, Profiles and "More settings". The page's own title is not one of them.
 fn rail_entries(f: &Frames) -> Vec<&str> {
-    let named = |t: &str| {
-        SETTINGS_SECTIONS.contains(&t)
-            || t == "Essentials"
-            || t == "Profiles"
-            || t == "More settings"
-    };
+    let named = |t: &str| SETTINGS_SECTIONS.contains(&t) || t == "Profiles" || t == "More settings";
     let small = f
         .placed
         .iter()
@@ -71,9 +66,8 @@ fn rail_entries(f: &Frames) -> Vec<&str> {
     entries.into_iter().map(|e| e.0).collect()
 }
 
-const RAIL_SIMPLE: [&str; 7] = [
-    "Essentials",
-    "Recommended",
+const RAIL_SIMPLE: [&str; 6] = [
+    "Quick settings",
     "Controller",
     "Mouse & keyboard",
     "Audio",
@@ -82,9 +76,8 @@ const RAIL_SIMPLE: [&str; 7] = [
 ];
 /// The list unfolded at the defaults: Debug is listed only on request
 /// (`debug_is_listed_on_request_or_while_a_debug_setting_is_changed`).
-const RAIL_ALL: [&str; 12] = [
-    "Essentials",
-    "Recommended",
+const RAIL_ALL: [&str; 11] = [
+    "Quick settings",
     "Controller",
     "Mouse & keyboard",
     "Audio",
@@ -94,50 +87,86 @@ const RAIL_ALL: [&str; 12] = [
     "Video",
     "Display & image",
     "Streaming",
-    "Advanced",
+    "Expert",
 ];
 
-/// A first visit opens Essentials and lists the four sections most people need;
+#[test]
+fn quick_screen_details_return_to_the_button_on_back() {
+    for (width, toolbar) in [(700.0, false), (700.0, true), (1280.0, false)] {
+        let mut f = fresh_settings(width);
+        open_page(&mut f, "Quick settings");
+        click_text(&mut f, "Details");
+        assert_eq!(f.l.settings_view.section, "Video");
+        if toolbar {
+            let back = f.ctx.read_response(Id::unique("back")).expect("Back");
+            f.click_at(back.rect.center(), egui::PointerButton::Primary);
+        } else {
+            f.press(Key::Escape);
+        }
+        assert_eq!(f.l.settings_view.section, "Quick settings");
+        assert!(focus_shows(&f, "Details"), "at {width}");
+    }
+}
+
+#[test]
+fn direct_video_back_returns_to_the_section_list() {
+    let mut f = fresh_settings(700.0);
+    click_text(&mut f, "More settings");
+    open_page(&mut f, "Video");
+    f.press(Key::Escape);
+    assert!(!f.l.settings_view.page_open && focus_shows(&f, "Video"));
+}
+
+#[test]
+fn rail_selection_cancels_the_quick_settings_return() {
+    let mut f = fresh_settings(1280.0);
+    click_text(&mut f, "Details");
+    assert_eq!(f.l.settings_view.section, "Video");
+    click_text(&mut f, "Audio");
+    assert_eq!(f.l.settings_view.section, "Audio");
+    assert!(!f.l.escape_search());
+}
+
+/// A first visit opens Quick settings and lists the five main sections.
 /// More settings unfolds Profiles and the sections of detail under them, and folds them again.
 #[test]
 fn the_list_is_simple_first_and_more_settings_unfolds_the_rest() {
     for width in [1280.0, 800.0] {
         let mut f = fresh_settings(width);
-        assert_eq!(f.l.settings_view.section, "Essentials", "at {width}");
-        assert!(shows(&f, "Essentials") && shows(&f, "All PCs and games"));
-        assert!(!shows(&f, "Manage profiles") && !shows(&f, "Stream smoothness"));
+        assert_eq!(f.l.settings_view.section, "Quick settings", "at {width}");
+        assert!(shows(&f, "Quick settings") && shows(&f, "All PCs and games"));
+        assert!(!shows(&f, "Manage profiles"));
+        assert_eq!(shows(&f, "Stream smoothness"), width >= 860.0);
         assert_eq!(rail_entries(&f), RAIL_SIMPLE, "at {width}");
         // A narrow window shows the list alone; the section is a page after it.
         let narrow = width < 860.0;
         assert_eq!(setting_keys(&f).is_empty(), narrow, "at {width}");
-        open_page(&mut f, "Essentials");
+        open_page(&mut f, "Quick settings");
         assert_eq!(
             setting_keys(&f),
             [
-                "width",
-                "fps",
-                "hdr",
-                "codec",
-                "frame_pacing",
+                "simple_smoothness",
                 "bitrate_kbps",
-                "lower_bitrate",
+                "simple_picture",
+                "simple_hdr",
                 "audio",
-                "controllers"
+                "microphone",
+                "controllers",
             ]
         );
-        // Every row stands in one of the three groups, at any width.
+        // Every row stands in one of the four groups, at any width.
         let heads: Vec<&str> = f
             .drawn
             .iter()
             .map(String::as_str)
-            .filter(|t| ["Picture", "Connection", "Sound and input"].contains(t))
+            .filter(|t| ["Smoothness", "Picture", "Sound", "Controls"].contains(t))
             .collect();
         assert_eq!(
             heads,
-            ["Picture", "Connection", "Sound and input"],
+            ["Smoothness", "Picture", "Sound", "Controls"],
             "at {width}"
         );
-        assert!(shows(&f, "Essentials") && shows(&f, "All PCs and games"));
+        assert!(shows(&f, "Quick settings") && shows(&f, "All PCs and games"));
         if narrow {
             f.press(Key::Escape);
         }
@@ -156,7 +185,7 @@ fn the_list_is_simple_first_and_more_settings_unfolds_the_rest() {
         // never hides what the rows show.
         click_text(&mut f, "More settings");
         assert_eq!(rail_entries(&f), RAIL_SIMPLE, "at {width}");
-        assert_eq!(f.l.settings_view.section, "Essentials", "at {width}");
+        assert_eq!(f.l.settings_view.section, "Quick settings", "at {width}");
     }
 }
 
@@ -173,34 +202,41 @@ fn essentials_keep_defaults_separate_from_pc_and_game_edits() {
         f.size = vec2(1280.0, 1200.0);
         f.l.go(Screen::Settings);
         f.settle();
-        let row = f
-            .placed
-            .iter()
-            .find(|(t, ..)| t == "Automatic bitrate")
-            .map(|p| p.1)
-            .expect("the bitrate's row");
+        // A focused row reveals its hint and moves the following controls. Use the
+        // live selector position instead of the label's position before the first move.
+        let mut target = None;
         for _ in 0..12 {
-            let at = f
+            let focus = f
                 .ctx
                 .memory(|m| m.focused())
-                .and_then(|id| f.ctx.read_response(id))
-                .map(|r| r.rect.center().y);
-            if at.is_some_and(|y| (y - row.center().y).abs() < 24.0) {
+                .and_then(|id| f.ctx.read_response(id));
+            let row = f.placed.iter().find(|(t, ..)| t == "Bitrate").unwrap().1;
+            if let Some(focus) = focus
+                && f.placed.iter().any(|(t, r, _)| {
+                    t == "Auto" && in_row(&f, row, *r) && focus.rect.contains(r.center())
+                })
+            {
+                target = Some(focus);
                 break;
             }
             f.press(Key::ArrowDown);
+            f.settle();
         }
-        let toggle = f
-            .ctx
-            .memory(|m| m.focused())
-            .and_then(|id| f.ctx.read_response(id))
-            .expect("bitrate switch");
+        let selector = target.expect("D-pad reaches the bitrate selector");
         assert!(
-            toggle.rect.height() >= 48.,
+            selector.rect.height() >= 48.,
             "touch target {:?}",
-            toggle.rect
+            selector.rect
         );
         f.press(Key::Enter);
+        f.settle();
+        assert!(shows(&f, "Adjust sooner") && shows(&f, "Manual"));
+        click_last(&mut f, "Manual");
+        f.settle();
+        assert_eq!(
+            f.l.settings.lower_bitrate,
+            nightjar_policy::choices::LowerBitrate::Keep
+        );
         assert!(f.l.settings.bitrate_kbps > 0 && shows(&f, "Bitrate"));
         let defaults = f.l.settings.clone();
         click_text(&mut f, "All PCs and games");
@@ -224,10 +260,7 @@ fn essentials_keep_defaults_separate_from_pc_and_game_edits() {
                 Screen::HostSettings(pc)
             }
         );
-        assert!(shows(
-            &f,
-            "Only settings you change here override your defaults."
-        ));
+        assert!(shows(&f, "Settings you leave unchanged use your defaults."));
         assert!(f.l.edit_overrides.is_empty() && f.l.settings == defaults);
     }
 }
@@ -393,11 +426,11 @@ fn per_section_more_fold_is_remembered_and_customized_folded_rows_stay_visible()
     );
 
     // Customized MCP rows in Advanced stay surfaced above the fold while uncustomized MCP rows
-    // remain behind "More Advanced settings" when Advanced has structural main rows (#422).
+    // remain behind "More Expert settings" when Advanced has structural main rows (#422).
     let mut adv = fresh_settings(1280.0);
     adv.l.settings.mcp_computer_use_enabled = true;
     adv.l.settings.mcp_require_session_approval = false;
-    adv.l.settings_view.section = "Advanced";
+    adv.l.settings_view.section = "Expert";
     adv.settle();
     assert!(
         shows(&adv, "Enable MCP computer use") && shows(&adv, "Require session approval"),
@@ -405,11 +438,11 @@ fn per_section_more_fold_is_remembered_and_customized_folded_rows_stay_visible()
         adv.drawn
     );
     if let Some(more_adv) = fold_words(&adv) {
-        assert!(more_adv.starts_with("More Advanced settings"), "{more_adv}");
+        assert!(more_adv.starts_with("More Expert settings"), "{more_adv}");
         click_text(&mut adv, &more_adv);
         assert!(
             shows(&adv, "Human takeover cooldown") && shows(&adv, "Max agent actions per second"),
-            "expanding More Advanced settings reveals the remaining default rows: {:?}",
+            "expanding More Expert settings reveals the remaining default rows: {:?}",
             adv.drawn
         );
     } else {
@@ -471,7 +504,7 @@ fn a_pcs_settings_do_not_unfold_the_main_list() {
     assert_eq!(f.l.settings_view.section, "Video");
     f.l.go(Screen::Settings);
     f.settle();
-    assert_eq!(f.l.settings_view.section, "Essentials");
+    assert_eq!(f.l.settings_view.section, "Quick settings");
     assert_eq!(rail_entries(&f), RAIL_SIMPLE);
     // The fold stays open but a new visit goes back to the defaults.
     click_text(&mut f, "More settings");
@@ -480,7 +513,7 @@ fn a_pcs_settings_do_not_unfold_the_main_list() {
     f.settle();
     f.l.go(Screen::Settings);
     f.settle();
-    assert_eq!(f.l.settings_view.section, "Essentials");
+    assert_eq!(f.l.settings_view.section, "Quick settings");
     assert_eq!(rail_entries(&f), RAIL_ALL);
 }
 
@@ -492,7 +525,7 @@ fn a_pcs_settings_list_every_section_without_a_fold() {
     let id = f.hosts.list[0].id;
     f.l.open_host_settings(id, &f.hosts.list[0]);
     f.settle();
-    // Debug by the same rule as Settings (`a_pcs_settings_list_debug_by_the_same_rule`); Advanced only holds app-global keys.
+    // Expert includes the PC's codec settings. Debug follows the same rule as in main Settings.
     assert_eq!(
         rail_entries(&f),
         [
@@ -501,7 +534,8 @@ fn a_pcs_settings_list_every_section_without_a_fold() {
             "Controller",
             "Mouse & keyboard",
             "Audio",
-            "Streaming"
+            "Streaming",
+            "Expert"
         ]
     );
 }
@@ -667,6 +701,109 @@ fn click_last(f: &mut Frames, text: &str) -> Vec<Command> {
     f.click_at(at, egui::PointerButton::Primary)
 }
 
+/// The stops of the line in the row labelled `label`: their words, whether each is the marked one, and
+/// where they are.
+fn stops(f: &mut Frames, label: &str) -> Vec<(String, bool, Rect)> {
+    f.ctx.enable_accesskit();
+    f.frame(Vec::new());
+    let name = format!("{label}: ");
+    let nodes = &f.access.as_ref().expect("AccessKit is on").nodes;
+    nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::Role::RadioButton)
+        .filter_map(|(_, node)| {
+            let words = node.label()?.strip_prefix(&name)?;
+            let at = node.bounds().expect("laid out");
+            let at = Rect::from_min_max(
+                pos2(at.x0 as f32, at.y0 as f32),
+                pos2(at.x1 as f32, at.y1 as f32),
+            );
+            let on = node.toggled() == Some(egui::accesskit::Toggled::True);
+            Some((words.to_owned(), on, at))
+        })
+        .collect()
+}
+
+/// The marked stop of the line in the row labelled `label`; None while the settings match none.
+fn marked_stop(f: &mut Frames, label: &str) -> Option<String> {
+    let stops = stops(f, label);
+    assert!(!stops.is_empty(), "{label} has no line: {:?}", f.drawn);
+    let mut marked = stops.into_iter().filter(|(_, on, _)| *on);
+    let first = marked.next().map(|(words, ..)| words);
+    assert!(marked.next().is_none(), "{label}: one stop at most");
+    first
+}
+
+/// Clicks the stop `words` of the line in the row labelled `label`.
+fn click_stop(f: &mut Frames, label: &str, words: &str) -> Vec<Command> {
+    let stops = stops(f, label);
+    let at = stops
+        .iter()
+        .find(|(name, ..)| name == words)
+        .unwrap_or_else(|| panic!("{words:?} is not on {label}: {stops:?}"))
+        .2
+        .center();
+    f.click_at(at, egui::PointerButton::Primary)
+}
+
+/// Clicks the Reset of the row labelled `label` whose line stands under its name; false where it has none.
+fn reset_line(f: &mut Frames, label: &str) -> bool {
+    let stops = stops(f, label);
+    let line = stops
+        .iter()
+        .map(|(.., at)| *at)
+        .reduce(|a, b| a | b)
+        .unwrap_or_else(|| panic!("{label} has no line: {:?}", f.drawn));
+    let at = f
+        .placed
+        .iter()
+        .find(|(t, at, _)| t == "Reset" && line.y_range().contains(at.center().y))
+        .map(|(_, at, _)| at.center());
+    if let Some(at) = at {
+        f.click_at(at, egui::PointerButton::Primary);
+    }
+    at.is_some()
+}
+
+/// Selecting the current scope gives focus back to its trigger. On webOS
+/// the Magic Remote pointer hides the ring, the remote arrows and D-pad restore it.
+#[test]
+fn webos_pointer_click_hides_the_scope_ring_until_navigation() {
+    use crate::input_source::InputSource;
+    let mut f = fresh_settings(1280.0);
+    f.l.tv = true;
+    f.size = vec2(1280.0, 720.0);
+    let scope = "All PCs and games";
+    let ring = |f: &Frames| !meshes_holding(&f.shapes, shade::FOCUS_RING_COLOR.get()).is_empty();
+    for nav in [
+        InputSource::Remote,
+        InputSource::Pad(crate::glyphs::Style::Xbox),
+    ] {
+        f.l.input_source = InputSource::None;
+        f.l.clicked = true;
+        f.l.set_pointer_context(&f.ctx, Default::default());
+        f.settle();
+        click_text(&mut f, scope);
+        assert!(shows(&f, "Manage profiles"));
+        click_last(&mut f, scope);
+        assert!(!shows(&f, "Manage profiles"));
+        assert_eq!(
+            f.ctx.memory(|m| m.focused()),
+            Some(Id::unique("settings-scope"))
+        );
+        assert!(!ring(&f));
+
+        f.l.input_source = nav;
+        f.l.set_pointer_context(&f.ctx, Default::default());
+        f.press(Key::ArrowDown);
+        assert!(ring(&f), "{nav:?}");
+        f.l.input_source = InputSource::None;
+        f.l.set_pointer_context(&f.ctx, Default::default());
+        f.frame(vec![egui::Event::PointerMoved(pos2(5.0, 5.0))]);
+        assert!(ring(&f), "motion after {nav:?}");
+    }
+}
+
 /// Presses `key` until focus lands on the widget drawn with `text`. False when it never does.
 fn focus_to(f: &mut Frames, key: Key, text: &str) -> bool {
     for _ in 0..16 {
@@ -784,6 +921,114 @@ fn the_search_finds_rows_in_every_section_and_says_when_nothing_matches() {
         f.l.settings_view.query.is_empty() && shows(&f, "Resolution"),
         "Clear search goes back to the section: {:?}",
         f.drawn
+    );
+}
+
+/// The rows are not offered in a Flatpak, on a phone or on a TV.
+#[test]
+fn client_command_rows_are_hidden_when_this_nightjar_does_not_offer_them() {
+    let mut f = settings_with(Settings::default());
+    f.l.settings_view.query = "command".into();
+    f.settle();
+    for row in ["Start command", "End command", "Wait until finished"] {
+        assert!(shows(&f, row), "{row}: {:?}", f.drawn);
+    }
+    f.l.client_commands = false;
+    f.settle();
+    assert!(
+        !shows(&f, "Start command")
+            && !shows(&f, "End command")
+            && !shows(&f, "Wait until finished"),
+        "{:?}",
+        f.drawn
+    );
+}
+
+#[test]
+fn command_fields_clamp_to_narrow_width_and_wait_row_requires_start_command() {
+    let mut f = settings_with(Settings::default());
+    f.l.settings_view.section = "Streaming";
+    f.settle();
+    assert!(
+        !shows(&f, "Start command")
+            && !shows(&f, "End command")
+            && !shows(&f, "Wait until finished"),
+        "Start and end commands should be folded under More at defaults: {:?}",
+        f.drawn
+    );
+
+    // Opening Streaming's More fold reveals Start/End commands while keeping Wait until finished hidden until needed.
+    let more_label = fold_words(&f).expect("More Streaming settings fold row");
+    click_text(&mut f, &more_label);
+    f.settle();
+    assert!(
+        shows(&f, "Start command") && shows(&f, "End command"),
+        "expected Start and End commands inside Streaming's More fold: {:?}",
+        f.drawn
+    );
+    assert!(
+        !shows(&f, "Wait until finished"),
+        "Wait until finished should be hidden while Start command is empty: {:?}",
+        f.drawn
+    );
+
+    // Turning Wait until finished on without a Start command keeps the row visible with its note.
+    f.l.settings.client_command_start = "   ".into();
+    f.l.settings.client_command_wait = true;
+    f.settle();
+    assert!(shows(&f, "Wait until finished"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Not used without Start command"),
+        "expected applicability note when Start command is blank: {:?}",
+        f.drawn
+    );
+
+    // Setting a Start command makes Wait until finished apply cleanly without the unused note.
+    f.l.settings.client_command_start = "echo hi".into();
+    f.settle();
+    assert!(shows(&f, "Wait until finished"), "{:?}", f.drawn);
+    assert!(
+        !shows(&f, "Not used without Start command"),
+        "note must clear once Start command is non-empty: {:?}",
+        f.drawn
+    );
+
+    // On a narrow window, Start/End command inputs and the SteamGridDB key input stay within bounds.
+    f.size = vec2(280.0, 4000.0);
+    f.l.settings_view.page_open = true;
+    f.settle();
+    let start_rect = f
+        .ctx
+        .read_response(Id::unique("client command start"))
+        .expect("start command input")
+        .rect;
+    let end_rect = f
+        .ctx
+        .read_response(Id::unique("client command end"))
+        .expect("end command input")
+        .rect;
+    assert!(
+        start_rect.right() <= f.size.x && start_rect.width() < 280.0,
+        "Start command TextEdit overflowed narrow window: {start_rect:?}"
+    );
+    assert!(
+        end_rect.right() <= f.size.x && end_rect.width() < 280.0,
+        "End command TextEdit overflowed narrow window: {end_rect:?}"
+    );
+
+    f.size = vec2(240.0, 4000.0);
+    f.l.game_info_keys.steamgriddb = "sample-key".into();
+    f.l.settings_view.section = "Expert";
+    f.l.settings_view.page_open = true;
+    f.settle();
+    let art_rect = f
+        .ctx
+        .read_response(Id::unique("game info artwork key"))
+        .expect("SteamGridDB key input")
+        .rect;
+    assert!(
+        art_rect.right() <= f.size.x && art_rect.width() < 240.0,
+        "SteamGridDB TextEdit overflowed narrow window: {art_rect:?}"
     );
 }
 
@@ -908,6 +1153,47 @@ fn a_section_opens_from_its_entry_by_mouse_and_by_controller() {
     );
 }
 
+#[test]
+fn controller_overlay_and_color_tuning_open_with_their_sections_more_row() {
+    let mut f = settings_with(Settings {
+        overlay: true,
+        ..Settings::default()
+    });
+    for (section, main, tuning) in [
+        (
+            "Controller",
+            "rumble_feel",
+            &["trigger_deadzone", "stream_menu_buttons"][..],
+        ),
+        (
+            "Streaming",
+            "overlay",
+            &["overlay_position", "overlay_size", "overlay_panel_opacity"],
+        ),
+        ("Expert", "codec", &["prefer_yuv444", "sdr_10bit"]),
+    ] {
+        in_section(&mut f, section);
+        let closed = setting_keys(&f);
+        assert!(closed.contains(&main), "{section}: {closed:?}");
+        let more = fold_words(&f).expect("a More row");
+        click_text(&mut f, &more);
+        let open = &f.l.settings_view.drawn;
+        for key in tuning {
+            assert!(!closed.contains(key), "{section}: {closed:?}");
+            assert!(open.contains(&(*key, true)), "{section}: {open:?}");
+        }
+        let first = open.iter().position(|(_, folded)| *folded).unwrap();
+        assert!(
+            open[first..].iter().all(|(key, _)| !main_row(key)),
+            "{section}: {open:?}"
+        );
+    }
+    f.l.settings.hdr = true;
+    f.settle();
+    assert!(f.l.settings_view.drawn.contains(&("hdr_format", true)));
+    assert!(!setting_keys(&f).contains(&"sdr_10bit"));
+}
+
 /// Each section shows its main rows (Android's `settings_tiers.xml`), then one row that says how
 /// many more it holds and opens them; it closes them again. A search finds folded rows anyway.
 #[test]
@@ -926,13 +1212,13 @@ fn a_sections_fold_counts_its_rows_and_opens_and_closes() {
         "only main rows: {:?}",
         f.l.settings_view.drawn
     );
-    assert!(!shows(&f, "4:4:4 full color"), "{:?}", f.drawn);
+    assert!(!shows(&f, "Frame Warp"), "{:?}", f.drawn);
     let more = fold_words(&f).expect("Video has a fold");
     click_text(&mut f, &more);
     assert!(
         f.l.settings_view.more[video]
             && shows(&f, "Fewer Video settings")
-            && shows(&f, "4:4:4 full color"),
+            && shows(&f, "Frame Warp"),
         "{:?}",
         f.drawn
     );
@@ -963,15 +1249,15 @@ fn a_sections_fold_counts_its_rows_and_opens_and_closes() {
     click_text(&mut f, "Video");
     click_text(&mut f, "Fewer Video settings");
     assert!(
-        !f.l.settings_view.more[video] && !shows(&f, "4:4:4 full color"),
+        !f.l.settings_view.more[video] && !shows(&f, "Frame Warp"),
         "{:?}",
         f.drawn
     );
     // The search finds a folded row, and draws no fold.
-    f.l.settings_view.query = "colored text".into();
+    f.l.settings_view.query = "frame warp".into();
     f.settle();
     assert!(
-        shows(&f, "4:4:4 full color") && fold_words(&f).is_none(),
+        shows(&f, "Frame Warp") && fold_words(&f).is_none(),
         "{:?}",
         f.drawn
     );
@@ -1095,7 +1381,7 @@ fn a_rows_hint_shows_on_hover_and_focus_only() {
     let mut f = settings_with(Settings::default());
     let (size_hint, rate_hint) = (
         "Video resolution sent by the PC. Higher looks sharper but needs more bandwidth and decoding power.",
-        "Stream frame rate (FPS). Higher looks smoother but needs more bandwidth and decoding power.",
+        "Higher frame rates look smoother and use more bandwidth and decoding power.",
     );
     // Resolution has focus on arrival.
     assert!(
@@ -1327,21 +1613,21 @@ fn a_pcs_row_says_whether_it_follows_the_main_settings_or_its_own() {
     );
     for text in [
         "1 setting is set here.",
-        "Only settings you change here override your defaults.",
+        "Settings you leave unchanged use your defaults.",
         "From main settings",
         "For this PC",
         &format!("Otherwise {main_fps}"),
-        "Reset",
+        "Use default",
     ] {
         assert!(shows(&f, text), "{text}: {:?}", f.drawn);
     }
     // Resetting Frame rate gives the row back to the main settings without leaving the PC scope.
-    click_value(&mut f, "Frame rate", "Reset");
+    click_value(&mut f, "Frame rate", "Use default");
     assert!(
         f.l.edit_overrides.is_empty()
             && shows(&f, "Using main settings")
-            && shows(&f, "Only settings you change here override your defaults.")
-            && !shows(&f, "Reset overrides"),
+            && shows(&f, "Settings you leave unchanged use your defaults.")
+            && !shows(&f, "Use defaults"),
         "{:?}",
         f.drawn
     );
@@ -1423,7 +1709,7 @@ fn a_section_without_matches_shows_no_count_and_opens_from_its_entry() {
         f.l.settings_view.query
     );
     assert!(
-        shows(&f, "Video scaling") && !shows(&f, "Automatic bitrate"),
+        shows(&f, "Video scaling") && !shows(&f, "Bitrate"),
         "{:?}",
         f.drawn
     );
@@ -1435,7 +1721,7 @@ fn profiles_sit_above_the_sections_and_open_their_page() {
     let mut f = settings_with(Settings::default());
     // Above the sections of detail, under More settings.
     assert_eq!(
-        rail_entries(&f)[6..9],
+        rail_entries(&f)[5..8],
         ["More settings", "Profiles", "Video"],
         "{:?}",
         f.drawn
@@ -1467,7 +1753,7 @@ fn a_pcs_row_captures_on_edit_and_resets_with_a_named_button() {
     f.l.open_host_settings(id, &f.hosts.list[0]);
     f.settle();
     assert!(
-        shows(&f, "Using main settings") && !shows(&f, "Reset"),
+        shows(&f, "Using main settings") && !shows(&f, "Use default"),
         "{:?}",
         f.drawn
     );
@@ -1525,7 +1811,7 @@ fn a_pcs_rows_stay_compact_and_align_provenance_under_each_label() {
     let bitrate = f
         .placed
         .iter()
-        .find(|(t, ..)| t == "Automatic bitrate")
+        .find(|(t, ..)| t == "Bitrate")
         .expect("row")
         .1;
     let from = f
@@ -1534,12 +1820,12 @@ fn a_pcs_rows_stay_compact_and_align_provenance_under_each_label() {
         .filter(|(t, r, _)| t == "From main settings" && r.top() >= bitrate.bottom() - 1.0)
         .map(|p| p.1)
         .min_by(|a, b| a.top().total_cmp(&b.top()))
-        .expect("From main settings under Automatic bitrate");
+        .expect("From main settings under Bitrate");
     assert!(
         (from.left() - bitrate.left()).abs() < 2.0 && from.top() - bitrate.bottom() < 12.0,
         "provenance aligns tightly under label: label={bitrate:?} from={from:?}"
     );
-    // Customized row: "Reset" aligns vertically beside "120 fps".
+    // Customized row: "Use default" aligns vertically beside "120 fps".
     let value = f
         .placed
         .iter()
@@ -1549,8 +1835,8 @@ fn a_pcs_rows_stay_compact_and_align_provenance_under_each_label() {
     let reset = f
         .placed
         .iter()
-        .find(|(t, ..)| t == "Reset")
-        .expect("Reset")
+        .find(|(t, ..)| t == "Use default")
+        .expect("Use default")
         .1;
     assert!(
         (value.center().y - reset.center().y).abs() < 4.0 && reset.right() < value.left(),
@@ -1570,7 +1856,7 @@ fn scoped_headers_explain_scope_the_narrow_list_counts_overrides_and_search_has_
     f.settle();
     assert!(
         shows(&f, "Using main settings")
-            && shows(&f, "Only settings you change here override your defaults."),
+            && shows(&f, "Settings you leave unchanged use your defaults."),
         "{:?}",
         f.drawn
     );
@@ -1580,7 +1866,7 @@ fn scoped_headers_explain_scope_the_narrow_list_counts_overrides_and_search_has_
     f.settle();
     assert!(
         shows(&f, "1 setting is set here.")
-            && shows(&f, "For this game")
+            && shows(&f, "Custom for this game")
             && shows(&f, "Clear all for this game"),
         "{:?}",
         f.drawn
@@ -1628,7 +1914,7 @@ fn scoped_headers_explain_scope_the_narrow_list_counts_overrides_and_search_has_
     f.settle();
     assert!(
         shows(&f, "Using main settings")
-            && shows(&f, "Only settings you change here override your defaults."),
+            && shows(&f, "Settings you leave unchanged use your defaults."),
         "{:?}",
         f.drawn
     );
@@ -1640,7 +1926,7 @@ fn scoped_headers_explain_scope_the_narrow_list_counts_overrides_and_search_has_
 #[test]
 fn left_from_the_rows_goes_to_the_open_sections_entry() {
     for (width, section) in [
-        (1280.0, "Advanced"),
+        (1280.0, "Expert"),
         (1280.0, "Audio"),
         (960.0, "Video"),
         (960.0, "Audio"),
@@ -1685,6 +1971,321 @@ fn left_from_the_rows_goes_to_the_open_sections_entry() {
     }
 }
 
+/// Left until the section list has the focus, past what stands left of it in its row.
+fn left_to_the_list(f: &mut Frames) {
+    for _ in 0..4 {
+        f.press(Key::ArrowLeft);
+        f.settle();
+        let key = f.l.focused_key.as_deref();
+        if key.is_some_and(|key| key.starts_with("section-")) {
+            break;
+        }
+    }
+}
+
+/// The same from every row of a section longer than the window, once the page has scrolled: with an
+/// Apple TV's remote and with a controller in a low window.
+#[test]
+fn left_from_a_scrolled_row_goes_to_the_open_sections_entry() {
+    for apple_tv in [true, false] {
+        for section in ["Quick settings", "Video", "Controller"] {
+            let mut f = settings_with(Settings::default());
+            if apple_tv {
+                (f.l.tv, f.l.apple_tv) = (true, true);
+                f.l.input_source = crate::input_source::InputSource::Remote;
+            }
+            f.size = vec2(960.0, 540.0);
+            f.l.go(Screen::Settings);
+            f.l.settings_view.section = section;
+            f.settle();
+            let focused = |f: &Frames| {
+                let id = f.ctx.memory(|m| m.focused()).expect("a focus");
+                (id, f.ctx.read_response(id).expect("it is drawn").rect)
+            };
+            let entry = format!("section-{section}");
+            let mut walked = Vec::new();
+            loop {
+                let (id, from) = focused(&f);
+                // Down past the last row stays, or goes on to the list at the side.
+                if walked.contains(&id) || from.right() < 400.0 {
+                    break;
+                }
+                walked.push(id);
+                left_to_the_list(&mut f);
+                assert_eq!(
+                    f.l.focused_key.as_deref(),
+                    Some(entry.as_str()),
+                    "apple_tv {apple_tv}, {section}, row {}: Left from {from:?} lands on {:?}",
+                    walked.len(),
+                    focused(&f).1
+                );
+                f.ctx.memory_mut(|m| m.request_focus(id));
+                f.settle();
+                f.press(Key::ArrowDown);
+                f.settle();
+            }
+            assert!(walked.len() >= 5, "{section}: only {} rows", walked.len());
+        }
+    }
+}
+
+/// Beside a list with a scroll of its own the page still follows the focus: Down brings every row whole
+/// into view, on an Apple TV and with a controller on an open iPhone Duo.
+#[test]
+fn the_rows_follow_the_focus_beside_a_list_that_scrolls_by_itself() {
+    for duo in [false, true] {
+        let mut f = settings_with(Settings::default());
+        if duo {
+            safe_area::set_mobile_context(
+                &f.ctx,
+                safe_area::MobileContext {
+                    duo: Some(safe_area::Duo::default()),
+                    ..safe_area::MobileContext::default()
+                },
+            );
+        } else {
+            (f.l.tv, f.l.apple_tv) = (true, true);
+            f.l.input_source = crate::input_source::InputSource::Remote;
+        }
+        f.size = vec2(951.0, 669.0);
+        f.l.go(Screen::Settings);
+        f.l.settings_view.section = "Video";
+        f.settle();
+        let mut rows = 0;
+        for _ in 0..20 {
+            let id = f.ctx.memory(|m| m.focused()).expect("a focus");
+            let at = f.ctx.read_response(id).expect("it is drawn").rect;
+            if at.right() < 400.0 {
+                break;
+            }
+            rows += 1;
+            // The page opens at its top, whatever has the focus.
+            assert!(
+                rows == 1 || at.top() >= 0.0 && at.bottom() <= 669.0,
+                "duo {duo}, row {rows}: {at:?} is out of view"
+            );
+            f.press(Key::ArrowDown);
+            f.settle();
+        }
+        assert!(rows >= 5, "duo {duo}: only {rows} rows");
+    }
+}
+
+/// Down on an Apple TV ends at the last row, and at the last entry of the section list: it never crosses
+/// over to the other column.
+#[test]
+fn down_on_an_apple_tv_never_leaves_its_column() {
+    for section in ["Quick settings", "Video", "Audio", "Controller", "App"] {
+        for in_list in [false, true] {
+            let mut f = settings_with(Settings::default());
+            (f.l.tv, f.l.apple_tv) = (true, true);
+            f.l.input_source = crate::input_source::InputSource::Remote;
+            f.size = vec2(960.0, 540.0);
+            f.l.go(Screen::Settings);
+            f.l.settings_view.section = section;
+            f.settle();
+            if in_list {
+                left_to_the_list(&mut f);
+            }
+            let focused = |f: &Frames| {
+                let id = f.ctx.memory(|m| m.focused()).expect("a focus");
+                (id, f.ctx.read_response(id).expect("it is drawn").rect)
+            };
+            for step in 0..30 {
+                f.press(Key::ArrowDown);
+                f.settle();
+                let at = focused(&f).1;
+                assert_eq!(
+                    at.center().x < 300.0,
+                    in_list,
+                    "{section}, list {in_list}, step {step}: Down lands on {at:?}"
+                );
+            }
+            let end = focused(&f);
+            assert!(end.1.bottom() <= 540.0, "{section}: {end:?} is out of view");
+            f.press(Key::ArrowUp);
+            f.settle();
+            assert_ne!(focused(&f).0, end.0, "{section}: Up leads back");
+        }
+    }
+}
+
+/// Up from the end of an Apple TV's section list passes everything in it, the search last, then the top bar,
+/// and stays there: never on something scrolled out of sight.
+#[test]
+fn up_an_apple_tvs_section_list_ends_on_the_top_bar() {
+    let mut f = settings_with(Settings::default());
+    (f.l.tv, f.l.apple_tv) = (true, true);
+    f.l.input_source = crate::input_source::InputSource::Remote;
+    f.size = vec2(960.0, 540.0);
+    f.l.go(Screen::Settings);
+    f.settle();
+    f.press(Key::ArrowLeft);
+    f.settle();
+    for _ in 0..12 {
+        f.press(Key::ArrowDown);
+        f.settle();
+    }
+    let focused = |f: &Frames| {
+        let id = f.ctx.memory(|m| m.focused()).expect("a focus");
+        let r = f.ctx.read_response(id).expect("it is drawn");
+        (id, r.rect, r.layer_id.order)
+    };
+    let mut passed = vec![focused(&f)];
+    for step in 0..20 {
+        f.press(Key::ArrowUp);
+        f.settle();
+        let at = focused(&f);
+        assert!(
+            at.1.top() >= 0.0 && at.1.bottom() <= 540.0,
+            "{step}: {at:?}"
+        );
+        if at.0 == passed.last().expect("the first").0 {
+            break;
+        }
+        passed.push(at);
+    }
+    let (bar, list) = passed.split_last().expect("some");
+    assert_eq!(bar.2, egui::Order::Middle, "it ends on the bar: {bar:?}");
+    assert!(list.iter().all(|at| at.2 == egui::Order::Background));
+    assert!(
+        list.iter().any(|at| at.0 == Id::unique("settings-search")),
+        "the search is on the way: {list:?}"
+    );
+}
+
+/// The ring round an entry of an Apple TV's section list stands clear of the entries above and below it.
+#[test]
+fn an_apple_tvs_section_list_has_room_for_the_ring() {
+    let mut f = settings_with(Settings::default());
+    (f.l.tv, f.l.apple_tv) = (true, true);
+    f.l.input_source = crate::input_source::InputSource::Remote;
+    f.size = vec2(960.0, 540.0);
+    f.l.go(Screen::Settings);
+    f.settle();
+    let entries: Vec<Rect> = f.ctx.viewport(|v| {
+        let all = v.prev_pass.widgets.layers().flat_map(|(_, layer)| layer);
+        all.filter(|w| w.sense.senses_click() && !w.sense.senses_drag())
+            .map(|w| w.rect)
+            .filter(|r| r.center().x < 300.0 && r.height() >= 48.0 && r.top() > 100.0)
+            .collect()
+    });
+    assert!(entries.len() >= 5, "{entries:?}");
+    let reach = glass::focus_reach(&f.ctx);
+    for pair in entries.windows(2) {
+        let gap = pair[1].top() - pair[0].bottom();
+        assert!(gap > reach, "{gap} beside a ring of {reach}: {pair:?}");
+    }
+}
+
+/// Left on an Apple TV puts the ring on the open section's entry in the same frame, and the entry stands
+/// still there in view, however far down the rows were: nothing slides past on the way.
+#[test]
+fn left_on_an_apple_tv_moves_the_ring_once_and_scrolls_nothing() {
+    let open = |section| {
+        let mut f = settings_with(Settings::default());
+        (f.l.tv, f.l.apple_tv) = (true, true);
+        f.l.input_source = crate::input_source::InputSource::Remote;
+        f.size = vec2(960.0, 540.0);
+        f.l.go(Screen::Settings);
+        f.l.settings_view.section = section;
+        f.settle();
+        // As the remote opens it: from its entry, which the list has brought into view.
+        left_to_the_list(&mut f);
+        f.press(Key::Enter);
+        f.settle();
+        f
+    };
+    let focused = |f: &Frames| {
+        let id = f.ctx.memory(|m| m.focused()).expect("a focus");
+        (id, f.ctx.read_response(id).expect("it is drawn").rect)
+    };
+    for section in ["Quick settings", "Video", "Controller", "App"] {
+        // How often Down goes from row to row before it stays or leaves them.
+        let mut f = open(section);
+        let mut down = 0;
+        for step in 1..40 {
+            let from = focused(&f).0;
+            f.press(Key::ArrowDown);
+            f.settle();
+            let (id, rect) = focused(&f);
+            if id == from || rect.right() < 400.0 {
+                break;
+            }
+            down = step;
+        }
+        assert!(down >= 3, "{section}: only {down} rows below the first");
+        let mut f = open(section);
+        for _ in 0..down {
+            f.press(Key::ArrowDown);
+            f.settle();
+        }
+        f.frame(crate::gui::tap(Key::ArrowLeft).to_vec());
+        let (entry, at) = focused(&f);
+        assert!(at.top() >= 0.0 && at.bottom() <= 540.0, "{section}: {at:?}");
+        for frame in 0..30 {
+            f.frame(Vec::new());
+            let (id, now) = focused(&f);
+            assert_eq!(id, entry, "{section}: the ring moves on, {frame}");
+            assert!(
+                (now.min - at.min).length() < 1.0,
+                "{section}: {at:?} slides to {now:?}, {frame}"
+            );
+        }
+        assert_eq!(f.l.focused_key, Some(format!("section-{section}")));
+    }
+}
+
+/// Select on a section in an Apple TV's side list opens it with the focus on its first row, also when it
+/// is the open one already; a computer's list keeps the focus.
+#[test]
+fn select_in_an_apple_tvs_section_list_goes_to_the_rows() {
+    for apple_tv in [true, false] {
+        for section in ["Video", "Audio", "Controller", "App"] {
+            let mut f = settings_with(Settings::default());
+            f.l.apple_tv = apple_tv;
+            if apple_tv {
+                f.l.tv = true;
+                f.l.input_source = crate::input_source::InputSource::Remote;
+            }
+            f.size = vec2(960.0, 540.0);
+            f.l.go(Screen::Settings);
+            f.settle();
+            let entry = format!("section-{section}");
+            left_to_the_list(&mut f);
+            // To the head of the list, then down it: past its end Down goes on to the rows.
+            for (key, to) in [
+                (Key::ArrowUp, "section-Quick settings"),
+                (Key::ArrowDown, entry.as_str()),
+            ] {
+                for _ in 0..12 {
+                    if f.l.focused_key.as_deref() != Some(to) {
+                        f.press(key);
+                        f.settle();
+                    }
+                }
+            }
+            for again in [false, true] {
+                assert_eq!(f.l.focused_key.as_deref(), Some(entry.as_str()));
+                f.press(Key::Enter);
+                f.settle();
+                assert_eq!(f.l.settings_view.section, section);
+                let id = f.ctx.memory(|m| m.focused()).expect("a focus");
+                let at = f.ctx.read_response(id).expect("it is drawn").rect;
+                if !apple_tv {
+                    assert_eq!(f.l.focused_key.as_deref(), Some(entry.as_str()));
+                    continue;
+                }
+                assert!(
+                    at.left() > 240.0 && at.top() >= 0.0 && at.bottom() <= 540.0,
+                    "{section}, again {again}: Select lands on {at:?}"
+                );
+                left_to_the_list(&mut f);
+            }
+        }
+    }
+}
+
 /// On a narrow window the list of sections comes first and leads to a page per section: the D-pad
 /// walks it, A opens a page with the focus on its first row, and B comes back to the entry, then
 /// leaves Settings.
@@ -1700,7 +2301,7 @@ fn a_narrow_window_lists_the_sections_first_and_a_page_leads_back_to_its_entry()
         };
         assert_eq!(rail_entries(&f), RAIL_SIMPLE);
         assert!(
-            setting_keys(&f).is_empty() && focus_shows(&f, "Essentials"),
+            setting_keys(&f).is_empty() && focus_shows(&f, "Quick settings"),
             "the list alone, on its first entry: {:?}",
             f.drawn
         );
@@ -1768,8 +2369,435 @@ fn a_narrow_pages_back_button_leads_to_the_list_and_links_open_the_page() {
     assert!(shows(&f, "Audio") && setting_keys(&f).is_empty());
 }
 
+fn closed_duo_settings(
+    zoom: f32,
+) -> (
+    Frames,
+    crate::ui::safe_area::SafeAreaInsets,
+    crate::ui::safe_area::Duo,
+) {
+    use crate::ui::safe_area::{Duo, MobileContext, SafeAreaInsets, set_mobile_context};
+    let mut f = fresh_settings(466.0 / zoom);
+    f.size.y = 678.0 / zoom;
+    let safe = SafeAreaInsets {
+        bottom: 34.0 / zoom,
+        right: 84.0 / zoom,
+        ..SafeAreaInsets::ZERO
+    };
+    let duo = Duo {
+        zoom,
+        ..Duo::default()
+    };
+    set_mobile_context(
+        &f.ctx,
+        MobileContext {
+            safe,
+            duo: Some(duo),
+            touch_device: true,
+            finger: true,
+            ..MobileContext::default()
+        },
+    );
+    (f, safe, duo)
+}
+
+#[test]
+fn a_closed_duo_lists_one_working_scope_picker_for_customized_settings() {
+    let (mut f, _, _) = closed_duo_settings(1.0);
+    f.l.settings.fps = 120;
+    f.settle();
+    click_customized(&mut f);
+    f.settle();
+    assert_eq!(
+        f.placed
+            .iter()
+            .filter(|(text, ..)| text == "All PCs and games")
+            .count(),
+        1
+    );
+    click_text(&mut f, "All PCs and games");
+    f.settle();
+    assert!(shows(&f, "Manage profiles"));
+}
+
+/// iPhone Duo closed: a section's page has its way back under the rail, as every other page there, not
+/// at its top, and who the settings are for beside its title. With the usual and with larger text.
+#[test]
+fn a_closed_duo_has_a_sections_way_back_under_the_rail() {
+    use crate::ui::safe_area::{nav_rail_rect, rail_back_rect};
+    for zoom in [1.0, 1.12, 1.3] {
+        let (mut f, safe, duo) = closed_duo_settings(zoom);
+        f.settle();
+        assert!(
+            f.ctx.read_response(Id::unique("back")).is_none(),
+            "the list is a destination of its own"
+        );
+        f.l.open_settings_section("Audio");
+        f.settle();
+        assert!(f.l.settings_view.page_open && !setting_keys(&f).is_empty());
+        let screen = f.ctx.content_rect();
+        let rail = nav_rail_rect(screen, safe, duo, f.l.places().len());
+        let back = f
+            .ctx
+            .read_response(Id::unique("back"))
+            .expect("the way back");
+        let place = rail_back_rect(rail, duo, 48.0);
+        assert!(
+            back.rect.contains_rect(place.shrink(0.5)) && back.rect.left() >= rail.left() - 0.5,
+            "at {zoom}: {:?}, not {place:?}",
+            back.rect
+        );
+        let title = f
+            .placed
+            .iter()
+            .find(|(text, ..)| text == "Audio")
+            .expect("the page's name");
+        assert!(
+            title.1.top() < frame::page_top(&f.ctx) + 40.0,
+            "no empty row over the name at {zoom}: {:?}",
+            title.1
+        );
+        f.click_at(place.center(), egui::PointerButton::Primary);
+        f.settle();
+        assert!(!f.l.settings_view.page_open && f.l.screen == Screen::Settings);
+        assert!(shows(&f, "Audio") && setting_keys(&f).is_empty());
+    }
+}
+
+/// Every way an iPhone Duo is held, beside another app too, with the rail at either side and with the usual
+/// and larger text: Down and Up through a section keep the focus in view and off the rail. Where the rows
+/// stand beside the list, Up passes every row that Down did.
+#[test]
+fn a_duo_keeps_the_focus_in_view_however_it_is_held() {
+    use crate::ui::safe_area::{
+        Duo, MobileContext, SafeAreaInsets, nav_rail_rect, set_mobile_context,
+    };
+    /// The camera's strip on the outer screen.
+    const STRIP: f32 = 84.0;
+    let across = Rect::from_min_max(Pos2::new(0.0, 465.5), Pos2::new(669.0, 485.5));
+    let upright = Rect::from_min_max(Pos2::new(465.5, 0.0), Pos2::new(485.5, 669.0));
+    let held = [
+        ("closed, upright", vec2(466.0, 678.0), None, STRIP),
+        ("closed, sideways", vec2(678.0, 466.0), None, STRIP),
+        ("open, upright", vec2(669.0, 951.0), None, 0.0),
+        ("open, sideways", vec2(951.0, 669.0), None, 0.0),
+        ("half open, a laptop", vec2(669.0, 951.0), Some(across), 0.0),
+        ("half open, a book", vec2(951.0, 669.0), Some(upright), 0.0),
+        ("beside another app", vec2(475.0, 669.0), None, 0.0),
+    ];
+    for (name, size, fold, strip) in held {
+        for (zoom, rail_right) in [(1.0, false), (1.12, true)] {
+            for section in ["Video", "App", "Controller"] {
+                let beside_the_list = size.x > 900.0;
+                // The long ones only where there is a way up of its own to check.
+                if section != "Video" && !beside_the_list {
+                    continue;
+                }
+                // A side that is not the default brings the row's Reset.
+                let mut f = settings_with(Settings {
+                    duo_rail_right: rail_right,
+                    ..Settings::default()
+                });
+                f.l.ios = true;
+                open_folds(&mut f);
+                f.size = size / zoom;
+                let mobile = MobileContext {
+                    safe: SafeAreaInsets {
+                        bottom: 21.0 / zoom,
+                        right: strip / zoom,
+                        ..SafeAreaInsets::ZERO
+                    },
+                    duo: Some(Duo {
+                        zoom,
+                        fold: fold.map(|fold| fold / zoom),
+                        ..Duo::default()
+                    }),
+                    touch_device: true,
+                    ..MobileContext::default()
+                }
+                .with_rail_room(f.size, rail_right);
+                set_mobile_context(&f.ctx, mobile);
+                f.settle();
+                f.l.open_settings_section(section);
+                f.settle();
+                let case = format!("{name}, {zoom}, rail right {rail_right}, {section}");
+                let screen = f.ctx.content_rect();
+                let duo = mobile.duo.expect("a Duo");
+                let rail = nav_rail_rect(screen, mobile.safe, duo, f.l.places().len());
+                // The ids the focus passes until it stays or leaves the page.
+                let mut walk = |key: Key| {
+                    let mut passed: Vec<Id> = Vec::new();
+                    for _ in 0..60 {
+                        f.press(key);
+                        // The row grows by its hint, and the page follows.
+                        f.settle();
+                        let id = f.ctx.memory(|m| m.focused()).unwrap_or_else(|| {
+                            panic!(
+                                "{case}: {key:?} loses the focus after {} rows",
+                                passed.len()
+                            )
+                        });
+                        let at = f.ctx.read_response(id).expect("it is drawn");
+                        if passed.last() == Some(&id)
+                            || at.layer_id.order != egui::Order::Background
+                        {
+                            return passed;
+                        }
+                        assert!(
+                            at.rect.top() >= 0.0 && at.rect.bottom() <= screen.bottom(),
+                            "{case}: {key:?} goes out of view, to {:?}",
+                            at.rect
+                        );
+                        assert!(
+                            !at.rect.intersects(rail),
+                            "{case}: {key:?} goes beneath the rail, to {:?}",
+                            at.rect
+                        );
+                        passed.push(id);
+                    }
+                    panic!("{case}: {key:?} never ends");
+                };
+                let down = walk(Key::ArrowDown);
+                let up = walk(Key::ArrowUp);
+                assert!(down.len() >= 5, "{case}: only {} rows", down.len());
+                if beside_the_list {
+                    let at = |id: &Id| f.ctx.read_response(*id).expect("it is drawn").rect;
+                    // The controller's picture leads from its parts to their rows and back by itself.
+                    let own_way = if section == "Controller" { 3 } else { 0 };
+                    // The last one is where Up starts, and a row can hold more than one control.
+                    for id in down.iter().skip(own_way).rev().skip(1) {
+                        let row = at(id).y_range();
+                        assert!(
+                            up.iter().any(|id| row.contains(at(id).center().y)),
+                            "{case}: Up passes over {:?}",
+                            at(id)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Left from a row of an open iPhone Duo further down than the first screenful goes to the open section too.
+#[test]
+fn left_from_a_low_row_of_an_open_duo_goes_to_the_open_section() {
+    use crate::ui::safe_area::{Duo, MobileContext, set_mobile_context};
+    for rail_right in [false, true] {
+        let mut f = settings_with(Settings::default());
+        open_folds(&mut f);
+        f.size = vec2(951.0, 669.0);
+        let mobile = MobileContext {
+            duo: Some(Duo::default()),
+            touch_device: true,
+            ..MobileContext::default()
+        };
+        set_mobile_context(&f.ctx, mobile.with_rail_room(f.size, rail_right));
+        f.settle();
+        f.l.open_settings_section("Video");
+        f.settle();
+        for _ in 0..9 {
+            f.press(Key::ArrowDown);
+            f.settle();
+        }
+        assert!(f.l.page_scrolled > 669.0, "{}", f.l.page_scrolled);
+        f.press(Key::ArrowLeft);
+        f.settle();
+        assert_eq!(
+            f.l.focused_key.as_deref(),
+            Some("section-Video"),
+            "rail right {rail_right}"
+        );
+    }
+}
+
+/// An open iPhone Duo held sideways has the list left of the fold and the rows right of it, and a finger
+/// scrolls the half it is on: the other one stands still.
+#[test]
+fn an_open_duo_scrolls_the_list_and_the_rows_apart() {
+    use crate::ui::safe_area::{Duo, MobileContext, SafeAreaInsets, set_mobile_context};
+    for (zoom, rail_right) in [(1.0, true), (1.12, true), (1.12, false)] {
+        let mut f = fresh_settings(951.0 / zoom);
+        f.size.y = 669.0 / zoom;
+        let mobile = MobileContext {
+            safe: SafeAreaInsets {
+                bottom: 21.0 / zoom,
+                ..SafeAreaInsets::ZERO
+            },
+            duo: Some(Duo {
+                zoom,
+                ..Duo::default()
+            }),
+            touch_device: true,
+            finger: true,
+            ..MobileContext::default()
+        };
+        set_mobile_context(&f.ctx, mobile.with_rail_room(f.size, rail_right));
+        f.settle();
+        click_text(&mut f, "More settings");
+        f.settle();
+        let at = |f: &Frames, words: &str| {
+            let found = f.placed.iter().find(|(text, ..)| text == words);
+            found.map(|(_, rect, _)| rect.top())
+        };
+        let title = |f: &Frames| {
+            let rows = f.ctx.content_rect().center().x;
+            let found = |t: &&(String, Rect, Rect)| t.0 == "Smoothness" && t.1.left() > rows;
+            f.placed.iter().find(found).map(|(_, rect, _)| rect.top())
+        };
+        // Gives where the list was with the finger still down.
+        let drag_or_flick = |f: &mut Frames, x: f32, by: f32, flick: bool| {
+            let from = Pos2::new(x, f.size.y * 0.6);
+            let touch = |phase, pos| egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            // The previous click ended at another position. Move without dragging first.
+            f.frame(vec![egui::Event::PointerMoved(from)]);
+            f.frame(vec![
+                touch(egui::TouchPhase::Start, from),
+                egui::Event::PointerMoved(from),
+                button(from, true),
+            ]);
+            for step in 1..=10 {
+                if flick {
+                    f.time -= 0.04;
+                }
+                let to = from + vec2(0.0, by * step as f32 / 10.0);
+                f.frame(vec![
+                    touch(egui::TouchPhase::Move, to),
+                    egui::Event::PointerMoved(to),
+                ]);
+            }
+            // Lift immediately for a flick, otherwise hold still before releasing.
+            if flick {
+                f.time -= 0.04;
+                let end = from + vec2(0.0, by);
+                f.frame(vec![
+                    touch(egui::TouchPhase::End, end),
+                    button(end, false),
+                    egui::Event::PointerGone,
+                ]);
+                return at(f, "Controller");
+            }
+            for _ in 0..20 {
+                f.frame(Vec::new());
+            }
+            let held = at(f, "Controller");
+            let end = from + vec2(0.0, by);
+            f.frame(vec![
+                touch(egui::TouchPhase::End, end),
+                button(end, false),
+                egui::Event::PointerGone,
+            ]);
+            // What was pulled past its end is back.
+            for _ in 0..40 {
+                f.frame(Vec::new());
+            }
+            held
+        };
+        let drag = |f: &mut Frames, x, by| drag_or_flick(f, x, by, false);
+        let (left, right) = (f.size.x * 0.25, f.size.x * 0.65);
+        // egui's areas follow a finger from the second touch on: the first one names the touch screen.
+        drag(&mut f, right, 0.0);
+        let (list, rows) = (at(&f, "Controller"), title(&f));
+        assert!(list.is_some() && rows.is_some(), "{:?}", f.drawn);
+        // With the rows at their top only the list passes beneath the bar, which then needs a ground there.
+        let ground = |f: &Frames| {
+            let (canvas, end) = (frame::canvas(&f.ctx), frame::bar_end(&f.ctx));
+            f.shapes.iter().rposition(|c| {
+                matches!(&c.shape, egui::Shape::Rect(r) if r.fill == canvas
+                    && r.rect.top() <= 0.0
+                    && (r.rect.bottom() - end).abs() < 0.5
+                    && r.rect.x_range().contains(left)
+                    && r.rect.right() < right)
+            })
+        };
+        let entry = |f: &Frames| {
+            f.shapes.iter().rposition(
+                |c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == "Controller"),
+            )
+        };
+        assert!(ground(&f).is_none(), "nothing to cover yet at {zoom}");
+        drag(&mut f, left, -60.0);
+        assert!(at(&f, "Controller") < list && title(&f) == rows);
+        assert!(
+            ground(&f).is_some() && ground(&f) > entry(&f),
+            "the bar covers the list at {zoom}"
+        );
+        drag(&mut f, left, 60.0);
+        assert_eq!(at(&f, "Controller"), list, "back at {zoom}");
+        drag(&mut f, right, -60.0);
+        assert_eq!(at(&f, "Controller"), list, "the list stays at {zoom}");
+        let moved = title(&f);
+        assert!(
+            moved < rows,
+            "the rows scroll at {zoom}: {rows:?} {moved:?}"
+        );
+        drag(&mut f, left, -60.0);
+        assert!(at(&f, "Controller") < list, "the list scrolls at {zoom}");
+        assert_eq!(title(&f), moved, "the rows stay at {zoom}");
+        // Its last entry comes clear of the window's end, and what is under the finger still opens.
+        for _ in 0..8 {
+            drag(&mut f, left, -200.0);
+        }
+        let last = at(&f, "Expert").expect("the last section");
+        assert!(last < f.size.y - 40.0 / zoom, "at {zoom}: {last}");
+        assert_eq!(title(&f), moved, "still, at the list's end");
+        // The rows pulled past their top take nothing along either.
+        let list = at(&f, "Controller");
+        let held = drag(&mut f, right, 400.0);
+        assert!(f.l.page_scrolled < 1.0, "at {zoom}");
+        assert_eq!(
+            held, list,
+            "the list stays while the page is pulled at {zoom}"
+        );
+        assert_eq!(at(&f, "Controller"), list, "at {zoom}");
+        click_text(&mut f, "Expert");
+        assert_eq!(f.l.settings_view.section, "Expert");
+        f.settle();
+        let before = f.l.settings_view.section;
+        let released = drag_or_flick(&mut f, left, 35.0, true);
+        f.time -= 0.04;
+        f.frame(Vec::new());
+        let next = at(&f, "Controller");
+        assert!(
+            next > released,
+            "list coasts at {zoom}: {released:?} to {next:?}"
+        );
+        let target = f
+            .placed
+            .iter()
+            .find(|(name, rect, _)| {
+                SETTINGS_SECTIONS.contains(&name.as_str())
+                    && name != before
+                    && rect.center().x < f.size.x / 2.0
+                    && (0.35..0.65).contains(&(rect.center().y / f.size.y))
+            })
+            .expect("visible section in the middle of the side list")
+            .0
+            .clone();
+        click_text(&mut f, &target);
+        assert_eq!(f.l.settings_view.section, before, "first tap stops motion");
+        let stopped = at(&f, &target);
+        f.settle();
+        assert_eq!(at(&f, &target), stopped, "the list stopped at {zoom}");
+        click_text(&mut f, &target);
+        assert_eq!(f.l.settings_view.section, target, "at {zoom}, {stopped:?}");
+    }
+}
+
 /// On a TV (`Launcher::tv`, the webOS app) Settings leaves out what only the desktop app does with
-/// a stream: Advanced and Debug have no entry, Display & image keeps only the PC's display, Mouse &
+/// a stream: Debug has no entry, Display & image keeps only the PC's display, Mouse &
 /// keyboard what a TV stream follows, and a section the TV keeps draws its rows without the
 /// desktop's own (Streaming without Seamless network roaming).
 #[test]
@@ -1785,9 +2813,10 @@ fn a_tv_leaves_out_the_settings_only_the_desktop_uses() {
     f.l.tv = true;
     f.settle();
     let entries = rail_entries(&f);
-    for gone in ["Advanced", "Debug"] {
-        assert!(!entries.contains(&gone), "{gone} is listed: {entries:?}");
-    }
+    assert!(
+        !entries.contains(&"Debug") && entries.contains(&"Expert"),
+        "{entries:?}"
+    );
     assert!(
         entries.contains(&"Mouse & keyboard")
             && entries.contains(&"Controller")
@@ -1803,6 +2832,9 @@ fn a_tv_leaves_out_the_settings_only_the_desktop_uses() {
             && keys.contains(&"hide_connection_warnings"),
         "{keys:?}"
     );
+    in_section(&mut f, "Expert");
+    open_folds(&mut f);
+    assert_eq!(setting_keys(&f), ["codec", "sdr_10bit"]);
     in_section(&mut f, "Controller");
     open_folds(&mut f);
     let pad_keys = setting_keys(&f);
@@ -1842,6 +2874,7 @@ fn a_tv_leaves_out_the_settings_only_the_desktop_uses() {
         "right_alt_as_meta",
         "swap_macos_modifiers",
         "shift_wheel_vertical",
+        "raw_mouse",
         "pc_keyboard_function_keys",
         "pc_keyboard_number_row",
         "pc_keyboard_navigation_keys",
@@ -1851,6 +2884,13 @@ fn a_tv_leaves_out_the_settings_only_the_desktop_uses() {
             "{desktop_only} should stay hidden on TV: {mk_keys:?}"
         );
     }
+    // Turning on Debug settings on a TV reveals Debug with Error correction only.
+    f.l.settings.show_debug_settings = true;
+    f.settle();
+    assert!(rail_entries(&f).contains(&"Debug"));
+    in_section(&mut f, "Debug");
+    open_folds(&mut f);
+    assert_eq!(setting_keys(&f), ["error_correction"]);
 }
 
 /// The search looks through every section, but on a TV never finds a row the app there does nothing
@@ -1887,12 +2927,132 @@ fn the_search_on_a_tv_finds_no_setting_the_tv_ignores() {
                 "mouse_emulation_sensitivity",
             ),
             ("overlay opacity", "overlay_panel_opacity"),
+            ("error correction", "error_correction"),
         ] {
             f.l.settings_view.query = words.into();
             f.settle();
             assert!(setting_keys(&f).contains(&key), "{words} on a TV: {tv}");
         }
     }
+}
+
+/// Font size in actual display pixels of the preview the player sees.
+fn micro_preview_pixels(f: &Frames) -> f32 {
+    fn sample(shape: &egui::Shape) -> Option<f32> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(sample),
+            egui::Shape::Text(t) if t.galley.text() == "120 · 8ms · 0%" => {
+                Some(t.galley.job.sections[0].format.font_id.size)
+            }
+            _ => None,
+        }
+    }
+    f.shapes
+        .iter()
+        .find_map(|s| sample(&s.shape))
+        .expect("Micro preview")
+        * f.ctx.pixels_per_point()
+}
+
+fn preview_frame() -> Frames {
+    let mut f = settings_with(Settings {
+        overlay: true,
+        overlay_mode: crate::config::OverlayMode::Micro,
+        ..Settings::default()
+    });
+    f.monitor = Some(vec2(3840.0, 2160.0));
+    f.window = f.monitor;
+    f.settle();
+    f
+}
+
+fn open_preview_profile(f: &mut Frames, saved: Overrides) {
+    let profile = f.l.profiles.create("Desk", saved).unwrap();
+    f.l.inherited_settings = f.l.settings.clone();
+    f.l.edit_overrides =
+        f.l.profiles
+            .entries
+            .iter()
+            .find(|p| p.id == profile)
+            .unwrap()
+            .settings
+            .clone();
+    f.l.edit_settings = f.l.edit_overrides.apply(&f.l.inherited_settings);
+    f.l.go(Screen::ProfileSettings(profile));
+}
+
+#[test]
+fn overlay_preview_follows_global_zoom_keys_in_every_scope() {
+    for scope in ["main", "PC", "game", "profile"] {
+        let mut f = preview_frame();
+        let pc = f.hosts.list[0].id;
+        match scope {
+            "main" => {}
+            "PC" => f.l.open_host_settings(pc, &f.hosts.list[0]),
+            "game" => f.l.open_app_settings(pc, &f.hosts.list[0], game(7)),
+            _ => open_preview_profile(&mut f, Overrides::default()),
+        }
+        f.settle();
+        in_section(&mut f, "Streaming");
+        assert!((micro_preview_pixels(&f) - 18.0).abs() < 0.01, "{scope}");
+        for (key, zoom, pixels) in [
+            (Key::Equals, 250, 22.5),
+            (Key::Minus, 200, 18.0),
+            (Key::Equals, 250, 22.5),
+            (Key::Num0, 0, 18.0),
+        ] {
+            f.press_with(key, egui::Modifiers::COMMAND);
+            assert_eq!(f.l.settings.ui_zoom, zoom);
+            let actual = micro_preview_pixels(&f);
+            assert!(
+                (actual - pixels).abs() < 0.01,
+                "{scope} {key:?}: {actual} vs {pixels}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overlay_preview_uses_global_zoom_even_with_a_saved_profile_override() {
+    let mut f = preview_frame();
+    let saved: Overrides = serde_json::from_value(serde_json::json!({"ui_zoom": 250})).unwrap();
+    open_preview_profile(&mut f, saved);
+    f.settle();
+    in_section(&mut f, "Streaming");
+    assert_eq!(f.l.edit_settings.ui_zoom, 250);
+    assert_eq!(f.l.settings.ui_zoom, 0);
+    let actual = micro_preview_pixels(&f);
+    assert!(
+        (actual - 18.0).abs() < 0.01,
+        "saved profile: {actual} vs 18"
+    );
+}
+
+#[test]
+fn overlay_preview_follows_the_mode_and_stays_out_of_hidden_rows() {
+    use crate::config::OverlayMode;
+    let mut f = fresh_settings(1280.0);
+    f.l.settings_view.section = "Streaming";
+    f.l.settings.overlay = false;
+    f.settle();
+    assert!(!shows(&f, "Overlay preview"));
+    f.l.settings.overlay = true;
+    for (mode, sample) in [
+        (OverlayMode::Compact, "119.9 fps · 8 ms RTT · 0.0% loss"),
+        (OverlayMode::Micro, "120 · 8ms · 0%"),
+        (OverlayMode::Statistics, "119.9 shown · 120.0 received"),
+        (OverlayMode::Debug, "9.5 ms present to send, 2.4 ms encode"),
+    ] {
+        f.l.settings.overlay_mode = mode;
+        f.settle();
+        assert!(
+            shows(&f, "Overlay preview") && shows(&f, sample),
+            "{mode:?}"
+        );
+    }
+    f.l.settings_view.query = "mouse".into();
+    f.settle();
+    assert!(!shows(&f, "Overlay preview"));
 }
 
 /// An LG TV's app draws one overlay, Statistics: the row offers that one, and names it whatever
@@ -1914,7 +3074,7 @@ fn a_tv_names_the_one_overlay_it_draws() {
         (
             "Streaming",
             "Performance overlay",
-            "Compact shows one line",
+            "Compact shows fps, ping and packet loss",
             "Shows live stream stats",
         ),
         (
@@ -2097,6 +3257,16 @@ fn graphics_card_here() -> bool {
     }
 }
 
+#[path = "settings_tests/controller_layers_tests.rs"]
+mod controller_layers_tests;
+#[path = "settings_tests/controller_test_tests.rs"]
+mod controller_test_tests;
+#[path = "settings_tests/interactive_limits_tests.rs"]
+mod interactive_limits_tests;
+#[path = "settings_tests/interactive_shots.rs"]
+mod interactive_shots;
+#[path = "settings_tests/interactive_tests.rs"]
+mod interactive_tests;
 #[path = "settings_tests/network_and_layout_tests.rs"]
 mod network_and_layout_tests;
 #[path = "settings_tests/overrides_and_vrr_tests.rs"]
@@ -2151,7 +3321,13 @@ fn settings_scope_screenshots() {
         ("4k", Theme::Dark, en, FULL, Main),
         ("video", Theme::Dark, en, DESK, Section("Video")),
         ("video-de", Theme::Light, de, LOW, Section("Video")),
-        ("recommended", Theme::Dark, en, DESK, Section("Recommended")),
+        (
+            "recommended",
+            Theme::Dark,
+            en,
+            DESK,
+            Section("Quick settings"),
+        ),
         ("controller", Theme::Dark, en, DESK, Section("Controller")),
         (
             "controller-hc",
@@ -2160,17 +3336,23 @@ fn settings_scope_screenshots() {
             DESK,
             Section("Controller"),
         ),
-        ("advanced", Theme::Dark, en, DESK, Section("Advanced")),
+        ("advanced", Theme::Dark, en, DESK, Section("Expert")),
         ("search", Theme::Dark, en, DESK, Search("hdr")),
         ("small-list", Theme::Dark, en, SMALL, Main),
         ("small-list-de", Theme::Light, de, SMALL, Main),
-        ("small-page", Theme::Dark, en, SMALL, Section("Essentials")),
+        (
+            "small-page",
+            Theme::Dark,
+            en,
+            SMALL,
+            Section("Quick settings"),
+        ),
         (
             "small-page-de",
             Theme::Dark,
             de,
             SMALL,
-            Section("Essentials"),
+            Section("Quick settings"),
         ),
         ("small-page-hc", Theme::Dark, en, SMALL, Section("Audio")),
         ("small-video", Theme::Dark, en, SMALL, Section("Video")),
@@ -2182,7 +3364,7 @@ fn settings_scope_screenshots() {
             Theme::Dark,
             de,
             MEDIUM,
-            Section("Essentials"),
+            Section("Quick settings"),
         ),
     ] {
         if std::env::var("NIGHTJAR_SHOTS_ONLY")
@@ -2248,25 +3430,32 @@ fn settings_scope_screenshots() {
 }
 
 #[test]
-fn mcp_computer_use_subsection_warns_when_enabled_and_disables_subcontrols_when_off() {
+fn mcp_computer_use_brings_its_settings_and_its_warning() {
     let mut f = settings_with(Settings::default());
     open_folds(&mut f);
-    in_section(&mut f, "Advanced");
+    in_section(&mut f, "Expert");
     assert!(shows(&f, "MCP Computer Use"), "{:?}", f.drawn);
     assert!(shows(&f, "Enable MCP computer use"), "{:?}", f.drawn);
-    assert!(shows(&f, "Require session approval"), "{:?}", f.drawn);
-    assert!(shows(&f, "Human takeover cooldown"), "{:?}", f.drawn);
-    assert!(shows(&f, "Max agent actions per second"), "{:?}", f.drawn);
+    let own = [
+        "Require session approval",
+        "Human takeover cooldown",
+        "Max agent actions per second",
+    ];
+    for label in own {
+        assert!(!shows(&f, label), "{label} does nothing yet: {:?}", f.drawn);
+    }
     // The agent sees and controls the stream's own window: there is no second display to offer.
     assert!(!shows(&f, "Use spectator virtual display"), "{:?}", f.drawn);
     assert!(!shows(
         &f,
         "Local AI agents can view frames and send input while enabled. Press Ctrl+Alt+Esc to stop immediately."
     ));
-    assert!(shows(&f, "Not used without Enable MCP computer use"));
 
     f.l.settings.mcp_computer_use_enabled = true;
     f.settle();
+    for label in own {
+        assert!(shows(&f, label), "{label}: {:?}", f.drawn);
+    }
     assert!(shows(
         &f,
         "Local AI agents can view frames and send input while enabled. Press Ctrl+Alt+Esc to stop immediately."
@@ -2285,7 +3474,7 @@ fn an_assistant_gets_access_and_changes_a_setting_only_by_a_click() {
 
     let mut f = settings_with(Settings::default());
     open_folds(&mut f);
-    in_section(&mut f, "Advanced");
+    in_section(&mut f, "Expert");
     assert!(shows(&f, "Let an AI assistant find stream problems"));
     assert!(!shows(&f, "No assistant has access now."));
 
@@ -2404,7 +3593,7 @@ fn an_assistant_gets_access_and_changes_a_setting_only_by_a_click() {
 fn the_renderer_and_display_rows_say_when_they_apply() {
     let mut f = settings_with(Settings::default());
     open_folds(&mut f);
-    in_section(&mut f, "Advanced");
+    in_section(&mut f, "Expert");
     for (row, from, when) in [
         (
             "Renderer",
@@ -2439,4 +3628,171 @@ fn work_shortcut_routing_row_appears_under_mouse_and_keyboard() {
         "{:?}",
         setting_keys(&f)
     );
+}
+
+/// "Customized only" on the page as it is: clicks its line under the search field.
+fn click_customized(f: &mut Frames) {
+    click_text(f, "Customized only");
+}
+
+#[test]
+fn customized_only_keeps_one_control_center_button_after_reset() {
+    use nightjar_policy::stream_menu::{Hotkey, NO_TILE};
+    let mut f = fresh_settings(1280.0);
+    f.l.settings = Settings::default();
+    f.l.settings
+        .stream_menu_buttons
+        .insert(Hotkey::X, NO_TILE.into());
+    f.settle();
+    click_customized(&mut f);
+    f.settle();
+    assert_eq!(setting_keys(&f), ["stream_menu_buttons"]);
+    assert!(shows(&f, "X in the Control Center"));
+    click_text(&mut f, "Reset");
+    assert!(f.l.settings.stream_menu_buttons.is_empty());
+    assert_eq!(setting_keys(&f), ["stream_menu_buttons"]);
+    assert!(shows(&f, "X in the Control Center"));
+}
+
+#[test]
+fn customized_only_includes_configured_artwork_sources() {
+    let mut f = fresh_settings(1280.0);
+    f.l.settings = Settings::default();
+    f.l.game_info_keys.steamgriddb = "sample-artwork-key".into();
+    f.l.game_info_keys.igdb_client_id = "id".into();
+    f.settle();
+    click_customized(&mut f);
+    assert!(shows(&f, "SteamGridDB API key"));
+    assert!(!shows(&f, "sample-artwork-key"));
+    assert!(shows(&f, "IGDB client ID"));
+    assert!(!shows(&f, "IGDB client secret"));
+}
+
+/// The switch lists what was changed from its default, from every section and out of every fold,
+/// and nothing else. A row set back to its default stays until the switch is turned on again.
+#[test]
+fn customized_only_lists_the_changed_settings_of_every_section() {
+    for width in [1280.0, 800.0] {
+        let mut f = fresh_settings(width);
+        // Frame Warp sits behind its section's fold.
+        f.l.settings = Settings {
+            fps: 120,
+            frame_warp: true,
+            microphone: true,
+            ..Settings::default()
+        };
+        f.settle();
+        click_customized(&mut f);
+        assert_eq!(
+            setting_keys(&f),
+            ["fps", "frame_warp", "microphone"],
+            "at {width}"
+        );
+        assert!(
+            shows(&f, "Customized settings") && shows(&f, "Video") && shows(&f, "Audio"),
+            "at {width}: {:?}",
+            f.drawn
+        );
+        assert_eq!(fold_words(&f), None, "at {width}: the list has no fold");
+        let found = f.l.settings_view.found;
+        assert_eq!(found.iter().sum::<usize>(), 3, "at {width}: {found:?}");
+
+        // Reset leaves the row where it is: only turning the switch on again takes it out.
+        click_text(&mut f, "Reset");
+        assert_eq!(f.l.settings.fps, 0, "at {width}");
+        assert_eq!(setting_keys(&f), ["fps", "frame_warp", "microphone"]);
+        click_customized(&mut f);
+        assert!(!f.l.settings_view.customized_only && !shows(&f, "Customized settings"));
+        click_customized(&mut f);
+        assert_eq!(setting_keys(&f), ["frame_warp", "microphone"], "at {width}");
+
+        // Escape turns it off and stays in Settings.
+        f.press(Key::Escape);
+        assert!(!f.l.settings_view.customized_only, "at {width}");
+        assert_eq!(f.l.screen, Screen::Settings, "at {width}");
+    }
+}
+
+/// With everything at its default the page says so, on the Controller section too, whose studio
+/// belongs to its own page.
+#[test]
+fn customized_only_says_when_nothing_is_changed() {
+    let mut f = settings_with(Settings::default());
+    f.l.settings_view.section = "Controller";
+    f.settle();
+    click_customized(&mut f);
+    assert!(setting_keys(&f).is_empty(), "{:?}", setting_keys(&f));
+    assert!(
+        shows(&f, "All settings are at their defaults")
+            && shows(&f, "Settings you change from their defaults appear here."),
+        "{:?}",
+        f.drawn
+    );
+    // A section's entry ends the list, as it ends a search.
+    click_text(&mut f, "Audio");
+    assert!(!f.l.settings_view.customized_only && f.l.settings_view.section == "Audio");
+    assert!(shows(&f, "Audio channels"), "{:?}", f.drawn);
+}
+
+/// A search looks only among the changed settings while the switch is on.
+#[test]
+fn customized_only_narrows_a_search() {
+    let mut f = settings_with(Settings {
+        microphone: true,
+        fps: 120,
+        ..Settings::default()
+    });
+    click_customized(&mut f);
+    f.l.settings_view.query = "microphone".into();
+    f.settle();
+    assert_eq!(setting_keys(&f), ["microphone"]);
+    f.l.settings_view.query = "resolution".into();
+    f.settle();
+    assert!(shows(&f, "No settings match “resolution”"), "{:?}", f.drawn);
+    // Escape clears the search first, then the switch.
+    f.press(Key::Escape);
+    assert!(f.l.settings_view.query.is_empty() && f.l.settings_view.customized_only);
+    assert_eq!(setting_keys(&f), ["fps", "microphone"]);
+    f.press(Key::Escape);
+    assert!(!f.l.settings_view.customized_only);
+}
+
+/// The Recommended choices write other sections' settings, so what they changed is listed there
+/// once; the choice itself is not listed beside it.
+#[test]
+fn customized_only_lists_what_recommended_changed_once() {
+    let mut f = settings_with(Settings {
+        hdr: true,
+        ..Settings::default()
+    });
+    f.l.settings_view.section = "Quick settings";
+    f.settle();
+    click_customized(&mut f);
+    assert_eq!(setting_keys(&f), ["hdr"], "{:?}", f.drawn);
+}
+
+/// A PC's page lists what the PC sets, not what the main settings changed.
+#[test]
+fn customized_only_on_a_pc_lists_what_it_sets() {
+    let mut f = settings_with(Settings {
+        microphone: true,
+        ..Settings::default()
+    });
+    let pc = f.hosts.list[0].id;
+    f.l.open_host_settings(pc, &f.hosts.list[0]);
+    f.settle();
+    click_customized(&mut f);
+    assert!(setting_keys(&f).is_empty(), "{:?}", setting_keys(&f));
+    assert!(
+        shows(&f, "Settings you change here appear in this list."),
+        "{:?}",
+        f.drawn
+    );
+    // Another page starts without the switch.
+    f.hosts.list[0].record.settings = Some(serde_json::from_str(r#"{"fps":120}"#).unwrap());
+    f.l.open_host_settings(pc, &f.hosts.list[0]);
+    f.settle();
+    assert!(!f.l.settings_view.customized_only);
+    click_customized(&mut f);
+    assert_eq!(setting_keys(&f), ["fps"]);
 }

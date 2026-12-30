@@ -127,7 +127,7 @@
     <string name="pad_picker_gamepad">Pulsanti gamepad</string>
     <string name="pad_edit_auto_hide_desktop">Nascondi automaticamente nelle sessioni Desktop</string>
     <string name="pad_haptic_title">Feedback aptico</string>
-    <string name="pad_haptic_inherit">Predefinito</string>
+    <string name="pad_haptic_inherit">Usa impostazione predefinita</string>
     <string name="pad_haptic_off">Disattivato</string>
     <string name="pad_haptic_light">Leggero</string>
     <string name="pad_haptic_medium">Medio</string>
@@ -191,4 +191,19 @@
     <string name="pad_preset_history_landscape">Orizzontale</string>
     <string name="pad_preset_history_portrait">Verticale</string>
     <string name="pad_preset_undo_delete">Annulla eliminazione di \"%1$s\"</string>
+    <string name="pad_group">Gruppo di pulsanti</string>
+    <string name="pad_group_press">Apri un gruppo e chiudilo dopo un tocco</string>
+    <string name="pad_group_outside">Apri un gruppo e tienilo aperto finché non tocco fuori</string>
+    <string name="pad_group_close">Chiudi gruppo</string>
+    <string name="pad_picture">Immagine</string>
+    <string name="pad_picture_choose">Scegli un’immagine</string>
+    <string name="pad_picture_after_stream">Scegli una foto nell’editor della disposizione al termine dello streaming.</string>
+    <string name="pad_picture_warning">Salva prima la disposizione. Cambiare app può interrompere lo streaming.</string>
+    <string name="pad_picture_failed">Impossibile usare questa immagine. Prova un JPEG o PNG più piccolo.</string>
+    <string name="pad_picture_full">Spazio insufficiente per altre immagini dei pulsanti.</string>
+    <string name="pad_slider">Cursore</string>
+    <string name="pad_slider_vertical">Cursore verticale</string>
+    <string name="pad_slider_spring">Torna a riposo al rilascio</string>
+    <string name="pad_slider_lt">Grilletto sinistro</string>
+    <string name="pad_slider_rt">Grilletto destro</string>
 </resources>

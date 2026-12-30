@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_list_sound_buffer">Soundpuffer</string>
+    <string name="summary_list_sound_buffer">Auf Automatisch lassen. Wenn der Ton weiter knackt, probiere 40 ms und dann mehr. Ein größerer Puffer verzögert den Ton. Dolby-Passthrough umgeht ihn. Gilt für den nächsten Stream.</string>
+    <string name="sound_buffer_auto">Automatisch</string>
+    <string name="sound_buffer_20">20 ms</string>
+    <string name="sound_buffer_40">40 ms</string>
+    <string name="sound_buffer_60">60 ms</string>
+    <string name="sound_buffer_80">80 ms</string>
+    <string name="sound_buffer_120">120 ms</string>
+</resources>

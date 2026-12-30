@@ -100,21 +100,20 @@ public final class HubProfileSheet {
         Set<String> names = new LinkedHashSet<>();
         for (String setting : set) names.add(name(activity, setting));
         sheet.addAction(group, icon, ActionSheetRows.withNote(sheet.getContext(), game, String.join(", ", names))).setOnClickListener(v ->
-                Dialog.displayDialog(activity, game, activity.getString(R.string.hub_override_explain) + "\n\n• " + String.join("\n• ", names), false));
+                Dialog.displayInformation(activity, game, activity.getString(R.string.hub_override_explain) + "\n\n• " + String.join("\n• ", names)));
     }
 
     /** What Nightjar calls one of the PC's settings that it has as well. Any other keeps the PC's own name for it. */
     private static String name(Context context, String setting) {
         int name = switch (setting) {
-            case "max_bitrate" -> R.string.title_seekbar_bitrate;
-            case "bitrate_adaptation" -> R.string.title_lower_bitrate;
+            case "max_bitrate", "bitrate_adaptation" -> R.string.title_seekbar_bitrate;
             case "hevc_mode", "av1_mode" -> R.string.title_video_format;
             case "dd_hdr_option" -> R.string.title_enable_hdr;
             case "rtx_hdr" -> R.string.title_rtx_hdr;
             case "rtx_video" -> R.string.title_rtx_video;
             case "dd_resolution_option", "dd_manual_resolution" -> R.string.title_resolution_list;
             case "dd_refresh_rate_option", "dd_manual_refresh_rate" -> R.string.settings_category_refresh;
-            case "dd_activate_virtual_display" -> R.string.title_virtual_display;
+            case "virtual_display_mode", "dd_activate_virtual_display" -> R.string.title_virtual_display;
             case "dd_virtual_display_scale" -> R.string.title_virtual_display_dpi;
             case "phase_lock" -> R.string.title_phase_lock;
             case "fec_percentage" -> R.string.title_fec_choice;

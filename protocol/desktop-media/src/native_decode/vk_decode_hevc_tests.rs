@@ -942,7 +942,7 @@ fn short_term_ref_set_refuses_predicted_without_mirror_flags() {
 }
 
 #[test]
-fn predicted_slice_rps_bits_and_ref_delta_count_count_from_mirror_flags() {
+fn predicted_slice_rps_uses_measured_bits_when_a_delta_shifts_to_zero() {
     let mut dpb = HevcPocDpb::new(4);
     let poc3 = poc_info(3, false, &[], &[]);
     let refs = dpb.resolve(&poc3).unwrap();
@@ -961,6 +961,7 @@ fn predicted_slice_rps_bits_and_ref_delta_count_count_from_mirror_flags() {
     info.params.num_short_term_ref_pic_sets = 1;
     info.curr_rps_idx = 1;
     info.short_term_ref_pic_set = synthetic_predicted_set();
+    info.slice_rps_bit_length = Some(11);
     let std_pic = std_picture(&info, &dpb);
     // inter(1) + ue(delta_idx 0)(1) + sign(1) + ue(abs_delta 0)(1), then
     // per ref position: unused entries cost 2 bits, the used one costs 1:
@@ -976,6 +977,16 @@ fn predicted_slice_rps_bits_and_ref_delta_count_count_from_mirror_flags() {
         "the used negative (POC 3) keeps its slot; the unused positive lists nothing"
     );
     assert_eq!(std_pic.RefPicSetStCurrAfter, [0xFF; 8]);
+
+    // The first delta (-1 + 1) vanishes with either encoding. A set used
+    // flag omits use_delta_flag, moving the rest of the header one bit earlier.
+    info.slice_rps_bit_length = Some(10);
+    assert_eq!(std_picture(&info, &dpb).NumBitsForSTRefPicSetInSlice, 10);
+    info.slice_rps_bit_length = None;
+    assert!(matches!(
+        build_std_picture_info(&info, &[]),
+        Err(VkHevcDecodeError::BadParams(_))
+    ));
 }
 
 /// The expected `RefPicSetStCurr*` array for used POCs: their DPB slots in
@@ -1593,7 +1604,9 @@ fn std_ref_sets_compact_used_entries_in_signalled_order() {
 fn slice_packing_rebuilds_annex_b_at_phase1_ranges() {
     let (au, info) = first_picture();
     let mut packed = Vec::new();
-    let offsets = pack_hevc_slice_ranges(&au, &info, &mut packed).unwrap();
+    let mut offsets = Vec::new();
+    let ranges = info.slices.iter().map(|s| &s.nal_range);
+    pack_annex_b_slices(&au, ranges, &mut packed, &mut offsets).unwrap();
     assert_eq!(offsets.len(), info.slices.len());
     assert!(!offsets.is_empty());
     assert_eq!(offsets[0], 0);
@@ -1661,7 +1674,7 @@ fn std_picture_info_carries_slot_indices_and_bit_count() {
         );
     } else if set.inter_ref_pic_set_prediction_flag {
         // The parser-mirrored flags count the bits (see
-        // `predicted_slice_rps_bits_and_ref_delta_count_count_from_mirror_flags`);
+        // `predicted_slice_rps_uses_measured_bits_when_a_delta_shifts_to_zero`);
         // reaching here with a predicted AU1 means the clip changed shape.
         panic!("AU1 slice RPS predicted: pin its bit count here");
     } else {
@@ -2413,9 +2426,10 @@ fn session_fingerprint_verify_matches_and_catches_redefinitions_without_cloning(
 fn mapped_slice_packs_hevc_annex_b_with_tail_padding() {
     let (au, info) = first_picture();
     let mut expected = Vec::new();
-    let expected_offsets = pack_hevc_slice_ranges(&au, &info, &mut expected).unwrap();
-    let packed_len = annex_b_slices_len(&au, info.slices.iter().map(|s| &s.nal_range))
-        .expect("annex_b_slices_len succeeds");
+    let ranges = || info.slices.iter().map(|s| &s.nal_range);
+    let mut expected_offsets = Vec::new();
+    pack_annex_b_slices(&au, ranges(), &mut expected, &mut expected_offsets).unwrap();
+    let packed_len = annex_b_slices_len(&au, ranges()).expect("annex_b_slices_len succeeds");
     assert_eq!(packed_len, expected.len());
     let padded = padded_bitstream_size(packed_len, 128, packed_len + 256)
         .unwrap()
@@ -2423,7 +2437,8 @@ fn mapped_slice_packs_hevc_annex_b_with_tail_padding() {
     let mut staging = vec![0xBBu8; padded + 8];
     // SAFETY: `staging` owns writable bytes covering `padded + 8`.
     let mut mapped = unsafe { MappedSlice::new(staging.as_mut_ptr(), padded) };
-    let offsets = pack_hevc_slice_ranges(&au, &info, &mut mapped).unwrap();
+    let mut offsets = Vec::new();
+    pack_annex_b_slices(&au, ranges(), &mut mapped, &mut offsets).unwrap();
     mapped.zero_pad(padded);
     assert_eq!(offsets, expected_offsets);
     assert_eq!(&staging[..expected.len()], &expected[..]);

@@ -526,7 +526,9 @@ fn coordinator_handles_refusal_error_ticket_and_disconnect_truthfully() {
         .status_notice
         .as_deref()
         .expect("truthful TLS dial error notice");
-    assert!(notice.contains("Work TLS 1.3 connection failed"));
+    assert!(notice.starts_with(
+        "Nightjar couldn’t connect securely to Work.\n\nWork TLS 1.3 connection failed"
+    ));
     assert!(!notice.contains("unreachable_work_token"));
 
     // Valid ticket against a live loopback TLS 1.3 Work server attaches Channels.
@@ -646,12 +648,17 @@ fn work_windows_take_the_key_settings_of_their_pc() {
     use nightjar_desktop_config::config::WorkShortcutMode as ConfigMode;
     use nightjar_desktop_media::workstation::input::WorkShortcutMode as MediaMode;
 
-    const KEYS: [&str; 2] = ["swap_macos_modifiers", "work_shortcut_mode"];
+    const KEYS: [&str; 3] = [
+        "swap_macos_modifiers",
+        "work_shortcut_mode",
+        "right_alt_as_meta",
+    ];
     let own = |swap_macos_modifiers, work_shortcut_mode| {
         let mut own = crate::config::Overrides::default();
         own.capture(
             &crate::config::Settings {
                 swap_macos_modifiers,
+                right_alt_as_meta: true,
                 work_shortcut_mode,
                 ..Default::default()
             },
@@ -672,6 +679,11 @@ fn work_windows_take_the_key_settings_of_their_pc() {
     server.wait_accepted();
     assert!(pc.coord.has_active_session());
     assert_eq!(pc.coord.shortcut_mode, MediaMode::Remote);
+
+    let input = pc.coord.runtime.as_mut().unwrap().media_input_mut();
+    let _ = input.translate_key_stateful(SDL_SCANCODE_RALT, SDL_KMOD_RALT, true, false);
+    assert!(input.held_remote_keys().contains(&0xe7));
+    let _ = input.translate_key_stateful(SDL_SCANCODE_RALT, SDL_KMOD_NONE, false, false);
 
     // The PC's own value counts over the main one, on every turn and not only at the start.
     pc.launcher.settings.swap_macos_modifiers = true;
@@ -1891,7 +1903,7 @@ fn clipboard_file_upload_refuses_without_both_grants_or_attachment() {
             .unwrap()
             .status_notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("Attach to the workstation"))
+            .is_some_and(|notice| notice.contains("Connect to Work"))
     );
 }
 
@@ -2344,8 +2356,29 @@ fn b1_display_geometry_change_renegotiates_video_and_rejected_video_preserves_de
         transport.close();
     });
 
+    // Work follows this device's screen, so connecting asks for its size once.
+    let mut follows = work_status(WorkPhase::Active, true);
+    follows.capabilities.match_screen = true;
+    pc.event(WorkstationEvent::Status(Ok(follows)));
     let ticket = control_ticket("b1_geom_tok", 7, "desktop", port);
     pc.ticket(1, SessionAction::Start {}, ticket);
+    assert!(
+        pc.coord
+            .screen_wanted
+            .as_ref()
+            .is_some_and(|visit| visit.host_id == pc.id)
+    );
+    pc.drain();
+    assert!(pc.coord.screen_wanted.is_none());
+    // A PC that keeps its size is no fault to report. A button's refusal is.
+    let notice = pc.work().unwrap().status_notice.clone();
+    pc.event(WorkstationEvent::ScreenMatched(Err(())));
+    assert_eq!(pc.work().unwrap().status_notice, notice);
+    pc.event(WorkstationEvent::Displays(Err("too small".into())));
+    assert_eq!(
+        pc.work().unwrap().status_notice.as_deref(),
+        Some("too small")
+    );
 
     // Wait for initial video tracks (attempt #1) to become live.
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -7451,4 +7484,130 @@ fn the_release_shortcut_gives_the_keys_to_the_toolbar_of_a_single_window() {
             form.coord.shutdown();
         }
     });
+}
+
+#[test]
+fn poll_runtime_suspends_before_opening_work_playback_sink() {
+    use std::sync::Mutex;
+
+    let trace = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    struct OrderingSink {
+        trace: Arc<Mutex<Vec<&'static str>>>,
+        open: bool,
+    }
+    impl WorkAudioSink for OrderingSink {
+        fn set_active(&mut self, active: bool) -> Result<(), String> {
+            self.open = active;
+            if active {
+                self.trace.lock().unwrap().push("work_sink_open");
+            }
+            Ok(())
+        }
+        fn write_playback_pcm(&mut self, _samples: &[i16]) -> Result<(), String> {
+            self.trace.lock().unwrap().push("work_sink_write");
+            Ok(())
+        }
+        fn flush_and_stop(&mut self) {
+            self.open = false;
+        }
+        fn is_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    struct NoopClip;
+    impl WorkClipboardBackend for NoopClip {
+        fn get_text(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn set_text(&mut self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn note_external_clipboard_update(&mut self) {}
+        fn owns_current_os_clipboard(&self) -> bool {
+            false
+        }
+        fn clear_session_state(&mut self) {}
+    }
+
+    let (mut hosts, id, identity) = setup_host(true);
+    let mut coord = WorkCoordinator::with_test_io(
+        Box::new(OrderingSink {
+            trace: Arc::clone(&trace),
+            open: false,
+        }),
+        Box::new(NoopClip),
+    );
+    let mut launcher = test_launcher();
+    push_status(
+        &mut coord,
+        &mut launcher,
+        &mut hosts,
+        id,
+        WorkPhase::Active,
+        true,
+    );
+
+    let server = bind_loopback(&identity);
+    let live_port = server.port();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let mut transport = server
+            .accept_transport(
+                "work_suspend_order_tok",
+                7,
+                std::time::Duration::from_secs(5),
+            )
+            .expect("loopback TLS 1.3 accept");
+        let _ = done_rx.recv();
+        transport.close();
+    });
+
+    let ticket = control_ticket("work_suspend_order_tok", 7, "1", live_port);
+    deliver_ticket(
+        &mut coord,
+        &mut launcher,
+        &mut hosts,
+        id,
+        1,
+        SessionAction::Start {},
+        ticket,
+    );
+    assert!(!coord.playback_audio_active());
+
+    {
+        let rt = coord.runtime.as_mut().unwrap();
+        let now = Instant::now();
+        rt.media_audio_mut().set_playback_enabled(true);
+        rt.media_audio_mut()
+            .push_playback_block(
+                &vec![
+                    3i16;
+                    nightjar_desktop_media::workstation::audio::WORK_PLAYBACK_BLOCK_SAMPLES
+                ],
+                now,
+                now,
+            )
+            .unwrap();
+    }
+    assert!(coord.playback_audio_active());
+
+    let trace_hook = Arc::clone(&trace);
+    let _ = coord.poll_runtime_media_step_suspending(&mut || {
+        trace_hook.lock().unwrap().push("suspend_ui_feedback");
+    });
+
+    assert_eq!(
+        *trace.lock().unwrap(),
+        vec!["suspend_ui_feedback", "work_sink_open", "work_sink_write"]
+    );
+    assert!(coord.playback_audio_active());
+
+    coord.set_stream_audio_suppressed(true);
+    assert!(!coord.playback_audio_active());
+
+    coord.shutdown();
+    let _ = done_tx.send(());
+    server_thread.join().unwrap();
 }

@@ -39,6 +39,9 @@ impl Streaming {
                         self.show_toast(text);
                     }
                 }
+                Notice::NativeFallback(text) => {
+                    self.show_toast(text);
+                }
                 Notice::EchoCancelOff(text) => {
                     if !self.settings.hide_connection_warnings {
                         self.show_toast(text);
@@ -53,19 +56,16 @@ impl Streaming {
                 }
                 Notice::LaunchWarning(warning) => {
                     if let Some(text) = launch_warning_text(&warning) {
-                        // One surface per warning: the Control Center line only, no toast beside
-                        // it. The protocol carries no severity and the two known codes are
-                        // continuations, not failures, so there is no known-severe set to toast
-                        // for; a severity field would be a separate protocol decision. Another
-                        // Steam account is the exception: it decides whose saves the game opens.
-                        if warning.code == nightjar_core::http::launch_warning::STEAM_ACCOUNT_KEPT {
+                        // Keep setup notices in Control Center. Surface a missing second pad
+                        // at launch if warnings are on. A Steam account change always shows.
+                        if launch_alert(&warning.code, self.settings.hide_connection_warnings) {
                             self.show_toast(text.clone());
                         }
                         self.launch_notice = Some(text);
                     }
                 }
                 Notice::DecoderFailed(text) => {
-                    self.exit.get_or_insert(Exit::Ended(Some(text)));
+                    self.exit.get_or_insert(Exit::DecoderFailed(text));
                 }
                 Notice::RenderDeviceLost(text) => {
                     self.note_render_device_lost(text);
@@ -74,7 +74,7 @@ impl Streaming {
                     self.microphone = None;
                     self.microphone_muted = true;
                     // Microphone only says so where it says "Microphone on", not as muted.
-                    self.microphone_unavailable = self.plan.mic_only;
+                    self.microphone_unavailable = self.plan.mic_only();
                     // One toast per stream, like EchoCancelOff: the failure state above is
                     // reapplied per notice, the words only once.
                     if !self
@@ -135,16 +135,14 @@ impl Streaming {
                 }
                 Notice::Control(event) => self.control_event(event, pads),
                 Notice::ServerCommand(result) => {
-                    self.command_busy = false;
-                    match result {
-                        Ok(payload) => {
-                            match self.session.send(ClientMessage::ServerCommand(payload)) {
-                                Ok(()) => {}
-                                Err(error) => self
-                                    .show_toast(trf("Could not send the command: {}", &[&error])),
-                            }
-                        }
-                        Err(error) => self.show_toast(error),
+                    let sent = result.and_then(|payload| {
+                        self.session
+                            .send(ClientMessage::ServerCommand(payload))
+                            .map_err(|error| trf("Could not send the command: {}", &[&error]))
+                    });
+                    self.command.finished(sent.is_ok().then(Instant::now));
+                    if let Err(error) = sent {
+                        self.show_toast(error);
                     }
                 }
                 Notice::HostMenu(result) => {
@@ -153,13 +151,13 @@ impl Streaming {
                     }
                 }
                 Notice::Guests(answer) => {
+                    self.needs_redraw |= self.guests.redraw_for(&answer, self.menu_visible);
                     for toast in self.guests.answered(answer, Instant::now()) {
                         self.show_toast(toast);
                     }
                     if let Some(action) = self.guests.take_pending() {
                         self.guest_action(action);
                     }
-                    self.needs_redraw = true;
                 }
                 Notice::HostAudio(answer) => {
                     if let Err(error) = self.host_audio.answered(answer) {
@@ -237,6 +235,7 @@ impl Streaming {
                     match result {
                         Ok(kbps) => {
                             just_set = Some(requested);
+                            let before = self.facts.bitrate_kbps.max(0) as u32;
                             self.client_took_bitrate = true;
                             self.facts.bitrate_kbps = i32::try_from(kbps).unwrap_or(i32::MAX);
                             // Moved on since: the slider keeps where it stands.
@@ -252,6 +251,7 @@ impl Streaming {
                                     kbps,
                                     self.started.elapsed().as_millis() as u64,
                                 );
+                                self.note_smoother_rate(before, kbps);
                             } else {
                                 // A manual change replaces the doctor's trial, and a reconnect keeps it.
                                 // The set bitrate shows in the overlay and menu; no toast.
@@ -266,8 +266,10 @@ impl Streaming {
                         }
                     }
                 }
-                Notice::HealthTrial(outcome) => {
+                Notice::HealthTrial(outcome, automatic) => {
                     self.bitrate_busy = false;
+                    let before = outcome.live_kbps;
+                    let confirmed = outcome.result.is_ok();
                     let (kbps, toast) = doctor::finished(&mut self.doctor.trial, outcome);
                     if let Some(kbps) = kbps.filter(|kbps| *kbps > 0) {
                         self.client_took_bitrate = true;
@@ -286,9 +288,16 @@ impl Streaming {
                     if self.automatic_bitrate() {
                         self.doctor.trial.clear();
                     }
-                    self.show_toast(toast);
+                    if !automatic {
+                        self.show_toast(toast);
+                    } else if !confirmed {
+                        eprintln!("nightjar: skipped automatic bitrate trial: {toast}");
+                    } else if let Some(kbps) = kbps {
+                        self.note_smoother_rate(before, kbps);
+                    }
                 }
                 Notice::Doctor(answer) => self.doctor_answer(answer),
+                Notice::ClientCommand(text) => self.show_toast(text),
                 Notice::HardwareMetrics { generation, result } => {
                     let answer = hardware_answer(&result);
                     match &result {
@@ -335,15 +344,17 @@ impl Streaming {
                 self.show_toast(why.message());
             }
         }
-        let sc26_input = (self.settings.controllers && self.facts.role != AppRole::RemoteMonitor)
+        let sc26_input = self
+            .sends_controllers()
             .then(|| self.session.input_handle());
-        let sc26_send_live = sc26_live_forwarding_allowed(
-            (self.menu_visible && !self.split_pads_play()) || self.split_input_held(),
-            self.curtain_down(),
-            virtual_keyboard_open || self.radial_wheel_visible,
-            self.pads_focused(),
-            self.settings.background_controllers,
-        );
+        let sc26_send_live = self.sends_controllers()
+            && sc26_live_forwarding_allowed(
+                (self.menu_visible && !self.split_pads_play()) || self.split_input_held(),
+                self.curtain_down(),
+                virtual_keyboard_open || self.radial_wheel_visible,
+                self.pads_focused(),
+                self.settings.background_controllers,
+            );
         let sc26_action = pads.poll_sc26_handle_with_local_actions(
             sc26_input.as_ref(),
             sc26_send_live,
@@ -393,8 +404,7 @@ impl Streaming {
             self.tick_controller_mouse(pads);
         }
         if !virtual_keyboard_open
-            && self.settings.controllers
-            && self.facts.role != AppRole::RemoteMonitor
+            && self.sends_controllers()
             && !self.menu_visible
             && (self.pads_focused()
                 || (self.settings.background_controllers && !self.curtain_down()))
@@ -412,29 +422,32 @@ impl Streaming {
         } else {
             self.guide_waiting = false;
         }
-        let mut status = [0u8; 16];
-        if self.controller_audio_available() {
-            for pad in &pads.pads {
-                if let (Some(slot), Some(audio)) = (pad.slot(), &pad.audio) {
-                    status[usize::from(slot)] =
-                        audio.status(self.settings.microphone, self.microphone_muted);
-                } else if let Some(slot) = pad.slot().filter(|_| pad.plays_pcm()) {
-                    // Bluetooth: playback, no microphone.
-                    status[usize::from(slot)] = 1;
+        if self.sends_controllers() {
+            let mut status = [0u8; 16];
+            if self.controller_audio_available() {
+                for pad in &pads.pads {
+                    if let (Some(slot), Some(audio)) = (pad.slot(), &pad.audio) {
+                        status[usize::from(slot)] =
+                            audio.status(self.settings.microphone, self.microphone_muted);
+                    } else if let Some(slot) = pad.slot().filter(|_| pad.plays_pcm()) {
+                        // Bluetooth: playback, no microphone.
+                        status[usize::from(slot)] = 1;
+                    }
                 }
             }
-        }
-        if status != self.audio_status.0 || self.audio_status.1.elapsed() >= Duration::from_secs(1)
-        {
-            for (index, &flags) in status.iter().enumerate() {
-                if flags != 0 || self.audio_status.0[index] != 0 {
-                    let _ = self.session.send(ClientMessage::ControllerAudioStatus {
-                        controller: index as u16,
-                        flags,
-                    });
+            if status != self.audio_status.0
+                || self.audio_status.1.elapsed() >= Duration::from_secs(1)
+            {
+                for (index, &flags) in status.iter().enumerate() {
+                    if flags != 0 || self.audio_status.0[index] != 0 {
+                        let _ = self.session.send(ClientMessage::ControllerAudioStatus {
+                            controller: index as u16,
+                            flags,
+                        });
+                    }
                 }
+                self.audio_status = (status, Instant::now());
             }
-            self.audio_status = (status, Instant::now());
         }
     }
 
@@ -444,12 +457,13 @@ impl Streaming {
     pub fn tick_controller_mouse(&mut self, pads: &mut Gamepads) {
         self.controller_mouse_active = false;
         self.controller_mouse_next_tick = None;
-        if self.settings.controllers
-            && self.facts.role != AppRole::RemoteMonitor
+        if self.sends_controllers()
             && !self.menu_visible
             && (self.pads_focused() || self.settings.background_controllers)
             && pads.mouse_active()
         {
+            // Release a remote drag before the gamepad can take over the left button.
+            self.close_remote_pointer();
             pads.set_mouse_lines(self.mouse_lines());
             let points = self.stick_may_point();
             let mut active = false;
@@ -546,7 +560,7 @@ impl Streaming {
                 controller,
                 motion_type,
                 report_rate_hz,
-            } => {
+            } if self.sends_controllers() => {
                 let input = self.session.input_handle();
                 pads.set_motion(controller, motion_type, report_rate_hz, Some(&input));
             }
@@ -578,7 +592,9 @@ impl Streaming {
                         rates.sync_host_link(cur, ceil);
                     }
                 }
-                if let Some(toast) = super::stats::link_notice_toast(
+                if self.settings.bitrate_kbps == 0 && notice.state != LinkState::Full {
+                    self.note_smoother_rate(notice.ceiling_kbps, notice.current_kbps);
+                } else if let Some(toast) = super::stats::link_notice_toast(
                     &notice,
                     self.link_lowered_told,
                     self.overlay_visible,
@@ -624,7 +640,11 @@ impl Streaming {
             ControlEvent::CursorShape(shape) => match self.cursor.apply(shape) {
                 Ok(true) => self.needs_redraw = true,
                 Ok(false) => {}
-                Err(error) => self.cursor_error(error),
+                Err(error) => {
+                    // The default arrow stands in for the sprite now.
+                    self.needs_redraw |= self.cursor.draws_overlay();
+                    self.cursor_error(error);
+                }
             },
             ControlEvent::CursorPosition(pos) => {
                 if self.cursor.apply_position(pos) {
@@ -673,7 +693,9 @@ impl Streaming {
             #[cfg(not(target_os = "ios"))]
             ControlEvent::TextInput(notice) => {
                 let playing = self.session.input(|q| q.playing(Instant::now()));
-                self.text_field.notice(&notice, playing);
+                let remote_pointer = self.remote_pointer_on();
+                self.text_field
+                    .notice_from_host(&notice, playing, remote_pointer);
             }
             ControlEvent::ClipboardSync(frame) => {
                 if let Some(step) = self
@@ -819,12 +841,45 @@ fn apply_host_abr_notice(
     }
 }
 
-/// What a launch warning shows: the PC's own cleaned text, else this app's text for a known code;
-/// an unknown code without text shows nothing.
+fn launch_alert(code: &str, hidden: bool) -> bool {
+    use nightjar_core::http::launch_warning::{
+        LAUNCH_MONITOR_NOT_ALLOWED, LAUNCH_MONITOR_UNAVAILABLE, PAIR_CONTROLLERS,
+        STEAM_ACCOUNT_KEPT,
+    };
+    // The stream shows another monitor than the one asked for: say so where it is looked for.
+    let says_why = matches!(
+        code,
+        PAIR_CONTROLLERS | LAUNCH_MONITOR_UNAVAILABLE | LAUNCH_MONITOR_NOT_ALLOWED
+    );
+    code == STEAM_ACCOUNT_KEPT || (!hidden && says_why)
+}
+
+/// Name the two controller settings as they appear in this app, and say in the player's language
+/// why the stream does not show the monitor they picked. For other warnings prefer the PC's cleaned
+/// text, then the local fallback if known.
 fn launch_warning_text(warning: &nightjar_core::http::LaunchWarning) -> Option<String> {
     use nightjar_core::http::launch_warning::{
+        LAUNCH_MONITOR_NOT_ALLOWED, LAUNCH_MONITOR_UNAVAILABLE, PAIR_CONTROLLERS,
         VIRTUAL_DISPLAY_DISABLED_BY_CLIENT, VIRTUAL_DISPLAY_UNAVAILABLE,
     };
+    if warning.code == LAUNCH_MONITOR_UNAVAILABLE {
+        return Some(
+            tr("The monitor you picked is not available, so this stream shows the PC’s own choice.")
+                .into(),
+        );
+    }
+    if warning.code == LAUNCH_MONITOR_NOT_ALLOWED {
+        return Some(
+            tr("The PC does not let this device pick a monitor, so this stream shows the PC’s own choice. To change that, allow Keyboard for this device in Rubylight on the PC.")
+                .into(),
+        );
+    }
+    if warning.code == PAIR_CONTROLLERS {
+        return Some(trf(
+            "To use two controllers, choose {0} under {1}. Then select a different controller in each game.",
+            &[&tr("Separate players"), &tr("Controllers")],
+        ));
+    }
     if let Some(message) = &warning.message {
         return Some(message.clone());
     }
@@ -839,6 +894,60 @@ fn launch_warning_text(warning: &nightjar_core::http::LaunchWarning) -> Option<S
 mod tests {
     use super::*;
     use nightjar_core::http::foundation::AbrConfigured;
+
+    #[test]
+    fn split_games_controller_hint_respects_hidden_warnings() {
+        assert!(launch_alert("split_game_controllers", false));
+        assert!(!launch_alert("split_game_controllers", true));
+        assert!(launch_alert("steam_account_kept", true));
+        assert!(!launch_alert("other", false));
+        for monitor in ["launch_monitor_unavailable", "launch_monitor_not_allowed"] {
+            assert!(launch_alert(monitor, false));
+            assert!(!launch_alert(monitor, true));
+        }
+    }
+
+    #[test]
+    fn a_monitor_that_is_not_there_is_explained_in_the_players_language() {
+        use crate::strings::{Lang, with_lang};
+        // The PC's words are in the PC's language, and each reason asks for another remedy.
+        for (code, remedy) in [
+            ("launch_monitor_unavailable", "is not available"),
+            (
+                "launch_monitor_not_allowed",
+                "allow Keyboard for this device",
+            ),
+        ] {
+            let warning = nightjar_core::http::LaunchWarning {
+                code: code.into(),
+                message: Some("What the PC says.".into()),
+            };
+            let english = launch_warning_text(&warning).unwrap();
+            assert!(english.contains("the PC’s own choice"), "{english}");
+            assert!(english.contains(remedy), "{english}");
+            for lang in Lang::all() {
+                with_lang(lang, || {
+                    let text = launch_warning_text(&warning).unwrap();
+                    assert_eq!(text == english, lang == Lang::En, "{lang:?}: {text}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn split_games_controller_hint_uses_the_players_language_even_with_host_text() {
+        use crate::strings::{Lang, with_lang};
+        let mut warning = nightjar_core::http::LaunchWarning {
+            code: "split_game_controllers".into(),
+            message: Some("For two controllers, choose Separate players in Nightjar’s Controllers setting and select a different controller in each game.".into()),
+        };
+        with_lang(Lang::De, || {
+            let expected = "Wähle für zwei Controller unter „Controller“ die Option „Getrennte Spieler“. Wähle dann in jedem Spiel einen anderen Controller.";
+            assert_eq!(launch_warning_text(&warning).as_deref(), Some(expected));
+            warning.message = None;
+            assert_eq!(launch_warning_text(&warning).as_deref(), Some(expected));
+        });
+    }
 
     #[test]
     fn launch_warnings_prefer_the_pcs_text_and_know_two_codes() {

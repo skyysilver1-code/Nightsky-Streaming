@@ -74,22 +74,29 @@ public final class FrontendSync {
         }
     }
 
+    /** A game got or lost its star: matters only where the launchers get the favourites alone. */
+    public static void favouritesChanged(Context context, ComputerDetails computer) {
+        if (computer != null && computer.uuid != null && FrontendExportStore.onlyFavourites(context, computer.uuid)) {
+            appListChanged(context, computer);
+        }
+    }
+
     /**
      * Writes every export of this PC whose games changed since its last export. Returns the
      * launchers whose folder failed; they stop syncing until an export by hand succeeds.
      */
     static List<FrontendLauncher> sync(Context context, ComputerDetails computer, FrontendExporter exporter) {
         List<FrontendLauncher> failed = new ArrayList<>();
-        List<NvApp> apps = null;
+        FrontendExporter.Selection selection = null;
         String fingerprint = null;
         for (FrontendLauncher launcher : FrontendExportStore.exported(context, computer.uuid)) {
             FrontendExportStore store = new FrontendExportStore(context, computer.uuid, launcher);
-            if (apps == null) {
-                apps = exporter.loadApps();
-                // No cached list (or every game hidden) is no reason to empty the launcher.
-                if (apps.isEmpty()) return failed;
-                fingerprint = fingerprint(computer.name, apps, exporter::artKey);
+            if (selection == null) {
+                selection = exporter.selection();
+                if (selection.apps == null) return failed;
+                fingerprint = fingerprint(computer.name, selection.apps, exporter::artKey);
             }
+            List<NvApp> apps = selection.apps;
             Uri roms = null;
             Uri esde = null;
             // The folders, the cover record and the result are read and saved with the folder
@@ -98,15 +105,18 @@ public final class FrontendSync {
                 try {
                     roms = store.romsTree();
                     esde = store.esdeTree();
-                    if (roms == null || store.failed() || fingerprint.equals(store.fingerprint())) continue;
+                    if (roms == null || store.failed() || store.isCurrent(fingerprint)) continue;
                     if (!hasAccess(context, roms) || (esde != null && !hasAccess(context, esde))) {
                         throw new IOException("No lasting access to the folder");
                     }
                     Map<String, String> covers = store.covers(esde);
-                    exporter.export(apps, roms, esde, covers);
+                    exporter.export(selection, roms, esde, covers, store);
                     String recordedFingerprint = esde == null || exporter.hasAllCachedCovers(apps) ? fingerprint : null;
+                    exporter.checkShortcutAccess();
                     store.saveIfUnchanged(roms, esde, recordedFingerprint, covers);
                     LimeLog.info("Frontend sync wrote " + apps.size() + " games for " + launcher.label);
+                } catch (FrontendExporter.ShortcutsDeniedException ignored) {
+                    return failed;
                 } catch (IOException | RuntimeException e) {
                     LimeLog.warning("Frontend sync for " + launcher.label + " stopped: " + e);
                     // Stopped by the user or moved meanwhile: not this folder's failure to report.

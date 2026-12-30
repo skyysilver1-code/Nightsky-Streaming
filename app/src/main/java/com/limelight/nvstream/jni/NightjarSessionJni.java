@@ -69,6 +69,8 @@ public final class NightjarSessionJni {
             boolean hasConnectionErrorMessage,
             int errorCode);
 
+    public static final int LAUNCH_APP_MISSING = 5;
+
     public static native int classifyLaunchFailure(
             boolean isLocal, int code, String trimmedReason);
 
@@ -166,6 +168,7 @@ public final class NightjarSessionJni {
             int negotiatedFormats,
             boolean paired,
             boolean hasBandwidthProbe,
+            int wiredMbps,
             LinkProbe hostCallback);
 
     public static native int pyroWaveStartKbps(

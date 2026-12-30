@@ -17,9 +17,9 @@ use nightjar_core::http::App;
 use nightjar_core::http::native_api::feature;
 #[cfg(test)]
 use nightjar_core::http::native_api::library::Library;
-use nightjar_core::http::native_api::session::ActionId;
 #[cfg(test)]
 use nightjar_core::http::native_api::session::Session;
+use nightjar_core::http::native_api::session::ActionId;
 use nightjar_core::http::{
     AppControl, Availability, ClientIdentity, DEFAULT_HTTP_PORT, Feature, HostClient, HostUpdate,
     InfoPath, LateRefusal, NativeCapabilities, NativeLibrary, PcPower, ServerInfo,
@@ -28,6 +28,7 @@ use nightjar_core::http::{
 #[cfg(test)]
 use nightjar_core::http::{PairResult, PcPowerOffer, PowerError, PowerReply};
 use nightjar_core::internet::InternetPath;
+use nightjar_desktop_ui::hosts_model::StoreLookup;
 use nightjar_policy::console::pictures::{Chosen, OWN_TILE, is_chosen};
 
 use rubylight_protocol::invite_uri::InviteUri;
@@ -115,6 +116,9 @@ const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// How often a PC's internet play reply is read again while it is reached on its network.
 const INTERNET_READ_INTERVAL: Duration =
     Duration::from_millis(nightjar_policy::hosts::INTERNET_PLAY_READ_INTERVAL_MS);
+/// How soon it is read again while the PC says its joined networks are still coming online.
+const INTERNET_RETRY_INTERVAL: Duration =
+    Duration::from_millis(nightjar_policy::hosts::INTERNET_PLAY_RETRY_INTERVAL_MS);
 /// A listed PC can be met elsewhere while another one still starts at the address that was
 /// announced, or answers slowly there. mDNS doesn't repeat itself, so that many more polls look.
 const ANNOUNCED_POLLS: u8 = 3;
@@ -212,6 +216,7 @@ pub struct Hosts {
     facts_asked: Arc<std::collections::HashSet<String>>,
     /// The worker that looks facts up, one game at a time.
     facts_worker: Option<Sender<nightjar_policy::game_info::job::Game>>,
+    store_lookup: StoreLookup,
     /// The worker that fetches SteamGridDB covers for the gaps the cover workers found, so a
     /// lookup waiting on the services never holds a cover worker.
     cover_worker: Option<Sender<game_info::CoverJob>>,
@@ -230,10 +235,15 @@ pub struct Hosts {
     /// Optional test override for `run_away_wake` so unit tests never bind `0.0.0.0:0` or send live STUN/DHT packets.
     #[cfg(test)]
     away_wake_runner: Option<AwayWakeRunner>,
+    /// Last provider-membership online counter observed by this host list.
+    overlay_epoch: u64,
     /// The demo's PCs while a first-run page shows a shorter list.
     #[cfg(feature = "demo-library")]
     pub(crate) demo_shelf: Vec<Host>,
 }
+
+/// Only Ok(None) permits an unscoped quit. An unavailable target stays an error through the worker.
+pub(crate) use nightjar_desktop_ui::session_page::QuitTarget;
 
 struct QuitGuard(Arc<(Mutex<bool>, Condvar)>);
 
@@ -256,6 +266,22 @@ pub fn client_for(
     record: &HostRecord,
     address: &str,
 ) -> Result<PooledHostClient, String> {
+    client_at_ports(
+        identity,
+        record,
+        address,
+        http_port(record.http_port),
+        record.https_port,
+    )
+}
+
+fn client_at_ports(
+    identity: &Arc<ClientIdentity>,
+    record: &HostRecord,
+    address: &str,
+    http: u16,
+    https: u16,
+) -> Result<PooledHostClient, String> {
     let der = record
         .server_certificate
         .as_deref()
@@ -266,8 +292,8 @@ pub fn client_for(
     pool.set_device_name(device_name());
     pool.borrow_with_options(
         address,
-        http_port(record.http_port),
-        record.https_port,
+        http,
+        https,
         der.as_deref(),
         crate::second_screen::this_process(),
     )
@@ -394,11 +420,13 @@ impl Hosts {
             facts: Arc::new(HashMap::new()),
             facts_asked: Arc::new(std::collections::HashSet::new()),
             facts_worker: None,
+            store_lookup: StoreLookup::Unavailable,
             cover_worker: None,
             merged_into: HashMap::new(),
             pending_quits: Vec::new(),
             wake_relay_keys: wake_relay::KeysStore::default(),
             wake_on_lan: true,
+            overlay_epoch: rubylight_traverse::overlay::online_epoch(),
             wake_cancel: None,
             wake_anyway: None,
             #[cfg(test)]
@@ -485,6 +513,7 @@ impl Hosts {
             last_poll: None,
             poll_seq: 0,
             info_seq: 0,
+            paired_poll_seq: 0,
             background_poll: None,
             asked_poll: None,
             asked_again: false,
@@ -497,14 +526,29 @@ impl Hosts {
             pinned_check: false,
             via_remote: None,
             internet_read: None,
+            networks_epoch: 0,
             foundation_probe: None,
             probing_foundation: false,
         });
         id
     }
 
+    /// Clears the last addresses read when a provider membership on this device came online, so
+    /// the next poll on the PC's network reads its reply again.
+    fn sync_overlay_epoch(&mut self) {
+        let now = rubylight_traverse::overlay::online_epoch();
+        if now == self.overlay_epoch {
+            return;
+        }
+        self.overlay_epoch = now;
+        for host in &mut self.list {
+            host.internet_read = None;
+        }
+    }
+
     /// Starts polling every due host; returns `true` when at least one host started polling.
     pub fn poll_tracked(&mut self, shown: bool, waking: Option<u64>) -> bool {
+        self.sync_overlay_epoch();
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
         self.update_discovery_state();
         if self.identity.is_none() {
@@ -942,11 +986,13 @@ impl Hosts {
             })?;
         let now = &mut host.record;
         now.alias = now.alias.take().or(before.alias);
+        now.launch_monitor = now.launch_monitor.take().or(before.launch_monitor);
         now.pace = now.pace.take().or(before.pace);
         now.settings = now.settings.take().or(before.settings);
         for (key, settings) in before.app_settings {
             now.app_settings.entry(key).or_insert(settings);
         }
+        now.merge_controller_maps(before.controller_maps);
         now.quit_on_leave.extend(before.quit_on_leave);
         if now.own_wake_macs.is_empty() {
             now.own_wake_macs = before.own_wake_macs;
@@ -1087,6 +1133,7 @@ impl Hosts {
         out.has_identity = self.identity.is_some();
         out.facts = Arc::clone(&self.facts);
         out.facts_asked = Arc::clone(&self.facts_asked);
+        out.store_lookup = self.store_lookup;
         out.automatic_art = self
             .automatic
             .as_ref()
@@ -1137,7 +1184,7 @@ impl Hosts {
         });
     }
 
-    pub fn quit_app(&mut self, id: u64) {
+    pub fn quit_app(&mut self, id: u64, target: QuitTarget) {
         let Some(identity) = self.identity.clone() else {
             return;
         };
@@ -1150,15 +1197,17 @@ impl Hosts {
         let guard = QuitGuard(pending);
         self.spawn("cancel", move || {
             let _guard = guard;
-            let result =
-                client_for(&identity, &record, &record.address).and_then(|c| match c.cancel() {
+            let result = target.map_err(|e| describe(&e)).and_then(|game| {
+                let client = client_for(&identity, &record, &record.address)?;
+                match client.cancel_game(game.as_ref()) {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(en("The PC declined to quit the app.").into()),
                     Err(nightjar_core::http::Error::Status { code: 599, .. }) => {
                         Err(QUIT_OTHER_DEVICE.into())
                     }
                     Err(e) => Err(describe(&e)),
-                });
+                }
+            });
             Some(Event::Quit { id, result })
         });
     }

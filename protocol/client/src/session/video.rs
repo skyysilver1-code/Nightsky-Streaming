@@ -7,7 +7,8 @@
 //! Modified 2026-12-21 by RamazanKara and contributors for [Rubylight](https://github.com/RamazanKara/Rubylight)
 //! to document the padded Wi-Fi return packet, and 2026-12-22 to repeat a lost recovery request
 //! while only Wi-Fi keep-awake packets arrive. On 2026-12-24, publish packet-only changes
-//! without taking the statistics lock.
+//! without taking the statistics lock. On 2026-12-29, report decoded key frames to cancel
+//! pending retries on sessions that pace recovery requests.
 
 mod queue;
 mod refresh;
@@ -104,6 +105,11 @@ pub struct VideoShared {
     /// Only the packet count can advance independently, read it through `stats` or `try_stats`.
     stats: Mutex<VideoStats>,
     packets_received: AtomicU64,
+    /// A single atomic snapshot for presentation. Even (0, 0) is a valid pair after wrap.
+    #[cfg(any(windows, target_os = "linux"))]
+    incoming_video: AtomicU64,
+    #[cfg(any(windows, target_os = "linux"))]
+    has_incoming_video: AtomicBool,
     pub queue: FrameQueue,
     pub counters: VideoCounters,
     /// `receivedFullFrame`: a key frame was reassembled.
@@ -153,6 +159,10 @@ impl VideoShared {
         Self {
             stats: Mutex::new(stats),
             packets_received: AtomicU64::new(stats.packets_received),
+            #[cfg(any(windows, target_os = "linux"))]
+            incoming_video: AtomicU64::new(0),
+            #[cfg(any(windows, target_os = "linux"))]
+            has_incoming_video: AtomicBool::new(false),
             receiver: Mutex::new(receiver),
             queue: FrameQueue::with_bound(bound),
             counters: VideoCounters::default(),
@@ -166,6 +176,15 @@ impl VideoShared {
             reanchor_active: AtomicBool::new(false),
             launch: None,
         }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn incoming_video_timestamp(&self) -> Option<(u32, u32)> {
+        if !self.has_incoming_video.load(Ordering::Acquire) {
+            return None;
+        }
+        let pair = self.incoming_video.load(Ordering::Relaxed);
+        Some(((pair >> 32) as u32, pair as u32))
     }
 
     /// The receive thread is the sole publisher. An ordinary batch within a frame changes
@@ -390,6 +409,8 @@ pub struct VideoStart {
     pub next_socket: Arc<NextSocket>,
     /// The stream's frame rate, which paces a failing decoder's key frame requests.
     pub fps: i32,
+    /// Minimum interval between decoder-driven key frame requests ([`super::SessionConfig::idr_request_interval`]).
+    pub idr_request_interval: Duration,
     /// Optional interval for padded `RLKA` returns on the video UDP socket.
     pub uplink_keepawake: Option<Duration>,
 }
@@ -446,14 +467,18 @@ impl VideoStream {
         let direct_submit = start.direct_submit;
         let coalescing = start.receive_coalescing;
         let fps = start.fps;
+        let idr_request_interval = start.idr_request_interval;
         if !session.decode_priority {
             session.log("Decode priority is off for this stream (setting or switch)");
         }
         stream.receive = Some(std::thread::Builder::new().name("VideoRecv".into()).spawn(
             move || {
-                let direct = direct_guard
-                    .take()
-                    .map(|d| Direct::new(d, KeyFrameRequests::new(fps)));
+                let direct = direct_guard.take().map(|d| {
+                    Direct::new(
+                        d,
+                        KeyFrameRequests::with_min_window(fps, idr_request_interval),
+                    )
+                });
                 receive_session.prioritize_receive_thread(direct_submit);
                 receive_thread(
                     socket,
@@ -468,7 +493,7 @@ impl VideoStream {
             },
         )?);
         if queued_guard.is_armed() {
-            let refresh = KeyFrameRequests::new(fps);
+            let refresh = KeyFrameRequests::with_min_window(fps, idr_request_interval);
             let decode_session = session.clone();
             stream.decode = Some(std::thread::Builder::new().name("VideoDec".into()).spawn(
                 move || {
@@ -1153,7 +1178,7 @@ fn decode_loop(
             shared.counters.need_idr.fetch_add(1, Ordering::Relaxed);
         }
         if decoded_idr {
-            refresh.key_frame_decoded();
+            refresh.key_frame_decoded(frame.number, &mut signals);
         }
         let request_idr = refresh.request(need_idr, now_us);
         // Asked after each frame: a decoder replaced mid-stream may not recover with RFI.

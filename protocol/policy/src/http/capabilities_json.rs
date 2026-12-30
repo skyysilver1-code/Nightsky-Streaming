@@ -39,6 +39,9 @@ impl Evidence {
             "currentGameUuid".into(),
             Value::from(self.current_game_uuid),
         );
+        if let Some(target) = &self.game_quit_target {
+            map.insert("gameQuitTarget".into(), Value::from(target.clone()));
+        }
         map.insert(
             "cursorShapeVersion".into(),
             Value::from(self.cursor_shape_version),
@@ -152,6 +155,10 @@ impl Evidence {
         );
         map.insert("coopOffered".into(), Value::from(self.coop_offered));
         map.insert("micOnlyOffered".into(), Value::from(self.mic_only_offered));
+        map.insert(
+            "speakersOnlyOffered".into(),
+            Value::from(self.speakers_only_offered),
+        );
         map.insert("viewPermission".into(), Value::from(self.view_permission));
         map.insert("restartOffered".into(), Value::from(self.restart_offered));
         map.insert("shutdownOffered".into(), Value::from(self.shutdown_offered));
@@ -188,6 +195,18 @@ impl Evidence {
         map.insert(
             "quickSuspendOffered".into(),
             Value::from(self.quick_suspend_offered),
+        );
+        map.insert(
+            "pauseAndPlayOffered".into(),
+            Value::from(self.pause_and_play_offered),
+        );
+        map.insert(
+            "targetedQuitOffered".into(),
+            Value::from(self.targeted_quit_offered),
+        );
+        map.insert(
+            "targetedEndOffered".into(),
+            Value::from(self.targeted_end_offered),
         );
         map.insert(
             "streamDvrOffered".into(),
@@ -260,6 +279,10 @@ impl Evidence {
         map.insert(
             "monitorSwitchOffered".into(),
             Value::from(self.monitor_switch_offered),
+        );
+        map.insert(
+            "launchMonitorOffered".into(),
+            Value::from(self.launch_monitor_offered),
         );
         map.insert(
             "frameGenerationOffered".into(),
@@ -370,6 +393,10 @@ impl Evidence {
             network_path_version: req_i32("networkPathVersion")?,
             controller_preparation: req_bool("controllerPreparation")?,
             current_game_uuid: req_bool("currentGameUuid")?,
+            game_quit_target: obj
+                .get("gameQuitTarget")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             cursor_shape_version: opt_i32("cursorShapeVersion", -1)?,
             frame_warp_version: opt_i32("frameWarpVersion", -1)?,
             frame_warp_protocol: opt_i32("frameWarpProtocol", -1)?,
@@ -411,6 +438,7 @@ impl Evidence {
             coop_offered: opt_bool("coopOffered")?,
             view_permission: opt_bool("viewPermission")?,
             mic_only_offered: opt_bool("micOnlyOffered")?,
+            speakers_only_offered: opt_bool("speakersOnlyOffered")?,
             restart_offered: opt_bool("restartOffered")?,
             shutdown_offered: opt_bool("shutdownOffered")?,
             hibernate_offered: opt_bool("hibernateOffered")?,
@@ -423,6 +451,9 @@ impl Evidence {
             continue_here_offered: opt_bool("continueHereOffered")?,
             quick_suspend_version: opt_i32("quickSuspendVersion", -1)?,
             quick_suspend_offered: opt_bool("quickSuspendOffered")?,
+            pause_and_play_offered: opt_bool("pauseAndPlayOffered")?,
+            targeted_quit_offered: opt_bool("targetedQuitOffered")?,
+            targeted_end_offered: opt_bool("targetedEndOffered")?,
             stream_dvr_offered: opt_bool("streamDvrOffered")?,
             stream_doctor_offered: opt_bool("streamDoctorOffered")?,
             launch_curtain_version: opt_i32("launchCurtainVersion", -1)?,
@@ -448,6 +479,7 @@ impl Evidence {
             screen_change_version: opt_i32("screenChangeVersion", -1)?,
             privacy_curtain_offered: opt_bool("privacyCurtainOffered")?,
             monitor_switch_offered: opt_bool("monitorSwitchOffered")?,
+            launch_monitor_offered: opt_bool("launchMonitorOffered")?,
             frame_generation_offered: opt_bool("frameGenerationOffered")?,
             dvr_download_offered: opt_bool("dvrDownloadOffered")?,
             workstation_agent_offered: opt_bool("workstationAgentOffered")?,

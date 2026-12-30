@@ -2,6 +2,8 @@
 
 use super::super::*;
 use super::{decoded, frame, holding};
+// Quitting SDL video destroys every renderer, including those made on a surface without a window.
+use crate::sdl::TEST_LOCK;
 
 #[test]
 fn a_packed_picture_on_the_other_path_than_the_made_reconstruction_rebuilds_it() {
@@ -479,6 +481,7 @@ fn a_picture_that_loses_its_own_peak_falls_back_as_one_that_never_had_one() {
 #[cfg(unix)]
 #[test]
 fn sdls_texture_takes_the_pictures_peak_then_the_streams_then_the_unnamed_one() {
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: SDL calls on a surface and renderer made and used on this thread.
     unsafe {
         let surface = SDL_CreateSurface(64, 64, SDL_PIXELFORMAT_RGBA32);
@@ -561,6 +564,7 @@ fn packed_hdr_without_a_peak_is_not_drawn_straight_into_an_output_without_hdr() 
 /// here once, and the stream ended although the notice says that it goes on in SDR.
 #[test]
 fn an_hdr10_plane_picture_is_drawn_on_an_output_without_hdr() {
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: SDL calls on a surface and renderer made and used on this thread.
     unsafe {
         let surface = SDL_CreateSurface(64, 64, SDL_PIXELFORMAT_RGBA32);
@@ -608,6 +612,7 @@ fn an_hdr10_plane_picture_is_drawn_on_an_output_without_hdr() {
 /// white was cut off instead of tone mapped.
 #[test]
 fn an_hdr10_picture_without_a_peak_is_tone_mapped_on_an_output_without_hdr() {
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: SDL calls on a surface and renderer made and used on this thread.
     unsafe {
         let surface = SDL_CreateSurface(64, 64, SDL_PIXELFORMAT_RGBA32);
@@ -659,15 +664,37 @@ fn macos_hdr_white_level_maps_sdl_edr_unity_to_bt2408_reference_white() {
         max_content_light_level: 0,
         ..Default::default()
     };
-    let mac_white = hdr_white_level_for(1.0, true);
-    assert!((mac_white * 80.0 - 203.0).abs() < 1e-3);
+    let mac_white = hdr_white_level_for(1.0, true, MACOS_PQ_SDR_WHITE_LEVEL);
+    let ios_white = nightjar_policy::hdr_white::level(nightjar_policy::hdr_white::DEFAULT_NITS);
+    assert_eq!(
+        hdr_white_level_for(1.0, true, ios_white).to_bits(),
+        mac_white.to_bits()
+    );
+    assert_eq!(mac_white.to_bits(), (203.0_f32 / 80.0).to_bits());
     let props = hdr_properties(true, mac_white, Some(metadata));
     assert_eq!(props.white_point, Some(203.0));
     assert!((props.headroom.unwrap() - (1000.0 / 203.0)).abs() < 1e-4);
+    // A lower white of the player's own: a brighter picture, with as much more headroom to its peak.
+    let own = hdr_properties(
+        true,
+        hdr_white_level_for(1.0, true, nightjar_policy::hdr_white::level(100)),
+        Some(metadata),
+    );
+    assert_eq!((own.white_point, own.headroom), (Some(100.0), Some(10.0)));
+    assert_eq!(hdr_white_level_for(2.5, true, 1.25), 2.5);
     // Windows and Linux keep SDL's 80-nit-unit value untouched.
-    assert_eq!(hdr_white_level_for(1.0, false), 1.0);
-    assert_eq!(hdr_white_level_for(2.5, false), 2.5);
-    assert_eq!(hdr_white_level_for(0.0, false), 0.001);
+    assert_eq!(
+        hdr_white_level_for(1.0, false, MACOS_PQ_SDR_WHITE_LEVEL),
+        1.0
+    );
+    assert_eq!(
+        hdr_white_level_for(2.5, false, MACOS_PQ_SDR_WHITE_LEVEL),
+        2.5
+    );
+    assert_eq!(
+        hdr_white_level_for(0.0, false, MACOS_PQ_SDR_WHITE_LEVEL),
+        0.001
+    );
 }
 
 #[test]
@@ -1389,6 +1416,7 @@ fn a_new_texture_drops_the_crop() {
 fn an_uploaded_padded_picture_is_shown_without_its_padding() {
     // A real decoded 256x256 picture through `upload` on a software renderer (no window), as a
     // 248x248 stream's picture with its padding.
+    let _sdl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: SDL calls on a surface and renderer made and used on this thread.
     unsafe {
         let surface = SDL_CreateSurface(256, 256, SDL_PIXELFORMAT_RGBA32);
@@ -1718,4 +1746,39 @@ fn a_duo_draws_a_picture_of_the_screens_size_pixel_for_pixel_and_fits_every_othe
     // The size the Resolution list offers on Duo: as wide as the screen, bars above and below only.
     let r = viewport((2670, 1808), inner, on((2670, 1808), inner), false);
     assert_eq!((r.x, r.y, r.w, r.h), (0.0, 35.0, 2670.0, 1808.0));
+}
+
+#[test]
+fn explicit_sdr_survives_hdr_negotiation_in_the_plane_shader() {
+    for trc in [0, 1, 2, 14, 16, 18] {
+        let info = FrameInfo {
+            kind: media::FRAME_YUV420P10,
+            ..frame(trc, 9, 1)
+        };
+        let hdr = picture_hdr(None, true, trc);
+        let params = planar_parameters(
+            &info,
+            media::PlanarLayout::of(&info).unwrap(),
+            hdr,
+            80.0,
+            1.0,
+        );
+        assert_eq!(params[6] & 2 != 0, !matches!(trc, 1 | 14));
+        assert_eq!(params[6] & 128 != 0, trc == 18);
+        assert!(picture_hdr(Some(true), false, trc));
+        assert!(!picture_hdr(Some(false), true, trc));
+        #[cfg(windows)]
+        {
+            let video = VideoTexture {
+                format: SDL_PIXELFORMAT_P010,
+                hdr_frame: hdr_pq_frame(hdr, &info),
+                hlg_frame: trc == 18,
+                ..VideoTexture::new(false, true)
+            };
+            assert_eq!(
+                video.transfer() == crate::stream::direct::Transfer::Sdr,
+                matches!(trc, 1 | 14)
+            );
+        }
+    }
 }

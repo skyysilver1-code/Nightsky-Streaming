@@ -1,0 +1,353 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 24b1d79..ce72c9e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -194,4 +194,7 @@ if(${CMAKE_SYSTEM_NAME} MATCHES "Android")
+     set(ALLOW_INSTALL_TARGET   FALSE)
+-    set(LANG_WRAPPER_FILE ${LIBZT_SRC_DIR}/bindings/java/*.cxx)
+-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DZTS_ENABLE_JAVA=1")
++    # Rubylight, 2026-12-28. Keep the NDK-only library free of Java callbacks.
++    if(NOT ZTS_NDK_ONLY)
++        set(LANG_WRAPPER_FILE ${LIBZT_SRC_DIR}/bindings/java/*.cxx)
++        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DZTS_ENABLE_JAVA=1")
++    endif()
+ endif()
+@@ -432,5 +435,6 @@ if(BUILD_WIN)
+     # find_library (shlwapi_LIBRARY_PATH NAMES ShLwApi HINTS ${WINLIBDIR})
+-    set(ws2_32_LIBRARY_PATH "${WINLIBDIR}/WS2_32.Lib")
+-    set(shlwapi_LIBRARY_PATH "${WINLIBDIR}/ShLwApi.Lib")
+-    set(iphlpapi_LIBRARY_PATH "${WINLIBDIR}/iphlpapi.Lib")
++    # Rubylight, 2026-12-28. Link against the selected Windows SDK.
++    set(ws2_32_LIBRARY_PATH ws2_32)
++    set(shlwapi_LIBRARY_PATH shlwapi)
++    set(iphlpapi_LIBRARY_PATH iphlpapi)
+     message(STATUS ${WINLIBDIR})
+diff --git a/src/Controls.cpp b/src/Controls.cpp
+index 8aa0a72..05d9382 100644
+--- a/src/Controls.cpp
++++ b/src/Controls.cpp
+@@ -748,2 +748,8 @@ int zts_stats_get_all(zts_stats_counter_t* dst)
+
++// Rubylight, 2026-12-28. Observe asynchronous teardown under the node service lock.
++extern "C" ZTS_API int ZTCALL rubylight_zt_idle() {
++    Mutex::Lock lock(service_m);
++    return zts_service == nullptr;
++}
++
+ }   // namespace ZeroTier
+diff --git a/ext/ZeroTierOne/osdep/OSUtils.cpp b/ext/ZeroTierOne/osdep/OSUtils.cpp
+index 67536c5..317dfe3 100644
+--- a/ext/ZeroTierOne/osdep/OSUtils.cpp
++++ b/ext/ZeroTierOne/osdep/OSUtils.cpp
+@@ -111,8 +111,8 @@ std::vector<std::string> OSUtils::listDirectory(const char *path,bool includeDir
+ 	HANDLE hFind;
+-	WIN32_FIND_DATAA ffd;
+-	if ((hFind = FindFirstFileA((std::string(path) + "\\*").c_str(),&ffd)) != INVALID_HANDLE_VALUE) {
++	WIN32_FIND_DATAW ffd;
++	if ((hFind = FindFirstFileW((std::filesystem::u8path(path) / L"*").c_str(),&ffd)) != INVALID_HANDLE_VALUE) {
+ 		do {
+-			if ( (strcmp(ffd.cFileName,".")) && (strcmp(ffd.cFileName,"..")) && (((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)||(((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)&&(includeDirectories))) )
+-				r.push_back(std::string(ffd.cFileName));
+-		} while (FindNextFileA(hFind,&ffd));
++			if ( (wcscmp(ffd.cFileName,L".")) && (wcscmp(ffd.cFileName,L"..")) && (((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)||(((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)&&(includeDirectories))) )
++				r.push_back(std::filesystem::path(ffd.cFileName).u8string());
++		} while (FindNextFileW(hFind,&ffd));
+ 		FindClose(hFind);
+@@ -146,9 +146,9 @@ long OSUtils::cleanDirectory(const char *path,const int64_t olderThan)
+ 	HANDLE hFind;
+-	WIN32_FIND_DATAA ffd;
++	WIN32_FIND_DATAW ffd;
+ 	LARGE_INTEGER date,adjust;
+ 	adjust.QuadPart = 11644473600000 * 10000;
+-	char tmp[4096];
+-	if ((hFind = FindFirstFileA((std::string(path) + "\\*").c_str(),&ffd)) != INVALID_HANDLE_VALUE) {
++	const auto dir = std::filesystem::u8path(path);
++	if ((hFind = FindFirstFileW((dir / L"*").c_str(),&ffd)) != INVALID_HANDLE_VALUE) {
+ 		do {
+-			if ((strcmp(ffd.cFileName,"."))&&(strcmp(ffd.cFileName,".."))&&((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)) {
++			if ((wcscmp(ffd.cFileName,L"."))&&(wcscmp(ffd.cFileName,L".."))&&((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)) {
+ 					date.HighPart = ffd.ftLastWriteTime.dwHighDateTime;
+@@ -158,4 +158,3 @@ long OSUtils::cleanDirectory(const char *path,const int64_t olderThan)
+ 							if ((int64_t)((date.QuadPart / 10000000) * 1000) < olderThan) {
+-									ztsnprintf(tmp, sizeof(tmp), "%s\\%s", path, ffd.cFileName);
+-									if (DeleteFileA(tmp))
++									if (DeleteFileW((dir / ffd.cFileName).c_str()))
+ 											++cleaned;
+@@ -164,3 +163,3 @@ long OSUtils::cleanDirectory(const char *path,const int64_t olderThan)
+ 			}
+-		} while (FindNextFileA(hFind,&ffd));
++		} while (FindNextFileW(hFind,&ffd));
+ 		FindClose(hFind);
+@@ -251,10 +250,10 @@ void OSUtils::lockDownFile(const char *path,bool isDir)
+ #ifdef __WINDOWS__
+-	{
+-		STARTUPINFOA startupInfo;
+-		PROCESS_INFORMATION processInfo;
+-
++	// Rubylight, 2026-12-28. Apply the same ACLs to the actual UTF-16 state file.
++	const auto file = std::filesystem::u8path(path);
++	for (auto flags : {L"/inheritance:d /Q", L"/remove *S-1-5-32-545 /Q", L"/remove:g Everyone /t /c /Q"}) {
++		STARTUPINFOW startupInfo = {};
++		PROCESS_INFORMATION processInfo = {};
+ 		startupInfo.cb = sizeof(startupInfo);
+-		memset(&startupInfo,0,sizeof(STARTUPINFOA));
+-		memset(&processInfo,0,sizeof(PROCESS_INFORMATION));
+-		if (CreateProcessA(NULL,(LPSTR)(std::string("C:\\Windows\\System32\\icacls.exe \"") + path + "\" /inheritance:d /Q").c_str(),NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startupInfo,&processInfo)) {
++		auto command = L"C:\\Windows\\System32\\icacls.exe \"" + file.native() + L"\" " + flags;
++		if (CreateProcessW(NULL,command.data(),NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startupInfo,&processInfo)) {
+ 			WaitForSingleObject(processInfo.hProcess,INFINITE);
+@@ -263,21 +262,2 @@ void OSUtils::lockDownFile(const char *path,bool isDir)
+ 		}
+-
+-		startupInfo.cb = sizeof(startupInfo);
+-		memset(&startupInfo,0,sizeof(STARTUPINFOA));
+-		memset(&processInfo,0,sizeof(PROCESS_INFORMATION));
+-		if (CreateProcessA(NULL,(LPSTR)(std::string("C:\\Windows\\System32\\icacls.exe \"") + path + "\" /remove *S-1-5-32-545 /Q").c_str(),NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startupInfo,&processInfo)) {
+-			WaitForSingleObject(processInfo.hProcess,INFINITE);
+-			CloseHandle(processInfo.hProcess);
+-			CloseHandle(processInfo.hThread);
+-		}
+-
+-		// Remove 'Everyone' group from R/RX access
+-		startupInfo.cb = sizeof(startupInfo);
+-		memset(&startupInfo, 0, sizeof(STARTUPINFOA));
+-		memset(&processInfo, 0, sizeof(PROCESS_INFORMATION));
+-		if (CreateProcessA(NULL, (LPSTR)(std::string("C:\\Windows\\System32\\icacls.exe \"") + path + "\" /remove:g Everyone /t /c /Q").c_str(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &startupInfo, &processInfo)) {
+-			WaitForSingleObject(processInfo.hProcess, INFINITE);
+-			CloseHandle(processInfo.hProcess);
+-			CloseHandle(processInfo.hThread);
+-		}
+ 	}
+diff --git a/ext/ZeroTierOne/osdep/OSUtils.hpp b/ext/ZeroTierOne/osdep/OSUtils.hpp
+index 43df98c..3e71152 100644
+--- a/ext/ZeroTierOne/osdep/OSUtils.hpp
++++ b/ext/ZeroTierOne/osdep/OSUtils.hpp
+@@ -33,2 +33,4 @@
+ #include <shlwapi.h>
++// Rubylight, 2026-12-28. Convert UTF-8 state paths at the Win32 boundary.
++#include <filesystem>
+ #else
+@@ -110,3 +112,3 @@ public:
+ #ifdef __WINDOWS__
+-		return (DeleteFileA(path) != FALSE);
++		return (DeleteFileW(std::filesystem::u8path(path).c_str()) != FALSE);
+ #else
+@@ -120,5 +122,7 @@ public:
+ #ifdef __WINDOWS__
+-		if (::PathIsDirectoryA(path))
+-			return true;
+-		return (::CreateDirectoryA(path,NULL) == TRUE);
++		const auto dir = std::filesystem::u8path(path);
++		const DWORD attrs = GetFileAttributesW(dir.c_str());
++		if (attrs != INVALID_FILE_ATTRIBUTES)
++			return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
++		return (::CreateDirectoryW(dir.c_str(),NULL) == TRUE);
+ #else
+diff --git a/src/NodeService.cpp b/src/NodeService.cpp
+index 036f406..05c27f8 100644
+--- a/src/NodeService.cpp
++++ b/src/NodeService.cpp
+@@ -43,2 +43,12 @@ namespace ZeroTier {
+ 
++// Rubylight, 2026-12-28. Paths supplied by the Rust client are UTF-8.
++static FILE* openStateFile(const char* path, bool write)
++{
++#ifdef __WINDOWS__
++    return _wfopen(std::filesystem::u8path(path).c_str(), write ? L"wb" : L"rb");
++#else
++    return fopen(path, write ? "wb" : "rb");
++#endif
++}
++
+ static int SnodeVirtualNetworkConfigFunction(
+@@ -219,2 +229,11 @@ NodeService::ReasonForTermination NodeService::run()
+         if (_homePath.length() > 0) {
++#ifdef __WINDOWS__
++            // Rust creates this directory. Avoid splitting UNC and extended roots.
++            if (! OSUtils::mkdir(_homePath)) {
++                Mutex::Lock _l(_termReason_m);
++                _termReason = ONE_UNRECOVERABLE_ERROR;
++                _fatalErrorMessage = "home path could not be created";
++                return _termReason;
++            }
++#else
+             std::vector<std::string> hpsp(OSUtils::split(_homePath.c_str(), ZT_PATH_SEPARATOR_S, "", ""));
+@@ -238,2 +257,3 @@ NodeService::ReasonForTermination NodeService::run()
+             }
++#endif
+         }
+@@ -1609,3 +1629,3 @@ void NodeService::nodeStatePutFunction(
+         // little effect on others.
+-        f = fopen(p, "rb");
++        f = openStateFile(p, false);
+         if (f) {
+@@ -1619,6 +1639,6 @@ void NodeService::nodeStatePutFunction(
+ 
+-        f = fopen(p, "wb");
++        f = openStateFile(p, true);
+         if ((! f) && (dirname[0])) {   // create subdirectory if it does not exist
+             OSUtils::mkdir(dirname);
+-            f = fopen(p, "wb");
++            f = openStateFile(p, true);
+         }
+@@ -1704,3 +1724,3 @@ int NodeService::nodeStateGetFunction(
+     }
+-    FILE* f = fopen(p, "rb");
++    FILE* f = openStateFile(p, false);
+     if (f) {
+diff --git a/src/Sockets.cpp b/src/Sockets.cpp
+index 0da980e..4f9bbc0 100644
+--- a/src/Sockets.cpp
++++ b/src/Sockets.cpp
+@@ -26,2 +26,11 @@
+ 
++#ifdef _WIN32
++// Rubylight, 2026-12-28. GNU and MSVC Rust clients both load this MSVC DLL.
++#include <type_traits>
++static_assert(std::is_same<decltype(zts_bsd_sendto(0, nullptr, 0, 0, nullptr, 0)), int32_t>::value,
++              "Unexpected libzt sendto result ABI");
++static_assert(std::is_same<decltype(zts_bsd_recvfrom(0, nullptr, 0, 0, nullptr, nullptr)), int32_t>::value,
++              "Unexpected libzt recvfrom result ABI");
++#endif
++
+ #if defined(__ANDROID__)
+diff --git a/src/NodeService.cpp b/src/NodeService.cpp
+index 05c27f8..0ea0915 100644
+--- a/src/NodeService.cpp
++++ b/src/NodeService.cpp
+@@ -647,2 +647,17 @@ void NodeService::syncManagedStuff(NetworkState& n)
+     n.managedIps.swap(newManagedIps);
++    // Rubylight, 2026-12-29. No default or IPv6 routes in the IPv4 carrier.
++    std::vector<VirtualTap::Route4> routes;
++    for (unsigned int i = 0; i < n.config.routeCount; ++i) {
++        const auto& route = n.config.routes[i];
++        if (route.target.ss_family != AF_INET) continue;
++        const auto& dst = reinterpret_cast<const sockaddr_in&>(route.target);
++        unsigned int bits = ntohs(dst.sin_port);
++        if (!bits || bits > 32) continue;
++        uint32_t via = 0;
++        if (route.via.ss_family == AF_INET) {
++            via = reinterpret_cast<const sockaddr_in&>(route.via).sin_addr.s_addr;
++        } else if (route.via.ss_family != 0) continue;
++        routes.push_back({dst.sin_addr.s_addr, bits, via});
++    }
++    n.tap->updateRoutes(routes);
+ }
+diff --git a/src/Sockets.cpp b/src/Sockets.cpp
+index 4f9bbc0..47f04d0 100644
+--- a/src/Sockets.cpp
++++ b/src/Sockets.cpp
+@@ -25,2 +25,4 @@
+ #include "lwip/netdb.h"
++#include "lwip/netif.h"
++#include "lwip/tcpip.h"
+ 
+@@ -47,2 +49,14 @@ extern "C" {
+ 
++// Rubylight, 2026-12-29. Pin UDP output and input to the same virtual tap.
++extern "C" ZTS_API int ZTCALL rubylight_zt_bind(int fd, unsigned int index)
++{
++    struct ifreq iface = {};
++    if (!index || index > 255) return -1;
++    LOCK_TCPIP_CORE();
++    bool found = netif_index_to_name(index, iface.ifr_name) != nullptr;
++    UNLOCK_TCPIP_CORE();
++    if (!found) return -1;
++    return lwip_setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &iface, sizeof(iface));
++}
++
+ int zts_bsd_socket(const int socket_family, const int socket_type, const int protocol)
+diff --git a/src/VirtualTap.cpp b/src/VirtualTap.cpp
+index 933a4d7..50e46e3 100644
+--- a/src/VirtualTap.cpp
++++ b/src/VirtualTap.cpp
+@@ -487,2 +487,72 @@ bool zts_lwip_is_netif_up(void* n)
+ 
++// Rubylight, 2026-12-29. Bind both directions to the joined tap, even
++// when managed prefixes overlap. Never install a route in the OS.
++void VirtualTap::updateRoutes(std::vector<Route4>& routes)
++{
++    LOCK_TCPIP_CORE();
++    routes4.swap(routes);
++    UNLOCK_TCPIP_CORE();
++}
++
++extern "C" ZTS_API int ZTCALL rubylight_zt_interface(uint64_t id)
++{
++    int index = -1;
++    LOCK_TCPIP_CORE();
++    struct netif* n;
++    NETIF_FOREACH(n) {
++        if (n->name[0] == '4' && n->state && ((VirtualTap*)n->state)->_net_id == id) {
++            index = netif_get_index(n);
++            break;
++        }
++    }
++    UNLOCK_TCPIP_CORE();
++    return index;
++}
++
++static const VirtualTap::Route4* subnet4(struct netif* n, const ip4_addr_t* dst)
++{
++    const VirtualTap::Route4* best = nullptr;
++    for (const auto& r : ((VirtualTap*)n->state)->routes4) {
++        if ((!best || r.prefix > best->prefix) &&
++            (lwip_ntohl(dst->addr ^ r.target) >> (32 - r.prefix)) == 0) best = &r;
++    }
++    return best;
++}
++
++// Only called for peers outside the socket's own managed prefix. A
++// directly assigned subnet on any other tap takes precedence.
++extern "C" ZTS_API int ZTCALL rubylight_zt_prefix(uint64_t id, uint32_t remote)
++{
++    ip4_addr_t dst = {remote};
++    int bits = 0;
++    LOCK_TCPIP_CORE();
++    struct netif* n;
++    NETIF_FOREACH(n) {
++        if (n->name[0] != '4' || !n->state || !netif_is_up(n)) continue;
++        if (ip4_addr_netcmp(&dst, netif_ip4_addr(n), netif_ip4_netmask(n))) {
++            bits = 0;
++            break;
++        }
++        if (((VirtualTap*)n->state)->_net_id == id) {
++            const auto* r = subnet4(n, &dst);
++            if (r) bits = r->prefix;
++        }
++    }
++    UNLOCK_TCPIP_CORE();
++    return bits;
++}
++
++static err_t route4(struct netif* n, struct pbuf* packet, const ip4_addr_t* dst)
++{
++    if (ip4_addr_netcmp(dst, netif_ip4_addr(n), netif_ip4_netmask(n)) ||
++        ip4_addr_ismulticast(dst) || ip4_addr_isbroadcast(dst, n))
++        return etharp_output(n, packet, dst);
++    const auto* r = subnet4(n, dst);
++    if (!r) return ERR_RTE;
++    ip4_addr_t hop = {r->via};
++    if (!r->via) return etharp_query(n, dst, packet);
++    if (!ip4_addr_netcmp(&hop, netif_ip4_addr(n), netif_ip4_netmask(n))) return ERR_RTE;
++    return etharp_output(n, packet, &hop);
++}
++
+ static err_t zts_netif_init4(struct netif* n)
+@@ -498,3 +568,3 @@ static err_t zts_netif_init4(struct netif* n)
+     n->linkoutput = zts_lwip_eth_tx;
+-    n->output = etharp_output;
++    n->output = route4;
+     n->mtu = std::min(LWIP_MTU, (int)tap->_mtu);
+diff --git a/src/VirtualTap.hpp b/src/VirtualTap.hpp
+index 69cd8d7..12b29aa 100644
+--- a/src/VirtualTap.hpp
++++ b/src/VirtualTap.hpp
+@@ -142,2 +142,7 @@ class VirtualTap {
+ 
++    // Rubylight, 2026-12-29. Accessed under the lwIP core lock.
++    struct Route4 { uint32_t target, prefix, via; };
++    std::vector<Route4> routes4;
++    void updateRoutes(std::vector<Route4>& routes);
++
+     void* netif4 = NULL;

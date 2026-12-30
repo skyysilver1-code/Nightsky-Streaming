@@ -28,6 +28,7 @@ import com.limelight.nvstream.jni.NightjarInputJni;
 import com.limelight.ui.StreamMessages;
 
 import org.cgutman.shieldcontrollerextensions.SceChargingState;
+import org.cgutman.shieldcontrollerextensions.SceManager;
 import org.cgutman.shieldcontrollerextensions.SceConnectionType;
 
 import java.util.ArrayList;
@@ -42,6 +43,29 @@ import java.util.concurrent.ConcurrentHashMap;
 final class ControllerContextLifecycle {
     private final ControllerHandler handler;
     private final int[] batteryOut = new int[2];
+    // A controller's charge takes precedence over phone fallback on a shared slot.
+    // Arrival order breaks ties. Never hold this lock over a device query.
+    private final long[] batteryOwners = new long[ControllerHandler.MAX_GAMEPADS];
+    // Selection may change several times while reads are pending. Only a packet sent to
+    // the host changes the comparison point for that slot. Never retain device contexts.
+    private final PublishedBattery[] published = new PublishedBattery[ControllerHandler.MAX_GAMEPADS];
+
+    private static final class PublishedBattery {
+        final long order;
+        final boolean phone;
+        final ControllerHandler.BatteryReading reading;
+        final byte state, percentage;
+
+        PublishedBattery(long order, boolean phone, ControllerHandler.BatteryReading reading, byte state, byte percentage) {
+            this.order = order;
+            this.phone = phone;
+            this.reading = reading;
+            this.state = state;
+            this.percentage = percentage;
+        }
+    }
+
+    private long batterySequence;
     private final float[] sceCapOut = new float[1];
     // Lazily cached host device battery presence (-1 unknown, 0 absent, 1 present) so USB/BLE
     // hot paths never invoke synchronous registerReceiver(null, ACTION_BATTERY_CHANGED) IPCs.
@@ -250,92 +274,312 @@ final class ControllerContextLifecycle {
         return cached != 0;
     }
 
-    // A Binder call that can block for seconds (long enough for an ANR on a OnePlus Pad 2), so
-    // never on the main thread and never holding a lock the main thread takes. Null: no battery.
-    @SuppressLint("InlinedApi")
-    ControllerHandler.BatteryReading readControllerBattery(ControllerHandler.InputDeviceContext context) {
-        if (context.inputDevice != null) {
-            // Use the BatteryState object introduced in Android S, if it's available and present.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                BatteryState batteryState = context.inputDevice.getBatteryState();
-                if (batteryState.isPresent()) {
-                    return new ControllerHandler.BatteryReading(batteryState.getStatus(), batteryState.getCapacity());
+    // A generic InputDevice battery query can stall the entire input service (#73).
+    // Only sample at controller arrival or reconfiguration, never on a timer.
+    @TargetApi(Build.VERSION_CODES.S)
+    private static ControllerHandler.BatteryReading readPadBattery(InputDevice device) {
+        BatteryState state = device.getBatteryState();
+        return state != null && state.isPresent()
+                ? new ControllerHandler.BatteryReading(state.getStatus(), state.getCapacity()) : null;
+    }
+
+    final SceManager.SceDeviceListener shieldBatteryListener = new SceManager.SceDeviceListener() {
+        private void refresh(int id) {
+            handler.backgroundThreadHandler.post(() -> {
+                ControllerHandler.InputDeviceContext pad = handler.inputDeviceContexts.getInt(id);
+                if (pad != null && !handler.stopped) pad.batteryStateUpdateRunnable.run();
+            });
+        }
+
+        @Override public void onDeviceAdded(int id) { refresh(id); }
+        @Override public void onBatteryPercentageChanged(int id, int percentage) { refresh(id); }
+        @Override public void onChargingStateChanged(int id, SceChargingState state) { refresh(id); }
+        @Override public void onConnectionTypeChanged(int id, SceConnectionType type) { refresh(id); }
+        @Override public void onInputDeviceIdChanged(int oldId, int id) { refresh(id); }
+    };
+
+    private ControllerHandler.BatteryReading readShieldBattery(ControllerHandler.InputDeviceContext context) {
+        try {
+            int batteryPercentage = handler.sceManager.getBatteryPercentage(context.inputDevice);
+            SceConnectionType connectionType = handler.sceManager.getConnectionType(context.inputDevice);
+            SceChargingState chargingState = handler.sceManager.getChargingState(context.inputDevice);
+            int connType = connectionType == SceConnectionType.WIRED ? 1
+                    : connectionType == SceConnectionType.WIRELESS ? 2
+                    : connectionType == SceConnectionType.BOTH ? 3 : 0;
+            int chargeState = chargingState == SceChargingState.NOT_CHARGING ? 1
+                    : chargingState == SceChargingState.CHARGING ? 2 : 0;
+            int status = NightjarInputJni.sceBatteryReading(batteryPercentage, connType, chargeState, sceCapOut);
+            return new ControllerHandler.BatteryReading(status, sceCapOut[0]);
+        } catch (RuntimeException unavailable) {
+            // The service or the pad can disappear between notification and read.
+            return null;
+        }
+    }
+
+    // Only an arrival has unknown priority. STALE waits for the slot decision
+    // before scheduling a refresh, so a newer pad with charge costs no extra read.
+    enum BatterySample { IDLE, ARRIVAL, REFRESH, STALE }
+
+    private void queueBatterySample(ControllerHandler.InputDeviceContext pad) {
+        if (pad.batterySample != BatterySample.ARRIVAL) pad.batterySample = BatterySample.REFRESH;
+        // A callback already dequeued before reannouncement escapes removeCallbacks().
+        // Bind it to this read, so it cannot use the next arrival's token.
+        long token = pad.batteryReadToken;
+        pad.batteryStateUpdateRunnable = () -> runBatteryStateUpdate(pad, false, token);
+        handler.backgroundThreadHandler.post(pad.batteryStateUpdateRunnable);
+    }
+
+    private static boolean hasOrMayHaveBattery(ControllerHandler.GenericControllerContext pad) {
+        if (pad instanceof ControllerHandler.UsbDeviceContext) {
+            return ((ControllerHandler.UsbDeviceContext) pad).reportedOwnBattery;
+        }
+        ControllerHandler.InputDeviceContext input = (ControllerHandler.InputDeviceContext) pad;
+        // Hold an older result until the newer pad's one-off read settles.
+        return input.hasPadBattery || input.batterySample == BatterySample.ARRIVAL;
+    }
+
+    private static boolean preferred(ControllerHandler.GenericControllerContext pad,
+                                     ControllerHandler.GenericControllerContext best) {
+        if (pad.batteryOrder == 0) return false;
+        if (best == null) return true;
+        boolean own = hasOrMayHaveBattery(pad);
+        if (own != hasOrMayHaveBattery(best)) return own;
+        return pad.batteryOrder > best.batteryOrder;
+    }
+
+    // The slot belongs to a successful arrival until detach or replacement publishes
+    // the next snapshot. Teardown of the old sensors can overlap that handover.
+    private ControllerHandler.GenericControllerContext selectBatteryOwner(
+            short slot, ControllerHandler.GenericControllerContext best) {
+        for (ControllerHandler.InputDeviceContext pad : handler.inputDeviceContexts.valuesSnapshot()) {
+            if (pad.external && pad.assignedControllerNumber && pad.controllerNumber == slot &&
+                    (!pad.destroyed || pad.batteryReadToken == 0) && preferred(pad, best)) best = pad;
+        }
+        for (ControllerHandler.UsbDeviceContext pad : handler.usbDeviceContexts.valuesSnapshot()) {
+            if (!pad.destroyed && !pad.arrivalPending && pad.assignedControllerNumber && pad.controllerNumber == slot
+                    && preferred(pad, best)) best = pad;
+        }
+        batteryOwners[slot] = best == null ? 0 : best.batteryOrder;
+        return best;
+    }
+
+    void claimBatterySlot(ControllerHandler.GenericControllerContext context) {
+        synchronized (batteryOwners) {
+            context.batteryOrder = context.batteryReadToken = ++batterySequence;
+            selectBatteryOwner(context.controllerNumber, context);
+        }
+    }
+
+    private boolean ownsBatterySlot(ControllerHandler.GenericControllerContext context) {
+        return context.batteryOrder != 0 && context.batteryOrder == batteryOwners[context.controllerNumber];
+    }
+
+    // Built-in and touch controls have their own arrival on handback. A physical pad that
+    // stayed connected needs a fresh sample without re-announcing its buttons or axes.
+    void detachController(int id, ControllerHandler.GenericControllerContext removed,
+                          ControllerHandler.InputDeviceContext reannouncing) {
+        synchronized (batteryOwners) {
+            // A finishing read must not see the new device list before the handback.
+            if (removed instanceof ControllerHandler.UsbDeviceContext) {
+                handler.usbDeviceContexts.remove(id, removed);
+            } else {
+                handler.inputDeviceContexts.remove(id, removed);
+            }
+            if (!removed.assignedControllerNumber) return;
+            short slot = removed.controllerNumber;
+            // A paired half will get its own sample after the solo arrival. Retire
+            // queued or in-flight results before motor teardown can let them finish.
+            if (reannouncing != null) reannouncing.batteryReadToken = 0;
+            PublishedBattery last = published[slot];
+            if (last != null && last.order == removed.batteryOrder) {
+                // A pending arrival may own the slot without ever reporting charge.
+                // Invalidate the fallbacks now, but read only the eventual winner.
+                for (ControllerHandler.InputDeviceContext pad : handler.inputDeviceContexts.valuesSnapshot()) {
+                    if (pad.external && pad.assignedControllerNumber && pad.controllerNumber == slot &&
+                            pad.batterySample == BatterySample.IDLE) {
+                        pad.batterySample = BatterySample.STALE;
+                    }
                 }
             }
+            boolean owner = ownsBatterySlot(removed);
+            removed.batteryOrder = 0;
+            if (!owner) return;
+            ControllerHandler.GenericControllerContext previous = selectBatteryOwner(slot, null);
+            if (previous == null || handler.stopped) return;
+            if (previous instanceof ControllerHandler.UsbDeviceContext) previous.batteryReadToken = ++batterySequence;
+            resumeBattery(previous);
+        }
+    }
 
-            if (handler.sceManager.isRecognizedDevice(context.inputDevice)) {
-                // On the SHIELD Android TV, we can use a proprietary API to access battery/charge state.
-                int batteryPercentage = handler.sceManager.getBatteryPercentage(context.inputDevice);
-                SceConnectionType connectionType = handler.sceManager.getConnectionType(context.inputDevice);
-                SceChargingState chargingState = handler.sceManager.getChargingState(context.inputDevice);
-                int connType = connectionType == SceConnectionType.WIRED ? 1
-                        : connectionType == SceConnectionType.WIRELESS ? 2
-                        : connectionType == SceConnectionType.BOTH ? 3 : 0;
-                int chargeState = chargingState == SceChargingState.NOT_CHARGING ? 1
-                        : chargingState == SceChargingState.CHARGING ? 2 : 0;
-                int status = NightjarInputJni.sceBatteryReading(batteryPercentage, connType, chargeState, sceCapOut);
-                return new ControllerHandler.BatteryReading(status, sceCapOut[0]);
+    // Withdrawal and completion of a provisional read can hand back the same slot.
+    // Reuse an outstanding sample and never replay a reading marked stale on detach.
+    private void resumeBattery(ControllerHandler.GenericControllerContext winner) {
+        if (winner.batteryReadToken == 0) return;
+        if (winner instanceof ControllerHandler.UsbDeviceContext) {
+            resumeUsbBattery((ControllerHandler.UsbDeviceContext) winner);
+            return;
+        }
+        ControllerHandler.InputDeviceContext pad = (ControllerHandler.InputDeviceContext) winner;
+        if (pad.batterySample == BatterySample.ARRIVAL || pad.batterySample == BatterySample.REFRESH) return;
+        if (pad.batterySample == BatterySample.STALE) {
+            pad.batteryReadToken = ++batterySequence;
+            handler.backgroundThreadHandler.removeCallbacks(pad.deviceBatteryUpdateRunnable);
+            queueBatterySample(pad);
+        } else if (pad.padReading != null) {
+            handler.sendControllerBatteryPacket(pad, pad.padReading);
+        } else if (!pad.hasPadBattery && handler.prefConfig.reportDeviceBattery) {
+            // Read only the phone when the grip was silent behind a pad with charge.
+            schedulePhonePoll(pad.deviceBatteryUpdateRunnable, 0);
+        }
+    }
+
+    private void resumeUsbBattery(ControllerHandler.UsbDeviceContext pad) {
+        UsbContextCache cache = usbContextCaches.get(pad);
+        if (pad.reportedOwnBattery) {
+            PublishedBattery last = published[pad.controllerNumber];
+            if (last == null || last.order != pad.batteryOrder || last.phone ||
+                    last.state != pad.batteryState || last.percentage != pad.batteryPercentage) {
+                publishBattery(pad, false, null, pad.batteryState, pad.batteryPercentage);
             }
+        } else if (handler.prefConfig.reportDeviceBattery && cache != null &&
+                (cache.rawCapabilities & MoonBridge.LI_CCAP_BATTERY_STATE) == 0) {
+            schedulePhonePoll(pad.batteryStateUpdateRunnable, 0);
         }
-        if (handler.prefConfig.reportDeviceBattery) {
-            return readDeviceBattery(handler.activityContext);
-        }
-        return null;
+    }
+
+    // Called under batteryOwners. Both phone timers use the same serial worker.
+    // If a poll was already dequeued when a handback posted another, its fresh
+    // reading satisfies both requests. Replace the pending request on rearm too.
+    private void schedulePhonePoll(Runnable poll, long delayMs) {
+        handler.backgroundThreadHandler.removeCallbacks(poll);
+        handler.backgroundThreadHandler.postDelayed(poll, delayMs);
     }
 
     void runUsbBatteryStateUpdate(ControllerHandler.UsbDeviceContext context, Runnable self) {
-        synchronized (context) {
+        long token;
+        synchronized (batteryOwners) {
+            if (!ownsBatterySlot(context)) return;
+            token = context.batteryReadToken;
             if (context.destroyed || handler.stopped || !context.assignedControllerNumber
                     || context.reportedOwnBattery || !handler.prefConfig.reportDeviceBattery) {
                 return;
             }
         }
         ControllerHandler.BatteryReading battery = readDeviceBattery(handler.activityContext);
-        synchronized (context) {
+        synchronized (batteryOwners) {
+            if (!ownsBatterySlot(context) || token != context.batteryReadToken) return;
             if (context.destroyed || handler.stopped || context.reportedOwnBattery) {
                 return;
             }
-            if (!context.arrivalPending && battery != null && NightjarInputJni.evaluateBatteryUpdate(
-                    handler.prefConfig.sendControllers, battery.status, battery.capacity,
-                    context.lastReportedBatteryStatus, context.lastReportedBatteryCapacity, batteryOut)) {
-                handler.conn.sendControllerBatteryEvent((byte) context.controllerNumber, (byte) batteryOut[0], (byte) batteryOut[1]);
-                context.lastReportedBatteryStatus = battery.status;
-                context.lastReportedBatteryCapacity = battery.capacity;
-            }
-            handler.backgroundThreadHandler.postDelayed(self, ControllerHandler.BATTERY_RECHECK_INTERVAL_MS);
+            if (!context.arrivalPending && battery != null) sendControllerBatteryPacket(context, battery);
+            schedulePhonePoll(self, ControllerHandler.BATTERY_RECHECK_INTERVAL_MS);
         }
     }
 
     @SuppressLint("InlinedApi")
-    void sendControllerBatteryPacket(ControllerHandler.InputDeviceContext context, ControllerHandler.BatteryReading battery) {
-        if (!NightjarInputJni.evaluateBatteryUpdate(
-                handler.prefConfig.sendControllers, battery.status, battery.capacity,
-                context.lastReportedBatteryStatus, context.lastReportedBatteryCapacity, batteryOut)) {
-            return;
+    void sendControllerBatteryPacket(ControllerHandler.GenericControllerContext context, ControllerHandler.BatteryReading battery) {
+        // USB passes only its phone fallback through Android's battery conversion.
+        boolean phone = context instanceof ControllerHandler.UsbDeviceContext ||
+                !((ControllerHandler.InputDeviceContext) context).hasPadBattery;
+        PublishedBattery last = published[context.controllerNumber];
+        ControllerHandler.BatteryReading previous = last != null && last.order == context.batteryOrder &&
+                last.phone == phone ? last.reading : null;
+        if (NightjarInputJni.evaluateBatteryUpdate(handler.prefConfig.sendControllers, battery.status, battery.capacity,
+                previous == null ? 0 : previous.status, previous == null ? 0 : previous.capacity, batteryOut)) {
+            publishBattery(context, phone, battery, (byte) batteryOut[0], (byte) batteryOut[1]);
         }
-        handler.conn.sendControllerBatteryEvent((byte) context.controllerNumber, (byte) batteryOut[0], (byte) batteryOut[1]);
-        context.lastReportedBatteryStatus = battery.status;
-        context.lastReportedBatteryCapacity = battery.capacity;
     }
 
-    void runBatteryStateUpdate(ControllerHandler.InputDeviceContext context, Runnable self) {
-        synchronized (context) {
-            if (context.destroyed || handler.stopped || !context.assignedControllerNumber) {
+    private void publishBattery(ControllerHandler.GenericControllerContext context, boolean phone,
+                                ControllerHandler.BatteryReading reading, byte state, byte percentage) {
+        short slot = context.controllerNumber;
+        handler.conn.sendControllerBatteryEvent((byte) slot, state, percentage);
+        published[slot] = new PublishedBattery(context.batteryOrder, phone, reading, state, percentage);
+    }
+
+    void announceWithBattery(ControllerHandler.InputDeviceContext context, short mask, byte type,
+                             int buttons, short capabilities, boolean sample) {
+        int arrival;
+        synchronized (batteryOwners) {
+            arrival = ++context.batteryArrival;
+            context.batteryOrder = 0;
+            handler.backgroundThreadHandler.removeCallbacks(context.batteryStateUpdateRunnable);
+            handler.backgroundThreadHandler.removeCallbacks(context.deviceBatteryUpdateRunnable);
+        }
+        int result = handler.conn.sendControllerArrivalEvent((byte) context.controllerNumber, mask,
+                type, buttons, capabilities);
+        // Preflight prepares the pad before the transport exists. Only a live arrival owns a sample.
+        if (result != 0 || !handler.connectionStarted || !sample) return;
+        synchronized (batteryOwners) {
+            if (context.destroyed || handler.stopped || arrival != context.batteryArrival ||
+                    (!context.external && handler.slots.sharesSlotWithExternalPad(context))) return;
+            context.batterySample = BatterySample.ARRIVAL;
+            claimBatterySlot(context);
+            queueBatterySample(context);
+        }
+    }
+
+    private boolean canSample(ControllerHandler.InputDeviceContext context, boolean deviceOnly) {
+        return context.batteryReadToken != 0 && context.batteryOrder != 0 &&
+                !context.destroyed && !handler.stopped && context.assignedControllerNumber
+                && (context.external || !handler.slots.sharesSlotWithExternalPad(context))
+                && (!deviceOnly || (ownsBatterySlot(context) && context.batterySample == BatterySample.IDLE
+                && !context.hasPadBattery && handler.prefConfig.reportDeviceBattery));
+    }
+
+    // A result from a still-connected pad can finish while another arrival is being sampled.
+    // Retain it for that decision, without querying Android again or sending a stale result.
+    private boolean finishPadSample(ControllerHandler.InputDeviceContext context, long token,
+                                    ControllerHandler.BatteryReading reading, boolean ownBattery, boolean failed) {
+        synchronized (batteryOwners) {
+            if (token != context.batteryReadToken || !canSample(context, false)) return false;
+            context.batterySample = BatterySample.IDLE;
+            if (!failed) context.hasPadBattery = ownBattery;
+            context.padReading = reading;
+            short slot = context.controllerNumber;
+            ControllerHandler.GenericControllerContext winner = selectBatteryOwner(slot, context);
+            if (winner == context) return !failed;
+            resumeBattery(winner);
+            return false;
+        }
+    }
+
+    void runBatteryStateUpdate(ControllerHandler.InputDeviceContext context, boolean deviceOnly, long scheduledToken) {
+        long token;
+        synchronized (batteryOwners) {
+            token = context.batteryReadToken;
+            if (scheduledToken != 0 && scheduledToken != token) return;
+            if (!canSample(context, deviceOnly)) return;
+        }
+
+        // This can block for seconds. Other pads and the main thread must be free to progress.
+        ControllerHandler.BatteryReading battery = null;
+        boolean shield = context.inputDevice != null && handler.sceManager.isRecognizedDevice(context.inputDevice);
+        if (shield) {
+            battery = readShieldBattery(context);
+        } else if (!deviceOnly && context.inputDevice != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                battery = readPadBattery(context.inputDevice);
+            } catch (RuntimeException unavailable) {
+                // A failed service call says nothing about whether this pad has a battery.
+                finishPadSample(context, token, null, false, true);
                 return;
             }
         }
-        // Outside the lock: destroy() takes it on the main thread, and this read can block.
-        ControllerHandler.BatteryReading battery = readControllerBattery(context);
-        synchronized (context) {
-            if (context.destroyed || handler.stopped) {
-                return;
-            }
-            if (battery != null) {
-                handler.sendControllerBatteryPacket(context, battery);
-            }
+        boolean ownBattery = shield || battery != null;
+        if (!deviceOnly && !finishPadSample(context, token, battery, ownBattery, false)) return;
+        if (!ownBattery && handler.prefConfig.reportDeviceBattery) {
+            battery = readDeviceBattery(handler.activityContext);
+        }
 
-            // Requeue the callback
-            handler.backgroundThreadHandler.postDelayed(self, ControllerHandler.BATTERY_RECHECK_INTERVAL_MS);
+        synchronized (batteryOwners) {
+            if (token != context.batteryReadToken || !ownsBatterySlot(context) || !canSample(context, deviceOnly)) return;
+            if (battery != null) handler.sendControllerBatteryPacket(context, battery);
+            if (!ownBattery && battery != null) {
+                schedulePhonePoll(context.deviceBatteryUpdateRunnable, ControllerHandler.BATTERY_RECHECK_INTERVAL_MS);
+            } else {
+                handler.backgroundThreadHandler.removeCallbacks(context.deviceBatteryUpdateRunnable);
+            }
         }
     }
 
@@ -427,6 +671,7 @@ final class ControllerContextLifecycle {
         }
 
         handler.backgroundThreadHandler.removeCallbacks(context.batteryStateUpdateRunnable);
+        handler.backgroundThreadHandler.removeCallbacks(context.deviceBatteryUpdateRunnable);
     }
 
     void sendInputDeviceArrival(ControllerHandler.InputDeviceContext context) {
@@ -475,9 +720,6 @@ final class ControllerContextLifecycle {
             else if (context.vibratorManager != null || context.vibrator != null) {
                 capabilities |= MoonBridge.LI_CCAP_RUMBLE;
             }
-            if (context.external) {
-                capabilities |= MoonBridge.LI_CCAP_BATTERY_STATE;
-            }
             if (context.hasRgbLed) {
                 capabilities |= MoonBridge.LI_CCAP_RGB_LED;
             }
@@ -501,7 +743,7 @@ final class ControllerContextLifecycle {
         if (handler.companionRumbleSinks.containsKey(context.controllerNumber)) {
             capabilities |= MoonBridge.LI_CCAP_RUMBLE;
         }
-        if (handler.prefConfig.reportDeviceBattery && hasDeviceBattery()) {
+        if (context.hasPadBattery || (handler.prefConfig.reportDeviceBattery && hasDeviceBattery())) {
             capabilities |= MoonBridge.LI_CCAP_BATTERY_STATE;
         }
         if (hasTouchpadSource) {
@@ -549,16 +791,14 @@ final class ControllerContextLifecycle {
         int identityProductId = JoyConPairing.effectiveIdentityProductId(
                 context.vendorId, context.productId, combinedJoyCon);
         handler.conn.sendControllerIdentityEvent((byte) context.controllerNumber, context.vendorId, identityProductId);
-        handler.conn.sendControllerArrivalEvent((byte) context.controllerNumber, handler.getActiveControllerMask(),
-                context.reportedType, context.supportedButtonFlags, capabilities);
-
-        // After reporting arrival to the host, send initial battery state and begin monitoring
-        handler.backgroundThreadHandler.removeCallbacks(context.batteryStateUpdateRunnable);
-        handler.backgroundThreadHandler.post(context.batteryStateUpdateRunnable);
+        announceWithBattery(context, handler.getActiveControllerMask(), context.reportedType,
+                context.supportedButtonFlags, capabilities, true);
     }
 
     void migrateInputDeviceContext(ControllerHandler.InputDeviceContext target,
                                    ControllerHandler.InputDeviceContext oldContext) {
+        // First, as letting Start go may itself wait among the releases below
+        handler.buttons.endStartTap(oldContext);
         for (Runnable r : new ArrayList<>(oldContext.pendingButtonReleases.values())) {
             handler.mainThreadHandler.removeCallbacks(r);
             r.run();
@@ -638,6 +878,11 @@ final class ControllerContextLifecycle {
                 oldContext.lightsSession = null;
             }
             target.ledArgbValue = oldContext.ledArgbValue;
+            synchronized (batteryOwners) {
+                // Keep the old source visible but retire its reads before tearing down
+                // the device. Vendor calls below must run outside the battery lock.
+                oldContext.batteryReadToken = 0;
+            }
             target.gyroReportRateHz = oldContext.gyroReportRateHz;
             target.accelReportRateHz = oldContext.accelReportRateHz;
 
@@ -707,8 +952,21 @@ final class ControllerContextLifecycle {
 
         handler.rumble.reapplyMotors(target);
 
-        // Refresh battery state and start the battery state polling again
-        handler.backgroundThreadHandler.post(target.batteryStateUpdateRunnable);
+        synchronized (batteryOwners) {
+            target.batteryOrder = oldContext.batteryOrder;
+            target.batteryReadToken = ++batterySequence;
+            oldContext.batteryOrder = 0;
+            target.hasPadBattery = oldContext.hasPadBattery;
+            target.padReading = oldContext.padReading;
+            target.batterySample = oldContext.batterySample;
+            if (!handler.inputDeviceContexts.replace(oldContext.id, oldContext, target)) {
+                target.batteryOrder = 0;
+                return;
+            }
+            if (handler.prefConfig.sendControllers && canSample(target, false)) {
+                queueBatterySample(target);
+            }
+        }
     }
 
     UsbContextCache refreshUsbContextCache(ControllerHandler.UsbDeviceContext context) {
@@ -835,6 +1093,21 @@ final class ControllerContextLifecycle {
                 new PendingUsbBattery(state, percentage, ++nextPendingUsbBatterySeq));
     }
 
+    private void publishUsbBattery(ControllerHandler.UsbDeviceContext context, byte state, byte percentage) {
+        synchronized (batteryOwners) {
+            if (!context.reportedOwnBattery) {
+                context.reportedOwnBattery = true;
+                handler.backgroundThreadHandler.removeCallbacks(context.batteryStateUpdateRunnable);
+                if (context.batteryOrder != 0) selectBatteryOwner(context.controllerNumber, context);
+            }
+            context.batteryState = state;
+            context.batteryPercentage = percentage;
+            if (ownsBatterySlot(context)) {
+                publishBattery(context, false, null, state, percentage);
+            }
+        }
+    }
+
     /**
      * Reports USB controller battery state once the controller's arrival has succeeded, retaining
      * the latest reading by {@code controllerId} even before {@code deviceAdded} registers the
@@ -847,11 +1120,10 @@ final class ControllerContextLifecycle {
         }
         ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.getInt(controllerId);
         if (context != null && context.assignedControllerNumber && !context.arrivalPending) {
-            context.reportedOwnBattery = true;
             if (!pendingUsbBatteries.isEmpty()) {
                 pendingUsbBatteries.remove(controllerId);
             }
-            handler.conn.sendControllerBatteryEvent((byte) context.controllerNumber, state, percentage);
+            publishUsbBattery(context, state, percentage);
             return;
         }
         synchronized (handler) {
@@ -867,7 +1139,6 @@ final class ControllerContextLifecycle {
                 pendingUsbBatteries.remove(controllerId);
                 return;
             }
-            context.reportedOwnBattery = true;
             if (!context.assignedControllerNumber) {
                 putPendingUsbBatteryLocked(controllerId, state, percentage);
                 return;
@@ -881,7 +1152,7 @@ final class ControllerContextLifecycle {
                 return;
             }
             pendingUsbBatteries.remove(controllerId);
-            handler.conn.sendControllerBatteryEvent((byte) context.controllerNumber, state, percentage);
+            publishUsbBattery(context, state, percentage);
         }
     }
 
@@ -939,6 +1210,10 @@ final class ControllerContextLifecycle {
                 if (isSc26) {
                     arrivalCaps = com.limelight.binding.input.driver.SteamController2026Driver.scopeDriverCapabilities(type, arrivalCaps);
                 }
+                // The engine keeps this only on a stream whose host sends the speaker as 0x5602.
+                if (type == MoonBridge.LI_CTYPE_PS && context.device.playsSpeaker()) {
+                    arrivalCaps |= MoonBridge.LI_CCAP_PS_SPEAKER_PCM;
+                }
                 if (type == MoonBridge.LI_CTYPE_STEAM
                         && (arrivalCaps & com.limelight.binding.input.driver.SteamController2026Driver.LI_CCAP_STEAM_ATTRIBUTES) != 0) {
                     byte[] steamAttrs = context.device.readSteamAttributesPacket((byte) context.controllerNumber);
@@ -963,28 +1238,32 @@ final class ControllerContextLifecycle {
                     return;
                 }
                 arrivalDeferLogged.remove(context);
-                // Flush any battery reading captured before registration or while arrival was pending
-                // BEFORE publishing arrivalPending = false so live battery updates cannot overtake it.
                 PendingUsbBattery pendingBattery = pendingUsbBatteries.remove(context.id);
-                if (pendingBattery != null) {
-                    context.reportedOwnBattery = true;
-                    handler.conn.sendControllerBatteryEvent((byte) context.controllerNumber,
-                            pendingBattery.state, pendingBattery.percentage);
+                boolean usePhone = pendingBattery == null && !context.reportedOwnBattery
+                        && handler.prefConfig.reportDeviceBattery
+                        && (cache.rawCapabilities & MoonBridge.LI_CCAP_BATTERY_STATE) == 0 && hasDeviceBattery();
+                // Publish the retained packet before admitting live reports. A competing
+                // Android completion sees either the whole arrival or none of it.
+                synchronized (batteryOwners) {
+                    claimBatterySlot(context);
+                    if (pendingBattery != null) {
+                        publishUsbBattery(context, pendingBattery.state, pendingBattery.percentage);
+                    } else if (context.reportedOwnBattery && ownsBatterySlot(context)) {
+                        // A resend can reclaim the slot without another driver report.
+                        resumeUsbBattery(context);
+                    }
+                    publishUsbArrivalState(context, false, 0L);
+                    if (usePhone && !context.reportedOwnBattery) schedulePhonePoll(context.batteryStateUpdateRunnable, 0);
                 }
-                publishUsbArrivalState(context, false, 0L);
                 completed = true;
                 registerDeferredMotion = context.deviceSensors != null;
                 LimeLog.info("USB controller announcement queued: slot=" + context.controllerNumber +
                         ", type=" + type + ", capabilities=0x" + Integer.toHexString(capabilities & 0xffff));
                 context.device.setPlayerNumber(context.controllerNumber);
-                context.device.bindAudio(handler.conn, context.controllerNumber);
-                if (pendingBattery == null && !context.reportedOwnBattery
-                        && handler.prefConfig.reportDeviceBattery
-                        && (context.device.getCapabilities() & MoonBridge.LI_CCAP_BATTERY_STATE) == 0
-                        && hasDeviceBattery()) {
-                    handler.backgroundThreadHandler.removeCallbacks(context.batteryStateUpdateRunnable);
-                    handler.backgroundThreadHandler.post(context.batteryStateUpdateRunnable);
+                if (handler.prefConfig != null) {
+                    context.device.setHeadphoneBufferMs(handler.prefConfig.soundBufferMs);
                 }
+                context.device.bindAudio(handler.conn, context.controllerNumber);
             } finally {
                 if (!completed && context.arrivalPending && context.arrivalRetryAt == Long.MAX_VALUE) {
                     publishUsbArrivalState(context, true, android.os.SystemClock.uptimeMillis() + 1000);

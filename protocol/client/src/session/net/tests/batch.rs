@@ -35,6 +35,68 @@ fn a_batch_delivers_every_queued_datagram_in_order() {
     assert_eq!(batch.receive(&socket).unwrap(), 0, "then the poll timeout");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn isolated_arrivals_skip_empty_reads_but_zero_timeout_still_probes() {
+    let socket = media_socket();
+    let next = NextSocket::default();
+    next.prepare(&socket).unwrap();
+    let mut batch = BatchReceiver::new(&socket, 128, false);
+    assert_eq!(next.receive(&mut batch, &socket, Duration::ZERO).unwrap(), 0);
+    for _ in 0..3 {
+        send_numbered(&socket, 1, 16, 16);
+        let count = next
+            .receive(&mut batch, &socket, UDP_RECV_POLL_TIMEOUT)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(batch.arrival_us(0).is_some());
+    }
+    assert!(batch.isolated(&socket));
+    assert!(!batch.isolated(&media_socket()));
+
+    // An empty wait establishes that these arrivals really require polling.
+    let idle = Duration::from_millis(2);
+    assert_eq!(next.receive(&mut batch, &socket, idle).unwrap(), 0);
+
+    // A receive attempt trips fallback. Only the zero-timeout call should try one.
+    mmsg::REFUSED.set(true);
+    let waited = next.receive(&mut batch, &socket, idle);
+    let still_batched = batch.batched();
+    let probed = next.receive(&mut batch, &socket, Duration::ZERO);
+    mmsg::REFUSED.set(false);
+    assert_eq!(waited.unwrap(), 0);
+    assert!(still_batched);
+    assert_eq!(probed.unwrap(), 0);
+    assert!(batch.take_fallback().is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn isolated_datagrams_keep_stamps_and_wire_lengths_then_resume_batching() {
+    let socket = media_socket();
+    let mut batch = BatchReceiver::new(&socket, 128, false);
+    // Install timestamps before sending, then allow time for loopback delivery under load.
+    socket.set_nonblocking(true).unwrap();
+    assert_eq!(batch.receive(&socket).unwrap(), 0);
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    for size in [16, 16, 512] {
+        send_numbered(&socket, 1, size, size);
+        assert_eq!(batch.receive(&socket).unwrap(), 1);
+        assert_eq!(batch.length(0), size);
+        assert_eq!(batch.datagram_mut(0).len(), size.min(128));
+        assert!(batch.arrival_us(0).is_some());
+    }
+    let sent = send_numbered(&socket, 16, 80, 16);
+    let (received, counts) = receive_all(&mut batch, &socket, sent.len());
+    assert_eq!(received, sent);
+    assert!(counts.iter().any(|&count| count > 1), "{counts:?}");
+    assert!(batch.arrival_us(0).is_some());
+    assert!(batch.take_fallback().is_none());
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn a_kernel_without_batches_takes_one_datagram_per_call() {
@@ -290,6 +352,12 @@ fn a_gro_message_splits_into_its_segments() {
     assert_eq!(spans.len(), 71);
     assert!(spans.windows(2).all(|w| w[1].start == w[0].start + w[0].wire));
     assert_eq!(spans[70], Span { start: 7000, wire: 30, kept: 30 });
+    // A lone datagram keeps its wire length, including zero and truncation.
+    for (wire, size, kept) in [(0, None, 0), (999, Some(999), 100), (999, Some(0), 100)] {
+        spans.clear();
+        push_segments(&mut spans, 128, 100, 1500, wire, size);
+        assert_eq!(spans, [Span { start: 128, wire, kept }]);
+    }
     // Without a size, one datagram of the whole message.
     spans.clear();
     push_segments(&mut spans, 65536, 65536, 65536, 1392, None);
@@ -322,11 +390,15 @@ fn a_roams_new_socket_coalesces_too_or_falls_back_once() {
         return; // This Windows has no coalescing.
     }
     use std::os::windows::io::AsRawSocket;
+    // A read of smaller datagrams can leave a tail after the first 64.
+    let mut pending = Segments::new(65 * 10, Some(10));
+    pending.take(&mut [0; RECEIVE_BATCH]);
+    batch.set_pending(pending);
     let second = media_socket();
     let sent = send_numbered(&second, 3, 1392, 10);
     assert_eq!(receive_all(&mut batch, &second, sent.len()).0, sent);
-    let coalesce = batch.coalesce.as_ref().expect("still coalescing");
-    assert_eq!(uro::socket_of(coalesce), second.as_raw_socket() as usize);
+    assert!(uro::size_on(second.as_raw_socket() as usize).unwrap() > 0);
+    batch.set_pending(pending);
     // A third that refuses it: reported once, then one datagram per call.
     let third = media_socket();
     uro::REFUSED.set(true);

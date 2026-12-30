@@ -80,10 +80,30 @@ public class DesktopControlsPanelTest {
     static final class RecordingSink implements DesktopControlsPanel.Sink {
         final List<int[]> keys = new ArrayList<>();
         final List<String> mouse = new ArrayList<>();
+        String platform = "unknown";
+        @Override public String hostPlatform() { return platform; }
         @Override public void sendKeys(int[] value) { keys.add(value); }
         @Override public void move(float dx, float dy) { }
         @Override public void scroll(float vertical, float horizontal) { }
         @Override public void mouseButton(int button, boolean down) { mouse.add(button + ":" + down); }
+    }
+
+    @Test public void theSecurityScreenIsOfferedOnlyWhereTheKeysOpenIt() {
+        for (String platform : new String[] {"windows", "unknown", "", "linux", "macos"}) {
+            try (ActivityController<UiNavigationTest.Screen> screen = Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()) {
+                RecordingSink sink = new RecordingSink();
+                sink.platform = platform;
+                DesktopControlsPanel panel = panel(screen, sink);
+                selectBank(panel, "Shortcuts");
+                MaterialButton button = button(panel, screen.get().getString(R.string.keyboard_security_screen));
+                boolean offered = !platform.equals("linux") && !platform.equals("macos");
+                assertEquals(platform, offered, button != null);
+                if (!offered) continue;
+                button.performClick();
+                assertEquals(1, sink.keys.size());
+                assertArrayEquals(KeyboardShortcuts.parseChord("CTRL+ALT+DELETE"), sink.keys.get(0));
+            }
+        }
     }
 
     @Test public void modifiersAreLocalOneShotAndCanCrossKeyBanks() {
@@ -218,7 +238,9 @@ public class DesktopControlsPanelTest {
             AlertDialog edit = (AlertDialog) ShadowDialog.getLatestDialog();
             List<EditText> fields = new ArrayList<>();
             collect(edit.getWindow().getDecorView(), EditText.class, fields);
-            assertEquals(2, fields.size());
+            assertEquals(4, fields.size());
+            assertEquals("100", fields.get(2).getText().toString());
+            assertEquals("0", fields.get(3).getText().toString());
             fields.get(0).setText("My copy");
             fields.get(1).setText("CTRL+CTRL");
             edit.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
@@ -228,6 +250,7 @@ public class DesktopControlsPanelTest {
             edit.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
             shadowOf(Looper.getMainLooper()).idle();
             assertEquals("My copy", KeyboardShortcuts.load(screen.get()).get(0).name);
+            assertNull(KeyboardShortcuts.load(screen.get()).get(0).macro);
             assertTrue(sink.keys.isEmpty());
             assertTrue(sink.mouse.isEmpty());
             assertNull(shadowOf(screen.get()).getNextStartedActivity());

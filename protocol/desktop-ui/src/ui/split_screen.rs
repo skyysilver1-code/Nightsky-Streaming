@@ -274,6 +274,8 @@ pub fn selector(ctx: &egui::Context, view: &SelectorView) -> bool {
 pub enum Answer {
     /// Close what the PC runs and start the side's game.
     Replace,
+    /// The PC can keep the running game open while starting this side.
+    PauseAndPlay,
     /// Play what the PC runs on this side instead.
     Resume(i32),
     /// Leave the side out.
@@ -344,10 +346,10 @@ pub fn question(ctx: &egui::Context, area: Rect, view: &QuestionView) -> Option<
                     ui.add_space(space::M);
                     ui.horizontal_wrapped(|ui| {
                         for (answer, words) in &view.answers {
-                            let button = if *answer == Answer::Replace {
-                                danger_button(ui, words)
-                            } else {
-                                quiet_button(ui, words)
+                            let button = match answer {
+                                Answer::Replace => danger_button(ui, words),
+                                Answer::PauseAndPlay => primary_button(ui, words),
+                                _ => quiet_button(ui, words),
                             };
                             if *answer == view.chosen {
                                 button.request_focus();
@@ -434,6 +436,8 @@ pub struct AddView {
     pub layout: Layout,
     /// The PC asked again what it runs now, since it was picked.
     pub asked: Option<u64>,
+    /// What is typed over the open list of games.
+    pub query: String,
 }
 
 /// Draws the form for adding a second PC to the stream: the layout, a PC and a game.
@@ -488,14 +492,33 @@ pub fn show_add_section(ui: &mut Ui, view: &mut AddView) -> Option<CardAction> {
                     .app
                     .and_then(|id| games.iter().find(|(g, _)| *g == id))
                     .map_or_else(|| tr("Pick a game").to_owned(), |(_, name)| name.clone());
-                Combo::from_id_salt("split-add-game")
+                let list = Combo::from_id_salt("split-add-game")
                     .width(width)
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
+                    .selected_text(shown);
+                if games.len() < policy::SEARCH_FROM {
+                    return list.show_ui(ui, |ui| {
                         for (id, name) in &games {
                             ui.selectable_value(&mut view.app, Some(*id), name);
                         }
-                    })
+                    });
+                }
+                let titles: Vec<&str> = games.iter().map(|(_, name)| name.as_str()).collect();
+                let shown = list.show_search_ui(ui, &mut view.query, |ui, words| {
+                    let found = policy::find_games(&titles, words);
+                    if found.is_empty() {
+                        menu_style::note(ui, tr("No games match your search."));
+                    }
+                    for (id, name) in found.into_iter().map(|n| &games[n]) {
+                        let option = ui.selectable_value(&mut view.app, Some(*id), name);
+                        if option.clicked() {
+                            ui.close();
+                        }
+                    }
+                });
+                if shown.inner.is_none() {
+                    view.query.clear();
+                }
+                shown
             });
         }
         Some(None) => menu_style::note(ui, tr("Reading the PC's games…")),
@@ -557,11 +580,7 @@ pub fn show_section(ui: &mut Ui, view: &CardView) -> Option<CardAction> {
     let tiles = [
         (G::Controller, tr("Who plays where"), CardAction::Selector),
         (G::Screen, words, CardAction::Layout(other)),
-        (
-            G::Leave,
-            tr("End this side"),
-            CardAction::EndSide(view.current),
-        ),
+        (G::Leave, tr("Leave"), CardAction::EndSide(view.current)),
     ];
     let mut out = None;
     cards::grid(ui, tiles.len(), |ui, n, width| {
@@ -738,6 +757,42 @@ mod tests {
         assert!(!form.open(), "the game's list");
     }
 
+    #[test]
+    fn a_long_list_of_games_in_the_control_center_has_a_search() {
+        let mut form = Form::new();
+        let games = (1..=12).map(|n| match n {
+            7 => (7, "Café Showdown".to_owned()),
+            n => (n, format!("Game {n}")),
+        });
+        form.view.hosts[0].games = Some(games.collect());
+        form.view.host = Some(1);
+        form.frame(Vec::new());
+        // Layout, PC, then the games.
+        for _ in 0..3 {
+            form.press(Key::Tab);
+        }
+        form.press(Key::Enter);
+        assert!(form.open());
+        assert!(!form.ctx.text_edit_focused(), "it starts on the games");
+        form.press(Key::ArrowUp);
+        assert!(form.ctx.text_edit_focused());
+        for text in ["cafe", " ", "show"] {
+            form.frame(vec![egui::Event::Text(text.into())]);
+        }
+        assert_eq!(form.view.query, "cafe show");
+        assert!(form.open(), "typing leaves the list open");
+        form.press(Key::Enter);
+        assert!(
+            form.open() && form.view.app.is_none(),
+            "on to what it found"
+        );
+        form.press(Key::Enter);
+        assert_eq!(form.view.app, Some(7));
+        form.frame(Vec::new());
+        assert!(!form.open());
+        assert_eq!(form.view.query, "", "whole again the next time");
+    }
+
     /// The bar has no words of its own: the card's title names it for a screen reader.
     #[test]
     fn the_share_bar_says_what_it_sets() {
@@ -773,7 +828,7 @@ mod tests {
     }
 
     fn asking(resume: Option<i32>) -> QuestionView {
-        let mut answers = vec![(Answer::Replace, "Close and start".to_owned())];
+        let mut answers = vec![(Answer::Replace, "Quit game".to_owned())];
         answers.extend(resume.map(|app| (Answer::Resume(app), "Resume Racing".to_owned())));
         answers.push((Answer::Cancel, "Cancel".to_owned()));
         QuestionView {

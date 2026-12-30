@@ -6,6 +6,8 @@
 
 use std::ffi::c_void;
 
+#[cfg(target_os = "ios")]
+pub mod launcher;
 pub mod monitor;
 
 /// Live iOS/iPadOS display capabilities and safe-area geometry in logical points / physical pixels.
@@ -66,9 +68,25 @@ mod ffi {
         );
     }
 
+    #[cfg(target_os = "tvos")]
+    unsafe extern "C" {
+        pub fn nj_tv_top_shelf_show(
+            games: *const c_char,
+            images: *const *const c_char,
+            pictures: *const *const u8,
+            lens: *const usize,
+            count: usize,
+        ) -> bool;
+        pub fn nj_tv_top_shelf_clear();
+    }
+
     unsafe extern "C" {
         pub fn nj_ios_on_main(work: extern "C" fn());
         pub fn nj_ios_watch_pads(moved: extern "C" fn());
+        #[cfg(target_os = "ios")]
+        pub fn nj_ios_exclude_backup(path: *const c_char) -> bool;
+        #[cfg(target_os = "tvos")]
+        pub fn nj_tv_cover_login(hide: bool);
         pub fn nj_ios_display_info(ui_window: *mut c_void, out: *mut DisplayInfo) -> bool;
         pub fn nj_ios_reduces_motion() -> bool;
         #[cfg(target_os = "ios")]
@@ -135,6 +153,8 @@ mod ffi {
         pub fn nj_ios_take_pencil_taps() -> u32;
         pub fn nj_ios_search_show(games: *const c_char);
         pub fn nj_ios_search_take_press(buf: *mut c_char, cap: usize) -> usize;
+        #[cfg(target_os = "ios")]
+        pub fn nj_ios_take_shortcut() -> i32;
         pub fn nj_ios_qr_scan_start(cancel: *const c_char) -> bool;
         pub fn nj_ios_qr_scan_problem() -> i32;
         pub fn nj_ios_qr_scan_take(buf: *mut c_char, cap: usize) -> usize;
@@ -142,6 +162,23 @@ mod ffi {
         pub fn nj_ios_bonjour_stop();
         pub fn nj_ios_bonjour_poll(buf: *mut c_char, cap: usize) -> usize;
     }
+}
+
+/// Keep provider identities local to this installation, including after device migration.
+#[cfg(target_os = "ios")]
+pub fn exclude_backup(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
+        // SAFETY: Foundation consumes this NUL-terminated filesystem path synchronously.
+        unsafe { ffi::nj_ios_exclude_backup(path.as_ptr()) }
+    })
+}
+
+/// Cover the Apple TV launcher for the system snapshot.
+#[cfg(target_os = "tvos")]
+pub fn cover_login(hide: bool) {
+    // SAFETY: Called on the UIKit main thread by the SDL app lifecycle callbacks.
+    unsafe { ffi::nj_tv_cover_login(hide) }
 }
 
 /// Extracts the native `UIWindow*` from an `SDL_Window*` via `SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER`.
@@ -434,6 +471,24 @@ pub fn reduces_motion() -> bool {
     }
 }
 
+/// The patched SDL's window property for forwarding remote Back to tvOS (`vendor/sdl3-src/patches/tvos-back-leaves.patch`).
+#[cfg(any(target_os = "tvos", test))]
+const BACK_LEAVES: &std::ffi::CStr = c"SDL.window.uikit.back_leaves";
+
+/// Only the remote's Back may leave. Gamepads stay on SDL's gamepad path, including
+/// when launcher gamepad navigation is disabled. Main thread only.
+#[cfg(target_os = "tvos")]
+pub fn back_leaves(window: *mut sdl3_sys::everything::SDL_Window, remote: bool) {
+    use sdl3_sys::everything::*;
+    // SAFETY: a live window on the main thread and a static property name.
+    unsafe {
+        let props = SDL_GetWindowProperties(window);
+        if SDL_GetBooleanProperty(props, BACK_LEAVES.as_ptr(), false) != remote {
+            SDL_SetBooleanProperty(props, BACK_LEAVES.as_ptr(), remote);
+        }
+    }
+}
+
 /// Temporarily boosts screen brightness to 100% during HDR streaming (restoring on `false`).
 pub fn set_hdr_brightness(ui_window: *mut c_void, boost: bool) {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
@@ -503,10 +558,100 @@ pub fn request_orientation(
     }
 }
 
+/// Refcounted owner state for iOS/tvOS `AVAudioSession` and SDL's `EXTERNAL_AUDIO_SESSION` latch.
+///
+/// Multiple `Connecting` attempts (e.g. a cancelled attempt still draining its worker thread while
+/// a fresh attempt starts) and `Streaming` sessions can overlap briefly. Tracking active holds
+/// guarantees an ending attempt never deactivates a newer attempt's `AVAudioSession` or clears
+/// `EXTERNAL_AUDIO_SESSION`, while dropping any cancelled/reaped attempt releases its hold cleanly
+/// with zero leaks.
+#[derive(Default)]
+struct AudioSessionTracker {
+    active_holds: usize,
+}
+
+impl AudioSessionTracker {
+    fn acquire(&mut self) {
+        self.active_holds = self.active_holds.saturating_add(1);
+    }
+
+    /// Returns `true` when the last active hold was released and `AVAudioSession` should deactivate.
+    fn release(&mut self) -> bool {
+        if self.active_holds == 0 {
+            return false;
+        }
+        self.active_holds -= 1;
+        self.active_holds == 0
+    }
+}
+
+fn audio_session_tracker() -> &'static std::sync::Mutex<AudioSessionTracker> {
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<AudioSessionTracker>> =
+        std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(AudioSessionTracker::default()))
+}
+
+/// RAII hold on the shared iOS/tvOS `AVAudioSession` configuration.
+///
+/// Acquired by `Connecting::start`, transferred into `Streaming` on success, and released on
+/// background pause, stream end, or drop of any cancelled/failed/reaped attempt. Only deactivates
+/// `AVAudioSession` and clears `EXTERNAL_AUDIO_SESSION` when the last live hold releases.
+pub struct AudioSessionGuard {
+    held: bool,
+}
+
+impl AudioSessionGuard {
+    /// Acquires a hold and configures `AVAudioSession` for playback (and optional mic capture).
+    pub fn acquire(with_mic: bool, allow_bluetooth: bool) -> Self {
+        let mut tracker = audio_session_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tracker.acquire();
+        configure_audio_session(with_mic, allow_bluetooth);
+        Self { held: true }
+    }
+
+    /// Reconfigures `AVAudioSession` (re-acquiring the hold if previously released for background).
+    pub fn reconfigure(&mut self, with_mic: bool, allow_bluetooth: bool) {
+        let mut tracker = audio_session_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.held {
+            tracker.acquire();
+            self.held = true;
+        }
+        configure_audio_session(with_mic, allow_bluetooth);
+    }
+
+    /// Releases this hold; deactivates `AVAudioSession` only when no other live attempt or stream
+    /// holds it.
+    pub fn release(&mut self) {
+        if !self.held {
+            return;
+        }
+        self.held = false;
+        let mut tracker = audio_session_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if tracker.release() {
+            deactivate_audio_session();
+        }
+    }
+}
+
+impl Drop for AudioSessionGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// Configures and activates `AVAudioSession` for low-latency playback (and optional mic capture).
 pub fn configure_audio_session(with_mic: bool, allow_bluetooth: bool) -> bool {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
+        // Tell SDL CoreAudio (`ios-audio-session-close.patch`) that `ios_bridge` owns
+        // `AVAudioSession` before any stream playback/mic device opens or closes.
+        crate::sdl::set_external_audio_session(true);
         // SAFETY: `AVAudioSession` singleton configuration.
         unsafe { ffi::nj_ios_audio_configure(with_mic, allow_bluetooth) }
     }
@@ -520,9 +665,12 @@ pub fn configure_audio_session(with_mic: bool, allow_bluetooth: bool) -> bool {
 /// Deactivates `AVAudioSession` after a stream ends so background music can resume.
 pub fn deactivate_audio_session() {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
-    // SAFETY: `AVAudioSession` singleton deactivation.
-    unsafe {
-        ffi::nj_ios_audio_deactivate();
+    {
+        // SAFETY: `AVAudioSession` singleton deactivation.
+        unsafe {
+            ffi::nj_ios_audio_deactivate();
+        }
+        crate::sdl::set_external_audio_session(false);
     }
 }
 
@@ -591,7 +739,8 @@ pub fn stop_haptics() {
     }
 }
 
-/// Fires a crisp tactile feedback click (`0` light, `1` medium, `2` rigid) for on-screen buttons.
+/// Fires a crisp tactile feedback click (`0` light, `1` medium, `2` rigid, `3` an error, `4` heavy) for
+/// on-screen buttons and the launcher.
 pub fn tap_haptic(style: i32) {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: Dispatches `UIImpactFeedbackGenerator` on main queue.
@@ -1077,6 +1226,56 @@ pub fn show_in_search(games: &str) {
     }
 }
 
+/// Whether this device has a Top Shelf: Apple TV.
+pub const fn has_top_shelf() -> bool {
+    cfg!(target_os = "tvos")
+}
+
+/// Shows games on the Apple TV's Top Shelf in place of those before: a JSON list of
+/// `{"title", "link", "image"}`, where `image` names the file of one of `pictures`, each a name and
+/// its bytes. False when the app was signed without the folder it shares with its extension. Any
+/// thread, one at a time.
+pub fn show_on_top_shelf(games: &str, pictures: &[(String, Vec<u8>)]) -> bool {
+    #[cfg(target_os = "tvos")]
+    {
+        let names: Result<Vec<_>, _> = pictures
+            .iter()
+            .map(|(name, _)| std::ffi::CString::new(name.as_str()))
+            .collect();
+        let (Ok(games), Ok(names)) = (std::ffi::CString::new(games), names) else {
+            return false;
+        };
+        let images: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+        let bytes: Vec<_> = pictures.iter().map(|(_, bytes)| bytes.as_ptr()).collect();
+        let lens: Vec<_> = pictures.iter().map(|(_, bytes)| bytes.len()).collect();
+        // SAFETY: NUL-terminated strings and three arrays of `count` entries, whose pointers and
+        // lengths are those of live slices, all read before the call returns.
+        unsafe {
+            ffi::nj_tv_top_shelf_show(
+                games.as_ptr(),
+                images.as_ptr(),
+                bytes.as_ptr(),
+                lens.as_ptr(),
+                pictures.len(),
+            )
+        }
+    }
+    #[cfg(not(target_os = "tvos"))]
+    {
+        let _ = (games, pictures);
+        false
+    }
+}
+
+/// Takes the games off the Top Shelf, also those an earlier run left there.
+pub fn clear_top_shelf() {
+    #[cfg(target_os = "tvos")]
+    // SAFETY: a call without arguments.
+    unsafe {
+        ffi::nj_tv_top_shelf_clear();
+    }
+}
+
 /// Takes the link of the game that was pressed in the device's search, if one was since the last call.
 pub fn take_search_press() -> Option<String> {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
@@ -1090,6 +1289,16 @@ pub fn take_search_press() -> Option<String> {
     #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         None
+    }
+}
+
+/// What Siri or a shortcut asked for since the last call: 1 to continue the last game, 2 for the
+/// games, 3 for the PCs, 0 for nothing. Main thread only.
+#[cfg(target_os = "ios")]
+pub fn take_shortcut() -> i32 {
+    // SAFETY: a call without arguments, on the main thread.
+    unsafe {
+        ffi::nj_ios_take_shortcut()
     }
 }
 
@@ -1357,6 +1566,32 @@ mod tests {
     }
 
     #[test]
+    fn the_back_patch_has_the_property_asked_for_and_is_built_for_apple_tv() {
+        let patch = include_str!("../../vendor/sdl3-src/patches/tvos-back-leaves.patch");
+        assert!(patch.contains(&format!("\"{}\"", BACK_LEAVES.to_str().unwrap())));
+        assert!(include_str!("../ios-deps.sh").contains("tvos-back-leaves.patch"));
+        assert!(!include_str!("../macos-deps.sh").contains("tvos-back-leaves.patch"));
+    }
+
+    #[test]
+    fn ios_audio_configure_gates_voice_chat_on_bluetooth_and_pins_builtin_mic() {
+        let bridge = include_str!("ios_bridge.m").replace("\r\n", "\n");
+        assert!(
+            bridge.contains("(with_mic && allow_bluetooth)\n            ? AVAudioSessionModeVoiceChat\n            : AVAudioSessionModeDefault"),
+            "ModeVoiceChat implicitly enables Bluetooth HFP and must only be used when allow_bluetooth is true"
+        );
+        assert!(bridge.contains("AVAudioSessionPortHeadsetMic"));
+        assert!(bridge.contains("AVAudioSessionPortUSBAudio"));
+        assert!(bridge.contains("AVAudioSessionPortBuiltInMic"));
+        assert!(bridge.contains("[session setPreferredInput:builtin_mic error:&err]"));
+        assert!(bridge.contains("[session setPreferredInput:nil error:&err]"));
+        assert!(bridge.contains("AVAudioSessionRouteChangeNotification"));
+        assert!(bridge.contains("AVAudioSessionMediaServicesWereResetNotification"));
+        assert!(bridge.contains("g_audio_prefer_builtin_mic"));
+        assert!(bridge.contains("UIBackgroundTaskIdentifier expired = my_task;"));
+    }
+
+    #[test]
     fn bonjour_poll_lines_group_filter_loopback_and_prefer_ipv4() {
         let raw = concat!(
             "Gaming-PC\tfe80::1\t47989\n",
@@ -1384,5 +1619,30 @@ mod tests {
                 IpAddr::V6("fe80::3".parse::<Ipv6Addr>().unwrap()),
             ]
         );
+    }
+
+    #[test]
+    fn audio_session_tracker_avoids_overlapping_attempt_deactivation_and_leaks() {
+        let mut tracker = AudioSessionTracker::default();
+        // Attempt #1 starts.
+        tracker.acquire();
+        assert_eq!(tracker.active_holds, 1);
+        // Attempt #1 is cancelled while worker still runs, and Attempt #2 starts immediately.
+        tracker.acquire();
+        assert_eq!(tracker.active_holds, 2);
+        // Late worker / reaped Attempt #1 drops its hold: MUST NOT deactivate Attempt #2's session.
+        assert!(!tracker.release());
+        assert_eq!(tracker.active_holds, 1);
+        // Attempt #2 finishes or is reaped: last hold drops -> deactivates cleanly.
+        assert!(tracker.release());
+        assert_eq!(tracker.active_holds, 0);
+        // Redundant release never underflows or double-deactivates.
+        assert!(!tracker.release());
+
+        // Single cancelled/reaped attempt releases cleanly with no leak.
+        tracker.acquire();
+        assert_eq!(tracker.active_holds, 1);
+        assert!(tracker.release());
+        assert_eq!(tracker.active_holds, 0);
     }
 }

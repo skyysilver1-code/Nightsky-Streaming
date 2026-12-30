@@ -4,7 +4,7 @@
 #include <stdio.h>
 
 static int hardwareFrames = 384;
-static jint stats[14];
+static jint stats[19];
 static int concealCalls, concealResult = -1;
 
 static int32_t burst(AAudioStream* stream) { (void)stream; return 192; }
@@ -19,7 +19,7 @@ static int32_t setSize(AAudioStream* stream, int32_t frames) {
 }
 static jintArray newStats(JNIEnv* env, jsize length) {
     (void)env;
-    assert(length == 14);
+    assert(length == (jsize)(sizeof(stats) / sizeof(stats[0])));
     return stats;
 }
 // Opus concealment stand-in: 2.5 ms units, each sample 1000, or concealResult frames when that is set.
@@ -264,15 +264,91 @@ static void gapsAreJitterOrStalls(void) {
     assert(atomic_load(&output.jitterGaps) == 3 && atomic_load(&output.stallGaps) == 5);
     // The JNI setter: a negative limit is no limit.
     jlong handle = (jlong)(intptr_t)&output;
-    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserveLimit(NULL, NULL, handle, 1536);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserveLimit(NULL, NULL, handle, 1536, 1536, 4032);
     assert(atomic_load(&output.limitFrames) == 1536);
-    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserveLimit(NULL, NULL, handle, -1);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserveLimit(NULL, NULL, handle, -1, 0, 0);
     assert(atomic_load(&output.limitFrames) == 0);
 }
 
 static void copyStats(JNIEnv* env, jintArray array, jsize start, jsize length, const jint* values) {
     (void)env;
     memcpy((jint*)array + start, values, length * sizeof(jint));
+}
+
+// Each gap starts after playing the first burst of a 672-frame refill and ends in the same state.
+static void playGap(AudioOutput* output, uint32_t needed) {
+    int16_t input[672 * 2] = {0}, pcm[192 * 2];
+    for (uint32_t left = needed - 192; left > 0;) {
+        uint32_t take = left < 192 ? left : 192;
+        audioFill(output, pcm, take);
+        left -= take;
+    }
+    assert(output->concealing && output->dryRun == needed - 672);
+    assert(audioQueueWrite(&output->queue, input, 672) == 672);
+    audioFill(output, pcm, 192);
+    assert(!output->concealing);
+}
+
+static void playbackFeedback(JNIEnv* env) {
+    AudioOutput output = {.rate = 48000, .AAudioStream_getFramesPerBurst = burst,
+            .AAudioStream_getBufferCapacityInFrames = capacity, .AAudioStream_getBufferSizeInFrames = size,
+            .AAudioStream_getXRunCount = xruns, .AAudioStream_getDeviceId = deviceId};
+    output.stream = (AAudioStream*)&output;
+    jlong handle = (jlong)(intptr_t)&output;
+    int16_t ring[8192 * 2], input[2192 * 2] = {0}, pcm[192 * 2];
+    audioQueueInit(&output.queue, ring, 8192, 672);
+    atomic_init(&output.minFillFrames, UINT32_MAX);
+    atomic_init(&output.maxFillFrames, 0);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserveLimit(NULL, NULL, handle, 1920, 1920, 4032);
+    assert(audioQueueWrite(&output.queue, input, 672) == 672);
+    audioFill(&output, pcm, 192);
+
+    // Drop reports see the trough but cannot consume it. A later healthy read leaves 2,000.
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(env, NULL, handle, JNI_FALSE);
+    assert(stats[15] == 480 && stats[18] == 672);
+    // A higher target does not refill the ring: the highest fill still says what it held.
+    assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserve(NULL, NULL, handle, 2880) == 2880);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(env, NULL, handle, JNI_FALSE);
+    assert(stats[2] == 2880 && stats[18] == 672);
+    assert(audioQueueWrite(&output.queue, input, 1712) == 1712);
+    audioFill(&output, pcm, 192);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(env, NULL, handle, JNI_TRUE);
+    assert(stats[15] == 480 && stats[18] == 2192);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(env, NULL, handle, JNI_TRUE);
+    assert(stats[15] == -1 && stats[18] == 0);
+
+    audioQueueInit(&output.queue, ring, 8192, 672);
+    assert(audioQueueWrite(&output.queue, input, 672) == 672);
+    audioFill(&output, pcm, 192);
+    playGap(&output, 6240);
+    playGap(&output, 6240);
+    playGap(&output, 2880);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(env, NULL, handle, JNI_FALSE);
+    assert(stats[12] == 3 && stats[14] == 2880 && !stats[16] && !stats[17]);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(env, NULL, handle, JNI_TRUE);
+    assert(stats[12] == 3 && stats[14] == 2880 && !stats[16] && !stats[17]);
+
+    playGap(&output, 3840);
+    playGap(&output, 2304);
+    playGap(&output, 2688);
+    playGap(&output, 6240);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(env, NULL, handle, JNI_FALSE);
+    assert(stats[12] == 7 && stats[14] == 3840 && stats[16] == 2304 && stats[17] == 2688);
+    playGap(&output, 3264);
+    playGap(&output, 2304);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(env, NULL, handle, JNI_TRUE);
+    assert(stats[12] == 9 && stats[14] == 3840 && stats[16] == 2304 && stats[17] == 3264);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(env, NULL, handle, JNI_TRUE);
+    assert(stats[12] == 9 && !stats[14] && !stats[16] && !stats[17]);
+
+    // A fixed 60 ms floor already covers 3,072. Long mode must still hear gaps above it.
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserveLimit(NULL, NULL, handle, 4032, 3072, 4032);
+    playGap(&output, 3072);
+    playGap(&output, 3073);
+    playGap(&output, 4032);
+    playGap(&output, 4033);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(env, NULL, handle, JNI_TRUE);
+    assert(stats[12] == 13 && stats[14] == 3073 && stats[16] == 4032 && !stats[17]);
 }
 
 // A Java short[] stand-in: its length, then its samples.
@@ -617,6 +693,26 @@ static void directAttenuationRoundsLikeJavaAndPreservesInput(void) {
             assert(ring[i] == floorValue);
         }
         assert(memcmp(input, original, sizeof(input)) == 0);
+    }
+}
+
+// A muted 5 ms 7.1.4 packet spans two chunks and wraps in the queue.
+static void mutedDirectSurroundKeepsQueueTiming(void) {
+    static AudioOutput output;
+    static int16_t ring[512 * 12], input[240 * 12];
+    initDirectStereo(&output, ring, 512, 240, 48000);
+    audioQueueInitChannels(&output.queue, ring, 512, 240, 12);
+    memset(ring, 1, sizeof(ring));
+    memset(input, 2, sizeof(input));
+    atomic_store(&output.queue.readFrames, 400);
+    atomic_store(&output.queue.writtenFrames, 400);
+    jlong result = Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioDirectSubmit(
+            NULL, NULL, (jlong)(intptr_t)&output, (jlong)(intptr_t)input, 240, 0, 240,
+            40, 2000, JNI_FALSE, JNI_FALSE, 0.0f);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE && directQueued(result) == 0);
+    assert(atomic_load(&output.queue.writtenFrames) == 640);
+    for (int i = 0; i < 512 * 12; ++i) {
+        assert(ring[i] == (i < 128 * 12 || i >= 400 * 12 ? 0 : 0x101));
     }
 }
 
@@ -1307,7 +1403,7 @@ static aaudio_result_t fakeOpen(AAudioStreamBuilder* builder, AAudioStream** str
     return -1;
 }
 
-static void opensAsAGameOrAsMediaBothWithLowLatency(void) {
+static void loadFakeAAudioLibrary(void) {
     aaudioLibrary.AAudio_createStreamBuilder = fakeBuilder;
     aaudioLibrary.AAudioStreamBuilder_delete = fakeDelete;
     aaudioLibrary.AAudioStreamBuilder_setDirection = ignoreInt;
@@ -1321,6 +1417,11 @@ static void opensAsAGameOrAsMediaBothWithLowLatency(void) {
     aaudioLibrary.AAudioStreamBuilder_openStream = fakeOpen;
     aaudioLibrary.setUsage = fakeUsage;
     aaudioLibrary.loaded = true;
+}
+
+static void opensAsAGameOrAsMediaBothWithLowLatency(void) {
+    // Use the same once guard as nativeOpenAudio so a real Android library cannot replace the fake.
+    pthread_once(&aaudioLibraryOnce, loadFakeAAudioLibrary);
     for (int media = 0; media < 2; media++) {
         askedUsage = askedMode = askedOpens = 0;
         assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeOpenAudio(NULL, NULL, 48000, 2, 3, 0, 0,
@@ -1334,6 +1435,7 @@ static void opensAsAGameOrAsMediaBothWithLowLatency(void) {
 
 int main(void) {
     directAttenuationRoundsLikeJavaAndPreservesInput();
+    mutedDirectSurroundKeepsQueueTiming();
     AudioOutput output = {0};
     int16_t ring[4096 * 2], input[48000 * 2], pcm[192 * 2];
     for (int i = 0; i < 48000 * 2; i++) input[i] = (int16_t)(1 + i % 30000);
@@ -1352,11 +1454,12 @@ int main(void) {
     JNIEnv env = &functions;
 
     // Null stream handles must fail safely before stats/buffer calls touch AAudio callbacks.
-    assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(&env, NULL, handle) == NULL);
+    assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(&env, NULL, handle, JNI_FALSE) == NULL);
+    playbackFeedback(&env);
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioBuffer(NULL, NULL, handle, 768) == 0);
     output.stream = (AAudioStream*)&output;
 
-    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(&env, NULL, handle);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(&env, NULL, handle, JNI_FALSE);
     assert(stats[1] == 4096);
     assert(stats[7] == 42);
     assert(stats[8] == 384);
@@ -1376,7 +1479,7 @@ int main(void) {
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserve(NULL, NULL, handle, 9000) == 4096);
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserve(NULL, NULL, handle, 0) == 4096);
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserve(NULL, NULL, handle, 768) == 768);
-    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(&env, NULL, handle);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(&env, NULL, handle, JNI_FALSE);
     assert(stats[2] == 768);
     assert(stats[4] == 384);
     assert(stats[13] == 1440);

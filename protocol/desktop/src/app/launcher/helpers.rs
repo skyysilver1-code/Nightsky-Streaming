@@ -222,7 +222,7 @@ impl App {
             self.nav_repeat.clear();
             return false;
         }
-        if self.launcher.screen == Screen::Controllers && self.launcher.controller_test {
+        if self.launcher.controllers_captured() {
             self.nav_repeat.clear();
             return false;
         }
@@ -344,7 +344,7 @@ impl App {
     /// Cocoa / UIKit delivers a URL opened by Launch Services or Universal Links as an SDL drop event.
     /// Queue it for the same confirmation and certificate checks as a command-line link.
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
-    pub(crate) fn take_pairing_url(&self, event: &SDL_Event) -> bool {
+    pub(crate) fn take_pairing_url(&mut self, event: &SDL_Event) -> bool {
         unsafe {
             if SDL_EventType(event.r#type) != SDL_EVENT_DROP_FILE || event.drop.data.is_null() {
                 return false;
@@ -352,6 +352,15 @@ impl App {
             if let Ok(url) = std::ffi::CStr::from_ptr(event.drop.data).to_str()
                 && cli::is_link(url)
             {
+                if crate::apple_page_link::take_page_link(
+                    url,
+                    self.apple_page_link_blocked(),
+                    &self.links,
+                    &mut self.open_play,
+                    &mut self.launcher.dialog,
+                ) {
+                    return true;
+                }
                 self.links.put(url.to_owned());
                 return true;
             }

@@ -10,19 +10,32 @@ The iOS and iPadOS app runs the same interface, Rust streaming engine and Apple 
 
 - **PCs and library:** discovery over mDNS (`_nvstream._tcp`), manual addresses, IPv6, Wake-on-LAN, away wake relay, PIN / one-time PIN / camera QR pairing (`rubylight://` links), Home with cover art, Continue playing, store shelves, Host Hub Sync, per-PC / per-game settings and profiles, network-aware cellular/metered bitrate cap (`NWPathMonitor`), and Rubylight host power controls and one-tap updates.
 - **Video and display:** hardware H.264, HEVC and AV1 decoding through VideoToolbox into zero-copy Metal surfaces (`CVPixelBuffer` / `IOSurface`), Metal shaders for packed YUV 4:4:4, FSR 1 and SGSR 1, MetalFX spatial upscaling on supported Apple GPUs, HDR10 / EDR output with optional max-brightness boost during HDR streams, ProMotion up to 120 Hz with `CADisplayLink` phase-lock timing, safe-area fit around the Dynamic Island / notch / home indicator, manual picture position, pinch-to-zoom and pan, and per-stream orientation lock / 180° flip. PyroWave runs on the Rust CPU decoder with Metal wavelet presentation.
+- **HDR white level:** if HDR looks too dark, lower **HDR white level** in Settings. It says how many nits of the picture show as normal white, from 80 to 300 with 203 as the default. A lower value brightens the whole picture, but bright details can blend together. It needs **HDR** on and applies from the next stream or reconnect. A PC or a game can have its own value.
 - **Audio and haptics:** stereo, 5.1 and 7.1 Opus audio over `AVAudioSession` (with automatic route-change and interruption recovery), [Spatial sound](video-and-latency.md#spatial-sound) through Apple's spatial mixer on headphones, Couch Party Audio mixing, per-game PC speaker routing, microphone forwarding with echo cancellation (`AVAudioSession` PlayAndRecord + Bluetooth HFP toggle), device Taptic Engine rumble fallback (`CoreHaptics`), tactile feedback for on-screen controls, and client-side Audio-to-Haptics DSP.
 - **Touch, controllers, keyboard and Apple Pencil:**
   - **Six touch modes:** Trackpad (relative with glide), Touchpad, Direct mouse, Local cursor (zero-latency host cursor shapes & position sync), Native multi-touch, and Off, plus configurable 3-finger and 4-finger tap gestures.
   - **Sculpted on-screen controller:** full virtual gamepad with an in-stream layout editor (drag/resize/hide controls, separate landscape and portrait layouts saved to disk, auto-hide when a physical controller connects, opaque/opacity/scale/glyph/stick-mode settings).
   - **On-screen PC keyboard & system keyboard:** a built-in PC keyboard (Esc, F1–F12, arrows, sticky modifiers; **Keys** in its header hides the function keys, the number row or the navigation keys for larger keys) alongside iOS's native soft keyboard that follows host text fields and adjusts for keyboard occlusion.
   - **Physical controllers, mouse/trackpad and Apple Pencil:** MFi, PlayStation DualSense / DualShock 4, Xbox and Nintendo controllers via Apple's `GameController` framework (through SDL3), DualSense trigger effects, optional `CoreMotion` device gyro fallback for telescopic controllers without an IMU, iPadOS Magic Keyboard trackpad gestures and external keyboards, and Apple Pencil pressure, tilt and double-tap support.
-- **Control Center and sharing:** the Control Center with the same eight sections as everywhere (at the side on iPad and in landscape, a sheet from the bottom on an upright iPhone) with Keyboard, PC keyboard, Touch mode, On-screen controls, Layout editor, Reset zoom, Flip screen, Audio-to-haptics and, with a monitor connected, Video output, plus an optional draggable Floating Orb button, Quick Suspend, Instant Replay, Guests, Stream Doctor, bidirectional text and PNG image clipboard (`UIPasteboard` guarded by `changeCount` to avoid iOS paste banners), files and shared folders. Files to send are chosen in the system's file picker (`UIDocumentPickerViewController`). Downloads, saved clips and screenshots are in **Nightjar** in the Files app, and **Share** passes a saved clip on. The screen stays on while a file transfer runs in the launcher; after you lock the device or switch apps, iOS gives a transfer only a few more seconds.
+- **Control Center and sharing.** Common actions sit in one row along the bottom of the game with **Return to stream** in the middle, below the picture on an upright iPhone and in two rails at its edges when you hold it sideways. Choose **More** for the PC keyboard, touch modes, controller layout, video output, audio, guest access, file transfers and [recording clips](console.md#instant-replay). **Pause** is available when the PC permits it. The optional floating button opens the same menu.
+- **Files and clips.** Select files in the iOS file picker. Downloads, saved clips and screenshots appear under **Nightjar** in Files. Choose **Share** on a new clip after playing to open the iOS share sheet. Nightjar keeps the display awake during a transfer. Locking the device or switching apps gives it only a few more seconds to finish.
 - **Monitor or TV** — a connected display shows the stream full screen while the device is its touchpad and keyboard. See [Stream on a monitor or TV](#stream-on-a-monitor-or-tv).
-- **iPhone Duo** — Open or close the phone during a stream to move the picture and touch controls between screens. Native resolution uses the inner screen size on both screens. Change the sidebar position on the inner screen under Settings › App › Side bar position.
+- **Siri and Shortcuts** — Say “Continue my last game in Nightjar”, “Show games in Nightjar” or “Show PCs in Nightjar”, or find these actions in Spotlight and the Shortcuts app. Nightjar checks your app PIN if set, then gives you 3 seconds to cancel. It wakes the PC if needed and never closes a running game or takes over from another device. If the PC can’t say who owns a running game, resume it by hand. The actions share no game titles, PC names or addresses with Siri.
+- **iPhone Duo** — Open or close the phone during a stream to move the picture and touch controls between screens. Native resolution uses the inner screen size on both screens. Change the sidebar position on the inner screen under Settings › App › Side bar position. On the inner screen, the list of settings sections and the settings beside it scroll separately. The sidebar keeps its size when text gets larger. When you use Nightjar beside another app, the sidebar stays on your chosen side of the Nightjar window and has room of its own, so it doesn't cover the page.
   - New installations start at 2670×1808, 80 Mbps and Multi-touch with automatic keyboard opening off. Existing settings stay in place.
   - With automatic orientation, stand the phone half open in portrait to play above the fold. Turn on On-screen controls in Control Center to use the lower half as a gamepad. In landscape the picture spans the screen and Control Center opens to the right of the fold.
   - Half-open layouts require iOS 27.1 or later and a build made with the iOS 27.1 SDK or later. Builds made with older SDKs still support switching screens on a recognized Duo.
-- **Not on iOS:** Workstation Mode (its programs open in windows of their own, and Nightjar has only one there), USB device forwarding (iOS sandboxes raw USB access), DualSense Bluetooth speaker audio, desktop window modes, and desktop auto-start.
+- **Not on iOS:** Work (private desktops and approved program windows), USB device forwarding (iOS sandboxes raw USB access), DualSense Bluetooth speaker audio, desktop window modes, and desktop auto-start.
+
+## Using the launcher on iPhone and iPad
+
+Leave **Interface size** on **Auto** to follow your device’s text size. Nightjar fits the launcher to the space left in the current orientation. Swipe inward from the leading screen edge with one finger to go back one page. A second touch cancels the gesture. During a stream, the launcher gives up that gesture.
+
+Press and hold a game to see its actions. **Share** opens the iOS share sheet with a link to the game’s page. The recipient needs a paired PC with that game and decides when to press **Play**.
+
+Add Nightjar’s widget to the Home Screen or Lock Screen. **Continue** opens the most recent visible, installed game of a paired PC after Nightjar’s usual PIN check, or returns to the start page if there is none. The medium widget also opens **Games** and **PCs**. The widget opens the selected page without automatically launching a game. If you’re still streaming, a tap returns to the stream.
+
+On iOS 16.2 or later, a Live Activity shows elapsed time and stream status on supported devices. It leaves out game titles and PC names. A Nightjar PIN lock turns it off. You can dismiss it or turn off Live Activities in iOS. The indicator can go stale after three minutes without an update. It does not keep a background stream connected.
 
 ## Stream on a monitor or TV
 
@@ -66,7 +79,24 @@ Nightjar for iOS and iPadOS is distributed as an ad-hoc-signed `.ipa` (`nightjar
 - **Sideloadly:** connect your iPhone or iPad to your computer, drop `nightjar-ios-<version>-arm64.ipa` into Sideloadly, and install.
 - **Xcode:** connect your device, open **Window → Devices and Simulators**, and install an Xcode-signed `.app` / `.ipa` built from source.
 
+If the signing tool asks about app extensions, keep **NightjarWidget** to use the widget and Live Activity. The extension has its own identifier under the app’s bundle identifier. Both need to be re-signed together. The widget and activity use no shared account or push service.
+
 On first launch, allow **Local Network** access when iOS prompts so Nightjar can discover and stream from your PC.
+
+### Private networks
+
+Turn on **Play over the internet** and open **Streaming → Private networks**.
+Nightjar runs Tailscale and ZeroTier inside the app. It pauses idle memberships
+in the background and resumes them on return if the setting is still on.
+A stream or a pending Tailscale sign-in keeps its session until the OS suspends
+or terminates the app. Return to Nightjar after signing in through the browser.
+
+Release builds include two frameworks. When re-signing, sign both inside
+`Nightjar.app/Frameworks` with the app’s identity before signing the app.
+Verify the original release before re-signing. After re-signing, add
+`--resigned` to the verifier command to check the new team and inventory.
+No VPN extension is required. Omit `RUBYLIGHT_NETWORK_SDKS` to build without
+these providers.
 
 ## Build the .ipa and Simulator .app
 
@@ -74,6 +104,8 @@ On macOS with Xcode 27.1 or later (iOS 27.1 SDK for iPhone Duo; `IPHONEOS_DEPLOY
 
 ```sh
 brew install cmake meson ninja pkg-config
+# Use Go 1.27.5 to match the release frameworks.
+export RUBYLIGHT_NETWORK_SDKS=1
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 cd protocol
 

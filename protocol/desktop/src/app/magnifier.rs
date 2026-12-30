@@ -330,7 +330,7 @@ impl StreamMagnifier {
         let scale = Scale::of(window);
         let (mut draw, mut placed) = (None, None);
         if !s.curtain_down()
-            && !s.mic_only()
+            && !s.audio_only()
             && let Some((rect, area)) = s.mobile.last_video_rect
         {
             let surface = Rect::new(0.0, 0.0, area.0 as f32, area.1 as f32);
@@ -383,18 +383,16 @@ impl StreamMagnifier {
         contact(event, kind, scale).is_some_and(|contact| self.route(contact, relative))
     }
 
-    /// `takes` while the Control Center covers `panel` (pixels): what is pressed there is its own.
+    /// `takes` while the Control Center is open: what is pressed where it is `covered` (pixels) is its own.
     pub(crate) fn takes_beside(
         &mut self,
         event: &SDL_Event,
         kind: SDL_EventType,
         scale: Scale,
-        panel: egui::Rect,
+        covered: impl Fn(f32, f32) -> bool,
     ) -> bool {
         contact(event, kind, scale).is_some_and(|contact| {
-            let covered = contact
-                .begins_at()
-                .is_some_and(|(x, y)| panel.contains(egui::pos2(x, y)));
+            let covered = contact.begins_at().is_some_and(|(x, y)| covered(x, y));
             !covered && self.route(contact, false)
         })
     }

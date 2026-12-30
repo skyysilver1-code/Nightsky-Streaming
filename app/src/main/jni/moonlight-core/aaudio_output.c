@@ -134,11 +134,20 @@ typedef struct {
     // Decode thread only: frames dropped by the shared late bound, for diagnostics.
     atomic_uint lateDroppedFrames;
     // The most the reserve may grow to (the renderer's policy limit), and the ended gaps: jitter, which
-    // the reserve can still grow to cover (the ring dry for at most the limit less the reserve), and
-    // stalls (longer), which are concealed: a reserve grown for them would not cover the next one.
+    // the reserve can still grow to cover within the usual limit, and stalls (longer), which are
+    // concealed unless they repeat and AudioBufferPolicy lets the reserve grow for them.
     atomic_uint limitFrames, jitterGaps, stallGaps;
     // Reserve that would have covered the last recoverable gap. Refilling time is excluded.
     atomic_uint jitterTargetFrames;
+    // AudioBufferPolicy's fixed bounds for a useful long pause, independent of the current limit.
+    atomic_uint normalLimitFrames, longLimitFrames;
+    atomic_ullong longPauses;
+    // Lowest queued fill (frames) after a read while primed and not concealing, taken and reset
+    // by the periodic policy sample only. UINT32_MAX when no read happened in the window.
+    atomic_uint minFillFrames;
+    // Likewise the most queued before such a read: raising the reserve does not refill a ring that is
+    // playing, so the target does not say what a pause could take. 0 when no read happened.
+    atomic_uint maxFillFrames;
     // Client-side local gain stored as Q15 attenuation (0 = 1.0f unity, LOCAL_GAIN_UNITY_Q15 = 0.0f mute).
     atomic_uint localGainAttenuationQ15;
 } AudioOutput;
@@ -270,6 +279,33 @@ static uint32_t audioConceal(AudioOutput* output, int16_t* pcm, uint32_t frames,
     return done;
 }
 
+// Three qualifying pauses activate the longer reserve (AudioBufferPolicy.LONG_GAPS). Preserve
+// the first two in order, as either could activate it when earlier windows already saw pauses.
+// From the third onward only the largest target matters: they all have the same sample time
+// and can only raise the reserve. Publish all three together, with zero meaning no event.
+#define PAUSE_BITS 21
+#define PAUSE_MASK ((1ull << PAUSE_BITS) - 1)
+_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "AAudio feedback must be lock-free");
+
+static void audioRecordPause(AudioOutput* output, uint64_t frames) {
+    if (frames <= atomic_load_explicit(&output->normalLimitFrames, memory_order_relaxed) ||
+            frames > atomic_load_explicit(&output->longLimitFrames, memory_order_relaxed) ||
+            frames > PAUSE_MASK) return;
+    unsigned long long old = atomic_load_explicit(&output->longPauses, memory_order_relaxed);
+    unsigned long long next;
+    if (!old) next = frames;
+    else if (!(old >> PAUSE_BITS)) next = old | (frames << PAUSE_BITS);
+    else if (frames > (old >> (2 * PAUSE_BITS))) {
+        next = (old & ((1ull << (2 * PAUSE_BITS)) - 1)) | (frames << (2 * PAUSE_BITS));
+    } else return;
+    // The callback is the sole producer. The only possible competing write took the previous
+    // sample and cleared it, so this pause starts the next window without retrying.
+    if (!atomic_compare_exchange_strong_explicit(&output->longPauses, &old, next,
+            memory_order_relaxed, memory_order_relaxed)) {
+        atomic_store_explicit(&output->longPauses, frames, memory_order_relaxed);
+    }
+}
+
 // Plays the ring. Where it runs dry after audio has played, Opus conceals the gap for up to
 // MAX_CONCEAL_MS (silence after that), and the gap becomes late frames: the stalled packets that
 // cover them are skipped when they come, so latency returns to the reserve instead of growing.
@@ -279,6 +315,18 @@ static void audioFill(AudioOutput* output, int16_t* pcm, uint32_t frames) {
     uint32_t gainQ15 = audioLocalGainQ15(output);
     uint32_t previousFill = output->queue.shortFillFrames;
     uint32_t played = audioQueueRead(&output->queue, pcm, frames);
+    if (output->queue.primed && !output->concealing) {
+        uint32_t fill = atomic_load_explicit(&output->queue.writtenFrames, memory_order_acquire)
+                - atomic_load_explicit(&output->queue.readFrames, memory_order_relaxed);
+        uint32_t lowest = atomic_load_explicit(&output->minFillFrames, memory_order_relaxed);
+        while (fill < lowest && !atomic_compare_exchange_weak_explicit(&output->minFillFrames, &lowest, fill,
+                memory_order_relaxed, memory_order_relaxed)) {
+        }
+        uint32_t highest = atomic_load_explicit(&output->maxFillFrames, memory_order_relaxed);
+        while (fill + played > highest && !atomic_compare_exchange_weak_explicit(&output->maxFillFrames, &highest,
+                fill + played, memory_order_relaxed, memory_order_relaxed)) {
+        }
+    }
     if (gainQ15 == 0u) {
         // Silence consumed pre-mute ring samples immediately while preserving queue, gap,
         // and late-frame accounting; also clear any retained concealment tail and lastFrame.
@@ -356,6 +404,10 @@ static void audioFill(AudioOutput* output, int16_t* pcm, uint32_t frames) {
             output->concealing = false;
             output->concealRun = output->concealStart = output->concealCount = 0;
             uint32_t most = atomic_load_explicit(&output->limitFrames, memory_order_relaxed);
+            // Mirrors AudioBufferPolicy.MAX_RESERVE_MS (and Rust COVER_US): a gap beyond the
+            // usual reserve is a long pause even while the reserve is allowed to grow for them.
+            uint32_t usual = output->rate / 1000u * 40u;
+            if (most > usual) most = usual;
             uint32_t target = atomic_load_explicit(&output->queue.targetFrames, memory_order_relaxed);
             // A second gap may have drained a partial reserve. Do not count unfilled frames
             // a second time as part of the deficit or misclassify the gap as a long stall.
@@ -364,6 +416,7 @@ static void audioFill(AudioOutput* output, int16_t* pcm, uint32_t frames) {
                 atomic_store_explicit(&output->jitterTargetFrames, target + output->dryRun, memory_order_relaxed);
                 atomic_fetch_add_explicit(&output->jitterGaps, 1, memory_order_release);
             } else {
+                audioRecordPause(output, (uint64_t)target + output->dryRun);
                 atomic_fetch_add_explicit(&output->stallGaps, 1, memory_order_relaxed);
             }
         }
@@ -610,6 +663,11 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeOpenAudio(JNIEnv* en
     atomic_init(&output->jitterGaps, 0);
     atomic_init(&output->jitterTargetFrames, 0);
     atomic_init(&output->stallGaps, 0);
+    atomic_init(&output->normalLimitFrames, 0);
+    atomic_init(&output->longLimitFrames, 0);
+    atomic_init(&output->longPauses, 0);
+    atomic_init(&output->minFillFrames, UINT32_MAX);
+    atomic_init(&output->maxFillFrames, 0);
     atomic_init(&output->localGainAttenuationQ15, 0u);
     output->rate = (uint32_t)rate;
     // The concealer decodes stereo only; a surround stall plays silence.
@@ -673,11 +731,14 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeOpenAudio(JNIEnv* en
     int burst = output->AAudioStream_getFramesPerBurst(output->stream);
     int capacity = output->AAudioStream_getBufferCapacityInFrames(output->stream);
     if (burst <= 0 || burst > rate / 10 || capacity < burst) goto failed;
-    // Size the ring for at least 16 bursts and 100 ms so the 40 ms reserve + 40 ms late bound fit
-    // without blocking on small-burst HALs, as a power of two so 32-bit counters wrap cleanly.
+    // Size the ring for at least 16 bursts, 100 ms, and the largest fixed Sound buffer (120 ms)
+    // plus one device period (AudioBufferPolicy.MAX_SOUND_BUFFER_MS), so a floor is never clamped
+    // by the ring, as a power of two so 32-bit counters wrap cleanly.
     uint32_t minCapacity = (uint32_t)burst * 16;
     uint32_t rateCapacity = (uint32_t)rate / 10;
     if (minCapacity < rateCapacity) minCapacity = rateCapacity;
+    uint32_t bufferCapacity = (uint32_t)rate / 1000u * 120u + (uint32_t)burst;
+    if (minCapacity < bufferCapacity) minCapacity = bufferCapacity;
     uint32_t ringCapacity = 1;
     while (ringCapacity < minCapacity) ringCapacity *= 2;
     output->queue.samples = calloc((size_t)ringCapacity * (size_t)channels, sizeof(int16_t));
@@ -791,16 +852,21 @@ static uint32_t writeAudioChunks(JNIEnv* env, AudioOutput* output, jshortArray s
         uint32_t pieceFrames = frames - position;
         uint32_t chunkFrames = AUDIO_WRITE_CHUNK_SAMPLES / channels;
         if (pieceFrames > chunkFrames) pieceFrames = chunkFrames;
+        const int16_t* pcm = chunk;
         if (samples) {
             (*env)->GetShortArrayRegion(env, samples, (jsize)(position * channels),
                     (jsize)(pieceFrames * channels), chunk);
+        } else if (gain == 0.0f) {
+            // Keep normal queue timing while muted, without reading or scaling decoder PCM.
+            static const int16_t silence[AUDIO_WRITE_CHUNK_SAMPLES] = {0};
+            pcm = silence;
         } else {
             const int16_t* src = direct + (size_t)position * channels;
             for (uint32_t i = 0; i < pieceFrames * channels; ++i) {
                 chunk[i] = scaleSteadySample(src[i], gain);
             }
         }
-        uint32_t done = writeAudioFrames(output, chunk, pieceFrames, &stallStartNs);
+        uint32_t done = writeAudioFrames(output, pcm, pieceFrames, &stallStartNs);
         position += done;
         if (done < pieceFrames) break;
     }
@@ -933,7 +999,8 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAbortAudio(JNIEnv* e
 }
 
 JNIEXPORT jintArray JNICALL
-Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(JNIEnv* env, jclass clazz, jlong handle) {
+Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(JNIEnv* env, jclass clazz, jlong handle,
+        jboolean sample) {
     (void)clazz;
     AudioOutput* output = (AudioOutput*)(intptr_t)handle;
     if (!output || !output->stream) return NULL;
@@ -941,6 +1008,12 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(JNIEnv* e
     int underruns = (int)atomic_load(&output->queue.underruns);
     // The software starvation count is still valid if hardware xruns are unsupported.
     unsigned jitterGaps = atomic_load_explicit(&output->jitterGaps, memory_order_acquire);
+    uint32_t minFill = sample ? atomic_exchange_explicit(&output->minFillFrames, UINT32_MAX, memory_order_relaxed)
+            : atomic_load_explicit(&output->minFillFrames, memory_order_relaxed);
+    uint32_t maxFill = sample ? atomic_exchange_explicit(&output->maxFillFrames, 0, memory_order_relaxed)
+            : atomic_load_explicit(&output->maxFillFrames, memory_order_relaxed);
+    uint64_t pauses = sample ? atomic_exchange_explicit(&output->longPauses, 0, memory_order_relaxed)
+            : atomic_load_explicit(&output->longPauses, memory_order_relaxed);
     jint stats[] = {output->AAudioStream_getFramesPerBurst(output->stream),
             (jint)output->queue.capacity,
             (jint)atomic_load(&output->queue.targetFrames),
@@ -950,7 +1023,9 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(JNIEnv* e
             output->AAudioStream_getBufferCapacityInFrames(output->stream),
             (jint)atomic_load(&output->concealedFrames), (jint)atomic_load(&output->skippedFrames),
             (jint)jitterGaps, (jint)atomic_load(&output->stallGaps),
-            (jint)atomic_load_explicit(&output->jitterTargetFrames, memory_order_relaxed)};
+            (jint)atomic_load_explicit(&output->jitterTargetFrames, memory_order_relaxed),
+            (jint)(pauses & PAUSE_MASK), minFill == UINT32_MAX ? -1 : (jint)minFill,
+            (jint)((pauses >> PAUSE_BITS) & PAUSE_MASK), (jint)(pauses >> (2 * PAUSE_BITS)), (jint)maxFill};
     const jsize count = sizeof(stats) / sizeof(stats[0]);
     jintArray result = (*env)->NewIntArray(env, count);
     if (result) (*env)->SetIntArrayRegion(env, result, 0, count, stats);
@@ -1000,11 +1075,14 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserve(JNIEnv*
 // The most the renderer's policy grows the reserve to: a gap counts as jitter only while the reserve can
 // still grow to cover it. Until it is set (0) every gap is a stall.
 JNIEXPORT void JNICALL
-Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserveLimit(JNIEnv* env, jclass clazz, jlong handle, jint frames) {
+Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserveLimit(JNIEnv* env, jclass clazz, jlong handle,
+        jint frames, jint normal, jint ceiling) {
     (void)env;
     (void)clazz;
     AudioOutput* output = (AudioOutput*)(intptr_t)handle;
     if (!output) return;
+    atomic_store_explicit(&output->normalLimitFrames, (uint32_t)normal, memory_order_relaxed);
+    atomic_store_explicit(&output->longLimitFrames, (uint32_t)ceiling, memory_order_relaxed);
     atomic_store(&output->limitFrames, frames > 0 ? (uint32_t)frames : 0);
 }
 

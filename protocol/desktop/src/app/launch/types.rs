@@ -2,13 +2,20 @@
 
 use super::super::*;
 
+pub(crate) fn input_only_launch(
+    audio: Option<stream::AudioOnly>,
+    role: nightjar_core::http::AppRole,
+) -> bool {
+    audio.is_some() || role == nightjar_core::http::AppRole::InputOnly
+}
+
 /// A session whose picture nobody sees (input only, microphone only): the plainest stream, and
 /// nothing that needs the GPU renderer (Linux would switch to it, or refuse with OpenGL set).
 pub(crate) fn input_only_settings(settings: &mut config::Settings) {
     settings.hdr = false;
     (settings.prefer_yuv444, settings.sdr_10bit) = (false, false);
     (settings.upscaling, settings.frame_warp) = (config::Upscaling::Bilinear, false);
-    settings.motion_cover = false;
+    (settings.motion_cover, settings.frame_generation) = (false, config::FrameGeneration::Off);
     settings.codec = config::CodecPreference::H264;
     settings.width = 1280;
     settings.height = 720;
@@ -35,7 +42,7 @@ pub(crate) fn small_stream(settings: &mut config::Settings) {
     // Nothing is shown, so nothing is offered beyond plain 4:2:0 or said about it, or scaled.
     (settings.prefer_yuv444, settings.sdr_10bit) = (false, false);
     (settings.upscaling, settings.frame_warp) = (config::Upscaling::Bilinear, false);
-    settings.motion_cover = false;
+    (settings.motion_cover, settings.frame_generation) = (false, config::FrameGeneration::Off);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,6 +62,59 @@ pub(crate) fn plain_planes(
 ) -> bool {
     request.prefer_yuv444 = false;
     planned(&request)
+}
+
+/// Formats to check on a launch that will actually set up a video decoder.
+#[cfg(target_os = "linux")]
+pub(crate) fn native_probe_formats(
+    input_only: bool,
+    settings: &config::Settings,
+    host_modes: u32,
+    decodable: u32,
+) -> Option<u32> {
+    (!input_only)
+        .then(|| stream::plain_formats(settings.codec, settings.hdr, host_modes, decodable))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn only_video_launches_request_an_automatic_h264_check() {
+    use nightjar_core::http::AppControl;
+    use nightjar_core::sdp::VIDEO_FORMAT_H264;
+    use stream::AudioOnly::{Microphone, Speakers};
+
+    let mut app = super::audio_only_app(Microphone);
+    for (audio, control, small, expected) in [
+        (Some(Microphone), AppControl::None, false, None),
+        (Some(Speakers), AppControl::None, false, None),
+        (None, AppControl::Input, false, None),
+        (None, AppControl::None, true, None),
+        (None, AppControl::None, false, Some(VIDEO_FORMAT_H264)),
+        (None, AppControl::Monitor, false, Some(VIDEO_FORMAT_H264)),
+    ] {
+        app.control = control;
+        let mut settings = config::Settings {
+            codec: config::CodecPreference::H264,
+            native_decoding: config::NativeDecoding::Automatic,
+            ..Default::default()
+        };
+        let input_only = input_only_launch(audio, app.role(small));
+        if input_only {
+            input_only_settings(&mut settings);
+        }
+        if small {
+            small_stream(&mut settings);
+        }
+        if let Some(direction) = audio {
+            audio_only_settings(&mut settings, direction);
+        }
+        assert_eq!(settings.native_decoding, config::NativeDecoding::Automatic);
+        assert_eq!(
+            native_probe_formats(input_only, &settings, 0, u32::MAX),
+            expected,
+            "{audio:?}, {control:?}, small={small}",
+        );
+    }
 }
 
 /// The decoder, formats and whether HEVC Main can try KMS planes.
@@ -239,6 +299,7 @@ pub(crate) enum PinPending {
         host: u64,
         app: i32,
         named: Option<i32>,
+        target: Option<nightjar_core::http::native_api::session::GameTarget>,
     },
     /// Continue here's press, and with it the stream start it leads to.
     ContinueHere { host: u64, app: i32 },
@@ -332,18 +393,22 @@ pub(crate) enum LaunchKind {
     Stream,
     /// Input-only through a small ordinary stream, on a PC without its own mode.
     SmallInputOnly,
-    /// Only this device's microphone, on a PC that lists `Feature::MicOnly`.
-    MicOnly,
+    /// A one-way audio session with no app to start or resume.
+    AudioOnly(stream::AudioOnly),
     /// A resume of the game the PC runs, also another device's (`LaunchPlan::join`).
     JoinRunning,
 }
 
 impl LaunchKind {
-    /// The kind of a start a plan made: a join, input only through a small stream, microphone
+    /// The kind of a start a plan made: a join, input only through a small stream, audio
     /// only, else an ordinary stream.
-    pub(crate) fn of_plan(join: bool, small_stream_input_only: bool, mic_only: bool) -> Self {
-        if mic_only {
-            LaunchKind::MicOnly
+    pub(crate) fn of_plan(
+        join: bool,
+        small_stream_input_only: bool,
+        audio_only: Option<stream::AudioOnly>,
+    ) -> Self {
+        if let Some(direction) = audio_only {
+            LaunchKind::AudioOnly(direction)
         } else if small_stream_input_only {
             LaunchKind::SmallInputOnly
         } else if join {
@@ -357,7 +422,8 @@ impl LaunchKind {
         match self {
             LaunchKind::Stream => "",
             LaunchKind::SmallInputOnly => ", input only through a small stream",
-            LaunchKind::MicOnly => ", microphone only",
+            LaunchKind::AudioOnly(stream::AudioOnly::Microphone) => ", microphone only",
+            LaunchKind::AudioOnly(stream::AudioOnly::Speakers) => ", speakers only",
             LaunchKind::JoinRunning => ", joining the running game",
         }
     }
@@ -399,18 +465,24 @@ pub(crate) fn select_step(
     }
 }
 
-/// A microphone-only session's settings: the microphone on, no controllers, and the PC keeps
-/// its own sound.
-pub(crate) fn mic_only_settings(settings: &mut config::Settings) {
-    settings.microphone = true;
+/// Only change the settings for this launch. Keep the PC on its current output.
+pub(crate) fn audio_only_settings(settings: &mut config::Settings, direction: stream::AudioOnly) {
+    settings.microphone = direction == stream::AudioOnly::Microphone;
+    if direction == stream::AudioOnly::Speakers {
+        settings.mute_audio = false;
+        settings.mute_on_focus_loss = false;
+    }
+    settings.virtual_display = false;
+    settings.host_display = config::HostDisplay::HostDefault;
+    settings.vrr = false;
     settings.controllers = false;
     settings.play_audio_on_host = true;
     settings.clipboard_sync = false;
     settings.usb_forwarding = false;
 }
 
-/// The app id a microphone-only launch sends: it names no app, and the PC starts none.
-pub(crate) const MIC_ONLY_APP_ID: i32 = 0;
+/// An audio-only launch names no app, and the PC starts none.
+pub(crate) const AUDIO_ONLY_APP_ID: i32 = 0;
 
 pub(crate) fn launch_line(from: LaunchFrom, app_id: i32, resume: bool, busy: bool) -> String {
     format!(

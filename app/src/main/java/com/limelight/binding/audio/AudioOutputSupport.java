@@ -61,13 +61,15 @@ final class AudioOutputSupport {
     }
 
     /** Has a playing track use {@code device}, or Android's own choice with null. */
-    static void moveTrack(AudioTrack track, AudioDeviceInfo device) {
-        if (track == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+    static boolean moveTrack(AudioTrack track, AudioDeviceInfo device) {
+        if (track == null) return false;
         try {
-            track.setPreferredDevice(device);
+            if (track.setPreferredDevice(device)) return true;
+            LimeLog.warning("Audio output: Android refused to move the track");
         } catch (RuntimeException released) {
-            LimeLog.warning("Audio output: the track could not move: " + released.getMessage());
+            LimeLog.warning("Audio output: the track could not move");
         }
+        return false;
     }
 
     /** Normalizes a stored {@code audio_output_device} preference value to one of the supported modes. */
@@ -84,9 +86,37 @@ final class AudioOutputSupport {
         }
     }
 
+    private static OutputDevice[] describeOutputs(AudioDeviceInfo[] devices) {
+        OutputDevice[] snapshots = new OutputDevice[devices.length];
+        for (int i = 0; i < devices.length; i++) {
+            CharSequence product = devices[i].getProductName();
+            snapshots[i] = new OutputDevice(devices[i].getId(), devices[i].getType(),
+                    product != null ? product.toString() : null);
+        }
+        return snapshots;
+    }
+
+    /** Apply Automatic's controller exception to the device Android actually picked during HDMI re-lock. */
+    static boolean routedToController(Context context, AudioDeviceInfo routed) {
+        if (!isUsbOutputType(routed.getType()) || context == null) return false;
+        try {
+            AudioManager manager = context.getSystemService(AudioManager.class);
+            if (manager == null) return false;
+            OutputDevice[] outputs = describeOutputs(manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS));
+            SonyControllerUsbInfo usb = sonyControllerUsbInfo(context);
+            boolean generic = shouldUseGenericControllerHeuristic(outputs, usb.attached, usb.productNames);
+            for (OutputDevice output : outputs) {
+                if (output.id == routed.getId()) return isControllerUsbAudio(output, generic, usb.productNames);
+            }
+        } catch (RuntimeException unavailable) {
+            // An unrecognized USB device might be headphones. Leave it alone.
+        }
+        return false;
+    }
+
     /** Resolves the preferred Android {@link AudioDeviceInfo} for playback, or {@code null} for system default. */
     static AudioDeviceInfo findPreferredOutputDevice(Context context, String preference) {
-        if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+        if (context == null) {
             return null;
         }
         try {
@@ -94,12 +124,7 @@ final class AudioOutputSupport {
             if (manager == null) return null;
             AudioDeviceInfo[] devices = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
             if (devices == null || devices.length == 0) return null;
-            OutputDevice[] snapshots = new OutputDevice[devices.length];
-            for (int i = 0; i < devices.length; i++) {
-                CharSequence product = devices[i].getProductName();
-                snapshots[i] = new OutputDevice(devices[i].getId(), devices[i].getType(),
-                        product != null ? product.toString() : null);
-            }
+            OutputDevice[] snapshots = describeOutputs(devices);
             PackageManager pm = context.getPackageManager();
             boolean isTv = pm != null && (pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
                     || pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK));
@@ -497,15 +522,8 @@ final class AudioOutputSupport {
         }
     }
 
-    /** Device type the AudioTrack is routed to, or -1 while it is not routed yet. */
-    static int routedTrackType(AudioTrack current) {
-        if (current == null) return -1;
-        try {
-            AudioDeviceInfo device = current.getRoutedDevice();
-            return device == null ? -1 : device.getType();
-        } catch (RuntimeException e) {
-            return -1;
-        }
+    static boolean isHdmi(int type) {
+        return type == AudioDeviceInfo.TYPE_HDMI || type == AudioDeviceInfo.TYPE_HDMI_ARC || type == TYPE_HDMI_EARC;
     }
 
     /** {id, type} of every attached output, the fallback when the routed device is unknown. */

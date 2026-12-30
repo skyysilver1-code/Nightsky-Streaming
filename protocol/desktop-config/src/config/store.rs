@@ -1,5 +1,7 @@
 //! Persistent JSON config directory store, atomic private writes, and recovery backups.
 
+mod game_pads;
+pub use game_pads::{GamePads, PadPreset};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +15,7 @@ use super::kinds::{
     COLOR_LUTS, CONTROLLERS, FAVOURITES, HDR_CALIBRATIONS, HIDDEN_GAMES, HOSTS, HOTKEYS,
     OSC_LANDSCAPE, OSC_PORTRAIT, PAD_SHORTCUTS, PROFILES, RECENTS, SETTINGS, SHORTCUTS,
 };
-use super::{HostRecord, Identity, Profiles, ScanUntrusted, Settings};
+use super::{HostRecord, Identity, Profile, Profiles, ScanUntrusted, Settings};
 use crate::notify_internet_enabled;
 pub use crate::{downloads_dir, register_internet_hook};
 pub use nightjar_policy::console::{
@@ -71,9 +73,41 @@ pub(super) fn keep_readable_settings(values: &mut serde_json::Value) {
     });
 }
 
-/// profiles.json with each profile's unreadable settings left out.
+/// profiles.json with each profile's unreadable settings left out, then the profiles that still
+/// can't be read, so one of them doesn't cost the others.
 pub(super) fn keep_readable_profiles(profiles: &mut serde_json::Value) {
     each_profiles_settings(profiles, keep_readable_settings);
+    let Some(map) = profiles.as_object_mut() else {
+        return;
+    };
+    let mut ids = Vec::new();
+    if let Some(entries) = map.get_mut("entries").and_then(|e| e.as_array_mut()) {
+        let readable = |entry: &serde_json::Value| Profile::deserialize(entry).is_ok();
+        for entry in entries.iter_mut() {
+            // What a profile can do without goes before the profile does.
+            if !readable(entry)
+                && let Some(fields) = entry.as_object_mut()
+            {
+                fields.retain(|key, value| match key.as_str() {
+                    "resolution_scale_pct" => Option::<u8>::deserialize(&*value).is_ok(),
+                    "display_matcher" => {
+                        Option::<super::DisplayMatcher>::deserialize(&*value).is_ok()
+                    }
+                    _ => true,
+                });
+            }
+        }
+        entries.retain(readable);
+        ids.extend(entries.iter().filter_map(|entry| entry["id"].as_u64()));
+    }
+    // A new profile may get a lost one's number; no rule may pick it up.
+    for key in ["active", "external", "mobile", "home", "wifi"] {
+        if let Some(id) = map.get_mut(key)
+            && !id.as_u64().is_some_and(|id| ids.contains(&id))
+        {
+            *id = serde_json::Value::Null;
+        }
+    }
 }
 
 /// How long a `.njlut` file no list has named yet stays: another window may be importing it.
@@ -281,6 +315,9 @@ pub struct Backup {
     pub save: fn(&str, &[u8]) -> bool,
     /// The bytes last kept for the named file.
     pub load: fn(&str) -> std::io::Result<Option<Vec<u8>>>,
+    /// Removes the kept copy of the named file (e.g. when the PIN lock is cleared); false on
+    /// storage failure.
+    pub remove: fn(&str) -> bool,
 }
 
 static BACKUP: std::sync::OnceLock<Backup> = std::sync::OnceLock::new();
@@ -292,11 +329,12 @@ pub fn set_backup(backup: Backup) {
 
 const TIPS_FILE: &str = "tips.json";
 
-/// The files worth keeping a copy of: the pairing identity, the PC list and what the player set up.
-/// Recents, window placement and the like are left to be rebuilt.
+/// The files worth keeping a copy of: the pairing identity, the PC list, the PIN lock and what the
+/// player set up. Recents, window placement and the like are left to be rebuilt.
 pub const BACKED_UP_FILES: &[&str] = &[
     "identity.json",
     "hosts.json",
+    crate::pin_lock::FILE,
     "settings.json",
     "profiles.json",
     "hdr-calibration.json",
@@ -311,7 +349,7 @@ pub const BACKED_UP_FILES: &[&str] = &[
 /// Which controller combo sends which saved shortcut, this device's own: never in a shortcut export.
 pub(super) const PAD_SHORTCUTS_FILE: &str = "shortcut-combos.json";
 
-/// Called after a successful write, both here and by the shared host and identity stores.
+/// Called after a successful write, both here and by the shared host, identity and PIN stores.
 pub fn back_up_copy(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let Some(backup) = BACKUP.get() else {
         return Ok(());
@@ -322,6 +360,23 @@ pub fn back_up_copy(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if BACKED_UP_FILES.contains(&name) && !(backup.save)(name, bytes) {
         return Err(std::io::Error::other(format!(
             "could not keep a backup of {name}"
+        )));
+    }
+    Ok(())
+}
+
+/// Called when a backed-up file (such as `pin_lock.json`) is intentionally cleared, so the
+/// platform copy is removed too and does not reappear after a cache purge.
+pub fn remove_backed_up_copy(path: &Path) -> std::io::Result<()> {
+    let Some(backup) = BACKUP.get() else {
+        return Ok(());
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    if BACKED_UP_FILES.contains(&name) && !(backup.remove)(name) {
+        return Err(std::io::Error::other(format!(
+            "could not remove the backup of {name}"
         )));
     }
     Ok(())
@@ -419,6 +474,20 @@ impl Store {
         back_up_copy(path, text.as_bytes())
     }
 
+    /// Copies a file the next save would replace; without the copy, that save would cost what
+    /// this version can't read, so the file is left as it is.
+    fn keep_a_copy(&self, path: &Path, suffix: &str) {
+        if !self.read_only
+            && let Err(e) = back_up(path, suffix)
+        {
+            eprintln!(
+                "nightjar: could not keep a copy of {}, so it is left as it is: {e}",
+                path.display()
+            );
+            self.leave_as_it_is(path);
+        }
+    }
+
     /// Records that `path` could not be read and must not be replaced.
     fn leave_as_it_is(&self, path: &Path) {
         self.files.leave_as_it_is(path);
@@ -450,10 +519,9 @@ impl Store {
         self.files.failed_late()
     }
 
-    /// Runs `work` while no other window writes to the folder. If one never lets go it runs all the
-    /// same. `work` must not save through this store, which would wait for itself.
-    pub fn alone<T>(&self, work: impl FnOnce() -> T) -> T {
-        let _turn = turn(&self.dir, LAST_WAIT);
+    /// Runs `work` while no other window writes to the folder. It must not save through this store.
+    pub fn alone<T>(&self, work: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+        let _turn = turn(&self.dir, LAST_WAIT)?;
         work()
     }
 
@@ -525,16 +593,7 @@ impl Store {
             Err(error) => error,
         };
         eprintln!("nightjar: {} can't be read whole: {error}", path.display());
-        if !self.read_only
-            && let Err(e) = back_up(&path, "bad")
-        {
-            // Without the copy the next save would cost what this version can't read.
-            eprintln!(
-                "nightjar: could not keep a copy of {}, so it is left as it is: {e}",
-                path.display()
-            );
-            self.leave_as_it_is(&path);
-        }
+        self.keep_a_copy(&path, "bad");
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) else {
             return T::default();
         };
@@ -563,14 +622,7 @@ impl Store {
                         Ok(s) => s,
                         Err(error) => {
                             eprintln!("nightjar: {} can't be read whole: {error}", path.display());
-                            if !self.read_only
-                                && let Err(e) = back_up(&path, "bad")
-                            {
-                                eprintln!(
-                                    "nightjar: could not keep a copy of {}: {e}",
-                                    path.display()
-                                );
-                            }
+                            self.keep_a_copy(&path, "bad");
                             keep_readable_settings(&mut value);
                             serde_json::from_value(value).unwrap_or_else(|e| {
                                 eprintln!("nightjar: ignoring {}: {e}", path.display());
@@ -581,11 +633,7 @@ impl Store {
                 }
                 Err(error) => {
                     eprintln!("nightjar: {} can't be read whole: {error}", path.display());
-                    if !self.read_only
-                        && let Err(e) = back_up(&path, "bad")
-                    {
-                        eprintln!("nightjar: could not keep a copy of {}: {e}", path.display());
-                    }
+                    self.keep_a_copy(&path, "bad");
                     Settings::default()
                 }
             },
@@ -626,7 +674,12 @@ impl Store {
     }
 
     pub fn profiles(&self) -> Profiles {
-        self.read_shared(&PROFILES, keep_readable_profiles)
+        let mut profiles: Profiles = self.read_shared(&PROFILES, keep_readable_profiles);
+        // Another window or an older client may have deleted the bound profile.
+        profiles.external = profiles
+            .external
+            .filter(|id| profiles.entries.iter().any(|p| p.id == *id));
+        profiles
     }
 
     pub fn save_profiles(&self, profiles: &Profiles) -> std::io::Result<()> {
@@ -899,11 +952,7 @@ impl Store {
             Ok(Ok(layout)) => layout,
             Ok(Err(e)) => {
                 eprintln!("nightjar: {} can't be read: {e}", path.display());
-                if !self.read_only
-                    && let Err(e) = back_up(&path, "bad")
-                {
-                    eprintln!("nightjar: could not keep a copy of {}: {e}", path.display());
-                }
+                self.keep_a_copy(&path, "bad");
                 default()
             }
             Err(e) => {
@@ -984,14 +1033,7 @@ impl Store {
             Ok(shortcuts) => shortcuts,
             Err(e) => {
                 eprintln!("nightjar: {} can't be read whole: {e}", path.display());
-                if !self.read_only
-                    && let Err(copy_err) = back_up(&path, "bad")
-                {
-                    eprintln!(
-                        "nightjar: could not keep a copy of {}: {copy_err}",
-                        path.display()
-                    );
-                }
+                self.keep_a_copy(&path, "bad");
                 crate::shortcuts::Shortcuts::default()
             }
         }
@@ -1044,11 +1086,7 @@ impl Store {
                     path.display()
                 );
                 // The next save replaces it: a newer version may still read the copy.
-                if !self.read_only
-                    && let Err(e) = back_up(&path, "bad")
-                {
-                    eprintln!("nightjar: cannot copy {}: {e}", path.display());
-                }
+                self.keep_a_copy(&path, "bad");
                 PadShortcuts::default()
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => PadShortcuts::default(),
@@ -1201,19 +1239,111 @@ impl Store {
 
     /// The stream tips' summaries and answers. A damaged file is an empty one.
     pub fn tips(&self) -> crate::tips::Tips {
-        std::fs::read_to_string(self.dir.join(TIPS_FILE))
-            .map(|text| crate::tips::Tips::read(&text))
-            .unwrap_or_default()
+        Self::tips_in(&self.dir)
     }
 
-    pub fn save_tips(&self, tips: &crate::tips::Tips) -> std::io::Result<()> {
-        self.write(&self.dir.join(TIPS_FILE), tips)
+    /// The launch worker only reads the last measurements. Don't create a store or restore files.
+    pub fn tips_in(dir: &Path) -> crate::tips::Tips {
+        Self::read_tips(dir).unwrap_or_default()
     }
 
-    /// "Stream tips" was turned off: nothing of them stays.
-    pub fn delete_tips(&self) -> std::io::Result<()> {
+    fn read_tips(dir: &Path) -> std::io::Result<crate::tips::Tips> {
+        match read_text(&dir.join(TIPS_FILE)) {
+            Ok(text) => Ok(crate::tips::Tips::read(&text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Connection tests, streams and Home must never overwrite a trial with an unreadable or
+    /// stale snapshot. Read and save under the same lock as Undo.
+    pub fn edit_tips<T>(
+        &self,
+        edit: impl FnOnce(&mut crate::tips::Tips) -> T,
+    ) -> std::io::Result<(crate::tips::Tips, T)> {
         if self.read_only {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let _turn = turn(&self.dir, LAST_WAIT)?;
+        let mut tips = Self::read_tips(&self.dir)?;
+        let result = edit(&mut tips);
+        self.write(&self.dir.join(TIPS_FILE), &tips)?;
+        Ok((tips, result))
+    }
+
+    /// Under the folder lock, put back one field only if the PC still has the trial value.
+    fn restore_tip_record(
+        &self,
+        change: &crate::tips::Changed,
+        automatic: bool,
+    ) -> std::io::Result<bool> {
+        use crate::tips::Restore;
+        let path = self.dir.join(HOSTS.name);
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let mut saved = serde_json::from_str(&read_text(&path)?)?;
+        match change.put_back_saved(&mut saved, automatic)? {
+            Restore::Changed => self.write(&path, &saved)?,
+            Restore::AlreadyBack => {}
+            Restore::Different => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Undo from Home or from video recovery. A normal host save can merely queue a write. Drain
+    /// outstanding saves, recheck both files and restore the PC before retiring its only Undo.
+    pub fn restore_tip(
+        &self,
+        host: &mut HostRecord,
+        restore: impl FnOnce(&mut crate::tips::Tips, &mut HostRecord) -> bool,
+    ) -> std::io::Result<bool> {
+        if self.read_only {
+            return Ok(false);
+        }
+        self.finish_saves()?;
+        let _turn = turn(&self.dir, LAST_WAIT)?;
+        let mut tips = Self::read_tips(&self.dir)?;
+        let Some((change, automatic)) = tips.pending() else {
+            return Ok(false);
+        };
+        let change = change.clone();
+        let mut restored = host.clone();
+        if tips.undoable(host).is_none()
+            || !restore(&mut tips, &mut restored)
+            || !self.restore_tip_record(&change, automatic)?
+        {
+            return Ok(false);
+        }
+        self.files.takes_over(&HOSTS, |seen| {
+            let _ = change.put_back_saved(seen, automatic);
+        });
+        host.settings = restored.settings;
+        if let Err(error) = self.write(&self.dir.join(TIPS_FILE), &tips) {
+            // The PC is already restored. The old Undo no longer matches its setting.
+            eprintln!("nightjar: could not retire a restored stream tip: {error}");
+        }
+        Ok(true)
+    }
+
+    /// Called when tips are turned off and on startup before loading PCs. Restore the automatic
+    /// trial before deleting its Undo. A failure leaves the file for the next start.
+    pub fn disable_tips<'a>(
+        &self,
+        mut live: impl Iterator<Item = &'a mut HostRecord>,
+    ) -> std::io::Result<()> {
+        if self.read_only || !self.dir.join(TIPS_FILE).try_exists()? {
             return Ok(());
+        }
+        self.finish_saves()?;
+        let _turn = turn(&self.dir, LAST_WAIT)?;
+        let tips = Self::read_tips(&self.dir)?;
+        if let Some((change, true)) = tips.pending() {
+            self.restore_tip_record(change, true)?;
+            self.files.takes_over(&HOSTS, |seen| {
+                let _ = change.put_back_saved(seen, true);
+            });
+            live.any(|host| change.put_back_automatic(host));
         }
         match std::fs::remove_file(self.dir.join(TIPS_FILE)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -1271,11 +1401,7 @@ impl Store {
         if damaged {
             // Keep the list as it was, so a bad entry (or a file the next save would replace) is not lost.
             eprintln!("nightjar: {name} has entries that could not be read; kept as {name}.bak");
-            if !self.read_only
-                && let Err(e) = back_up(&path, "bak")
-            {
-                eprintln!("nightjar: could not keep a copy of {}: {e}", path.display());
-            }
+            self.keep_a_copy(&path, "bak");
         }
         list
     }
@@ -1286,6 +1412,18 @@ impl Store {
 
     pub fn save_favourites(&self, favourites: &[Favourite]) -> std::io::Result<()> {
         self.save(&FAVOURITES, &favourites)
+    }
+
+    /// Discovery-only PCs have no saved host record. Keep their local keys separately.
+    pub fn hidden_devices(&self) -> std::collections::BTreeSet<String> {
+        self.read_or_keep_readable("hidden-devices.json", keep_readable_array::<String>)
+    }
+
+    pub fn save_hidden_devices(
+        &self,
+        keys: &std::collections::BTreeSet<String>,
+    ) -> std::io::Result<()> {
+        self.write(&self.dir().join("hidden-devices.json"), keys)
     }
 
     /// The games hidden on this device, like the favourites' file; no other device reads it.

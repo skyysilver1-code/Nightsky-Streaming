@@ -230,11 +230,7 @@ final class NvConnectionPreflight {
                     LimeLog.warning("PyroWave HDR unavailable, streaming "
                             + Integer.toHexString(context.negotiatedVideoFormats)
                             + (reason != 0 ? ": " + appContext.getString(reason) : ""));
-                    if (HostNotices.claim(appContext, details.uuid, HostNotices.Notice.PYROWAVE_HDR_UNAVAILABLE)) {
-                        context.connListener.displayTransientMessage(appContext.getString(
-                                R.string.startup_pyrowave_hdr_unavailable,
-                                appContext.getString(reason != 0 ? reason : R.string.pyrowave_check_failed)));
-                    }
+                    // GameOverlays names the active codec once the first picture arrives.
                     break;
                 case "pyrowave_hdr_accepted":
                     HostNotices.reset(appContext, details.uuid, HostNotices.Notice.PYROWAVE_HDR_UNAVAILABLE);
@@ -486,8 +482,28 @@ final class NvConnectionPreflight {
             conn.reportStartupFailure(R.string.stream_recovery_session_changed);
             return false;
         }
-        if (!join && !app.getAppUuid().isEmpty()) {
-            if (details.runningGameId != 0 && app.matchesRunningApp(details.runningGameId, details.runningGameUuid)) {
+        // A shortcut can outlive the host's numbering. Verify after wake, before the launch
+        // planner can resume, cancel or replace anything. PC-only shortcuts have no saved game.
+        String shortcutTitle = context.streamConfig.shortcutTitle;
+        boolean shortcut = !join && shortcutTitle != null;
+        if (shortcut && !details.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
+            conn.reportStartupFailure(R.string.host_launch_permission_denied);
+            return false;
+        }
+        // A launcher entry someone wrote by hand may hold nothing but the number: that starts as it is.
+        boolean numberOnly = shortcut && app.isInitialized() && shortcutTitle.trim().isEmpty();
+        if (shortcut && app.getAppUuid().isEmpty() && !numberOnly) {
+            currentApp = details.hasPermission(ComputerDetails.PERMISSION_LIST) ? h.getAppById(app.getAppId()) : null;
+            if (currentApp == null || currentApp.getAppId() != app.getAppId() || shortcutTitle.trim().isEmpty()
+                    || !shortcutTitle.equals(currentApp.getAppName())) {
+                conn.reportStartupFailure(R.string.startup_app_missing);
+                return false;
+            }
+            app.setAppUuid(currentApp.getAppUuid());
+            app.setMonitorResume(currentApp.getRole() == NvApp.Role.REMOTE_MONITOR);
+        } else if (!join && !app.getAppUuid().isEmpty()) {
+            if (details.runningGameId != 0 && app.matchesRunningApp(details.runningGameId, details.runningGameUuid)
+                    && (!shortcut || app.getAppUuid().equals(details.runningGameUuid))) {
                 app.setAppId(details.runningGameId);
             } else {
                 currentApp = details.hasPermission(ComputerDetails.PERMISSION_LIST) ? h.getAppByUuid(app.getAppUuid()) : null;
@@ -496,6 +512,9 @@ final class NvConnectionPreflight {
                     app.setMonitorResume(currentApp.getRole() == NvApp.Role.REMOTE_MONITOR);
                 } else if (details.caps.has(HostCapabilities.Feature.LAUNCH_BY_UUID)) {
                     app.setAppId(0);
+                } else if (shortcut) {
+                    conn.reportStartupFailure(R.string.startup_app_missing);
+                    return false;
                 }
             }
         }
@@ -724,11 +743,14 @@ final class NvConnectionPreflight {
                     MoonBridge.tellScreenRate(context.streamConfig.getScreenRateX100());
                     MoonBridge.requestWifiKeepAwake(hintPrefs.wifiKeepAwake && wifiRoute
                             && context.streamConfig.getApp().getRole() != NvApp.Role.INPUT_ONLY);
+                    MoonBridge.requestControllerSpeaker(hintPrefs.usbDualSenseHaptics && hintPrefs.sendControllers
+                            && context.streamConfig.getApp().getRole() != NvApp.Role.REMOTE_MONITOR);
                     // Before the handshake, whose DESCRIBE says whether the host keeps the curtain.
                     CurtainBridge.begin(NvHTTP.asksLaunchCurtain(context));
                     Network streamNetwork = RoamingNetworkWatch.defaultNetwork(appContext);
                     int ret = MoonBridge.startConnection(
-                            context.serverAddress.address, context.serverAppVersion, context.rtspSessionUrl,
+                            context.streamAddress != null ? context.streamAddress : context.serverAddress.address,
+                            context.serverAppVersion, context.rtspSessionUrl,
                             context.serverCodecModeSupport, context.negotiatedWidth, context.negotiatedHeight,
                             context.streamConfig.getRefreshRate(), context.startBitrateKbps,
                             context.negotiatedPacketSize, context.negotiatedRemoteStreaming,
@@ -739,7 +761,7 @@ final class NvConnectionPreflight {
                             context.streamConfig.getApp().getRole() == NvApp.Role.INPUT_ONLY
                                     && !context.streamConfig.getApp().isSmallStreamInputOnly(),
                             context.streamConfig.getApp().getRole() == NvApp.Role.REMOTE_MONITOR,
-                            conn.micPermitted,
+                            context.streamConfig.getApp().isSpeakersOnly(), conn.micPermitted,
                             hintPrefs.usbDualSenseHaptics
                                     || hintPrefs.waveformRumbleFallback
                                     || com.limelight.binding.input.haptics.UsbWaveformCompanion.hasEligibleKishiAttached(appContext),

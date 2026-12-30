@@ -3,6 +3,7 @@
 
 use crate::config::{GamepadMenuCombo, GamepadQuitCombo};
 use crate::strings::en;
+use nightjar_policy::controller::slots::{ContextInput, fuse_contexts};
 use nightjar_policy::controllers::Controllers;
 use nightjar_policy::gamepad_constants::{button, capability};
 use serde::{Deserialize, Serialize};
@@ -148,6 +149,12 @@ pub fn arrival_capabilities_for(caps: u16, connect_as: u8) -> u16 {
     caps & !(capability::ACCEL | capability::GYRO | capability::TOUCHPAD | capability::DUAL_TOUCHPAD)
 }
 
+/// Whether the output axis `index` can have `source` ([`Mapping::axes`]): a stick's axis any stick
+/// axis, also inverted, a trigger either trigger.
+pub fn valid_axis_source(index: usize, source: i8) -> bool {
+    source == 0 || if index < 4 { (1..=4).contains(&source.unsigned_abs()) } else { (5..=6).contains(&source) }
+}
+
 impl Default for Mapping {
     fn default() -> Self {
         Self {
@@ -172,6 +179,30 @@ pub struct Report {
     pub rt: u8,
     pub ls: (i16, i16),
     pub rs: (i16, i16),
+}
+
+impl Report {
+    /// What the PC gets from this controller and `other` playing as one player: the buttons held on
+    /// either and, for each trigger and stick axis, the one further along, as on Android.
+    pub fn with(self, other: Self) -> Self {
+        let [a, b] = [self, other].map(|report| ContextInput {
+            buttons: report.buttons,
+            left_trigger: report.lt,
+            right_trigger: report.rt,
+            left_stick_x: report.ls.0,
+            left_stick_y: report.ls.1,
+            right_stick_x: report.rs.0,
+            right_stick_y: report.rs.1,
+        });
+        let both = fuse_contexts(&[a, b], false, 0, 0.0, false);
+        Self {
+            buttons: both.buttons,
+            lt: both.left_trigger,
+            rt: both.right_trigger,
+            ls: (both.left_stick_x, both.left_stick_y),
+            rs: (both.right_stick_x, both.right_stick_y),
+        }
+    }
 }
 
 /// Stick and trigger dead zones, in percent of their travel.
@@ -269,9 +300,7 @@ impl Mapping {
             && self.stick_outer_deadzone <= MAX_STICK_OUTER_DEADZONE
             && self.trigger_deadzone <= MAX_TRIGGER_DEADZONE
             && self.buttons.iter().flatten().all(|b| *b == 0 || BUTTON_MAP.contains(b))
-            && self.axes.iter().enumerate().all(|(i, source)| {
-                *source == 0 || if i < 4 { (1..=4).contains(&source.unsigned_abs()) } else { (5..=6).contains(source) }
-            })
+            && self.axes.iter().enumerate().all(|(i, source)| valid_axis_source(i, *source))
             && self.gyro_axes.iter().all(|s| (1..=3).contains(&s.unsigned_abs()))
             && (1..=3).all(|axis| self.gyro_axes.iter().any(|s| s.unsigned_abs() == axis))
             && (MIN_GYRO_SPEED..=MAX_GYRO_SPEED).contains(&self.gyro_yaw)

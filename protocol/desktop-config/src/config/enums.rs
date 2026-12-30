@@ -224,6 +224,55 @@ impl PyroWaveDecoder {
     }
 }
 
+/// "Native decoders" in Video. Automatic uses FFmpeg on Windows. On Linux it tries
+/// VA-API after checking the codec once per GPU and driver version. On tries every
+/// eligible native decoder without the check. Off and fallback use FFmpeg.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeDecoding {
+    #[default]
+    Automatic,
+    On,
+    Off,
+}
+
+impl NativeDecoding {
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::On, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => labels::AUTOMATIC,
+            Self::On => labels::ON,
+            Self::Off => labels::OFF,
+        }
+    }
+}
+
+/// Whether Nightjar asks AMD's Linux Mesa drivers for low-latency VCN decoding (`lowlatencydec`
+/// in `AMD_DEBUG` and `RADV_PERFTEST`), read at process start before Mesa loads. `Automatic`
+/// leaves it off when a system battery is present (avoiding ~4 W of extra APU power from pinning
+/// memory clocks on handhelds and laptops) and turns it on for plugged-in desktops without a
+/// battery; `On` and `Off` override that choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AmdLowLatencyDecode {
+    #[default]
+    Automatic,
+    On,
+    Off,
+}
+
+impl AmdLowLatencyDecode {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the menu is drawn only on Linux
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::On, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => labels::AUTOMATIC,
+            Self::On => labels::ON,
+            Self::Off => labels::OFF,
+        }
+    }
+}
+
 /// What draws the window on Linux (Windows always draws with Direct3D 11). `Auto` starts on OpenGL,
 /// where VAAPI pictures arrive zero-copy (`dmabuf`), unless a saved setting needs SDL's "gpu"
 /// renderer, and moves to it when a stream needs it (`handheld::renderer_switch`); `OpenGl` never
@@ -298,10 +347,20 @@ impl GraphicsCard {
 }
 
 /// How Tear-free VRR (`vrr_tear_free`, Windows) waits for a scan under way, "Whole frames under
+/// The name of a radial wheel hold button in the settings.
+pub fn radial_wheel_button_label(button: nightjar_policy::radial_wheel::HoldButton) -> &'static str {
+    use nightjar_policy::radial_wheel::HoldButton;
+    match button {
+        HoldButton::Start => crate::strings::en("Start"),
+        HoldButton::Guide => crate::strings::en("Guide"),
+    }
+}
+
 /// The name of a rumble feel in the settings.
 pub fn rumble_feel_label(feel: nightjar_policy::rumble::RumbleFeel) -> &'static str {
     use nightjar_policy::rumble::RumbleFeel;
     match feel {
+        RumbleFeel::Off => labels::OFF,
         RumbleFeel::Standard => labels::STANDARD,
         RumbleFeel::Strong => labels::STRONG,
         RumbleFeel::Subtle => labels::SUBTLE,
@@ -613,6 +672,67 @@ impl OverlayCorner {
     }
 }
 
+/// Frame generation on this device, stored as Android's `list_frame_generation` values
+/// (`nightjar_core::frame_gen::Method` by name, and off).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameGeneration {
+    /// The fastest search that is right on this graphics chip.
+    Automatic,
+    /// Nightjar's own search, in a shader.
+    Own,
+    /// The search built into the graphics chip or its driver.
+    Chip,
+    /// Also what an unknown value reads as; keep it last: serde wants the catch-all there.
+    #[default]
+    #[serde(other)]
+    Off,
+}
+
+impl FrameGeneration {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Automatic, Self::Own, Self::Chip];
+
+    pub fn on(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => labels::OFF,
+            Self::Automatic => labels::AUTOMATIC,
+            Self::Own => labels::NIGHTJARS_OWN,
+            Self::Chip => labels::GRAPHICS_CHIPS_OWN,
+        }
+    }
+
+    /// The choices for this device. The graphics chip's own is left out where the system offers no
+    /// search of one, unless it is `selected` already. Whether it works is known at a stream's start,
+    /// which says so and uses Nightjar's own instead.
+    pub fn offered(selected: Self) -> impl Iterator<Item = Self> {
+        Self::offered_where(selected, chip_may_search())
+    }
+
+    fn offered_where(selected: Self, chip: bool) -> impl Iterator<Item = Self> {
+        (Self::ALL.into_iter()).filter(move |&each| each != Self::Chip || chip || selected == each)
+    }
+}
+
+/// Linux has a chip's own search only in NVIDIA's driver (`VK_NV_optical_flow`); Windows (Direct3D 12)
+/// and Apple (VideoToolbox) bring one for any chip.
+fn chip_may_search() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static NVIDIA: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::path::Path::new("/proc/driver/nvidia/version").exists()
+        });
+        *NVIDIA
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(any(windows, target_vendor = "apple"))
+    }
+}
+
 /// "When Nightjar opens": the setting behind `nightjar_policy::open_play::Opens`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -882,5 +1002,19 @@ mod mouse_mode_tests {
             serde_json::from_str::<MouseMode>("\"Touchpad\"").unwrap(),
             MouseMode::Automatic
         );
+    }
+}
+
+#[cfg(test)]
+mod frame_generation_tests {
+    use super::FrameGeneration::{self, *};
+
+    #[test]
+    fn the_chips_own_search_is_offered_where_there_may_be_one_or_it_is_chosen() {
+        let offered =
+            |selected, chip| FrameGeneration::offered_where(selected, chip).collect::<Vec<_>>();
+        assert_eq!(offered(Off, true), FrameGeneration::ALL);
+        assert_eq!(offered(Own, false), [Off, Automatic, Own]);
+        assert_eq!(offered(Chip, false), FrameGeneration::ALL);
     }
 }

@@ -49,7 +49,7 @@ impl Known {
                 named.take(2).cloned().collect()
             }),
             year: facts.and_then(|f| f.release_year).map(|y| y.to_string()),
-            minutes: minutes.filter(|&m| m > 0),
+            minutes: minutes.or(game.playtime_minutes).filter(|&m| m > 0),
             update: None,
         }
     }
@@ -74,7 +74,14 @@ pub(in crate::ui) fn game_lines(
     let pc = host.display_name();
     let ink = *ON_SURFACE;
     let played = played_words(known.minutes);
-    let says_state = if running {
+    let says_state = if let Some(device) = &state.other_device {
+        let words = if device.is_empty() {
+            tr("Now playing on another device").to_owned()
+        } else {
+            trf("Playing on {}", &[device])
+        };
+        Some(Line::new(words, ink).dot(*OK))
+    } else if running {
         Some(Line::new(trf("Running on {}", &[&pc]), ink).dot(*OK))
     } else {
         match super::super::pcs::pc_line_of(host) {
@@ -275,6 +282,8 @@ impl Launcher {
         } else {
             Picture::Plain
         };
+        let limit =
+            shelves::low_room(ui.ctx()).map(|room| room - cover_height(self.shelf_cover(ui.ctx())));
         let placed = Stage {
             id: Id::unique("home-stage"),
             game: Id::unique(("stage", hero.host, hero.app)),
@@ -284,7 +293,7 @@ impl Launcher {
             lines,
             over: 0.0,
         }
-        .show(ui);
+        .show_above(ui, limit);
 
         self.stage_actions(
             ui,
@@ -320,7 +329,9 @@ impl Launcher {
         });
         focus_ring(
             ui,
-            placed.title.expand2(vec2(8.0, 2.0)),
+            placed
+                .title
+                .expand2(vec2(8.0, if self.tv { 0.0 } else { 2.0 })),
             &title,
             radius::CONTROL,
         );
@@ -466,7 +477,9 @@ impl Launcher {
                 plays,
             };
         }
-        let said = if state.resumes {
+        let said = if state.other_device.is_some() {
+            en("Continue here")
+        } else if state.resumes {
             en("Resume")
         } else {
             en("Play")
@@ -566,7 +579,7 @@ fn played_minutes(
     })
 }
 
-pub(super) fn unix_now() -> u64 {
+pub(in crate::ui) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())

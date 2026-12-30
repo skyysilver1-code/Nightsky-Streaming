@@ -104,24 +104,28 @@ fn profile_choice(
 
 impl Launcher {
     pub(super) fn profiles_match_search(&self) -> bool {
-        if !self.settings_view.searching() {
+        // Profiles is no setting, so "Customized only" leaves it out.
+        if !self.settings_view.searching() || self.settings_view.customized_only {
             return false;
         }
         let mut labels = vec![
             tr("Profiles"),
-            tr("Overrides & profiles"),
+            tr("Custom settings and profiles"),
             tr("Manage profiles"),
             tr("Saved profiles"),
             tr("Active profile"),
             tr("New profile"),
         ];
-        if !cfg!(target_os = "tvos") {
+        if !self.tv {
             labels.extend([
+                tr("External display profile (HDMI)"),
                 tr("Network choices"),
-                tr("Home Wi-Fi"),
                 tr("Other Wi-Fi"),
                 tr("Choose automatically"),
             ]);
+            if self.ssid_supported || !self.profiles.home_wifi.is_empty() {
+                labels.push(tr("Home Wi-Fi"));
+            }
             if self.profiles.screen.is_some() {
                 labels.push(tr("Profile for this screen"));
             }
@@ -148,8 +152,9 @@ impl Launcher {
             .settings_view
             .profile_editor
             .take()
-            .map(|(id, query)| {
+            .map(|(id, query, customized)| {
                 self.settings_view.query = query;
+                self.settings_view.set_customized_only(customized);
                 id
             })
             .filter(|&id| self.profiles.entries.iter().any(|p| p.id == id));
@@ -160,12 +165,10 @@ impl Launcher {
                 .entries
                 .iter()
                 .find(|p| p.id == id)
-                .map_or(tr("Missing profile; main settings apply"), |p| {
-                    p.name.as_str()
-                })
+                .map_or(tr("Missing profile, using defaults"), |p| p.name.as_str())
         });
         let summary = trf(
-            "Next stream: {}, then PC and game overrides.",
+            "Your next stream uses {} with any custom PC and game settings.",
             &[&selected_name],
         );
         let new = ui
@@ -176,7 +179,7 @@ impl Launcher {
                 let text_width = if room >= 240.0 { room } else { width };
                 ui.vertical(|ui| {
                     ui.set_width(text_width);
-                    let intro = self.profiles.entries.is_empty() && !cfg!(target_os = "tvos");
+                    let intro = self.profiles.entries.is_empty() && !self.tv;
                     if !intro && room >= 240.0 {
                         let height = ui
                             .painter()
@@ -228,28 +231,55 @@ impl Launcher {
         let mut dirty = false;
         if !self.profiles.entries.is_empty() {
             ui.add_space(space::S);
-            let before = self.profiles.active;
+            let before = self.profiles.active_choice();
+            let mut choice = before;
             let active = profile_control(
                 ui,
                 en("Active profile"),
-                en("Main settings apply wherever the profile has no override."),
+                en("Settings you leave unchanged use your defaults."),
                 |ui| {
                     profile_choice(
                         ui,
                         "active-profile",
                         &self.profiles.entries,
-                        &mut self.profiles.active,
+                        &mut choice,
                         en("Main settings"),
                     )
                 },
             );
             self.focus_item(&active, "active-profile", returning.is_none());
-            dirty |= self.profiles.active != before;
+            if choice != before {
+                self.profiles.choose(choice);
+                dirty = true;
+            }
+            if !self.tv {
+                let mut external = self.profiles.external;
+                profile_control(
+                    ui,
+                    en("External display profile (HDMI)"),
+                    en(
+                        "New streams use this profile while connected. Unplug to return to your previous profile.",
+                    ),
+                    |ui| {
+                        profile_choice(
+                            ui,
+                            "external-profile",
+                            &self.profiles.entries,
+                            &mut external,
+                            en("Off"),
+                        )
+                    },
+                );
+                if external != self.profiles.external {
+                    self.profiles.bind_external(external);
+                    dirty = true;
+                }
+            }
             section(ui, "Saved profiles");
             dirty |= self.saved_profiles(ui, selected, returning, commands);
         }
-        // tvOS has a single screen and no SSID or mobile-data rules.
-        if !cfg!(target_os = "tvos") {
+        // Neither TV app reports a screen or network for automatic profile selection.
+        if !self.tv {
             if let Some(screen) = self
                 .profiles
                 .screen
@@ -268,7 +298,7 @@ impl Launcher {
                     ui,
                     en("Profile for this screen"),
                     en(
-                        "A stream started on this screen uses this profile, ahead of the network choices.",
+                        "The external display profile takes priority over this screen’s profile, which takes priority over network choices.",
                     ),
                     |ui| {
                         profile_choice(
@@ -338,7 +368,10 @@ impl Launcher {
                 tr("Saved profile")
             }
             .to_owned();
-            if current && self.profiles.active != selected && self.profiles.for_screen().is_none() {
+            if current
+                && self.profiles.active_choice() != selected
+                && self.profiles.for_screen().is_none()
+            {
                 state.push_str(" · ");
                 state.push_str(network_name(self.network.kind(&self.profiles.home_wifi)));
             }
@@ -445,6 +478,9 @@ impl Launcher {
                 ("home-profile", en("Home Wi-Fi"), &mut self.profiles.home),
                 ("wifi-profile", en("Other Wi-Fi"), &mut self.profiles.wifi),
             ] {
+                if id == "home-profile" && !self.ssid_supported {
+                    continue;
+                }
                 let before_rule = *selected;
                 profile_control(
                     ui,
@@ -471,6 +507,8 @@ impl Launcher {
         let mut dirty = false;
         let detail = if self.ssid_supported {
             en("Home Wi-Fi names stay on this device. Names are case-sensitive.")
+        } else if self.ios {
+            en("Wi-Fi name unavailable; using the other Wi-Fi profile.")
         } else {
             en(
                 "macOS restricts Wi-Fi network names (SSIDs) without Location Services permission, so Wi-Fi connections match Other Wi-Fi instead of Home Wi-Fi.",
@@ -570,16 +608,20 @@ impl Launcher {
             ui,
             en("Mobile data bitrate limit"),
             en(
-                "Also applies to metered Wi-Fi or Ethernet, after all profile, PC and game overrides. 0 means no limit.",
+                "This limit also applies to metered Wi-Fi and Ethernet, including streams with custom settings. Set it to 0 for no limit.",
             ),
             |ui| {
-                step_value(
-                    ui,
-                    &mut self.profiles.mobile_limit_kbps,
-                    0..=500_000,
-                    1000.0,
-                    |d| d.speed(100).suffix(" kbps"),
-                )
+                let mut mbps = f64::from(self.profiles.mobile_limit_kbps) / 1000.0;
+                let response = step_value(ui, &mut mbps, 0.0..=500.0, 1.0, |d| {
+                    d.speed(0.1)
+                        .max_decimals(3)
+                        .suffix(" Mbps")
+                        .clamp_existing_to_range(false)
+                });
+                if response.changed() {
+                    self.profiles.mobile_limit_kbps = (mbps * 1000.0).round() as u32;
+                }
+                response
             },
         );
         let drag_dirty_id = Id::unique("mobile-limit-drag-dirty");

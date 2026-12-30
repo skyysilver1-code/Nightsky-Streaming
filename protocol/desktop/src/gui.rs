@@ -381,6 +381,20 @@ impl Gui {
         zoom
     }
 
+    pub(crate) fn overlay_screen(
+        window: *mut SDL_Window,
+        scale: Scale,
+    ) -> nightjar_desktop_ui::ui::viewport_scale::Screen {
+        nightjar_desktop_ui::ui::viewport_scale::Screen {
+            height_points: screen::monitor_size(window).map(|size| size.y),
+            os_scale: screen::system_scale(window),
+            pixels_per_point: scale.pixels_per_point,
+            inches: screen::diagonal(window),
+            touch: crate::startup::has_touch_screen(),
+            game_mode: crate::handheld::gamescope(),
+        }
+    }
+
     /// What the sizes of the performance overlay and the Control Center follow on this window's screen.
     pub(crate) fn overlay_size_on(
         &self,
@@ -389,19 +403,9 @@ impl Gui {
     ) -> nightjar_policy::overlay::SizeOn {
         use nightjar_desktop_ui::ui::viewport_scale;
         let scale = Scale::of(window);
-        let screen = viewport_scale::Screen {
-            height_points: screen::monitor_size(window).map(|size| size.y),
-            os_scale: screen::system_scale(window),
-            pixels_per_point: scale.pixels_per_point,
-            inches: screen::diagonal(window),
-            touch: crate::startup::has_touch_screen(),
-            game_mode: crate::handheld::gamescope(),
-        };
-        let percent = viewport_scale::zoom_percent(ui_zoom, screen.height_points, screen.os_scale);
-        let interface = viewport_scale::fitted(percent, || {
-            Some(scale.point(scale.size.x, scale.size.y).to_vec2())
-        });
-        viewport_scale::overlay_size_on(interface as f32, &screen)
+        let screen = Self::overlay_screen(window, scale);
+        let window = scale.point(scale.size.x, scale.size.y).to_vec2();
+        viewport_scale::overlay_for_window(ui_zoom, &screen, Some(window))
     }
 
     pub fn new() -> Self {
@@ -996,6 +1000,18 @@ impl Gui {
                 | SDL_EVENT_FINGER_UP
                 | SDL_EVENT_FINGER_CANCELED => {
                     let f = event.tfinger;
+                    // The Mac trackpad is already a mouse here. Its raw contacts belong to streams.
+                    // For an unknown touch ID SDL checks the video driver's ResetTouch callback.
+                    // Standalone events (including the GUI tests) may have no video driver.
+                    #[cfg(target_os = "macos")]
+                    if SDL_WasInit(SDL_INIT_VIDEO) != 0
+                        && matches!(
+                            SDL_GetTouchDeviceType(f.touchID),
+                            SDL_TOUCH_DEVICE_INDIRECT_ABSOLUTE | SDL_TOUCH_DEVICE_INDIRECT_RELATIVE
+                        )
+                    {
+                        return false;
+                    }
                     let at = point(f.x * scale.size.x, f.y * scale.size.y);
                     if self.tapping == Some(f.fingerID.0) {
                         match kind {

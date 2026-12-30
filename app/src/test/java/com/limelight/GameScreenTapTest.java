@@ -6,7 +6,6 @@ import android.graphics.PointF;
 import android.graphics.RectF;
 import android.os.Looper;
 import android.view.MotionEvent;
-import android.view.TextureView;
 import android.view.View;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.StreamConfiguration;
@@ -48,9 +47,11 @@ public class GameScreenTapTest {
         @Override public boolean canSendInput(){return allowed;}
     }
     static class Video extends StreamView {
-        final TextureView texture;
-        Video(Context c){super(c);texture=new TextureView(c);texture.layout(0,0,640,360);}
-        @Override public TextureView getTextureView(){return texture;}
+        Video(Context c){super(c);}
+        @Override public android.view.SurfaceHolder getHolder(){
+            return (android.view.SurfaceHolder)java.lang.reflect.Proxy.newProxyInstance(Video.class.getClassLoader(),new Class<?>[]{android.view.SurfaceHolder.class},
+                    (proxy,method,args)->"getSurfaceFrame".equals(method.getName())?new android.graphics.Rect(0,0,640,360):null);
+        }
         @Override public RectF videoBoundsOnScreen(){return new RectF(0,0,640,360);}
     }
     @Before public void reset(){Bridge.events.clear();}

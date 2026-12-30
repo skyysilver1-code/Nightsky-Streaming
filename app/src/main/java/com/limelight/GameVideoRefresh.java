@@ -48,10 +48,13 @@ final class GameVideoRefresh {
     // stage 3 pauses after an ineffective heartbeat and re-arms after REFRESH_RECOVERY_COOLDOWN_MS.
     // Once two such rounds failed, the stream takes a lower rate that fits it (RefusedRefreshRate), if there is one.
     private static final long REFRESH_RECOVERY_COOLDOWN_MS = 18_000L;
+    // Once stage 1 brought the rate back and it held this long, a later drop is a new one and starts at stage 1 again.
+    private static final long REFRESH_RECOVERY_FORGET_MS = 30_000L;
     private int refreshRecoveryStage;
     private float refreshRecoveryVoteHz;
     private long refreshRecoveryAtMs;
     private boolean refreshRecoveredAfterReapply;
+    private long refreshHeldSinceMs = -1L;
     private final RefusedRefreshRate refusedRate = new RefusedRefreshRate();
     CompositorHeartbeat refreshHeartbeat;
     // Android's own refresh rate limit, once it has held a screen below the vote: there it drops a wish above it whole,
@@ -125,7 +128,7 @@ final class GameVideoRefresh {
             LimeLog.info("Best display mode: " + bestMode.getPhysicalWidth() + "x" +
                     bestMode.getPhysicalHeight() + "x" + bestMode.getRefreshRate());
             DisplayFrameRatePolicy.configureWindowDisplayMode(
-                    output.getVideoWindow(), currentMode, bestMode, false,
+                    output.getVideoWindow(), currentMode, bestMode,
                     television, game.externalPresentation != null);
             displayRefreshRate = bestMode.getRefreshRate();
         }
@@ -174,8 +177,12 @@ final class GameVideoRefresh {
             // The stream rate, seamless only: ARR's steps are seamless, and a 0 vote would leave
             // the game at Android's 60 Hz default for games (see arrVote). arrHalfRate watches for it.
             int exactRate = game.decoderRenderer == null ? 0 : game.decoderRenderer.getStreamFrameRateMilliHz();
-            float vote = DisplayFrameRatePolicy.arrVote(
-                    exactRate > 0 ? exactRate / 1000f : game.prefConfig.fps, game.panelMaxRefreshRate);
+            float streamHz = exactRate > 0 ? exactRate / 1000f : game.prefConfig.fps;
+            // Predicted frames take a refresh between two of the stream's
+            boolean pyroWave = game.decoderRenderer != null &&
+                    (game.decoderRenderer.getActiveVideoFormat() & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0;
+            boolean twice = game.prefConfig.generatesFrames(pyroWave) && 2f * streamHz <= game.panelMaxRefreshRate + 0.5f;
+            float vote = DisplayFrameRatePolicy.arrVote(twice ? 2f * streamHz : streamHz, game.panelMaxRefreshRate);
             DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), 0, 0f, false);
             stopRefreshHeartbeat();
             resetRefreshRecovery();
@@ -293,7 +300,7 @@ final class GameVideoRefresh {
 
     void syncWindowDisplayMode(float targetHz, boolean seamlessOnly) {
         DisplayFrameRatePolicy.syncWindowDisplayMode(output.getVideoWindow(), output.getVideoDisplay(),
-                targetHz, rateLimit(), output.mayReduceRefreshRate(), seamlessOnly, game.useArr, false,
+                targetHz, rateLimit(), output.mayReduceRefreshRate(), seamlessOnly, game.useArr,
                 output.isTelevision(), game.externalPresentation != null,
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && game.isInPictureInPictureMode());
     }
@@ -424,7 +431,7 @@ final class GameVideoRefresh {
             return false;
         }
         return DisplayFrameRatePolicy.syncsWindowDisplayModeWithVote(
-                game.useArr, false, output.isTelevision(), game.externalPresentation != null);
+                game.useArr, output.isTelevision(), game.externalPresentation != null);
     }
 
     private void recoverPinnedRefresh(long nowMs, Display display, Float voteHz, RefreshSwitchDiagnosis.Result settled) {
@@ -446,13 +453,18 @@ final class GameVideoRefresh {
             refreshRecoveredAfterReapply = false;
             LimeLog.info("Refresh drop recovery: cooldown elapsed, re-arming recovery for " + voteHz + " Hz");
         }
-        if (settled == null) {
-            if (refreshRecoveryStage == 1 && display != null &&
-                    RefreshSwitchDiagnosis.holds(voteHz, display.getMode().getRefreshRate())) {
-                refreshRecoveredAfterReapply = true;
+        if (refreshRecoveryStage != 1 || display == null ||
+                !RefreshSwitchDiagnosis.holds(voteHz, display.getMode().getRefreshRate())) {
+            refreshHeldSinceMs = -1L;
+        } else if (settled == null) {
+            refreshRecoveredAfterReapply = true;
+            if (refreshHeldSinceMs < 0L) refreshHeldSinceMs = nowMs;
+            if (nowMs - refreshHeldSinceMs >= REFRESH_RECOVERY_FORGET_MS) {
+                resetRefreshRecovery();
+                LimeLog.info("Refresh drop recovery: the display held " + voteHz + " Hz, the next drop starts over");
             }
-            return;
         }
+        if (settled == null) return;
         if (!canRecoverPinnedRefresh(settled)) return;
         if (refreshRecoveryStage == 0) {
             reapplyPinnedDisplayMode(voteHz);
@@ -545,6 +557,7 @@ final class GameVideoRefresh {
         refreshRecoveryVoteHz = 0f;
         refreshRecoveryAtMs = 0L;
         refreshRecoveredAfterReapply = false;
+        refreshHeldSinceMs = -1L;
     }
 
     // Under ARR the refresh switch check above cannot tell what the screen runs at, so watch what it
@@ -612,9 +625,7 @@ final class GameVideoRefresh {
             return;
         }
         android.view.SurfaceView surfaceView = game.renderView == null ? null : game.renderView.getSurfaceView();
-        boolean hasVideoView = surfaceView != null
-                || (game.renderView != null && game.renderView.getTextureView() != null);
-        if (!game.foreground || game.isInPictureInPictureMode() || (hasVideoView && !game.surfaceCreated)) {
+        if (!game.foreground || game.isInPictureInPictureMode() || (surfaceView != null && !game.surfaceCreated)) {
             game.decoderRenderer.resetCompositorWatchWindow();
             if (!game.decoderRenderer.isCompositorKeepaliveLockedOn()) {
                 output.clearAutoCompositorKeepalive();
@@ -671,16 +682,20 @@ final class GameVideoRefresh {
         hdrRecomposition.arm();
     }
 
-    private void checkHdrRecomposition() {
+    void checkHdrRecomposition() {
         if (game.decoderRenderer == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
         boolean inFront = game.foreground && game.hasWindowFocus() && game.streamMenu == null &&
                 game.externalPresentation == null && !game.isInPictureInPictureMode();
         if (!hdrRecomposition.take(game.decoderRenderer.isVulkanHdrOutput(), inFront)) return;
         if (StreamGlass.recompose(game, HdrRecomposition.DURATION_MS)) {
+            hdrRecompositionUnavailableLogged = false;
             LimeLog.info("Vulkan HDR output: one GPU composition asked of the system");
-        } else if (!hdrRecompositionUnavailableLogged) {
-            hdrRecompositionUnavailableLogged = true;
-            LimeLog.info("Vulkan HDR output: no GPU composition asked, the system's window blur is off");
+        } else {
+            hdrRecomposition.arm();
+            if (!hdrRecompositionUnavailableLogged) {
+                hdrRecompositionUnavailableLogged = true;
+                LimeLog.info("Vulkan HDR output: no GPU composition asked, the system's window blur is off");
+            }
         }
     }
 
@@ -729,9 +744,10 @@ final class GameVideoRefresh {
             // Plain words, once per PC, for what the Vulkan renderer cannot show of this screen's HDR.
             boolean forFrameWarp = game.decoderRenderer.vulkanForFrameWarp();
             int limit = Game.vulkanHdrLimitText(game.decoderRenderer.takeVulkanHdrLimit(), forFrameWarp);
-            // Motion cover brings the renderer the same way.
+            // Motion cover and frame generation bring the renderer the same way.
             if (limit != 0 && forFrameWarp && !game.prefConfig.frameWarp) {
-                limit = R.string.stream_hdr_motion_cover_no_dolby_vision;
+                limit = game.prefConfig.motionCover ? R.string.stream_hdr_motion_cover_no_dolby_vision :
+                        R.string.stream_hdr_frame_generation_no_dolby_vision;
             }
             if (limit != 0) {
                 game.overlays.hostNotice(forFrameWarp ? HostNotices.Notice.FRAME_WARP_HDR_LIMIT :
@@ -772,13 +788,16 @@ final class GameVideoRefresh {
             if (tenBit && report != null) sdr10LastHostHdr = report;
         }
         if (game.messages.status("hdr", text)) game.overlays.updatePerformanceOverlay();
+        output.updateHdrMaxBrightness();
+        output.updateHdrWindowColorMode();
+        output.sampleHdrDiagnostics();
     }
 
     private boolean followsContentRate() {
         return DisplayFrameRatePolicy.followsContentRate(Build.VERSION.SDK_INT,
                 game.prefConfig.contentRateFrameRate,
                 MoonBridge.hostSupportsControlMessage(MoonBridge.CONTROL_MESSAGE_CLOCK_SYNC),
-                game.useArr, game.prefConfig.vrr, false);
+                game.useArr, game.prefConfig.vrr);
     }
 
     // Moves the surface's frame rate vote to the rate the game presents at once that held steady,

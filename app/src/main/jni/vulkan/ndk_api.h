@@ -1,7 +1,8 @@
 #pragma once
+// Modified 2026-12-30 for RamazanKara/Rubylight to load HDR dataspace queries at runtime.
 
 // The app builds native code against API 25, but the Vulkan renderer needs NDK functions
-// from API 26-30. They are looked up at runtime so the library still loads on API 25
+// from API 26-34. They are looked up at runtime so the library still loads on API 25
 // devices, where the Java side never enables the Vulkan renderer.
 
 #include <jni.h>
@@ -25,6 +26,7 @@ struct NdkApi {
     jobject (*ANativeWindow_toSurface)(JNIEnv* env, ANativeWindow* window);
     // Optional (API 28): HDR on a swapchain whose colour space the loader cannot list
     int32_t (*ANativeWindow_setBuffersDataSpace)(ANativeWindow* window, int32_t dataSpace);
+    int32_t (*ANativeWindow_getBuffersDataSpace)(ANativeWindow* window);
     // Optional (API 26-29): a buffer of our own on a layer above the window (vulkan_renderer_linear.cpp)
     int (*AHardwareBuffer_allocate)(const AHardwareBuffer_Desc* desc, AHardwareBuffer** outBuffer);
     int (*AHardwareBuffer_isSupported)(const AHardwareBuffer_Desc* desc);
@@ -48,6 +50,17 @@ struct NdkApi {
                                                       ASurfaceTransactionTransparency transparency);
     void (*ASurfaceTransaction_setBufferDataSpace)(ASurfaceTransaction* transaction, ASurfaceControl* control,
                                                    ADataSpace dataSpace);
+    // Optional (API 29): a time for each picture, and what became of it (pyrowave-renderer/direct_screen.cpp)
+    void (*ASurfaceTransaction_setDesiredPresentTime)(ASurfaceTransaction* transaction, int64_t timeNs);
+    void (*ASurfaceTransaction_setOnComplete)(ASurfaceTransaction* transaction, void* context,
+                                              ASurfaceTransaction_OnComplete done);
+    void (*ASurfaceTransaction_setHdrMetadata_smpte2086)(ASurfaceTransaction* transaction, ASurfaceControl* control,
+                                                         AHdrMetadata_smpte2086* metadata);
+    void (*ASurfaceTransaction_setHdrMetadata_cta861_3)(ASurfaceTransaction* transaction, ASurfaceControl* control,
+                                                        AHdrMetadata_cta861_3* metadata);
+    int (*ASurfaceTransactionStats_getPresentFenceFd)(ASurfaceTransactionStats* stats);
+    int (*ASurfaceTransactionStats_getPreviousReleaseFenceFd)(ASurfaceTransactionStats* stats,
+                                                              ASurfaceControl* control);
 
     // libmediandk.so (API 24-26)
     media_status_t (*AImageReader_newWithUsage)(int32_t width, int32_t height, int32_t format,
@@ -62,6 +75,8 @@ struct NdkApi {
     media_status_t (*AImage_getHardwareBuffer)(const AImage* image, AHardwareBuffer** buffer);
     media_status_t (*AImage_getTimestamp)(const AImage* image, int64_t* timestampNs);
     media_status_t (*AImage_getCropRect)(const AImage* image, AImageCropRect* rect);
+    // Optional (API 34): the decoder's tag on the actual image being sampled.
+    media_status_t (*AImage_getDataSpace)(const AImage* image, int32_t* dataSpace);
 
     // libandroid.so (API 24-30)
     AChoreographer* (*AChoreographer_getInstance)();
@@ -91,6 +106,13 @@ struct NdkApi {
                ASurfaceTransaction_reparent && ASurfaceTransaction_setVisibility && ASurfaceTransaction_setBuffer &&
                ASurfaceTransaction_setGeometry && ASurfaceTransaction_setBufferTransparency &&
                ASurfaceTransaction_setBufferDataSpace;
+    }
+
+    // And those that hand it one picture after another
+    bool hasSurfacePresents() const {
+        return hasSurfaceLayers() && ASurfaceTransaction_setDesiredPresentTime && ASurfaceTransaction_setOnComplete &&
+               ASurfaceTransaction_setHdrMetadata_smpte2086 && ASurfaceTransaction_setHdrMetadata_cta861_3 &&
+               ASurfaceTransactionStats_getPresentFenceFd && ASurfaceTransactionStats_getPreviousReleaseFenceFd;
     }
 };
 

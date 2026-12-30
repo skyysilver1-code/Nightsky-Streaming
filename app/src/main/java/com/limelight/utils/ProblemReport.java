@@ -22,13 +22,14 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.function.Supplier;
 
 /**
  * Collects redacted decoder, audio, microphone, controller, USB, and crash diagnostics and
  * exports or sends problem reports and latency CSVs to a paired PC.
  */
 public final class ProblemReport {
-    private static volatile String decoderDiagnostics = "No decoder configured in this app process.";
+    private static volatile Supplier<String> decoderDiagnostics = () -> "No decoder configured in this app process.";
     private static volatile String audioDiagnostics = "No audio output configured in this app process.";
     private static volatile String microphoneDiagnostics = "";
     private static volatile String streamDiagnostics = "";
@@ -38,9 +39,25 @@ public final class ProblemReport {
     private static final java.util.LinkedHashMap<String, String> CONTROLLER_MOTION =
             new java.util.LinkedHashMap<>();
 
-    public static void setDecoderDiagnostics(String diagnostics) {
+    private static final java.util.LinkedHashSet<String> USB_DRIVERS = new java.util.LinkedHashSet<>();
+
+    /** Keep recent selections so a report exported after leaving Controller test still includes them. */
+    public static synchronized void recordUsbDriver(String summary) {
+        USB_DRIVERS.remove(summary);
+        USB_DRIVERS.add(summary);
+        if (USB_DRIVERS.size() > 8) USB_DRIVERS.remove(USB_DRIVERS.iterator().next());
+    }
+
+    static synchronized String usbDriverSection() {
+        if (USB_DRIVERS.isEmpty()) return "";
+        StringBuilder out = new StringBuilder("Recent USB controller drivers (class/subclass/protocol [directions]):\n");
+        for (String line : USB_DRIVERS) out.append(RedactedLog.redact(line)).append('\n');
+        return out.append('\n').toString();
+    }
+
+    public static void setDecoderDiagnostics(String diagnostics, Supplier<String> inputPressure) {
         // Only local codec capabilities/settings belong here, never host replies or stream metadata.
-        decoderDiagnostics = diagnostics;
+        decoderDiagnostics = () -> diagnostics + "\n" + inputPressure.get();
     }
 
     public static void setAudioDiagnostics(String diagnostics) {
@@ -340,7 +357,7 @@ public final class ProblemReport {
     }
 
     /** Writes the report to the reports provider's folder and returns its content URI. */
-    private static Uri write(Activity activity) throws IOException {
+    static Uri write(Activity activity) throws IOException {
         File report = reportFile(activity);
         File directory = report.getParentFile();
         if (!directory.isDirectory() && !directory.mkdirs()) {
@@ -350,9 +367,10 @@ public final class ProblemReport {
                 + RecentStreams.section()
                 + engineSection()
                 + streamDiagnosticsSection()
-                + "Last decoder configuration:\n" + decoderDiagnostics + "\n\n"
+                + "Last decoder configuration:\n" + decoderDiagnostics.get() + "\n\n"
                 + "Last audio configuration:\n" + audioDiagnostics + "\n\n"
                 + microphoneDiagnosticsSection()
+                + usbDriverSection()
                 + controllerRumbleSection()
                 + controllerMotionSection()
                 + usbDiagnosticsSection()

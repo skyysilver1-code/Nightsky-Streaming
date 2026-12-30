@@ -2,6 +2,16 @@
 
 use super::*;
 
+impl HostService {
+    /// Expire the only path without waiting for the host's 45-second idle timer.
+    pub(crate) fn expire_peer_for_test(&self) {
+        assert!(matches!(paths(self, 1).as_slice(), [path] if path.connected));
+        let tunnels = self.shared.tunnels.read().unwrap();
+        let (_, path) = tunnels.values().next().unwrap();
+        path.close(tunnel::PEER_TIMEOUT);
+    }
+}
+
 fn config() -> HostConfig {
     HostConfig {
         ports: Ports::default(),
@@ -46,6 +56,7 @@ fn a_device_that_is_not_trying_is_looked_for_less_often() {
         polling: false,
         heard: None,
         answered: None,
+        from_future: None,
     };
     let now = 3_600_000;
     assert_eq!(poll_interval(&state, &[], &[], now), Some(POLL_IDLE));
@@ -535,11 +546,25 @@ fn stale_invalid_or_punch_ack_datagrams_are_rejected_without_active_tunnel() {
         host.shared.tunnels.read().unwrap().is_empty(),
         "stale/malformed/PunchAck packets must not spawn tunnels when replacing is None"
     );
+    let words = |host: &HostService| {
+        let errors = host.status().path_errors;
+        errors.into_iter().map(|(_, words)| words).next()
+    };
+    assert_eq!(
+        words(&host).unwrap(),
+        "the clocks of Phone and this PC are 3 minutes apart: set the right time on both, then connect again"
+    );
 
     // A fresh stamped punch still opens normally over `receive_cached`.
     let fresh = seal([5; 16], wire::Kind::Punch, &wire::punch_stamp(now));
     probe.send_to(&fresh, host_addr).unwrap();
     assert_eq!(paths(&host, 1).len(), 1);
+    assert_eq!(words(&host), None, "the clocks agree again");
+    // With that path open, an old punch is a replay and says nothing about clocks.
+    let replay = seal([6; 16], wire::Kind::Punch, &wire::punch_stamp(stale_past));
+    probe.send_to(&replay, host_addr).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(words(&host), None);
     host.stop();
 }
 
@@ -622,7 +647,7 @@ fn active_punching_tunnel_is_protected_against_stale_older_and_unstamped_punches
 }
 
 #[test]
-fn poll_device_finds_legacy_record_concurrently_without_waiting_on_dead_bucketed_lookup() {
+fn poll_device_finds_previous_window_record_concurrently_without_waiting_on_dead_current_lookup() {
     let dht_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     dht_peer
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -638,20 +663,23 @@ fn poll_device_finds_legacy_record_concurrently_without_waiting_on_dead_bucketed
         secret: [7; 32],
     };
     let keys = Keys::new(device.secret);
-    let unix = unix_now();
-    let window = record::window(unix);
+    // Pick a timestamp inside the first CLIENT_FRESH_SECONDS of an hour so both current and
+    // previous windows are queried concurrently.
+    let current_window = record::window(unix_now());
+    let unix = current_window * record::WINDOW_SECONDS + 10;
+    let prev_window = current_window - 1;
     let client_session = [0x44; 16];
     let client_record = Record {
         role: Role::Client,
-        time: unix,
+        time: unix - 20,
         session: client_session,
         peer_session: host.session(),
         nat: Nat::None,
         endpoints: vec!["127.0.0.1:49000".parse().unwrap()],
         ports: None,
     };
-    let [_, legacy_item] = client_record.items(&keys, window, [2; 12]);
-    let legacy_target = crate::dht::Item::target(&legacy_item.key, &legacy_item.salt);
+    let prev_value = client_record.stored_value(&keys, [2; 12]);
+    let prev_target = keys.target(Role::Client, prev_window);
 
     let responder = thread::spawn(move || {
         let mut buf = [0u8; 2048];
@@ -659,32 +687,32 @@ fn poll_device_finds_legacy_record_concurrently_without_waiting_on_dead_bucketed
             let Ok((len, from)) = dht_peer.recv_from(&mut buf) else {
                 break;
             };
-            let Some(msg) = crate::bencode::decode(&buf[..len]) else {
+            let Some(msg) = crate::msgpack::decode(&buf[..len]) else {
                 continue;
             };
-            let Some(tid) = msg.get(b"t").and_then(crate::bencode::Value::as_bytes) else {
+            let Some(tid) = msg.get("t").and_then(crate::msgpack::Value::as_u64) else {
                 continue;
             };
             let Some(target) = msg
-                .get(b"a")
-                .and_then(|a| a.get(b"target"))
-                .and_then(crate::bencode::Value::as_bytes)
+                .get("a")
+                .and_then(|a| a.get("h"))
+                .and_then(crate::msgpack::Value::as_bytes)
             else {
                 continue;
             };
-            if target == legacy_target {
-                let reply = crate::bencode::Value::dict([
-                    ("t", crate::bencode::Value::bytes(tid)),
-                    ("y", crate::bencode::Value::bytes(*b"r")),
+            if target == prev_target {
+                let reply = crate::msgpack::Value::map([
+                    ("t", crate::msgpack::Value::Uint(tid)),
+                    ("y", crate::msgpack::Value::str("r")),
                     (
                         "r",
-                        crate::bencode::Value::dict([
-                            ("id", crate::bencode::Value::bytes([6u8; 20])),
-                            ("token", crate::bencode::Value::bytes(*b"tok")),
-                            ("v", crate::bencode::Value::bytes(legacy_item.value.clone())),
-                            ("k", crate::bencode::Value::bytes(legacy_item.key)),
-                            ("seq", crate::bencode::Value::Int(legacy_item.seq)),
-                            ("sig", crate::bencode::Value::bytes(legacy_item.signature)),
+                        crate::msgpack::Value::map([
+                            ("id", crate::msgpack::Value::bin([6u8; 20])),
+                            ("token", crate::msgpack::Value::bin(*b"tok")),
+                            (
+                                "values",
+                                crate::msgpack::Value::Array(vec![prev_value.to_msgpack()]),
+                            ),
                         ]),
                     ),
                 ])
@@ -692,7 +720,7 @@ fn poll_device_finds_legacy_record_concurrently_without_waiting_on_dead_bucketed
                 let _ = dht_peer.send_to(&reply, from);
                 break;
             }
-            // Drop bucketed lookup to simulate a missing/blackholed bucketed query.
+            // Drop current-window lookup to simulate a missing/blackholed query.
         }
     });
 
@@ -701,7 +729,7 @@ fn poll_device_finds_legacy_record_concurrently_without_waiting_on_dead_bucketed
     host.poll_device(&device.id, &keys, unix);
     assert!(
         started.elapsed() < Duration::from_secs(5),
-        "poll_device serialized or waited on dead bucketed query: {:?}",
+        "poll_device serialized or waited on dead current-window query: {:?}",
         started.elapsed()
     );
     let heard = host
@@ -922,4 +950,52 @@ fn unstamped_ended_session_stays_blocked_and_starting_deduplicates_per_tag() {
     host.receive(&mut punch, from);
     assert_eq!(paths(&host, 1).len(), 1);
     host.stop();
+}
+
+#[test]
+fn pairing_source_is_wan_before_connect_and_after_close() {
+    use std::net::Ipv4Addr;
+    let bind = Ipv4Addr::LOCALHOST;
+    let alias = Ipv4Addr::new(127, 78, 4, 5);
+    let port = pairing_source(bind.into(), alias.into(), 0);
+    assert_ne!(port, 0);
+    let source = SocketAddr::from((bind, port));
+    assert!(crate::peers::is_tunnelled(source));
+    let peer = pairing_peer(source);
+    assert_eq!(peer.ip(), alias);
+    assert_eq!(pairing_source(bind.into(), alias.into(), port), 1);
+    assert!(!crate::peers::is_tunnelled(source));
+    assert!(crate::peers::is_tunnelled(peer));
+    assert_eq!(pairing_peer(source), source);
+
+    let port = pairing_source(bind.into(), alias.into(), 0);
+    assert_ne!(port, 0);
+    assert_eq!(pairing_source(bind.into(), 0, port), 0);
+    assert!(!crate::peers::is_tunnelled((bind, port).into()));
+}
+
+#[test]
+fn pairing_source_bound_dial_uses_the_registered_port() {
+    use socket2::{Domain, Socket, Type};
+    use std::net::{Ipv4Addr, TcpListener};
+    let bind =
+        std::env::var("RUBYLIGHT_TEST_BIND").map_or(Ipv4Addr::LOCALHOST, |v| v.parse().unwrap());
+    let alias = Ipv4Addr::new(127, 78, 4, 6);
+    let listener = TcpListener::bind((bind, 0)).unwrap();
+    let port = pairing_source(bind.into(), alias.into(), 0);
+    assert_ne!(port, 0);
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    socket.bind(&SocketAddr::from((bind, port)).into()).unwrap();
+    socket
+        .connect_timeout(
+            &listener.local_addr().unwrap().into(),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    let (_, source) = listener.accept().unwrap();
+    assert_eq!(source, SocketAddr::from((bind, port)));
+    assert!(crate::peers::is_tunnelled(source));
+    assert_eq!(pairing_peer(source).ip(), alias);
+    assert_eq!(pairing_source(bind.into(), alias.into(), port), 1);
+    assert!(!crate::peers::is_tunnelled(source));
 }

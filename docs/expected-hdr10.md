@@ -30,12 +30,20 @@ How Nightjar for Android decides when to ask the PC for HDR, how it configures t
 
 The overlay's colour word (HDR, 10-bit, SDR) was already there.
 
+## Checking Vulkan HDR in a problem report
+
+On the MediaCodec path, the `Vulkan dataspace` line shows the decoder image tag and the output window tag after presentation. If the image tag is unavailable or unknown, Nightjar uses the decoder window tag when available and names that source. For HDR10 expect BT.2020 PQ, and for HLG expect BT.2020 HLG. Decoder YUV can be full or limited range. Vulkan outputs full-range RGB. These tags cannot tell us how brightly the panel displays the picture.
+
+Nightjar ignores pictures queued before the new swapchain. It samples a new picture every 120 frames and checks each subsequent picture while the output tag conflicts. It tries to restore a conflicting output tag once per swapchain when the window queues new buffers. After three consecutive conflicting readings of the output window, the next playback check switches an active HDR stream to the standard renderer if the conflict persists. Unknown readings alone keep Vulkan active, and so does a decoder tag that conflicts: Vulkan reads the picture itself, so the report only names it. Features that require Vulkan stop for that stream and saved preferences stay unchanged.
+
+Both Vulkan renderers preserve supplied MaxCLL and MaxFALL. When the PC omits either value, they use the mastering peak, limiting a generated MaxFALL to MaxCLL and raising a generated MaxCLL to at least MaxFALL. For example, a 1,630-nit mastering peak with MaxCLL of 800 and no MaxFALL gives an 800-nit MaxFALL.
+
 ## Researched behaviour
 
 - Android 7 defined HDR playback for tunneled decoders; HDR on a `SurfaceView` with opaque buffers is optional and not standardised, and "only tunneled decoders are guaranteed to play back HDR content". There is no standard API to check non-tunneled HDR playback, which is why a decoder check by profile (Main10 HDR10) and a check of the output format are used. [HDR video playback](https://source.android.com/docs/core/display/hdr)
 - `Display.getHdrCapabilities()` reflects the EDID static metadata block (CTA-861.3); HDR10 maps to the ST 2084 EOTF. From Android 9, `MediaCodec` reports HDR10 static metadata in the output format as `KEY_HDR_STATIC_INFO` (HDR10+ dynamic metadata is `KEY_HDR10_PLUS_INFO`). Same page.
 - Non-tunneled content shown on a panel that cannot display it may be "flattened into an SDR color volume". Nightjar therefore never asks for HDR on a screen without HDR10. Same page.
-- A video `SurfaceView` does not need `Window.setColorMode(COLOR_MODE_HDR)`; that is for HDR UI content drawn by the app. Nightjar does not call it.
+- A video `SurfaceView` does not need `Window.setColorMode(COLOR_MODE_HDR)` in stock AOSP; that switches the app's own HWUI window (HUD overlays). Nightjar leaves it off by default and offers an opt-in **HDR window color mode** toggle on Android 14+ (**Settings → Advanced → Compatibility**) for displays whose vendor compositor expects an HDR activity window while streaming HDR.
 - Per-mode HDR types, `Display.Mode.getSupportedHdrTypes()`, exist from Android 14 (API 34). The keys `KEY_HDR_STATIC_INFO`, `KEY_COLOR_STANDARD` and `KEY_COLOR_TRANSFER` exist from Android 7 (API 24).
 - Samsung HDR10+ phones: if the host sends only static metadata, a decoder that exposes the `HDR10Plus` profile may be picked. Nightjar's decoder choice already prefers a Main10 HDR10 profile and falls back to `HDR10Plus`; whether the phone then applies its own dynamic tone mapping has not been checked.
 - Sources on the host side: Sunshine's HDR metadata message is 26 bytes (12 for the primaries, 4 for the white point, then maximum and minimum luminance, MaxCLL, MaxFALL and the full-frame luminance). This is from reading the existing Nightjar code and protocol notes, not from the Sunshine source in this pass.
@@ -49,4 +57,6 @@ On a phone whose settings show an HDR10 panel, with HDR on in Nightjar and Windo
 3. Turning Windows HDR off mid-stream shows "The PC reports SDR" and the picture returns to SDR without a restart.
 4. On a phone with several refresh rates, change the refresh setting and check HDR is still on or, if it is refused, that the overlay says the mode is the problem.
 
-Report the phone, Android version, the codec in use and the `HDR requested but` log line if any.
+If highlights disappear early, compare the same scene at the same tablet brightness with **HDR window color mode** off and on. Reconnect after each change. In **HDR display calibration**, check whether the inner square is visible at 200 nits, the lowest value on the peak step. Leave the screen without saving if it already looks clipped. Saving a calibration changes the luminance values sent to compatible hosts.
+
+Before closing Nightjar, use **Settings → App → Report a problem → Share**. Include the Android version, the step and the value where the square disappeared. The report records the requested calibration levels and rendering path, Android’s reported display capabilities and HDR/SDR ratio when available, and whether the decoder returned the static metadata. These values cannot measure the panel’s actual brightness.

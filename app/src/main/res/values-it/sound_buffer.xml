@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_list_sound_buffer">Buffer audio</string>
+    <string name="summary_list_sound_buffer">Lascia su Automatico. Se l’audio scoppietta ancora, prova 40 ms, poi di più. Un buffer più grande ritarda l’audio. Il passthrough Dolby lo esclude. Si applica dal prossimo streaming.</string>
+    <string name="sound_buffer_auto">Automatico</string>
+    <string name="sound_buffer_20">20 ms</string>
+    <string name="sound_buffer_40">40 ms</string>
+    <string name="sound_buffer_60">60 ms</string>
+    <string name="sound_buffer_80">80 ms</string>
+    <string name="sound_buffer_120">120 ms</string>
+</resources>

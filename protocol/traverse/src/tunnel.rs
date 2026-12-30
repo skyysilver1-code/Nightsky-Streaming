@@ -48,6 +48,7 @@ const KEEPALIVE: Millis = 10_000;
 pub const HEALTHY_FOR: Millis = KEEPALIVE + 5_000;
 /// A path that hears nothing for this long is gone.
 const IDLE: Millis = 45_000;
+pub(crate) const PEER_TIMEOUT: &str = "the other side stopped answering";
 /// The device closes a path that carried no connection and no media for this long: the host
 /// list's polls and streams keep it up, and a later connect punches again.
 const UNUSED: Millis = 120_000;
@@ -289,6 +290,26 @@ struct MediaEnd {
 #[derive(Clone)]
 pub struct Tunnel {
     shared: Arc<Shared>,
+}
+
+/// Only weak references are held by a membership. A migrated path belongs
+/// to its new peer and must survive removal of the old membership.
+pub(crate) struct NetworkPath(std::sync::Weak<Shared>, SocketAddr);
+
+impl NetworkPath {
+    pub(crate) fn active(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|s| s.connected.load() == Some(self.1))
+    }
+
+    pub(crate) fn disconnect(self) {
+        if let Some(shared) = self.0.upgrade()
+            && shared.connected.load() == Some(self.1)
+        {
+            Tunnel { shared }.close(crate::overlay::LOST);
+        }
+    }
 }
 
 impl Tunnel {
@@ -554,27 +575,40 @@ impl Tunnel {
         // Written only when it changes: the media threads read it for every datagram.
         if self.shared.connected.load() != peer {
             self.shared.connected.store(peer);
+            if let Some(addr) = peer.filter(|addr| crate::overlay::is_virtual(*addr)) {
+                crate::overlay::watch(addr, NetworkPath(Arc::downgrade(&self.shared), addr));
+            }
             self.shared.outer_revision.fetch_add(1, Ordering::AcqRel);
         }
     }
 
     /// Ends the path and tells the peer.
     pub fn close(&self, reason: &str) {
-        let peer = {
+        let (peer, retry) = {
             let mut inner = self.shared.inner.lock().unwrap();
-            if inner.closed.is_none() {
-                inner.closed = Some(reason.to_owned());
-            }
+            // A host timeout can still reach the device on a one-way link.
+            // Keep the first reason if shutdown raced the timer.
+            let reason = inner
+                .closed
+                .get_or_insert_with(|| reason.to_owned())
+                .as_str();
+            let retry = reason == crate::overlay::LOST
+                || (self.shared.role == Role::Host && reason == PEER_TIMEOUT);
             self.publish(&inner);
             for (_, connection) in inner.connections.drain() {
                 let _ = connection.writer.send(Outgoing::Reset);
             }
-            inner.peer
+            (inner.peer, retry)
         };
         if let Some(peer) = peer {
+            let payload = if retry && crate::overlay::is_virtual(peer) {
+                crate::overlay::RETRY
+            } else {
+                &[]
+            };
             self.shared
                 .node
-                .send(peer, &self.shared.sealer.seal(Kind::Close, 0, &[]));
+                .send(peer, &self.shared.sealer.seal(Kind::Close, 0, payload));
         }
         if !self.shared.stopped.swap(true, Ordering::AcqRel) {
             drop(self.shared.registration.lock().unwrap().take());
@@ -664,10 +698,16 @@ impl Tunnel {
                 return;
             }
             Kind::Close => {
-                inner.closed = Some("the other side ended the connection".into());
+                let reason = if crate::overlay::is_virtual(from) && payload == crate::overlay::RETRY
+                {
+                    crate::overlay::LOST
+                } else {
+                    "the other side ended the connection"
+                };
+                inner.closed = Some(reason.into());
                 self.publish(&inner);
                 drop(inner);
-                self.close("the other side ended the connection");
+                self.close(reason);
                 return;
             }
             // A wake relay's datagrams never belong on a tunnel's path.
@@ -729,7 +769,7 @@ impl Tunnel {
     fn dispatch(&self) {
         loop {
             if self.shared.inner.lock().unwrap().reliable.is_dead() {
-                self.close("the other side stopped answering");
+                self.close(PEER_TIMEOUT);
                 return;
             }
             if self.shared.queued.load(Ordering::Acquire) >= MAX_RECEIVE_QUEUE {
@@ -768,7 +808,7 @@ impl Tunnel {
                         .remove(&stream);
                 }
                 Event::Dead => {
-                    self.close("the other side stopped answering");
+                    self.close(PEER_TIMEOUT);
                 }
             }
         }

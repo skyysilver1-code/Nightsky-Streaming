@@ -24,6 +24,8 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.input.touch.TouchMode;
 import com.limelight.binding.video.PyroWaveDecoderRenderer;
+import com.limelight.binding.video.VideoRendererChoice;
+import com.limelight.computers.PrivateNetworks;
 import com.limelight.outside.GamesOutside;
 import com.limelight.pin.PinGate;
 import com.limelight.ui.AppTheme;
@@ -362,16 +364,21 @@ final class StreamSettingsRowBindings {
 
     private static void showChoices(Activity activity, int title, CharSequence[] names, int selected, int help,
             java.util.function.IntConsumer onPick) {
+        showChoices(activity, title, names, selected, help != 0 ? () -> showInfo(activity, title, help) : null, onPick);
+    }
+
+    private static void showChoices(Activity activity, int title, CharSequence[] names, int selected, Runnable onHelp,
+            java.util.function.IntConsumer onPick) {
         com.google.android.material.dialog.MaterialAlertDialogBuilder builder = new NavigationDialogBuilder(activity).setTitle(title)
                 .setSingleChoiceItems(names, selected, (dialog, which) -> {
                     onPick.accept(which);
                     dialog.dismiss();
                 }).setNegativeButton(android.R.string.cancel, null);
-        if (help != 0) builder.setNeutralButton(R.string.help, null);
+        if (onHelp != null) builder.setNeutralButton(R.string.help, null);
         AlertDialog picker = builder.create();
         UiHelper.showDialog(activity, picker);
-        if (help != 0) {
-            picker.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> showInfo(activity, title, help));
+        if (onHelp != null) {
+            picker.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> onHelp.run());
         }
     }
 
@@ -398,30 +405,20 @@ final class StreamSettingsRowBindings {
             settings.edit().putBoolean(PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING,
                     PreferenceConfiguration.isBitrateUserSet(settings)).apply();
         }
-        Preference bitratePref = fragment.findPreference(PreferenceConfiguration.BITRATE_PREF_STRING);
-        bitratePref.setOnPreferenceChangeListener((preference, value) -> {
-            settings.edit().putBoolean(PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING, true).apply();
-            return true;
-        });
-        fragment.findPreference(StreamSettings.AUTOMATIC_BITRATE_KEY).setOnPreferenceChangeListener((preference, value) -> {
-            StreamSettingsDisplayOptions.setAutomaticBitrate(settings, (Boolean) value);
-            return true;
-        });
-        fragment.findPreference("checkbox_phone_performance_hints").setEnabled(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) fragment.removeSetting("checkbox_phone_performance_hints");
+        if (Build.VERSION.SDK_INT < VideoRendererChoice.MIN_SDK) {
+            fragment.removeSetting(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING);
+            fragment.removeSetting(PreferenceConfiguration.DIRECT_TO_SCREEN_PREF_STRING);
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             fragment.removeSetting("list_decoder_cpu_warmup");
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            fragment.removeSetting(PreferenceConfiguration.HDR_WINDOW_COLOR_MODE_PREF_STRING);
         }
         // The same check as the driver screen: custom drivers load on arm64 Adreno and Mali devices.
         if (!activity.supportsGpuDrivers()) {
             fragment.removeSetting("gpu_driver");
-        }
-        Preference lowerBitrate = fragment.findPreference(AutoBitrateChoice.SETTINGS_KEY);
-        if (lowerBitrate != null) {
-            lowerBitrate.setOnPreferenceChangeListener((preference, value) -> {
-                // Every PC follows the choice again, including PCs that chose otherwise in the stream menu.
-                AutoBitrateChoice.clearPcChoices(fragment.getActivity());
-                return true;
-            });
         }
         for (SwitchPairChoice pair : SwitchPairChoice.values()) {
             Preference row = fragment.findPreference(pair.key);
@@ -436,7 +433,8 @@ final class StreamSettingsRowBindings {
                     names[i] = all[order[i]];
                     if (order[i] == pair.read(prefs)) current = i;
                 }
-                showChoices(fragment.getActivity(), pair.title, names, current, pair.help, which -> {
+                showChoices(fragment.getActivity(), pair.title, names, current,
+                        () -> pair.showHelp(fragment.getActivity()), which -> {
                     SharedPreferences.Editor editor = prefs.edit();
                     pair.save(editor, order[which]);
                     editor.apply();
@@ -455,14 +453,24 @@ final class StreamSettingsRowBindings {
             return true;
         });
         hdr.setOnPreferenceChangeListener((preference, value) -> {
+            TipSettings.picked(activity, TipSettings.AUTO_HDR);
             StreamSettingsSearchAndSummaries.updateCodecSummary(fragment, codec, codec.getValue(), (Boolean) value);
+            return true;
+        });
+        ListPreference generation = (ListPreference) fragment.findPreference(PreferenceConfiguration.FRAME_GENERATION_PREF_STRING);
+        if (!FrameGenerationChoice.offered(activity, FrameGenerationChoice.fromPreference(generation.getValue()))
+                .contains(FrameGenerationChoice.CHIP)) {
+            StreamSettingsDisplayOptions.removeValue(fragment, generation.getKey(), FrameGenerationChoice.CHIP.value, () -> { });
+        }
+        generation.setOnPreferenceChangeListener((preference, value) -> {
+            if (FrameGenerationChoice.fromPreference((String) value).on()) offerItsPacing(fragment);
             return true;
         });
         // The screen row opens Video. Replacing custom video settings needs a separate confirmation.
         Preference simpleScreen = fragment.findPreference("simple_screen");
         if (simpleScreen != null) {
             simpleScreen.setOnPreferenceClickListener(preference -> {
-                ((StreamSettings) fragment.getActivity()).showSection("video");
+                ((StreamSettings) fragment.getActivity()).nav.openQuickDetail("video", preference.getKey());
                 return true;
             });
         }
@@ -529,6 +537,16 @@ final class StreamSettingsRowBindings {
             withSavedPcs(fragment, (pcs, pace) -> openPcTests(fragment, pace, R.string.pace_calibration_title));
             return true;
         });
+        Preference customDecoderFlags = fragment.findPreference(PreferenceConfiguration.CUSTOM_DECODER_FLAGS_PREF_STRING);
+        if (customDecoderFlags != null) {
+            customDecoderFlags.setOnPreferenceClickListener(preference -> {
+                SharedPreferences prefs = fragment.getPreferenceManager().getSharedPreferences();
+                CustomDecoderFlagsDialog.show(activity, prefs, () -> {
+                    if (fragment.isAdded()) fragment.refreshState();
+                });
+                return true;
+            });
+        }
         Preference resetVendorHangs = fragment.findPreference(StreamSettings.RESET_VENDOR_KEY_HANGS_KEY);
         if (resetVendorHangs != null) {
             resetVendorHangs.setOnPreferenceClickListener(preference -> {
@@ -607,6 +625,13 @@ final class StreamSettingsRowBindings {
                 return true;
             });
         }
+        Preference networks = fragment.findPreference("private_networks");
+        fragment.setShown(networks.getKey(), Boolean.TRUE.equals(PrivateNetworks.offered().getValue()));
+        networks.setOnPreferenceClickListener(preference -> {
+            PrivateNetworks.show(activity, (SwitchPreference) fragment.findPreference(
+                    PreferenceConfiguration.INTERNET_PLAY_PREF_STRING));
+            return true;
+        });
         // Set before the search descriptions are read: the tests' names find the row.
         Preference networkTests = fragment.findPreference(StreamSettings.NETWORK_TESTS_KEY);
         networkTests.setSummary(networkTestsSummary(activity));
@@ -725,7 +750,7 @@ final class StreamSettingsRowBindings {
                 return true;
             });
         }
-        Preference hudCustomize = fragment.findPreference("performance_overlay_customize");
+        Preference hudCustomize = fragment.findPreference(SettingRules.HUD_CUSTOMIZE);
         if (hudCustomize != null) {
             hudCustomize.setOnPreferenceClickListener(preference -> {
                 SharedPreferences prefs = fragment.getPreferenceManager().getSharedPreferences();
@@ -871,6 +896,7 @@ final class StreamSettingsRowBindings {
         Vibrator vibrator = (Vibrator) activity.getSystemService(Context.VIBRATOR_SERVICE);
         if (vibrator == null || !vibrator.hasVibrator()) {
             fragment.removeSetting("checkbox_vibrate_fallback");
+            fragment.removeSetting(PreferenceConfiguration.VIBRATE_ALWAYS_PREF_STRING);
             fragment.removeSetting("seekbar_vibrate_fallback_strength");
             fragment.removeSetting(PreferenceConfiguration.STEAM_HAPTICS_TARGET_PREF_STRING);
             // The entire OSC category may have already been removed by the touchscreen check above
@@ -903,5 +929,22 @@ final class StreamSettingsRowBindings {
                 fragment.dualSenseConsentShowing = false;
             }
         });
+    }
+
+    /** Frame generation was turned on: with a lowest-delay pacing it does nothing, so the switch is right here. */
+    private static void offerItsPacing(StreamSettingsFragment fragment) {
+        SharedPreferences prefs = fragment.getPreferenceManager().getSharedPreferences();
+        if (!SettingRules.showsAsTheyCome(prefs) || SettingRules.vrrOn(fragment.getActivity(), prefs)) return;
+        String pacing = fragment.getString(FramePacingChoice.isUltra(FramePacingChoice.read(prefs)) ?
+                R.string.pacing_ultra : R.string.pacing_latency);
+        new NavigationDialogBuilder(fragment.getActivity()).setTitle(R.string.title_frame_generation)
+                .setMessage(fragment.getString(R.string.frame_generation_pacing_message, pacing))
+                .setPositiveButton(R.string.frame_generation_pacing_switch, (dialog, which) -> {
+                    TipSettings.picked(fragment.getActivity(), TipSettings.AUTO_PACING);
+                    BalancedPacingNotice.nothingToAsk(fragment.getActivity());
+                    ((ListPreference) fragment.findPreference(PreferenceConfiguration.FRAME_PACING_PREF_STRING))
+                            .setValue(FramePacingChoice.BALANCED);
+                })
+                .setNegativeButton(android.R.string.cancel, null).show();
     }
 }

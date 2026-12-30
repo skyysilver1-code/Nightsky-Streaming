@@ -176,11 +176,17 @@ fn virtual_gamepad_round_trip() {
             RUMBLE.load(std::sync::atomic::Ordering::SeqCst),
             0x1234_5678
         );
-        pads.disable_rumble = true;
+        pads.rumble_feel = nightjar_policy::rumble::RumbleFeel::Off;
         pads.rumble(0, 0x4321, 0x8765);
         assert_eq!(
             RUMBLE.load(std::sync::atomic::Ordering::SeqCst),
             0x1234_5678
+        );
+        pads.rumble(0, 0, 0);
+        assert_eq!(
+            RUMBLE.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a stop reaches the motors even with vibration turned off"
         );
 
         // A pad with trigger motors tells the host so, and the host's trigger
@@ -190,20 +196,26 @@ fn virtual_gamepad_round_trip() {
             0,
             "the pad's arrival says it has trigger rumble"
         );
-        pads.disable_rumble = false;
+        pads.rumble_feel = nightjar_policy::rumble::RumbleFeel::Standard;
         pads.rumble_triggers(0, 0x1234, 0x5678);
         assert_eq!(
             TRIGGERS.load(std::sync::atomic::Ordering::SeqCst),
             0x1234_5678
         );
-        pads.disable_rumble = true;
+        pads.rumble_feel = nightjar_policy::rumble::RumbleFeel::Off;
         pads.rumble_triggers(0, 0x4321, 0x8765);
         assert_eq!(
             TRIGGERS.load(std::sync::atomic::Ordering::SeqCst),
             0x1234_5678,
             "Turn off vibration stops trigger rumble too"
         );
-        pads.disable_rumble = false;
+        pads.rumble_triggers(0, 0, 0);
+        assert_eq!(
+            TRIGGERS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a trigger stop still goes through with vibration turned off"
+        );
+        pads.rumble_feel = nightjar_policy::rumble::RumbleFeel::Standard;
 
         pads.release(&mut queue);
         assert_eq!(pads.pads[0].buttons, 0);

@@ -6,14 +6,55 @@ use super::*;
 /// A row's inner margin, across and down.
 const ROW_PAD: f32 = 18.0;
 const ROW_V_PAD: f32 = 11.0;
-const SWITCH_TUNE: spring::Tune = spring::Tune {
-    stiffness: t::MOTION_SWITCH_STIFFNESS,
-    ratio: t::MOTION_SWITCH_RATIO,
-};
+
+/// A cache miss is the only time a known game needs a consent button. No call to the store
+/// is made by viewing this game, including after a failure.
+pub(super) fn store_lookup(
+    hosts: &crate::hosts_model::Hosts,
+    id: u32,
+    key: &str,
+    commands: &mut Vec<Command>,
+) -> Option<GameRow> {
+    use crate::hosts_model::StoreLookup;
+    let status = hosts.store_lookup;
+    if status == StoreLookup::Unavailable {
+        return None;
+    }
+    let pending = matches!(status, StoreLookup::Pending(_));
+    // An existing IGDB lookup already checks the same local store cache first.
+    let checked = hosts.facts_offered() || hosts.facts_asked(key);
+    if !checked && !pending {
+        commands.push(Command::StoreFacts { id, fetch: false });
+    }
+    let failed = status == StoreLookup::Failed(id);
+    let label = if pending {
+        tr("Loading…")
+    } else if failed {
+        tr("Try again")
+    } else {
+        tr("Get game info from Steam")
+    };
+    let (note, ink) = if failed {
+        (tr("Steam couldn’t load this game’s info."), *ERROR)
+    } else {
+        (
+            tr("This sends the game’s ID to Steam."),
+            *ON_SURFACE_VARIANT,
+        )
+    };
+    Some(GameRow {
+        key: format!("store-{id}"),
+        label: label.to_owned(),
+        sub: Some((note.to_owned(), ink)),
+        brief: None,
+        said: None,
+        enabled: !pending && checked,
+        act: RowAct::Store(id),
+    })
+}
 
 impl Launcher {
-    /// The rows: stream settings and the controller, what happens on leaving, hiding, and the same game on
-    /// other PCs.
+    /// Game actions and the other copies on this PC and elsewhere.
     pub(super) fn game_rows(
         &self,
         host: &Host,
@@ -23,16 +64,178 @@ impl Launcher {
         update: Option<console::UpdateLine>,
         sources: &[Source<'_>],
     ) -> Vec<GameRow> {
+        let classic = state.classic.as_ref();
+        let mut rows = Vec::new();
+        // First, under Play: the line over the title says what waits.
+        if update.is_some_and(console::UpdateLine::can_start)
+            && host.info.as_ref().is_some_and(|info| {
+                info.capabilities
+                    .has(nightjar_policy::http::Feature::GameUpdates)
+            })
+        {
+            let row = GameRow {
+                key: "update".into(),
+                label: tr("Update now").to_owned(),
+                sub: None,
+                brief: None,
+                said: update.map(update_words),
+                enabled: true,
+                act: RowAct::Update { app: game.app_id },
+            };
+            rows.insert(0, row);
+        }
+        let this = GameTarget::Library {
+            app: game.app_id,
+            favourite: false,
+        };
+        let title = self
+            .library
+            .game_copies(sources, &self.hidden_games, host.id, game.app_id);
+        let games = if self.tv {
+            Vec::new()
+        } else {
+            title.keys.clone()
+        };
+        if self.offers_pictures()
+            && let Some(of) = picture_of(host, this, &games, false)
+        {
+            rows.push(GameRow {
+                key: "picture".into(),
+                label: tr("Choose picture").to_owned(),
+                sub: Some((tr("Only on this device").to_owned(), *ON_SURFACE_VARIANT)),
+                brief: None,
+                said: None,
+                enabled: true,
+                act: RowAct::Picture(Box::new(of)),
+            });
+        }
+        // A TV hides games from the menu: its page is low.
+        if !host.record.unique_id.is_empty() && !self.tv {
+            let on = console::is_hidden(source, &game.install_id, game.app_id, &self.hidden_games);
+            rows.push(GameRow {
+                key: "hide".into(),
+                label: tr("Hide game").to_owned(),
+                sub: None,
+                brief: None,
+                said: None,
+                enabled: true,
+                act: RowAct::Hide { games, on },
+            });
+        }
+        if self.play_links
+            && host.paired()
+            && let Some(chosen) = open_game_of(host, this, &self.favourites)
+        {
+            let note = tr(
+                "Opens this game’s page in Nightjar, from a note or another app. One press on Play then starts it.",
+            );
+            rows.push(GameRow {
+                key: "copy-link".into(),
+                label: if cfg!(target_os = "ios") {
+                    tr("Share")
+                } else {
+                    tr("Copy link")
+                }
+                .to_owned(),
+                sub: Some((note.to_owned(), *ON_SURFACE_VARIANT)),
+                brief: None,
+                said: None,
+                enabled: true,
+                act: RowAct::CopyLink(chosen),
+            });
+        }
+        if self.game_shortcuts
+            && host.paired()
+            && !host.record.unique_id.is_empty()
+            && let Some(app) = classic
+        {
+            let note = if cfg!(windows) {
+                tr("On your desktop. It wakes the PC first if needed.")
+            } else {
+                tr("In your app menu. It wakes the PC first if needed.")
+            };
+            rows.push(GameRow {
+                key: "shortcut".into(),
+                label: tr("Create shortcut").to_owned(),
+                sub: Some((note.to_owned(), *ON_SURFACE_VARIANT)),
+                brief: None,
+                said: None,
+                enabled: true,
+                act: RowAct::Shortcut(app.clone()),
+            });
+        }
+        // Hidden or not: the other PCs' copies are named either way.
+        let others = title
+            .copies
+            .iter()
+            .filter(|c| !(c.host == host.id && c.app_id == game.app_id));
+        for copy in others {
+            let same_pc = copy.host == host.id;
+            let where_name = if same_pc {
+                copy.store_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        (!copy.title.is_empty() && copy.title != game.title)
+                            .then_some(copy.title.as_str())
+                    })
+                    .unwrap_or(copy.host_name.as_str())
+                    .to_owned()
+            } else {
+                copy.host_name.clone()
+            };
+            // A copy there that is not installed opens, but says so first.
+            let name = if copy.installed {
+                where_name
+            } else {
+                trf("{}, not installed", &[&where_name])
+            };
+            let label = if same_pc {
+                tr("Another copy")
+            } else {
+                tr("Also on")
+            }
+            .to_owned();
+            rows.push(GameRow {
+                key: format!("copy:{}:{}", copy.host, copy.app_id),
+                label,
+                sub: Some((name, *ON_SURFACE_VARIANT)),
+                brief: None,
+                said: None,
+                enabled: true,
+                act: RowAct::Copy {
+                    host: copy.host,
+                    app: copy.app_id,
+                },
+            });
+        }
+        rows
+    }
+
+    /// What a stream of `app` starts with now: the network's profile, then the PC's own settings and
+    /// the game's.
+    pub(super) fn stream_settings(
+        &self,
+        host: &Host,
+        app: Option<&nightjar_policy::http::App>,
+    ) -> crate::config::Settings {
+        let kind = self.network.kind(&self.profiles.home_wifi);
+        let settings = host
+            .record
+            .settings(&self.profiles.settings(&self.settings, kind));
+        match app.and_then(|a| host.record.app_settings(&a.uuid, a.id)) {
+            Some(own) => own.apply(&settings),
+            None => settings,
+        }
+    }
+
+    /// Only build technical summaries when someone has opened Stream settings.
+    pub(super) fn stream_controls(&self, host: &Host, state: &PlayState) -> Vec<GameRow> {
         use nightjar_policy::launch::{self, InputOnlyBlocker};
         let classic = state.classic.as_ref();
         let kind = self.network.kind(&self.profiles.home_wifi);
-        let mut settings = host
-            .record
-            .settings(&self.profiles.settings(&self.settings, kind));
+        let settings = self.stream_settings(host, classic);
         let own = classic.and_then(|a| host.record.app_settings(&a.uuid, a.id));
-        if let Some(overrides) = own {
-            settings = overrides.apply(&settings);
-        }
         let (w, h, fps, kbps) = stream_mode(&settings, self.display);
         let mut summary = console::stream_summary(w, h, fps, kbps);
         if !settings.emulated_controller.is_empty()
@@ -59,17 +262,23 @@ impl Launcher {
             summary.push_str(" \u{b7} ");
             summary.push_str(&from);
         }
-        let scope = if own.is_some_and(|values| !values.is_empty()) {
-            Some(tr("Custom overrides for this game"))
+        let remapped = |maps: Option<&crate::controller_layers::ScopeMaps>| {
+            maps.is_some_and(crate::controller_layers::remaps)
+        };
+        let scope = if own.is_some_and(|values| !values.is_empty())
+            || remapped(classic.and_then(|a| host.record.game_maps(&a.uuid, a.id)))
+        {
+            Some(tr("Custom for this game"))
         } else if host
             .record
             .settings
             .as_ref()
             .is_some_and(|values| !values.is_empty())
+            || remapped(host.record.pc_maps())
         {
             Some(tr("Uses settings for this PC"))
         } else if self.profiles.profile(kind).is_none() {
-            Some(tr("Uses the default settings"))
+            Some(tr("Use default"))
         } else {
             // The profile name and individual sources are already in the summary.
             None
@@ -81,58 +290,53 @@ impl Launcher {
         }
         let mut rows = vec![GameRow {
             key: "settings".into(),
-            label: tr("Stream settings").to_owned(),
+            label: tr("Game settings").to_owned(),
             sub: Some((summary, *ON_SURFACE_VARIANT)),
             brief,
             said: None,
             enabled: classic.is_some(),
             act: classic.map_or(RowAct::Nothing, |app| RowAct::Settings(app.clone())),
         }];
-        // First, under Play: the line over the title says what waits.
-        if update.is_some_and(console::UpdateLine::can_start)
-            && host.info.as_ref().is_some_and(|info| {
-                info.capabilities
-                    .has(nightjar_policy::http::Feature::GameUpdates)
-            })
-        {
-            let row = GameRow {
-                key: "update".into(),
-                label: tr("Update now").to_owned(),
-                sub: None,
-                brief: None,
-                said: update.map(update_words),
-                enabled: true,
-                act: RowAct::Update { app: game.app_id },
+        // Whose controller settings the game plays with; the row opens the game's. Until the PC's app list
+        // identifies the game there is nothing to say or open: the main settings would change every game.
+        let whose = classic.map(|app| {
+            use crate::config::Source as Layer;
+            let layer = if remapped(host.record.game_maps(&app.uuid, app.id)) {
+                Layer::Game
+            } else {
+                let profile = self.profiles.profile(kind);
+                match crate::ui::settings::controller_source(
+                    profile,
+                    host.record.settings.as_ref(),
+                    own,
+                ) {
+                    Layer::Main | Layer::Profile(_) if remapped(host.record.pc_maps()) => Layer::Pc,
+                    layer => layer,
+                }
             };
-            rows.insert(0, row);
-        }
-        // The controller's settings hold for every game, so its editor opens in Settings.
+            match layer {
+                Layer::Game => tr("Custom for this game").to_owned(),
+                Layer::Pc => tr("Uses settings for this PC").to_owned(),
+                Layer::Profile(name) => trf("From profile {}", &[&name]),
+                Layer::Main => tr("Use default").to_owned(),
+            }
+        });
         let parts = tr("Sticks, triggers, motion, vibration and buttons");
         rows.push(GameRow {
             key: "controller-editor".into(),
             label: tr("Controller").to_owned(),
-            sub: Some((tr("Applies to every game").to_owned(), *ON_SURFACE_VARIANT)),
+            said: whose
+                .as_ref()
+                .map(|whose| format!("{whose} \u{b7} {parts}")),
+            sub: whose.map(|whose| (whose, *ON_SURFACE_VARIANT)),
             brief: None,
-            said: Some(format!("{} \u{b7} {parts}", tr("Applies to every game"))),
-            enabled: true,
-            act: RowAct::ControllerEditor,
+            enabled: classic.is_some(),
+            act: classic.map_or(RowAct::Nothing, |app| RowAct::ControllerEditor(app.clone())),
         });
         if !self.profiles.entries.is_empty() {
-            // A profile kept for this screen decides as a network choice does.
-            let decided = self.profiles.for_screen().is_some()
-                || self.profiles.automatic
-                    && match kind {
-                        crate::network_types::Kind::Mobile => self.profiles.mobile,
-                        crate::network_types::Kind::HomeWifi => self.profiles.home,
-                        crate::network_types::Kind::Wifi => self.profiles.wifi,
-                        crate::network_types::Kind::Other => None,
-                    }
-                    .is_some();
-            let shown = if decided {
-                self.profiles.selected(kind)
-            } else {
-                self.profiles.active
-            };
+            let automatic = self.profiles.automatic_choice(kind);
+            let decided = automatic.is_some();
+            let shown = automatic.or_else(|| self.profiles.active_choice());
             let name = self
                 .profiles
                 .entries
@@ -180,82 +384,6 @@ impl Launcher {
                 },
             });
         }
-        let this = GameTarget::Library {
-            app: game.app_id,
-            favourite: false,
-        };
-        if self.offers_pictures()
-            && let Some(of) = picture_of(host, this, sources, false)
-        {
-            rows.push(GameRow {
-                key: "picture".into(),
-                label: tr("Choose picture").to_owned(),
-                sub: Some((tr("Only on this device").to_owned(), *ON_SURFACE_VARIANT)),
-                brief: None,
-                said: None,
-                enabled: true,
-                act: RowAct::Picture(Box::new(of)),
-            });
-        }
-        // A TV hides games from the menu: its page is low.
-        if !host.record.unique_id.is_empty() && !self.tv {
-            let on = console::is_hidden(source, &game.install_id, game.app_id, &self.hidden_games);
-            rows.push(GameRow {
-                key: "hide".into(),
-                label: tr("Hide game").to_owned(),
-                sub: None,
-                brief: None,
-                said: None,
-                enabled: true,
-                act: RowAct::Hide {
-                    games: hide_keys_of(host, this, sources),
-                    on,
-                },
-            });
-        }
-        if self.play_links
-            && host.paired()
-            && let Some(chosen) = open_game_of(host, this, &self.favourites)
-        {
-            let note = if cfg!(target_os = "ios") {
-                tr(
-                    "Opens this game’s page in Nightjar. For an icon on the Home Screen, paste it into Open URLs in the Shortcuts app and choose Add to Home Screen.",
-                )
-            } else {
-                tr(
-                    "Opens this game’s page in Nightjar, from a note or another app. One press on Play then starts it.",
-                )
-            };
-            rows.push(GameRow {
-                key: "copy-link".into(),
-                label: tr("Copy link").to_owned(),
-                sub: Some((note.to_owned(), *ON_SURFACE_VARIANT)),
-                brief: None,
-                said: None,
-                enabled: true,
-                act: RowAct::CopyLink(chosen),
-            });
-        }
-        if self.game_shortcuts
-            && host.paired()
-            && !host.record.unique_id.is_empty()
-            && let Some(app) = classic
-        {
-            let note = if cfg!(windows) {
-                tr("On your desktop. It wakes the PC first if needed.")
-            } else {
-                tr("In your app menu. It wakes the PC first if needed.")
-            };
-            rows.push(GameRow {
-                key: "shortcut".into(),
-                label: tr("Create shortcut").to_owned(),
-                sub: Some((note.to_owned(), *ON_SURFACE_VARIANT)),
-                brief: None,
-                said: None,
-                enabled: true,
-                act: RowAct::Shortcut(app.clone()),
-            });
-        }
         if let Some(app) = classic
             && let Some(blocker) =
                 small_stream_offer(host, app, state.resumes, self.settings.input_only_any_host)
@@ -272,7 +400,7 @@ impl Launcher {
                 ),
                 None => (
                     trf(
-                        "Video still streams at the smallest size, about {} Mbit/s ({} MB an hour), but isn’t shown",
+                        "Video still streams at the smallest size, about {} Mbps ({} MB an hour), but isn’t shown",
                         &[
                             &format!("{:.1}", f64::from(launch::estimated_kbps()) / 1000.0),
                             &launch::estimated_megabytes_per_hour().to_string(),
@@ -294,64 +422,6 @@ impl Launcher {
                 },
             });
         }
-        // Hidden or not: the other PCs' copies are named either way.
-        let merged = self.library.get(sources, &self.hidden_games);
-        let others = merged
-            .all()
-            .iter()
-            .find(|e| {
-                e.copies
-                    .iter()
-                    .any(|c| c.host == host.id && c.app_id == game.app_id)
-            })
-            .map(|e| {
-                e.copies
-                    .iter()
-                    .filter(|c| !(c.host == host.id && c.app_id == game.app_id))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        for copy in others {
-            let same_pc = copy.host == host.id;
-            let where_name = if same_pc {
-                copy.store_name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        (!copy.title.is_empty() && copy.title != game.title)
-                            .then_some(copy.title.as_str())
-                    })
-                    .unwrap_or(copy.host_name.as_str())
-                    .to_owned()
-            } else {
-                copy.host_name.clone()
-            };
-            // A copy there that is not installed opens, but says so first.
-            let name = if copy.installed {
-                where_name
-            } else {
-                trf("{}, not installed", &[&where_name])
-            };
-            let label = if same_pc {
-                tr("Another copy")
-            } else {
-                tr("Also on")
-            }
-            .to_owned();
-            rows.push(GameRow {
-                key: format!("copy:{}:{}", copy.host, copy.app_id),
-                label,
-                sub: Some((name, *ON_SURFACE_VARIANT)),
-                brief: None,
-                said: None,
-                enabled: true,
-                act: RowAct::Copy {
-                    host: copy.host,
-                    app: copy.app_id,
-                },
-            });
-        }
         rows
     }
 
@@ -367,7 +437,23 @@ impl Launcher {
         for row in rows {
             let response = self.paint_row(ui, row);
             self.focus_item(&response, &row.key, false);
-            if response.clicked() {
+            // Back came for a row that is off by now: Play takes the focus as on a new page.
+            if !row.enabled && self.restore_key.as_deref() == Some(&row.key) {
+                self.restore_key = None;
+            }
+            let pressed = match row.act {
+                RowAct::Store(id) => {
+                    clicked_for(&response, (host.id, id, row.enabled)) && row.enabled
+                }
+                RowAct::Streams { panel, open } => clicked_for(&response, (panel, open)),
+                _ => response.clicked(),
+            };
+            if pressed {
+                // Back returns to the row, also when a pointer pressed it and the focus was elsewhere.
+                if matches!(row.act, RowAct::Settings(_) | RowAct::ControllerEditor(_)) {
+                    response.request_focus();
+                    self.focused_key = Some(row.key.clone());
+                }
                 self.press_row(ui.ctx(), row, host, commands);
             }
             if matches!(row.act, RowAct::Profile { decided: false }) {
@@ -462,8 +548,7 @@ impl Launcher {
         let end = pos2(rect.right() - ROW_PAD, rect.center().y);
         if let Some(on) = row.switch() {
             let track = Rect::from_min_size(end - vec2(switch.x, switch.y / 2.0), switch);
-            let to = if on { 1.0 } else { 0.0 };
-            let along = spring::animate(ctx, id.with("switch"), to, SWITCH_TUNE);
+            let along = widgets::switch_along(ctx, id, on);
             switch_shapes(&mut out, ctx, track, along);
         } else if let Some(mark) = row.mark() {
             let glyph =
@@ -503,6 +588,14 @@ impl Launcher {
             super::feedback_hook::report(ctx, felt);
         }
         match &row.act {
+            RowAct::Store(id) => commands.push(Command::StoreFacts {
+                id: *id,
+                fetch: true,
+            }),
+            RowAct::Streams { panel, open } => {
+                ctx.data_mut(|d| d.insert_temp(*panel, !*open));
+                ctx.request_repaint();
+            }
             RowAct::Settings(app) => commands.push(Command::AppSettings {
                 host: host.id,
                 app: app.clone(),
@@ -545,7 +638,11 @@ impl Launcher {
                     self.open(Screen::Profiles);
                 }
             }
-            RowAct::ControllerEditor => self.open_settings_section(en("Controller")),
+            RowAct::ControllerEditor(app) => {
+                self.open_app_settings(host.id, host, app.clone());
+                self.show_settings_section(en("Controller"));
+                self.settings_view.page_linked = true;
+            }
             RowAct::Nothing => {}
         }
     }
@@ -553,7 +650,7 @@ impl Launcher {
     /// The list of profiles under their row: a click opens it, a pick is what the Profiles page's Active
     /// profile does.
     fn pick_profile(&mut self, row: &Response, commands: &mut Vec<Command>) {
-        let active = self.profiles.active;
+        let active = self.profiles.active_choice();
         let own = self.profiles.entries.iter();
         let choices: Vec<(Option<u64>, String)> =
             std::iter::once((None, tr("Main settings").to_owned()))
@@ -570,7 +667,7 @@ impl Launcher {
         if let Some(id) = picked
             && id != active
         {
-            self.profiles.active = id;
+            self.profiles.choose(id);
             commands.push(Command::SaveProfiles);
         }
     }

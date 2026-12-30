@@ -15,6 +15,30 @@ use super::session::{leaving_quits, server_command_payload, stream_controls_hint
 use super::{Event, LaunchSpec, host_record_from_entry};
 use crate::stream::LaunchIntent;
 
+#[test]
+fn loss_counts_all_frames_in_the_sample_even_when_the_tick_is_late() {
+    use super::events::frame_loss;
+
+    // Two seconds at 50 fps, with one frame missing each second.
+    assert_eq!(frame_loss(98, 2), Some(2.0));
+    assert_eq!(frame_loss(0, 5), Some(100.0));
+    assert_eq!(frame_loss(0, 0), None);
+}
+
+#[test]
+fn pairing_and_opening_the_library_share_the_first_read() {
+    use super::{Apps, needs_apps};
+
+    for paired_now in [true, false] {
+        assert!(!needs_apps(&Apps::Loading, paired_now));
+        assert!(needs_apps(&Apps::NotLoaded, paired_now));
+        assert!(needs_apps(&Apps::Failed("offline".into()), paired_now));
+    }
+    let previous = Apps::Loaded(std::sync::Arc::new(Vec::new()));
+    assert!(!needs_apps(&previous, false));
+    assert!(needs_apps(&previous, true));
+}
+
 /// A reconnect applies an older TV's limit again: a bitrate set in the stream with the settings on
 /// Automatic is the player's and stays, Automatic's own stays under LG's figure.
 #[test]
@@ -47,6 +71,24 @@ fn a_reconnect_keeps_who_chose_the_bitrate() {
         options.limit_to_legacy(limit);
         assert_eq!(options.bitrate_kbps, expected, "automatic: {automatic}");
     }
+}
+
+#[test]
+fn a_video_retry_uses_the_restored_setting_instead_of_the_failed_trial_rate() {
+    use super::command::Recovery;
+    use crate::settings::{StreamOptions, tv_display};
+
+    let display = tv_display(Some((1920, 1080)), Some(60), Some(4));
+    let mut options = StreamOptions::from_settings(&Settings::default(), display, false);
+    let rate = options.bitrate_kbps;
+    let retry = Recovery {
+        backoff: Default::default(),
+        bitrate_kbps: 0,
+        bitrate_automatic: false,
+    };
+    retry.keep_bitrate(&mut options);
+    assert!(options.bitrate_automatic);
+    assert_eq!(options.bitrate_kbps, rate);
 }
 
 #[test]
@@ -343,36 +385,79 @@ fn a_player_with_only_the_remote_hears_that_games_need_a_controller() {
 fn stream_input_mode_hides_cursor_and_tracks_mouse_and_meta_capture() {
     // Inactive (menu, Control Center, curtain, on-screen keyboard, or exit) restores all.
     assert_eq!(
-        StreamInputMode::for_state(false, MouseMode::Capture, true),
+        StreamInputMode::for_state(false, MouseMode::Capture, true, false),
+        StreamInputMode::default()
+    );
+    assert_eq!(
+        StreamInputMode::for_state(false, MouseMode::Capture, true, true),
         StreamInputMode::default()
     );
     // Active stream in Captured mode hides cursor, enables relative mode, and captures Meta.
     assert_eq!(
-        StreamInputMode::for_state(true, MouseMode::Capture, true),
+        StreamInputMode::for_state(true, MouseMode::Capture, true, false),
         StreamInputMode {
             cursor_hidden: true,
+            pointer_hidden: true,
             relative_mouse: true,
             capture_meta: true,
         }
     );
     // Active stream in Desktop pointer (Absolute) mode still hides TV cursor without relative warp.
     assert_eq!(
-        StreamInputMode::for_state(true, MouseMode::Absolute, false),
+        StreamInputMode::for_state(true, MouseMode::Absolute, false, false),
         StreamInputMode {
             cursor_hidden: true,
+            pointer_hidden: true,
             relative_mouse: false,
             capture_meta: false,
         }
     );
     // Automatic mode (no host cursor-shape surface on webOS) falls back to Captured (relative).
     assert_eq!(
-        StreamInputMode::for_state(true, MouseMode::Automatic, true),
+        StreamInputMode::for_state(true, MouseMode::Automatic, true, false),
         StreamInputMode {
             cursor_hidden: true,
+            pointer_hidden: true,
             relative_mouse: true,
             capture_meta: true,
         }
     );
+    // On webOS 9+ (webOS 24+), skip SDL_ShowCursor(false) while still sleeping the Magic Remote
+    // pointer and keeping relative mouse deltas enabled so the TV's system pointer never freezes.
+    assert_eq!(
+        StreamInputMode::for_state(true, MouseMode::Capture, true, true),
+        StreamInputMode {
+            cursor_hidden: false,
+            pointer_hidden: true,
+            relative_mouse: true,
+            capture_meta: true,
+        }
+    );
+    assert_eq!(
+        StreamInputMode::for_state(true, MouseMode::Absolute, false, true),
+        StreamInputMode {
+            cursor_hidden: false,
+            pointer_hidden: true,
+            relative_mouse: false,
+            capture_meta: false,
+        }
+    );
+}
+
+#[test]
+fn webos_24_rehides_the_pointer_after_sdl_redraws_the_normal_cursor() {
+    let menu = StreamInputMode::default();
+    let captured = StreamInputMode::for_state(true, MouseMode::Capture, true, true);
+    let absolute = StreamInputMode::for_state(true, MouseMode::Absolute, true, true);
+    let older = StreamInputMode::for_state(true, MouseMode::Capture, true, false);
+    assert!(captured.needs_pointer_hide(menu));
+    assert!(absolute.needs_pointer_hide(captured));
+    assert!(captured.needs_pointer_hide(absolute));
+    assert!(captured.rehide_on_enter());
+    assert!(absolute.rehide_on_enter());
+    assert!(!captured.needs_pointer_hide(captured));
+    assert!(!menu.rehide_on_enter());
+    assert!(!older.rehide_on_enter());
 }
 
 #[test]
@@ -507,6 +592,7 @@ fn early_stream_events_carry_session_id_for_buffering() {
         Event::ConfirmReplace {
             session_id: 7,
             played: None,
+            pause: None,
         }
         .stream_session_id(),
         None
@@ -523,6 +609,7 @@ fn early_stream_events_carry_session_id_for_buffering() {
         Event::StreamFailed {
             session_id: 7,
             message: "nope".into(),
+            failure: crate::stream::StartFailure::Other,
         }
         .stream_session_id(),
         None
@@ -621,6 +708,12 @@ fn wait_schedule_and_needs_frame_wake_while_in_controller_test() {
         ..idle
     };
     assert_eq!(testing.wait_ms(now), 16);
+    let hidden = WaitSchedule {
+        background: true,
+        repaint_at: Some(now),
+        ..testing
+    };
+    assert_eq!(hidden.wait_ms(now), 200);
 
     // A held direction wakes the loop for its next step.
     let held = WaitSchedule {
@@ -704,6 +797,76 @@ fn host_record_from_entry_preserves_shared_and_extra_fields() {
 }
 
 #[test]
+fn private_networks_follow_the_current_path_even_when_the_pc_stays_online() {
+    use super::{HostReachState, InternetPath, UiHost, sync_reach};
+    let mut host = UiHost::new(1, Default::default());
+    for path in [InternetPath::Tailscale, InternetPath::ZeroTier] {
+        sync_reach(&mut host, HostReachState::Online, Some(path.key()));
+        assert_eq!(host.path(), Some(path));
+        sync_reach(&mut host, HostReachState::Online, None);
+        assert_eq!(host.path(), Some(InternetPath::Lan));
+    }
+}
+
+#[test]
+fn private_networks_remain_removable_after_an_sdk_free_upgrade() {
+    use super::{PRIVATE_NETWORKS, Store, open_networks};
+    use std::{env, fs, process::Command};
+
+    // Hooks and registry are process-wide. Use a fresh process for each startup.
+    const STEP: &str = "NIGHTJAR_TEST_WEBOS_RESTORE";
+    const ID: &str = "6aed174f7016ce40b380a56074c741a4"; // default Tailscale selector
+    if let Ok(step) = env::var(STEP) {
+        let store = Store::at(env::current_dir().unwrap()).unwrap();
+        open_networks(&store);
+        let hooks = PRIVATE_NETWORKS.get().unwrap();
+        if step == "remove" {
+            assert!((hooks.status)().contains(ID));
+            (hooks.remove)(ID).unwrap();
+        }
+        assert_eq!((hooks.status)(), "[]");
+        return;
+    }
+    let root = env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("webos-networks-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = root.join("networks").join(ID);
+    fs::create_dir_all(dir.join("node")).unwrap();
+    fs::write(
+        dir.join("profile.json"),
+        r#"{"provider":"tailscale","network":""}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("node/identity"), "fixture").unwrap();
+    for step in ["remove", "restart"] {
+        let status = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::tests::private_networks_remain_removable_after_an_sdk_free_upgrade",
+            ])
+            .env(STEP, step)
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!dir.exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn saving_in_the_background_cannot_restart_a_membership() {
+    use super::{memberships_enabled, network_background};
+    network_background(true);
+    assert!(!memberships_enabled(true));
+    network_background(false);
+    assert!(!memberships_enabled(false));
+    assert!(memberships_enabled(true));
+}
+
+#[test]
 fn controllers_play_the_app_in_front_until_nightjar_is_back() {
     use super::command::may_start;
     use crate::sdl;
@@ -717,6 +880,7 @@ fn controllers_play_the_app_in_front_until_nightjar_is_back() {
     for leaves in [
         window(sdl::WINDOWEVENT_MINIMIZED),
         window(sdl::WINDOWEVENT_HIDDEN),
+        event(sdl::APP_WILL_ENTER_BACKGROUND, 0),
         event(sdl::APP_DID_ENTER_BACKGROUND, 0),
     ] {
         assert!(background_after(false, &leaves));
@@ -810,6 +974,50 @@ fn pc_that_moves_streams(features: &str) -> super::UiHost {
         app(9, AppControl::Resume),
     ]));
     host
+}
+
+#[test]
+fn video_failure_can_only_rejoin_the_same_solo_game() {
+    use super::command::app_to_launch;
+    let host = pc_that_moves_streams("");
+    let mut game = app_to_launch(&host, 7, false).unwrap();
+    game.uuid = "game".into();
+    let mut launch = LaunchSpec {
+        host: 1,
+        app: 7,
+        intent: LaunchIntent {
+            confirm_replace: true,
+            continue_here: true,
+            ..Default::default()
+        },
+    };
+    let failed = crate::stream::FailedPicture {
+        pc_uuid: "pc".into(),
+        game_uuid: game.uuid.clone(),
+        bitrate_kbps: 8_000,
+        bitrate_automatic: true,
+    };
+    let retry = |launch: LaunchSpec, game, pc| launch.video_rejoin(Some(pc), game, &failed);
+    assert_eq!(
+        retry(launch, &game, "pc").unwrap().intent,
+        LaunchIntent {
+            resume_only: true,
+            ..Default::default()
+        }
+    );
+    assert!(retry(launch, &game, "other pc").is_none());
+    launch.intent.join_running = true;
+    assert!(retry(launch, &game, "pc").is_none());
+    launch.intent.join_running = false;
+    launch.intent.control_tile = true;
+    assert!(retry(launch, &game, "pc").is_none());
+    launch.intent.control_tile = false;
+    let mut changed = game.clone();
+    changed.uuid = "another game".into();
+    assert!(retry(launch, &changed, "pc").is_none());
+    let mut tile = game.clone();
+    tile.control = nightjar_policy::http::AppControl::Resume;
+    assert!(retry(launch, &tile, "pc").is_none());
 }
 
 #[test]
@@ -1017,10 +1225,89 @@ fn webos_stream_warnings_and_hints_are_suppressed_by_default_and_available_on_op
 }
 
 #[test]
+fn stream_editor_back_dismisses_the_numpad_before_leaving_the_draft() {
+    use super::overlay::{MenuPage, Overlay};
+    use nightjar_desktop_ui::ui::numpad;
+
+    let ctx = egui::Context::default();
+    let owner = egui::Id::unique("wait");
+    let mut overlay = Overlay {
+        open: true,
+        page: MenuPage::Editor,
+        focus_first: false,
+        ..Default::default()
+    };
+    overlay.draft.name = "Copy".into();
+    overlay.draft.toggle("C");
+    let draft = overlay.draft.clone();
+    numpad::open(&ctx, owner, 100., 0., 10000., 1., false);
+    assert!(overlay.back(&ctx));
+    assert_eq!(overlay.page, MenuPage::Editor);
+    assert_eq!(overlay.draft, draft);
+    assert!(overlay.open && !overlay.focus_first);
+    assert!(!numpad::is_open(&ctx));
+    assert_eq!(numpad::take_committed(&ctx, owner), None);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(owner));
+    assert!(overlay.back(&ctx));
+    assert_eq!(overlay.page, MenuPage::Shortcuts);
+    assert!(overlay.focus_first);
+
+    overlay.page = MenuPage::Editor;
+    numpad::open(&ctx, owner, 100., 0., 10000., 1., false);
+    overlay.close(&ctx);
+    assert!(!overlay.open && !numpad::is_open(&ctx));
+    assert_eq!(overlay.page, MenuPage::Grid);
+}
+
+#[test]
 fn back_leads_to_the_page_a_control_center_page_was_opened_from() {
     use super::overlay::MenuPage;
     assert_eq!(MenuPage::ConfirmCommand(3).back(), Some(MenuPage::Commands));
     assert_eq!(MenuPage::Editor.back(), Some(MenuPage::Shortcuts));
     assert_eq!(MenuPage::Commands.back(), Some(MenuPage::Grid));
     assert_eq!(MenuPage::Grid.back(), None);
+}
+
+#[test]
+fn an_absolute_pointer_is_measured_against_the_legacy_picture() {
+    use super::input::on_picture;
+    // A 4:3 picture stands 1440 wide in the middle of the plane, a 1920x800 one 800 high.
+    let tv = (1920, 1080);
+    let narrow = Some((240, 0, 1440, 1080));
+    assert_eq!(on_picture((240, 0), tv, narrow), (0, 0, 1440, 1080));
+    assert_eq!(
+        on_picture((1679, 1079), tv, narrow),
+        (1439, 1079, 1440, 1080)
+    );
+    let wide = Some((0, 140, 1920, 800));
+    assert_eq!(on_picture((0, 140), tv, wide), (0, 0, 1920, 800));
+    assert_eq!(on_picture((1919, 939), tv, wide), (1919, 799, 1920, 800));
+    // The pointer's pixels need not be the plane's, and 16:9 fills the screen as before.
+    assert_eq!(on_picture((160, 0), (1280, 720), narrow), (0, 0, 960, 720));
+    assert_eq!(on_picture((120, 340), tv, None), (120, 340, 1920, 1080));
+}
+
+#[test]
+fn saved_macro_schedules_each_tv_key_edge_and_skips_physical_keys() {
+    use nightjar_core::input::{InputQueue, shortcuts::Playback};
+    use nightjar_policy::shortcuts::Shortcuts;
+
+    let saved = Shortcuts::parse(r#"{"data":[{"id":"a","name":"A","steps":[{"keys":["CTRL","C"],"delay_ms":65},{"keys":["V"],"hold_ms":25}]}]}"#).unwrap();
+    let mut q = InputQueue::new(&Default::default());
+    let mut playback = Playback::new(&saved.data[0], Instant::now()).unwrap();
+    let physical = std::collections::BTreeSet::from([0xA2]);
+    for wait in [40, 65, 25] {
+        let now = playback.deadline();
+        let before = q.len();
+        playback.advance(now, false, &physical, &mut q).unwrap();
+        assert_eq!(q.len(), before + 1);
+        let schedule = WaitSchedule {
+            has_waker: true,
+            shortcut_at: Some(playback.deadline()),
+            ..WaitSchedule::default()
+        };
+        assert_eq!(schedule.wait_ms(now), wait);
+    }
+    playback.advance(playback.deadline(), true, &physical, &mut q).unwrap();
+    assert!(playback.finished());
 }

@@ -367,6 +367,190 @@ mod tests {
         host_with_identity(fixture(), pin)
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires tsnet test control and an isolated network namespace"]
+    fn direct_tailnet_pairing() {
+        use crate::http::{
+            HostClient, identity::tests::fixture_host, serverinfo, tests::https_host_that_sends,
+        };
+        use rubylight_traverse::{
+            host::{Device, HostConfig, HostService},
+            overlay,
+            record::Ports,
+        };
+        use std::{
+            env,
+            io::{BufRead, BufReader, Write},
+            net::{Ipv4Addr, TcpListener},
+            process::Command,
+            sync::Arc,
+            thread,
+            time::{Duration, Instant},
+        };
+        let control = env::var("TSNET_CONTROL").unwrap();
+        assert!(control.starts_with("https://127.0.0.1:"));
+        let root = std::path::PathBuf::from(env::var_os("TSNET_ROOT").unwrap());
+        let client = env::var_os("TSNET_CLIENT").is_some();
+        let http = 47989;
+        // TestPairedInternetPlay assigns this address only in the isolated namespace.
+        let bind = Ipv4Addr::new(192, 0, 2, 1);
+        let server = if client {
+            overlay::init(&root.join("client")).unwrap();
+            None
+        } else {
+            let (tls, server) = https_host_that_sends(bind, 4, |head, tls| {
+                let body = if head.contains("phrase=pairchallenge") {
+                    reply(&[("paired", "1".into())])
+                } else if head.starts_with("GET /serverinfo?") {
+                    serverinfo::tests::RUBYLIGHT.replace(
+                        "</root>",
+                        "<RustHostInternetPlayVersion>1</RustHostInternetPlayVersion></root>",
+                    )
+                } else if head.starts_with("GET /internet-play/v1") {
+                    serde_json::json!({
+                        "version":1,"enabled":true,"secret":"56".repeat(32),
+                        "ports":{"http":47989,"https":47984,"rtsp":48010,"video":47998,
+                            "audio":48000,"control":47999,"mic":48002},
+                        "networks":overlay::destinations()
+                    })
+                    .to_string()
+                } else {
+                    assert!(head.starts_with("GET /launch?"));
+                    reply(&[("gamesession", "1".into())])
+                };
+                let mime = if body.starts_with('{') {
+                    "application/json"
+                } else {
+                    "application/xml"
+                };
+                write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            });
+            let https = tls.https_port_cached();
+            overlay::pairing_ports(bind.into(), http, https);
+            overlay::init_host(&root.join("host")).unwrap();
+            Some((https, server))
+        };
+        overlay::set_enabled(true);
+        overlay::configure("tailscale", &control, false).unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while overlay::destinations()[0].is_null() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(100));
+        }
+        if let Some((https, server)) = server {
+            let listener = TcpListener::bind((bind, http)).unwrap();
+            let service = HostService::start(HostConfig {
+                ports: Ports {
+                    http,
+                    https,
+                    rtsp: 48010,
+                    video: 47998,
+                    audio: 48000,
+                    control: 47999,
+                    mic: 48002,
+                },
+                service: bind.into(),
+                per_device_source: false,
+                bind: (Ipv4Addr::LOCALHOST, 0).into(),
+                local_ipv6: vec![],
+                stun_servers: vec![],
+                bootstrap: vec![],
+            })
+            .unwrap();
+            service.set_devices_with_networks(
+                vec![Device {
+                    id: "client".into(),
+                    name: "test".into(),
+                    secret: [0x56; 32],
+                }],
+                &["client".into()],
+            );
+            service.listen_on_networks();
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env("TSNET_CLIENT", "1")
+                .spawn()
+                .unwrap();
+            let mut pc = host("1234");
+            for step in 0..5 {
+                let (mut stream, source) = listener.accept().unwrap();
+                assert_eq!(source.ip(), bind);
+                assert!(rubylight_traverse::peers::is_tunnelled(source));
+                let peer = rubylight_traverse::host::pairing_peer(source);
+                assert!(rubylight_traverse::peers::tunnel_range(peer.ip()));
+                let mut head = BufReader::new(&stream);
+                let mut line = String::new();
+                head.read_line(&mut line).unwrap();
+                let body = if step == 0 {
+                    assert!(line.starts_with("GET /serverinfo?"));
+                    serverinfo::tests::RUBYLIGHT
+                        .replace("<PairStatus>1<", "<PairStatus>0<")
+                        .replace("<HttpsPort>47984<", &format!("<HttpsPort>{https}<"))
+                } else {
+                    let query = line
+                        .split_once('?')
+                        .unwrap()
+                        .1
+                        .split_whitespace()
+                        .next()
+                        .unwrap();
+                    pc.pair_command(query, true).unwrap()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            assert!(pc.paired);
+            assert!(child.wait().unwrap().success());
+            server.join().unwrap();
+            service.stop();
+        } else {
+            crate::internet::set_enabled(true);
+            while overlay::tailscale_peer("rubylight").is_none() {
+                assert!(Instant::now() < until);
+                thread::sleep(Duration::from_millis(100));
+            }
+            let client = HostClient::new("rubylight", http, Arc::new(fixture_host())).unwrap();
+            assert!(client.server_certificate_der().is_none());
+            let info = client.server_info(false).unwrap();
+            assert!(!info.paired);
+            let result = client.pair(&info, "1234").unwrap();
+            assert!(matches!(result, PairResult::Paired { .. }));
+            assert_eq!(
+                client.server_certificate_der().unwrap(),
+                fixture().certificate_der()
+            );
+            let launch = client
+                .launch_with_capabilities(
+                    "launch",
+                    &crate::http::LaunchRequest::default(),
+                    &info.capabilities,
+                    false,
+                    Duration::from_secs(10),
+                )
+                .unwrap()
+                .unwrap();
+            let address = crate::internet::connected(&info.unique_id).unwrap();
+            assert!(rubylight_traverse::peers::tunnel_range(address));
+            assert_eq!(launch.stream_address, Some(address.to_string()));
+            crate::internet::set_enabled(false);
+        }
+        overlay::set_enabled(false);
+    }
+
     #[test]
     fn pairs_and_pins_the_host_certificate() {
         let client = fixture();

@@ -30,13 +30,17 @@ mod chip_time;
 #[cfg(windows)]
 mod d3d12_direct;
 mod ffmpeg;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod loss_clips;
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 mod macos_vt_direct;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, test)))]
 mod native_check;
 mod native_common;
 #[cfg(target_os = "linux")]
 mod native_report;
+#[cfg(any(windows, test))]
+mod preparation;
 mod shared;
 mod v4l2_direct;
 #[cfg(target_os = "linux")]
@@ -56,11 +60,15 @@ pub use ffmpeg::MAC_CPU_INSTEAD;
 pub(super) use ffmpeg::{Attempt, backends_after, map_to_vulkan};
 #[cfg(target_os = "linux")]
 pub use native_report::check_decoders;
+pub(super) use shared::DecoderDescription;
 pub use shared::{Counters, DecodeWindow, Decoded, Events, GpuDevice, Notice, Shared};
+#[cfg(target_os = "linux")]
+pub use vaapi_direct::check_native_ahead;
 #[cfg(all(target_os = "linux", test))]
 pub(super) use vk_direct::shared_device as vk_shared_device;
 
 use super::pyrowave::Failure;
+use crate::config::NativeDecoding;
 use crate::media::{self, Hardware};
 use crate::strings::trf;
 use ffmpeg::{
@@ -92,7 +100,7 @@ pub(super) const NATIVE_DECODER_ENVIRONMENT: &str = "NIGHTJAR_NATIVE_DECODER";
 
 /// The environment's say on the native rungs, tri-state: `"1"` forces them on, `"0"` forces
 /// them off, and anything else (unset, empty, or any other value) leaves the choice to the
-/// `native_decoders` setting. Pure so the mapping tests on any host.
+/// `native_decoding` setting. Pure so the mapping tests on any host.
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn native_env_override(value: Option<&OsStr>) -> Option<bool> {
     match value {
@@ -124,26 +132,38 @@ fn native_env_override_cached() -> Option<bool> {
     })
 }
 
-/// One stream's native-rung verdict: the environment override when it speaks, else the
-/// `native_decoders` setting the decoder was built with.
+/// One stream's native-decoder verdict: the environment override when it speaks, else the
+/// `native_decoding` setting the decoder was built with.
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
-pub(super) fn resolve_native_decoders(env_override: Option<bool>, setting: bool) -> bool {
-    env_override.unwrap_or(setting)
+pub(super) fn resolve_native_decoding(
+    env_override: Option<bool>,
+    setting: NativeDecoding,
+) -> NativeDecoding {
+    match env_override {
+        Some(true) => NativeDecoding::On,
+        Some(false) => NativeDecoding::Off,
+        None => setting,
+    }
 }
 
-/// Whether the native rungs may open for a stream built with `setting` (`Decoder::native_decoders`).
+/// What the native rungs may take of a stream built with `setting` (`Decoder::native_decoding`).
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
-pub(super) fn native_decoders_enabled(setting: bool) -> bool {
-    resolve_native_decoders(native_env_override_cached(), setting)
+pub(super) fn native_decoding_for(setting: NativeDecoding) -> NativeDecoding {
+    resolve_native_decoding(native_env_override_cached(), setting)
 }
 
-/// Checks native decoding on `hardware`'s device in the background while a launch connects, so that
-/// the stream need not wait for it.
-#[cfg(target_os = "linux")]
-pub fn check_native_ahead(setting: bool, hardware: Hardware) {
-    if native_decoders_enabled(setting) && matches!(hardware, Hardware::Auto(..) | Hardware::Vaapi)
+/// The check clips cover only unpacked 8-bit 4:2:0. Explicit On retains each
+/// backend's full format support.
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+fn native_for_format(mode: NativeDecoding, format: u32, packed: bool) -> NativeDecoding {
+    if mode == NativeDecoding::Automatic
+        && (!cfg!(target_os = "linux")
+            || packed
+            || format & (VIDEO_FORMAT_MASK_10BIT | VIDEO_FORMAT_MASK_YUV444) != 0)
     {
-        vaapi_direct::check_ahead(media::vaapi_node(hardware).minor());
+        NativeDecoding::Off
+    } else {
+        mode
     }
 }
 
@@ -190,9 +210,9 @@ pub struct Decoder {
     setup: Option<VideoSetup>,
     pyrowave: Option<super::pyrowave::Pyrowave>,
     early: bool,
-    /// The `native_decoders` setting: the built-in hardware decoders may replace FFmpeg
-    /// where a rung can run (still subject to the `NIGHTJAR_NATIVE_DECODER` override).
-    native_decoders: bool,
+    /// The `native_decoding` setting: which streams Nightjar's own hardware decoders may take
+    /// from FFmpeg where a rung can run (still subject to the `NIGHTJAR_NATIVE_DECODER` override).
+    native_decoding: NativeDecoding,
     /// The renderer's GPU device when PyroWave is to be decoded on the GPU (`pyrowave_decoder = gpu`).
     gpu: Option<GpuDevice>,
     /// The presenter imports VAAPI pictures as DMA-BUFs (`crate::dmabuf`).
@@ -250,6 +270,8 @@ pub struct Decoder {
     /// import in `receive` drops the map, and Vulkan video takes the stream over where it can
     /// (`vulkan_for_unmapped`).
     vaapi_mapped: bool,
+    #[cfg(target_os = "linux")]
+    clock_hold: Option<std::fs::File>,
     /// The stream format Vulkan video decodes in place of a VAAPI decoder whose pictures could
     /// not be mapped: should FFmpeg take it to software, VAAPI through memory is next, not software.
     stands_in: Option<u32>,
@@ -314,6 +336,9 @@ pub struct Decoder {
     /// Test-only hook to trigger `fallback_from_vt_direct` inside `VideoDecoder::submit` on any OS.
     #[cfg(test)]
     vt_direct_test_fallback: Option<&'static str>,
+    /// Test-only V4L2 node, standing in for a real device in setup tests.
+    #[cfg(all(test, target_os = "linux"))]
+    v4l2_test_node: Option<String>,
 }
 
 impl Decoder {
@@ -332,7 +357,7 @@ impl Decoder {
             setup: None,
             pyrowave: None,
             early: false,
-            native_decoders: false,
+            native_decoding: NativeDecoding::Off,
             gpu: None,
             dmabuf: false,
             kms_planes: false,
@@ -354,6 +379,8 @@ impl Decoder {
             generation: 0,
             packed_mapped: false,
             vaapi_mapped: false,
+            #[cfg(target_os = "linux")]
+            clock_hold: None,
             stands_in: None,
             refused: Vec::new(),
             chip: Default::default(),
@@ -386,6 +413,8 @@ impl Decoder {
             vaapi_refused: false,
             #[cfg(test)]
             vt_direct_test_fallback: None,
+            #[cfg(all(test, target_os = "linux"))]
+            v4l2_test_node: None,
         }
     }
 
@@ -554,6 +583,7 @@ impl Decoder {
     /// chain (FFmpeg VideoToolbox or software).
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
     pub(super) fn fallback_from_vt_direct(&mut self, reason: &str) {
+        self.shared.clear_vt_decoder();
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             self.vt_direct = None;
@@ -575,23 +605,39 @@ impl Decoder {
             self.failing.given_up = true;
             return;
         };
-        // Setup says itself when it ends in software, and before the first picture there is
-        // nothing to notice.
+        #[cfg(any(target_os = "linux", windows))]
+        if self.vk_refused || self.native_refused_here() {
+            announce_native_fallback(&self.shared);
+            return;
+        }
+        let notice = crate::strings::tr(NATIVE_FALLBACK);
         let shown = self.shared.counters.decoded.load(Ordering::Relaxed) > 0;
         if shown && decoder.hardware != Hardware::None {
-            let notice = crate::strings::tr(
-                "The native decoder cannot decode this stream. Now decoding with FFmpeg.",
-            );
             self.shared
                 .notify(taken_over(decoder.hardware, notice.to_owned()));
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn native_refused_here(&self) -> bool {
+        self.vaapi_refused || self.v4l2_refused
+    }
+
+    #[cfg(windows)]
+    fn native_refused_here(&self) -> bool {
+        self.d3d12_refused
+    }
+
     /// Makes a native decoder, which the caller puts in place, the one of this stream. Its
     /// session opens on the first access unit.
-    fn install_native(&mut self, name: &str) {
+    fn install_native(
+        &mut self,
+        name: &str,
+        vt_acceleration: Option<super::macos_vt::VtAcceleration>,
+    ) {
+        self.shared.native_fallback.store(false, Ordering::Relaxed);
         eprintln!("nightjar: video decoder {name}");
-        *lock(&self.shared.decoder_name) = name.to_owned();
+        self.shared.set_decoder(name.to_owned(), vt_acceleration);
         *lock(&self.shared.packed_from_memory) = None;
         self.decoder = None;
         self.in_flight.clear();
@@ -618,9 +664,10 @@ impl Decoder {
     /// Drops the native VA-API decoder for this stream.
     #[cfg(target_os = "linux")]
     pub(super) fn fallback_from_vaapi_direct(&mut self, reason: &str) {
-        if let Some(vaapi) = self.vaapi_direct.take() {
-            // Or the next stream, a reconnect too, would freeze on it again until FFmpeg takes over.
-            vaapi.leave_out(reason);
+        if let Some(driver) = self.vaapi_direct.take()
+            && native_decoding_for(self.native_decoding) == NativeDecoding::Automatic
+        {
+            native_check::first_told(&driver.leave_out(reason));
         }
         self.vaapi_refused = true;
         self.leave_native("native VA-API", reason);
@@ -689,6 +736,7 @@ impl Decoder {
                 eprintln!(
                     "nightjar: the decoder could not be opened again on its device ({error})"
                 );
+                self.shared.clear_vt_decoder();
                 self.decoder = None;
                 false
             }
@@ -829,10 +877,10 @@ impl Decoder {
         self
     }
 
-    /// The built-in hardware decoders may replace FFmpeg where a native rung can run
-    /// (`Settings::native_decoders`, subject to the `NIGHTJAR_NATIVE_DECODER` override).
-    pub fn with_native_decoders(mut self, native_decoders: bool) -> Self {
-        self.native_decoders = native_decoders;
+    /// Which streams the built-in hardware decoders may take from FFmpeg where a native rung can
+    /// run (`Settings::native_decoding`, subject to the `NIGHTJAR_NATIVE_DECODER` override).
+    pub fn with_native_decoding(mut self, native_decoding: NativeDecoding) -> Self {
+        self.native_decoding = native_decoding;
         self
     }
 
@@ -917,6 +965,10 @@ impl Decoder {
         true
     }
 
+    fn try_prime(&self) -> bool {
+        !self.prime_refused && crate::kms::prime_for_stream(self.kms_planes)
+    }
+
     fn after_refusal(&mut self, attempt: Attempt, format: u32) -> Vec<Hardware> {
         if attempt == Attempt::Prime {
             self.prime_refused = true;
@@ -945,6 +997,9 @@ impl Decoder {
     /// so the stream never decodes in software under a hardware decoder's name, nor fails every
     /// frame (AV1) while another decoder could decode it.
     fn replace_refused(&mut self, refused: Hardware) {
+        #[cfg(target_os = "linux")]
+        drop(self.clock_hold.take());
+        self.shared.clear_vt_decoder();
         let setup = self.setup.expect("decoder setup precedes frames");
         let attempt = self
             .decoder
@@ -960,7 +1015,7 @@ impl Decoder {
                 self.pictures(&setup),
                 rest,
                 setup.chroma_packing != 0,
-                self.kms_planes && !self.prime_refused,
+                self.try_prime(),
                 log_unavailable,
             )
         };
@@ -1023,20 +1078,45 @@ const CUDA_FALLBACK_TOAST: &str = crate::strings::en(
 );
 
 /// The end of a stream whose packed 4:4:4 has no hardware decoder.
-const PACKED_NEEDS_HARDWARE: &str = crate::strings::en(
-    "4:4:4 full color requires a hardware decoder. Pick one under Decoder in Settings, or turn off 4:4:4 full color, then restart the stream.",
-);
+const PACKED_NEEDS_HARDWARE: &str = crate::strings::en("This device can’t play 4:4:4 video.");
 
 /// The end of a stream no decoder opens for: the setup's failure, which the failed start shows.
 fn no_decoder(shared: &Shared, error: &dyn std::fmt::Display) {
     eprintln!("nightjar: no video decoder opens for the stream: {error}");
-    shared.notify(Notice::DecoderFailed(crate::strings::tr("No video decoder on this device can play this stream. Choose another Video codec in Settings, then start the stream again.").to_owned()));
+    shared.notify(Notice::DecoderFailed(
+        crate::strings::tr("This device can’t play this video.").to_owned(),
+    ));
 }
 
 /// The end of a stream whose pictures the presenter could not show from any decoder, software last.
-const PICTURES_UNSHOWN: &str = crate::strings::en(
-    "This stream’s picture cannot be shown with any decoder on this device. Choose another Video codec or Decoder in Settings, then start the stream again.",
-);
+const PICTURES_UNSHOWN: &str = crate::strings::en("This device stopped showing video.");
+
+const NATIVE_FALLBACK: &str =
+    crate::strings::en("The native decoder cannot decode this stream. Now decoding with FFmpeg.");
+
+#[cfg(any(target_os = "linux", windows))]
+fn announce_native_fallback(shared: &Shared) {
+    shared.native_fallback.store(true, Ordering::Relaxed);
+    shared.notify(Notice::NativeFallback(
+        crate::strings::tr(NATIVE_FALLBACK).to_owned(),
+    ));
+}
+
+/// Tells the player once per process when the GPU check in `Automatic` leaves a codec to FFmpeg.
+#[cfg(target_os = "linux")]
+fn say_native_check_failed(shared: &Shared, rung: &str, key: &native_check::Key, why: &str) {
+    shared.native_fallback.store(true, Ordering::Relaxed);
+    if !native_check::first_told(key) {
+        return;
+    }
+    eprintln!(
+        "nightjar: {rung}: the GPU check failed for {:?} ({why}); falling back to FFmpeg",
+        key.codec
+    );
+    shared.notify(Notice::NativeFallback(
+        crate::strings::tr(NATIVE_FALLBACK).to_owned(),
+    ));
+}
 
 /// The notice that a decoder on `hardware` took the stream over, in the words of `text`.
 fn taken_over(hardware: Hardware, text: String) -> Notice {
@@ -1058,11 +1138,11 @@ fn say_cuda_fallback(shared: &Shared, decoder: &mut media::VideoDecoder) {
 
 impl Decoder {
     fn setup_with_notice(&mut self, setup: &VideoSetup, notify_failure: bool) -> Result<(), i32> {
+        self.shared.clear_vt_decoder();
         self.setup = Some(*setup);
+        #[cfg(target_os = "linux")]
+        drop(self.clock_hold.take());
         self.generation = super::decoder_cache::generation();
-        self.shared
-            .fps_millihz
-            .store(setup.fps.max(1) as u32 * 1000, Ordering::Relaxed);
         self.pool_waiting = pool_waiting(
             self.shared.host_times.load(Ordering::Relaxed),
             self.shared.queue_limit,
@@ -1137,7 +1217,7 @@ impl Decoder {
                     if !reused && name == MAC_CPU_INSTEAD {
                         self.shared.notify(Notice::DecoderFallback(crate::strings::tr("PyroWave GPU decoding did not start on this Mac, so the processor decodes this stream.").to_owned()));
                     }
-                    *lock(&self.shared.decoder_name) = name;
+                    self.shared.set_decoder(name, None);
                     Ok(())
                 }
                 Err(notice) => {
@@ -1190,7 +1270,7 @@ impl Decoder {
             )
         {
             let name = format!("{} videotoolbox (direct)", vt_codec.label());
-            self.install_native(&name);
+            self.install_native(&name, Some(super::macos_vt::VtAcceleration::Unknown));
             self.vt_direct = Some(macos_vt_direct::VtDirect::new(
                 vt_codec,
                 *setup,
@@ -1202,17 +1282,28 @@ impl Decoder {
         // return to FFmpeg, not install another native decoder in the middle of
         // fallback (which expects a populated FFmpeg slot).
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
-        let native_on = native_decoders_enabled(self.native_decoders);
+        let native = native_for_format(
+            native_decoding_for(self.native_decoding),
+            setup.format,
+            setup.chroma_packing != 0,
+        );
         // Display planes take FFmpeg's frames only (`kms_scanout`).
         #[cfg(target_os = "linux")]
-        let native_on = native_on
-            && !self.v4l2_refused
-            && !self.vk_refused
-            && !self.vaapi_refused
-            && !self.kms_planes;
+        let native =
+            if self.v4l2_refused || self.vk_refused || self.vaapi_refused || self.kms_planes {
+                NativeDecoding::Off
+            } else {
+                native
+            };
+        #[cfg(windows)]
+        let native = if self.d3d12_refused {
+            NativeDecoding::Off
+        } else {
+            native
+        };
 
         // Native D3D12VA (Windows): only when native decoders are enabled (the
-        // `native_decoders` setting, with `NIGHTJAR_NATIVE_DECODER=1` forcing on and `=0`
+        // `native_decoding` setting, with `NIGHTJAR_NATIVE_DECODER=1` forcing on and `=0`
         // forcing off — the same switch as the Vulkan rung below), and only for the
         // 4:2:0 unpacked streams the session
         // opens, and only once the presenter can show its pictures — it waits each
@@ -1238,15 +1329,25 @@ impl Decoder {
                 Hardware::D3d11(raw) => raw,
                 _ => std::ptr::null_mut(),
             };
+            let presenter_ready = d3d12_direct::d3d12_presenter_wired() && !d3d11.is_null();
             if d3d12_direct::rung_eligible(
-                native_on,
+                native == NativeDecoding::On,
                 native_codec,
                 ten_bit,
                 chroma444,
                 setup.chroma_packing,
                 self.d3d12_refused,
-                d3d12_direct::d3d12_presenter_wired() && !d3d11.is_null(),
+                presenter_ready,
             ) {
+                let driver =
+                    d3d12_direct::D3d12Direct::new(*setup, Arc::clone(&self.shared), d3d11);
+                if self.setup_if_preparation_blocked(
+                    driver.pending_device.as_ref(),
+                    setup,
+                    notify_failure,
+                )? {
+                    return Ok(());
+                }
                 // The session opens on the first access unit in `d3d12_direct`; the name
                 // is already the native decoder's.
                 let name = match native_codec {
@@ -1254,15 +1355,11 @@ impl Decoder {
                     NativeCodec::Av1 => "av1 d3d12va (direct)",
                     _ => "h264 d3d12va (direct)",
                 };
-                self.install_native(name);
-                self.d3d12_direct = Some(d3d12_direct::D3d12Direct::new(
-                    *setup,
-                    Arc::clone(&self.shared),
-                    d3d11,
-                ));
+                self.install_native(name, None);
+                self.d3d12_direct = Some(driver);
                 return Ok(());
             }
-            if native_on
+            if native == NativeDecoding::On
                 && matches!(
                     native_codec,
                     NativeCodec::H264 | NativeCodec::Hevc | NativeCodec::Av1
@@ -1287,14 +1384,49 @@ impl Decoder {
         // on the same render node. It is for the renderer that imports DMA-BUFs, which takes 8-bit
         // 4:2:0; the GPU renderer has the Vulkan rung below.
         #[cfg(target_os = "linux")]
-        if native_on
+        if native != NativeDecoding::Off
             && matches!(self.hardware, Hardware::Auto(..) | Hardware::Vaapi)
             && ffmpeg::exports_dmabuf(self.dmabuf, false, setup)
         {
             let codec = native_common::native_codec_of(setup);
             let node = media::vaapi_node(self.hardware).minor();
-            if vaapi_direct::device_decodes_right(node, codec).is_ok() {
-                self.install_native(vaapi_direct::decoder_name(codec));
+            let allowed = match native {
+                NativeDecoding::Off => false,
+                NativeDecoding::On => {
+                    if vaapi_direct::device_decodes(node, codec) {
+                        true
+                    } else {
+                        eprintln!(
+                            "nightjar: native VA-API not eligible for {:?}: the device has no VA driver of its own that decodes it; using FFmpeg",
+                            codec
+                        );
+                        false
+                    }
+                }
+                NativeDecoding::Automatic => {
+                    match vaapi_direct::device_decodes_right(node, codec) {
+                        Ok(()) => true,
+                        Err(vaapi_direct::CheckFailure::Ineligible(why)) => {
+                            eprintln!(
+                                "nightjar: native VA-API not eligible for {:?}: {why}; using FFmpeg",
+                                codec
+                            );
+                            false
+                        }
+                        Err(vaapi_direct::CheckFailure::Failed(why)) => {
+                            say_native_check_failed(
+                                &self.shared,
+                                "native VA-API",
+                                &vaapi_direct::check_key(node, codec),
+                                &why,
+                            );
+                            false
+                        }
+                    }
+                }
+            };
+            if allowed {
+                self.install_native(vaapi_direct::decoder_name(codec), None);
                 self.vaapi_direct = Some(vaapi_direct::VaapiDirect::new(
                     *setup,
                     Arc::clone(&self.shared),
@@ -1305,7 +1437,7 @@ impl Decoder {
             }
         }
         // Native V4L2 M2M (Linux): only when native decoders are enabled (the
-        // `native_decoders` setting, with `NIGHTJAR_NATIVE_DECODER=1` forcing on and `=0`
+        // `native_decoding` setting, with `NIGHTJAR_NATIVE_DECODER=1` forcing on and `=0`
         // forcing off — the same switch as the Vulkan rung below), and only for 8-bit
         // 4:2:0 unpacked H.264/HEVC
         // (the session opens no other codec — AV1 refuses visibly below — and the EGL
@@ -1328,16 +1460,27 @@ impl Decoder {
             };
             let ten_bit = setup.format & VIDEO_FORMAT_MASK_10BIT != 0;
             let chroma444 = setup.format & VIDEO_FORMAT_MASK_YUV444 != 0;
-            let device_found = native_on
-                && matches!(native_codec, NativeCodec::H264 | NativeCodec::Hevc)
+            let shape = matches!(native_codec, NativeCodec::H264 | NativeCodec::Hevc)
                 && !ten_bit
                 && !chroma444
                 && setup.chroma_packing == 0
                 && !self.v4l2_refused
                 && self.dmabuf
-                && v4l2_direct::probe_found(native_codec);
+                && matches!(self.hardware, Hardware::Auto(..));
+            // V4L2 and Vulkan require explicit opt-in until hardware validation.
+            use crate::native_decode::v4l2_decode::{PIX_FMT_NV12, find_device};
+            let node = (native == NativeDecoding::On && shape)
+                .then(|| {
+                    #[cfg(test)]
+                    if let Some(node) = self.v4l2_test_node.clone() {
+                        return Some(node);
+                    }
+                    find_device(native_codec, PIX_FMT_NV12).ok()
+                })
+                .flatten();
+            let device_found = node.is_some();
             if v4l2_direct::rung_eligible(
-                native_on,
+                native == NativeDecoding::On,
                 native_codec,
                 ten_bit,
                 chroma444,
@@ -1349,16 +1492,17 @@ impl Decoder {
             ) {
                 // The session opens on the first access unit in `v4l2_direct`; the
                 // name is already the native decoder's.
-                self.install_native(v4l2_direct::decoder_name(native_codec));
+                self.install_native(v4l2_direct::decoder_name(native_codec), None);
                 self.v4l2_direct = Some(v4l2_direct::V4l2Direct::new(
                     *setup,
                     Arc::clone(&self.shared),
+                    node.expect("eligible V4L2 node"),
                 ));
                 return Ok(());
             }
             let vk_gpu_present = matches!(self.hardware, Hardware::Auto(gpu, _) | Hardware::Vulkan(gpu) if !gpu.is_null());
             let vk_next = vk_direct::rung_eligible(
-                native_on,
+                native == NativeDecoding::On,
                 native_codec,
                 ten_bit,
                 chroma444,
@@ -1366,7 +1510,7 @@ impl Decoder {
                 self.vk_refused,
                 vk_direct::presenter_wired() && vk_gpu_present,
             );
-            if native_on
+            if native == NativeDecoding::On
                 && !self.v4l2_refused
                 && !vk_next
                 && setup.chroma_packing == 0
@@ -1401,7 +1545,7 @@ impl Decoder {
             }
         }
         // Native Vulkan Video: only when native decoders are enabled (the
-        // `native_decoders` setting, with `NIGHTJAR_NATIVE_DECODER=1` forcing on and `=0`
+        // `native_decoding` setting, with `NIGHTJAR_NATIVE_DECODER=1` forcing on and `=0`
         // forcing off), for unpacked
         // 4:2:0 H.264/HEVC/AV1 at 8 or 10 bits — 10-bit is admitted wherever the presenter
         // matrix accepts the session's two-plane depth (`vk_direct::rung_eligible` no
@@ -1432,15 +1576,17 @@ impl Decoder {
                 Hardware::Auto(gpu, _) | Hardware::Vulkan(gpu) => gpu,
                 _ => std::ptr::null_mut(),
             };
-            if vk_direct::rung_eligible(
-                native_on,
+            let presenter_ready = vk_direct::presenter_wired() && !gpu.is_null();
+            let eligible = vk_direct::rung_eligible(
+                true,
                 native_codec,
                 ten_bit,
                 chroma444,
                 setup.chroma_packing,
                 self.vk_refused,
-                vk_direct::presenter_wired() && !gpu.is_null(),
-            ) {
+                presenter_ready,
+            );
+            if native == NativeDecoding::On && eligible {
                 // The session (and its mode) opens on the first access unit in
                 // `vk_direct`; the name is already the native decoder's.
                 let name = match native_codec {
@@ -1448,7 +1594,7 @@ impl Decoder {
                     NativeCodec::Av1 => "av1 native vulkan (direct)",
                     _ => "h264 native vulkan (direct)",
                 };
-                self.install_native(name);
+                self.install_native(name, None);
                 self.vk_direct = Some(vk_direct::VkDirect::new(
                     *setup,
                     Arc::clone(&self.shared),
@@ -1457,7 +1603,11 @@ impl Decoder {
                 ));
                 return Ok(());
             }
-            if native_on && supported && !chroma444 && setup.chroma_packing == 0 && !self.vk_refused
+            if native == NativeDecoding::On
+                && supported
+                && !chroma444
+                && setup.chroma_packing == 0
+                && !self.vk_refused
             {
                 if vk_direct::presenter_wired() {
                     eprintln!(
@@ -1470,6 +1620,34 @@ impl Decoder {
                 }
             }
         }
+        self.setup_ffmpeg(setup, notify_failure)
+    }
+
+    /// The preceding stream left a driver call in flight. Open FFmpeg before the
+    /// first frame arrives so it can use that IDR without asking for another.
+    #[cfg(any(windows, all(test, target_os = "linux")))]
+    fn setup_if_preparation_blocked<T>(
+        &mut self,
+        pending: Option<&preparation::Preparation<T>>,
+        setup: &VideoSetup,
+        notify_failure: bool,
+    ) -> Result<bool, i32> {
+        if !matches!(pending, Some(preparation::Preparation::Blocked)) {
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        {
+            self.d3d12_refused = true;
+        }
+        eprintln!(
+            "nightjar: earlier D3D12 device preparation still running, falling back to FFmpeg"
+        );
+        self.setup_ffmpeg(setup, notify_failure)?;
+        announce_native_fallback(&self.shared);
+        Ok(true)
+    }
+
+    fn setup_ffmpeg(&mut self, setup: &VideoSetup, notify_failure: bool) -> Result<(), i32> {
         let codec = codec_of(setup);
         let pictures = self.pictures(setup);
         let order = self.hardware.order();
@@ -1528,7 +1706,7 @@ impl Decoder {
                         }
                     };
                 }
-                media::VideoDecoder::open_stream(codec, pictures, order, setup.chroma_packing != 0, self.kms_planes && !self.prime_refused, log_unavailable).or_else(|e| {
+                media::VideoDecoder::open_stream(codec, pictures, order, setup.chroma_packing != 0, self.try_prime(), log_unavailable).or_else(|e| {
                     if setup.chroma_packing != 0 {
                         return Err(e);
                     }
@@ -1586,6 +1764,10 @@ impl Decoder {
 
 impl VideoDecoder for Decoder {
     fn setup(&mut self, setup: &VideoSetup) -> Result<(), i32> {
+        // Only here, once a session: a decoder opened again finds the rate the stream has by then.
+        self.shared
+            .fps_millihz
+            .store(setup.fps.max(1) as u32 * 1000, Ordering::Relaxed);
         self.setup_with_notice(setup, true)
     }
 
@@ -1659,6 +1841,9 @@ impl VideoDecoder for Decoder {
         self.lost = false;
         self.last_d3d11_removal = media::D3d11Removal::None;
         self.skip_after_frame = false;
+        self.shared
+            .frame_sizes
+            .note(frame.number, frame.data().len());
         let status = self.submit_decode_step(frame);
         let decoded_now = self.shared.counters.decoded.load(Ordering::Relaxed);
         let decoded = decoded_now != self.last_seen_decoded;
@@ -1676,6 +1861,9 @@ impl VideoDecoder for Decoder {
     }
 
     fn cleanup(&mut self) {
+        #[cfg(target_os = "linux")]
+        drop(self.clock_hold.take());
+        self.shared.clear_vt_decoder();
         if let Some(summary) = self
             .pyrowave
             .as_ref()
@@ -1744,7 +1932,7 @@ impl VideoDecoder for Decoder {
                         }
                     },
                 };
-                let name = lock(&self.shared.decoder_name).clone();
+                let name = lock(&self.shared.decoder).name.clone();
                 eprintln!("nightjar: keeping the PyroWave decoder for the stream that follows");
                 super::decoder_cache::park_pyrowave(key, decoder, name, self.generation);
             }
@@ -1825,16 +2013,43 @@ mod cleanup_tests {
     use super::*;
 
     #[test]
-    fn native_decoders_require_opt_in_and_the_builder_sets_them() {
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+    fn automatic_only_uses_checked_linux_nv12() {
+        use NativeDecoding::{Automatic, Off, On};
+        use nightjar_core::sdp::{VIDEO_FORMAT_AV1_MAIN8, VIDEO_FORMAT_H264, VIDEO_FORMAT_H265};
+        for format in [VIDEO_FORMAT_H264, VIDEO_FORMAT_H265, VIDEO_FORMAT_AV1_MAIN8] {
+            let expected = if cfg!(target_os = "linux") {
+                Automatic
+            } else {
+                Off
+            };
+            assert_eq!(native_for_format(Automatic, format, false), expected);
+            assert_eq!(native_for_format(On, format, false), On);
+            assert_eq!(native_for_format(Off, format, false), Off);
+            for (flags, packed) in [
+                (VIDEO_FORMAT_MASK_10BIT, false),
+                (VIDEO_FORMAT_MASK_YUV444, false),
+                (0, true),
+            ] {
+                assert_eq!(native_for_format(Automatic, format | flags, packed), Off);
+                assert_eq!(native_for_format(On, format | flags, packed), On);
+            }
+        }
+    }
+
+    #[test]
+    fn native_decoding_require_the_builder_and_it_sets_the_choice() {
         let shared = Shared::new(Arc::new(|| {}), 8);
         let decoder = Decoder::new(shared.clone(), Hardware::None);
-        assert!(
-            !decoder.native_decoders,
-            "native decoders require explicit opt-in"
+        assert_eq!(
+            decoder.native_decoding,
+            NativeDecoding::Off,
+            "native decoders require the builder"
         );
-        let decoder = Decoder::new(shared, Hardware::None).with_native_decoders(true);
-        assert!(
-            decoder.native_decoders,
+        let decoder = Decoder::new(shared, Hardware::None).with_native_decoding(NativeDecoding::On);
+        assert_eq!(
+            decoder.native_decoding,
+            NativeDecoding::On,
             "the builder stores the setting for the rungs' resolver"
         );
     }
@@ -1878,6 +2093,7 @@ mod cleanup_tests {
             late: false,
             uploaded: false,
             phase_sampled: false,
+            host_timed: false,
         });
 
         decoder.cleanup();
@@ -1923,9 +2139,12 @@ mod cleanup_tests {
         #[cfg(target_os = "linux")]
         {
             decoder.vaapi_refused = true;
+            decoder.clock_hold = Some(std::fs::File::open("/dev/null").unwrap());
         }
 
         decoder.cleanup();
+        #[cfg(target_os = "linux")]
+        assert!(decoder.clock_hold.is_none());
 
         assert!(
             decoder.refused.is_empty(),
@@ -2087,7 +2306,7 @@ mod rung_frame_failed_tests {
         decoder.vk_direct = Some(vulkan);
         assert!(decoder.recovers_with_rfi());
         let mut decoder = Decoder::new(shared.clone(), Hardware::None);
-        decoder.v4l2_direct = Some(v4l2_direct::V4l2Direct::new(setup, shared));
+        decoder.v4l2_direct = Some(v4l2_direct::V4l2Direct::new(setup, shared, String::new()));
         assert!(!decoder.recovers_with_rfi());
     }
 
@@ -2225,7 +2444,11 @@ mod rung_frame_failed_tests {
         let setup = rung_setup();
         decoder.setup(&setup).unwrap();
         decoder.decoder = None;
-        decoder.v4l2_direct = Some(v4l2_direct::V4l2Direct::new(setup, shared.clone()));
+        decoder.v4l2_direct = Some(v4l2_direct::V4l2Direct::new(
+            setup,
+            shared.clone(),
+            String::new(),
+        ));
         assert_run_keeps_rung_then_falls_back(
             &mut decoder,
             &shared,

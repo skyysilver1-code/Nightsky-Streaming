@@ -37,6 +37,9 @@ public class GlassButton extends MaterialButton {
     private final int quietInk;
     private boolean danger;
     private int restInk;
+    private boolean startsLine;
+    /** The room its words have beside others, kept while it starts a line. */
+    private int restStart, restEnd;
 
     public GlassButton(Context context, AttributeSet attrs) {
         super(context, attrs);
@@ -60,6 +63,34 @@ public class GlassButton extends MaterialButton {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) setDefaultFocusHighlightEnabled(false);
         constructed = true;
         applyLook();
+    }
+
+    /** Whether this is the quiet kind, whose words alone show while nothing is on it. */
+    boolean isLink() {
+        return link;
+    }
+
+    /**
+     * A link that starts a line of its own has less room around its words. With them on the page's margin its box and ring then still end
+     * inside the narrowest one, and a finger has as much as before. It is measured as it stands beside others when this is called.
+     */
+    void setStartsLine(boolean starts) {
+        if (starts == startsLine) return;
+        startsLine = starts;
+        if (!starts) {
+            setPaddingRelative(restStart, getPaddingTop(), restEnd, getPaddingBottom());
+            return;
+        }
+        restStart = getPaddingStart();
+        restEnd = getPaddingEnd();
+        int words = getMeasuredWidth() - restStart - restEnd;
+        int room = getResources().getDimensionPixelSize(R.dimen.nj_space_s);
+        int touch = getResources().getDimensionPixelSize(R.dimen.touch_target);
+        setPaddingRelative(room, getPaddingTop(), Math.max(room, touch - room - words), getPaddingBottom());
+    }
+
+    boolean startsLine() {
+        return startsLine;
     }
 
     /** A button that cannot be pressed keeps its shape and fades its words, so nothing around it moves. */

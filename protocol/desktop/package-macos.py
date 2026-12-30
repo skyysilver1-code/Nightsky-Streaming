@@ -8,7 +8,6 @@ import platform
 import plistlib
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -20,10 +19,27 @@ WORKSPACE = DESKTOP.parent
 DESKTOP_MEDIA = WORKSPACE / "desktop-media"
 ROOT = WORKSPACE.parent
 RUST_TARGETS = {"arm64": "aarch64-apple-darwin", "x86_64": "x86_64-apple-darwin"}
+# Bundle identifier kept stable across upgrades so macOS TCC grants (Local Network,
+# Microphone, Bluetooth, Input Monitoring) survive updates.
+BUNDLE_ID = "io.github.ramazankara.nightjar.macos"
+DEFAULT_ENTITLEMENTS = DESKTOP / "packaging/macos/entitlements.plist"
 # The USB helper beside Nightjar (nightjar-desktop-usb's NAME and LABEL), which an
 # administrator installs to run as root.
 USB_HELPER = "nightjar-usb-helper"
 USB_HELPER_ID = "io.github.ramazankara.nightjar.usb-helper"
+
+
+def codesign_command(sign_identity, target, *, identifier=None, entitlements=None):
+    """Builds the `codesign` invocation for ad-hoc or notarization-ready Developer ID signing."""
+    cmd = ["codesign", "--force", "--sign", sign_identity]
+    if sign_identity != "-":
+        cmd += ["--options", "runtime", "--timestamp"]
+        if entitlements is not None:
+            cmd += ["--entitlements", str(entitlements)]
+    if identifier is not None:
+        cmd += ["--identifier", identifier]
+    cmd.append(str(target))
+    return cmd
 
 
 def build_info_plist(version, minimum):
@@ -124,6 +140,21 @@ def add_library(source, frameworks):
     return target
 
 
+def build_icns(artwork, icns, work):
+    """Packs the macOS artwork into `icns` with Apple's iconutil, through an .iconset in `work`.
+
+    Use iconutil's native encoding for the 16 and 32 pixel standard-display icons.
+    Hand-packed PNGs there showed as coloured noise in System Settings.
+    """
+    iconset = work / "Nightjar.iconset"
+    iconset.mkdir()
+    # The last one, 512pt@2x, is the 1024 pixel picture of the Retina Dock and Finder (nightjar#270).
+    for points in (16, 32, 128, 256, 512):
+        shutil.copyfile(artwork / f"{points}.png", iconset / f"icon_{points}x{points}.png")
+        shutil.copyfile(artwork / f"{points * 2}.png", iconset / f"icon_{points}x{points}@2x.png")
+    subprocess.run(["iconutil", "--convert", "icns", "--output", icns, iconset], check=True)
+
+
 def minimum_version(binary):
     text = output("vtool", "-show-build", binary)
     minimums = re.findall(r"^\s*minos\s+([0-9.]+)", text, re.MULTILINE)
@@ -168,6 +199,10 @@ def main():
                         help="Apple silicon: bundle the Vulkan loader and KosmicKrisp from macos-vulkan.sh's prefix")
     parser.add_argument("--pyrowave-sdk", type=Path, metavar="FOLDER",
                         help="bundle libpyrowave-shared.dylib from build-pyrowave-sdk.sh's output folder")
+    parser.add_argument("--sign-identity", default="-",
+                        help="codesign identity (default: '-' ad-hoc; Developer ID enables Hardened Runtime)")
+    parser.add_argument("--entitlements", type=Path,
+                        help="Hardened Runtime entitlements plist for Developer ID signing")
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("build the app on macOS with the Xcode Command Line Tools")
@@ -252,19 +287,18 @@ def main():
         # The upscaling pass (metal/upscale.metal) carries AMD FSR 1 and Qualcomm SGSR 1 code.
         for notice in ("NOTICE-FSR1.txt", "NOTICE-SGSR1.txt"):
             shutil.copy2(ROOT / "app/src/main/assets" / notice, notices)
-        # ICNS stores the macOS HIG PNG directly for these standard and Retina sizes, including
-        # ic10 (1024x1024) for 512pt@2x Retina Dock and Finder rendering (nightjar#270).
-        chunks = []
-        for tag, size in (("icp4", 16), ("icp5", 32), ("icp6", 64), ("ic07", 128),
-                          ("ic08", 256), ("ic09", 512), ("ic10", 1024), ("ic11", 32),
-                          ("ic12", 64), ("ic13", 256), ("ic14", 512)):
-            png = (DESKTOP / f"packaging/icons/macos/{size}.png").read_bytes()
-            chunks.append(struct.pack(">4sI", tag.encode(), len(png) + 8) + png)
-        data = b"".join(chunks)
-        (resources / "Nightjar.icns").write_bytes(struct.pack(">4sI", b"icns", len(data) + 8) + data)
+        build_icns(DESKTOP / "packaging/icons/macos", resources / "Nightjar.icns", work)
         shutil.copytree(prefix / "licenses", notices, dirs_exist_ok=True)
         shutil.copy2(DESKTOP_MEDIA / "macos-deps.sh", notices / "media-sources.sh")
         libs = bundle_libraries(binary, frameworks, prefix)
+        if env.get("RUBYLIGHT_NETWORK_SDKS") == "1":
+            sdk = work / "networks"
+            sdk_env = dict(env, GOARCH="amd64" if arch == "x86_64" else "arm64", CC=f"clang -arch {arch}")
+            subprocess.run([sys.executable, WORKSPACE / "traverse/build_networks.py", sdk],
+                           env=sdk_env, check=True)
+            for name in ("librltsnet.dylib", "libzt.dylib"):
+                libs.append(add_library(sdk / name, frameworks))
+                shutil.copy2(sdk / f"{name}.notices.txt", notices)
         # Loaded at run time, not linked: the PyroWave SDK, the Vulkan loader (macOS 13, so an older
         # Mac starts and decodes on the processor) and KosmicKrisp (macOS 26, Metal 4), which is the
         # one library allowed a newer minimum than the app's: only the loader opens it, on a Mac
@@ -296,12 +330,29 @@ def main():
         info = build_info_plist(version, minimum)
         with (contents / "Info.plist").open("wb") as plist:
             plistlib.dump(info, plist)
+        entitlements = args.entitlements
+        if args.sign_identity != "-" and entitlements is None and DEFAULT_ENTITLEMENTS.is_file():
+            entitlements = DEFAULT_ENTITLEMENTS
         for lib in libs:
-            subprocess.run(["codesign", "--force", "--sign", "-", lib], check=True)
+            subprocess.run(codesign_command(args.sign_identity, lib), check=True)
+        if env.get("RUBYLIGHT_NETWORK_SDKS") == "1":
+            subprocess.run([sys.executable, WORKSPACE / "traverse/macos_networks.py",
+                            app, arch, "--refresh"], check=True)
         # Signed before the app that holds it, and under its own name: the installed copy keeps
         # this signature, without which Apple silicon runs nothing.
-        subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", USB_HELPER_ID, helper], check=True)
-        subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
+        subprocess.run(
+            codesign_command(args.sign_identity, helper, identifier=USB_HELPER_ID),
+            check=True,
+        )
+        subprocess.run(
+            codesign_command(
+                args.sign_identity,
+                app,
+                identifier=BUNDLE_ID,
+                entitlements=entitlements,
+            ),
+            check=True,
+        )
         subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
         if arch == host and output(binary, "--version") != f"Nightjar {version}":
             raise RuntimeError("The packaged executable did not report the built version")

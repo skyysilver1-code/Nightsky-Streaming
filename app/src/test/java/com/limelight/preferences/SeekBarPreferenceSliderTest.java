@@ -46,7 +46,8 @@ public class SeekBarPreferenceSliderTest {
             for (int event = parser.getEventType(); event != XmlPullParser.END_DOCUMENT; event = parser.next()) {
                 if (event != XmlPullParser.START_TAG) continue;
                 boolean sharpening = parser.getName().equals(SharpeningStrengthPreference.class.getName());
-                if (!sharpening && !parser.getName().equals(SeekBarPreference.class.getName())) continue;
+                if (!sharpening && !parser.getName().equals(SeekBarPreference.class.getName())
+                        && !parser.getName().equals(BitrateSeekBarPreference.class.getName())) continue;
                 AttributeSet attrs = Xml.asAttributeSet(parser);
                 String key = attrs.getAttributeValue(ANDROID, "key");
                 int max = attrs.getAttributeIntValue(ANDROID, "max", 100);

@@ -104,6 +104,8 @@ pub enum Feature {
     /// microphone and nothing else. Known only after [`super::HostCapabilities::with_native`], and
     /// only for a device with the launch permission.
     MicOnly,
+    /// Receive the PC's sound without video, microphone or input.
+    SpeakersOnly,
     /// Moving the running game's stream to this device (`POST /session/continue-here`).
     ContinueHere,
     /// Play over the internet (`RustHostInternetPlayVersion`): the host publishes rendezvous
@@ -124,6 +126,12 @@ pub enum Feature {
     /// appear only while the host's `quick_suspend` setting is on; known only after
     /// [`super::HostCapabilities::with_native`], and only with Launch or Host control.
     QuickSuspend,
+    /// The dedicated guarded launch route, never an ordinary replacement.
+    PauseAndPlay,
+    /// Native Quit with an explicit foreground launch and both grants.
+    TargetedQuit,
+    /// Restore display and audio only for the confirmed foreground game.
+    TargetedEnd,
     /// Stream DVR (0x554A): save the last seconds of the stream as a clip on the host PC, or
     /// record it. Needs `StreamDvrVersion` 1 in serverinfo and `stream.dvr` in the native
     /// features, so it is known only after [`super::HostCapabilities::with_native`]. Whether
@@ -194,6 +202,10 @@ pub enum Feature {
     /// active host displays and move the caller's eligible stream between them. Known only after
     /// [`super::HostCapabilities::with_native`], and only with View or Launch.
     MonitorSwitch,
+    /// Naming the monitor a stream starts on (`session.launch_monitor` in native features): list
+    /// the PC's monitors before a launch and send one with it. Known only after
+    /// [`super::HostCapabilities::with_native`], and only with Launch.
+    LaunchMonitor,
     /// Lossless Scaling's generated frames for the running game (`session.frame_generation` in
     /// native features): listed only while the PC has Lossless Scaling, with View or Launch.
     FrameGeneration,
@@ -221,7 +233,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 85] = [
+    pub const ALL: [Feature; 90] = [
         Feature::Permissions,
         Feature::OtpPairing,
         Feature::Clipboard,
@@ -271,6 +283,7 @@ impl Feature {
         Feature::SharedFolders,
         Feature::Coop,
         Feature::MicOnly,
+        Feature::SpeakersOnly,
         Feature::ContinueHere,
         Feature::InternetPlay,
         Feature::PcRestart,
@@ -279,6 +292,9 @@ impl Feature {
         Feature::HostUpdate,
         Feature::PairingApprove,
         Feature::QuickSuspend,
+        Feature::PauseAndPlay,
+        Feature::TargetedQuit,
+        Feature::TargetedEnd,
         Feature::StreamDvr,
         Feature::AwayWakeRelay,
         Feature::StreamDoctorV2,
@@ -301,6 +317,7 @@ impl Feature {
         Feature::WifiKeepAwake,
         Feature::PrivacyCurtain,
         Feature::MonitorSwitch,
+        Feature::LaunchMonitor,
         Feature::FrameGeneration,
         Feature::DvrDownload,
         Feature::WorkstationAgent,
@@ -397,6 +414,8 @@ pub struct Evidence {
     pub network_path_version: i32,
     pub controller_preparation: bool,
     pub current_game_uuid: bool,
+    /// Absent on older hosts. A paired host advertises "none" while idle.
+    pub game_quit_target: Option<String>,
     pub cursor_shape_version: i32,
     /// `FrameWarpVersion`: listed only by hosts before 7.0.
     pub frame_warp_version: i32,
@@ -465,6 +484,8 @@ pub struct Evidence {
     pub view_permission: bool,
     /// `session.mic_only` in the native features, with the launch permission.
     pub mic_only_offered: bool,
+    /// Native speakers-only mode with both View and Launch permission.
+    pub speakers_only_offered: bool,
     pub continue_here_offered: bool,
     /// `power.restart`, `power.shutdown`, `power.hibernate` in native features, and their grants.
     pub restart_offered: bool,
@@ -481,6 +502,12 @@ pub struct Evidence {
     pub quick_suspend_version: i32,
     /// `session.quick_suspend` in native features, with Launch or Host control.
     pub quick_suspend_offered: bool,
+    /// Both session features and the permission to launch games.
+    pub pause_and_play_offered: bool,
+    /// The native action requires Launch and Host control.
+    pub targeted_quit_offered: bool,
+    /// The scoped End action requires Launch.
+    pub targeted_end_offered: bool,
     /// `stream.dvr` in native features.
     pub stream_dvr_offered: bool,
     /// `wake.relay` in native features, with the launch permission or Host control.
@@ -533,6 +560,8 @@ pub struct Evidence {
     pub privacy_curtain_offered: bool,
     /// `session.monitor_switch` in native features, with View or Launch.
     pub monitor_switch_offered: bool,
+    /// `session.launch_monitor` in native features, with Launch.
+    pub launch_monitor_offered: bool,
     /// `session.frame_generation` in native features, with View or Launch.
     pub frame_generation_offered: bool,
     /// `stream.dvr.download` in native features, with View or Launch.

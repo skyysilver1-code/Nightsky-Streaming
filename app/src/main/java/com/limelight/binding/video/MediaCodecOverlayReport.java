@@ -35,8 +35,8 @@ final class MediaCodecOverlayReport {
         r.streamStartMs = -1;
         VulkanRendererBridge vulkan = r.vulkanRenderer;
         // The last stats window's presents, which flipStatsWindow has not taken yet.
+        r.vulkanHelper.report.drain(r, vulkan);
         r.activeWindowVideoStats.totalFramesRendered += r.pendingRenderedFrames.getAndSet(0);
-        if (vulkan != null) r.activeWindowVideoStats.totalFramesRendered += vulkan.takePresentedFrames();
         VideoStats total = new VideoStats();
         total.add(r.globalVideoStats);
         total.add(r.activeWindowVideoStats);
@@ -48,8 +48,16 @@ final class MediaCodecOverlayReport {
         String vulkanLine = vulkan != null ? vulkan.getDiagnosticsText() : null;
         if (vulkanLine == null) vulkanLine = r.vulkanHelper.vulkanDiagnostics;
         r.vulkanHelper.vulkanDiagnostics = null;
+        String vulkanUse = r.vulkanHelper.report.takeRowPart();
         String directHdr10PlusLine = describeDirectHdr10Plus(r);
+        String customFlagsSummary = describeCustomFlags(r);
         String picture = describePicture(r);
+        boolean hdrStream = r.prefs.enableHdr || Boolean.TRUE.equals(r.currentHdrMode) || r.vulkanHelper.hdrBeforeSdr != null;
+        String hdrDisplayLine = hdrStream ? r.hdrDisplayDiagnostics.summary(r.outputDisplay) : null;
+        HdrDisplayDiagnostics.StaticMetadataState beforeSdr = r.vulkanHelper.metadataBeforeSdr;
+        String hdrMetaLine = hdrStream && !pyroWave && r.packing == null
+                ? "hdr meta " + (beforeSdr != null && !Boolean.TRUE.equals(r.currentHdrMode)
+                        ? beforeSdr.label + ", SDR at the end" : r.hdrStaticMetadataState.get().label) : null;
         String row = Instant.ofEpochMilli(startMs).truncatedTo(ChronoUnit.SECONDS) + " " +
                 (SystemClock.uptimeMillis() - r.streamStartUptimeMs) / 1000 + " s" +
                 " | " + (pyroWave ? "PyroWave" : r.activeDecoderName + " " + configuredMime(r)) +
@@ -57,8 +65,11 @@ final class MediaCodecOverlayReport {
                 " HDR " + onOff(Boolean.TRUE.equals(r.currentHdrMode) || r.vulkanHelper.hdrBeforeSdr != null) +
                 (r.getPreferredColorRange() == MoonBridge.COLOR_RANGE_FULL ? " full range" : "") +
                 " | picture " + picture +
+                (hdrDisplayLine != null ? " | " + hdrDisplayLine : "") +
+                (hdrMetaLine != null ? " | " + hdrMetaLine : "") +
                 " | engine " + StreamEngine.label() +
                 " | low latency " + onOff(lowLatency) + ", vendor " + describeVendor(r) +
+                (customFlagsSummary != null ? ", custom flags " + customFlagsSummary : "") +
                 ", hints " + onOff(r.prefs.phonePerformanceHints) + ", RFI " + onOff(rfi) +
                 ", keyframe net " + onOff(safetyNet != null) +
                 " | frames in " + r.numFramesIn + " out " + r.numFramesOut + " rendered " + total.totalFramesRendered +
@@ -73,12 +84,14 @@ final class MediaCodecOverlayReport {
                 ", input buffer " + r.telemetry.inputBufferBytes + " B, " + r.telemetry.receiveBufferStats() +
                 " | output " + (output == null ? "none" : FullRangePolicy.outputDescription(output)) +
                 (directHdr10PlusLine != null ? " | " + directHdr10PlusLine : "") +
+                (vulkanUse != null ? " | " + vulkanUse : "") +
                 (vulkanLine != null ? " | " + vulkanLine : "") +
                 " | hottest " + thermalName(r.hottestThermalLevel) + ", thermal protection " + onOff(r.prefs.thermalProtection);
         RecentStreams.add(row);
         logStreamSummary(row);
         r.vulkanHelper.hdr10PlusSeen = false;
         r.vulkanHelper.hdrBeforeSdr = null;
+        r.vulkanHelper.metadataBeforeSdr = null;
         r.repairCounts = null;
         r.hottestThermalLevel = ThermalMonitor.NORMAL;
     }
@@ -135,7 +148,10 @@ final class MediaCodecOverlayReport {
 
     /** Before the PC's switch to SDR resets what {@link #describeHdr} reads: the row is about all of the stream. */
     static void noteHdrBeforeSdr(MediaCodecDecoderRenderer r) {
-        if (Boolean.TRUE.equals(r.currentHdrMode)) r.vulkanHelper.hdrBeforeSdr = describeHdr(r);
+        if (Boolean.TRUE.equals(r.currentHdrMode)) {
+            r.vulkanHelper.hdrBeforeSdr = describeHdr(r);
+            r.vulkanHelper.metadataBeforeSdr = r.hdrStaticMetadataState.get();
+        }
     }
 
     private static String describePacing(MediaCodecDecoderRenderer r) {
@@ -146,7 +162,7 @@ final class MediaCodecOverlayReport {
         int pacing = r.prefs.framePacing;
         return "pacing " + (pacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY ? (r.prefs.ultraLowLatency ? "ultra low latency" : "low latency") :
                 pacing == PreferenceConfiguration.FRAME_PACING_BALANCED ? "balanced" :
-                pacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS ? "FPS limit" :
+                pacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS ? "frame rate limit" :
                 pacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ? "smoothest" : "mode " + pacing) +
                 (pacing == PreferenceConfiguration.FRAME_PACING_BALANCED ? " (release passes as outputs came out " +
                         r.balancedOnOutput + ", outputs queued for vsync " + r.balancedOnVsync + ")" : "") +
@@ -291,7 +307,7 @@ final class MediaCodecOverlayReport {
         }
         if (bitrateKbps > 0) {
             if (any) sb.append(" · ");
-            sb.append(bitrateKbps).append(" kbps");
+            sb.append(java.math.BigDecimal.valueOf(bitrateKbps, 3).stripTrailingZeros().toPlainString()).append(" Mbps");
             any = true;
         }
         if (channels > 0) {
@@ -325,7 +341,7 @@ final class MediaCodecOverlayReport {
         float[] frameRates = r.frameLatencyStats.getFrameRates(System.nanoTime());
         // Rendered FPS counts frames submitted for display, like other Moonlight clients;
         // compositor confirmations (stage 2) only feed the latency diagnostics.
-        String shownFps = MediaCodecTelemetry.metric(PerformanceOverlay.renderedFps(frameRates), " FPS");
+        String shownFps = MediaCodecTelemetry.metric(PerformanceOverlay.renderedFps(frameRates), " fps");
         float displayDropPercent = r.frameLatencyStats.getDisplayDropPercent(System.nanoTime());
         boolean mediaCodec = (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) == 0;
         long rttInfo = MoonBridge.getEstimatedRttInfo();
@@ -339,7 +355,7 @@ final class MediaCodecOverlayReport {
         String color = Boolean.TRUE.equals(r.currentHdrMode) ?
                 HdrFormatPolicy.overlayWord(r.announcedHdrFormat, r.dolbyVisionActive, hdr10PlusActive) :
                 Sdr10Policy.overlayColor((r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0, r.codecSelector.sdr10, r.currentHdrMode);
-        String stream = r.reconfigure.streamWidth + "×" + r.reconfigure.streamHeight + " · " + codec + " · " + color;
+        String stream = r.reconfigure.streamWidth + " × " + r.reconfigure.streamHeight + " · " + codec + " · " + color;
         StringBuilder video = new StringBuilder();
         video.append(stream).append('\n');
         video.append(r.context.getString(R.string.perf_overlay_resolution_source, r.context.getString(
@@ -358,7 +374,7 @@ final class MediaCodecOverlayReport {
         video.append(r.context.getString(R.string.perf_overlay_shownfps, shownFps)).append('\n');
         if (frameRates[2] >= 0) {
             video.append(r.context.getString(R.string.perf_overlay_onscreenfps,
-                    MediaCodecTelemetry.metric(frameRates[2], " FPS"))).append('\n');
+                    MediaCodecTelemetry.metric(frameRates[2], " fps"))).append('\n');
         }
         video.append(PerformanceOverlay.displayDropsText(r.context, displayDropPercent)).append('\n');
         long vsyncNs;
@@ -413,22 +429,23 @@ final class MediaCodecOverlayReport {
                         r.refreshSlots.shared() + r.shownAtOnce.unseen()) : null;
         if (dropsLine != null) decode.append('\n').append(dropsLine);
         decode.append('\n').append(r.vulkanHelper.upscalingStats());
+        DeviceFrameGeneration generation = r.vulkanHelper.frameGeneration;
+        String generationLine = generation == null ? null :
+                generation.overlayLine(r.context, PerformanceOverlay.renderedFps(frameRates));
+        if (generationLine != null) decode.append('\n').append(generationLine).append(generation.debugDetail());
         String audioLine = formatAudioDiagnosticsLine(
                 t.audioCodec, t.audioBitrateKbps, t.audioChannels, t.audioSampleRateHz, t.audioBitDepth);
         if (audioLine != null) decode.append('\n').append(audioLine);
         decode.append('\n').append(t.thermalStats());
         MoonBridge.tickCaptureClockProbe();
         long[] captureLatencyBuf = new long[4];
-        String captureLatencyHudLine = null;
-        String captureLatencyShort = null;
+        String displayLatency = null;
         if (MoonBridge.captureLatencyStats(captureLatencyBuf)) {
-            boolean displayConfirmed = captureLatencyBuf[0] != 0;
-            captureLatencyHudLine = PerformanceOverlay.captureLatencyLine(
-                    r.context, displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3], false);
-            captureLatencyShort = PerformanceHudConfig.shortCaptureLatency(
-                    r.context, displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[3]);
+            displayLatency = PerformanceOverlay.captureDisplayLine(r.context,
+                    captureLatencyBuf[0] != 0 && r.frameLatencyStats.displayTimesUsable(),
+                    captureLatencyBuf[1], captureLatencyBuf[3]);
             String captureLatencyDebugLine = PerformanceOverlay.captureLatencyLine(
-                    displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3], true);
+                    captureLatencyBuf[0] != 0, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3]);
             if (captureLatencyDebugLine != null) {
                 decode.append('\n').append(captureLatencyDebugLine);
             }
@@ -442,7 +459,9 @@ final class MediaCodecOverlayReport {
                 networkMs, varianceMs, t.shownHostProcessingMs,
                 PerformanceOverlay.average(timings, FrameLatencyStats.HOST_SENT_STAGE), t.shownDecodeTimeMs,
                 PerformanceOverlay.average(timings, 2), !mediaCodec);
+        statsText = PerformanceOverlay.withLine(statsText, displayLatency);
         statsText = PerformanceOverlay.withDecoderDrops(r.context, statsText, fps.decoderDrops);
+        statsText = PerformanceOverlay.withLine(statsText, generationLine);
         statsText = PerformanceOverlay.withLine(statsText, t.heatLine());
         statsText = PerformanceOverlay.withLine(statsText, t.batteryLine());
         float healthFps = PerformanceOverlay.healthFps(frameRates);
@@ -466,9 +485,8 @@ final class MediaCodecOverlayReport {
                 t.shownDecodeTimeMs,
                 PerformanceOverlay.average(timings, 2),
                 !mediaCodec,
-                captureLatencyHudLine,
-                captureLatencyShort,
-                fps.decoderDrops));
+                fps.decoderDrops,
+                r.frameLatencyStats.displayedInterval(System.nanoTime())));
         r.perfListener.onPerfUpdate(video.toString(), network, decode.toString(),
                 statsText,
                 PerformanceOverlay.compactText(r.context, PerformanceOverlay.renderedFps(frameRates),
@@ -532,9 +550,9 @@ final class MediaCodecOverlayReport {
         str += "RFI active: " + renderer.refFrameInvalidationActive + delimiter;
         str += "Using modern SPS patching: " + (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) + delimiter;
         str += "Fused IDR frames: " + renderer.decodeLoop.fusedIdrFrame + delimiter;
-        str += "Video dimensions: " + renderer.initialWidth + "x" + renderer.initialHeight + delimiter;
-        str += "FPS target: " + renderer.refreshRate + delimiter;
-        str += "Bitrate: " + renderer.prefs.bitrate + " Kbps" + delimiter;
+        str += "Video dimensions: " + renderer.initialWidth + " × " + renderer.initialHeight + delimiter;
+        str += "Target: " + renderer.refreshRate + " fps" + delimiter;
+        str += "Bitrate: " + com.limelight.ui.BitrateSlider.text(renderer.context, renderer.prefs.bitrate) + delimiter;
         str += "CSD stats: " + renderer.numVpsIn + ", " + renderer.numSpsIn + ", " + renderer.numPpsIn + delimiter;
         str += "Frames in-out: " + renderer.numFramesIn + ", " + renderer.numFramesOut + delimiter;
         str += "Total frames received: " + renderer.globalVideoStats.totalFramesReceived + delimiter;
@@ -562,9 +580,9 @@ final class MediaCodecOverlayReport {
         MediaCodecInfo.VideoCapabilities caps = codec.getCapabilitiesForType(mime).getVideoCapabilities();
         String s = label + " supported width range: " + caps.getSupportedWidths() + delimiter;
         try {
-            return s + label + " achievable FPS range: " + caps.getAchievableFrameRatesFor(width, height) + delimiter;
+            return s + label + " achievable frame rate range: " + caps.getAchievableFrameRatesFor(width, height) + delimiter;
         } catch (IllegalArgumentException e) {
-            return s + label + " achievable FPS range: UNSUPPORTED!" + delimiter;
+            return s + label + " achievable frame rate range: UNSUPPORTED!" + delimiter;
         }
     }
 
@@ -617,6 +635,17 @@ final class MediaCodecOverlayReport {
         } else if ("fallback".equals(offReason)) {
             appendLine(out, "Vendor low-latency keys: off on " + decoder +
                     " (not applied after configure fallback)");
+        }
+        if (!r.session.customDecoderFlagsApplied.isEmpty()) {
+            appendLine(out, "Custom decoder flags active: " +
+                    MediaCodecTelemetry.describeKeys(r.session.customDecoderFlagsApplied));
+        } else if (!r.session.customDecoderFlagsDropped.isEmpty()) {
+            appendLine(out, "Custom decoder flags dropped after configure rejection: " +
+                    MediaCodecTelemetry.describeKeys(r.session.customDecoderFlagsDropped));
+        }
+        if (!r.session.customDecoderFlagsSkipped.isEmpty()) {
+            appendLine(out, "Custom decoder flags skipped: " +
+                    MediaCodecTelemetry.describeKeys(r.session.customDecoderFlagsSkipped));
         }
         if (r.fullRangeVulkanActive && r.vulkanRenderer != null && !"vulkan".equals(offReason)) {
             appendLine(out, "Full color range: decoder fell back to Vulkan rendering");
@@ -718,6 +747,19 @@ final class MediaCodecOverlayReport {
             case MediaFormat.COLOR_TRANSFER_HLG: return "HLG";
             default: return String.valueOf(transfer);
         }
+    }
+
+    private static String describeCustomFlags(MediaCodecDecoderRenderer r) {
+        if (!r.session.customDecoderFlagsApplied.isEmpty()) {
+            return MediaCodecTelemetry.describeKeys(r.session.customDecoderFlagsApplied);
+        }
+        if (!r.session.customDecoderFlagsDropped.isEmpty()) {
+            return "dropped (" + MediaCodecTelemetry.describeKeys(r.session.customDecoderFlagsDropped) + ")";
+        }
+        if (!r.session.customDecoderFlagsSkipped.isEmpty()) {
+            return "skipped (" + MediaCodecTelemetry.describeKeys(r.session.customDecoderFlagsSkipped) + ")";
+        }
+        return null;
     }
 
     private static void appendLine(StringBuilder out, String line) {

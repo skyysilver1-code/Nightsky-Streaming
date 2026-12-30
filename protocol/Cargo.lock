@@ -888,8 +888,6 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.37.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9275ca5cc35a6b7c94e0e8cedf22542f66cb0cf45ed8ab2657c78ff49fec7268"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1689,6 +1687,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "cbc",
+ "if-addrs",
  "libc",
  "nightjar-policy",
  "proptest",
@@ -1720,6 +1719,7 @@ dependencies = [
  "accesskit_macos",
  "accesskit_unix",
  "accesskit_windows",
+ "core-graphics",
  "core-text",
  "directories",
  "egui",
@@ -1802,6 +1802,7 @@ dependencies = [
  "image",
  "nightjar-desktop-config",
  "nightjar-policy",
+ "qrcodegen",
  "rubylight-native-api",
  "rubylight-protocol",
  "serde_json",
@@ -1825,6 +1826,7 @@ dependencies = [
  "rubylight-protocol",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -2425,6 +2427,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2670,7 +2678,9 @@ dependencies = [
 name = "rubylight-traverse"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "ring",
+ "serde_json",
  "socket2",
 ]
 

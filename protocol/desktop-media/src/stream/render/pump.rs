@@ -14,7 +14,7 @@ pub(super) fn setup_size(setup: &session::VideoSetup) -> (i32, i32) {
 }
 
 /// One refresh of a display refreshing `refresh_hz` times a second, in microseconds.
-pub(super) fn refresh_period_us(refresh_hz: f32) -> u64 {
+pub(in crate::stream) fn refresh_period_us(refresh_hz: f32) -> u64 {
     (1_000_000.0 / refresh_hz.max(1.0)) as u64
 }
 
@@ -28,7 +28,7 @@ const SWITCH_GRACE: Duration = Duration::from_secs(1);
 /// `SWITCH_GRACE` after a change the one before it.
 pub(in crate::stream) struct StreamSizes {
     /// The size last sent to the PC; the stream menu's unapplied edits are not.
-    asked: (i32, i32),
+    pub(in crate::stream) asked: (i32, i32),
     /// The negotiated size, then each size asked for that the PC confirmed.
     current: (i32, i32),
     /// The size before `current`, and when `current` was confirmed.
@@ -282,6 +282,7 @@ impl Streaming {
         .map(|host| {
             crate::usb::Panel::new(
                 session.usb_forwarder(host, || {}),
+                settings.usb_auto_forwarding,
                 settings.usb_auto.clone(),
                 settings.usb_ignored.clone(),
             )
@@ -461,9 +462,7 @@ impl Streaming {
                 );
                 self.stream_rate_changed(before.fps_millihz);
             }
-            let quality_on = self.quality_mode != QualityMode::Off;
-            self.quality_policy = None;
-            self.quality_mode = QualityMode::Off;
+            let quality_on = self.quality_policy.take().is_some();
             self.show_toast(unconfirmed_mode_toast(quality_on));
         }
         if self.facts.clock_sync && self.last_probe.elapsed() >= Duration::from_millis(250) {
@@ -486,14 +485,23 @@ impl Streaming {
         let late_commit = self.kms_late_commit_at_us(now_us);
         #[cfg(not(target_os = "linux"))]
         let late_commit: Option<u64> = None;
-        if late_commit.is_none()
+        let redraw_waits = self
+            .needs_redraw
+            .then(|| self.frame_gen_redraw_waits_us(now_us))
+            .flatten();
+        #[cfg(target_os = "linux")]
+        let turn = self.glass_turn_us(now_us);
+        #[cfg(not(target_os = "linux"))]
+        let turn: Option<u64> = None;
+        let redraws = late_commit.is_none()
             && seen
+            && redraw_waits.is_none()
             && needs_immediate_redraw(
                 self.needs_redraw,
                 self.skipped_picture.is_some(),
                 self.skipped.due_us(),
-            )
-        {
+            );
+        if redraws && turn.is_none() {
             return Wait::Now;
         }
         let due = match (self.pacer.next_due(), self.skipped.due_us()) {
@@ -511,20 +519,36 @@ impl Streaming {
             .as_ref()
             .filter(|_| seen)
             .and_then(|warp| warp.repeat_due_us(refresh_period_us(self.active_refresh_hz())));
-        let due = match (due, repeat) {
+        let mut due = match (due, repeat) {
             (Some(due), Some(repeat)) => Some(due.min(repeat)),
             (due, repeat) => due.or(repeat),
         };
+        // Frame generation's next refresh to fill, and a redraw that waits for it no longer.
+        for fill in [self.frame_gen_due_us(now_us), redraw_waits] {
+            due = match (due, fill.filter(|_| seen)) {
+                (Some(due), Some(fill)) => Some(due.min(fill)),
+                (due, fill) => due.or(fill),
+            };
+        }
         // The held picture again, before a VRR panel refreshes by itself.
-        let keep = self
-            .keeper
-            .as_ref()
-            .filter(|_| seen && self.keeper_on && self.keeper_repeats)
-            .and_then(|keeper| keeper.due_us(self.next_picture_us()));
+        let keep = seen.then(|| self.lfc_look_us(now_us)).flatten();
         let due = match (due, keep) {
             (Some(due), Some(keep)) => Some(due.min(keep)),
             (due, keep) => due.or(keep),
         };
+        // And for the desktop's pointer on a VRR screen.
+        #[cfg(any(windows, target_os = "linux"))]
+        let due = match (due, self.pointer_due_us().filter(|_| seen)) {
+            (Some(due), Some(pointer)) => Some(due.min(pointer)),
+            (due, pointer) => due.or(pointer),
+        };
+        // And before such a screen refreshes by itself, for an even rhythm.
+        #[cfg(target_os = "linux")]
+        let due = match (due, self.even_due_us(now_us).filter(|_| seen)) {
+            (Some(due), Some(even)) => Some(due.min(even)),
+            (due, even) => due.or(even),
+        };
+        let due = in_turn(due, redraws, turn);
         let wait = match due {
             Some(due) => {
                 if due <= now_us {
@@ -671,9 +695,34 @@ fn needs_immediate_redraw(
     needs_redraw && !has_skipped_picture && skipped_due.is_none()
 }
 
+/// When the next present may go out: what is `due`, and a redraw at once, but neither before the
+/// screen took the last present (`turn`).
+fn in_turn(due: Option<u64>, redraws: bool, turn: Option<u64>) -> Option<u64> {
+    match (due, turn) {
+        (_, Some(turn)) if redraws => Some(turn),
+        (Some(due), Some(turn)) => Some(due.max(turn)),
+        _ => due,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::needs_immediate_redraw;
+    use super::{in_turn, needs_immediate_redraw};
+
+    #[test]
+    fn nothing_goes_out_before_its_turn() {
+        for due in [None, Some(50), Some(200)] {
+            assert_eq!(in_turn(due, false, None), due);
+            assert_eq!(
+                in_turn(due, true, Some(100)),
+                Some(100),
+                "a redraw: {due:?}"
+            );
+        }
+        assert_eq!(in_turn(None, false, Some(100)), None, "nothing to show");
+        assert_eq!(in_turn(Some(50), false, Some(100)), Some(100));
+        assert_eq!(in_turn(Some(200), false, Some(100)), Some(200));
+    }
 
     #[test]
     fn immediate_redraw_wakes_only_without_pending_skipped_frame_or_backoff() {

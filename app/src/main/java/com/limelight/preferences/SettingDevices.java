@@ -11,7 +11,7 @@ import com.limelight.binding.audio.MicRoute;
 
 /**
  * What this device has that some settings act on, for the rows Settings shows only where they can do something
- * (SettingRules.whenApplies). Asked each time the rows are placed: an attached mouse or keyboard shows its rows at once.
+ * (SettingRules.idle). Asked each time the rows are placed: an attached mouse or keyboard shows its rows at once.
  * Where Android cannot tell, the answer is yes, so a row stays rather than hiding on a guess.
  */
 interface SettingDevices {
@@ -65,9 +65,11 @@ interface SettingDevices {
             }
 
             @Override public boolean keyboard() {
-                int gameController = InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK;
+                // Keyboards and gamepads share SOURCE_CLASS_BUTTON. Match each complete source.
                 return any(app, device -> device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC &&
-                        device.supportsSource(InputDevice.SOURCE_KEYBOARD) && (device.getSources() & gameController) == 0);
+                        device.supportsSource(InputDevice.SOURCE_KEYBOARD) &&
+                        !device.supportsSource(InputDevice.SOURCE_GAMEPAD) &&
+                        !device.supportsSource(InputDevice.SOURCE_JOYSTICK));
             }
 
             @Override public boolean leAudioEarbuds() {

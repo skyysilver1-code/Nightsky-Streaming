@@ -12,7 +12,9 @@ use nightjar_policy::http::{
 
 use crate::menu_style;
 use crate::strings::{en, tr, trf};
-use crate::ui::{Combo, Tone};
+use crate::ui::{Combo, Tone, clicked_for};
+
+pub mod live_bitrate;
 
 const MIN_KBPS: u32 = 500;
 const MAX_KBPS: u32 = nightjar_policy::bitrate::MAX_BITRATE_KBPS;
@@ -75,17 +77,10 @@ fn ceiling_for(max_kbps: u32) -> u32 {
     }
 }
 
-/// How many steps a slider up to `max_kbps` has: its positions run from 0 to this.
+/// How many steps a slider up to `max_kbps` has: its positions run from 0 to this. The last one is
+/// `max_kbps` itself, also where that lies between two steps.
 pub fn positions_for(max_kbps: u32) -> u32 {
-    let mut from = MIN_KBPS;
-    segments_for(max_kbps)
-        .iter()
-        .map(|&(top, step)| {
-            let steps = (top - from) / step;
-            from = top;
-            steps
-        })
-        .sum()
+    position_for(max_kbps, max_kbps).ceil() as u32
 }
 
 #[cfg(test)]
@@ -136,16 +131,14 @@ pub fn kbps_for(position: f64, max_kbps: u32) -> u32 {
 }
 
 pub fn bitrate_label(kbps: u32) -> String {
-    if kbps < 1000 {
-        return format!("{kbps} kbps");
-    }
-    let mbps = f64::from(kbps) / 1000.0;
-    // 349,999 kbps, a PC's rounding, is 350 Mbps and not 350.0.
-    if ((kbps + 50) / 100).is_multiple_of(10) {
-        format!("{mbps:.0} Mbps")
+    // At 1 Mbps and above show tenths, suppressing a trailing zero. Keep
+    // all three digits at low rates so entering 755 kbps round-trips.
+    let kbps = if kbps < 1000 {
+        kbps
     } else {
-        format!("{mbps:.1} Mbps")
-    }
+        kbps.saturating_add(50) / 100 * 100
+    };
+    crate::strings::megabits(kbps)
 }
 
 /// Typed text: a number in Mbps, or with a kbps or Mbps suffix.
@@ -160,7 +153,11 @@ pub fn parse_bitrate_for(text: &str, max_kbps: u32) -> Option<u32> {
     let (number, scale) = if let Some(n) = text.strip_suffix("kbps") {
         (n, 1.0)
     } else {
-        (text.strip_suffix("mbps").unwrap_or(&text), 1000.0)
+        let unit = trf("{} Mbps", &[&""]).trim().to_lowercase();
+        let number = text
+            .strip_suffix("mbps")
+            .or_else(|| text.strip_suffix(&unit));
+        (number.unwrap_or(&text), 1000.0)
     };
     let value = number
         .trim()
@@ -195,13 +192,13 @@ impl Scrub {
 
 /// The bitrate slider. `value` (kbps) follows it; true when the new value should be sent.
 pub fn bitrate_slider(ui: &mut egui::Ui, value: &mut u32, enabled: bool) -> bool {
-    bitrate_slider_inner(ui, value, MAX_KBPS, enabled, true)
+    bitrate_slider_inner(ui, value, MAX_KBPS, enabled, true, false)
 }
 
 /// Compact bitrate slider without a leading "Bitrate" label (for wide cards whose own header
 /// already titles the control).
 pub fn bitrate_slider_bar(ui: &mut egui::Ui, value: &mut u32, enabled: bool) -> bool {
-    bitrate_slider_inner(ui, value, MAX_KBPS, enabled, false)
+    bitrate_slider_inner(ui, value, MAX_KBPS, enabled, false, false)
 }
 
 /// [`bitrate_slider_bar`] with an explicit codec ceiling (e.g. 2 Gbps standard, 8 Gbps PyroWave).
@@ -210,8 +207,40 @@ pub fn bitrate_slider_bar_for(
     value: &mut u32,
     max_kbps: u32,
     enabled: bool,
+    focus_first: bool,
 ) -> bool {
-    bitrate_slider_inner(ui, value, max_kbps, enabled, false)
+    bitrate_slider_inner(ui, value, max_kbps, enabled, false, focus_first)
+}
+
+/// The bitrate on the Control Center's tuning line ([`crate::ui::control_center::scale`]). `auto` is whether
+/// it is chosen by itself, where it can be. Answers whether the new value should be sent, and whether Auto was
+/// pressed.
+pub fn bitrate_on_line(
+    ui: &mut egui::Ui,
+    value: &mut u32,
+    max_kbps: u32,
+    enabled: bool,
+    auto: Option<bool>,
+    auto_enabled: bool,
+    focus_first: bool,
+) -> (bool, bool) {
+    let shown = bitrate_label(*value);
+    let mut toggled = false;
+    let send = scrubbed(ui, value, max_kbps, enabled, false, |ui, at, steps| {
+        let scale = crate::ui::control_center::Scale {
+            label: tr("Bitrate"),
+            shown: &shown,
+            last: steps.last(),
+            auto,
+            auto_enabled,
+            enabled,
+            focus_first,
+        };
+        let (slider, pressed) = crate::ui::control_center::scale(ui, at, &scale);
+        toggled = pressed;
+        slider
+    });
+    (send && !toggled, toggled)
 }
 
 fn bitrate_slider_inner(
@@ -220,23 +249,10 @@ fn bitrate_slider_inner(
     max_kbps: u32,
     enabled: bool,
     show_label: bool,
+    focus_first: bool,
 ) -> bool {
-    let ceiling = ceiling_for(max_kbps);
-    // A bitrate between two steps (the PC's own rounding, a typed one) stands on the nearest: the
-    // slider would move it there itself, which looked like the player's change and was sent again and
-    // again. It keeps its own number until it is moved.
-    let held = *value;
-    let before = position_for(held, ceiling).round();
-    let mut at = before;
-    let label = move |at: f64| {
-        bitrate_label(if at == before {
-            held
-        } else {
-            kbps_for(at, ceiling)
-        })
-    };
-    let response = ui
-        .horizontal(|ui| {
+    let draw = |ui: &mut egui::Ui, at: &mut f64, steps: Steps| {
+        ui.horizontal(|ui| {
             if show_label {
                 ui.add_space(menu_style::PAD);
                 ui.label(tr("Bitrate"));
@@ -244,24 +260,78 @@ fn bitrate_slider_inner(
             ui.add_enabled_ui(enabled, |ui| {
                 crate::theme::column_slider(
                     ui,
-                    &mut at,
-                    0.0..=f64::from(positions_for(ceiling)),
+                    at,
+                    0.0..=steps.last(),
                     1.0,
-                    label,
-                    |rail| rail.step_by(1.0),
+                    |at| trf("{} Mbps", &[&steps.mbps(at)]),
+                    |rail| rail.step_by(1.0).clamping(egui::SliderClamping::Edits),
                     |field| {
                         field
                             .speed(0.25)
-                            .custom_formatter(move |at, _| label(at))
+                            .suffix(" Mbps")
+                            .custom_formatter(move |at, _| steps.mbps(at).to_string())
                             .custom_parser(move |text| {
-                                parse_bitrate_for(text, ceiling).map(|k| position_for(k, ceiling))
+                                parse_bitrate_for(text, steps.ceiling)
+                                    .map(|k| position_for(k, steps.ceiling))
                             })
                     },
                 )
             })
             .inner
         })
-        .inner;
+        .inner
+    };
+    scrubbed(ui, value, max_kbps, enabled, focus_first, draw)
+}
+
+/// The steps of a bitrate slider.
+#[derive(Clone, Copy)]
+struct Steps {
+    /// The bitrate as it was, and where on the steps that is. It stays exact until an edit: rounding on
+    /// display would repeatedly send the PC's own answer back, and would swallow a typed change to the
+    /// nearest whole step.
+    held: u32,
+    before: f64,
+    ceiling: u32,
+}
+
+impl Steps {
+    fn last(self) -> f64 {
+        f64::from(positions_for(self.ceiling))
+    }
+
+    fn mbps(self, at: f64) -> f64 {
+        f64::from(if at == self.before {
+            self.held
+        } else {
+            kbps_for(at, self.ceiling)
+        }) / 1000.0
+    }
+}
+
+/// Moves `value` with the slider that `draw` shows along its steps; true when the new value should be sent.
+fn scrubbed(
+    ui: &mut egui::Ui,
+    value: &mut u32,
+    max_kbps: u32,
+    enabled: bool,
+    focus_first: bool,
+    draw: impl FnOnce(&mut egui::Ui, &mut f64, Steps) -> egui::Response,
+) -> bool {
+    let ceiling = ceiling_for(max_kbps);
+    let before = position_for(*value, ceiling);
+    let mut at = before;
+    let steps = Steps {
+        held: *value,
+        before,
+        ceiling,
+    };
+    let response = draw(ui, &mut at, steps);
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_label(tr("Bitrate")));
+    if focus_first && enabled {
+        response.request_focus();
+    }
     if at != before {
         *value = kbps_for(at, ceiling);
     }
@@ -355,13 +425,14 @@ pub fn show_guests(
             if std::mem::take(&mut focus_first) {
                 let_in.request_focus();
             }
-            if let_in.clicked() {
+            if clicked_for(&let_in, ("let-in", request.id)) {
                 actions.push(GuestUiAction::Guest(GuestAction::Approve {
                     id: request.id,
                     permission: None,
                 }));
             }
-            if menu_style::button(ui, tr("Deny")).clicked() {
+            let deny = menu_style::button(ui, tr("Deny"));
+            if clicked_for(&deny, ("deny", request.id)) {
                 actions.push(GuestUiAction::Guest(GuestAction::Deny(request.id)));
             }
         });
@@ -449,19 +520,25 @@ fn guest_rows(
         }
         if guest.permission == GUEST_KEYBOARD_MOUSE && guest.streaming {
             if read.keyboard_mouse == Some(guest.id) {
-                if menu_style::button(ui, tr("Take back keyboard")).clicked() {
+                let take = menu_style::button(ui, tr("Take back keyboard"));
+                if clicked_for(&take, ("take-keyboard", guest.id)) {
                     actions.push(GuestUiAction::Guest(GuestAction::KeyboardMouse(None)));
                 }
-            } else if menu_style::button(ui, tr("Give keyboard")).clicked() {
-                actions.push(GuestUiAction::Guest(GuestAction::KeyboardMouse(Some(
-                    guest.id,
-                ))));
+            } else {
+                let give = menu_style::button(ui, tr("Give keyboard"));
+                if clicked_for(&give, ("give-keyboard", guest.id)) {
+                    actions.push(GuestUiAction::Guest(GuestAction::KeyboardMouse(Some(
+                        guest.id,
+                    ))));
+                }
             }
         }
-        if menu_style::button(ui, tr("Kick")).clicked() {
+        let kick = menu_style::button(ui, tr("Kick"));
+        if clicked_for(&kick, ("kick", guest.id)) {
             actions.push(GuestUiAction::Guest(GuestAction::Kick(guest.id)));
         }
-        if menu_style::small_button(ui, tr("Block"), Tone::Danger).clicked() {
+        let block = menu_style::small_button(ui, tr("Block"), Tone::Danger);
+        if clicked_for(&block, ("block", guest.id)) {
             actions.push(GuestUiAction::Guest(GuestAction::Revoke(guest.id)));
         }
     });
@@ -559,7 +636,9 @@ pub fn usb_leftover_notice(ui: &mut egui::Ui, left: usize, giving_back: bool) ->
 /// The stream controls' USB section rendered from a pure `UsbPanelView`.
 pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
     let mut actions = Vec::new();
-    let visible: Vec<&UsbDeviceView> = view.devices.iter().filter(|d| !d.ignored).collect();
+    let mut visible: Vec<&UsbDeviceView> = view.devices.iter().filter(|d| !d.ignored).collect();
+    // Keep Detach close at hand, then remembered models, retaining name order within groups.
+    visible.sort_by_key(|d| (d.active.is_none(), !d.opening, !d.auto_on));
     let hidden: Vec<&UsbDeviceView> = view.devices.iter().filter(|d| d.ignored).collect();
     if view.devices.is_empty() {
         menu_style::note(ui, tr("No USB devices are plugged in here."));
@@ -581,7 +660,8 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
                 menu_style::name(ui, &device.name);
                 menu_style::note(ui, &format!("{:04x}:{:04x}", device.vid, device.pid));
                 menu_style::buttons(ui, |ui| {
-                    if menu_style::button(ui, tr("Show")).clicked() {
+                    let show = menu_style::button(ui, tr("Show"));
+                    if clicked_for(&show, ("usb-show", &device.busid, device.vid, device.pid)) {
                         actions.push(UsbUiAction::SetIgnored(device.busid.clone(), false));
                     }
                 });
@@ -615,27 +695,35 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
 /// One plugged-in device: its name, what the system calls it and how it stands, and what can be done.
 fn usb_device(ui: &mut egui::Ui, device: &UsbDeviceView, actions: &mut Vec<UsbUiAction>) {
     menu_style::name(ui, &device.name);
-    let mut facts = format!("{:04x}:{:04x} · {}", device.vid, device.pid, device.busid);
+    let identity = (&device.busid, device.vid, device.pid);
     let phase = if device.opening {
-        Some(tr("Waiting for your password"))
+        Some(tr("Connecting"))
     } else {
         device.active.as_ref().map(|(_, phase)| phase.as_str())
     };
+    let mut facts = format!("{:04x}:{:04x} · {}", device.vid, device.pid, device.busid);
     if let Some(phase) = phase {
-        facts.push_str(" · ");
-        facts.push_str(phase);
+        facts = format!("{phase} · {facts}");
     }
     menu_style::note(ui, &facts);
-    if let Some(blocked) = &device.blocked_message {
+    if let Some(blocked) = device.blocked_message.as_ref().filter(|_| phase.is_none()) {
         menu_style::problem(ui, blocked);
     }
     if device.can_auto {
         let mut on = device.auto_on;
-        if menu_style::switch(ui, crate::glyphs::Icon::Usb, tr("Automatic"), &mut on)
-            .on_hover_text(tr(
-                "Attach this device to the PC whenever it is plugged in during a stream.",
-            ))
-            .changed()
+        // The whole row takes the switch's press, so it is known by its device, not its place.
+        let id = egui::Id::unique(("usb-auto", identity));
+        if ui
+            .scope_builder(egui::UiBuilder::new().scope_id(id), |ui| {
+                menu_style::switch(
+                    ui,
+                    crate::glyphs::Icon::Usb,
+                    tr("Automatically forward all devices of this model"),
+                    &mut on,
+                )
+                .changed()
+            })
+            .inner
         {
             actions.push(UsbUiAction::SetAuto(device.busid.clone(), on));
         }
@@ -646,32 +734,30 @@ fn usb_device(ui: &mut egui::Ui, device: &UsbDeviceView, actions: &mut Vec<UsbUi
     menu_style::buttons(ui, |ui| {
         match (&device.active, device.blocked_message.is_some()) {
             (Some((request_id, _)), _) => {
-                if menu_style::button(ui, tr("Detach")).clicked() {
+                let detach = menu_style::button(ui, tr("Detach"));
+                if clicked_for(&detach, ("usb-detach", *request_id)) {
                     actions.push(UsbUiAction::Detach(*request_id));
                 }
             }
             (None, true) if device.usbipd => {
-                if menu_style::button(ui, tr("Forward with usbipd-win"))
-                    .on_hover_text(tr("Windows keeps its own driver on the device: usbipd-win lends it to the PC while it is attached. Windows asks for administrator rights to share it, and again to stop."))
-                    .clicked()
-                {
+                let forward = menu_style::button(ui, tr("Forward with usbipd-win"))
+                    .on_hover_text(tr("Windows keeps its own driver on the device: usbipd-win lends it to the PC while it is attached. Windows asks for administrator rights to share it, and again to stop."));
+                if clicked_for(&forward, ("usb-forward", identity)) {
                     actions.push(UsbUiAction::AttachUsbipd(device.busid.clone()));
                 }
             }
             (None, blocked) => {
-                if ui
+                let attach = ui
                     .add_enabled_ui(!blocked, |ui| menu_style::button(ui, tr("Attach")))
-                    .inner
-                    .clicked()
-                {
+                    .inner;
+                if clicked_for(&attach, ("usb-attach", identity)) {
                     actions.push(UsbUiAction::Attach(device.busid.clone()));
                 }
             }
         }
-        if menu_style::button(ui, tr("Hide"))
-            .on_hover_text(tr("Never offer this USB device model for forwarding."))
-            .clicked()
-        {
+        let hide = menu_style::button(ui, tr("Hide"))
+            .on_hover_text(tr("Never offer this USB device model for forwarding."));
+        if clicked_for(&hide, ("usb-hide", identity)) {
             actions.push(UsbUiAction::SetIgnored(device.busid.clone(), true));
         }
     });
@@ -719,7 +805,8 @@ mod tests {
         assert_eq!(parse_bitrate("10 kbps"), Some(500), "clamped to the range");
         assert_eq!(parse_bitrate("fast"), None);
         assert_eq!(parse_bitrate("-4"), None);
-        assert_eq!(bitrate_label(800), "800 kbps");
+        assert_eq!(bitrate_label(800), "0.8 Mbps");
+        assert_eq!(bitrate_label(755), "0.755 Mbps");
         assert_eq!(bitrate_label(1_500), "1.5 Mbps");
         assert_eq!(bitrate_label(150_000), "150 Mbps");
         // PyroWave extended range up to 8 Gbps preserves 0.5–2000 Mbps positions and round-trips cleanly.
@@ -775,6 +862,17 @@ mod tests {
         );
     }
 
+    /// A stream with a limit for mobile data, or an iPhone Duo: the thumb reaches the slider's end.
+    #[test]
+    fn the_bitrate_slider_ends_at_its_ceiling() {
+        for (ceiling, positions) in [(5000, 9), (12_345, 17), (300_000, 61), (100, 0)] {
+            assert_eq!(positions_for(ceiling), positions, "{ceiling}");
+            let end = kbps_for(f64::from(positions), ceiling);
+            assert_eq!(end, ceiling.max(MIN_KBPS));
+            assert!(positions == 0 || kbps_for(f64::from(positions - 1), ceiling) < ceiling);
+        }
+    }
+
     #[test]
     fn only_an_iphone_duos_bitrate_slider_ends_at_300_mbps() {
         use crate::ui::safe_area::{Duo, MobileContext, set_mobile_context};
@@ -815,7 +913,8 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        sent = bitrate_slider_bar_for(ui, &mut value, PYROWAVE_MAX_KBPS, true);
+                        sent =
+                            bitrate_slider_bar_for(ui, &mut value, PYROWAVE_MAX_KBPS, true, false);
                     },
                 )
                 .textures_delta
@@ -836,6 +935,60 @@ mod tests {
             let (moved, _) = frame(vec![key(egui::Key::ArrowRight)]);
             assert!(moved > held, "a step still moves it: {moved}");
             assert!(take_pending_bitrate_slider(&ctx));
+        }
+    }
+
+    #[test]
+    fn precise_entry_accepts_the_nearest_step_without_rounding_on_focus() {
+        let ctx = egui::Context::default();
+        let mut rate = 23_456;
+        let mut frame = |events, first| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    bitrate_slider_bar_for(ui, &mut rate, MAX_KBPS, true, first);
+                },
+            )
+            .textures_delta
+            .clear();
+            rate
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        assert_eq!(frame(vec![], true), 23_456);
+        assert_eq!(frame(vec![key(egui::Key::Tab)], false), 23_456);
+        assert_eq!(frame(vec![], false), 23_456);
+        assert!(!take_pending_bitrate_slider(&ctx));
+        assert_eq!(frame(vec![egui::Event::Text("24".into())], false), 24_000);
+        assert_eq!(frame(vec![key(egui::Key::Enter)], false), 24_000);
+        assert!(take_pending_bitrate_slider(&ctx));
+    }
+
+    #[test]
+    fn quality_gives_the_slider_focus_only_when_it_can_change_the_rate() {
+        for enabled in [true, false] {
+            let ctx = egui::Context::default();
+            let mut rate = 23_456;
+            for first in [true, false] {
+                ctx.run_ui(Default::default(), |ui| {
+                    assert!(!bitrate_slider_bar_for(
+                        ui, &mut rate, MAX_KBPS, enabled, first
+                    ));
+                })
+                .textures_delta
+                .clear();
+            }
+            assert_eq!(ctx.memory(|m| m.focused().is_some()), enabled);
+            assert_eq!(rate, 23_456);
+            assert!(!take_pending_bitrate_slider(&ctx));
         }
     }
 
@@ -1097,6 +1250,179 @@ mod tests {
                     "{lang:?}: expected USB devices, controls and note to render ({text_count})"
                 );
             });
+        }
+    }
+
+    /// One frame of `draw`, with where each label was painted.
+    fn frame<A>(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        mut draw: impl FnMut(&mut Ui) -> Vec<A>,
+    ) -> (Vec<A>, Vec<(String, egui::Pos2)>) {
+        fn labels(shape: &egui::Shape, into: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => into.push((
+                    t.galley.job.text.clone(),
+                    t.galley.rect.translate(t.pos.to_vec2()).center(),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| labels(s, into)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(input, |ui| actions = draw(ui));
+        output.textures_delta.clear();
+        let mut painted = Vec::new();
+        output
+            .shapes
+            .iter()
+            .for_each(|s| labels(&s.shape, &mut painted));
+        (actions, painted)
+    }
+
+    fn press(at: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]
+    }
+
+    /// Presses the first `label` of `before` and lets go once `after` is drawn: what that does.
+    fn pressed_across<A>(
+        label: &str,
+        mut before: impl FnMut(&mut Ui) -> Vec<A>,
+        mut after: impl FnMut(&mut Ui) -> Vec<A>,
+    ) -> Vec<A> {
+        let ctx = egui::Context::default();
+        frame(&ctx, vec![], &mut before);
+        let (_, painted) = frame(&ctx, vec![], &mut before);
+        let at = painted
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("no {label}: {painted:?}"))
+            .1;
+        frame(&ctx, press(at, true), &mut before);
+        frame(&ctx, vec![], &mut after);
+        frame(&ctx, press(at, false), &mut after).0
+    }
+
+    fn guests(waiting: &[u32], playing: &[u32]) -> SessionGuests {
+        SessionGuests {
+            manage: true,
+            waiting: waiting
+                .iter()
+                .map(|&id| nightjar_policy::http::GuestRequest {
+                    id,
+                    name: format!("Friend {id}"),
+                    seconds_left: 40,
+                })
+                .collect(),
+            guests: playing
+                .iter()
+                .map(|&id| SessionGuest {
+                    id,
+                    name: format!("Guest {id}"),
+                    permission: GUEST_CONTROLLER.into(),
+                    streaming: true,
+                    since: 0,
+                    expires: None,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The PC's list changes while a button is held: the row that moved under the finger takes
+    /// nothing of the press.
+    #[test]
+    fn a_press_never_lands_on_the_guest_who_moved_into_its_place() {
+        let draw = |read: SessionGuests| {
+            move |ui: &mut Ui| show_guests(ui, &read, false, GuestsInviteView::None)
+        };
+        for (label, before, after) in [
+            ("Let in", guests(&[1, 2], &[]), guests(&[2], &[])),
+            ("Deny", guests(&[1, 2], &[]), guests(&[2], &[])),
+            ("Kick", guests(&[], &[1, 2]), guests(&[], &[2])),
+            ("Block", guests(&[], &[1, 2]), guests(&[], &[2])),
+        ] {
+            let held = pressed_across(label, draw(before.clone()), draw(before.clone()));
+            assert_eq!(held.len(), 1, "{label} on an unchanged list: {held:?}");
+            let moved = pressed_across(label, draw(before), draw(after));
+            assert!(moved.is_empty(), "{label}: {moved:?}");
+        }
+        // A controller's press in the frame the list changes: Let in has the focus by itself.
+        let ctx = egui::Context::default();
+        let both = guests(&[1, 2], &[]);
+        for _ in 0..3 {
+            frame(&ctx, vec![], draw(both.clone()));
+        }
+        let enter = vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }];
+        let (moved, _) = frame(&ctx, enter.clone(), draw(guests(&[2], &[])));
+        assert!(moved.is_empty(), "Enter: {moved:?}");
+        // Seen there, it is the player's to answer.
+        frame(&ctx, vec![], draw(guests(&[2], &[])));
+        let (next, _) = frame(&ctx, enter, draw(guests(&[2], &[])));
+        assert!(
+            matches!(
+                next[..],
+                [GuestUiAction::Guest(GuestAction::Approve { id: 2, .. })]
+            ),
+            "{next:?}"
+        );
+    }
+
+    /// A device unplugged while a button of another is held leaves that press with nobody.
+    #[test]
+    fn a_press_never_lands_on_the_usb_device_that_moved_into_its_place() {
+        let device = |busid: &str| UsbDeviceView {
+            busid: busid.into(),
+            vid: 1,
+            pid: 2,
+            name: busid.into(),
+            blocked_message: None,
+            usbipd: false,
+            can_auto: true,
+            auto_on: false,
+            ignored: false,
+            opening: false,
+            active: None,
+        };
+        let draw = |devices: Vec<UsbDeviceView>| {
+            let view = UsbPanelView {
+                devices,
+                ..Default::default()
+            };
+            move |ui: &mut Ui| usb_show(ui, &view)
+        };
+        let two = vec![device("1-1"), device("1-2")];
+        let mut replacement = two.clone();
+        replacement[0].pid += 1;
+        for label in ["Attach", "Hide", "Automatically forward all devices of this model"] {
+            let held = pressed_across(label, draw(two.clone()), draw(two.clone()));
+            assert_eq!(held.len(), 1, "{label} on an unchanged list: {held:?}");
+            let moved = pressed_across(label, draw(two.clone()), draw(two[1..].to_vec()));
+            assert!(moved.is_empty(), "{label}: {moved:?}");
+            let swapped = pressed_across(label, draw(two.clone()), draw(replacement.clone()));
+            assert!(swapped.is_empty(), "{label}: {swapped:?}");
         }
     }
 }

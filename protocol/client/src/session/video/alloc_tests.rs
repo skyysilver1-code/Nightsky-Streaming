@@ -160,6 +160,16 @@ fn allocations_in_steady_streaming(
     rounds: &Rounds,
     recovered_per_round: u64,
 ) -> u64 {
+    allocations_with_interval(counter, receiver, rounds, recovered_per_round, Duration::ZERO)
+}
+
+fn allocations_with_interval(
+    counter: &'static AtomicU64,
+    receiver: VideoReceiver,
+    rounds: &Rounds,
+    recovered_per_round: u64,
+    interval: Duration,
+) -> u64 {
     let shared = Arc::new(VideoShared::new(receiver));
     let gate = Arc::new(Gate::default());
     let decoder = {
@@ -169,7 +179,7 @@ fn allocations_in_steady_streaming(
             let decoder = decode_loop(
                 Box::new(Gated(gate)),
                 &shared,
-                KeyFrameRequests::new(60),
+                KeyFrameRequests::with_min_window(60, interval),
                 |s| s.clear(),
             );
             count_into(None);
@@ -242,12 +252,14 @@ fn h264_streaming_allocates_nothing_per_packet_or_frame() {
                 .collect()
         })
         .collect();
-    let receiver = VideoReceiver::new(config(0x1));
-    let allocations = allocations_in_steady_streaming(&ALLOCATIONS, receiver, &rounds, 1);
-    assert_eq!(
-        allocations, 0,
-        "allocations in {MEASURED} rounds of {ROUND} frames"
-    );
+    for interval in [Duration::ZERO, Duration::from_millis(1500)] {
+        let receiver = VideoReceiver::new(config(0x1));
+        let allocations = allocations_with_interval(&ALLOCATIONS, receiver, &rounds, 1, interval);
+        assert_eq!(
+            allocations, 0,
+            "allocations in {MEASURED} rounds of {ROUND} frames with interval {interval:?}"
+        );
+    }
 }
 
 #[test]
@@ -446,7 +458,10 @@ fn gf16_alternating_frame_sizes_allocate_nothing_in_steady_state() {
             (0..ROUND)
                 .map(|n| {
                     let frame = round * ROUND + n;
-                    let payload = if frame.is_multiple_of(2) {
+                    // Fill every queue slot with a large frame once. The last frame can
+                    // return before or after the next round starts, changing which buffer
+                    // the depacketizer reuses for a large frame even after warm-up.
+                    let payload = if round == 0 || frame.is_multiple_of(2) {
                         &large
                     } else {
                         &small

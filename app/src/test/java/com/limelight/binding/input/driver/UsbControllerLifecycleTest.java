@@ -1,14 +1,26 @@
 package com.limelight.binding.input.driver;
 
+import android.app.Activity;
 import android.app.Application;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.hardware.input.InputManager;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbManager;
 import android.os.Looper;
+import android.view.InputDevice;
+
+import com.limelight.binding.input.ControllerHandler;
+import com.limelight.nvstream.NvConnection;
+import com.limelight.nvstream.StreamConfiguration;
+import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.input.ControllerPacket;
+import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.PreferenceConfiguration;
 
 import org.junit.After;
 import org.junit.Before;
@@ -17,14 +29,19 @@ import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.android.controller.ServiceController;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.LooperMode;
 import org.robolectric.shadow.api.Shadow;
+import org.robolectric.shadows.ShadowInputDevice;
 import org.robolectric.shadows.ShadowUsbManager;
+import org.robolectric.util.ReflectionHelpers;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
 import static org.robolectric.Shadows.shadowOf;
@@ -68,6 +85,70 @@ public class UsbControllerLifecycleTest {
         app.sendBroadcast(new Intent(UsbManager.ACTION_USB_DEVICE_DETACHED).putExtra(UsbManager.EXTRA_DEVICE, pad));
     }
 
+    // Pro 3 receiver in Xbox mode, as enumerated in https://github.com/paroj/xpad/issues/356.
+    // The VID/PID is shared with other models. Neither the name nor the ID selects the driver.
+    private UsbDevice xboxReceiver() {
+        return UsbPads.device("/dev/bus/usb/001/030", 0x2dc8, 0x310b,
+                UsbPads.usbInterface(0, 0xff, 0x5d, 1, UsbPads.endpoint(0x81, 32), UsbPads.endpoint(1, 32)),
+                UsbPads.usbInterface(1, 3, 1, 1), UsbPads.usbInterface(2, 3, 0, 0));
+    }
+
+    private void listInput(UsbDevice usb, int id, int sources) {
+        InputDevice input = ShadowInputDevice.makeInputDeviceNamed("Receiver");
+        ReflectionHelpers.setField(input, "mId", id);
+        ReflectionHelpers.setField(input, "mVendorId", usb.getVendorId());
+        ReflectionHelpers.setField(input, "mProductId", usb.getProductId());
+        ReflectionHelpers.setField(input, "mSources", sources);
+        shadowOf((InputManager) app.getSystemService(Context.INPUT_SERVICE)).addInputDevice(input);
+    }
+
+    @Test public void aReceiversKeyboardAloneDoesNotCountAsAnAndroidController() {
+        UsbDevice receiver = xboxReceiver();
+        listInput(receiver, 21, InputDevice.SOURCE_KEYBOARD | InputDevice.SOURCE_MOUSE);
+        PreferenceConfiguration config = PreferenceConfiguration.readPreferences(app);
+        assertTrue(UsbDriverService.shouldClaimDevice(receiver, config));
+        assertTrue(WiredXboxRumble.listed(receiver).isEmpty());
+        UsbDevice differentLayout = UsbPads.device("other", 0x2dc8, 0x310b, receiver.getInterface(0));
+        assertFalse(UsbDriverService.shouldClaimDevice(differentLayout, config));
+        config.usbDriver = false;
+        assertFalse(UsbDriverService.shouldClaimDevice(receiver, config));
+        config.usbDriver = true;
+        listInput(receiver, 22, InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_KEYBOARD);
+        assertFalse(UsbDriverService.shouldClaimDevice(receiver, config));
+        assertEquals(1, WiredXboxRumble.listed(receiver).size());
+        config.bindAllUsb = true;
+        assertTrue(UsbDriverService.shouldClaimDevice(receiver, config));
+        assertFalse(UsbDriverService.shouldClaimDevice(UsbPads.switchPro("switch"), config));
+        assertFalse(UsbDriverService.shouldClaimDevice(UsbPads.device("hid", 0x2dc8, 0x310b,
+                UsbPads.usbInterface(0, 3, 0, 0)), config));
+    }
+
+    @Test public void theXboxDriverOnlyTakesTheReceiversGamepadInterface() throws Exception {
+        UsbDevice receiver = xboxReceiver();
+        listInput(receiver, 21, InputDevice.SOURCE_KEYBOARD);
+        byte[] report = new byte[20];
+        report[1] = 20;
+        report[4] = 64;
+        report[5] = (byte) 192;
+        UsbPads.Connection.inputReport = report;
+        UsbDriverService.UsbDriverBinder binder = bind(receiver);
+        binder.start();
+        UsbPads.await(() -> listener.has("state"));
+        assertEquals(java.util.Collections.singletonList(0), UsbPads.Connection.claimedInterfaceIds);
+        List<AbstractController> controllers = ReflectionHelpers.getField(service.get(), "controllers");
+        assertEquals(1, controllers.size());
+        AbstractController pad = controllers.get(0);
+        assertTrue(pad instanceof Xbox360Controller);
+        assertEquals(64 / 255f, pad.leftTrigger, .001f);
+        assertEquals(192 / 255f, pad.rightTrigger, .001f);
+        pad.rumble((short) 0x8000, (short) 0x4000);
+        UsbPads.await(() -> UsbPads.Connection.outputs.stream().anyMatch(bytes ->
+                java.util.Arrays.equals(bytes, new byte[] {0, 8, 0, (byte) 128, 64, 0, 0, 0})));
+        binder.stop();
+        UsbPads.await(() -> UsbPads.Connection.closes.get() == 1);
+        assertEquals(UsbPads.Connection.claimedInterfaceIds, UsbPads.Connection.releasedInterfaceIds);
+    }
+
     @Test
     public void aPadThatStallsWhileStartingNeitherHoldsTheMainThreadNorLeaks() throws Exception {
         // A failing pad: its feature reads stall until the gate opens, so nothing that waited
@@ -106,6 +187,62 @@ public class UsbControllerLifecycleTest {
         UsbPads.await(() -> listener.has("start failed") && UsbPads.Connection.closes.get() == 1);
         assertEquals("The claimed interface is released", UsbPads.Connection.claims.get(), UsbPads.Connection.releases.get());
         assertFalse("A pad that never started is never announced", listener.has("added"));
+    }
+
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    public void firstDualSensePressAndBatteryFollowArrivalWhileTheMainLooperIsPaused() throws Exception {
+        android.preference.PreferenceManager.getDefaultSharedPreferences(app).edit()
+                .putBoolean("checkbox_usb_dualsense_haptics", true).commit();
+        // Audio cannot open on this HID-only pad. Cross is already down at the handoff.
+        byte[] report = UsbPads.dualSenseReport();
+        report[8] = 0x28;
+        report[33] = report[37] = (byte) 0x80;
+        report[53] = 7;
+        UsbPads.Connection.inputReport = report;
+        UsbDriverService.UsbDriverBinder binder = bind(UsbPads.dualSense("/dev/bus/usb/001/016"));
+        List<String> events = new ArrayList<>();
+        CountDownLatch battery = new CountDownLatch(1);
+        NvConnection connection = new NvConnection(null,
+                new ComputerDetails.AddressTuple("127.0.0.1", 47989), 47984, "test",
+                new StreamConfiguration.Builder().build(), null, null) {
+            @Override public boolean canSendInput() { return true; }
+            @Override public int sendControllerIdentityEvent(byte slot, int vendor, int product) { return 0; }
+            @Override public int sendControllerArrivalEvent(byte slot, short mask, byte type, int buttons, short caps) {
+                events.add("arrival " + slot + " " + (caps & MoonBridge.LI_CCAP_HAPTICS_PCM));
+                return 0;
+            }
+            @Override public void sendControllerInput(short slot, short mask, int buttons, byte lt, byte rt,
+                                                      short lx, short ly, short rx, short ry) {
+                if (battery.getCount() != 0) events.add("input " + slot + " " + buttons);
+            }
+            @Override public void sendControllerBatteryEvent(byte slot, byte state, byte percentage) {
+                events.add("battery " + slot + " " + percentage);
+                battery.countDown();
+            }
+        };
+        // This USB-only fixture has no Shield service. Otherwise Robolectric connects a null binder.
+        shadowOf(app).declareComponentUnbindable(new ComponentName(
+                "com.nvidia.blakepairing", "com.nvidia.blakepairing.AccessoryService"));
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            ControllerHandler handler = new ControllerHandler(activity.get(), connection, null, new PreferenceConfiguration());
+            try {
+                binder.setListener(handler);
+                binder.start();
+                // Deliberately do not idle the main looper before the first full HID report.
+                assertTrue(battery.await(5, TimeUnit.SECONDS));
+                binder.setListener(listener);
+                assertEquals(java.util.Arrays.asList("arrival 0 0", "input 0 " + ControllerPacket.A_FLAG,
+                        "battery 0 75"), events);
+                UsbPads.await(() -> listener.has("state"));
+                assertEquals("added", listener.events.get(0));
+                assertEquals(1, listener.count("added"));
+            } finally {
+                binder.setListener(null);
+                binder.stop();
+                handler.destroy();
+            }
+        }
     }
 
     @Test

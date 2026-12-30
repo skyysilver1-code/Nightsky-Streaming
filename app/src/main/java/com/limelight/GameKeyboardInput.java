@@ -1,8 +1,12 @@
+/** Routes keyboard input and shortcuts during a stream. */
 package com.limelight;
 
 import com.limelight.binding.input.ControllerHandler;
+import com.limelight.binding.input.InputArrival;
+import com.limelight.binding.input.KeyboardAccessibilityService;
 import com.limelight.binding.input.KeyboardTranslator;
 import com.limelight.binding.input.StreamHotkeys;
+import com.limelight.binding.input.KeyboardShortcuts;
 import com.limelight.binding.input.StylusButtonMapper;
 import com.limelight.nvstream.input.KeyboardPacket;
 import com.limelight.nvstream.input.MouseButtonPacket;
@@ -39,11 +43,44 @@ final class GameKeyboardInput {
     final android.util.SparseBooleanArray pcKeyboardKeys = new android.util.SparseBooleanArray();
     // The pad whose stick or hat is steering the on-screen keyboard, or -1.
     int pcKeyboardAxisDevice = -1;
+    private final KeyboardAccessibilityService.StreamKeyTarget accessibilityKeyTarget;
 
     GameKeyboardInput(Game game) {
         this.game = game;
         this.hostTextInput = new GameHostTextInput(game, hostKeyboard, this);
         this.pcKeyboard = new GamePcKeyboardInput(game, this);
+        this.accessibilityKeyTarget = new KeyboardAccessibilityService.StreamKeyTarget() {
+            @Override
+            public boolean isCapturingSystemKeys() {
+                return game.isCapturingAccessibilitySystemKeys();
+            }
+
+            @Override
+            public boolean mapsKeyboardBack() {
+                return game.prefConfig != null && game.prefConfig.backAsMeta;
+            }
+
+            @Override
+            public boolean onAccessibilityKeyDown(KeyEvent event) {
+                InputArrival.note(game.conn, event);
+                return game.handleKeyDown(event);
+            }
+
+            @Override
+            public boolean onAccessibilityKeyUp(KeyEvent event) {
+                InputArrival.note(game.conn, event);
+                return game.handleKeyUp(event);
+            }
+        };
+    }
+
+    /** Registers or clears this stream as the active target for {@link KeyboardAccessibilityService}. */
+    void setAccessibilityKeyTargetActive(boolean active) {
+        if (active) {
+            KeyboardAccessibilityService.setActiveTarget(accessibilityKeyTarget);
+        } else {
+            KeyboardAccessibilityService.clearActiveTarget(accessibilityKeyTarget);
+        }
     }
 
     void requestTextInput() {
@@ -88,10 +125,16 @@ final class GameKeyboardInput {
     // How long a shortcut's keys stay down on the PC, as nightjar-policy's shortcuts::HOLD_MS: a chord pressed and
     // released in the same instant reaches the PC, but what reads the keys once a frame (the Steam overlay's
     // Shift + Tab, many games) never sees it held.
-    static final long SHORTCUT_HOLD_MS = 100;
+    static final long SHORTCUT_HOLD_MS = com.limelight.binding.input.TimedMacro.CLASSIC_HOLD;
     private final Handler shortcutRelease = new Handler(Looper.getMainLooper());
-    // The held shortcut's release, until it runs.
-    private Runnable pendingShortcutRelease;
+    private final ShortcutPlayback playback = new ShortcutPlayback(shortcutRelease, new ShortcutPlayback.Output() {
+        @Override public boolean ready() {
+            return game.foreground && game.connected && game.grabbedInput && game.desktopWindowFocused
+                    && game.streamMenu == null && game.conn != null && game.conn.canSendInput();
+        }
+        @Override public int[] press(int[] keys) { return pressShortcut(keys); }
+        @Override public void release(int[] keys) { releaseShortcut(keys); }
+    });
 
     private boolean waitingForAllModifiersUp = false;
     private int specialKeyCode = KeyEvent.KEYCODE_UNKNOWN;
@@ -186,6 +229,7 @@ final class GameKeyboardInput {
                 StreamHotkeys.Match match = specialHotkey;
                 specialHotkey = null;
                 if (match != null) runHotkey(match);
+                else if (pendingMacro != null) shortcutRelease.post(afterModifiers);
 
                 // Reset special key state
                 specialKeyCode = KeyEvent.KEYCODE_UNKNOWN;
@@ -196,7 +240,22 @@ final class GameKeyboardInput {
         else if (down && nonModifierKeyCode != KeyEvent.KEYCODE_UNKNOWN &&
                 (getModifierState() & (KeyboardPacket.MODIFIER_CTRL | KeyboardPacket.MODIFIER_ALT | KeyboardPacket.MODIFIER_SHIFT)) != 0) {
             StreamHotkeys.Match match = hotkeys().at(getModifierState(), KeyboardTranslator.translateKeyCode(androidKeyCode) & 0xFF);
-            if (match == null || !claims(match)) {
+            if (match == null && getModifierState() == 7 && takesPadShortcuts()
+                    && androidKeyCode >= KeyEvent.KEYCODE_0 && androidKeyCode <= KeyEvent.KEYCODE_9) {
+                int digit = androidKeyCode - KeyEvent.KEYCODE_0;
+                if (digit == 0) {
+                    if (pendingMacro == null && !playback.active()) return false;
+                    cancelShortcutReleases();
+                } else {
+                    KeyboardShortcuts.Shortcut target = null;
+                    for (KeyboardShortcuts.Shortcut saved : KeyboardShortcuts.load(game)) {
+                        if (saved.macro != null && --digit == 0) { target = saved; break; }
+                    }
+                    if (target == null) return false;
+                    cancelShortcutReleases();
+                    pendingMacro = target;
+                }
+            } else if (match == null || !claims(match)) {
                 // This isn't a special combo that we consume on the client side
                 return false;
             }
@@ -216,6 +275,12 @@ final class GameKeyboardInput {
     // The stream's hotkeys, read once per stream from the table desktop Nightjar shares and the user's changes.
     private StreamHotkeys.Table hotkeys;
     private StreamHotkeys.Match specialHotkey;
+    private KeyboardShortcuts.Shortcut pendingMacro;
+    private final Runnable afterModifiers = () -> {
+        KeyboardShortcuts.Shortcut saved = pendingMacro;
+        pendingMacro = null;
+        if (saved != null) sendPadShortcut(saved);
+    };
 
     private StreamHotkeys.Table hotkeys() {
         if (hotkeys == null) {
@@ -304,7 +369,7 @@ final class GameKeyboardInput {
     // some IMEs will not generate real key events for pressing Shift. Instead
     // they will simply send key events with isShiftPressed() returning true,
     // and we will need to send the modifier flag ourselves.
-    private byte getModifierState(KeyEvent event) {
+    private byte getModifierState(KeyEvent event, int scanCode) {
         // Start with the global modifier state to ensure we cover the case
         // detailed in https://github.com/moonlight-stream/moonlight-android/issues/840
         byte modifier = getModifierState();
@@ -315,29 +380,57 @@ final class GameKeyboardInput {
             modifier |= KeyboardPacket.MODIFIER_CTRL;
         }
         boolean rightAltAsMeta = game.prefConfig != null && game.prefConfig.rightAltAsMeta;
-        if (KeyboardTranslator.altHeld(event.getMetaState(), rightAltAsMeta)) {
+        int state = event.getMetaState();
+        if (event.isMetaPressed() && Boolean.FALSE.equals(game.systemKeysToggled())) state &= ~KeyEvent.META_META_ON;
+        state = KeyboardTranslator.remapRightAltState(state, rightAltAsMeta,
+                rightAltAsMeta && !leftMetaSources.isEmpty()
+                        && leftMetaSources.contains(metaSource(event.getDeviceId(), KeyEvent.KEYCODE_ALT_RIGHT)));
+        if ((state & KeyEvent.META_ALT_ON) != 0) {
             modifier |= KeyboardPacket.MODIFIER_ALT;
         }
-        if (event.isMetaPressed() && !Boolean.FALSE.equals(game.systemKeysToggled())) {
+        if ((state & KeyEvent.META_META_ON) != 0) {
             modifier |= KeyboardPacket.MODIFIER_META;
         }
-        return applyKeySpecificModifiers(event.getKeyCode(), modifier);
-    }
-
-    private byte getModifierState(int keyCode) {
-        return applyKeySpecificModifiers(keyCode, getModifierState());
-    }
-
-    private byte applyKeySpecificModifiers(int keyCode, byte modifier) {
-        if (keyCode == KeyEvent.KEYCODE_PLUS) {
-            // The host protocol has a single US =/+ virtual key, so Android's semantic plus key needs Shift.
+        // A semantic Plus needs Shift on the US =/+ key. The ISO key keeps only the user's modifiers.
+        if (event.getKeyCode() == KeyEvent.KEYCODE_PLUS && !KeyboardTranslator.isIso102nd(event.getKeyCode(), scanCode)) {
             modifier |= KeyboardPacket.MODIFIER_SHIFT;
         }
         return modifier;
     }
 
+    private static int physicalScanCode(KeyEvent event) {
+        if (event.getDeviceId() < 0 || !event.isFromSource(InputDevice.SOURCE_KEYBOARD)
+                || (event.getFlags() & (KeyEvent.FLAG_SOFT_KEYBOARD | KeyEvent.FLAG_FALLBACK)) != 0) {
+            return 0;
+        }
+        return event.getScanCode();
+    }
+
+    private void sendTranslatedKey(KeyEvent event, int keyCode, int scanCode, short translated, byte direction) {
+        boolean normalized = game.keyboardTranslator.hasNormalizedMapping(keyCode, scanCode, event.getDeviceId());
+        sendKeyboardInput(translated, direction, getModifierState(event, scanCode),
+                normalized ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+    }
+
     private byte getModifierState() {
         return (byte) (game.modifierFlags | (game.modifierFlags >> 8));
+    }
+
+    // Back, Right Alt and Left Meta may all hold the same host key. Keep the press's
+    // identity even if Android has already removed the device when cancelling Back.
+    private final java.util.Set<Long> leftMetaSources = new java.util.HashSet<>();
+
+    private static long metaSource(int deviceId, int keyCode) {
+        return ((long) deviceId << 32) | keyCode;
+    }
+
+    private boolean shareLeftMeta(KeyEvent event, int keyCode, boolean down) {
+        if (keyCode != KeyEvent.KEYCODE_META_LEFT || !game.grabbedInput) return false;
+        long source = metaSource(event.getDeviceId(), event.getKeyCode());
+        if (down) {
+            return event.getRepeatCount() > 0 || !leftMetaSources.add(source) || leftMetaSources.size() > 1;
+        }
+        return !leftMetaSources.remove(source) || !leftMetaSources.isEmpty();
     }
 
     // The keyboard options can turn a physical Back or Right Alt into the Windows key, and sending
@@ -354,11 +447,20 @@ final class GameKeyboardInput {
         boolean backAsEscape = game.sendsSystemKeys() && !game.prefConfig.backOpensMenu;
         boolean keyboardBack = false;
         if (keyCode == KeyEvent.KEYCODE_BACK && (game.prefConfig.backAsMeta || backAsEscape)) {
+            if (leftMetaSources.contains(metaSource(event.getDeviceId(), keyCode))) return KeyEvent.KEYCODE_META_LEFT;
             InputDevice device = event.getDevice();
             keyboardBack = device != null && KeyboardTranslator.isKeyboardBack(keyCode,
-                    (event.getFlags() & (KeyEvent.FLAG_VIRTUAL_HARD_KEY | KeyEvent.FLAG_FALLBACK)) != 0,
+                    (event.getFlags() & (KeyEvent.FLAG_VIRTUAL_HARD_KEY | KeyEvent.FLAG_FALLBACK | KeyEvent.FLAG_SOFT_KEYBOARD)) != 0,
                     device.isVirtual(), device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC,
                     ControllerHandler.isGameControllerDevice(device), event.getSource());
+            // A dedicated built-in key can be a separate non-alphabetic device. Never
+            // take a pad's Select, a gesture, or an explicit Guide or Control Center choice.
+            if (!keyboardBack && game.prefConfig.backAsMeta && !game.prefConfig.backOpensMenu
+                    && !game.prefConfig.backAsGuide && game.connected && game.grabbedInput
+                    && device != null && !device.isVirtual() && event.isFromSource(InputDevice.SOURCE_KEYBOARD)
+                    && game.controllerHandler != null && game.controllerHandler.isHandheldSystemBack(event)) {
+                return KeyEvent.KEYCODE_META_LEFT;
+            }
             // Esc only from an external keyboard: a keyboard phone's own keyboard may have no Ctrl
             // for Ctrl+Alt+Shift+M, and below Android 10 we cannot tell, so Back stays Back there.
             backAsEscape &= keyboardBack && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && device.isExternal();
@@ -409,11 +511,11 @@ final class GameKeyboardInput {
         return true;
     }
 
-    private boolean handlePhysicalBackMenuKey(KeyEvent event) {
+    private boolean handlePhysicalBackMenuKey(KeyEvent event, int keyCode) {
         if (!game.connected || game.prefConfig == null || !game.prefConfig.backOpensMenu || event.getKeyCode() != KeyEvent.KEYCODE_BACK) return false;
         // A handheld's dedicated Back can share its gamepad device. Reserve that physical key
         // before controller remapping, while keeping Select/Start and keyboard Windows-key mode.
-        if (physicalKeyCode(event, false) != KeyEvent.KEYCODE_BACK) return false;
+        if (keyCode != KeyEvent.KEYCODE_BACK) return false;
         // A mouse side button also arrives as KEYCODE_BACK (MotionEvent BUTTON_BACK plus a
         // synthetic or consumer-interface key). It is a host mouse button, never the stream
         // menu: when navigation handling above did not claim it (alphabetic composite mice
@@ -750,13 +852,15 @@ final class GameKeyboardInput {
         }
 
         if (handleHeldPictureKey(event)) return true;
-        if (handlePhysicalBackMenuKey(event)) return true;
+        int keyCode = physicalKeyCode(event, remote);
+        if (handlePhysicalBackMenuKey(event, keyCode)) return true;
         // Back as Guide for a handheld's Back that is not on its gamepad device
         if (game.connected && game.controllerHandler != null && game.controllerHandler.handleHandheldBackAsGuide(event)) return true;
 
         boolean handled = false;
 
-        if (game.controllerHandler != null && !remote && ControllerHandler.isGameControllerDevice(event.getDevice())) {
+        if (keyCode != KeyEvent.KEYCODE_META_LEFT && game.controllerHandler != null && !remote
+                && ControllerHandler.isGameControllerDevice(event.getDevice())) {
             // Always try the controller handler first, unless it's an alphanumeric keyboard device.
             // Otherwise, controller handler will eat keyboard d-pad events.
             handled = game.controllerHandler.handleButtonDown(event);
@@ -764,14 +868,13 @@ final class GameKeyboardInput {
 
         // Try the keyboard handler if it wasn't handled as a game controller
         if (!handled) {
-            int keyCode = physicalKeyCode(event, remote);
             if (Boolean.FALSE.equals(game.systemKeysToggled()) && (event.getKeyCode() == KeyEvent.KEYCODE_META_LEFT
                     || event.getKeyCode() == KeyEvent.KEYCODE_META_RIGHT)) {
                 return false;
             }
 
             // Let this method take duplicate key down events
-            if (handleSpecialKeys(keyCode, true)) {
+            if (shareLeftMeta(event, keyCode, true) || handleSpecialKeys(keyCode, true)) {
                 return true;
             }
 
@@ -783,14 +886,9 @@ final class GameKeyboardInput {
                         return true;
                     }
                     if (game.conn != null && game.conn.canSendInput() && game.keyboardTranslator != null) {
-                        if (game.keyboardTranslator == null) {
-                return false;
-            }
-
-            short translated = game.keyboardTranslator.translate(keyCode, event.getScanCode(), event.getDeviceId());
+                        short translated = game.keyboardTranslator.translate(keyCode, event.getDeviceId());
                         if (translated != 0) {
-                            sendKeyboardInput(translated, KeyboardPacket.KEY_DOWN, getModifierState(event),
-                                    game.keyboardTranslator.hasNormalizedMapping(keyCode, event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                            sendTranslatedKey(event, keyCode, 0, translated, KeyboardPacket.KEY_DOWN);
                         }
                     }
                     return true;
@@ -808,7 +906,8 @@ final class GameKeyboardInput {
                 return false;
             }
 
-            short translated = game.keyboardTranslator.translate(keyCode, event.getScanCode(), event.getDeviceId());
+            int scanCode = physicalScanCode(event);
+            short translated = game.keyboardTranslator.translate(keyCode, scanCode, event.getDeviceId());
             if (translated == 0) {
                 // Make sure it has a valid Unicode representation and it's not a dead character
                 // (which we don't support). If those are true, we can send it as UTF-8 text.
@@ -830,8 +929,7 @@ final class GameKeyboardInput {
                 return true;
             }
 
-            sendKeyboardInput(translated, KeyboardPacket.KEY_DOWN, getModifierState(event),
-                    game.keyboardTranslator.hasNormalizedMapping(keyCode, event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+            sendTranslatedKey(event, keyCode, scanCode, translated, KeyboardPacket.KEY_DOWN);
         }
 
         return true;
@@ -855,12 +953,14 @@ final class GameKeyboardInput {
         }
 
         if (handleHeldPictureKey(event)) return true;
-        if (handlePhysicalBackMenuKey(event)) return true;
+        int keyCode = physicalKeyCode(event, remote);
+        if (handlePhysicalBackMenuKey(event, keyCode)) return true;
         // Back as Guide for a handheld's Back that is not on its gamepad device
         if (game.connected && game.controllerHandler != null && game.controllerHandler.handleHandheldBackAsGuide(event)) return true;
 
         boolean handled = false;
-        if (game.controllerHandler != null && !remote && ControllerHandler.isGameControllerDevice(event.getDevice())) {
+        if (keyCode != KeyEvent.KEYCODE_META_LEFT && game.controllerHandler != null && !remote
+                && ControllerHandler.isGameControllerDevice(event.getDevice())) {
             // Always try the controller handler first, unless it's an alphanumeric keyboard device.
             // Otherwise, controller handler will eat keyboard d-pad events.
             handled = game.controllerHandler.handleButtonUp(event);
@@ -868,8 +968,7 @@ final class GameKeyboardInput {
 
         // Try the keyboard handler if it wasn't handled as a game controller
         if (!handled) {
-            int keyCode = physicalKeyCode(event, remote);
-            if (handleSpecialKeys(keyCode, false)) {
+            if (shareLeftMeta(event, keyCode, false) || handleSpecialKeys(keyCode, false)) {
                 return true;
             }
 
@@ -878,14 +977,9 @@ final class GameKeyboardInput {
             if (!game.grabbedInput) {
                 if (canConsumeUngrabbedEscape(keyCode)) {
                     if (game.conn != null && game.conn.canSendInput() && game.keyboardTranslator != null) {
-                        if (game.keyboardTranslator == null) {
-                return false;
-            }
-
-            short translated = game.keyboardTranslator.translate(keyCode, event.getScanCode(), event.getDeviceId());
+                        short translated = game.keyboardTranslator.translate(keyCode, event.getDeviceId());
                         if (translated != 0) {
-                            sendKeyboardInput(translated, KeyboardPacket.KEY_UP, getModifierState(event),
-                                    game.keyboardTranslator.hasNormalizedMapping(keyCode, event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+                            sendTranslatedKey(event, keyCode, 0, translated, KeyboardPacket.KEY_UP);
                         }
                     }
                     return true;
@@ -897,7 +991,8 @@ final class GameKeyboardInput {
                 return false;
             }
 
-            short translated = game.keyboardTranslator.translate(keyCode, event.getScanCode(), event.getDeviceId());
+            int scanCode = physicalScanCode(event);
+            short translated = game.keyboardTranslator.translate(keyCode, scanCode, event.getDeviceId());
             if (translated == 0) {
                 // If we sent this event as UTF-8 on key down, also report that it was handled
                 // when we get the key up event for it.
@@ -907,8 +1002,7 @@ final class GameKeyboardInput {
 
             // Android cancels a held key when the window loses the keyboard.
             if (event.isCanceled()) maskLoneModifier();
-            sendKeyboardInput(translated, KeyboardPacket.KEY_UP, getModifierState(event),
-                    game.keyboardTranslator.hasNormalizedMapping(keyCode, event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+            sendTranslatedKey(event, keyCode, scanCode, translated, KeyboardPacket.KEY_UP);
         }
 
         return true;
@@ -1118,14 +1212,22 @@ final class GameKeyboardInput {
      * A shortcut chosen in the stream menu, run once the menu has closed: input is captured again for it, and a shortcut
      * that still cannot reach the PC says why instead of doing nothing.
      */
+    void sendMenuShortcut(KeyboardShortcuts.Shortcut saved) {
+        sendMenuShortcut(saved.keys(), saved);
+    }
+
     void sendMenuShortcut(int... keys) {
+        sendMenuShortcut(keys, null);
+    }
+
+    private void sendMenuShortcut(int[] keys, KeyboardShortcuts.Shortcut saved) {
         if (!game.foreground || !game.connected) return;
         if (!game.conn.canSendInput()) {
             android.widget.Toast.makeText(game, R.string.stream_shortcut_no_keyboard, android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
         if (!game.grabbedInput) game.touchInput.setInputGrabState(true);
-        if (!sendKeyboardShortcut(keys)) {
+        if (!playback.start(keys, saved == null ? null : saved.macro)) {
             android.widget.Toast.makeText(game, R.string.stream_shortcut_not_sent, android.widget.Toast.LENGTH_SHORT).show();
         }
     }
@@ -1143,6 +1245,13 @@ final class GameKeyboardInput {
     }
 
     /** The shortcut of a controller combo; it says so when the PC cannot take keys now, as the menu's shortcuts do. */
+    void sendPadShortcut(KeyboardShortcuts.Shortcut saved) {
+        if (!game.foreground || !game.connected) return;
+        if (!playback.start(saved.keys(), saved.macro)) {
+            android.widget.Toast.makeText(game, R.string.stream_shortcut_not_sent, android.widget.Toast.LENGTH_SHORT).show();
+        }
+    }
+
     void sendPadShortcut(int... keys) {
         if (!game.foreground || !game.connected) return;
         if (!sendKeyboardShortcut(keys)) {
@@ -1156,11 +1265,10 @@ final class GameKeyboardInput {
      * cannot take keys now.
      */
     boolean sendKeyboardShortcut(int... keys) {
-        if (!game.foreground || !game.connected || !game.grabbedInput || game.streamMenu != null || !game.conn.canSendInput()) {
-            return false;
-        }
-        // A shortcut still held goes up first, so this one is pressed in full.
-        releaseShortcutNow();
+        return playback.start(keys, null);
+    }
+
+    private int[] pressShortcut(int[] keys) {
         keys = modifiersFirst(keys);
         byte modifiers = getModifierState();
         int[] sent = new int[keys.length];
@@ -1174,32 +1282,19 @@ final class GameKeyboardInput {
                 sent[count++] = key;
             }
         }
-        int[] held = java.util.Arrays.copyOf(sent, count);
-        pendingShortcutRelease = () -> {
-            pendingShortcutRelease = null;
-            releaseShortcut(held);
-        };
-        shortcutRelease.postDelayed(pendingShortcutRelease, SHORTCUT_HOLD_MS);
-        return true;
+        return java.util.Arrays.copyOf(sent, count);
     }
 
     void cancelShortcutReleases() {
-        pendingShortcutRelease = null;
-        shortcutRelease.removeCallbacksAndMessages(null);
-    }
-
-    private void releaseShortcutNow() {
-        Runnable release = pendingShortcutRelease;
-        if (release == null) return;
-        shortcutRelease.removeCallbacks(release);
-        release.run();
+        pendingMacro = null;
+        shortcutRelease.removeCallbacks(afterModifiers);
+        playback.cancel();
     }
 
     // Lets go of a shortcut's keys in reverse, each with the modifiers still held then: the chord's own pressed before
     // it, and the physical ones.
     private void releaseShortcut(int[] keys) {
-        if (!game.connected || game.conn == null || !game.conn.canSendInput()
-                || game.keyboardTranslator == null || game.isFinishing() || game.isDestroyed()) {
+        if (game.keyboardTranslator == null) {
             return;
         }
         for (int i = keys.length - 1; i >= 0; i--) {
@@ -1284,11 +1379,7 @@ final class GameKeyboardInput {
         game.stylusButtons.releaseAll();
         if (game.gameTouchControls != null) game.gameTouchControls.releaseInput();
         pcKeyboard.releaseAll();
-        // A shortcut still held goes up below with the other keys, once.
-        if (pendingShortcutRelease != null) {
-            shortcutRelease.removeCallbacks(pendingShortcutRelease);
-            pendingShortcutRelease = null;
-        }
+        cancelShortcutReleases();
         boolean canSend = game.conn != null && game.conn.canSendInput();
         synchronized (pressedKeys) {
             // The stick's keys first: one a keyboard also holds goes up once, with the keyboard's below.
@@ -1312,6 +1403,7 @@ final class GameKeyboardInput {
             pressedKeys.clear();
         }
         game.touchInput.releaseDesktopInput();
+        leftMetaSources.clear();
         game.modifierFlags = 0;
         specialKeyCode = KeyEvent.KEYCODE_UNKNOWN;
         waitingForAllModifiersUp = false;

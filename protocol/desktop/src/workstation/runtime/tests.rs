@@ -1955,7 +1955,12 @@ fn the_window_in_use_keeps_the_input_when_another_one_opens() {
     let (key, shows) = (window_key, had_a_picture);
     drain_video_bind(&mut rt, &mut sink);
     assert_eq!(rt.controller().focused(), None, "a choice of the person");
-    rt.handle_window_focus(key(20, 1));
+    // The no-op sink does not draw the second window. Open it before giving it focus.
+    let chosen = key(20, 1);
+    assert!(rt.windows.upload_decoded_frame(chosen, &picture(chosen)));
+    poll_while(&mut rt, &mut sink, |rt| rt.windows().waits_for_a_new_window());
+    assert!(!rt.windows().waits_for_a_new_window());
+    rt.handle_window_focus(chosen);
     poll_while(&mut rt, &mut sink, |rt| rt.input_surface().is_none());
     assert_eq!(rt.input_surface(), Some(key(20, 1)));
     let open = [10, 20].map(|window| rt.windows().handle_for(key(window, 1)));
@@ -4464,10 +4469,7 @@ fn presentation_switch_keeps_stable_presentation_and_latest_continuity_tuple() {
     let err = reattach(saved, reused, &record, &client)
         .err()
         .expect("retired token must be rejected");
-    assert!(
-        err.contains("previous workstation connection expired"),
-        "{err}"
-    );
+    assert!(err.contains("connection to Work expired"), "{err}");
 }
 
 #[test]
@@ -4543,9 +4545,7 @@ fn detached_resume_keeps_selection_history_without_a_transfer_and_rejects_retire
     let result = reattach(saved, ticket, &record, &client);
     assert_eq!(
         result.err().as_deref(),
-        Some(en(
-            "The previous workstation connection expired. Reconnect to continue."
-        ))
+        Some(en("Your connection to Work expired."))
     );
 }
 

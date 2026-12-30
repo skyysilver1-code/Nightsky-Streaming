@@ -328,6 +328,9 @@ impl Streaming {
     /// loop instead of leaving for this side's PC from the input filter.
     pub fn set_split_input_held(&mut self, held: bool) {
         self.split.get_or_insert_with(Default::default).input_held = held;
+        if held {
+            self.close_remote_pointer();
+        }
     }
 
     /// Whether a split screen panel holds this side's input ([`Self::set_split_input_held`]).
@@ -366,6 +369,7 @@ impl Streaming {
             .set_menu(false, false, self.curtain_down())
             .unwrap_or(false);
         other.menu_visible = true;
+        other.menu_turn.goes_on(&mut self.menu_turn);
         other.refresh_host_audio();
         other.text_field.apply(window, true);
         // Only what was captured before is kept: nothing is captured while the menu is up.
@@ -384,7 +388,9 @@ impl Streaming {
         match pads {
             Some(pads) => {
                 self.raise_all_keys_with_pad_mask(pads.active_mask());
-                self.session.input(|q| pads.release(q));
+                if !self.audio_only() {
+                    self.session.input(|q| pads.release(q));
+                }
             }
             None => self.raise_all_keys(),
         }
@@ -393,13 +399,14 @@ impl Streaming {
     /// The window's focus, for the side that does not present, as the window's own events tell
     /// the one that does: its sound follows it, and its controllers let go without it.
     pub fn split_follow_focus(&mut self, focused: bool, pads: &mut Gamepads) {
-        if std::mem::replace(&mut self.focused, focused) == focused {
-            return;
+        if std::mem::replace(&mut self.focused, focused) != focused {
+            self.audio_follows_focus(focused);
+            if !focused {
+                self.controllers_lost(pads);
+            }
         }
-        self.audio_follows_focus(focused);
-        if !focused {
-            self.controllers_lost(pads);
-        }
+        // As `sync_deck_imu` does for the side that presents, also after a menu or a pause.
+        pads.set_feedback_allowed(self.rumble_allowed());
     }
 
     /// The other side's stream ended on the window both share, and this one plays on beside its
@@ -519,6 +526,7 @@ impl Streaming {
             } else if self.texture.upload_take(renderer, &mut p.decoded) {
                 p.uploaded = true;
                 self.uploaded_epoch = self.texture.destroy_epoch();
+                self.frame_gen_uploaded(p.decoded.number);
                 fresh = true;
                 self.unshown.shown();
                 self.first_frame = true;
@@ -589,7 +597,7 @@ impl Streaming {
                     flip: Default::default(),
                     glass: Default::default(),
                     to_glass: false,
-                    by_kms: false,
+                    kms_displayed: false,
                 },
             ),
             None => self.skipped_picture = Some(p),

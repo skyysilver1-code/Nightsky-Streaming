@@ -2,24 +2,22 @@
 <!--
     The main rows of each Settings section (StreamSettings.SECTIONS), at most eight, in the order
     preferences.xml shows them in the section's untitled first group. Every other row of the
-    section folds behind its "More … settings (n)" row; search still finds it. The simple layer
-    (simple) has no More row: all six of its rows are main. Desktop Nightjar
+    section folds behind its "More settings" row. Quick settings also borrows the live bitrate,
+    sound and controls rows from the other sections. Desktop Nightjar
     mirrors this list (MAIN_KEYS, mapped through ANDROID_KEYS), and scripts/generate-settings.py
     writes the Tier column of docs/settings.md from it.
 -->
 <resources>
-    <string-array name="settings_tier_simple" translatable="false">
+    <string-array name="settings_tier_essentials" translatable="false">
         <item>simple_smoothness</item>
         <item>simple_picture</item>
         <item>simple_screen</item>
         <item>simple_hdr</item>
-        <item>checkbox_console_home</item>
         <item>simple_back_to_recommended</item>
     </string-array>
     <string-array name="settings_tier_video" translatable="false">
         <item>list_resolution</item>
         <item>list_fps</item>
-        <item>automatic_bitrate</item>
         <item>seekbar_bitrate_kbps</item>
         <item>checkbox_enable_hdr</item>
     </string-array>
@@ -33,8 +31,6 @@
         <item>controllers</item>
         <item>controller_button_mapping</item>
         <item>controller_test</item>
-        <item>seekbar_deadzone</item>
-        <item>seekbar_trigger_deadzone</item>
         <item>list_rumble_feel</item>
     </string-array>
     <string-array name="settings_tier_input" translatable="false">
@@ -52,9 +48,6 @@
     </string-array>
     <string-array name="settings_tier_streaming" translatable="false">
         <item>checkbox_enable_perf_overlay</item>
-        <item>performance_overlay_position</item>
-        <item>performance_overlay_size</item>
-        <item>performance_overlay_panel_opacity</item>
         <item>network_tests</item>
     </string-array>
     <string-array name="settings_tier_app" translatable="false">
@@ -67,6 +60,7 @@
     </string-array>
     <string-array name="settings_tier_advanced" translatable="false">
         <item>nightsky_vendor_low_latency</item>
+        <item>video_format</item>
         <item>checkbox_phone_performance_hints</item>
         <item>list_decoder_cpu_warmup</item>
         <item>gpu_driver</item>

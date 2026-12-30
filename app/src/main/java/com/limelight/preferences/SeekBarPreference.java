@@ -60,6 +60,9 @@ public class SeekBarPreference extends DialogPreference
     // 60-144 a second buzzes: the slider ticks at most once per SLIDER_TICK_MS.
     static final long SLIDER_TICK_MS = 30;
     private long lastSliderTick = -SLIDER_TICK_MS;
+    private java.util.function.IntConsumer onMoved;
+    /** A dead zone's live picture over the dialog's slider; null for every other setting. */
+    private com.limelight.ui.ControllerPartView picture;
 
     public SeekBarPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
@@ -107,6 +110,11 @@ public class SeekBarPreference extends DialogPreference
         }
     }
 
+    /** Told each value the row's slider passes, before it is stored. */
+    void setOnMoved(java.util.function.IntConsumer onMoved) {
+        this.onMoved = onMoved;
+    }
+
     private void bindSlider(View row) {
         StepSlider slider = row.findViewById(R.id.settings_slider);
         if (slider == null) return;
@@ -130,6 +138,7 @@ public class SeekBarPreference extends DialogPreference
             if (now != (moved != null ? moved : stored)) tick(moving, SystemClock.uptimeMillis());
             moved = now;
             value.setText(formatValue(now));
+            if (onMoved != null) onMoved.accept(now);
         });
         // The summary is the value, and after it what is worth knowing about it (SettingNote).
         value.setText(formatValue(moved != null ? moved : stored));
@@ -281,6 +290,7 @@ public class SeekBarPreference extends DialogPreference
     private void showDialogValue(int value) {
         dialogValue = value;
         valueText.setText(formatValue(value));
+        if (picture != null) picture.preview(getKey(), value);
         int position = valueToPosition(value);
         if (seekBar.getPosition() != position) {
             seekBar.setPosition(position);
@@ -305,6 +315,7 @@ public class SeekBarPreference extends DialogPreference
         if (value != dialogValue) tick(slider, now);
         dialogValue = value;
         valueText.setText(formatValue(dialogValue));
+        if (picture != null) picture.preview(getKey(), value);
     }
 
     private Button smallButton(String label) {
@@ -320,24 +331,42 @@ public class SeekBarPreference extends DialogPreference
 
     @Override
     protected View onCreateDialogView() {
-        LinearLayout layout = new LinearLayout(context);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(dp(16), dp(8), dp(16), dp(8));
+        LinearLayout body = new LinearLayout(context);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(16), dp(8), dp(16), dp(8));
 
         if (dialogMessage != null) {
             TextView message = new TextView(context);
             message.setTextAppearance(context, R.style.TextAppearance_Nightjar_Body);
             message.setPadding(dp(8), 0, dp(8), dp(8));
             message.setText(dialogMessage);
-            layout.addView(message);
+            body.addView(message);
         }
 
+        picture = com.limelight.ui.ControllerPartView.forDialog(context, getKey(), getSharedPreferences(),
+                new com.limelight.ui.ControllerPartView.Listener() {
+                    @Override public void onTune(String key, int value, boolean done) {
+                        // The other dead zone of the sticks has a row and a dialog of its own.
+                        if (key.equals(getKey())) showDialogValue(value);
+                    }
+
+                    @Override public void onPlay(int control, float x, float y) { }
+                });
+        if (picture != null) {
+            // A fifth of a TV's height leaves the slider under it in view.
+            body.addView(picture, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                    Math.min(dp(148), context.getResources().getDisplayMetrics().heightPixels / 5)));
+        }
+
+        LinearLayout layout = sliderPanel(body);
         valueText = new TextView(context);
         valueText.setGravity(Gravity.CENTER_HORIZONTAL);
         valueText.setTextAppearance(context, R.style.TextAppearance_Nightjar_Display);
         valueText.setTextSize(32);
         // The theme's plain text colour was near the glass dialog's own and hid the value (nightjar#61).
         valueText.setTextColor(MaterialColors.getColor(context, com.google.android.material.R.attr.colorOnSurface, 0));
+        // The picture says the value where it applies.
+        if (picture != null) valueText.setVisibility(View.GONE);
         layout.addView(valueText, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -389,16 +418,22 @@ public class SeekBarPreference extends DialogPreference
             }
         }
 
-        if (shouldPersist()) {
-            currentValue = getPersistedInt(defaultValue);
-        }
-
+        currentValue = startingValue();
         setUpScale(seekBar);
         showDialogValue(clamp(currentValue, minValue, maxValue));
 
         ScrollView scroll = new ScrollView(context);
-        scroll.addView(layout);
+        scroll.addView(body);
         return scroll;
+    }
+
+    /** A combined setting can group the slider and its presets below a mode picker. */
+    protected LinearLayout sliderPanel(LinearLayout body) {
+        return body;
+    }
+
+    protected int startingValue() {
+        return shouldPersist() ? getPersistedInt(defaultValue) : currentValue;
     }
 
     @Override
@@ -441,8 +476,16 @@ public class SeekBarPreference extends DialogPreference
     }
 
     /** The stored value, or the highest one offered now: a bitrate chosen for PyroWave stays stored while another codec takes less. */
-    private int shownValue() {
-        return Math.min(shouldPersist() ? getPersistedInt(defaultValue) : currentValue, maxValue);
+    protected int shownValue() {
+        return Math.min(startingValue(), maxValue);
+    }
+
+    protected void acceptValue(int value) {
+        if (value != shownValue() && callChangeListener(value)) {
+            currentValue = value;
+            persistInt(value);
+            notifyChanged();
+        }
     }
 
     @Override
@@ -450,12 +493,6 @@ public class SeekBarPreference extends DialogPreference
         UiHelper.showDialog(context, new NavigationDialogBuilder(context)
                 .setTitle(getTitle()).setView(onCreateDialogView())
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
-                    if (dialogValue != shownValue() && callChangeListener(dialogValue)) {
-                        currentValue = dialogValue;
-                        persistInt(dialogValue);
-                        notifyChanged();
-                    }
-                }).create());
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> acceptValue(dialogValue)).create());
     }
 }

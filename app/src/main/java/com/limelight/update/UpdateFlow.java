@@ -11,6 +11,7 @@ import android.widget.Toast;
 import androidx.appcompat.app.AlertDialog;
 
 import com.limelight.ui.GlassForm;
+import com.limelight.ui.FailureMessage;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
 import com.limelight.BuildConfig;
@@ -34,6 +35,12 @@ public final class UpdateFlow {
     private static java.lang.ref.WeakReference<Activity> waitingManualActivity;
     /** The offer waits behind Android's install permission settings. Ends with the app. */
     private static boolean offerWaits;
+    /** Where the Settings action asks; a test answers instead. */
+    static Source source = UpdateChecker::fetchLatest;
+
+    interface Source {
+        ReleaseInfo latest() throws Exception;
+    }
 
     private UpdateFlow() {
     }
@@ -158,8 +165,9 @@ public final class UpdateFlow {
         new Thread(() -> {
             int message = 0;
             ReleaseInfo found = null;
+            Activity latest = null;
             try {
-                ReleaseInfo release = UpdateChecker.fetchLatest();
+                ReleaseInfo release = source.latest();
                 prefs.recordRelease(release, System.currentTimeMillis());
                 if (release.isUpdateFor(BuildConfig.VERSION_NAME)) {
                     found = release;
@@ -171,11 +179,13 @@ public final class UpdateFlow {
                 message = R.string.update_check_failed;
             } finally {
                 synchronized (manualWaitLock) {
+                    // Settings opened again and asked again: the answer is for the screen that waits now.
+                    latest = waitingManualActivity == null ? null : waitingManualActivity.get();
                     waitingManualActivity = null;
                     checking.set(false);
                 }
             }
-            deliverResult(activity, found, message);
+            deliverResult(latest != null ? latest : activity, found, message);
         }, "nightjar-update-check").start();
     }
 
@@ -389,13 +399,12 @@ public final class UpdateFlow {
             Toast.makeText(activity.getApplicationContext(), message, Toast.LENGTH_LONG).show();
             return;
         }
-        NavigationDialogBuilder builder = new NavigationDialogBuilder(activity);
-        builder.setTitle(R.string.update_error_title).setMessage(message);
+        NavigationDialogBuilder builder = FailureMessage.dialog(activity, activity.getString(message));
+        builder.setTitle(R.string.update_error_title);
         if (retry == null) {
             builder.setPositiveButton(android.R.string.ok, null);
         } else {
-            builder.setPositiveButton(R.string.pair_try_again, (dialog, which) -> startUpdate(activity, retry))
-                    .setNegativeButton(android.R.string.cancel, null);
+            builder.setPositiveButton(R.string.pair_try_again, (dialog, which) -> startUpdate(activity, retry));
         }
         UiHelper.showDialog(activity, builder.create());
     }

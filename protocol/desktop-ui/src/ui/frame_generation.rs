@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use egui::Ui;
-use nightjar_policy::frame_generation as rules;
+use nightjar_policy::frame_generation::{self as rules, Source};
 use nightjar_policy::quick_suspend::Words;
 use rubylight_native_api::frame_generation::{
     FrameGenerationRequest as Request, FrameGenerationState as State,
@@ -20,9 +20,119 @@ use rubylight_native_api::frame_generation::{
 
 use super::Combo;
 use super::control_center_cards as cards;
-use crate::glyphs::Icon;
+use crate::config::FrameGeneration;
 use crate::menu_style;
 use crate::strings::{tr, trf};
+
+/// What this device offers for the unified stream-menu Frame generation entry.
+pub struct DeviceView<'a> {
+    pub offered: bool,
+    pub choice: FrameGeneration,
+    /// Non-`Off` methods (`Automatic`, `Nightjar's own`, `Graphics chip's own`).
+    pub methods: &'a [FrameGeneration],
+    pub note: Option<&'a str>,
+    pub action_label: Option<&'a str>,
+}
+
+/// What the player asked for in the unified stream-menu Frame generation entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnifiedAction {
+    Device(FrameGeneration),
+    DeviceStep,
+    Pc(Request),
+}
+
+/// Pure transition planner for picking a [`Source`] in the unified entry.
+pub fn plan_source_change(
+    picked: Source,
+    device_on: bool,
+    pc_on: bool,
+    pc_free: bool,
+    pc_base_fps: Option<u32>,
+) -> Vec<UnifiedAction> {
+    let mut actions = Vec::new();
+    match picked {
+        Source::Off => {
+            if device_on {
+                actions.push(UnifiedAction::Device(FrameGeneration::Off));
+            }
+            if pc_on && pc_free {
+                actions.push(UnifiedAction::Pc(Request {
+                    enabled: false,
+                    base_fps: pc_base_fps,
+                }));
+            }
+        }
+        Source::Device => {
+            if !device_on {
+                actions.push(UnifiedAction::Device(FrameGeneration::Automatic));
+            }
+            if pc_on && pc_free {
+                actions.push(UnifiedAction::Pc(Request {
+                    enabled: false,
+                    base_fps: pc_base_fps,
+                }));
+            }
+        }
+        Source::Pc => {
+            if !pc_on && pc_free {
+                if device_on {
+                    actions.push(UnifiedAction::Device(FrameGeneration::Off));
+                }
+                actions.push(UnifiedAction::Pc(Request {
+                    enabled: true,
+                    base_fps: pc_base_fps,
+                }));
+            } else if pc_on && device_on {
+                actions.push(UnifiedAction::Device(FrameGeneration::Off));
+            }
+        }
+    }
+    actions
+}
+
+/// Where the generated frames can come from on this stream, by place, and where they come from now.
+pub struct Sources {
+    device_on: bool,
+    pc_on: bool,
+    pc_free: bool,
+    pc_base_fps: Option<u32>,
+    active: Source,
+    offered: Vec<Source>,
+}
+
+impl Sources {
+    pub fn names(&self) -> Vec<&'static str> {
+        self.offered.iter().map(|s| source_text(*s)).collect()
+    }
+
+    /// The one the frames come from now.
+    pub fn chosen(&self) -> usize {
+        let at = self.offered.iter().position(|s| *s == self.active);
+        at.unwrap_or(0)
+    }
+
+    /// Whether the one at `at` can be chosen now.
+    pub fn allows(&self, at: usize) -> bool {
+        self.offered.get(at).is_some_and(|source| match source {
+            Source::Pc => self.pc_free || self.pc_on,
+            Source::Device => true,
+            Source::Off => !self.pc_on || self.pc_free,
+        })
+    }
+
+    pub fn pick(&self, at: usize) -> Vec<UnifiedAction> {
+        self.offered.get(at).map_or(Vec::new(), |source| {
+            plan_source_change(
+                *source,
+                self.device_on,
+                self.pc_on,
+                self.pc_free,
+                self.pc_base_fps,
+            )
+        })
+    }
+}
 
 /// Lossless Scaling waits for the game's window, which can take a while to come: looked at this
 /// often, for this long.
@@ -62,6 +172,25 @@ impl Control {
     /// Whether the menu has the row.
     pub fn shown(&self) -> bool {
         self.status.as_ref().is_some_and(rules::shown)
+    }
+
+    /// Whether the PC generates frames for the running game.
+    pub fn on(&self) -> bool {
+        self.status.as_ref().is_some_and(rules::is_on)
+    }
+
+    /// Whether it does, or was asked to.
+    pub fn wanted(&self) -> bool {
+        self.asked.as_ref().map_or(self.on(), |asked| asked.enabled)
+    }
+
+    /// What asks the PC to generate frames or to stop, where that is a change it can make now.
+    pub fn turned(&self, on: bool) -> Option<Request> {
+        let status = self.status.as_ref().filter(|status| status.can_change)?;
+        (self.shown() && self.asked.is_none() && self.on() != on).then_some(Request {
+            enabled: on,
+            base_fps: status.base_fps,
+        })
     }
 
     /// Reads how it stands, as the menu opens. Not while a change is on its way: its answer comes.
@@ -138,54 +267,129 @@ impl Control {
         heard.then_some(toast)
     }
 
-    /// Draws the row; what the player asked for.
-    pub fn show(&self, ui: &mut Ui) -> Option<Request> {
-        let status = self.status.as_ref().filter(|status| rules::shown(status))?;
-        let mut picked = None;
-        let free = status.can_change && self.asked.is_none();
+    /// Where the frames can come from. `device` says whether this device generates them now, `None` where it
+    /// cannot. `None` where the PC cannot either.
+    pub fn sources(&self, device: Option<bool>) -> Option<Sources> {
+        let status = self.status.as_ref().filter(|status| rules::shown(status));
+        if device.is_none() && status.is_none() {
+            return None;
+        }
+        let device_on = device == Some(true);
+        let pc_on = status.is_some() && self.wanted();
+        Some(Sources {
+            device_on,
+            pc_on,
+            pc_free: status.is_some_and(|status| status.can_change && self.asked.is_none()),
+            pc_base_fps: status.and_then(|status| status.base_fps),
+            active: rules::active_source(device_on, pc_on),
+            offered: rules::sources(device.is_some(), status.is_some()),
+        })
+    }
+
+    /// Draws the unified Frame generation entry (`Off` / `This device` / `The PC`), with
+    /// device method sub-choices when `This device` is active and `Game frame rate` only when
+    /// `The PC` is active.
+    pub fn show_unified(&self, ui: &mut Ui, device: &DeviceView<'_>) -> Vec<UnifiedAction> {
+        let Some(sources) = self.sources(device.offered.then_some(device.choice.on())) else {
+            return Vec::new();
+        };
+        let status = self.status.as_ref().filter(|status| rules::shown(status));
+        let Sources {
+            device_on,
+            pc_on,
+            pc_free,
+            active,
+            ..
+        } = sources;
+        let mut actions = Vec::new();
+        let chosen = sources.chosen();
+        let mut picked = chosen;
         menu_style::group(ui, |ui| {
-            let mut on = self
-                .asked
-                .as_ref()
-                .map_or(rules::is_on(status), |asked| asked.enabled);
-            let switched = ui
-                .add_enabled_ui(free, |ui| {
-                    menu_style::switch(ui, Icon::Gauge, &say(rules::TITLE, status), &mut on)
-                })
-                .inner
-                .changed();
-            if switched {
-                picked = Some(Request {
-                    enabled: on,
-                    base_fps: status.base_fps,
-                });
+            cards::choice(ui, tr("Frame generation"), |ui, width| {
+                Combo::from_id_salt("stream-frame-generation-unified")
+                    .width(width)
+                    .selected_text(source_text(active))
+                    .show_ui(ui, |ui| {
+                        for (at, name) in sources.names().into_iter().enumerate() {
+                            ui.add_enabled_ui(sources.allows(at), |ui| {
+                                ui.selectable_value(&mut picked, at, name);
+                            });
+                        }
+                    });
+            });
+            if picked != chosen {
+                actions.extend(sources.pick(picked));
             }
-            let note = say(rules::note(status), status);
-            if status.state == State::Failed {
-                menu_style::problem(ui, &note);
-                if let Some(why) = rules::why(status) {
-                    menu_style::note(ui, &say(why, status));
+            if device_on {
+                let mut method = device.choice;
+                cards::choice(ui, tr("This device"), |ui, width| {
+                    Combo::from_id_salt("stream-frame-generation")
+                        .width(width)
+                        .selected_text(tr(method.label()))
+                        .show_ui(ui, |ui| {
+                            for &each in device.methods {
+                                ui.selectable_value(&mut method, each, tr(each.label()));
+                            }
+                        });
+                });
+                if method != device.choice {
+                    actions.push(UnifiedAction::Device(method));
                 }
-            } else {
-                menu_style::note(ui, &note);
+                if let Some(note) = device.note {
+                    menu_style::note(ui, note);
+                }
+                if let Some(label) = device.action_label
+                    && menu_style::button(ui, label).clicked()
+                {
+                    actions.push(UnifiedAction::DeviceStep);
+                }
             }
-            if rules::replaces(status) {
-                menu_style::note(ui, &say(rules::REPLACES, status));
+            if rules::both_on(device_on, pc_on) {
+                menu_style::note(
+                    ui,
+                    tr(
+                        "The PC generates frames too. Small errors add up, so one of the two is usually enough.",
+                    ),
+                );
             }
-            if let Some(base) = base_rates(ui, status, free) {
-                picked = Some(Request {
-                    enabled: true,
-                    base_fps: base,
-                });
-            }
-            if !status.can_change {
-                menu_style::note(ui, &say(rules::NOT_ALLOWED, status));
-            }
-            if let Some(error) = &self.error {
-                menu_style::problem(ui, error);
+            if let Some(status) = status {
+                if status.state == State::Failed {
+                    let note = say(rules::note(status), status);
+                    menu_style::problem(ui, &note);
+                    if let Some(why) = rules::why(status) {
+                        menu_style::note(ui, &say(why, status));
+                    }
+                } else if pc_on {
+                    menu_style::note(ui, &say(rules::note(status), status));
+                }
+                if rules::replaces(status) {
+                    menu_style::note(ui, &say(rules::REPLACES, status));
+                }
+                if pc_on
+                    && let Some(base) = base_rates(ui, status, pc_free)
+                {
+                    actions.push(UnifiedAction::Pc(Request {
+                        enabled: true,
+                        base_fps: base,
+                    }));
+                }
+                if !status.can_change && (pc_on || !device.offered) {
+                    menu_style::note(ui, &say(rules::NOT_ALLOWED, status));
+                }
+                if let Some(error) = &self.error {
+                    menu_style::problem(ui, error);
+                }
             }
         });
-        picked
+        actions
+    }
+}
+
+fn source_text(source: Source) -> &'static str {
+    match source {
+        Source::Off => tr("Off"),
+        Source::Device => tr("This device"),
+        Source::Pc => tr("The PC"),
     }
 }
 
@@ -242,7 +446,14 @@ fn follow(
 /// tests find it in every table.
 fn say(words: Words, status: &Status) -> String {
     match words.key {
-        "title" => tr("Generate frames").to_owned(),
+        "title" => tr("Frame generation on the PC").to_owned(),
+        "menu_title" => tr("Frame generation").to_owned(),
+        "source_device" => tr("This device").to_owned(),
+        "source_pc" => tr("The PC").to_owned(),
+        "both" => tr(
+            "The PC generates frames too. Small errors add up, so one of the two is usually enough.",
+        )
+        .to_owned(),
         "base" => tr("Game frame rate").to_owned(),
         "half" => trf("Half of the stream ({} fps)", &[&rules::half(status)]),
         "base_hint" => {
@@ -384,5 +595,53 @@ mod tests {
                 words.key
             );
         }
+    }
+
+    #[test]
+    fn unified_source_transitions_switch_cleanly_between_off_device_and_pc() {
+        assert_eq!(
+            plan_source_change(Source::Device, false, false, true, Some(60)),
+            vec![UnifiedAction::Device(FrameGeneration::Automatic)]
+        );
+        assert_eq!(
+            plan_source_change(Source::Pc, true, false, true, Some(60)),
+            vec![
+                UnifiedAction::Device(FrameGeneration::Off),
+                UnifiedAction::Pc(Request {
+                    enabled: true,
+                    base_fps: Some(60),
+                }),
+            ]
+        );
+        assert_eq!(
+            plan_source_change(Source::Device, false, true, true, Some(60)),
+            vec![
+                UnifiedAction::Device(FrameGeneration::Automatic),
+                UnifiedAction::Pc(Request {
+                    enabled: false,
+                    base_fps: Some(60),
+                }),
+            ]
+        );
+        assert_eq!(
+            plan_source_change(Source::Off, true, true, true, Some(60)),
+            vec![
+                UnifiedAction::Device(FrameGeneration::Off),
+                UnifiedAction::Pc(Request {
+                    enabled: false,
+                    base_fps: Some(60),
+                }),
+            ]
+        );
+        // When PC cannot be changed (no host control), switching to Device keeps PC untouched
+        // so the dual-on warning stays visible; switching from dual-on to Pc turns Device off.
+        assert_eq!(
+            plan_source_change(Source::Device, false, true, false, Some(60)),
+            vec![UnifiedAction::Device(FrameGeneration::Automatic)]
+        );
+        assert_eq!(
+            plan_source_change(Source::Pc, true, true, false, Some(60)),
+            vec![UnifiedAction::Device(FrameGeneration::Off)]
+        );
     }
 }

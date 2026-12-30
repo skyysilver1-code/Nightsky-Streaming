@@ -39,6 +39,15 @@ fn button_map_follows_sdl_order() {
         BUTTON_MAP[SDL_GAMEPAD_BUTTON_TOUCHPAD.0 as usize],
         button::TOUCHPAD
     );
+    // The order every platform saves a remapped paddle under, a DualSense Edge's too.
+    for (paddle, flag) in [
+        (SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, button::PADDLE1),
+        (SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, button::PADDLE2),
+        (SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2, button::PADDLE3),
+        (SDL_GAMEPAD_BUTTON_LEFT_PADDLE2, button::PADDLE4),
+    ] {
+        assert_eq!(BUTTON_MAP[paddle.0 as usize], flag);
+    }
 }
 
 #[test]
@@ -581,4 +590,26 @@ fn the_gamesir_driver_is_wired_for_macos_too() {
     let patch = include_str!("../../../vendor/sdl3-src/patches/gamesir-hid.patch");
     assert!(patch.contains("+++ b/src/joystick/hidapi/SDL_hidapi_gamesir.c"));
     assert!(include_str!("../../macos-deps.sh").contains("gamesir-hid.patch"));
+}
+
+#[test]
+fn the_8bitdo_reconnect_fix_is_wired_for_macos_too() {
+    let patch = include_str!("../../../vendor/sdl3-src/patches/8bitdo-reconnect.patch");
+    assert!(patch.contains("+++ b/src/joystick/hidapi/SDL_hidapi_8bitdo.c"));
+    assert!(patch.contains("const int MAX_ATTEMPTS = 5;"));
+    assert!(patch.contains("SDL_hid_read_timeout(device->dev, data, sizeof(data), 100)"));
+    assert!(include_str!("../../macos-deps.sh").contains("8bitdo-reconnect.patch"));
+}
+
+/// A Kishi V3 Pro's back buttons reach the app on an iPad and a Mac only through this patch.
+#[test]
+fn apples_back_buttons_are_wired_for_ios_and_macos() {
+    let patch = include_str!("../../../vendor/sdl3-src/patches/mfi-back-buttons.patch");
+    assert!(patch.contains("+++ b/src/joystick/apple/SDL_mfijoystick.m"));
+    for script in [
+        include_str!("../../ios-deps.sh"),
+        include_str!("../../macos-deps.sh"),
+    ] {
+        assert!(script.contains("mfi-back-buttons.patch"));
+    }
 }

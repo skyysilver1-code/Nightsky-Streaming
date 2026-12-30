@@ -296,17 +296,110 @@ public class GameMouseInputTest {
         }
     }
 
+    /** DeX names no button with a press: what Android takes away mid-drag ends the click as letting go does. */
+    @Test
+    public void aDexDragThatAndroidCancelsLetsTheButtonGo() {
+        for (int end : new int[] {MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP}) {
+            RecordingConnection connection = new RecordingConnection();
+            Game game = game(connection);
+            ReflectionHelpers.setField(game, "inputCaptureProvider", new InputCaptureProvider() {
+                @Override public boolean isCapturingActive() { return true; }
+            });
+            GameMouseInput mouse = new GameMouseInput(game);
+            for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, end,
+                    MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_MOVE}) {
+                mouseEvent(mouse, action, 0, 12290);
+            }
+            assertEquals(Arrays.asList(MouseButtonPacket.BUTTON_LEFT + ":down", MouseButtonPacket.BUTTON_LEFT + ":up"),
+                    connection.mouseButtons);
+        }
+    }
+
     private static void mouseEvent(GameMouseInput mouse, int action, int buttons) {
+        mouseEvent(mouse, action, buttons, InputDevice.SOURCE_MOUSE_RELATIVE);
+    }
+
+    private static void mouseEvent(GameMouseInput mouse, int action, int buttons, int source) {
         MotionEvent.PointerProperties[] props = {new MotionEvent.PointerProperties()};
         props[0].id = 0;
         props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
         MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords()};
         MotionEvent event = MotionEvent.obtain(1000, 1000, action, 1, props, coords,
-                0, buttons, 1, 1, 0, 0, InputDevice.SOURCE_MOUSE_RELATIVE, 0);
+                0, buttons, 1, 1, 0, 0, source, 0);
         try {
-            mouse.handleMouseOrStylusEvent(null, event, InputDevice.SOURCE_MOUSE_RELATIVE, null);
+            mouse.handleMouseOrStylusEvent(null, event, source, null);
         } finally {
             event.recycle();
+        }
+    }
+
+    private static MotionEvent touchpadMotion(int action, int actionIndex, long time,
+                                               int[] ids, float[][] points) {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[points.length];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[points.length];
+        for (int i = 0; i < points.length; i++) {
+            props[i] = new MotionEvent.PointerProperties();
+            props[i].id = ids[i];
+            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[i] = new MotionEvent.PointerCoords();
+            coords[i].x = points[i][0];
+            coords[i].y = points[i][1];
+        }
+        int masked = action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP
+                ? action | (actionIndex << MotionEvent.ACTION_POINTER_INDEX_SHIFT) : action;
+        return MotionEvent.obtain(1000, time, masked, points.length, props, coords, 0, 0, 1, 1,
+                0, 0, InputDevice.SOURCE_TOUCHPAD, 0);
+    }
+
+    private static void sendPhysicalTouchpad(GamePhysicalTouchpad touchpad, MotionEvent event) {
+        try {
+            touchpad.handleFingerEvent(event);
+        } finally {
+            event.recycle();
+        }
+    }
+
+    @Test
+    public void liftingAThirdFingerDoesNotJumpThePhysicalTouchpad() {
+        for (int firstLift : new int[] {0, 1}) {
+            RecordingConnection connection = new RecordingConnection();
+            Game game = game(connection);
+            PreferenceConfiguration prefs = ReflectionHelpers.getField(game, "prefConfig");
+            prefs.nativeTouchpad = false;
+            // A bare settings object has 0 here, and every scroll would be 0.
+            prefs.mouseSpeed = 100;
+            ReflectionHelpers.setField(game, "inputCaptureProvider", new InputCaptureProvider() {
+                @Override public boolean isCapturingActive() { return true; }
+            });
+            GamePhysicalTouchpad touchpad = new GamePhysicalTouchpad(game);
+            touchpad.initializeContexts();
+            float[] a = {200, 150}, b = {200, 250}, c = {200, 350};
+            sendPhysicalTouchpad(touchpad, touchpadMotion(MotionEvent.ACTION_DOWN, 0, 1010,
+                    new int[] {0}, new float[][] {a}));
+            sendPhysicalTouchpad(touchpad, touchpadMotion(MotionEvent.ACTION_POINTER_DOWN, 1, 1010,
+                    new int[] {0, 1}, new float[][] {a, b}));
+            sendPhysicalTouchpad(touchpad, touchpadMotion(MotionEvent.ACTION_POINTER_DOWN, 2, 1010,
+                    new int[] {0, 1, 2}, new float[][] {a, b, c}));
+            sendPhysicalTouchpad(touchpad, touchpadMotion(MotionEvent.ACTION_POINTER_UP, firstLift, 1400,
+                    new int[] {0, 1, 2}, new float[][] {a, b, c}));
+            int[] restIds;
+            float[][] rest;
+            if (firstLift == 0) {
+                restIds = new int[] {1, 2};
+                rest = new float[][] {b, c};
+            } else {
+                restIds = new int[] {0, 2};
+                rest = new float[][] {a, c};
+            }
+            float[][] moved = new float[][] {
+                    {rest[0][0], rest[0][1] + 40},
+                    {rest[1][0], rest[1][1] + 40}
+            };
+            sendPhysicalTouchpad(touchpad, touchpadMotion(MotionEvent.ACTION_MOVE, 0, 1420,
+                    restIds, moved));
+            int total = 0;
+            for (short amount : connection.vScrolls) total += Math.abs(amount);
+            assertTrue("first lift " + firstLift + " scrolled " + total, total > 0 && total <= 2);
         }
     }
 

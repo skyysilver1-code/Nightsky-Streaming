@@ -56,7 +56,7 @@ impl Launcher {
     /// Initializes an interactive calibration session for the current display and opens the
     /// full-screen calibration page.
     pub fn open_hdr_calibration(&mut self) {
-        // A webOS TV has no HDR output of its own to calibrate; an Apple TV draws HDR as an iPhone.
+        // Only the Apple TV app can draw the calibration pattern in HDR on a TV.
         if self.tv && !cfg!(target_os = "tvos") {
             return;
         }
@@ -84,6 +84,7 @@ impl Launcher {
         let mut activate = false;
         let mut back = false;
         let mut reset = false;
+        let tv = self.tv;
         // Consume handled calibration keys before drawing HUD widgets so arrows never fight
         // `egui::Slider` and global Enter/Space never double-fires on buttons.
         ctx.input_mut(|i| {
@@ -129,6 +130,11 @@ impl Launcher {
                         false
                     }
                     Key::R | Key::F2 => {
+                        reset = true;
+                        false
+                    }
+                    // Select held on a TV's remote, which has no X.
+                    Key::F if tv => {
                         reset = true;
                         false
                     }
@@ -309,12 +315,17 @@ impl Launcher {
                             }
                         });
                         ui.add_space(10.0);
+                        let back_label = if step == CalibrationStep::MinLuminance {
+                            en("Cancel")
+                        } else {
+                            en("Previous")
+                        };
+                        let next_label = if step == CalibrationStep::MaxFullFrame {
+                            en("Save calibration")
+                        } else {
+                            en("Next")
+                        };
                         ui.horizontal(|ui| {
-                            let back_label = if step == CalibrationStep::MinLuminance {
-                                en("Cancel")
-                            } else {
-                                en("Previous")
-                            };
                             let back_btn = quiet_button(ui, back_label);
                             #[cfg(test)]
                             ctx.data_mut(|d| {
@@ -335,11 +346,6 @@ impl Launcher {
                                 clear_saved = true;
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let next_label = if step == CalibrationStep::MaxFullFrame {
-                                    en("Save calibration")
-                                } else {
-                                    en("Next")
-                                };
                                 let next_btn = primary_button(ui, next_label);
                                 #[cfg(test)]
                                 ctx.data_mut(|d| {
@@ -355,9 +361,24 @@ impl Launcher {
                             });
                         });
                         ui.add_space(6.0);
-                        ui.label(
-                            muted(tr("Left/Right: fine adjust • Up/Down or LB/RB: coarse adjust • Enter/A: next or save • Esc/B: back • R/X: reset")),
-                        );
+                        if tv && self.input_source == crate::input_source::InputSource::Remote {
+                            let remote = self.input_source;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(muted("← −   → +   ↑ ++   ↓ −−"));
+                                for (keys, action) in [
+                                    (remote.go(false), next_label),
+                                    (remote.back(false), back_label),
+                                    (remote.more(false), en("Reset step")),
+                                ] {
+                                    crate::glyphs::show(ui, &keys);
+                                    ui.label(muted(tr(action)));
+                                }
+                            });
+                        } else {
+                            ui.label(
+                                muted(tr("Left/Right: fine adjust • Up/Down or LB/RB: coarse adjust • Enter/A: next or save • Esc/B: back • R/X: reset")),
+                            );
+                        }
                     });
             });
 
@@ -461,7 +482,11 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| {
-            launcher.hdr_calibration_overlay(ui.ctx(), &mut commands);
+            let ctx = ui.ctx();
+            if launcher.tv {
+                launcher.keep_tv_focus(ctx, ctx.memory(|m| m.focused()));
+            }
+            launcher.hdr_calibration_overlay(ctx, &mut commands);
         });
         out.textures_delta.clear();
         commands
@@ -607,6 +632,59 @@ mod tests {
         run_overlay_frame(&ctx, &mut launcher, vec![]);
         run_overlay_frame(&ctx, &mut launcher, key_press(Key::ArrowLeft));
         assert_eq!(ctx.memory(|m| m.focused()), Some(next));
+    }
+
+    fn tv_calibration(ctx: &egui::Context) -> Launcher {
+        let mut launcher = Launcher::new(
+            Settings::default(),
+            Profiles::default(),
+            crate::shortcuts::Shortcuts::default(),
+            Display {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60.0,
+                refresh_reported: true,
+            },
+        );
+        // Open before setting the TV layout, which otherwise means webOS on test machines.
+        launcher.open_hdr_calibration();
+        launcher.tv = true;
+        run_overlay_frame(ctx, &mut launcher, vec![]);
+        launcher
+    }
+
+    #[test]
+    fn a_tv_leaves_a_controllers_a_to_the_calibration() {
+        let ctx = egui::Context::default();
+        let mut launcher = tv_calibration(&ctx);
+        for step in [
+            CalibrationStep::PeakLuminance,
+            CalibrationStep::MaxFullFrame,
+        ] {
+            let events = launcher.controller_key(&ctx, Key::Enter);
+            run_overlay_frame(&ctx, &mut launcher, events);
+            assert_eq!(launcher.hdr_calibration.step, step);
+        }
+    }
+
+    #[test]
+    fn a_tvs_remote_goes_through_the_calibration_and_resets_a_step() {
+        let ctx = egui::Context::default();
+        let mut launcher = tv_calibration(&ctx);
+        launcher.input_source = crate::input_source::InputSource::Remote;
+        let press =
+            |launcher: &mut Launcher, key| run_overlay_frame(&ctx, launcher, key_press(key));
+        let before = launcher.hdr_calibration.volume();
+        press(&mut launcher, Key::ArrowRight);
+        assert_ne!(launcher.hdr_calibration.volume(), before);
+        // Held Select (the launcher's F) puts the step back.
+        press(&mut launcher, Key::F);
+        assert_eq!(launcher.hdr_calibration.volume(), before);
+        press(&mut launcher, Key::Enter);
+        press(&mut launcher, Key::Enter);
+        assert_eq!(launcher.hdr_calibration.step, CalibrationStep::MaxFullFrame);
+        let commands = press(&mut launcher, Key::Enter);
+        assert!(matches!(commands[..], [Command::SaveHdrCalibration(_)]));
     }
 
     #[test]

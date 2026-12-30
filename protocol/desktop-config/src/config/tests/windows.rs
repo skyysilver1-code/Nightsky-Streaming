@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config::files::LOCK_FILE;
+use crate::config::files::{Files, Kind, LOCK_FILE};
+use crate::config::merge::Rule;
 use crate::config::store::PAD_SHORTCUTS_FILE;
 
 /// A new folder with the stores of two windows.
@@ -214,13 +215,27 @@ fn a_save_that_waits_for_another_window_is_written_later() {
     }
     assert_eq!(read(&dir, "settings.json")["overlay_panel_opacity"], 40);
 
-    // The end of Nightjar does not lose it either, even if the other window never lets go.
+    // Even a single write that takes longer than a second must not be overtaken.
     let held = hold();
+    assert_eq!(
+        stream.alone(|| Ok(())).unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut
+    );
     settings.fps = 120;
     stream.save_settings(&settings).unwrap();
-    stream.finish_saves().unwrap();
-    assert_eq!(read(&dir, "settings.json")["fps"], 120);
-    drop(held);
+    std::thread::scope(|scope| {
+        let saving = scope.spawn(|| stream.finish_saves());
+        std::thread::sleep(Duration::from_millis(1200));
+        let mut file = read(&dir, "settings.json");
+        assert_eq!(file["fps"], 90);
+        file["overlay_panel_opacity"] = json!(60);
+        std::fs::write(dir.join("settings.json"), file.to_string()).unwrap();
+        drop(held);
+        saving.join().unwrap().unwrap();
+    });
+    let saved = read(&dir, "settings.json");
+    assert_eq!(saved["fps"], 120);
+    assert_eq!(saved["overlay_panel_opacity"], 60);
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -748,6 +763,78 @@ fn controllers_mapped_in_two_windows_are_all_kept() {
 }
 
 #[test]
+fn games_remapped_in_two_windows_are_all_kept() {
+    use crate::controller_layers::{ControlLayer, ScopeMaps};
+    let (dir, launcher, stream) = windows("controller-maps");
+    let maps = |json: serde_json::Value| -> ScopeMaps {
+        let layer: ControlLayer = serde_json::from_value(json).unwrap();
+        BTreeMap::from([("usb:1532:0717".to_owned(), layer)])
+    };
+    let pc = HostRecord {
+        unique_id: "pc".into(),
+        address: "10.0.0.2".into(),
+        ..HostRecord::default()
+    };
+    launcher.save_hosts(std::slice::from_ref(&pc)).unwrap();
+    let (mut ours, mut theirs) = (launcher.hosts(), stream.hosts());
+    ours[0].save_game_maps("a", 1, maps(json!({"b16": 1})));
+    launcher.save_hosts(&ours).unwrap();
+    theirs[0].save_pc_maps(maps(json!({"b17": 2})));
+    stream.save_hosts(&theirs).unwrap();
+    let saved = &Store::at(dir.clone()).unwrap().hosts()[0];
+    let scopes: Vec<&str> = saved.controller_maps.keys().map(String::as_str).collect();
+    assert_eq!(scopes, ["id:1", "pc", "uuid:a"]);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_controller_remapped_in_one_window_stays_when_the_other_resets_its_last_one() {
+    use crate::controller_layers::{ControlLayer, ScopeMaps};
+    let (dir, launcher, stream) = windows("controller-maps-reset");
+    let layer = |to: u32| -> ControlLayer { serde_json::from_value(json!({"b16": to})).unwrap() };
+    let maps = |entries: &[(&str, u32)]| -> ScopeMaps {
+        let entries = entries.iter();
+        entries
+            .map(|(k, to)| ((*k).to_owned(), layer(*to)))
+            .collect()
+    };
+    let mut pc = HostRecord {
+        unique_id: "pc".into(),
+        address: "10.0.0.2".into(),
+        ..HostRecord::default()
+    };
+    pc.save_pc_maps(maps(&[("kishi", 1)]));
+    pc.save_game_maps("a", 1, maps(&[("kishi", 1)]));
+    launcher.save_hosts(std::slice::from_ref(&pc)).unwrap();
+    let (mut ours, mut theirs) = (launcher.hosts(), stream.hosts());
+    theirs[0].save_pc_maps(maps(&[("kishi", 1), ("elite", 2)]));
+    theirs[0].save_game_maps("a", 1, maps(&[("kishi", 1), ("elite", 2)]));
+    stream.save_hosts(&theirs).unwrap();
+    // Every scope loses its last controller here, so the record holds no remaps at all.
+    ours[0].save_pc_maps(ScopeMaps::new());
+    ours[0].save_game_maps("a", 1, ScopeMaps::new());
+    launcher.save_hosts(&ours).unwrap();
+    let saved = &Store::at(dir.clone()).unwrap().hosts()[0];
+    let elite = maps(&[("elite", 2)]);
+    assert_eq!(saved.pc_maps(), Some(&elite));
+    assert_eq!(saved.game_maps("a", 1), Some(&elite));
+    assert_eq!(saved.game_maps("", 1), Some(&elite));
+
+    // The other window resets that one too: nothing is left.
+    let mut theirs = stream.hosts();
+    theirs[0].save_pc_maps(ScopeMaps::new());
+    theirs[0].save_game_maps("a", 1, ScopeMaps::new());
+    stream.save_hosts(&theirs).unwrap();
+    let saved = &Store::at(dir.clone()).unwrap().hosts()[0];
+    assert!(
+        saved.controller_maps.is_empty(),
+        "{:?}",
+        saved.controller_maps
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn games_starred_and_hidden_in_two_windows_are_all_kept() {
     let (dir, launcher, stream) = windows("games");
     let titles = |games: Vec<Favourite>| -> Vec<String> {
@@ -980,6 +1067,68 @@ fn two_processes_that_save_at_the_same_time_lose_nothing() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// The other window's saves follow each other without a pause, on a disk slow enough that they go on
+/// for longer than the end of Nightjar waits. The one that ends gets its turn between two of them:
+/// writing beside them would cost a change of one or the other.
+#[test]
+fn a_window_that_ends_gets_its_turn_beside_one_that_keeps_saving() {
+    static SLOW: Kind = Kind {
+        name: "slow.json",
+        rule: Rule::Fields {
+            named: &[],
+            together: &[],
+        },
+        tidy: None,
+        keep: None,
+        // Between reading the file and replacing it.
+        stored: Some(|_| std::thread::sleep(Duration::from_millis(250))),
+        check: None,
+    };
+    let (dir, _, _) = windows("turns");
+    let [busy, ends] = [(); 2].map(|()| {
+        let files = std::sync::Arc::new(Files::new(dir.clone()));
+        files.has_read(&SLOW, &json!({}), None);
+        files
+    });
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in 1..=8 {
+                busy.save(&SLOW, json!({ "busy": n })).unwrap();
+            }
+            busy.finish().unwrap();
+        });
+        wait_for(&dir.join(SLOW.name));
+        ends.save(&SLOW, json!({ "ends": 1 })).unwrap();
+        ends.finish().unwrap();
+    });
+    assert_eq!(read(&dir, SLOW.name), json!({ "busy": 8, "ends": 1 }));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A virus scanner that has the lock file for itself for a moment doesn't make it a folder without
+/// locks, where a save would not wait for the other window.
+#[cfg(windows)]
+#[test]
+fn a_lock_file_that_a_program_holds_is_waited_for() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (dir, launcher, _) = windows("lock-held");
+    let mut settings = launcher.settings();
+    let held = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0)
+        .open(dir.join(LOCK_FILE))
+        .unwrap();
+    settings.fps = 90;
+    launcher.save_settings(&settings).unwrap();
+    assert!(!dir.join("settings.json").exists(), "it waits");
+    drop(held);
+    launcher.finish_saves().unwrap();
+    assert_eq!(read(&dir, "settings.json")["fps"], 90);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// A window that crashes in the middle of a save holds up nobody: the system lets go of its lock.
 #[test]
 fn a_window_that_was_killed_does_not_keep_the_lock() {
@@ -997,4 +1146,24 @@ fn a_window_that_was_killed_does_not_keep_the_lock() {
     }
     assert_eq!(read(&dir, "settings.json")["fps"], 90);
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn settings_that_cannot_be_copied_are_not_replaced() {
+    // No JSON, and JSON with a value this version cannot read.
+    for text in [
+        "{ cut off",
+        r#"{"fps":90,"codec":"a newer version's codec"}"#,
+    ] {
+        let (dir, store, _) = windows("no-copy");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, text).unwrap();
+        // A folder where the copy belongs: it cannot be written.
+        std::fs::create_dir(dir.join("settings.json.bad")).unwrap();
+        let mut settings = store.settings();
+        settings.fps = 75;
+        assert!(store.save_settings(&settings).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

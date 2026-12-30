@@ -191,4 +191,19 @@
     <string name="pad_preset_history_landscape">Альбомная</string>
     <string name="pad_preset_history_portrait">Книжная</string>
     <string name="pad_preset_undo_delete">Отменить удаление «%1$s»</string>
+    <string name="pad_group">Группа кнопок</string>
+    <string name="pad_group_press">Открыть группу и закрыть после одного нажатия</string>
+    <string name="pad_group_outside">Открыть группу и закрыть при касании вне её</string>
+    <string name="pad_group_close">Закрыть группу</string>
+    <string name="pad_picture">Изображение</string>
+    <string name="pad_picture_choose">Выбрать изображение</string>
+    <string name="pad_picture_after_stream">Выберите изображение в редакторе раскладки после окончания трансляции.</string>
+    <string name="pad_picture_warning">Сначала сохраните раскладку. При смене приложения трансляция может завершиться.</string>
+    <string name="pad_picture_failed">Не удаётся использовать изображение. Выберите файл JPEG или PNG поменьше.</string>
+    <string name="pad_picture_full">Недостаточно места для изображений кнопок.</string>
+    <string name="pad_slider">Ползунок</string>
+    <string name="pad_slider_vertical">Вертикальный ползунок</string>
+    <string name="pad_slider_spring">Возвращать при отпускании</string>
+    <string name="pad_slider_lt">Левый курок</string>
+    <string name="pad_slider_rt">Правый курок</string>
 </resources>

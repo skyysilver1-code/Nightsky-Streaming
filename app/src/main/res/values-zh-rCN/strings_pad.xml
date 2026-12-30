@@ -127,7 +127,7 @@
     <string name="pad_picker_gamepad">手柄按键</string>
     <string name="pad_edit_auto_hide_desktop">在桌面串流时自动隐藏</string>
     <string name="pad_haptic_title">触觉反馈</string>
-    <string name="pad_haptic_inherit">默认</string>
+    <string name="pad_haptic_inherit">使用默认设置</string>
     <string name="pad_haptic_off">关闭</string>
     <string name="pad_haptic_light">轻</string>
     <string name="pad_haptic_medium">中</string>
@@ -191,4 +191,19 @@
     <string name="pad_preset_history_landscape">横屏</string>
     <string name="pad_preset_history_portrait">竖屏</string>
     <string name="pad_preset_undo_delete">撤销删除“%1$s”</string>
+    <string name="pad_group">按钮组</string>
+    <string name="pad_group_press">打开按钮组，按一次按钮后关闭</string>
+    <string name="pad_group_outside">打开按钮组，点按组外时关闭</string>
+    <string name="pad_group_close">关闭按钮组</string>
+    <string name="pad_picture">图片</string>
+    <string name="pad_picture_choose">选择图片</string>
+    <string name="pad_picture_after_stream">串流结束后，请在布局编辑器中选择图片。</string>
+    <string name="pad_picture_warning">请先保存布局。切换应用可能会结束串流。</string>
+    <string name="pad_picture_failed">无法使用此图片。请尝试较小的 JPEG 或 PNG 文件。</string>
+    <string name="pad_picture_full">没有足够空间存储更多按钮图片。</string>
+    <string name="pad_slider">滑块</string>
+    <string name="pad_slider_vertical">垂直滑块</string>
+    <string name="pad_slider_spring">松开后回弹</string>
+    <string name="pad_slider_lt">左扳机</string>
+    <string name="pad_slider_rt">右扳机</string>
 </resources>

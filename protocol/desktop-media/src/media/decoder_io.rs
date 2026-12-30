@@ -291,6 +291,7 @@ impl VideoDecoder {
         match self.hardware {
             Hardware::Vaapi if self.vulkan_map.is_some() => "mapped into the renderer's Vulkan images",
             Hardware::V4l2m2m if self.dmabuf.is_some() => "DRM PRIME for KMS",
+            Hardware::V4l2m2m if self.is_prime() => "DRM PRIME transferred to NV12",
             Hardware::Vaapi if self.dmabuf.is_some() => "imported as DMA-BUFs",
             Hardware::Vulkan(_) => "Vulkan images on the renderer's device",
             Hardware::D3d11(_) => "D3D11 textures on the renderer's device",
@@ -346,13 +347,21 @@ impl VideoDecoder {
         false
     }
 
-    /// Hands supported hardware pictures to the presenter as DMA-BUFs.
-    pub fn export_dmabuf(&mut self) -> bool {
+    /// EGL imports separate R8 and GR88 layers. SAND is one NV12 layer with
+    /// two planes, so only a KMS video plane can take that descriptor as it is.
+    pub(crate) fn export_dmabuf_for(&mut self, kms_planes: bool) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        let _ = kms_planes;
         #[cfg(target_os = "linux")]
-        if self.is_prime() {
+        if kms_planes && self.is_prime() {
             self.dmabuf = Some(Default::default());
             return true;
         }
+        self.export_dmabuf()
+    }
+
+    /// Hands supported hardware pictures to the desktop presenter as DMA-BUFs.
+    pub fn export_dmabuf(&mut self) -> bool {
         // Linux and macOS (unix): enables DMA-BUF export on VAAPI decoders.
         #[cfg(unix)]
         if self.hardware == Hardware::Vaapi {
@@ -509,7 +518,15 @@ impl VideoDecoder {
                 return Received::Frame(frame);
             }
             Ok(None) => match frame.map_to_memory() {
-                Some(memory) => return Received::Frame(memory),
+                Some(memory) => {
+                    let why = if self.dmabuf.is_some() {
+                        "DRM PRIME scanout declined"
+                    } else {
+                        "DRM PRIME scanout unavailable"
+                    };
+                    frame.readback(super::Readback::Decoder, AV_PIX_FMT_NV12, why);
+                    return Received::Frame(memory);
+                }
                 None => "NV12 transfer failed",
             },
             Err(why) => why,
@@ -629,6 +646,15 @@ impl VideoDecoder {
                     }
                 }
                 let mapped = frame.map_to_memory();
+                #[cfg(target_os = "linux")]
+                if let Some(memory) = &mapped {
+                    let why = if self.dmabuf.is_some() {
+                        "DMA-BUF export or import declined"
+                    } else {
+                        "no active VAAPI Vulkan or DMA-BUF import"
+                    };
+                    frame.mapped_readback(super::Readback::Decoder, memory, why);
+                }
                 av_frame_unref(raw.as_ptr());
                 self.spare = Some(frame);
                 return mapped.map_or(Received::Error, Received::Frame);
@@ -666,6 +692,10 @@ impl VideoDecoder {
                 };
                 let ok = av_hwframe_transfer_data(memory_raw.as_ptr(), raw.as_ptr(), 0) >= 0
                     && av_frame_copy_props(memory_raw.as_ptr(), raw.as_ptr()) >= 0;
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                if ok {
+                    frame.readback(super::Readback::Decoder, memory_raw.as_ref().format as AVPixelFormat, "no active CUDA Vulkan interop");
+                }
                 av_frame_unref(raw.as_ptr());
                 self.spare = Some(frame);
                 return if ok { Received::Frame(memory) } else { Received::Error };

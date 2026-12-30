@@ -18,6 +18,7 @@ import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.limelight.files.FileShareIntents;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.input.touch.TouchMode;
@@ -35,10 +36,10 @@ import com.limelight.utils.UiHelper;
 import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserException;
 
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
-import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.List;
 
@@ -154,7 +155,9 @@ final class StreamSettingsChrome {
         boolean topLevel = activity.fromShell && activity.returnSearchQuery == null && (activity.twoPane ? activity.searchQuery.isEmpty() : root);
         View back = activity.findViewById(R.id.settings_back);
         back.setVisibility(topLevel ? View.GONE : View.VISIBLE);
-        back.setContentDescription(activity.getString(activity.returnSearchQuery != null ? R.string.settings_back_to_search
+        // Back from a setting that Customized settings led to returns there, with no search to name.
+        back.setContentDescription(activity.getString(activity.returnSearchQuery != null
+                ? activity.returnSearchQuery.isEmpty() ? R.string.settings_back_to_overview : R.string.settings_back_to_search
                 : root || (activity.twoPane && !searching) ? R.string.settings_navigate_up : R.string.settings_back_to_overview));
         activity.findViewById(R.id.settings_scope).setVisibility(root || searching ? View.GONE : View.VISIBLE);
         linkLists();
@@ -235,16 +238,12 @@ final class StreamSettingsChrome {
             @Override
             public void run() {
                 int message = R.string.latency_csv_saved;
-                try (FileInputStream input = new FileInputStream(new File(activity.getFilesDir(), MediaCodecDecoderRenderer.LATENCY_CSV_NAME));
-                     OutputStream output = activity.getContentResolver().openOutputStream(data.getData(), "wt")) {
-                    if (output == null) {
-                        throw new IOException("Document provider did not open the CSV");
-                    }
-                    byte[] buffer = new byte[16384];
-                    int count;
-                    while ((count = input.read(buffer)) != -1) {
-                        output.write(buffer, 0, count);
-                    }
+                try (FileInputStream input = new FileInputStream(new File(activity.getFilesDir(), MediaCodecDecoderRenderer.LATENCY_CSV_NAME))) {
+                    long length = input.getChannel().size();
+                    if (length > Integer.MAX_VALUE) throw new IOException("Latency CSV too large");
+                    byte[] bytes = new byte[(int) length];
+                    new DataInputStream(input).readFully(bytes);
+                    FileShareIntents.writeReady(activity.getContentResolver(), data.getData(), bytes);
                 } catch (IOException | SecurityException e) {
                     LimeLog.warning("Unable to export latency CSV: " + e);
                     message = R.string.latency_csv_failed;
@@ -301,12 +300,16 @@ final class StreamSettingsChrome {
                 .remove(AutoBitrateChoice.RETIRED_BUSY)
                 .remove(AutoBitrateChoice.RETIRED_LOST)
                 .remove(AutoBitrateChoice.RETIRED_KEEP)
-                // The switches Vibration, Trackpad acceleration and Glide after a flick folded into their lists (FoldedChoice).
+                // The switches Vibration, Trackpad acceleration, Glide after a flick and Audio passthrough folded into their lists (FoldedChoice).
                 .remove(FoldedChoice.VIBRATION.switchKey)
                 .remove(FoldedChoice.ACCELERATION.switchKey)
                 .remove(FoldedChoice.MOMENTUM.switchKey)
+                .remove(FoldedChoice.AUDIO_PASSTHROUGH.switchKey)
                 .remove(FoldedChoice.RETIRED_ACCELERATION_V1)
                 .remove(PreferenceConfiguration.BITRATE_USER_SET_PREF_STRING)
+                .remove(TipSettings.AUTO_FPS)
+                .remove(TipSettings.AUTO_PACING)
+                .remove(TipSettings.AUTO_HDR)
                 .remove(PreferenceConfiguration.BITRATE_PREF_OLD_STRING)
                 .remove(PreferenceConfiguration.PREFS_VERSION_PREF_STRING)
                 .remove(SimpleProfile.VRR_OPT_IN)
@@ -323,7 +326,7 @@ final class StreamSettingsChrome {
                 .commit();
         PreferenceMigrations.retireUnusedPrefs(prefs);
         com.limelight.binding.video.VendorKeyHangs.clear(context);
-        PreferenceManager.setDefaultValues(context, R.xml.preferences, true);
+        StreamSettingsDefaults.fill(context, prefs, true);
         BalancedPacingNotice.nothingToAsk(context);
         // Reset global defaults only; keep legacy PC profiles from re-running one-time migration.
         PreferenceMigrations.migrateToNativeDefaults(prefs, PreferenceResolution.nativeResolution(context),
@@ -372,7 +375,7 @@ final class StreamSettingsChrome {
             if (preference instanceof PresetPreference) continue;
             if (preference instanceof PreferenceCategory) {
                 preference.setLayoutResource(headingLayout(preference.getTitle(), false));
-            } else if (preference instanceof SeekBarPreference) {
+            } else if (preference instanceof SeekBarPreference && !(preference instanceof BitrateSeekBarPreference)) {
                 preference.setLayoutResource(R.layout.settings_preference_slider);
             } else if (preference instanceof FoldPreference) {
                 preference.setLayoutResource(R.layout.settings_host_fold);

@@ -194,6 +194,10 @@ impl Hosts {
                         Ok(text)
                             if host.native_epoch == epoch && host.record.unique_id == unique_id =>
                         {
+                            let text = nightjar_core::http::merge_pending_networks(
+                                host.record.internet_play.as_deref(),
+                                text,
+                            );
                             if host.record.internet_play.as_deref() != Some(text.as_str()) {
                                 host.record.internet_play = Some(text);
                                 crate::logfile::add_secrets(&host.record);
@@ -388,6 +392,7 @@ impl Hosts {
                     }
                 }
                 Event::HeroArt {
+                    retry,
                     id,
                     app,
                     version,
@@ -415,6 +420,17 @@ impl Hosts {
                             }
                             None => Art::Missing,
                         };
+                        if retry {
+                            let at = Instant::now();
+                            Arc::make_mut(&mut host.hero_art_retry).insert(
+                                app,
+                                if host.reach == Reach::Online {
+                                    at + ART_RETRY_INTERVAL
+                                } else {
+                                    at
+                                },
+                            );
+                        }
                         Arc::make_mut(&mut host.hero_art).insert(app, art);
                     }
                     if let Some(texture) = landed {
@@ -443,6 +459,7 @@ impl Hosts {
                     }
                 }
                 Event::GameInfo(record) => self.game_info_landed(*record),
+                Event::StoreFacts { id, fetch, facts } => self.store_facts_landed(id, fetch, facts),
                 Event::Art {
                     id,
                     app,
@@ -655,6 +672,14 @@ impl Hosts {
                     }
                     if sync_hub {
                         self.sync_hub(id);
+                    }
+                }
+                Event::LaunchMonitors { id, epoch, result } => {
+                    if let Some(host) = self
+                        .get_mut(id)
+                        .filter(|h| h.native_epoch == epoch && h.reach == Reach::Online)
+                    {
+                        host.native.launch_monitors.answered(result);
                     }
                 }
                 Event::Session { id, action, result } => {
@@ -896,9 +921,14 @@ impl Hosts {
             return;
         };
         let offered = info.paired && info.capabilities.has(Feature::InternetPlay);
-        let due = host
-            .internet_read
-            .is_none_or(|at| at.elapsed() >= INTERNET_READ_INTERVAL);
+        let pending =
+            super::internet_reply(&host.record).is_some_and(|reply| reply.networks_pending);
+        let interval = if pending {
+            super::INTERNET_RETRY_INTERVAL
+        } else {
+            INTERNET_READ_INTERVAL
+        };
+        let due = host.internet_read.is_none_or(|at| at.elapsed() >= interval);
         if host.reach != Reach::Online || !offered || !due || host.via_remote.is_some() {
             return;
         }
@@ -1011,6 +1041,9 @@ impl Hosts {
         }
         // A newly found address may belong to a host already listed under another one.
         if let Ok(info) = &result {
+            if path == InfoPath::Pinned && info.paired {
+                self.list[index].paired_poll_seq = self.list[index].info_seq;
+            }
             let record = &self.list[index].record;
             let key = resolved
                 .as_ref()
@@ -1087,6 +1120,9 @@ impl Hosts {
                 if kept.alias.is_none() {
                     kept.alias = dropped.alias;
                 }
+                if kept.launch_monitor.is_none() {
+                    kept.launch_monitor = dropped.launch_monitor;
+                }
                 if kept.pace.is_none() {
                     kept.pace = dropped.pace;
                 }
@@ -1105,6 +1141,7 @@ impl Hosts {
                 for (key, settings) in dropped.app_settings {
                     kept.app_settings.entry(key).or_insert(settings);
                 }
+                kept.merge_controller_maps(dropped.controller_maps);
                 kept.quit_on_leave.extend(dropped.quit_on_leave);
                 for a in std::iter::once(dropped.address).chain(dropped.other_addresses) {
                     if a != kept.address && !kept.other_addresses.contains(&a) {
@@ -1199,6 +1236,10 @@ impl Hosts {
                 return changed;
             }
             Ok(info) => {
+                if host.networks_epoch != info.private_networks_epoch {
+                    host.networks_epoch = info.private_networks_epoch;
+                    host.internet_read = None;
+                }
                 host.reach = Reach::Online;
                 host.error = None;
                 host.away_advice = None;
@@ -1227,11 +1268,13 @@ impl Hosts {
                         clear_hub_id = Some(host.record.unique_id.clone());
                         host.record.notices.clear();
                         host.record.last_home_work = false;
+                        host.record.launch_monitor = None;
                         host.record.other_http_ports.clear();
                         host.record.mac = None;
                         host.record.wake_macs.clear();
                         host.record.wake_broadcasts.clear();
                         host.record.full_chroma = Default::default();
+                        host.record.sound_memory = Default::default();
                     }
                     host.native = Native::default();
                     host.reset_hub_state();
@@ -1321,6 +1364,10 @@ impl Hosts {
         }
         if disconnected || !has_workspaces {
             host.native.workspace = None;
+        }
+        if disconnected {
+            // Its monitors may be others when it is back.
+            host.native.launch_monitors = Default::default();
         }
         if disconnected || !has_control {
             host.native.work = None;

@@ -1,6 +1,6 @@
-# Nightsky Streaming Build 431
+# Nightsky Streaming Build 433
 
-Based on Nightjar 8.1.3, tag `v8.1.3`. Android package `com.butterpollo.client.nightskystreaming`, version `nightsky431`, version code 1771. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
+Based on Nightjar 8.2.1, tag `v8.2.1`. Android package `com.butterpollo.client.nightskystreaming`, version `nightsky433`, version code 1773. Includes the Rust engine, Thor controls, floating and fullscreen keyboards, themes, presets, CAS and LumaSharpen.
 
 ## Building the Android update
 
@@ -25,6 +25,15 @@ Nightjar's own workflows are in `.github/upstream-workflows/`, where GitHub does
 ## Merging a new Nightjar release
 
 Always, before a new Nightjar release becomes the base: (1) audit the upstream diff for malware (new network endpoints, downloaders, `exec`/`Runtime`/shell use, dynamic code loading, new permissions, obfuscated or binary additions, changed dependencies, build scripts and CI workflows); (2) merge by three-way tree merge against the previous base tag and resolve every conflict so Nightsky features keep working; (3) check compatibility and bugs: every Nightsky override still builds against the upstream APIs it touches, the generated settings are current, `SettingsKeysTest` and the preset tests pass, and a CI run with the Rust and Android unit tests is green.
+
+## Changes in Build 433
+
+- **Nightjar 8.2.1 is the base** (from 8.1.3), merged as described above: 8.1.5, 8.1.6, 8.1.7, 8.2.0 and 8.2.1.
+- **Left out**: the keyboard accessibility service, start at boot and the Android TV wake relay (taken out of the main manifest: Nightjar's `githubUpdates=false` strips them from release-type builds only, and Nightsky ships a debug-type one), interface sounds (`UiSoundscape`, `InterfaceSounds`, `BackSounds`), the built-in Tailscale and ZeroTier (never packed without `-PoverlaySdk`), the donation link, and `gradlew`'s lock script from outside the checkout.
+- **Nightsky's defaults**: Direct to screen is Off (`DirectToScreen.fromPreference`; the old Vulkan front buffer choice still moves to Fastest), as are Play over the internet and Stream tips. The automatic connection test keeps its switch (`conntest_auto`), which Nightjar retired.
+- **CAS and Luma** run as before in GLES and in PyroWave's renderer. Predicted frames have no sharpened variant, so with either chosen Frame generation on this device stays out and says so (`PreferenceConfiguration.canGenerateFrames`, `frame_generation_reason_sharpening`); PyroWave's noise and deband filters rest while it runs.
+- **The stream menu** opens on Nightjar's new row. Nightsky adds Bottom controls, Sharpening while CAS or Luma is chosen, and Reconnect; the active preset stands in the row's line of facts. More leads to the modules, where Nightsky's cards, list and Customize buttons are as before. A sub-setting returns to the module it was opened from (`StreamMenu.restorePage`, `openModule`). The bitrate dialogs keep their live slider.
+- **The bottom screen** reads the video from its `SurfaceView`; Nightjar no longer has a `TextureView`.
 
 ## Changes in Build 431
 

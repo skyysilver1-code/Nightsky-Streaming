@@ -33,10 +33,10 @@ mod fb_cache;
 mod gpu_overlay;
 mod late_commit;
 mod peer;
-pub use peer::SplitWish;
 use fb_cache::{FB_CACHE_CAPACITY, FbCache, FbKey};
 use gpu_overlay::GpuOverlayTargets;
 use late_commit::{CommitOutcome, LateCommit};
+pub use peer::SplitWish;
 
 /// The stream's scaling: a picture's size and the CRTC's to the picture's rect on it.
 type Viewport<'a> = dyn Fn((i32, i32), (i32, i32)) -> (f32, f32, f32, f32) + 'a;
@@ -73,7 +73,7 @@ pub fn possible(video_planes: bool, renderer_name: &str) -> Result<(), String> {
 }
 
 /// What a stream's settings ask of the renderer that pictures on a plane would pass by: shader
-/// upscaling, Frame Warp, motion cover, and the 4:4:4 paths the renderer rebuilds or converts.
+/// upscaling, Frame Warp, motion cover, frame generation, and the 4:4:4 paths the renderer rebuilds or converts.
 pub fn renderer_work(settings: &crate::config::Settings) -> Option<&'static str> {
     [
         // MetalFX is macOS's and never runs here: as Bilinear, as `kms::without_gpu` keeps it.
@@ -86,6 +86,10 @@ pub fn renderer_work(settings: &crate::config::Settings) -> Option<&'static str>
         ),
         (settings.frame_warp, "Frame Warp"),
         (settings.motion_cover, "Smooth over lost frames"),
+        (
+            settings.frame_generation.on() && !settings.frame_generation_rests(settings.vrr),
+            "Frame generation on this device",
+        ),
         (settings.codec.is_pyrowave(), "PyroWave"),
         (settings.prefer_yuv444, "4:4:4 full color"),
     ]
@@ -865,10 +869,12 @@ impl Scanout {
         let rect_changed = engaged.shown_rect != Some(engaged.rect);
         let fb_changed = engaged.next_fb != engaged.shown_fb;
         let overlay_changed = engaged.overlay.change.is_some();
-        if !engaged.props_dirty && !rect_changed && !fb_changed && !overlay_changed {
+        let peer_changed = engaged.peer.as_ref().is_some_and(|peer| peer.will_change());
+        if !engaged.props_dirty && !rect_changed && !fb_changed && !overlay_changed && !peer_changed
+        {
             return false;
         }
-        let only_fb = !engaged.props_dirty && !rect_changed && !overlay_changed;
+        let only_fb = !engaged.props_dirty && !rect_changed && !overlay_changed && !peer_changed;
         let may_tear = plan::may_tear(self.wishes.tearing, engaged.vrr_on, self.wishes.tear_free);
         let video_on_primary = engaged
             .layout
@@ -891,6 +897,7 @@ impl Scanout {
             return false;
         };
         let may_tear = plan::may_tear(self.wishes.tearing, engaged.vrr_on, self.wishes.tear_free);
+        let peer_changed = engaged.peer.as_ref().is_some_and(|peer| peer.will_change());
         let video_on_primary = engaged
             .layout
             .video_on_primary(engaged.snapshot.planes.iter().map(|(p, _)| p));
@@ -898,7 +905,7 @@ impl Scanout {
             may_tear,
             self.async_cap && !self.async_failed,
             video_on_primary,
-            true,
+            !peer_changed,
         );
         should_late_commit(engaged.vrr_on, async_ok)
     }
@@ -957,7 +964,8 @@ impl Scanout {
     /// present, or an async flip with V-Sync off where only the picture changes and the stream is
     /// not a VRR one that asks for whole frames (`plan::may_tear`). Err gives the planes up
     /// (logged), and the stream goes back to the renderer.
-    pub fn commit(&mut self) -> Result<(), String> {
+    /// Returns whether the commit confirmed display at the time it returned.
+    pub fn commit(&mut self) -> Result<bool, String> {
         let result = self.commit_inner();
         match &result {
             Ok(outcome) => {
@@ -975,7 +983,7 @@ impl Scanout {
                 self.give_up(why);
             }
         }
-        result.map(|_| ())
+        result.map(CommitOutcome::confirms_display)
     }
 
     fn commit_inner(&mut self) -> Result<CommitOutcome, String> {

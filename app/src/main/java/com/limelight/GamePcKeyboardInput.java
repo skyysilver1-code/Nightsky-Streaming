@@ -15,10 +15,12 @@ import androidx.core.view.WindowInsetsCompat;
 
 import com.limelight.binding.input.ControllerButtonMap;
 import com.limelight.binding.input.ControllerHandler;
+import com.limelight.binding.input.KeyboardAccessibilityService;
 import com.limelight.binding.input.PhysicalKeyboardCapture;
 import com.limelight.binding.input.keyboard.PcKeyGroups;
 import com.limelight.binding.input.keyboard.PcKeyboardController;
 import com.limelight.nvstream.input.ControllerPacket;
+import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.ui.DesktopControlsPanel;
 import com.limelight.ui.KeyboardOverlay;
 import com.limelight.ui.PcKeyboardOverlay;
@@ -87,8 +89,13 @@ final class GamePcKeyboardInput {
             }
             if (enabled && !samsungCaptured && !metaKeyCaptureUnavailableLogged) {
                 metaKeyCaptureUnavailableLogged = true;
-                LimeLog.info("System keys capture (Win/Meta): unavailable on Android API "
-                        + Build.VERSION.SDK_INT + " (requires Android 16.1+ or Samsung One UI)");
+                if (KeyboardAccessibilityService.isEnabled(game)) {
+                    LimeLog.info("System keys capture: using KeyboardAccessibilityService on Android API "
+                            + Build.VERSION.SDK_INT);
+                } else {
+                    LimeLog.info("System keys capture (Win/Meta): unavailable on Android API "
+                            + Build.VERSION.SDK_INT + " (requires Android 16.1+ or Samsung One UI)");
+                }
             }
         }
     }
@@ -307,8 +314,10 @@ final class GamePcKeyboardInput {
         int action = event.getActionMasked();
         int device = event.getDeviceId();
         if (action == MotionEvent.ACTION_CANCEL) {
-            if (device == owner.pcKeyboardAxisDevice) game.pcKeyboard.controller().stick(0, 0, event.getEventTime());
-            owner.pcKeyboardAxisDevice = -1;
+            if (device == owner.pcKeyboardAxisDevice) {
+                game.pcKeyboard.controller().stick(0, 0, event.getEventTime());
+                owner.pcKeyboardAxisDevice = -1;
+            }
             return;
         }
         if (action != MotionEvent.ACTION_MOVE) return;
@@ -341,12 +350,19 @@ final class GamePcKeyboardInput {
         owner.hideFloatingKeyboard();
         if (game.keyboardOverlay == null) {
             game.keyboardOverlay = new KeyboardOverlay(game, new DesktopControlsPanel.Sink() {
+                @Override public void sendSaved(com.limelight.binding.input.KeyboardShortcuts.Shortcut saved) {
+                    if (game.touchInput.canSendDesktopInput()) owner.sendPadShortcut(saved);
+                }
                 @Override public void sendKeys(int[] keys) {
                     if (game.touchInput.canSendDesktopInput()) owner.sendKeyboardShortcut(keys);
                 }
                 @Override public void move(float dx, float dy) { game.touchInput.sendDesktopMotion(dx, dy); }
                 @Override public void scroll(float vertical, float horizontal) { game.touchInput.sendDesktopScroll(vertical, horizontal); }
                 @Override public void mouseButton(int button, boolean down) { game.touchInput.sendDesktopButton(button, down); }
+                @Override public String hostPlatform() {
+                    ComputerDetails host = game.conn == null ? null : game.conn.getHostDetails();
+                    return host == null ? "unknown" : host.hostPlatform;
+                }
             }, () -> {
                 hideKeyboardOverlay();
                 game.toggleKeyboard();

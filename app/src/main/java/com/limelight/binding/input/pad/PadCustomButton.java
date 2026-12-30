@@ -27,7 +27,26 @@ public final class PadCustomButton {
 
     public enum Shape { ROUND, PILL, RECT }
 
-    public enum BindingKind { KEY, KEY_CHORD, MOUSE_BUTTON, MOUSE_SCROLL, GAMEPAD_BUTTON, SWITCH_LAYOUT }
+    public enum BindingKind { KEY, KEY_CHORD, MOUSE_BUTTON, MOUSE_SCROLL, GAMEPAD_BUTTON, SWITCH_LAYOUT, GROUP, SLIDER }
+
+    public enum Axis {
+        LX(TouchLayout.LEFT, false, false), LY(TouchLayout.LEFT, true, false),
+        RX(TouchLayout.RIGHT, false, false), RY(TouchLayout.RIGHT, true, false),
+        LT(TouchLayout.LEFT, false, true), RT(TouchLayout.RIGHT, false, true);
+
+        final int side;
+        final boolean y, trigger;
+
+        Axis(int side, boolean y, boolean trigger) {
+            this.side = side;
+            this.y = y;
+            this.trigger = trigger;
+        }
+    }
+
+    public Axis axis = Axis.LX;
+    public boolean vertical;
+    public boolean spring = true;
 
     /** Crisp geometric vector glyphs selectable per custom button (#294). */
     public enum Icon {
@@ -110,6 +129,9 @@ public final class PadCustomButton {
     public int mouseButton = MouseButtonPacket.BUTTON_LEFT;
     public int scrollDirection = 1;
     public GamepadInput gamepadInput = GamepadInput.LB;
+    /** Empty for an always visible button. Members refer to their opener by its layout-local ID. */
+    public String groupId = "";
+    public boolean closeAfterPress = true;
     public String switchPresetId = "";
     public boolean switchToggleBack = true;
     public float cx = 0.50f;
@@ -121,6 +143,17 @@ public final class PadCustomButton {
     public boolean dragAim;
     /** Optional geometric vector icon drawn on the button (#294). */
     public Icon icon = Icon.NONE;
+    private static final java.util.regex.Pattern PICTURE_ID = java.util.regex.Pattern.compile("[A-Za-z0-9_-]{43}");
+    String picture = "";
+    // Only the current editor object can receive a pending document result. Never copied or saved.
+    int pictureRevision;
+
+    public String pictureId() { return picture; }
+
+    public void setPicture(String id) {
+        pictureRevision++;
+        picture = bindingKind != BindingKind.SLIDER && id != null && PICTURE_ID.matcher(id).matches() ? id : "";
+    }
     /** Per-button haptic feedback style (#294). */
     public PadHapticStyle haptic = PadHapticStyle.INHERIT;
     /** Optional secondary action fired simultaneously (or deferred on UP when {@code SWITCH_LAYOUT}) (#294). */
@@ -246,6 +279,30 @@ public final class PadCustomButton {
         cachedDefaultLabel = null;
     }
 
+    public void setSlider(Axis axis, boolean vertical, boolean spring) {
+        this.axis = axis;
+        this.vertical = vertical;
+        this.spring = spring;
+        bindingKind = BindingKind.SLIDER;
+        setPicture(null);
+        secondary = null;
+        dragAim = toggle = false;
+        cachedDefaultLabel = null;
+    }
+
+    String groupName() {
+        return label.isEmpty() ? id : label + " (" + id + ")";
+    }
+
+    public void setGroup(boolean closeAfterPress) {
+        bindingKind = BindingKind.GROUP;
+        this.closeAfterPress = closeAfterPress;
+        groupId = "";
+        secondary = null;
+        dragAim = toggle = false;
+        cachedDefaultLabel = null;
+    }
+
     public void setSwitchLayout(String presetId, boolean toggleBack) {
         bindingKind = BindingKind.SWITCH_LAYOUT;
         switchPresetId = PadNamedPresets.sanitizeId(presetId);
@@ -254,6 +311,7 @@ public final class PadCustomButton {
     }
 
     public void setIcon(Icon icon) {
+        pictureRevision++;
         this.icon = icon == null ? Icon.NONE : icon;
     }
 
@@ -324,6 +382,10 @@ public final class PadCustomButton {
                 return scrollDirection >= 0 ? "SCR+" : "SCR-";
             case GAMEPAD_BUTTON:
                 return gamepadInput != null ? gamepadInput.shortLabel : GamepadInput.LB.shortLabel;
+            case SLIDER:
+                return axis.name();
+            case GROUP:
+                return "⋯";
             case SWITCH_LAYOUT:
                 return "SWAP";
             case KEY_CHORD: {
@@ -423,11 +485,8 @@ public final class PadCustomButton {
         return copy;
     }
 
-    public void copyFrom(PadCustomButton other) {
-        if (other == null) return;
-        id = PadTouchZone.sanitizeId(other.id, "kbm1");
+    void copyBindingAndLabelFrom(PadCustomButton other) {
         label = sanitizeLabel(other.label);
-        shape = other.shape == null ? Shape.ROUND : other.shape;
         bindingKind = other.bindingKind == null ? BindingKind.KEY : other.bindingKind;
         keys = other.keys == null || other.keys.length == 0 ? new int[] {0x43} : other.keys.clone();
         mouseButton = clampMouseButton(other.mouseButton);
@@ -435,6 +494,20 @@ public final class PadCustomButton {
         gamepadInput = other.gamepadInput == null ? GamepadInput.LB : other.gamepadInput;
         switchPresetId = PadNamedPresets.sanitizeId(other.switchPresetId);
         switchToggleBack = other.switchToggleBack;
+        cachedDefaultLabel = null;
+    }
+
+    public void copyFrom(PadCustomButton other) {
+        if (other == null) return;
+        id = PadTouchZone.sanitizeId(other.id, "kbm1");
+        shape = other.shape == null ? Shape.ROUND : other.shape;
+        copyBindingAndLabelFrom(other);
+        axis = other.axis;
+        vertical = other.vertical;
+        spring = other.spring;
+        groupId = other.groupId;
+        picture = other.picture;
+        closeAfterPress = other.closeAfterPress;
         setCenter(other.cx, other.cy);
         setSize(other.widthScale, other.heightScale);
         setOpacity(other.opacity);
@@ -443,7 +516,6 @@ public final class PadCustomButton {
         icon = other.icon == null ? Icon.NONE : other.icon;
         haptic = other.haptic == null ? PadHapticStyle.INHERIT : other.haptic;
         secondary = other.secondary == null ? null : other.secondary.copy();
-        cachedDefaultLabel = null;
     }
 
     public static float baseWidthDp(Shape shape) {

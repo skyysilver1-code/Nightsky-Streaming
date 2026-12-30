@@ -393,6 +393,7 @@ impl Evidence {
             // returns to its own slot; each session says why it cannot take a free one.
             Feature::Coop => self.native_feature(self.coop_offered, None),
             Feature::MicOnly => self.native_feature(self.mic_only_offered, None),
+            Feature::SpeakersOnly => self.native_feature(self.speakers_only_offered, None),
             Feature::ContinueHere => self.native_feature(self.continue_here_offered, None),
             Feature::PcRestart => self.native_feature(
                 self.restart_offered,
@@ -413,15 +414,31 @@ impl Evidence {
             ),
             // Serverinfo first: a host with the setting off lists neither, and says so before
             // its native capabilities are read.
-            Feature::QuickSuspend => {
+            Feature::QuickSuspend | Feature::PauseAndPlay => {
                 let version = self.serverinfo_version_known(
                     self.quick_suspend_version,
                     i32::from(rubylight_protocol::quick_suspend::SERVERINFO_VERSION),
                 );
                 if version.is_supported() {
-                    self.native_feature(self.quick_suspend_offered, None)
+                    let offered = match feature {
+                        Feature::PauseAndPlay => self.pause_and_play_offered,
+                        _ => self.quick_suspend_offered,
+                    };
+                    self.native_feature(offered, None)
                 } else {
                     version
+                }
+            }
+            Feature::TargetedQuit | Feature::TargetedEnd => {
+                if self.paired && self.game_quit_target.is_some() {
+                    let offered = if feature == Feature::TargetedEnd {
+                        self.targeted_end_offered
+                    } else {
+                        self.targeted_quit_offered
+                    };
+                    self.native_feature(offered, None)
+                } else {
+                    Availability::NEVER
                 }
             }
             // Both: serverinfo says the host keeps clips, the native API that this device may.
@@ -503,6 +520,7 @@ impl Evidence {
             Feature::WifiKeepAwake => self.serverinfo_version(self.wifi_keepawake_version),
             Feature::PrivacyCurtain => self.native_feature(self.privacy_curtain_offered, None),
             Feature::MonitorSwitch => self.native_feature(self.monitor_switch_offered, None),
+            Feature::LaunchMonitor => self.native_feature(self.launch_monitor_offered, None),
             Feature::FrameGeneration => self.native_feature(self.frame_generation_offered, None),
             Feature::DvrDownload => self.native_feature(self.dvr_download_offered, None),
             Feature::WorkstationAgent => self.native_feature(self.workstation_agent_offered, None),

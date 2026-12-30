@@ -6,6 +6,7 @@ use super::*;
 pub(in crate::ui) fn preset_label(preset: Preset) -> &'static str {
     match preset {
         Preset::Native => en("Native (recommended)"),
+        Preset::DesktopText => en("Desktop text"),
         Preset::Enthusiast => en("Enthusiast"),
         Preset::SmoothTv => en("Smooth TV"),
         Preset::WifiAway => en("Wi-Fi / Away"),
@@ -26,6 +27,7 @@ pub(in crate::ui) fn preset_value(preset: Preset) -> String {
 pub(in crate::ui) fn preset_key(preset: Preset) -> &'static str {
     match preset {
         Preset::Native => "preset-native",
+        Preset::DesktopText => "preset-desktop-text",
         Preset::Enthusiast => "preset-enthusiast",
         Preset::SmoothTv => "preset-smooth-tv",
         Preset::WifiAway => "preset-wifi-away",
@@ -47,16 +49,22 @@ fn preset_pacing(pacing: FramePacing) -> Option<presets::Pacing> {
 /// The settings a preset is compared with (`nightjar_policy::presets`). Bitrate, VRR and upscaling
 /// read as the preset's at their defaults: Automatic, VRR where the display has it, bilinear; the
 /// resolution as a Native step (100 % or Wi-Fi / Away's two thirds). The latency switches are the
-/// three the desktop has of Android's. The page doesn't know the display's rate, so Wi-Fi / Away's
-/// 60 fps is not capped by it here.
-pub(in crate::ui) fn preset_current(s: &Settings, vrr_offered: bool) -> presets::Current {
+/// three the desktop has of Android's. `screen_hz` is the rate the display reported, which caps
+/// Desktop text's 60 fps; the desktop's Wi-Fi / Away, known by its smaller scale, is always 60.
+pub(in crate::ui) fn preset_current(
+    s: &Settings,
+    vrr_offered: bool,
+    screen_hz: Option<f32>,
+) -> presets::Current {
     let defaults = Settings::default();
     let scale = crate::stream_types::normalize_native_scale(s.native_scale);
     presets::Current {
         resolution_scale: (s.width == 0 || s.height == 0)
             .then_some(scale)
             .filter(|scale| *scale == 100 || *scale == presets::WIFI_AWAY_SCALE),
-        screen_fps: None,
+        screen_fps: screen_hz
+            .filter(|_| scale == 100)
+            .map(presets::stream_frame_rate),
         fps_follows_screen: s.fps == 0,
         fps: s.fps,
         default_bitrate: s.bitrate_kbps == 0,
@@ -98,12 +106,26 @@ pub(in crate::ui) fn preset_section(section: &str) -> bool {
         })
 }
 
+/// The highest layer that sets anything of the Controller section, whose rows the page of a game's
+/// settings shows. Controller remaps are kept apart from these.
+pub(in crate::ui) fn controller_source(
+    profile: Option<&crate::config::Profile>,
+    pc: Option<&Overrides>,
+    game: Option<&Overrides>,
+) -> crate::config::Source {
+    let keys = SECTION_KEYS[section_index(en("Controller"))].concat();
+    crate::config::source(&keys, profile, pc, game)
+}
+
 /// What a preset sets, Android's `StreamPreset.apply` on the desktop's settings. The codec, HDR
-/// and 4:4:4 choices stay as they are.
-pub(in crate::ui) fn apply_preset(s: &mut Settings, preset: Preset) {
+/// and 4:4:4 choices stay as they are. `screen_hz` is as in [`preset_current`].
+pub(in crate::ui) fn apply_preset(s: &mut Settings, preset: Preset, screen_hz: Option<f32>) {
     let defaults = Settings::default();
     (s.width, s.height, s.native_scale) = (0, 0, preset.resolution_scale());
-    s.fps = preset.fps(None).unwrap_or(0);
+    let screen_fps = screen_hz
+        .filter(|_| preset == Preset::DesktopText)
+        .map(presets::stream_frame_rate);
+    s.fps = preset.fps(screen_fps).unwrap_or(0);
     s.bitrate_kbps = 0;
     s.vrr = preset.vrr();
     if preset.vrr() {
@@ -173,6 +195,31 @@ pub(super) fn no_results(ui: &mut Ui, query: &str) -> Option<NoResults> {
         chosen
     })
     .inner
+}
+
+/// What "Customized only" says with nothing to list. A PC's, game's or profile's page says above
+/// that it uses the main settings.
+pub(super) fn nothing_customized(ui: &mut Ui, layered: bool) {
+    ui.add_space(space::XXL);
+    ui.vertical_centered(|ui| {
+        if !layered {
+            ui.label(
+                RichText::new(tr("All settings are at their defaults"))
+                    .font(semibold(text::CARD_TITLE))
+                    .color(ON_SURFACE),
+            );
+            ui.add_space(space::XS);
+        }
+        ui.label(
+            RichText::new(if layered {
+                tr("Settings you change here appear in this list.")
+            } else {
+                tr("Settings you change from their defaults appear here.")
+            })
+            .font(regular(text::LABEL))
+            .color(ON_SURFACE_VARIANT),
+        );
+    });
 }
 
 /// Whether a PC's own settings offer PC display scaling, as Android's per-PC "dpi" row: not on a
@@ -360,10 +407,10 @@ pub(super) fn window_name(mode: WindowMode) -> &'static str {
     }
 }
 
-/// A row that does nothing with another setting's value says so under its label, naming the value
-/// (client/AGENTS.md), as Android's "Not used with" tags do.
-pub(super) fn unused_with(rows: &mut Rows, value: &str) {
-    rows.note(trf("Not used with {}", &[&value]), *ON_SURFACE_VARIANT);
+/// Why a row does nothing with another setting's value, naming the value (client/AGENTS.md), as
+/// Android's "Not used with" tags do.
+pub(super) fn not_used_with(value: &str) -> String {
+    trf("Not used with {}", &[&value])
 }
 
 pub(super) fn mouse_name(mode: MouseMode) -> &'static str {
@@ -482,6 +529,15 @@ pub(super) fn back_button_name(choice: BackButton) -> &'static str {
         BackButton::Back => en("Back"),
         BackButton::StreamMenu => en("Control Center"),
         BackButton::Guide => en("Guide"),
+    }
+}
+
+/// The two saved switches form one choice on a Mac. Older profiles have only the first.
+pub(super) fn trackpad_name((native, exclusive): (bool, bool)) -> &'static str {
+    match (native, exclusive) {
+        (false, _) => en("Off"),
+        (true, false) => en("On"),
+        (true, true) => en("Exclusive"),
     }
 }
 

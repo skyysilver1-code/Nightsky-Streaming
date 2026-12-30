@@ -57,6 +57,7 @@ public final class NightjarHttpJni {
     public static native String parseServerInfoXml(String xml, int httpPort, boolean strict);
     public static native String unpair(long handle);
     public static native String getAppListRaw(long handle);
+    public static native String findApp(long handle, String capsJson, String uuid, int id);
     public static native String parseAppListXml(String xml, String capsJson);
     public static native byte[] getBoxArt(long handle, int appId) throws IOException;
     public static native byte[] getHeroArt(long handle, int appId) throws IOException;
@@ -66,7 +67,7 @@ public final class NightjarHttpJni {
     public static native String launchApp(long handle, String verb, String requestJson,
                                           String capsJson, boolean nvidia, int readTimeoutMs);
     public static native String disconnectRole(long handle, int roleOrdinal);
-    public static native String quitApp(long handle);
+    public static native String quitApp(long handle, String target);
     public static native String launchConfirmationClassify(int status, String body);
 
     // Bitrate, Clipboard, Image Clipboard, Metrics, Route, InternetPlay

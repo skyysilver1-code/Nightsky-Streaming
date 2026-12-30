@@ -203,49 +203,53 @@ pub const DRAW_TIMES: usize = 32;
 #[derive(Clone, Debug, Default)]
 pub struct DrawTime {
     times: [u64; DRAW_TIMES],
+    largest: [u64; 4],
     len: usize,
     next: usize,
 }
 
 impl DrawTime {
     pub fn record(&mut self, us: u64) {
+        let expired = self.times[self.next];
         self.times[self.next] = us;
         self.next = (self.next + 1) % DRAW_TIMES;
         if self.len < DRAW_TIMES {
             self.len += 1;
+        } else if expired == us {
+            return;
+        } else if expired >= self.largest[3] {
+            // A tracked sample may have left the window. Include its replacement
+            // in the rescan, even when several samples tie for fourth.
+            let mut largest = [0; 4];
+            for &sample in &self.times {
+                Self::insert(&mut largest, sample);
+            }
+            self.largest = largest;
+            return;
+        }
+        Self::insert(&mut self.largest, us);
+    }
+
+    fn insert(largest: &mut [u64; 4], mut sample: u64) {
+        if sample > largest[3] {
+            for slot in largest {
+                let smaller = sample.min(*slot);
+                *slot = sample.max(*slot);
+                sample = smaller;
+            }
         }
     }
 
     /// The 90th percentile of the last `DRAW_TIMES` draws, None before the first.
     pub fn p90_us(&self) -> Option<u64> {
-        let len = self.len;
-        if len == 0 {
-            return None;
-        }
-        // For `len` in 1..=32, `(len * 9).div_ceil(10) - 1` is always within the top 4 values
-        // (`rank_from_top = len - 1 - k` is in `0..=3`), so a single scan tracking the 4 largest
-        // samples gives the exact same order statistic as sorting all `len` entries.
-        let k = (len * 9).div_ceil(10) - 1;
-        let rank_from_top = len - 1 - k;
-        let mut top = [0u64; 4];
-        for &v in &self.times[..len] {
-            if v > top[3] {
-                top[3] = v;
-                if top[3] > top[2] {
-                    top.swap(2, 3);
-                    if top[2] > top[1] {
-                        top.swap(1, 2);
-                        if top[1] > top[0] {
-                            top.swap(0, 1);
-                        }
-                    }
-                }
-            }
-        }
-        Some(top[rank_from_top])
+        // Nearest rank from the top is len - ceil(0.9 * len).
+        (self.len != 0).then(|| self.largest[self.len / 10])
     }
 
     pub fn reset(&mut self) {
+        if self.len != 0 {
+            self.largest = [0; 4];
+        }
         self.len = 0;
         self.next = 0;
     }
@@ -507,6 +511,8 @@ pub struct Pending {
     /// True once this picture's readiness was already fed to `stream::phase::Phase` so a
     /// refused `skipped_picture` retry never double-samples the same frame.
     pub phase_sampled: bool,
+    /// A HostTimes picture can remain queued across a change of mode, even with zero hold.
+    pub host_timed: bool,
 }
 
 pub struct Pacer {
@@ -529,6 +535,9 @@ pub struct Pacer {
     deadline_us: i64,
     /// The display's shortest refresh interval, for a clock made again.
     min_interval_us: i64,
+    /// Each present waits for the display's answer to the one before (`glass_turn`), so the clock
+    /// need not keep them apart.
+    turns: bool,
     /// Whether the clock last learnt its delay on the refresh grid: a Balanced stream that the
     /// display check turns from VRR to V-Sync, or back, starts its delay again.
     clock_on_grid: bool,
@@ -574,6 +583,7 @@ impl Pacer {
             grid: None,
             deadline_us: 0,
             min_interval_us,
+            turns: false,
             clock_on_grid: false,
             frame_us: frame_us(60),
             fps_millihz: 60_000,
@@ -676,7 +686,38 @@ impl Pacer {
             self.next_balanced_ns = 0;
         }
         self.min_interval_us = min_interval_us;
-        self.clock.set_min_interval_us(min_interval_us);
+        self.space_presents();
+    }
+
+    /// Whether each present waits for the display's answer to the one before (`glass_turn`). Kept
+    /// apart by the clock as well, pictures can wait up to a whole extra refresh here
+    /// (`present_clock::Settings::min_interval_us`).
+    pub fn set_turns(&mut self, turns: bool) {
+        if std::mem::replace(&mut self.turns, turns) != turns {
+            self.space_presents();
+        }
+    }
+
+    /// Whether the pictures may take turns: not where they do not queue, as every one tears, is
+    /// timed to a refresh or is to be shown in turn. With V-Sync only pictures about `as_fast` as
+    /// the display queue.
+    pub fn may_take_turns(&self, as_fast: bool) -> bool {
+        self.mode != PacingMode::Immediate
+            && (self.mode != PacingMode::Vsync || as_fast)
+            && !self.keeps_every_picture()
+            && !self.host_grid()
+    }
+
+    /// Whether more than one picture may be on its way for an uneven network, a second one or on fast
+    /// screens a third (`GlassTurn::left_out`): with V-Sync, but not where no picture is to be held
+    /// for another.
+    pub fn bridges_gaps(&self) -> bool {
+        self.mode == PacingMode::Vsync && !self.frame_pacing.never_holds()
+    }
+
+    fn space_presents(&mut self) {
+        let apart_us = if self.turns { 0 } else { self.min_interval_us };
+        self.clock.set_min_interval_us(apart_us);
     }
 
     /// Updates the [`PresentClock`]'s [`LinkProfile`] when changed. The tighter ones are for a display
@@ -701,7 +742,7 @@ impl Pacer {
     /// Updates how many display refreshes fractional V-Sync holds each picture for (1 when off).
     pub fn set_held_refreshes(&mut self, refreshes: u32) {
         let clamped = refreshes.max(1);
-        if clamped > 1 {
+        if clamped > 1 || self.mode != PacingMode::Vsync {
             self.next_balanced_ns = 0;
         }
         self.held_refreshes = clamped;
@@ -837,6 +878,7 @@ impl Pacer {
             late,
             uploaded: false,
             phase_sampled: false,
+            host_timed: self.mode == PacingMode::HostTimes,
         });
     }
 
@@ -950,6 +992,9 @@ impl Pacer {
         if !keeps_every_picture
             && let Some(shown) = &chosen
             && self.balanced_on_clock()
+            // A picture timed by the host clock can still be queued when V-Sync
+            // takes over. A second wait can let the next picture be replaced.
+            && !shown.host_timed
         {
             self.next_balanced_ns = video_pacing::next_frame_time_ns_for_vsync(
                 self.next_balanced_ns,

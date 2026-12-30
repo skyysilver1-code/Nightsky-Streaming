@@ -127,7 +127,7 @@
     <string name="pad_picker_gamepad">Кнопки геймпада</string>
     <string name="pad_edit_auto_hide_desktop">Автоприховування під час трансляції робочого столу</string>
     <string name="pad_haptic_title">Вібровідгук</string>
-    <string name="pad_haptic_inherit">За замовчуванням</string>
+    <string name="pad_haptic_inherit">Використовувати типові налаштування</string>
     <string name="pad_haptic_off">Вимкнено</string>
     <string name="pad_haptic_light">Легкий</string>
     <string name="pad_haptic_medium">Середній</string>
@@ -191,4 +191,19 @@
     <string name="pad_preset_history_landscape">Альбомна</string>
     <string name="pad_preset_history_portrait">Книжкова</string>
     <string name="pad_preset_undo_delete">Скасувати видалення «%1$s»</string>
+    <string name="pad_group">Група кнопок</string>
+    <string name="pad_group_press">Відкрити групу й закрити після одного натискання</string>
+    <string name="pad_group_outside">Відкрити групу й закрити після дотику поза нею</string>
+    <string name="pad_group_close">Закрити групу</string>
+    <string name="pad_picture">Зображення</string>
+    <string name="pad_picture_choose">Вибрати зображення</string>
+    <string name="pad_picture_after_stream">Виберіть зображення в редакторі розкладки після завершення трансляції.</string>
+    <string name="pad_picture_warning">Спершу збережіть розкладку. Перехід до іншої програми може завершити трансляцію.</string>
+    <string name="pad_picture_failed">Не вдалося використати зображення. Спробуйте менший файл JPEG або PNG.</string>
+    <string name="pad_picture_full">Бракує місця для зображень кнопок.</string>
+    <string name="pad_slider">Повзунок</string>
+    <string name="pad_slider_vertical">Вертикальний повзунок</string>
+    <string name="pad_slider_spring">Повертати після відпускання</string>
+    <string name="pad_slider_lt">Лівий курок</string>
+    <string name="pad_slider_rt">Правий курок</string>
 </resources>

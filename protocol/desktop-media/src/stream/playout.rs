@@ -12,11 +12,14 @@
 //! the sound fades from it into the next one played.
 
 use super::pipeline::AudioDecoder;
+use nightjar_policy::audio_memory::Settled;
 use nightjar_policy::audio_reserve::{Reserve, Splice, Step};
 
 /// Silence led with on an empty queue at the start, in ms, or the device's own buffer when that
 /// is longer: enough that the next packet's jitter does not starve the device again.
 const LEAD_MS: usize = 10;
+/// The longest lead and packet put out at once: the largest "Sound buffer" with room for the device.
+const BUFFER_MS: usize = 200;
 /// Concealment duration played at full gain before fading out, in ms: keeps single-packet loss
 /// seamless while preventing multi-packet Opus pitch-repetition warble.
 const PLC_FULL_MS: usize = 10;
@@ -50,7 +53,7 @@ pub struct Playout {
     len: usize,
     /// Audio sample rate in Hz (48000 for Opus / standard PCM, up to 192000 for Hi-Res PCM).
     sample_rate: usize,
-    /// Per-channel capacity of `pcm` (120 ms at `sample_rate`).
+    /// Per-channel capacity of `pcm` ([`BUFFER_MS`] at `sample_rate`).
     buf_frames: usize,
     /// Samples per channel in one packet.
     frame: usize,
@@ -114,7 +117,7 @@ impl Playout {
         device_frames: usize,
     ) -> Self {
         let sample_rate = (sample_rate as usize).max(1000);
-        let buf_frames = ms_to_frames(sample_rate, 120);
+        let buf_frames = ms_to_frames(sample_rate, BUFFER_MS);
         let frame = frame_samples.clamp(1, buf_frames.saturating_sub(1).max(1));
         let reserve = Reserve::new(
             frames_to_us(sample_rate, frame),
@@ -154,6 +157,24 @@ impl Playout {
             .set_device(frames_to_us(self.sample_rate, device_frames));
     }
 
+    /// "Sound buffer": sound waits at least `floor_us`, from the first packet on, before the
+    /// network asks for more.
+    pub fn set_floor_us(&mut self, floor_us: u32) {
+        self.reserve.set_floor_us(floor_us);
+        self.logged_us = self.reserve.lateness_us();
+    }
+
+    /// The sound now comes out where it settled on `level_us` before (0: nothing is known).
+    pub fn start_at(&mut self, level_us: u32) {
+        self.reserve.start_at(level_us);
+        self.logged_us = self.reserve.lateness_us();
+    }
+
+    /// What the reserve settled on since the last call.
+    pub fn take_settled(&mut self) -> Option<Settled> {
+        self.reserve.take_settled()
+    }
+
     /// Silences what is put out from the next call on, or stops silencing it.
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
@@ -184,23 +205,30 @@ impl Playout {
         &self.pcm[..self.len * self.decoder.channels()]
     }
 
+    /// The silence that brings a packet with nothing before it to the reserve's level.
+    fn level_lead(&self, now_us: u64) -> usize {
+        let level = u64::from(self.reserve.level_us(now_us)) * self.sample_rate as u64 / 1_000_000;
+        (level as usize)
+            .saturating_sub(self.frame)
+            .max(self.device_frames)
+    }
+
     /// Silence in front of the next packet, in samples per channel: at the start, and after an
     /// outage the reserve as it was learned.
     fn lead(&mut self, queued: usize, now_us: u64) -> usize {
         let lead = if self.external_routed {
             0
         } else if !self.primed {
-            if queued == 0 {
-                ms_to_frames(self.sample_rate, LEAD_MS).max(self.device_frames)
-            } else {
+            if queued > 0 {
                 0
+            } else if self.reserve.starts_at_level() {
+                self.level_lead(now_us)
+            } else {
+                ms_to_frames(self.sample_rate, LEAD_MS).max(self.device_frames)
             }
         } else if let Some(since) = self.dry_since.take() {
-            let level =
-                u64::from(self.reserve.level_us(now_us)) * self.sample_rate as u64 / 1_000_000;
-            let lead = (level as usize)
-                .saturating_sub(self.frame)
-                .max(self.device_frames)
+            let lead = self
+                .level_lead(now_us)
                 .saturating_sub(queued)
                 .min(self.buf_frames - self.frame);
             let silence = u32::try_from(now_us.saturating_sub(since)).unwrap_or(u32::MAX);
@@ -450,6 +478,28 @@ mod external_route_tests {
             .collect();
         unsafe { opus_encoder_destroy(encoder) };
         packets
+    }
+
+    /// A stream that knows its network waits for the level from its first packet on. Unknown, or
+    /// with a chosen "Sound buffer", it starts as it always did.
+    #[test]
+    fn a_known_level_leads_the_first_packet() {
+        let lead = |floor_us: u32, level_us: u32| {
+            let mut playout = Playout::new(AudioDecoder::Pcm { channels: 2 }, 5, 480);
+            playout.set_floor_us(floor_us);
+            playout.start_at(level_us);
+            // What opening the output does to a playout that was told before.
+            playout.reserve.restart();
+            match playout.packet(Some(&[0; 960]), 0, 0) {
+                Fed::Play { lead, .. } => lead,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(lead(0, 0), 480);
+        assert_eq!(lead(0, 30_000), 480, "below the usual limit");
+        // 75 ms, the reserve's own 2.5 ms and the device's 10 ms, less the packet's 5 ms.
+        assert_eq!(lead(0, 75_000), 48 * 82 + 24);
+        assert_eq!(lead(20_000, 75_000), lead(20_000, 0));
     }
 
     #[test]

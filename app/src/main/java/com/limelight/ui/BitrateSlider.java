@@ -175,7 +175,7 @@ public final class BitrateSlider {
         Settle settle = new Settle(chosen -> shown.accept(text(context, chosen)), () -> {
             int chosen = kbps(bar.getPosition(), pyrowave);
             int applied = commit.applyAsInt(chosen);
-            if (applied != chosen) {
+            if (applied != chosen && !closed(bar)) {
                 bar.setPosition(progress(applied, pyrowave));
                 shown.accept(text(context, applied));
             }
@@ -197,6 +197,38 @@ public final class BitrateSlider {
     public static void moveTo(StepSlider bar, int kbps, boolean pyrowave) {
         if (bar.positionChangeListener() instanceof Settle settle) settle.cancel();
         bar.setPosition(progress(kbps, pyrowave));
+    }
+
+    /** A previous answer must not move a newer step still under the player's finger or D-pad. */
+    static boolean editing(StepSlider bar) {
+        return bar.positionChangeListener() instanceof Settle settle && (settle.pending || settle.tracking);
+    }
+
+    /** Sends a step that still waits to settle now, for what shows it is about to go. False with none. */
+    static boolean flush(StepSlider bar) {
+        return bar.positionChangeListener() instanceof Settle settle && settle.flush();
+    }
+
+    /** The slider's page is gone: a step still waiting is dropped, and nothing of it is sent or shown any more. */
+    static void close(StepSlider bar) {
+        if (bar.positionChangeListener() instanceof Settle settle) settle.close();
+    }
+
+    private static boolean closed(StepSlider bar) {
+        return bar.positionChangeListener() instanceof Settle settle && settle.closed;
+    }
+
+    /** Ends a slider at this device's limit for mobile data; 0 leaves it as it is. */
+    public static void limit(StepSlider bar, int limitKbps) {
+        if (limitKbps <= 0) return;
+        bar.setMax(Math.min(bar.getMax(), progress(limitKbps, bar.getMax() > MAX_PROGRESS)));
+        bar.setKeyStep(1);
+    }
+
+    /** What the bitrate's editors say about that limit; null without one. */
+    public static String limitText(Context context, int limitKbps) {
+        return limitKbps <= 0 ? null
+                : context.getString(com.limelight.R.string.title_mobile_bitrate) + ": " + text(context, limitKbps);
     }
 
     /** A bitrate as the menu shows it, {@code 80 Mbps}. */
@@ -226,7 +258,7 @@ public final class BitrateSlider {
         private final Handler handler;
         private final Runnable settled;
         private final boolean pyrowave;
-        private boolean tracking, pending;
+        private boolean tracking, pending, closed;
 
         Settle(EditText field, Runnable commit, Handler handler) {
             this(kbps -> field.setText(mbpsText(kbps)), commit, handler, false);
@@ -249,9 +281,22 @@ public final class BitrateSlider {
             handler.removeCallbacks(settled);
         }
 
+        boolean flush() {
+            handler.removeCallbacks(settled);
+            if (!pending) return false;
+            settled.run();
+            return true;
+        }
+
+        void close() {
+            closed = true;
+            cancel();
+        }
+
         // Only the user's own changes arrive here.
         @Override
         public void onPositionChanged(StepSlider bar, int progress) {
+            if (closed) return;
             chosen.accept(kbps(progress, pyrowave));
             pending = true;
             handler.removeCallbacks(settled);

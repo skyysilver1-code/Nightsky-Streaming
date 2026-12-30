@@ -32,6 +32,8 @@ public class MoonBridge implements MoonBridgeConstants {
     public static final short LI_CCAP_RGB_LED         = 0x80;
     public static final short LI_CCAP_DUAL_TOUCHPAD   = 0x100;
     public static final short LI_CCAP_HAPTICS_PCM     = (short)0x8000;
+    /** Plays a host's controller speaker PCM (0x5602). Only on an LI_CTYPE_PS arrival: a Steam Controller's 0x4000 is another flag. */
+    public static final short LI_CCAP_PS_SPEAKER_PCM  = 0x4000;
 
     private static volatile AudioRenderer audioRenderer;
     private static volatile VideoDecoderRenderer videoRenderer;
@@ -59,6 +61,7 @@ public class MoonBridge implements MoonBridgeConstants {
     static volatile boolean motionCoverRequested;
     static volatile boolean wifiKeepAwakeRequested;
     static volatile int screenRateX100;
+    static volatile boolean controllerSpeakerRequested;
     static volatile String gyroButtonRequested = "always";
 
     static {
@@ -180,6 +183,11 @@ public class MoonBridge implements MoonBridgeConstants {
     public static void bridgeArStart() {
         AudioRenderer renderer = audioRenderer;
         if (renderer != null) renderer.start();
+    }
+
+    public static void abortAudioPlayback() {
+        AudioRenderer renderer = audioRenderer;
+        if (renderer instanceof AndroidAudioRenderer) ((AndroidAudioRenderer) renderer).abortPlayback();
     }
 
     public static void bridgeArStop() {
@@ -476,6 +484,8 @@ public class MoonBridge implements MoonBridgeConstants {
     }
 
     public static native long openUsbHaptics(int fd, int endpoint, int interval);
+    /** True only when the kernel reported a supported speed when opening this handle. */
+    public static native boolean isUsbSpeedKnown(long handle);
     public static native boolean writeUsbHaptics(long handle, byte[] samples);
     public static native void closeUsbHaptics(long handle);
     public static native void restoreUsbAudio(int fd, int controlInterface);
@@ -534,7 +544,7 @@ public class MoonBridge implements MoonBridgeConstants {
                                       int videoCapabilities,
                                       int colorSpace, int colorRange,
                                       boolean unbatchedInput, boolean networkPriority, int hostFeatures,
-                                      boolean inputOnly, boolean remoteMonitor, boolean enableMic,
+                                      boolean inputOnly, boolean remoteMonitor, boolean speakersOnly, boolean enableMic,
                                       boolean hapticsPcm,
                                       int pyrowaveLinkMbps, int pyrowavePaceMbps, boolean clientWireless) {
         // There is one engine: a stream it cannot start fails here, on the connecting screen, saying why.
@@ -561,12 +571,13 @@ public class MoonBridge implements MoonBridgeConstants {
                 width, height, fps, bitrate, packetSize, streamingRemotely, audioConfiguration,
                 supportedVideoFormats, clientRefreshRateX100, riAesKey, riAesIv, videoCapabilities,
                 colorSpace, colorRange,
-                hostFeatures, inputOnly, enableMic, hapticsPcm,
+                hostFeatures, inputOnly, speakersOnly, enableMic, hapticsPcm,
                 pyrowaveLinkMbps, pyrowavePaceMbps, clientWireless, networkGracePeriodMs, packed444Requested, packedModes,
                 remoteMonitor, unbatchedInput, networkPriority, roamingRequested, roamingMeteredRequested,
                 audioPassthroughRequested, hdrFormatRequested, videoFecRequested, pyrowaveEarlyRequested,
                 codecDirectRequested, receiveDecodePriorityRequested, frameWarpRequested,
-                receiveCoalescingRequested, decodeQueueBound, wifiKeepAwakeRequested, screenRateX100);
+                receiveCoalescingRequested, decodeQueueBound, wifiKeepAwakeRequested, screenRateX100,
+                controllerSpeakerRequested);
     }
 
     /** Call before startConnection(); 0 keeps the native 10 second control timeout. */
@@ -807,6 +818,14 @@ public class MoonBridge implements MoonBridgeConstants {
     }
 
     /**
+     * Call before startConnection(): the next stream can play a USB DualSense's speaker. The engine
+     * asks only a host that sends it as 0x5602 for it; a Rubylight host has its own controller audio.
+     */
+    public static void requestControllerSpeaker(boolean requested) {
+        controllerSpeakerRequested = requested;
+    }
+
+    /**
      * Call before startConnection(): the rate x 100 the screen shows the next stream at, 0 when it
      * shows none. The PC generates no more frames than that with Lossless Scaling.
      */
@@ -838,6 +857,11 @@ public class MoonBridge implements MoonBridgeConstants {
     public static boolean isFrameWarpStream() {
         return (frameWarpRequested || motionCoverRequested) && NightjarJni.isAvailable() &&
                 NightjarJni.frameWarpOffered();
+    }
+
+    /** The address of frame generation's table for the native renderers (jni/frame_gen_api.h), 0 without the core. */
+    public static long frameGenApi() {
+        return NightjarJni.isAvailable() ? NightjarJni.frameGenApi() : 0;
     }
 
     /** The address of the table the native renderers take (jni/frame_warp_api.h), 0 without Frame Warp. */

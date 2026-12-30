@@ -8,29 +8,41 @@
 
 use super::*;
 use nightjar_desktop_ui::ui::control_center as center;
-use nightjar_policy::control_center::{Dock, Gates, Live, Surface};
+use nightjar_policy::control_center::{Dock, Gates, Live, Module, Surface};
 use nightjar_policy::stream_menu::Hotkey;
-use stream_menu::{Leave, Page};
+use stream_menu::{Chosen, Leave, Page};
 
 mod pages;
+mod tuning;
+pub(crate) use pages::run_action;
 
-/// Drawer navigation lives for one stream. Only a confirmation opened from a sub-page
-/// needs to keep another page alive (for example a partly written shortcut).
+/// Only streams with an actual picture and a place to save it offer a screenshot.
+pub(crate) fn screenshot_available(s: &Streaming) -> bool {
+    s.facts.role != nightjar_core::http::AppRole::InputOnly
+        && !s.audio_only()
+        && nightjar_desktop_ui::device::HAS_FILES
+}
+
+/// Drawer navigation lives for one stream.
 #[derive(Default)]
 pub(crate) struct Navigation {
     pub(crate) center: center::State,
     pub(crate) page: Page,
     focus: Option<egui::Id>,
-    before_exit: Option<Box<Page>>,
     hotkey: Option<Hotkey>,
     hotkeys: Vec<Hotkey>,
     triggers: Triggers,
+    /// What the player changed on the tuning line, for Undo.
+    edits: tuning::Edits,
+    /// The PC was asked about its displays, its curtain and its game's frames since the menu opened over its
+    /// stream ([`Navigation::asks`]).
+    asked: bool,
 }
 
 impl Navigation {
     fn title(&self, disconnect_quits: bool) -> &'static str {
         if self.page == Page::ConfirmDisconnect && disconnect_quits {
-            tr("Leave and quit")
+            tr("Quit game")
         } else {
             self.page.title()
         }
@@ -38,13 +50,38 @@ impl Navigation {
 
     pub(crate) fn closed(&mut self) {
         self.page = Page::Grid;
-        self.before_exit = None;
         self.focus = None;
         self.hotkey = None;
+        self.another_pc();
         self.center.closed();
     }
 
+    /// The stream under the menu is another one, whether the menu stays open or not: its PC has yet to be
+    /// asked, and Undo is not for what was changed on the one before.
+    pub(crate) fn another_pc(&mut self) {
+        self.asked = false;
+        self.edits = tuning::Edits::default();
+    }
+
+    /// Whether the PC is to be asked how it stands: once as the menu opens, and once for each side of split
+    /// screen that it turns to while it stays open.
+    fn asks(&mut self) -> bool {
+        !std::mem::replace(&mut self.asked, true)
+    }
+
+    /// Whether Back leads to another step of the menu instead of the stream.
+    pub(crate) fn is_nested(&self) -> bool {
+        self.page != Page::Grid || self.center.view() != center::View::Row
+    }
+
     pub(crate) fn button(&mut self, button: SDL_GamepadButton) -> bool {
+        if self.center.view() == center::View::Tune {
+            // The line has one button of its own; no tile's button leaves it by accident.
+            if button == SDL_GAMEPAD_BUTTON_WEST {
+                self.center.request_undo();
+            }
+            return button == SDL_GAMEPAD_BUTTON_WEST;
+        }
         if let Some(key) =
             stream_menu::offered_hotkey(hotkey_sdl::menu_nav_button(button), &self.hotkeys)
         {
@@ -83,20 +120,30 @@ impl Navigation {
         self.page = next;
     }
 
+    /// A shortcut can open a particular module without first visiting More.
+    pub(crate) fn select(&mut self, ctx: &egui::Context, module: Module) {
+        self.center.select(ctx, module);
+    }
+
+    /// The picture's settings on the tuning line, or their page where none can be tuned on it.
+    pub(crate) fn tune(&mut self, ctx: &egui::Context) {
+        self.center.go(ctx, center::View::Tune);
+    }
+
     pub(crate) fn back_from_page(
         &mut self,
         ctx: &egui::Context,
         pending_command: &mut Option<usize>,
     ) {
-        if let Some(previous) = self.before_exit.take() {
-            self.change(ctx, *previous);
+        if self.page == Page::Grid {
+            self.center.back(ctx);
         } else if let Some(next) = back(&self.page, pending_command) {
             self.change(ctx, next);
         }
     }
 }
 
-/// LT and RT while the Control Center is open: one step along the rail for each pull.
+/// LT and RT while the Control Center is open: one step for each pull.
 #[derive(Default)]
 struct Triggers {
     held: [bool; 2],
@@ -183,14 +230,15 @@ pub(crate) fn wheel_tile(
     offers: &[nightjar_policy::stream_menu::Offer],
     id: &str,
 ) -> Option<&'static str> {
-    let offered = |id: &str| offers.iter().any(|offer| offer.id == id);
-    let id = match id {
-        "quit_game" if !offered("quit_game") => "close_game",
-        id => id,
-    };
-    nightjar_policy::stream_menu::tile(id)
-        .map(|tile| tile.id)
-        .filter(|id| offered(id))
+    nightjar_policy::stream_menu::offered_choice(offers, id)
+}
+
+/// The page of the menu that the wheel's tile `id` opens, the one its card leads to.
+pub(crate) fn wheel_page(id: &'static str) -> Option<Page> {
+    match pages::Choice::of(stream_menu::Chosen::Tile(id)) {
+        pages::Choice::Open(page) => Some(page),
+        _ => None,
+    }
 }
 
 /// What this stream offers the Control Center now.
@@ -202,17 +250,17 @@ fn available_now(
     // The touch screen's own tiles: iPhone and iPad, not an Apple TV.
     let is_ios = cfg!(target_os = "ios");
     let accepts_keyboard =
-        s.facts.role != nightjar_core::http::AppRole::RemoteMonitor && !s.mic_only();
+        s.facts.role != nightjar_core::http::AppRole::RemoteMonitor && !s.audio_only();
     stream_menu::Available {
         keyboard: is_ios,
         pc_keyboard: accepts_keyboard || overlay.pc_keyboard.visible,
         system_keys: s.system_keys_offered().then(|| s.system_keys_go_out()),
         touch_mode: is_ios,
-        zoom_reset: s.mobile.zoom_scale > 1.01,
+        zoom: (s.mobile.zoom_scale > 1.01).then_some(true),
         // Nothing points at a TV's picture, or at one on a connected monitor.
         magnifier: (s.facts.role != nightjar_core::http::AppRole::InputOnly
             && !s.on_monitor()
-            && !s.mic_only()
+            && !s.audio_only()
             && !cfg!(target_os = "tvos"))
         .then_some(overlay.magnifier.is_open()),
         onscreen_controls: is_ios.then_some(s.settings.show_onscreen_controls),
@@ -223,6 +271,7 @@ fn available_now(
         mouse: s
             .controller_mouse_offered(pads)
             .then(|| pads.mouse_active()),
+        remote_pointer: s.remote_pointer_offered().then(|| s.remote_pointer_on()),
         overlay: s.overlay_visible,
         shortcuts: s.facts.role != nightjar_core::http::AppRole::RemoteMonitor,
         microphone: (nightjar_desktop_ui::device::HAS_MICROPHONE && s.microphone_available())
@@ -251,7 +300,7 @@ fn available_now(
             .map(|[_, record]| record.op == rubylight_protocol::stream_dvr::Op::StopRecord),
         party_audio: s.party_audio_available(),
         color_lut: s.color_lut_toggle_available().map(|(_, enabled)| enabled),
-        exits: page_hosts::game_exits(s, overlay.hints),
+        exits: page_hosts::game_exits(s, &overlay.session_snapshot),
     }
 }
 
@@ -282,6 +331,7 @@ fn dock_now(
     let gates = Gates {
         stream_dvr: available.dvr.is_some(),
         party_audio: available.party_audio,
+        quick_suspend: s.facts.quick_suspend,
         ..Gates::default()
     };
     let mut offers = stream_menu::offers(&available);
@@ -338,14 +388,15 @@ fn telemetry_header(s: &Streaming, mode_line: &str) -> (String, Option<[u8; 3]>)
     if let Some(codec) = m.codec {
         let mut tag = codec.to_owned();
         if let Some(depth) = m.bit_depth.filter(|&d| d > 8) {
-            tag.push_str(&format!(" {depth}-bit"));
+            tag.push(' ');
+            tag.push_str(&trf("{}-bit", &[&depth]));
         }
         if !compact.contains(&tag) {
             parts.push(tag);
         }
     }
     if let Some(chroma) = m.chroma.filter(|c| !c.is_empty() && *c != "4:2:0") {
-        parts.push(chroma.to_owned());
+        parts.push(tr(chroma).to_owned());
     }
     if s.decoder_fallback_notice().is_some() || m.decoder_sw == Some(true) {
         parts.push(tr("SW decode").to_owned());
@@ -410,7 +461,7 @@ pub(crate) fn show(
     shortcuts: &mut shortcuts::Shortcuts,
     title: &str,
 ) -> bool {
-    if !overlay.menu.center.is_open() {
+    if overlay.menu.asks() {
         overlay.menu.triggers.prime();
         if s.facts.role == nightjar_core::http::AppRole::Stream
             && let Some(client) = s.host_client()
@@ -455,11 +506,16 @@ pub(crate) fn show(
         s.show_toast(toast);
     }
     let dock = dock_now(s, overlay, pads, shortcuts.data.len());
-    let was_party_audio = overlay.menu.page == stream_menu::Page::PartyAudio;
-    let (heading, line, telemetry_dot) = if overlay.menu.page == stream_menu::Page::Grid {
-        let (h, mode_line) = s.menu_header();
+    let was_party_audio = overlay.menu.page == Page::PartyAudio;
+    let (heading, line, telemetry_dot) = if overlay.menu.page == Page::Grid {
+        let (game, mode_line) = s.menu_header();
         let (telemetry, dot) = telemetry_header(s, &mode_line);
-        (h, telemetry, dot)
+        let heading = match overlay.menu.center.view() {
+            center::View::More => tr("More").to_owned(),
+            center::View::Module => center::tab_label(overlay.menu.center.tab).to_owned(),
+            center::View::Row | center::View::Tune => game,
+        };
+        (heading, telemetry, dot)
     } else {
         (
             overlay.menu.title(overlay.disconnect_quits).to_owned(),
@@ -473,14 +529,28 @@ pub(crate) fn show(
         telemetry_dot,
         surface: surface(ctx),
         input: overlay.input,
-        sub_page: overlay.menu.page != stream_menu::Page::Grid,
+        sub_page: overlay.menu.page != Page::Grid,
         side: split_side(ctx, s),
         sides: overlay.split_card.as_ref().map(|card| card.switch()),
     };
-    let mut side_chosen = None;
     let swap = overlay
         .split_driver
         .map_or(pads.swap_face_buttons, |hands| hands.swap_face_buttons);
+    let settings = tuning::settings(s, &overlay.frame_generation, &dock);
+    let mut edits = std::mem::take(&mut overlay.menu.edits);
+    let around = Around {
+        now: now(s),
+        vitals: center::Vitals {
+            health: s.overlay.compact.health,
+            battery: s.battery_percent(),
+            can_ease: tuning::can_ease(s),
+        },
+        notice: notice(ctx, s, pads, overlay.host_update_version.as_deref()),
+        settings: &settings,
+        can_undo: edits.any_left(s, &overlay.frame_generation),
+        swap,
+        disconnect_quits: overlay.disconnect_quits,
+    };
     let mut host = pages::Host {
         ctx,
         window,
@@ -503,6 +573,7 @@ pub(crate) fn show(
         privacy_curtain: &mut overlay.privacy_curtain,
         monitor_switch: &mut overlay.monitor_switch,
         frame_generation: &mut overlay.frame_generation,
+        edits: &mut edits,
         screenshot_after_menu: &mut overlay.screenshot_after_menu,
         split_card: overlay.split_card.as_ref(),
         split_add: overlay.split_add.as_mut(),
@@ -513,26 +584,32 @@ pub(crate) fn show(
         slider_drawn: false,
         audio_fold_drawn: false,
     };
-    let leave = drawer(
+    let done = drawer(
         ctx,
         &dock,
         &frame,
         &mut overlay.menu,
-        swap,
-        overlay.disconnect_quits,
-        &mut side_chosen,
-        |ui, input| {
-            host.page(ui, input);
-            host.next.take()
-        },
+        &around,
+        |ui, part| host.draw(ui, part),
     );
-    let (select, shortcuts_changed, slider_drawn, audio_fold_drawn) = (
+    if let Some(act) = done.act {
+        host.act(act);
+    }
+    if done.back {
+        let pending = &mut host.s.pending_command;
+        overlay.menu.back_from_page(ctx, pending);
+    }
+    let (next, select, shortcuts_changed, slider_drawn, audio_fold_drawn) = (
+        host.next.take(),
         host.select,
         host.shortcuts_changed,
         host.slider_drawn,
         host.audio_fold_drawn,
     );
-    if let Some(side) = side_chosen {
+    if let Some(next) = next {
+        overlay.menu.change(ctx, next);
+    }
+    if let Some(side) = done.side {
         overlay.split_action = Some(nightjar_desktop_ui::ui::split_screen::CardAction::ShowSide(
             side,
         ));
@@ -547,7 +624,7 @@ pub(crate) fn show(
             nightjar_desktop_ui::stream_overlay_widgets::take_pending_bitrate_slider(ctx),
         );
     }
-    match leave {
+    match done.leave {
         Some(stream_menu::Leave::Close) => s.toggle_menu(window, pads),
         Some(stream_menu::Leave::Disconnect) => s.exit = Some(Exit::User),
         Some(stream_menu::Leave::Exit(exit)) => {
@@ -559,9 +636,13 @@ pub(crate) fn show(
         None => {}
     }
     if let Some(module) = select {
-        overlay.menu.center.select(ctx, module);
+        overlay.menu.select(ctx, module);
     }
-    if was_party_audio && (!s.menu_visible || overlay.menu.page != stream_menu::Page::PartyAudio) {
+    // Leaving the line keeps what was changed on it: the next visit starts anew.
+    if overlay.menu.center.view() == center::View::Tune {
+        overlay.menu.edits = edits;
+    }
+    if was_party_audio && (!s.menu_visible || overlay.menu.page != Page::PartyAudio) {
         s.flush_party_audio();
     }
     overlay.sync_to_stream(s);
@@ -576,8 +657,11 @@ pub(crate) fn end_game(
     overlay: &mut StreamOverlay,
     exit: session_page::HostExit,
 ) {
+    if !page_hosts::game_exits(s, &overlay.session_snapshot).contains(&exit) {
+        return;
+    }
     if s.session_page_available() {
-        overlay.pending_exit = Some(exit);
+        overlay.pending_exit = Some(page_hosts::PendingExit::new(&s.shared, exit));
         overlay.session_page_requested = true;
     } else {
         s.quit_app_and_leave();
@@ -595,118 +679,259 @@ fn back(page: &Page, pending_command: &mut Option<usize>) -> Option<Page> {
     }
 }
 
+/// How the row's tiles stand that only the app knows.
+fn now(s: &Streaming) -> stream_menu::Now {
+    stream_menu::Now {
+        sound: s.local_audio_available().then(|| {
+            let muted = s.stream_muted();
+            let state = if muted {
+                tr("Muted").to_owned()
+            } else {
+                theme::percent(f64::from(s.stream_volume()) * 100.0)
+            };
+            (muted, state)
+        }),
+        screenshot: screenshot_available(s),
+        picture: tuning::bitrate_standing(s),
+    }
+}
+
+/// What the stream or the PC has to say that still holds, the most pressing first: Quick has all of it, with
+/// what can be done about it.
+fn notice(
+    ctx: &egui::Context,
+    s: &mut Streaming,
+    pads: &Gamepads,
+    host_update: Option<&str>,
+) -> Option<String> {
+    use nightjar_desktop_ui::ui::doctor_card::copy;
+    // A still picture draws no frames of its own: the row asks for the next look.
+    ctx.request_repaint_after(stream::doctor_v2::PROBLEMS_EVERY);
+    let page = s.pc_problems(pads);
+    let from_pc = || {
+        let problems = page.problems.iter();
+        problems
+            .filter_map(|&problem| copy::problem(problem))
+            .next()
+    };
+    s.problems_here(pads)
+        .into_iter()
+        .next()
+        .or_else(|| from_pc().map(str::to_owned))
+        .or_else(|| s.launch_notice().map(str::to_owned))
+        .or_else(|| host_update.map(|version| trf("Update host to {}", &[&version])))
+}
+
+/// What the drawer shows around the pages, from the stream as it is now.
+struct Around<'a> {
+    now: stream_menu::Now,
+    vitals: center::Vitals,
+    notice: Option<String>,
+    /// What the tuning line can set.
+    settings: &'a [(&'static str, &'static str)],
+    can_undo: bool,
+    swap: bool,
+    disconnect_quits: bool,
+}
+
+/// What the drawer asks its caller to draw.
+enum Part<'a> {
+    /// A page, in its panel.
+    Page(pages::Input<'a>),
+    /// The control of a setting, on the tuning line.
+    Setting(&'static str, bool),
+}
+
+/// What was pressed that is for the stream to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Act {
+    Card(Chosen),
+    AutoBitrate,
+    Undo,
+    InstallUpdate,
+}
+
+/// What one frame of the drawer led to.
+#[derive(Default)]
+struct Done {
+    /// A way out, confirmed where it asks first.
+    leave: Option<Leave>,
+    act: Option<Act>,
+    /// One step back, as the controller's own Back.
+    back: bool,
+    side: Option<nightjar_policy::split_screen::Side>,
+}
+
 /// Draw the live menu and apply navigation before returning a confirmed way out to the session.
-/// The caller supplies the stream's cards and rows, never the confirmation handling.
-#[allow(clippy::too_many_arguments)]
+/// The caller supplies the stream's pages and settings, never the confirmation handling.
 fn drawer(
     ctx: &egui::Context,
     dock: &Dock,
     frame: &center::Frame<'_>,
     menu: &mut Navigation,
-    swap: bool,
-    disconnect_quits: bool,
-    side_chosen: &mut Option<nightjar_policy::split_screen::Side>,
-    body: impl FnOnce(&mut egui::Ui, pages::Input<'_>) -> Option<Page>,
-) -> Option<Leave> {
+    around: &Around<'_>,
+    draw: impl FnOnce(&mut egui::Ui, Part<'_>),
+) -> Done {
     menu.hotkeys.clear();
     menu.hotkeys.extend(dock.buttons.keys().copied());
-    let page = &mut menu.page;
+    let quits = around.disconnect_quits;
+    let back = glyphs::spoken(&frame.input.back(around.swap));
+    let back = (!back.is_empty()).then_some(back.as_str());
+    // Both a queued shortcut and an open question can outlive the permission for that exit.
+    let permits = |exit| {
+        let id = stream_menu::exit_id(exit);
+        dock.footer.contains(&id) || dock.pages.iter().any(|page| page.rows.contains(&id))
+    };
+    let mut done = Done::default();
 
-    let on_module = *page == Page::Grid;
-    let question = matches!(
-        page,
-        Page::Confirm(_) | Page::ConfirmDisconnect | Page::ConfirmUpdateHost { .. }
-    );
+    if let Page::Confirm(exit) = menu.page
+        && !permits(exit)
+    {
+        menu.back_from_page(ctx, &mut None);
+        ctx.request_repaint();
+        return done;
+    }
+    if let Some(question) = menu.page.question(quits) {
+        let (shown, answer) = center::question(ctx, &mut menu.center, frame, &question.ask(back));
+        done.side = shown.side;
+        match answer {
+            Some(center::Answer::Yes) => {
+                match &menu.page {
+                    Page::Confirm(exit) => done.leave = Some(Leave::Exit(*exit)),
+                    Page::ConfirmDisconnect => done.leave = Some(Leave::Disconnect),
+                    _ => done.act = Some(Act::InstallUpdate),
+                }
+                menu.change(ctx, Page::Grid);
+            }
+            Some(center::Answer::No) => menu.back_from_page(ctx, &mut None),
+            Some(center::Answer::Resume) => done.leave = Some(Leave::Close),
+            None => {}
+        }
+        return done;
+    }
+
+    let on_module = menu.page == Page::Grid;
     let pressed = menu.hotkey.take().filter(|_| on_module);
+    // A controller's button always asks, as does any way out that would quit the game.
     let button = pressed.and_then(|key| stream_menu::dock_button_leave(dock, key));
+    let mut asked = button.map(|way| (way, true));
+    if menu.center.view() == center::View::Tune && around.settings.is_empty() {
+        menu.center.back(ctx);
+        menu.select(ctx, Module::Picture);
+    }
     if let Some((module, index)) = pressed.and_then(|key| dock.hotkey(key)) {
-        menu.center.select(ctx, module);
-        if let Some(nightjar_policy::stream_menu::Cell::Tile { id, .. }) =
-            dock.page(module).and_then(|page| page.cards.get(index))
-            && *id != stream_menu::SLIDER
-        {
-            ctx.memory_mut(|m| m.request_focus(stream_menu::card_id(id)));
+        let cell = dock.page(module).and_then(|page| page.cards.get(index));
+        if menu.center.view() == center::View::Row {
+            done.act = cell.map(|cell| Act::Card(stream_menu::chosen(cell)));
+        } else {
+            menu.select(ctx, module);
+            if let Some(nightjar_policy::stream_menu::Cell::Tile { id, .. }) = cell
+                && *id != stream_menu::SLIDER
+            {
+                ctx.memory_mut(|m| m.request_focus(stream_menu::card_id(id)));
+            }
         }
     }
-    let back = glyphs::spoken(&frame.input.back(swap));
-    let back = (!back.is_empty()).then_some(back.as_str());
     let mut next = None;
-    let mut confirmed = None;
-    let mut clicked = None;
-    let shown = center::show(
-        ctx,
-        &mut menu.center,
-        dock,
-        frame,
-        |ui, tab| {
-            gui::follow_focus(ui, &mut menu.focus);
-            let focus_first = ctx.memory(|m| m.focused().is_none());
-            let answer = match page {
-                Page::Confirm(exit) => stream_menu::confirm(ui, *exit, focus_first)
-                    .map(|yes| (yes, Leave::Exit(*exit))),
-                Page::ConfirmDisconnect => {
-                    stream_menu::confirm_disconnect(ui, disconnect_quits, focus_first)
-                        .map(|yes| (yes, Leave::Disconnect))
-                }
-                _ => {
-                    next = body(
-                        ui,
-                        pages::Input {
-                            dock,
-                            tab,
-                            page,
-                            pressed,
-                            focus_first,
-                            back,
-                        },
-                    );
-                    None
-                }
-            };
-            if let Some((yes, way)) = answer {
-                confirmed = yes.then_some(way);
-                next = Some(Page::Grid);
-            }
-        },
-        |ui| {
-            clicked = if question {
-                menu_style::primary(ui, tr("Return to stream"), None)
-                    .clicked()
-                    .then_some(Leave::Close)
-            } else {
-                stream_menu::dock_footer_with_policy(
-                    ui,
-                    dock,
-                    back.filter(|_| on_module),
-                    disconnect_quits,
-                )
-            };
-        },
-    );
-    *side_chosen = shown.side;
-    let clicked = clicked.or(shown.scrim_clicked.then_some(Leave::Close));
-    // Controller shortcuts always ask, as does any disconnect that would quit the game.
-    match clicked.or(button) {
-        Some(Leave::Disconnect) if disconnect_quits || clicked.is_none() => {
-            next = Some(Page::ConfirmDisconnect)
+    let shown = match menu.center.view() {
+        center::View::Row if on_module => {
+            let mut row = stream_menu::row(ctx, dock, &around.now, quits, back);
+            row.notice = around.notice.as_deref();
+            row.vitals = around.vitals;
+            center::row(ctx, &mut menu.center, frame, &row)
         }
-        Some(Leave::Exit(exit)) => next = Some(Page::Confirm(exit)),
-        Some(way) => confirmed = Some(way),
+        center::View::Tune if on_module => {
+            let undo = match frame.input {
+                input_source::InputSource::Pad(style) => {
+                    Some(style.face(nightjar_policy::input_glyphs::Face::West))
+                }
+                _ => None,
+            };
+            let tuning = center::Tuning {
+                settings: around.settings,
+                can_undo: around.can_undo,
+                undo,
+                back,
+                notice: around.notice.as_deref(),
+                vitals: around.vitals,
+            };
+            center::line(
+                ctx,
+                &mut menu.center,
+                frame,
+                &tuning,
+                |ui, id, focus_first| {
+                    draw(ui, Part::Setting(id, focus_first));
+                },
+            )
+        }
+        center::View::More if on_module => {
+            let mut opened = None;
+            let shown = center::page(ctx, &mut menu.center, dock, frame, back, |ui, _| {
+                opened = center::grid(ui, dock, |module| match module {
+                    Module::Picture => around.now.picture.as_deref().map(Into::into),
+                    Module::Audio => {
+                        let sound = around.now.sound.as_ref();
+                        sound.map(|(_, state)| state.as_str().into())
+                    }
+                    _ => None,
+                });
+            });
+            if let Some(module) = opened {
+                menu.select(ctx, module);
+            }
+            shown
+        }
+        _ => {
+            let (page, focus, state) = (&mut menu.page, &mut menu.focus, &mut menu.center);
+            center::page(ctx, state, dock, frame, back, |ui, tab| {
+                gui::follow_focus(ui, focus);
+                let focus_first = ctx.memory(|m| m.focused().is_none());
+                let input = pages::Input {
+                    dock,
+                    tab,
+                    page,
+                    pressed,
+                    focus_first,
+                };
+                draw(ui, Part::Page(input));
+            })
+        }
+    };
+    done.side = shown.side;
+    match shown.press {
+        Some(center::Press::Resume) => done.leave = Some(Leave::Close),
+        Some(center::Press::Back) => done.back = true,
+        Some(center::Press::Health) => next = Some(Page::Overlay),
+        Some(center::Press::Notice) => menu.select(ctx, Module::Quick),
+        Some(center::Press::AutoBitrate) => done.act = Some(Act::AutoBitrate),
+        Some(center::Press::Undo) => done.act = Some(Act::Undo),
+        Some(center::Press::Item(stream_menu::PICTURE)) if around.settings.is_empty() => {
+            menu.select(ctx, Module::Picture);
+        }
+        Some(center::Press::Item(stream_menu::PICTURE)) => menu.tune(ctx),
+        Some(center::Press::Item(stream_menu::MORE)) => menu.center.go(ctx, center::View::More),
+        Some(center::Press::Item(id)) => match stream_menu::row_leave(id) {
+            Some(way) => asked = Some((way, quits)),
+            None => done.act = Some(Act::Card(Chosen::Tile(id))),
+        },
         None => {}
     }
-    if let Some(mut next) = next {
-        if question {
-            if let Some(previous) = menu.before_exit.take()
-                && confirmed.is_none()
-            {
-                next = *previous;
-            }
-        } else if !on_module && matches!(next, Page::Confirm(_) | Page::ConfirmDisconnect) {
-            menu.before_exit = Some(Box::new(std::mem::take(page)));
-        }
+    if shown.scrim_clicked {
+        done.leave = Some(Leave::Close);
+    }
+    match asked {
+        Some((Leave::Disconnect, true)) => next = Some(Page::ConfirmDisconnect),
+        Some((Leave::Exit(exit), _)) => next = Some(Page::Confirm(exit)),
+        Some((way, _)) => done.leave = Some(way),
+        None => {}
+    }
+    if let Some(next) = next
+        && !matches!(&next, Page::Confirm(exit) if !permits(*exit))
+    {
         menu.change(ctx, next);
     }
-    confirmed
+    done
 }
 
 #[cfg(test)]
@@ -739,6 +964,41 @@ mod tests {
         );
         assert_eq!(triggers.pull(false, 0), None);
         assert_eq!(triggers.pull(false, 17000), Some(false));
+    }
+
+    /// Every Control Center tile the wheel's editor offers does something from the wheel: these lead to
+    /// their page, the others have their action in `run_action`, `run_wheel_tile` or `leave_by_wheel`.
+    #[test]
+    fn each_tile_the_wheel_can_hold_has_an_action() {
+        use super::{stream_menu, stream_menu::Page, wheel_page};
+        let (mut pages, mut actions) = (Vec::new(), Vec::new());
+        for tile in nightjar_policy::wheel_slots::tiles() {
+            if !stream_menu::ASSIGNABLE.iter().any(|(id, _)| *id == tile.id) {
+                continue;
+            }
+            match wheel_page(tile.id) {
+                Some(page) => pages.push((tile.id, page)),
+                None => actions.push(tile.id),
+            }
+        }
+        assert_eq!(
+            pages,
+            [
+                ("shortcuts", Page::Shortcuts),
+                ("overlay_page", Page::Overlay)
+            ]
+        );
+        assert_eq!(
+            actions,
+            [
+                "bitrate",
+                "magnifier",
+                "clipboard_send",
+                "clipboard_receive",
+                "native_page",
+                "quit_game"
+            ]
+        );
     }
 
     #[test]

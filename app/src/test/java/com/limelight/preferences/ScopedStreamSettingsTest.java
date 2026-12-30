@@ -157,17 +157,17 @@ public class ScopedStreamSettingsTest {
         capture("phone", null);
         assertEquals(-1, position("sharpness"));
         assertEquals(-1, position("reset"));
-        assertEquals("60 FPS", value("refresh"));
+        assertEquals("60 fps", value("refresh"));
         String spoken = row("refresh").getContentDescription().toString();
         assertTrue(spoken, spoken.contains(screen.getString(R.string.settings_section_video)));
         assertTrue(spoken, spoken.contains(screen.getString(R.string.settings_from_main)));
         AlertDialog rates = editor("refresh");
         assertEquals(0, rates.getListView().getCheckedItemPosition());
         capture("phone-fps", rates);
-        assertEquals("30 FPS", rates.getListView().getItemAtPosition(1));
+        assertEquals("30 fps", rates.getListView().getItemAtPosition(1));
         choose(rates, 1);
         capture("phone-draft", null);
-        assertTrue(value("refresh").contains("30 FPS"));
+        assertTrue(value("refresh").contains("30 fps"));
         assertTrue(value("refresh").contains(screen.getString(R.string.settings_custom)));
         assertTrue(position("reset") >= 0);
         assertNull(HostStreamProfile.load(app, PC));
@@ -176,7 +176,7 @@ public class ScopedStreamSettingsTest {
         choose(rates, 0);
         assertEquals(View.GONE, screen.findViewById(R.id.host_profile_save).getVisibility());
         choose(editor("refresh"), 2);
-        assertTrue(value("refresh").contains("60 FPS"));
+        assertTrue(value("refresh").contains("60 fps"));
         assertTrue(value("refresh").contains(screen.getString(R.string.settings_custom)));
         assertTrue(screen.findViewById(R.id.host_profile_save).performClick());
         assertEquals(Integer.valueOf(6000), HostStreamProfile.load(app, PC).refreshRateX100);
@@ -237,7 +237,8 @@ public class ScopedStreamSettingsTest {
         assertTrue("color controls stay together", position("yuv444") >= 0);
         assertEquals(-1, position("sharpness"));
         click("more_video");
-        assertFalse(((Preference) list.getItemAtPosition(position("sharpness"))).isEnabled());
+        assertTrue(position("upscaling") >= 0);
+        assertEquals("it belongs to an upscaler that sharpens", -1, position("sharpness"));
         choose(editor("yuv444"), 2);
         click("more_video");
         bind();
@@ -272,6 +273,30 @@ public class ScopedStreamSettingsTest {
         assertNull(HostStreamProfile.load(app, PC));
     }
 
+    /** A row that does nothing with the values in effect leaves; a value chosen here keeps its row. */
+    @Test @Config(qualifiers = "en-w720dp-h812dp-port-night-mdpi")
+    public void rowsComeAndGoWithWhatTheyBelongTo() {
+        open(pc());
+        click("more_video");
+        assertEquals(-1, position("sharpness"));
+        screen.overrides = HostStreamProfile.deserialize("v2;upscaling=FSR1");
+        update();
+        assertTrue(position("sharpness") >= 0);
+        screen.overrides = HostStreamProfile.deserialize("v2;upscaling=FSR1;vulkan_render=true");
+        update();
+        assertEquals(-1, position("sharpness"));
+        assertTrue("chosen here", position("upscaling") >= 0);
+        screen.overrides = HostStreamProfile.deserialize("v2;vulkan_render=true");
+        update();
+        assertEquals(-1, position("upscaling"));
+    }
+
+    private void update() {
+        ((HostStreamSettings.SettingsFragment) screen.getFragmentManager()
+                .findFragmentById(R.id.host_profile_settings)).updateSummaries();
+        bind();
+    }
+
     @Test @Config(qualifiers = "ja-w960dp-h540dp-land-television-night-xhdpi")
     public void remoteCanUnfoldAndReturnToTheSameProfileRow() throws IOException {
         String id = StreamProfiles.create(app, "Cinema", HostStreamProfile.deserialize("v2;bitrate=20000"));
@@ -285,12 +310,12 @@ public class ScopedStreamSettingsTest {
         capture("tv-profile", null);
         TvScreensPreviewTest.key(screen, KeyEvent.KEYCODE_DPAD_CENTER);
         bind();
-        assertTrue(position("sharpness") >= 0);
+        assertTrue(position("upscaling") >= 0);
         capture("tv-expanded", null);
         assertEquals(position("more_video"), list.getSelectedItemPosition());
         TvScreensPreviewTest.key(screen, KeyEvent.KEYCODE_DPAD_CENTER);
         bind();
-        assertEquals(-1, position("sharpness"));
+        assertEquals(-1, position("upscaling"));
         assertEquals(position("more_video"), list.getSelectedItemPosition());
         list.setSelection(position("refresh"));
         bind();
@@ -434,7 +459,7 @@ public class ScopedStreamSettingsTest {
         AlertDialog choices = editor("refresh");
         capture("fold-large-fps", choices);
         assertTrue(choices.getListView().getItemAtPosition(0).toString().contains(screen.getString(R.string.layers_from_pc)));
-        choose(choices, "59.94 FPS");
+        choose(choices, "59.94 fps");
         capture("fold-large-draft", null);
         assertTrue(value("refresh").contains(screen.getString(R.string.settings_custom)));
         assertTrue(screen.findViewById(R.id.host_profile_save).isShown());

@@ -1,5 +1,5 @@
-//! Platform-independent Steam Controller (2026) (`28de:1302` USB, `28de:1303` Bluetooth LE, and
-//! `28de:1304` wireless puck) HID input/battery report decoder, `0x5500_0008` (`SteamAttributes`)
+//! Steam Controller (2026) HID input/battery report decoder for USB (`28de:1302`), Bluetooth LE
+//! (`28de:1303`) and wireless receivers (`28de:1304` and `28de:1305`), `0x5500_0008` (`SteamAttributes`)
 //! feature-report builder, `0x5504`/`0x5505` HID output/feature report encoder, and explicit
 //! `0x40_0000` / `0x4000` flag isolation guards.
 //!
@@ -7,8 +7,11 @@
 //! settings filtering, and feature commands follow Valve's Steam Controller (2026) HID protocol as
 //! documented in `Nonary/libvirtualgamepad` (`include/libvirtualgamepad/sc26_usb.h`, MIT),
 //! `Nonary/Vibepollo` (`src/steam_controller_protocol.h`, GPL-3.0), `jlobue10/moonlight-qt`
-//! (`steamcontrollerprotocol.h`/`steamcontrollerlink.cpp`, GPL-3.0), Linux `hid-steam` (GPL-2.0+),
-//! and SDL's `SDL_hidapi_steam_triton.c` (zlib).
+//! (`steamcontrollerprotocol.h`/`steamcontrollerlink.cpp`, GPL-3.0), `jlobue10/moonlight-android`
+//! (`SteamControllerBle.java`/`SteamControllerUsb.java`, GPL-3.0), Linux `hid-steam` (GPL-2.0+),
+//! and SDL's `SDL_hidapi_steam_triton.c` (zlib). When a controller that sends no state report is
+//! gone ([`state_silence_step`]) follows `jlobue10/moonlight-qt` (`steamcontrollerlink.cpp`) and
+//! `jlobue10/moonlight-android` (`SteamControllerUsb.java`), both GPL-3.0.
 
 use rubylight_protocol::controller_identity::BUTTON_C;
 use rubylight_protocol::ps_speaker_pcm::{CTYPE_PS, PS_SPEAKER_CAPABILITY};
@@ -25,14 +28,14 @@ use rubylight_protocol::steam_controller::{
 use crate::controller::controller_type;
 use crate::gamepad_constants::{button, capability};
 
-/// Valve Corporation USB vendor ID.
-pub const VALVE_VENDOR_ID: u16 = 0x28DE;
-/// Wired Steam Controller (2026, "Ibex") USB product ID.
-pub const SC26_USB_PRODUCT_ID: u16 = 0x1302;
-/// Steam Controller (2026) Bluetooth LE (HID-over-GATT) product ID.
-pub const SC26_BLE_PRODUCT_ID: u16 = 0x1303;
-/// Steam Controller (2026) wireless puck ("Proteus") USB product ID.
-pub const SC26_PUCK_PRODUCT_ID: u16 = 0x1304;
+// Keep direct discovery and the host's controller identity on the same product list.
+pub use rubylight_protocol::controller_identity::{
+    STEAM_CONTROLLER_2026_BLE as SC26_BLE_PRODUCT_ID,
+    STEAM_CONTROLLER_2026_NEREID as SC26_NEREID_PRODUCT_ID,
+    STEAM_CONTROLLER_2026_PUCK as SC26_PUCK_PRODUCT_ID,
+    STEAM_CONTROLLER_2026_USB as SC26_USB_PRODUCT_ID, VALVE as VALVE_VENDOR_ID,
+    is_steam_controller_2026 as is_sc26,
+};
 /// Vendor-defined HID usage page carrying the controller input/output/feature reports.
 pub const HID_VENDOR_USAGE_PAGE: u16 = 0xFF00;
 
@@ -92,8 +95,15 @@ pub const SETTING_WIRELESS_PACKET_VERSION: u8 = 49;
 pub const SETTING_LEFT_TRACKPAD_CLICK_PRESSURE: u8 = 52;
 pub const SETTING_RIGHT_TRACKPAD_CLICK_PRESSURE: u8 = 53;
 pub const SETTING_STEAM_WATCHDOG_ENABLE: u8 = 71;
-/// Setting IDs owned by the BLE link (keep-alive / report framing / click bits); host `0x5505`
-/// writes must not overwrite these over Bluetooth LE.
+/// Setting IDs the client's link owns while it drives the controller, over USB, the wireless puck
+/// and Bluetooth LE alike; host `0x5505` writes never reach the controller with them:
+/// - lizard mode, the IMU mode and the Steam watchdog are what the link sets and keeps alive
+///   itself, so a host write would bring the firmware's mouse and keyboard back or stop the gyro;
+/// - the wireless packet version chooses the framing of the state reports that
+///   [`decode_input_report`] parses, which is the client's to know and not the host's;
+/// - the pad click pressures decide whether the firmware reports the pad click bits at all
+///   (Steam raises them to `0xFFFF` and reads clicks from the pressure), and those bits are what
+///   the client's own menus and the host get.
 pub const HOST_SETTINGS_RESERVED: [u8; 6] = [
     SETTING_LIZARD_MODE,
     SETTING_IMU_MODE,
@@ -102,7 +112,8 @@ pub const HOST_SETTINGS_RESERVED: [u8; 6] = [
     SETTING_LEFT_TRACKPAD_CLICK_PRESSURE,
     SETTING_RIGHT_TRACKPAD_CLICK_PRESSURE,
 ];
-/// Returns whether `setting_id` is reserved for the BLE link and filtered from host `0x5505` writes.
+/// Returns whether `setting_id` is reserved for the client's link and filtered from host `0x5505`
+/// writes on every transport.
 pub const fn is_host_setting_reserved(setting_id: u8) -> bool {
     let mut i = 0;
     while i < HOST_SETTINGS_RESERVED.len() {
@@ -218,22 +229,40 @@ pub const TOUCH_ONLY_FLAGS: u32 = sc::LEFT_GRIP_TOUCH_FLAG
     | sc::LEFT_STICK_TOUCH_FLAG
     | sc::RIGHT_STICK_TOUCH_FLAG;
 
-/// Returns whether `(vid, pid)` is a physical Steam Controller (2026) over USB, Bluetooth LE,
-/// or its wireless puck.
-pub const fn is_sc26(vid: u16, pid: u16) -> bool {
-    vid == VALVE_VENDOR_ID
-        && (pid == SC26_USB_PRODUCT_ID || pid == SC26_BLE_PRODUCT_ID || pid == SC26_PUCK_PRODUCT_ID)
-}
-
 /// Returns whether `(vid, pid)` is a physical Steam Controller (2026) over Bluetooth LE.
 pub const fn is_sc26_ble(vid: u16, pid: u16) -> bool {
     vid == VALVE_VENDOR_ID && pid == SC26_BLE_PRODUCT_ID
 }
 
-/// Returns whether `(vid, pid)` is the Steam Controller (2026) wireless puck receiver (`28de:1304`),
+/// Returns whether `(vid, pid)` is a Steam Controller (2026) wireless receiver,
 /// whose vendor HID collection remains enumerated even when no controller is wirelessly linked.
 pub const fn is_sc26_puck(vid: u16, pid: u16) -> bool {
-    vid == VALVE_VENDOR_ID && pid == SC26_PUCK_PRODUCT_ID
+    vid == VALVE_VENDOR_ID && matches!(pid, SC26_PUCK_PRODUCT_ID | SC26_NEREID_PRODUCT_ID)
+}
+
+/// How long a controller may send no state report before it counts as gone. Its firmware sends
+/// them all the time, moved or not: every 4 ms on its cable, one per connection interval (7.5 to
+/// 15 ms) over Bluetooth. As `STALE_STATE_MS` in `jlobue10/moonlight-qt`
+/// (`steamcontrollerlink.h`, GPL-3.0) and `jlobue10/moonlight-android`
+/// (`SteamControllerUsb.java`, GPL-3.0).
+pub const STATE_SILENCE_TIMEOUT_MS: u32 = 3_000;
+
+/// The silence of a controller after one more wait of `waited_ms` that brought no state report,
+/// or `None` once that reaches `timeout_ms` and the controller is to be released as if unplugged.
+/// A state report starts the count at 0 again.
+///
+/// One wait counts for half the timeout at most. A reader that did not run for a while (the
+/// computer slept, the app was frozen, a write blocked) has not listened either, so it takes a
+/// second wait without a report to release the controller.
+pub const fn state_silence_step(silent_ms: u32, waited_ms: u32, timeout_ms: u32) -> Option<u32> {
+    let most = timeout_ms / 2;
+    let step = if waited_ms > most { most } else { waited_ms };
+    let silent_ms = silent_ms.saturating_add(step);
+    if silent_ms >= timeout_ms {
+        None
+    } else {
+        Some(silent_ms)
+    }
 }
 
 /// Maps a physical SC26 product ID to its `LI_SCATTR_TRANSPORT_*` wire value.
@@ -241,7 +270,7 @@ pub const fn transport_for_pid(pid: u16) -> Option<u8> {
     match pid {
         SC26_USB_PRODUCT_ID => Some(LI_SCATTR_TRANSPORT_USB),
         SC26_BLE_PRODUCT_ID => Some(LI_SCATTR_TRANSPORT_BLE),
-        SC26_PUCK_PRODUCT_ID => Some(LI_SCATTR_TRANSPORT_PUCK),
+        SC26_PUCK_PRODUCT_ID | SC26_NEREID_PRODUCT_ID => Some(LI_SCATTR_TRANSPORT_PUCK),
         _ => None,
     }
 }
@@ -250,7 +279,7 @@ pub const fn transport_for_pid(pid: u16) -> Option<u8> {
 pub const fn product_name(pid: u16) -> &'static str {
     match pid {
         SC26_BLE_PRODUCT_ID => "Steam Controller (Bluetooth)",
-        SC26_PUCK_PRODUCT_ID => "Steam Controller (Wireless Puck)",
+        SC26_PUCK_PRODUCT_ID | SC26_NEREID_PRODUCT_ID => "Steam Controller (Wireless Puck)",
         _ => "Steam Controller",
     }
 }
@@ -669,12 +698,14 @@ pub fn decode_input_payload(payload: &[u8], timestamped: bool) -> Option<InputRe
     })
 }
 
-/// Decodes a physical SC26 HID input report (`0x42` wired 54B, `0x45` wireless/BLE 46B, or
-/// `0x47` wireless/BLE timestamped-pads 46B).
-pub fn decode_input_report(report: &[u8]) -> Option<InputReport> {
+/// Decodes a physical SC26 HID input report. On a receiver, `0x42` can carry the same
+/// 45-byte state without a quaternion as `0x45` (SDL's `TritonMTUNoQuat_t`). The cable
+/// still requires the full report. `0x47` adds a trackpad timestamp.
+pub fn decode_input_report(report: &[u8], is_puck: bool) -> Option<InputReport> {
     let &id = report.first()?;
+    let compact = is_puck && report.len() == INPUT_REPORT_WIRELESS_SIZE;
     match id {
-        INPUT_REPORT_ID if report.len() >= INPUT_REPORT_SIZE => {
+        INPUT_REPORT_ID if compact || report.len() >= INPUT_REPORT_SIZE => {
             decode_input_payload(&report[1..], false)
         }
         INPUT_REPORT_WIRELESS_ID if report.len() >= INPUT_REPORT_WIRELESS_SIZE => {
@@ -791,7 +822,7 @@ pub fn encode_settings_feature_report(
 }
 
 /// Encodes a host `0x5505` (`SteamSettings`) message into a 64-byte SC26 HID feature report
-/// (`0x01`), stripping [`HOST_SETTINGS_RESERVED`] triples owned by a Bluetooth LE link.
+/// (`0x01`), stripping [`HOST_SETTINGS_RESERVED`] triples owned by the client's link.
 /// Returns `None` if `STEAM_SETTINGS_SET_VALUES` leaves zero non-reserved triples to write.
 pub fn encode_filtered_settings_feature_report(
     settings: &SteamSettings,
@@ -903,6 +934,17 @@ pub fn build_link_settings_request(active: bool, imu_enabled: bool) -> [u8; FEAT
                 0,
             ],
         )
+    }
+}
+
+/// Builds the once-a-second keep-alive of a USB or wireless puck link: lizard mode off, and the
+/// IMU mode with it while the stream wants motion, so the gyro comes back by itself whatever
+/// switched it off. `SETTING_STEAM_WATCHDOG_ENABLE` (`71`) is left as it is.
+pub fn build_link_keepalive_request(imu_enabled: bool) -> [u8; FEATURE_REPORT_SIZE] {
+    if imu_enabled {
+        build_link_settings_request(true, true)
+    } else {
+        build_disable_lizard_mode_request()
     }
 }
 
@@ -1081,6 +1123,11 @@ mod tests {
         assert!(is_sc26(0x28DE, 0x1302));
         assert!(is_sc26(0x28DE, 0x1304));
         assert!(is_sc26_puck(0x28DE, 0x1304));
+        assert!(is_sc26(0x28DE, 0x1305));
+        assert!(is_sc26_puck(0x28DE, 0x1305));
+        assert!(!is_sc26(0x054C, 0x1305));
+        assert_eq!(transport_for_pid(0x1305), Some(LI_SCATTR_TRANSPORT_PUCK));
+        assert_eq!(product_name(0x1305), product_name(0x1304));
         assert!(!is_sc26_puck(0x28DE, 0x1302));
         assert!(!is_sc26_puck(0x28DE, 0x1303));
         assert!(!is_sc26(0x28DE, 0x1205)); // Steam Deck
@@ -1088,6 +1135,37 @@ mod tests {
         assert_eq!(transport_for_pid(0x1302), Some(LI_SCATTR_TRANSPORT_USB));
         assert_eq!(transport_for_pid(0x1304), Some(LI_SCATTR_TRANSPORT_PUCK));
         assert_eq!(transport_for_pid(0x1205), None);
+    }
+
+    #[test]
+    fn a_controller_is_gone_after_three_seconds_without_a_state_report() {
+        const T: u32 = STATE_SILENCE_TIMEOUT_MS;
+        assert_eq!(T, 3_000);
+        // A reader that polls every 8 ms: gone with the wait that completes the three seconds.
+        let mut silent = 0;
+        let mut waits = 0;
+        while let Some(next) = state_silence_step(silent, 8, T) {
+            silent = next;
+            waits += 1;
+        }
+        assert_eq!((silent, waits), (2_992, 374));
+        // Android's reads end after one second: gone with the third.
+        assert_eq!(state_silence_step(0, 1_000, T), Some(1_000));
+        assert_eq!(state_silence_step(1_000, 1_000, T), Some(2_000));
+        assert_eq!(state_silence_step(2_000, 1_000, T), None);
+        // A reader that did not run, however long, releases nothing by itself.
+        assert_eq!(state_silence_step(0, 60_000, T), Some(1_500));
+        assert_eq!(state_silence_step(0, u32::MAX, T), Some(1_500));
+        assert_eq!(state_silence_step(1_499, u32::MAX, T), Some(2_999));
+        // A second wait without a report does.
+        assert_eq!(state_silence_step(1_500, 60_000, T), None);
+        assert_eq!(state_silence_step(2_999, 1, T), None);
+        assert_eq!(state_silence_step(2_999, 0, T), Some(2_999));
+        assert_eq!(state_silence_step(u32::MAX, 1, T), None);
+        // Any other timeout works the same way.
+        assert_eq!(state_silence_step(0, 40, 100), Some(40));
+        assert_eq!(state_silence_step(40, 500, 100), Some(90));
+        assert_eq!(state_silence_step(90, 10, 100), None);
     }
 
     #[test]
@@ -1137,7 +1215,7 @@ mod tests {
         raw[42..44].copy_from_slice(&(-8192i16).to_le_bytes());
         raw[44..46].copy_from_slice(&0i16.to_le_bytes());
 
-        let decoded = decode_input_report(&raw).expect("valid 0x42 report");
+        let decoded = decode_input_report(&raw, false).expect("valid 0x42 report");
         assert_eq!(decoded.sequence, 42);
         assert_eq!(
             decoded.buttons,
@@ -1178,10 +1256,14 @@ mod tests {
         assert!((decoded.gyro_dps[2] - 500.0).abs() < 0.1);
 
         // Short or wrong report ID rejected.
-        assert!(decode_input_report(&raw[..53]).is_none());
+        assert!(decode_input_report(&raw[..53], false).is_none());
+        let compact = &raw[..INPUT_REPORT_WIRELESS_SIZE];
+        assert!(decode_input_report(compact, false).is_none());
+        assert_eq!(decode_input_report(compact, true), Some(decoded));
+        assert!(decode_input_report(&compact[..45], true).is_none());
         let mut wrong_id = raw;
         wrong_id[0] = 0x43;
-        assert!(decode_input_report(&wrong_id).is_none());
+        assert!(decode_input_report(&wrong_id, false).is_none());
     }
 
     #[test]
@@ -1479,7 +1561,7 @@ mod tests {
         r45[22..24].copy_from_slice(&16384u16.to_le_bytes());
         r45[40..42].copy_from_slice(&16384i16.to_le_bytes()); // +1000 dps gyro X
 
-        let d45 = decode_input_report(&r45).expect("0x45 decoded");
+        let d45 = decode_input_report(&r45, false).expect("0x45 decoded");
         assert_eq!(d45.sequence, 7);
         assert_eq!(d45.buttons, button::B | sc::RIGHT_GRIP_TOUCH_FLAG);
         assert_eq!(d45.left_trigger, 255);
@@ -1489,7 +1571,7 @@ mod tests {
         assert!((d45.gyro_dps[0] - 1000.0).abs() < 0.1);
         // ID-less 45-byte payload matches identical decoding.
         assert_eq!(decode_input_payload(&r45[1..], false), Some(d45));
-        assert!(decode_input_report(&r45[..45]).is_none());
+        assert!(decode_input_report(&r45[..45], false).is_none());
 
         // 46-byte timestamped 0x47 report: pads shifted by +2 bytes.
         let mut r47 = [0u8; INPUT_REPORT_WIRELESS_SIZE];
@@ -1503,7 +1585,7 @@ mod tests {
         r47[30..32].copy_from_slice(&32767u16.to_le_bytes()); // right pad p = 1.0
         r47[32..34].copy_from_slice(&0x1234u16.to_le_bytes());
         r47[38..40].copy_from_slice(&16384i16.to_le_bytes()); // accel +1g on Moonlight Y
-        let d47 = decode_input_report(&r47).expect("0x47 decoded");
+        let d47 = decode_input_report(&r47, false).expect("0x47 decoded");
         assert_eq!(d47.buttons, button::Y);
         assert!(d47.right_pad.touched);
         assert!(d47.right_pad.x < 0.001);
@@ -1612,5 +1694,30 @@ mod tests {
                 0
             ]
         );
+    }
+
+    #[test]
+    fn usb_and_puck_keepalive_resends_the_imu_mode_only_while_motion_is_wanted() {
+        // Motion off: lizard mode off alone, as before.
+        assert_eq!(
+            build_link_keepalive_request(false),
+            build_disable_lizard_mode_request()
+        );
+
+        // Motion on: the IMU mode goes with it, so a gyro something switched off comes back.
+        let with_imu = build_link_keepalive_request(true);
+        assert_eq!(with_imu[1], CMD_SET_SETTINGS_VALUES);
+        assert_eq!(with_imu[2], 6);
+        assert_eq!(
+            &with_imu[3..9],
+            &[SETTING_LIZARD_MODE, 0, 0, SETTING_IMU_MODE, 0x18, 0]
+        );
+
+        // Neither writes the Steam watchdog.
+        for report in [build_link_keepalive_request(false), with_imu] {
+            for triple in report[3..3 + usize::from(report[2])].as_chunks::<3>().0 {
+                assert_ne!(triple[0], SETTING_STEAM_WATCHDOG_ENABLE);
+            }
+        }
     }
 }

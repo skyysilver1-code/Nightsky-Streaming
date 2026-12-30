@@ -17,6 +17,7 @@ import com.limelight.R;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.console.HostWaker;
 import com.limelight.mic.MicOnlyActivity;
+import com.limelight.mic.MicOnlyService;
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.JniNativeApiTransport;
 import com.limelight.nativeapi.KnownUpdates;
@@ -32,6 +33,7 @@ import com.limelight.nvstream.wol.WakeOnLanSender;
 import com.limelight.nvstream.wol.WakeRelayKeys;
 import com.limelight.nvstream.wol.WakeTargets;
 import com.limelight.preferences.LinkGate;
+import com.limelight.ui.FailureMessage;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.ui.PairingCinemaSheet;
 import com.limelight.utils.UiHelper;
@@ -250,6 +252,8 @@ public final class HostActions {
         if (pairingDialog != null) pairingDialog.dismiss();
         pairingDialog = null;
         LimeLog.info(paired ? "Pairing succeeded" : "Pairing failed");
+        com.limelight.ui.Haptics.feedback(activity.getWindow().getDecorView(),
+                paired ? com.limelight.ui.Haptics.Event.CONFIRM : com.limelight.ui.Haptics.Event.REJECT);
         if (paired) {
             String name = computer.displayName();
             String confirmation = name != null && !name.isEmpty() ? activity.getString(R.string.pair_success_named, name)
@@ -680,6 +684,17 @@ public final class HostActions {
 
     // Mic only, co-op, unpair, rename, pin, remove
 
+    public void stopSpeakers(final ComputerDetails computer) {
+        MicOnlyService.stopSpeakers(activity, computer.uuid);
+    }
+
+    public void speakersOnly(final ComputerDetails computer) {
+        ComputerManagerService.ComputerManagerBinder binder = binderForOnline(computer, R.string.speakers_only_action, false);
+        if (binder != null && !MicOnlyService.startSpeakers(activity, computer, binder.getUniqueId())) {
+            showError(R.string.speakers_only_action, activity.getString(R.string.mic_only_failed, computer.displayName()), null);
+        }
+    }
+
     public void micOnly(final ComputerDetails computer) {
         ComputerManagerService.ComputerManagerBinder binder = requireBinder(R.string.mic_only_action);
         if (binder == null) return;
@@ -785,12 +800,12 @@ public final class HostActions {
 
     public void showError(CharSequence title, CharSequence message, Runnable retry) {
         if (gone()) return;
-        MaterialAlertDialogBuilder builder = new NavigationDialogBuilder(activity).setTitle(title).setMessage(message);
+        NavigationDialogBuilder builder = FailureMessage.dialog(activity, message);
+        builder.setTitle(title);
         if (retry == null) {
             builder.setPositiveButton(android.R.string.ok, null);
         } else {
-            builder.setNegativeButton(android.R.string.cancel, null)
-                    .setPositiveButton(R.string.pair_try_again, (dialog, which) -> retry.run());
+            builder.setPositiveButton(R.string.pair_try_again, (dialog, which) -> retry.run());
         }
         AlertDialog shown = builder.create();
         keepError(shown);

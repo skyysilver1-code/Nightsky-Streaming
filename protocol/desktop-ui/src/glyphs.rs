@@ -230,7 +230,7 @@ pub fn chord(chord: Chord, without_nightjar_keys: bool) -> Vec<Piece> {
         if !pieces.is_empty() {
             pieces.push(Piece::Plus);
         }
-        pieces.push(Piece::Key(tr(cap.as_ref()).to_owned()));
+        pieces.push(Piece::Key(Chord::keycap(cap).to_owned()));
     }
     pieces
 }
@@ -452,6 +452,14 @@ pub enum Icon {
     Back,
     Leave,
     Magnifier,
+    Camera,
+    Muted,
+    /// The Control Center's modules without an icon among the others.
+    Quick,
+    Picture,
+    Clips,
+    Guests,
+    Split,
 }
 
 /// The launcher's icon for `icon`, for all but a few that only a stream needs.
@@ -478,6 +486,13 @@ pub(crate) fn shared_line(icon: Icon) -> Option<Line> {
         Icon::More => Line::Dots,
         Icon::Back => Line::Back,
         Icon::Leave => Line::Exit,
+        Icon::Camera => Line::Camera,
+        Icon::Muted => Line::SpeakerOff,
+        Icon::Quick => Line::Bolt,
+        Icon::Picture => Line::Picture,
+        Icon::Clips => Line::Video,
+        Icon::Guests => Line::Guests,
+        Icon::Split => Line::Split,
         Icon::Pause
         | Icon::Record
         | Icon::Corner

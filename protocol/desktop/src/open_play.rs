@@ -25,8 +25,7 @@ const START_LIMIT: Duration = Duration::from_secs(45);
 /// How long a sign-in start waits for the network before it opens as usual.
 const NETWORK_LIMIT: Duration = Duration::from_secs(60);
 
-/// After the network came back: longer than a poll, so the countdown never names a PC not yet heard from.
-const NETWORK_SETTLE: Duration = Duration::from_secs(6);
+const NETWORK_SETTLE: Duration = Duration::from_millis(policy::NETWORK_SETTLE_MS);
 
 /// The game an automatic start goes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +93,41 @@ impl SessionSeen {
     }
 }
 
+/// A live session may only be resumed by its owner, for the same installation.
+#[cfg(any(target_os = "ios", test))]
+fn shortcut_session(
+    session: &Session,
+    app: &nightjar_policy::http::App,
+    resume: bool,
+    chroma_retry: bool,
+) -> bool {
+    use nightjar_core::http::native_api::session::{ActionId, State};
+    if session.playing_on.is_some()
+        || session.moved_to.is_some()
+        || matches!(session.owner, Owner::OtherDevice | Owner::Unknown)
+    {
+        return false;
+    }
+    if session.state == State::Idle {
+        return if resume {
+            session.owns_game || (chroma_retry && !session.game_running)
+        } else {
+            !session.game_running
+        };
+    }
+    resume
+        && session.owner == Owner::You
+        && console::live(session)
+        && session
+            .app
+            .as_ref()
+            .is_some_and(|game| app.matches_running_app(game.app_id as i32, Some(&game.install_id)))
+        && session
+            .actions
+            .iter()
+            .any(|action| action.id == ActionId::Resume && action.allowed)
+}
+
 /// The PC's session reads so far, counted in the order they started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionReads {
@@ -112,6 +146,13 @@ pub struct HostSeen {
     pub reads: Option<SessionReads>,
 }
 
+/// The latest poll requested for the target PC and whether that very poll confirmed the pairing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Poll {
+    pub seq: u64,
+    pub paired: bool,
+}
+
 /// What the launcher shows now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
@@ -124,6 +165,7 @@ pub struct Seen {
     pub waking: bool,
     /// Only looked at before the countdown.
     pub network: bool,
+    pub poll: Poll,
     /// A launch, connection, PIN or prompt is under way.
     pub busy: bool,
     pub streaming: bool,
@@ -160,8 +202,14 @@ pub struct Run {
     phase: Phase,
     /// Started by the system at sign-in, which may be ahead of the network and of the PC.
     at_sign_in: bool,
+    /// Asked for by the player, through Siri or a shortcut: a failure says nothing about the game
+    /// chosen for Nightjar's start, so the guard stays as it is.
+    asked: bool,
+    /// A shortcut must see the PC answer a new poll before waking it or starting anything.
+    poll_before: Option<u64>,
     network_down_since: Option<Instant>,
-    settled_at: Option<Instant>,
+    /// Deadline and last poll already requested when the network came back.
+    settling: Option<(Instant, u64)>,
     /// The session reads asked by the end of the countdown: only a later one says who plays now.
     session_reads_before: u64,
 }
@@ -172,10 +220,75 @@ impl Run {
             target,
             phase: Phase::Hold,
             at_sign_in: false,
+            asked: false,
+            poll_before: None,
             network_down_since: None,
-            settled_at: None,
+            settling: None,
             session_reads_before: 0,
         }
+    }
+
+    /// Recheck after the PIN and network probes. Never turn a shortcut into a control
+    /// action or a resume on a host that cannot identify the player.
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn shortcut_refusal(
+        &self,
+        host: &crate::hosts::Host,
+        app: &nightjar_policy::http::App,
+        resume: bool,
+        retry: Option<crate::app::ChromaRetry>,
+    ) -> Option<String> {
+        use nightjar_policy::http::{AppControl, PERMISSION_LAUNCH, PERMISSION_LIST};
+        if !self.asked || self.phase != Phase::Launched {
+            return None;
+        }
+        let game = &self.target.game;
+        let allowed = host.info.as_ref().is_some_and(|info| {
+            info.capabilities.has_permission(PERMISSION_LIST)
+                && info.capabilities.has_permission(PERMISSION_LAUNCH)
+        }) && host
+            .native
+            .capabilities
+            .as_ref()
+            .is_none_or(|caps| caps.capabilities.permissions.launch);
+        if host.id != self.target.host
+            || host.record.unique_id != game.host
+            || !host.paired()
+            || host.reach != Reach::Online
+            || !allowed
+        {
+            return Some(tr("The PC didn’t allow this device to start the stream. Check this device’s permissions on the PC.").to_owned());
+        }
+        if app.control != AppControl::None
+            || console::saved_classic_app(
+                &[(app.id, app.uuid.as_str())],
+                &game.install_id,
+                game.app_id,
+            ) != Some(app.id)
+        {
+            return Some(tr("The PC’s app list has no entry for this game.").to_owned());
+        }
+        // Packed 4:4:4 can be refused after this very launch started the game.
+        // On its internal resume, serverinfo and the session can still say idle.
+        let chroma_retry = resume && retry == Some(crate::app::ChromaRetry::HostRefused(host.id));
+        let running = host.running_app().is_some();
+        let same = host.info.as_ref().is_some_and(|info| {
+            app.matches_running_app(info.current_game, info.current_game_uuid.as_deref())
+        });
+        let safe = if host.native_api() {
+            host.native.error.is_none()
+                && host
+                    .native
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| shortcut_session(session, app, resume, chroma_retry))
+        } else {
+            chroma_retry || (!running && !resume)
+        };
+        if !safe || (!chroma_retry && running != resume) || (running && !same) {
+            return self.game_running();
+        }
+        None
     }
 
     /// Whether the guard is armed for this run: past the countdown.
@@ -201,6 +314,12 @@ impl Run {
     }
 
     pub fn next(&mut self, seen: &Seen, now: Instant) -> Step {
+        if self.asked
+            && seen.pin_screen
+            && matches!(self.phase, Phase::Counting { .. } | Phase::Starting { .. })
+        {
+            return Step::Over { disarm: false };
+        }
         match self.phase {
             Phase::Hold => {
                 // The player got there first, and nothing is armed yet.
@@ -221,10 +340,13 @@ impl Run {
                     );
                 }
                 if self.network_down_since.take().is_some() {
-                    self.settled_at = Some(now + NETWORK_SETTLE);
+                    self.settling = Some((now + NETWORK_SETTLE, seen.poll.seq));
                     return Step::Repoll;
                 }
-                if self.settled_at.is_some_and(|at| now < at) {
+                if let Some((deadline, before)) = self.settling
+                    && now < deadline
+                    && !(seen.poll.seq > before && seen.poll.paired)
+                {
                     return Step::Wait;
                 }
                 self.phase = Phase::Counting {
@@ -238,6 +360,9 @@ impl Run {
                     return Step::Over { disarm: false };
                 }
                 if now >= until {
+                    if self.asked {
+                        self.poll_before = Some(seen.poll.seq);
+                    }
                     self.session_reads_before = seen
                         .host
                         .as_ref()
@@ -338,6 +463,9 @@ impl Run {
         };
         if !seen.identity {
             return in_time(Step::Wait);
+        }
+        if self.asked && !host.paired {
+            return Step::Failed(Some(trf("{} is not paired.", &[&pc])));
         }
         match host.reach {
             Reach::Unknown => in_time(Step::Wait),
@@ -494,6 +622,26 @@ pub fn at_start(
     }
 }
 
+/// The game that Siri or a shortcut continues: the one the Continue page shows.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn last_shown(
+    sources: &[console::Source<'_>],
+    recents: &[Recent],
+    hidden: &[crate::config::Favourite],
+) -> Option<Target> {
+    let game = console::recently_shown(sources, recents, &[], hidden, 1).pop()?;
+    Some(Target {
+        host: game.host,
+        pc: game.host_name,
+        game: OpenGame {
+            host: game.host_uid,
+            install_id: game.install_id,
+            app_id: game.app_id,
+            title: game.title,
+        },
+    })
+}
+
 /// What the command line said about who started this copy.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Started {
@@ -643,6 +791,37 @@ pub struct OpenPlay {
 }
 
 impl OpenPlay {
+    /// UIKit can deliver a page request after startup has chosen a game.
+    /// Once the countdown has completed, leave the launch and its guard alone.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
+    pub(crate) fn cancel_unarmed(&mut self, dialog: &mut Dialog) {
+        let Some(run) = self.run.take_if(|run| !run.armed()) else {
+            return;
+        };
+        if matches!(run.phase, Phase::Counting { .. })
+            && matches!(dialog, Dialog::OpenPlay { game, pc, .. }
+                if *game == run.target.game.title && *pc == run.target.pc)
+        {
+            *dialog = Dialog::None;
+        }
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn cancel_shortcut(&mut self, dialog: &mut Dialog) {
+        if self.run.as_ref().is_some_and(|run| {
+            run.asked
+                && matches!(
+                    run.phase,
+                    Phase::Hold | Phase::Counting { .. } | Phase::Starting { .. }
+                )
+        }) {
+            self.run = None;
+            if matches!(dialog, Dialog::OpenPlay { .. }) {
+                *dialog = Dialog::None;
+            }
+        }
+    }
+
     pub fn new(
         run: Option<Run>,
         notice: Option<(String, String)>,
@@ -688,6 +867,31 @@ impl crate::App {
         if let Err(e) = self.store.save_open_play(&state) {
             eprintln!("nightjar: saving the automatic start failed: {e}");
         }
+    }
+
+    /// The player asked Siri or a shortcut to continue the last game. It takes the automatic start's
+    /// way: a countdown with Cancel, and no game closed or taken from another device.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn continue_last_game(&mut self) {
+        if self.open_play.run.is_some() {
+            return;
+        }
+        let hosts: Vec<_> = self
+            .hosts
+            .list
+            .iter()
+            .map(crate::hosts::Host::ui_view)
+            .collect();
+        let sources: Vec<_> = hosts.iter().map(console::Source::of).collect();
+        self.open_play.run = last_shown(
+            &sources,
+            &self.launcher.recents,
+            &self.launcher.hidden_games,
+        )
+        .map(|target| Run {
+            asked: true,
+            ..Run::new(target)
+        });
     }
 
     fn close_countdown(&mut self) {
@@ -759,10 +963,13 @@ impl crate::App {
         }
     }
 
-    fn open_play_seen(&self, host: u64) -> Seen {
-        let host = self.hosts.get(host);
+    fn open_play_seen(&self, run: &Run) -> Seen {
+        let game = &run.target.game;
+        let host = self
+            .hosts
+            .get(run.target.host)
+            .filter(|h| !run.asked || h.record.unique_id == game.host);
         let dialog = &self.launcher.dialog;
-        let holding = self.open_play.run.as_ref().is_some_and(Run::holding);
         Seen {
             pin_screen: self
                 .launcher
@@ -777,7 +984,11 @@ impl crate::App {
             ),
             identity: self.hosts.identity().is_some(),
             host: host.map(|h| HostSeen {
-                reach: h.reach,
+                reach: if run.poll_before.is_some_and(|seq| !h.answered_after(seq)) {
+                    Reach::Unknown
+                } else {
+                    h.reach
+                },
                 wake: self.launcher.wake_availability(&h.record),
                 paired: h.paired(),
                 session: SessionSeen::of(
@@ -791,16 +1002,22 @@ impl crate::App {
                     Apps::Loading => AppsSeen::Loading,
                     Apps::Failed(why) => AppsSeen::Failed(why.clone()),
                     Apps::Loaded(apps) => {
-                        let game = self.open_play.run.as_ref().map(|r| &r.target.game);
                         let pairs: Vec<(i32, &str)> =
                             apps.iter().map(|a| (a.id, a.uuid.as_str())).collect();
-                        AppsSeen::Loaded(game.and_then(|g| {
-                            console::saved_classic_app(&pairs, &g.install_id, g.app_id)
-                        }))
+                        AppsSeen::Loaded(console::saved_classic_app(
+                            &pairs,
+                            &game.install_id,
+                            game.app_id,
+                        ))
                     }
                 },
             }),
-            network: !holding || host.is_none_or(|h| crate::network::has_route(&h.record.address)),
+            network: !run.holding()
+                || host.is_none_or(|h| crate::network::has_route(&h.record.address)),
+            poll: host
+                .filter(|h| h.record.unique_id == game.host)
+                .map(|h| h.latest_poll())
+                .unwrap_or_default(),
             waking: self.waking.host().is_some(),
             busy: self.launch_pending()
                 || self.pin_pending.is_some()
@@ -811,11 +1028,16 @@ impl crate::App {
         }
     }
 
-    fn open_play_stop(&mut self, why: String) {
+    pub(crate) fn open_play_stop(&mut self, why: String) {
         self.close_countdown();
-        self.open_play.run = None;
-        self.open_play_armed(false);
-        self.launcher.message(tr("Automatic start skipped"), why);
+        let title = match self.open_play.run.take() {
+            Some(run) if run.asked => tr("The stream could not start"),
+            _ => {
+                self.open_play_armed(false);
+                tr("Automatic start skipped")
+            }
+        };
+        self.launcher.message(title, why);
     }
 
     /// The launch of an automatic start met another game: it stops with one message. False when no
@@ -850,16 +1072,17 @@ impl crate::App {
         let host = run.target.host;
         if !self.running {
             // Closing Nightjar is the player's way out, whatever was under way.
-            if run.armed() {
+            if run.armed() && !run.asked {
                 self.open_play_armed(false);
             }
             self.open_play.run = None;
             return;
         }
-        let seen = self.open_play_seen(host);
+        let seen = self.open_play_seen(run);
         let Some(run) = self.open_play.run.as_mut() else {
             return;
         };
+        let asked = run.asked;
         match run.next(&seen, Instant::now()) {
             Step::Wait => {}
             Step::Repoll => self.hosts.poll_one(host),
@@ -869,7 +1092,7 @@ impl crate::App {
                 if let Dialog::OpenPlay { left: shown, .. } = &mut self.launcher.dialog {
                     *shown = left;
                 } else {
-                    eprintln!("nightjar: counting down to {game} on {pc}");
+                    eprintln!("nightjar: counting down to play");
                     self.launcher.ask(Dialog::OpenPlay { game, pc, left });
                 }
             }
@@ -878,7 +1101,11 @@ impl crate::App {
                     *left = 0;
                 }
                 // Armed before anything can go wrong: only a good ending clears it.
-                self.open_play_armed(true);
+                if asked {
+                    self.hosts.poll_one(host);
+                } else {
+                    self.open_play_armed(true);
+                }
             }
             Step::Wake => {
                 self.close_countdown();
@@ -905,7 +1132,9 @@ impl crate::App {
                     // Not a start this run can make alone: the player decides now.
                     self.launcher.ask(dialog);
                     self.open_play.run = None;
-                    self.open_play_armed(false);
+                    if !asked {
+                        self.open_play_armed(false);
+                    }
                 }
                 for command in commands {
                     self.command(unasked(command));
@@ -921,7 +1150,7 @@ impl crate::App {
             Step::Over { disarm } => {
                 self.close_countdown();
                 self.open_play.run = None;
-                if disarm {
+                if disarm && !asked {
                     self.open_play_armed(false);
                 }
             }

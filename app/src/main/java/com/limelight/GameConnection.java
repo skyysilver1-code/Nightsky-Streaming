@@ -31,6 +31,7 @@ import com.limelight.binding.video.DiscardingDecoderRenderer;
 import com.limelight.binding.video.DisplayCapsReporter;
 import com.limelight.binding.video.FramePacingPolicy;
 import com.limelight.binding.video.RefreshSwitchMonitor;
+import com.limelight.console.GameClips;
 import com.limelight.console.OpenPlay;
 import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nvstream.av.audio.AudioRenderer;
@@ -42,6 +43,7 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.nvstream.jni.NightjarSessionJni;
+import com.limelight.preferences.ControllerMapLayers;
 import com.limelight.preferences.ControllersChoice;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.ConnectingScreen;
@@ -64,6 +66,8 @@ final class GameConnection {
     // and a second screen can end while the first streams on.
     private static final Set<GameConnection> videoActive = Collections.newSetFromMap(new WeakHashMap<>());
     private final Game game;
+    private final String wakeRelayToken = com.limelight.computers.WakeRelayHost.newStreamToken();
+    private boolean wakeRelayStreaming;
     AlertDialog launchConfirmationDialog;
     private boolean streamNetworkLost;
     private volatile Boolean androidTv;
@@ -71,6 +75,7 @@ final class GameConnection {
     volatile Bitmap menuCover;
     HostLossWatch hostLossWatch;
     private Runnable openPlaySettled;
+    private GameClips.Session clips;
     volatile boolean streamFailed;
     /** The stream did not start, or ended with an error: no stream tip follows it. */
     private volatile boolean endedWithError;
@@ -178,6 +183,7 @@ final class GameConnection {
                 transport,
                 // Also for the side that is left when the other ends: what that PC copied may still be here.
                 game instanceof GameSplitSide);
+        if (game.background.held()) game.clipboardSync.pauseForAppSwitch();
         game.clipboardSync.connectionStarted(game.hasWindowFocus());
     }
 
@@ -226,6 +232,8 @@ final class GameConnection {
 
     void noteVideoDisplay(Display display, boolean removed) {
         game.videoDisplayOff = removed || !display.isValid() || display.getState() != Display.STATE_ON;
+        AndroidAudioRenderer audio = game.audioRenderer;
+        if (audio != null) audio.noteVideoMode(game.videoDisplayOff ? 0 : display.getMode().getModeId());
         game.stagedExit.onDisplayChanged(SystemClock.uptimeMillis());
     }
 
@@ -344,6 +352,7 @@ final class GameConnection {
                 text -> game.messages.alert(text, Toast.LENGTH_LONG), SystemClock::elapsedRealtime);
         game.streamDvr.setOnChange(game.menuActions::refreshStreamMenu);
         game.streamDvr.start();
+        if (clips == null && !(game instanceof GameSplitSide)) clips = GameClips.begin(game.conn, game.app);
     }
 
     private void startStreamGuests() {
@@ -399,9 +408,23 @@ final class GameConnection {
         com.limelight.tips.StreamTips.failed(failed);
     }
 
+    private void wakeRelayStreaming(boolean active) {
+        if (wakeRelayStreaming == active) return;
+        wakeRelayStreaming = active;
+        com.limelight.computers.WakeRelayHost.noteStreaming(game, wakeRelayToken, active);
+    }
+
     void stopConnection() {
         game.keyboardInput.hideFloatingKeyboard();
         game.thorControls.dismiss();
+        wakeRelayStreaming(false);
+        game.background.stopping();
+        if (game.attemptedConnection && game.decoderRenderer != null
+                && game.videoOutput.keepsLayerOverVideo()) {
+            // Stop feeding the decoder before the layer over the video goes, so a TV whose
+            // firmware has the compositor fault never reconfigures composition under new frames.
+            game.decoderRenderer.prepareForStop();
+        }
         if (game.conn != null) {
             ComputerDetails details = game.conn.getHostDetails();
             if (details != null && details.uuid != null) {
@@ -477,6 +500,9 @@ final class GameConnection {
             if (game.lifecycle.microphoneMutedForReconnect()) game.getIntent().putExtra(Game.EXTRA_MICROPHONE_MUTED, true);
             UiHelper.notifyStreamEnded(game);
             com.limelight.nvstream.NvConnection stoppingConn = game.conn;
+            GameClips.Session played = clips;
+            int expected = game.streamDvr == null ? 0 : game.streamDvr.expectedAtStop();
+            clips = null;
             Thread stopping = new Thread(() -> {
                 if (pendingSleepSuspend != null) {
                     try {
@@ -496,6 +522,7 @@ final class GameConnection {
                     LimeLog.warning("SteamControllerBle: restore writes still running when the stream stopped");
                 }
                 stoppingConn.stop();
+                if (played != null) played.ended(expected);
             }, "Stop stream");
             game.connectionStopThread = stopping;
             stopping.start();
@@ -680,6 +707,7 @@ final class GameConnection {
             }
             dropConnectingCover();
             game.connected = true;
+            GameClips.streamStarted();
             if (game.getIntent().getBooleanExtra(SplitScreen.EXTRA_OPEN_SETUP, false)) {
                 game.getIntent().removeExtra(SplitScreen.EXTRA_OPEN_SETUP);
                 game.menuActions.showSplitScreen();
@@ -723,6 +751,8 @@ final class GameConnection {
                     ? game.app.getAppId() : game.conn.getHostDetails().runningGameId;
             game.recoveryAppUuid = game.app.getControl() == NvApp.Control.NONE
                     ? game.app.getAppUuid() : game.conn.getHostDetails().runningGameUuid;
+            game.controllerHandler.setMapScope(ControllerMapLayers.Scope.played(
+                    game.getIntent().getStringExtra(Game.EXTRA_PC_UUID), game.app, game.conn.getHostDetails()));
             game.touchInput.updateGameTouchProfile();
             game.magnifier.onStreamReady();
             game.controllerHandler.resendControllerArrivals();
@@ -742,13 +772,14 @@ final class GameConnection {
                 String warning = com.limelight.nvstream.http.LaunchWarning.text(
                         warningCode, game.conn.getLaunchWarningMessage(),
                         game.getString(R.string.launch_warning_virtual_display_unavailable),
-                        game.getString(R.string.launch_warning_virtual_display_disabled_by_client));
+                        game.getString(R.string.launch_warning_virtual_display_disabled_by_client),
+                        game.getString(R.string.launch_warning_split_controllers));
                 if (warning != null) {
-                    boolean known = com.limelight.nvstream.http.LaunchWarning.VIRTUAL_DISPLAY_UNAVAILABLE.equals(warningCode)
-                            || com.limelight.nvstream.http.LaunchWarning.VIRTUAL_DISPLAY_DISABLED_BY_CLIENT.equals(warningCode);
-                    boolean always = com.limelight.nvstream.http.LaunchWarning.always(warningCode);
-                    if (always || known && !game.prefConfig.disableWarnings) game.messages.alert(warning, Toast.LENGTH_LONG);
-                    else game.messages.note(warning);
+                    if (com.limelight.nvstream.http.LaunchWarning.alert(warningCode, game.prefConfig.disableWarnings)) {
+                        game.messages.alert(warning, Toast.LENGTH_LONG);
+                    } else {
+                        game.messages.note(warning);
+                    }
                 }
             }
             if (game.app.getRole() != NvApp.Role.INPUT_ONLY && !game.app.isControlAction()) {
@@ -800,7 +831,13 @@ final class GameConnection {
                 game.bitrateHandler.postDelayed(game.showStreamMenuHint, 1500);
             }
         });
+        // The saved PC key and display name belong to this device. Only the live host
+        // knows whether this stream may publish a game shortcut or TV card.
+        if (game.conn == null) return;
+        ComputerDetails live = game.conn.getHostDetails();
         ComputerDetails computer = new ComputerDetails();
+        computer.pairState = live.pairState;
+        computer.permission = live.permission;
         computer.name = game.pcName;
         computer.uuid = game.getIntent().getStringExtra(Game.EXTRA_PC_UUID);
         ShortcutHelper shortcutHelper = new ShortcutHelper(game);
@@ -875,14 +912,18 @@ final class GameConnection {
             Renderers renderers = renderers(game.app.isSmallStreamInputOnly(), game.prefConfig.muteAudio,
                     game.decoderRenderer, game, game.prefConfig.enableAudioFx,
                     game.prefConfig.usbDualSenseHaptics ? game.controllerHandler.headphoneAudioSink() : null,
-                    game.prefConfig.audioOutputDevice, game.prefConfig.soundAsMedia);
+                    game.prefConfig.audioOutputDevice, game.prefConfig.soundAsMedia, game.prefConfig.soundBufferMs);
             AndroidAudioRenderer androidAudio = renderers.audio instanceof AndroidAudioRenderer
                     ? (AndroidAudioRenderer) renderers.audio : null;
             if (androidAudio != null) {
+                androidAudio.rememberSound(game.getIntent().getStringExtra(Game.EXTRA_PC_UUID));
+                androidAudio.noteVideoMode(game.videoOutput.getVideoDisplay().getMode().getModeId());
                 androidAudio.setLocalVolume(game.localStreamVolumePct / 100f);
                 androidAudio.setLocalMuted(game.localStreamMuted);
             }
             game.audioRenderer = androidAudio;
+            wakeRelayStreaming(true);
+            game.lifecycle.silenceControllerSpeaker();
             game.conn.start(renderers.audio, renderers.video, game);
         }
     }
@@ -895,21 +936,33 @@ final class GameConnection {
 
     static Renderers renderers(boolean inputOnly, boolean muteAudio, VideoDecoderRenderer decoder,
             Context context, boolean audioFx, AndroidAudioRenderer.HeadphoneSink headphones) {
-        return renderers(inputOnly, muteAudio, decoder, context, audioFx, headphones, "auto", false);
+        return renderers(inputOnly, muteAudio, decoder, context, audioFx, headphones, "auto", false, 0);
     }
 
     static Renderers renderers(boolean inputOnly, boolean muteAudio, VideoDecoderRenderer decoder,
             Context context, boolean audioFx, AndroidAudioRenderer.HeadphoneSink headphones, String audioOutputDevice,
             boolean soundAsMedia) {
+        return renderers(inputOnly, muteAudio, decoder, context, audioFx, headphones, audioOutputDevice,
+                soundAsMedia, 0);
+    }
+
+    static Renderers renderers(boolean inputOnly, boolean muteAudio, VideoDecoderRenderer decoder,
+            Context context, boolean audioFx, AndroidAudioRenderer.HeadphoneSink headphones, String audioOutputDevice,
+            boolean soundAsMedia, int soundBufferMs) {
         if (inputOnly) return new Renderers(new SilentAudioRenderer(), new DiscardingDecoderRenderer());
         if (muteAudio) return new Renderers(new SilentAudioRenderer(), decoder);
-        return new Renderers(new AndroidAudioRenderer(context, audioFx, headphones, audioOutputDevice, soundAsMedia), decoder);
+        return new Renderers(new AndroidAudioRenderer(context, audioFx, headphones, audioOutputDevice, soundAsMedia,
+                soundBufferMs), decoder);
     }
 
     void configureVideoSurface(Surface surface) {
         game.videoSurface = surface;
         game.appSurfaceFrameRateVote = null;
         game.surfaceCreated = true;
+        if (!game.background.attachSurface(surface)) {
+            game.streamRecovery.resumeStoppedStreamIfNeeded();
+            return;
+        }
         if (game.streamRecovery.resumeStoppedStreamIfNeeded()) return;
         game.videoOutput.updatePlaybackState();
         LimeLog.info("Video surface: SurfaceView, pacing: " + game.prefConfig.framePacing);
@@ -919,10 +972,12 @@ final class GameConnection {
 
     void destroyVideoSurface() {
         if (!game.surfaceCreated) return;
+        boolean parked = game.background.detachSurface();
         game.surfaceCreated = false;
         game.videoSurface = null;
         game.appSurfaceFrameRateVote = null;
         game.videoOutput.updatePlaybackState();
+        if (parked) return;
         if (game.attemptedConnection && game.decoderRenderer != null) game.decoderRenderer.prepareForStop();
         if (game.exiting) {
             return;

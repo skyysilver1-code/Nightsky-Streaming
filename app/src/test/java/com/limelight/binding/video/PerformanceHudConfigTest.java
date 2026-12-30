@@ -35,7 +35,6 @@ import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /** Robolectric unit tests for 4-style Performance HUD and free-drag snapping math. */
@@ -55,14 +54,20 @@ public class PerformanceHudConfigTest {
     }
 
     private PerformanceHudConfig.Snapshot sampleSnapshot() {
+        return sampleSnapshot(() -> 16.67f);
+    }
+
+    public static PerformanceHudConfig.Snapshot liveSnapshot(java.util.function.Supplier<Float> interval) {
+        return sampleSnapshot(interval::get);
+    }
+
+    private static PerformanceHudConfig.Snapshot sampleSnapshot(DisplayedIntervals.Reading interval) {
         return new PerformanceHudConfig.Snapshot(
-                "2560×1440 · HEVC · HDR10",
+                "2560 × 1440 · HEVC · HDR10",
                 119.8f, PerformanceOverlay.Health.GOOD, 120.0f, 120.0f,
                 42.5f, 45.1f, 0.2f,
                 9.0f, 1.0f, 3.2f, 4.1f, 2.4f, 1.1f, false,
-                "Capture to display: 14.5 ms (±0.8 ms)",
-                PerformanceHudConfig.shortCaptureLatency(context(), true, 14_500L, 800L),
-                0);
+                0, interval);
     }
 
     private static HardwareMetrics sampleHardware() {
@@ -86,67 +91,73 @@ public class PerformanceHudConfigTest {
         PerformanceHudConfig.Snapshot snap = sampleSnapshot();
         HardwareMetrics hw = sampleHardware();
 
-        PerformanceHudConfig optedIn = PerformanceHudConfig.defaults()
-                .withMetric(PerformanceHudConfig.METRIC_CAPTURE_LATENCY, true);
-        String mini = optedIn.withStyle(PerformanceHudConfig.Style.MINI)
+        PerformanceHudConfig all = PerformanceHudConfig.defaults();
+        String mini = all.withStyle(PerformanceHudConfig.Style.MINI)
                 .format(context(), snap, hw, null, null).toString();
         assertFalse("Mini stays single line", mini.contains("\n"));
-        assertTrue(mini.contains("120 FPS"));
+        assertTrue(mini.contains("120 fps"));
         assertTrue(mini.contains("2.4ms dec"));
-        assertTrue(mini.contains("14.5 ms to screen"));
         assertTrue(mini.contains("43M") || mini.contains("42M"));
         assertTrue(mini.contains("CPU 37%"));
 
-        String detailed = optedIn.withStyle(PerformanceHudConfig.Style.DETAILED)
+        String detailed = all.withStyle(PerformanceHudConfig.Style.DETAILED)
                 .format(context(), snap, hw, null, null).toString();
         assertTrue("Detailed is multi-line", detailed.contains("\n"));
-        assertTrue(detailed.contains("Capture to display: 14.5 ms"));
         assertTrue(detailed, detailed.contains("\nVideo: 42.5 Mbps · 45.1 on the wire\nNetwork: 9 ms ±1 · 0.20% loss\n"));
         assertTrue(detailed.contains("CPU"));
 
-        String classic = optedIn.withStyle(PerformanceHudConfig.Style.CLASSIC)
+        String classic = all.withStyle(PerformanceHudConfig.Style.CLASSIC)
                 .format(context(), snap, hw, null, null).toString();
-        assertTrue(classic.contains("FPS:"));
+        assertTrue(classic.contains(" fps (in "));
         assertTrue(classic.contains("BITRATE:"));
         assertTrue(classic.contains("DEC:"));
-        assertTrue(classic.contains("LAT: 14.5 ms to screen"));
         assertTrue(classic.contains("PC: CPU 37%"));
     }
 
-    @Test
-    public void captureTimingIsOptInAndSurvivesSavingAndChangingStyle() {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context());
-        PerformanceHudConfig fresh = PerformanceHudConfig.load(prefs);
-        assertTrue(fresh.isDefaultContentPresentation());
-        assertFalse(fresh.hasMetric(PerformanceHudConfig.METRIC_CAPTURE_LATENCY));
-        for (PerformanceHudConfig.Style style : PerformanceHudConfig.Style.values()) {
-            String text = fresh.withStyle(style).format(context(), sampleSnapshot(), null, null, null).toString();
-            assertFalse(text.contains("14.5"));
-            assertTrue(text.contains("FPS"));
+    @Test public void reopeningDetailedCannotReuseACachedOrInFlightInterval() {
+        DisplayedIntervals window = new DisplayedIntervals();
+        window.record(DisplayedIntervals.Source.CODEC, 1, 1, 1);
+        window.record(DisplayedIntervals.Source.CODEC, 2, 12_500_001, 12_500_001);
+        long generation = window.generation();
+        long[] inFlight = window.snapshot(13_000_000);
+        PerformanceHudConfig.Snapshot cached = sampleSnapshot(window.reading(generation, window.snapshot(13_000_000)));
+        PerformanceHudConfig detailed = PerformanceHudConfig.defaults().withStyle(PerformanceHudConfig.Style.DETAILED);
+        assertTrue(detailed.format(context(), cached, null, null, null).toString().contains("(P99): 12.50 ms"));
+        window.reset(14_000_000);
+        PerformanceHudConfig.Snapshot late = sampleSnapshot(window.reading(generation, inFlight));
+        for (PerformanceHudConfig.Snapshot old : new PerformanceHudConfig.Snapshot[]{cached, late}) {
+            assertTrue(detailed.format(context(), old, null, null, null).toString().contains("(P99): — ms"));
         }
-        PerformanceHudConfig enabled = fresh.withMetric(PerformanceHudConfig.METRIC_CAPTURE_LATENCY, true);
-        SharedPreferences.Editor editor = prefs.edit();
-        enabled.save(editor);
-        editor.commit();
-        PerformanceHudConfig saved = PerformanceHudConfig.load(prefs);
-        assertFalse(saved.isDefaultContentPresentation());
-        assertTrue(saved.format(context(), sampleSnapshot(), null, null, null).toString().contains("14.5 ms to screen"));
-        assertTrue(saved.withMetric(PerformanceHudConfig.METRIC_CAPTURE_LATENCY, false).isDefaultContentPresentation());
     }
 
-    @Test
-    public void shortCaptureTimeDistinguishesSubmissionFromDisplay() {
-        assertEquals("9.1 ms to submit", PerformanceHudConfig.shortCaptureLatency(context(), false, 9_050, 410));
-        assertEquals("14.2 ms to screen", PerformanceHudConfig.shortCaptureLatency(context(), true, 14_240, 1_320));
-        assertNull(PerformanceHudConfig.shortCaptureLatency(context(), false, -1, 0));
-        assertNull(PerformanceHudConfig.shortCaptureLatency(context(), true, 0, -1));
+    @Test public void displayedIntervalOnlyAppearsWithFrameRatesInDetailed() {
+        for (PerformanceHudConfig.Style style : PerformanceHudConfig.Style.values()) {
+            PerformanceHudConfig config = PerformanceHudConfig.defaults().withStyle(style);
+            String text = config.format(context(), sampleSnapshot(), null, null, null).toString();
+            assertEquals(text, style == PerformanceHudConfig.Style.DETAILED,
+                    text.contains("Displayed frame interval (P99): 16.67 ms"));
+        }
+        PerformanceHudConfig detailed = PerformanceHudConfig.defaults().withStyle(PerformanceHudConfig.Style.DETAILED);
+        assertTrue(detailed.format(context(), sampleSnapshot(DisplayedIntervals.UNAVAILABLE), null, null, null).toString()
+                .contains("Displayed frame interval (P99): — ms"));
+        assertFalse(detailed.withMetric(PerformanceHudConfig.METRIC_FPS, false)
+                .format(context(), sampleSnapshot(), null, null, null).toString().contains("P99"));
     }
 
+    /** Up to 8.1.3 the time from capture to the screen could be chosen here (bit 4). */
     @Test
-    @Config(qualifiers = "de-rDE")
-    public void shortCaptureTimeLocalizesLabelAndDecimalSeparator() {
-        assertEquals("9,1 ms bis Übergabe", PerformanceHudConfig.shortCaptureLatency(context(), false, 9_050, 410));
-        assertEquals("14,2 ms bis Anzeige", PerformanceHudConfig.shortCaptureLatency(context(), true, 14_240, 1_320));
+    public void aSavedCaptureTimeIsDroppedSoOnlyDebugShowsIt() {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context());
+        int captureTime = 1 << 2;
+        prefs.edit().putInt(PerformanceHudConfig.PREF_METRICS_MASK,
+                PerformanceHudConfig.ALL_METRICS | captureTime).commit();
+        PerformanceHudConfig loaded = PerformanceHudConfig.load(prefs);
+        assertEquals(PerformanceHudConfig.ALL_METRICS, loaded.metricsMask);
+        assertTrue("nothing else was changed, so it is the default overlay again", loaded.isDefaultContentPresentation());
+
+        prefs.edit().putInt(PerformanceHudConfig.PREF_METRICS_MASK, captureTime).commit();
+        assertEquals("the only metric chosen: the overlay is not left empty",
+                PerformanceHudConfig.METRIC_FPS, PerformanceHudConfig.load(prefs).metricsMask);
     }
 
     @Test
@@ -156,15 +167,13 @@ public class PerformanceHudConfigTest {
 
         PerformanceHudConfig onlyFpsAndDecode = PerformanceHudConfig.defaults()
                 .withStyle(PerformanceHudConfig.Style.MINI)
-                .withMetric(PerformanceHudConfig.METRIC_CAPTURE_LATENCY, false)
                 .withMetric(PerformanceHudConfig.METRIC_BITRATE, false)
                 .withMetric(PerformanceHudConfig.METRIC_RTT_LOSS, false)
                 .withMetric(PerformanceHudConfig.METRIC_HOST_HW, false);
 
         String text = onlyFpsAndDecode.format(context(), snap, hw, null, null).toString();
-        assertTrue(text.contains("FPS"));
+        assertTrue(text.contains("fps"));
         assertTrue(text.contains("dec"));
-        assertFalse(text.contains("to screen"));
         assertFalse(text.contains("CPU"));
         assertFalse(text.contains("ms RTT"));
 

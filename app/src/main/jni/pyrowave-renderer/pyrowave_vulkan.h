@@ -364,6 +364,8 @@ struct Slot {
     VkCommandBuffer drawCommandBuffer = VK_NULL_HANDLE;
     // Signaled whenever no draw of these planes is in flight.
     VkFence drawFence = VK_NULL_HANDLE;
+    // Present thread only: this drawFence still covers a draw into the layer's images.
+    bool directDraw = false;
     // Signaled when this slot's decode completes (Renderer::legacySync only).
     VkFence decodeFence = VK_NULL_HANDLE;
     uint64_t decodeValue = 0;
@@ -453,5 +455,7 @@ const uint32_t *lutPlanarCscFragSpv(size_t *sizeBytes);
 const uint32_t *lutSgsrFragSpv(size_t *sizeBytes);
 const uint32_t *warpLutPlanarCscFragSpv(size_t *sizeBytes);
 const uint32_t *warpLutSgsrFragSpv(size_t *sizeBytes);
+// Frame generation's predicted pictures, for each of the draws above.
+const uint32_t *genFragSpv(bool upscale, bool lut, bool warp, size_t *sizeBytes);
 
 }  // namespace pyrowave_renderer

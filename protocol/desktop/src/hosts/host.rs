@@ -12,11 +12,9 @@ use nightjar_core::http::{
     Feature, HostUpdate, NativeCapabilities, NativeLibrary, PairingRequest, ServerInfo,
 };
 
-#[cfg(test)]
-use super::SLEEP_NOT_ALLOWED;
 use super::{
     Apps, Art, Native, PAIR_IN_GAME, PAIR_OFFLINE, POLL_INTERVAL, RECHECK_INTERVAL,
-    RECHECK_LIBRARY_INTERVAL, Reach, internet_reply, replaces,
+    RECHECK_LIBRARY_INTERVAL, Reach, internet_reply,
 };
 use crate::config::HostRecord;
 
@@ -95,6 +93,9 @@ pub struct Host {
     /// later (two polls overlap after a quit) must not bring back a state the PC has left.
     pub(super) poll_seq: u64,
     pub(super) info_seq: u64,
+    /// The last poll of this card that confirmed the pairing. A merged sighting can advance
+    /// `info_seq` without any poll of this card having answered.
+    pub(super) paired_poll_seq: u64,
     /// The background poll out, if one is: a second one never queues behind it.
     pub(super) background_poll: Option<u64>,
     /// The asked poll out, if one is; `asked_again` when another was asked for meanwhile, which
@@ -128,10 +129,13 @@ pub struct Host {
     pub(super) probing_foundation: bool,
     /// When the PC's internet play reply was last asked for on its network; None until then.
     pub(super) internet_read: Option<Instant>,
+    /// The PC's last private-networks online counter, so a change asks for its addresses again.
+    pub(super) networks_epoch: u64,
 }
 
 impl Host {
     pub(super) fn invalidate_identity(&mut self) {
+        self.paired_poll_seq = 0;
         self.native_epoch += 1;
         std::mem::take(&mut self.internet_polls).cancel();
         nightjar_core::internet::end_beside(&self.record.unique_id);
@@ -168,7 +172,12 @@ impl Host {
             .filter_map(|a| a.parse().ok())
             .collect();
         let info = internet_reply(&self.record);
-        let path = nightjar_core::internet::path_of(address, &lan, info.as_ref());
+        let path = nightjar_core::internet::path_for_host(
+            Some(&self.record.unique_id),
+            address,
+            &lan,
+            info.as_ref(),
+        );
         // An address that is neither the PC's own nor from its reply is the remote one.
         if self.via_remote.is_some() && path == nightjar_core::internet::InternetPath::Lan {
             return Some(nightjar_core::internet::InternetPath::MappedIpv4);
@@ -213,6 +222,20 @@ impl Host {
 
     pub fn paired(&self) -> bool {
         self.record.server_certificate.is_some() && self.info.as_ref().is_none_or(|i| i.paired)
+    }
+
+    pub(crate) fn answered_after(&self, seq: u64) -> bool {
+        self.info_seq > seq
+    }
+
+    pub fn latest_poll(&self) -> crate::open_play::Poll {
+        crate::open_play::Poll {
+            seq: self.poll_seq,
+            paired: self.poll_seq != 0
+                && self.paired_poll_seq == self.poll_seq
+                && self.reach == Reach::Online
+                && self.paired(),
+        }
     }
 
     /// Whether the PC asks the player itself before a start replaces the running app.
@@ -275,23 +298,7 @@ impl Host {
     /// Whether the cover of `app` at `version` has not been asked for yet.
     #[cfg(test)]
     pub fn art_wanted(&self, app: i32, version: &str) -> bool {
-        !self.has_art(app)
-            || self
-                .art_versions
-                .get(&app)
-                .is_none_or(|known| replaces(known, version))
-    }
-
-    /// Whether the cover of `app` is here or on its way. One given up for room is neither, nor is
-    /// one whose download failed once its wait is over.
-    pub(super) fn has_art(&self, app: i32) -> bool {
-        match self.art.get(&app) {
-            Some(Art::Missing) => self
-                .art_retry
-                .get(&app)
-                .is_none_or(|&at| Instant::now() < at),
-            art => matches!(art, Some(Art::Loading | Art::Ready(_))),
-        }
+        self.ui_view().art_wanted(app, version)
     }
 
     /// Whether the cover of `app` was given up for room and loads again from its file.
@@ -303,52 +310,27 @@ impl Host {
     /// Takes a cover asked for at `version` as loading and gives the version it loads at, or
     /// nothing when the cover there is, or the one on its way, is the one asked for.
     pub(crate) fn begin_art(&mut self, app: i32, version: &str) -> Option<String> {
-        let known = self.art_versions.get(&app);
-        if known.is_some_and(|known| replaces(known, version)) {
-            Arc::make_mut(&mut self.art).remove(&app);
-            Arc::make_mut(&mut self.art_sized).remove(&app);
-        }
-        if self.has_art(app) {
-            return None;
-        }
-        Arc::make_mut(&mut self.art_retry).remove(&app);
-        // Asked for without a version, a cover that was dropped (a new renderer, or for room)
-        // loads as the one it was, from its file.
-        let version = match known {
-            Some(known) if version.is_empty() => known.clone(),
-            _ => version.to_owned(),
-        };
-        Arc::make_mut(&mut self.art).insert(app, Art::Loading);
-        Arc::make_mut(&mut self.art_versions).insert(app, version.clone());
-        Some(version)
-    }
-
-    pub(super) fn has_hero_art(&self, app: i32) -> bool {
-        match self.hero_art.get(&app) {
-            Some(Art::Missing) => self
-                .hero_art_retry
-                .get(&app)
-                .is_none_or(|&at| Instant::now() < at),
-            art => matches!(art, Some(Art::Loading | Art::Ready(_))),
-        }
+        Art::begin(
+            app,
+            version,
+            &mut self.art,
+            &mut self.art_versions,
+            &mut self.art_retry,
+            Some(&mut self.art_sized),
+            false,
+        )
     }
 
     pub(crate) fn begin_hero_art(&mut self, app: i32, version: &str) -> Option<String> {
-        let known = self.hero_art_versions.get(&app);
-        if known.is_some_and(|known| replaces(known, version)) {
-            Arc::make_mut(&mut self.hero_art).remove(&app);
-        }
-        if self.has_hero_art(app) {
-            return None;
-        }
-        Arc::make_mut(&mut self.hero_art_retry).remove(&app);
-        let version = match known {
-            Some(known) if version.is_empty() => known.clone(),
-            _ => version.to_owned(),
-        };
-        Arc::make_mut(&mut self.hero_art).insert(app, Art::Loading);
-        Arc::make_mut(&mut self.hero_art_versions).insert(app, version.clone());
-        Some(version)
+        Art::begin(
+            app,
+            version,
+            &mut self.hero_art,
+            &mut self.hero_art_versions,
+            &mut self.hero_art_retry,
+            None,
+            self.reach == Reach::Online,
+        )
     }
 
     /// The version the cover of `app` is asked for with, the same on every page: the native
@@ -399,21 +381,20 @@ impl Host {
             .map(|i| i.current_game)
     }
 
+    /// Capture the PC's currently displayed game before a PIN, confirmation or worker can wait.
+    pub(crate) fn quit_target(&self) -> super::QuitTarget {
+        let info = self
+            .info
+            .as_ref()
+            .ok_or(nightjar_core::http::Error::NotPaired)?;
+        info.capabilities.confirmed_quit(info.current_game as u32)
+    }
+
     /// Sleep PC for a paired PC that answers: None when the PC does not offer it (stock hosts
     /// never do), `Some(Err(why))` when it does but not for this device.
     #[cfg(test)]
     pub fn sleep_option(&self) -> Option<Result<(), &'static str>> {
-        match nightjar_policy::hosts::sleep_option(
-            self.reach == Reach::Online,
-            self.paired(),
-            self.info.as_ref().map(|i| &i.capabilities),
-        ) {
-            nightjar_policy::hosts::SleepOfferState::Offered => Some(Ok(())),
-            nightjar_policy::hosts::SleepOfferState::PermissionDenied => {
-                Some(Err(SLEEP_NOT_ALLOWED))
-            }
-            nightjar_policy::hosts::SleepOfferState::Hidden => None,
-        }
+        self.ui_view().sleep_option()
     }
 }
 
@@ -430,6 +411,12 @@ fn to_policy_path(
         nightjar_core::internet::InternetPath::MappedIpv4 => {
             nightjar_policy::internet_path::InternetPath::MappedIpv4
         }
+        nightjar_core::internet::InternetPath::Tailscale => {
+            nightjar_policy::internet_path::InternetPath::Tailscale
+        }
+        nightjar_core::internet::InternetPath::ZeroTier => {
+            nightjar_policy::internet_path::InternetPath::ZeroTier
+        }
         nightjar_core::internet::InternetPath::Punched => {
             nightjar_policy::internet_path::InternetPath::Punched
         }
@@ -439,6 +426,11 @@ fn to_policy_path(
 impl Host {
     /// UI-crate snapshot of this host.
     pub fn ui_view(&self) -> nightjar_desktop_ui::hosts_model::Host {
+        let (away_readiness, private_network_hint) = if self.paired() {
+            super::away::summary(&self.record, self.info.as_ref())
+        } else {
+            Default::default()
+        };
         nightjar_desktop_ui::hosts_model::Host {
             id: self.id,
             record: self.record.clone(),
@@ -459,10 +451,8 @@ impl Host {
             classic: self.classic.clone(),
             error: self.error.clone(),
             away_advice: self.away_advice,
-            away_readiness: self
-                .paired()
-                .then(|| super::away::readiness(&self.record, self.info.as_ref()))
-                .flatten(),
+            away_readiness,
+            private_network_hint,
             checking: self.checking,
             via_remote: self.via_remote.clone(),
             path_override: self.path().map(to_policy_path),

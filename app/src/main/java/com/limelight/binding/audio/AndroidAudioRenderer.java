@@ -11,6 +11,7 @@ import android.os.SystemClock;
 import androidx.annotation.RequiresApi;
 
 import com.limelight.LimeLog;
+import com.limelight.computers.HostSoundMemory;
 import com.limelight.R;
 import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.jni.MoonBridge;
@@ -27,8 +28,13 @@ public class AndroidAudioRenderer implements AudioRenderer {
     private volatile String audioOutputDevice;
     // Another output was picked while the stream plays; the audio thread moves the sound there.
     private volatile boolean outputPicked;
+    // Publish ID and generation together so an away-and-back switch cannot look like a stable mode.
+    record VideoMode(int id, int generation) {}
+    volatile VideoMode videoMode = new VideoMode(0, 0);
     // "Play sound as media": AudioOutputSupport.pcmAttributes.
     private final boolean asMedia;
+    // "Sound buffer" fixed floor in ms; 0 for Automatic.
+    final int soundBufferMs;
     public interface HeadphoneSink {
         boolean write(short[] pcm, int length, float volume);
         // Lets the audio thread skip AudioService volume reads while no headset route exists.
@@ -59,9 +65,12 @@ public class AndroidAudioRenderer implements AudioRenderer {
     AudioBufferPolicy bufferPolicy;
     // AAudio only: the jitter reserve in the ring ahead of the stream (network starvation, never fallback).
     AudioBufferPolicy reservePolicy;
+    private HostSoundMemory soundMemory;
     AudioBufferPolicy.StallWatch stallWatch;
     // What the output holds at most for jitter, in frames: the ring's reserve or the track's buffer.
     int reserveFrames;
+    // The native reserve growth limit last given to the ring's gap classifier.
+    int appliedReserveLimit;
     private boolean reserveStarvationShown;
     private int largestReserveFrames;
     // The AAudio underruns the log last showed: each new one is logged, a stall too, which leaves the reserve as it is.
@@ -125,10 +134,11 @@ public class AndroidAudioRenderer implements AudioRenderer {
     private static native long nativeAudioArraySubmit(long handle, short[] samples, int length,
             int pendingMs, int reserveFrames, int lateBoundMs, int trimAfterMs, boolean needsFallback);
     private static native void nativeCopyShorts(long pcmPtr, short[] dst, int count);
-    private static native int[] nativeAudioStats(long handle);
+    // Only the periodic policy sample consumes the window's minimum fill and long pauses.
+    private static native int[] nativeAudioStats(long handle, boolean sample);
     private static native int nativeAudioBuffer(long handle, int frames);
     private static native int nativeAudioReserve(long handle, int frames);
-    private static native void nativeAudioReserveLimit(long handle, int frames);
+    private static native void nativeAudioReserveLimit(long handle, int frames, int normal, int ceiling);
     private static native int nativeAudioLatencyMillis(long handle);
     private static native int nativeAudioQueued(long handle);
     private static native boolean nativeAudioSkipLate(long handle, int frames, int pendingFrames);
@@ -151,10 +161,16 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     public AndroidAudioRenderer(Context context, boolean enableAudioFx, HeadphoneSink headphoneSink, String audioOutputDevice,
                                 boolean asMedia) {
+        this(context, enableAudioFx, headphoneSink, audioOutputDevice, asMedia, 0);
+    }
+
+    public AndroidAudioRenderer(Context context, boolean enableAudioFx, HeadphoneSink headphoneSink, String audioOutputDevice,
+                                boolean asMedia, int soundBufferMs) {
         this.context = context;
         this.enableAudioFx = enableAudioFx;
         this.audioOutputDevice = AudioOutputSupport.normalizeOutputPreference(audioOutputDevice);
         this.asMedia = asMedia;
+        this.soundBufferMs = soundBufferMs;
         this.headphoneSink = headphoneSink;
         this.audioTrack = new AudioTrackBackend(this, context, enableAudioFx);
         this.encodedOutput = new AudioEncodedOutput(this);
@@ -168,10 +184,34 @@ public class AndroidAudioRenderer implements AudioRenderer {
         outputPicked = true;
     }
 
+    /** The active video display's mode, or zero when it is off. Only the writer acts on changes. */
+    public void noteVideoMode(int modeId) {
+        VideoMode previous = videoMode;
+        if (previous.id() != modeId) videoMode = new VideoMode(modeId, previous.generation() + 1);
+    }
+
+    boolean stillUsingOutput(String preference) {
+        return !stopRequested && !outputPicked && preference.equals(audioOutputDevice);
+    }
+
+    /** Direct eligibility of this PCM format and usage, not the mixer path actually used or the AVR input. */
+    int directEligibility(AudioTrack track) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                return AudioManager.getDirectPlaybackSupport(track.getFormat(), track.getAudioAttributes())
+                        == AudioManager.DIRECT_PLAYBACK_NOT_SUPPORTED ? 0 : 1;
+            }
+            return AudioTrack.isDirectPlaybackSupported(track.getFormat(), track.getAudioAttributes()) ? 1 : 0;
+        } catch (RuntimeException unavailable) {
+            return -1;
+        }
+    }
+
     // On the audio thread. Another device can play at another rate, so AAudio opens again on it; a track moves as it plays.
     private synchronized void followPickedOutput() {
         outputPicked = false;
-        if (stopped) return;
+        if (stopped || stopRequested) return;
         LimeLog.info("Audio output: moving to preference " + audioOutputDevice);
         if (nativeAudio != 0) {
             closeNativeAudio();
@@ -272,6 +312,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
         lastBufferCheckMs = 0;
         reserveStarvationShown = false;
         largestReserveFrames = 0;
+        appliedReserveLimit = 0;
         loggedUnderruns = 0;
         nativeRate = nativeOutputRate();
 
@@ -325,22 +366,25 @@ public class AndroidAudioRenderer implements AudioRenderer {
         }
         if (nativeAudio == 0) return false;
         appliedNativeGain = initialGain;
-        int[] stats = nativeAudioStats(nativeAudio);
+        int[] stats = nativeAudioStats(nativeAudio, false);
         long now = SystemClock.uptimeMillis();
         lastBufferCheckMs = 0;
         loggedUnderruns = 0;
         bufferPolicy = new AudioBufferPolicy(stats[0], stats[8], stats[4], stats[5], now);
-        // Before the first packet: the ring has not primed, so the larger start only delays that.
-        int start = nativeAudioReserve(nativeAudio, AudioBufferPolicy.reserveStartFrames(stats[0], sampleRate));
-        reservePolicy = AudioBufferPolicy.forReserve(stats[0], stats[1], start,
-                reserveStarvations(stats), now, sampleRate);
-        nativeAudioReserveLimit(nativeAudio, reservePolicy.limit());
+        // Before the first packet: the ring has not primed, so the larger start (or Sound buffer
+        // floor) only delays that.
+        reservePolicy = AudioBufferPolicy.forReserve(stats[0], stats[1],
+                AudioBufferPolicy.reserveStartFrames(stats[0], sampleRate),
+                reserveStarvations(stats), now, sampleRate, soundBufferMs);
+        refreshRoute(stats[7]);
+        int start = nativeAudioReserve(nativeAudio, reservePolicy.frames());
+        reservePolicy.applied(start);
+        applyReserveLimit();
         stallWatch = new AudioBufferPolicy.StallWatch(stats[STAT_STALLS]);
-        stats = nativeAudioStats(nativeAudio);
+        stats = nativeAudioStats(nativeAudio, false);
         setReserve(stats[2]);
         LimeLog.info("Audio output: AAudio low latency, burst " + stats[0] + ", reserve " + stats[2] +
                 " frames (limit " + reservePolicy.limit() + "), device buffer " + stats[4] + " of " + stats[8]);
-        refreshRoute(stats[7]);
         reportNativeAudio(stats);
         return true;
     }
@@ -600,7 +644,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
     }
 
     private synchronized void playDecodedAudio(short[] audioData, int length, boolean headphones, int pendingMsIn) {
-        if (stopped) return;
+        if (stopped || stopRequested) return;
         if (headphones && sampleRate == 48000 && channels >= 2) {
             short[] sound = audioData;
             int count = length;
@@ -625,6 +669,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
         }
         int pendingFrames = (int)((long)Math.max(0, pendingMs) * sampleRate / 1000);
         audioTrack.checkStalledPlaybackHead(uptimeMillis());
+        if (stopRequested) return;
         int queuedFrames = outputQueuedFrames();
         if (!AudioBufferPolicy.dropLateForTrack(pendingMs, queuedFrames, reserveFrames, sampleRate)) {
             int trimQueued = Math.min(Math.max(0, queuedFrames), Math.max(0, reserveFrames));
@@ -638,14 +683,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
                 crossfade(trimHead, trimHeadSamples, audioData, length, channels);
                 trimHeadSamples = 0;
             }
-            // Blocking write; a failed write drops only this buffer so the session's audio keeps playing.
-            if (writeAudioTrackFully(audioData, length)) {
-                echoReference(audioData, length, queuedFrames);
-                tuneBuffer();
-            } else {
-                droppedWrites++;
-                reportDrops();
-            }
+            playAudioTrack(audioData, length, queuedFrames);
         } else {
             onLateDropped(pendingMs, queuedFrames);
         }
@@ -708,7 +746,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
                 if (finishNativeWrite(status, submitSamples, length, 0, 0, queuedFrames) >= 0) return;
                 break;
         }
-        writeAudioTrackFullyAfterFallback(audioData, length, queuedFrames);
+        playAudioTrack(audioData, length, queuedFrames);
     }
 
     /** Linearly ramps interleaved 16-bit PCM gain per frame to avoid clicks on mute/volume changes. */
@@ -747,11 +785,11 @@ public class AndroidAudioRenderer implements AudioRenderer {
         return (short) scaled;
     }
 
-    private void writeAudioTrackFullyAfterFallback(short[] audioData, int length, int queuedFrames) {
+    private void playAudioTrack(short[] audioData, int length, int queuedFrames) {
         if (writeAudioTrackFully(audioData, length)) {
             echoReference(audioData, length, queuedFrames);
             tuneBuffer();
-        } else {
+        } else if (!stopRequested) {
             droppedWrites++;
             reportDrops();
         }
@@ -829,7 +867,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
     private void logSummary() {
         String output;
         if (nativeAudio != 0) {
-            int[] stats = nativeAudioStats(nativeAudio);
+            int[] stats = nativeAudioStats(nativeAudio, false);
             output = "AAudio, underruns " + stats[6] + " (stalls " + stats[STAT_STALLS] + "), xruns " + stats[5] +
                     ", jitter gaps " + stats[STAT_JITTER_GAPS] + ", device buffer " + stats[4] +
                     ", concealed " + framesToMs(stats[9]) + " ms, skipped late " + framesToMs(stats[10]) + " ms";
@@ -871,7 +909,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
         if (now < nextDropReportAt) return;
         nextDropReportAt = now + 1000;
         if (nativeAudio != 0) {
-            reportNativeAudio(nativeAudioStats(nativeAudio));
+            reportNativeAudio(nativeAudioStats(nativeAudio, false));
         } else {
             audioTrack.reportCurrent();
         }
@@ -897,8 +935,8 @@ public class AndroidAudioRenderer implements AudioRenderer {
     }
 
     /** Device type the AudioTrack is routed to, or -1 while it is not routed yet. */
-    int routedTrackType() {
-        return AudioOutputSupport.routedTrackType(audioTrack.current());
+    int refreshTrackRoute(int[][] attached) {
+        return audioTrack.refreshRoute(audioOutputDevice, attached);
     }
 
     /** {id, type} of every attached output, the fallback when the routed device is unknown. */
@@ -915,14 +953,29 @@ public class AndroidAudioRenderer implements AudioRenderer {
                 for (int[] device : attached) if (device[0] == aaudioDeviceId) routed = device[1];
             }
         } else {
-            routed = routedTrackType();
+            routed = refreshTrackRoute(attached);
         }
         int[] types = new int[attached.length];
         for (int i = 0; i < attached.length; i++) types[i] = attached[i][1];
         routes = AudioDiagnostics.route(routed, types);
         routeResolved = routed >= 0;
         routeRetries = 0;
+        if (nativeAudio != 0) startWhereItSettled(routed);
         updateAvSyncOffset(routed);
+    }
+
+    /** Starts where this PC's streams settled for "Sound buffer: Automatic", and keeps where this one does. */
+    public void rememberSound(String hostUuid) {
+        soundMemory = new HostSoundMemory(context, hostUuid, AudioBufferPolicy.MAX_RESERVE_MS);
+    }
+
+    /** The AAudio stream plays on this kind of output now (-1: unknown). A chosen Sound buffer says what to hold. */
+    private void startWhereItSettled(int routedType) {
+        if (soundMemory == null || reservePolicy == null || soundBufferMs > 0) return;
+        int levelMs = soundMemory.levelMs(routedType < 0 ? "" : AudioDiagnostics.typeName(routedType));
+        if (levelMs <= 0) return;
+        reservePolicy.startAt(levelMs, sampleRate, uptimeMillis());
+        LimeLog.info("Audio reserve: starting at " + levelMs + " ms, where this PC's sound settled before");
     }
 
     /**
@@ -974,8 +1027,15 @@ public class AndroidAudioRenderer implements AudioRenderer {
         return setupAudioTrack() == 0;
     }
 
-    // nativeAudioStats: gaps the reserve could still grow to cover (aaudio_output.c), and longer ones.
-    static final int STAT_JITTER_GAPS = 11, STAT_STALLS = 12, STAT_JITTER_TARGET = 13;
+    // STAT_STALLS counts every stall for diagnostics. Only coverable pauses feed the policy.
+    static final int STAT_JITTER_GAPS = 11, STAT_STALLS = 12, STAT_JITTER_TARGET = 13,
+            STAT_FIRST_PAUSE = 14, STAT_LOWEST_FILL = 15, STAT_SECOND_PAUSE = 16, STAT_LATER_PEAK = 17,
+            STAT_HIGHEST_FILL = 18;
+
+    /** A native stats field, or 0 when an older stub returned a shorter array. */
+    static int stat(int[] stats, int index) {
+        return stats != null && index >= 0 && index < stats.length ? stats[index] : 0;
+    }
 
     /**
      * What starves the AAudio reserve for its growth: the jitter gaps only. A stall it could not grow
@@ -984,6 +1044,18 @@ public class AndroidAudioRenderer implements AudioRenderer {
      */
     static int reserveStarvations(int[] stats) {
         return stats[STAT_JITTER_GAPS];
+    }
+
+    private void applyReserveLimit() {
+        appliedReserveLimit = reservePolicy.limit();
+        nativeAudioReserveLimit(nativeAudio, appliedReserveLimit, reservePolicy.maximum, reservePolicy.longMaximum);
+    }
+
+    static int sampleReserve(AudioBufferPolicy policy, long now, int[] stats) {
+        return policy.sample(stat(stats, STAT_JITTER_GAPS), now, stat(stats, STAT_JITTER_TARGET),
+                stat(stats, STAT_FIRST_PAUSE), stat(stats, STAT_SECOND_PAUSE), stat(stats, STAT_LATER_PEAK),
+                stats != null && stats.length > STAT_LOWEST_FILL ? stats[STAT_LOWEST_FILL] : -1,
+                stat(stats, STAT_HIGHEST_FILL));
     }
 
     static void downmixStereo(short[] input, int length, int channels, short[] stereo) {
@@ -1044,14 +1116,20 @@ public class AndroidAudioRenderer implements AudioRenderer {
         if (nativeAudio != 0) {
             if (bufferPolicy == null) return;
             lastBufferCheckMs = now;
-            int[] stats = nativeAudioStats(nativeAudio);
+            boolean due = reservePolicy.sampleDue(now);
+            int[] stats = nativeAudioStats(nativeAudio, due);
             // Starvation of the ring is the network's or the decoder's: only the reserve grows for it,
             // and gives the growth back after 30 s clean. Device xruns grow only the device buffer,
-            // the callback keeps that one full of whatever it has. Only jitter grows the reserve
-            // (reserveStarvations).
-            int reserve = reservePolicy.sample(reserveStarvations(stats), now, stats[STAT_JITTER_TARGET]);
+            // the callback keeps that one full of whatever it has.
+            int reserve = sampleReserve(reservePolicy, now, stats);
+            if (due && soundMemory != null && soundBufferMs == 0) {
+                soundMemory.second(framesToMs(reservePolicy.neededFrames(now)), reservePolicy.sawLongPause());
+            }
             int device = bufferPolicy.sample(stats[5], now);
             boolean resized = reserve != stats[2] || device != stats[4];
+            if (reservePolicy.limit() != appliedReserveLimit) {
+                applyReserveLimit();
+            }
             if (resized) {
                 if (reserve != stats[2]) {
                     int applied = nativeAudioReserve(nativeAudio, reserve);
@@ -1059,7 +1137,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
                     setReserve(applied);
                 }
                 if (device != stats[4]) bufferPolicy.applied(nativeAudioBuffer(nativeAudio, device));
-                stats = nativeAudioStats(nativeAudio);
+                stats = nativeAudioStats(nativeAudio, false);
             }
             if (resized || stats[6] != loggedUnderruns) {
                 loggedUnderruns = stats[6];
@@ -1138,25 +1216,32 @@ public class AndroidAudioRenderer implements AudioRenderer {
         audioTrack.setAudioFxWanted(true);
     }
 
-    @Override
-    public void stop() {
-        // Before the monitor: a write stalled on a full output holds it for up to 100 ms.
+    /** Wake a blocked writer before the native session waits for its playback thread. */
+    public void abortPlayback() {
         stopRequested = true;
         abortNativeAudio();
         audioTrack.abortWrite();
         encodedOutput.abortWrite();
+    }
+
+    // abortPlayback wakes writes before stop or cleanup can acquire the renderer monitor.
+    boolean playbackStopping() {
+        return stopRequested;
+    }
+
+    @Override
+    public void stop() {
+        abortPlayback();
         synchronized (this) {
             stopped = true;
+            audioTrack.stopRouteChecks();
             audioTrack.setAudioFxWanted(false);
         }
     }
 
     @Override
     public void cleanup() {
-        stopRequested = true;
-        abortNativeAudio();
-        audioTrack.abortWrite();
-        encodedOutput.abortWrite();
+        abortPlayback();
         cleanupLocked();
     }
 
@@ -1166,6 +1251,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
         logSummary();
         closeNativeAudio();
         reservePolicy = null;
+        if (soundMemory != null) soundMemory.close();
         stallWatch = null;
         reserveFrames = 0;
         audioTrack.release();

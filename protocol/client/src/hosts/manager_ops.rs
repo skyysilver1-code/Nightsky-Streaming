@@ -293,6 +293,10 @@ impl HostManager {
                     &win.candidate,
                     self.inner.vpn_active.load(Ordering::Acquire),
                 );
+                if t.networks_epoch != win.info.private_networks_epoch {
+                    t.networks_epoch = win.info.private_networks_epoch;
+                    t.last_internet_read_ms = None;
+                }
                 t.snapshot.state = HostReachState::Online;
                 t.snapshot.another_certificate = false;
                 t.snapshot.unreachable = None;
@@ -312,6 +316,7 @@ impl HostManager {
                 }
                 let reply = parse_internet_reply(t.snapshot.entry.shared.internet_play.as_deref());
                 t.snapshot.internet_path = compute_internet_path(
+                    &t.snapshot.entry.shared.unique_id,
                     t.snapshot.active_endpoint.as_ref(),
                     t.snapshot.entry.local_endpoint.as_ref(),
                     t.snapshot.entry.manual_endpoint.as_ref(),
@@ -885,6 +890,7 @@ impl HostManager {
             }
             snap.capabilities_json = win.info.capabilities.to_versioned_json();
             snap.internet_path = compute_internet_path(
+                &snap.entry.shared.unique_id,
                 snap.active_endpoint.as_ref(),
                 snap.entry.local_endpoint.as_ref(),
                 snap.entry.manual_endpoint.as_ref(),
@@ -1041,6 +1047,10 @@ impl HostManager {
                     &win.candidate,
                     self.inner.vpn_active.load(Ordering::Acquire),
                 );
+                if t.networks_epoch != win.info.private_networks_epoch {
+                    t.networks_epoch = win.info.private_networks_epoch;
+                    t.last_internet_read_ms = None;
+                }
                 t.snapshot.state = HostReachState::Online;
                 t.snapshot.another_certificate = false;
                 t.snapshot.unreachable = None;
@@ -1059,9 +1069,12 @@ impl HostManager {
                     t.snapshot.needs_vpn_stun = false;
                 }
                 if !win.should_clear_cert
-                    && let Some(ref raw_update) = outcome.internet_play_update
+                    && let Some(update) = outcome.internet_play_update.as_ref()
                 {
-                    t.snapshot.entry.shared.internet_play = raw_update.clone();
+                    let previous = t.snapshot.entry.shared.internet_play.clone();
+                    t.snapshot.entry.shared.internet_play = update.as_ref().map(|raw| {
+                        crate::http::merge_pending_networks(previous.as_deref(), raw.clone())
+                    });
                     t.last_internet_read_ms = Some(now_ms);
                 }
                 if let Some(caps_json) = win.info.capabilities.to_versioned_json() {
@@ -1070,6 +1083,7 @@ impl HostManager {
                 }
                 let reply = parse_internet_reply(t.snapshot.entry.shared.internet_play.as_deref());
                 t.snapshot.internet_path = compute_internet_path(
+                    &t.snapshot.entry.shared.unique_id,
                     t.snapshot.active_endpoint.as_ref(),
                     t.snapshot.entry.local_endpoint.as_ref(),
                     t.snapshot.entry.manual_endpoint.as_ref(),

@@ -41,8 +41,8 @@ pub use requester::{Failure, Progress, RelayInfo, RequestConfig, request_wake};
 /// STUN again this often, as the internet play host does.
 const STUN_EVERY: Millis = 5 * 60_000;
 const STUN_RETRY: Millis = 30_000;
-/// Republish a relay record this often, well inside the two hours DHT nodes keep it.
-pub const PUBLISH_EVERY: Millis = 30 * 60_000;
+/// Republish a relay record this often, well inside OpenDHT's 10-minute `USER_DATA` expiration.
+pub const PUBLISH_EVERY: Millis = 5 * 60_000;
 const PUBLISH_RETRY: Millis = 60_000;
 /// Look for each device's request this often: within a requester's punch budget.
 const POLL_EVERY: Millis = punch::HOST_POLL_IDLE;
@@ -619,9 +619,12 @@ impl WakeRelayPeer {
             Decision::Silent => return,
             Decision::Reply(reply) => reply,
             Decision::Wake { reply, burst } => {
-                self.shared.lan.send(&burst);
-                self.watch(&enrollment, request.tag, request.session, reply.nonce);
-                reply
+                if self.shared.lan.send(&burst) == 0 {
+                    self.shared.relay.lock().unwrap().burst_failed(reply.nonce)
+                } else {
+                    self.watch(&enrollment, request.tag, request.session, reply.nonce);
+                    reply
+                }
             }
         };
         self.shared.status.lock().unwrap().last_wake =

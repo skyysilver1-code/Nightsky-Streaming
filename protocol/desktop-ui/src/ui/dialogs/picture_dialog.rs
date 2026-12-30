@@ -56,7 +56,7 @@ struct Card<'a> {
 pub(in crate::ui) fn picture_of(
     host: &Host,
     game: GameTarget,
-    sources: &[Source<'_>],
+    games: &[crate::config::Favourite],
     only_here: bool,
 ) -> Option<PictureOf> {
     let (app, title, looked_up) = match game {
@@ -76,9 +76,10 @@ pub(in crate::ui) fn picture_of(
             (app as u32, &entry.name, known)
         }
     };
-    let copies: Vec<PcApp> = hide_keys_of(host, game, sources)
-        .into_iter()
+    let copies: Vec<PcApp> = games
+        .iter()
         .filter(|copy| !only_here || (&copy.host, copy.app_id) == (&host.record.unique_id, app))
+        .cloned()
         .map(PcApp::from)
         .filter(PcApp::is_known)
         .collect();
@@ -133,7 +134,8 @@ impl Launcher {
     fn open_cover_key(&mut self, of: PictureOf) {
         let page = self.screen;
         self.open_settings();
-        self.settings_view.open_whole(en("Advanced"));
+        self.settings_view.from_layered = false;
+        self.settings_view.open_whole(en("Expert"));
         self.restore_key = Some(settings::COVER_KEY_LINK.to_owned());
         self.picture_waits = Some((page, of));
     }
@@ -239,7 +241,25 @@ fn covers_page(
         let top = ui.cursor().top();
         own_choices(ui, view, commands, choice, flow, files);
         ui.add_space(space::XL);
-        ui.label(quiet("SteamGridDB", semibold(text::LABEL)));
+        if choice.listing == Listing::NoKey {
+            if line(
+                ui,
+                "provider",
+                Some(Icon::Search),
+                "SteamGridDB",
+                None,
+                true,
+            )
+            .clicked()
+            {
+                choice.show_provider_setup = !choice.show_provider_setup;
+            }
+            if !choice.show_provider_setup {
+                return;
+            }
+        } else {
+            ui.label(quiet("SteamGridDB", semibold(text::LABEL)));
+        }
         ui.add_space(space::S);
         let was = act_of(ui, choice, flow, commands, now);
         if !matches!(was, Act::None) {

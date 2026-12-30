@@ -2,7 +2,38 @@
 
 use super::*;
 
+#[cfg(any(target_os = "ios", test))]
+fn touch_menu(
+    target: u64,
+    title: &str,
+    rows: &[MenuRow],
+    show: crate::platform_hooks::GameSheet,
+) -> Option<MenuOutcome> {
+    // A row that becomes unavailable while UIKit dismisses its sheet must never run
+    // the action now at the same index. Leave more complex rows to the common menu.
+    if rows
+        .iter()
+        .any(|row| row.blocked.is_some() || row.submenu.is_some())
+    {
+        return None;
+    }
+    let labels: Vec<_> = rows
+        .iter()
+        .map(|row| (tr(row.label), row.destructive))
+        .collect();
+    let identity = egui::util::hash((target, title, &labels));
+    match show(identity, title, &labels, tr("Cancel"))? {
+        MenuOutcome::Chosen(i) if i >= rows.len() => Some(MenuOutcome::Dismissed),
+        outcome => Some(outcome),
+    }
+}
+
 impl Launcher {
+    #[cfg(any(target_os = "ios", test))]
+    pub fn uses_touch_menus(&self) -> bool {
+        self.ios && self.input_source == crate::input_source::InputSource::None
+    }
+
     pub(super) fn draw_host_dialog(
         &mut self,
         ctx: &egui::Context,
@@ -144,23 +175,24 @@ impl Launcher {
                 }
             }
             Dialog::PcSheet { current } => {
-                let (outcome, took) = pc_sheet(
-                    ctx,
-                    self.menu_anchor,
-                    &view.hosts.list,
-                    *current,
-                    focus_first,
-                );
+                let hosts: Vec<_> = view
+                    .hosts
+                    .list
+                    .iter()
+                    .filter(|h| self.in_library(h))
+                    .collect();
+                let (outcome, took) =
+                    pc_sheet(ctx, self.menu_anchor, &hosts, *current, focus_first);
                 focused = took;
                 match outcome {
-                    MenuOutcome::Chosen(n) if n == view.hosts.list.len() => {
+                    MenuOutcome::Chosen(n) if n == hosts.len() => {
                         next = Some(Dialog::AddHost {
                             text: String::new(),
                             error: None,
                         });
                     }
                     MenuOutcome::Chosen(n) => {
-                        let host = &view.hosts.list[n];
+                        let host = hosts[n];
                         // The switcher chooses a PC. Waking it or resuming a game is a separate
                         // action, including when switching between Games and Work.
                         host_clicked(host, false, commands);
@@ -184,6 +216,10 @@ impl Launcher {
                     .map(|menu| (host, menu))
                 }) {
                     Some((host, (title, mut actions))) => {
+                        self.read_monitors(ctx, host, "menu", commands);
+                        if self.has_play_on_row(ctx, host, game) {
+                            actions.insert(1, GameAction::PlayOn);
+                        }
                         if super::super::settings::starts_games(self.tv) {
                             actions.extend(open_on_start_action(
                                 host,
@@ -192,11 +228,15 @@ impl Launcher {
                                 self.open_game.as_ref(),
                             ));
                         }
-                        let sources: Vec<Source> = view.hosts.list.iter().map(Source::of).collect();
+                        let sources = self.library_sources(view.hosts);
                         // From a PC's own list it is for that PC's app alone.
                         let only_here = matches!(self.screen, Screen::Apps(_));
-                        let picture = picture_of(host, game, &sources, only_here)
-                            .filter(|_| self.offers_pictures());
+                        let games = self
+                            .offers_pictures()
+                            .then(|| hide_keys_of(self, host, game, &sources));
+                        let picture = games
+                            .as_deref()
+                            .and_then(|keys| picture_of(host, game, keys, only_here));
                         if picture.is_some() {
                             actions.push(GameAction::Picture);
                         }
@@ -239,18 +279,39 @@ impl Launcher {
                                         app.control,
                                     ))
                                 }),
-                            GameTarget::Library { .. } => None,
+                            // The monitors land while the menu is open and add a row.
+                            GameTarget::Library { app, .. } => Some(egui::util::hash((id, app))),
                         };
-                        let (outcome, took) = popover(
-                            ctx,
-                            "game-menu",
-                            self.menu_anchor,
-                            &title,
-                            None,
-                            &rows,
-                            None,
-                            PopoverOptions::first(focus_first, target),
-                        );
+                        #[cfg(any(target_os = "ios", test))]
+                        let native = if self.uses_touch_menus() {
+                            touch_menu(
+                                egui::util::hash((game, running_target(host), target)),
+                                &title,
+                                &rows,
+                                crate::platform_hooks::hooks().game_sheet,
+                            )
+                        } else {
+                            None
+                        };
+                        #[cfg(not(any(target_os = "ios", test)))]
+                        let native = None;
+                        let (outcome, took) = if let Some(result) = native {
+                            if result == MenuOutcome::Open {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                            }
+                            (result, true)
+                        } else {
+                            popover(
+                                ctx,
+                                "game-menu",
+                                self.menu_anchor,
+                                &title,
+                                None,
+                                &rows,
+                                None,
+                                PopoverOptions::first(focus_first, target),
+                            )
+                        };
                         focused = took;
                         match outcome {
                             MenuOutcome::Chosen(n) => {
@@ -260,7 +321,9 @@ impl Launcher {
                                 }
                                 close = next.is_none();
                                 if matches!(actions[n], GameAction::Hide | GameAction::Unhide) {
-                                    let games = hide_keys_of(host, game, &sources);
+                                    let games = games.unwrap_or_else(|| {
+                                        hide_keys_of(self, host, game, &sources)
+                                    });
                                     commands.push(Command::SetHidden {
                                         games,
                                         hidden: actions[n] == GameAction::Hide,
@@ -305,11 +368,43 @@ impl Launcher {
                     None => close = true,
                 }
             }
+            Dialog::MonitorMenu { host, game, play } => {
+                let (id, game, play) = (*host, *game, *play);
+                // None once the PC is gone, or down to one monitor.
+                let shown = view
+                    .hosts
+                    .get(id)
+                    .map(|host| (host, self.monitors_for(host, game)))
+                    .filter(|(_, monitors)| !monitors.is_empty());
+                if let Some((host, monitors)) = shown {
+                    self.read_monitors(ctx, host, "monitors", commands);
+                    let picked = host.record.launch_monitor.as_deref();
+                    let (outcome, took) =
+                        monitor_sheet(ctx, self.menu_anchor, monitors, picked, focus_first);
+                    focused = took;
+                    match outcome {
+                        MenuOutcome::Chosen(n) => {
+                            commands.push(Command::PickMonitor {
+                                host: id,
+                                monitor: n.checked_sub(1).map(|n| monitors[n].id.clone()),
+                            });
+                            if play {
+                                next = self.play_from_menu(host, game, commands);
+                            }
+                            close = next.is_none();
+                        }
+                        MenuOutcome::Dismissed => close = true,
+                        MenuOutcome::Open => {}
+                    }
+                } else {
+                    close = true;
+                }
+            }
             Dialog::HomeView => {
                 // A row steps through its choices and Home changes behind the menu at once, so
                 // the menu stays open to try the next.
                 let s = &self.settings;
-                let sources: Vec<Source> = view.hosts.list.iter().map(Source::of).collect();
+                let sources = self.library_sources(view.hosts);
                 let library = self.library.get(&sources, &self.hidden_games);
                 let entries = library.shown();
                 let groups = console::offered_groups(entries);
@@ -363,7 +458,7 @@ impl Launcher {
                 // at once.
                 let host_id = *host;
                 let s = &self.settings;
-                let sources: Vec<Source> = view.hosts.list.iter().map(Source::of).collect();
+                let sources = self.library_sources(view.hosts);
                 let library = self.library.get(&sources, &self.hidden_games);
                 let sorts = match host_id {
                     Some(id) => console::pc_offered_sorts(
@@ -828,7 +923,11 @@ impl Launcher {
                             focused = true;
                         }
                         if ok.clicked() {
-                            apply_preset(&mut self.settings, preset);
+                            apply_preset(
+                                &mut self.settings,
+                                preset,
+                                self.display.reported_refresh_hz(),
+                            );
                             (self.custom_size, self.custom_fps) = (None, None);
                             commands.push(Command::SaveSettings);
                             close = true;
@@ -879,5 +978,33 @@ impl Launcher {
         }
         flow.focused |= focused;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_sheet_keeps_quit_destructive_and_rejects_stale_choices() {
+        let mut rows = vec![
+            GameAction::Play.row(false, false),
+            GameAction::End.row(false, false),
+        ];
+        let choice = touch_menu(1, "Game", &rows, |_, title, labels, cancel| {
+            assert_eq!(title, "Game");
+            assert_eq!(labels, &[(tr("Play"), false), (tr("Quit game"), true)]);
+            assert_eq!(cancel, tr("Cancel"));
+            Some(MenuOutcome::Chosen(1))
+        });
+        assert_eq!(choice, Some(MenuOutcome::Chosen(1)));
+        rows.pop();
+        let stale = touch_menu(1, "Game", &rows, |_, _, _, _| Some(MenuOutcome::Chosen(1)));
+        assert_eq!(stale, Some(MenuOutcome::Dismissed));
+        rows[0].blocked = Some("offline");
+        assert_eq!(
+            touch_menu(1, "Game", &rows, |_, _, _, _| unreachable!()),
+            None
+        );
     }
 }

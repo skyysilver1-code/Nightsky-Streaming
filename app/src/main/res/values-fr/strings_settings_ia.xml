@@ -5,7 +5,7 @@
     <string name="settings_display_no_upscaling">Pas de mise à l’échelle</string>
     <string name="settings_section_audio">Audio</string>
     <string name="settings_section_streaming">Streaming</string>
-    <string name="settings_section_streaming_summary">Superposition, picture-in-picture et reprise réseau</string>
+    <string name="settings_section_streaming_summary">Superposition, incrustation vidéo et reprise réseau</string>
     <string name="settings_category_refresh">Fréquence de rafraîchissement</string>
     <string name="settings_category_image">Image</string>
     <string name="settings_category_pc_display">Écran du PC</string>
@@ -22,6 +22,6 @@
     <string name="resolution_screen_cutout">Taille de l’écran, hors encoche de la caméra (%1$s)</string>
     <string name="resolution_screen_portrait">Taille de l’écran, portrait (%1$s)</string>
     <string name="resolution_screen_cutout_portrait">Taille de l’écran, portrait, hors encoche de la caméra (%1$s)</string>
-    <string name="fps_screen">Fréquence de rafraîchissement de l’écran (%1$d FPS)</string>
+    <string name="fps_screen">Fréquence de rafraîchissement de l’écran (%1$d fps)</string>
     <string name="resolution_screen_percent">%1$s de la taille de l’écran (%2$s)</string>
 </resources>

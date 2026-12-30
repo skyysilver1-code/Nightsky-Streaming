@@ -99,6 +99,16 @@ final class MediaCodecReconfigure {
         return new int[] {streamWidth, streamHeight};
     }
 
+    /** The size of the pictures that came, without packing or padding; {0, 0} before the decoder said it. */
+    int[] receivedSize() {
+        Packed444 packing = r.packing;
+        if (packing != null) return new int[] {packing.width, packing.height};
+        // PyroWave decodes at the stream's size and has no decoder output format.
+        if ((r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0) return getStreamSize();
+        PictureSize size = pictureSize;
+        return size == null ? new int[2] : new int[] {size.width, size.height};
+    }
+
     // A decoder that can change size mid-stream, or null: PyroWave (its Vulkan path sizes its
     // planes once), decoders without adaptive playback, and Android 7.1 and older, whose H.264
     // SPS fixups assume the first size.
@@ -273,12 +283,14 @@ final class MediaCodecReconfigure {
             if (resize != null) restart = applyResize(resize);
             if (frameRate) {
                 // An operating rate that is the stream's own (MediaTek TVs, full frame rate) follows it.
-                if (streamRateIsOperatingRate(r.configuredFormat) &&
-                        r.configuredFormat.getInteger(MediaFormat.KEY_OPERATING_RATE) != r.refreshRate) {
+                Integer operatingRate = CustomDecoderFlags.tryGetInteger(r.configuredFormat, MediaFormat.KEY_OPERATING_RATE);
+                if (r.operatingRateFollowsStream &&
+                        operatingRate != null && operatingRate != r.refreshRate) {
                     r.configuredFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, r.refreshRate);
                     sendOperatingRate(r.refreshRate);
                 }
-                r.configuredFormat.setInteger(MediaFormat.KEY_FRAME_RATE, r.refreshRate);
+                // Recovery reuses this format, including an explicit removal of frame-rate.
+                if (!r.customFrameRate) r.configuredFormat.setInteger(MediaFormat.KEY_FRAME_RATE, r.refreshRate);
                 syncVulkanFrameRate();
                 Display display = r.outputDisplay;
                 if (display != null) {
@@ -417,6 +429,7 @@ final class MediaCodecReconfigure {
         }
         LimeLog.info("Stream size changed from " + streamWidth + "x" + streamHeight + " to " +
                 shown[0] + "x" + shown[1] + " (asked for " + r.expectedWidth + "x" + r.expectedHeight + ")");
+        r.frameLatencyStats.resetDisplayedIntervals();
         streamWidth = shown[0];
         streamHeight = shown[1];
         MediaCodecDecoderRenderer.StreamSizeListener listener = streamSizeListener;

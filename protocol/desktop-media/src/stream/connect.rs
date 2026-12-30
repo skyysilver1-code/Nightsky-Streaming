@@ -6,7 +6,7 @@ use super::*;
 use nightjar_core::connect::{
     launch as core_launch, lifecycle as core_lifecycle, preflight as core_preflight,
 };
-use nightjar_policy::connect_text::{HttpCauseKey, StageKey, StartCauseKey};
+use nightjar_policy::connect_text::{HttpCauseKey, LaunchFailureKind, StageKey, StartCauseKey};
 
 mod attempts;
 pub use attempts::Attempts;
@@ -103,7 +103,7 @@ pub use nightjar_desktop_config::failure_text::{jumbo_untested_text, termination
 pub use nightjar_policy::launch::host_ended_stream;
 
 pub fn connect_timeout_text() -> String {
-    tr("The graphics driver or a video decoder stopped answering while Nightjar started the stream, so Nightjar stopped waiting. Connect again; if it keeps happening, update or reinstall the graphics driver.").to_owned()
+    tr("Nightjar timed out waiting for video on this device. The graphics driver or video decoder stopped responding.").to_owned()
 }
 
 fn http_cause(error: &nightjar_core::http::Error) -> Option<&'static str> {
@@ -159,6 +159,7 @@ fn map_connect_error(e: nightjar_core::connect::ConnectError) -> ConnectError {
         message,
         retryable: e.retryable,
         asks_replace: e.asks_replace,
+        refusal: None,
         moved_to: e.moved_to,
         packed_refused: e.packed_refused,
         cause,
@@ -386,7 +387,7 @@ pub(super) fn pyrowave_link_text(
     fps: u32,
 ) -> String {
     trf(
-        "PyroWave at {}×{}, {} fps asks for {} Mbps; that may be more than this link carries ({} Mbps). Lower the resolution or frame rate, or use HEVC or AV1.",
+        "PyroWave at {} × {} and {} fps needs {} Mbps, which may exceed your connection’s {} Mbps.",
         &[
             &width,
             &height,
@@ -414,6 +415,7 @@ pub(super) fn session_config(
         location,
         network_grace: Duration::from_millis(u64::from(settings.network_grace_ms)),
         input_only: role == AppRole::InputOnly,
+        speakers_only: false,
         remote_monitor: role == AppRole::RemoteMonitor,
         unbatched_input: true,
         network_priority: true,
@@ -424,6 +426,7 @@ pub(super) fn session_config(
         } else {
             nightjar_policy::settings_catalog_gen::DECODE_QUEUE_FRAMES_DEFAULT as usize
         },
+        idr_request_interval: Duration::ZERO,
         roaming: roaming_config(settings, watching),
         frame_warp: None,
         // Set by the caller from the host's CursorShapeVersion once serverinfo is known.
@@ -509,6 +512,7 @@ pub(super) fn keep_roam_watch(shared: &Shared, watch: Option<crate::network::Roa
 
 pub(super) fn rejoin(mut plan: LaunchPlan, role: AppRole) -> Option<LaunchPlan> {
     plan.confirm_replace = false;
+    plan.pause_and_play = None;
     plan.join = false;
     plan.reconnecting = true;
     plan.resume = role == AppRole::Stream;
@@ -537,7 +541,7 @@ pub(crate) fn automatic_rejoin(
     retry_now: bool,
     had_video: bool,
 ) -> Option<LaunchPlan> {
-    let on_its_own = if plan.mic_only {
+    let on_its_own = if plan.audio_only.is_some() {
         auto_reconnect
     } else {
         reconnects_automatically(auto_reconnect, away, role)
@@ -627,21 +631,30 @@ pub(super) fn asks_replace(
     role: AppRole,
     error: &nightjar_core::http::Error,
 ) -> bool {
-    core_lifecycle::asks_replace(plan.resume, plan.confirm_replace, role, error)
+    plan.pause_and_play.is_none()
+        && core_lifecycle::asks_replace(plan.resume, plan.confirm_replace, role, error)
 }
 
-pub fn plays_714() -> bool {
+/// Whether the output named `output` (empty: the default one) plays 7.1.4.
+pub fn plays_714(output: &str) -> bool {
     #[cfg(windows)]
-    return wasapi::plays_714();
+    return wasapi::plays_714(output);
     #[cfg(not(windows))]
-    false
+    {
+        let _ = output;
+        false
+    }
 }
 
-pub fn offers_714() -> bool {
+/// [`plays_714`] for the audio setting, which asks every frame.
+pub fn offers_714(output: &str) -> bool {
     #[cfg(windows)]
-    return wasapi::offered();
+    return wasapi::offered(output);
     #[cfg(not(windows))]
-    false
+    {
+        let _ = output;
+        false
+    }
 }
 
 pub(super) fn audio_configuration(
@@ -668,6 +681,10 @@ pub(super) fn placed_audio(channels: u8) -> AudioConfiguration {
 }
 
 pub use super::host_client_for;
+
+pub(super) fn pause_unavailable_text() -> String {
+    tr("The PC can’t keep both games open right now.").to_owned()
+}
 
 pub(super) fn not_paired_text() -> String {
     tr("This PC is not paired.").into()

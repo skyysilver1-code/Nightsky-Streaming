@@ -1,6 +1,8 @@
 //! Unit tests for SDL3 keyboard and gamepad shortcut dispatch.
 
 use super::*;
+use std::collections::HashSet;
+use nightjar_core::input::{InputError, InputQueue, packets::modifier};
 use crate::shortcuts::{
     chord_for, hotkey_bindings, hotkeys, isolate_thread_hotkeys_for_test, keys_in, record_hotkey,
     reset_hotkey, set_hotkeys, turn_off_hotkey, Action, Chord, Key, Scope, HOTKEY_ACTIONS,
@@ -54,20 +56,22 @@ fn chords_keep_held_keys_and_reject_a_full_queue_before_pressing_anything() {
 }
 
 /// The Game Bar tiles send Windows' own chords: Win down, Alt down for Record that, G down, then
-/// up in reverse.
+/// up in reverse. The security screen's tile sends Ctrl+Alt+Del the same way.
 #[test]
-fn the_game_bar_tiles_press_win_g_and_win_alt_g() {
+fn the_windows_tiles_press_their_chords_and_release_them_in_reverse() {
     use nightjar_core::input::InputEvent;
     let caps = nightjar_core::control::HostCapabilities { app_version: [7, 1, 0, -1], ..Default::default() };
     let mut queue = InputQueue::new(&caps);
     let mut packets = Vec::new();
     queue.drain(std::time::Instant::now(), false, &mut packets);
     let built_in = |id: &str| nightjar_policy::shortcuts::BUILT_INS.iter().find(|b| b.id == id).unwrap().keys;
-    let (win, alt) = (modifier::META, modifier::ALT);
+    let (win, ctrl, alt) = (modifier::META, modifier::CTRL, modifier::ALT);
     for (id, events) in [
         ("game_bar", vec![(0x5B, true, win), (0x47, true, win), (0x47, false, win), (0x5B, false, 0)]),
         ("record_that", vec![(0x5B, true, win), (0xA4, true, win | alt), (0x47, true, win | alt),
             (0x47, false, win | alt), (0xA4, false, win), (0x5B, false, 0)]),
+        ("security_screen", vec![(0xA2, true, ctrl), (0xA4, true, ctrl | alt), (0x2E, true, ctrl | alt),
+            (0x2E, false, ctrl | alt), (0xA4, false, ctrl), (0xA2, false, 0)]),
     ] {
         packets.clear();
         let keys: Vec<String> = built_in(id).iter().map(|k| k.to_string()).collect();
@@ -197,7 +201,7 @@ fn a_repeated_chord_leaves_the_later_action_without_one() {
 fn the_last_way_out_cannot_be_turned_off() {
     isolate_thread_hotkeys_for_test();
     turn_off_hotkey("quit").unwrap();
-    assert_eq!(turn_off_hotkey("stream_menu"), Err(tr("Keep a hotkey for Control Center or Disconnect.").to_owned()));
+    assert_eq!(turn_off_hotkey("stream_menu"), Err(tr("Keep a hotkey for Control Center or Leave.").to_owned()));
     assert!(hotkeys().iter().find(|b| b.id == "stream_menu").unwrap().keys.is_some());
     for id in ["help", "capture", "mouse_mode", "overlay", "send_clipboard", "fetch_clipboard", "fullscreen", "minimize"] {
         turn_off_hotkey(id).unwrap();
@@ -329,4 +333,43 @@ fn desktop_stream_passes_monitor_switch_f1_to_f12_chords_through() {
     }
     assert_eq!(key_action(Scope::Launcher, SDL_SCANCODE_F12, SDL_KMOD_NONE), Some(Action::Screenshot));
     assert_eq!(key_action(Scope::Launcher, SDL_SCANCODE_F12, SDL_KMOD_NUM), Some(Action::Screenshot));
+}
+
+#[test]
+fn numbered_macros_start_after_the_last_modifier_and_zero_cancels() {
+    isolate_thread_hotkeys_for_test();
+    let mods = SDL_Keymod(SDL_KMOD_LCTRL.0 | SDL_KMOD_RALT.0 | SDL_KMOD_LSHIFT.0);
+    assert_eq!(macro_digit(SDL_SCANCODE_1, SDL_KMOD_LCTRL), None);
+    assert_eq!(macro_digit(SDL_SCANCODE_1, mods | SDL_KMOD_LGUI), None);
+    assert_eq!(macro_digit(SDL_SCANCODE_0, mods), Some(0));
+    let saved = policy::Shortcuts::parse(r#"{"data":[{"id":"x","name":"X","steps":[{"keys":["A"]},{"keys":["B"]}]}]}"#).unwrap();
+    let mut hotkey = MacroHotkey::default();
+    let mut queue = InputQueue::new(&Default::default());
+    let keys = HashSet::new();
+    let now = std::time::Instant::now();
+    for n in 1..=9 {
+        let scan = SDL_Scancode(SDL_SCANCODE_1.0 + n - 1);
+        assert_eq!(macro_digit(scan, mods), Some(n as usize));
+        assert_eq!(key_action(Scope::Stream, scan, mods), None);
+        let target = Some(&saved.data[0]);
+        assert!(!hotkey.queue_macro(target, false, false));
+        assert!(hotkey.queue_macro(target, true, false));
+        assert!(hotkey.finish_macro_hotkey(SDL_KMOD_LSHIFT).is_none());
+        let shortcut = hotkey.finish_macro_hotkey(SDL_Keymod(0)).unwrap();
+        assert!(hotkey.finish_macro_hotkey(SDL_Keymod(0)).is_none());
+        let mut playback = Playback::new(&shortcut, now).unwrap();
+        let before = queue.len();
+        playback.advance(now, false, &keys, &mut queue).unwrap();
+        assert_eq!(queue.len(), before + 1);
+        assert!(hotkey.queue_macro(None, true, true));
+        playback.advance(now, true, &keys, &mut queue).unwrap();
+        assert_eq!(queue.len(), before + 2);
+        assert!(playback.finished());
+    }
+    assert!(hotkey.queue_macro(Some(&saved.data[0]), true, false));
+    assert!(hotkey.queue_macro(None, true, false));
+    assert!(hotkey.finish_macro_hotkey(SDL_Keymod(0)).is_none());
+    assert!(!hotkey.queue_macro(None, true, false));
+    record_hotkey("quit", &["CTRL".into(), "ALT".into(), "SHIFT".into(), "1".into()]).unwrap();
+    assert_eq!(key_action(Scope::Stream, SDL_SCANCODE_1, mods), Some(Action::Disconnect));
 }

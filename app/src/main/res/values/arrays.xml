@@ -132,6 +132,29 @@
         <item>hdr10</item>
     </string-array>
 
+    <string-array name="gamepad_radial_wheel_button_names" translatable="false">
+        <item>@string/radial_wheel_button_start</item>
+        <item>@string/radial_wheel_button_guide</item>
+    </string-array>
+    <string-array name="gamepad_radial_wheel_button_values" translatable="false">
+        <item>start</item>
+        <item>guide</item>
+    </string-array>
+
+    <!-- The order is FrameGenerationChoice's. -->
+    <string-array name="frame_generation_choice_names" translatable="false">
+        <item>@string/upscaling_off</item>
+        <item>@string/hdr_format_auto</item>
+        <item>@string/frame_generation_choice_own</item>
+        <item>@string/frame_generation_choice_chip</item>
+    </string-array>
+    <string-array name="frame_generation_choice_values" translatable="false">
+        <item>off</item>
+        <item>automatic</item>
+        <item>own</item>
+        <item>chip</item>
+    </string-array>
+
     <string-array name="mobile_bitrate_names" translatable="false">
         <item>@string/mobile_bitrate_off</item>
         <item>3 Mbps</item>
@@ -215,6 +238,22 @@
         <item>speaker</item>
         <item>bluetooth</item>
         <item>usb</item>
+    </string-array>
+    <string-array name="sound_buffer_names">
+        <item>@string/sound_buffer_auto</item>
+        <item>@string/sound_buffer_20</item>
+        <item>@string/sound_buffer_40</item>
+        <item>@string/sound_buffer_60</item>
+        <item>@string/sound_buffer_80</item>
+        <item>@string/sound_buffer_120</item>
+    </string-array>
+    <string-array name="sound_buffer_values" translatable="false">
+        <item>auto</item>
+        <item>20</item>
+        <item>40</item>
+        <item>60</item>
+        <item>80</item>
+        <item>120</item>
     </string-array>
     <string-array name="stylus_button_action_names">
         <item>@string/stylus_action_default</item>
@@ -307,6 +346,16 @@
         <item>boost</item>
         <item>off</item>
         <item>tv_full_rate</item>
+    </string-array>
+    <string-array name="direct_to_screen_names">
+        <item>@string/direct_to_screen_on</item>
+        <item>@string/direct_to_screen_fastest</item>
+        <item>@string/hevc_low_latency_off</item>
+    </string-array>
+    <string-array name="direct_to_screen_values" translatable="false">
+        <item>on</item>
+        <item>fastest</item>
+        <item>off</item>
     </string-array>
     <string-array name="low_latency_release_mode_names">
         <item>@string/low_latency_release_standard</item>

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="settings_section_advanced">Додатково</string>
-    <string name="settings_advanced_summary">Декодування, сумісність і обкладинки</string>
+    <string name="settings_section_advanced">Для експертів</string>
+    <string name="settings_advanced_summary">Відеокодек, декодування та сумісність</string>
     <string name="settings_section_debug">Налагодження</string>
     <string name="settings_debug_summary">Усунення несправностей і діагностика</string>
     <string name="settings_custom">Власні</string>
@@ -15,6 +15,7 @@
     <string name="stream_bitrate_manual">Задати бітрейт</string>
     <string-array name="stream_preset_names">
         <item>Нативний (рекомендовано)</item>
+        <item>Текст на ПК</item>
         <item>Ентузіаст</item>
         <item>Плавно на телевізорі</item>
         <item>Wi-Fi / Поза домом</item>

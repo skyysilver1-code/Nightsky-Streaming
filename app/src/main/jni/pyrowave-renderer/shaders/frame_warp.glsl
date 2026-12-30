@@ -55,6 +55,13 @@ vec2 frameWarpProbe(vec2 uv, vec2 p, out float fade) {
     return uv;
 }
 
+#ifdef FRAME_GEN_SET
+// The mask keeps this pixel in place, so frame generation leaves it there too
+bool frameWarpHud = false;
+float historyLuma(vec2 p, vec2 reflected);
+float historyCorrection = 0.0;
+#endif
+
 // The position to sample for `uv`, and in `fade` what to multiply the colour by
 vec2 frameWarpUv(vec2 uv, out float fade) {
     fade = 1.0;
@@ -63,7 +70,12 @@ vec2 frameWarpUv(vec2 uv, out float fade) {
     if (frameWarp.shift.x == 0.0 && frameWarp.shift.y == 0.0
         && frameWarp.v2.z == 0.0 && frameWarp.v2.w == 0.0) return uv;
     if (frameWarp.shift.z > 0.5) {
-        if (texture(u_hud, uv).r > 0.5) return uv;
+        if (texture(u_hud, uv).r > 0.5) {
+#ifdef FRAME_GEN_SET
+            frameWarpHud = true;
+#endif
+            return uv;
+        }
     }
     // From the picture's centre, turned in 3D via exact rotational homography
     // (nightjar_core's frame_warp::source_homography): uv - frameWarp.shift.xy for a flat picture
@@ -77,6 +89,9 @@ vec2 frameWarpUv(vec2 uv, out float fade) {
     // probe looks for it a few cells back along the shift, and without it this pixel stays where it
     // is rather than drawing the HUD a second time beside itself.
     if (frameWarp.shift.z > 0.5 && texture(u_hud, source).r > 0.5) return frameWarpProbe(uv, p, fade);
+#ifdef FRAME_GEN_SET
+    historyCorrection = historyLuma(p, source);
+#endif
     fade = edgeFade;
     return source;
 }

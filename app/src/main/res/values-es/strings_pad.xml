@@ -127,7 +127,7 @@
     <string name="pad_picker_gamepad">Botones de mando</string>
     <string name="pad_edit_auto_hide_desktop">Ocultar automáticamente en sesiones de escritorio</string>
     <string name="pad_haptic_title">Háptica</string>
-    <string name="pad_haptic_inherit">Predeterminado</string>
+    <string name="pad_haptic_inherit">Usar valor predeterminado</string>
     <string name="pad_haptic_off">Desactivada</string>
     <string name="pad_haptic_light">Suave</string>
     <string name="pad_haptic_medium">Media</string>
@@ -191,4 +191,19 @@
     <string name="pad_preset_history_landscape">Horizontal</string>
     <string name="pad_preset_history_portrait">Vertical</string>
     <string name="pad_preset_undo_delete">Deshacer eliminación de \"%1$s\"</string>
+    <string name="pad_group">Grupo de botones</string>
+    <string name="pad_group_press">Abrir un grupo y cerrarlo tras una pulsación</string>
+    <string name="pad_group_outside">Abrir un grupo y mantenerlo abierto hasta tocar fuera</string>
+    <string name="pad_group_close">Cerrar grupo</string>
+    <string name="pad_picture">Imagen</string>
+    <string name="pad_picture_choose">Elegir una imagen</string>
+    <string name="pad_picture_after_stream">Elige una imagen en el editor de diseño cuando termine la transmisión.</string>
+    <string name="pad_picture_warning">Guarda primero el diseño. Cambiar de aplicación puede terminar la transmisión.</string>
+    <string name="pad_picture_failed">No se puede usar esta imagen. Prueba con un JPEG o PNG más pequeño.</string>
+    <string name="pad_picture_full">No hay espacio para más imágenes de botones.</string>
+    <string name="pad_slider">Deslizador</string>
+    <string name="pad_slider_vertical">Deslizador vertical</string>
+    <string name="pad_slider_spring">Volver al soltar</string>
+    <string name="pad_slider_lt">Gatillo izquierdo</string>
+    <string name="pad_slider_rt">Gatillo derecho</string>
 </resources>

@@ -15,12 +15,14 @@ pub mod collections;
 pub mod color_lut;
 pub mod connect;
 pub mod console;
+pub mod controller_maps;
 pub mod display_profile;
 pub mod doctor_v2;
 pub mod echo;
 mod engine;
 pub mod extras;
 pub mod files;
+mod frame_gen;
 mod frame_warp;
 pub mod game_info;
 pub mod games_outside;
@@ -64,6 +66,7 @@ pub mod sharp_color;
 pub mod simple_profile;
 pub mod split_screen;
 mod slab;
+pub mod sound_memory;
 pub mod spatial_sound;
 pub mod stream_menu;
 pub mod stun;
@@ -132,6 +135,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
     color_range: jint,
     host_features: jint,
     input_only: jboolean,
+    speakers_only: jboolean,
     enable_mic: jboolean,
     haptics_pcm: jboolean,
     pyrowave_link_mbps: jint,
@@ -156,6 +160,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
     decode_queue_bound: jint,
     wifi_keep_awake_requested: jboolean,
     screen_rate_x100: jint,
+    ps_speaker_pcm: jboolean,
 ) -> jint {
     let Some(bridge) = bridge::get() else {
         platform::error("RustBridge.startConnection before init");
@@ -199,6 +204,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
     stream.experimental_packed_444 = packed444 == JNI_TRUE;
     stream.packed444_modes = packed444_modes as u8 & rubylight_protocol::packed444::ALL_MODES;
     stream.haptics_pcm = haptics_pcm == JNI_TRUE;
+    stream.ps_speaker_pcm = ps_speaker_pcm == JNI_TRUE;
     stream.pyrowave_records_supported = host_features & 1 != 0;
     stream.pyrowave_link_mbps = pyrowave_link_mbps.max(0);
     stream.pyrowave_pace_mbps = pyrowave_pace_mbps.max(0);
@@ -218,6 +224,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
         location: extras::location(streaming_remotely),
         network_grace: Duration::from_millis(network_grace_ms.max(0) as u64),
         input_only,
+        speakers_only: speakers_only == JNI_TRUE,
         remote_monitor: remote_monitor == JNI_TRUE,
         unbatched_input: unbatched_input == JNI_TRUE,
         network_priority: network_priority == JNI_TRUE,
@@ -225,6 +232,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
         receive_coalescing: receive_coalescing == JNI_TRUE,
         // 0 and anything out of range keep the 15-frame bound (`video::decode_queue_bound`).
         decode_queue_bound: usize::try_from(decode_queue_bound).unwrap_or(0),
+        idr_request_interval: Duration::ZERO,
         roaming: extras::roaming_config(roaming == JNI_TRUE, roaming_metered == JNI_TRUE),
         // Shifts pictures, so not for a stream without them or one that sends no input.
         frame_warp: frame_warp::for_stream(
@@ -403,6 +411,15 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_setWifiKeepAw
     enabled: jboolean,
 ) {
     engine::with_session((), |s| s.set_wifi_keepawake_uplink(enabled == JNI_TRUE));
+}
+
+/// The address of frame generation's C table for the native renderers (`frame_gen_api.h`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_frameGenApi(
+    _: JNIEnv,
+    _: JClass,
+) -> jlong {
+    frame_gen::api_address()
 }
 
 /// The address of the C table the native renderers call (`frame_warp_api.h`).

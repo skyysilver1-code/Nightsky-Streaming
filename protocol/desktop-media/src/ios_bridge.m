@@ -11,6 +11,10 @@
 #if TARGET_OS_IPHONE
 
 #import <AVFoundation/AVFoundation.h>
+#if TARGET_OS_TV
+#import <AVKit/AVKit.h>
+#import <CoreMedia/CoreMedia.h>
+#endif
 #import <CoreHaptics/CoreHaptics.h>
 #if !TARGET_OS_TV
 #import <CoreMotion/CoreMotion.h>
@@ -28,6 +32,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/utsname.h>
+#include <math.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -98,7 +103,7 @@ static UIScreen *nj_ios_screen_for_window(void *ui_window) {
     return nil;
 }
 
-static UIWindow *nj_ios_active_window(void *ui_window) {
+UIWindow *nj_ios_active_window(void *ui_window) {
     if (ui_window) {
         return (__bridge UIWindow *)ui_window;
     }
@@ -117,6 +122,33 @@ static UIWindow *nj_ios_active_window(void *ui_window) {
     }
     return nil;
 }
+
+#if TARGET_OS_TV
+// UIKit takes the app switcher snapshot before SDL can draw another frame.
+// Keep the sign-in code covered until the foreground launcher has redrawn.
+void nj_tv_cover_login(bool hide) {
+    static UIView *cover;
+    if (!hide) {
+        [cover removeFromSuperview];
+        cover = nil;
+    } else if (!cover) {
+        UIWindow *window = nj_ios_active_window(NULL);
+        if (!window) return;
+        cover = [[UIView alloc] initWithFrame:window.bounds];
+        cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        cover.backgroundColor = UIColor.blackColor;
+        cover.userInteractionEnabled = NO;
+        [window addSubview:cover];
+    }
+}
+#else
+bool nj_ios_exclude_backup(const char *path) {
+    @autoreleasepool {
+        NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+        return [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+}
+#endif
 
 bool nj_ios_display_info(void *ui_window, NJIosDisplayInfo *out) {
     if (!out) {
@@ -300,17 +332,27 @@ void nj_ios_finish_in_background(bool wanted) {
     }
     if (!wanted) {
         open = false;
-        [app endBackgroundTask:task];
+        UIBackgroundTaskIdentifier closing = task;
+        task = UIBackgroundTaskInvalid;
+        [app endBackgroundTask:closing];
         return;
     }
-    task = [app beginBackgroundTaskWithName:@"File transfer"
-                          expirationHandler:^{
-                              if (open) {
-                                  open = false;
-                                  [UIApplication.sharedApplication endBackgroundTask:task];
-                              }
-                          }];
-    open = task != UIBackgroundTaskInvalid;
+    __block UIBackgroundTaskIdentifier my_task = UIBackgroundTaskInvalid;
+    my_task = [app beginBackgroundTaskWithName:@"File transfer"
+                             expirationHandler:^{
+                                 UIBackgroundTaskIdentifier expired = my_task;
+                                 my_task = UIBackgroundTaskInvalid;
+                                 if (expired == UIBackgroundTaskInvalid) {
+                                     return;
+                                 }
+                                 if (open && task == expired) {
+                                     open = false;
+                                     task = UIBackgroundTaskInvalid;
+                                 }
+                                 [UIApplication.sharedApplication endBackgroundTask:expired];
+                             }];
+    task = my_task;
+    open = my_task != UIBackgroundTaskInvalid;
 #endif
 }
 
@@ -606,15 +648,149 @@ void nj_ios_request_orientation(void *ui_window, int32_t mode) {
 #endif // !TARGET_OS_TV
 
 // ---------------------------------------------------------------------------
+// Apple TV: the HDR display mode
+// ---------------------------------------------------------------------------
+
+#if TARGET_OS_TV
+void nj_tv_display(
+    void *ui_window, bool *eligible, bool *matching, float *headroom, float *max_fps
+) {
+    UIWindow *window = (__bridge UIWindow *)ui_window;
+    *eligible = AVPlayer.eligibleForHDRPlayback;
+    *matching = window.avDisplayManager.isDisplayCriteriaMatchingEnabled;
+    *headroom = (float)window.screen.currentEDRHeadroom;
+    if (max_fps) {
+        *max_fps = (float)window.screen.maximumFramesPerSecond;
+    }
+}
+
+// Requests a stream-aware display mode (exact dimensions, fractional refresh rate, and SDR Rec.709
+// vs HDR10 BT.2020/PQ dynamic range independently), or releases the request (`active == false`) so
+// Apple TV returns to its menu mode. tvOS honors it only as its Match Content settings allow.
+bool nj_tv_set_display_criteria(
+    void *ui_window, bool active, int32_t width, int32_t height, float refresh_hz, bool hdr
+) {
+    @autoreleasepool {
+        UIWindow *window = (__bridge UIWindow *)ui_window;
+        if (!window) {
+            return false;
+        }
+        if (!active) {
+            window.avDisplayManager.preferredDisplayCriteria = nil;
+            return true;
+        }
+        int32_t w = width > 0 ? width : 3840;
+        int32_t h = height > 0 ? height : 2160;
+        float rate = (refresh_hz >= 1.0f && isfinite(refresh_hz))
+            ? refresh_hz
+            : (float)window.screen.maximumFramesPerSecond;
+        NSDictionary *colour = hdr
+            ? @{
+                (__bridge id)kCMFormatDescriptionExtension_ColorPrimaries :
+                    (__bridge id)kCMFormatDescriptionColorPrimaries_ITU_R_2020,
+                (__bridge id)kCMFormatDescriptionExtension_TransferFunction :
+                    (__bridge id)kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ,
+                (__bridge id)kCMFormatDescriptionExtension_YCbCrMatrix :
+                    (__bridge id)kCMFormatDescriptionYCbCrMatrix_ITU_R_2020,
+            }
+            : @{
+                (__bridge id)kCMFormatDescriptionExtension_ColorPrimaries :
+                    (__bridge id)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+                (__bridge id)kCMFormatDescriptionExtension_TransferFunction :
+                    (__bridge id)kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+                (__bridge id)kCMFormatDescriptionExtension_YCbCrMatrix :
+                    (__bridge id)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
+            };
+        CMVideoFormatDescriptionRef format = NULL;
+        OSStatus status = CMVideoFormatDescriptionCreate(
+            kCFAllocatorDefault, kCMVideoCodecType_HEVC, w, h,
+            (__bridge CFDictionaryRef)colour, &format);
+        if (status != noErr) {
+            fprintf(stderr, "nightjar: Apple TV display criteria: no format description (%d)\n", (int)status);
+            return false;
+        }
+        AVDisplayCriteria *criteria =
+            [[AVDisplayCriteria alloc] initWithRefreshRate:rate formatDescription:format];
+        CFRelease(format);
+        if (!criteria) {
+            return false;
+        }
+        window.avDisplayManager.preferredDisplayCriteria = criteria;
+        return true;
+    }
+}
+#endif // TARGET_OS_TV
+
+// ---------------------------------------------------------------------------
 // AVAudioSession, Mic Permission, Interruption & Route Change Tracking
 // ---------------------------------------------------------------------------
 
 static _Atomic uint64_t g_audio_route_gen = 1;
 static _Atomic bool g_audio_interrupted = false;
 static _Atomic bool g_audio_session_wanted = false;
+static _Atomic bool g_audio_last_with_mic = false;
+static _Atomic bool g_audio_last_allow_bt = false;
 // Counts every configuration, the end of the session and its return after an interruption, so an
 // older retry stops.
 static _Atomic unsigned g_audio_session_gen = 0;
+
+bool nj_ios_audio_configure(bool with_mic, bool allow_bluetooth);
+#if !TARGET_OS_TV
+// True while the active stream uses the microphone with Bluetooth HFP disabled, so route changes
+// and interruption recovery keep the built-in microphone pinned whenever no wired headset or USB
+// microphone is connected, while stereo audio stays on A2DP.
+static _Atomic bool g_audio_prefer_builtin_mic = false;
+
+static void nj_ios_audio_clear_preferred_input(AVAudioSession *session) {
+    if (session.preferredInput != nil) {
+        NSError *err = nil;
+        if (![session setPreferredInput:nil error:&err]) {
+            NSLog(@"Nightjar AVAudioSession setPreferredInput(nil) failed: %@", err);
+        }
+    }
+}
+
+static void nj_ios_audio_apply_preferred_input(
+    AVAudioSession *session,
+    bool prefer_builtin,
+    bool skip_if_preferred
+) {
+    if (!prefer_builtin) {
+        nj_ios_audio_clear_preferred_input(session);
+        return;
+    }
+    AVAudioSessionPortDescription *builtin_mic = nil;
+    for (AVAudioSessionPortDescription *port in session.availableInputs) {
+        AVAudioSessionPort type = port.portType;
+        if ([type isEqualToString:AVAudioSessionPortHeadsetMic] ||
+            [type isEqualToString:AVAudioSessionPortUSBAudio]) {
+            // Preserve plugged-in wired headset and USB-C microphones by clearing any built-in
+            // override so iOS routes input to the external wired/USB microphone normally.
+            nj_ios_audio_clear_preferred_input(session);
+            return;
+        }
+        if (builtin_mic == nil && [type isEqualToString:AVAudioSessionPortBuiltInMic]) {
+            builtin_mic = port;
+        }
+    }
+    if (builtin_mic == nil) {
+        return;
+    }
+    bool already_preferred = [session.preferredInput.UID isEqualToString:builtin_mic.UID];
+    AVAudioSessionPortDescription *current_input = session.currentRoute.inputs.firstObject;
+    bool active_is_builtin =
+        [current_input.portType isEqualToString:AVAudioSessionPortBuiltInMic];
+    // Avoid re-triggering AVAudioSessionRouteChangeNotification when the built-in mic
+    // is already preferred and active (or on our own override notification).
+    if (already_preferred && (active_is_builtin || skip_if_preferred)) {
+        return;
+    }
+    NSError *err = nil;
+    if (![session setPreferredInput:builtin_mic error:&err]) {
+        NSLog(@"Nightjar AVAudioSession setPreferredInput(built-in mic) failed: %@", err);
+    }
+}
+#endif
 
 // A call that goes on refuses the session when the app returns, and its end tells nothing to a
 // session that was never active. Asks again every two seconds until the sound is ours or no longer
@@ -624,7 +800,7 @@ static void nj_ios_audio_ask_again(unsigned gen) {
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
         ^{
-            if (gen != atomic_load(&g_audio_session_gen)) {
+            if (gen != atomic_load(&g_audio_session_gen) || !atomic_load(&g_audio_session_wanted)) {
                 return;
             }
             AVAudioSession *session = [AVAudioSession sharedInstance];
@@ -636,6 +812,11 @@ static void nj_ios_audio_ask_again(unsigned gen) {
                        withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
                              error:nil];
             } else {
+#if !TARGET_OS_TV
+                if (atomic_load(&g_audio_prefer_builtin_mic)) {
+                    nj_ios_audio_apply_preferred_input(session, true, false);
+                }
+#endif
                 atomic_fetch_add(&g_audio_route_gen, 1);
                 atomic_store(&g_audio_interrupted, false);
             }
@@ -658,22 +839,59 @@ static void nj_ios_install_audio_observers(void) {
                 atomic_store(&g_audio_interrupted, true);
             } else if (type == AVAudioSessionInterruptionTypeEnded) {
                 if (atomic_load(&g_audio_session_wanted)) {
-                    NSError *err = nil;
-                    if ([[AVAudioSession sharedInstance] setActive:YES error:&err]) {
-                        // The sound is back: a retry that still waits would open it a second time.
-                        atomic_fetch_add(&g_audio_session_gen, 1);
+                    // A second interruption can still own the output. Retry just as at launch,
+                    // and let the successful activation tell the output when to reopen.
+                    unsigned gen = atomic_fetch_add(&g_audio_session_gen, 1) + 1;
+                    AVAudioSession *session = [AVAudioSession sharedInstance];
+                    if (![session setActive:YES error:nil]) {
+                        atomic_store(&g_audio_interrupted, true);
+                        nj_ios_audio_ask_again(gen);
+                        return;
                     }
+#if !TARGET_OS_TV
+                    if (atomic_load(&g_audio_prefer_builtin_mic)) {
+                        nj_ios_audio_apply_preferred_input(session, true, false);
+                    }
+#endif
                     atomic_fetch_add(&g_audio_route_gen, 1);
                 }
                 // Last: setActive can wait, and until then the output has a reason to be silent.
                 atomic_store(&g_audio_interrupted, false);
             }
         }];
-        [nc addObserverForName:AVAudioSessionRouteChangeNotification
+        [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification
                         object:nil
                          queue:nil
                     usingBlock:^(NSNotification *note) {
             (void)note;
+            // mediaserverd restarted: AVAudioSession reset its category/mode/buffer/input and
+            // invalidated active AudioUnits. Re-apply our last active configuration and bump the
+            // route generation so both playback and microphone streams reopen cleanly.
+            if (atomic_load(&g_audio_session_wanted)) {
+                bool with_mic = atomic_load(&g_audio_last_with_mic);
+                bool allow_bt = atomic_load(&g_audio_last_allow_bt);
+                nj_ios_audio_configure(with_mic, allow_bt);
+                atomic_fetch_add(&g_audio_route_gen, 1);
+            }
+        }];
+        [nc addObserverForName:AVAudioSessionRouteChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+#if !TARGET_OS_TV
+            if (atomic_load(&g_audio_session_wanted) &&
+                atomic_load(&g_audio_prefer_builtin_mic)) {
+                NSNumber *reasonNum = note.userInfo[AVAudioSessionRouteChangeReasonKey];
+                AVAudioSessionRouteChangeReason reason = reasonNum
+                    ? (AVAudioSessionRouteChangeReason)reasonNum.unsignedIntegerValue
+                    : AVAudioSessionRouteChangeReasonUnknown;
+                bool is_override = (reason == AVAudioSessionRouteChangeReasonOverride);
+                nj_ios_audio_apply_preferred_input(
+                    [AVAudioSession sharedInstance], true, is_override);
+            }
+#else
+            (void)note;
+#endif
             atomic_fetch_add(&g_audio_route_gen, 1);
         }];
     });
@@ -695,7 +913,11 @@ bool nj_ios_audio_configure(bool with_mic, bool allow_bluetooth) {
         AVAudioSessionCategory category = with_mic
             ? AVAudioSessionCategoryPlayAndRecord
             : AVAudioSessionCategoryPlayback;
-        AVAudioSessionMode mode = with_mic
+        // AVAudioSessionModeVoiceChat implicitly enables AllowBluetooth (HFP), which degrades
+        // AirPods/Bluetooth headsets from A2DP stereo to mono call audio even when AllowBluetooth
+        // is omitted. Use ModeVoiceChat only when Bluetooth mic routing is explicitly enabled;
+        // otherwise keep ModeDefault with AllowBluetoothA2DP and pin the built-in mic.
+        AVAudioSessionMode mode = (with_mic && allow_bluetooth)
             ? AVAudioSessionModeVoiceChat
             : AVAudioSessionModeDefault;
         AVAudioSessionCategoryOptions opts = 0;
@@ -709,19 +931,34 @@ bool nj_ios_audio_configure(bool with_mic, bool allow_bluetooth) {
 #pragma clang diagnostic pop
             }
         }
+        bool prefer_builtin = with_mic && !allow_bluetooth;
+        // Clear before setCategory so any synchronous route-change notification fired while
+        // switching away from built-in mic preference does not re-pin it.
+        if (!prefer_builtin) {
+            atomic_store(&g_audio_prefer_builtin_mic, false);
+        }
 #endif
         if (![session setCategory:category mode:mode options:opts error:&err]) {
             NSLog(@"Nightjar AVAudioSession setCategory failed: %@", err);
             return false;
         }
+#if !TARGET_OS_TV
+        atomic_store(&g_audio_prefer_builtin_mic, prefer_builtin);
+        nj_ios_audio_apply_preferred_input(session, prefer_builtin, false);
+#endif
         [session setPreferredSampleRate:48000.0 error:nil];
         [session setPreferredIOBufferDuration:0.005 error:nil];
         // Wanted even while a call or Siri still holds the sound: the end of the interruption can
         // follow the app's return, and then activates the session and has the output reopened.
+        atomic_store(&g_audio_last_with_mic, with_mic);
+        atomic_store(&g_audio_last_allow_bt, allow_bluetooth);
         atomic_store(&g_audio_session_wanted, true);
         unsigned gen = atomic_fetch_add(&g_audio_session_gen, 1) + 1;
         if (![session setActive:YES error:&err]) {
             NSLog(@"Nightjar AVAudioSession setActive failed: %@", err);
+            // Hold direct CoreAudio / mic reopen until the retry activates the session instead of
+            // letting CoreAudio stall out and fall back permanently to SDL.
+            atomic_store(&g_audio_interrupted, true);
             nj_ios_audio_ask_again(gen);
             return false;
         }
@@ -733,12 +970,17 @@ bool nj_ios_audio_configure(bool with_mic, bool allow_bluetooth) {
 void nj_ios_audio_deactivate(void) {
     @autoreleasepool {
         atomic_store(&g_audio_session_wanted, false);
+        atomic_store(&g_audio_interrupted, false);
         atomic_fetch_add(&g_audio_session_gen, 1);
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+#if !TARGET_OS_TV
+        atomic_store(&g_audio_prefer_builtin_mic, false);
+        nj_ios_audio_apply_preferred_input(session, false, false);
+#endif
         NSError *err = nil;
-        [[AVAudioSession sharedInstance]
-            setActive:NO
-          withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
-                error:&err];
+        [session setActive:NO
+               withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                     error:&err];
     }
 }
 
@@ -1035,24 +1277,34 @@ void nj_ios_haptics_stop(void) {
 }
 
 #if !TARGET_OS_TV
-// style: 0=Light, 1=Medium, 2=Rigid
+// style: 0=Light, 1=Medium, 2=Rigid, 3=Error, 4=Heavy
 void nj_ios_haptics_tap(int32_t style) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             static UIImpactFeedbackGenerator *g_tap_light = nil;
             static UIImpactFeedbackGenerator *g_tap_medium = nil;
             static UIImpactFeedbackGenerator *g_tap_rigid = nil;
+            static UIImpactFeedbackGenerator *g_tap_heavy = nil;
+            static UINotificationFeedbackGenerator *g_tap_notice = nil;
             static dispatch_once_t onceToken;
             dispatch_once(&onceToken, ^{
                 g_tap_light = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
                 g_tap_medium = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
                 g_tap_rigid = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleRigid];
+                g_tap_heavy = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+                g_tap_notice = [[UINotificationFeedbackGenerator alloc] init];
             });
+            if (style == 3) {
+                [g_tap_notice notificationOccurred:UINotificationFeedbackTypeError];
+                return;
+            }
             UIImpactFeedbackGenerator *gen = g_tap_light;
             if (style == 1) {
                 gen = g_tap_medium;
             } else if (style == 2) {
                 gen = g_tap_rigid;
+            } else if (style == 4) {
+                gen = g_tap_heavy;
             }
             [gen impactOccurred];
         }
@@ -1451,16 +1703,8 @@ float nj_ios_keyboard_height(void) {
 #endif // !TARGET_OS_TV
 
 #if !TARGET_OS_TV
-bool nj_ios_share_file(void *ui_window, const char *path) {
-    (void)ui_window;
-    if (!path || path[0] == '\0') {
-        return false;
-    }
-    NSString *nsPath = [NSString stringWithUTF8String:path];
-    if (!nsPath) {
-        return false;
-    }
-    NSURL *url = [NSURL fileURLWithPath:nsPath];
+static bool nj_ios_share_item(id item) {
+    if (!item) return false;
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             // Re-query the active UIWindow on the main thread rather than capturing raw void* across async.
@@ -1473,7 +1717,7 @@ bool nj_ios_share_file(void *ui_window, const char *path) {
                 return;
             }
             UIActivityViewController *activity =
-                [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+                [[UIActivityViewController alloc] initWithActivityItems:@[item] applicationActivities:nil];
             if (activity.popoverPresentationController) {
                 activity.popoverPresentationController.sourceView = vc.view;
                 activity.popoverPresentationController.sourceRect =
@@ -1483,6 +1727,18 @@ bool nj_ios_share_file(void *ui_window, const char *path) {
         }
     });
     return true;
+}
+
+bool nj_ios_share_file(void *ui_window, const char *path) {
+    (void)ui_window;
+    NSString *file = path ? [NSString stringWithUTF8String:path] : nil;
+    return file.length && nj_ios_share_item([NSURL fileURLWithPath:file]);
+}
+
+bool nj_ios_share_link(const char *text) {
+    // A custom URL as plain text works with Copy, Notes and messaging extensions.
+    NSString *link = text ? [NSString stringWithUTF8String:text] : nil;
+    return link.length && nj_ios_share_item(link);
 }
 
 // ---------------------------------------------------------------------------
@@ -1757,6 +2013,8 @@ static __weak UIView *g_pencil_view = nil;
 
 void nj_ios_install_pencil_interaction(void *ui_window) {
     @autoreleasepool {
+        // Taps made in the launcher since the last stream are not this PC's.
+        atomic_store(&g_pencil_taps, 0);
         UIWindow *win = nj_ios_active_window(ui_window);
         UIView *view = win.rootViewController.view;
         if (!view) {
@@ -1861,7 +2119,9 @@ static _Atomic int32_t g_qr_problem = 0;
 
     UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
     [cancel setTitle:self.cancelTitle forState:UIControlStateNormal];
-    cancel.titleLabel.font = [UIFont boldSystemFontOfSize:17.0];
+    cancel.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    cancel.titleLabel.adjustsFontForContentSizeCategory = YES;
+    cancel.titleLabel.numberOfLines = 0;
     [cancel setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     cancel.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.75];
     cancel.layer.cornerRadius = 12.0;
@@ -1871,8 +2131,9 @@ static _Atomic int32_t g_qr_problem = 0;
     [NSLayoutConstraint activateConstraints:@[
         [cancel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16.0],
         [cancel.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-16.0],
+        [cancel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:16.0],
         [cancel.widthAnchor constraintGreaterThanOrEqualToConstant:88.0],
-        [cancel.heightAnchor constraintEqualToConstant:44.0],
+        [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:44.0],
     ]];
 
 #if !TARGET_OS_SIMULATOR

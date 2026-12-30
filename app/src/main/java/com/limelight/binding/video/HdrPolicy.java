@@ -1,5 +1,6 @@
 package com.limelight.binding.video;
 
+import android.media.MediaCodecInfo.CodecProfileLevel;
 import android.media.MediaFormat;
 import android.os.Build;
 import android.view.Display;
@@ -145,6 +146,15 @@ public final class HdrPolicy {
         return (displayTypesMask(types) & NightjarPolicyJni.DISPLAY_HDR_HDR10_PLUS) != 0;
     }
 
+    /** Plain Main10 can decode 10-bit SDR. Only the explicit HDR profiles qualify for HDR Auto and negotiation. */
+    public static boolean isHdr10Profile(String mime, int profile) {
+        if ("video/hevc".equals(mime)) {
+            return profile == CodecProfileLevel.HEVCProfileMain10HDR10 || profile == CodecProfileLevel.HEVCProfileMain10HDR10Plus;
+        }
+        return "video/av01".equals(mime) &&
+                (profile == CodecProfileLevel.AV1ProfileMain10HDR10 || profile == CodecProfileLevel.AV1ProfileMain10HDR10Plus);
+    }
+
     public static boolean hasHdr10(int[] types) {
         return NightjarPolicyJni.hdrHasHdr10(displayTypesMask(types));
     }
@@ -217,13 +227,12 @@ public final class HdrPolicy {
 
     /**
      * Whether the stream hands back from the Vulkan renderer to the standard one: only when the PC
-     * reported the stream as HDR and the Vulkan renderer can only tone map it, since the standard
-     * renderer shows that HDR on this screen. A stream the PC reports as SDR stays where it is.
+     * reported the stream as HDR and Vulkan cannot pass it through correctly.
      * @param hdrReported the PC's HDR report is on (currentHdrMode is TRUE)
-     * @param toneMapped the Vulkan renderer tone maps its current swapchain (isHdrToneMapped)
+     * @param cannotPassHdr the renderer tone maps to SDR or confirmed a conflicting buffer dataspace
      */
-    public static boolean handsBackFromVulkan(boolean hdrReported, boolean toneMapped) {
-        return hdrReported && toneMapped;
+    public static boolean handsBackFromVulkan(boolean hdrReported, boolean cannotPassHdr) {
+        return hdrReported && cannotPassHdr;
     }
 
     /**

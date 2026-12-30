@@ -2,6 +2,7 @@
 //! here and comes back on every way the forwarding ends.
 
 use nightjar_core::control::HostCapabilities;
+use nightjar_core::input::packets::button;
 
 use super::super::*;
 use crate::usb_arbitration::{Forwarded, Registry};
@@ -11,6 +12,11 @@ const XBOX: (u16, u16) = (0x045e, 0x0b12);
 
 /// A virtual gamepad SDL reports with `vid:pid` and no path (so no busid).
 unsafe fn virtual_pad((vid, pid): (u16, u16)) -> SDL_JoystickID {
+    // SAFETY: the caller holds the SDL test lock.
+    unsafe { virtual_pad_with_buttons((vid, pid), SDL_GAMEPAD_BUTTON_COUNT.0 as u16) }
+}
+
+unsafe fn virtual_pad_with_buttons((vid, pid): (u16, u16), count: u16) -> SDL_JoystickID {
     // SAFETY: the caller holds the SDL test lock; the descriptor outlives the attach.
     unsafe {
         let mut desc: SDL_VirtualJoystickDesc = std::mem::zeroed();
@@ -19,8 +25,8 @@ unsafe fn virtual_pad((vid, pid): (u16, u16)) -> SDL_JoystickID {
         desc.vendor_id = vid;
         desc.product_id = pid;
         desc.naxes = SDL_GAMEPAD_AXIS_COUNT.0 as u16;
-        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT.0 as u16;
-        desc.button_mask = (1u32 << SDL_GAMEPAD_BUTTON_COUNT.0) - 1;
+        desc.nbuttons = count;
+        desc.button_mask = (1u32 << count) - 1;
         desc.axis_mask = (1u32 << SDL_GAMEPAD_AXIS_COUNT.0) - 1;
         desc.name = c"Nightjar arbitration pad".as_ptr();
         let id = SDL_AttachVirtualJoystick(&desc);
@@ -31,6 +37,17 @@ unsafe fn virtual_pad((vid, pid): (u16, u16)) -> SDL_JoystickID {
 
 fn forwarded((vid, pid): (u16, u16)) -> Forwarded {
     Forwarded::new(vid, pid, "1-2")
+}
+
+/// A game's remap of the first paddle to X, for the controller model `key`.
+fn paddle_as_x(key: &str) -> crate::controller_layers::MappingLayers {
+    use nightjar_policy::controller::map_layers::Target;
+    let mut layer = crate::controller_layers::ControlLayer::default();
+    layer.set_button(16, Some(Target::To(i64::from(button::X))));
+    crate::controller_layers::MappingLayers {
+        game: std::collections::BTreeMap::from([(key.to_owned(), layer)]),
+        ..Default::default()
+    }
 }
 
 fn open_ids(pads: &Gamepads) -> Vec<u32> {
@@ -262,7 +279,9 @@ fn sc26_disabled_when_controllers_off_never_opens_hid_or_disables_lizard_mode() 
         }
         fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
             self.0.lock().unwrap().opens += 1;
-            Ok(Box::new(CountingDev(Arc::clone(&self.0))))
+            Ok(crate::steam_controller_2026::reporting_for_test(
+                CountingDev(Arc::clone(&self.0)),
+            ))
         }
     }
 
@@ -377,7 +396,9 @@ fn sc26_unplug_while_send_live_false_flushes_removal_and_cancelled_touches() {
             }
         }
         fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
-            Ok(Box::new(MockDev(Arc::clone(&self.0))))
+            Ok(crate::steam_controller_2026::reporting_for_test(MockDev(
+                Arc::clone(&self.0),
+            )))
         }
     }
 
@@ -520,7 +541,9 @@ fn sc26_local_nav_curtain_guide_hold_back_and_quit_chords() {
             }]
         }
         fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
-            Ok(Box::new(MockDev(Arc::clone(&self.0))))
+            Ok(crate::steam_controller_2026::reporting_for_test(MockDev(
+                Arc::clone(&self.0),
+            )))
         }
     }
 
@@ -960,7 +983,9 @@ fn arbitrate_syncs_sc26_worker_even_after_sc26_disabled_toggle() {
         }
         fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
             self.0.lock().unwrap().opens += 1;
-            Ok(Box::new(Dev(Arc::clone(&self.0))))
+            Ok(crate::steam_controller_2026::reporting_for_test(Dev(
+                Arc::clone(&self.0),
+            )))
         }
     }
 
@@ -1067,7 +1092,9 @@ fn slow_sc26_worker_does_not_stall_main_thread_or_mark_applied_before_handle_clo
         }
         fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
             self.0.lock().unwrap().opens += 1;
-            Ok(Box::new(SlowDev(Arc::clone(&self.0))))
+            Ok(crate::steam_controller_2026::reporting_for_test(SlowDev(
+                Arc::clone(&self.0),
+            )))
         }
     }
 
@@ -1156,7 +1183,8 @@ fn sc26_suppresses_steam_virtual_gamepad_and_reports_connected_names() {
     use crate::config::Settings;
     use crate::steam_controller_2026::{HidBackend, HidDevice, HidDeviceInfo, Sc26Manager};
     use nightjar_policy::sc26_hid::{
-        HID_VENDOR_USAGE_PAGE, SC26_BLE_PRODUCT_ID, SC26_PUCK_PRODUCT_ID, VALVE_VENDOR_ID,
+        HID_VENDOR_USAGE_PAGE, SC26_BLE_PRODUCT_ID, SC26_NEREID_PRODUCT_ID, SC26_PUCK_PRODUCT_ID,
+        VALVE_VENDOR_ID,
     };
 
     const STEAM_VIRTUAL_PAD: (u16, u16) = (0x28DE, 0x11FF);
@@ -1181,8 +1209,13 @@ fn sc26_suppresses_steam_virtual_gamepad_and_reports_connected_names() {
         fn enumerate_sc26(&self) -> Vec<HidDeviceInfo> {
             self.0.lock().unwrap().clone()
         }
-        fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
-            Ok(Box::new(MockDev))
+        fn open(&self, path: &str) -> Result<Box<dyn HidDevice>, String> {
+            // A controller on its own handle sends state reports; an idle puck has none.
+            Ok(if path.starts_with("puck") {
+                Box::new(MockDev)
+            } else {
+                crate::steam_controller_2026::reporting_for_test(MockDev)
+            })
         }
     }
 
@@ -1292,6 +1325,35 @@ fn sc26_suppresses_steam_virtual_gamepad_and_reports_connected_names() {
         assert_eq!(pads.active_mask(), 0x1);
 
         pads.close_all();
+
+        // The Steam Machine also exposes a system gamepad for the same receiver. With
+        // direct access it must not take another slot beside the linked HID controller.
+        if sc26_direct_hid_allowed() {
+            devices.lock().unwrap().clear();
+            let system = virtual_pad((VALVE_VENDOR_ID, SC26_NEREID_PRODUCT_ID));
+            let mut pads = Gamepads {
+                sc26: Sc26Manager::with_backend(Arc::new(MockBackend(Arc::clone(&devices)))),
+                ..Default::default()
+            };
+            pads.added(steam_vpad).unwrap();
+            pads.poll_sc26(None, false);
+            assert_eq!(pads.pads.len(), 1);
+            devices.lock().unwrap().push(HidDeviceInfo {
+                path: "/dev/hidraw-nereid".into(),
+                vid: VALVE_VENDOR_ID,
+                pid: SC26_NEREID_PRODUCT_ID,
+                usage_page: 0,
+                interface_number: 2,
+                busid: None,
+            });
+            pads.added(system).unwrap();
+            pads.poll_sc26(None, false);
+            assert!(pads.pads.is_empty());
+            assert_eq!(pads.connected_names(), ["Steam Controller (Wireless Puck)"]);
+            assert_eq!(pads.active_mask(), 1);
+            pads.close_all();
+            SDL_DetachVirtualJoystick(system);
+        }
         SDL_DetachVirtualJoystick(steam_vpad);
         SDL_DetachVirtualJoystick(xbox);
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
@@ -1393,6 +1455,74 @@ fn steam_virtual_gamepad_guid_matches_even_when_usb_id_rewritten() {
         assert!(pads.pads[0].is_steam_virtual());
         pads.close_all();
         SDL_DetachVirtualJoystick(pad_id);
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    }
+}
+
+#[test]
+fn steam_input_sc26_identity_reaches_automatic_without_inventing_native_controls() {
+    use nightjar_core::input::packets::{capability, magic};
+    use nightjar_policy::sc26_hid::{
+        SC26_NEREID_PRODUCT_ID, SC26_PUCK_PRODUCT_ID, VALVE_VENDOR_ID,
+    };
+    use rubylight_protocol::controller_identity::ControllerIdentity;
+
+    let arrival = |pads: &mut Gamepads, identity| {
+        let mut queue = InputQueue::new(&HostCapabilities {
+            app_version: [7, 1, 431, -1],
+            feature_flags: 0x03,
+            ..Default::default()
+        });
+        queue.set_controller_identity(identity);
+        pads.announce_all(&mut queue);
+        let mut out = Vec::new();
+        queue.poll(std::time::Instant::now(), false, &mut out);
+        let mut sent = None;
+        for packet in out {
+            let data = packet.data;
+            if let Ok(id) = ControllerIdentity::decode(&data) {
+                sent = Some((id.vendor, id.product));
+            }
+            if data[4..8] == magic::CONTROLLER_ARRIVAL.to_le_bytes() {
+                assert_eq!(sent, identity.then_some(pads.pads[0].usb_id));
+                let caps = u16::from_le_bytes(data[10..12].try_into().unwrap());
+                let buttons = u32::from_le_bytes(data[12..16].try_into().unwrap());
+                return (data[9], caps, buttons);
+            }
+        }
+        panic!("no controller arrival");
+    };
+
+    let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
+    // SAFETY: SDL calls on this thread, with the virtual pad detached before teardown.
+    unsafe {
+        assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
+        // Xbox layout through D-pad Right, without Share, paddles or touchpad click.
+        let id = virtual_pad_with_buttons(XBOX, SDL_GAMEPAD_BUTTON_MISC1.0 as u16);
+        let mut pads = Gamepads::default();
+        pads.added(id).unwrap();
+        let pad = &mut pads.pads[0];
+        pad.steam_virtual = true;
+        pad.name = "Steam Controller".into();
+        let plain = arrival(&mut pads, true);
+        assert_ne!(plain.0, CTYPE_STEAM, "a name alone cannot identify the pad");
+        assert_eq!(plain.1, capability::ANALOG_TRIGGERS);
+        assert_eq!(plain.2 & (button::PADDLE1 | button::TOUCHPAD), 0);
+
+        // Steam's virtualgamepadinfo.txt can give SDL the real ID, but no extra inputs.
+        for pid in [SC26_PUCK_PRODUCT_ID, SC26_NEREID_PRODUCT_ID] {
+            pads.pads[0].usb_id = (VALVE_VENDOR_ID, pid);
+            let launch = pads.launch_controllers(&Default::default(), &Default::default());
+            assert_eq!(launch.split(':').nth(1), Some("1"), "no ID at launch");
+            assert_eq!(arrival(&mut pads, false), plain);
+            assert_eq!(arrival(&mut pads, true), (CTYPE_STEAM, plain.1, plain.2));
+        }
+        pads.pads[0].mapping.connect_as = CTYPE_XBOX;
+        assert_eq!(arrival(&mut pads, true).0, CTYPE_XBOX);
+        pads.forced_ctype = CTYPE_PS;
+        assert_eq!(arrival(&mut pads, true).0, CTYPE_PS);
+        pads.close_all();
+        SDL_DetachVirtualJoystick(id);
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
 }
@@ -1547,7 +1677,9 @@ fn unfocused_sc26_background_forwarding_skips_local_chords_and_clears_curtain_st
             }]
         }
         fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
-            Ok(Box::new(MockDev(Arc::clone(&self.0))))
+            Ok(crate::steam_controller_2026::reporting_for_test(MockDev(
+                Arc::clone(&self.0),
+            )))
         }
     }
 
@@ -1749,4 +1881,115 @@ fn unfocused_sc26_background_forwarding_skips_local_chords_and_clears_curtain_st
     assert!(!pads.guide_waiting());
     assert!(pads.curtain_button_clean(sc26_id));
     assert!(!pads.guide_tick_mode(Instant::now() + Duration::from_secs(2), true, &mut queue,));
+}
+
+/// Forwarded over USB in the middle of a game and given back, a controller still has that game's
+/// remaps; given back after the stream, the main ones.
+#[test]
+fn a_controller_back_from_forwarding_has_the_remaps_of_the_stream_that_runs() {
+    let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
+    // SAFETY: SDL calls on this test's thread.
+    unsafe {
+        assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
+        let registry = Registry::new();
+        let mut pads = Gamepads {
+            arbitration: registry.clone(),
+            ..Default::default()
+        };
+        let pad = virtual_pad(XBOX);
+        pads.added(pad).unwrap();
+        let key = pads.pads[0].key.clone();
+        let mut main = Mapping::default();
+        main.buttons[16] = Some(button::B);
+        pads.apply_pad_mapping(&key, &main);
+        pads.set_layers(paddle_as_x(&key));
+        for (ends, to) in [(false, button::X), (true, button::B)] {
+            let claim = registry.claim(registry.owner(), forwarded(XBOX));
+            pads.arbitrate(None, false);
+            assert!(pads.pads.is_empty(), "forwarded");
+            if ends {
+                pads.set_layers(Default::default());
+            }
+            claim.release();
+            pads.arbitrate(None, false);
+            assert_eq!(open_ids(&pads), [pad.0]);
+            assert_eq!(pads.pads[0].mapping.buttons[16], Some(to), "ends: {ends}");
+        }
+        pads.close_all();
+        SDL_DetachVirtualJoystick(pad);
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    }
+}
+
+/// Windows closes every controller and SDL's gamepads while one is handed to USB forwarding. The
+/// others come back as new ones, with the game's remaps.
+#[cfg(windows)]
+#[test]
+fn windows_bystanders_keep_the_games_remaps_while_another_controller_is_forwarded() {
+    let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
+    // SAFETY: SDL calls serialized under `TEST_LOCK` on the test thread. The joystick subsystem
+    // stays up throughout, or the virtual controller would go with it.
+    unsafe {
+        assert!(
+            SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS),
+            "{}",
+            crate::sdl::error()
+        );
+        let registry = Registry::new();
+        let mut pads = Gamepads {
+            arbitration: registry.clone(),
+            ..Default::default()
+        };
+        let pad = virtual_pad(XBOX);
+        pads.added(pad).unwrap();
+        let key = pads.pads[0].key.clone();
+        let mut main = Mapping::default();
+        main.buttons[16] = Some(button::B);
+        pads.apply_pad_mapping(&key, &main);
+        pads.set_layers(paddle_as_x(&key));
+        let claim =
+            registry.claim_opening(registry.owner(), Forwarded::new(0x28de, 0x1304, "1-2.2"));
+        assert!(pads.arbitrate(None, false).is_empty());
+        assert!(pads.pads.is_empty(), "closed while the other one is opened");
+        claim.finish_opening();
+        assert!(pads.arbitrate(None, false).is_empty());
+        let back = pads.pads.iter().find(|p| p.key == key).expect("reopened");
+        assert_eq!(back.mapping.buttons[16], Some(button::X));
+
+        claim.release();
+        pads.arbitrate(None, false);
+        pads.close_all();
+        SDL_DetachVirtualJoystick(pad);
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+        SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
+    }
+}
+
+#[test]
+fn partition_resumed_split_pads_restores_each_controller_to_its_owning_side() {
+    // Two identical DualSense controllers (same VID:PID, different `seen` generations),
+    // one owned by primary and one by the other split-screen side, plus a newly attached pad.
+    let primary_suspended = [(0x054c, 0x0ce6, 1), (0x045e, 0x0b12, 3)];
+    let other_suspended = [(0x054c, 0x0ce6, 2)];
+    let resumed = [
+        (0x054c, 0x0ce6, 2), // other's DualSense
+        (0x054c, 0x0ce6, 1), // primary's DualSense
+        (0x28de, 0x1305, 9), // brand-new controller attached during USB open
+        (0x045e, 0x0b12, 3), // primary's Xbox controller
+    ];
+    assert_eq!(
+        super::partition_resumed_split_pads(&resumed, &primary_suspended, &other_suspended),
+        vec![true, false, false, false]
+    );
+
+    // Fallback by (vid, pid) when a controller gets a fresh generation on reconnect.
+    let fallback_resumed = [(0x054c, 0x0ce6, 99), (0x045e, 0x0b12, 100)];
+    assert_eq!(
+        super::partition_resumed_split_pads(
+            &fallback_resumed,
+            &[(0x045e, 0x0b12, 3)],
+            &[(0x054c, 0x0ce6, 2)],
+        ),
+        vec![true, false]
+    );
 }

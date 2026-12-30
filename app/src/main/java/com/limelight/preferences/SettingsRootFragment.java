@@ -68,7 +68,7 @@ public abstract class SettingsRootFragment extends PreferenceFragment {
         String bitrate = config.bitrate % 1000 == 0 ? Integer.toString(config.bitrate / 1000) :
                 String.format(Locale.getDefault(), "%.1f", config.bitrate / 1000f);
         findPreference("video").setSummary(getString(R.string.settings_section_video_summary,
-                config.width * 9 == config.height * 16 ? config.height + "p" : config.width + "×" + config.height,
+                config.width + " × " + config.height,
                 config.fps + " " + getString(R.string.fps_suffix_fps),
                 bitrate + " " + getString(R.string.suffix_seekbar_bitrate_mbps),
                 StreamSettings.entryFor(context, R.array.video_format_names, R.array.video_format_values,
@@ -90,21 +90,9 @@ public abstract class SettingsRootFragment extends PreferenceFragment {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // The landing page is a view of existing keys, separate from the catalog sections.
+        // Customized settings follows the first page and lists only current changes.
         addPreferencesFromResource(R.xml.preferences_root);
-        Preference essentials = new Preference(getActivity());
-        essentials.setPersistent(false);
-        essentials.setKey(SettingsEssentials.SECTION);
-        essentials.setTitle(R.string.settings_essentials);
-        essentials.setIcon(SettingsRail.iconOf(SettingsEssentials.SECTION));
-        essentials.setLayoutResource(StreamSettingsChrome.sectionLayout(getActivity()));
-        essentials.setOrder(-1);
-        essentials.setOnPreferenceClickListener(row -> {
-            ListView list = getView().findViewById(android.R.id.list);
-            ((StreamSettings) getActivity()).activateSection(SettingsEssentials.SECTION, onKeys(list));
-            return true;
-        });
-        getPreferenceScreen().addPreference(essentials);
+        addView(SettingsCustomized.SECTION, -1);
         for (int i = 0; i < getPreferenceScreen().getPreferenceCount(); i++) {
             Preference row = getPreferenceScreen().getPreference(i);
             // A row taken out keeps its place for when it comes back.
@@ -137,6 +125,22 @@ public abstract class SettingsRootFragment extends PreferenceFragment {
             startActivity(new Intent(getActivity(), StreamProfilesActivity.class));
             return true;
         });
+    }
+
+    private void addView(String section, int order) {
+        Preference row = new Preference(getActivity());
+        row.setPersistent(false);
+        row.setKey(section);
+        row.setTitle(StreamSettings.sectionTitle(section));
+        row.setIcon(SettingsRail.iconOf(section));
+        row.setLayoutResource(StreamSettingsChrome.sectionLayout(getActivity()));
+        row.setOrder(order);
+        row.setOnPreferenceClickListener(clicked -> {
+            ListView list = getView().findViewById(android.R.id.list);
+            ((StreamSettings) getActivity()).activateSection(section, onKeys(list));
+            return true;
+        });
+        getPreferenceScreen().addPreference(row);
     }
 
     /** Whether a click on the list came from the keys: it keeps their focus under a finger too, whose tap only shows the section. */

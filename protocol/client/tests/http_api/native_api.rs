@@ -28,7 +28,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../native-api/tests/fixtures");
-const NAMES: [&str; 42] = [
+const NAMES: [&str; 43] = [
     "capabilities",
     "library",
     "library_update",
@@ -61,6 +61,7 @@ const NAMES: [&str; 42] = [
     "party_audio",
     "privacy_curtain",
     "monitor_switch",
+    "launch_monitors",
     "workstation_agent",
     "workstation_apps",
     "workstation_browser",
@@ -127,6 +128,8 @@ fn the_hosts_fixtures_parse_and_write_back() {
     let _: PrivacyCurtainStatus = round_trip("privacy_curtain");
     let _: FrameGenerationStatus = round_trip("frame_generation");
     let _: StreamDisplaysResponse = round_trip("monitor_switch");
+    let _: nightjar_core::http::native_api::launch_monitor::LaunchMonitors =
+        round_trip("launch_monitors");
     let _: nightjar_core::http::native_api::workstation_agent::WorkstationAgentStatus =
         round_trip("workstation_agent");
     let _: nightjar_core::http::native_api::workstation_workspaces::Response =
@@ -393,6 +396,72 @@ fn resume_is_not_a_native_post() {
         Err(Error::InvalidArgument(_))
     ));
     assert!(host.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_targeted_quit_or_restore_posts_the_players_game_to_its_own_route_once() {
+    use nightjar_core::http::native_api::session::GameTarget;
+    for (action, endpoint) in [
+        (ActionId::CloseGame, "/api/native/v1/session/quit-game"),
+        (ActionId::End, "/api/native/v1/session/restore-pc"),
+    ] {
+        let host = serve(move |method, path, body| {
+            assert_eq!((method, path), ("POST", endpoint));
+            let target: GameTarget = serde_json::from_slice(body).unwrap();
+            assert_eq!(
+                target.to_string(),
+                "42.30e6ba23-1050-46c1-8c28-994183afe3e0.2"
+            );
+            (
+                409,
+                error_body(ErrorCode::NoSession, "The running game changed."),
+            )
+        });
+        let client = paired_client(&host);
+        let target = GameTarget::parse("42.30e6ba23-1050-46c1-8c28-994183afe3e0.2").unwrap();
+        let error = client
+            .session_action_for(action, Some(&target))
+            .unwrap_err();
+        assert_eq!(error.http_status(), Some(409));
+        assert!(matches!(
+            client.session_action_for(ActionId::Disconnect, Some(&target)),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(host.seen.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_separate_quit_names_the_stream_and_cannot_fall_back_to_close_game() {
+    use nightjar_core::http::native_api::session::GameTarget;
+    let mut game = GameTarget::for_stream(42, "30e6ba23-1050-46c1-8c28-994183afe3e0");
+    let expected = game.clone();
+    let host = serve(move |method, path, body| {
+        assert_eq!((method, path), ("POST", "/api/native/v1/session/quit-game"));
+        assert_eq!(
+            serde_json::from_slice::<GameTarget>(body).unwrap(),
+            expected
+        );
+        (
+            409,
+            error_body(ErrorCode::NoSession, "The running game changed."),
+        )
+    });
+    let client = paired_client(&host);
+    let error = client
+        .session_action_for(ActionId::CloseGame, Some(&game))
+        .unwrap_err();
+    assert_eq!(error.http_status(), Some(409));
+    assert!(matches!(
+        client.session_action_for(ActionId::End, Some(&game)),
+        Err(Error::InvalidArgument(_))
+    ));
+    game.returns = 1;
+    assert!(matches!(
+        client.session_action_for(ActionId::CloseGame, Some(&game)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(host.seen.lock().unwrap().len(), 1);
 }
 
 #[test]

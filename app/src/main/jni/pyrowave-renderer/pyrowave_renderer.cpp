@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from joemossjr16/artemis-android-pyrowave 387d3a5c.
+// Modified 2026-12-26 for RamazanKara/Rubylight to report the first picture without blocking submission.
 // Nightjar: packet framing, feature gates, HDR/10-bit output and completion timing.
 // PyroWave video renderer for Moonlight Android.
 //
@@ -77,7 +78,9 @@ Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeCreate(JNIEnv *en
                                                                       jint width, jint height, jint frameRate, jfloat displayRefreshRate,
                                                                       jfloat topRefreshRate, jint pacingMode,
                                                                       jboolean chroma444, jboolean tenBit, jboolean fullRange, jboolean stretch,
-                                                                      jint upscale, jfloat edgeSharpness, jboolean preacquire, jboolean frontBuffer,
+                                                                      jint upscale, jfloat edgeSharpness, jboolean preacquire, jint screen,
+                                                                      jboolean atOnce,
+                                                                      jlong frameGenApi,
                                                                       jstring hooks, jstring directory, jstring name) {
     if (surface == nullptr || width < 64 || height < 64 || width > 16384 || height > 16384 || (!chroma444 && ((width & 1) || (height & 1)))) {
         LOGE("PyroWave needs a surface and positive dimensions, even for 4:2:0 (%dx%d)", width, height);
@@ -93,11 +96,12 @@ Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeCreate(JNIEnv *en
         ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
         if (window == nullptr) return 0;
         if (renderer->create(window, width, height, frameRate, displayRefreshRate, topRefreshRate, pacingMode,
-                             chroma444, tenBit, fullRange, stretch, upscale, edgeSharpness, preacquire, frontBuffer)) break;
+                             chroma444, tenBit, fullRange, stretch, upscale, edgeSharpness, preacquire, screen, atOnce,
+                             frameGenApiFrom(frameGenApi))) break;
         if (!renderer->frontBuffer) return 0;
         LOGW("Shared presentation failed, retrying queued PyroWave presentation");
         renderer = std::make_unique<Renderer>(custom);  // Releases the old window reference.
-        frontBuffer = false;
+        screen = SCREEN_DIRECT;
     }
     LOGI("PyroWave renderer ready for %dx%d %s", width, height, chroma444 ? "4:4:4" : "4:2:0");
     return reinterpret_cast<jlong>(renderer.release());
@@ -301,9 +305,21 @@ Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeGetWaits(JNIEnv *
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeHasShownPicture(JNIEnv *, jclass, jlong handle) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    return renderer->pictureShown.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeIsFrontBufferActive(JNIEnv *, jclass, jlong handle) {
     auto *renderer = reinterpret_cast<Renderer *>(handle);
     return renderer != nullptr && renderer->frontBuffer ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativePictureInWindow(JNIEnv *, jclass, jlong handle) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    return renderer == nullptr || renderer->pictureInWindow() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
@@ -375,6 +391,32 @@ Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeSetFrameWarp(JNIE
     auto *renderer = reinterpret_cast<Renderer *>(handle);
     const FrameWarpApi *table = frameWarpApiFrom(api);
     return renderer != nullptr && table != nullptr && renderer->enableFrameWarp(table) ? JNI_TRUE : JNI_FALSE;
+}
+
+// Frame generation (MoonBridge.frameGenApi() given to nativeCreate): DeviceFrameGeneration's numbers.
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeTakeFrameGen(JNIEnv *env, jclass, jlong handle,
+                                                                          jlongArray out) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    if (renderer == nullptr || out == nullptr || env->GetArrayLength(out) < 9) return JNI_FALSE;
+    int64_t numbers[9];
+    renderer->takeFrameGeneration(numbers);
+    env->SetLongArrayRegion(out, 0, 9, reinterpret_cast<const jlong *>(numbers));
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeSetFrameGenPaused(JNIEnv *, jclass, jlong handle,
+                                                                               jboolean paused) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    if (renderer != nullptr) renderer->pauseFrameGeneration(paused == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeSetFrameGenMethod(JNIEnv *, jclass, jlong handle,
+                                                                               jint method) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    if (renderer != nullptr) renderer->askFrameGeneration(method);
 }
 
 JNIEXPORT void JNICALL

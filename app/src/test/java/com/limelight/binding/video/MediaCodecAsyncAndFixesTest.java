@@ -72,6 +72,8 @@ public class MediaCodecAsyncAndFixesTest {
         static volatile CountDownLatch releaseEnteredLatch;
         static volatile CountDownLatch allowReleaseLatch;
         static volatile RuntimeException setCallbackFailure;
+        static volatile Runnable duringStart, duringConfigure;
+        static final AtomicInteger scalingCalls = new AtomicInteger();
 
         static void reset() {
             callback = null;
@@ -88,6 +90,8 @@ public class MediaCodecAsyncAndFixesTest {
             releaseEnteredLatch = null;
             allowReleaseLatch = null;
             setCallbackFailure = null;
+            duringStart = duringConfigure = null;
+            scalingCalls.set(0);
         }
 
         @Implementation
@@ -101,11 +105,17 @@ public class MediaCodecAsyncAndFixesTest {
         }
 
         @Implementation
-        public void configure(MediaFormat format, Surface surface, MediaCrypto crypto, int flags) {}
+        public void configure(MediaFormat format, Surface surface, MediaCrypto crypto, int flags) {
+            if (duringConfigure != null) duringConfigure.run();
+        }
+
+        @Implementation
+        public void setVideoScalingMode(int mode) { scalingCalls.incrementAndGet(); }
 
         @Implementation
         public void start() {
             startCalls.incrementAndGet();
+            if (duringStart != null) duringStart.run();
             MediaCodec.Callback cb = callback;
             Handler h = callbackHandler;
             MediaCodec mc = instance;
@@ -283,6 +293,205 @@ public class MediaCodecAsyncAndFixesTest {
         assertEquals(1, AsyncShadowCodec.queuedIndices.size());
         assertEquals(1, AsyncShadowCodec.releasedIndices.size());
         assertTrue(AsyncShadowCodec.releasedRenders.get(0));
+    }
+
+    @Implements(value = VulkanRendererBridge.class, isInAndroidSdk = false)
+    public static class ToneMappedBridge extends MediaCodecVulkanHandoverTest.StuckVulkanBridge {
+        static CountDownLatch checked;
+        @Override @Implementation public boolean isHdrToneMapped() {
+            checked.countDown();
+            return true;
+        }
+    }
+
+    @Config(shadows = {AsyncShadowCodec.class, ToneMappedBridge.class, com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class},
+            instrumentedPackages = {"com.limelight.nvstream.jni", "com.limelight.binding.video"})
+    @Test public void configureReturningAfterCleanupCannotContinueOnAnAbandonedCodec() throws Exception {
+        cleanupDuringConfigure(false);
+    }
+
+    @Test public void sixthOutputTickCannotBlockCleanupBehindAnotherRecovery() throws Exception {
+        cleanupDuringConfigure(true);
+    }
+
+    private void cleanupDuringConfigure(boolean outputStall) throws Exception {
+        renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
+        renderer.videoDecoder = MediaCodec.createDecoderByType("video/hevc");
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265;
+        renderer.initialWidth = 1920;
+        renderer.initialHeight = 1080;
+        renderer.configuredFormat = MediaFormat.createVideoFormat("video/hevc", 1920, 1080);
+        CountDownLatch entered = new CountDownLatch(1), resume = new CountDownLatch(1);
+        AsyncShadowCodec.duringConfigure = () -> {
+            entered.countDown();
+            for (;;) {
+                try {
+                    if (!resume.await(15, TimeUnit.SECONDS)) throw new AssertionError("cleanup did not finish");
+                    return;
+                } catch (InterruptedException ignored) {
+                    // A vendor configure can outlive stop's interrupt and its bounded join.
+                }
+            }
+        };
+        List<Throwable> uncaught = Collections.synchronizedList(new ArrayList<>());
+        Thread worker = new Thread(() ->
+                renderer.recovery.doCodecRecoveryIfRequired(MediaCodecDecoderRenderer.CR_FLAG_RENDER_THREAD));
+        renderer.rendererThread = worker;
+        worker.setUncaughtExceptionHandler((thread, error) -> uncaught.add(error));
+        Thread cleanup = new Thread(renderer::cleanup);
+        cleanup.setUncaughtExceptionHandler((thread, error) -> uncaught.add(error));
+        android.os.HandlerThread latency = new android.os.HandlerThread("Latency during configure");
+        latency.setUncaughtExceptionHandler((thread, error) -> uncaught.add(error));
+        latency.start();
+        ReflectionHelpers.setField(renderer.telemetry, "latencyThread", latency);
+        renderer.latencyHandler = new Handler(latency.getLooper());
+        CountDownLatch observedIdle = new CountDownLatch(1), tickDone = new CountDownLatch(1);
+        renderer.hangResetTimeoutMs = 60_000;
+        try {
+            if (outputStall) {
+                // The tick has observed idle but has not yet committed its reset decision.
+                renderer.lowLatencyKeysVendor = new ArrayList<String>() {
+                    @Override public boolean isEmpty() {
+                        if (Thread.currentThread() == latency) {
+                            observedIdle.countDown();
+                            try {
+                                if (!entered.await(5, TimeUnit.SECONDS)) throw new AssertionError("no configure");
+                            } catch (InterruptedException e) {
+                                throw new AssertionError(e);
+                            }
+                        }
+                        return super.isEmpty();
+                    }
+                };
+                ReflectionHelpers.setField(renderer.recovery, "outputStallSeconds", 5);
+                renderer.numFramesIn = 30;
+                renderer.latencyHandler.post(() -> {
+                    renderer.recovery.onOutputProgressTick();
+                    tickDone.countDown();
+                });
+                assertTrue(observedIdle.await(5, TimeUnit.SECONDS));
+            }
+            renderer.session.requestRestart("configure fixture");
+            renderer.codecRecoveryThreadQuiescedFlags = MediaCodecDecoderRenderer.CR_FLAG_INPUT_THREAD;
+            worker.start();
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            if (outputStall) {
+                assertTrue("watchdog waited for configure", tickDone.await(5, TimeUnit.SECONDS));
+                assertFalse(renderer.hangResetPending);
+                assertNull(renderer.decoderFailure);
+                assertEquals(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESTART, renderer.codecRecoveryType.get());
+            } else {
+                renderer.currentHdrMode = true;
+                renderer.vulkanRenderer = ReflectionHelpers.callConstructor(VulkanRendererBridge.class,
+                        ReflectionHelpers.ClassParameter.from(long.class, 1L));
+                ToneMappedBridge.checked = new CountDownLatch(1);
+                renderer.latencyHandler.post(renderer.vulkanHelper::pollVulkan);
+                assertTrue(ToneMappedBridge.checked.await(5, TimeUnit.SECONDS));
+            }
+            renderer.stop();
+            cleanup.start();
+            cleanup.join(5000);
+            assertFalse("latency tick blocked cleanup behind configure", cleanup.isAlive());
+            assertFalse(latency.isAlive());
+            assertFalse(renderer.vulkanHandedBack);
+            assertTrue(renderer.decoderAbandoned);
+            assertNull(renderer.videoDecoder);
+        } finally {
+            resume.countDown();
+            worker.join(5000);
+            cleanup.join(5000);
+            if (cleanup.getState() == Thread.State.TERMINATED) renderer = null;
+        }
+        assertFalse(worker.isAlive());
+        assertTrue(uncaught.toString(), uncaught.isEmpty());
+        assertEquals(0, AsyncShadowCodec.scalingCalls.get());
+        assertEquals(0, AsyncShadowCodec.startCalls.get());
+    }
+
+    @Test public void exhaustedWatchdogCannotFailAReplacementDecoder() throws Exception {
+        renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
+        renderer.videoDecoder = MediaCodec.createDecoderByType("video/hevc");
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265;
+        renderer.numFramesIn = 30;
+        renderer.framesOutAtHangReset = renderer.numFramesOut;
+        ReflectionHelpers.setField(renderer.recovery, "outputStallSeconds", 5);
+        long old = renderer.recovery.generation();
+        renderer.lowLatencyKeysVendor = new ArrayList<String>() {
+            @Override public boolean isEmpty() {
+                if (old == renderer.recovery.generation()) {
+                    assertTrue(renderer.recovery.finishGeneration(old, MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE));
+                }
+                return super.isEmpty();
+            }
+        };
+        renderer.recovery.onOutputProgressTick();
+        assertTrue(renderer.recovery.generation() > old);
+        assertNull(renderer.decoderFailure);
+        assertFalse(renderer.stopping);
+    }
+
+    @Test public void postFlushErrorDeliveredDuringStartBelongsToTheResumedCodec() throws Exception {
+        errorDuringStart(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH);
+    }
+
+    @Test public void reconfiguredCodecErrorDeliveredDuringStartSurvivesRestart() throws Exception {
+        errorDuringStart(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESTART);
+    }
+
+    private void errorDuringStart(int recoveryType) throws Exception {
+        renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
+        renderer.asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+        MediaCodec codec = MediaCodec.createDecoderByType("video/hevc");
+        AsyncShadowCodec.instance = renderer.videoDecoder = codec;
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265;
+        renderer.initialWidth = 1920;
+        renderer.initialHeight = 1080;
+        renderer.configuredFormat = MediaFormat.createVideoFormat("video/hevc", 1920, 1080);
+        renderer.asyncMode.registerCallback(codec);
+        codec.start();
+        MediaCodec.CodecException failure = ReflectionHelpers.callConstructor(MediaCodec.CodecException.class,
+                ReflectionHelpers.ClassParameter.from(int.class, 1), ReflectionHelpers.ClassParameter.from(int.class, 0),
+                ReflectionHelpers.ClassParameter.from(String.class, "resumed codec failed"));
+        CountDownLatch delivered = new CountDownLatch(1), finishStart = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<Thread> recovering = new java.util.concurrent.atomic.AtomicReference<>();
+        AsyncShadowCodec.duringStart = () -> {
+            recovering.set(Thread.currentThread());
+            // Run behind the pre-flush callback barrier but before start returns.
+            AsyncShadowCodec.callbackHandler.post(() -> {
+                AsyncShadowCodec.callback.onInputBufferAvailable(codec, 7);
+                AsyncShadowCodec.callback.onError(codec, failure);
+                delivered.countDown();
+            });
+            try {
+                assertTrue(finishStart.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException interrupted) {
+                throw new AssertionError(interrupted);
+            }
+        };
+        renderer.codecRecoveryType.set(recoveryType);
+        Thread input = new Thread(() ->
+                renderer.recovery.doCodecRecoveryIfRequired(MediaCodecDecoderRenderer.CR_FLAG_INPUT_THREAD));
+        input.start();
+        try {
+            assertTrue(delivered.await(5, TimeUnit.SECONDS));
+            Object fence = ReflectionHelpers.getField(renderer.asyncMode, "callbackFenceLock");
+            synchronized (fence) {
+                finishStart.countDown();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (recovering.get().getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.sleep(1);
+                assertEquals(Thread.State.BLOCKED, recovering.get().getState());
+                assertEquals("failed codec index must stay unavailable", -1, renderer.asyncMode.pollInputIndexImmediate());
+            }
+        } finally {
+            finishStart.countDown();
+            input.join(5000);
+        }
+        assertFalse(input.isAlive());
+        synchronized (renderer.codecRecoveryMonitor) {
+            assertEquals(-1, renderer.asyncMode.pollInputIndexImmediate());
+            assertEquals(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESET, renderer.codecRecoveryType.get());
+            assertTrue(renderer.recoveryAfterFailure);
+        }
     }
 
     @Test

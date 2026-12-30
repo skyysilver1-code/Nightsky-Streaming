@@ -126,6 +126,32 @@ public class ControllerStudioCardViewTest {
         assertTrue(ColorUtils.calculateContrast(hcAccent, oledSurface) >= 7.0);
     }
 
+    /** The chosen part and strength stand out by their edge: the fills of a chosen and another tile are nearly the same. */
+    @Test
+    public void theChosenTilesEdgeStandsOutInEveryTheme() {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication());
+        try {
+            for (boolean high : new boolean[] {false, true}) {
+                prefs.edit().putBoolean(AppTheme.HIGH_CONTRAST, high).commit();
+                for (int night : new int[] {Configuration.UI_MODE_NIGHT_NO, Configuration.UI_MODE_NIGHT_YES}) {
+                    Configuration cfg = new Configuration();
+                    cfg.uiMode = night;
+                    Context context = new android.view.ContextThemeWrapper(RuntimeEnvironment.getApplication().createConfigurationContext(cfg), R.style.AppTheme);
+                    if (high) context.getTheme().applyStyle(R.style.ThemeOverlay_Nightjar_HighContrast, true);
+                    PartTile tile = new PartTile(context);
+                    int card = new StudioInk(tile).card | 0xFF000000;
+                    for (int fill : new int[] {R.attr.glassSelectedFill, R.attr.glassControlFill}) {
+                        int behind = ColorUtils.compositeColors(com.google.android.material.color.MaterialColors.getColor(context, fill, 0), card);
+                        double contrast = ColorUtils.calculateContrast(tile.edgeColor(), behind);
+                        assertTrue("high contrast " + high + ", mode " + night + ": " + contrast, contrast >= 3);
+                    }
+                }
+            }
+        } finally {
+            prefs.edit().clear().commit();
+        }
+    }
+
     @Test
     public void cardHeightScalesWithLargeFontWithoutClipping() {
         Context base = RuntimeEnvironment.getApplication();
@@ -270,7 +296,8 @@ public class ControllerStudioCardViewTest {
             @Override public boolean supportsRumble(android.view.InputDevice device) {
                 return device != null && supported[0];
             }
-            @Override public boolean vibrate(android.view.InputDevice device, long durationMs) {
+            @Override public boolean vibrate(android.view.InputDevice device, long durationMs,
+                                             com.limelight.binding.input.RumblePolicy.Feel feel) {
                 if (device == null || !supported[0]) return false;
                 vibrateCalls[0]++;
                 lastDuration[0] = durationMs;
@@ -309,5 +336,102 @@ public class ControllerStudioCardViewTest {
         btn.performClick();
         assertEquals("Unsupported controller must not fire hardware vibration", 2, vibrateCalls[0]);
         assertTrue("Visual rumble wave still runs for unsupported controller", card.isRumblePreviewActive());
+    }
+
+    /** The vibration test once played the controller's own level, whatever Vibration was set to. */
+    @Test
+    public void rumbleTestPlaysTheChosenVibrationStrength() {
+        Context base = RuntimeEnvironment.getApplication();
+        base.setTheme(R.style.AppTheme);
+        android.content.SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(base);
+        android.view.InputDevice pad = org.robolectric.shadows.ShadowInputDevice.makeInputDeviceNamed("Test gamepad");
+        org.robolectric.util.ReflectionHelpers.setField(pad, "mId", 43);
+        java.util.List<com.limelight.binding.input.RumblePolicy.Feel> played = new java.util.ArrayList<>();
+        ControllerStudioCardView.RumbleBackend motors = new ControllerStudioCardView.RumbleBackend() {
+            @Override public boolean supportsRumble(android.view.InputDevice device) { return true; }
+            @Override public boolean vibrate(android.view.InputDevice device, long durationMs,
+                                             com.limelight.binding.input.RumblePolicy.Feel feel) {
+                return played.add(feel);
+            }
+            @Override public void stop() { }
+        };
+        String[] picked = {null};
+        ControllerStudioCardView settings = new ControllerStudioCardView(base), testPage = new ControllerStudioCardView(base);
+        settings.showParts(ControllerPart.VIBRATION, new ControllerStudioCardView.Parts() {
+            @Override public void onPart(ControllerPart part) { }
+            @Override public void onTune(String key, int value, boolean done) { }
+            @Override public boolean onDown() { return false; }
+            @Override public void onStrength(String value) {
+                picked[0] = value;
+                prefs.edit().putString("list_rumble_feel", value).commit();
+                settings.syncFromPreferences(prefs);
+            }
+        });
+        try {
+            for (ControllerStudioCardView card : new ControllerStudioCardView[] {settings, testPage}) {
+                card.setRumbleBackendForTest(motors);
+                card.setRumbleDevice(pad);
+                for (com.limelight.binding.input.RumblePolicy.Feel feel : com.limelight.binding.input.RumblePolicy.Feel.values()) {
+                    prefs.edit().putString("list_rumble_feel", feel.key).commit();
+                    card.syncFromPreferences(prefs);
+                    assertTrue(card.rumbleButton().isEnabled());
+                    card.rumbleButton().performClick();
+                    assertEquals(feel, played.get(played.size() - 1));
+                }
+            }
+            // Picking a strength on the card stores it and plays it.
+            for (int i = 0; i < settings.getChildCount(); i++) {
+                android.view.View child = settings.getChildAt(i);
+                if ("subtle".equals(child.getTag())) child.performClick();
+            }
+            assertEquals("subtle", picked[0]);
+            assertEquals(com.limelight.binding.input.RumblePolicy.Feel.SUBTLE, played.get(played.size() - 1));
+
+            // Off: silent in the settings, as in a stream. The test page still tries the motors and says so.
+            int before = played.size();
+            prefs.edit().putString("list_rumble_feel", "off").commit();
+            settings.syncFromPreferences(prefs);
+            settings.triggerRumblePreview();
+            assertTrue(!settings.rumbleButton().isEnabled());
+            assertEquals(before, played.size());
+            testPage.syncFromPreferences(prefs);
+            testPage.triggerRumblePreview();
+            assertEquals(before + 1, played.size());
+        } finally {
+            prefs.edit().clear().commit();
+        }
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void germanLargeFontNarrowCardWrapsCaptionToTwoLinesWithoutEllipsis() {
+        Context base = RuntimeEnvironment.getApplication();
+        Configuration cfg = new Configuration(base.getResources().getConfiguration());
+        cfg.setLocale(Locale.GERMAN);
+        cfg.fontScale = 2.0f;
+        Context deLarge = base.createConfigurationContext(cfg);
+        deLarge.setTheme(R.style.AppTheme);
+
+        ControllerStudioCardView card = new ControllerStudioCardView(deLarge);
+        int width = Math.round(411 * deLarge.getResources().getDisplayMetrics().density);
+        card.measure(android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED));
+        card.layout(0, 0, width, card.getMeasuredHeight());
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                width, card.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+        try {
+            android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
+            card.draw(canvas);
+            android.text.StaticLayout first = org.robolectric.util.ReflectionHelpers.getField(card, "captionLayout");
+            assertTrue("Expected cached 2-line StaticLayout for German 2.0x caption",
+                    first != null && first.getLineCount() == 2);
+            assertEquals("German heading must not be ellipsized on narrow 2.0x screen",
+                    0, first.getEllipsisCount(first.getLineCount() - 1));
+            card.draw(canvas);
+            android.text.StaticLayout second = org.robolectric.util.ReflectionHelpers.getField(card, "captionLayout");
+            assertTrue("Repeated onDraw must reuse cached caption StaticLayout", first == second);
+        } finally {
+            bmp.recycle();
+        }
     }
 }

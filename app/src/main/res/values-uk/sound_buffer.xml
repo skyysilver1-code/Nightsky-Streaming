@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_list_sound_buffer">Звуковий буфер</string>
+    <string name="summary_list_sound_buffer">Залиште «Автоматично». Якщо звук усе ще тріщить, спробуйте 40 мс, а потім більше. Більший буфер затримує звук. Наскрізне передавання Dolby його оминає. Діє з наступного стріму.</string>
+    <string name="sound_buffer_auto">Автоматично</string>
+    <string name="sound_buffer_20">20 мс</string>
+    <string name="sound_buffer_40">40 мс</string>
+    <string name="sound_buffer_60">60 мс</string>
+    <string name="sound_buffer_80">80 мс</string>
+    <string name="sound_buffer_120">120 мс</string>
+</resources>

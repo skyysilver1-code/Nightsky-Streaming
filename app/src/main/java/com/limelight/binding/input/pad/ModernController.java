@@ -840,7 +840,7 @@ public final class ModernController {
 
     /** Whether the open layout editor has unsaved edits that Back should confirm before discarding. */
     public boolean hasUnsavedEdits() {
-        return editor != null && editor.canUndo();
+        return editor != null && editor.hasUnsavedChanges();
     }
 
     /** Leaves the layout editor on Back, prompting to confirm when unsaved edits exist. */
@@ -888,7 +888,10 @@ public final class ModernController {
         if (save) {
             setAutoHideDesktop(closing.autoHideDesktop());
             String pendingPresetId = closing.pendingGamePresetId();
-            if (pendingPresetId != null && !closing.forController()) {
+            if (transientPresetId != null && !closing.hasLayoutChanges()) {
+                // A preset switched to for this session, left as it was: Done keeps it nowhere.
+                load();
+            } else if (pendingPresetId != null && !closing.forController()) {
                 if (controllerModel != null) {
                     SharedPreferences.Editor edit = store.edit();
                     if (controllerPerGame && gameKey != null) {
@@ -906,9 +909,10 @@ public final class ModernController {
                 unbindPresetForThisGame();
                 load();
             } else {
-                save(closing.draft(), closing.perGame(), closing.forController() ? editTarget : null);
+                save(closing.draftForSave(), closing.perGame(), closing.forController() ? editTarget : null);
             }
         } else load(); // Cancel after a rotation shows the new orientation's saved layout, not the old one.
+        PadPictures.removeUnused(store);
         // Cancel also restores the glyphs and pointer mode the editor previewed.
         overlay.sync(layout, shown, false, prefs.oscOpacity / 100f);
         applyAppearance();

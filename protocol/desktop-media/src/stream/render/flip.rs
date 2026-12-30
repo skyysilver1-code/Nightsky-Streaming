@@ -124,7 +124,15 @@ impl Streaming {
                 Ok(enhancer) => {
                     eprintln!(
                         "nightjar: {} for {}x{} to {}x{}",
-                        enhancer.label, source.picture.0, source.picture.1, output.0, output.1
+                        enhance::describe(
+                            enhancer.capability,
+                            enhancer.plan,
+                            overlay::Wording::English
+                        ),
+                        source.picture.0,
+                        source.picture.1,
+                        output.0,
+                        output.1
                     );
                     self.enhancer = Some(enhancer);
                 }
@@ -200,40 +208,41 @@ impl Streaming {
     }
 
     /// The stats line for the upscaling setting.
-    pub(in crate::stream) fn upscaling_line(&self) -> String {
+    pub(in crate::stream) fn upscaling_line(&self, say: overlay::Wording) -> String {
+        let fallback = |reason| format!("Bilinear ({})", say.word(reason));
         if self.settings.upscaling == config::Upscaling::Ai {
             #[cfg(windows)]
             if let Some(enhancer) = &self.enhancer {
-                return enhancer.label.clone();
+                return enhance::describe(enhancer.capability, enhancer.plan, say);
             }
             #[cfg(windows)]
             if let Some(reason) = self.ai_enhance_reason {
-                return format!("Bilinear ({reason})");
+                return fallback(reason);
             }
             return if self.upscale_failed {
-                "Bilinear (AI enhancement unavailable)".into()
+                fallback(en("AI enhancement unavailable"))
             } else if cfg!(windows) {
-                "Bilinear (not a hardware-decoded picture)".into()
+                fallback(en("not a hardware-decoded picture"))
             } else {
-                "Bilinear (AI enhancement needs Direct3D 11)".into()
+                fallback(en("AI enhancement needs Direct3D 11"))
             };
         }
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.settings.upscaling == config::Upscaling::MetalFx {
             return match (&self.metalfx, self.metalfx_blocked) {
                 (Some(pass), None) => format!("MetalFX ({:.2} ms GPU)", pass.gpu_ms),
-                (_, Some(reason)) => format!("Bilinear ({reason})"),
-                (None, None) => "Bilinear (no picture yet)".into(),
+                (_, Some(reason)) => fallback(reason),
+                (None, None) => fallback(en("no picture yet")),
             };
         }
         if self.upscale_failed {
-            "Bilinear (GPU unavailable)".into()
+            fallback(en("GPU unavailable"))
         } else if self.texture.is_hdr() {
-            "Bilinear (HDR)".into()
+            fallback(en("HDR"))
         } else if self.upscaler.is_some() {
             self.settings.upscaling.label().into()
         } else {
-            "Bilinear (no upscale needed)".into()
+            fallback(en("no upscale needed"))
         }
     }
 
@@ -353,7 +362,7 @@ impl Streaming {
                 pq_output,
                 planes_direct,
                 nothing_else: self.facts.role != nightjar_core::http::AppRole::InputOnly
-                    && !self.mic_only()
+                    && !self.audio_only()
                     && (!ui_draws
                         || (pq_output && planes_direct && self.texture.ui_draws_pq(renderer))),
                 read_back,
@@ -460,12 +469,12 @@ impl Streaming {
     /// Whether `draw_overlay` has HUD, menu, toast, suspend banner, curtain, interactive HUD, mute or software badge, or prompt meshes to draw.
     pub fn draws_overlay_meshes(&self) -> bool {
         draws_overlay_meshes(
-            self.overlay_visible,
+            self.overlay_visible || self.menu_leaves(),
             self.toast.is_some(),
             self.quick_suspend.banner().is_some(),
             self.menu_visible,
             self.curtain_down(),
-            self.mic_only(),
+            self.audio_only(),
             self.interactive_hud_visible(),
             !self.menu_visible
                 && (self.software_badge().is_some()
@@ -477,7 +486,7 @@ impl Streaming {
     /// Notes a once-a-second stats update so it rides the next video frame instead of stealing a
     /// vblank mid-refresh, with a 100 ms fallback when the stream has no incoming pictures.
     pub fn note_overlay_updated(&mut self) {
-        let immediate = self.facts.role == AppRole::InputOnly || self.plan.mic_only;
+        let immediate = self.facts.role == AppRole::InputOnly || self.audio_only();
         if schedule_overlay_redraw(
             self.overlay_visible,
             immediate,
@@ -486,6 +495,12 @@ impl Streaming {
         ) {
             self.needs_redraw = true;
         }
+    }
+
+    /// Whether the menu that just closed is still on its way out. A stream that drew nothing meanwhile (a
+    /// minimized window) does not bring it back later.
+    pub fn menu_leaves(&self) -> bool {
+        !self.menu_visible && self.menu_turn.leaves(Instant::now())
     }
 
     /// Whether the overlay is painted on the KMS planes' software canvas right now.

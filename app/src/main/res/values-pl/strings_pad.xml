@@ -127,7 +127,7 @@
     <string name="pad_picker_gamepad">Przyciski gamepada</string>
     <string name="pad_edit_auto_hide_desktop">Ukrywaj automatycznie podczas strumienia pulpitu</string>
     <string name="pad_haptic_title">Haptyka</string>
-    <string name="pad_haptic_inherit">Domyślna</string>
+    <string name="pad_haptic_inherit">Użyj ustawień domyślnych</string>
     <string name="pad_haptic_off">Wył.</string>
     <string name="pad_haptic_light">Lekka</string>
     <string name="pad_haptic_medium">Średnia</string>
@@ -191,4 +191,19 @@
     <string name="pad_preset_history_landscape">Poziomo</string>
     <string name="pad_preset_history_portrait">Pionowo</string>
     <string name="pad_preset_undo_delete">Cofnij usunięcie „%1$s”</string>
+    <string name="pad_group">Grupa przycisków</string>
+    <string name="pad_group_press">Otwórz grupę i zamknij po jednym naciśnięciu</string>
+    <string name="pad_group_outside">Otwórz grupę i zamknij po dotknięciu poza nią</string>
+    <string name="pad_group_close">Zamknij grupę</string>
+    <string name="pad_picture">Obraz</string>
+    <string name="pad_picture_choose">Wybierz obraz</string>
+    <string name="pad_picture_after_stream">Po zakończeniu transmisji wybierz obraz w edytorze układu.</string>
+    <string name="pad_picture_warning">Najpierw zapisz układ. Przełączenie aplikacji może zakończyć transmisję.</string>
+    <string name="pad_picture_failed">Nie można użyć obrazu. Spróbuj mniejszego pliku JPEG lub PNG.</string>
+    <string name="pad_picture_full">Brak miejsca na kolejne obrazy przycisków.</string>
+    <string name="pad_slider">Suwak</string>
+    <string name="pad_slider_vertical">Suwak pionowy</string>
+    <string name="pad_slider_spring">Wróć po puszczeniu</string>
+    <string name="pad_slider_lt">Lewy spust</string>
+    <string name="pad_slider_rt">Prawy spust</string>
 </resources>

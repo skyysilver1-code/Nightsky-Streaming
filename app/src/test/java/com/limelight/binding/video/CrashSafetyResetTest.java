@@ -13,7 +13,9 @@ import com.limelight.PcViewLifecycleTest;
 import com.limelight.console.ConsoleHomeActivity;
 import com.limelight.console.GameDetailActivity;
 import com.limelight.preferences.GlPreferences;
+import com.limelight.preferences.FrameGenerationChoice;
 import com.limelight.preferences.HdrFormatChoice;
+import com.limelight.preferences.HostStreamProfile;
 import com.limelight.preferences.HostStreamProfile;
 import com.limelight.preferences.PreferenceConfiguration;
 
@@ -33,9 +35,9 @@ import static org.junit.Assert.*;
 import static org.robolectric.Shadows.shadowOf;
 
 /**
- * Regression tests for AND-09: 3-strike decoder crash safety reset reachability from Console Home
+ * Regression tests for AND-09: repeated decoder crash notifications from Console Home
  * and Game Detail, unclean stream-exit tombstone promotion across process restarts, and full
- * reset coverage across modern video and low-latency settings.
+ * explicit reset coverage across modern video and low-latency settings.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, application = Application.class,
@@ -113,9 +115,11 @@ public class CrashSafetyResetTest {
                 .putInt("upscaling_sharpness", 90)
                 .putBoolean("checkbox_frame_warp", true)
                 .putBoolean("checkbox_motion_cover", true)
+                .putString("list_frame_generation", "automatic")
                 .putBoolean("checkbox_yuv444", true)
                 .putBoolean("experimental_packed_444", true)
                 .putString(HdrFormatChoice.PREF_KEY, HdrFormatChoice.HDR10.value)
+                .putBoolean("checkbox_hdr_window_color_mode", true)
                 .putBoolean("debug_hdr_hlg_only", true)
                 .putBoolean("checkbox_texture_view", true)
                 .putBoolean("checkbox_vrr", true)
@@ -132,6 +136,7 @@ public class CrashSafetyResetTest {
                 .putBoolean("checkbox_codec_performance", true)
                 .putBoolean("checkbox_phone_performance_hints", true)
                 .putString("list_decoder_cpu_warmup", "strong")
+                .putString(PreferenceConfiguration.CUSTOM_DECODER_FLAGS_PREF_STRING, "low-latency=0")
                 .commit();
         tombstone.edit().putString("CrashHostUuid", "crash-host").commit();
         app.getSharedPreferences("HostStreamProfiles", Context.MODE_PRIVATE).edit()
@@ -148,9 +153,12 @@ public class CrashSafetyResetTest {
         assertEquals(UpscalingPolicy.Mode.OFF, after.upscalingMode);
         assertFalse(after.frameWarp);
         assertFalse(after.motionCover);
+        assertEquals(FrameGenerationChoice.OFF, after.frameGeneration);
         assertFalse(after.enableYuv444);
         assertFalse(after.packed444);
         assertEquals(HdrFormatChoice.AUTO, after.hdrFormat);
+        assertFalse(after.hdrWindowColorMode);
+        assertFalse(prefs.contains("checkbox_hdr_window_color_mode"));
         assertFalse(after.debugHdrHlgOnly);
         assertFalse(prefs.contains("checkbox_texture_view"));
         assertFalse(after.vrr);
@@ -167,13 +175,22 @@ public class CrashSafetyResetTest {
         assertFalse("phone performance hints must be disabled after crash reset", after.phonePerformanceHints);
         assertEquals("off", after.decoderCpuWarmup);
         assertFalse(prefs.contains("list_decoder_cpu_warmup"));
+        assertEquals("", after.customDecoderFlags);
+        assertFalse(prefs.contains(PreferenceConfiguration.CUSTOM_DECODER_FLAGS_PREF_STRING));
         assertNull("crashed host profile must be cleared",
                 app.getSharedPreferences("HostStreamProfiles", Context.MODE_PRIVATE).getString("crash-host", null));
     }
 
     @Test
-    public void consoleHomeResumeTriggersThreeStrikeResetAndDialog() {
+    public void consoleHomeAfterProcessDeathKeepsSavedSettingsAndShowsACrashNotice() {
         prefs.edit().putBoolean("checkbox_vulkan_render", true).putBoolean("checkbox_frame_warp", true).commit();
+        SharedPreferences profiles = app.getSharedPreferences("HostStreamProfiles", Context.MODE_PRIVATE);
+        HostStreamProfile explicit = new HostStreamProfile();
+        explicit.bitrate = 40_000;
+        explicit.codec = PreferenceConfiguration.FormatOption.FORCE_HEVC;
+        explicit.save(app, "pc-home");
+        String saved = profiles.getString("pc-home", null);
+        assertNotNull(saved);
         // Two earlier crashes + one unclean native crash from a dead process = 3 strikes.
         tombstone.edit().putInt("CrashCount", 2).putInt("LastNotifiedCrashCount", 2).commit();
         CrashAccounting.markStreamActive(tombstone, "pc-home", android.os.Process.myPid() + 77);
@@ -181,19 +198,21 @@ public class CrashSafetyResetTest {
         ActivityController<TestHome> controller = Robolectric.buildActivity(TestHome.class).create().start().resume();
         try {
             ShadowLooper.idleMainLooper();
-            assertNotNull("ConsoleHomeActivity must show decoder reset dialog on 3rd crash",
+            assertNotNull("ConsoleHomeActivity must show decoder crash notice on 3rd crash",
                     ShadowDialog.getLatestDialog());
-            assertFalse("Vulkan must be reset on ConsoleHome resume", prefs.contains("checkbox_vulkan_render"));
-            assertFalse("Frame Warp must be reset on ConsoleHome resume", prefs.contains("checkbox_frame_warp"));
+            assertTrue(prefs.getBoolean("checkbox_vulkan_render", false));
+            assertTrue(prefs.getBoolean("checkbox_frame_warp", false));
+            assertEquals(saved, profiles.getString("pc-home", null));
             assertEquals(3, tombstone.getInt("CrashCount", 0));
         } finally {
+            profiles.edit().remove("pc-home").commit();
             controller.pause().stop().destroy();
             shadowOf(Looper.getMainLooper()).idle();
         }
     }
 
     @Test
-    public void gameDetailResumeTriggersThreeStrikeResetAndDialog() {
+    public void gameDetailAfterThreeGiveUpsKeepsSavedSettingsAndShowsACrashNotice() {
         prefs.edit().putBoolean("checkbox_vulkan_render", true).putString("upscaling_mode", "sgsr1").commit();
         CrashAccounting.recordGiveUp(tombstone, "pc-detail");
         CrashAccounting.recordGiveUp(tombstone, "pc-detail");
@@ -207,10 +226,10 @@ public class CrashSafetyResetTest {
         ActivityController<TestDetail> controller = Robolectric.buildActivity(TestDetail.class, intent).create().start().resume();
         try {
             ShadowLooper.idleMainLooper();
-            assertNotNull("GameDetailActivity must show decoder reset dialog on 3rd strike",
+            assertNotNull("GameDetailActivity must show decoder crash notice on 3rd strike",
                     ShadowDialog.getLatestDialog());
-            assertFalse("Vulkan must be reset on GameDetail resume", prefs.contains("checkbox_vulkan_render"));
-            assertFalse("Upscaling must be reset on GameDetail resume", prefs.contains("upscaling_mode"));
+            assertTrue(prefs.getBoolean("checkbox_vulkan_render", false));
+            assertEquals("sgsr1", prefs.getString("upscaling_mode", null));
         } finally {
             controller.pause().stop().destroy();
             shadowOf(Looper.getMainLooper()).idle();

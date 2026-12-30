@@ -127,7 +127,7 @@
     <string name="pad_picker_gamepad">Kumanda düğmeleri</string>
     <string name="pad_edit_auto_hide_desktop">Masaüstü yayınlarında otomatik gizle</string>
     <string name="pad_haptic_title">Dokunsal geri bildirim</string>
-    <string name="pad_haptic_inherit">Varsayılan</string>
+    <string name="pad_haptic_inherit">Varsayılanı kullan</string>
     <string name="pad_haptic_off">Kapalı</string>
     <string name="pad_haptic_light">Hafif</string>
     <string name="pad_haptic_medium">Orta</string>
@@ -191,4 +191,19 @@
     <string name="pad_preset_history_landscape">Yatay</string>
     <string name="pad_preset_history_portrait">Dikey</string>
     <string name="pad_preset_undo_delete">\"%1$s\" silme işlemini geri al</string>
+    <string name="pad_group">Düğme grubu</string>
+    <string name="pad_group_press">Grubu aç ve bir basıştan sonra kapat</string>
+    <string name="pad_group_outside">Grubu aç ve dışına dokunana kadar açık tut</string>
+    <string name="pad_group_close">Grubu kapat</string>
+    <string name="pad_picture">Resim</string>
+    <string name="pad_picture_choose">Resim seç</string>
+    <string name="pad_picture_after_stream">Yayın bittikten sonra düzen düzenleyicisinden bir resim seçin.</string>
+    <string name="pad_picture_warning">Önce düzeni kaydedin. Uygulama değiştirmek yayını sonlandırabilir.</string>
+    <string name="pad_picture_failed">Bu resim kullanılamıyor. Daha küçük bir JPEG veya PNG deneyin.</string>
+    <string name="pad_picture_full">Daha fazla düğme resmi için yer yok.</string>
+    <string name="pad_slider">Kaydırıcı</string>
+    <string name="pad_slider_vertical">Dikey kaydırıcı</string>
+    <string name="pad_slider_spring">Bırakınca geri dön</string>
+    <string name="pad_slider_lt">Sol tetik</string>
+    <string name="pad_slider_rt">Sağ tetik</string>
 </resources>

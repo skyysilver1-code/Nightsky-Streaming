@@ -24,7 +24,7 @@ final class GameScreenTap {
         return x>=0&&x<=1&&y>=0&&y<=1?new PointF(x,y):null;
     }
     static float sourceAspect(StreamView view){
-        if(view==null)return 0;try{if(view.getTextureView()!=null)return view.getTextureView().getWidth()/(float)view.getTextureView().getHeight();Rect frame=view.getHolder().getSurfaceFrame();return frame.width()/(float)frame.height();}catch(RuntimeException invalid){return 0;}
+        if(view==null)return 0;try{Rect frame=view.getHolder().getSurfaceFrame();return frame.width()/(float)frame.height();}catch(RuntimeException invalid){return 0;}
     }
     void tap(ThorScreenPoint point){
         if(!game.touchInput.canSendDesktopInput()||game.prefConfig==null)return;

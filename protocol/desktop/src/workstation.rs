@@ -573,6 +573,8 @@ pub struct WorkCoordinator {
     /// H3: Contact-locked ownership for native SDL3 stylus/pen strokes.
     pen_contact: Option<PenContactTarget>,
     pending_toolbar_intents: Vec<(AttachmentIdentity, WorkIntent)>,
+    /// The visit whose PC wants to know this device's screen and wasn't told yet.
+    screen_wanted: Option<AttachmentIdentity>,
     pending_dropped_uploads: Vec<(AttachmentIdentity, PathBuf)>,
     files_worker: WorkFilesWorker,
     video_sink: SdlWorkVideoSink,
@@ -703,6 +705,7 @@ impl WorkCoordinator {
             overlay_dirty: false,
             pen_contact: None,
             pending_toolbar_intents: Vec::new(),
+            screen_wanted: None,
             pending_dropped_uploads: Vec::new(),
             files_worker: WorkFilesWorker::new(),
             video_sink: SdlWorkVideoSink::new(),
@@ -729,6 +732,17 @@ impl WorkCoordinator {
         if suppressed {
             self.audio_sink.flush_and_stop();
         }
+    }
+
+    /// True while Workstation playback audio owns an open SDL playback stream or is enabled to
+    /// open one on the next media tick.
+    pub(crate) fn playback_audio_active(&self) -> bool {
+        self.audio_sink.is_open()
+            || (!self.stream_audio_suppressed
+                && self
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|rt| rt.playback_audio_enabled()))
     }
 
     /// Returns the merged AI agent HUD combining local Desktop MCP bridge state and the active
@@ -1238,15 +1252,12 @@ impl WorkCoordinator {
         };
         let settings = work_input_settings(launcher, hosts, host_id);
         self.sync_work_shortcut_mode(settings.work_shortcut_mode);
-        self.sync_work_modifier_swap(settings.swap_macos_modifiers);
-    }
-
-    /// "Swap Command and Option keys" for the open Work windows, as a game stream takes it
-    /// (`Streaming::swap_macos_modifiers`): only on Apple devices, where the row is shown.
-    fn sync_work_modifier_swap(&mut self, swap: bool) {
         if let Some(rt) = self.runtime.as_mut() {
-            rt.media_input_mut()
-                .set_swap_macos_modifiers(cfg!(target_vendor = "apple") && swap);
+            let input = rt.media_input_mut();
+            input.set_swap_macos_modifiers(
+                cfg!(target_vendor = "apple") && settings.swap_macos_modifiers,
+            );
+            input.set_right_alt_as_meta(settings.right_alt_as_meta);
         }
     }
 
@@ -1290,6 +1301,7 @@ impl WorkCoordinator {
             gui.clear_pending_input();
         }
         self.pending_toolbar_intents.clear();
+        self.screen_wanted = None;
         self.pending_dropped_uploads.clear();
         self.pending_file_ops.clear();
         self.active_browse_op_id = None;
@@ -1445,6 +1457,11 @@ impl WorkCoordinator {
                 }
             }
             changed = true;
+        }
+        if let Some(identity) = self.screen_wanted.take()
+            && self.is_current_identity(&identity)
+        {
+            self.match_screen(identity.host_id, hosts, client_display);
         }
         if !self.pending_toolbar_intents.is_empty() {
             let queued = std::mem::take(&mut self.pending_toolbar_intents);
@@ -2136,7 +2153,7 @@ impl WorkCoordinator {
                         rt.host_id() == identity.host_id && rt.clipboard_file_upload_ready()
                     }) {
                         drop(local_file);
-                        let msg = en("Upload cancelled. The workstation clipboard disconnected.");
+                        let msg = en("The upload stopped when the Work clipboard disconnected.");
                         if let Some(work) = hosts
                             .get_mut(identity.host_id)
                             .and_then(|h| h.native.work.as_mut())
@@ -2182,7 +2199,7 @@ impl WorkCoordinator {
                             launcher.toast(err);
                         }
                         None => {
-                            launcher.toast(en("The previous workstation connection expired. Reconnect to continue."));
+                            launcher.toast(en("Your connection to Work expired."));
                         }
                     }
                 }
@@ -2396,9 +2413,7 @@ impl WorkCoordinator {
                                     } if queued == &identity
                                 )
                             });
-                            let msg = en(
-                                "The workstation clipboard is unavailable. Reconnect and try again.",
-                            );
+                            let msg = en("The Work clipboard is unavailable.");
                             if let Some(work) = hosts
                                 .get_mut(identity.host_id)
                                 .and_then(|h| h.native.work.as_mut())
@@ -2687,7 +2702,7 @@ impl WorkCoordinator {
             return;
         };
         if !self.is_live_controller(&identity) {
-            launcher.toast(en("Take control of the workstation to transfer files."));
+            launcher.toast(en("Take control of Work to transfer files."));
             return;
         }
         self.pending_file_queue
@@ -2715,7 +2730,7 @@ impl WorkCoordinator {
         };
         let entry = self.hosts.entry(host_id).or_default();
         let Some(ticket) = entry.ticket.as_ref() else {
-            launcher.toast(en("Attach to the workstation before uploading files."));
+            launcher.toast(en("Connect to Work before uploading files."));
             return false;
         };
         let Ok(request_id) = entry.request_ids.next_id() else {
@@ -2852,6 +2867,31 @@ impl WorkCoordinator {
         rt.sync_webauthn_policy(granted, capability);
     }
 
+    /// Tells the PC this screen's size, as it asked with `match_screen`.
+    fn match_screen(&mut self, host_id: u64, hosts: &mut Hosts, client_display: ClientDisplay) {
+        let Some(work) = hosts.get(host_id).and_then(|h| h.native.work.clone()) else {
+            return;
+        };
+        let entry = self.hosts.entry(host_id).or_default();
+        let ticket = entry.ticket.as_ref();
+        let ctx = DispatchContext {
+            work: &work,
+            attachment_token: ticket.map(|t| t.attachment_token.as_str()),
+            attachment_generation: ticket.map(|t| t.generation),
+            presentation_id: 1,
+            client_display,
+        };
+        let asked = translate_intent(
+            &mut entry.request_ids,
+            &ctx,
+            WorkIntent::MatchClientMonitors,
+        );
+        if let DispatchedWorkAction::Api(WorkApiRequest::Displays(request)) = asked {
+            let request = WorkApiRequest::MatchScreen(request);
+            let _ = self.send_api_request(host_id, request, hosts);
+        }
+    }
+
     pub fn dispatch_intent(
         &mut self,
         host_id: u64,
@@ -2921,9 +2961,9 @@ impl WorkCoordinator {
                 id.generation == work_snapshot.generation && self.is_live_controller(id)
             }) {
                 let reason = if needs_viewer_control {
-                    en("Attach to the workstation before performing this action.")
+                    en("Connect to Work first.")
                 } else {
-                    en("Take control of the workstation to transfer files.")
+                    en("Take control of Work to transfer files.")
                 };
                 dispatch = DispatchedWorkAction::RefusedLocally(reason.to_owned());
             }
@@ -2938,7 +2978,7 @@ impl WorkCoordinator {
                 if !dispatched
                     && let Some(work) = hosts.get_mut(host_id).and_then(|h| h.native.work.as_mut())
                 {
-                    apply_error(work, en("Could not reach this PC's workstation worker."));
+                    apply_error(work, en("This PC isn’t responding to Work."));
                 }
             }
             DispatchedWorkAction::Local(local) => {
@@ -3048,6 +3088,7 @@ impl WorkCoordinator {
                 sent
             }
             WorkApiRequest::Displays(req) => hosts.workstation_displays_async(host_id, req),
+            WorkApiRequest::MatchScreen(req) => hosts.workstation_screen_async(host_id, req),
             WorkApiRequest::Apps(req) => hosts.workstation_apps_async(host_id, req),
             WorkApiRequest::Manage(req) => hosts.workstation_manage_async(host_id, req),
             WorkApiRequest::Files(req) => {
@@ -3202,7 +3243,7 @@ impl WorkCoordinator {
                     let _ = self.video_sink.flush_to_windows(rt.windows_mut());
                 }
                 self.pause_local_media();
-                launcher.toast(en("Workstation input released locally."));
+                launcher.toast(en("This device stopped sending input to Work."));
             }
             WorkLocalAction::TogglePinApp { app_id, pinned } => {
                 if let Some(work) = hosts.get_mut(host_id).and_then(|h| h.native.work.as_mut())
@@ -3255,9 +3296,7 @@ impl WorkCoordinator {
                     .filter(|id| id.host_id == host_id)
                 else {
                     self.mic_source.set_muted(true);
-                    launcher.toast(en(
-                        "Attach to the workstation before toggling the microphone.",
-                    ));
+                    launcher.toast(en("Connect to Work to change the microphone."));
                     return;
                 };
                 let _ = identity;
@@ -3327,7 +3366,7 @@ impl WorkCoordinator {
                     .clone()
                     .filter(|id| id.host_id == host_id)
                 else {
-                    launcher.toast(en("Attach to the workstation before downloading files."));
+                    launcher.toast(en("Connect to Work before downloading files."));
                     return;
                 };
                 // H4: Queue behind any active transfer rather than issuing overlapping Stat/RWFT.
@@ -3346,7 +3385,7 @@ impl WorkCoordinator {
                     .clone()
                     .filter(|id| id.host_id == host_id)
                 else {
-                    let msg = en("Attach to the workstation before uploading files.");
+                    let msg = en("Connect to Work before uploading files.");
                     if let Some(work) = hosts.get_mut(host_id).and_then(|h| h.native.work.as_mut())
                     {
                         work.status_notice = Some(msg.to_owned());
@@ -3379,7 +3418,7 @@ impl WorkCoordinator {
                     .as_ref()
                     .is_some_and(|rt| rt.host_id() == host_id && rt.is_active())
                 {
-                    let msg = en("Attach to the workstation before uploading files.");
+                    let msg = en("Connect to Work before uploading files.");
                     if let Some(work) = hosts.get_mut(host_id).and_then(|h| h.native.work.as_mut())
                     {
                         work.status_notice = Some(msg.to_owned());
@@ -3421,7 +3460,7 @@ impl WorkCoordinator {
                     .clone()
                     .filter(|id| id.host_id == host_id)
                 else {
-                    launcher.toast(en("Attach to the workstation before uploading files."));
+                    launcher.toast(en("Connect to Work before uploading files."));
                     return;
                 };
                 let target = ApprovedUploadTarget {
@@ -3461,9 +3500,7 @@ impl WorkCoordinator {
                     .clone()
                     .filter(|id| id.host_id == host_id)
                 else {
-                    launcher.toast(en(
-                        "Attach to the workstation before accepting file offers.",
-                    ));
+                    launcher.toast(en("Connect to Work before accepting files."));
                     return;
                 };
                 let offer = self
@@ -3643,7 +3680,7 @@ impl WorkCoordinator {
                 let msg = if has_workspace {
                     en("Use the Workspaces panel below to restore a saved workspace.")
                 } else {
-                    en("Attach as controller before restoring a saved workspace.")
+                    en("Take control of Work to restore a saved workspace.")
                 };
                 if let Some(work) = hosts.get_mut(host_id).and_then(|h| h.native.work.as_mut()) {
                     work.status_notice = Some(msg.to_owned());
@@ -3658,7 +3695,7 @@ impl WorkCoordinator {
             | WorkLocalAction::ApplySavedLayout { .. }
             | WorkLocalAction::ToggleDriveMount { .. } => {
                 // H8: Refuse host-unsupported controls honestly instead of faking local mutation.
-                let msg = en("This workstation control is not supported by the host yet.");
+                let msg = en("This PC doesn’t support that control in Work.");
                 if let Some(work) = hosts.get_mut(host_id).and_then(|h| h.native.work.as_mut()) {
                     work.status_notice = Some(msg.to_owned());
                 }
@@ -3685,9 +3722,7 @@ impl WorkCoordinator {
             .clone()
             .filter(|id| id.host_id == host_id && id.role == WorkRole::Control)
         else {
-            launcher.toast(en(
-                "An active controller attachment is required to switch presentation.",
-            ));
+            launcher.toast(en("Take control of Work to switch how it’s displayed."));
             return;
         };
         // B5: Serialize overlapping switches — never overwrite an in-flight SwitchPresentation!
@@ -3756,9 +3791,7 @@ impl WorkCoordinator {
                     (false, Vec::new())
                 }
                 Some((exp_gen, exp_rev, confirmed_ids, reauthorize)) => {
-                    let drift_msg = en(
-                        "Viewer audience changed before confirmation; review viewers and try again.",
-                    );
+                    let drift_msg = en("The list of viewers changed before you confirmed.");
                     if exp_gen != current_gen || exp_rev != current_rev {
                         if let Some(work) =
                             hosts.get_mut(host_id).and_then(|h| h.native.work.as_mut())
@@ -3821,9 +3854,7 @@ impl WorkCoordinator {
         };
 
         let Some(ticket) = self.hosts.get(&host_id).and_then(|e| e.ticket.clone()) else {
-            launcher.toast(en(
-                "Attach to the workstation before switching presentation.",
-            ));
+            launcher.toast(en("Connect to Work to switch how it’s displayed."));
             return;
         };
         let Some(entry) = self.hosts.get_mut(&host_id) else {
@@ -4491,7 +4522,7 @@ impl WorkCoordinator {
                     if !self.pending_request_is_current(host_id, &pending, was_latest_attach) {
                         return;
                     }
-                    let msg = en("The host returned an unrecognized workstation session reply.");
+                    let msg = en("The PC sent a reply that Nightjar couldn’t read.");
                     if let Some(work) = hosts.get_mut(host_id).and_then(|h| h.native.work.as_mut())
                     {
                         apply_error(work, msg);
@@ -4546,7 +4577,9 @@ impl WorkCoordinator {
                     launcher.toast(err);
                 }
             },
-            WorkstationEvent::Displays(Ok(displays)) => {
+            WorkstationEvent::ScreenMatched(Err(())) => {}
+            WorkstationEvent::Displays(Ok(displays))
+            | WorkstationEvent::ScreenMatched(Ok(displays)) => {
                 if !self.adopt_reply_revision(
                     host_id,
                     displays.generation,
@@ -5213,6 +5246,13 @@ impl WorkCoordinator {
                 for fetch in fetches {
                     let _ = self.send_api_request(host_id, fetch, hosts);
                 }
+                let match_screen = self
+                    .hosts
+                    .get(&host_id)
+                    .is_some_and(|entry| entry.extras.capabilities.match_screen);
+                if can_control && match_screen {
+                    self.screen_wanted.clone_from(&self.active_identity);
+                }
             }
             Err(err) => {
                 if let Some(work) = hosts.get_mut(host_id).and_then(|h| h.native.work.as_mut()) {
@@ -5443,8 +5483,19 @@ impl WorkCoordinator {
     /// Like [`Self::poll_runtime`], additionally synchronizing `launcher.work_ui` immediately
     /// so transport loss closes any open launcher confirmation dialog on the exact same tick
     /// before the next launcher UI frame can render or emit a confirmation intent (B2).
+    #[cfg(test)]
     pub fn poll_runtime_with_launcher(&mut self, launcher: &mut Launcher) -> bool {
-        let changed = self.poll_runtime();
+        self.poll_runtime_with_launcher_suspending(launcher, &mut || {})
+    }
+
+    /// Like [`Self::poll_runtime_with_launcher`], calling `before_playback` strictly before
+    /// Workstation opens or feeds its SDL playback sink whenever Work playback is enabled.
+    pub(crate) fn poll_runtime_with_launcher_suspending(
+        &mut self,
+        launcher: &mut Launcher,
+        before_playback: &mut dyn FnMut(),
+    ) -> bool {
+        let changed = self.poll_runtime_mode(false, before_playback).state_changed;
         self.sync_launcher_attachment(launcher);
         changed
     }
@@ -5469,8 +5520,9 @@ impl WorkCoordinator {
     /// destroyed on transport loss OR video topology removal!
     ///
     /// Returns `true` when session lifecycle state changed (e.g. connection lost teardown).
+    #[cfg(test)]
     pub fn poll_runtime(&mut self) -> bool {
-        self.poll_runtime_mode(false).state_changed
+        self.poll_runtime_mode(false, &mut || {}).state_changed
     }
 
     /// Media-only runtime pump for the launcher event loop between UI frames:
@@ -5478,11 +5530,25 @@ impl WorkCoordinator {
     /// without re-running slower UI/clipboard/file housekeeping on every tick,
     /// additionally reporting whether record draining stopped at the tick cap
     /// (`progressed`) so the event loop only sleeps when the socket drained empty.
+    #[cfg(test)]
     pub fn poll_runtime_media_step(&mut self) -> WorkMediaPoll {
-        self.poll_runtime_mode(true)
+        self.poll_runtime_media_step_suspending(&mut || {})
     }
 
-    fn poll_runtime_mode(&mut self, media_fast: bool) -> WorkMediaPoll {
+    /// Like [`Self::poll_runtime_media_step`], calling `before_playback` strictly before
+    /// Workstation opens or feeds its SDL playback sink whenever Work playback is enabled.
+    pub(crate) fn poll_runtime_media_step_suspending(
+        &mut self,
+        before_playback: &mut dyn FnMut(),
+    ) -> WorkMediaPoll {
+        self.poll_runtime_mode(true, before_playback)
+    }
+
+    fn poll_runtime_mode(
+        &mut self,
+        media_fast: bool,
+        before_playback: &mut dyn FnMut(),
+    ) -> WorkMediaPoll {
         if !media_fast {
             self.clipboard_backend.retry_clear(Instant::now());
             // Resuming is no longer offered: Work was ended, taken over or unpaired.
@@ -5609,6 +5675,9 @@ impl WorkCoordinator {
                     nightjar_desktop_media::workstation::audio::NoopWorkAudioSink::default();
                 let _ = rt.drain_audio_to_sink(Instant::now(), &mut discarded);
             } else {
+                if rt.playback_audio_enabled() {
+                    before_playback();
+                }
                 let _ = rt.drain_audio_to_sink(Instant::now(), self.audio_sink.as_mut());
             }
             let _ = rt.pump_microphone_from_source(self.mic_source.as_mut());

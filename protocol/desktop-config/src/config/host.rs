@@ -1,10 +1,16 @@
 //! Persisted paired host records, pace calibrations, layer source resolution, and address parsing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use super::{Overrides, Profile, Settings};
+use crate::controller_layers::{
+    MappingLayers, PC_SCOPE, ScopeMaps, lenient_maps, remaps, without_empty,
+};
+
+use nightjar_policy::http::{App, ServerInfo};
 
 pub use nightjar_policy::hosts::{
     ALIAS_MAX_CHARS, IdentityFile as Identity, NOTICE_FRAME_WARP_UNAVAILABLE,
@@ -23,6 +29,10 @@ pub struct HostRecord {
     /// This device's last explicit Home choice. Never a grant or a launch request.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub last_home_work: bool,
+    /// The monitor of the PC this device's streams start on, by the ID the PC lists it under, or
+    /// None for the PC's own choice (`nightjar_policy::launch_monitor`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch_monitor: Option<String>,
     /// Last address that answered, then the others it was known by.
     pub address: String,
     pub http_port: u16,
@@ -52,6 +62,11 @@ pub struct HostRecord {
     pub manual: bool,
     pub settings: Option<Overrides>,
     pub app_settings: BTreeMap<String, Overrides>,
+    /// The PC's own controller remaps under `pc` and its games' under `app_settings`' keys, over
+    /// the main ones ([`crate::controller_layers`]).
+    /// Share a snapshot with pending launches and reconnects. Only user edits copy the tree.
+    #[serde(deserialize_with = "lenient_maps")]
+    pub controller_maps: Arc<BTreeMap<String, ScopeMaps>>,
     /// The games whose stream quits them on the PC when the player leaves it, kept as Android's
     /// `AppQuitOnLeave` does: under `uuid:<uuid>` and `id:<id>`.
     pub quit_on_leave: BTreeSet<String>,
@@ -60,6 +75,9 @@ pub struct HostRecord {
     /// What this PC's answers to full chroma left: its last offered modes and whether it refused
     /// the last stream that asked (Android's `HostPackedModes`).
     pub full_chroma: nightjar_policy::full_chroma::Memory,
+    /// What "Sound buffer: Automatic" settled on in this PC's streams, for the next one.
+    #[serde(skip_serializing_if = "nightjar_policy::audio_memory::Memory::is_empty")]
+    pub sound_memory: nightjar_policy::audio_memory::Memory,
     /// The PC's `/internet-play/v1` reply as it came, read on its network while paired: its
     /// rendezvous secret for this device, IPv6 addresses and forwarded ports, for reaching it
     /// from outside (`nightjar_core::internet`). None until a PC that offers it answered.
@@ -163,14 +181,15 @@ impl HostRecord {
     /// What this PC keeps over the main settings and profiles: whether it has settings of its
     /// own, and for how many games (each saved under `id:`, and `uuid:` when it has one).
     pub fn own_settings(&self) -> (bool, usize) {
-        let count = |prefix: &str| {
-            self.app_settings
-                .iter()
-                .filter(|(key, own)| key.starts_with(prefix) && !own.is_empty())
-                .count()
-        };
+        let settings = self.app_settings.iter().filter(|(_, own)| !own.is_empty());
+        let maps = self.controller_maps.iter().filter(|(_, own)| remaps(own));
+        let scopes: BTreeSet<&str> = settings
+            .map(|(key, _)| key.as_str())
+            .chain(maps.map(|(key, _)| key.as_str()))
+            .collect();
+        let count = |prefix: &str| scopes.iter().filter(|key| key.starts_with(prefix)).count();
         (
-            self.settings.as_ref().is_some_and(|own| !own.is_empty()),
+            self.settings.as_ref().is_some_and(|own| !own.is_empty()) || scopes.contains(PC_SCOPE),
             count("id:").max(count("uuid:")),
         )
     }
@@ -179,6 +198,70 @@ impl HostRecord {
     pub fn clear_own_settings(&mut self) {
         self.settings = None;
         self.app_settings.clear();
+        self.controller_maps = Arc::default();
+    }
+
+    /// The PC's own controller remaps, None without any.
+    pub fn pc_maps(&self) -> Option<&ScopeMaps> {
+        self.controller_maps.get(PC_SCOPE)
+    }
+
+    /// The game's own controller remaps, found as [`Self::app_settings`] are.
+    pub fn game_maps(&self, uuid: &str, id: i32) -> Option<&ScopeMaps> {
+        if uuid.is_empty() && id <= 0 {
+            return None;
+        }
+        self.controller_maps.get(&app_key(uuid, id))
+    }
+
+    /// The remaps a stream of the game plays with, over the main ones.
+    pub fn mapping_layers(&self, uuid: &str, id: i32) -> MappingLayers {
+        MappingLayers {
+            pc: self.pc_maps().cloned().unwrap_or_default(),
+            game: self.game_maps(uuid, id).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// The remaps a stream of `app` plays with: of the game it leads to, which for "Resume" and
+    /// "Running Game" is the one `info` reports running.
+    pub fn stream_layers(&self, app: &App, info: Option<&ServerInfo>) -> MappingLayers {
+        let running = info.map_or((0, None), |info| {
+            (info.current_game, info.current_game_uuid.as_deref())
+        });
+        let (id, uuid) = app.played(running.0, running.1);
+        self.mapping_layers(uuid, id)
+    }
+
+    /// Keep a second record's remaps wherever this one has none.
+    pub fn merge_controller_maps(&mut self, other: Arc<BTreeMap<String, ScopeMaps>>) {
+        if self.controller_maps.is_empty() {
+            self.controller_maps = other;
+        } else if !other.is_empty() {
+            let saved = Arc::make_mut(&mut self.controller_maps);
+            for (key, maps) in Arc::unwrap_or_clone(other) {
+                saved.entry(key).or_insert(maps);
+            }
+        }
+    }
+
+    pub fn save_pc_maps(&mut self, maps: ScopeMaps) {
+        self.save_maps(vec![PC_SCOPE.to_owned()], maps);
+    }
+
+    pub fn save_game_maps(&mut self, uuid: &str, id: i32, maps: ScopeMaps) {
+        self.save_maps(app_keys(uuid, id), maps);
+    }
+
+    fn save_maps(&mut self, keys: Vec<String>, maps: ScopeMaps) {
+        let maps = without_empty(maps);
+        let saved = Arc::make_mut(&mut self.controller_maps);
+        for key in keys {
+            if maps.is_empty() {
+                saved.remove(&key);
+            } else {
+                saved.insert(key, maps.clone());
+            }
+        }
     }
 
     pub fn app_settings(&self, uuid: &str, id: i32) -> Option<&Overrides> {
@@ -189,14 +272,7 @@ impl HostRecord {
     }
 
     pub fn save_app_settings(&mut self, uuid: &str, id: i32, settings: Overrides) {
-        let mut keys = Vec::new();
-        if !uuid.is_empty() {
-            keys.push(app_key(uuid, id));
-        }
-        if id > 0 {
-            keys.push(app_key("", id));
-        }
-        for key in keys {
+        for key in app_keys(uuid, id) {
             if settings.is_empty() {
                 self.app_settings.remove(&key);
             } else {
@@ -215,14 +291,7 @@ impl HostRecord {
     }
 
     pub fn set_quit_on_leave(&mut self, uuid: &str, id: i32, enabled: bool) {
-        let mut keys = Vec::new();
-        if !uuid.is_empty() {
-            keys.push(app_key(uuid, id));
-        }
-        if id > 0 {
-            keys.push(app_key("", id));
-        }
-        for key in keys {
+        for key in app_keys(uuid, id) {
             if enabled {
                 self.quit_on_leave.insert(key);
             } else {
@@ -414,6 +483,18 @@ fn app_key(uuid: &str, id: i32) -> String {
     } else {
         format!("uuid:{uuid}")
     }
+}
+
+/// The keys a game's own values are saved under: a known UUID decides alone when they are read.
+fn app_keys(uuid: &str, id: i32) -> Vec<String> {
+    let mut keys = Vec::new();
+    if !uuid.is_empty() {
+        keys.push(app_key(uuid, id));
+    }
+    if id > 0 {
+        keys.push(app_key("", id));
+    }
+    keys
 }
 
 /// The part of a manual address to correct before trying to reach the PC.

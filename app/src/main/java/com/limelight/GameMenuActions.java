@@ -11,8 +11,10 @@ import android.widget.Toast;
 
 import androidx.appcompat.app.AlertDialog;
 
+import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.PerformanceOverlay;
 import com.limelight.nativeapi.NativeSession;
+import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
@@ -26,6 +28,7 @@ import com.limelight.ui.NavigationDialogBuilder;
 import org.xmlpull.v1.XmlPullParserException;
 
 import java.io.IOException;
+import java.util.function.BooleanSupplier;
 
 /** The stream menu and what it runs: sheet lifecycle, options, controller navigation, leaving or ending the session, and server commands; host-side actions delegate to {@link GameHostActions}. */
 final class GameMenuActions {
@@ -67,12 +70,18 @@ final class GameMenuActions {
     }
 
     // Nightsky: a sub-setting opened from the stream menu (CAS intensity and the like) returns to that menu page.
-    private record MenuReturn(com.limelight.ui.StreamMenu.Page page, com.limelight.ui.StreamMenu.Item item,
+    private record MenuReturn(com.limelight.ui.StreamMenu.Page page, com.limelight.ui.StreamMenu.Item item, String module,
                               com.limelight.nvstream.NvConnection connection, int foregroundGeneration) { }
 
     private MenuReturn openingSettings;
     private MenuReturn settingsReturn;
     private android.app.Dialog settingsDialog;
+
+    private void setTerminalDialog(boolean terminal) {
+        if (streamMenuTerminal == terminal) return;
+        streamMenuTerminal = terminal;
+        if (splitSide() != null) splitSide().split.terminalDialog(terminal);
+    }
 
     void showStreamDialog(android.app.Dialog dialog) {
         showStreamDialog(dialog, false, null);
@@ -90,7 +99,7 @@ final class GameMenuActions {
 
     private void showStreamDialog(android.app.Dialog dialog, boolean terminal, Runnable onDismiss) {
         if (game.streamMenu == dialog) {
-            streamMenuTerminal = terminal;
+            setTerminalDialog(terminal);
             return;
         }
         // On a split screen side it stands over the whole screen. One that says how the stream ended stays in its half.
@@ -118,7 +127,7 @@ final class GameMenuActions {
         if (terminal || splitSide() == null || !splitSide().split.otherDrivesPanel()) game.touchInput.setInputGrabState(false);
         android.app.Dialog previous = game.streamMenu;
         game.streamMenuAction = null;
-        streamMenuTerminal = terminal;
+        setTerminalDialog(terminal);
         game.streamMenu = dialog;
         game.suppressPipRefCount++;
         game.videoOutput.updatePipAutoEnter();
@@ -134,7 +143,7 @@ final class GameMenuActions {
             boolean wasCurrent = game.streamMenu == dialog;
             if (wasCurrent) {
                 game.streamMenu = null;
-                streamMenuTerminal = false;
+                setTerminalDialog(false);
             }
             if (settingsDialog == dialog) {
                 settingsDialog = null;
@@ -159,15 +168,16 @@ final class GameMenuActions {
             if (action == null || !plays) splitPanelClosed();
             game.streamMenuAction = null;
             if (plays) {
+                game.lifecycle.rememberMenuInput();
                 game.windowFocusActions.add(() -> {
-                    game.touchInput.setInputGrabState(game.restoreInputAfterMenu);
+                    game.lifecycle.restoreInput();
                     game.videoOutput.hideSystemUi(1000);
                     if (action != null) {
                         action.run();
                     } else if (returnTo != null && game.conn == returnTo.connection()
                             && game.foregroundGeneration == returnTo.foregroundGeneration()
                             && !game.streamConnection.streamEnding()) {
-                        showStreamMenu(false, returnTo);
+                        showStreamMenu(false, null, returnTo);
                     }
                     if (action != null) {
                         splitPanelClosed();
@@ -252,14 +262,9 @@ final class GameMenuActions {
         if (streamMenuSheet != null) streamMenuSheet.showBitrate(kbps, usable);
     }
 
-    /** The player's bitrate was applied: an open menu offers to keep it. */
-    void showStartBitrate() {
-        if (streamMenuSheet != null) streamMenuSheet.showStartBitrate();
-    }
-
-    /** Toggles host microphone mute when triggered from the radial quick wheel. */
-    void toggleMicrophoneMuteFromWheel() {
-        hostActions.toggleMicrophoneMute();
+    /** A controller started, stopped or received the PC's answer while the editor was open. */
+    void refreshBitrate() {
+        if (streamMenuSheet != null) streamMenuSheet.refreshBitrate();
     }
 
     /** Applies client-side local stream volume (0..100%) on the active Android audio renderer. */
@@ -269,6 +274,7 @@ final class GameMenuActions {
         if (clamped > 0 && game.localStreamMuted) {
             game.localStreamMuted = false;
         }
+        game.lifecycle.silenceControllerSpeaker();
         com.limelight.binding.audio.AndroidAudioRenderer audio = game.audioRenderer;
         if (audio != null) {
             audio.setLocalVolume(clamped / 100f);
@@ -279,6 +285,7 @@ final class GameMenuActions {
     /** Toggles client-side local stream mute without touching host-side volume. */
     void toggleLocalStreamMute() {
         game.localStreamMuted = !game.localStreamMuted;
+        game.lifecycle.silenceControllerSpeaker();
         com.limelight.binding.audio.AndroidAudioRenderer audio = game.audioRenderer;
         if (audio != null) {
             audio.setLocalMuted(game.localStreamMuted);
@@ -302,18 +309,31 @@ final class GameMenuActions {
             game.messages.alert(R.string.stream_screenshot_failed, Toast.LENGTH_SHORT);
             return;
         }
-        android.view.Surface surface = game.videoSurface;
-        if ((surface == null || !surface.isValid()) && renderView != null && renderView.getSurfaceView() != null) {
-            surface = renderView.getSurfaceView().getHolder().getSurface();
-        }
-        android.view.TextureView textureView = renderView != null ? renderView.getTextureView() : null;
+        android.view.Surface source = game.videoSurface;
+        MediaCodecDecoderRenderer renderer = game.decoderRenderer;
         String appLabel = game.appName != null ? game.appName : (game.app != null ? game.app.getAppName() : null);
         int generation = game.foregroundGeneration;
-        android.view.Surface target = surface;
-        game.magnifier.withoutLens(restoreLens -> StreamScreenshot.capture(game, target, game.decoderRenderer,
-                textureView, size[0], size[1], appLabel,
+        // The copy thread reads only volatile state. Activity and view queries stay here.
+        BooleanSupplier current = () -> game.foreground && game.connected && generation == game.foregroundGeneration;
+        game.magnifier.withoutLens(restoreLens -> {
+            // Hiding the lens can take several frames. Never pair an old surface with a new stream.
+            if (!current.getAsBoolean() || game.isFinishing() || game.isDestroyed()
+                    || source != game.videoSurface || renderer != game.decoderRenderer) {
+                restoreLens.run();
+                return;
+            }
+            android.view.Surface fallback = renderView != null && renderView.getSurfaceView() != null
+                    ? renderView.getSurfaceView().getHolder().getSurface() : null;
+            android.view.Surface target = fallback != null && source != fallback && (source == null || !source.isValid())
+                    ? fallback : source;
+            StreamScreenshot.capture(game, target, renderer, size[0], size[1], appLabel, current,
                 new StreamScreenshot.Callback() {
-                    @Override public void onCaptured() { restoreLens.run(); }
+                    private boolean captured;
+
+                    @Override public void onCaptured() {
+                        captured = true;
+                        restoreLens.run();
+                    }
 
                     @Override public void onSaved(String filename) {
                         if (game.isFinishing() || game.isDestroyed()) return;
@@ -326,13 +346,15 @@ final class GameMenuActions {
                     }
 
                     @Override public void onFailed(String reason) {
-                        restoreLens.run();
+                        // Saving can fail after the lens has already returned.
+                        if (!captured) restoreLens.run();
                         if (game.isFinishing() || game.isDestroyed()) return;
                         if (game.foreground && generation == game.foregroundGeneration) {
                             game.messages.alert(R.string.stream_screenshot_failed, Toast.LENGTH_SHORT);
                         }
                     }
-                }));
+                });
+        });
     }
 
     /** The controller quit combo: leaves the stream like the menu's Disconnect. */
@@ -354,6 +376,11 @@ final class GameMenuActions {
             com.limelight.binding.input.KeyboardShortcuts.save(game, shortcuts);
         }
 
+        @Override public void send(com.limelight.binding.input.KeyboardShortcuts.Shortcut saved) {
+            game.streamMenuAction = () -> game.keyboardInput.sendMenuShortcut(saved);
+            if (streamMenuSheet != null) streamMenuSheet.sheet().dismiss();
+        }
+
         @Override public void send(int[] keys) {
             game.streamMenuAction = () -> game.keyboardInput.sendMenuShortcut(keys);
             if (streamMenuSheet != null) streamMenuSheet.sheet().dismiss();
@@ -361,10 +388,10 @@ final class GameMenuActions {
     };
 
     void showStreamMenu(boolean byController) {
-        showStreamMenu(byController, null);
+        showStreamMenu(byController, null, null);
     }
 
-    private void showStreamMenu(boolean byController, MenuReturn returnTo) {
+    private void showStreamMenu(boolean byController, com.limelight.ui.StreamMenu.Item shortcut, MenuReturn returnTo) {
         if (game.streamRecovery.endHoldEarly()) return;
         // This side's controller plays on under a Control Center the other side drives: its menu buttons close it.
         if (byController && splitSide() != null && streamMenuOpen()) {
@@ -374,10 +401,11 @@ final class GameMenuActions {
         if (!game.foreground || !game.connected || game.isFinishing() || game.streamMenu != null) {
             return;
         }
+        game.keyboardInput.cancelShortcutReleases();
         if (splitSide() != null && !splitSide().splitStage.ready()) {
             SplitStage stage = splitSide().splitStage;
             if (!stage.opening()) stage.with(() -> {
-                showStreamMenu(byController);
+                showStreamMenu(byController, shortcut, returnTo);
                 // The stream ended while the screen opened.
                 if (game.streamMenu == null && !stage.opening()) splitSide().split.panelStaysThere();
             });
@@ -396,10 +424,15 @@ final class GameMenuActions {
         doctor.forgetProblems();
         streamMenuSheet = new com.limelight.ui.StreamMenu(game, this::streamMenuOptions, this::onStreamMenuItem,
                 hostActions.nativeMenuController(), menuShortcuts, menuSession);
+        if (shortcut != null) {
+            com.limelight.ui.StreamMenu.Page page = com.limelight.ui.StreamMenu.pageOf(shortcut);
+            if (page != null) streamMenuSheet.open(page);
+            else streamMenuSheet.openQuality(shortcut);
+        }
         streamMenuSheet.sheet().setMenuCombo(com.limelight.nvstream.jni.NightjarInputJni.menuComboMask(
                 game.prefConfig.gamepadMenuCombo, game.prefConfig.gamepadQuitCombo));
         showStreamDialog(streamMenuSheet.sheet());
-        if (returnTo != null) streamMenuSheet.restorePage(returnTo.page(), returnTo.item());
+        if (returnTo != null) streamMenuSheet.restorePage(returnTo.page(), returnTo.item(), returnTo.module());
         game.thorControls.hideForStreamMenu();
         if (splitSide() != null) splitSide().split.panelOpened();
         if (byController) streamMenuSheet.sheet().focusFirstActionFromController();
@@ -461,24 +494,30 @@ final class GameMenuActions {
     // What the stream menu offers right now. Host features and permissions decide the rest.
     private com.limelight.ui.StreamMenu.Options streamMenuOptions() {
         com.limelight.ui.StreamMenu.Options options = new com.limelight.ui.StreamMenu.Options(game.app.getRole(), game.conn.getHostDetails());
+        options.gameQuitTarget = game.conn.gameQuitTarget();
         options.disconnectQuits = quitsOnLeave();
         options.appName = game.app.getAppName();
         if (options.role == NvApp.Role.STREAM) {
             var preset = com.limelight.preferences.CustomStreamPresets.selection(game);
             if (preset != null) options.presetLabel = preset.label(game, game.adaptation.isManualBitrateModified());
         }
+        options.sharpeningChosen = game.decoderRenderer != null && game.decoderRenderer.isSharpeningSelected();
         options.customPresetsAvailable = game.streamRecovery.canReconnectWithPreset() &&
                 !com.limelight.preferences.CustomStreamPresets.names(game).isEmpty();
         options.cover = game.streamConnection.connectingCover();
         options.bitrateKbps = game.currentBitrate == 0 ? game.prefConfig.bitrate : game.currentBitrate;
         options.bitratePyroWave = game.decoderRenderer != null
                 && (game.decoderRenderer.getActiveVideoFormat() & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0;
+        options.bitrateLimitKbps = game.adaptation.bitrateLimitKbps();
         options.bitrateChange = game.adaptation::applyBitrateFromMenu;
+        options.bitrateBusy = game.adaptation.bitrateBusy();
+        options.bitrateRestore = game.adaptation::restoreLiveBitrate;
         options.startBitrateText = game.adaptation::startBitrateText;
         options.startBitrateKeep = game.adaptation::keepStartBitrate;
         options.bitrateWaiting = game.adaptation.bitrateWaiting();
         options.canSendInput = game.conn.canSendInput();
         options.nativeHostControl = game.conn.hasNativeHostControl();
+        options.nativeRestorePc = game.conn.offersRestorePc();
         options.hostMenu = game.conn.hasNativeCouchMenu();
         options.usbForwarding = game.prefConfig.usbForwarding && game.conn.offersUsbForwarding();
         options.imageClipboard = game.conn.hasImageClipboard();
@@ -557,6 +596,8 @@ final class GameMenuActions {
         options.thorControlsShown = game.thorControls.hasControlsWindow() || game.thorControls.isInline();
         options.gamepadShown = game.thorControls.gamepadShown();
         options.scalingAvailable = game.videoOutput.canScaleLive();
+        options.deviceFrameGeneration = splitSide() == null;
+        options.deviceFrameGenerationChoice = game.prefConfig.frameGeneration;
         options.picturePositionAvailable = game.safeArea.applies();
         options.flipAvailable = game.safeArea.canFlip();
         options.zoomEnabled = game.desktopGestures != null && game.desktopGestures.enabled();
@@ -565,8 +606,11 @@ final class GameMenuActions {
         options.pictureInPicture = game.videoOutput.canEnterPictureInPicture();
         options.externalDisplays = game.videoOutput.hasPresentationDisplays();
         options.automaticQuality = game.adaptation.showsAdaptiveQuality();
-        options.automaticBitrateOn = game.adaptation.isAdaptiveBitrateEnabled() || game.adaptation.isRateChangeBitrateOn();
+        options.automaticBitrateOn = game.adaptation.automaticBitrateOn();
+        options.keepBitrateOn = game.adaptation.keepBitrateShown();
+        options.bitrateModeChange = game.adaptation::chooseLiveBitrate;
         options.rateChange = game.rateChanges != null;
+        options.frameRateAutomatic = game.adaptiveQuality != null;
         options.rateChangeBitrate = game.rateChanges != null && game.prefConfig.rateChangeBitrate;
         options.webUiAddress = hostActions.hostWebUiUrl() != null;
         options.connection = connectionInfo();
@@ -574,7 +618,8 @@ final class GameMenuActions {
         options.launchNotice = com.limelight.nvstream.http.LaunchWarning.text(
                 game.conn.getLaunchWarningCode(), game.conn.getLaunchWarningMessage(),
                 game.getString(R.string.launch_warning_virtual_display_unavailable),
-                game.getString(R.string.launch_warning_virtual_display_disabled_by_client));
+                game.getString(R.string.launch_warning_virtual_display_disabled_by_client),
+                game.getString(R.string.launch_warning_split_controllers));
         options.problems = doctor.problemsText();
         options.problemsReconnect = doctor.reconnectHelps();
         options.colours = doctor.colours();
@@ -605,6 +650,7 @@ final class GameMenuActions {
         java.util.Set<String> gates = new java.util.HashSet<>();
         if (options.dvr != null) gates.add("stream_dvr");
         if (options.partyAudioOffered) gates.add("party_audio");
+        if (options.quickSuspendOffered) gates.add("quick_suspend");
         if (!gates.isEmpty()) options.gates = gates;
         return options;
     }
@@ -746,7 +792,7 @@ final class GameMenuActions {
             game.restoreInputAfterMenu = game.grabbedInput;
             if (entry.opensPage()) {
                 StreamMenu.Page page = entry.item == StreamMenu.Item.OVERLAY_PAGE ? StreamMenu.Page.OVERLAY : StreamMenu.Page.NATIVE;
-                showStreamMenu(false, new MenuReturn(page, null, game.conn, game.foregroundGeneration));
+                showStreamMenu(false, null, new MenuReturn(page, null, null, game.conn, game.foregroundGeneration));
             } else {
                 onStreamMenuItem(entry.item == StreamMenu.Item.DISCONNECT ? StreamMenu.Item.CONFIRM_DISCONNECT : entry.item);
                 if (game.streamMenu != null) game.thorControls.hideForStreamMenu();
@@ -780,7 +826,6 @@ final class GameMenuActions {
             case HEADPHONE_SURROUND: hostActions.toggleHostAudio(com.limelight.nativeapi.NativeCapabilities.HEADPHONE_SURROUND); return true;
             case PRIVACY_CURTAIN: hostActions.cyclePrivacyCurtain(); return true;
             case STREAM_MUTE: toggleLocalStreamMute(); return true;
-            case FRAME_GENERATION: hostActions.frameGeneration.toggle(); return true;
             default: return false;
         }
     }
@@ -816,29 +861,24 @@ final class GameMenuActions {
             case GAMEPAD_LAYOUT: action = game.thorControls::editGamepadLayout; break;
             case CAS: action = this::showCasControls; break;
             case VIDEO_SCALING: action = game.videoOutput::showVideoScalingDialog; break;
+            case DEVICE_FRAME_GENERATION: action = game.deviceFrameGeneration::showMethodDialog; break;
+            case FRAME_GENERATION: action = game.deviceFrameGeneration::showUnifiedDialog; break;
             case PICTURE_POSITION: action = () -> showStreamDialog(game.safeArea.createPositionDialog()); break;
             case FLIP_SCREEN: action = () -> game.safeArea.flip(game.externalPresentation != null); break;
             case MAGNIFIER: action = game.magnifier::toggle; break;
-            case ZOOM: action = game.videoOutput::toggleDesktopZoom; break;
-            case ZOOM_RESET: action = () -> {
-                game.desktopGestures.reset();
-                if (game.trackpadPointer != null) game.trackpadPointer.syncCursor();
-            }; break;
+            case ZOOM: action = game.videoOutput::showDesktopZoomMenu; break;
             case PICTURE_IN_PICTURE: action = game.videoOutput::enterPictureInPictureNow; break;
             case VIDEO_OUTPUT: action = game.videoOutput::showVideoOutputDialog; break;
             case BITRATE: action = game.adaptation::showBitrateDialog; break;
             case RATE_CHANGE: action = game.adaptation::showRateChangeDialog; break;
             case GAME_FRAME_RATE: action = hostActions.frameGeneration::chooseBase; break;
             case AUTOMATIC_QUALITY: action = game.adaptation::showAdaptiveQualityDialog; break;
-            case AUTOMATIC_BITRATE: action = game.adaptation::toggleAdaptiveBitrateFromMenu; break;
             case SERVER_COMMANDS: action = () -> showServerCommands(details); break;
             case CLIPBOARD_SEND: action = () -> transferClipboard(true); break;
             case CLIPBOARD_RECEIVE: action = () -> transferClipboard(false); break;
             case USB_DEVICES: action = hostActions::showUsbDevices; break;
             case CONTROLLER_SETTINGS: action = hostActions::showControllerSettings; break;
             case GUESTS: action = () -> { if (game.streamGuests != null) game.streamGuests.showGuests(); }; break;
-            case IMAGE_CLIPBOARD_SEND: action = () -> transferClipboardImage(true); break;
-            case IMAGE_CLIPBOARD_RECEIVE: action = () -> transferClipboardImage(false); break;
             case FILES: action = hostActions::showFiles; break;
             case HOST_WEB_UI: action = hostActions::showHostWebUi; break;
             case HOST_STATUS: action = hostActions::refreshHostStatus; break;
@@ -852,7 +892,6 @@ final class GameMenuActions {
             case SPLIT_LAYOUT: action = () -> { if (splitSide() != null) splitSide().split.setLayout(splitSide().otherLayout()); }; break;
             case SPLIT_OUTPUT: action = () -> { if (splitSide() != null) splitSide().pickSoundOutput(); }; break;
             case SPLIT_MICROPHONE: action = hostActions::showMicInput; break;
-            case SPLIT_END: action = this::leaveStream; break;
             case KEEP_PLAYING: action = game.lifecycle::keepPlayingDuringCall; break;
             case SUSPEND_GAME:
             case RESUME_GAME: action = () -> hostActions.quickSuspend.choose(item); break;
@@ -898,7 +937,7 @@ final class GameMenuActions {
         };
         if (returnsToMenu && action != null && streamMenuSheet != null) {
             Runnable open = action;
-            MenuReturn returnTo = new MenuReturn(streamMenuSheet.page(), item, game.conn, game.foregroundGeneration);
+            MenuReturn returnTo = new MenuReturn(streamMenuSheet.page(), item, streamMenuSheet.openModule(), game.conn, game.foregroundGeneration);
             action = () -> {
                 openingSettings = returnTo;
                 try {
@@ -919,12 +958,15 @@ final class GameMenuActions {
 
     /** Runs a Control Center tile from the Hold Start wheel: a page opens in the menu, the rest happens at once. */
     void runWheelTile(String id) {
-        com.limelight.ui.StreamMenu.Item item = com.limelight.ui.StreamMenu.offeredTile(game, streamMenuOptions(), id);
-        if (item == null) return;
-        com.limelight.ui.StreamMenu.Page page = com.limelight.ui.StreamMenu.pageOf(item);
-        if (page != null) {
-            showStreamMenu(true);
-            if (streamMenuSheet != null) streamMenuSheet.open(page);
+        runMenuShortcut(com.limelight.ui.StreamMenu.offeredTile(game, streamMenuOptions(), id));
+    }
+
+    /** Both the built-in wheel and saved tiles dispatch through the menu's handlers. */
+    void runMenuShortcut(com.limelight.ui.StreamMenu.Item item) {
+        if (item == null || !game.connected || !game.foreground || game.streamMenu != null) return;
+        if (com.limelight.ui.StreamMenu.pageOf(item) != null || item == com.limelight.ui.StreamMenu.Item.BITRATE
+                || item == com.limelight.ui.StreamMenu.Item.RATE_CHANGE) {
+            showStreamMenu(true, item, null);
             return;
         }
         if (switchInPlace(item)) return;
@@ -1121,7 +1163,10 @@ final class GameMenuActions {
     }
 
     private void confirmHostExit(int title, int message, Runnable exit) {
-        showStreamDialog(hostExitDialog(game, title, message, () -> game.streamMenuAction = exit));
+        NvConnection shown = game.conn;
+        showStreamDialog(hostExitDialog(game, title, message, () -> game.streamMenuAction = () -> {
+            if (game.conn == shown) exit.run();
+        }));
     }
 
     /**
@@ -1138,40 +1183,47 @@ final class GameMenuActions {
 
     /** Closes the game on the PC (the native Close game, or Quit app on a host without the API) and leaves. */
     private void quitStreamApp() {
-        runHostExit("Quit stream app", () -> game.conn.closeGame());
+        runHostExit("Quit stream app", NvConnection::closeGame);
     }
 
     /** Ends the stream session on the PC and leaves; the game keeps running. */
     private void endHostSession() {
-        runHostExit("End host session", () -> game.conn.nativeSessionAction(NativeSession.ActionId.END));
+        runHostExit("End host session", connection -> connection.nativeSessionAction(NativeSession.ActionId.END));
     }
 
     private interface HostExit {
-        void run() throws IOException, XmlPullParserException;
+        void run(NvConnection connection) throws IOException, XmlPullParserException;
     }
 
     private void runHostExit(String threadName, HostExit exit) {
-        if (game.hostActionInProgress || !game.foreground || !game.connected) return;
+        NvConnection connection = game.conn;
+        if (connection == null || game.hostActionInProgress || !game.foreground || !game.connected) return;
         int generation = game.foregroundGeneration;
         final Object actionToken = GameAdaptation.beginHostAction(game);
         game.hostExitRequested = true;
         new Thread(() -> {
             try {
-                exit.run();
-                if (game.conn != null && game.conn.getHostDetails() != null) {
-                    com.limelight.console.HostFeed.noteStreamEnded(game.conn.getHostDetails().uuid);
+                exit.run(connection);
+                if (connection.getHostDetails() != null) {
+                    com.limelight.console.HostFeed.noteStreamEnded(connection.getHostDetails().uuid);
                 }
-                game.runOnUiThread(game::finish);
+                game.runOnUiThread(() -> {
+                    if (game.conn == connection) game.finish();
+                });
             } catch (IOException | XmlPullParserException | RuntimeException e) {
-                game.runOnUiThread(this::confirmHostExitFailedLater);
-                game.adaptation.showHostActionError(e, generation);
+                game.runOnUiThread(() -> {
+                    if (game.conn != connection) return;
+                    confirmHostExitFailedLater();
+                    game.adaptation.showHostActionError(e, generation);
+                });
             } finally {
                 GameAdaptation.endHostAction(game, actionToken);
             }
         }, threadName).start();
     }
 
-    private boolean quitsOnLeave() {
+    boolean quitsOnLeave() {
+        if (game.app == null || game.conn != null && !game.conn.gameQuitTarget().canQuit()) return false;
         boolean chosen = AppQuitOnLeave.isEnabled(game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID),
                 game.app.getAppUuid(), game.app.getStableId(), game.app.getAppId());
         return com.limelight.nvstream.jni.NightjarPolicyJni.exitQuitsOnLeave(chosen, game.app.getRole().ordinal(),
@@ -1318,6 +1370,8 @@ final class GameMenuActions {
             game.messages.alert(R.string.stream_bitrate_busy, Toast.LENGTH_SHORT);
             return;
         }
+        NvConnection connection = game.conn;
+        if (connection == null) return;
         String name = game.appName != null ? game.appName : game.app.getAppName();
         Context context = game.getApplicationContext();
         final Object actionToken = GameAdaptation.beginHostAction(game);
@@ -1326,13 +1380,14 @@ final class GameMenuActions {
         new Thread(() -> {
             Exception failure = null;
             try {
-                game.conn.closeGame();
+                connection.closeGame();
             } catch (IOException | XmlPullParserException | RuntimeException e) {
                 failure = e;
             }
             Exception error = failure;
             game.runOnUiThread(() -> {
                 GameAdaptation.endHostActionOnUi(game, actionToken);
+                if (game.conn != connection) return;
                 // A host that ends the stream while it quits cancels the reply, so a failure counts
                 // only while the stream is still up.
                 if (error != null && game.connected) {

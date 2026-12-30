@@ -97,6 +97,7 @@ One surface per PC, corner 18, in a grid of at least 340 wide. A 56 square at th
 ## Settings
 
 - Wide: categories in a 240 column at the start with the search field above them, the chosen category at the end side, at most `layout.settingsMaxWidth` wide. Phone: the category list, then its page.
+- A row that does nothing with the other main settings, or on this device, is not in the list. It fades in where it stands once it can act. A value changed by hand keeps its row, with the reason in one line, and search finds the rows that left this way. The rows under a switch that is off (the microphone's, the on-screen controls') come with it. A row leaves only where the pages for a PC, a game or a profile show it when they make it act; one that a running stream can make act stays with its reason. Only what is blocked for the moment (the PC is offline, a stream runs) stays disabled with its reason.
 - The page is titled by its category. Beside the title a control names who the settings are for (all PCs and games, or one of them) and changes it.
 - Rows stand on one surface per group: name, one line of help in secondary ink when the name is not enough, the control at the end. Rows are `size.rowHeight` or taller, 52 on Android TV, separators start at the text.
 - A drop-down shows its value on a control fill, a switch is ruby when on, a slider always shows its value and steps with left and right.
@@ -104,10 +105,18 @@ One surface per PC, corner 18, in a grid of at least 340 wide. A 56 square at th
 
 ## Control Center
 
-What opens over a stream: a dock at the end side on everything wide, a bottom sheet on an upright phone (`control_center::placement`). It floats 12 from the edges with corner 24, opaque `surface.controlCenter.fill`, night in every theme.
+What opens over a stream: one row along the bottom, and behind its More a dock at the end side on everything wide, a bottom sheet on an upright phone (`control_center::placement`). It floats 12 from the edges with corner 24, opaque `surface.controlCenter.fill`, night in every theme.
+
+The first page is one row at the bottom, and the dock or sheet opens behind its More:
+
+- **Row**: Return to stream (ruby) in the exact middle, quick switches before it, Picture, Clipboard, More and the ways out after it. Icon over a short name, state under it. An upright phone has it in two short rows under the 16:9 picture, a phone on its side as two rails beside it.
+- **Line over the row**: a mark, a word, frame rate, delay, codec and battery. The mark changes its shape with its color.
+- **Picture** replaces the tiles with one slider, with Undo and Done after it.
+- **More** is a grid of the modules, three to a row, each with what it says about the stream now.
+- Nothing is painted beside these surfaces: no scrim, no blur of the whole screen. Labels and focus rings stand on the opaque fill, so a white game cannot weaken them.
 
 - **Header**: the game's name and one line of live figures (frame rate, latency, codec) in secondary ink.
-- **Modules** (Quick, Picture, Audio, Clips, PC, Controller, Guests, Power) are segments with a neutral selected fill. The triggers step through them. A module with nothing offered is not shown.
+- **Modules** (Quick, Picture, Audio, Clips, PC, Controller, Guests, Power) are segments with a neutral selected fill on desktop and the grid behind More on Android. The triggers step through them. A module with nothing offered is not shown.
 - **Tiles** make one even grid: two columns, `size.controlCenterCard` high, 8 apart. A tile left alone in its row spans both columns. Icon, short name, state under it. A tile that is on is `card.fillOn` with ruby ink and the word "On".
 - **Rows** lead one level down and carry a chevron.
 - **Footer**, the same under every module: Return to stream (ruby), then Disconnect (neutral) and Quit game (danger).
@@ -131,11 +140,15 @@ Work shares the frame. The PC's name and status, then its sections as neutral se
 - **Focus**: a ring in `focus.ringColor`, `focus.ringWidth` wide with a `focus.gap` gap, the same on every control and at least 3:1 against what it stands on. No halo, no scale.
 - **Hover** lifts the fill one step. **Press** scales to `press.scale`.
 - **Hints** follow the last input (`nightjar_policy::input_glyphs`): OK and Hold OK on a remote, the pad's own letters or shapes, Enter, F and Esc on a keyboard, none for touch and mouse. They stand in the page's bottom margin or inside the button they name. They never float over content.
-- Haptics follow `nightjar_policy::ui_feedback_contract` and are off while a stream is on screen.
+- Haptics follow `nightjar_policy::ui_feedback_contract` and are off while a stream is on screen. A switch, a choice in a list and a fold share one touch; pairing and a game start have their own, and a wrong PIN or a failed pairing is felt as a no.
+
+## Interface sounds
+
+The seven [Facet sounds](sounds/) play only outside a stream, when the interface-sounds setting is on: `focus` moves focus, `confirm` presses a control, `back` closes a layer, `toggle` flips a switch, `snap` meets a grid line or guide, `reject` refuses an action, and `launch` starts a game. Focus repeats at four slightly different speeds and levels; sounds may overlap. They are synthesized without samples from the recipe in [sounds/design.py](sounds/design.py), which rebuilds the committed 48 kHz mono WAV files byte for byte; those files are the single source every client embeds.
 
 ## Motion
 
-Springs with mass 1 (`motion.<name>.stiffness`, `.ratio`) settle within 250 ms and retarget on every input. Only position and alpha animate. Launching waits for no animation. With reduced motion everything is a short fade.
+Springs with mass 1 (`motion.<name>.stiffness`, `.ratio`) settle within 250 ms and retarget on every input. Only position and alpha animate. Launching waits for no animation. When a settings row comes or goes, the others glide to their places (`RowMotion` on Android). A game's cover glides from its card to its place on the game's page and back (`CoverGlide` on Android); it alone changes its size on the way. On the desktop a page and the Control Center fade in from a few points off their place (`ui/transition.rs`), and the Control Center fades out over the stream, which has its input back before that. High contrast skips that fade, so that the video never shows through a panel. With reduced motion everything is a short fade.
 
 ## Speed
 

@@ -6,6 +6,7 @@ import android.content.pm.ProviderInfo;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
@@ -15,6 +16,8 @@ import android.provider.DocumentsProvider;
 import com.limelight.grid.assets.ChosenPictures;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
+import com.limelight.nvstream.http.PairingManager;
+import com.limelight.outside.GamesOutside;
 
 import org.junit.Before;
 import org.junit.Rule;
@@ -85,8 +88,9 @@ public class FrontendExporterTest {
     }
 
     /** The record the export keeps for a cover it wrote. */
-    private static String coverRecord(String key, File cover) {
-        return key + "\t" + cover.length() + "\t" + cover.lastModified();
+    private static String coverRecord(String key, File cover) throws IOException {
+        return key + "\t" + cover.length() + "\t" + cover.lastModified()
+                + "\t" + FrontendEntry.hex(FrontendEntry.sha256().digest(Files.readAllBytes(cover.toPath())));
     }
 
     private void cacheCover() throws Exception {
@@ -95,10 +99,138 @@ public class FrontendExporterTest {
         Files.write(cover.toPath(), new byte[] {1, 2, 3});
     }
 
+    private void answer(int permission) {
+        ComputerDetails reply = new ComputerDetails(computer);
+        reply.state = ComputerDetails.State.ONLINE;
+        reply.pairState = PairingManager.PairState.PAIRED;
+        reply.permission = permission;
+        GamesOutside.hostAnswered(reply);
+    }
+
+    private static void edit(File document, String text) {
+        try {
+            Files.writeString(document.toPath(), text);
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    public void anEntryEditedDuringTheCoverReadKeepsBothFiles() throws Exception {
+        cacheCover();
+        java.util.Map<String, String> records = new java.util.HashMap<>();
+        exporter.export(Collections.singletonList(app), romsTree, esdeTree, records);
+        File entry = file("roms/butterpollo/Game.art");
+        provider.readSuffix = "Game.png";
+        provider.beforeReadOnce = () -> edit(entry, "my shortcut");
+        exporter.export(Collections.emptyList(), romsTree, esdeTree, records);
+        assertNull(provider.beforeReadOnce);
+        assertEquals("my shortcut", Files.readString(entry.toPath()));
+        assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(
+                file("esde/downloaded_media/butterpollo/covers/Game.png").toPath()));
+    }
+
+    @Test
+    public void editsDuringConfigurationAndDownloadSurviveARefresh() throws Exception {
+        cacheCover();
+        java.util.Map<String, String> records = new java.util.HashMap<>();
+        exporter.export(Collections.singletonList(app), romsTree, esdeTree, records);
+        File entry = file("roms/butterpollo/Game.art");
+        File picture = file("esde/downloaded_media/butterpollo/covers/Game.png");
+        String original = Files.readString(entry.toPath());
+        computer.name = "Renamed";
+        provider.readSuffix = "es_systems.xml";
+        provider.beforeReadOnce = () -> edit(entry, "my shortcut");
+        exporter.export(Collections.singletonList(app), romsTree, esdeTree, records);
+        assertEquals("my shortcut", Files.readString(entry.toPath()));
+
+        Files.writeString(entry.toPath(), original);
+        app.setArtVersion("2");
+        cacheCover();
+        File cached = CacheHelper.openPath(false, context.getCacheDir(), "boxart", computer.uuid,
+                app.getAssetCacheKey() + ".png");
+        org.robolectric.util.ReflectionHelpers.setField(exporter, "covers", (FrontendExporter.CoverSource) game -> {
+            edit(picture, "my artwork");
+            return cached;
+        });
+        exporter.export(Collections.singletonList(app), romsTree, esdeTree, records);
+        assertEquals("my artwork", Files.readString(picture.toPath()));
+    }
+
+    @Test
+    public void aNewDocumentFilledByAnotherWriterIsNeitherOverwrittenNorRolledBack() throws Exception {
+        File entry = file("roms/butterpollo/Game.art");
+        provider.afterCreate = id -> edit(file(id), "my shortcut");
+        assertThrows(IOException.class, () -> exporter.export(Collections.singletonList(app), romsTree, null));
+        assertEquals("my shortcut", Files.readString(entry.toPath()));
+    }
+
+    @Test
+    public void aDenialDuringManualReadsProtectsTheEntryAndItsCover() throws Exception {
+        cacheCover();
+        java.util.Map<String, String> records = new java.util.HashMap<>();
+        exporter.export(Collections.singletonList(app), romsTree, esdeTree, records);
+        File entry = file("roms/butterpollo/Game.art");
+        File cover = file("esde/downloaded_media/butterpollo/covers/Game.png");
+        String original = Files.readString(entry.toPath());
+        try {
+            computer.name = "Renamed";
+            provider.beforeReadOnce = () -> answer(ComputerDetails.PERMISSION_VIEW);
+            assertThrows(FrontendExporter.ShortcutsDeniedException.class, () ->
+                    exporter.export(Collections.singletonList(app), romsTree, esdeTree, records));
+            assertEquals(original, Files.readString(entry.toPath()));
+
+            computer.name = "PC";
+            provider.readSuffix = "Game.png";
+            app.setArtVersion("2");
+            cacheCover();
+            Files.write(CacheHelper.openPath(false, context.getCacheDir(), "boxart", computer.uuid,
+                    app.getAssetCacheKey() + ".png").toPath(), new byte[] {9});
+            for (boolean remove : new boolean[] {false, true}) {
+                answer(-1);
+                provider.beforeReadOnce = () -> answer(ComputerDetails.PERMISSION_VIEW);
+                assertThrows(FrontendExporter.ShortcutsDeniedException.class, () -> exporter.export(
+                        remove ? Collections.emptyList() : Collections.singletonList(app), romsTree, esdeTree, records));
+                assertNull(provider.beforeReadOnce);
+                assertEquals(original, Files.readString(entry.toPath()));
+                assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(cover.toPath()));
+            }
+            answer(ComputerDetails.PERMISSION_LAUNCH);
+            exporter.export(Collections.singletonList(app), romsTree, esdeTree, records);
+            assertArrayEquals(new byte[] {9}, Files.readAllBytes(cover.toPath()));
+        } finally {
+            GamesOutside.forgetHost(computer.uuid);
+        }
+    }
+
+    @Test
+    public void aDenialBetweenCreateAndWriteRollsBackOnlyTheIncompleteDocument() throws Exception {
+        cacheCover();
+        try {
+            for (String path : new String[] {"esde/custom_systems/es_systems.xml", "roms/butterpollo/Game.art",
+                    "esde/downloaded_media/butterpollo/covers/Game.png"}) {
+                answer(-1);
+                provider.afterCreate = id -> {
+                    if (path.equals(id)) answer(ComputerDetails.PERMISSION_VIEW);
+                };
+                assertThrows(FrontendExporter.ShortcutsDeniedException.class, () ->
+                        exporter.export(Collections.singletonList(app), romsTree, esdeTree));
+                assertFalse(path, file(path).exists());
+            }
+            assertEquals(exported("host", "Game", 42), Files.readString(file("roms/butterpollo/Game.art").toPath()));
+            provider.afterCreate = null;
+            answer(-1);
+            assertEquals(1, exporter.export(Collections.singletonList(app), romsTree, esdeTree));
+            assertTrue(file("esde/downloaded_media/butterpollo/covers/Game.png").isFile());
+        } finally {
+            GamesOutside.forgetHost(computer.uuid);
+        }
+    }
+
     @Test
     public void renamedAppUpdatesItsExistingEntryWithoutCreatingADuplicate() throws Exception {
         File existing = file("roms/butterpollo/Old name.ART");
-        Files.writeString(existing.toPath(), entry("host", "Old name", 42));
+        Files.writeString(existing.toPath(), exported("host", "Old name", 42));
         cacheCover();
 
         assertEquals(1, exporter.export(Collections.singletonList(app), romsTree, esdeTree));
@@ -114,7 +246,7 @@ public class FrontendExporterTest {
     @Test
     public void stableUuidMatchesEvenWhenNameAndNumericIdChange() throws Exception {
         File existing = file("roms/butterpollo/Original.art");
-        Files.writeString(existing.toPath(), FrontendEntry.serialize("HOST", "PC", "APP-UUID", "Original", 7));
+        Files.writeString(existing.toPath(), FrontendEntry.serializeExport("HOST", "PC", "APP-UUID", "Original", 7));
         app.setAppUuid("app-uuid");
         exporter.export(Collections.singletonList(app), romsTree, null);
         assertArrayEquals(new String[] {"Original.art"}, existing.getParentFile().list());
@@ -122,9 +254,23 @@ public class FrontendExporterTest {
     }
 
     @Test
+    public void aStableIdMatchesButDoesNotAuthorizeChangingAnUnverifiedFile() throws Exception {
+        File existing = file("roms/butterpollo/Original.art");
+        app.setAppUuid("app-uuid");
+        for (String marker : new String[] {"", "[nightjar_export] 1\n"}) {
+            String mine = FrontendEntry.serialize("host", "PC", "APP-UUID", "Mine", 7) + marker;
+            Files.writeString(existing.toPath(), mine);
+            exporter.export(Collections.singletonList(app), romsTree, null);
+            assertArrayEquals(new String[] {"Original.art"}, existing.getParentFile().list());
+            exporter.export(Collections.emptyList(), romsTree, null);
+            assertEquals(mine, Files.readString(existing.toPath()));
+        }
+    }
+
+    @Test
     public void differentUuidDoesNotOverwriteAnAppThatReusedItsNumericId() throws Exception {
         File existing = file("roms/butterpollo/Game.art");
-        Files.writeString(existing.toPath(), FrontendEntry.serialize("host", "PC", "old-uuid", "Game", 42));
+        Files.writeString(existing.toPath(), FrontendEntry.serializeExport("host", "PC", "old-uuid", "Game", 42));
         NvApp old = new NvApp("Game", 7, false);
         old.setAppUuid("old-uuid");
         app.setAppUuid("new-uuid");
@@ -156,7 +302,7 @@ public class FrontendExporterTest {
     @Test
     public void failedExistingEntryIsNotDeleted() throws Exception {
         File existing = file("roms/butterpollo/Game.art");
-        String original = entry("host", "Old name", 42);
+        String original = exported("host", "Old name", 42);
         Files.writeString(existing.toPath(), original);
         provider.failWriteSuffix = ".art";
 
@@ -196,8 +342,8 @@ public class FrontendExporterTest {
     }
 
     @Test
-    public void unreadableOrMalformedEntriesAreNeverOverwritten() throws Exception {
-        File existing = file("roms/butterpollo/Game.art");
+    public void malformedEntriesStillReserveTheirNamesIgnoringCase() throws Exception {
+        File existing = file("roms/butterpollo/Game.ART");
         Files.writeString(existing.toPath(), "Not a game entry");
         exporter.export(Collections.singletonList(app), romsTree, null);
         assertEquals("Not a game entry", Files.readString(existing.toPath()));
@@ -207,7 +353,7 @@ public class FrontendExporterTest {
     @Test
     public void pruningRemovesOnlyThisPcsStaleEntriesAndTheCoversItWrote() throws Exception {
         temporary.newFolder("esde", "downloaded_media", "butterpollo", "covers");
-        // Written by the export: with its marker, and exactly as an export before the marker.
+        // The unmarked template alone is not proof of ownership.
         Files.writeString(file("roms/butterpollo/Gone.art").toPath(), exported("host", "Gone", 7));
         Files.writeString(file("roms/butterpollo/Gone too.art").toPath(), entry("host", "Gone too", 8));
         Files.writeString(file("roms/butterpollo/Other PC.art").toPath(), exported("another-host", "Other", 7));
@@ -223,7 +369,7 @@ public class FrontendExporterTest {
 
         String[] left = file("roms/butterpollo").list();
         java.util.Arrays.sort(left);
-        assertArrayEquals(new String[] {"Game.art", "Notes.art", "Other PC.art", "readme.txt"}, left);
+        assertArrayEquals(new String[] {"Game.art", "Gone too.art", "Notes.art", "Other PC.art", "readme.txt"}, left);
         assertFalse(ours.exists());
         assertEquals("user's", Files.readString(file("esde/downloaded_media/butterpollo/covers/Gone too.png").toPath()));
         assertFalse(ownCovers.containsKey("Gone.png"));
@@ -267,7 +413,7 @@ public class FrontendExporterTest {
 
     @Test
     public void aRemovedGamesFileNameGoesToTheNewGame() throws Exception {
-        Files.writeString(file("roms/butterpollo/Game.art").toPath(), FrontendEntry.serialize("host", "PC", "old", "Game", 42));
+        Files.writeString(file("roms/butterpollo/Game.art").toPath(), FrontendEntry.serializeExport("host", "PC", "old", "Game", 42));
         app.setAppUuid("new");
         exporter.export(Collections.singletonList(app), romsTree, null);
         assertArrayEquals(new String[] {"Game.art"}, file("roms/butterpollo").list());
@@ -296,6 +442,45 @@ public class FrontendExporterTest {
         cacheCover();
         exporter.export(Collections.singletonList(app), romsTree, esdeTree, ownCovers);
         assertEquals("Custom cover", Files.readString(cover.toPath()));
+    }
+
+    @Test
+    public void sameSizeReplacementAndEditedMarkedEntrySurviveUpdatesAndRemoval() throws Exception {
+        cacheCover();
+        java.util.Map<String, String> records = new java.util.HashMap<>();
+        exporter.export(Collections.singletonList(app), romsTree, esdeTree, records);
+        File cover = file("esde/downloaded_media/butterpollo/covers/Game.png");
+        File entry = file("roms/butterpollo/Game.art");
+        long modified = cover.lastModified();
+        byte[] mine = {7, 8, 9};
+        Files.write(cover.toPath(), mine);
+        assertTrue(cover.setLastModified(modified));
+        String edited = Files.readString(entry.toPath()).replace("[app_name] Game", "[app_name] Mine");
+        Files.writeString(entry.toPath(), edited);
+        app.setArtVersion("2");
+        cacheCover();
+        exporter.export(Collections.singletonList(app), romsTree, esdeTree, records);
+        exporter.export(Collections.emptyList(), romsTree, esdeTree, records);
+        assertArrayEquals(mine, Files.readAllBytes(cover.toPath()));
+        assertEquals(edited, Files.readString(entry.toPath()));
+    }
+
+    @Test
+    public void noTimestampOrLegacyRecordCannotAuthorizeCoverRemoval() throws Exception {
+        cacheCover();
+        java.util.Map<String, String> records = new java.util.HashMap<>();
+        provider.noTimestamp = true;
+        exporter.export(Collections.singletonList(app), romsTree, esdeTree, records);
+        File cover = file("esde/downloaded_media/butterpollo/covers/Game.png");
+        Files.write(cover.toPath(), new byte[] {9, 8, 7});
+        exporter.export(Collections.emptyList(), romsTree, esdeTree, records);
+        assertArrayEquals(new byte[] {9, 8, 7}, Files.readAllBytes(cover.toPath()));
+
+        provider.noTimestamp = false;
+        exporter.export(Collections.singletonList(app), romsTree, esdeTree, records);
+        records.put("Game.png", "42\t" + cover.length() + "\t" + cover.lastModified());
+        exporter.export(Collections.emptyList(), romsTree, esdeTree, records);
+        assertTrue(cover.isFile());
     }
 
     @Test
@@ -338,7 +523,18 @@ public class FrontendExporterTest {
 
     public static class TestDocuments extends DocumentsProvider {
         public File root;
+        final java.util.Map<String, String> displayNames = new java.util.HashMap<>();
+        Bundle incompleteListing;
+        String partialEntry;
         String failWriteSuffix;
+        String failReadOnce;
+        Runnable beforeReadOnce;
+        Runnable beforeWriteOnce;
+        String readSuffix = "";
+        String writeSuffix = "";
+        java.util.function.Consumer<String> afterCreate;
+        java.util.function.Consumer<String> afterDelete;
+        boolean noTimestamp;
 
         @Override public boolean onCreate() { return true; }
 
@@ -363,11 +559,12 @@ public class FrontendExporterTest {
             MatrixCursor.RowBuilder row = cursor.newRow();
             for (String column : cursor.getColumnNames()) {
                 if (Document.COLUMN_DOCUMENT_ID.equals(column)) row.add(documentId);
-                else if (Document.COLUMN_DISPLAY_NAME.equals(column)) row.add(document.getName());
-                else if (Document.COLUMN_MIME_TYPE.equals(column)) row.add(document.isDirectory()
+                else if (Document.COLUMN_DISPLAY_NAME.equals(column)) {
+                    row.add(displayNames.getOrDefault(document.getName(), document.getName()));
+                } else if (Document.COLUMN_MIME_TYPE.equals(column)) row.add(document.isDirectory()
                         ? Document.MIME_TYPE_DIR : "application/octet-stream");
                 else if (Document.COLUMN_SIZE.equals(column)) row.add(document.length());
-                else if (Document.COLUMN_LAST_MODIFIED.equals(column)) row.add(document.lastModified());
+                else if (Document.COLUMN_LAST_MODIFIED.equals(column)) row.add(noTimestamp ? null : document.lastModified());
                 else row.add(null);
             }
         }
@@ -382,6 +579,11 @@ public class FrontendExporterTest {
         @Override
         public Cursor queryChildDocuments(String parentDocumentId, String[] projection, String sortOrder) {
             MatrixCursor cursor = documents(projection);
+            if (incompleteListing != null && parentDocumentId.equals("roms/butterpollo")) {
+                cursor.setExtras(incompleteListing);
+                if (partialEntry != null) addDocument(cursor, parentDocumentId + "/" + partialEntry);
+                return cursor;
+            }
             File[] children = new File(root, parentDocumentId).listFiles();
             if (children != null) {
                 for (File child : children) addDocument(cursor, parentDocumentId + "/" + child.getName());
@@ -397,6 +599,7 @@ public class FrontendExporterTest {
             try {
                 boolean created = Document.MIME_TYPE_DIR.equals(mimeType) ? document.mkdir() : document.createNewFile();
                 if (!created) throw new FileNotFoundException("Document already exists");
+                if (afterCreate != null) afterCreate.accept(documentId);
                 return documentId;
             } catch (IOException failure) {
                 throw new FileNotFoundException(failure.getMessage());
@@ -406,11 +609,24 @@ public class FrontendExporterTest {
         @Override
         public void deleteDocument(String documentId) throws FileNotFoundException {
             if (!new File(root, documentId).delete()) throw new FileNotFoundException(documentId);
+            if (afterDelete != null) afterDelete.accept(documentId);
         }
 
         @Override
         public ParcelFileDescriptor openDocument(String documentId, String mode, CancellationSignal signal)
                 throws FileNotFoundException {
+            if (beforeReadOnce != null && mode.equals("r") && documentId.endsWith(readSuffix)) {
+                beforeReadOnce.run();
+                beforeReadOnce = null;
+            }
+            if (failReadOnce != null && mode.equals("r") && documentId.endsWith("/" + failReadOnce)) {
+                failReadOnce = null;
+                throw new FileNotFoundException("Simulated provider read failure");
+            }
+            if (mode.contains("w") && beforeWriteOnce != null && documentId.endsWith(writeSuffix)) {
+                beforeWriteOnce.run();
+                beforeWriteOnce = null;
+            }
             if (mode.contains("w") && failWriteSuffix != null && documentId.endsWith(failWriteSuffix)) {
                 throw new FileNotFoundException("Simulated provider write failure");
             }

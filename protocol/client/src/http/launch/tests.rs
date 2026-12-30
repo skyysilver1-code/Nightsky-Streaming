@@ -2,6 +2,44 @@ use super::super::capabilities::{Availability, Family, Reason};
 use super::super::serverinfo::{ServerInfo, tests::RUBYLIGHT};
 use super::*;
 
+#[test]
+fn targeted_quit_is_negotiated_and_separate_streams_keep_their_own_scope() {
+    let identity = "42.30e6ba23-1050-46c1-8c28-994183afe3e0.2";
+    for resume in [true, false] {
+        let reply = |target: &str, advertised: bool| {
+            let key = if resume { "resume" } else { "gamesession" };
+            let xml = format!(r#"<root status_code="200"><{key}>1</{key}>{target}</root>"#);
+            parse_launch_for(&xml, resume, advertised).unwrap().unwrap()
+        };
+        let field = format!("<GameQuitTarget>{identity}</GameQuitTarget>");
+        let accepted = reply(&field, true);
+        assert!(accepted.targeted_quit);
+        assert_eq!(accepted.game_target.unwrap().to_string(), identity);
+        for omitted in [
+            "",
+            "<GameQuitTarget>bad</GameQuitTarget>",
+            "<GameQuitTarget>separate</GameQuitTarget>",
+            "<GameQuitTarget>42.bad.stream</GameQuitTarget>",
+        ] {
+            let denied = reply(omitted, true);
+            assert!(denied.targeted_quit && denied.game_target.is_none());
+        }
+        let stream =
+            "<GameQuitTarget>42.30e6ba23-1050-46c1-8c28-994183afe3e0.stream</GameQuitTarget>";
+        let separate = reply(stream, true);
+        assert!(separate.targeted_quit);
+        let target = separate.game_target.unwrap();
+        assert!(target.separate);
+        assert_eq!(target.generation, "30e6ba23-1050-46c1-8c28-994183afe3e0");
+        let refused = format!(
+            r#"<root status_code="200"><gamesession>0</gamesession><resume>0</resume>{stream}</root>"#
+        );
+        assert!(parse_launch_for(&refused, resume, true).unwrap().is_none());
+        let old = reply(&field, false);
+        assert!(!old.targeted_quit && old.game_target.is_none());
+    }
+}
+
 fn rubylight() -> HostCapabilities {
     rubylight_host(true)
 }
@@ -311,6 +349,55 @@ fn motion_cover_is_asked_only_by_a_picture_stream_of_a_host_that_offers_it() {
         assert_eq!(asked.query(&caps, false), request().query(&caps, false));
     }
     assert!(!request().query(&offered, false).contains("rlMotionCover"));
+}
+
+#[test]
+fn a_picked_monitor_goes_only_to_a_host_that_offers_it_and_only_for_a_monitor_stream() {
+    let native: super::super::NativeCapabilities = serde_json::from_str(
+        r#"{"api_version":1,"host":{"name":"PC","version":"8.0.0","unique_id":"pc"},"features":["session.launch_monitor"],"permissions":{"list":true,"view":true,"launch":true,"host_control":false}}"#,
+    )
+    .unwrap();
+    let xml =
+        include_str!("../../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let old = ServerInfo::parse(xml, 47989).unwrap().capabilities;
+    let offered = old.with_native(&native);
+    let picked = LaunchRequest {
+        launch_monitor: Some("{4d36e96e-e325 & more}".into()),
+        ..request()
+    };
+    let plain = request().query(&offered, false);
+    assert_eq!(
+        picked.query(&offered, false),
+        plain.replace(
+            "&corever=1",
+            "&rlLaunchMonitor=%7B4d36e96e-e325%20%26%20more%7D&corever=1"
+        )
+    );
+    assert!(!plain.contains("rlLaunchMonitor"));
+
+    // Nothing of it reaches a host that does not list it: the query stays what it was.
+    for caps in [old.clone(), rubylight(), HostCapabilities::UNKNOWN] {
+        assert_eq!(picked.query(&caps, false), request().query(&caps, false));
+    }
+    let left_out = |launch: LaunchRequest| {
+        let query = launch.query(&offered, false);
+        assert!(!query.contains("rlLaunchMonitor"), "{query}");
+    };
+    // A virtual display is a screen of its own, and the other roles start no picture of a monitor.
+    left_out(LaunchRequest {
+        virtual_display: true,
+        ..picked.clone()
+    });
+    for role in [AppRole::InputOnly, AppRole::RemoteMonitor] {
+        left_out(LaunchRequest {
+            role,
+            ..picked.clone()
+        });
+    }
+    left_out(LaunchRequest {
+        launch_monitor: Some(String::new()),
+        ..picked
+    });
 }
 
 #[test]
@@ -712,6 +799,13 @@ fn roles_and_gamestream_quirks() {
         mic.query(&rubylight(), false)
             .contains("&input_only=1&rlMicOnly=1&mode=")
     );
+    let speakers = LaunchRequest {
+        speakers_only: true,
+        ..input.clone()
+    };
+    let q = speakers.query(&rubylight(), false);
+    assert!(q.contains("&input_only=1&rlSpeakersOnly=1&mode="));
+    assert!(!q.contains("rlMicOnly") && !q.contains("remote_monitor"));
     let small = LaunchRequest {
         small_stream_input_only: true,
         ..input
@@ -734,6 +828,9 @@ fn launch_replies() {
     assert_eq!(
         parse_launch_reply(ok, false).unwrap(),
         Some(Launched {
+            game_target: None,
+            targeted_quit: false,
+            stream_address: None,
             rtsp_session_url: Some("rtspenc://10.0.0.2:48010".into()),
             warning: None,
         })
@@ -975,6 +1072,29 @@ fn gamepad_override_parameter_is_capability_gated_and_validated() {
 }
 
 #[test]
+fn acked_ltr_parameter_is_omitted_when_disabled() {
+    let offering = ServerInfo::parse(
+        &RUBYLIGHT.replace("</root>", "<LtrAckVersion>1</LtrAckVersion></root>"),
+        47989,
+    )
+    .unwrap()
+    .capabilities;
+    assert!(offering.has(Feature::AckedLtr));
+
+    let no_ltr = LaunchRequest {
+        acked_ltr: false,
+        ..request()
+    };
+    assert!(request().query(&offering, false).contains("&rlLtrAck=1"));
+    assert!(!no_ltr.query(&offering, false).contains("rlLtrAck"));
+    assert!(
+        !request()
+            .query(&HostCapabilities::UNKNOWN, false)
+            .contains("rlLtrAck")
+    );
+}
+
+#[test]
 fn a_refusal_has_a_reason_only_where_the_host_names_one_this_client_knows() {
     let answer = |verb: &str, extra: &str| {
         let reply = format!(
@@ -1005,4 +1125,33 @@ fn a_refusal_has_a_reason_only_where_the_host_names_one_this_client_knows() {
             );
         }
     }
+}
+
+#[test]
+fn a_paused_launch_never_falls_through_to_an_ordinary_launch() {
+    let native: super::super::NativeCapabilities = serde_json::from_str(
+        r#"{"api_version":1,"host":{"name":"RL","version":"8.1.6","unique_id":"rl"},"features":["session.quick_suspend","session.pause_and_play"],"permissions":{"list":true,"view":true,"launch":true,"host_control":false}}"#,
+    )
+    .unwrap();
+    let xml =
+        include_str!("../../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml")
+            .replace(
+                "</root>",
+                "<QuickSuspendVersion>1</QuickSuspendVersion></root>",
+            );
+    let offered = ServerInfo::parse(&xml, 47989)
+        .unwrap()
+        .capabilities
+        .with_native(&native);
+    let mut launch = request();
+    assert_eq!(launch.route("launch", &offered).unwrap(), "launch");
+    launch.pause_and_play = Some("6b023ddd-1064-4d6c-9224-4d6b41007e82".to_owned());
+    assert_eq!(launch.route("launch", &offered).unwrap(), "launch-paused");
+    assert!(launch.route("resume", &offered).is_err());
+    assert!(launch.route("launch", &HostCapabilities::UNKNOWN).is_err());
+    launch.confirm_replace = true;
+    assert!(launch.route("launch", &offered).is_err());
+    launch.confirm_replace = false;
+    launch.pause_and_play = Some("".to_owned());
+    assert!(launch.route("launch", &offered).is_err());
 }

@@ -20,6 +20,7 @@ pub mod folders;
 pub mod frame_generation;
 pub mod guests;
 pub mod hub;
+pub mod launch_monitor;
 pub mod library;
 pub mod mcp_ipc;
 pub mod monitor_switch;
@@ -81,6 +82,8 @@ pub mod feature {
     /// the device's microphone on the host, without picture, sound or input.
     /// It needs the launch permission, but not the host's input-only mode.
     pub const MIC_ONLY: &str = "session.mic_only";
+    /// Audio playback without a picture, input or microphone. Requires View and Launch.
+    pub const SPEAKERS_ONLY: &str = "session.speakers_only";
     /// `POST /files` answers: the host's File transfer setting is on.
     pub const FILES_UPLOAD: &str = "files.upload";
     /// `GET /files` and `GET /files/content` answer, as above.
@@ -123,6 +126,12 @@ pub mod feature {
     /// [`crate::quick_suspend`]: `GET /session/suspend`, `POST /session/suspend` and
     /// `POST /session/resume`, while Quick Suspend is on in the host's settings.
     pub const QUICK_SUSPEND: &str = "session.quick_suspend";
+    /// A guarded launch can keep one previous game paused until the new game ends.
+    pub const PAUSE_AND_PLAY: &str = "session.pause_and_play";
+    /// Paired clients with Launch and Host control can POST a GameTarget to /session/quit-game.
+    pub const TARGETED_QUIT: &str = "session.targeted_quit";
+    /// Paired clients with Launch may restore their PC for a named foreground game.
+    pub const TARGETED_END: &str = "session.targeted_end";
     /// [`crate::dvr`]: `GET /dvr`, `POST /dvr/clip`, `POST /dvr/record`, `GET /dvr/clips` and
     /// `DELETE /dvr/clips/{id}` answer: the host keeps instant-replay clips. Whether the
     /// replay buffer runs for this stream is in `GET /dvr`.
@@ -159,6 +168,9 @@ pub mod feature {
     /// mid-stream monitor switching and `POST /session/displays/switch` moves the caller's
     /// eligible stream to a chosen display.
     pub const MONITOR_SWITCH: &str = "session.monitor_switch";
+    /// [`crate::launch_monitor`]: `GET /session/launch-monitors` lists the monitors a launch can
+    /// name with `rlLaunchMonitor`, so that its stream starts on the one chosen.
+    pub const LAUNCH_MONITOR: &str = "session.launch_monitor";
     /// [`crate::dvr`]: `GET /dvr/clips/{id}/content` streams a saved MP4 clip with RFC-9110
     /// byte-range support (`Accept-Ranges: bytes`, `200`/`206`/`416`).
     pub const DVR_DOWNLOAD: &str = "stream.dvr.download";

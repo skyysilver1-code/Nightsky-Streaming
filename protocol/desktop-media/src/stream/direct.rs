@@ -24,10 +24,12 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::core::{Interface, PCSTR, s};
 
 use super::d3d11::compile;
+use super::frame_gen_d3d11::Source;
+use super::frame_gen_d3d11::draw::{self, Inputs, Moved};
 
 const BINS: usize = 256;
 /// The share of sampled pixels allowed above the measured peak (libplacebo's 99.995th percentile).
@@ -47,17 +49,8 @@ fn pass_wanted(setting: Option<&str>) -> bool {
 }
 
 /// Whether the decoder's textures are made readable by shaders, so the pass reads them in place.
-pub fn bind_decoder_textures(device: &ID3D11Device) -> bool {
-    // SAFETY: Plain DXGI queries on a live device.
-    let vendor = unsafe {
-        device
-            .cast::<IDXGIDevice>()
-            .and_then(|d| d.GetAdapter())
-            .and_then(|a| a.GetDesc())
-    }
-    .map_or(0, |desc| desc.VendorId);
+pub fn bind_decoder_textures() -> bool {
     let bind = binds(
-        vendor,
         enabled(),
         std::env::var("NIGHTJAR_D3D11_BIND").ok().as_deref(),
     );
@@ -68,7 +61,7 @@ pub fn bind_decoder_textures(device: &ID3D11Device) -> bool {
     bind
 }
 
-fn binds(_vendor: u32, pass: bool, setting: Option<&str>) -> bool {
+fn binds(pass: bool, setting: Option<&str>) -> bool {
     if !pass {
         return false;
     }
@@ -368,6 +361,10 @@ pub struct Direct {
     mask: super::frame_warp::D3d11Mask,
     /// Cuts at the scissor rectangle, for the magnifier; made when that is first open.
     scissored: Option<ID3D11RasterizerState>,
+    /// The next draws are of a predicted picture; None draws the picture as it came.
+    pub(super) moved: Option<Moved>,
+    /// The pixel shader for those with what it reads, made for the first.
+    moving: Option<(ID3D11PixelShader, Inputs)>,
 }
 
 /// Counts one histogram read-back failure against `failures`, tripping `disabled` at
@@ -410,6 +407,13 @@ pub fn compile_ahead() {
             eprintln!("nightjar: the presenter's shaders are not compiled ahead: {error}");
         }
     });
+}
+
+/// The pixel shader for a predicted picture, compiled once a process.
+pub(super) fn compile_moving() -> Result<windows::Win32::Graphics::Direct3D::ID3DBlob, String> {
+    // SAFETY: NUL-terminated literals.
+    unsafe { compile(&draw::source(SOURCE), DRAW.0, DRAW.1) }
+        .map_err(|e| format!("the predicted picture's shader does not compile: {e}"))
 }
 
 impl Direct {
@@ -546,6 +550,8 @@ impl Direct {
                 sampler: [sampler],
                 constants: [constants],
                 scissored: None,
+                moved: None,
+                moving: None,
                 uploaded: None,
                 #[cfg(test)]
                 constant_writes: 0,
@@ -962,6 +968,10 @@ impl Direct {
             }
             c.PSSetSamplers(0, Some(&self.sampler));
             c.PSSetConstantBuffers(0, Some(&self.constants));
+            if let (Some(moved), Some((shader, inputs))) = (&self.moved, &self.moving) {
+                c.PSSetShader(shader, None);
+                inputs.bind(c, moved)?;
+            }
             c.Draw(3, 0);
             let mut commands = None;
             if let Err(e) = c.FinishCommandList(false, Some(&mut commands)) {
@@ -987,6 +997,44 @@ impl Direct {
             }
             Ok(())
         }
+    }
+
+    /// The luma of `picture` for frame generation, a slice of its texture. Also makes the shader that
+    /// draws the picture moved on: a failure there must not end the direct way of the real ones.
+    ///
+    /// # Safety
+    /// As `draw`.
+    pub unsafe fn luma(
+        &mut self,
+        picture: &Picture,
+        lock: &mut dyn FnMut(&mut dyn FnMut()),
+    ) -> Result<Source, String> {
+        self.make_moving()?;
+        // SAFETY: the caller's contract.
+        unsafe {
+            let [luma, _] = self.views(picture, lock)?;
+            Source::new(
+                luma.ok_or("the picture has no luma")?,
+                true,
+                picture.size,
+                [1.0, 0.0, 0.0, 0.0],
+            )
+        }
+    }
+
+    /// Makes the shader that draws a predicted picture (`frame_gen_d3d11::draw`).
+    fn make_moving(&mut self) -> Result<(), String> {
+        if self.moving.is_some() {
+            return Ok(());
+        }
+        // SAFETY: a live device.
+        self.moving = Some(unsafe {
+            (
+                draw::shader(&self.device, &compile_moving()?)?,
+                Inputs::new(&self.device)?,
+            )
+        });
+        Ok(())
     }
 
     /// Makes the rasterizer state that cuts at the scissor rectangle. Everything else in it is as
@@ -1144,18 +1192,11 @@ mod tests {
         );
         // Nightjar #112: Intel UHD Graphics removed the device with the decoder's textures bound,
         // so every vendor copies unless told to bind.
-        assert!(!binds(0x8086, true, None), "copies on Intel too");
+        assert!(!binds(true, None));
+        assert!(binds(true, Some("1")));
+        assert!(!binds(true, Some("0")));
         assert!(
-            !binds(0x1002, true, None) && !binds(0x10de, true, None),
-            "and on AMD and NVIDIA"
-        );
-        assert!(
-            binds(0x8086, true, Some("1")) && binds(0x10de, true, Some("1")),
-            "unless told"
-        );
-        assert!(!binds(0x8086, true, Some("0")) && !binds(0x10de, true, Some("0")));
-        assert!(
-            !binds(0x8086, false, Some("1")),
+            !binds(false, Some("1")),
             "without the pass nothing reads the decoder's textures"
         );
     }

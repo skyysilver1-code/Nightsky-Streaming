@@ -68,6 +68,10 @@ public class HomeScreenTest {
         assertFalse("classic hosts only: the list of PCs stays the launch screen", HomeSettings.opensOnHome(context));
         cacheALibrary();
         assertTrue(HomeSettings.opensOnHome(context));
+        com.limelight.computers.HiddenDevices.set(context, "tower", true);
+        assertFalse(HomeSettings.opensOnHome(context));
+        com.limelight.computers.HiddenDevices.set(context, "tower", false);
+        assertTrue(HomeSettings.opensOnHome(context));
         PreferenceManager.getDefaultSharedPreferences(context).edit().putBoolean(HomeSettings.PREF_KEY, false).commit();
         assertFalse(HomeSettings.enabled(context));
         assertFalse(HomeSettings.opensOnHome(context));
@@ -118,15 +122,15 @@ public class HomeScreenTest {
     @Test
     public void theHostSignatureChangesWithWhatHomeShows() {
         ComputerDetails host = nativeHost("tower", "Tower", true);
-        String online = ConsoleHomeActivity.signature(Collections.singletonList(host));
-        assertEquals(online, ConsoleHomeActivity.signature(Collections.singletonList(new ComputerDetails(host))));
-        assertNotEquals(online, ConsoleHomeActivity.signature(Collections.singletonList(nativeHost("tower", "Tower", false))));
+        String online = LibraryActivity.signature(Collections.singletonList(host));
+        assertEquals(online, LibraryActivity.signature(Collections.singletonList(new ComputerDetails(host))));
+        assertNotEquals(online, LibraryActivity.signature(Collections.singletonList(nativeHost("tower", "Tower", false))));
         ComputerDetails playing = new ComputerDetails(host);
         playing.runningGameId = 7;
-        assertNotEquals(online, ConsoleHomeActivity.signature(Collections.singletonList(playing)));
-        assertNotEquals(online, ConsoleHomeActivity.signature(Arrays.asList(host, nativeHost("laptop", "Laptop", true))));
+        assertNotEquals(online, LibraryActivity.signature(Collections.singletonList(playing)));
+        assertNotEquals(online, LibraryActivity.signature(Arrays.asList(host, nativeHost("laptop", "Laptop", true))));
         ComputerDetails renamed = new ComputerDetails(host);
         renamed.alias = "Living room";
-        assertNotEquals(online, ConsoleHomeActivity.signature(Collections.singletonList(renamed)));
+        assertNotEquals(online, LibraryActivity.signature(Collections.singletonList(renamed)));
     }
 }

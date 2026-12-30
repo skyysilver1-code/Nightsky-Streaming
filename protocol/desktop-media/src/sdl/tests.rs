@@ -84,6 +84,71 @@ fn a_mouse_wheel_turned_under_shift_on_macos_stays_vertical() {
 }
 
 #[test]
+fn trackpad_vertical_swipe_drops_sideways_drift_without_blocking_horizontal_or_diagonal() {
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut lock = ScrollAxisLock::default();
+
+    // A vertical Mac trackpad swipe with small sideways drift and stray horizontal tail ticks.
+    assert_eq!(lock.filter((0.03, -0.20), t0), (0.0, -0.20));
+    assert_eq!(
+        lock.filter((-0.04, -0.25), t0 + Duration::from_millis(8)),
+        (0.0, -0.25)
+    );
+    assert_eq!(
+        lock.filter((0.02, 0.0), t0 + Duration::from_millis(16)),
+        (0.0, 0.0),
+        "isolated horizontal drift inside a vertical swipe is dropped"
+    );
+    assert_eq!(
+        lock.filter((0.05, -0.18), t0 + Duration::from_millis(24)),
+        (0.0, -0.18)
+    );
+
+    // After a pause >= 150 ms, a horizontal swipe locks onto horizontal and drops vertical drift.
+    let t1 = t0 + Duration::from_millis(200);
+    assert_eq!(lock.filter((0.25, 0.04), t1), (0.25, 0.0));
+    assert_eq!(
+        lock.filter((0.18, -0.03), t1 + Duration::from_millis(8)),
+        (0.18, 0.0)
+    );
+    assert_eq!(
+        lock.filter((0.0, 0.02), t1 + Duration::from_millis(16)),
+        (0.0, 0.0)
+    );
+
+    // A deliberate 45-degree diagonal pan after a pause passes both axes freely.
+    let t2 = t1 + Duration::from_millis(200);
+    assert_eq!(lock.filter((0.20, -0.20), t2), (0.20, -0.20));
+    assert_eq!(
+        lock.filter((0.15, -0.02), t2 + Duration::from_millis(8)),
+        (0.15, -0.02)
+    );
+
+    // Sustained sideways movement mid-vertical-swipe (>= 0.5 notches) unlocks cleanly.
+    let t3 = t2 + Duration::from_millis(200);
+    assert_eq!(lock.filter((0.0, -0.25), t3), (0.0, -0.25));
+    assert_eq!(
+        lock.filter((0.25, 0.0), t3 + Duration::from_millis(8)),
+        (0.0, 0.0)
+    );
+    assert_eq!(
+        lock.filter((0.30, 0.0), t3 + Duration::from_millis(16)),
+        (0.30, 0.0),
+        "deliberate sideways turn breaks vertical lock"
+    );
+
+    // Discrete physical mouse wheel notches never lock out an immediate tilt click.
+    let t4 = t3 + Duration::from_millis(200);
+    assert_eq!(lock.filter((0.0, -1.0), t4), (0.0, -1.0));
+    assert_eq!(
+        lock.filter((1.0, 0.0), t4 + Duration::from_millis(20)),
+        (1.0, 0.0)
+    );
+}
+
+#[test]
 fn the_hdr10_swapchain_gets_the_hosts_metadata_capped_at_the_output_peak() {
     // BT.2020 primaries and D65 in 1/50000 units, a 1000-nit mastering display at 0.005 nits.
     let host = nightjar_core::control::HdrMetadata {
@@ -797,4 +862,138 @@ fn displays_that_switch_keep_their_choice_of_modes() {
     assert_eq!(exclusive_mode(FullscreenModes::MacSwitch, Some(scaled), &modes, (3840, 2160, 120.0)), None);
     assert_eq!(exclusive_mode(FullscreenModes::MacSwitch, Some(modes[1]), &modes, (3840, 2160, 120.0)), None);
     assert_eq!(exclusive_mode(FullscreenModes::MacSwitch, Some(modes[0]), &modes, (3840, 2160, 120.0)), Some(1));
+}
+
+fn audio_category_hint() -> Option<String> {
+    // SAFETY: SDL returns a static/NUL-terminated string or null; copied before returning.
+    let value = unsafe { SDL_GetHint(SDL_HINT_AUDIO_CATEGORY) };
+    (!value.is_null()).then(|| {
+        unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+#[test]
+fn the_interface_category_is_ambient_only_while_that_device_opens() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: serialized under `TEST_LOCK`; both strings are static and NUL-terminated.
+    unsafe { SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, c"ambient".as_ptr()) };
+    let media_seen = with_default_audio_category(audio_category_hint);
+    assert_eq!(
+        media_seen, None,
+        "stream, microphone and Work opens start from SDL's default category"
+    );
+    assert_eq!(audio_category_hint(), None);
+    let interface_seen = with_interface_audio_category(audio_category_hint);
+    assert_eq!(interface_seen.as_deref(), Some("ambient"));
+    assert_eq!(audio_category_hint(), None);
+    // SAFETY: serialized under `TEST_LOCK`.
+    unsafe { SDL_ResetHint(SDL_HINT_AUDIO_CATEGORY) };
+}
+
+#[test]
+fn audio_category_wrappers_serialize_concurrent_opens() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (media_tx, media_rx) = std::sync::mpsc::channel();
+
+    let interface_thread = std::thread::spawn(move || {
+        with_interface_audio_category(|| {
+            assert_eq!(audio_category_hint().as_deref(), Some("ambient"));
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            // No concurrent default-category open may have cleared the hint mid-open.
+            assert_eq!(audio_category_hint().as_deref(), Some("ambient"));
+        });
+    });
+
+    entered_rx.recv().unwrap();
+
+    let media_thread = std::thread::spawn(move || {
+        with_default_audio_category(|| {
+            let hint = audio_category_hint();
+            media_tx.send(hint).unwrap();
+        });
+    });
+
+    assert!(
+        media_rx
+            .recv_timeout(std::time::Duration::from_millis(30))
+            .is_err(),
+        "default-category open must wait while interface-category open holds the lock"
+    );
+
+    release_tx.send(()).unwrap();
+    interface_thread.join().unwrap();
+    let media_hint = media_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("default-category open must proceed once interface open finishes");
+    media_thread.join().unwrap();
+    assert_eq!(media_hint, None);
+    assert_eq!(audio_category_hint(), None);
+
+    // Parallel interleaving across threads must never cross-contaminate hints.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..200 {
+                let seen = with_interface_audio_category(audio_category_hint);
+                assert_eq!(seen.as_deref(), Some("ambient"));
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..200 {
+                let seen = with_default_audio_category(audio_category_hint);
+                assert_eq!(seen, None);
+            }
+        });
+    });
+    assert_eq!(audio_category_hint(), None);
+}
+
+#[test]
+fn external_audio_session_keeps_external_hint_across_default_and_interface_opens() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct ResetExternal;
+    impl Drop for ResetExternal {
+        fn drop(&mut self) {
+            set_external_audio_session(false);
+        }
+    }
+    let _reset = ResetExternal;
+
+    set_external_audio_session(true);
+    assert_eq!(audio_category_hint().as_deref(), Some("external"));
+
+    // Stream playback, microphone, and controller opens must keep "external" while `ios_bridge`
+    // owns AVAudioSession so SDL CoreAudio never overwrites category/mode/AllowBluetooth.
+    let stream_seen = with_default_audio_category(audio_category_hint);
+    assert_eq!(stream_seen.as_deref(), Some("external"));
+    assert_eq!(audio_category_hint().as_deref(), Some("external"));
+
+    // Even if an interface open ran defensively, dropping its guard restores "external".
+    let interface_seen = with_interface_audio_category(audio_category_hint);
+    assert_eq!(interface_seen.as_deref(), Some("ambient"));
+    assert_eq!(audio_category_hint().as_deref(), Some("external"));
+
+    // Once the stream session deactivates, non-interface opens return to SDL's default category.
+    set_external_audio_session(false);
+    assert_eq!(audio_category_hint(), None);
+    let work_seen = with_default_audio_category(audio_category_hint);
+    assert_eq!(work_seen, None);
+    assert_eq!(audio_category_hint(), None);
+}
+
+#[test]
+fn ios_audio_session_close_patch_is_wired_for_ios_and_tvos_only() {
+    let patch = include_str!("../../../vendor/sdl3-src/patches/ios-audio-session-close.patch");
+    assert!(patch.contains("a/src/audio/coreaudio/SDL_coreaudio.m"));
+    assert!(patch.contains("data.closing = open ? NULL : device;"));
+    assert!(patch.contains("device != data->closing"));
+    assert!(patch.contains("SDL_strcasecmp(hint, \"external\") == 0"));
+    assert!(patch.contains("open || session_active"));
+    assert!(patch.contains("AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation"));
+    assert!(include_str!("../../ios-deps.sh").contains("ios-audio-session-close.patch"));
+    assert!(!include_str!("../../macos-deps.sh").contains("ios-audio-session-close.patch"));
 }

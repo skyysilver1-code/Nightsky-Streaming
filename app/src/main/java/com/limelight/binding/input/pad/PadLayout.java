@@ -288,6 +288,7 @@ public final class PadLayout {
         for (int i = 0; i < customButtons.size(); i++) {
             if (id.equals(customButtons.get(i).id)) {
                 customButtons.remove(i);
+                resolveGroups();
                 for (PadTouchZone zone : touchZones) {
                     if (zone.gyro != null) zone.gyro = zone.gyro.without(id);
                 }
@@ -295,6 +296,24 @@ public final class PadLayout {
             }
         }
         return false;
+    }
+
+    boolean hasGroupMembers(String group) {
+        for (PadCustomButton button : customButtons) {
+            if (group.equals(button.groupId)) return true;
+        }
+        return false;
+    }
+
+    /** Resolve forward references after reading the whole layout. Unpack orphaned or nested groups. */
+    void resolveGroups() {
+        for (PadCustomButton button : customButtons) {
+            if (button.groupId.isEmpty()) continue;
+            // Match the exact reference. Cleaning a malformed ID could attach it to a different group.
+            PadCustomButton parent = customButton(button.groupId);
+            if (button.bindingKind == PadCustomButton.BindingKind.GROUP || parent == null
+                    || parent.bindingKind != PadCustomButton.BindingKind.GROUP) button.groupId = "";
+        }
     }
 
     public void clearCustomButtons() {

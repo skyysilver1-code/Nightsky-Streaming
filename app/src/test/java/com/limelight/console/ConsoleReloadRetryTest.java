@@ -74,10 +74,17 @@ public class ConsoleReloadRetryTest {
     private static final class Direct extends AbstractExecutorService {
         private final AtomicBoolean interruptFirst;
         final AtomicBoolean preservedInterrupt = new AtomicBoolean();
+        /** Tasks that run undisturbed before the one that is interrupted. */
+        private int before;
         private boolean shut;
 
         Direct(boolean interruptFirst) {
+            this(interruptFirst, 0);
+        }
+
+        Direct(boolean interruptFirst, int before) {
             this.interruptFirst = new AtomicBoolean(interruptFirst);
+            this.before = before;
         }
 
         @Override public void shutdown() { shut = true; }
@@ -86,7 +93,7 @@ public class ConsoleReloadRetryTest {
         @Override public boolean isTerminated() { return shut; }
         @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
         @Override public void execute(Runnable command) {
-            boolean interrupt = interruptFirst.compareAndSet(true, false);
+            boolean interrupt = before-- <= 0 && interruptFirst.compareAndSet(true, false);
             if (!interrupt) {
                 command.run();
                 return;
@@ -171,9 +178,9 @@ public class ConsoleReloadRetryTest {
         repository = repositoryCountingRefresh(endpointCalls, true);
         ActivityController<TestGrid> controller = Robolectric.buildActivity(TestGrid.class).create();
         try {
-            TestGrid grid = controller.get();
+            LibraryActivity grid = controller.get();
             ReflectionHelpers.setField(grid, "worker", new Direct(false));
-            HostFeed feed = ReflectionHelpers.getField(grid, "feed");
+            HostFeed feed = grid.feed;
             ReflectionHelpers.setField(feed, "binder", binder());
             feed.update(tower);
             controller.start().resume().visible();
@@ -181,7 +188,7 @@ public class ConsoleReloadRetryTest {
 
             assertEquals(1, endpointCalls.get());
             assertNull("refreshedSignature must be cleared after load failure",
-                    ReflectionHelpers.getField(grid, "refreshedSignature"));
+                    grid.refreshedSignature);
 
             // Next poll reports the identical host signature: AllGames must retry refresh().
             feed.update(nativeHost("tower", "Tower", true));
@@ -198,10 +205,10 @@ public class ConsoleReloadRetryTest {
         repository = repositoryCountingRefresh(endpointCalls, false);
         ActivityController<TestGrid> controller = Robolectric.buildActivity(TestGrid.class).create();
         try {
-            TestGrid grid = controller.get();
+            LibraryActivity grid = controller.get();
             Direct direct = new Direct(true);
             ReflectionHelpers.setField(grid, "worker", direct);
-            HostFeed feed = ReflectionHelpers.getField(grid, "feed");
+            HostFeed feed = grid.feed;
             ReflectionHelpers.setField(feed, "binder", binder());
             feed.update(tower);
             controller.start().resume().visible();
@@ -210,7 +217,7 @@ public class ConsoleReloadRetryTest {
 
             assertEquals("first refresh threw InterruptedException before contacting endpoint", 0, endpointCalls.get());
             assertNull("refreshedSignature must be cleared after InterruptedException",
-                    ReflectionHelpers.getField(grid, "refreshedSignature"));
+                    grid.refreshedSignature);
 
             feed.update(nativeHost("tower", "Tower", true));
             settle();
@@ -264,7 +271,8 @@ public class ConsoleReloadRetryTest {
         ActivityController<TestDetail> controller = Robolectric.buildActivity(TestDetail.class, intent).create();
         try {
             TestDetail page = controller.get();
-            Direct direct = new Direct(true);
+            // The page first draws what is saved; the read of the PC comes after it.
+            Direct direct = new Direct(true, 1);
             ReflectionHelpers.setField(page, "worker", direct);
             HostFeed feed = ReflectionHelpers.getField(page, "feed");
             ReflectionHelpers.setField(feed, "binder", binder());

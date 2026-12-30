@@ -113,6 +113,29 @@ public class HostMenuMicOnlyTest {
     }
 
     @Test
+    public void aStopButtonCannotStartPlaybackAfterTheSessionEnded() throws Exception {
+        java.lang.reflect.Field playing = com.limelight.mic.MicOnlyService.class.getDeclaredField("speakersPc");
+        playing.setAccessible(true);
+        try (ActivityController<ToolbarIconTintTest.Screen> controller =
+                     Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
+            ToolbarIconTintTest.Screen screen = controller.get();
+            List<Integer> chosen = new ArrayList<>();
+            read("pc", capabilities("\"session.speakers_only\"", true));
+            playing.set(null, "pc");
+            ActionSheet menu = HostMenu.build(screen, pc("pc"), PcGridAdapter.RowState.READY, null, chosen::add);
+            menu.show();
+            MaterialButton stop = row(menu.findViewById(android.R.id.content), screen.getString(R.string.speakers_only_stop));
+            assertNotNull(stop);
+            playing.set(null, null);
+            stop.performClick();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(List.of(HostMenu.STOP_SPEAKERS), chosen);
+        } finally {
+            playing.set(null, null);
+        }
+    }
+
+    @Test
     public void theEntryChoosesMicrophoneOnly() throws Exception {
         try (ActivityController<ToolbarIconTintTest.Screen> controller =
                      Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
@@ -122,7 +145,20 @@ public class HostMenuMicOnlyTest {
             ActionSheet without = HostMenu.build(screen, pc("pc"), PcGridAdapter.RowState.READY, null, chosen::add);
             without.show();
             assertNull(row(without.findViewById(android.R.id.content), label));
+            String speakers = screen.getString(R.string.speakers_only_action);
+            assertNull(row(without.findViewById(android.R.id.content), speakers));
             without.dismiss();
+
+            read("pc", capabilities("\"session.speakers_only\"", true));
+            ActionSheet playback = HostMenu.build(screen, pc("pc"), PcGridAdapter.RowState.READY, null, chosen::add);
+            playback.show();
+            MaterialButton playbackEntry = row(playback.findViewById(android.R.id.content), speakers);
+            assertNotNull(playbackEntry);
+            assertNull(row(playback.findViewById(android.R.id.content), label));
+            playbackEntry.performClick();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(List.of(HostMenu.SPEAKERS_ONLY), chosen);
+            chosen.clear();
 
             read("pc", capabilities("\"session.mic_only\"", true));
             ActionSheet menu = HostMenu.build(screen, pc("pc"), PcGridAdapter.RowState.READY, null, chosen::add);

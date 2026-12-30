@@ -18,9 +18,19 @@ layout(push_constant) uniform Params {
     float edgeSharpness;
     int fullRange;
     int rotationQuarterTurns;
+#ifdef FRAME_GEN_SET
+    float phase;
+#endif
 } params;
 #ifdef FRAME_WARP
 #include "frame_warp.glsl"
+#endif
+#ifdef FRAME_GEN_SET
+#define FRAME_GEN_PHASE params.phase
+#include "frame_gen.glsl"
+#ifdef FRAME_WARP
+#include "history.glsl"
+#endif
 #endif
 #ifdef LUT3D
 #include "lut3d.glsl"
@@ -67,6 +77,13 @@ void main() {
     float warpFade;
     sourceUv = frameWarpUv(sourceUv, warpFade);
 #endif
+#ifdef FRAME_GEN_SET
+#ifdef FRAME_WARP
+    if (!frameWarpHud) sourceUv = frameGenSource(sourceUv);
+#else
+    sourceUv = frameGenSource(sourceUv);
+#endif
+#endif
     vec2 uv = vec2(sourceUv.x, 1.0 - sourceUv.y);
     float centerY;
     vec3 rgb = loadColor(uv, centerY);
@@ -112,6 +129,9 @@ void main() {
         float deltaY = clamp(finalY - center, -23.0 / 255.0, 23.0 / 255.0);
         rgb = clamp(rgb + deltaY, 0.0, 1.0);
     }
+#if defined(FRAME_WARP) && defined(FRAME_GEN_SET)
+    rgb = clamp(rgb + historyCorrection * (params.fullRange != 0 ? 1.0 : 255.0 / 219.0), 0.0, 1.0);
+#endif
 #ifdef FRAME_WARP
     rgb *= warpFade;
 #endif

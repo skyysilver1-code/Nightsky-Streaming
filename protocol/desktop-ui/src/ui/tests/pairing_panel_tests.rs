@@ -169,10 +169,50 @@ fn pairing_retry_rechecks_an_unreachable_pc_and_never_resends_a_pin() {
             f.press(Key::Enter).is_empty(),
             "ignore activation as the retry target changes"
         );
+        for _ in 0..2 {
+            assert!(focus_shows(&f, "Check again"));
+            let commands = f.press(Key::Enter);
+            assert!(matches!(commands.as_slice(), [Command::Refresh(pc)] if *pc == id));
+            f.hosts.list[0].checking = true;
+            assert!(f.settle().is_empty());
+            assert!(focus_shows(&f, "Checking…"));
+            assert!(f.press(Key::Enter).is_empty());
+            f.hosts.list[0].checking = false;
+            assert!(f.settle().is_empty());
+        }
+        f.hosts.list[0].reach = Reach::Online;
+        assert!(f.settle().is_empty());
+        assert!(focus_shows(&f, "Try again"));
         let commands = f.press(Key::Enter);
-        assert!(matches!(commands.as_slice(), [Command::Refresh(pc)] if *pc == id));
-        assert!(f.no_dialog());
+        if otp {
+            assert!(commands.is_empty());
+            assert!(
+                matches!(&f.l.dialog, Dialog::Otp { host, pin, passphrase, error: None }
+                if *host == id && pin.is_empty() && passphrase.is_empty())
+            );
+        } else {
+            assert!(matches!(commands.as_slice(), [Command::Pair(pc)] if *pc == id));
+            assert!(f.no_dialog());
+        }
     }
+}
+
+#[test]
+fn back_leaves_a_pending_check_and_a_missing_host_cannot_retry() {
+    let (mut f, _) = failed(false);
+    f.hosts.list[0].reach = Reach::Offline;
+    f.hosts.list[0].checking = true;
+    f.settle();
+    assert!(f.ctx.read_response(Id::unique("error-close")).is_some());
+    pad_press(&mut f, Key::Escape);
+    assert!(f.no_dialog());
+
+    let (mut f, _) = failed(true);
+    f.hosts.list.clear();
+    f.settle();
+    assert!(focus_shows(&f, "OK"));
+    assert!(f.press(Key::Enter).is_empty());
+    assert!(f.no_dialog());
 }
 
 #[test]
@@ -347,7 +387,7 @@ fn a_wrong_pin_retries_the_same_pc_and_only_its_success_names_the_arrival() {
     let id = f.hosts.list[0].id;
     assert!(!f.l.pairing_finished(id, Err(crate::hosts::PAIR_PIN_WRONG.into())));
     f.settle();
-    assert!(shows(&f, "Pairing with Studio failed") && shows(&f, crate::hosts::PAIR_PIN_WRONG));
+    assert!(shows(&f, "Pairing with Studio failed") && shows(&f, "PIN rejected."));
     assert!(!shows(&f, ENTER_PIN));
     assert!(matches!(f.press(Key::Enter).as_slice(), [Command::Pair(target)] if *target == id));
     f.l.ask(Dialog::Pairing {
@@ -422,6 +462,21 @@ fn pairing_actions_fit_small_windows_in_every_language() {
                     && focus.height() >= 48.,
                 "{language:?} {area} {focus:?}"
             );
+            if area == "pair-error" {
+                f.hosts.list[0].reach = Reach::Offline;
+                for (checking, label) in [(false, "Check again"), (true, "Checking…")] {
+                    f.hosts.list[0].checking = checking;
+                    f.settle();
+                    let rect = f.ctx.memory(|m| m.area_rect(Id::unique(area))).unwrap();
+                    assert!(Rect::from_min_size(Pos2::ZERO, f.size).contains_rect(rect));
+                    assert!(
+                        focused(&f).contains_rect(at(&f, tr(label))),
+                        "{language:?} {label}"
+                    );
+                }
+                f.hosts.list[0].reach = Reach::Online;
+                f.hosts.list[0].checking = false;
+            }
         }
         for (area, dialog) in [
             (
@@ -752,11 +807,14 @@ fn a_pairing_with_no_pin_to_show_waits_with_the_pcs_name_alone() {
 }
 
 #[test]
-fn a_failed_pairing_says_why_whole_in_the_error_colour() {
+fn a_failed_pairing_keeps_its_advice_under_the_reason_in_the_error_colour() {
     let (mut f, id) = failed(false);
-    let (title, why) = (at(&f, "Pairing with Studio failed"), at(&f, WHY));
+    let (title, why) = (
+        at(&f, "Pairing with Studio failed"),
+        at(&f, "PIN rejected."),
+    );
     assert_eq!(
-        own_inks(&f, WHY),
+        own_inks(&f, "PIN rejected."),
         vec![Color32::from(ERROR)],
         "the app's own message, in the error colour"
     );
@@ -764,13 +822,15 @@ fn a_failed_pairing_says_why_whole_in_the_error_colour() {
         why.width() <= 440.0 && title.bottom() <= why.top(),
         "whole, wrapped under the heading: {title:?} {why:?}"
     );
-    let (close, retry) = (at(&f, "Close"), at(&f, "Try again"));
-    assert!(
-        why.bottom() <= retry.top()
-            && (close.center().y - retry.center().y).abs() < 0.5
-            && close.right() < retry.left(),
-        "{why:?} {close:?} {retry:?}"
-    );
+    let retry = at(&f, "Try again");
+    let close = f
+        .ctx
+        .read_response(Id::unique("error-close"))
+        .expect("Close in title")
+        .rect;
+    assert!(why.bottom() <= retry.top() && close.right() > title.right());
+    let advice = WHY.split_once(". ").unwrap().1;
+    assert!(shows(&f, "Details") && !shows(&f, advice));
     // Try again has the focus.
     let ring = focused(&f);
     assert!(ring.contains(retry.center()), "{ring:?} {retry:?}");
@@ -779,10 +839,13 @@ fn a_failed_pairing_says_why_whole_in_the_error_colour() {
         vec![glass::on_play()],
         "the words of a primary button"
     );
-    f.press(Key::ArrowLeft);
-    let other = focused(&f);
-    assert!(other.contains(close.center()), "{other:?} {close:?}");
-    f.press(Key::ArrowRight);
+    f.press(Key::ArrowUp);
+    assert!(focus_shows(&f, "Details"));
+    f.press(Key::Enter);
+    f.settle();
+    assert!(shows(&f, advice) && focus_shows(&f, "Hide details"));
+    f.press(Key::ArrowDown);
+    assert!(focus_shows(&f, "Try again"));
     let commands = f.press(Key::Enter);
     assert!(
         commands
@@ -807,7 +870,7 @@ fn try_again_keeps_white_words_on_ruby_by_day() {
     );
     assert_eq!(own_inks(&f, "Try again"), vec![ob::RUBY_ON_FILL]);
     assert_eq!(
-        own_inks(&f, WHY),
+        own_inks(&f, "PIN rejected."),
         vec![ob::DAY_ERROR],
         "and the reason in the day's error colour"
     );
@@ -816,7 +879,8 @@ fn try_again_keeps_white_words_on_ruby_by_day() {
 #[test]
 fn close_leaves_a_failed_pairing_and_a_one_time_pin_is_typed_again() {
     let (mut f, _) = failed(false);
-    let commands = click_in_dialog(&mut f, "Close");
+    let close = f.ctx.read_response(Id::unique("error-close")).unwrap().rect;
+    let commands = f.click_at(close.center(), egui::PointerButton::Primary);
     assert!(
         commands.is_empty() && f.no_dialog(),
         "Close asks for nothing: {} commands",

@@ -1,3 +1,4 @@
+/** Tests keyboard events and overlays during a stream. */
 package com.limelight;
 
 import android.app.Application;
@@ -15,6 +16,9 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 
 import com.limelight.binding.input.ControllerHandler;
+import com.limelight.binding.input.KeyboardShortcuts;
+import com.limelight.binding.input.StreamHotkeys;
+import com.limelight.binding.input.KeyboardAccessibilityService;
 import com.limelight.binding.input.KeyboardTranslator;
 import com.limelight.binding.input.capture.InputCaptureProvider;
 import com.limelight.binding.input.keyboard.PcKeyboardController;
@@ -464,6 +468,66 @@ public class GameKeyboardOverlayTest {
         return game;
     }
 
+    @Test
+    public void accessibilitySendsConsumerHomeNavigationHomeAndEscapeToTheHost() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        KeyboardAccessibilityService service = Robolectric.buildService(KeyboardAccessibilityService.class).create().get();
+        game.keyboardInput.setAccessibilityKeyTargetActive(true);
+        try {
+            for (int[] pair : new int[][] {
+                    {KeyEvent.KEYCODE_HOME, 172, 0x80AC},
+                    {KeyEvent.KEYCODE_MOVE_HOME, 102, 0x8024},
+                    {KeyEvent.KEYCODE_HOME, 1, 0x801B},
+            }) {
+                connection.keys.clear();
+                for (int action : new int[] {KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
+                    KeyEvent event = new KeyEvent(0, 0, action, pair[0], 0, 0, 31, pair[1], 0, InputDevice.SOURCE_KEYBOARD);
+                    shadowOf(event).setDevice(keyboardKey(action, pair[0]).getDevice());
+                    assertTrue(service.onKeyEvent(event));
+                }
+                assertEquals(2, connection.keys.size());
+                assertArrayEquals(new int[] {pair[2], KeyboardPacket.KEY_DOWN, 0}, connection.keys.get(0));
+                assertArrayEquals(new int[] {pair[2], KeyboardPacket.KEY_UP, 0}, connection.keys.get(1));
+            }
+        } finally {
+            game.keyboardInput.setAccessibilityKeyTargetActive(false);
+            service.onDestroy();
+        }
+    }
+
+    /** nightjar#476: check both directions, including the normalization flag sent to the host. */
+    @Test
+    public void spanishIsoKeepsRealShiftAndTheSeparateCedillaKey() {
+        RecordingConnection connection = new RecordingConnection() {
+            @Override public void sendKeyboardInput(short key, byte direction, byte modifiers, byte flags) {
+                keys.add(new int[] {key & 0xffff, direction, modifiers, flags});
+            }
+        };
+        Game game = game(connection);
+        assertKeyPair(game, connection, KeyEvent.KEYCODE_PLUS, 86, 0, 0, 0x80E2, 0, 0);
+        assertKeyPair(game, connection, KeyEvent.KEYCODE_PLUS, 86, KeyEvent.META_SHIFT_ON, 0,
+                0x80E2, KeyboardPacket.MODIFIER_SHIFT, 0);
+        assertKeyPair(game, connection, KeyEvent.KEYCODE_BACKSLASH, 43, 0, 0, 0x80DC, 0, 0);
+        assertKeyPair(game, connection, KeyEvent.KEYCODE_PLUS, 0, 0, 0,
+                0x80BB, KeyboardPacket.MODIFIER_SHIFT, 1);
+        assertKeyPair(game, connection, KeyEvent.KEYCODE_PLUS, 86, 0, KeyEvent.FLAG_SOFT_KEYBOARD,
+                0x80BB, KeyboardPacket.MODIFIER_SHIFT, 1);
+    }
+
+    private static void assertKeyPair(Game game, RecordingConnection connection, int key, int scanCode,
+                                      int meta, int flags, int vk, int modifiers, int hostFlags) {
+        connection.keys.clear();
+        for (int action : new int[] {KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
+            KeyEvent event = new KeyEvent(0, 0, action, key, 0, meta, 31, scanCode, flags, InputDevice.SOURCE_KEYBOARD);
+            shadowOf(event).setDevice(keyboardKey(action, key).getDevice());
+            assertTrue(action == KeyEvent.ACTION_DOWN ? game.handleKeyDown(event) : game.handleKeyUp(event));
+        }
+        assertEquals(2, connection.keys.size());
+        assertArrayEquals(new int[] {vk, KeyboardPacket.KEY_DOWN, modifiers, hostFlags}, connection.keys.get(0));
+        assertArrayEquals(new int[] {vk, KeyboardPacket.KEY_UP, modifiers, hostFlags}, connection.keys.get(1));
+    }
+
     /** A key of a physical keyboard (a device that is not a game controller). */
     static KeyEvent keyboardKey(int action, int keyCode) {
         InputDevice device = ShadowInputDevice.makeInputDeviceNamed("Keyboard");
@@ -509,6 +573,120 @@ public class GameKeyboardOverlayTest {
         }
     }
 
+    private static KeyboardShortcuts.Shortcut macro() {
+        return KeyboardShortcuts.parse("""
+                {"data":[{"id":"a","name":"A","steps":[{"keys":["C","CTRL"],"delay_ms":100},
+                {"keys":["ALT","TAB"],"hold_ms":20}]}]}
+                """).get(0);
+    }
+
+    @Test public void stalledLooperPreservesTheFollowingWaitAndHold() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        game.keyboardInput.sendMenuShortcut(macro());
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(500));
+        shadowOf(android.os.Looper.getMainLooper()).idle();
+        assertEquals(4, connection.keys.size());
+        holdShortcut(99);
+        assertEquals(4, connection.keys.size());
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(500));
+        shadowOf(android.os.Looper.getMainLooper()).idle();
+        assertEquals(6, connection.keys.size());
+        holdShortcut(19);
+        assertEquals(6, connection.keys.size());
+        holdShortcut(1);
+        assertEquals(8, connection.keys.size());
+    }
+
+    private static void macroDigit(Game game, int digit) {
+        int[] mods = {KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_SHIFT_LEFT};
+        for (int mod : mods) game.handleKeyDown(keyboardKey(KeyEvent.ACTION_DOWN, mod));
+        int code = KeyEvent.KEYCODE_0 + digit;
+        assertTrue(game.handleKeyDown(keyboardKey(KeyEvent.ACTION_DOWN, code)));
+        assertTrue(game.handleKeyUp(keyboardKey(KeyEvent.ACTION_UP, code)));
+        for (int mod : mods) game.handleKeyUp(keyboardKey(KeyEvent.ACTION_UP, mod));
+    }
+
+    @Test public void numberedHotkeysSkipClassicShortcutsAndZeroStopsTheActiveHold() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        java.util.List<KeyboardShortcuts.Shortcut> saved = new ArrayList<>();
+        saved.add(new KeyboardShortcuts.Shortcut("classic", "Classic", new int[]{KeyEvent.KEYCODE_A}));
+        for (int digit = 1; digit <= 9; digit++) {
+            saved.add(KeyboardShortcuts.parse("""
+                    {"data":[{"id":"m%d","name":"M","steps":[{"keys":["%c"],"hold_ms":500}]}]}
+                    """.formatted(digit, 'A' + digit)).get(0));
+        }
+        KeyboardShortcuts.save(game, saved);
+        for (int digit = 1; digit <= 9; digit++) {
+            macroDigit(game, digit);
+            shadowOf(android.os.Looper.getMainLooper()).idle();
+            int vk = 0x8041 + digit;
+            assertArrayEquals(new int[]{vk, KeyboardPacket.KEY_DOWN, 0}, connection.keys.get(connection.keys.size() - 1));
+            macroDigit(game, 0);
+            shadowOf(android.os.Looper.getMainLooper()).idle();
+            assertEquals(1, connection.keys.stream().filter(k -> k[0] == vk && k[1] == KeyboardPacket.KEY_UP).count());
+            int count = connection.keys.size();
+            holdShortcut(501);
+            assertEquals(count, connection.keys.size());
+        }
+    }
+
+    @Test public void configuredHotkeyWinsOverANumberedMacro() throws Exception {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = pcKeyboardGame(connection);
+        KeyboardShortcuts.save(game, java.util.List.of(macro()));
+        StreamHotkeys.record(android.preference.PreferenceManager.getDefaultSharedPreferences(game),
+                StreamHotkeys.PC_KEYBOARD, new String[]{"CTRL", "ALT", "SHIFT", "1"});
+        macroDigit(game, 1);
+        assertTrue(pcKeyboardVisible(game));
+        assertFalse(connection.keys.stream().anyMatch(k -> k[0] == 0x8043));
+    }
+
+    @Test public void macroEdgesFollowSharedDeadlinesAndRetriggerReleasesBeforePress() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        game.keyboardInput.sendMenuShortcut(macro());
+        holdShortcut(39);
+        assertEquals(2, connection.keys.size());
+        holdShortcut(1);
+        assertEquals(4, connection.keys.size());
+        assertArrayEquals(new int[] {0x8043, KeyboardPacket.KEY_UP, KeyboardPacket.MODIFIER_CTRL}, connection.keys.get(2));
+        assertArrayEquals(new int[] {0x80A2, KeyboardPacket.KEY_UP, 0}, connection.keys.get(3));
+        holdShortcut(99);
+        assertEquals(4, connection.keys.size());
+        holdShortcut(1);
+        assertEquals(6, connection.keys.size());
+        game.keyboardInput.sendPadShortcut(macro());
+        assertEquals(10, connection.keys.size());
+        assertArrayEquals(new int[] {0x8009, KeyboardPacket.KEY_UP, KeyboardPacket.MODIFIER_ALT}, connection.keys.get(6));
+        assertArrayEquals(new int[] {0x80A4, KeyboardPacket.KEY_UP, 0}, connection.keys.get(7));
+        holdShortcut(160);
+        assertEquals(16, connection.keys.size());
+        assertEquals(KeyboardPacket.KEY_UP, connection.keys.get(15)[1]);
+    }
+
+    @Test public void focusLossDisconnectAndCancelReleaseTheWholeMacroAndForgetTheWait() {
+        for (int reason = 0; reason < 3; reason++) {
+            RecordingConnection connection = new RecordingConnection();
+            Game game = game(connection);
+            game.keyboardInput.sendPadShortcut(macro());
+            if (reason == 0) game.lifecycle.onWindowFocusChanged(false);
+            if (reason == 1) game.streamConnection.stopConnection();
+            if (reason == 2) {
+                holdShortcut(41);
+                game.keyboardInput.cancelShortcutReleases();
+            }
+            holdShortcut(1000);
+            assertEquals(4, connection.keys.size());
+            assertEquals(KeyboardPacket.KEY_UP, connection.keys.get(2)[1]);
+            assertEquals(KeyboardPacket.KEY_UP, connection.keys.get(3)[1]);
+            Map<Short, Byte> pressed = ReflectionHelpers.getField(game.keyboardInput, "pressedKeys");
+            assertTrue(pressed.isEmpty());
+            ReflectionHelpers.setField(game, "conn", null);
+        }
+    }
+
     /** AAU-19: stopConnection releases held keys while input can still send and cancels pending shortcut release. */
     @Test
     public void stopConnectionReleasesHeldShortcutKeysAndCancelsPendingRelease() {
@@ -517,11 +695,11 @@ public class GameKeyboardOverlayTest {
         try {
             sendShortcut(game, KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_TAB);
             assertEquals(2, connection.keys.size());
-            assertNotNull(ReflectionHelpers.getField(game.keyboardInput, "pendingShortcutRelease"));
+            ShortcutPlayback playback = ReflectionHelpers.getField(game.keyboardInput, "playback");
+            assertTrue(playback.pending());
 
             game.streamConnection.stopConnection();
-            assertNull("pending shortcut release cleared on stop",
-                    ReflectionHelpers.getField(game.keyboardInput, "pendingShortcutRelease"));
+            assertFalse("pending shortcut release cleared on stop", playback.pending());
             assertEquals("KEY_UP sent for both ALT and TAB before teardown closes input", 4, connection.keys.size());
             assertEquals(KeyboardPacket.KEY_UP, connection.keys.get(2)[1]);
             assertEquals(KeyboardPacket.KEY_UP, connection.keys.get(3)[1]);

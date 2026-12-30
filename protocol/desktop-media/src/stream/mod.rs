@@ -20,6 +20,7 @@ mod gateway;
 mod hlg;
 pub mod host_abr;
 pub mod late_input;
+mod menu_turn;
 mod mic_dsp;
 mod microphone;
 mod mouse_mode;
@@ -31,6 +32,7 @@ pub mod present;
 mod quality;
 mod rate_change;
 pub(crate) mod recovery;
+pub mod sound_memory;
 mod stick_mouse;
 mod system_keys;
 pub mod tips;
@@ -50,6 +52,20 @@ mod touchpad;
 #[cfg(all(target_os = "macos", feature = "demo-library"))]
 pub use present::macos_video_check::run as check_metal;
 
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+mod frame_gen_apple;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    allow(dead_code)
+)]
+mod frame_gen_metal;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    allow(dead_code)
+)]
+mod frame_gen_vt;
 pub mod lut;
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 pub(crate) mod macos_activity;
@@ -130,6 +146,9 @@ mod amf_scaler;
 #[cfg(windows)]
 pub(crate) mod direct;
 pub mod enhance;
+pub mod frame_gen;
+#[cfg(windows)]
+pub mod frame_gen_d3d11;
 pub mod frame_warp;
 pub mod frame_warp_v2;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -138,8 +157,15 @@ pub mod win_directflip;
 mod clipboard_sync;
 #[cfg(any(target_os = "linux", test))]
 pub mod drm_vrr;
+#[cfg(any(target_os = "linux", test))]
+mod even_refresh;
+#[cfg(any(target_os = "linux", test))]
+mod glass_turn;
 pub mod lfc;
 pub mod phase;
+mod picture_diagnostics;
+#[cfg(any(windows, target_os = "linux", test))]
+mod pointer_refresh;
 pub mod race_probe;
 pub mod scan_sync;
 pub mod scanline;
@@ -172,7 +198,7 @@ pub mod wl_scanout;
 #[cfg(target_vendor = "apple")]
 mod coreaudio;
 #[cfg(windows)]
-mod d3d11;
+pub(crate) mod d3d11;
 #[cfg(windows)]
 pub(crate) mod direct_planes;
 #[cfg(any(target_os = "linux", test))]
@@ -201,11 +227,12 @@ pub(crate) mod connect;
 pub mod decoder_cache;
 mod ime_guard;
 mod input;
-pub(crate) use input::swap_macos_modifier_key;
+pub(crate) use input::{right_alt_to_meta, swap_macos_modifier_key};
 mod launch_curtain;
 mod microphone_watch;
 mod notices;
 mod power_watch;
+mod remote_pointer;
 mod render;
 pub use render::LensSupport;
 pub use render::display_of_monitor;
@@ -270,7 +297,7 @@ use negotiate::*;
 pub use negotiate::{
     base_probe_formats, claimed_color_notice, codec_name, color_probe_formats, hdr_lost_notice,
     plain_formats, probes_color, pyrowave_bitrate_warning, pyrowave_minimum_notice,
-    pyrowave_notice, pyrowave_notices_if_stream, stream_mode,
+    pyrowave_notices_if_stream, stream_mode,
 };
 use pipeline::{Notice, Shared, lock};
 use present::{Pacer, PacingMode, VideoTexture, viewport};
@@ -281,14 +308,17 @@ mod lifecycle;
 mod state;
 mod types;
 
+pub use menu_turn::MenuTurn;
 pub use state::OverlayCaptureState;
 #[cfg(test)]
 pub(crate) use state::controller_gate;
 use state::*;
+#[cfg(feature = "test-support")]
+pub use types::joined_toast;
 use types::*;
 pub use types::{
-    Display, Exit, Facts, HostDiagnostics, LATENCY_CSV, LaunchPlan, MenuSettings, Overlay,
-    OverlayChange, Sheet, SheetChord, StartBitrate, Teardown, Wait, host_client_for,
+    AudioOnly, Display, Exit, Facts, HostDiagnostics, LATENCY_CSV, LaunchPlan, MenuSettings,
+    Overlay, OverlayChange, Sheet, SheetChord, StartBitrate, Teardown, Wait, host_client_for,
     prune_teardowns, reap_session, sheet_chord, spawn_background, spawn_background_checked,
 };
 
@@ -343,6 +373,10 @@ const MSG_STREAM_AUDIO_UNMUTED: &str = en("Stream audio unmuted");
 pub(super) use nightjar_policy::recovery::{automatic_bitrate_start, reconnect_bitrate_start};
 
 pub struct Streaming {
+    // Disarm and release before the session closes even when finish() is bypassed.
+    remote_pointer: remote_pointer::RemotePointer,
+    /// Owned iOS/tvOS `AVAudioSession` hold moved from `Connecting`, released on finish/background/drop.
+    audio_session: Option<crate::ios_bridge::AudioSessionGuard>,
     pub session: Session,
     pub shared: Arc<Shared>,
     pub mobile: mobile_runtime::MobileRuntime,
@@ -468,9 +502,10 @@ pub struct Streaming {
     /// Finds gamescope's FIFO queue holding a V-Sync stream's pictures back (Nightjar #181).
     #[cfg(target_os = "linux")]
     gamescope_fifo: present::FifoWatch,
-    /// Whether the renderer has the sync interval of Balanced's grid (`linux_interval`).
+    /// Whether the renderer has the sync interval of Balanced's grid or of frame generation
+    /// (`linux_interval`).
     #[cfg(target_os = "linux")]
-    grid_presents: bool,
+    newest_presents: bool,
     /// How long a stream that skips keeps a new place from the host (`phase::SteadyReports`), from
     /// `NIGHTJAR_PHASE_STEADY_WINDOWS` for measurement runs, 0 to send every report as it is.
     phase_steady_windows: u32,
@@ -496,11 +531,8 @@ pub struct Streaming {
     /// The keeper repeats now: the stream tears whole pictures onto a display the check found
     /// refreshing on present.
     keeper_on: bool,
-    /// True under `NIGHTJAR_VRR_LFC=1` only. On screen the repeats spared pictures a scan under way
-    /// on the steadiest content alone and the waits cost cadence everywhere (README, "Low frame
-    /// rates on a VRR display"), so there is no keeper by default; under `count` it counts the
-    /// pictures that met a scan, repeats none and no picture waits for a scan's end.
-    keeper_repeats: bool,
+    /// Whether the keeper repeats pictures, only counts the ones that met a scan, or stays off.
+    repeats: lfc::Repeats,
     /// The flip history of `VrrSync::Blank`: its last present and how each present was latched.
     flip_guard: present::FlipGuard,
     pub overlay_visible: bool,
@@ -576,6 +608,8 @@ pub struct Streaming {
     /// Nightjar closes once this stream ends (a command-line start that quits on exit, an autostream
     /// run), so the Control Center offers no way to Settings.
     pub closes_app: bool,
+    /// What the sound settled on is in the PC's record, but not on disk yet.
+    pub sound_unsaved: bool,
     pub toast: Option<(String, Instant)>,
     /// The route toward the PC is gone: the lost-network notice stays until one returns.
     pub network_lost: bool,
@@ -606,8 +640,7 @@ pub struct Streaming {
     clipboard_sync: Option<clipboard_sync::Sync<clipboard_sync::Sdl>>,
     /// Serialized background worker channel for clipboard HTTPS/file-staging actions.
     clipboard_async_tx: Option<std::sync::mpsc::Sender<clipboard_sync::AsyncAction>>,
-    command_busy: bool,
-    last_command: Option<Instant>,
+    command: CommandGate,
     audio_status: ([u8; 16], Instant),
     controller_mouse_active: bool,
     /// When the next 250 Hz controller-mouse tick is due, so `wait()` wakes right on cadence.
@@ -659,7 +692,6 @@ pub struct Streaming {
     dvr: Option<dvr::Dvr>,
     /// Couch Party Audio routing & spatial mix (`0x554C` + Native API `/audio/party`).
     party_audio: party_audio::PartyAudio,
-    pub quality_mode: QualityMode,
     quality_policy: Option<quality::Quality>,
     quality_ceiling: Reconfigure,
     /// The decoder sampling window: its start on the session clock and the requested mode it counts.
@@ -695,6 +727,8 @@ pub struct Streaming {
     pub export_problem_report: bool,
     statistics: VecDeque<String>,
     pub menu_visible: bool,
+    /// When it opened and closed: a closed one may fade out over the game.
+    pub menu_turn: MenuTurn,
     /// Whether the UI's Session page is open (synced by the UI shell each frame).
     pub session_page_open: bool,
     /// Whether the UI's Session page has an active request in flight (keeps the page/menu open).
@@ -706,9 +740,12 @@ pub struct Streaming {
     /// The shortcut sheet over the stream controls, and how it was opened.
     pub shortcut_sheet: Option<Sheet>,
     keys_down: HashSet<u16>,
-    /// A shortcut's chord held on the PC, and when it goes up.
-    shortcut_held: Option<(crate::shortcuts_runtime::Held, Instant)>,
+    /// A keyboard trigger waiting for the physical modifiers to be released.
+    pending_macro: crate::shortcuts_runtime::MacroHotkey,
+    /// Allocated only for the lifetime of a chord or timed sequence.
+    shortcut_held: Option<Box<crate::shortcuts_runtime::Playback>>,
     mouse_down: HashSet<u8>,
+    physical_left_in_mouse_down: bool,
     touch: touch::Touch,
     /// The system keeps three- and four-finger touches for itself (`finger_taps`), as last looked.
     taps_kept: bool,
@@ -791,6 +828,20 @@ pub struct Streaming {
     pub capture_wanted: bool,
     /// Pictures shown at least once since the last overlay redraw.
     pub needs_redraw: bool,
+    /// The held picture again while the desktop's pointer moves over it.
+    #[cfg(any(windows, target_os = "linux"))]
+    pointer_refresh: pointer_refresh::PointerRefresh,
+    /// The held picture again before a VRR screen would refresh by itself.
+    #[cfg(target_os = "linux")]
+    even_refresh: even_refresh::EvenRefresh,
+    /// The window is on a Wayland desktop other than gamescope.
+    #[cfg(target_os = "linux")]
+    on_wayland: bool,
+    /// Each present waits until the screen took the one before (`glass_turn`).
+    #[cfg(target_os = "linux")]
+    turns: bool,
+    #[cfg(target_os = "linux")]
+    turns_said: bool,
     /// Fallback deadline for a once-a-second overlay update when no video frame arrives first.
     overlay_redraw_at: Option<Instant>,
     /// Whether an HDR stream is shown on HDR output, as it settles (`present` follows it); None
@@ -801,6 +852,8 @@ pub struct Streaming {
     timings: VecDeque<(u32, u64)>,
     /// Frame Warp's shift for each present, while the stream runs it (`Facts::frame_warp`).
     frame_warp: Option<frame_warp::Presenter>,
+    /// Frame generation, with the setting on.
+    frame_gen: Option<frame_gen::presenting::Presenting<frame_gen::platform::Generator>>,
     /// Client-side 3D LUT color calibration state, GPU texture, and session A/B toggle.
     lut: lut::StreamLut,
     /// This stream's half of a split screen, while it shares the window (`split`).
@@ -1079,9 +1132,6 @@ impl Streaming {
             {
                 self.clipboard_async_tx = Some(tx);
             } else {
-                if let Some(sync) = self.clipboard_sync.as_mut() {
-                    sync.clear_in_flight_upload();
-                }
                 return;
             }
         }
@@ -1089,9 +1139,6 @@ impl Streaming {
             && tx.send(action).is_err()
         {
             self.clipboard_async_tx = None;
-            if let Some(sync) = self.clipboard_sync.as_mut() {
-                sync.clear_in_flight_upload();
-            }
         }
     }
 
@@ -1130,6 +1177,7 @@ impl Streaming {
     /// Stops direct Steam Deck HID IMU/grip emission while a local input overlay (such as the
     /// built-in PC keyboard) owns controller input.
     pub fn pause_deck_imu(&self, pads: &mut Gamepads) {
+        pads.set_feedback_allowed(self.rumble_allowed());
         pads.set_deck_imu_sending(false);
     }
 
@@ -1141,7 +1189,7 @@ impl Streaming {
             self.focused,
             self.menu_visible,
             self.text_field.active(),
-            self.plan.mic_only,
+            self.audio_only(),
         );
         self.ime_guard.sync(want_suspended);
     }
@@ -1221,6 +1269,9 @@ impl Streaming {
         hard_hold_approval: bool,
     ) {
         self.agent_approval_holds_cursor = hard_hold_approval;
+        if release_capture || hard_hold_approval {
+            self.close_remote_pointer();
+        }
         self.direct_motion.set_banner_pointer_isolated(
             self.agent_approval_holds_cursor || self.agent_banner_pointer_active,
         );
@@ -1243,6 +1294,9 @@ impl Streaming {
             return;
         }
         self.agent_banner_pointer_active = active;
+        if active {
+            self.close_remote_pointer();
+        }
         self.direct_motion.set_banner_pointer_isolated(
             self.agent_approval_holds_cursor || self.agent_banner_pointer_active,
         );
@@ -1282,7 +1336,7 @@ impl Streaming {
     /// Whether local in-stream playback volume / mute controls apply to this stream (works on
     /// every host whenever local audio playback is active).
     pub fn local_audio_available(&self) -> bool {
-        !self.plan.mic_only
+        !self.audio_only()
             && !self.settings.mute_audio
             && self.facts.role != AppRole::InputOnly
             && self.facts.role != AppRole::RemoteMonitor
@@ -1373,6 +1427,9 @@ impl Streaming {
     }
 
     pub fn display_changed(&mut self, renderer: *mut SDL_Renderer) {
+        if let Some(warp) = &mut self.frame_warp {
+            warp.display_changed();
+        }
         // The swapchain's HDR answer may have changed with the display: ask SDL again.
         crate::sdl::forget_swapchain_answers();
         self.phase.reset();
@@ -1427,6 +1484,7 @@ impl Streaming {
             // first frame cannot restore pacing from the previous monitor's verdict.
             self.race_probe = None;
             self.glass.reset_timing(session::now_us());
+            self.even_refresh.new_display();
             // A fixed panel with V-Sync off and an adaptive one can both use interval 0.
             // SDL must still reselect IMMEDIATE or MAILBOX for the new display.
             if was_vrr != self.vrr.display_vrr() {
@@ -1599,11 +1657,7 @@ impl Streaming {
     }
 
     pub fn server_command(&mut self, index: usize) {
-        if self.command_busy
-            || self
-                .last_command
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
-        {
+        if self.command.blocked(Instant::now()) {
             self.show_toast(tr("Wait one second between PC commands."));
             return;
         }
@@ -1614,8 +1668,8 @@ impl Streaming {
             .clone()
             .expect("connected HTTP client");
         let shared = self.shared.clone();
-        self.command_busy = true;
-        self.last_command = Some(Instant::now());
+        self.command.validating = true;
+
         std::thread::spawn(move || {
             let result = client.server_info_https().map_err(|e| e.to_string()).and_then(|info| {
                 if !info.capabilities.has(Feature::ServerCommands)
@@ -1642,6 +1696,41 @@ impl Streaming {
             shared.notify(Notice::HardwareMetrics { generation, result });
         });
     }
+}
+
+#[derive(Default)]
+struct CommandGate {
+    validating: bool,
+    sent: Option<Instant>,
+}
+
+impl CommandGate {
+    fn blocked(&self, now: Instant) -> bool {
+        self.validating
+            || self
+                .sent
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1))
+    }
+
+    fn finished(&mut self, sent: Option<Instant>) {
+        self.validating = false;
+        if sent.is_some() {
+            self.sent = sent;
+        }
+    }
+}
+
+#[test]
+fn command_cooldown_starts_after_validation_and_send() {
+    let press = Instant::now();
+    let mut gate = CommandGate {
+        validating: true,
+        sent: None,
+    };
+    assert!(gate.blocked(press));
+    gate.finished(Some(press + Duration::from_millis(900)));
+    assert!(gate.blocked(press + Duration::from_millis(1100)));
+    assert!(!gate.blocked(press + Duration::from_millis(1900)));
 }
 
 #[cfg(test)]

@@ -28,6 +28,29 @@ fn reset_all_keeps_the_language_and_the_settings_without_a_row() {
     );
 }
 
+/// A built-in preset changes only the stream fields it is defined for, never the player's own
+/// commands on this computer.
+#[test]
+fn presets_never_set_or_clear_client_commands() {
+    let mut settings = Settings {
+        client_command_start: "run-here".into(),
+        client_command_end: "undo-here".into(),
+        client_command_wait: true,
+        ..Settings::default()
+    };
+    for preset in Preset::ALL {
+        apply_preset(&mut settings, preset, None);
+        assert_eq!(
+            (
+                settings.client_command_start.as_str(),
+                settings.client_command_end.as_str(),
+                settings.client_command_wait
+            ),
+            ("run-here", "undo-here", true)
+        );
+    }
+}
+
 /// Two windows' changes to one row never mix in the saved file.
 #[test]
 fn the_keys_of_one_row_are_saved_together() {
@@ -167,16 +190,16 @@ fn every_listed_row_names_a_setting_and_says_its_value() {
         ),
         "On"
     );
-    assert_eq!(value(Settings::default(), "native_decoders"), "Off");
+    assert_eq!(value(Settings::default(), "native_decoding"), "Automatic");
     assert_eq!(
         value(
             Settings {
-                native_decoders: true,
+                native_decoding: crate::config::NativeDecoding::Off,
                 ..Settings::default()
             },
-            "native_decoders"
+            "native_decoding"
         ),
-        "On"
+        "Off"
     );
     assert_eq!(
         value(Settings::default(), "network_grace_ms"),
@@ -222,6 +245,8 @@ fn every_listed_row_names_a_setting_and_says_its_value() {
         );
     }
     assert_eq!(value(Settings::default(), "mouse_mode"), "Automatic");
+    assert_eq!(value(Settings::default(), "right_drag_camera"), "Off");
+    assert!(ios::hides("right_drag_camera") && tv::hides("right_drag_camera"));
     assert_eq!(
         value_text_for(
             "mouse_mode",
@@ -294,7 +319,7 @@ fn variable_refresh_rate_choice_maps_vrr_and_tear_free() {
     let caps = simple_caps(&display, false, true);
     if vrr_tear_free_applies() {
         assert_eq!(
-            presets::chosen(&preset_current(&s, true)),
+            presets::chosen(&preset_current(&s, true, None)),
             None,
             "Fastest is Custom for presets"
         );
@@ -303,13 +328,13 @@ fn variable_refresh_rate_choice_maps_vrr_and_tear_free() {
             "Fastest is Custom for Recommended"
         );
     }
-    apply_preset(&mut s, Preset::Native);
+    apply_preset(&mut s, Preset::Native, None);
     assert!(
         s.vrr && s.vrr_tear_free,
         "Preset::Native restores tear-free VRR On"
     );
     assert_eq!(
-        presets::chosen(&preset_current(&s, true)),
+        presets::chosen(&preset_current(&s, true, None)),
         Some(Preset::Native)
     );
 }
@@ -369,7 +394,7 @@ fn the_tier_tables_name_each_row_once() {
             && main_row("restart_nightjar")
             && main_row("vrr")
             && main_row("mouse_mode")
-            && main_row("overlay_position")
+            && main_row("overlay")
             && main_row("connection_test")
     );
     assert!(

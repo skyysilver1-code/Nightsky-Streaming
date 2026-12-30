@@ -82,26 +82,20 @@ pub(super) fn count_chips(
     nightjar_policy::console::filters::recount_filters(chips, matching, hidden_count);
 }
 
-/// The places of `rows` lines of covers while the games are on their way, `captioned` and at least
+/// The places of `rows` lines of covers while the games are on their way, at least
 /// `least` wide as the covers that will land there are, under one chip of `words` with a spinner. A
 /// screen reader hears the words.
-pub(in crate::ui) fn loading_covers(
-    ui: &mut Ui,
-    words: &str,
-    rows: usize,
-    captioned: bool,
-    least: f32,
-) {
+pub(in crate::ui) fn loading_covers(ui: &mut Ui, words: &str, rows: usize, least: f32) {
     let grid = CoverGrid::on(ui, least);
     let top = ui.cursor().min;
-    let row_h = cover_height(grid.width) + caption_height(u8::from(captioned));
+    let row_h = cover_height(grid.width) + Caption::NAME.height();
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = grid.row_gap;
         for _ in 0..rows {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = grid.gap;
                 for _ in 0..grid.columns {
-                    cover_placeholder(ui, grid.width, captioned);
+                    cover_placeholder(ui, grid.width);
                 }
             });
         }
@@ -145,22 +139,6 @@ fn loading_chip(ui: &mut Ui, room: Rect, words: &str) {
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &said));
 }
 
-/// A fixed button can change targets when a poll arrives in the same frame as Enter
-/// or between pointer down and release. Keep focus, but accept only the action shown.
-pub(in crate::ui) fn clicked_for(response: &Response, target: impl std::hash::Hash) -> bool {
-    let target = egui::util::hash(target);
-    let held = response.is_pointer_button_down_on();
-    let unchanged = response.ctx.data_mut(|data| {
-        let last = data.get_temp_mut_or_insert_with(response.id.with("action-target"), || target);
-        let same = *last == target;
-        if !held {
-            *last = target;
-        }
-        same
-    });
-    response.clicked() && unchanged
-}
-
 /// A game's cover as it should show now: what is known of it, and for a PC that is up and has yet to
 /// be asked, on its way. A PC that is away sends none, so its covers without art are tiles.
 pub(in crate::ui) fn shown_art<'a>(view: &'a View<'_>, host: u64, app: u32) -> Option<&'a Art> {
@@ -189,9 +167,10 @@ pub(in crate::ui) fn shown_cover_art<'a>(
 }
 
 /// Whether a paired PC that is up and shares its library has not sent it yet.
-pub(in crate::ui) fn library_loading(view: &View<'_>) -> bool {
+pub(in crate::ui) fn library_loading(launcher: &Launcher, view: &View<'_>) -> bool {
     view.hosts.list.iter().any(|h| {
-        h.reach == Reach::Online
+        launcher.in_library(h)
+            && h.reach == Reach::Online
             && h.paired()
             && h.native_api()
             && h.native.library.is_none()
@@ -355,6 +334,33 @@ pub fn at_sentence_start(name: &str) -> String {
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(chars).collect()
     })
+}
+
+/// A live, movable game. A reused number in either the saved library or the app list is not
+/// enough to show another device's name. Wait for the list before accepting a press.
+pub(super) fn other_player(
+    host: &Host,
+    game: &rubylight_native_api::library::Game,
+    known: Option<&nightjar_policy::http::App>,
+) -> Option<String> {
+    use nightjar_policy::http::{Feature, session_held_by_other_device};
+    let session = host.native.session.as_ref()?;
+    let playing = session.playing_on.as_ref()?;
+    if !session_held_by_other_device(session)
+        || !session.game_running
+        || !host.info.as_ref()?.capabilities.has(Feature::ContinueHere)
+        || matches!(host.apps, Apps::Loaded(_) | Apps::Failed(_)) && known.is_none()
+    {
+        return None;
+    }
+    let app = &playing.app;
+    let same = if !game.install_id.is_empty() && !app.install_id.is_empty() {
+        game.install_id.eq_ignore_ascii_case(&app.install_id)
+    } else {
+        game.app_id == app.app_id
+    };
+    (same && known.is_none_or(|a| plays_this_game(Some(a), a.id, playing)))
+        .then(|| playing.device.trim().to_owned())
 }
 
 /// The game's title and the device playing it, when selecting `app` asks first because another

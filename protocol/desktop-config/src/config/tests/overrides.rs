@@ -3,6 +3,89 @@
 use super::super::*;
 
 #[test]
+fn client_commands_follow_layers_as_a_whole_and_can_be_none() {
+    let global = Settings {
+        client_command_start: "all-start".into(),
+        client_command_end: "all-end".into(),
+        client_command_wait: true,
+        ..Settings::default()
+    };
+    let pc: Overrides = serde_json::from_str(r#"{"client_command_start":"pc-start"}"#).unwrap();
+    let with_pc = pc.apply(&global);
+    assert_eq!(
+        (
+            with_pc.client_command_start.as_str(),
+            with_pc.client_command_end.as_str(),
+            with_pc.client_command_wait
+        ),
+        ("pc-start", "", false),
+        "a PC's command wins as a whole"
+    );
+    let game: Overrides =
+        serde_json::from_str(r#"{"client_command_end":"game-end","client_command_wait":true}"#)
+            .unwrap();
+    let with_game = game.apply(&with_pc);
+    assert_eq!(
+        (
+            with_game.client_command_start.as_str(),
+            with_game.client_command_end.as_str(),
+            with_game.client_command_wait
+        ),
+        ("", "game-end", true),
+        "a game's command wins as a whole"
+    );
+    // A layer can say none, even over a command set below it.
+    let none: Overrides = serde_json::from_str(
+        r#"{"client_command_start":"","client_command_end":"","client_command_wait":false}"#,
+    )
+    .unwrap();
+    let cleared = none.apply(&with_game);
+    assert_eq!(
+        (
+            cleared.client_command_start.as_str(),
+            cleared.client_command_end.as_str(),
+            cleared.client_command_wait
+        ),
+        ("", "", false)
+    );
+    // A layer that only sets the wait keeps the commands from the layers below.
+    let wait: Overrides = serde_json::from_str(r#"{"client_command_wait":true}"#).unwrap();
+    let waited = wait.apply(&with_pc);
+    assert_eq!(
+        (
+            waited.client_command_start.as_str(),
+            waited.client_command_end.as_str(),
+            waited.client_command_wait
+        ),
+        ("pc-start", "", true)
+    );
+    let off: Overrides = serde_json::from_str(r#"{"client_command_end":""}"#).unwrap();
+    let cleared = off.apply(&global);
+    assert!(cleared.client_command_start.is_empty() && cleared.client_command_end.is_empty());
+    assert!(!cleared.client_command_wait);
+    // A malformed command value is skipped like any unreadable override.
+    let broken = Overrides(serde_json::Map::from_iter([(
+        "client_command_start".to_owned(),
+        serde_json::json!(7),
+    )]));
+    assert_eq!(broken.apply(&global).client_command_start, "all-start");
+    // A PC's and a game's saved layers retain their commands.
+    let mut record = HostRecord {
+        settings: Some(pc),
+        ..Default::default()
+    };
+    record.save_app_settings("uuid", 7, game);
+    let json = serde_json::to_string(&record).unwrap();
+    let read: HostRecord = serde_json::from_str(&json).unwrap();
+    assert!(read.settings.as_ref().unwrap().has_client_command_layer());
+    assert!(
+        read.app_settings("uuid", 7)
+            .unwrap()
+            .has_client_command_layer()
+    );
+}
+
+#[test]
 fn recover_interrupted_streams_turns_on_once_and_a_later_off_is_kept() {
     assert!(Settings::default().auto_reconnect);
     let dir = std::env::temp_dir().join(format!("nightjar-reconnect-{}", std::process::id()));
@@ -173,6 +256,24 @@ fn usb_forwarding_is_off_by_default_and_in_old_files() {
             .usb_auto,
         ["28de:1304"]
     );
+}
+
+#[test]
+fn game_can_pause_automatic_usb_without_changing_manual_access_or_the_saved_list() {
+    let base: Settings =
+        serde_json::from_str(r#"{"usb_forwarding":true,"usb_auto":["28de:1304"]}"#).unwrap();
+    assert!(base.usb_auto_forwarding);
+    let mut game = Overrides::default();
+    let mut draft = base.clone();
+    draft.usb_auto_forwarding = false;
+    game.capture(&draft, &["usb_auto_forwarding"]);
+    let paused = game.apply(&base);
+    assert!(paused.usb_forwarding && !paused.usb_auto_forwarding);
+    assert_eq!(paused.usb_auto, ["28de:1304"]);
+    game.clear(&["usb_auto_forwarding"]);
+    let restored = game.apply(&base);
+    assert!(restored.usb_auto_forwarding);
+    assert_eq!(restored.usb_auto, ["28de:1304"]);
 }
 
 /// Lower bitrate's three switches fold into its one value once, in the main settings and in every
@@ -1081,4 +1182,19 @@ fn unreadable_auxiliary_store_files_keep_their_place_and_bad_shortcuts_are_backe
         "unparsable shortcuts keep a .bad copy"
     );
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn right_drag_camera_is_opt_in_for_existing_files_and_overrides() {
+    let old: Settings = serde_json::from_str(r#"{"mouse_mode":"Automatic"}"#).unwrap();
+    assert!(!old.right_drag_camera);
+    let mut layer = Overrides::default();
+    let enabled = Settings {
+        right_drag_camera: true,
+        ..old.clone()
+    };
+    layer.capture(&enabled, &["right_drag_camera"]);
+    assert_eq!(layer.apply(&old), enabled);
+    layer.clear(&["right_drag_camera"]);
+    assert_eq!(layer.apply(&old), old);
 }

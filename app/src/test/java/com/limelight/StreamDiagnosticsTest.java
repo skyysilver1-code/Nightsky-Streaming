@@ -69,20 +69,22 @@ public class StreamDiagnosticsTest {
                 "7.2.0", 35, "Google Pixel 9", "tokay",
                 "Rust engine", "Desk PC", "7.2.0", "abc1234",
                 "Windows 11 Pro 24H2 (build 26100)", "AMD Radeon RX 9070 XT", "32.0.13031.3015",
-                "Hades II", "Audio: Opus · 128 kbps · stereo · 48 kHz · 16-bit");
+                "\nPicture check\n  Scaling: none, 1:1\n",
+                "Hades II", "Audio: Opus · 0.128 Mbps · stereo · 48 kHz · 16-bit");
+        assertTrue(full, full.contains("Driver: 32.0.13031.3015\n\nPicture check\n  Scaling: none, 1:1\n\nStream\n"));
         assertTrue(full.contains("Nightjar: 7.2.0 (Android API 35)"));
         assertTrue(full.contains("Device: Google Pixel 9 (tokay)"));
         assertTrue(full.contains("Version: 7.2.0 (abc1234)"));
         assertTrue(full.contains("OS: Windows 11 Pro 24H2 (build 26100)"));
         assertTrue(full.contains("GPU: AMD Radeon RX 9070 XT"));
         assertTrue(full.contains("Driver: 32.0.13031.3015"));
-        assertTrue(full.contains("Audio: Opus · 128 kbps · stereo · 48 kHz · 16-bit"));
+        assertTrue(full.contains("Audio: Opus · 0.128 Mbps · stereo · 48 kHz · 16-bit"));
 
         String legacy = GameOverlays.formatStreamDiagnostics(
                 "7.2.0", 35, "Google Pixel 9", "tokay",
                 "Rust engine", "Legacy PC", "7.1.431.-1", null, null, null, null,
-                "Desktop", "");
-        assertTrue(legacy.contains("Version: 7.1.431.-1"));
+                "", "Desktop", "");
+        assertTrue(legacy, legacy.contains("Version: 7.1.431.-1\n\nStream\n"));
         assertFalse(legacy.contains("OS:"));
         assertFalse(legacy.contains("GPU:"));
         assertFalse(legacy.contains("Driver:"));

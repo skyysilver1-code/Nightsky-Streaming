@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 use nightjar_core::input::InputQueue;
 use nightjar_policy::sc26_hid::{self, AttributesBuilder, InputReport, TrackpadTracker};
 use rubylight_protocol::steam_controller::{
-    LEFT_PAD_CLICK_FLAG, LI_CTYPE_STEAM, RIGHT_PAD_CLICK_FLAG,
+    LEFT_PAD_CLICK_FLAG, LEFT_TRIGGER_CLICK_FLAG, LI_CTYPE_STEAM, RIGHT_PAD_CLICK_FLAG,
+    RIGHT_TRIGGER_CLICK_FLAG,
 };
 use sdl3_sys::everything::*;
 
-use crate::gamepad_types::{BUTTON_MAP, MAX_PADS, invert};
+use crate::gamepad_types::{BUTTON_MAP, MAX_PADS, Mapping, PadSettings, invert};
 use crate::usb_arbitration::PadIdentity;
 
 use super::hid::{HidDevice, HidDeviceInfo};
@@ -21,14 +22,19 @@ use super::mapping::{
 use super::{Sc26ChordState, moonlight_buttons_to_sdl_mask, sc26_arrival_spec, sc26_joystick_id};
 
 pub(crate) struct Sc26Controller {
+    /// The worker link this controller was announced on. Zero for synchronous HID.
+    pub(super) link_id: u64,
     pub(super) info: HidDeviceInfo,
     /// Owned directly in synchronous test mode (`Sc26Manager::with_backend`); `None` in worker
     /// mode where the `nightjar-sc26` thread exclusively owns all HID handles and I/O.
     pub(super) device: Option<Box<dyn HidDevice>>,
+    pub(crate) mapping: Mapping,
+    pub(crate) settings: PadSettings,
     pub(crate) index: u8,
     pub(crate) sent_as: u8,
-    /// `true` for wired USB (`0x1302`), BLE (`0x1303`), and wireless pucks (`0x1304`) with an
-    /// active linked Steam Controller; `false` for an idle wireless puck receiver.
+    /// `true` while the controller behind this handle sends state reports, over the cable
+    /// (`0x1302`), Bluetooth (`0x1303`) or a receiver (`0x1304` or `0x1305`); `false` for a handle
+    /// nothing reports on: an idle puck, a sleeping Bluetooth controller, one that fell silent.
     pub(crate) linked: bool,
     pub(crate) refused: bool,
     pub(crate) announced: bool,
@@ -52,14 +58,70 @@ pub(crate) struct Sc26Controller {
     /// gameplay; masked out of forwarded gameplay reports until physically released (`nightjar#418`).
     pub(super) suppressed_pad_clicks: u32,
     pub(crate) chord: Sc26ChordState,
+    /// How long the controller has sent no state report (synchronous mode; the worker counts for
+    /// its own handles).
+    pub(super) silence: StateSilence,
+    /// Lizard mode was turned off on this handle and comes back when it closes.
+    pub(super) lizard_off: bool,
+    /// The handle was set up and its attributes read as it opened, a moment ago.
+    pub(super) fresh_probe: bool,
 }
 
 impl Drop for Sc26Controller {
     fn drop(&mut self) {
-        if self.linked
+        if self.lizard_off
             && let Some(device) = self.device.as_deref_mut()
         {
             restore_lizard_mode(device);
+        }
+    }
+}
+
+/// Counts how long the controller behind a handle has sent no state report, by
+/// [`sc26_hid::state_silence_step`]. Its firmware sends them all the time, so a linked controller
+/// that stops for [`STATE_SILENCE`](super::STATE_SILENCE) is gone, whatever the system still
+/// lists: asleep or out of range over Bluetooth, or off without a word from its puck.
+pub(super) struct StateSilence {
+    silent_ms: u32,
+    polled_at: Instant,
+}
+
+impl StateSilence {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            silent_ms: 0,
+            polled_at: now,
+        }
+    }
+
+    /// Takes one pass of reads that ended at `now`. `true` when the linked controller sent no
+    /// state report for `timeout` and is to be released as if unplugged.
+    pub(super) fn poll(
+        &mut self,
+        got_state: bool,
+        linked: bool,
+        now: Instant,
+        timeout: Duration,
+    ) -> bool {
+        if got_state || !linked {
+            self.silent_ms = 0;
+            self.polled_at = now;
+            return false;
+        }
+        let millis = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
+        let waited_ms = millis(now.saturating_duration_since(self.polled_at));
+        // Whole milliseconds are counted: the rest stays for the next pass.
+        self.polled_at += Duration::from_millis(u64::from(waited_ms));
+        match sc26_hid::state_silence_step(self.silent_ms, waited_ms, millis(timeout)) {
+            Some(silent_ms) => {
+                self.silent_ms = silent_ms;
+                false
+            }
+            None => {
+                self.silent_ms = 0;
+                self.polled_at = now;
+                true
+            }
         }
     }
 }
@@ -112,6 +174,7 @@ impl LocalPadContact {
 /// Decoded SC26 host event captured off-lock during non-blocking HID draining.
 pub enum Sc26QueuedEvent {
     Input {
+        connect_as: u8,
         index: u8,
         slot: u8,
         decoded: InputReport,
@@ -120,6 +183,7 @@ pub enum Sc26QueuedEvent {
         send_gyro: bool,
     },
     Battery {
+        index: u8,
         slot: u8,
         state: u8,
         percentage: u8,
@@ -275,7 +339,8 @@ pub struct Sc26Drained {
     pub events: Vec<Sc26QueuedEvent>,
     pub local_events: Vec<SDL_Event>,
     pub local_pointer: Vec<Sc26PointerEvent>,
-    /// True when an idle wireless puck transitioned to linked during this drain.
+    /// True when a controller began to send state reports during this drain: on an idle wireless
+    /// puck, or on a handle that was silent.
     pub linked_any: bool,
 }
 
@@ -343,7 +408,7 @@ impl Sc26Controller {
         )
     }
 
-    pub(super) fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         if self.is_ble() {
             format!("ble:{:04x}:{:04x}", self.info.vid, self.info.pid)
         } else {
@@ -353,6 +418,22 @@ impl Sc26Controller {
 
     pub(super) fn name(&self) -> String {
         sc26_hid::product_name(self.info.pid).to_owned()
+    }
+
+    /// Turns lizard mode off and reads the firmware attributes for a controller whose state
+    /// reports just began (synchronous mode). `None` when the handle opened a moment ago and
+    /// that was done then.
+    pub(super) fn probe_for_link(&mut self) -> Option<AttributesBuilder> {
+        if std::mem::take(&mut self.fresh_probe) {
+            return None;
+        }
+        let pid = self.info.pid;
+        let attributes = self
+            .device
+            .as_deref_mut()
+            .map(|device| init_and_probe(device, pid));
+        self.lizard_off |= attributes.is_some();
+        attributes
     }
 
     pub(super) fn sync_imu(&mut self, want: bool) -> bool {
@@ -387,7 +468,7 @@ impl Sc26Controller {
     /// mutex.
     pub(super) fn announce(
         &mut self,
-        active_mask: u16,
+        active_mask: Option<u16>,
         motion: bool,
         forced_ctype: u8,
         queue: &mut InputQueue,
@@ -396,7 +477,7 @@ impl Sc26Controller {
             return;
         }
         let slot = self.sent_as;
-        let (kind, caps, supported_buttons) = sc26_arrival_spec(forced_ctype, motion);
+        let (kind, caps, supported_buttons) = self.arrival_spec(forced_ctype, motion);
         let _ = queue.send_controller_identity(slot, self.info.vid, self.info.pid);
         if kind == LI_CTYPE_STEAM {
             let attrs = self.attributes.build_for_slot(slot);
@@ -404,7 +485,11 @@ impl Sc26Controller {
                 let _ = queue.send_steam_attributes(attrs);
             }
         }
-        let _ = queue.send_controller_arrival(slot, active_mask, kind, supported_buttons, caps);
+        if let Some(mask) = active_mask {
+            let _ = queue.send_controller_arrival(slot, mask, kind, supported_buttons, caps);
+        } else {
+            let _ = queue.send_controller_capabilities(slot, kind, supported_buttons, caps);
+        }
         self.announced = true;
         if let Some(battery) = self.last_battery {
             let _ = queue.send_controller_battery(slot, battery.state, battery.percentage);
@@ -558,6 +643,7 @@ impl Sc26Controller {
             let send_accel = motion && motion_due(&mut self.last_accel_at, self.accel_rate_hz, now);
             let send_gyro = motion && motion_due(&mut self.last_gyro_at, self.gyro_rate_hz, now);
             drained.events.push(Sc26QueuedEvent::Input {
+                connect_as: self.mapping.connect_as,
                 index: self.index,
                 slot: self.sent_as,
                 decoded: live_decoded,
@@ -580,11 +666,42 @@ impl Sc26Controller {
         self.last_battery = Some(battery);
         if changed && !self.refused && self.announced {
             out.push(Sc26QueuedEvent::Battery {
+                index: self.index,
                 slot: self.sent_as,
                 state: battery.state,
                 percentage: battery.percentage,
             });
         }
+    }
+
+    /// A drain can contain the departing pad's last input and its replacement's
+    /// arrival. Do not replay old presses or touches after cancelling the old pad.
+    pub(super) fn retire_input(&mut self, drained: &mut Sc26Drained) {
+        let mut cancel = self.trackpads.cancel_all();
+        drained.events.retain(|event| {
+            let (index, touches) = match event {
+                Sc26QueuedEvent::Battery { index, .. } => return *index != self.index,
+                Sc26QueuedEvent::Input { index, touches, .. } => (index, touches),
+            };
+            if *index != self.index {
+                return true;
+            }
+            // An UP waiting in this batch already cleared the tracker, but has
+            // not reached the host yet. Cancel that contact too.
+            for touch in touches.iter().flatten() {
+                if touch.event == sc26_hid::touch_event::UP {
+                    cancel[touch.touchpad as usize] = Some(sc26_hid::TrackpadEvent {
+                        event: sc26_hid::touch_event::CANCEL_ALL,
+                        ..*touch
+                    });
+                }
+            }
+            false
+        });
+        drained
+            .cancelled_touches
+            .extend(cancel.into_iter().flatten().map(|ev| (self.sent_as, ev)));
+        drained.removed_slots.push(self.sent_as);
     }
 
     pub(crate) fn take_cancelled_contacts(&mut self) -> Vec<(u8, sc26_hid::TrackpadEvent)> {
@@ -610,21 +727,69 @@ impl Sc26Controller {
         }
     }
 
+    pub(super) fn arrival_spec(&self, forced: u8, motion: bool) -> (u8, u16, u32) {
+        Self::arrival_with(&self.mapping, self.settings, forced, motion)
+    }
+
+    /// The launch description must use the upcoming stream's remaps, even while another is playing.
+    pub(crate) fn arrival_with(
+        mapping: &Mapping,
+        settings: PadSettings,
+        forced: u8,
+        motion: bool,
+    ) -> (u8, u16, u32) {
+        let (kind, caps, buttons) = sc26_arrival_spec(mapping.effective_connect_as(forced), motion);
+        let mut supported = InputReport {
+            buttons,
+            ..Default::default()
+        };
+        Self::map_with(mapping, settings, &mut supported);
+        (kind, caps, supported.buttons)
+    }
+
+    /// Local chords operate on physical buttons. Apply the profile only to the outgoing state.
+    pub(crate) fn map_input(&self, input: &mut InputReport) {
+        Self::map_with(&self.mapping, self.settings, input);
+    }
+
+    fn map_with(mapping: &Mapping, settings: PadSettings, input: &mut InputReport) {
+        let raw = moonlight_buttons_to_sdl_mask(input.buttons);
+        let mapped = mapping.apply(raw, Self::axes(input), settings);
+        // Steam reports the final click separately from trigger travel. Move both together.
+        let clicks = [LEFT_TRIGGER_CLICK_FLAG, RIGHT_TRIGGER_CLICK_FLAG];
+        let mut extra = input.buttons & !BUTTON_MAP.iter().fold(0, |mask, flag| mask | flag);
+        extra &= !(LEFT_TRIGGER_CLICK_FLAG | RIGHT_TRIGGER_CLICK_FLAG);
+        for (target, source) in clicks.into_iter().zip(&mapping.axes[4..]) {
+            if (5..=6).contains(source) && input.buttons & clicks[*source as usize - 5] != 0 {
+                extra |= target;
+            }
+        }
+        input.buttons = extra | mapped.buttons;
+        input.left_trigger = mapped.lt;
+        input.right_trigger = mapped.rt;
+        input.left_stick = mapped.ls;
+        input.right_stick = mapped.rs;
+        input.gyro_dps = mapping.map_gyro(input.gyro_dps);
+    }
+
+    fn axes(r: &InputReport) -> [i16; 6] {
+        [
+            r.left_stick.0,
+            invert(r.left_stick.1),
+            r.right_stick.0,
+            invert(r.right_stick.1),
+            trigger_u8_to_sdl_i16(r.left_trigger),
+            trigger_u8_to_sdl_i16(r.right_trigger),
+        ]
+    }
+
     /// Physical `(buttons, axes)` in SDL3's `1 << SDL_GamepadButton` and Y-down axis convention
     /// so Controller Studio's `Mapping::apply` and `stop_test` read SC26 identically to SDL pads
     /// (`nightjar#417`).
     pub(super) fn preview_raw(&self) -> (u32, [i16; 6]) {
-        let r = self.last_input;
         (
-            moonlight_buttons_to_sdl_mask(r.buttons),
-            [
-                r.left_stick.0,
-                invert(r.left_stick.1),
-                r.right_stick.0,
-                invert(r.right_stick.1),
-                trigger_u8_to_sdl_i16(r.left_trigger),
-                trigger_u8_to_sdl_i16(r.right_trigger),
-            ],
+            moonlight_buttons_to_sdl_mask(self.last_input.buttons),
+            Self::axes(&self.last_input),
         )
     }
 }

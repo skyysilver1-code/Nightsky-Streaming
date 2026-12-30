@@ -19,6 +19,7 @@ struct Stream {
 
 fn shortcut(id: &str, keys: &[&str]) -> crate::shortcuts::Shortcut {
     crate::shortcuts::Shortcut {
+        steps: vec![],
         id: id.into(),
         name: id.into(),
         keys: keys.iter().map(|key| (*key).to_owned()).collect(),
@@ -430,7 +431,9 @@ fn a_steam_controller_read_directly_follows_the_same_rules() {
             }]
         }
         fn open(&self, _path: &str) -> Result<Box<dyn HidDevice>, String> {
-            Ok(Box::new(Dev(Arc::clone(&self.0))))
+            Ok(crate::steam_controller_2026::reporting_for_test(Dev(
+                Arc::clone(&self.0),
+            )))
         }
     }
 
@@ -529,4 +532,16 @@ fn a_steam_controller_read_directly_follows_the_same_rules() {
         sent.ends_with(&[button::BACK, button::BACK | button::X]),
         "{sent:?}"
     );
+
+    // The profile also applies to direct HID, after the physical shortcut has been checked.
+    let mut profile = Mapping::default();
+    profile.buttons[X as usize] = Some(button::A);
+    profile.axes.swap(4, 5);
+    s.pads.apply_pad_mapping("usb:28de:1302", &profile);
+    right_trigger.set(i16::MAX);
+    report(&mut s, x, true);
+    assert_eq!(s.sent_with_trigger().last(), Some(&(button::A, false)));
+    report(&mut s, 0, false);
+    report(&mut s, x, false);
+    assert_eq!(s.sent_with_trigger().last(), Some(&(button::A, false)));
 }

@@ -106,12 +106,15 @@ public class DesktopControlsPanel extends LinearLayout {
         default void tapScreen(ThorScreenPoint point){}
         default void pickScreenPoint(Consumer<ThorScreenPoint> result){result.accept(null);}
         default void cancelScreenPointPick(){}
+        default void sendSaved(com.limelight.binding.input.KeyboardShortcuts.Shortcut saved) { sendKeys(saved.keys()); }
         /** Relative screen pixels, with panel sensitivity already applied. */
         void move(float dx, float dy);
         /** High-resolution wheel units (120 per notch); positive vertical means wheel up. */
         void scroll(float vertical, float horizontal);
         /** Moonlight mouse buttons: left=1, middle=2, right=3, back=4, forward=5. */
         void mouseButton(int button, boolean down);
+        /** The PC's system: windows, linux, macos, or unknown. */
+        default String hostPlatform() { return "unknown"; }
     }
 
     private final Sink sink;
@@ -477,6 +480,17 @@ public class DesktopControlsPanel extends LinearLayout {
         });
         addKeyView(row, button, weight);
         return button;
+    }
+
+    /** Ctrl+Alt+Del opens Windows' security screen. A Linux desktop logs out with it. */
+    boolean offersSecurityScreen() {
+        String platform = sink.hostPlatform();
+        return !"linux".equals(platform) && !"macos".equals(platform);
+    }
+
+    void sendSaved(com.limelight.binding.input.KeyboardShortcuts.Shortcut saved) {
+        sink.sendSaved(saved);
+        if (!config.lockModifiers) resetModifiers();
     }
 
     void sendChord(int[] keys) {

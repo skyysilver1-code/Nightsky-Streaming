@@ -140,12 +140,8 @@ fn list_in_flux() -> bool {
     }
 }
 
-/// macOS: giving a device back looks like plugging it in, and attaching one may ask for the
-/// password, so one of `local` that is `attached` has had its attach for this plug-in, whoever
-/// started it. Detaching it then, also after the automatic attach failed and the user attached
-/// it by hand, does not attach it again or bring the prompt up by itself: only plugging it in
-/// again does.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+/// A manual attach also counts for this plug-in. Otherwise enabling Automatic
+/// while attached or recovering from a failed attempt can undo a later Detach.
 pub(super) fn attached_have_been_tried(local: &[Local], attached: impl Fn(&str) -> bool, tried: &mut HashMap<String, Option<Instant>>) {
     for device in local {
         if attached(&device.busid) { tried.insert(device.busid.clone(), None); }
@@ -252,6 +248,7 @@ impl Panel {
     /// Adds `local` to the automatic list or takes it off; the thread attaches an added one.
     /// Enabling Automatic clears any ignore entry for the same `vid:pid`.
     pub fn set_auto(&mut self, local: &Local, on: bool) {
+        if !self.auto_enabled { return; }
         let key = auto_key(local.vid, local.pid);
         if on {
             self.unhush(local);
@@ -322,7 +319,7 @@ impl Panel {
 
     /// Starts the thread that attaches the automatic list's devices, while the list has any.
     pub(super) fn start_auto(&mut self) {
-        if self.auto_thread.is_some() || self.auto().is_empty() { return; }
+        if !self.auto_enabled || self.auto_thread.is_some() || self.auto().is_empty() { return; }
         let (stop, wake_state) = AutoHandle::pair();
         let (forwarder, opening, auto, ignored, quiet, owner) = (
             self.forwarder.clone(),
@@ -375,8 +372,9 @@ impl Panel {
                                 for busid in crate::usb_macos_root::take_unplugged() {
                                     tried.remove(&busid);
                                 }
-                                attached_have_been_tried(&local, attached, &mut tried);
                             }
+                            let current = forwarder.list();
+                            attached_have_been_tried(&local, |id| current.iter().any(|a| a.is_active() && a.busid == id), &mut tried);
                             #[cfg(windows)]
                             if needs_usbipd_probe(&local, &wanted, &hidden, &hushed, busy, &tried, now) {
                                 super::offer_usbipd(&mut local);
@@ -389,7 +387,12 @@ impl Panel {
                                     return;
                                 }
                                 let key = auto_key(device.vid, device.pid);
-                                if ignored.lock().unwrap_or_else(PoisonError::into_inner).contains(&key) {
+                                // The list or a previous open may have taken seconds. Recheck
+                                // consent before starting, and allow a later opt-in to retry.
+                                if !auto.lock().unwrap_or_else(PoisonError::into_inner).contains(&key)
+                                    || ignored.lock().unwrap_or_else(PoisonError::into_inner).contains(&key)
+                                {
+                                    tried.remove(&device.busid);
                                     continue;
                                 }
                                 if !opening.lock().unwrap_or_else(PoisonError::into_inner).try_start(&device.busid) {

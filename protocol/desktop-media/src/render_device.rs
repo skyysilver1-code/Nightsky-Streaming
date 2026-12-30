@@ -267,13 +267,12 @@ mod tests {
         );
     }
 
-    /// Tier 3.2: mid-stream device-loss reconnect obeys `auto_reconnect`, `away` and `AppRole`,
-    /// and requests an immediate first attempt (`retry_now`) once `recover_renderer` succeeds.
-    #[test]
-    fn device_loss_reconnect_plan_respects_auto_reconnect_away_and_role() {
+    /// A stream of game 7, which the PC reports running.
+    fn plan_of_game_7() -> LaunchPlan {
         let xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>PC</hostname><uniqueid>uid</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><currentgame>7</currentgame><state>SUNSHINE_SERVER_BUSY</state><RustHostVersion>3.0.0</RustHostVersion></root>"#;
-        let plan = LaunchPlan {
+        LaunchPlan {
             host_id: 1,
+            profile_id: None,
             host_name: "PC".into(),
             record: HostRecord::default(),
             info: ServerInfo::parse(xml, 47989).expect("the answer parses"),
@@ -317,19 +316,21 @@ mod tests {
             packed_modes: 0,
             without_444: None,
             gamepad_mask: 0,
-            playstation_mask: 0,
-            prepared_controllers: String::new(),
+            launch_controllers: Default::default(),
             resume: false,
+            launch_monitor: None,
             reconnecting: false,
+            pyrowave_fallback_shown: false,
             join: false,
             joined: false,
             confirm_replace: false,
+            pause_and_play: None,
             network: crate::network::Network::default(),
             host_link_mbps: 0,
             pace: None,
             bitrate_limit_kbps: 0,
             small_stream_input_only: false,
-            mic_only: false,
+            audio_only: None,
             microphone_muted: false,
             listed: true,
             negotiated_packet_size: 0,
@@ -337,9 +338,17 @@ mod tests {
             resume_bitrate_kbps: None,
             bitrate_before_manual: None,
             resume_quality: None,
+            client_commands: Default::default(),
             recovery: None,
             video_shown: false,
-        };
+        }
+    }
+
+    /// Tier 3.2: mid-stream device-loss reconnect obeys `auto_reconnect`, `away` and `AppRole`,
+    /// and requests an immediate first attempt (`retry_now`) once `recover_renderer` succeeds.
+    #[test]
+    fn device_loss_reconnect_plan_respects_auto_reconnect_away_and_role() {
+        let plan = plan_of_game_7();
         let now = recovery::now_ms();
         let mut rejoined =
             connect::automatic_rejoin(&plan, AppRole::Stream, true, false, 10_000, true, true)
@@ -366,6 +375,31 @@ mod tests {
                 .is_none(),
             "remote monitor"
         );
+    }
+
+    /// "Resume" and "Running Game" lead to the game the PC runs: its own remaps, and again after a
+    /// reconnect, which goes on as that game.
+    #[test]
+    fn a_reconnect_from_a_resume_tile_plays_with_the_running_games_remaps() {
+        use crate::controller_layers::{ControlLayer, ScopeMaps};
+        let maps = |to: u32| -> ScopeMaps {
+            let layer: ControlLayer =
+                serde_json::from_value(serde_json::json!({ "b16": to })).expect("a layer");
+            ScopeMaps::from([("usb:1532:0717".to_owned(), layer)])
+        };
+        let mut plan = plan_of_game_7();
+        plan.record.save_game_maps("", 7, maps(0x1000));
+        plan.record.save_game_maps("", 9, maps(0x2000));
+        plan.app.id = 9;
+        plan.app.control = nightjar_core::http::AppControl::Resume;
+        let again = |plan: &LaunchPlan| {
+            connect::automatic_rejoin(plan, AppRole::Stream, true, false, 10_000, true, true)
+                .expect("a reconnect")
+        };
+        let rejoined = again(&plan);
+        assert_eq!(rejoined.app.id, 7);
+        assert_eq!(rejoined.controller_layers().game, maps(0x1000));
+        assert_eq!(again(&rejoined).controller_layers().game, maps(0x1000));
     }
 
     /// Tier 1.5: `Teardown::join_until` waits for a teardown worker and preserves the handle on

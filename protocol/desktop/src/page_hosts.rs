@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use nightjar_core::hosts::client_pool::PooledHostClient;
 use nightjar_core::http::native_api::capabilities::Capabilities;
+use nightjar_core::http::native_api::error::ErrorCode;
 use nightjar_core::http::native_api::radeon::{Radeon, SettingsWrite};
-use nightjar_core::http::native_api::session::{ActionId, Session};
+use nightjar_core::http::native_api::session::{ActionId, GameTarget, Owner, Session, State};
 use nightjar_core::http::{
     ClientIdentity, Coop, CoopJoined, Error, FileError, FileList, FolderEntries, HostCapabilities,
     HostClient, NativeCapabilities, RemoteCheck, SharedFolder, TransferCancel, Uploaded,
@@ -27,7 +28,56 @@ use nightjar_desktop_ui::ui::files::FileHost;
 use crate::hosts::{Host, client_for};
 
 /// Local orphan-rule newtype wrapping [`PooledHostClient`] for UI page worker traits.
-pub struct HostClientPage(PooledHostClient, String);
+pub struct HostClientPage(PooledHostClient, String, Option<SessionQuit>);
+
+struct SessionQuit {
+    target: crate::hosts::QuitTarget,
+    legacy_game: Option<(i32, String)>,
+    base: HostCapabilities,
+    native: std::sync::OnceLock<HostCapabilities>,
+}
+
+impl SessionQuit {
+    // Older hosts cannot bind Close game to a launch. Recheck the live stream
+    // before sending a Quit that Home's pre-launch snapshot could not confirm.
+    fn check_legacy_game(session: &Session, id: i32, uuid: &str) -> bool {
+        id != 0
+            && session.state == State::Streaming
+            && session.game_running
+            && session.owner == Owner::You
+            && session.app.as_ref().is_some_and(|app| {
+                app.app_id == id as u32
+                    && (uuid.is_empty() || uuid.eq_ignore_ascii_case(&app.install_id))
+            })
+            && session
+                .actions
+                .iter()
+                .any(|a| a.id == ActionId::CloseGame && a.allowed)
+    }
+
+    fn check_grants(&self, read: &NativeCapabilities) {
+        self.native.get_or_init(|| self.base.with_native(read));
+    }
+
+    fn quit_target(&self, native: bool) -> Result<Option<&GameTarget>, Error> {
+        let game = self.target.as_ref().map(Option::as_ref).map_err(|_| {
+            Error::InvalidArgument(
+                tr("The PC runs another app now. Check the screen and try again.").into(),
+            )
+        })?;
+        let caps = self.native.get();
+        if game.is_none() && caps.unwrap_or(&self.base).targeted_quit()
+            || native
+                && game.is_some()
+                && !caps.is_some_and(|caps| caps.has(nightjar_core::http::Feature::TargetedQuit))
+        {
+            return Err(Error::InvalidArgument(
+                tr("Not available right now.").into(),
+            ));
+        }
+        Ok(game)
+    }
+}
 
 impl HostClientPage {
     fn new(
@@ -38,7 +88,22 @@ impl HostClientPage {
         Ok(Self(
             client_for(identity, record, address)?,
             record.server_id().to_owned(),
+            None,
         ))
+    }
+
+    fn quit_target(&self, native: bool) -> Result<Option<&GameTarget>, Error> {
+        let session = self.2.as_ref().ok_or(Error::Cancelled)?;
+        let target = session.quit_target(native)?;
+        if native
+            && let Some((id, uuid)) = &session.legacy_game
+            && !SessionQuit::check_legacy_game(&self.0.session()?, *id, uuid)
+        {
+            return Err(Error::InvalidArgument(
+                tr("The PC runs another app now. Check the screen and try again.").into(),
+            ));
+        }
+        Ok(target)
     }
 }
 
@@ -136,16 +201,35 @@ impl session_page::Api for HostClientPage {
         Ok(self.0.server_info_https()?.unique_id)
     }
     fn capabilities(&self) -> Result<Capabilities, Error> {
-        self.0.native_capabilities()
+        let read = self.0.native_capabilities_with_files()?;
+        if let Some(session) = &self.2 {
+            // The page reads this before servicing any queued exit. Use its fresh grants.
+            session.check_grants(&read);
+        }
+        Ok(read.capabilities)
     }
     fn session(&self) -> Result<Session, Error> {
         HostClient::session(&self.0)
     }
+    fn game_target(&self) -> Option<&GameTarget> {
+        self.2.as_ref()?.target.as_ref().ok()?.as_ref()
+    }
     fn session_action(&self, action: ActionId) -> Result<Session, Error> {
-        HostClient::session_action(&self.0, action)
+        let target = match action {
+            ActionId::End => {
+                let session = self.2.as_ref().ok_or(Error::Cancelled)?;
+                Some(session_page::restore_target(
+                    &session.target,
+                    session.native.get(),
+                )?)
+            }
+            ActionId::CloseGame => self.quit_target(true)?,
+            _ => None,
+        };
+        HostClient::session_action_for(&self.0, action, target)
     }
     fn quit_app(&self) -> Result<bool, Error> {
-        self.0.cancel()
+        self.0.cancel_game(self.quit_target(false)?)
     }
     fn radeon(&self) -> Result<Radeon, Error> {
         HostClient::radeon(&self.0)
@@ -335,37 +419,145 @@ pub fn open_files(
     }
 }
 
+/// The Control Center hands a confirmed exit to the Session page on the next frame.
+/// A side change cannot carry that approval to the other PC, even on legacy hosts.
+pub(crate) struct PendingExit {
+    source: std::sync::Weak<stream::pipeline::Shared>,
+    exit: HostExit,
+    target: crate::hosts::QuitTarget,
+}
+
+impl PendingExit {
+    pub(crate) fn new(shared: &Arc<stream::pipeline::Shared>, exit: HostExit) -> Self {
+        Self {
+            source: Arc::downgrade(shared),
+            exit,
+            target: shared.quit_target(),
+        }
+    }
+
+    fn for_stream(
+        self,
+        shared: &Arc<stream::pipeline::Shared>,
+    ) -> Option<(HostExit, crate::hosts::QuitTarget)> {
+        self.source
+            .ptr_eq(&Arc::downgrade(shared))
+            .then_some((self.exit, self.target))
+    }
+}
+
 /// Opens the in-stream `Session and graphics` page for a running [`stream::Streaming`].
 pub fn open_session_page(
     streaming: &stream::Streaming,
     waker: Waker,
-    pending_exit: Option<HostExit>,
+    pending_exit: Option<PendingExit>,
+    snapshot: &SessionSnapshot,
 ) -> session_page::Page {
     let identity = streaming.plan.identity.clone();
     let record = streaming.plan.record.clone();
     let address = record.address.clone();
+    let (exit, target) = match pending_exit
+        .and_then(|pending| pending.for_stream(&streaming.shared))
+        .filter(|(exit, target)| snapshot.exits(streaming.host_id, target).contains(exit))
+    {
+        Some((exit, target)) => (Some(exit), target),
+        None => (None, streaming.quit_target()),
+    };
+    let base = streaming.plan.info.capabilities.clone();
+    let legacy_game = (exit == Some(HostExit::CloseGame)
+        && matches!(target, Ok(None))
+        && snapshot.before_launch())
+    .then(|| {
+        let info = &streaming.plan.info;
+        let (id, uuid) = streaming
+            .app()
+            .played(info.current_game, info.current_game_uuid.as_deref());
+        (id, uuid.to_owned())
+    });
     let page = session_page::Page::open(
-        move || HostClientPage::new(&identity, &record, &address),
+        move || {
+            let mut page = HostClientPage::new(&identity, &record, &address)?;
+            page.2 = Some(SessionQuit {
+                target,
+                legacy_game,
+                base,
+                native: Default::default(),
+            });
+            Ok(page)
+        },
         waker,
     );
-    if let Some(exit) = pending_exit {
+    if let Some(exit) = exit {
         page.exit(exit);
     }
     page
 }
 
+/// Split-screen input can change sides before the next host update.
+#[derive(Default)]
+pub(crate) struct SessionSnapshot {
+    host_id: u64,
+    hints: Hints,
+    session: Option<Session>,
+}
+
+impl SessionSnapshot {
+    pub(crate) fn update(&mut self, host: &Host) {
+        self.host_id = host.id;
+        self.hints = host.native.session_hints(host.info.as_ref());
+        if self.session != host.native.session {
+            self.session.clone_from(&host.native.session);
+        }
+    }
+
+    pub(crate) fn hints(&self, host_id: u64) -> Hints {
+        if self.host_id == host_id {
+            self.hints
+        } else {
+            Hints::default()
+        }
+    }
+
+    // The launcher stops polling while streaming. Its last answer can predate
+    // the successful launch. Only that specific Close game refusal is obsolete.
+    fn before_launch(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            let close = session.actions.iter().find(|a| a.id == ActionId::CloseGame);
+            match close.and_then(|a| a.reason) {
+                Some(ErrorCode::NoSession) => session.state == State::Idle,
+                Some(ErrorCode::SessionBusy) => {
+                    matches!(session.state, State::Preparing | State::Launching)
+                }
+                _ => false,
+            }
+        })
+    }
+
+    fn exits(&self, host_id: u64, target: &crate::hosts::QuitTarget) -> Vec<HostExit> {
+        session_page::stream_actions(self.hints(host_id), self.session.as_ref(), target)
+            .into_iter()
+            .filter(|entry| {
+                entry.blocked.is_none() || entry.exit == HostExit::CloseGame && self.before_launch()
+            })
+            .map(|entry| entry.exit)
+            .collect()
+    }
+}
+
 /// The ways out beside Disconnect that end the PC's session or game.
-pub fn game_exits(streaming: &stream::Streaming, hints: Hints) -> Vec<HostExit> {
+pub fn game_exits(streaming: &stream::Streaming, snapshot: &SessionSnapshot) -> Vec<HostExit> {
     if streaming.facts.role != nightjar_core::http::AppRole::Stream {
         return Vec::new();
     }
+    let target = streaming.quit_target();
     if !streaming.session_page_available() {
-        return vec![HostExit::QuitApp];
+        return if HostExit::QuitApp.applies_to(&target) {
+            vec![HostExit::QuitApp]
+        } else {
+            Vec::new()
+        };
     }
-    session_page::actions(hints.launch, hints.host_control, None)
-        .into_iter()
-        .map(|entry| entry.exit)
-        .collect()
+    snapshot.exits(streaming.host_id, &target)
 }
 
 /// The connection facts shown under the Session page's actions.
@@ -373,12 +565,13 @@ pub fn connection_lines(
     streaming: &stream::Streaming,
     session_link: &str,
 ) -> Vec<(&'static str, String)> {
+    // Once Debug has its Network line, the same figures in the chosen language.
     let network = streaming
         .overlay
         .lines
         .iter()
-        .find(|(k, _)| k == "Network")
-        .map(|(_, v)| v.as_str());
+        .any(|row| row.report().0 == "Network")
+        .then(|| stream::overlay::connection_line(&streaming.last_measures));
     session_page::connection_lines(
         &streaming.facts.host_name,
         stream::codec_name(streaming.facts.format),
@@ -389,7 +582,7 @@ pub fn connection_lines(
         ),
         streaming.facts.bitrate_kbps,
         session_link,
-        network,
+        network.as_deref(),
     )
 }
 
@@ -426,6 +619,174 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn native_quit_needs_the_pages_grants_and_keeps_the_streams_target() {
+        let target = GameTarget::parse("7.321cc676-7410-4bdf-bd40-ad077d399d19.1").unwrap();
+        let info = crate::hosts::tests::native_info();
+        let mut fields = info.capabilities.evidence().unwrap().clone();
+        fields.game_quit_target = Some("none".into());
+        for allowed in [false, true] {
+            let session = SessionQuit {
+                base: HostCapabilities::from_evidence(fields.clone()),
+                target: Ok(Some(target.clone())),
+                legacy_game: None,
+                native: Default::default(),
+            };
+            let mut read = crate::hosts::tests::native_caps(&["session.targeted_quit"], false);
+            read.capabilities.permissions.launch = true;
+            read.capabilities.permissions.host_control = allowed;
+            assert!(session.quit_target(true).is_err());
+            session.check_grants(&read);
+            assert_eq!(session.quit_target(true).is_ok(), allowed);
+            assert_eq!(session.quit_target(false).unwrap(), Some(&target));
+        }
+    }
+
+    #[test]
+    fn restore_pc_requires_a_fresh_grant_and_the_original_foreground_launch() {
+        let target = GameTarget::parse("7.321cc676-7410-4bdf-bd40-ad077d399d19.1").unwrap();
+        let info = crate::hosts::tests::native_info();
+        let mut fields = info.capabilities.evidence().unwrap().clone();
+        fields.game_quit_target = Some("7.321cc676-7410-4bdf-bd40-ad077d399d19.2".into());
+        let bound = Ok(Some(target.clone()));
+        for (offered, launch) in [(false, true), (true, false), (true, true)] {
+            let session = SessionQuit {
+                base: HostCapabilities::from_evidence(fields.clone()),
+                target: Ok(Some(target.clone())),
+                legacy_game: None,
+                native: Default::default(),
+            };
+            let features = if offered {
+                &["session.targeted_end"][..]
+            } else {
+                &[]
+            };
+            let mut read = crate::hosts::tests::native_caps(features, false);
+            read.capabilities.permissions.launch = launch;
+            read.capabilities.permissions.host_control = false;
+            let restore = |game| session_page::restore_target(game, session.native.get()).cloned();
+            assert!(restore(&bound).is_err());
+            session.check_grants(&read);
+            assert_eq!(
+                restore(&bound).ok(),
+                (launch && offered).then(|| target.clone())
+            );
+            assert!(restore(&Ok(None)).is_err());
+            assert!(restore(&Err(Error::NotPaired)).is_err());
+            assert!(restore(&Ok(Some(GameTarget::for_stream(7, &target.generation)))).is_err());
+        }
+    }
+
+    #[test]
+    fn a_fresh_targeted_quit_grant_cannot_enable_an_unscoped_request() {
+        let session = SessionQuit {
+            base: crate::hosts::tests::native_info().capabilities,
+            target: Ok(None),
+            legacy_game: None,
+            native: Default::default(),
+        };
+        let mut read = crate::hosts::tests::native_caps(&["session.targeted_quit"], false);
+        read.capabilities.permissions.launch = true;
+        read.capabilities.permissions.host_control = true;
+        session.check_grants(&read);
+        assert!(session.quit_target(true).is_err());
+        assert!(session.quit_target(false).is_err());
+    }
+
+    #[test]
+    fn legacy_quit_requires_a_fresh_match_for_the_playing_game() {
+        let mut live: Session = serde_json::from_str(
+            r#"{
+            "revision":2,"state":"streaming","owner":"you","game_running":true,
+            "app":{"app_id":7,"install_id":"game","title":"Game"},
+            "actions":[{"id":"close_game","allowed":true}]
+        }"#,
+        )
+        .unwrap();
+        let allows = SessionQuit::check_legacy_game;
+        assert!(allows(&live, 7, "GAME"));
+        assert!(!allows(&live, 8, "game"));
+        assert!(!allows(&live, 7, "replacement"));
+        live.owner = Owner::OtherDevice;
+        assert!(!allows(&live, 7, "game"));
+        live.owner = Owner::You;
+        live.actions[0].allowed = false;
+        assert!(!allows(&live, 7, "game"));
+    }
+
+    #[test]
+    fn menu_exits_require_the_presenting_pc_and_its_latest_permissions() {
+        let target = Ok(GameTarget::parse(
+            "7.321cc676-7410-4bdf-bd40-ad077d399d19.1",
+        ));
+        let mut snapshot = SessionSnapshot {
+            host_id: 3,
+            hints: Hints {
+                launch: true,
+                host_control: true,
+                targeted_end: true,
+            },
+            session: None,
+        };
+        assert_eq!(
+            snapshot.exits(3, &target),
+            [HostExit::End, HostExit::CloseGame]
+        );
+        assert!(snapshot.exits(4, &target).is_empty());
+        for (state, reason) in [
+            ("idle", "no_session"),
+            ("preparing", "session_busy"),
+            ("launching", "session_busy"),
+        ] {
+            snapshot.session = Some(
+                serde_json::from_value(serde_json::json!({
+                    "revision": 1, "state": state, "owner": "you", "app": null, "game_running": false,
+                    "actions": [{"id": "close_game", "allowed": false, "reason": reason}]
+                }))
+                .unwrap(),
+            );
+            assert_eq!(
+                snapshot.exits(3, &Ok(None)),
+                [HostExit::CloseGame],
+                "{state}"
+            );
+            assert!(snapshot.exits(3, &target).contains(&HostExit::CloseGame));
+            assert!(snapshot.exits(3, &Err(Error::NotPaired)).is_empty());
+            snapshot.session.as_mut().unwrap().actions[0].reason =
+                Some(ErrorCode::PermissionRequired);
+            assert!(snapshot.exits(3, &Ok(None)).is_empty());
+        }
+
+        snapshot.session = Some(
+            serde_json::from_str(
+                r#"{
+            "revision":1,"state":"streaming","owner":"you","app":null,"game_running":true,
+            "actions":[{"id":"close_game","allowed":false,"reason":"permission_required"}]
+        }"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(snapshot.exits(3, &target), [HostExit::End]);
+        snapshot.hints.host_control = false;
+        assert_eq!(snapshot.exits(3, &target), [HostExit::End]);
+    }
+
+    #[test]
+    fn a_queued_quit_belongs_to_the_stream_that_confirmed_it() {
+        let side = || stream::pipeline::Shared::new(Arc::new(|| {}), 8);
+        let (a, b) = (side(), side());
+        let target = GameTarget::for_stream(7, "321cc676-7410-4bdf-bd40-ad077d399d19");
+        *a.game_target.lock().unwrap() = (true, Some(target.clone()));
+        let queued = PendingExit::new(&a, HostExit::CloseGame);
+        *a.game_target.lock().unwrap() = (true, None);
+        let (exit, game) = queued.for_stream(&a).unwrap();
+        assert_eq!(exit, HostExit::CloseGame);
+        assert_eq!(game.unwrap(), Some(target));
+        *a.game_target.lock().unwrap() = (false, None);
+        let legacy = PendingExit::new(&a, HostExit::QuitApp);
+        assert!(legacy.for_stream(&b).is_none());
+    }
 
     use crate::hosts::{Hosts, Reach};
 
@@ -602,10 +963,13 @@ mod tests {
         println!("{state:#?}");
         println!(
             "actions: {:?}",
-            state.actions(Hints {
-                launch: true,
-                host_control: false
-            })
+            state.actions(
+                Hints {
+                    launch: true,
+                    ..Hints::default()
+                },
+                &Ok(None),
+            )
         );
     }
 }

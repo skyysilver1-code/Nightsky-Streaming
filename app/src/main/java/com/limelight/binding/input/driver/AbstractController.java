@@ -208,9 +208,17 @@ public abstract class AbstractController {
 
     public abstract void rumbleTriggers(short leftTrigger, short rightTrigger);
 
+    public static final int AUDIO_CONTROL = DualSenseAudioPacket.CONTROL;
+
+    /** Drop buffered sound and effects without releasing the device or changing its microphone negotiation. */
+    public void discardGameOutput() {}
+
     public void controllerHaptics(int sequence, byte[] pcm) {}
+    /** Whether the controller has a speaker this driver can play sound on. */
+    public boolean playsSpeaker() { return false; }
     public void controllerAudio(int kind, byte[] payload) {}
     public void bindAudio(com.limelight.nvstream.NvConnection connection, int number) {}
+    public void setHeadphoneBufferMs(int bufferMs) {}
     public boolean headphoneAudio(short[] samples, int length, float volume) { return false; }
 
     /** Fast non-blocking check for whether USB controller headphone audio is currently routed. */

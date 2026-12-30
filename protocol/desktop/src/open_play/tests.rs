@@ -1,4 +1,5 @@
 use super::*;
+use crate::apple_page_link::take_page_link;
 
 #[test]
 fn a_pairing_link_or_a_frontend_is_not_the_player_opening_nightjar() {
@@ -261,6 +262,51 @@ fn a_sign_in_start_waits_for_the_network_and_then_hears_from_the_pc_first() {
         "a poll's time to answer"
     );
     assert_eq!(run.next(&ready(), back + NETWORK_SETTLE), Step::Count(3));
+}
+
+#[test]
+fn only_a_paired_poll_started_after_the_latest_network_return_shortens_the_wait() {
+    let mut run = Run {
+        at_sign_in: true,
+        ..Run::new(target())
+    };
+    let mut seen = ready();
+    let now = Instant::now();
+    seen.network = false;
+    assert_eq!(run.next(&seen, now), Step::Wait);
+    seen.network = true;
+    seen.poll.seq = 5;
+    assert_eq!(run.next(&seen, now), Step::Repoll);
+    seen.poll.paired = true;
+    assert_eq!(run.next(&seen, now), Step::Wait, "old poll just landed");
+    seen.poll = Poll {
+        seq: 6,
+        paired: false,
+    };
+    assert_eq!(run.next(&seen, now), Step::Wait, "no confirmation");
+
+    seen.network = false;
+    assert_eq!(run.next(&seen, now), Step::Wait);
+    seen.network = true;
+    seen.poll.paired = true;
+    assert_eq!(run.next(&seen, now), Step::Repoll);
+    assert_eq!(
+        run.next(&seen, now),
+        Step::Wait,
+        "from the previous network"
+    );
+    seen.poll.seq = 7;
+    let answered = now + Duration::from_millis(100);
+    assert_eq!(run.next(&seen, answered), Step::Count(3));
+    let end = answered + Duration::from_millis(policy::COUNTDOWN_MS);
+    let free = reading(1, 1, SessionSeen::Free);
+    assert_eq!(
+        run.next(&free, end - Duration::from_millis(1)),
+        Step::Count(1)
+    );
+    assert!(!run.armed());
+    assert_eq!(run.next(&free, end), Step::Begin);
+    assert_eq!(run.next(&free, end), Step::ReadSession);
 }
 
 #[test]
@@ -903,6 +949,104 @@ fn known(unique: &str) -> Option<(u64, String)> {
 }
 
 #[test]
+fn cold_widget_launch_stops_last_or_chosen_while_the_pin_still_holds_the_link() {
+    let (store, dir) = store("widget");
+    let chosen = target().game;
+    store
+        .save_open_play(&crate::config::OpenPlayState {
+            game: Some(chosen.clone()),
+            armed: false,
+        })
+        .unwrap();
+    for (open_on_start, url) in [
+        (OpenOnStart::Last, "rubylight://nightjar/pcs"),
+        (OpenOnStart::Chosen, "rubylight://nightjar/games"),
+    ] {
+        let settings = Settings {
+            open_on_start,
+            ..Settings::default()
+        };
+        let (run, notice) = at_start(&store, &settings, &[recent()], true, known);
+        let mut play = OpenPlay::new(run, notice, None);
+        let locked = Seen {
+            pin_screen: true,
+            ..ready()
+        };
+        assert_eq!(
+            play.run.as_mut().unwrap().next(&locked, Instant::now()),
+            Step::Wait
+        );
+        let links = crate::link_channel::Inbox::default();
+        let mut dialog = Dialog::None;
+        assert!(take_page_link(url, false, &links, &mut play, &mut dialog));
+        assert!(play.run.is_none() && matches!(dialog, Dialog::None));
+        assert_eq!(
+            crate::play_link::take_waiting_link(&links, false, || false),
+            None
+        );
+        assert_eq!(
+            crate::play_link::take_waiting_link(&links, true, || false).as_deref(),
+            Some(url)
+        );
+        assert!(!store.open_play().armed);
+        assert_eq!(store.open_play().game.as_ref(), Some(&chosen));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_late_widget_link_closes_only_its_pending_countdown_before_launcher_readiness() {
+    let url = "rubylight://nightjar/continue";
+    for (game, pc, closes) in [
+        ("Dota 2", "Desk", true),
+        ("Dota 2", "Other PC", false),
+        ("Other game", "Desk", false),
+    ] {
+        let mut run = Run::new(target());
+        assert_eq!(run.next(&ready(), Instant::now()), Step::Count(3));
+        let mut play = OpenPlay::new(Some(run), None, None);
+        let links = crate::link_channel::Inbox::default();
+        let mut dialog = Dialog::OpenPlay {
+            game: game.into(),
+            pc: pc.into(),
+            left: 3,
+        };
+        assert!(take_page_link(url, false, &links, &mut play, &mut dialog));
+        assert!(play.run.is_none());
+        assert_eq!(matches!(dialog, Dialog::None), closes);
+        assert_eq!(links.take().as_deref(), Some(url));
+    }
+}
+
+#[test]
+fn widget_delivery_preserves_active_streams_armed_starts_and_unrelated_links() {
+    let url = "rubylight://nightjar/games";
+    let links = crate::link_channel::Inbox::default();
+    let mut play = OpenPlay::new(Some(Run::new(target())), None, None);
+    let mut dialog = Dialog::None;
+    assert!(take_page_link(
+        "rubylight://nightjar/games?extra",
+        false,
+        &links,
+        &mut play,
+        &mut dialog
+    ));
+    assert!(play.run.as_ref().is_some_and(Run::holding));
+    play.run = Some(begun(Instant::now()));
+    dialog = Dialog::OpenPlay {
+        game: target().game.title,
+        pc: target().pc,
+        left: 0,
+    };
+    assert!(take_page_link(url, true, &links, &mut play, &mut dialog));
+    assert!(links.take().is_none());
+    assert!(take_page_link(url, false, &links, &mut play, &mut dialog));
+    assert_eq!(links.take().as_deref(), Some(url));
+    assert!(play.run.as_ref().is_some_and(Run::armed));
+    assert!(matches!(dialog, Dialog::OpenPlay { left: 0, .. }));
+}
+
+#[test]
 fn a_failed_start_skips_the_next_one_says_so_once_and_then_it_runs_again() {
     let (store, dir) = store("guard");
     let settings = Settings {
@@ -1097,4 +1241,194 @@ fn a_chosen_game_is_the_one_that_starts() {
     let (run, _) = at_start(&store, &settings, &[recent()], true, known);
     assert_eq!(run.map(|r| r.target.game), Some(chosen));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shortcut_waits_for_unlock_and_suspension_cancels_the_countdown() {
+    let now = Instant::now();
+    let mut run = Run {
+        asked: true,
+        ..Run::new(target())
+    };
+    let locked = Seen {
+        pin_screen: true,
+        ..ready()
+    };
+    assert_eq!(run.next(&locked, now), Step::Wait);
+    assert_eq!(run.next(&ready(), now), Step::Count(3));
+    assert_eq!(
+        run.next(&going(), now + Duration::from_millis(2999)),
+        Step::Count(1)
+    );
+    let mut play = OpenPlay::new(Some(run), None, None);
+    let mut dialog = Dialog::OpenPlay {
+        game: "Game".into(),
+        pc: "Desk".into(),
+        left: 1,
+    };
+    play.cancel_shortcut(&mut dialog);
+    assert!(play.run.is_none() && matches!(dialog, Dialog::None));
+}
+
+#[test]
+fn shortcut_will_not_wake_an_unpaired_pc_or_start_after_relocking() {
+    let now = Instant::now();
+    let mut run = begun(now);
+    run.asked = true;
+    let mut seen = going();
+    seen.host = offline(true);
+    seen.host.as_mut().unwrap().paired = false;
+    assert!(matches!(run.next(&seen, now), Step::Failed(_)));
+    seen.pin_screen = true;
+    assert_eq!(run.next(&seen, now), Step::Over { disarm: false });
+}
+
+fn launched_shortcut() -> (Run, Hosts, nightjar_policy::http::App) {
+    let mut run = Run {
+        asked: true,
+        ..Run::new(target())
+    };
+    let now = Instant::now();
+    assert_eq!(run.next(&ready(), now), Step::Count(3));
+    let end = now + Duration::from_secs(3);
+    assert_eq!(run.next(&going(), end), Step::Begin);
+    assert_eq!(run.next(&going(), end), Step::Start(7));
+    let record = crate::config::HostRecord {
+        server_certificate: Some("paired".into()),
+        unique_id: "uid".into(),
+        ..Default::default()
+    };
+    let mut hosts = Hosts::without_discovery(vec![record], Arc::new(|| {}));
+    let host = &mut hosts.list[0];
+    run.target.host = host.id;
+    host.reach = Reach::Online;
+    let app = nightjar_policy::http::App {
+        name: "Game".into(),
+        id: 7,
+        uuid: "x".into(),
+        hdr_supported: false,
+        art_version: String::new(),
+        host_index: None,
+        control: nightjar_policy::http::AppControl::None,
+        monitor_resume: false,
+    };
+    (run, hosts, app)
+}
+
+fn shortcut_info(native: bool) -> nightjar_policy::http::ServerInfo {
+    let version = if native {
+        "<NativeApiVersion>1</NativeApiVersion>"
+    } else {
+        ""
+    };
+    nightjar_policy::http::ServerInfo::parse(&format!(r#"<root status_code="200"><hostname>PC</hostname><uniqueid>uid</uniqueid><PairStatus>1</PairStatus><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state>{version}<Permission>117637120</Permission></root>"#), 47989).unwrap()
+}
+
+#[test]
+fn shortcut_rechecks_permissions_ownership_and_the_install_after_a_pin() {
+    use crate::hosts::tests::stock_info;
+    use nightjar_policy::http::AppControl;
+    let (run, mut hosts, mut app) = launched_shortcut();
+    let host = &mut hosts.list[0];
+    host.info = Some(stock_info());
+    assert!(
+        run.shortcut_refusal(host, &app, false, None).is_some(),
+        "no list permission"
+    );
+    host.info = Some(shortcut_info(false));
+    assert_eq!(run.shortcut_refusal(host, &app, false, None), None);
+    app.control = AppControl::Terminate;
+    assert!(run.shortcut_refusal(host, &app, false, None).is_some());
+    app.control = AppControl::None;
+    app.uuid = "reassigned".into();
+    assert!(run.shortcut_refusal(host, &app, false, None).is_some());
+    app.uuid = "x".into();
+    host.info.as_mut().unwrap().current_game = 7;
+    assert!(
+        run.shortcut_refusal(host, &app, true, None).is_some(),
+        "classic PC cannot prove ownership"
+    );
+    host.info = Some(shortcut_info(true));
+    assert!(host.native_api());
+    host.info.as_mut().unwrap().current_game = 7;
+    let mut session: Session = serde_json::from_str(include_str!(
+        "../../../native-api/tests/fixtures/session.json"
+    ))
+    .unwrap();
+    session.app.as_mut().unwrap().install_id = "x".into();
+    host.native.session = Some(session);
+    assert_eq!(run.shortcut_refusal(host, &app, true, None), None);
+    for owner in [Owner::OtherDevice, Owner::Unknown, Owner::None] {
+        host.native.session.as_mut().unwrap().owner = owner;
+        assert!(run.shortcut_refusal(host, &app, true, None).is_some());
+    }
+    host.native.session.as_mut().unwrap().owner = Owner::You;
+    host.native.session.as_mut().unwrap().actions.clear();
+    assert!(run.shortcut_refusal(host, &app, true, None).is_some());
+    let retry = Some(crate::app::ChromaRetry::HostRefused(host.id));
+    assert!(run.shortcut_refusal(host, &app, true, retry).is_some());
+    host.record.server_certificate = None;
+    assert!(run.shortcut_refusal(host, &app, false, None).is_some());
+}
+
+#[test]
+fn shortcut_can_resume_its_own_launch_after_packed_chroma_refusal() {
+    use crate::app::ChromaRetry::{HostRefused, PlainProbe};
+    use nightjar_core::http::native_api::session::State;
+    let (run, mut hosts, app) = launched_shortcut();
+    let host = &mut hosts.list[0];
+    let retry = Some(HostRefused(host.id));
+    host.info = Some(shortcut_info(false));
+    assert_eq!(run.shortcut_refusal(host, &app, true, retry), None);
+    host.info = Some(shortcut_info(true));
+    let mut session: Session = serde_json::from_str(include_str!(
+        "../../../native-api/tests/fixtures/session.json"
+    ))
+    .unwrap();
+    session.state = State::Idle;
+    session.owner = Owner::None;
+    session.game_running = false;
+    session.app = None;
+    session.actions.clear();
+    host.native.session = Some(session);
+    assert_eq!(run.shortcut_refusal(host, &app, false, None), None);
+    assert_eq!(run.shortcut_refusal(host, &app, true, retry), None);
+    for other in [
+        None,
+        Some(HostRefused(host.id + 1)),
+        Some(PlainProbe(host.id)),
+    ] {
+        assert!(run.shortcut_refusal(host, &app, true, other).is_some());
+    }
+    host.info.as_mut().unwrap().current_game = 9;
+    assert!(run.shortcut_refusal(host, &app, true, retry).is_some());
+    host.info.as_mut().unwrap().current_game = 7;
+    host.native.session.as_mut().unwrap().owner = Owner::OtherDevice;
+    assert!(run.shortcut_refusal(host, &app, true, retry).is_some());
+}
+
+#[test]
+fn iphone_continue_hands_the_countdown_and_chroma_retry_to_the_launch_guard() {
+    // These call sites only compile in the iOS app. Check the wiring alongside
+    // the state-machine tests that exercise the requests on every platform.
+    fn body(source: &str, name: &str) -> String {
+        let start = source.split_once(name).unwrap().1;
+        start
+            .split_once("\n    }")
+            .unwrap()
+            .0
+            .split_whitespace()
+            .collect()
+    }
+    let handoff = body(include_str!("../iphone.rs"), "fn open_waiting_shortcut(");
+    assert!(handoff.contains("self.launcher.can_open_link()"));
+    assert!(handoff.contains("ifpage==Destination::Continue{self.continue_last_game();"));
+    let launch = include_str!("../app/launch.rs");
+    let retry = body(launch, "fn restart_without_full_chroma(");
+    assert!(retry.contains("self.full_chroma_off=Some(ChromaRetry::HostRefused(plan.host_id))"));
+    assert!(retry.contains("self.launch_ready(plan.host_id,plan.app.id,"));
+    let ready = body(launch, "fn launch_ready(");
+    let before_action = ready.split_once("ifapp.is_control_action()").unwrap().0;
+    assert!(before_action.contains("run.shortcut_refusal(host,&app,resume,self.full_chroma_off)"));
+    assert!(before_action.contains("self.open_play_stop(why);return;"));
 }

@@ -1,3 +1,4 @@
+/** Maps Android key events to the Windows virtual keys sent to the host. */
 package com.limelight.binding.input;
 
 import android.annotation.TargetApi;
@@ -107,7 +108,10 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
         }
     }
 
-    public boolean hasNormalizedMapping(int keycode, int deviceId) {
+    public boolean hasNormalizedMapping(int keycode, int scanCode, int deviceId) {
+        if (scanCodeKey(keycode, scanCode) != 0) {
+            return true;
+        }
         if (deviceId >= 0) {
             KeyboardMapping mapping = keyboardMappings.get(deviceId);
             if (mapping != null) {
@@ -137,11 +141,28 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
     /** Translates a key event's keycode and Linux scan code into a host Windows virtual key. */
     @SuppressLint("InlinedApi")
     public short translate(int keycode, int scanCode, int deviceId) {
-        // Linux KEY_102ND (scan code 86) maps to KEYCODE_BACKSLASH in Android's Generic.kl; preserve ISO 102nd key.
-        if (keycode == KeyEvent.KEYCODE_BACKSLASH && scanCode == 86) {
+        short position = scanCodeKey(keycode, scanCode);
+        return position != 0 ? position : translateInternal(keycode, deviceId);
+    }
+
+    // Generic.kl calls both positions BACKSLASH. Spain's layout calls the ISO key PLUS,
+    // so the inverse device map can lose the other BACKSLASH entirely (nightjar#476).
+    public static boolean isIso102nd(int keycode, int scanCode) {
+        return scanCode == 86 && (keycode == KeyEvent.KEYCODE_BACKSLASH || keycode == KeyEvent.KEYCODE_PLUS);
+    }
+
+    private static short scanCodeKey(int keycode, int scanCode) {
+        // Linux KEY_HOMEPAGE is the consumer Browser Home key (SDL AC_HOME on desktop).
+        if (scanCode == 172 && keycode == KeyEvent.KEYCODE_HOME) {
+            return (short) ((KEY_PREFIX << 8) | 0xAC);
+        }
+        if (isIso102nd(keycode, scanCode)) {
             return (short) ((KEY_PREFIX << 8) | 0xE2);
         }
-        return translateInternal(keycode, deviceId);
+        if (scanCode == 43 && keycode == KeyEvent.KEYCODE_BACKSLASH) {
+            return translateKeyCode(KeyEvent.KEYCODE_BACKSLASH);
+        }
+        return 0;
     }
 
     @SuppressLint("InlinedApi")
@@ -195,13 +216,12 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
                 !gameController && (source & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD;
     }
 
-    /** Whether Alt from the event's meta state reaches the host; Right Alt does not when it acts as Command. */
-    public static boolean altHeld(int metaState, boolean rightAltAsMeta) {
-        if ((metaState & KeyEvent.META_ALT_ON) == 0) {
-            return false;
-        }
-        return !rightAltAsMeta || (metaState & KeyEvent.META_ALT_LEFT_ON) != 0 ||
-                (metaState & KeyEvent.META_ALT_RIGHT_ON) == 0;
+    /** Some keyboards report the modifier only on the chord key, others omit its side. */
+    public static int remapRightAltState(int state, boolean enabled, boolean rightAltHeld) {
+        if (!enabled || (!rightAltHeld && (state & KeyEvent.META_ALT_RIGHT_ON) == 0)) return state;
+        state &= ~KeyEvent.META_ALT_RIGHT_ON;
+        if ((state & KeyEvent.META_ALT_LEFT_ON) == 0) state &= ~KeyEvent.META_ALT_ON;
+        return state | KeyEvent.META_META_ON;
     }
 
     public static String textForCodePoint(int codePoint) {
@@ -310,8 +330,12 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
                 break;
                 
             case KeyEvent.KEYCODE_ENTER:
-            case KeyEvent.KEYCODE_NUMPAD_ENTER:
                 translated = 0x0d;
+                break;
+
+            case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                // The keypad's own: the shared input queue sends it as Enter with the extended bit.
+                translated = 0x10d;
                 break;
 
             case KeyEvent.KEYCODE_PLUS:

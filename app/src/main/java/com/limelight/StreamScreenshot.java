@@ -20,7 +20,6 @@ import android.os.Looper;
 import android.provider.MediaStore;
 import android.view.PixelCopy;
 import android.view.Surface;
-import android.view.TextureView;
 import com.limelight.binding.video.MediaCodecDecoderRenderer;
 
 import java.io.File;
@@ -30,6 +29,8 @@ import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 /** Captures a clean stream video frame into {@code Pictures/Nightjar} as a PNG. */
 public final class StreamScreenshot {
@@ -102,11 +103,15 @@ public final class StreamScreenshot {
     }
 
     /**
-     * Captures the pure video surface via {@link PixelCopy} (or {@link TextureView#getBitmap} when
-     * no {@link Surface} is available) and writes the PNG into {@code Pictures/Nightjar}.
+     * Captures the pure video surface via {@link PixelCopy} and writes the PNG into {@code Pictures/Nightjar}.
      */
     public static void capture(Context context, Surface surface, MediaCodecDecoderRenderer renderer,
-                               TextureView textureView, int width, int height, String appName, Callback callback) {
+                               int width, int height, String appName, Callback callback) {
+        capture(context, surface, renderer, width, height, appName, () -> true, callback);
+    }
+
+    static void capture(Context context, Surface surface, MediaCodecDecoderRenderer renderer,
+                        int width, int height, String appName, BooleanSupplier current, Callback callback) {
         Handler mainHandler = new Handler(Looper.getMainLooper());
         if (!isSupported()) {
             deliverFailure(mainHandler, callback, "Requires Android 8.0 or newer");
@@ -118,30 +123,12 @@ public final class StreamScreenshot {
         }
         Context appContext = context.getApplicationContext();
         String filename = buildFilename(appName, System.currentTimeMillis());
-        if (surface != null && surface.isValid()) {
+        if (surface != null) {
             HandlerThread thread = new HandlerThread("StreamScreenshot");
             thread.start();
             Handler copyHandler = new Handler(thread.getLooper());
             captureWithSurface(appContext, surface, width, height, filename,
-                    copierFor(renderer), copyHandler, mainHandler, thread::quitSafely, callback);
-            return;
-        }
-        if (textureView != null && textureView.isAvailable()) {
-            Bitmap bitmap;
-            try {
-                bitmap = textureView.getBitmap(width, height);
-            } catch (OutOfMemoryError | RuntimeException e) {
-                LimeLog.warning("Stream screenshot TextureView capture failed: " + e.getMessage());
-                deliverFailure(mainHandler, callback, String.valueOf(e.getMessage()));
-                return;
-            }
-            if (bitmap == null) {
-                deliverFailure(mainHandler, callback, "TextureView returned no bitmap");
-                return;
-            }
-            deliverCaptured(mainHandler, callback);
-            new Thread(() -> saveAndDeliver(appContext, bitmap, filename, mainHandler, null, callback),
-                    "StreamScreenshotSave").start();
+                    copierFor(renderer, current), copyHandler, mainHandler, thread::quitSafely, callback);
             return;
         }
         deliverFailure(mainHandler, callback, "Video surface unavailable");
@@ -151,6 +138,18 @@ public final class StreamScreenshot {
     static void captureWithSurface(Context context, Surface surface, int width, int height, String filename,
                                    PixelCopier copier, Handler copyHandler, Handler resultHandler,
                                    Runnable cleanup, Callback callback) {
+        // PixelCopy's handler only schedules its reply. Allocation and the renderer's wait for a
+        // picture underneath the direct layer must also happen on the copy thread.
+        if (!copyHandler.post(() -> copySurface(context, surface, width, height, filename,
+                copier, copyHandler, resultHandler, cleanup, callback))) {
+            if (cleanup != null) cleanup.run();
+            deliverFailure(resultHandler, callback, "Screenshot thread stopped");
+        }
+    }
+
+    private static void copySurface(Context context, Surface surface, int width, int height, String filename,
+                                    PixelCopier copier, Handler copyHandler, Handler resultHandler,
+                                    Runnable cleanup, Callback callback) {
         if (!isSupported() || context == null || surface == null || !surface.isValid()
                 || width <= 0 || height <= 0 || copier == null) {
             if (cleanup != null) cleanup.run();
@@ -160,14 +159,17 @@ public final class StreamScreenshot {
         final Bitmap bitmap;
         try {
             bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-        } catch (OutOfMemoryError | IllegalArgumentException e) {
+        } catch (OutOfMemoryError | RuntimeException e) {
             if (cleanup != null) cleanup.run();
             LimeLog.warning("Stream screenshot allocation failed: " + e.getMessage());
             deliverFailure(resultHandler, callback, String.valueOf(e.getMessage()));
             return;
         }
+        // A request may report an error even after handing the bitmap to its listener.
+        AtomicBoolean finished = new AtomicBoolean();
         try {
             copier.copy(surface, bitmap, copyResult -> {
+                if (finished.getAndSet(true)) return;
                 if (copyResult != PixelCopy.SUCCESS) {
                     bitmap.recycle();
                     if (cleanup != null) cleanup.run();
@@ -175,10 +177,12 @@ public final class StreamScreenshot {
                     deliverFailure(resultHandler, callback, "PixelCopy error " + copyResult);
                     return;
                 }
+                // The destination owns the pixels now, even if the source has since gone away.
                 deliverCaptured(resultHandler, callback);
                 saveAndDeliver(context, bitmap, filename, resultHandler, cleanup, callback);
             }, copyHandler);
-        } catch (IllegalArgumentException | IllegalStateException e) {
+        } catch (OutOfMemoryError | RuntimeException e) {
+            if (finished.getAndSet(true)) return;
             bitmap.recycle();
             if (cleanup != null) cleanup.run();
             LimeLog.warning("Stream screenshot PixelCopy request failed: " + e.getMessage());
@@ -191,9 +195,20 @@ public final class StreamScreenshot {
      * layer above the surface, and PixelCopy would report a black picture as copied.
      */
     static PixelCopier copierFor(MediaCodecDecoderRenderer renderer) {
+        return copierFor(renderer, () -> true);
+    }
+
+    private static PixelCopier copierFor(MediaCodecDecoderRenderer renderer, BooleanSupplier current) {
         return (surface, dest, listener, handler) -> {
-            if (renderer == null || renderer.pictureInSurface()) requestPixelCopy(surface, dest, listener, handler);
-            else handler.post(() -> listener.onPixelCopyFinished(PixelCopy.ERROR_SOURCE_NO_DATA));
+            boolean active = current.getAsBoolean();
+            if (active && renderer != null && !renderer.pictureInSurface()) {
+                handler.post(() -> listener.onPixelCopyFinished(PixelCopy.ERROR_SOURCE_NO_DATA));
+            } else if (!active || !surface.isValid() || !current.getAsBoolean()) {
+                // The renderer can wait through a pause and resume with the same valid surface.
+                handler.post(() -> listener.onPixelCopyFinished(PixelCopy.ERROR_SOURCE_INVALID));
+            } else {
+                requestPixelCopy(surface, dest, listener, handler);
+            }
         };
     }
 
@@ -215,7 +230,7 @@ public final class StreamScreenshot {
                 savedName = new File(uri.getPath()).getName();
             }
             deliverSuccess(resultHandler, callback, savedName);
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | RuntimeException | OutOfMemoryError e) {
             LimeLog.warning("Stream screenshot save failed: " + e.getMessage());
             deliverFailure(resultHandler, callback, String.valueOf(e.getMessage()));
         } finally {

@@ -4,6 +4,70 @@
 
 use super::*;
 
+/// The saved value is read-only. Only the link and (where present) Reset take focus.
+pub(super) fn inactive(
+    ui: &mut Ui,
+    layer: Id,
+    id: &'static str,
+    label: &str,
+    saved: &str,
+    (key, title): (&'static str, &'static str),
+    note: Option<&(String, Color32)>,
+) -> Response {
+    // Keep the link aligned with switches above and below. A wide saved value at the
+    // right edge can put the link outside the arrow keys' focus cone.
+    let words = |ui: &mut Ui| {
+        ui.add_enabled(
+            false,
+            egui::Label::new(RichText::new(saved).font(semibold(text::BODY))),
+        );
+    };
+    let from_end = ui.layout().prefer_right_to_left();
+    if !from_end {
+        words(ui);
+    }
+    let link = button_with(
+        ui,
+        Some(layer.with(("parent", id))),
+        Some(Icon::Right),
+        tr(title),
+        None,
+        Tone::Plain,
+        Size::COMPACT,
+    );
+    ui.ctx().accesskit_node_builder(link.id, |node| {
+        if let Some((reason, _)) = note {
+            node.set_description(format!("{}: {saved}. {reason}", tr(label)));
+        }
+    });
+    if from_end {
+        words(ui);
+    }
+    if link.clicked() {
+        ui.data_mut(|d| d.insert_temp(layer.with("open parent"), key));
+    }
+    link
+}
+
+/// Resolve once after all sections, including links across sections (HDR format → Video).
+pub(super) fn parent_jump(ui: &Ui, layer: Id) -> Option<&'static str> {
+    let key = ui.data_mut(|d| d.remove_temp::<&'static str>(layer.with("open parent")))?;
+    let at = SECTION_KEYS
+        .iter()
+        .position(|section| section.iter().any(|keys| keys[0] == key))?;
+    let pass = ui.ctx().cumulative_pass_nr() + 1;
+    ui.data_mut(|d| d.insert_temp(layer.with("focus parent"), (pass, key)));
+    Some(SETTINGS_SECTIONS[at])
+}
+
+/// The first pass measures the controls, the next can move them below their labels,
+/// and the last sees the resulting row heights on a narrow screen.
+pub(super) fn parent_pass(ui: &Ui, layer: Id, id: &str) -> Option<u64> {
+    let (pass, key) = ui.data(|d| d.get_temp::<(u64, &'static str)>(layer.with("focus parent")))?;
+    let age = ui.ctx().cumulative_pass_nr().checked_sub(pass)?;
+    (key == id && age < 3).then_some(age)
+}
+
 /// How a row in a scoped settings page (PC, game, or profile) relates to the inherited value.
 pub(super) enum LayerState {
     /// Inherited from main settings, a PC, or a profile.
@@ -23,11 +87,16 @@ pub(super) struct PreviewSlot {
     pub(super) caption: &'static str,
     pub(super) open: bool,
     pub(super) toggled: bool,
+    /// "Show details", once it is drawn.
+    pub(super) toggle: Option<Id>,
 }
 
 /// What a row says beside its control.
 pub(super) struct RowText<'a> {
     pub(super) label: &'a str,
+    pub(super) inactive: bool,
+    /// Put the explanation inside Show details with its illustration.
+    pub(super) guide: bool,
     pub(super) hint: &'a str,
     /// A line that always shows, such as a warning about the value.
     pub(super) note: Option<&'a (String, Color32)>,
@@ -49,9 +118,18 @@ const NAME_MIN: f32 = 200.0;
 /// so moving through them never unhides the hints of the rows the open list covers (the ring stays
 /// on the list; without this check the rows it sits over would light up their hints behind it).
 fn focus_in_row(ui: &Ui, row: Rect) -> bool {
-    ui.memory(|m| m.focused())
-        .and_then(|id| ui.ctx().read_response(id))
-        .is_some_and(|r| r.layer_id == ui.layer_id() && row.contains(r.rect.center()))
+    let Some(id) = ui.memory(|m| m.focused()) else {
+        return false;
+    };
+    // read_response processes the click again and can surrender the focus
+    // a closing popover just returned to its trigger. Only inspect the bounds.
+    ui.ctx().viewport(|v| {
+        v.this_pass
+            .widgets
+            .get(id)
+            .or_else(|| v.prev_pass.widgets.get(id))
+            .is_some_and(|r| r.layer_id == ui.layer_id() && row.contains(r.rect.center()))
+    })
 }
 
 /// "Show details" under a row with a picture, and "Hide details" while it is open.
@@ -126,7 +204,7 @@ pub(super) fn settings_row(
         let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
         // A narrow row's hint always shows, as nothing hovers there. A scoped one says where its value
         // comes from instead.
-        let shows = open || !(wide || scoped || text.quiet);
+        let shows = !text.guide && (open || !(wide || scoped || text.quiet));
         let t = spring::animate(
             ui.ctx(),
             Id::unique(("settings-hint", label, scoped)),
@@ -135,8 +213,8 @@ pub(super) fn settings_row(
         )
         .clamp(0.0, 1.0);
         let sharing = Sharing {
-            key: Id::unique(("settings-control", label, scoped)),
-            words_min: if wide || text.quiet {
+            key: Id::unique(("settings-control", label, scoped, text.inactive)),
+            words_min: if wide || text.quiet || text.guide {
                 name_width(ui, tr(label)).min(NAME_MIN)
             } else {
                 NAME_MIN
@@ -147,18 +225,37 @@ pub(super) fn settings_row(
                 0.0
             },
         };
+        let mut hint_below = false;
         let words = |ui: &Ui, width: f32| {
-            let mut lines = vec![WordLine::name(ui, tr(label), width)];
+            let name = if text.inactive {
+                WordLine::new(
+                    ui,
+                    tr(label),
+                    semibold(text::BODY),
+                    *ON_SURFACE_VARIANT,
+                    width,
+                )
+            } else {
+                WordLine::name(ui, tr(label), width)
+            };
+            let mut lines = vec![name];
             if let Some(state) = &text.state {
                 lines.extend(state_words(ui, state, width));
             }
-            // A note that already says the hint stands for it.
+            // A note that already says the hint stands for it. Where a wide control leaves less
+            // than `NAME_MIN` beside it, put the hint full-width underneath instead of squeezing it
+            // into a tall narrow column (which can grow taller than a TV screen and yank the next
+            // row behind the top bar when it closes).
             if shows && text.note.is_none_or(|(note, _)| note != tr(text.hint)) {
-                let hint = WordLine::muted(ui, tr(text.hint), width);
-                lines.push(WordLine {
-                    strength: t,
-                    ..hint
-                });
+                if width < NAME_MIN {
+                    hint_below = true;
+                } else {
+                    let hint = WordLine::muted(ui, tr(text.hint), width);
+                    lines.push(WordLine {
+                        strength: t,
+                        ..hint
+                    });
+                }
             }
             if let Some((note, ink)) = text.note {
                 lines.push(WordLine::new(ui, note, regular(text::LABEL), *ink, width));
@@ -166,6 +263,14 @@ pub(super) fn settings_row(
             lines
         };
         let response = words_and_control(ui, &sharing, words, control);
+        if hint_below {
+            ui.add_space(space::XS);
+            ui.label(
+                RichText::new(tr(text.hint))
+                    .font(regular(text::LABEL))
+                    .color(ON_SURFACE_VARIANT.gamma_multiply(t)),
+            );
+        }
         let margin = vec2(18.0, 10.0);
         let lines = ui.min_rect().expand2(margin);
         let focused = focus_in_row(ui, lines);
@@ -176,7 +281,7 @@ pub(super) fn settings_row(
             crate::gui::scroll_into_view(ui, lines, frame::page_top(ui.ctx()));
         }
         if let Some(slot) = card.borrow_mut().as_mut() {
-            details(ui, label, slot);
+            details(ui, text, slot);
         }
         // Under a finger a row that grew would take its control along.
         let row = ui.min_rect().expand2(margin);
@@ -214,12 +319,24 @@ fn state_words(ui: &Ui, state: &LayerState, width: f32) -> Vec<WordLine> {
     }
 }
 
-fn details(ui: &mut Ui, label: &str, slot: &mut PreviewSlot) {
-    if preview_toggle(ui, label, slot.open).clicked() {
-        slot.toggled = true;
-    }
+fn details(ui: &mut Ui, text: &RowText<'_>, slot: &mut PreviewSlot) {
+    let label = text.label;
+    let toggle = preview_toggle(ui, label, slot.open);
+    slot.toggle = Some(toggle.id);
+    slot.toggled |= toggle.clicked();
     if !slot.open {
         return;
+    }
+    if text.guide {
+        ui.add_space(space::XS);
+        ui.label(
+            RichText::new(tr(text.hint))
+                .font(regular(text::LABEL))
+                .color(*ON_SURFACE_VARIANT),
+        );
+        if !slot.picture.tells_the_value() {
+            return;
+        }
     }
     let legend: Vec<(Mark, &str)> = slot
         .kind
@@ -295,6 +412,76 @@ mod tests {
         assert!(
             here,
             "a control in the row's own layer must reveal the row's hint"
+        );
+    }
+
+    /// A wide control on a TV-width row can leave less than `NAME_MIN` beside it. Putting a long
+    /// hint underneath at full width keeps the row compact instead of squeezing the hint into a
+    /// narrow column taller than the screen.
+    #[test]
+    fn narrow_words_column_puts_long_hint_full_width_below() {
+        let ctx = egui::Context::default();
+        let long_hint = "Smooth video holds a short queue so network jitter does not cause hitches, \
+            at the cost of a little extra delay. On a variable refresh rate screen the picture waits \
+            for the next refresh instead of tearing, and when VRR is off a high refresh rate display \
+            or V-Sync keeps frames paced evenly across the screen without uneven cadence jumps.";
+        let mut row_height = 0.0_f32;
+        let mut control_top_offset = 0.0_f32;
+        let mut control_bottom_offset = 0.0_f32;
+        for frame in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 600.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    // `group_row` adds 36 px of horizontal margin, leaving ~536 px inside: wide
+                    // enough for a 410 px control beside "Frame pacing", yet leaving < NAME_MIN
+                    // (~110 px) for the words column so the `hint_below` branch must run.
+                    ui.set_max_width(572.0);
+                    let card = std::cell::RefCell::new(None);
+                    let before = ui.cursor().top();
+                    let response = settings_row(
+                        ui,
+                        &RowText {
+                            label: "Frame pacing",
+                            hint: long_hint,
+                            state: None,
+                            note: None,
+                            quiet: false,
+                            guide: false,
+                            inactive: false,
+                        },
+                        0.0,
+                        &card,
+                        |ui| {
+                            ui.add_sized(
+                                vec2(410.0, 36.0),
+                                egui::Button::new("Smoothest video (more delay)"),
+                            )
+                        },
+                    );
+                    if frame == 0 {
+                        response.request_focus();
+                    }
+                    control_top_offset = response.rect.top() - before;
+                    control_bottom_offset = response.rect.bottom() - before;
+                    row_height = ui.cursor().top() - before;
+                });
+            });
+            output.textures_delta.clear();
+        }
+        assert!(
+            control_top_offset < 30.0,
+            "control must stay side-by-side with the label, got top offset {control_top_offset:.1}"
+        );
+        assert!(
+            row_height > control_bottom_offset + 30.0,
+            "hint must render underneath the side-by-side control (row {row_height:.1}, control bottom {control_bottom_offset:.1})"
+        );
+        assert!(
+            row_height < 220.0,
+            "hint should wrap full-width below the control instead of a narrow column, got row height {row_height:.1}"
         );
     }
 }

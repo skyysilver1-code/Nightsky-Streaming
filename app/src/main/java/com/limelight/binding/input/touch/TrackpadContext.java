@@ -3,6 +3,7 @@ package com.limelight.binding.input.touch;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Choreographer;
+import android.view.MotionEvent;
 import android.view.View;
 
 import com.limelight.nvstream.NvConnection;
@@ -27,7 +28,6 @@ public class TrackpadContext implements TouchContext {
     private boolean confirmedScroll;
     private double distanceMoved;
     private int pointerCount;
-    private boolean clickedMiddle = false;
     private boolean gestureNonTap = false;
     private int maxPointerCountInGesture;
     private boolean isClickPending;
@@ -63,9 +63,12 @@ public class TrackpadContext implements TouchContext {
     private float sensitivityX = 1;
     private float sensitivityY = 1;
 
-    /** Shared across paired finger contexts (actionIndex 0 & 1) so scroll state latches until all fingers lift. */
+    /** Shared across paired finger contexts (actionIndex 0 & 1) so scroll and middle-click state latches until all fingers lift. */
     public static final class GestureState {
         boolean scrolled;
+        boolean middleClicked;
+        boolean moved;
+        final float[] startX = new float[3], startY = new float[3];
     }
 
     private GestureState gestureState = new GestureState();
@@ -391,6 +394,31 @@ public class TrackpadContext implements TouchContext {
         return actionIndex;
     }
 
+    /** Only the first two fingers have move contexts. Watch all three until the first lift,
+     * including batched samples and the final coordinates carried by POINTER_UP. */
+    public void observeThreeFingerTap(MotionEvent event, float scale) {
+        if (event.getPointerCount() != 3 || gestureState.moved) return;
+        if (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) {
+            for (int finger = 0; finger < 3; finger++) {
+                gestureState.startX[finger] = event.getX(finger);
+                gestureState.startY[finger] = event.getY(finger);
+            }
+            return;
+        }
+        int history = event.getHistorySize();
+        for (int i = 0; i <= history; i++) {
+            for (int finger = 0; finger < 3; finger++) {
+                float x = i == history ? event.getX(finger) : event.getHistoricalX(finger, i);
+                float y = i == history ? event.getY(finger) : event.getHistoricalY(finger, i);
+                if (Math.abs(x - gestureState.startX[finger]) * scale > tapSlop ||
+                        Math.abs(y - gestureState.startY[finger]) * scale > tapSlop) {
+                    gestureState.moved = true;
+                    return;
+                }
+            }
+        }
+    }
+
     private boolean isWithinTapBounds(int touchX, int touchY) {
         int xDelta = Math.abs(touchX - originalTouchX);
         int yDelta = Math.abs(touchY - originalTouchY);
@@ -420,6 +448,44 @@ public class TrackpadContext implements TouchContext {
         }
     }
 
+    /** Moves this context onto the finger now at its index after another one lifted, without a click. */
+    public void handOffPointer(int eventX, int eventY, long eventTime) {
+        originalTouchX = lastTouchX = eventX;
+        originalTouchY = lastTouchY = eventY;
+        pendingDeltaX = pendingDeltaY = 0;
+        lastMoveTime = eventTime;
+    }
+
+    /**
+     * A stationary three-finger tap clicks middle once when any finger lifts first. The handler calls
+     * this for the second or third finger; the primary finger keeps its existing touchDownEvent path.
+     */
+    public boolean middleTapAfterLift(long eventTime) {
+        if (cancelled || pointerCount != 2 || maxPointerCountInGesture != 3
+                || gestureState.moved || gestureState.middleClicked) {
+            return false;
+        }
+        long elapsed = eventTime - originalTouchTime;
+        boolean tapEligible = !gestureNonTap
+                && !gestureState.scrolled
+                && !confirmedMove
+                && !confirmedScroll
+                && !confirmedDrag
+                && !isDblClickPending
+                && !isClickPending
+                && elapsed > 0
+                && elapsed <= TAP_TIME_THRESHOLD;
+        if (!tapEligible) {
+            return false;
+        }
+        sendHeldMultiTapClick(MouseButtonPacket.BUTTON_MIDDLE);
+        isClickPending = false;
+        isDblClickPending = false;
+        confirmedDrag = false;
+        gestureState.middleClicked = true;
+        return true;
+    }
+
     @Override
     public boolean touchDownEvent(int eventX, int eventY, long eventTime, boolean isNewFinger) {
         if (moveScale != null) {
@@ -444,10 +510,11 @@ public class TrackpadContext implements TouchContext {
         if (isNewFinger) {
             // A completely new gesture has started.
             // Cancel any pending scroll->move transition.
-            clickedMiddle = false;
             gestureNonTap = false;
             if (pointerCount <= 1) {
                 gestureState.scrolled = false;
+                gestureState.middleClicked = false;
+                gestureState.moved = false;
             }
             handler.removeCallbacks(scrollTransitionRunnable);
             isScrollTransitioning = false;
@@ -482,14 +549,15 @@ public class TrackpadContext implements TouchContext {
                     && !isClickPending
                     && elapsed >= 0
                     && elapsed <= TAP_TIME_THRESHOLD;
-            if (pointerCount == 2 && maxPointerCountInGesture == 3 && !clickedMiddle && tapEligible) {
+            if (pointerCount == 2 && maxPointerCountInGesture == 3 && !gestureState.moved
+                    && !gestureState.middleClicked && tapEligible) {
                 sendHeldMultiTapClick(MouseButtonPacket.BUTTON_MIDDLE);
                 isClickPending = false;
                 isDblClickPending = false;
                 confirmedDrag = false;
-                clickedMiddle = true;
+                gestureState.middleClicked = true;
             // Second finger released, should trigger right click with a 100ms hold so polled games see it
-            } else if (pointerCount == 1 && maxPointerCountInGesture == 2 && !clickedMiddle && tapEligible) {
+            } else if (pointerCount == 1 && maxPointerCountInGesture == 2 && !gestureState.middleClicked && tapEligible) {
                 sendHeldMultiTapClick(MouseButtonPacket.BUTTON_RIGHT);
                 isClickPending = false;
                 isDblClickPending = false;
@@ -549,7 +617,7 @@ public class TrackpadContext implements TouchContext {
         }
         else if (isTap(eventTime)) {
             if (buttonIndex == MouseButtonPacket.BUTTON_MIDDLE) {
-                clickedMiddle = true;
+                gestureState.middleClicked = true;
             }
             clickFeedback();
             conn.sendMouseButtonDown(buttonIndex);
@@ -585,6 +653,7 @@ public class TrackpadContext implements TouchContext {
             long deltaTime = eventTime - lastMoveTime;
 
             checkForConfirmedMove(eventX, eventY);
+            if (confirmedMove) gestureState.moved = true;
 
             if (isDblClickPending) {
                 isDblClickPending = false;
@@ -731,6 +800,7 @@ public class TrackpadContext implements TouchContext {
     public void setPointerCount(int pointerCount) {
         if (pointerCount == 0) {
             gestureState.scrolled = false;
+            gestureState.middleClicked = false;
             handler.removeCallbacks(scrollTransitionRunnable);
             isScrollTransitioning = false;
         } else if (this.pointerCount == 2 && pointerCount == 1) {

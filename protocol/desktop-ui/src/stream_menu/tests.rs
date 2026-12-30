@@ -1,7 +1,15 @@
 use super::*;
 
 fn test_dock(a: &Available, saved: usize) -> Dock {
-    dock(a, saved, &model::Buttons::new(), &Gates::default())
+    dock(
+        a,
+        saved,
+        &model::Buttons::new(),
+        &Gates {
+            quick_suspend: a.suspend.is_some(),
+            ..Gates::default()
+        },
+    )
 }
 
 fn dock_tile_id(d: &Dock, module: Module, index: usize) -> Option<&'static str> {
@@ -33,7 +41,7 @@ fn a_button_runs_a_way_out_or_a_tile_the_user_gave_it() {
     );
     assert_eq!(dock_button_leave(&menu, Hotkey::Rb), None);
     assert_eq!(menu.hotkey(Hotkey::Rb), None);
-    assert_eq!(Page::ConfirmDisconnect.title(), tr("Disconnect"));
+    assert_eq!(Page::ConfirmDisconnect.title(), tr("Leave"));
 }
 
 #[test]
@@ -223,8 +231,16 @@ fn every_desktop_offer_is_a_tile_the_model_knows_with_a_label() {
         }
     ));
     assert!(
-        pc.rows.contains(&"image_clipboard_send") && pc.rows.contains(&"image_clipboard_receive")
+        !pc.rows.contains(&"image_clipboard_send") && !pc.rows.contains(&"image_clipboard_receive")
     );
+    let picture = d.page(Module::Picture).expect("Picture module");
+    assert!(picture.cards.iter().any(|cell| matches!(
+        cell,
+        Cell::Tile {
+            id: "overlay_page",
+            ..
+        }
+    )));
     assert_eq!(d.footer, ["close", "disconnect", "close_game"]);
     let rows: Vec<_> = d
         .pages
@@ -234,13 +250,10 @@ fn every_desktop_offer_is_a_tile_the_model_knows_with_a_label() {
     for expected in [
         "picture",
         "night_mode",
-        "image_clipboard_send",
-        "image_clipboard_receive",
         "usb_devices",
         "controller_settings",
         "guests",
         "controller_audio",
-        "export_statistics",
         "help",
         "reconnect",
         "end_host_session",
@@ -293,7 +306,7 @@ fn the_desktop_names_each_tile_as_the_model_and_android_do() {
         .collect();
     named.push((model::ADD, en("Add shortcut")));
     named.push((model::CLOSE, en("Return to stream")));
-    named.push(("disconnect", en("Disconnect")));
+    named.push(("disconnect", en("Leave")));
     named
         .extend([HostExit::CloseGame, HostExit::QuitApp].map(|exit| (exit_id(exit), exit.label())));
     let (english, german) = (
@@ -511,173 +524,126 @@ fn frame(
     (nodes, focus)
 }
 
-/// Quit game in the footer has danger's soft fill and ink.
-#[test]
-fn quit_game_in_the_footer_has_dangers_ink() {
-    crate::theme::own_palette();
+/// The row's tiles for a stream that offers `available`: the ones at the left of Return to stream, and the
+/// ones at its right.
+fn row_of(available: &Available, disconnect_quits: bool) -> [Vec<Item<'static>>; 2] {
     let ctx = egui::Context::default();
-    crate::theme::apply(&ctx);
-    let d = test_dock(&everything(), 0);
-    let input = || egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            vec2(1280.0, 800.0),
-        )),
-        ..Default::default()
+    let now = Box::leak(Box::new(Now {
+        sound: Some((false, "80%".into())),
+        screenshot: true,
+        picture: Some("40 Mbps".into()),
+    }));
+    let row = row(&ctx, &test_dock(available, 0), now, disconnect_quits, None);
+    [row.left, row.right]
+}
+
+fn ids(items: &[Item<'_>]) -> Vec<&'static str> {
+    items.iter().map(|item| item.id).collect()
+}
+
+/// What is switched while playing at the left, what leads on and the ways out at the right.
+#[test]
+fn the_row_has_the_quick_tiles_and_the_ways_out() {
+    let available = Available {
+        pc_keyboard: true,
+        ..everything()
     };
-    let mut output = ctx.run_ui(input(), |ui| {
-        egui::Window::new("Control Center")
-            .id(egui::Id::unique("footer-test"))
-            .title_bar(false)
-            // A window that fades in would dim every ink.
-            .fade_in(false)
-            .min_width(412.0)
-            .max_width(412.0)
-            .show(ui.ctx(), |ui| {
-                ui.set_width(412.0);
-                dock_footer(ui, &d, Some("Esc"));
-            });
-    });
-    for _ in 0..3 {
-        // No renderer takes the textures here, and egui refuses to drop them unasked.
-        output.textures_delta.clear();
-        output = ctx.run_ui(input(), |ui| {
-            egui::Window::new("Control Center")
-                .id(egui::Id::unique("footer-test"))
-                .title_bar(false)
-                // A window that fades in would dim every ink.
-                .fade_in(false)
-                .min_width(412.0)
-                .max_width(412.0)
-                .show(ui.ctx(), |ui| {
-                    ui.set_width(412.0);
-                    dock_footer(ui, &d, Some("Esc"));
-                });
-        });
-    }
-    output.textures_delta.clear();
-    fn walk(shape: &egui::Shape, quit_ink: &mut Option<egui::Color32>) {
-        match shape {
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, quit_ink)),
-            egui::Shape::Text(t) if t.galley.text() == "Quit game" => {
-                *quit_ink = Some(t.fallback_color)
-            }
-            _ => {}
-        }
-    }
-    let mut quit_ink = None;
-    output
-        .shapes
-        .iter()
-        .for_each(|c| walk(&c.shape, &mut quit_ink));
+    let [left, right] = row_of(&available, false);
     assert_eq!(
-        quit_ink,
-        Some(*crate::theme::ON_ERROR_CONTAINER),
-        "Quit game's words are danger's"
+        ids(&left),
+        [
+            "pc_keyboard",
+            SCREENSHOT,
+            "overlay",
+            "microphone",
+            MUTE_AUDIO
+        ]
     );
-}
-
-/// Disconnect and Quit game side by side in equal widths, under Return to stream; End session is
-/// not a third one.
-#[test]
-fn the_ways_out_sit_side_by_side_across_the_panel() {
-    crate::theme::own_palette();
-    let ctx = egui::Context::default();
-    crate::theme::apply(&ctx);
-    ctx.enable_accesskit();
-    let d = test_dock(&everything(), 0);
-    let mut nodes = Vec::new();
-    for _ in 0..4 {
-        nodes = frame(&ctx, |ui| {
-            dock_footer(ui, &d, Some("Esc"));
-        })
-        .0;
-    }
-    let find = |name: &str| {
-        nodes
-            .iter()
-            .find(|(label, _)| label.starts_with(name))
-            .map(|(_, r)| *r)
-            .unwrap_or_else(|| panic!("{name} in {nodes:#?}"))
+    assert_eq!(
+        ids(&right),
+        [PICTURE, "clipboard_send", MORE, "disconnect", "close_game"]
+    );
+    // What the stream can't do has no tile, not one that does nothing. The overlay is this device's own.
+    let [left, right] = {
+        let ctx = egui::Context::default();
+        let bare = test_dock(&Available::default(), 0);
+        let now = Now::default();
+        let row = row(&ctx, &bare, &now, false, None);
+        [ids(&row.left), ids(&row.right)]
     };
-    let (ret, disconnect, close) = (
-        find("Return to stream"),
-        find("Disconnect"),
-        find("Quit game"),
+    assert_eq!(left, ["overlay"]);
+    assert_eq!(right, [PICTURE, MORE, "disconnect"]);
+}
+
+/// Quit game stands in danger's tone and Leave does not; its keys are read out. End session is not a third
+/// way out on the row.
+#[test]
+fn the_ways_out_say_what_they_end() {
+    let [_, right] = row_of(&everything(), false);
+    let find = |id: &str| right.iter().find(|item| item.id == id);
+    // This PC closes the game by a command of its own, which takes the place of the classic one.
+    let (leave, quit) = (find("disconnect").unwrap(), find("close_game").unwrap());
+    assert_eq!((leave.label, leave.danger), (tr("Leave"), false));
+    assert_eq!((quit.label, quit.danger), (tr("Quit game"), true));
+    assert!(leave.keys.as_ref().is_some_and(|keys| !keys.is_empty()));
+    assert!(!right.iter().any(|item| item.id == "end_host_session"));
+    assert_eq!(row_leave("disconnect"), Some(Leave::Disconnect));
+    assert_eq!(
+        row_leave("close_game"),
+        Some(Leave::Exit(HostExit::CloseGame))
     );
-    assert!(
-        ret.bottom() <= disconnect.top() + 1.0,
-        "Return to stream sits above Disconnect"
-    );
-    assert!(
-        (close.top() - disconnect.top()).abs() < 1.0,
-        "one row: {close:?} beside {disconnect:?}"
-    );
-    assert!(
-        (close.width() - disconnect.width()).abs() < 1.5,
-        "equal widths"
-    );
-    assert!(
-        disconnect.right() < close.left(),
-        "Disconnect, then Quit game"
-    );
-    assert!(
-        !nodes
-            .iter()
-            .any(|(label, _)| label.starts_with("End session")),
-        "End session is under Power"
-    );
-    let spoken = nodes
-        .iter()
-        .find(|(label, _)| label.starts_with("Disconnect"))
-        .unwrap()
-        .0
-        .clone();
-    assert!(
-        spoken.starts_with("Disconnect, "),
-        "Disconnect's keys are read out: {spoken}"
-    );
+    assert_eq!(row_leave("quit_game"), Some(Leave::Exit(HostExit::QuitApp)));
+    // Return to stream asks nothing, and a tile that does something else is no way out.
+    assert_eq!(row_leave("close"), None);
+    assert_eq!(row_leave(MORE), None);
 }
 
 #[test]
-fn quitting_on_disconnect_shows_one_clear_exit_and_cancel_owns_initial_focus() {
-    crate::theme::own_palette();
-    let ctx = egui::Context::default();
-    crate::theme::apply(&ctx);
-    ctx.enable_accesskit();
+fn quitting_on_disconnect_shows_one_clear_exit() {
     for exits in [
         vec![],
         vec![HostExit::QuitApp],
         vec![HostExit::End, HostExit::CloseGame],
     ] {
-        let d = test_dock(
-            &Available {
-                exits,
-                ..everything()
-            },
-            0,
-        );
-        let mut nodes = Vec::new();
-        for _ in 0..3 {
-            nodes = frame(&ctx, |ui| {
-                assert!(dock_footer_with_policy(ui, &d, Some("Esc"), true).is_none());
-            })
-            .0;
-        }
-        let count = |text: &str| nodes.iter().filter(|(s, _)| s.starts_with(text)).count();
-        assert_eq!(count("Leave and quit"), 1);
-        assert_eq!(count("Return to stream"), 1);
-        assert_eq!(count("Disconnect") + count("Quit game"), 0);
+        let available = Available {
+            exits,
+            ..everything()
+        };
+        let [_, right] = row_of(&available, true);
+        let out: Vec<_> = right
+            .iter()
+            .filter(|item| row_leave(item.id).is_some())
+            .map(|item| (item.id, item.label, item.danger))
+            .collect();
+        assert_eq!(out, [("disconnect", tr("Quit game"), true)]);
     }
-    for quitting in [true, false] {
-        let mut focus = None;
-        for _ in 0..3 {
-            focus = frame(&ctx, |ui| {
-                assert!(confirm_disconnect(ui, quitting, true).is_none());
-            })
-            .1;
-        }
-        assert_eq!(focus.as_deref(), Some("Cancel"));
+}
+
+/// Leaving, ending the PC's game and updating the PC all ask first, in words that name what ends.
+#[test]
+fn every_way_out_asks_first() {
+    let update = Page::ConfirmUpdateHost {
+        version: "7.0.1".into(),
+    };
+    let asked = |page: &Page, quits: bool| page.question(quits).expect("it asks");
+    let leave = asked(&Page::ConfirmDisconnect, false);
+    assert_eq!(leave.yes, tr("Leave"));
+    assert!(leave.text.contains("won’t quit the game"));
+    let quits = asked(&Page::ConfirmDisconnect, true);
+    assert_eq!(quits.yes, tr("Quit game"));
+    assert!(quits.text.contains("Unsaved progress will be lost"));
+    for exit in [HostExit::CloseGame, HostExit::QuitApp] {
+        let quit = asked(&Page::Confirm(exit), false);
+        assert_eq!(quit.yes, tr("Quit game"));
+        assert_eq!(quit.text, tr(exit.confirm()));
+    }
+    let update = asked(&update, false);
+    assert_eq!(update.yes, tr("Update"));
+    assert!(update.text.contains("7.0.1"));
+    assert_eq!(Page::Confirm(HostExit::CloseGame).title(), tr("Quit game"));
+    // A page is no question.
+    for page in [Page::Grid, Page::Shortcuts, Page::Commands] {
+        assert_eq!(page.question(false), None);
     }
 }
 
@@ -691,6 +657,7 @@ fn the_saved_shortcuts_come_before_the_built_ins() {
     ctx.enable_accesskit();
     let mut saved = Shortcuts::default();
     saved.data.push(Shortcut {
+        steps: vec![],
         id: "s".into(),
         name: "Steam overlay".into(),
         keys: vec!["SHIFT".into(), "TAB".into()],
@@ -727,29 +694,6 @@ fn the_saved_shortcuts_come_before_the_built_ins() {
         reading_order(task_manager, add),
         "{task_manager:?} before {add:?}"
     );
-}
-
-/// Ending the PC's game asks first, with the focus on Cancel so A pressed twice never ends it.
-#[test]
-fn a_way_out_asks_first_with_cancel_focused() {
-    crate::theme::own_palette();
-    let ctx = egui::Context::default();
-    crate::theme::apply(&ctx);
-    ctx.enable_accesskit();
-    let (mut nodes, mut focus) = (Vec::new(), None);
-    for n in 0..3 {
-        let (all, focused) = frame(&ctx, |ui| {
-            assert_eq!(confirm(ui, HostExit::CloseGame, n == 0), None);
-        });
-        nodes.extend(all);
-        focus = focused.or(focus);
-    }
-    assert!(
-        nodes.iter().any(|(label, _)| label == tr("Quit game")),
-        "{nodes:#?}"
-    );
-    assert_eq!(focus.as_deref(), Some(tr("Cancel")));
-    assert_eq!(Page::Confirm(HostExit::CloseGame).title(), tr("Quit game"));
 }
 
 #[test]
@@ -942,12 +886,49 @@ fn pc_keyboard_tile_is_offered_on_desktop_and_assignable_to_controller_buttons()
 #[test]
 fn the_key_picker_keeps_eight_caps_where_they_fit_and_fewer_where_the_menu_is_narrow() {
     // A desktop menu: 8 caps of a 60-point label fit in 600 points.
-    assert_eq!(picker_columns(600.0, 60.0, 8.0), 8);
+    assert_eq!(picker_columns(600.0, 60.0, 8.0, 4.0), 8);
     // A TV's larger text in the same menu: Backspace at 110 points leaves room for 4.
-    assert_eq!(picker_columns(500.0, 110.0, 8.0), 4);
+    assert_eq!(picker_columns(500.0, 110.0, 8.0, 4.0), 4);
     // Never fewer than one, never more than eight.
-    assert_eq!(picker_columns(50.0, 200.0, 8.0), 1);
-    assert_eq!(picker_columns(5000.0, 10.0, 8.0), 8);
+    assert_eq!(picker_columns(50.0, 200.0, 8.0, 4.0), 1);
+    assert_eq!(picker_columns(5000.0, 10.0, 8.0, 4.0), 8);
+}
+
+/// The ring round a key cap has room on every side, on a TV too, where it is wider.
+#[test]
+fn a_key_caps_focus_ring_touches_no_other_cap() {
+    crate::theme::own_palette();
+    for tv in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::apply(&ctx);
+        crate::ui::safe_area::set_tv(&ctx, tv);
+        let mut saved = Shortcuts::default();
+        let mut draft = Draft::default();
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            (nodes, _) = frame(&ctx, |ui| {
+                editor(ui, &mut draft, &mut saved, false);
+            });
+        }
+        let caps: Vec<_> = format::PICKER
+            .iter()
+            .map(|key| {
+                let name = format::key_label_for_platform(key, HostPlatform::Windows);
+                let at = nodes.iter().find(|(label, _)| *label == name);
+                (at.unwrap_or_else(|| panic!("no cap {name}")).1, name)
+            })
+            .collect();
+        let reach = crate::ui::glass::focus_reach(&ctx);
+        for (i, (rect, name)) in caps.iter().enumerate() {
+            for (other, beside) in &caps[i + 1..] {
+                assert!(
+                    !rect.expand(reach).intersects(*other),
+                    "tv {tv}: the ring round {name} reaches {beside}"
+                );
+            }
+        }
+    }
 }
 
 /// A tile's button is named as the controller in hand labels it, and not at all without one.
@@ -971,4 +952,36 @@ fn tile_buttons_follow_the_controller_in_hand() {
         [None; 4],
         "a remote or a keyboard can't press them"
     );
+}
+
+/// Offered only with a Siri Remote, as a row the model keeps under Controller and never gives a button.
+#[test]
+fn the_siri_remote_switch_is_offered_only_with_its_state() {
+    let offered = |on| {
+        offers(&Available {
+            remote_pointer: on,
+            ..everything()
+        })
+        .into_iter()
+        .find(|offer| offer.id == "remote_pointer")
+    };
+    assert_eq!(offered(None), None);
+    assert_eq!(offered(Some(false)).and_then(|o| o.on), Some(false));
+    assert_eq!(offered(Some(true)).and_then(|o| o.on), Some(true));
+    let d = test_dock(
+        &Available {
+            remote_pointer: Some(false),
+            ..everything()
+        },
+        1,
+    );
+    assert!(
+        d.page(Module::Controller)
+            .unwrap()
+            .rows
+            .contains(&"remote_pointer")
+    );
+    assert!(ASSIGNABLE.iter().all(|(id, _)| *id != "remote_pointer"));
+    let tile = remote_pointer_tile(true);
+    assert_eq!((tile.id, tile.on), ("remote_pointer", Some(true)));
 }

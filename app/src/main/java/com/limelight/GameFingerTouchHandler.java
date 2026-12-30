@@ -79,9 +79,7 @@ final class GameFingerTouchHandler {
         if (!motionScaleValid || rw != cachedRefWidth || rh != cachedRefHeight
                 || vw != cachedViewWidth || vh != cachedViewHeight
                 || speed != cachedTrackpadSpeed || isotropic != cachedIsotropic) {
-            float[] scale = RelativeTouchContext.motionScale(rw, rh, vw, vh, speed, isotropic);
-            motionScaleCache[0] = scale[0];
-            motionScaleCache[1] = scale[1];
+            RelativeTouchContext.motionScale(rw, rh, vw, vh, speed, isotropic, motionScaleCache);
             cachedRefWidth = rw;
             cachedRefHeight = rh;
             cachedViewWidth = vw;
@@ -621,6 +619,9 @@ final class GameFingerTouchHandler {
         int eventY = (int)(event.getY(actionIndex) * coordScale + yOffset);
 
         TouchContext context = getTouchContext(actionIndex);
+        if (touchContextMap[0] instanceof TrackpadContext) {
+            ((TrackpadContext) touchContextMap[0]).observeThreeFingerTap(event, coordScale);
+        }
 
         switch (event.getActionMasked())
         {
@@ -636,8 +637,10 @@ final class GameFingerTouchHandler {
             break;
         case MotionEvent.ACTION_POINTER_UP:
         case MotionEvent.ACTION_UP:
+            boolean palm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0;
             if (context != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0) {
+                if (palm) {
                     context.cancelTouch();
                 }
                 else {
@@ -648,6 +651,10 @@ final class GameFingerTouchHandler {
             for (TouchContext touchContext : touchContextMap) {
                 touchContext.setPointerCount(event.getPointerCount() - 1);
             }
+            if (actionIndex > 0 && event.getPointerCount() == 3 && !palm
+                    && touchContextMap[0] instanceof TrackpadContext) {
+                ((TrackpadContext) touchContextMap[0]).middleTapAfterLift(event.getEventTime());
+            }
             if (context == null) {
                 return false;
             }
@@ -657,6 +664,14 @@ final class GameFingerTouchHandler {
                         (int)(event.getX(1) * coordScale + xOffset),
                         (int)(event.getY(1) * coordScale + yOffset),
                         event.getEventTime(), false);
+            }
+            if (actionIndex < touchContextMap.length && event.getPointerCount() > 2
+                    && touchContextMap[1] instanceof TrackpadContext) {
+                // The third finger shifts into index 1; its next move must not jump from the old finger's position.
+                ((TrackpadContext) touchContextMap[1]).handOffPointer(
+                        (int)(event.getX(2) * coordScale + xOffset),
+                        (int)(event.getY(2) * coordScale + yOffset),
+                        event.getEventTime());
             }
             break;
         case MotionEvent.ACTION_MOVE:

@@ -30,7 +30,7 @@ mod images;
 mod share;
 
 pub use images::SharedImages;
-pub use share::{SdlVulkan, ShareInfo, get_instance_proc_addr};
+pub use share::{FlowQueue, SdlVulkan, ShareInfo, get_instance_proc_addr};
 
 #[cfg(test)]
 use images::sharing;
@@ -105,6 +105,13 @@ pub fn note(line: &str) {
     }
 }
 
+/// Logs why the renderer is made without what either decoder needs of its device.
+pub fn note_without_halves(why: &str) {
+    note(&format!(
+        "the GPU renderer is made without PyroWave's Vulkan features or Vulkan video, so PyroWave GPU decoding will read its planes back and Vulkan video is not used: {why}"
+    ));
+}
+
 // The patched SDL's device properties (vendor/sdl3-src/patches/vulkan-interop.patch).
 const INSTANCE: &CStr = c"SDL.gpu.device.vulkan.instance";
 const PHYSICAL_DEVICE: &CStr = c"SDL.gpu.device.vulkan.physical_device";
@@ -118,6 +125,11 @@ pub const COMPUTE_QUEUE_PROPERTY: &CStr = c"SDL.gpu.device.create.vulkan.compute
 const COMPUTE_QUEUE: &CStr = c"SDL.gpu.device.vulkan.compute_queue";
 const COMPUTE_FAMILY: &CStr = c"SDL.gpu.device.vulkan.compute_queue_family_index";
 const COMPUTE_INDEX: &CStr = c"SDL.gpu.device.vulkan.compute_queue_index";
+/// Asks SDL for `VK_NV_optical_flow`'s feature and a queue of its own, for frame generation.
+pub const OPTICAL_FLOW_PROPERTY: &CStr = c"SDL.gpu.device.create.vulkan.optical_flow";
+/// That queue and its family, only when the device has them.
+const FLOW_QUEUE: &CStr = c"SDL.gpu.device.vulkan.optical_flow_queue";
+const FLOW_FAMILY: &CStr = c"SDL.gpu.device.vulkan.optical_flow_queue_family_index";
 /// Ours: the `Features` the renderer's device was created with, set by `RendererRequest::mark`.
 pub const FEATURES_PROPERTY: &CStr = c"nightjar.pyrowave.vulkan_features";
 /// Wraps a VkImage as an SDL GPU texture (the same patch).
@@ -302,6 +314,20 @@ impl Features {
         )
     }
 
+    /// The ones frame generation's optical flow needs (`crate::motion_search::vk_nv`): it submits
+    /// with vkQueueSubmit2 and orders its work with timeline semaphores.
+    fn flow() -> Self {
+        Self(
+            FEATURES
+                .iter()
+                .enumerate()
+                .filter(|(_, feature)| {
+                    matches!(feature.name, "synchronization2" | "timelineSemaphore")
+                })
+                .fold(0, |bits, (bit, _)| bits | 1 << bit),
+        )
+    }
+
     pub fn and(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
@@ -334,6 +360,8 @@ pub struct DeviceCaps {
     pub supported: Features,
     /// Its Vulkan video extensions, for FFmpeg's Vulkan video decoding (`crate::vulkan_video`).
     pub video: crate::vulkan_video::Extensions,
+    /// It has NVIDIA's optical flow engine (`crate::motion_search::vk_nv`).
+    pub flow: bool,
 }
 
 /// SDL's order of preference among Vulkan devices (the GPU renderer asks for performance).
@@ -443,6 +471,26 @@ pub fn plan_video_for(
     ))
 }
 
+/// Whether every device SDL could pick has the optical flow engine and what its use needs, so none is
+/// refused for it.
+fn plan_flow(devices: &[DeviceCaps]) -> bool {
+    let best = devices.iter().map(|device| rank(device.kind)).max();
+    best.is_some()
+        && devices
+            .iter()
+            .filter(|device| Some(rank(device.kind)) == best)
+            .all(|device| {
+                device.flow
+                    && device.api >= vk::API_VERSION_1_3
+                    && Features::flow().without(device.supported).is_empty()
+            })
+}
+
+/// Whether a GPU renderer that is asked for optical flow gets it on this device's cards.
+pub fn flow_devices() -> bool {
+    query_devices().is_ok_and(|devices| plan_flow(&devices))
+}
+
 /// The video extensions the GPU renderer's request would ask for (`plan_video` of the devices the
 /// loader lists), or why Vulkan video cannot be used: a plan without the video decoding extensions
 /// (the CUDA interop ones alone) is no Vulkan video.
@@ -526,15 +574,18 @@ pub unsafe fn caps_of(instance: &ash::Instance, device: vk::PhysicalDevice) -> D
         supported: chain.features(),
         // SAFETY: Caller guarantees `instance` and `device` are valid Vulkan handles.
         video: unsafe { crate::vulkan_video::extensions_of(instance, device) },
+        // SAFETY: as above.
+        flow: unsafe { crate::motion_search::vk_nv::engine(instance, device) }.is_ok(),
     }
 }
 
-/// The Vulkan options the renderer is created with so the decoders can share its device: PyroWave's
-/// features, and the Vulkan video extensions with SDL's extra decode queues for FFmpeg
-/// (`crate::vulkan_video`).
+/// The Vulkan options the renderer is created with so the decoders and frame generation can share its
+/// device: PyroWave's features, the Vulkan video extensions with SDL's extra decode queues for FFmpeg
+/// (`crate::vulkan_video`), and NVIDIA's optical flow.
 pub struct RendererRequest {
     features: Features,
     video: crate::vulkan_video::Extensions,
+    flow: bool,
     chain: Box<Chain>,
     extensions: Vec<*const std::ffi::c_char>,
     options: SDL_GPUVulkanOptions,
@@ -543,9 +594,19 @@ pub struct RendererRequest {
 impl RendererRequest {
     /// The request for the devices the loader lists, with PyroWave's half when `pyrowave` and
     /// Vulkan video's when `video`, or why the renderer should not make it. Either half is asked
-    /// for without the other, the reason for a missing one in the log.
-    pub fn new(pyrowave: bool, video: bool) -> Result<Box<Self>, String> {
-        let devices = query_devices()?;
+    /// for without the other, the reason for a missing one in the log. With `flow`, frame
+    /// generation's optical flow comes on top where the devices have it, with either half or alone.
+    pub fn new(pyrowave: bool, video: bool, flow: bool) -> Result<Box<Self>, String> {
+        Self::of(&query_devices()?, pyrowave, video, flow)
+    }
+
+    /// [`Self::new`] for these devices.
+    fn of(
+        devices: &[DeviceCaps],
+        pyrowave: bool,
+        video: bool,
+        flow: bool,
+    ) -> Result<Box<Self>, String> {
         // The video extensions unless NIGHTJAR_VULKAN_VIDEO=0, the import ones unless VAAPI's
         // pictures are not to be mapped.
         let wanted = crate::vulkan_video::Extensions::wanted(
@@ -554,16 +615,36 @@ impl RendererRequest {
                 std::env::var_os(crate::vulkan_video::MAP_ENVIRONMENT).as_deref(),
             ),
         );
-        let (features, video) = Self::halves(
-            pyrowave.then(|| plan(&devices)),
-            video.then(|| plan_video_for(&devices, wanted)),
-        )?;
+        let flow = flow && plan_flow(devices);
+        let halves = Self::halves(
+            pyrowave.then(|| plan(devices)),
+            video.then(|| plan_video_for(devices, wanted)),
+        );
+        let (mut features, video) = match halves {
+            Err(why) if flow => {
+                if pyrowave || video {
+                    note_without_halves(&why);
+                }
+                Default::default()
+            }
+            halves => halves?,
+        };
+        if flow {
+            features.0 |= Features::flow().0;
+        }
         let mut chain = Chain::new();
         chain.enable(features);
-        let extensions = video.names().iter().map(|name| name.as_ptr()).collect();
+        let extensions = video
+            .names()
+            .iter()
+            .map(|name| name.as_ptr())
+            // Its feature and queue are the patched SDL's part (`OPTICAL_FLOW_PROPERTY`).
+            .chain(flow.then_some(crate::motion_search::vk_nv::EXTENSION.as_ptr()))
+            .collect();
         let mut request = Box::new(Self {
             features,
             video,
+            flow,
             chain,
             extensions,
             options: SDL_GPUVulkanOptions::default(),
@@ -632,6 +713,11 @@ impl RendererRequest {
     /// also asks SDL for its decode queues (`crate::vulkan_video::DECODE_QUEUES_PROPERTY`).
     pub fn video(&self) -> crate::vulkan_video::Extensions {
         self.video
+    }
+
+    /// Whether it asks for optical flow, so SDL has to be asked for its queue.
+    pub fn flow(&self) -> bool {
+        self.flow
     }
 
     /// For `SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER`; valid while the request lives.

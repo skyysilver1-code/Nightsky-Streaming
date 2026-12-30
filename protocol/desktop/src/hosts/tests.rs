@@ -9,6 +9,7 @@ mod classic_and_links;
 mod covers;
 mod found;
 mod from_moonlight;
+mod launch_monitors;
 mod moved_addresses;
 mod power_and_invites;
 mod services;
@@ -1542,6 +1543,24 @@ pub(super) fn send(hosts: &mut Hosts, event: Event) {
 }
 
 #[test]
+fn a_hosts_networks_epoch_change_asks_for_its_addresses_again() {
+    let mut hosts = Hosts::without_discovery(vec![paired_record("uid")], Arc::new(|| {}));
+    let id = hosts.list[0].id;
+    let epoch = |value: u64| {
+        let xml = format!(
+            "<?xml version=\"1.0\"?><root status_code=\"200\"><hostname>PC</hostname><uniqueid>uid</uniqueid><HttpsPort>47984</HttpsPort><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state><RustHostVersion>3.0.0</RustHostVersion><PrivateNetworksEpoch>{value}</PrivateNetworksEpoch></root>"
+        );
+        ServerInfo::parse(&xml, 47989).unwrap()
+    };
+    info_lands(&mut hosts, id, epoch(1));
+    hosts.get_mut(id).unwrap().internet_read = Some(Instant::now());
+    info_lands(&mut hosts, id, epoch(1));
+    assert!(hosts.get(id).unwrap().internet_read.is_some());
+    info_lands(&mut hosts, id, epoch(2));
+    assert!(hosts.get(id).unwrap().internet_read.is_none());
+}
+
+#[test]
 fn wait_quits_blocks_until_inflight_quit_guard_finishes() {
     let mut hosts = Hosts::without_discovery(vec![], Arc::new(|| {}));
     assert!(!hosts.has_pending_quits());
@@ -1566,8 +1585,7 @@ fn wait_quits_blocks_until_inflight_quit_guard_finishes() {
     assert!(!hosts.has_pending_quits());
 }
 
-#[test]
-fn game_info_keys_removed_clears_cached_facts_and_retries_failed_entries() {
+fn hosts_with_igdb() -> Hosts {
     struct NoopHttp;
     impl crate::game_info::Http for NoopHttp {
         fn send(&self, _: &nightjar_policy::game_info::job::Request) -> crate::game_info::Answer {
@@ -1578,8 +1596,67 @@ fn game_info_keys_removed_clears_cached_facts_and_retries_failed_entries() {
             }
         }
     }
-
     let mut hosts = Hosts::without_discovery(vec![], Arc::new(|| {}));
+    let keys = nightjar_policy::game_info::job::Keys {
+        igdb_client_id: "id".into(),
+        igdb_client_secret: "secret".into(),
+        ..Default::default()
+    };
+    hosts.game_info = Some(Arc::new(crate::game_info::GameInfo::new(
+        &std::env::temp_dir().join("nightjar-game-info-unused"),
+        keys,
+        Box::new(NoopHttp),
+    )));
+    hosts
+}
+
+#[cfg(not(feature = "demo-library"))]
+#[test]
+fn an_igdb_failure_does_not_disable_or_undo_a_steam_lookup() {
+    use nightjar_policy::game_info::cache::{Facts, Outcome, Record};
+
+    let mut hosts = hosts_with_igdb();
+    let failed = Record {
+        key: "steam:7".into(),
+        info: Outcome::Failed,
+        ..Default::default()
+    };
+    Arc::make_mut(&mut hosts.facts_asked).insert(failed.key.clone());
+    hosts.game_info_landed(failed.clone());
+    assert!(hosts.facts_asked.contains("steam:7"));
+    hosts.store_lookup(7, true);
+    assert!(matches!(
+        hosts.events.recv_timeout(Duration::from_secs(5)),
+        Ok(Event::StoreFacts {
+            id: 7,
+            fetch: true,
+            ..
+        })
+    ));
+    let chosen = Facts {
+        steam_id: Some(7),
+        genres: vec!["Racing".into()],
+        ..Default::default()
+    };
+    hosts.store_facts_landed(7, true, Some(Box::new(chosen.clone())));
+    hosts.game_info_landed(failed);
+    assert_eq!(hosts.facts.get("steam:7"), Some(&chosen));
+    hosts.set_game_info_keys(Default::default());
+    hosts.game_info_landed(Record {
+        key: "steam:8".into(),
+        facts: Some(Facts {
+            genres: vec!["Adventure".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert!(!hosts.facts.contains_key("steam:8"));
+    assert_eq!(hosts.facts.get("steam:7"), Some(&chosen));
+}
+
+#[test]
+fn game_info_keys_removed_clears_cached_facts_and_retries_failed_entries() {
+    let mut hosts = hosts_with_igdb();
     Arc::make_mut(&mut hosts.facts).insert(
         "entry-1".into(),
         nightjar_policy::game_info::cache::Facts {
@@ -1602,16 +1679,6 @@ fn game_info_keys_removed_clears_cached_facts_and_retries_failed_entries() {
     assert!(!hosts.facts_asked.contains("entry-1"));
     assert!(!hosts.facts.contains_key("entry-1"));
 
-    let keys = nightjar_policy::game_info::job::Keys {
-        igdb_client_id: "id".into(),
-        igdb_client_secret: "secret".into(),
-        ..Default::default()
-    };
-    hosts.game_info = Some(Arc::new(crate::game_info::GameInfo::new(
-        &std::env::temp_dir().join("nightjar-game-info-unused"),
-        keys,
-        Box::new(NoopHttp),
-    )));
     Arc::make_mut(&mut hosts.facts).insert(
         "entry-2".into(),
         nightjar_policy::game_info::cache::Facts {

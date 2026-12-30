@@ -282,6 +282,12 @@ public class MediaCodecDirectHdr10PlusTest {
             assertEquals(2, FakeCodec.parameters.size());
             assertArrayEquals(HDR10_PLUS_T35_B,
                     FakeCodec.parameters.get(1).getByteArray(MediaCodec.PARAMETER_KEY_HDR10_PLUS_INFO));
+
+            // The PC stops measuring: frames without metadata are static HDR10.
+            byte[] slice = java.util.Arrays.copyOfRange(auB, auB.length - 6, auB.length);
+            MediaCodecHdrControl.noteDirectHdr10Plus(renderer, null, slice, slice.length);
+            assertEquals(2, FakeCodec.parameters.size());
+            assertFalse(MediaCodecHdrControl.directPassesHdr10Plus(renderer));
         }
     }
 
@@ -325,7 +331,28 @@ public class MediaCodecDirectHdr10PlusTest {
             assertTrue(renderer.directHdr10PlusOutputConfirmed);
             assertTrue(MediaCodecHdrControl.directPassesHdr10Plus(renderer));
             assertEquals("hdr10+ direct (refused/out)", MediaCodecOverlayReport.describeDirectHdr10Plus(renderer));
+            checkReturnToStaticHdr(renderer, tuA, 3);
+            byte[] present = renderer.directHdr10PlusNoted;
+            MediaCodecHdrControl.noteDirectHdr10Plus(renderer, null, tuB, tuB.length);
+            assertSame("in-band delivery needs no payload copy", present, renderer.directHdr10PlusNoted);
+            assertEquals(0, FakeCodec.parameters.size());
         }
+    }
+
+    private static void checkReturnToStaticHdr(MediaCodecDecoderRenderer renderer, byte[] dynamic, int sliceSize) {
+        byte[] plain = java.util.Arrays.copyOfRange(dynamic, dynamic.length - sliceSize, dynamic.length);
+        // Some decoders never send another format change.
+        MediaCodecHdrControl.noteDirectHdr10Plus(renderer, null, plain, plain.length);
+        assertFalse(MediaCodecHdrControl.directPassesHdr10Plus(renderer));
+        assertNull(MediaCodecOverlayReport.describeDirectHdr10Plus(renderer));
+        renderer.framePresenter.onOutputFormatChanged(MediaFormat.createVideoFormat("video/raw", 2388, 1080));
+        assertFalse(MediaCodecHdrControl.directPassesHdr10Plus(renderer));
+        MediaCodecHdrControl.noteDirectHdr10Plus(renderer, ByteBuffer.wrap(dynamic), null, dynamic.length);
+        assertTrue(MediaCodecHdrControl.directPassesHdr10Plus(renderer));
+        renderer.framePresenter.onOutputFormatChanged(outputWith(2388, new byte[0]));
+        assertFalse(MediaCodecHdrControl.directPassesHdr10Plus(renderer));
+        MediaCodecHdrControl.noteDirectHdr10Plus(renderer, null, dynamic, dynamic.length);
+        assertTrue(MediaCodecHdrControl.directPassesHdr10Plus(renderer));
     }
 
     @Test
@@ -394,6 +421,8 @@ public class MediaCodecDirectHdr10PlusTest {
             output.setByteBuffer(MediaFormat.KEY_HDR10_PLUS_INFO, ByteBuffer.wrap(HDR10_PLUS_T35_A));
             renderer.framePresenter.onOutputFormatChanged(output);
             assertEquals("hdr10+ direct (sei/param/profile/out)", MediaCodecOverlayReport.describeDirectHdr10Plus(renderer));
+            checkReturnToStaticHdr(renderer, auA, 6);
+            assertEquals(2, FakeCodec.parameters.size());
         }
     }
 
@@ -427,6 +456,31 @@ public class MediaCodecDirectHdr10PlusTest {
             assertTrue(renderer.packedHdr10Plus);
             renderer.setAnnouncedHdrFormat(0);
             assertFalse(renderer.packedHdr10Plus);
+        }
+    }
+
+    @Test
+    public void aPcThatStopsMeasuringLeavesNoOldVulkanSceneBehind() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = createRenderer(activity.get(), HdrFormatChoice.AUTO);
+            ReflectionHelpers.setField(renderer, "videoFormat", MoonBridge.VIDEO_FORMAT_H265_MAIN10);
+            List<byte[]> noted = new ArrayList<>();
+            VulkanRendererBridge vulkan = new VulkanRendererBridge(0L) {
+                @Override public void noteHdr10Plus(long hostPtsUs, byte[] t35) {
+                    noted.add(t35);
+                }
+            };
+            byte[] au = hevcAuWithHdr10Plus(HDR10_PLUS_T35_A);
+            renderer.vulkanHelper.noteVulkanHdr10Plus(vulkan, 1000, null, au, au.length);
+            assertEquals(1, noted.size());
+            assertArrayEquals(HDR10_PLUS_T35_A, noted.get(0));
+
+            byte[] slice = java.util.Arrays.copyOfRange(au, au.length - 6, au.length);
+            renderer.vulkanHelper.noteVulkanHdr10Plus(vulkan, 2000, null, slice, slice.length);
+            assertEquals(2, noted.size());
+            assertNull(noted.get(1));
+            renderer.vulkanHelper.noteVulkanHdr10Plus(vulkan, 3000, null, slice, slice.length);
+            assertEquals("no repeated clear", 2, noted.size());
         }
     }
 

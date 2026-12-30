@@ -8,6 +8,7 @@
 //! combos and the stream menu's controller mouse switch are ported from Moonlight V+ PC
 //! (qiin2333/moonlight-qt).
 
+use crate::controller_layers::MappingLayers;
 use crate::pads_view::{PadEntry, PadsView};
 use crate::strings::{en, trf};
 use nightjar_core::input::InputQueue;
@@ -18,17 +19,21 @@ use sdl3_sys::everything::*;
 
 pub use crate::gamepad_types::*;
 
+#[cfg(target_os = "macos")]
+mod apple_puck;
 mod arbitration;
 mod arrival;
 mod audio;
 mod controls;
 pub(crate) mod pad;
 mod protocol;
+mod steam_deck_grips;
 mod steam_deck_imu;
 #[cfg(any(target_os = "ios", target_os = "tvos", test))]
 pub(crate) mod trigger_modes;
 
 pub use pad::Pad;
+pub use protocol::LaunchControllers;
 
 #[cfg(test)]
 use pad::GUIDE_TAP;
@@ -37,6 +42,35 @@ pub(crate) use protocol::{HOST_RUMBLE_MS, device_motion};
 #[cfg(test)]
 use protocol::{describe, trigger_effect};
 use protocol::{send_battery, send_state};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TriggerSide {
+    pub(super) mode: u8,
+    pub(super) params: [u8; 10],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ControllerTriggers {
+    pub(super) left: Option<TriggerSide>,
+    pub(super) right: Option<TriggerSide>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TriggerMemory(pub(super) [ControllerTriggers; MAX_PADS]);
+
+impl Default for TriggerMemory {
+    fn default() -> Self {
+        Self([ControllerTriggers::default(); MAX_PADS])
+    }
+}
+
+impl TriggerMemory {
+    fn forget(&mut self, slot: u8) {
+        if let Some(triggers) = self.0.get_mut(usize::from(slot)) {
+            *triggers = ControllerTriggers::default();
+        }
+    }
+}
 
 /// Why [`Gamepads::added`] left a controller out.
 #[derive(Debug, PartialEq)]
@@ -76,7 +110,10 @@ pub struct Gamepads {
     /// iPhone and iPad: the device's own gyro stands in for player one's ("Use device motion
     /// sensors" with Motion controls).
     device_motion: bool,
+    /// The main mappings, by controller model. A stream's own are over them in `layers`.
     pub mappings: std::collections::BTreeMap<String, Mapping>,
+    /// The PC's and the game's remaps of the stream these controllers play ([`Self::set_layers`]).
+    layers: MappingLayers,
     back_opens_menu: bool,
     quit_combo: crate::config::GamepadQuitCombo,
     /// The settings' "Buttons to show/hide the Control Center" (Start+Back unless chosen otherwise).
@@ -93,7 +130,10 @@ pub struct Gamepads {
     /// The picture's lines the controller mouse's speed goes by ([`Self::set_mouse_lines`]).
     mouse_lines: i32,
     touchpad_as_mouse: bool,
-    disable_rumble: bool,
+    /// Feedback is held back while the stream menu, focus or streaming state does not allow it.
+    feedback_suppressed: std::cell::Cell<bool>,
+    /// The last adaptive trigger effect per controller number, kept while feedback is off.
+    trigger_memory: std::cell::RefCell<TriggerMemory>,
     rumble_feel: nightjar_policy::rumble::RumbleFeel,
     /// How long Guide is held to open the stream menu; None: Guide always goes to the PC.
     guide_hold: Option<std::time::Duration>,
@@ -123,11 +163,15 @@ pub struct Gamepads {
     /// Controllers whose Bluetooth audio stopped this stream ([`Self::reap_bt_audio`]): not
     /// opened again until they reconnect (a new instance id) or the next stream starts.
     bt_audio_failed: Vec<SDL_JoystickID>,
-    /// Direct `SDL_hid_*` driver for physical Steam Controller (2026) (`28de:1302`/`1304`).
+    /// Direct HID driver for the Steam Controller (2026) over USB, Bluetooth and wireless receivers.
     sc26: crate::steam_controller_2026::Sc26Manager,
     /// When `true` (`settings.controllers == false`), SC26 HID is never opened so Lizard Mode
     /// stays untouched.
     sc26_disabled: bool,
+    /// Force a scan on the next poll, where a duplicate Steam virtual pad can be released.
+    sc26_rescan: bool,
+    #[cfg(target_os = "macos")]
+    apple_puck: apple_puck::State,
     /// Split screen's other side reads the Steam Controllers (2026): every set of controllers
     /// opens all of them, and two would play them on both PCs.
     sc26_elsewhere: bool,
@@ -142,6 +186,7 @@ pub struct Gamepads {
     /// Backoff state for failed Steam Deck `hidraw` IMU probes so repeated `assign_slots()` calls
     /// never rescan `/sys/class/hidraw` or stall in `/dev/hidraw*` `poll()`.
     deck_imu_probe: steam_deck_imu::DeckImuProbeBackoff,
+    deck_search: Option<steam_deck_imu::DeckSearch>,
     /// Last live-sending state reported to direct Steam Deck hidraw readers so on-demand attaches
     /// inherit it immediately instead of waiting a frame.
     deck_imu_sending: bool,
@@ -390,12 +435,32 @@ impl Gamepads {
         self.sc26_elsewhere = elsewhere;
     }
 
-    /// A set of controllers for split screen's second side, none in it yet. This set keeps the
-    /// Steam Controllers (2026). The sides change places, so the new set can be the app's own once
-    /// split screen is over: it gets the waker that lets those controllers wake the launcher too.
+    /// The PC's and the game's remaps, over the main mappings from here on, for the controllers
+    /// connected and those that come. Set as a stream begins; empty when it is over, so none of
+    /// them reaches the launcher or the next game.
+    pub fn set_layers(&mut self, layers: MappingLayers) {
+        if self.layers == layers {
+            return;
+        }
+        self.layers = layers;
+        for pad in &mut self.pads {
+            pad.mapping = self.layers.resolve(&pad.key, self.mappings.get(&pad.key));
+        }
+        self.refresh_sc26_mappings();
+        // The Steam Deck's own reader has a copy of the mapping, and may be needed only now.
+        self.deck_imu_probe.reset();
+        self.refresh_deck_imu();
+    }
+
+    /// A set of controllers for split screen's second side, none in it yet and without remaps of its
+    /// own until its stream begins. This set keeps the Steam Controllers (2026). The sides change
+    /// places, so the new set can be the app's own once split screen is over: it gets the waker that
+    /// lets those controllers wake the launcher too.
     pub fn for_second_side(&self, settings: &crate::config::Settings) -> Self {
         let mut pads = Self {
             mappings: self.mappings.clone(),
+            #[cfg(target_os = "macos")]
+            apple_puck: self.apple_puck.for_second_side(),
             ..Self::default()
         };
         pads.set_sc26_waker(self.sc26.waker());
@@ -416,6 +481,19 @@ impl Gamepads {
             others.removed(id);
             plug_in(self, id);
         }
+        #[cfg(windows)]
+        {
+            for mut sp in others.suspended_pads.drain(..) {
+                sp.reset_stream_state();
+                self.suspended_pads.push(sp);
+            }
+            self.paused.append(&mut others.paused);
+            self.sdl_suspended |= others.sdl_suspended;
+        }
+        #[cfg(target_os = "macos")]
+        for id in std::mem::take(&mut others.apple_puck.held) {
+            self.hold_apple_puck(id);
+        }
         self.leave_sc26(false);
     }
 
@@ -432,6 +510,8 @@ impl Gamepads {
         self.sc26_disabled = !settings.controllers || !direct_allowed || self.sc26_elsewhere;
         if self.sc26_disabled {
             self.sc26.close_all();
+            #[cfg(target_os = "macos")]
+            self.release_direct_puck();
             self.sc26_events.clear();
             self.sc26_pointer_events.clear();
         }
@@ -447,7 +527,6 @@ impl Gamepads {
         self.mouse_fixed_step = settings.mouse_fixed_step;
         self.mouse_emulation_sensitivity = settings.mouse_emulation_sensitivity;
         self.touchpad_as_mouse = settings.gamepad_touchpad_as_mouse;
-        self.disable_rumble = settings.disable_rumble;
         self.rumble_feel = settings.rumble_feel;
         let pad_settings = PadSettings::from(settings);
         (self.back_as_guide, self.dead_zones) =
@@ -460,7 +539,11 @@ impl Gamepads {
         self.forced_ctype = forced_ctype;
         self.sc26.set_forced_ctype(forced_ctype);
         self.assign_slots();
-        self.guide_hold = (settings.guide_hold_ms > 0)
+        self.guide_hold = (settings.guide_hold_ms > 0
+            && !nightjar_policy::radial_wheel::suppresses_guide_menu_hold(
+                settings.gamepad_radial_wheel,
+                settings.gamepad_radial_wheel_button,
+            ))
             .then(|| std::time::Duration::from_millis(u64::from(settings.guide_hold_ms)));
         if self.guide_hold.is_none() {
             // Turned off mid-press: the held Guide is forgotten (the PC never had it), a tap still goes up on the tick.
@@ -480,6 +563,19 @@ impl Gamepads {
     /// True while at least one physical SC26 HID controller is currently linked and active.
     pub fn has_sc26(&self) -> bool {
         self.sc26.count() > 0
+    }
+
+    /// Whether host feedback (haptic PCM and adaptive triggers) may reach the controllers now.
+    pub(crate) fn set_feedback_allowed(&self, allowed: bool) {
+        if allowed {
+            if self.feedback_suppressed.replace(false) {
+                self.replay_trigger_effects();
+            }
+        } else if !self.feedback_suppressed.get() {
+            // The other side can open the split-screen selector without this
+            // side opening a menu. Release persistent effects on either path.
+            self.stop_rumble();
+        }
     }
 
     /// True while direct SC26 HID owns a linked physical Steam Controller and must suppress
@@ -576,6 +672,17 @@ impl Gamepads {
             // Claimed directly by the SC26 HID driver so SDL does not open a duplicate handle.
             // Keep Lizard Mode untouched when controllers are disabled.
             if !self.sc26_disabled {
+                #[cfg(target_os = "macos")]
+                if self.pads.iter().any(|pad| pad.apple_puck) {
+                    self.sc26_rescan = true;
+                    return Ok(());
+                }
+                if self.pads.iter().any(|pad| pad.is_steam_virtual()) {
+                    // Only the poll and pre-launch paths can evict the virtual pad before
+                    // assigning slots. Scanning here would leave a lone controller on player 2.
+                    self.sc26_rescan = true;
+                    return Ok(());
+                }
                 let used: Vec<u8> = self.pads.iter().map(|p| p.index).collect();
                 let _ = self.sc26.scan(
                     &self.arbitration,
@@ -593,6 +700,17 @@ impl Gamepads {
                 "nightjar: controller {}: ignoring Steam Virtual Gamepad (28de:11ff) while physical Steam Controller HID is active",
                 id.0
             );
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        let apple_puck = Self::is_apple_puck_id(id);
+        #[cfg(target_os = "macos")]
+        if apple_puck && self.direct_puck_linked() {
+            eprintln!(
+                "nightjar: controller {}: ignoring Apple's copy of the Steam Controller Puck, which Nightjar reads itself",
+                id.0
+            );
+            self.hold_apple_puck(id);
             return Ok(());
         }
         let mut used: Vec<u8> = self.pads.iter().map(|p| p.index).collect();
@@ -642,7 +760,7 @@ impl Gamepads {
             format!("name:{}", sdl_name.as_deref().unwrap_or(UNNAMED))
         };
         let name = sdl_name.unwrap_or_else(|| crate::strings::tr(UNNAMED).to_owned());
-        let mapping = self.mappings.get(&key).cloned().unwrap_or_default();
+        let mapping = self.layers.resolve(&key, self.mappings.get(&key));
         // SAFETY: the gamepad opened above; read-only queries.
         let has_touchpad_click = unsafe {
             matches!(
@@ -664,6 +782,8 @@ impl Gamepads {
             raw_axes: [0; 6],
             usb_id: (vendor, product),
             steam_virtual,
+            #[cfg(target_os = "macos")]
+            apple_puck,
             c_down: false,
             mouse: crate::controller_mouse::Mouse::default(),
             touchpad: crate::controller_mouse::Touchpad::default(),
@@ -673,6 +793,7 @@ impl Gamepads {
             ls: (0, 0),
             rs: (0, 0),
             motion_rates: Default::default(),
+            game_light: Default::default(),
             announced: false,
             refused: false,
             has_touchpad_click,
@@ -710,6 +831,8 @@ impl Gamepads {
         id: SDL_JoystickID,
         queue: Option<&mut InputQueue>,
     ) -> Option<u8> {
+        #[cfg(target_os = "macos")]
+        self.apple_puck.held.retain(|held| *held != id);
         self.paused.retain(|(paused, _)| *paused != id);
         self.opened_at.retain(|(opened, _)| *opened != id);
         self.bt_audio_failed.retain(|failed| *failed != id);
@@ -729,6 +852,16 @@ impl Gamepads {
         pad.deck_imu = None;
         // SAFETY: a gamepad we opened.
         unsafe { SDL_CloseGamepad(pad.handle) };
+        // The game's trigger effects were for this controller, not for the one that takes its number.
+        if let Some(slot) = slot
+            && !self.pads.iter().any(|pad| pad.slot() == Some(slot))
+        {
+            self.trigger_memory.borrow_mut().forget(slot);
+        }
+        #[cfg(target_os = "macos")]
+        if self.apple_puck.removing_duplicates {
+            return slot;
+        }
         self.assign_slots();
         slot
     }
@@ -768,6 +901,15 @@ impl Gamepads {
             .is_none_or(|p| p.raw_buttons == 0 && !p.back_waiting && matches!(p.guide, Guide::Up))
     }
 
+    fn refresh_sc26_mappings(&mut self) {
+        let settings = self.pad_settings();
+        for sc in self.sc26.controllers_mut() {
+            let key = sc.key();
+            sc.mapping = self.layers.resolve(&key, self.mappings.get(&key));
+            sc.settings = settings;
+        }
+    }
+
     /// The gamepad slots this host takes: [`Self::limit`], or every one before a stream.
     pub fn controller_limit(&self) -> u8 {
         self.limit.unwrap_or(MAX_PADS as u8)
@@ -777,6 +919,7 @@ impl Gamepads {
     /// host has no slot for it. A refused pad moves into the first slot an in-limit controller
     /// leaves, so unplugging one starts a controller the host refused for the rest of the stream.
     fn assign_slots(&mut self) {
+        self.refresh_sc26_mappings();
         #[cfg(test)]
         {
             self.assign_slots_calls += 1;
@@ -814,6 +957,9 @@ impl Gamepads {
                 let Some(slot) = (0..usize::from(limit)).find(|&slot| !taken[slot]) else {
                     pad.refused = true;
                     pad.announced = false;
+                    // Nor does it play as the PC's mouse.
+                    pad.mouse = Default::default();
+                    pad.touchpad = Default::default();
                     continue;
                 };
                 pad.index = slot as u8;
@@ -1023,18 +1169,22 @@ impl Gamepads {
             match kind {
                 SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP => {
                     let b = event.gbutton;
+                    let peers = self.peers(b.which, queue.controller_identity());
                     let pad = self.find(b.which)?;
+                    if let Some(imu) = &pad.deck_imu {
+                        imu.steam_button(b.button, b.down, b.timestamp);
+                    }
                     pad::watch(&mut pad.shortcut_gate, rules, pad.raw_buttons);
                     if i32::from(b.button) == SDL_GAMEPAD_BUTTON_MISC2.0 {
                         // The Switch 2 controllers' C button: not mapped, sent as itself.
                         if pad.c_down != b.down {
                             if b.down && pad.pass_select_on(rules, std::time::Instant::now()) {
                                 pad.update_with(pad_settings, forced_ctype);
-                                send_state(pad, mask, queue);
+                                send_state(pad, peers, mask, queue);
                             }
                             pad.c_down = b.down;
                             pad.update_with(pad_settings, forced_ctype);
-                            send_state(pad, mask, queue);
+                            send_state(pad, peers, mask, queue);
                         }
                         return None;
                     }
@@ -1042,7 +1192,9 @@ impl Gamepads {
                         return None;
                     }
                     if touchpad_as_mouse && i32::from(b.button) == SDL_GAMEPAD_BUTTON_TOUCHPAD.0 {
-                        pad.touchpad.button(b.down, queue);
+                        if !pad.refused {
+                            pad.touchpad.button(b.down, queue);
+                        }
                         return None;
                     }
                     let flag = 1 << b.button;
@@ -1059,7 +1211,7 @@ impl Gamepads {
                                 if matches!(held, Guide::Tapped(_)) {
                                     pad.raw_buttons &= !pad.guide_bit;
                                     pad.update_with(pad_settings, forced_ctype);
-                                    send_state(pad, mask, queue);
+                                    send_state(pad, peers, mask, queue);
                                 }
                                 if pad.raw_buttons != 0 {
                                     // Guide joining held buttons is a chord (a quit combo with Guide): it goes through.
@@ -1076,7 +1228,7 @@ impl Gamepads {
                                 pad.guide_bit = flag;
                                 pad.guide = Guide::Tapped(now);
                                 pad.update_with(pad_settings, forced_ctype);
-                                send_state(pad, mask, queue);
+                                send_state(pad, peers, mask, queue);
                                 return None;
                             }
                             (false, Guide::Opened | Guide::Tapped(_)) => {
@@ -1143,16 +1295,19 @@ impl Gamepads {
                         pad.touchpad.release(queue);
                         pad.cancel_touchpad_contacts_for(forced_ctype, queue);
                         pad.update_with(pad_settings, forced_ctype);
-                        send_state(pad, mask, queue);
+                        send_state(pad, peers, mask, queue);
                         return Some(action);
                     }
                     let (fired, before) =
                         pad.step_shortcuts(pad.raw_buttons, rules, std::time::Instant::now());
                     if let Some(before) = before {
                         pad.update_from(before, pad_settings, forced_ctype);
-                        send_state(pad, mask, queue);
+                        send_state(pad, peers, mask, queue);
                     }
                     pad.update_with(pad_settings, forced_ctype);
+                    if pad.refused {
+                        return None;
+                    }
                     let action = pad.mouse.update_with_toggle(
                         pad.report(),
                         mouse_emulation,
@@ -1161,37 +1316,41 @@ impl Gamepads {
                         std::time::Instant::now(),
                         queue,
                     );
-                    send_state(pad, mask, queue);
+                    send_state(pad, peers, mask, queue);
                     return fired.map(Action::Shortcut).or(action.map(Action::Mouse));
                 }
                 SDL_EVENT_GAMEPAD_AXIS_MOTION => {
                     let a = event.gaxis;
+                    let peers = self.peers(a.which, queue.controller_identity());
                     let pad = self.find(a.which)?;
+                    if let Some(imu) = &pad.deck_imu {
+                        imu.steam_trigger(a.axis, a.value, a.timestamp);
+                    }
                     let before = *pad.raw_axes.get(usize::from(a.axis))?;
                     if pad::pulls_trigger(a.axis, before, a.value)
                         && pad.pass_select_on(rules, std::time::Instant::now())
                     {
                         pad.update_with(pad_settings, forced_ctype);
-                        send_state(pad, mask, queue);
+                        send_state(pad, peers, mask, queue);
                     }
                     pad.raw_axes[usize::from(a.axis)] = a.value;
                     pad.update_with(pad_settings, forced_ctype);
-                    send_state(pad, mask, queue);
+                    send_state(pad, peers, mask, queue);
                 }
                 SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN
                 | SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION
                 | SDL_EVENT_GAMEPAD_TOUCHPAD_UP => {
                     let t = event.gtouchpad;
                     let pad = self.find(t.which)?;
+                    if pad.refused {
+                        return None;
+                    }
                     if touchpad_as_mouse {
                         pad.touchpad.touch(&t, queue);
                         return None;
                     }
                     // A pad pinned as Xbox told the host it has no touchpad.
-                    if pad.refused
-                        || drops_motion_and_touchpad_for(
-                            pad.mapping.effective_connect_as(forced_ctype),
-                        )
+                    if drops_motion_and_touchpad_for(pad.mapping.effective_connect_as(forced_ctype))
                     {
                         return None;
                     }
@@ -1279,24 +1438,3 @@ mod shortcut_tests;
 mod slots_tests;
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-#[test]
-fn sdl_button_indices_match_sdl3() {
-    use crate::gamepad_types::sdl_button_index as idx;
-    assert_eq!(idx::SOUTH as i32, SDL_GAMEPAD_BUTTON_SOUTH.0);
-    assert_eq!(idx::EAST as i32, SDL_GAMEPAD_BUTTON_EAST.0);
-    assert_eq!(idx::WEST as i32, SDL_GAMEPAD_BUTTON_WEST.0);
-    assert_eq!(idx::NORTH as i32, SDL_GAMEPAD_BUTTON_NORTH.0);
-    assert_eq!(idx::BACK as i32, SDL_GAMEPAD_BUTTON_BACK.0);
-    assert_eq!(idx::GUIDE as i32, SDL_GAMEPAD_BUTTON_GUIDE.0);
-    assert_eq!(idx::START as i32, SDL_GAMEPAD_BUTTON_START.0);
-    assert_eq!(
-        idx::LEFT_SHOULDER as i32,
-        SDL_GAMEPAD_BUTTON_LEFT_SHOULDER.0
-    );
-    assert_eq!(
-        idx::RIGHT_SHOULDER as i32,
-        SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER.0
-    );
-}

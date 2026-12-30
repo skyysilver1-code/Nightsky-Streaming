@@ -135,6 +135,8 @@ public class ComputerDetails {
     public String unreachable;
     /** The PC gave this device its key for Play over the internet. Not saved here: the engine keeps it. */
     public boolean internetKey;
+    /** Last paired private-network hint, without network addresses or identities. */
+    public String privateNetworkHint;
     /** The PC has an address outside its network that the player gave it, such as a VPN's (away.rs). Not saved here. */
     public boolean ownWay;
     /** The last poll found this PC offline, from another network than the PC's own. Not saved. */
@@ -192,6 +194,12 @@ public class ComputerDetails {
     public boolean supportsPyroWavePaceCalibration() {
         return caps.has(HostCapabilities.Feature.PYROWAVE) && pairState == PairingManager.PairState.PAIRED &&
                 pyroWaveBurstProbe;
+    }
+
+    /** Offline PCs can lack live pairing and permission data. Explicit denials still apply. */
+    public boolean allowsGameShortcuts() {
+        return uuid != null && !uuid.isEmpty() && (pairState == null || pairState == PairingManager.PairState.PAIRED)
+                && hasPermission(PERMISSION_LAUNCH);
     }
 
     public boolean hasPermission(int mask) {
@@ -267,6 +275,7 @@ public class ComputerDetails {
         this.internetPath = details.internetPath;
         this.unreachable = details.unreachable;
         this.internetKey = details.internetKey;
+        this.privateNetworkHint = details.privateNetworkHint;
         this.ownWay = details.ownWay;
         this.fromAway = details.fromAway;
         this.awayAdvice = details.awayAdvice;
@@ -350,7 +359,7 @@ public class ComputerDetails {
                 virtualDisplayFrameLimiterEnabled, frameLimiterFpsLimitMilliHz, pyroWaveHostLinkMbps,
                 pyroWaveBandwidthProbeBytes, pyroWaveBurstProbe, pyroWaveCriticalFecPercentage,
                 pyroWaveMinParityShards, packed444Modes, hostPlatform, hostLastFailure, internetPath, unreachable,
-                anotherCertificate, internetKey, ownWay, fromAway, awayAdvice, typedWithoutPort,
+                anotherCertificate, internetKey, privateNetworkHint, ownWay, fromAway, awayAdvice, typedWithoutPort,
         };
     }
 

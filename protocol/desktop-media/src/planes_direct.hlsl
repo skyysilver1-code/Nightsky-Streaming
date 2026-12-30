@@ -38,6 +38,9 @@ float directOrderedDither(float2 position) {
 }
 // `fade` is Frame Warp's edge fill (`directAt`), 1 inside the picture.
 float4 directFinish(float3 samples, float fade, float2 position) {
+#ifdef FRAME_GEN
+    samples.x += historyCorrection;
+#endif
     float3 rgb = rgbCode(samples);
     bool srgb = (directFlags & 1) != 0;
     [branch] if (!(srgb && srgbInput() && outputScale == 1 && tonemap2 <= 0)) {
@@ -60,7 +63,12 @@ float4 directFinish(float3 samples, float fade, float2 position) {
 // Where the target pixel is in the picture under Frame Warp (`frameWarp`, in the picture's
 // pixels): its centre, kept inside the picture's texels, and in `fade` how bright it is drawn.
 float2 directAt(float2 position, out float fade) {
-    return clamp(frameWarp((position - destination.xy) * picture.xy / destination.zw, picture.xy, fade), 0.5, picture.xy - 0.5);
+    float2 at = frameWarp((position - destination.xy) * picture.xy / destination.zw, picture.xy, fade);
+#ifdef FRAME_GEN
+    // A predicted picture: what is here came from there (stream/frame_gen_d3d11/draw.rs).
+    at = frameGenSource(at / picture.xy) * picture.xy;
+#endif
+    return clamp(at, 0.5, picture.xy - 0.5);
 }
 float3 directSurfaceSamples(float4 texel) {
     float3 samples = (flags & 16) != 0 ? texel.grb : texel.bgr;

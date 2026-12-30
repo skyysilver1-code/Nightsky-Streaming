@@ -28,6 +28,13 @@ public class MicrophoneCapture {
         int send(short[] pcm, int samples);
     }
 
+    /** A local check can read Android's actual route while recording. No stream diagnostics. */
+    interface LocalSink extends FrameSink {
+        void recording(AudioRecord recorder);
+        boolean complete();
+        void discardIfRecording();
+    }
+
     /** Hears about effects the settings asked for that this device lacks, once per microphone open. */
     public interface EffectsListener {
         void missing(List<MicProcessing.Effect> effects);
@@ -150,19 +157,20 @@ public class MicrophoneCapture {
         if (capture == null) {
             return;
         }
-        if (route != null) {
-            route.watch(null);
-        }
         synchronized (lock) {
             running = false;
             lock.notifyAll();
         }
         capture.interrupt();
         try {
+            if (route != null) route.watch(null);
             // A blocking read returns within one frame.
             capture.join(1000);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } finally {
+            // A test that failed or did not finish shutting down cannot offer playback.
+            if (sink instanceof LocalSink local && (failed || capture.isAlive())) local.discardIfRecording();
         }
         // Only a thread that actually ended gives up its slot. Clearing the reference
         // while a timed-out join left it blocked in read/send would let start() spawn a
@@ -249,10 +257,22 @@ public class MicrophoneCapture {
     }
 
     // Reads one whole frame; returns the samples read, or a negative AudioRecord error.
-    private int readFrame(AudioRecord record, short[] frame) {
+    private int readFrame(AudioRecord record, short[] frame) throws InterruptedException {
         int offset = 0;
         while (offset < frame.length) {
-            int read = record.read(frame, offset, frame.length - offset);
+            int read;
+            if (sink instanceof LocalSink local) {
+                // A silent or disconnected device may never satisfy a blocking read. The capture
+                // thread enforces the hold deadline even when the main looper cannot run its timer.
+                if (local.complete() || !isRunning()) return offset;
+                read = record.read(frame, offset, frame.length - offset, AudioRecord.READ_NON_BLOCKING);
+                if (read == 0) {
+                    awaitZeroReadBackoff(2);
+                    continue;
+                }
+            } else {
+                read = record.read(frame, offset, frame.length - offset);
+            }
             if (read <= 0) {
                 return read < 0 ? read : offset;
             }
@@ -363,8 +383,12 @@ public class MicrophoneCapture {
             // record the system took away.
             fail(e.toString());
         } finally {
-            LimeLog.info("Microphone: stopped after " + counts[0] + " packets sent" +
-                    (counts[1] > 0 ? " (" + counts[1] + " not sent)" : ""));
+            if (sink instanceof LocalSink) {
+                java.util.Arrays.fill(frame, (short) 0);
+            } else {
+                LimeLog.info("Microphone: stopped after " + counts[0] + " packets sent" +
+                        (counts[1] > 0 ? " (" + counts[1] + " not sent)" : ""));
+            }
             if (failed) {
                 releaseFailed();
             }
@@ -430,6 +454,7 @@ public class MicrophoneCapture {
             // Nightjar's own canceller hears the stream's sound itself and works on the plain MIC
             // source; VOICE_COMMUNICATION applies the device's, which hears only what the device
             // routes into its echo reference (and is required for classic Bluetooth SCO capture).
+            if (sink instanceof LocalSink local && (local.complete() || !isRunning())) return null;
             record = new AudioRecord(audioSource, SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
                     Math.max(minBuffer, FRAME_SAMPLES * 2 * 4));
@@ -493,6 +518,8 @@ public class MicrophoneCapture {
                     }
                 }
                 if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                    // Routing can outlive stop()'s join. Recheck after the last device query.
+                    if (sink instanceof LocalSink local && (local.complete() || !isRunning())) return null;
                     record.startRecording();
                     if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
                         fail("recording did not start (is another app using the microphone?)");
@@ -500,7 +527,8 @@ public class MicrophoneCapture {
                     }
                     if (!routedLogged) {
                         routedLogged = true;
-                        reportRoutedInput(record, audioSource, applied, scoActive[0]);
+                        if (sink instanceof LocalSink local) local.recording(record);
+                        else reportRoutedInput(record, audioSource, applied, scoActive[0]);
                         notifyCaptureStarted();
                     }
                     if (canceller != null) canceller.restart();
@@ -510,6 +538,7 @@ public class MicrophoneCapture {
                     fail("read failed: " + read);
                     return null;
                 }
+                if (sink instanceof LocalSink local && local.complete()) return null;
                 // A partial frame comes only from a stop or mute; drop it and back off if silent 0.
                 if (read < FRAME_SAMPLES || !shouldSend()) {
                     if (read == 0) {
@@ -527,7 +556,11 @@ public class MicrophoneCapture {
                     return null;
                 }
                 MicGain.apply(frame, FRAME_SAMPLES, processing.gainPercent);
-                if (sink.send(frame, FRAME_SAMPLES) >= 0) {
+                if (sink instanceof LocalSink local) {
+                    local.send(frame, FRAME_SAMPLES);
+                    // Bound capture even if the UI thread cannot deliver its timer yet.
+                    if (local.complete()) return null;
+                } else if (sink.send(frame, FRAME_SAMPLES) >= 0) {
                     counts[0]++;
                 } else {
                     counts[1]++;
@@ -535,6 +568,7 @@ public class MicrophoneCapture {
             }
             return null;
         } finally {
+            if (sink instanceof LocalSink local) local.recording(null);
             if (scoActive[0] && route != null) {
                 route.deactivateBluetoothSco();
                 scoActive[0] = false;
@@ -565,6 +599,7 @@ public class MicrophoneCapture {
 
     private void fail(String reason) {
         failed = true;
+        if (sink instanceof LocalSink local) local.discardIfRecording();
         LimeLog.warning("Microphone: " + reason);
     }
 }

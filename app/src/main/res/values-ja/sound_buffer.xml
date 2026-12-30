@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="title_list_sound_buffer">サウンドバッファ</string>
+    <string name="summary_list_sound_buffer">基本は自動のままにしてください。音が途切れたりノイズが入る場合は 40 ms、さらに大きい値を試してください。バッファが大きいほど音声が遅れます。Dolby パススルーでは使われません。次のストリームから適用されます。</string>
+    <string name="sound_buffer_auto">自動</string>
+    <string name="sound_buffer_20">20 ms</string>
+    <string name="sound_buffer_40">40 ms</string>
+    <string name="sound_buffer_60">60 ms</string>
+    <string name="sound_buffer_80">80 ms</string>
+    <string name="sound_buffer_120">120 ms</string>
+</resources>

@@ -112,6 +112,13 @@ public final class NightjarInputJni {
 
     public static native boolean dropsMotionAndTouchpad(byte connectAs);
 
+    /**
+     * Whether the link Nightjar holds to a Steam Controller (2026) owns this firmware setting, over
+     * USB, the wireless puck and Bluetooth alike, so that a host's write of it is left out
+     * ({@code nightjar_policy::sc26_hid::HOST_SETTINGS_RESERVED}, policy_input/sc26.rs).
+     */
+    public static native boolean sc26HostSettingReserved(int settingId);
+
     public static native short arrivalCapabilities(short capabilities, byte connectAs);
 
     public static native boolean takesDeviceMotion(
@@ -256,6 +263,7 @@ public final class NightjarInputJni {
      * none is left), {@code owners} (each combo's shortcut ID or null), and {@code ok}, false when the combo is taken.
      */
     public static native String padShortcutAssignments(String text, String saved, String id, int combo);
+    public static native String macroSchedule(String steps);
 
     /** A combo's name on a controller of this USB vendor: {@code Select+X}. {@code direction} names its D-pad direction. */
     public static native String padShortcutLabel(int combo, int vendor, String direction);
@@ -378,6 +386,19 @@ public final class NightjarInputJni {
      * @return {@code kind} (0 if the report is null, short, or unrenderable).
      */
     public static native int decodeSteamHaptic(byte[] report, int[] out);
+
+    // --- 6b. Steam Controller (2026) link (policy_input/sc26.rs, nightjar_policy::sc26_hid) ---
+
+    /**
+     * Counts how long a linked Steam Controller (2026) has sent no state report. Its firmware
+     * sends them all the time, so one that stops for three seconds is gone.
+     *
+     * @param silentMs what the last call returned, 0 after a state report.
+     * @param waitedMs how long the read that brought no state report took. One read counts as
+     *                 half of the three seconds at most, so that a late reader releases nothing.
+     * @return the new count, or -1 when the controller is to be released as if unplugged.
+     */
+    public static native int sc26StateSilenceStep(int silentMs, int waitedMs);
 
     // --- 7. Automatic mouse mode (policy_input/cursor_mode.rs, nightjar_policy::cursor_mode) ---
     // Positions are normalized like 0x5542 (0..65535 across the stream); points come back packed as

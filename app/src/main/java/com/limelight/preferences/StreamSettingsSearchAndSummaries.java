@@ -53,6 +53,9 @@ final class StreamSettingsSearchAndSummaries {
         String section = StreamSettings.normalizeSection(
                 fragment.getArguments() == null ? null : fragment.getArguments().getString(StreamSettingsFragment.ARG_SECTION));
         boolean essentials = SettingsEssentials.showing(activity);
+        boolean customized = SettingsCustomized.showing(activity);
+        // Its rows show the settings' values, as results do.
+        if (customized) fragment.prepareSearchSummaries();
         String[] categories = StreamSettings.SECTIONS.get(section);
         int resultCount = 0;
         if (!query.isEmpty() && SettingsSearch.matches(query, fragment.getString(R.string.stream_presets),
@@ -85,7 +88,10 @@ final class StreamSettingsSearchAndSummaries {
             for (PreferenceCategory group : fragment.essentialGroups()) {
                 if (group.getPreferenceCount() > 0) screen.addPreference(group);
             }
+        } else if (customized) {
+            SettingsCustomized.fill(fragment, screen);
         } else if (query.isEmpty()) {
+            if (fragment.showsParts() && fragment.partGroup().getPreferenceCount() > 0) screen.addPreference(fragment.partGroup());
             for (PreferenceCategory category : fragment.searchCategories.keySet()) {
                 // A group whose rows are all folded waits for its More row (showGroups).
                 if ((categories == null || Arrays.asList(categories).contains(category.getKey())) &&
@@ -109,7 +115,7 @@ final class StreamSettingsSearchAndSummaries {
                 if (page != null && !query.isEmpty() && !fragment.hidden.contains(key)) screen.addPreference(link(fragment, page));
             }
         }
-        if (!query.isEmpty()) StreamSettingsChrome.stylePreferences(screen);
+        if (!query.isEmpty() || customized) StreamSettingsChrome.stylePreferences(screen);
         StreamSettingsChrome.spaceGroups(screen);
         // Attach/detach header views (Controller Studio card) before binding the new PreferenceScreen adapter.
         fragment.syncStudioCard();
@@ -145,7 +151,8 @@ final class StreamSettingsSearchAndSummaries {
             String heading = java.util.Objects.toString(heading(fragment, entry.getKey()), "");
             for (Preference pref : entry.getValue()) {
                 String key = pref.getKey();
-                if (fragment.hidden.contains(key) || key.startsWith(StreamSettings.MORE_PREFIX)) continue;
+                if (key.startsWith(StreamSettings.MORE_PREFIX)) continue;
+                if (fragment.hidden.contains(key) && !query.words.contains(SettingRules.provider(key))) continue;
                 String text = java.util.Objects.toString(pref.getSummary(), "") + "\n" + heading + "\n"
                         + java.util.Objects.toString(fragment.descriptions.get(key), "") + SettingsPreviews.keywords(pref);
                 List<String> phrases = SettingsSearch.phrases(key);
@@ -159,7 +166,7 @@ final class StreamSettingsSearchAndSummaries {
     }
 
     /** The section and group a result stands under. */
-    private static CharSequence heading(StreamSettingsFragment fragment, PreferenceCategory category) {
+    static CharSequence heading(StreamSettingsFragment fragment, PreferenceCategory category) {
         String section = StreamSettings.sectionOf(category.getKey());
         if (section == null) return category.getTitle();
         String title = fragment.getString(StreamSettings.sectionTitle(section));
@@ -183,7 +190,7 @@ final class StreamSettingsSearchAndSummaries {
             Preference result = link(fragment, row.pref);
             CharSequence summary = result.getSummary();
             String key = row.pref.getKey();
-            if (fragment.idle.contains(key) || SettingRules.NOTE_ROWS.contains(key)) {
+            if (!fragment.blocked.containsKey(key) && (fragment.idle.contains(key) || SettingRules.NOTE_ROWS.contains(key))) {
                 // A row that does nothing now says why, in one line of its own: one the list leaves out, or
                 // one always listed whose summary (behind a closed More row) doesn't say it yet.
                 String reason = SettingRules.whenReason(activity, key,
@@ -205,16 +212,28 @@ final class StreamSettingsSearchAndSummaries {
         return found.size();
     }
 
-    /** A row that leads to the original setting, so its dependencies and dialog stay as they are. */
-    private static Preference link(StreamSettingsFragment fragment, Preference pref) {
+    /** Open the setting itself, or the parent that can make an inactive control available. */
+    static Preference link(StreamSettingsFragment fragment, Preference pref) {
         Preference link = new Preference(fragment.getActivity());
-        PreferenceGroup home = fragment.homes.get(pref.getKey());
+        SettingRules.Block block = fragment.blocked.get(pref.getKey());
+        String target = block != null && fragment.homes.containsKey(block.parent) ? block.parent : pref.getKey();
+        PreferenceGroup home = fragment.homes.get(target);
         String section = home == null ? null : StreamSettings.sectionOf(home.getKey());
         link.setKey("search_result_" + pref.getKey());
         link.setTitle(pref.getTitle());
-        link.setSummary(pref.getSummary());
+        CharSequence summary = pref.getSummary();
+        if (block != null) {
+            String reason = block.text(fragment.getActivity());
+            // Detached defaults may still have the summary of a previous parent choice.
+            if (fragment.idle.contains(pref.getKey()) || fragment.folded.contains(pref.getKey()) || TextUtils.isEmpty(summary)) {
+                summary = reason;
+            } else if (!summary.toString().contains(reason)) {
+                summary = summary + "\n" + reason;
+            }
+        }
+        link.setSummary(summary);
         link.setOnPreferenceClickListener(clicked -> {
-            ((StreamSettings) fragment.getActivity()).openSearchResult(section, pref.getKey());
+            ((StreamSettings) fragment.getActivity()).openSearchResult(section, target);
             return true;
         });
         return link;
@@ -236,7 +255,7 @@ final class StreamSettingsSearchAndSummaries {
                 continue;
             }
             Preference pref = fragment.allPreferences.get(key);
-            if (pref == null || SettingRules.TAGGED_SWITCHES.contains(key) || fragment.hidden.contains(key)
+            if (pref == null || fragment.blocked.containsKey(key) || SettingRules.TAGGED_SWITCHES.contains(key) || fragment.hidden.contains(key)
                     || fragment.idle.contains(key) || fragment.folded.contains(key)) {
                 continue;
             }
@@ -273,6 +292,11 @@ final class StreamSettingsSearchAndSummaries {
                 updateValueSummaries(fragment, (PreferenceGroup) pref);
                 continue;
             }
+            SettingRules.Block block = fragment.blocked.get(pref.getKey());
+            if (block != null && pref instanceof android.preference.TwoStatePreference) {
+                setSummaryIfChanged(pref, block.text(activity));
+                continue;
+            }
             CharSequence value;
             if (pref instanceof ListPreference) {
                 value = ((ListPreference) pref).getEntry();
@@ -292,16 +316,16 @@ final class StreamSettingsSearchAndSummaries {
                 SwitchPairChoice pair = SwitchPairChoice.forKey(pref.getKey());
                 int choice = pair.read(prefs);
                 value = fragment.getResources().getStringArray(pair.names)[choice];
+                if (pair == SwitchPairChoice.SYSTEM_KEYS) {
+                    String note = SwitchPairChoice.systemKeysNote(activity, choice);
+                    if (note != null) value = value + "\n" + note;
+                }
             } else if (StreamSettings.CONTROLLERS_KEY.equals(pref.getKey())) {
                 value = fragment.getResources().getStringArray(R.array.controllers_names)[ControllersChoice.read(prefs)];
             } else if (StreamSettings.MOUSE_MODE_KEY.equals(pref.getKey())) {
                 value = fragment.getResources().getStringArray(R.array.mouse_mode_names)[MouseModeChoice.read(activity, prefs)];
             } else if (com.limelight.console.OpenPlay.SETTING.equals(pref.getKey())) {
                 value = startScreenName(activity, StartScreenChoice.read(prefs));
-            } else if (pref instanceof ConsoleModePreference) {
-                // The switch follows the start screen the row above it sets, without writing.
-                ((ConsoleModePreference) pref).followStored();
-                continue;
             } else if (StreamSettings.HOST_DISPLAY_KEY.equals(pref.getKey())) {
                 value = DisplayArrangementChoice.names(activity, true)[DisplayArrangementChoice.readMain(prefs)];
             } else if (StreamSettings.PACE_CALIBRATION_KEY.equals(pref.getKey())) {
@@ -316,10 +340,6 @@ final class StreamSettingsSearchAndSummaries {
                 if (prefs.getBoolean(AppTheme.HIGH_CONTRAST, false)) {
                     value = value + "\n" + fragment.getString(R.string.theme_high_contrast_note);
                 }
-            } else if (StreamSettings.AUTOMATIC_BITRATE_KEY.equals(pref.getKey())) {
-                // Off once the slider is moved; profiles and presets write the flag without this view.
-                setCheckedIfChanged((SwitchPreference) pref, !PreferenceConfiguration.isBitrateUserSet(prefs));
-                continue;
             } else if (SettingRules.TAGGED_SWITCHES.contains(pref.getKey())) {
                 // A switch has no value line; where it does nothing with the other settings it says why.
                 setSummaryIfChanged(pref, SettingRules.unusedReason(activity, pref.getKey(), prefs));
@@ -339,18 +359,26 @@ final class StreamSettingsSearchAndSummaries {
                         : calibrated.summary();
             } else if (StreamSettings.COLOR_LUT_KEY.equals(pref.getKey())) {
                 value = com.limelight.utils.ColorLutStore.summaryForCurrentDisplay(activity);
+            } else if (PreferenceConfiguration.CUSTOM_DECODER_FLAGS_PREF_STRING.equals(pref.getKey())) {
+                value = CustomDecoderFlagsDialog.summary(activity, prefs);
             } else if (StreamSettings.RESET_VENDOR_KEY_HANGS_KEY.equals(pref.getKey())) {
                 java.util.List<String> decoders = com.limelight.binding.video.VendorKeyHangs.recordedDecoders(activity);
                 if (decoders.isEmpty()) continue;
                 value = fragment.getString(R.string.summary_reset_vendor_key_hangs, String.join(", ", decoders));
+            } else if (SettingRules.hasParent(pref.getKey())) {
+                setSummaryIfChanged(pref, block != null ? block.text(activity) : fragment.originalSummaries.get(pref.getKey()));
+                continue;
             } else {
                 continue;
             }
             if (PreferenceConfiguration.UPSCALING_PREF_STRING.equals(pref.getKey()) &&
                     !"off".equals(((ListPreference) pref).getValue())) {
                 // Say in the value line when the chosen upscaler is not the one used.
-                if (!SettingRules.upscalingApplies(prefs)) {
-                    value = fragment.getString(R.string.settings_joined, value, fragment.getString(R.string.upscaling_vulkan_short));
+                if (!SettingRules.upscalingApplies(activity, prefs)) {
+                    boolean generated = SettingRules.vulkanPathTitle(activity, prefs) == R.string.title_frame_generation;
+                    value = fragment.getString(R.string.settings_joined, value, generated ?
+                            SettingRules.unusedWith(activity, R.string.title_frame_generation) :
+                            fragment.getString(R.string.upscaling_vulkan_short));
                 } else if (prefs.getBoolean("checkbox_enable_hdr", false)) {
                     value = fragment.getString(R.string.settings_joined, value, fragment.getString(R.string.upscaling_hdr_short));
                 } else if ("forcepyrowave".equals(prefs.getString("video_format", "auto")) &&
@@ -364,7 +392,10 @@ final class StreamSettingsSearchAndSummaries {
                     value = fragment.getString(R.string.settings_joined, value, fragment.getString(R.string.upscaling_tenbit_short));
                 }
             }
-            if (value != null && !SettingRules.TAGGED_SWITCHES.contains(pref.getKey())) {
+            if (block != null) {
+                value = TextUtils.isEmpty(value) ? block.text(activity)
+                        : fragment.getString(R.string.settings_joined, value, block.text(activity));
+            } else if (value != null && !SettingRules.NOTE_ROWS.contains(pref.getKey())) {
                 String unused = SettingRules.unusedReason(activity, pref.getKey(), prefs);
                 if (unused != null) value = fragment.getString(R.string.settings_joined, value, unused);
             }

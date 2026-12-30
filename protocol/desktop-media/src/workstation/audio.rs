@@ -142,6 +142,11 @@ pub trait WorkAudioSink {
 
     /// Immediately clears all queued device audio and pauses/destroys the stream.
     fn flush_and_stop(&mut self);
+
+    /// Whether the underlying audio output stream is currently open.
+    fn is_open(&self) -> bool {
+        false
+    }
 }
 
 /// Headless no-op audio sink for unit tests that do not inspect PCM delivery.
@@ -172,6 +177,10 @@ impl WorkAudioSink for NoopWorkAudioSink {
     fn flush_and_stop(&mut self) {
         self.active = false;
         self.flush_count += 1;
+    }
+
+    fn is_open(&self) -> bool {
+        self.active
     }
 }
 
@@ -266,14 +275,14 @@ impl SdlWorkAudioSink {
             freq: WORK_AUDIO_SAMPLE_RATE as i32,
         };
         // SAFETY: opens a dedicated push-only playback stream isolated from GameStream audio.
-        let stream = unsafe {
+        let stream = crate::sdl::with_default_audio_category(|| unsafe {
             SDL_OpenAudioDeviceStream(
                 SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
                 &spec,
                 None,
                 std::ptr::null_mut(),
             )
-        };
+        });
         // SAFETY: `stream` is either null or owned exclusively by `self`.
         let stream = unsafe { finish_open_stream(stream, &mut self.retry_after, now)? };
         self.stream = stream;
@@ -282,6 +291,10 @@ impl SdlWorkAudioSink {
 }
 
 impl WorkAudioSink for SdlWorkAudioSink {
+    fn is_open(&self) -> bool {
+        SdlWorkAudioSink::is_open(self)
+    }
+
     fn set_active(&mut self, active: bool) -> Result<(), String> {
         if !active {
             self.flush_and_stop();
@@ -515,14 +528,14 @@ impl SdlWorkMicSource {
             freq: WORK_AUDIO_SAMPLE_RATE as i32,
         };
         // SAFETY: opens a dedicated pull-mode recording stream isolated from GameStream audio.
-        let stream = unsafe {
+        let stream = crate::sdl::with_default_audio_category(|| unsafe {
             SDL_OpenAudioDeviceStream(
                 SDL_AUDIO_DEVICE_DEFAULT_RECORDING,
                 &spec,
                 None,
                 std::ptr::null_mut(),
             )
-        };
+        });
         // SAFETY: `stream` is either null or owned exclusively by `self`.
         let stream = unsafe { finish_open_stream(stream, &mut self.retry_after, now)? };
         self.stream = stream;

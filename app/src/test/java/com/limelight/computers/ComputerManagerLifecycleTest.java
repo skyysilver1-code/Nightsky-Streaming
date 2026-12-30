@@ -32,6 +32,7 @@ import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -86,6 +87,17 @@ public class ComputerManagerLifecycleTest {
         @Override public boolean bindService(Intent intent, ServiceConnection connection, int flags) {
             return false;
         }
+    }
+
+    /** Import a client identity in each sandbox, distinct from both the test server and the mismatched pin. */
+    @Before
+    public void useExistingClientIdentity() throws IOException {
+        File directory = RuntimeEnvironment.getApplication().getFilesDir();
+        try (InputStream certificate = NativeApiFixtures.class.getResourceAsStream("/other.pem")) {
+            assertNotNull(certificate);
+            Files.copy(certificate, new File(directory, "client.crt").toPath());
+        }
+        Files.write(new File(directory, "client.key").toPath(), NativeApiFixtures.otherIdentity().keys.getPrivate().getEncoded());
     }
 
     @After
@@ -219,7 +231,7 @@ public class ComputerManagerLifecycleTest {
         ComputerDetails computer = new ComputerDetails();
         computer.uuid = "removed-host";
         String[] files = {"HostStreamProfiles", "HostDisplayChoices", "AdaptiveBitrate", "PyroWaveBitrate",
-                "AdaptiveQuality"};
+                "AdaptiveQuality", "ControllerMapLayers"};
         try {
             for (String file : files) {
                 service.getSharedPreferences(file, 0).edit()
@@ -231,6 +243,8 @@ public class ComputerManagerLifecycleTest {
             assertTrue(HostNotices.claim(service, "another-host", HostNotices.Notice.PYROWAVE_FALLBACK));
             HostNames.set(service, computer.uuid, "Removed PC");
             HostNames.set(service, "another-host", "Retained PC");
+            HiddenDevices.set(service, computer.uuid, true);
+            HiddenDevices.set(service, "another-host", true);
 
             service.removeComputer(computer);
             for (String file : files) {
@@ -243,6 +257,8 @@ public class ComputerManagerLifecycleTest {
             assertFalse(HostNotices.claim(service, "another-host", HostNotices.Notice.PYROWAVE_FALLBACK));
             assertNull(HostNames.get(service, computer.uuid));
             assertEquals("Retained PC", HostNames.get(service, "another-host"));
+            assertEquals("added again, it is in sight",
+                    Collections.singleton("another-host"), HiddenDevices.keys(service));
         } finally {
             controller.destroy();
         }

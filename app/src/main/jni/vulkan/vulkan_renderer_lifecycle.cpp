@@ -1,5 +1,6 @@
 // VulkanRenderer synchronization, teardown, runtime controls and overlay diagnostics text.
 // Adapted from MoreOrLessSoftware/moonlight-android (see SOURCE).
+// Modified 2026-12-30 for RamazanKara/Rubylight to report HDR tags and fill missing light levels.
 
 #include "vulkan_renderer_internal.h"
 
@@ -40,7 +41,7 @@ void VulkanRenderer::waitIdle() {
 
 bool VulkanRenderer::drainFences(uint64_t budgetNs) {
     const int64_t deadlineNs = nowNs() + static_cast<int64_t>(budgetNs);
-    for (int i = 0; i < kFramesInFlight; i++) {
+    for (int i = 0; i < framesInFlight_; i++) {
         if (!fences_[i]) {
             continue;
         }
@@ -164,7 +165,8 @@ void VulkanRenderer::resetDecodeSemaphore(int slot) {
 bool VulkanRenderer::createImageReader() {
     media_status_t status = ndk_->AImageReader_newWithUsage(
             config_.streamWidth, config_.streamHeight, AIMAGE_FORMAT_PRIVATE,
-            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, kMaxReaderImages, &reader_);
+            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+            kMaxReaderImages + (config_.frameGen ? kFrameGenReaderImages : 0), &reader_);
     if (status != AMEDIA_OK) {
         ALOGE("AImageReader_newWithUsage failed: %d", status);
         return false;
@@ -198,6 +200,8 @@ VulkanRenderer::~VulkanRenderer() {
     }
     pending.clear();
 
+    // Its thread is done before the wait for the GPU, and before anything it uses goes
+    if (frameGen_) frameGen_->stop();
     bool leakDevice = false;
     if (device_) {
         if (deviceLost_) {
@@ -260,6 +264,7 @@ VulkanRenderer::~VulkanRenderer() {
     }
 
     if (leakDevice) {
+        (void) frameGen_.release();
         // Nothing of the device, its instance or the surface is touched: they may still be in use
         instance_ = VK_NULL_HANDLE;
     }
@@ -267,9 +272,10 @@ VulkanRenderer::~VulkanRenderer() {
         // What stop() left alone if the GPU was wedged (a no-op otherwise)
         releaseOutput();
         destroyConversion();
+        frameGen_.reset();
         destroyWarpResources();
         destroyLutResources();
-        for (int i = 0; i < kFramesInFlight; i++) {
+        for (int i = 0; i < framesInFlight_; i++) {
             if (fences_[i]) vk_.vkDestroyFence(device_, fences_[i], nullptr);
             if (imageAcquired_[i]) vk_.vkDestroySemaphore(device_, imageAcquired_[i], nullptr);
             if (decodeDone_[i]) vk_.vkDestroySemaphore(device_, decodeDone_[i], nullptr);
@@ -298,6 +304,7 @@ void VulkanRenderer::releaseOutput() {
         destroySwapchain();
         if (renderPass_) {
             destroyPipelines();
+            std::lock_guard<std::mutex> genLock(genMutex_);
             vk_.vkDestroyRenderPass(device_, renderPass_, nullptr);
             renderPass_ = VK_NULL_HANDLE;
         }
@@ -319,6 +326,7 @@ void VulkanRenderer::stop() {
         return;
     }
     stopped_ = true;
+    if (frameGen_) frameGen_->quit();
 
     if (renderThread_.joinable()) {
         quit_ = true;
@@ -378,11 +386,9 @@ void VulkanRenderer::setHdrMode(bool enabled, const uint8_t* metadata, size_t me
             parsed.vk.whitePoint = xy(v[6], v[7]);
             parsed.vk.maxLuminance = v[8];
             parsed.vk.minLuminance = v[9] * 0.0001f;
-            // Windows reports no MaxCLL or MaxFALL for the desktop (0). Passed on as 0 nits, a TV
-            // such as the TCL C6K takes the content as unknown and tone maps it washed out, so a
-            // missing light level falls back to the display's peak.
-            parsed.vk.maxContentLightLevel = v[10] != 0 ? v[10] : v[8];
-            parsed.vk.maxFrameAverageLightLevel = v[11] != 0 ? v[11] : v[8];
+            const auto levels = hdrLightLevels(parsed.vk.maxLuminance, v[10], v[11]);
+            parsed.vk.maxContentLightLevel = levels.maxCll;
+            parsed.vk.maxFrameAverageLightLevel = levels.maxFall;
             parsed.state = v[8] != 0 ? HdrMetadataState::kGiven : HdrMetadataState::kNone;
             parsed.ownMaxCll = v[10] == 0;
             parsed.ownMaxFall = v[11] == 0;
@@ -483,7 +489,7 @@ std::string VulkanRenderer::diagnosticsText() {
                      hdrMetadataReport(hasHdrMetadataExt_ ? given.state : HdrMetadataState::kUnsupported,
                                        given.vk.maxLuminance, given.vk.minLuminance, given.vk.maxContentLightLevel,
                                        given.ownMaxCll, given.vk.maxFrameAverageLightLevel, given.ownMaxFall) :
-                     std::string());
+                     std::string()) + hdrDataspaces_.report();
 }
 
 std::string VulkanRenderer::pacingText() {

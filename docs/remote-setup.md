@@ -2,7 +2,7 @@
 
 [Nightjar docs](index.md) › [Play anywhere](index.md#play-anywhere) · [Pairing](pairing.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Nightjar streams from outside the home network over a private VPN such as Tailscale, which connects this device and the PC without exposing the host to the Internet, or, with a PC that offers it, [without a VPN](#without-a-vpn). Nightjar does not install software, change router settings, open public ports or create accounts. The guide works with any paired Moonlight-compatible host.
+Pair and test a stream at home first. With any Moonlight-compatible host, you can install a VPN such as Tailscale on both devices. With Rubylight you can also [connect directly](#without-a-vpn) or [join a private network in the apps](#private-networks). Nightjar leaves your router settings alone.
 
 ## Set up on Android
 
@@ -20,15 +20,21 @@ Long-press a saved PC, choose **PC settings…**, then **Play away from home**. 
 
 **Settings → Streaming → Play over the internet** (on by default) reaches a PC without a VPN or port forwarding when its host offers it (Rubylight with Play over the internet on). Away from home, Nightjar tries the local network, the PC's IPv6 address and a forwarded port, and, if none of them answers within a second, also a direct path that both sides punch through their routers, found through public servers and a public peer-to-peer directory that holds only encrypted notes ([Privacy](PRIVACY.md)). Connect once at home or through a VPN such as Tailscale first, so the PC can give this device its key. While Nightjar still looks, the PC's line says so. The PC's line names the path in use. When none works, Nightjar says what to do from where you are: set the PC up once you're home, check your VPN, turn on **Play over the internet**, wake the PC, or try another network. The paths it tried and why each failed are in **View details** on desktop and in the message you get when you open the PC on Android.
 
-A VPN still works where this cannot: two routers that both change ports per destination can't be punched through. Turn the setting off to never look up or punch a path.
+If both routers change ports per destination, the direct punch fails. A forwarded port, IPv6, a system VPN or an in-app private network can still work.
+
+## Private networks
+
+Turn on **Play over the internet** in both apps, then restart Rubylight when it asks. Join the same network under **Settings → Network → Private networks** in Rubylight's local console and **Streaming → Private networks** in Nightjar. Sign in to Tailscale on both devices or approve both nodes in your ZeroTier controller. On Android TV, **Sign in** shows a QR code. Scan it with your phone. Tailscale keys expire after 180 days by default; choose **Sign in again** then, or disable key expiry for the device in Tailscale's admin console. Over Tailscale you can pair from away directly by adding the PC's Tailscale name or IP address; for ZeroTier, connect once at home to refresh the PC's addresses. See [Rubylight's setup steps](https://github.com/RamazanKara/Rubylight/blob/main/docs/internet-play.md#private-networks).
+
+Nightjar tries that network alongside the direct punch. The provider may relay the encrypted stream, adding delay. You don't need a system VPN. A guest invite gives no access to this network. Turning off **Play over the internet** suspends the app's memberships. [Remove a profile](PRIVACY.md#private-networks) to delete its local identity.
 
 ## Wake the PC from away
 
-Wake-on-LAN's magic packets don't cross the internet, so a sleeping PC can't be woken from away on its own. With a Rubylight PC that offers it, a wake relay does it for you: an always-on computer on the PC's network, such as a Linux mini PC, that runs desktop Nightjar's `nightjar wake-relay` ([how to run one](../protocol/desktop/README.md#away-wake-relay)). Set it up once:
+Wake-on-LAN's magic packets don't cross the internet, so a sleeping PC can't be woken from away on its own. With a Rubylight PC that offers it, a wake relay does it for you: an always-on device on the PC's network, such as a Linux mini PC running desktop Nightjar's `nightjar wake-relay` ([how to run one](../protocol/desktop/README.md#away-wake-relay)), or an Android TV box running Nightjar from GitHub with **Settings → Streaming → Remote wake relay** on. Set it up once:
 
-1. Pair the relay computer with the PC in Nightjar, on the PC's network.
+1. Pair the relay device with the PC in Nightjar, on the PC's network.
 2. In the Rubylight console, turn on **Host control** for the relay (**Devices**, **Settings** beside it, **Custom permissions**), and **Play over the internet** and **Remote wake relay** under **Settings → Network → Discovery and internet** ([the PC's side](https://github.com/RamazanKara/Rubylight/blob/main/docs/internet-play.md#away-wake-relay)).
-3. Keep `nightjar wake-relay` running on it.
+3. Keep `nightjar wake-relay` running on the computer, or turn on **Settings → Streaming → More → Remote wake relay** on the Android TV. The TV shows a quiet notification, pauses the relay while streaming and restarts it after a reboot. Keep the box connected to the home network in standby and test a wake before you leave. Some boxes disconnect to save power. The Google Play build does not include the relay service.
 4. Connect this device once on the home network, so the PC gives it its wake access.
 
 Away from home, waking the PC on Android asks the relay, through the same direct paths as [Play over the internet](#without-a-vpn), and says how it went: the wake signal sent, then the PC awake, or why not, for example the relay is offline or not on the PC's network, too many wake requests in a short time, a refused request (check this device's clock, or connect once at home to refresh its wake access), or a PC that did not answer within 45 seconds. When the PC offers waking from away but has no relay yet, Nightjar says that it can't be woken from outside the home network and how to set one up.
@@ -51,4 +57,4 @@ In the PC's details, **Play away from home → Remote access → Test this PC** 
 
 A successful test confirms that the paired host is reachable from the current network and presents its paired identity. The response time includes the host's request processing, and a failed request is not a measure of video packet loss. The streaming ports and sustained bandwidth are only exercised by a real stream, and a test run from inside the home network cannot show whether remote access works.
 
-Hosts that support it (Rubylight 3.0) also report the current Tailscale route to this device: **direct**, **DERP relay**, **peer relay** or **unknown**. The report covers only the requesting device's active route and contains no addresses, other peers, names, keys or account details. A relayed route works but can add delay; compare with a direct route where one is possible. Other VPNs, subnet routers, idle peers and hosts without the report show **unknown** rather than a guess. The guide never sends traffic to force a direct route.
+With **View streams** or **Launch apps** permission, Rubylight can report this device's Tailscale route as **direct**, **DERP relay**, **peer relay** or **unknown**. For an in-app connection, Rubylight asks the embedded provider. For other connections it can check a separately installed Tailscale service on Windows. ZeroTier, idle peers and subnet routes can show **unknown** even when a stream works. The report omits addresses, other peers, names, keys and account details. The guide never sends traffic to force a direct route.

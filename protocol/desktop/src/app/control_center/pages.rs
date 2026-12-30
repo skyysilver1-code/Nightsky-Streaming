@@ -12,14 +12,134 @@ use nightjar_policy::stream_menu::{Cell, Hotkey};
 
 use super::*;
 
-/// The app's own tiles, by what choosing one gives.
-const SCREENSHOT: &str = "screenshot";
-const MUTE_AUDIO: &str = "mute_audio";
+use stream_menu::{MUTE_AUDIO, SCREENSHOT};
+
+/// A tile of the app's own, by what choosing it gives.
 const PRIVACY_CURTAIN: &str = "privacy_curtain";
 
 /// Reconnect, a tile on Power and under a problem a reconnect solves.
 fn reconnect(s: &mut Streaming) {
     s.exit = Some(Exit::Reconnect);
+}
+
+/// Unified Frame generation entry (`Off` / `This device` / `The PC`): device sub-choices and
+/// pacing/reconnect action when `This device` is active, PC Lossless Scaling status and
+/// `Game frame rate` when `The PC` is active, and dual-on warning if both end up active.
+fn show_frame_generation(
+    ui: &mut egui::Ui,
+    s: &mut Streaming,
+    pc: &mut nightjar_desktop_ui::ui::frame_generation::Control,
+) {
+    use config::FrameGeneration;
+    use nightjar_desktop_ui::ui::frame_generation::{DeviceView, UnifiedAction};
+    use stream::frame_gen::setting::Step;
+
+    let device_offered = s.facts.role == nightjar_core::http::AppRole::Stream;
+    let choice = s.settings.frame_generation;
+    let methods: Vec<FrameGeneration> = FrameGeneration::offered(choice)
+        .filter(|each| each.on())
+        .collect();
+    let says = device_offered
+        .then(|| s.frame_generation_says())
+        .flatten();
+    let step = says.as_ref().and_then(|says| says.step);
+    let action_label = step.map(|step| match step {
+        Step::SwitchPacing => tr("Switch to Balanced and reconnect"),
+        Step::Reconnect => tr("Reconnect"),
+    });
+    let view = DeviceView {
+        offered: device_offered,
+        choice,
+        methods: &methods,
+        note: says.as_ref().map(|says| says.text.as_str()),
+        action_label,
+    };
+    let actions = pc.show_unified(ui, &view);
+    if actions.contains(&UnifiedAction::DeviceStep) {
+        if step == Some(Step::SwitchPacing) {
+            s.settings.pace_for_frame_generation();
+        }
+        reconnect(s);
+    }
+    generate_frames(s, pc, actions);
+}
+
+/// Turns generated frames on or off, on this device and on the PC.
+pub(super) fn generate_frames(
+    s: &mut Streaming,
+    pc: &mut nightjar_desktop_ui::ui::frame_generation::Control,
+    actions: Vec<nightjar_desktop_ui::ui::frame_generation::UnifiedAction>,
+) {
+    use nightjar_desktop_ui::ui::frame_generation::UnifiedAction;
+    for action in actions {
+        match action {
+            UnifiedAction::Device(next) => s.set_frame_generation(next),
+            UnifiedAction::DeviceStep => {}
+            UnifiedAction::Pc(request) => {
+                if let Some(client) = s.host_client() {
+                    let ask = super::ask_frame_generation(client);
+                    pc.change(request, ask, s.shared.waker());
+                }
+            }
+        }
+    }
+}
+
+/// Actions that run directly on the stream, whether invoked from a card or from the wheel.
+/// The caller has already checked that this stream offers the action.
+pub(crate) fn run_action(
+    s: &mut Streaming,
+    pads: &mut Gamepads,
+    window: *mut SDL_Window,
+    screenshot_after_menu: &mut bool,
+    id: &str,
+) -> bool {
+    match id {
+        "controller_mouse" => s.toggle_controller_mouse(pads),
+        "remote_pointer" => s.toggle_remote_pointer(),
+        "overlay" => s.overlay_visible = !s.overlay_visible,
+        "microphone" => {
+            let muted = !s.microphone_muted;
+            s.mute_microphone(muted, pads);
+            if !s.menu_visible {
+                s.show_toast(if muted {
+                    tr("Microphone muted")
+                } else {
+                    tr("Microphone unmuted")
+                });
+            }
+        }
+        "touch_mode" => {
+            s.settings.touch_mode = s.settings.touch_mode.next();
+            let label = ui::touch_mode_name(s.settings.touch_mode);
+            s.show_toast(trf("Touch input: {}", &[&label]));
+        }
+        "onscreen_controls" => s.toggle_onscreen_controls(pads),
+        "video_output" => s.settings.external_display = !s.on_monitor(),
+        "clipboard_send" => s.clipboard(true),
+        "clipboard_receive" => s.clipboard(false),
+        SCREENSHOT => {
+            if s.menu_visible {
+                s.toggle_menu(window, pads);
+                s.menu_turn.is_gone();
+            }
+            // The first clean video frame after the menu or wheel closes.
+            *screenshot_after_menu = true;
+        }
+        "save_clip" | "record" => {
+            if let Some(entries) = s.dvr_menu() {
+                let entry = &entries[usize::from(id == "record")];
+                if entry.enabled {
+                    s.dvr_request(entry.op);
+                } else if !entry.detail.is_empty() {
+                    s.show_toast(entry.detail.clone());
+                }
+            }
+        }
+        _ => return false,
+    }
+    s.needs_redraw = true;
+    true
 }
 
 /// What a page needs of the app while it draws, and what it asks for.
@@ -52,6 +172,8 @@ pub(super) struct Host<'a> {
     pub(super) monitor_switch: &'a mut overlay::MonitorSwitchControl,
     /// Generated frames of the running game (`Feature::FrameGeneration`).
     pub(super) frame_generation: &'a mut nightjar_desktop_ui::ui::frame_generation::Control,
+    /// What the player changed on the tuning line.
+    pub(super) edits: &'a mut super::tuning::Edits,
     /// Armed when Screenshot tile is clicked so capture runs on the next clean video frame.
     pub(super) screenshot_after_menu: &'a mut bool,
     /// Split screen's row (`ui::split_screen::show_section`), while both sides play.
@@ -72,14 +194,13 @@ pub(super) struct Host<'a> {
     pub(super) audio_fold_drawn: bool,
 }
 
-/// The drawer supplies the active page and the current device's Back hint.
+/// The drawer supplies the active page.
 pub(super) struct Input<'a> {
     pub(super) dock: &'a Dock,
     pub(super) tab: Module,
     pub(super) page: &'a mut Page,
     pub(super) pressed: Option<Hotkey>,
     pub(super) focus_first: bool,
-    pub(super) back: Option<&'a str>,
 }
 
 /// The menu reads only the names and shortcuts it can show. A selection is handed back
@@ -102,7 +223,19 @@ pub(super) enum Choice {
     Run(usize),
     Send(shortcuts::Shortcut),
     Saved,
-    InstallUpdate,
+}
+
+impl Choice {
+    /// What a card leads to: a page of its own, or what the stream does at once.
+    pub(super) fn of(chosen: stream_menu::Chosen) -> Self {
+        use stream_menu::Chosen;
+        match chosen {
+            Chosen::Tile("shortcuts") => Choice::Open(Page::Shortcuts),
+            Chosen::Tile("server_commands") => Choice::Open(Page::Commands),
+            Chosen::Tile("overlay_page") => Choice::Open(Page::Overlay),
+            chosen => Choice::Card(chosen),
+        }
+    }
 }
 
 impl Controls<'_> {
@@ -113,11 +246,10 @@ impl Controls<'_> {
             page,
             pressed,
             focus_first,
-            back,
         } = input;
         use stream_menu::{Chosen, Edited, ShortcutChoice};
 
-        let choice = match page {
+        match page {
             Page::Grid => {
                 let chosen = stream_menu::tab_cards_for_platform(
                     ui,
@@ -138,20 +270,10 @@ impl Controls<'_> {
                     ui.ctx()
                         .memory_mut(|m| m.request_focus(stream_menu::card_id(id)));
                 }
-                return match chosen {
-                    Some(Chosen::Tile("shortcuts")) => Choice::Open(Page::Shortcuts),
-                    Some(Chosen::Tile("server_commands")) => Choice::Open(Page::Commands),
-                    Some(chosen) => Choice::Card(chosen),
-                    None => Choice::Stay,
-                };
+                chosen.map_or(Choice::Stay, Choice::of)
             }
-            Page::Confirm(_) | Page::ConfirmDisconnect => unreachable!("answered by the drawer"),
-            Page::ConfirmUpdateHost { version } => {
-                return match stream_menu::confirm_update_host(ui, version, focus_first) {
-                    Some(true) => Choice::InstallUpdate,
-                    Some(false) => Choice::Open(Page::Grid),
-                    None => Choice::Stay,
-                };
+            Page::Confirm(_) | Page::ConfirmDisconnect | Page::ConfirmUpdateHost { .. } => {
+                unreachable!("answered by the drawer")
             }
             Page::Shortcuts => match stream_menu::shortcuts_page_for_platform(
                 ui,
@@ -180,13 +302,7 @@ impl Controls<'_> {
                 Edited::Cancel => Choice::Open(Page::Shortcuts),
             },
             Page::Commands => self.commands(ui, focus_first),
-            Page::PartyAudio => Choice::Stay,
-        };
-        ui.add_space(theme::space::M);
-        if menu_style::back(ui, tr("Back"), back).clicked() {
-            super::back(page, self.pending_command).map_or(Choice::Stay, Choice::Open)
-        } else {
-            choice
+            Page::PartyAudio | Page::Overlay => Choice::Stay,
         }
     }
 
@@ -252,14 +368,50 @@ impl Controls<'_> {
 }
 
 impl Host<'_> {
-    pub(super) fn page(&mut self, ui: &mut egui::Ui, input: Input<'_>) {
+    /// Draws what the drawer asks for. Answers the page to show next.
+    pub(super) fn draw(&mut self, ui: &mut egui::Ui, part: super::Part<'_>) {
+        match part {
+            super::Part::Page(input) => self.page(ui, input),
+            super::Part::Setting(id, focus_first) => self.setting(ui, id, focus_first),
+        }
+    }
+
+    /// Runs what was pressed outside a page.
+    pub(super) fn act(&mut self, act: super::Act) {
+        match act {
+            super::Act::Card(chosen) => self.run(Choice::of(chosen)),
+            super::Act::AutoBitrate => {
+                self.choose_bitrate(nightjar_policy::stream_menu::LiveBitrate::Auto);
+            }
+            super::Act::Undo => self.undo(),
+            super::Act::InstallUpdate => {
+                *self.install_host_update = true;
+                self.s.exit = Some(Exit::User);
+            }
+        }
+    }
+
+    fn page(&mut self, ui: &mut egui::Ui, mut input: Input<'_>) {
         let (dock, tab, on_module) = (input.dock, input.tab, *input.page == Page::Grid);
         if *input.page == Page::PartyAudio {
             self.party_audio(ui, input.focus_first);
+        } else if *input.page == Page::Overlay {
+            self.overlay_diagnostics(ui);
         }
         if on_module && tab == Module::Quick {
             self.news(ui);
             self.problems(ui);
+        }
+        if on_module
+            && tab == Module::Picture
+            && dock.page(tab).is_some_and(|p| {
+                p.cards
+                    .iter()
+                    .any(|cell| matches!(cell, Cell::Tile { id, .. } if *id == stream_menu::SLIDER))
+            })
+        {
+            self.quality(ui, input.focus_first);
+            input.focus_first &= ui.ctx().memory(|m| m.focused().is_none());
         }
         let tiles = if on_module {
             self.tiles(dock, tab)
@@ -275,6 +427,13 @@ impl Host<'_> {
             command_focus: self.command_focus,
         }
         .page(ui, input);
+        self.run(choice);
+        if on_module {
+            self.module_page(ui, dock, tab);
+        }
+    }
+
+    fn run(&mut self, choice: Choice) {
         match choice {
             Choice::Stay => {}
             Choice::Open(next) => self.next = Some(next),
@@ -288,14 +447,6 @@ impl Host<'_> {
                 self.shortcuts_changed = true;
                 self.next = Some(Page::Shortcuts);
             }
-            Choice::InstallUpdate => {
-                *self.install_host_update = true;
-                self.s.exit = Some(Exit::User);
-                self.next = Some(Page::Grid);
-            }
-        }
-        if on_module {
-            self.module_page(ui, dock, tab);
         }
     }
 
@@ -330,11 +481,7 @@ impl Host<'_> {
         let s = &*self.s;
         let own = match module {
             // The Control Center closes first, so the picture is the game alone.
-            Module::Quick
-                if s.facts.role != nightjar_core::http::AppRole::InputOnly
-                    && !s.mic_only()
-                    && nightjar_desktop_ui::device::HAS_FILES =>
-            {
+            Module::Quick if super::screenshot_available(s) => {
                 vec![screenshot_tile()]
             }
             Module::Audio if s.local_audio_available() => vec![mute_tile(s.stream_muted())],
@@ -349,7 +496,10 @@ impl Host<'_> {
         dock.page(module)
             .into_iter()
             .flat_map(|page| page.rows.iter())
-            .filter_map(|id| stream_menu::row_tile(id))
+            .filter_map(|id| match *id {
+                "remote_pointer" => Some(stream_menu::remote_pointer_tile(s.remote_pointer_on())),
+                id => stream_menu::row_tile(id),
+            })
             .chain(own)
             .collect()
     }
@@ -459,23 +609,7 @@ impl Host<'_> {
     fn module_page(&mut self, ui: &mut egui::Ui, dock: &Dock, module: Module) {
         match module {
             Module::Picture => {
-                let has_slider_tile = dock.page(Module::Picture).is_some_and(|p| {
-                    p.cards.iter().any(
-                        |cell| matches!(cell, Cell::Tile { id, .. } if *id == stream_menu::SLIDER),
-                    )
-                });
-                if has_slider_tile {
-                    self.quality(ui);
-                }
-                if let Some(request) = self.frame_generation.show(ui)
-                    && let Some(client) = self.s.host_client()
-                {
-                    self.frame_generation.change(
-                        request,
-                        super::ask_frame_generation(client),
-                        self.s.shared.waker(),
-                    );
-                }
+                show_frame_generation(ui, self.s, self.frame_generation);
                 self.monitors(ui);
                 if let Some(load) = self.s.encoder_load() {
                     cards::status_row(ui, tr("Video encoder"), &load);
@@ -526,7 +660,11 @@ impl Host<'_> {
             let drawn = |id: &str| {
                 matches!(
                     id,
-                    "stream_volume" | "frame_generation" | "monitor_switch" | PRIVACY_CURTAIN
+                    "stream_volume"
+                        | "frame_generation"
+                        | "monitor_switch"
+                        | "remote_pointer"
+                        | PRIVACY_CURTAIN
                 ) || stream_menu::row_tile(id).is_some()
             };
             p.rows.iter().copied().filter(|id| !drawn(id)).collect()
@@ -568,67 +706,48 @@ impl Host<'_> {
         }
     }
 
-    /// The live bitrate's slider; returns true if `change_rates` should run.
-    fn bitrate_card(&mut self, ui: &mut egui::Ui) -> bool {
-        use nightjar_desktop_ui::stream_overlay_widgets::{bitrate_slider_bar_for, slider_ceiling};
+    /// One live editor regardless of transport. Native rate changes can share a
+    /// request with the frame rate below, so they are sent at the end of the page.
+    fn bitrate_card(&mut self, ui: &mut egui::Ui, focus_first: bool) -> bool {
+        use nightjar_desktop_ui::stream_overlay_widgets::{bitrate_label, live_bitrate::Action};
         let s = &mut *self.s;
         let controls = s.menu_controls();
-        let http = s.facts.runtime_bitrate && controls.http_bitrate;
-        let rate_change = controls.rate_change && s.rate_change.is_some();
-        if !http && !rate_change {
+        if !controls.http_bitrate && !controls.rate_change {
             return false;
         }
-        let max_kbps = nightjar_policy::bitrate::max_bitrate_kbps(
-            s.facts.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_PYROWAVE != 0,
-        );
-        self.slider_drawn = true;
-        let mut apply = false;
-        cards::wide(ui, Icon::Gauge, tr("Bitrate"), None, |ui| {
-            let ceiling = slider_ceiling(ui.ctx(), max_kbps, s.bitrate_kbps);
-            if http
-                && bitrate_slider_bar_for(
-                    ui,
-                    &mut s.bitrate_kbps,
-                    ceiling,
-                    // Usable while the PC answers: greyed out, it would drop the focus and blink at each step.
-                    !s.adaptive_bitrate,
-                )
-            {
-                s.set_bitrate(s.bitrate_kbps);
-            }
-            if let Some(rates) = s.rate_change.as_mut().filter(|_| rate_change) {
-                let locked = rates.bitrate_locked();
-                let ceiling = slider_ceiling(ui.ctx(), max_kbps, rates.menu_kbps);
-                apply |= bitrate_slider_bar_for(ui, &mut rates.menu_kbps, ceiling, !locked);
-            }
+        // Never offer to save an old rate under a new value still waiting for the PC.
+        let accepted = s.rate_change.as_ref().is_some_and(|rates| {
+            !rates.menu_busy() && i32::try_from(rates.menu_kbps).ok() == Some(s.facts.bitrate_kbps)
         });
-        // The row stays once pressed and says what it did, so the focus keeps its place.
-        if let Some(kept) = s.start_bitrate() {
-            let label = match kept {
+        let start = s
+            .start_bitrate()
+            .filter(|_| accepted)
+            .map(|state| match state {
                 stream::StartBitrate::Offered => {
                     tr("Start with this bitrate from now on").to_owned()
                 }
-                stream::StartBitrate::Kept(kbps) => trf(
-                    "The next stream starts with {}",
-                    &[&nightjar_desktop_ui::stream_overlay_widgets::bitrate_label(
-                        kbps,
-                    )],
-                ),
-            };
-            let pressed = menu_style::group(ui, |ui| {
-                menu_style::action(ui, Icon::Gauge, &label, None).clicked()
+                stream::StartBitrate::Kept(kbps) => {
+                    trf("The next stream starts with {}", &[&bitrate_label(kbps)])
+                }
             });
-            if pressed {
-                s.keep_start_bitrate();
-            }
+        let editor = super::tuning::editor(s, start.as_deref());
+        self.slider_drawn = true;
+        match editor.show(ui, super::tuning::asked_kbps(s), focus_first) {
+            Some(Action::Mode(mode)) => s.choose_live_bitrate(mode),
+            Some(Action::Change) if controls.rate_change => return true,
+            Some(Action::Change) => s.set_bitrate(s.bitrate_kbps),
+            Some(Action::SaveStart) => s.keep_start_bitrate(),
+            None => {}
         }
-        apply
+        false
     }
 
     /// Runs the card that was chosen, as the 6.x grid ran its tile.
     fn chosen(&mut self, chosen: Option<stream_menu::Chosen>) {
         let (window, s, pads) = (self.window, &mut *self.s, &mut *self.pads);
         match chosen {
+            Some(stream_menu::Chosen::Tile(id))
+                if run_action(s, pads, window, self.screenshot_after_menu, id) => {}
             Some(stream_menu::Chosen::Tile(id)) => match id {
                 "keyboard" => {
                     s.toggle_menu(window, pads);
@@ -667,13 +786,7 @@ impl Host<'_> {
                     s.needs_redraw = true;
                 }
                 "system_keys" => s.toggle_system_keys(window),
-                "touch_mode" => {
-                    s.settings.touch_mode = s.settings.touch_mode.next();
-                    let label = ui::touch_mode_name(s.settings.touch_mode);
-                    s.show_toast(trf("Touch input: {}", &[&label]));
-                    s.needs_redraw = true;
-                }
-                "zoom_reset" => {
+                "zoom" => {
                     s.mobile.touch_sm.reset_zoom();
                     s.mobile.zoom_scale = 1.0;
                     s.mobile.pan_x = 0.0;
@@ -686,9 +799,6 @@ impl Host<'_> {
                         s.toggle_menu(window, pads);
                     }
                 }
-                "onscreen_controls" => {
-                    s.toggle_onscreen_controls(pads);
-                }
                 "controls_layout" => {
                     s.release_virtual_pad(pads);
                     s.mobile.osc_was_active = false;
@@ -700,18 +810,9 @@ impl Host<'_> {
                     s.settings.flip_screen = !s.settings.flip_screen;
                     s.needs_redraw = true;
                 }
-                "video_output" => {
-                    // `follow_monitor` moves the picture on the next pass.
-                    s.settings.external_display = !s.on_monitor();
-                    s.needs_redraw = true;
-                }
                 "audio_haptics" => {
                     s.settings.audio_haptics = !s.settings.audio_haptics;
                     s.needs_redraw = true;
-                }
-                SCREENSHOT => {
-                    s.toggle_menu(window, pads);
-                    *self.screenshot_after_menu = true;
                 }
                 MUTE_AUDIO => {
                     let muted = !s.stream_muted();
@@ -727,18 +828,8 @@ impl Host<'_> {
                         }
                     }
                 }
-                "controller_mouse" => s.toggle_controller_mouse(pads),
-                "overlay" => s.overlay_visible = !s.overlay_visible,
-                "microphone" => {
-                    let muted = !s.microphone_muted;
-                    s.mute_microphone(muted, pads);
-                }
                 // Its card is the slider on Picture: a button given to it turns the page there.
                 "bitrate" => self.select = Some(Module::Picture),
-                "clipboard_send" => s.clipboard(true),
-                "clipboard_receive" => s.clipboard(false),
-                "image_clipboard_send" => s.clipboard_image(true),
-                "image_clipboard_receive" => s.clipboard_image(false),
                 "native_page" => *self.session_page_requested = true,
                 "reconnect" => reconnect(s),
                 // On Power, not beside Disconnect: it reads too much like it. Asked first.
@@ -746,15 +837,6 @@ impl Host<'_> {
                     self.next = Some(stream_menu::Page::Confirm(session_page::HostExit::End));
                 }
                 "suspend_game" | "resume_game" => s.quick_suspend_tile(id),
-                // Save clip, then Start / Stop recording; one the host cannot take now says why below.
-                "save_clip" | "record" => {
-                    if let Some(entries) = s.dvr_menu() {
-                        let entry = &entries[usize::from(id == "record")];
-                        if entry.enabled {
-                            s.dvr_request(entry.op);
-                        }
-                    }
-                }
                 "party_mix" => {
                     s.refresh_party_audio();
                     self.next = Some(stream_menu::Page::PartyAudio);
@@ -775,91 +857,31 @@ impl Host<'_> {
         }
     }
 
-    /// The bitrate's slider, and under it what the 6.x Quality page held: the adaptive bitrate, Keep my bitrate, the rates, the stutter report and the stream's
-    /// size.
-    fn quality(&mut self, ui: &mut egui::Ui) {
-        use nightjar_core::http::AppRole;
-        let window = self.window;
-        let mut apply = self.bitrate_card(ui);
+    /// Bitrate first, then the frame rate and the stream's size.
+    fn quality(&mut self, ui: &mut egui::Ui, focus_first: bool) {
+        let mut apply = self.bitrate_card(ui, focus_first);
         let s = &mut *self.s;
         let controls = s.menu_controls();
-        let adaptive =
-            s.facts.runtime_bitrate && s.facts.role == AppRole::Stream && !s.client_hint_active();
         let rate_change = controls.rate_change && s.rate_change.is_some();
-        let report = s.facts.role != AppRole::InputOnly;
-        if adaptive || rate_change || report || controls.size_editor {
+        if rate_change || controls.size_editor {
             menu_style::group(ui, |ui| {
-                if adaptive {
-                    let mut enabled = s.adaptive_bitrate;
-                    if ui
-                        .add_enabled_ui(!s.bitrate_busy, |ui| {
-                            menu_style::switch(
-                                ui,
-                                Icon::Gauge,
-                                tr("Adaptive bitrate"),
-                                &mut enabled,
-                            )
-                        })
-                        .inner
-                        .changed()
-                    {
-                        s.enable_adaptive_bitrate(enabled);
-                    }
-                }
-                // Keep my bitrate right under the bitrate, where a player who saw the bitrate fall looks.
-                let kept = s.bitrate_kept();
-                let mut keep_to = None;
                 if let Some(rates) = s.rate_change.as_mut().filter(|_| rate_change) {
-                    if let Some(mut keep) = kept
-                        && menu_style::switch(ui, Icon::Gauge, tr("Keep my bitrate"), &mut keep)
-                            .changed()
-                    {
-                        keep_to = Some(keep);
-                    }
-                    menu_style::fold(ui, "rate-change", tr("Change bitrate / frame rate"), |ui| {
+                    menu_style::fold(ui, "rate-change", tr("Frame rate"), |ui| {
                         let busy = rates.menu_busy();
                         ui.add_enabled_ui(!busy, |ui| {
-                            // The dock is narrow: what does not fit beside the bitrate goes under it.
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add_enabled_ui(!rates.bitrate_locked(), |ui| {
-                                    theme::step_value(
-                                        ui,
-                                        &mut rates.menu_kbps,
-                                        500..=2_000_000,
-                                        1000.0,
-                                        |d| d.speed(100).suffix(" kbps"),
-                                    );
-                                });
-                                theme::step_value(
-                                    ui,
-                                    &mut rates.menu_fps,
-                                    10.0..=500.0,
-                                    1.0,
-                                    |d| d.suffix(" fps").max_decimals(3),
-                                );
+                            theme::step_value(ui, &mut rates.menu_fps, 10.0..=500.0, 1.0, |d| {
+                                d.suffix(" fps").max_decimals(3)
                             });
-                            apply |= menu_style::button(ui, tr("Apply bitrate and frame rate"))
-                                .clicked();
+                            apply |= menu_style::button(ui, tr("Apply frame rate")).clicked();
                         });
                         if busy {
                             menu_style::text_block(ui, tr("Waiting for the PC…"));
                         }
                     });
                 }
-                if let Some(keep) = keep_to {
-                    s.set_bitrate_kept(keep);
-                }
-                if report {
-                    menu_style::fold(
-                        ui,
-                        "stream-health",
-                        tr("Why did my stream stutter?"),
-                        |ui| doctor(ui, s, window),
-                    );
-                }
                 if controls.size_editor {
                     menu_style::fold(ui, "stream-size", tr("Stream size"), |ui| {
-                        let mut quality = s.quality_mode;
+                        let mut quality = s.quality_mode();
                         Combo::from_id_salt("stream-quality")
                             .selected_text(tr(quality.label()))
                             .show_ui(ui, |ui| {
@@ -872,10 +894,10 @@ impl Host<'_> {
                                     ui.selectable_value(&mut quality, mode, tr(mode.label()));
                                 }
                             });
-                        if quality != s.quality_mode {
+                        if quality != s.quality_mode() {
                             s.set_quality(quality);
                         }
-                        ui.add_enabled_ui(s.quality_mode == config::QualityMode::Off, |ui| {
+                        ui.add_enabled_ui(s.quality_mode() == config::QualityMode::Off, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 theme::step_value(
                                     ui,
@@ -943,7 +965,7 @@ impl Host<'_> {
                 let mut on = self.s.settings.audio_haptics;
                 Some(menu_style::switch(ui, Icon::Pulse, tr("Audio-to-haptics"), &mut on).changed())
             }
-            "zoom_reset" => {
+            "zoom" => {
                 Some(menu_style::action(ui, Icon::Screen, tr("Reset zoom"), None).clicked())
             }
             "controls_layout" => Some(
@@ -967,63 +989,6 @@ impl Host<'_> {
         match id {
             // A list stands beside its name, or under it where a language needs the room.
             "picture" => {
-                cards::choice(ui, tr("Performance overlay"), |ui, width| {
-                    let shown = if s.overlay_visible {
-                        tr(s.overlay_mode.label())
-                    } else {
-                        tr("Off")
-                    };
-                    Combo::from_id_salt("stream-overlay")
-                        .width(width)
-                        .selected_text(shown)
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(!s.overlay_visible, tr("Off")).clicked() {
-                                s.overlay_visible = false;
-                            }
-                            for mode in config::OverlayMode::ALL {
-                                if ui
-                                    .selectable_label(
-                                        s.overlay_visible && s.overlay_mode == mode,
-                                        tr(mode.label()),
-                                    )
-                                    .clicked()
-                                {
-                                    (s.overlay_visible, s.overlay_mode) = (true, mode);
-                                }
-                            }
-                        });
-                });
-                if s.overlay_visible {
-                    cards::stacked(ui, tr("Overlay opacity"), |ui, _| {
-                        theme::column_slider(
-                            ui,
-                            &mut s.overlay_opacity,
-                            nightjar_policy::overlay::OPACITY,
-                            5.0,
-                            theme::percent,
-                            |rail| rail.step_by(5.0),
-                            |field| field.suffix("%"),
-                        );
-                    });
-                    cards::choice(ui, tr("Overlay size"), |ui, width| {
-                        let list = Combo::from_id_salt("stream-overlay-size").width(width);
-                        ui::overlay_size_list(ui, list, &mut s.overlay_size, self.stats_on);
-                    });
-                    cards::choice(ui, tr("Overlay position"), |ui, width| {
-                        Combo::from_id_salt("stream-overlay-corner")
-                            .width(width)
-                            .selected_text(tr(s.overlay_corner.label()))
-                            .show_ui(ui, |ui| {
-                                for corner in config::OverlayCorner::ALL {
-                                    ui.selectable_value(
-                                        &mut s.overlay_corner,
-                                        corner,
-                                        tr(corner.label()),
-                                    );
-                                }
-                            });
-                    });
-                }
                 let current = s.video_scaling();
                 let (mut scaling, top) = current;
                 cards::choice(ui, tr("Video scaling"), |ui, width| {
@@ -1178,7 +1143,11 @@ impl Host<'_> {
                         }
                         for (index, device) in selections {
                             match pads.set_audio(index, device) {
-                                Ok(()) => s.session.input(|q| pads.announce_new(q)),
+                                Ok(()) => {
+                                    if s.sends_controllers() {
+                                        s.session.input(|q| pads.announce_new(q));
+                                    }
+                                }
                                 Err(error) => {
                                     s.show_toast(trf("Controller audio unavailable: {}", &[&error]))
                                 }
@@ -1258,63 +1227,6 @@ impl Host<'_> {
                     *self.split_action = Some(action);
                 }
             }
-            // Copies need a clipboard and exports a place the player can open the file from: an
-            // Apple TV has neither (the file would sit in the app's own container), so it keeps
-            // only the diagnostics to read on screen.
-            "export_statistics" => {
-                use nightjar_desktop_ui::device::{HAS_CLIPBOARD, HAS_FILES};
-                let renderer_name = self.renderer_name;
-                menu_style::fold(
-                    ui,
-                    "stream-diagnostics",
-                    tr("Stream & device diagnostics"),
-                    |ui| {
-                        let diag = s.diagnostics_text(VERSION, renderer_name);
-                        let mut view = diag.as_str();
-                        egui::ScrollArea::vertical()
-                            .id_salt("stream-diagnostics-scroll")
-                            .max_height(210.0)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut view)
-                                        .font(egui::TextStyle::Monospace)
-                                        .desired_width(f32::INFINITY)
-                                        .interactive(true)
-                                        .lock_focus(false),
-                                );
-                            });
-                        ui.add_space(theme::space::XS);
-                        if HAS_CLIPBOARD && menu_style::button(ui, tr("Copy diagnostics")).clicked()
-                        {
-                            s.copy_report(&s.diagnostics_text(VERSION, renderer_name));
-                        }
-                    },
-                );
-                if HAS_CLIPBOARD
-                    && menu_style::action(ui, Icon::ClipboardDown, tr("Copy stats"), None).clicked()
-                {
-                    let report = s.overlay_copy_text();
-                    if !report.is_empty() {
-                        s.copy_report(&report);
-                    }
-                }
-                if HAS_FILES
-                    && menu_style::action(
-                        ui,
-                        Icon::Download,
-                        tr("Export statistics (last hour)"),
-                        None,
-                    )
-                    .clicked()
-                {
-                    s.export_statistics = true;
-                }
-                if HAS_FILES
-                    && menu_style::action(ui, Icon::File, tr("Report a problem"), None).clicked()
-                {
-                    s.export_problem_report = true;
-                }
-            }
             "help" => {
                 if menu_style::lead(
                     ui,
@@ -1331,6 +1243,140 @@ impl Host<'_> {
             }
             other => eprintln!("nightjar: the Control Center has no row for {other}"),
         }
+    }
+
+    /// Overlay settings, stutter diagnosis ("Why did my stream stutter?"), and diagnostics export
+    /// folded under a single "Overlay & diagnostics" sub-page (keeping the 1-tap Overlay toggle on
+    /// Quick).
+    fn overlay_diagnostics(&mut self, ui: &mut egui::Ui) {
+        use nightjar_core::http::AppRole;
+        use nightjar_desktop_ui::device::{HAS_CLIPBOARD, HAS_FILES};
+        let window = self.window;
+        let renderer_name = self.renderer_name;
+        let stats_on = self.stats_on;
+        let s = &mut *self.s;
+        menu_style::group(ui, |ui| {
+            cards::choice(ui, tr("Performance overlay"), |ui, width| {
+                let shown = if s.overlay_visible {
+                    tr(s.overlay_mode.label())
+                } else {
+                    tr("Off")
+                };
+                Combo::from_id_salt("stream-overlay")
+                    .width(width)
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(!s.overlay_visible, tr("Off")).clicked() {
+                            s.overlay_visible = false;
+                        }
+                        for mode in config::OverlayMode::ALL {
+                            if ui
+                                .selectable_label(
+                                    s.overlay_visible && s.overlay_mode == mode,
+                                    tr(mode.label()),
+                                )
+                                .clicked()
+                            {
+                                (s.overlay_visible, s.overlay_mode) = (true, mode);
+                            }
+                        }
+                    });
+            });
+            if s.overlay_visible {
+                cards::stacked(ui, tr("Overlay opacity"), |ui, _| {
+                    theme::column_slider(
+                        ui,
+                        &mut s.overlay_opacity,
+                        nightjar_policy::overlay::OPACITY,
+                        5.0,
+                        theme::percent,
+                        |rail| rail.step_by(5.0),
+                        |field| field.suffix("%"),
+                    );
+                });
+                cards::choice(ui, tr("Overlay size"), |ui, width| {
+                    let list = Combo::from_id_salt("stream-overlay-size").width(width);
+                    ui::overlay_size_list(ui, list, &mut s.overlay_size, stats_on);
+                });
+                cards::choice(ui, tr("Overlay position"), |ui, width| {
+                    Combo::from_id_salt("stream-overlay-corner")
+                        .width(width)
+                        .selected_text(tr(s.overlay_corner.label()))
+                        .show_ui(ui, |ui| {
+                            for corner in config::OverlayCorner::ALL {
+                                ui.selectable_value(
+                                    &mut s.overlay_corner,
+                                    corner,
+                                    tr(corner.label()),
+                                );
+                            }
+                        });
+                });
+            }
+        });
+        ui.add_space(cards::GAP);
+        menu_style::group(ui, |ui| {
+            if s.facts.role != AppRole::InputOnly {
+                menu_style::fold(
+                    ui,
+                    "stream-health",
+                    tr("Why did my stream stutter?"),
+                    |ui| doctor(ui, s, window),
+                );
+            }
+            // Copies need a clipboard and exports a place the player can open the file from: an
+            // Apple TV has neither (the file would sit in the app's own container), so it keeps
+            // only the diagnostics to read on screen.
+            menu_style::fold(
+                ui,
+                "stream-diagnostics",
+                tr("Stream & device diagnostics"),
+                |ui| {
+                    let diag = s.diagnostics_text(VERSION, renderer_name);
+                    let mut view = diag.as_str();
+                    egui::ScrollArea::vertical()
+                        .id_salt("stream-diagnostics-scroll")
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut view)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .interactive(true)
+                                    .lock_focus(false),
+                            );
+                        });
+                    ui.add_space(theme::space::XS);
+                    if HAS_CLIPBOARD && menu_style::button(ui, tr("Copy diagnostics")).clicked() {
+                        s.copy_report(&s.diagnostics_text(VERSION, renderer_name));
+                    }
+                },
+            );
+            if HAS_CLIPBOARD
+                && menu_style::action(ui, Icon::ClipboardDown, tr("Copy stats"), None).clicked()
+            {
+                let report = s.overlay_copy_text();
+                if !report.is_empty() {
+                    s.copy_report(&report);
+                }
+            }
+            if HAS_FILES
+                && menu_style::action(
+                    ui,
+                    Icon::Download,
+                    tr("Export statistics (last hour)"),
+                    None,
+                )
+                .clicked()
+            {
+                s.export_statistics = true;
+            }
+            if HAS_FILES
+                && menu_style::action(ui, Icon::File, tr("Report a problem"), None).clicked()
+            {
+                s.export_problem_report = true;
+            }
+        });
     }
 }
 
@@ -1410,7 +1456,7 @@ fn show_usb_section(ui: &mut egui::Ui, panel: &mut usb::Panel) {
             name: d.name.clone(),
             blocked_message: usb::blocked_message(d),
             usbipd: d.usbipd.available(),
-            can_auto: d.can_auto(panel.is_auto(d)),
+            can_auto: panel.auto_enabled && d.can_auto(panel.is_auto(d)),
             auto_on: panel.is_auto(d),
             ignored: panel.is_ignored(d),
             opening: panel.is_opening(d),
@@ -1723,10 +1769,10 @@ mod control_center_80_shots {
             theme::apply(&ctx);
             theme::set_over_video(&ctx, true);
             let mut state = center::State::default();
-            state.tab = tab;
+            state.select(&ctx, tab);
             let frame = center::Frame {
                 title: "Cyber Drift 2099",
-                line: "120 FPS · 4.2 ms · HEVC 10-bit HDR",
+                line: "120 fps · 4.2 ms · HEVC 10-bit HDR",
                 telemetry_dot: Some([0x22, 0xC5, 0x5E]),
                 surface: Surface::Baked,
                 input: input_source::InputSource::Pad(glyphs::Style::Xbox),
@@ -1747,11 +1793,12 @@ mod control_center_80_shots {
                     let rect = ui.ctx().content_rect();
                     ui.painter()
                         .rect_filled(rect, 0, egui::Color32::from_rgb(0x16, 0x1D, 0x2B));
-                    let _ = center::show(
+                    let _ = center::page(
                         ui.ctx(),
                         &mut state,
                         &dock,
                         &frame,
+                        Some("B"),
                         |ui, active_tab| {
                             let tiles = match active_tab {
                                 Module::Quick => vec![screenshot_tile()],
@@ -1780,10 +1827,6 @@ mod control_center_80_shots {
                                 }
                                 _ => {}
                             }
-                        },
-                        |ui| {
-                            let _ =
-                                stream_menu::dock_footer_with_policy(ui, &dock, Some("B"), false);
                         },
                     );
                 });

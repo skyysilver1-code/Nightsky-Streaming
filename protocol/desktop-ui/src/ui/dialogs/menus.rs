@@ -142,12 +142,17 @@ pub(in crate::ui) fn open_on_start_action(
 
 /// What hiding a game menu's game stores: every copy of a library title, or the one classic entry.
 pub(in crate::ui) fn hide_keys_of(
+    launcher: &Launcher,
     host: &Host,
     game: GameTarget,
     sources: &[Source<'_>],
 ) -> Vec<crate::config::Favourite> {
     match game {
-        GameTarget::Library { app, .. } => console::hide_keys(sources, host.id, app),
+        GameTarget::Library { app, .. } => launcher
+            .library
+            .game_copies(sources, &launcher.hidden_games, host.id, app)
+            .keys
+            .clone(),
         GameTarget::Classic { app } => {
             let Apps::Loaded(apps) = &host.apps else {
                 return Vec::new();
@@ -333,6 +338,8 @@ pub(super) fn pin_pad(
 pub enum Anchor {
     /// Under the ⋮ that opened it, right edges lined up (above it when there is no room below).
     Below(Rect),
+    /// Under the button that opened it, left edges lined up, for one at the start of its row.
+    Under(Rect),
     /// Beside the focused card it belongs to (F2, Shift+F10, Y or X), at its top.
     Beside(Rect),
     /// At the pointer of a right-click.
@@ -348,15 +355,16 @@ pub fn place(anchor: Anchor, size: Vec2, screen: Rect) -> Pos2 {
     const EDGE: f32 = 8.0;
     let fits_below = |y: f32| y + size.y <= screen.bottom() - EDGE;
     let fits_right = |x: f32| x + size.x <= screen.right() - EDGE;
+    let under = |r: Rect| {
+        if fits_below(r.bottom() + GAP) {
+            r.bottom() + GAP
+        } else {
+            r.top() - GAP - size.y
+        }
+    };
     let (x, y) = match anchor {
-        Anchor::Below(r) => (
-            r.right() - size.x,
-            if fits_below(r.bottom() + GAP) {
-                r.bottom() + GAP
-            } else {
-                r.top() - GAP - size.y
-            },
-        ),
+        Anchor::Below(r) => (r.right() - size.x, under(r)),
+        Anchor::Under(r) => (r.left(), under(r)),
         Anchor::Beside(r) => (
             if fits_right(r.right() + GAP) {
                 r.right() + GAP
@@ -595,7 +603,7 @@ fn heading(ui: &mut Ui, title: &str, line: Option<&str>, width: f32) {
 /// Where a menu by its anchor may go: below the top bar, which it never covers, and inside the
 /// screen's safe area (a TV's overscan, a notch, a home indicator). A sheet in the middle takes
 /// the whole safe area.
-fn menu_room(ctx: &egui::Context, screen: Rect, anchor: Anchor) -> Rect {
+pub(super) fn menu_room(ctx: &egui::Context, screen: Rect, anchor: Anchor) -> Rect {
     let safe = safe_area::safe_area(ctx);
     let top = if anchor == Anchor::Center {
         safe.top
@@ -610,7 +618,7 @@ fn menu_room(ctx: &egui::Context, screen: Rect, anchor: Anchor) -> Rect {
 
 /// What every menu stands on: a clear layer that takes the pointer and, by its anchor, the raised
 /// glass that holds `add`. Says whether a press outside closed it.
-fn menu_shell(
+pub(super) fn menu_shell(
     ctx: &egui::Context,
     name: &str,
     anchor: Anchor,
@@ -660,7 +668,7 @@ fn menu_shell(
 }
 
 /// A menu's rows, `room` tall at most, scrolling with faded edges and keeping the focus in view.
-fn menu_list(ui: &mut Ui, id: Id, room: f32, add: impl FnOnce(&mut Ui)) {
+pub(super) fn menu_list(ui: &mut Ui, id: Id, room: f32, add: impl FnOnce(&mut Ui)) {
     // A thin bar that always shows when the list scrolls.
     ui.spacing_mut().scroll = egui::style::ScrollStyle {
         foreground_color: true,
@@ -679,6 +687,7 @@ fn menu_list(ui: &mut Ui, id: Id, room: f32, add: impl FnOnce(&mut Ui)) {
             ui.ctx().data_mut(|d| d.insert_temp(follow, last));
             add(ui);
         });
+    crate::ui::coast::note(ui, &list);
     scroll_fades(ui, &list, menu_fill());
 }
 
@@ -689,7 +698,7 @@ fn menu_list(ui: &mut Ui, id: Id, room: f32, add: impl FnOnce(&mut Ui)) {
 pub fn pc_sheet(
     ctx: &egui::Context,
     anchor: Anchor,
-    hosts: &[Host],
+    hosts: &[&Host],
     current: u64,
     focus_first: bool,
 ) -> (MenuOutcome, bool) {
@@ -697,22 +706,9 @@ pub fn pc_sheet(
     let mut outcome = MenuOutcome::Open;
     let mut focused = false;
     let dismissed = menu_shell(ctx, "pc-sheet", anchor, |ui, id| {
-        let measure = |text: &str, font: egui::FontId| {
-            ui.painter()
-                .layout_no_wrap(text.to_owned(), font, Color32::WHITE)
-                .size()
-                .x
-        };
-        let widest = hosts
-            .iter()
-            .map(|h| {
-                measure(h.display_name(), semibold(text::CONTROL))
-                    .max(measure(pcs::pc_line_of(h).words(), regular(text::LABEL)))
-            })
-            .fold(0.0_f32, f32::max);
-        let width = (ROW_WORDS + widest + PC_ROW_MARK)
-            .clamp(240.0, 420.0)
-            .min(screen.width() - 32.0);
+        let lines: Vec<_> = hosts.iter().copied().map(pcs::pc_line_of).collect();
+        let words = hosts.iter().zip(&lines);
+        let width = sheet_width(ui, words.map(|(h, line)| (h.display_name(), line.words())));
         ui.set_width(width);
         ui.ctx()
             .accesskit_node_builder(ui.layer_id().id, |menu| menu.set_label(tr("PCs")));
@@ -767,14 +763,24 @@ pub fn pc_sheet(
 /// A line of a [`choice_sheet`]: its words, its icon, and whether it is the one chosen.
 pub(in crate::ui) type SheetChoice = (String, Option<Icon>, bool);
 
+/// The search over a [`choice_sheet`]'s lines.
+pub(in crate::ui) struct ChoiceSearch<'a> {
+    /// What is typed.
+    pub words: &'a mut String,
+    /// A new list has the focus on the field: there is a keyboard in hand.
+    pub first: bool,
+}
+
 /// A row's choices as the PC sheet lists the PCs: each on a line, a mark on the one chosen. `width` is
-/// at the least what it takes; a new list has the focus on the chosen line.
+/// at the least what it takes; a new list has the focus on the chosen line. With `search` a field over
+/// the lines narrows them; what is chosen is always the place in `choices`.
 pub(in crate::ui) fn choice_sheet(
     ctx: &egui::Context,
     anchor: Anchor,
     width: f32,
     choices: &[SheetChoice],
     opened: bool,
+    mut search: Option<ChoiceSearch<'_>>,
 ) -> MenuOutcome {
     let screen = ctx.content_rect();
     let mut outcome = MenuOutcome::Open;
@@ -782,29 +788,74 @@ pub(in crate::ui) fn choice_sheet(
         ui.set_width(width.min(screen.width() - 32.0));
         ui.spacing_mut().item_spacing.y = ROW_GAP;
         // The shell remembers the last list's height, which may have been a shorter one.
-        let room = menu_room(ctx, screen, anchor).height() - 16.0 - 2.0 * MENU_MARGIN;
+        let mut room = menu_room(ctx, screen, anchor).height() - 16.0 - 2.0 * MENU_MARGIN;
         ui.set_max_height(room);
+        let (mut typing, mut to_lines) = (false, false);
+        let mut found: Vec<usize> = (0..choices.len()).collect();
+        if let Some(search) = search.as_mut() {
+            let size = vec2(ui.available_width(), CONTROL_HEIGHT);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let mut focus = opened && search.first;
+            let field = id.with("search");
+            let (response, asked) = search::field(
+                ui,
+                field,
+                rect,
+                search.words,
+                &mut focus,
+                tr("Search"),
+                true,
+            );
+            (typing, to_lines) = (response.has_focus(), asked.is_some());
+            let titles: Vec<&str> = choices.iter().map(|(words, ..)| words.as_str()).collect();
+            found = nightjar_policy::split_screen::find_games(&titles, search.words);
+            room -= CONTROL_HEIGHT + ROW_GAP;
+        }
+        let top = ui.cursor().top();
+        if found.is_empty() {
+            ui.add_space(ROW_PAD);
+            ui.horizontal(|ui| {
+                ui.add_space(ROW_PAD);
+                ui.label(
+                    RichText::new(tr("No games match your search."))
+                        .font(regular(text::BODY))
+                        .color(*ON_SURFACE_VARIANT),
+                );
+            });
+        }
         menu_list(ui, id, room.max(CONTROL_HEIGHT), |ui| {
-            let rows: Vec<Response> = choices
+            let rows: Vec<Response> = found
                 .iter()
-                .map(|(words, icon, chosen)| sheet_row(ui, words, *icon, *chosen))
+                .map(|n| &choices[*n])
+                .map(|(words, icon, chosen)| sheet_row(ui, words, *icon, *chosen, typing))
                 .collect();
-            let lost = !rows.iter().any(Response::has_focus);
+            let lost = !typing && !rows.iter().any(Response::has_focus);
             let asked = ui.input(|i| {
                 [Key::ArrowDown, Key::ArrowUp, Key::Tab]
                     .iter()
                     .any(|key| i.key_pressed(*key))
             });
-            let at = choices.iter().position(|c| c.2).unwrap_or(0);
-            if let Some(row) = rows.get(at).filter(|_| lost && (opened || asked)) {
+            let chosen = found.iter().position(|n| choices[*n].2);
+            // From the field it is on to the first line found.
+            let at = chosen.filter(|_| !to_lines).unwrap_or(0);
+            if let Some(row) = rows
+                .get(at)
+                .filter(|_| to_lines || lost && (opened || asked))
+            {
                 row.request_focus();
                 // That key's move ends here, not one further.
                 ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             }
             if let Some(n) = rows.iter().position(Response::clicked) {
-                outcome = MenuOutcome::Chosen(n);
+                outcome = MenuOutcome::Chosen(found[n]);
             }
         });
+        // The list keeps its height while a search narrows it, so the field stays where it is.
+        let all = choices.len() as f32 * (design_tokens::SIZE_TOUCH_MIN + ROW_GAP);
+        let left = top + (all - ROW_GAP).min(room) - ui.cursor().top();
+        if search.is_some() && left > 0.0 {
+            ui.add_space(left);
+        }
     });
     if outcome == MenuOutcome::Open
         && (dismissed || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
@@ -814,10 +865,15 @@ pub(in crate::ui) fn choice_sheet(
     outcome
 }
 
-fn sheet_row(ui: &mut Ui, words: &str, icon: Option<Icon>, chosen: bool) -> Response {
+/// `typing`: the focus is in the search over the lines, and a pointer that only passes leaves it there.
+fn sheet_row(ui: &mut Ui, words: &str, icon: Option<Icon>, chosen: bool, typing: bool) -> Response {
     let size = vec2(ui.available_width(), design_tokens::SIZE_TOUCH_MIN);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let (lit, pressed) = hover_takes_focus(ui, &response);
+    let (lit, pressed) = if typing {
+        (response.hovered(), response.is_pointer_button_down_on())
+    } else {
+        hover_takes_focus(ui, &response)
+    };
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, true, chosen, words.to_owned())
     });
@@ -866,36 +922,81 @@ pub(in crate::ui) fn hover_takes_focus(ui: &Ui, response: &Response) -> (bool, b
     )
 }
 
+/// The width of a sheet of [`sheet_line`]s: its widest name or line, within reason.
+pub(super) fn sheet_width<'a>(ui: &Ui, rows: impl Iterator<Item = (&'a str, &'a str)>) -> f32 {
+    let measure = |text: &str, font: egui::FontId| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, Color32::WHITE)
+            .size()
+            .x
+    };
+    let widest = rows
+        .map(|(name, line)| {
+            measure(name, semibold(text::CONTROL)).max(measure(line, regular(text::LABEL)))
+        })
+        .fold(0.0_f32, f32::max);
+    (ROW_WORDS + widest + PC_ROW_MARK)
+        .clamp(240.0, 420.0)
+        .min(ui.ctx().content_rect().width() - 32.0)
+}
+
 const PC_ROW_H: f32 = 52.0;
 /// What a PC row keeps free at its right for the mark.
 const PC_ROW_MARK: f32 = 8.0 + ROW_ICON + ROW_PAD;
 
 fn pc_row(ui: &mut Ui, host: &Host, current: bool) -> Response {
+    let line = pcs::pc_line_of(host);
+    let row = SheetRow {
+        name: host.display_name(),
+        line: line.words(),
+        chosen: current,
+        enabled: !pcs::card_checking(host),
+    };
+    sheet_line(ui, row, |ui, at| {
+        let mut dot = Vec::new();
+        chrome::pc_dot(&mut dot, at, host);
+        ui.painter().extend(dot);
+    })
+}
+
+/// A row of two lines: what it is, and more about it under that.
+pub(super) struct SheetRow<'a> {
+    pub name: &'a str,
+    pub line: &'a str,
+    /// It has the mark.
+    pub chosen: bool,
+    /// One that is off keeps the focus and takes no press.
+    pub enabled: bool,
+}
+
+/// Draws a [`SheetRow`], with `sign` for what stands before its words, around the given point.
+pub(super) fn sheet_line(ui: &mut Ui, row: SheetRow<'_>, sign: impl FnOnce(&Ui, Pos2)) -> Response {
+    let SheetRow {
+        name,
+        line,
+        chosen,
+        enabled,
+    } = row;
     let width = ui.available_width();
-    let checking = pcs::card_checking(host);
-    let sense = if checking {
-        Sense::focusable_noninteractive()
-    } else {
+    let sense = if enabled {
         Sense::click()
+    } else {
+        Sense::focusable_noninteractive()
     };
     let (rect, response) = ui.allocate_exact_size(vec2(width, PC_ROW_H), sense);
     let (lit, pressed) = hover_takes_focus(ui, &response);
-    let line = pcs::pc_line_of(host);
-    let (name, status) = (host.display_name(), line.words());
     response.widget_info(|| {
         let mut info =
-            egui::WidgetInfo::labeled(egui::Role::Button, !checking, format!("{name}, {status}"));
-        info.selected = Some(current);
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("{name}, {line}"));
+        info.selected = Some(chosen);
         info
     });
     if !ui.is_rect_visible(rect) {
         return response;
     }
     row_surface(ui, rect, &response, lit, pressed);
-    let mut dot = Vec::new();
     let at = pos2(rect.left() + ROW_PAD + ROW_ICON / 2.0, rect.center().y);
-    chrome::pc_dot(&mut dot, at, host);
-    ui.painter().extend(dot);
+    sign(ui, at);
     let room = width - ROW_WORDS - PC_ROW_MARK;
     let words = |text: &str, font: egui::FontId, ink: Color32| {
         let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
@@ -903,14 +1004,14 @@ fn pc_row(ui: &mut Ui, host: &Host, current: bool) -> Response {
         ui.painter().layout_job(job)
     };
     let upper = words(name, semibold(text::CONTROL), *ON_SURFACE);
-    let lower = words(status, regular(text::LABEL), *ON_SURFACE_VARIANT);
+    let lower = words(line, regular(text::LABEL), *ON_SURFACE_VARIANT);
     let x = rect.left() + ROW_WORDS;
     let top = rect.center().y - (upper.size().y + lower.size().y) / 2.0;
     let below = top + upper.size().y;
     ui.painter().galley(Pos2::new(x, top), upper, *ON_SURFACE);
     ui.painter()
         .galley(Pos2::new(x, below), lower, *ON_SURFACE_VARIANT);
-    if current {
+    if chosen {
         let mark = Rect::from_center_size(
             Pos2::new(rect.right() - ROW_PAD - ROW_ICON / 2.0, rect.center().y),
             Vec2::splat(ROW_ICON),
@@ -931,8 +1032,8 @@ fn divider(ui: &mut Ui) {
 }
 
 /// The menu around its rows: their corners follow its own.
-const MENU_MARGIN: f32 = design_tokens::RADIUS_GROUP - design_tokens::RADIUS_CONTROL;
-const ROW_GAP: f32 = 2.0;
+pub(super) const MENU_MARGIN: f32 = design_tokens::RADIUS_GROUP - design_tokens::RADIUS_CONTROL;
+pub(super) const ROW_GAP: f32 = 2.0;
 
 /// What a menu stands on, which its list fades into where it is cut short.
 pub(in crate::ui) fn menu_fill() -> Color32 {

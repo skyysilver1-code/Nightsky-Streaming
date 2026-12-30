@@ -51,21 +51,38 @@ struct FrameWarpDrawn {
     float px[2] = {0.0f, 0.0f};
     // Off-diagonal rotational homography cross terms on screen (out[10], out[11]: h01, h10)
     float cross[2] = {0.0f, 0.0f};
+    // A turn along the panel's scan can change just h00 or h11 between draws.
+    float diagonal[2] = {1.0f, 1.0f};
     // The draw's shift was active: the host's model is locked, or fading out after it unlocked
     bool active = false;
+    // Frame Warp moves the camera (FrameWarpApi::leads read beside warp()): the stream asked for
+    // it and the model is locked (mouse, stick or gyro) or fading out. Unlike active this is false
+    // for motion cover alone, so frame generation keeps the camera when Frame Warp does not.
+    bool leads = false;
     // FrameWarpApi::input_seq as the draw read it, before its warp()
     uint32_t inputSeq = 0;
 
     // A draw that `code` and `out` came from (warp(), frame_warp_api.h), with input_seq read
-    // before it. Both the centre shift in pixels and the off-diagonal homography cross terms
-    // (pure roll / diagonal coupling) track whether the picture moved.
-    void note(int32_t code, const float *out, uint32_t seq) {
+    // before it and leads read beside it. Both the centre shift in pixels and the off-diagonal
+    // homography cross terms (pure roll / diagonal coupling) track whether the picture moved.
+    void note(int32_t code, const float *out, uint32_t seq, bool leadsNow) {
         active = code != FRAME_WARP_INACTIVE;
+        leads = leadsNow;
         px[0] = active ? out[2] : 0.0f;
         px[1] = active ? out[3] : 0.0f;
         cross[0] = active ? out[10] : 0.0f;
         cross[1] = active ? out[11] : 0.0f;
+        diagonal[0] = active ? out[6] : 1.0f;
+        diagonal[1] = active ? out[7] : 1.0f;
         inputSeq = seq;
+    }
+
+    bool moved(bool enabled, const float *out) const {
+        return frameWarpMoved(px[0], px[1], cross[0], cross[1],
+                              enabled ? out[2] : 0.0f, enabled ? out[3] : 0.0f,
+                              enabled ? out[10] : 0.0f, enabled ? out[11] : 0.0f) ||
+               std::abs((enabled ? out[6] : 1.0f) - diagonal[0]) >= kFrameWarpRedrawCross ||
+               std::abs((enabled ? out[7] : 1.0f) - diagonal[1]) >= kFrameWarpRedrawCross;
     }
 
     // Whether the shift may have moved since the draw: only while the model is locked, and then

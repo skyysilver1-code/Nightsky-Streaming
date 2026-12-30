@@ -323,11 +323,12 @@ def render_desktop_defaults_rs(cat):
         "//! Generated from `client/protocol/policy/settings.toml` by `client/scripts/generate-settings.py`; do not edit by hand.",
         "",
         "use super::{",
-        "    AnalogScrolling, AudioChannels, CardSize, CodecPreference, DecoderPreference, DisplayOutput,",
-        "    ErrorCorrection, FramePacing, GamepadMenuCombo, GamepadQuitCombo, GraphicsCard, HomeGroup, HomeLayout,",
-        "    HomeOrder, HomeSort, HostDisplay, Language, MicEcho, MouseMode, OpenOnStart, OverlayCorner,",
-        "    OverlayMode, PyroWaveDecoder, QualityMode, ReduceMotion, Renderer, Settings, Theme, Upscaling,",
-        "    VideoScaling, WindowMode,",
+        "    AmdLowLatencyDecode, AnalogScrolling, AudioChannels, CardSize, CodecPreference,",
+        "    DecoderPreference, DisplayOutput, ErrorCorrection, FrameGeneration, FramePacing,",
+        "    GamepadMenuCombo, GamepadQuitCombo, GraphicsCard, HomeGroup, HomeLayout, HomeOrder,",
+        "    HomeSort, HostDisplay, Language, MicEcho, MouseMode, NativeDecoding, OpenOnStart,",
+        "    OverlayCorner, OverlayMode, PyroWaveDecoder, QualityMode, ReduceMotion, Renderer, Settings,",
+        "    Theme, Upscaling, VideoScaling, WindowMode,",
         "};",
         "",
         "pub use nightjar_policy::settings_catalog_gen::{",
@@ -587,18 +588,17 @@ def generate_settings_md_body(cat, root=ROOT):
                 choices += f"; buttons {display_value(key, key_step)}"
             if node.get(SEEKBAR + "presets"):
                 choices += "; presets " + ", ".join(display_value(key, item) for item in array(node.get(SEEKBAR + "presets")))
-        elif "SwitchPreference" in node.tag or "CheckboxPreference" in node.tag or "ConsoleModePreference" in node.tag:
+        elif "SwitchPreference" in node.tag or "CheckboxPreference" in node.tag:
             choices = "On; Off"
+        elif by_key[key].get("kind") == "string":
+            choices = "Text"
         if key == "list_resolution":
             default = "This screen's native resolution; follows the screen used for each stream"
         elif key == "list_fps":
-            default = f"Screen maximum (rounded, {bounds[1]}–{bounds[2]} FPS)"
+            default = f"Screen maximum (rounded, {bounds[1]}–{bounds[2]} fps)"
         elif key == "seekbar_bitrate_kbps":
-            default = (
-                "Calculated for the native resolution and screen maximum FPS; with PyroWave, PyroWave's own "
-                "(about 400 Mbps at 1080p60, at most 900 Mbps or 90% of a known wired link, never below its minimum); "
-                "follows changes until bitrate is chosen explicitly"
-            )
+            default = "Auto"
+            choices = "Auto, Adjust sooner or Manual. Manual range " + choices
         elif key == "checkbox_small_icon_mode":
             threshold = cat["android"]["small_icon_min_sw_dp"]
             default = f"On below {threshold} dp smallest screen width; Off on TVs and larger screens"
@@ -620,15 +620,16 @@ def generate_settings_md_body(cat, root=ROOT):
         elif key == "checkbox_enable_perf_overlay":
             default = array("@array/overlay_choice_names")[0]
             choices = "; ".join(array("@array/overlay_choice_names"))
-        elif key == "simple_hdr":
-            default = "Off on a fresh install"
-            choices = "; ".join(array("@array/simple_hdr_names"))
-        elif key in ("simple_smoothness", "simple_picture"):
-            names = {"simple_smoothness": "simple_smoothness_names", "simple_picture": "simple_picture_names"}[key]
-            default = array("@array/" + names)[0]
-            choices = "; ".join(array("@array/" + names))
+        elif key == "checkbox_enable_hdr":
+            default = "On with a compatible screen and decoder"
+        elif key in ("simple_smoothness", "simple_picture", "simple_hdr"):
+            names = array("@array/" + key + "_names")
+            default = names[0]
+            choices = "; ".join(names)
         elif key.startswith("more_"):
             default = "Closed"
+        elif default == "":
+            default = "Empty"
         else:
             default = display_value(key, default) if default is not None else "No stored default"
         if key == "checkbox_gamepad_motion_sensors":
@@ -680,23 +681,23 @@ def generate_settings_md_body(cat, root=ROOT):
     source = (java / "preferences/StreamPreset.java").read_text(encoding="utf-8")
     presets = re.findall(r"^    ([A-Z_]+)[,;]$", source, re.M)
     names = array("@array/stream_preset_names")
-    if presets != ["NATIVE", "ENTHUSIAST", "SMOOTH_TV", "WIFI_AWAY", "BATTERY_SAVER"] or len(names) != len(presets):
+    if presets != ["NATIVE", "DESKTOP_TEXT", "ENTHUSIAST", "SMOOTH_TV", "WIFI_AWAY", "BATTERY_SAVER"] or len(names) != len(presets):
         raise ValueError("Review the changed presets")
 
     lines += [
         "## Presets",
         "",
-        "Every preset keeps the selected codec, HDR and Sharper colored text choices. Named profiles and saved PC and game values take priority. The selected chip says Custom when values do not match a preset.",
+        "Native suits games. Desktop text suits reading and work on the PC's desktop; for sharper colored text, also turn on 4:4:4 full color where available. Every preset keeps the selected codec, HDR and Sharper colored text choices. Named profiles and saved PC and game values take priority. The selected chip says Custom when values do not match a preset.",
         "",
         "| Setting | " + " | ".join(names) + " |",
-        "| --- | --- | --- | --- | --- | --- |",
-        "| Resolution | This screen's resolution | This screen's resolution | This screen's resolution | Two thirds of this screen's resolution (fixed, 1080p gives 720p) | This screen's resolution |",
-        f"| Frame rate | Screen maximum (rounded, {bounds[1]}–{bounds[2]} FPS) | Screen maximum | Screen maximum | 60 FPS, or the screen maximum below that | 30 FPS |",
-        "| Bitrate | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec |",
-        "| Variable refresh rate | Off | On (where offered on Android; desktop keeps default VRR, disables V-Sync, and tightens decode queue to 2 frames) | Off | Off | Off |",
-        "| Upscaling | Off | Off | Off | Off | Off |",
-        "| Frame pacing | Low latency | Low latency | Smoothest video | Balanced | Balanced with FPS limit |",
-        f"| {resolve('@string/title_lower_refresh')} | Off | Off | Off | Off | On, or On, matched to the game, where that was chosen |",
+        "| " + " | ".join(["---"] * (len(names) + 1)) + " |",
+        "| Resolution | This screen's resolution | This screen's resolution | This screen's resolution | This screen's resolution | Two thirds of this screen's resolution (fixed, 1080p gives 720p) | This screen's resolution |",
+        f"| Frame rate | Screen maximum (rounded, {bounds[1]}–{bounds[2]} FPS) | 60 FPS, or the screen maximum below that | Screen maximum | Screen maximum | 60 FPS, or the screen maximum below that | 30 FPS |",
+        "| Bitrate | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec | Default for that resolution, frame rate and codec |",
+        "| Variable refresh rate | Off | Off | On (where offered on Android; desktop keeps default VRR, disables V-Sync, and tightens decode queue to 2 frames) | Off | Off | Off |",
+        "| Upscaling | Off | Off | Off | Off | Off | Off |",
+        "| Frame pacing | Low latency | Balanced | Low latency | Smoothest video | Balanced | Balanced with FPS limit |",
+        f"| {resolve('@string/title_lower_refresh')} | Off | Off | Off | Off | Off | On, or On, matched to the game, where that was chosen |",
         "",
 
         "## Profiles",

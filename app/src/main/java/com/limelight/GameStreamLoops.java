@@ -117,6 +117,10 @@ final class GameStreamLoops {
                     " ms; the stream goes on from " + game.streamStartBitrateKbps + " kbps");
             game.adaptation.streamBitrateKnown(game.rateChanges, 0);
         }
+        if (!expired.isEmpty()) {
+            game.adaptation.finishRestore();
+            game.menuActions.refreshBitrate();
+        }
         game.adaptation.scheduleRateChangeExpiry();
     }
 
@@ -129,13 +133,8 @@ final class GameStreamLoops {
             game.decoderRenderer.resetDecodeTiming();
         } else if (game.pendingQualityTarget != null) {
             game.decoderRenderer.resetDecodeTiming();
-            int[] shown = game.decoderRenderer.getStreamSize();
-            if (shown[0] == game.pendingQualityTarget.width && shown[1] == game.pendingQualityTarget.height) {
-                game.pendingQualityTarget = null;
-            } else if (now - game.qualityRequestSentAt >= 10000) {
-                game.adaptation.stopAdaptiveQualityWithError();
-                return;
-            }
+            game.adaptation.quality.checkConfirmation(now);
+            if (game.adaptiveQuality == null) return;
         } else {
             long rtt = MoonBridge.getEstimatedRttInfo();
             AdaptiveQualityController.Target target = game.adaptiveQuality.sample(now,
@@ -254,9 +253,10 @@ final class GameStreamLoops {
                 }
                 UsbDriverService.UsbDriverBinder binder = (UsbDriverService.UsbDriverBinder) iBinder;
                 game.usbDriverBinder = binder;
+                binder.setAutoForwarding(game.prefConfig.usbAutoForwarding);
                 binder.setListener(game.controllerHandler);
                 binder.setStateListener(game);
-                binder.pauseRumble(game.isInPictureInPictureMode());
+                binder.pauseRumble(game.isInPictureInPictureMode() || game.background.held());
                 if (game.xboxRumbleQuestion.allowed()) binder.takeForRumble(game.xboxRumbleQuestion);
                 binder.start();
             }

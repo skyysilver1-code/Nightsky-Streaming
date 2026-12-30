@@ -61,9 +61,8 @@ public final class WorkSubViews extends LinearLayout {
             TAB_OVERVIEW, TAB_APPLICATIONS, TAB_DISPLAYS,
             TAB_DEVICES, TAB_FILES, TAB_PERFORMANCE
     };
-    private static final String[] PERIPHERAL_CLASSES = {
-            "playback", "microphone", "webcam", "printer", "usb", "tablet", "security_key"
-    };
+    private final WorkDeviceAccess deviceAccess;
+    @Nullable private WorkHostState.AttachmentIdentity microphoneRequest;
 
     private final WorkHostState state;
     private java.util.function.LongConsumer appOpener;
@@ -348,7 +347,7 @@ public final class WorkSubViews extends LinearLayout {
         WorkStyle.add(displaysPage, displaysList, R.dimen.nj_space_xs);
         MaterialButton matchClient = WorkStyle.button(context,
                 context.getString(R.string.ws_displays_match_client), false);
-        matchClient.setOnClickListener(v -> matchClientDisplay());
+        matchClient.setOnClickListener(v -> state.matchScreenOf(context, true));
         WorkStyle.add(displaysPage, WorkStyle.buttons(context, matchClient), R.dimen.nj_space_m);
         externalDisplayButton = WorkStyle.button(context,
                 context.getString(R.string.ws_displays_map_external), false);
@@ -365,18 +364,18 @@ public final class WorkSubViews extends LinearLayout {
         refreshDevices.setOnClickListener(v -> state.refreshPeripherals());
         WorkStyle.addSection(devicesPage, WorkRow.heading(context, WorkStyle.sectionTitle(context,
                 context.getString(R.string.ws_tab_devices)), refreshDevices));
-        devicesPage.addView(WorkStyle.supporting(context, context.getString(R.string.ws_devices_hint)));
+        deviceAccess = new WorkDeviceAccess(devicesPage, state);
         LinearLayout peripherals = WorkStyle.group(context);
         TextView microphoneNote = null;
-        for (String cls : PERIPHERAL_CLASSES) {
+        for (String cls : WorkDeviceAccess.PERIPHERALS) {
             WorkRow row = switchRow(peripherals, peripheralLabel(context, cls));
             peripheralSwitches.put(cls, (MaterialSwitch) row.getTag());
             // What the microphone still needs stands with its switch.
             if ("microphone".equals(cls)) microphoneNote = row.addNote("");
         }
         microphoneHint = microphoneNote;
-        WorkStyle.add(devicesPage, peripherals, R.dimen.work_heading_gap);
-        WorkStyle.addSection(devicesPage, WorkRow.heading(context, WorkStyle.sectionTitle(context,
+        WorkStyle.add(deviceAccess.controls, peripherals, R.dimen.work_heading_gap);
+        WorkStyle.addSection(deviceAccess.controls, WorkRow.heading(context, WorkStyle.sectionTitle(context,
                 context.getString(R.string.ws_devices_clipboard_notifications))));
         LinearLayout sharing = WorkStyle.group(context);
         clipboardReadSwitch = (MaterialSwitch) switchRow(sharing,
@@ -385,7 +384,7 @@ public final class WorkSubViews extends LinearLayout {
                 context.getString(R.string.ws_devices_clipboard_write)).getTag();
         notificationsSwitch = (MaterialSwitch) switchRow(sharing,
                 context.getString(R.string.ws_devices_notifications)).getTag();
-        WorkStyle.add(devicesPage, sharing, R.dimen.nj_space_xs);
+        WorkStyle.add(deviceAccess.controls, sharing, R.dimen.nj_space_xs);
 
         // The files and performance pages are rebuilt on each render.
 
@@ -882,6 +881,8 @@ public final class WorkSubViews extends LinearLayout {
     /** Removes the state listener; call before discarding this view. */
     public void dispose() {
         disposed = true;
+        deviceAccess.dismiss();
+        microphoneRequest = null;
         unlisten();
         if (filePicker != null) {
             try {
@@ -1165,22 +1166,6 @@ public final class WorkSubViews extends LinearLayout {
         return button;
     }
 
-    private void matchClientDisplay() {
-        DisplayMetrics metrics = getContext().getResources().getDisplayMetrics();
-        int width = Math.max(1, metrics.widthPixels);
-        int height = Math.max(1, metrics.heightPixels);
-        int refreshMillihz = 60000;
-        DisplayManager manager = (DisplayManager) getContext().getSystemService(Context.DISPLAY_SERVICE);
-        if (manager != null) {
-            Display display = manager.getDisplay(Display.DEFAULT_DISPLAY);
-            if (display != null) {
-                float refresh = display.getRefreshRate();
-                if (refresh > 0.5f && refresh < 1000f) refreshMillihz = Math.round(refresh * 1000f);
-            }
-        }
-        state.matchClientDisplay(width, height, refreshMillihz, false);
-    }
-
     private void renderExternalDisplay() {
         List<Display> externals = externalDisplays();
         Context context = getContext();
@@ -1247,7 +1232,7 @@ public final class WorkSubViews extends LinearLayout {
         Context context = getContext();
         renderingDevices = true;
         try {
-            for (String cls : PERIPHERAL_CLASSES) {
+            for (String cls : WorkDeviceAccess.PERIPHERALS) {
                 MaterialSwitch toggle = peripheralSwitches.get(cls);
                 if (toggle == null) continue;
                 boolean granted = state.grants().hasPeripheral(cls);
@@ -1276,6 +1261,7 @@ public final class WorkSubViews extends LinearLayout {
                         Activity activity = findActivity(getContext());
                         if (activity != null) {
                             askingForPermission = true;
+                            microphoneRequest = state.currentAttachmentIdentity();
                             ActivityCompat.requestPermissions(activity,
                                     new String[]{Manifest.permission.RECORD_AUDIO},
                                     REQUEST_MICROPHONE_PERMISSION);
@@ -1292,7 +1278,12 @@ public final class WorkSubViews extends LinearLayout {
                     if ("microphone".equals(cls)) {
                         microphonePermissionDenied = false;
                     }
-                    state.setPeripheralClassEnabled(cls, checked);
+                    if (checked && ("microphone".equals(cls) || "webcam".equals(cls)
+                            || "usb".equals(cls) || "security_key".equals(cls))) {
+                        askToShare(toggle, () -> state.setPeripheralClassEnabled(cls, true));
+                    } else {
+                        state.setPeripheralClassEnabled(cls, checked);
+                    }
                 });
             }
             if (!state.supportsMicrophone()) {
@@ -1319,6 +1310,8 @@ public final class WorkSubViews extends LinearLayout {
                     state.clipboardWriteEnabled(), state::setClipboardWriteEnabled);
             configureGrantSwitch(notificationsSwitch, state.grants().notifications,
                     state.notificationsEnabled(), state::setNotificationsEnabled);
+            if (!state.supportsMicrophone() || !state.grants().hasPeripheral("microphone")) microphoneRequest = null;
+            deviceAccess.render();
         } finally {
             renderingDevices = false;
         }
@@ -1334,6 +1327,12 @@ public final class WorkSubViews extends LinearLayout {
                                               @Nullable int[] grantResults) {
         if (requestCode != REQUEST_MICROPHONE_PERMISSION || disposed) return false;
         askingForPermission = false;
+        WorkHostState.AttachmentIdentity request = microphoneRequest;
+        microphoneRequest = null;
+        if (!state.matchesAttachment(request) || !state.hasLiveControlAttachment()) {
+            renderDevicesPage();
+            return true;
+        }
         boolean granted = false;
         if (permissions != null && grantResults != null) {
             for (int i = 0; i < permissions.length && i < grantResults.length; i++) {
@@ -1345,7 +1344,8 @@ public final class WorkSubViews extends LinearLayout {
         }
         if (granted) {
             microphonePermissionDenied = false;
-            if (state.supportsMicrophone() && state.grants().hasPeripheral("microphone")) {
+            if (state.supportsMicrophone() && state.grants().hasPeripheral("microphone")
+                    && WorkMicrophoneCapture.hasPermission(getContext())) {
                 state.setPeripheralClassEnabled("microphone", true);
             }
         } else {
@@ -1391,6 +1391,16 @@ public final class WorkSubViews extends LinearLayout {
         }
     }
 
+    private void askToShare(MaterialSwitch toggle, Runnable allow) {
+        renderingDevices = true;
+        try {
+            toggle.setChecked(false);
+        } finally {
+            renderingDevices = false;
+        }
+        deviceAccess.confirm(toggle, allow);
+    }
+
     private void configureGrantSwitch(MaterialSwitch toggle, boolean granted, boolean checked,
                                       java.util.function.Consumer<Boolean> setter) {
         toggle.setOnCheckedChangeListener(null);
@@ -1398,7 +1408,12 @@ public final class WorkSubViews extends LinearLayout {
         toggle.setChecked(granted && checked);
         dimRow(toggle, granted);
         toggle.setOnCheckedChangeListener((button, isChecked) -> {
-            if (!renderingDevices) setter.accept(isChecked);
+            if (renderingDevices) return;
+            if (isChecked && toggle != notificationsSwitch) {
+                askToShare(toggle, () -> setter.accept(true));
+            } else {
+                setter.accept(isChecked);
+            }
         });
     }
 
@@ -1520,8 +1535,11 @@ public final class WorkSubViews extends LinearLayout {
             WorkStyle.addSection(filesPage, WorkRow.heading(context,
                     WorkStyle.sectionTitle(context, trail.toString()), up, refreshFolder));
             if (state.directoryEntries().isEmpty()) {
-                filesPage.addView(WorkStyle.supporting(context,
-                        context.getString(R.string.ws_files_empty)));
+                // A page can be empty before the last one: the PC leaves out links and the like.
+                if (state.nextDirectoryCursor() == null) {
+                    filesPage.addView(WorkStyle.supporting(context,
+                            context.getString(R.string.ws_files_empty)));
+                }
             } else {
                 LinearLayout entries = WorkStyle.group(context);
                 for (NativeWorkstation.FileEntrySummary entry : state.directoryEntries()) {
@@ -1819,13 +1837,13 @@ public final class WorkSubViews extends LinearLayout {
             LinearLayout limits = WorkStyle.group(context);
             WorkStyle.add(performancePage, limits, R.dimen.work_heading_gap);
             addCustomSlider(limits, context.getString(R.string.ws_perf_cpu_limit),
-                    5, 100, customCpu, "%", value -> customCpu = value);
+                    5, 100, customCpu, percent -> percent + "%", value -> customCpu = value);
             addCustomSlider(limits, context.getString(R.string.ws_perf_bandwidth_limit),
-                    1000, 100000, customBandwidth, " kbps", value -> customBandwidth = value);
+                    1000, 100000, customBandwidth, speed -> com.limelight.ui.BitrateSlider.text(context, speed), value -> customBandwidth = value);
             addCustomSlider(limits, context.getString(R.string.ws_perf_framerate_limit),
-                    15, 240, customFrameRate, " Hz", value -> customFrameRate = value);
+                    15, 240, customFrameRate, rate -> rate + " fps", value -> customFrameRate = value);
             addCustomSlider(limits, context.getString(R.string.ws_perf_gpu_limit),
-                    5, 100, customGpu, "%", value -> customGpu = value);
+                    5, 100, customGpu, percent -> percent + "%", value -> customGpu = value);
             MaterialButton apply = WorkStyle.button(context,
                     context.getString(R.string.ws_perf_apply_custom), true);
             apply.setOnClickListener(v -> state.setCustomLimits(customCpu, customBandwidth,
@@ -1840,10 +1858,10 @@ public final class WorkSubViews extends LinearLayout {
             WorkStyle.add(performancePage, WorkStyle.supporting(context,
                     context.getString(R.string.ws_perf_telemetry_empty)), R.dimen.nj_space_xs);
         } else {
-            String hz = String.format(Locale.ROOT, "%.3f Hz", telemetry.videoRateMillihz / 1000.0);
+            String fps = String.format(Locale.getDefault(), "%.3f fps", telemetry.videoRateMillihz / 1000.0);
             TextView figures = WorkStyle.supporting(context, context.getString(
                     R.string.ws_perf_telemetry_row,
-                    hz, telemetry.bitrateKbps, telemetry.sampleAgeMs));
+                    fps, telemetry.bitrateKbps / 1000.0, telemetry.sampleAgeMs));
             figures.setFontFeatureSettings("tnum");
             WorkStyle.add(performancePage, figures, R.dimen.nj_space_xs);
         }
@@ -1859,23 +1877,23 @@ public final class WorkSubViews extends LinearLayout {
     }
 
     private void addCustomSlider(LinearLayout group, String label, int min, int max, int value,
-                                 String unit, IntSetter setter) {
+                                 java.util.function.IntFunction<String> unit, IntSetter setter) {
         Context context = getContext();
         LinearLayout block = WorkStyle.block(context);
-        TextView labelView = WorkStyle.text(context, label + ": " + value + unit);
+        TextView labelView = WorkStyle.text(context, context.getString(R.string.profiles_now_value, label, unit.apply(value)));
         labelView.setFontFeatureSettings("tnum");
         block.addView(labelView);
         StepSlider slider = new StepSlider(context);
         slider.setMax(max - min);
         slider.setPosition(value - min);
         slider.setContentDescription(label);
-        slider.setPositionText(position -> min + position + unit);
+        slider.setPositionText(position -> unit.apply(min + position));
         slider.showValueAboveOnly();
         slider.setSaveEnabled(false);
         slider.setOnPositionChangeListener((bar, position) -> {
             int actual = min + position;
             setter.set(actual);
-            labelView.setText(label + ": " + actual + unit);
+            labelView.setText(context.getString(R.string.profiles_now_value, label, unit.apply(actual)));
         });
         block.addView(slider);
         group.addView(block);

@@ -14,12 +14,16 @@ import android.view.View;
 import android.widget.AbsListView;
 import android.widget.TextView;
 
+import androidx.test.platform.app.InstrumentationRegistry;
+
 import com.limelight.PcViewLifecycleTest.Library;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.ui.AppTheme;
+import com.limelight.ui.FocusRingReach;
 import com.limelight.ui.GlassButton;
 import com.limelight.ui.Motion;
+import com.limelight.ui.PageMetrics;
 import com.limelight.ui.ScanPulseView;
 import com.limelight.ui.ScreenShots;
 
@@ -86,6 +90,12 @@ public class PcViewFirstRunTest {
         int[] at = new int[2];
         view.getLocationInWindow(at);
         return at[1];
+    }
+
+    private static int left(View view) {
+        int[] at = new int[2];
+        view.getLocationInWindow(at);
+        return at[0];
     }
 
     private static String name(View card) {
@@ -264,6 +274,62 @@ public class PcViewFirstRunTest {
         }
     }
 
+    @Test
+    @Config(qualifiers = PHONE + "-night-xhdpi")
+    public void hidingAndRevealingKeepsPhoneDiscovery() {
+        checkDiscoveryVisibility(824, 1830, false);
+    }
+
+    @Test
+    @Config(qualifiers = TV + "-night-xhdpi")
+    public void hidingAndRevealingKeepsTvDiscovery() {
+        checkDiscoveryVisibility(1920, 1080, true);
+    }
+
+    private void checkDiscoveryVisibility(int width, int height, boolean tv) {
+        ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
+        try {
+            Library screen = controller.get();
+            if (tv) com.limelight.ui.TvScreensPreviewTest.leaveTouchMode(screen);
+            for (String name : new String[] {"Alpha", "Beta", "Gamma"}) support.report(unpaired(name, name));
+            ScreenShots.fit(screen, width, height);
+            AbsListView list = screen.findViewById(R.id.fragmentView);
+            TextView reveal = screen.findViewById(R.id.discovery_reveal);
+            assertTrue(screen.findViewById(R.id.first_run_found).isShown());
+            assertFalse(reveal.isShown());
+            screen.setDeviceHidden(screen.findComputer("Gamma"), true);
+            for (int expected : new int[] {2, 3}) {
+                ScreenShots.fit(screen, width, height);
+                assertTrue(screen.findViewById(R.id.discovery_message).isShown());
+                assertTrue(screen.findViewById(R.id.first_run_pulse).isShown());
+                assertTrue(reveal.isShown());
+                assertEquals(expected, list.getCount());
+                assertEquals(screen.getString(expected == 3 ? R.string.show_fewer_devices : R.string.show_hidden_devices, 1),
+                        reveal.getText().toString());
+                reveal.performClick();
+            }
+            screen.setDeviceHidden(screen.findComputer("Alpha"), true);
+            screen.setDeviceHidden(screen.findComputer("Beta"), true);
+            ScreenShots.fit(screen, width, height);
+            assertEquals(0, list.getCount());
+            assertTrue(reveal.isShown());
+            assertFalse(((ScanPulseView) screen.findViewById(R.id.first_run_pulse)).isPulsing());
+            if (tv) {
+                assertTrue(reveal.isFocused());
+                com.limelight.ui.TvScreensPreviewTest.key(screen, android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+                Shadows.shadowOf(Looper.getMainLooper()).idle();
+            } else {
+                reveal.performClick();
+            }
+            assertEquals(3, list.getCount());
+            for (String name : new String[] {"Alpha", "Beta", "Gamma"}) screen.setDeviceHidden(screen.findComputer(name), false);
+            assertFalse(reveal.isShown());
+            assertTrue(screen.findViewById(R.id.discovery_message).isShown());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
     /** Down from the words goes to the first PC and Up from it back to Find PCs, though the list has the whole page behind them. */
     @Test
     @Config(qualifiers = TV + "-night-xhdpi")
@@ -360,15 +426,65 @@ public class PcViewFirstRunTest {
         }
     }
 
+    /** In German the way to help stands on a line of its own. Its box and its ring started outside the window. */
+    @Test
+    @Config(qualifiers = "de-w393dp-h851dp-port-night-xhdpi")
+    public void theWrappedHelpAndItsRingStayInsideANarrowPhone() {
+        for (float type : new float[] {1f, 2f}) {
+            RuntimeEnvironment.setFontScale(type);
+            touch(false);
+            ActivityController<Library> controller = support.emptyScreen(new CountDownLatch(0));
+            try {
+                Library screen = controller.get();
+                View add = screen.findViewById(R.id.discovery_add), words = screen.findViewById(R.id.discovery_message);
+                GlassButton help = screen.findViewById(R.id.discovery_help);
+                int ring = PageMetrics.ringReach(screen);
+                for (int width : new int[] {786, 720, 640}) {
+                    ScreenShots.fit(screen, width, 1702);
+                    String where = " at " + type + " in " + width;
+                    assertTrue("on a line of its own" + where, top(help) >= top(add) + add.getHeight());
+                    assertEquals("its words stand under the others" + where, left(words), left(help) + help.getPaddingStart());
+                    assertTrue("its ring starts in the window" + where + ": " + left(help), left(help) - ring >= 0);
+                    assertTrue("and ends in it" + where, left(help) + help.getWidth() + ring <= width);
+                    assertTrue(help.getHeight() >= 96 && help.getWidth() >= 96);
+                    focus(help);
+                    FocusRingReach.assertWhole(help);
+                }
+            } finally {
+                controller.pause().stop().destroy();
+                RuntimeEnvironment.setFontScale(1f);
+                touch(true);
+            }
+        }
+    }
+
+    /** Fingers or keys: a window takes it over when it opens. */
+    private static void touch(boolean fingers) {
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(fingers);
+    }
+
+    private static void focus(View view) {
+        view.requestFocus();
+        settle();
+        assertTrue("a keyboard is on it", view.isFocused());
+    }
+
     private void picture(String name, int w, int h, ComputerDetails... found) throws Exception {
+        picture(name, w, h, View.NO_ID, found);
+    }
+
+    private void picture(String name, int w, int h, int focused, ComputerDetails... found) throws Exception {
         File directory = ScreenShots.directory("first-run");
+        touch(focused == View.NO_ID);
         ActivityController<Library> controller = support.searchingScreen(new CountDownLatch(0));
         try {
             ScreenShots.fit(controller.get(), w, h);
             for (ComputerDetails computer : found) support.report(computer);
             settle();
+            if (focused != View.NO_ID) focus(controller.get().findViewById(focused));
             ScreenShots.capture(controller.get(), w, h, new File(directory, name + ".png"));
         } finally {
+            touch(true);
             controller.pause().stop().destroy();
         }
     }
@@ -388,6 +504,7 @@ public class PcViewFirstRunTest {
         RuntimeEnvironment.setFontScale(2f);
         try {
             picture("scan-phone-de-large-text", 786, 1702);
+            picture("scan-phone-de-large-text-keys", 786, 1702, R.id.discovery_help);
         } finally {
             RuntimeEnvironment.setFontScale(1f);
         }

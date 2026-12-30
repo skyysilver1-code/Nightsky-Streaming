@@ -128,6 +128,16 @@ public final class StartRadialWheelState {
         return lastCommittedPlace;
     }
 
+    /** A fresh Android key down proves the dismissed press ended while we lacked focus.
+     * Check before routing chords, which bypass the wheel but still send their release here. */
+    public synchronized boolean continuingDismissedStart(Object candidate, boolean repeat) {
+        if (phase != Phase.SWALLOW_UNTIL_UP || owner != candidate) return false;
+        if (repeat) return true;
+        phase = Phase.IDLE;
+        owner = null;
+        return false;
+    }
+
     /**
      * Handles a Start button press for {@code candidate}. When {@code enabled} is false, Start
      * always passes straight through with zero delay.
@@ -372,7 +382,9 @@ public final class StartRadialWheelState {
      */
     public synchronized boolean dismiss(boolean keepSwallowingIfHeld) {
         boolean wasActive = phase != Phase.IDLE;
-        if (keepSwallowingIfHeld && (phase == Phase.HOLD_PENDING || phase == Phase.WHEEL_OPEN) && owner != null) {
+        if (keepSwallowingIfHeld && phase == Phase.SWALLOW_UNTIL_UP) {
+            // Already dismissed while Start is held: keep swallowing its release.
+        } else if (keepSwallowingIfHeld && (phase == Phase.HOLD_PENDING || phase == Phase.WHEEL_OPEN) && owner != null) {
             phase = Phase.SWALLOW_UNTIL_UP;
         } else {
             phase = Phase.IDLE;

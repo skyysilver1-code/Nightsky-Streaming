@@ -176,10 +176,49 @@ fn the_game_page_shows_the_facts_of_its_game() {
     );
     assert!(shows(&f, "Themes") && shows(&f, "Action"), "{:?}", f.drawn);
     assert!(
-        shows(&f, "Time to beat") && shows(&f, "Story 9 h\nStory + extras 12 h\nEverything 24 h"),
+        [
+            "Time to beat",
+            "Story",
+            "9 h",
+            "Story + extras",
+            "12 h",
+            "Everything",
+            "24 h"
+        ]
+        .iter()
+        .all(|words| shows(&f, words)),
         "{:?}",
         f.drawn
     );
+    let at = |f: &Frames, words: &str| {
+        let found = f.placed.iter().find(|(text, ..)| text == words);
+        found.unwrap_or_else(|| panic!("{words:?}")).1
+    };
+    let times = [
+        ("Story", "9 h"),
+        ("Story + extras", "12 h"),
+        ("Everything", "24 h"),
+    ];
+    // One line where there is room for it, each time right behind its name.
+    let mut end = 0.0;
+    for (name, value) in times {
+        let (name, value) = (at(&f, name), at(&f, value));
+        assert_eq!(name.top(), at(&f, "Story").top());
+        assert!(name.left() > end && value.left() > name.right());
+        assert!(value.left() - name.right() < 12.0);
+        end = value.right();
+    }
+    // Under each other where there is not, with the hours in line.
+    f.size = egui::vec2(320.0, 700.0);
+    f.settle();
+    f.settle();
+    let (first, last) = (at(&f, "9 h"), at(&f, "24 h"));
+    assert!(last.top() > first.bottom(), "{first:?} {last:?}");
+    for (name, value) in times {
+        let (name, value) = (at(&f, name), at(&f, value));
+        assert!(value.left() > name.right() && value.right() <= f.size.x);
+        assert!((value.right() - first.right()).abs() < 0.6, "{value:?}");
+    }
 }
 
 /// No keys: no lookups are asked for. With IGDB's keys, opening All games asks for each game's
@@ -314,7 +353,7 @@ fn game_info_screenshots() {
     f.settle();
     f.shoot(&dir, "game-facts-desktop");
     f.l.go(Screen::Settings);
-    f.l.settings_view.section = "Advanced";
+    f.l.settings_view.section = "Expert";
     f.l.game_info_keys.steamgriddb = "0123456789abcdef".into();
     f.settle();
     f.shoot(&dir, "settings-advanced-game-info-desktop");
@@ -363,6 +402,7 @@ fn typing_with_a_pad(dialog: Dialog) -> Frames {
 #[test]
 fn a_controller_writes_both_fields_of_a_shortcut_and_a_new_one_starts_at_the_name() {
     let new = || Dialog::Shortcut {
+        steps: Default::default(),
         id: None,
         name: String::new(),
         chord: String::new(),
@@ -550,6 +590,7 @@ fn a_controller_reads_a_long_list_of_shortcuts_before_importing_it() {
     let mut entries = crate::shortcuts::Shortcuts::default();
     entries.data = (1..=40)
         .map(|n| crate::shortcuts::Shortcut {
+            steps: vec![],
             id: n.to_string(),
             name: format!("Shortcut {n}"),
             keys: vec!["F1".into()],
@@ -566,4 +607,56 @@ fn a_controller_reads_a_long_list_of_shortcuts_before_importing_it() {
         pad_press(&mut f, Key::ArrowUp);
     }
     assert!(shows(&f, "Shortcut 1 · F1"), "{:?}", f.drawn);
+}
+
+#[test]
+fn shortcut_steps_can_be_added_reordered_and_removed_in_the_dialog() {
+    let mut f = Frames::new(record("Studio", true, false), Reach::Online);
+    f.l.ask(Dialog::Shortcut {
+        steps: Default::default(),
+        id: None,
+        name: "Paste".into(),
+        chord: "CTRL + C".into(),
+        combo: None,
+        error: None,
+    });
+    f.settle();
+    click_in_dialog(&mut f, "Add step");
+    f.settle();
+    let Dialog::Shortcut { chord, .. } = &mut f.l.dialog else {
+        panic!("editor closed")
+    };
+    assert!(chord.is_empty());
+    *chord = "CTRL + V".into();
+    f.settle();
+    click_in_dialog(&mut f, "Move up");
+    f.settle();
+    assert!(shows(&f, "Move down"));
+    click_in_dialog(&mut f, "Remove step");
+    f.settle();
+    assert!(matches!(&f.l.dialog, Dialog::Shortcut {chord,..} if chord == "CTRL + C"));
+    click_in_dialog(&mut f, "Save");
+    f.settle();
+    assert_eq!(f.l.shortcuts.data[0].keys, ["CTRL", "C"]);
+    assert!(f.l.shortcuts.data[0].steps.is_empty());
+}
+
+#[test]
+fn controller_opens_a_timing_keypad_and_back_keeps_the_shortcut_dialog() {
+    let mut f = typing_with_a_pad(Dialog::Shortcut {
+        steps: Default::default(),
+        id: None,
+        name: "Paste".into(),
+        chord: "CTRL + V".into(),
+        combo: None,
+        error: None,
+    });
+    let field = Id::unique(("shortcut-duration", "Hold (ms)"));
+    f.ctx.memory_mut(|m| m.request_focus(field));
+    f.settle();
+    pad_press(&mut f, Key::Enter);
+    assert!(numpad::is_open(&f.ctx));
+    pad_press(&mut f, Key::Escape);
+    assert!(!numpad::is_open(&f.ctx));
+    assert!(matches!(f.l.dialog, Dialog::Shortcut { .. }));
 }

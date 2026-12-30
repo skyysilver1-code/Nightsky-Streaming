@@ -3,12 +3,12 @@
 //! keyboard options, microphone, network tuning, updates and diagnostics). The TV's own decoder
 //! and panel take care of the picture, so these would change nothing there.
 
-use super::{en, tr};
+use super::tr;
 use crate::config::{AudioChannels, OverlayMode};
 
 /// Row ids (a row's first settings key, or its action id) that a TV does not draw.
 const HIDDEN: &[&str] = &[
-    // Recommended
+    // Quick settings
     "simple_smoothness",
     "simple_screen",
     "mobile_bitrate",
@@ -18,9 +18,11 @@ const HIDDEN: &[&str] = &[
     "hdr_calibration",
     "color_lut",
     "prefer_yuv444",
-    "native_decoders",
+    "native_decoding",
     "frame_warp",
     "motion_cover",
+    "frame_generation",
+    "frame_generation_pacing",
     "adaptive_quality",
     "quality_min_short_edge",
     "quality_min_fps",
@@ -43,6 +45,7 @@ const HIDDEN: &[&str] = &[
     "phase_lock",
     // Mouse & keyboard (Mouse mode, Mouse speed, the side buttons and Send system keys apply on
     // webOS TVs too)
+    "right_drag_camera",
     "pointer_region_lock",
     "clipboard_sync",
     "native_touchpad",
@@ -52,6 +55,7 @@ const HIDDEN: &[&str] = &[
     "right_alt_as_meta",
     "swap_macos_modifiers",
     "shift_wheel_vertical",
+    "raw_mouse",
     // The TV's app has no PC keyboard.
     "pc_keyboard_function_keys",
     "pc_keyboard_number_row",
@@ -65,10 +69,12 @@ const HIDDEN: &[&str] = &[
     "disable_ui_gamepad",
     // The webOS app has no Hold Start wheel.
     "gamepad_radial_wheel",
+    "gamepad_radial_wheel_button",
     "radial_wheel_slots",
     "stream_menu_buttons",
     "controller_audio",
     "usb_forwarding",
+    "usb_auto_forwarding",
     // Audio
     // The TV can't place sound itself, and its speakers want none that is made for headphones.
     "spatial_sound",
@@ -83,13 +89,16 @@ const HIDDEN: &[&str] = &[
     // Always in front on the TV.
     "mute_on_focus_loss",
     "audio_passthrough",
+    "sound_buffer",
     // Streaming
     "overlay_position",
+    "client_command_start",
+    "client_command_end",
+    "client_command_wait",
     "connection_test",
     "client_roaming",
     "jumbo_frames",
     "wifi_keepawake",
-    "internet_play",
     "wake_on_lan",
     "compact_overlay_device_info",
     "floating_stream_button",
@@ -109,13 +118,14 @@ const HIDDEN: &[&str] = &[
     "minimize_to_tray",
     // The TV's app plays the stream's sound only.
     "ui_sounds",
-    "show_debug_settings",
     "logs",
-    // Advanced
+    // Expert. The desktop's local tools are unavailable on this TV.
     "graphics_card",
     "renderer",
     "display_output",
+    "amd_low_latency_decode",
     "steamos_dock_vrr_recovery",
+    "mcp_troubleshooting_enabled",
     "mcp_computer_use_enabled",
     "mcp_require_session_approval",
     "mcp_human_takeover_cooldown_ms",
@@ -123,26 +133,22 @@ const HIDDEN: &[&str] = &[
     "steamgriddb_key",
     "igdb_client_id",
     "igdb_client_secret",
-    // Debug
-    "error_correction",
+    // Debug (Error correction is kept so TVs can opt into adaptive or fixed FEC)
     "pyrowave_decoder",
     "decoder",
-    "cursor_shapes",
     "pyrowave_pace",
     "latency_benchmark",
     "export_latency_csv",
 ];
 
 /// Sections with no row left on a TV, left out of its section list.
-const HIDDEN_SECTIONS: &[&str] = &[en("Advanced"), en("Debug")];
+const HIDDEN_SECTIONS: &[&str] = &[];
 
 /// An Apple TV streams with the iPhone's media engine, so it keeps what webOS leaves out (picture,
 /// pacing, upscaling, HDR) and leaves out what an iPhone does (`ios::hides`, `ios::is_ios_only`)
-/// and what this box has no part for: a mouse, a keyboard to drive the app, a pasteboard, a
+/// and what this box has no part for: a desktop mouse, a pasteboard, a
 /// microphone, a cellular link, files, and a touch screen for the floating button.
 const APPLE_TV_HIDDEN: &[&str] = &[
-    // The PIN store uses a separate file that tvOS can purge while keeping pairings.
-    "pin_lock",
     // There is no file picker on Apple TV to import a .cube file, or to keep a backup.
     "color_lut",
     "backup_and_sync",
@@ -150,13 +156,12 @@ const APPLE_TV_HIDDEN: &[&str] = &[
     "disable_ui_gamepad",
     "mouse_mode",
     "mouse_speed",
-    "keyboard_follows_text_fields",
     "clipboard_sync",
     "capture_system_keys",
     "system_keys_fullscreen_only",
-    "right_alt_as_meta",
     "swap_macos_modifiers",
     "shift_wheel_vertical",
+    "raw_mouse",
     "pc_keyboard_function_keys",
     "pc_keyboard_number_row",
     "pc_keyboard_navigation_keys",
@@ -171,8 +176,10 @@ const APPLE_TV_HIDDEN: &[&str] = &[
     "client_roaming",
     "roaming_metered",
     "floating_stream_button",
+    "client_command_start",
+    "client_command_end",
+    "client_command_wait",
     "input_only_any_host",
-    "cursor_shapes",
     // No battery, and the time is the TV's own.
     "compact_overlay_device_info",
     "logs",
@@ -187,8 +194,10 @@ const APPLE_TV_HIDDEN: &[&str] = &[
     "jumbo_frames",
 ];
 
-/// The sections an Apple TV is left with nothing in.
-const APPLE_TV_HIDDEN_SECTIONS: &[&str] = &[en("Mouse & keyboard"), en("Advanced")];
+/// Whether an Apple TV has this row of the iPhone's: its Top Shelf shows games outside the app.
+pub(super) fn shares_with_ios(apple_tv: bool, id: &str) -> bool {
+    apple_tv && id == "games_outside"
+}
 
 /// Whether PyroWave is on offer. A webOS TV decodes in its video hardware, which has no PyroWave;
 /// an Apple TV decodes it on its processor as an iPhone does.
@@ -227,19 +236,27 @@ pub(in crate::ui) fn starts_games(tv: bool) -> bool {
     !tv || cfg!(target_os = "tvos")
 }
 
+/// Rows only an Apple TV draws: no computer, phone or webOS TV has a Siri Remote.
+const APPLE_TV_ONLY: &[&str] = &["siri_remote_pointer"];
+
+pub(super) fn is_apple_tv_only(id: &str) -> bool {
+    APPLE_TV_ONLY.contains(&id)
+}
+
 pub(super) fn hides(id: &str) -> bool {
-    if cfg!(target_os = "tvos") {
+    hides_for(cfg!(target_os = "tvos"), id)
+}
+
+pub(super) fn hides_for(apple_tv: bool, id: &str) -> bool {
+    if apple_tv {
         APPLE_TV_HIDDEN.contains(&id) || super::ios::hides(id)
     } else {
         HIDDEN.contains(&id)
     }
 }
 
-pub(super) fn hides_section(name: &str) -> bool {
-    if cfg!(target_os = "tvos") {
-        return APPLE_TV_HIDDEN_SECTIONS.contains(&name);
-    }
-    HIDDEN_SECTIONS.contains(&name)
+pub(super) fn hides_section(apple_tv: bool, name: &str) -> bool {
+    !apple_tv && HIDDEN_SECTIONS.contains(&name)
 }
 
 /// Whether a TV stream of `width`×`height` at `fps` asks more than 4K at 60 fps: the most a TV's
@@ -291,25 +308,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tv_skips_file_import_and_cache_only_pin_lock() {
-        for hidden in [HIDDEN, APPLE_TV_HIDDEN] {
-            assert!(hidden.contains(&"color_lut"));
-            assert!(hidden.contains(&"pin_lock"));
+    fn apple_tv_shares_the_games_outside_switch_with_ios() {
+        assert!(shares_with_ios(true, "games_outside"));
+        assert!(!hides_for(true, "games_outside"));
+        assert!(!shares_with_ios(false, "games_outside"));
+        assert!(!shares_with_ios(true, "pin_lock"));
+    }
+
+    #[test]
+    fn both_tvs_skip_file_import_but_only_apple_tv_offers_pin_setup() {
+        for apple_tv in [false, true] {
+            assert!(hides_for(apple_tv, "color_lut"));
+            assert_eq!(hides_for(apple_tv, "pin_lock"), !apple_tv);
         }
         for shown in ["check_updates", "check_updates_now"] {
             assert!(!APPLE_TV_HIDDEN.contains(&shown), "{shown}");
         }
         assert!(hides("color_lut"));
-        assert!(hides("pin_lock"));
+        assert_eq!(hides("pin_lock"), !cfg!(target_os = "tvos"));
         assert_eq!(hides("hdr_calibration"), !cfg!(target_os = "tvos"));
         assert!(HIDDEN.contains(&"hdr_calibration"));
         assert!(!APPLE_TV_HIDDEN.contains(&"hdr_calibration"));
         assert!(!hides("sdr_10bit"), "TVs decode 10-bit SDR");
-        // The LG app opens the TV's own keyboard; tvOS has none over a stream.
-        assert_eq!(
-            hides("keyboard_follows_text_fields"),
-            cfg!(target_os = "tvos")
-        );
+        assert!(!hides("keyboard_follows_text_fields"));
         assert!(
             !HIDDEN.contains(&"hide_connection_warnings")
                 && !APPLE_TV_HIDDEN.contains(&"hide_connection_warnings")

@@ -115,12 +115,12 @@ impl App {
     /// post-preflight warnings and final stream pacing gate strictly on `tearing_supported`.
     pub(crate) fn vrr_launch_flags(
         small: bool,
-        mic_only: bool,
+        audio_only: bool,
         settings: &config::Settings,
         tearing_supported: bool,
         fullscreen_like: bool,
     ) -> (bool, bool) {
-        let base = !small && !mic_only && settings.vrr && fullscreen_like;
+        let base = !small && !audio_only && settings.vrr && fullscreen_like;
         let recovery_override = cfg!(target_os = "linux") && settings.steamos_dock_vrr_recovery;
         (
             base && (tearing_supported || recovery_override),
@@ -172,8 +172,10 @@ impl App {
         let fullscreen_like = plan.settings.window_mode != config::WindowMode::Windowed
             || handheld::gamescope()
             || kms::active();
-        let vrr_for_launch =
-            plan.vrr && !plan.small_stream_input_only && !plan.mic_only && fullscreen_like;
+        let vrr_for_launch = plan.vrr
+            && !plan.small_stream_input_only
+            && plan.audio_only.is_none()
+            && fullscreen_like;
         if Self::sync_vrr_overlay_note(
             &mut self.steamos_vrr_overlay_note,
             vrr_for_launch,
@@ -209,8 +211,7 @@ impl App {
             );
         }
         plan.gamepad_mask = mask;
-        plan.playstation_mask = pads.launch_playstation_mask(&plan.settings);
-        plan.prepared_controllers = pads.launch_controllers(&plan.settings);
+        plan.launch_controllers = pads.launch_snapshot(&plan.settings);
     }
 
     /// The PC refused `plan` until the user confirms closing the app it runs: ask, and name the
@@ -224,9 +225,11 @@ impl App {
             "nightjar: the PC asks to confirm closing its running app for app {}",
             plan.app.id
         );
-        let (running, played_on) = match played {
-            Some(played) => (played.app.title, Some(played.device)),
-            None => (
+        let can_pause = plan.pause_and_play.is_some();
+        let (running, played_on) = match (played, &plan.pause_and_play) {
+            (Some(played), _) => (played.app.title, Some(played.device)),
+            (None, Some(offer)) => (offer.title.clone(), None),
+            (None, None) => (
                 self.hosts.get(plan.host_id).map_or_else(
                     || tr("the running app").into(),
                     |h| ui::running_name(&h.ui_view()),
@@ -245,6 +248,7 @@ impl App {
             app,
             running,
             played_on,
+            can_pause,
         });
     }
 
@@ -466,6 +470,7 @@ impl App {
             self.dock_vrr_checked = false;
             self.dock_vrr_note = None;
             self.steamos_vrr_overlay_note = None;
+            self.pending_client_commands = None;
         }
         eprintln!(
             "nightjar: {}{}",
@@ -517,6 +522,7 @@ impl App {
         mode: Option<(u32, u32, u32, u32)>,
         body: String,
     ) {
+        self.pending_client_commands = None;
         if self.split_launch_failed() {
             return;
         }
@@ -575,9 +581,9 @@ impl App {
             hint: None,
         };
         self.failed_launch = Some(launch);
-        // A microphone-only session has no picture to set up.
+        // An audio-only session has no picture to set up.
         let settings = mode
-            .filter(|_| kind != LaunchKind::MicOnly)
+            .filter(|_| !matches!(kind, LaunchKind::AudioOnly(_)))
             .map(ui::settings_line);
         self.launcher
             .connection_failed(view, body, settings, failure);
@@ -611,15 +617,21 @@ impl App {
         {
             self.save_hosts();
         }
-        let kind = LaunchKind::of_plan(plan.join, plan.small_stream_input_only, plan.mic_only);
+        let kind = LaunchKind::of_plan(plan.join, plan.small_stream_input_only, plan.audio_only);
         eprintln!(
             "nightjar: the PC refused full chroma after the launch; starting again without it{}",
             kind.log_suffix()
         );
         self.full_chroma_off = Some(ChromaRetry::HostRefused(plan.host_id));
         self.kept = self.kept.after(plan);
+        self.pending_client_commands = Some(plan.client_commands.clone());
         // A microphone-only start launches nothing to resume.
-        self.launch_ready(plan.host_id, plan.app.id, kind != LaunchKind::MicOnly, kind);
+        self.launch_ready(
+            plan.host_id,
+            plan.app.id,
+            !matches!(kind, LaunchKind::AudioOnly(_)),
+            kind,
+        );
     }
 
     pub(crate) fn forget_pin_grant(&mut self) {
@@ -836,13 +848,17 @@ impl App {
         kind: LaunchKind,
     ) {
         let small = kind == LaunchKind::SmallInputOnly;
-        let mic_only = kind == LaunchKind::MicOnly;
+        let audio_only = match kind {
+            LaunchKind::AudioOnly(direction) => Some(direction),
+            _ => None,
+        };
         if self.attempts.is_connecting() {
             return;
         }
         // The screen the stream starts on picks the profile kept for it, read now in case a
         // move went unseen while another stream had the window.
         self.launcher.profiles.screen = screen_of(self.window);
+        external_display::refresh(&mut self.launcher.profiles, true);
         let Some(host) = self.hosts.get(host_id) else {
             self.start_failed(
                 (host_id, app_id, resume, kind),
@@ -857,11 +873,11 @@ impl App {
             .as_ref()
             .filter(|cli| cli.host == host_id)
             .and_then(|cli| cli.launch.app.as_deref());
-        // A microphone-only session names no app of the PC's list, and joining a running
+        // An audio-only session names no app of the PC's list, and joining a running
         // stream (`JoinRunning` / `--second-screen-join`) starts directly by `app_id` without
         // blocking on an app list load if `applist` is not loaded or does not list it.
-        let app = if mic_only {
-            mic_only_app()
+        let app = if let Some(direction) = audio_only {
+            audio_only_app(direction)
         } else if kind == LaunchKind::JoinRunning {
             join_running_target(host, app_id, cli_app)
         } else {
@@ -908,20 +924,35 @@ impl App {
                 }
             }
         };
+        #[cfg(target_os = "ios")]
+        if let Some(why) = self
+            .open_play
+            .run
+            .as_ref()
+            .and_then(|run| run.shortcut_refusal(host, &app, resume, self.full_chroma_off))
+        {
+            self.open_play_stop(why);
+            return;
+        }
         if app.is_control_action() {
+            self.pending_client_commands = None;
             self.hosts.control_action(host_id, app_id);
             return;
         }
         let listed = matches!(&host.apps, Apps::Loaded(apps) if apps.contains(&app));
-        // A split screen side starts from its own profile, where it names one.
-        let base = self.split_base_settings(host_id).unwrap_or_else(|| {
-            self.launcher.profiles.settings(
-                &self.launcher.settings,
-                self.launcher
-                    .network
-                    .kind(&self.launcher.profiles.home_wifi),
-            )
-        });
+        let profile = split::launch_profile(
+            self.split.as_ref(),
+            host_id,
+            &self.launcher.profiles,
+            self.launcher
+                .network
+                .kind(&self.launcher.profiles.home_wifi),
+        );
+        let profile_id = profile.map(|p| p.id);
+        let base = profile.map_or_else(
+            || self.launcher.settings.clone(),
+            |p| p.apply(&self.launcher.settings),
+        );
         let mut settings = host.record.settings(&base);
         if let Some(overrides) = host.record.app_settings(&app.uuid, app.id) {
             settings = overrides.apply(&settings);
@@ -966,30 +997,22 @@ impl App {
             ],
             cli_options.is_some_and(|options| options.hdr.is_some()),
         );
-        if mic_only || app.role(small) == nightjar_core::http::AppRole::InputOnly {
+        let input_only = input_only_launch(audio_only, app.role(small));
+        if input_only {
             input_only_settings(&mut settings);
         }
         if small {
             small_stream(&mut settings);
         }
-        if mic_only {
-            mic_only_settings(&mut settings);
-        }
         if second_screen::this_process() {
             second_screen::stream_settings(&mut settings);
         }
         self.apply_split_side(host_id, &mut settings);
-        // On cellular or metered networks apply the dedicated mobile bitrate cap when configured.
-        let metered_net = self.launcher.network.cellular || self.launcher.network.metered;
-        if settings.mobile_bitrate_kbps > 0 && metered_net {
-            settings.bitrate_kbps = stream::mobile_runtime::cap_mobile_bitrate(
-                settings.bitrate_kbps,
-                settings.mobile_bitrate_kbps,
-                true,
-            );
+        if let Some(direction) = audio_only {
+            audio_only_settings(&mut settings, direction);
         }
         // Both kinds leave the controllers to another stream or to none: nothing the player chose.
-        if mic_only || second_screen::this_process() {
+        if audio_only.is_some() || second_screen::this_process() {
             controllers_from = ControllersFrom::StreamKind;
         }
         // Before the renderer may be made again for this stream: a launch that cannot go out makes none.
@@ -1005,6 +1028,7 @@ impl App {
             return;
         }
         let Some(info) = self.hosts.get(host_id).and_then(|host| host.info.clone()) else {
+            self.pending_client_commands = None;
             self.launcher.message(
                 tr("The PC is offline"),
                 tr("Nightjar has not reached this PC yet."),
@@ -1022,7 +1046,7 @@ impl App {
             || kms::active();
         let (vrr_for_recovery, vrr_for_launch) = Self::vrr_launch_flags(
             small,
-            mic_only,
+            audio_only.is_some(),
             &settings,
             self.launcher.tearing_supported,
             fullscreen_like,
@@ -1157,7 +1181,11 @@ impl App {
         self.hdr_wait = None;
         let gamescope = handheld::gamescope();
         let kms_auto = hdr_auto && kms::active();
-        match handheld::hdr_stream(settings.hdr, hdr_output, gamescope, kms_auto) {
+        // Auto can outlive a TV or mode change. Also keep streams needing the shader renderer
+        // playable on Apple TV, where only the plain Metal renderer presents HDR.
+        let tv_sdr = cfg!(target_os = "tvos")
+            && (hdr_auto || sdl::renderer_is(self.renderer, "gpu"));
+        match handheld::hdr_stream(settings.hdr, hdr_output, gamescope, kms_auto || tv_sdr) {
             handheld::HdrStream::Refuse => {
                 let why = sdl::output_decision().and_then(Result::err).map_or(
                     "the compositor reports no HDR for this window",
@@ -1202,7 +1230,9 @@ impl App {
                     .map_or("no HDR output", handheld::SdrReason::says);
                 eprintln!("nightjar: HDR asked for, streaming in SDR: {why}");
                 settings.hdr = false;
-                self.hdr_note = Some(if gamescope {
+                self.hdr_note = Some(if tv_sdr {
+                    trf("HDR is off for this stream. {}", &[&tr("HDR output unavailable")])
+                } else if gamescope {
                     tr(HDR_OFF_NOTE).to_owned()
                 } else {
                     let why = kms_no_hdr(kms_renderer_work(&settings), kms_planes);
@@ -1295,10 +1325,6 @@ impl App {
         // instead of launching the game and being refused in the handshake.
         let refused_now = self.full_chroma_off == Some(ChromaRetry::HostRefused(host_id));
         let (hardware, size) = (self.hardware(&settings), (settings.width, settings.height));
-        #[cfg(target_os = "linux")]
-        if crate::dmabuf::renderer_imports(self.renderer) {
-            stream::pipeline::check_native_ahead(settings.native_decoders, hardware);
-        }
         // It tries the codec's own 4:4:4 first: what this device decodes of it, and of the plain
         // formats, as a stream without packing has them. Offers follow what the decoder decodes
         // here, not what it is said to. The checks decode on a worker (`LaunchProbe`): a driver
@@ -1315,12 +1341,28 @@ impl App {
             .as_ref()
             .filter(|(key, _)| *key == color_key)
             .map(|(_, found)| found.clone());
-        let base_present = self
+        let cached_base = self
             .base_probed
             .as_ref()
-            .is_some_and(|entry| entry.key == base_key);
+            .filter(|entry| entry.key == base_key);
+        // Keep the native check parallel with the first hardware probe. On later starts
+        // narrow the candidates to the formats that probe actually decoded.
+        #[cfg(target_os = "linux")]
+        if let Some(formats) = native_probe_formats(
+            input_only,
+            &settings,
+            info.trusted_codec_mode_support(),
+            cached_base.map_or(base_wanted, |entry| entry.result.decodable),
+        ) {
+            stream::pipeline::check_native_ahead(
+                settings.native_decoding,
+                hardware,
+                formats,
+                || !kms_planes && self.dmabuf_import(),
+            );
+        }
         let color_missing = color_asked && cached_color.is_none();
-        let base_missing = hardware != Hardware::None && !base_present;
+        let base_missing = hardware != Hardware::None && cached_base.is_none();
         if color_missing || base_missing {
             self.decoder_probe(
                 ProbeWork::ColorAndBase {
@@ -1386,6 +1428,7 @@ impl App {
             return;
         }
         let Some(host) = self.hosts.get_mut(host_id) else {
+            self.pending_client_commands = None;
             return;
         };
         let chroma =
@@ -1457,6 +1500,7 @@ impl App {
             plain_decodable
         };
         let (Some(identity), Some(host)) = (identity, self.hosts.get(host_id)) else {
+            self.pending_client_commands = None;
             return;
         };
         // All probe/guard early returns passed: consume any one-shot V4L2 base probe so the next
@@ -1479,14 +1523,79 @@ impl App {
         crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
         #[cfg(target_os = "macos")]
         crate::startup::refresh_mac_vrr_support(self.window, &mut self.launcher);
+        let client_commands = match self.pending_client_commands.take() {
+            Some(run) => run,
+            // The read-only second screen belongs to the first stream.
+            None if self.store.is_read_only() || cfg!(feature = "demo-library") => {
+                Default::default()
+            }
+            None => {
+                let game_has = host
+                    .record
+                    .app_settings(&app.uuid, app.id)
+                    .is_some_and(|overrides| overrides.has_client_command_layer());
+                let pc_has = host
+                    .record
+                    .settings
+                    .as_ref()
+                    .is_some_and(|overrides| overrides.has_client_command_layer());
+                let commands = nightjar_policy::client_commands::Commands {
+                    start: settings.client_command_start.clone(),
+                    end: settings.client_command_end.clone(),
+                    wait: settings.client_command_wait,
+                };
+                let layer = nightjar_policy::client_commands::layer_with_commands(game_has, pc_has);
+                let current = self.streaming.as_ref().map(|(s, _)| &s.plan);
+                let other = self
+                    .split
+                    .as_ref()
+                    .and_then(|split| split.other())
+                    .map(|s| &s.plan);
+                let previous = split::other_side_plan(self.split.as_ref(), current, other)
+                    .map(|plan| &plan.client_commands);
+                client_commands_for_launch(
+                    previous,
+                    commands,
+                    layer,
+                    self.store.dir().to_path_buf(),
+                )
+            }
+        };
         let (pacing, vrr) = stream::present::pacing_for(
             &settings,
             self.launcher.tearing_supported,
             packed_modes != 0,
         );
         let pads = split::connecting_pads(self.split.as_ref(), &self.pads);
+        // Once for the stream: its start, automatic bitrate and the Control Center keep to it.
+        let bitrate_limit_kbps = self.launcher.profiles.bitrate_limit(
+            self.launcher
+                .network
+                .kind(&self.launcher.profiles.home_wifi),
+            &settings,
+        );
+        // Joining what runs leaves it where the player who runs it has it.
+        let launch_monitor = nightjar_policy::launch_monitor::sent(
+            host.record
+                .launch_monitor
+                .as_deref()
+                .filter(|_| kind != LaunchKind::JoinRunning),
+            host.native.launch_monitors.list.as_deref(),
+            nightjar_policy::launch_monitor::Ask {
+                app_id: app.id as u32,
+                host_display: settings.host_display.into(),
+                virtual_display: settings.virtual_display,
+            },
+        )
+        .map(str::to_owned);
+        if launch_monitor.is_none() && host.record.launch_monitor.is_some() {
+            eprintln!(
+                "nightjar: the stream starts on the PC's own monitor: the picked one is not offered for it"
+            );
+        }
         let plan = LaunchPlan {
             host_id,
+            profile_id,
             record: host.connect_record(),
             host_name: host.display_name().to_owned(),
             info,
@@ -1494,12 +1603,14 @@ impl App {
             app,
             listed,
             resume,
+            launch_monitor,
             reconnecting: false,
+            pyrowave_fallback_shown: false,
             negotiated_packet_size: 0,
             join: kind == LaunchKind::JoinRunning,
             joined: kind == LaunchKind::JoinRunning,
             small_stream_input_only: small,
-            mic_only,
+            audio_only,
             settings: settings.clone(),
             identity,
             display,
@@ -1518,8 +1629,7 @@ impl App {
             pacing,
             vrr,
             gamepad_mask: pads.launch_mask(&settings),
-            playstation_mask: pads.launch_playstation_mask(&settings),
-            prepared_controllers: pads.launch_controllers(&settings),
+            launch_controllers: pads.launch_snapshot(&settings),
             controllers_from,
             network: self.launcher.network.clone(),
             pace: host.record.pace.clone(),
@@ -1527,15 +1637,12 @@ impl App {
                 .info
                 .as_ref()
                 .map_or(0, |info| info.pyrowave_host_link_mbps),
-            bitrate_limit_kbps: self.launcher.profiles.bitrate_limit(
-                self.launcher
-                    .network
-                    .kind(&self.launcher.profiles.home_wifi),
-            ),
+            bitrate_limit_kbps,
             microphone_muted: self.kept.muted,
             recovery: None,
             video_shown: false,
             confirm_replace: false,
+            pause_and_play: None,
             display_luminance: self
                 .current_hdr_calibration()
                 .map(nightjar_policy::hdr_calibration::to_display_luminance)
@@ -1550,6 +1657,7 @@ impl App {
                 && self.split.as_ref().is_some_and(|s| s.is_starting()),
             resume_bitrate_kbps: None,
             resume_quality: None,
+            client_commands,
         };
         let names = pads.connected_names();
         eprintln!(
@@ -1570,6 +1678,28 @@ impl App {
         let stopping = self.take_stopping();
         self.begin_attempt(plan, stopping);
     }
+}
+
+/// The command run a launch uses: a split screen side with the same layer and command text shares
+/// the other side's run; every other start has its own.
+fn client_commands_for_launch(
+    previous: Option<&Arc<nightjar_desktop_media::client_commands::ClientCommandSide>>,
+    commands: nightjar_policy::client_commands::Commands,
+    layer: nightjar_policy::client_commands::Layer,
+    config_dir: std::path::PathBuf,
+) -> Arc<nightjar_desktop_media::client_commands::ClientCommandSide> {
+    if let Some(previous) = previous.filter(|run| run.same_commands(&commands, layer)) {
+        return Arc::new(previous.shared_from());
+    }
+    Arc::new(
+        nightjar_desktop_media::client_commands::ClientCommandSide::new(
+            nightjar_desktop_media::client_commands::ClientCommandRun::new(
+                commands,
+                layer,
+                config_dir,
+            ),
+        ),
+    )
 }
 
 /// The microphone-only screen's title. An unavailable microphone says so rather than "muted";
@@ -1603,19 +1733,25 @@ pub(crate) fn join_running_target(
         .as_ref()
         .and_then(|i| i.current_game_uuid.as_ref());
     if running_uuid.is_none()
-        && let Some(uuid) =
-            cli_app.filter(|candidate| host.record.app_settings(candidate, app_id).is_some())
+        && let Some(uuid) = cli_app.filter(|candidate| {
+            host.record.app_settings(candidate, app_id).is_some()
+                || host.record.game_maps(candidate, app_id).is_some()
+        })
     {
         app.uuid = uuid.to_owned();
     }
     app
 }
 
-/// The app a microphone-only session stands for in the stream's title and logs.
-pub(crate) fn mic_only_app() -> nightjar_core::http::App {
+/// The app an audio-only session stands for in the stream's title and logs.
+pub(crate) fn audio_only_app(direction: stream::AudioOnly) -> nightjar_core::http::App {
     nightjar_core::http::App {
-        name: tr("Microphone only").to_owned(),
-        id: MIC_ONLY_APP_ID,
+        name: match direction {
+            stream::AudioOnly::Microphone => tr("Microphone only"),
+            stream::AudioOnly::Speakers => tr("Speakers only"),
+        }
+        .to_owned(),
+        id: AUDIO_ONLY_APP_ID,
         hdr_supported: false,
         uuid: String::new(),
         host_index: None,
@@ -1647,5 +1783,55 @@ pub(crate) fn list_failure(reason: &str) -> String {
         reason.to_owned()
     } else {
         trf("The app list could not be loaded. {}", &[&reason])
+    }
+}
+
+#[cfg(test)]
+mod client_commands_tests {
+    use super::*;
+    use nightjar_policy::client_commands::{Commands, Layer};
+
+    #[test]
+    fn split_sides_share_commands_only_when_layer_and_text_match() {
+        let dir = std::path::PathBuf::from("commands");
+        let commands = Commands {
+            start: "start".into(),
+            end: "end".into(),
+            wait: false,
+        };
+        let first = client_commands_for_launch(None, commands.clone(), Layer::All, dir.clone());
+        let same =
+            client_commands_for_launch(Some(&first), commands.clone(), Layer::All, dir.clone());
+        assert!(first.shares_run_with(&same));
+        let waits = client_commands_for_launch(
+            Some(&first),
+            Commands {
+                wait: true,
+                ..commands.clone()
+            },
+            Layer::All,
+            dir.clone(),
+        );
+        assert!(first.shares_run_with(&waits), "wait only changes the start");
+        for (commands, layer) in [
+            (commands.clone(), Layer::Pc),
+            (
+                Commands {
+                    start: "other".into(),
+                    ..commands.clone()
+                },
+                Layer::All,
+            ),
+            (
+                Commands {
+                    end: "other".into(),
+                    ..commands.clone()
+                },
+                Layer::All,
+            ),
+        ] {
+            let other = client_commands_for_launch(Some(&first), commands, layer, dir.clone());
+            assert!(!first.shares_run_with(&other));
+        }
     }
 }

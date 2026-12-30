@@ -7,7 +7,9 @@ import com.limelight.R;
 import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nativeapi.NativePrivacyCurtain;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.GameQuitTarget;
 import com.limelight.nvstream.http.NvApp;
+import com.limelight.nvstream.http.TestHosts;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -127,7 +129,7 @@ public class StreamMenuTest {
         assertEquals(Arrays.asList(TOUCH_MODE, ONSCREEN_CONTROLS, KEYBOARD_KEYS, CONTROLLER_SETTINGS), menu.get(StreamMenu.Section.INPUT));
         assertEquals(Arrays.asList(ZOOM, MAGNIFIER, OVERLAY_PAGE), menu.get(StreamMenu.Section.DISPLAY));
         // Resolution and frame rate (automatic quality) are Quality, not "Bitrate".
-        assertEquals(Arrays.asList(BITRATE, AUTOMATIC_QUALITY, AUTOMATIC_BITRATE), menu.get(StreamMenu.Section.QUALITY));
+        assertEquals(Arrays.asList(BITRATE, AUTOMATIC_QUALITY), menu.get(StreamMenu.Section.QUALITY));
         assertEquals(Arrays.asList(SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, HOST_WEB_UI, HOST_STATUS),
                 menu.get(StreamMenu.Section.HOST));
         // Disconnect first (nightjar#52), Reconnect is a stream action, not a host command; quitting closes the
@@ -197,7 +199,7 @@ public class StreamMenuTest {
         expected.put("vibepollo-serverinfo.xml", EnumSet.of(SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, HOST_WEB_UI,
                 HOST_STATUS, BITRATE));
         expected.put("rubylight-serverinfo.xml", EnumSet.of(SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, HOST_WEB_UI,
-                HOST_STATUS, BITRATE, AUTOMATIC_QUALITY, AUTOMATIC_BITRATE));
+                HOST_STATUS, BITRATE, AUTOMATIC_QUALITY));
         Set<StreamMenu.Item> hostGated = EnumSet.of(SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, HOST_WEB_UI,
                 HOST_STATUS, BITRATE, AUTOMATIC_QUALITY, AUTOMATIC_BITRATE);
         for (Map.Entry<String, Set<StreamMenu.Item>> host : expected.entrySet()) {
@@ -238,23 +240,23 @@ public class StreamMenuTest {
     }
 
     @Test
-    public void imageClipboardRowsNeedTheHostFeatureAndTheTextClipboardPermissions() {
+    public void clipboardActionsAreUnifiedAcrossTextAndImageCapabilities() {
         StreamMenu.Options options = options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
         options.imageClipboard = true;
-        assertEquals(Arrays.asList(SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, IMAGE_CLIPBOARD_SEND,
-                IMAGE_CLIPBOARD_RECEIVE, HOST_WEB_UI, HOST_STATUS), sections(StreamMenu.mainPage(options)).get(StreamMenu.Section.HOST));
-        // Remote Monitor never writes to the PC; it reads images where it reads text.
+        assertEquals(Arrays.asList(SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, HOST_WEB_UI, HOST_STATUS),
+                sections(StreamMenu.mainPage(options)).get(StreamMenu.Section.HOST));
+        // Remote Monitor never writes to the PC; it only reads the clipboard.
         StreamMenu.Options monitor = options("rubylight-serverinfo.xml", NvApp.Role.REMOTE_MONITOR);
         monitor.imageClipboard = true;
         List<StreamMenu.Item> monitorItems = items(StreamMenu.mainPage(monitor));
-        assertFalse(monitorItems.contains(IMAGE_CLIPBOARD_SEND));
-        assertEquals(monitorItems.contains(CLIPBOARD_RECEIVE), monitorItems.contains(IMAGE_CLIPBOARD_RECEIVE));
-        // Without the clipboard permissions the feature alone shows nothing.
+        assertFalse(monitorItems.contains(CLIPBOARD_SEND));
+        assertTrue(monitorItems.contains(CLIPBOARD_RECEIVE));
+        // Without clipboard permissions, neither clipboard tile is offered.
         StreamMenu.Options sunshine = options("sunshine-serverinfo.xml", NvApp.Role.STREAM);
         sunshine.imageClipboard = true;
         List<StreamMenu.Item> sunshineItems = items(StreamMenu.mainPage(sunshine));
-        assertFalse(sunshineItems.contains(IMAGE_CLIPBOARD_SEND));
-        assertFalse(sunshineItems.contains(IMAGE_CLIPBOARD_RECEIVE));
+        assertFalse(sunshineItems.contains(CLIPBOARD_SEND));
+        assertFalse(sunshineItems.contains(CLIPBOARD_RECEIVE));
     }
 
     @Test
@@ -282,6 +284,7 @@ public class StreamMenuTest {
         options.onscreenControls = true;
         options.gameControls = true;
         options.scalingAvailable = true;
+        options.deviceFrameGeneration = true;
         options.picturePositionAvailable = true;
         options.flipAvailable = true;
         options.zoomEnabled = true;
@@ -295,8 +298,8 @@ public class StreamMenuTest {
             if (entry.section != StreamMenu.Section.OVERLAY_STYLE && entry.section != StreamMenu.Section.OVERLAY_POSITION) entries.add(entry);
         }
         assertTrue(items(entries).containsAll(Arrays.asList(TOUCH_MODE, MOUSE_CURSOR, ONSCREEN_CONTROLS, CONTROLS_LAYOUT,
-                MIC_BUTTON, GAME_CONTROLS, KEYBOARD_KEYS, VIDEO_SCALING, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, MAGNIFIER, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
-                OVERLAY_COPY, STREAM_HEALTH, LATENCY_TEST, USB_DEVICES, IMAGE_CLIPBOARD_SEND, IMAGE_CLIPBOARD_RECEIVE)));
+                MIC_BUTTON, GAME_CONTROLS, KEYBOARD_KEYS, VIDEO_SCALING, FRAME_GENERATION, PICTURE_POSITION, FLIP_SCREEN, ZOOM, MAGNIFIER, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
+                OVERLAY_COPY, STREAM_HEALTH, LATENCY_TEST, USB_DEVICES, CLIPBOARD_SEND, CLIPBOARD_RECEIVE)));
         Map<Integer, StreamMenu.Item> seen = new LinkedHashMap<>();
         for (StreamMenu.Entry entry : entries) {
             StreamMenu.Item before = seen.put(entry.icon, entry.item);
@@ -352,6 +355,30 @@ public class StreamMenuTest {
         assertEquals(QUIT_GAME, last.item);
         assertTrue(last.destructive);
         assertEquals(R.string.stream_quit_game, last.label);
+    }
+
+    @Test
+    public void leaveAndRestoreNeedsThisStreamsOwnForegroundGameOnBothPages() {
+        StreamMenu.Options o = options(nativeApiHost(), NvApp.Role.STREAM);
+        assertTrue("the PC still has its own game", o.host.caps.gameQuitTarget().canRestorePc());
+        o.nativeRestorePc = false;
+        assertFalse(items(StreamMenu.mainPage(o)).contains(END_HOST_SESSION));
+        assertFalse(items(StreamMenu.nativePage(o)).contains(END_HOST_SESSION));
+        o.nativeRestorePc = true;
+        for (boolean control : new boolean[] {false, true}) {
+            o.nativeHostControl = control;
+            for (GameQuitTarget target : new GameQuitTarget[] {GameQuitTarget.LEGACY, TestHosts.separateGame(null),
+                    TestHosts.separateGame("73.73234ea1-70ad-4b79-b664-bdc2bd42bdf1.stream")}) {
+                o.gameQuitTarget = target;
+                for (List<StreamMenu.Entry> page : List.of(StreamMenu.mainPage(o), StreamMenu.nativePage(o))) {
+                    List<StreamMenu.Item> visible = items(page);
+                    assertTrue(visible.contains(DISCONNECT));
+                    assertFalse(visible.contains(END_HOST_SESSION));
+                    assertEquals(control && target.canQuit(), visible.contains(CLOSE_GAME));
+                    assertEquals(!control && target.canQuit(), visible.contains(QUIT_GAME));
+                }
+            }
+        }
     }
 
     @Test
@@ -465,7 +492,7 @@ public class StreamMenuTest {
         Map<StreamMenu.Section, List<StreamMenu.Item>> menu = sections(StreamMenu.mainPage(options));
         assertEquals(Arrays.asList(TOUCH_MODE, MOUSE_CURSOR, ONSCREEN_CONTROLS, CONTROLS_LAYOUT, GAME_CONTROLS, KEYBOARD_KEYS, CONTROLLER_SETTINGS),
                 menu.get(StreamMenu.Section.INPUT));
-        assertEquals(Arrays.asList(VIDEO_SCALING, ZOOM, ZOOM_RESET, MAGNIFIER, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT),
+        assertEquals(Arrays.asList(VIDEO_SCALING, ZOOM, MAGNIFIER, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT),
                 menu.get(StreamMenu.Section.DISPLAY));
         // Video on an external display: this device is a touchpad, so its own display items go.
         options.localOutput = false;
@@ -525,7 +552,8 @@ public class StreamMenuTest {
             withControl.partyAudioOffered = true;
             withControl.dvr = new StreamMenuDvrSection(null, (id, op, secs) -> true, text -> { }, () -> 0);
             withControl.frameGeneration = StreamMenuFrameGenerationTest.running();
-            // The Picture page draws the game's own frame rate as a row under its tiles.
+            // The Picture page draws the device method and game's own frame rate as sub-rows under Frame generation.
+            reachable.add(DEVICE_FRAME_GENERATION);
             reachable.add(withControl.frameGeneration.baseRow().item);
             reachable.addAll(items(StreamMenu.mainPage(withControl)));
             reachable.addAll(items(StreamMenu.nativePage(withControl)));
@@ -537,7 +565,7 @@ public class StreamMenuTest {
             options.microphoneOffered = options.micButtonAvailable = options.mouseConnected = options.onscreenControls = options.gameControls = true;
             options.controllerMouseAvailable = options.menuButtonAvailable = true;
             options.scalingAvailable = options.zoomEnabled = options.pictureInPicture = options.externalDisplays = true;
-            options.colorLutAvailable = true;
+            options.colorLutAvailable = options.deviceFrameGeneration = true;
             options.picturePositionAvailable = options.flipAvailable = true;
             options.thorControlsAvailable = options.customPresetsAvailable = true;
             options.audioHapticsAvailable = options.micInputSwitcherAvailable = options.waveformHapticsAvailable = true;
@@ -552,31 +580,67 @@ public class StreamMenuTest {
         // The menu adds the Shortcuts card, Return to stream, the Quick host-update banner, and the 8.0
         // module-level controls (see the grid test, HostUpdateUxTest, and ControlCenter80FeaturesTest),
         // and asks before Disconnect run from a controller button.
-        reachable.addAll(EnumSet.of(SHORTCUTS, CLOSE, StreamMenu.Item.CONFIRM_DISCONNECT,
+        reachable.addAll(EnumSet.of(SHORTCUTS, CLOSE, StreamMenu.Item.MORE, StreamMenu.Item.CONFIRM_DISCONNECT,
                 StreamMenu.Item.UPDATE_HOST, StreamMenu.Item.PRIVACY_CURTAIN,
                 StreamMenu.Item.STREAM_MUTE, StreamMenu.Item.SWITCH_DISPLAY, StreamMenu.Item.SCREENSHOT,
                 StreamMenu.Item.KEEP_PLAYING, StreamMenu.Item.SPLIT_SELECTOR, StreamMenu.Item.SPLIT_LAYOUT,
-                StreamMenu.Item.SPLIT_OUTPUT, StreamMenu.Item.SPLIT_MICROPHONE, StreamMenu.Item.SPLIT_END));
+                StreamMenu.Item.SPLIT_OUTPUT, StreamMenu.Item.SPLIT_MICROPHONE));
+        // The first page's way to the picture on a PC whose bitrate cannot be set, on the menu itself.
+        assertFalse(reachable.contains(StreamMenu.Item.PICTURE));
+        reachable.addAll(shownOnThePictureTileWithoutABitrate());
+        assertTrue(reachable.contains(StreamMenu.Item.PICTURE));
+        // Older shortcuts to Automatic bitrate open the Bitrate editor.
+        assertFalse(reachable.contains(AUTOMATIC_BITRATE));
+        reachable.add(AUTOMATIC_BITRATE);
         // Nightsky: Controller mouse settings and Customize buttons are Android rows the menu adds itself.
         reachable.addAll(EnumSet.of(CONTROLLER_MOUSE_SETTINGS, MENU_BUTTONS));
         assertEquals(EnumSet.allOf(StreamMenu.Item.class), reachable);
+    }
+
+    // Opens the first page over a PC that takes no other bitrate, presses its Picture tile and answers the item it stood for.
+    private static EnumSet<StreamMenu.Item> shownOnThePictureTileWithoutABitrate() {
+        EnumSet<StreamMenu.Item> found = EnumSet.noneOf(StreamMenu.Item.class);
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            StreamMenu.Options options = options("sunshine-serverinfo.xml", NvApp.Role.STREAM);
+            options.scalingAvailable = true;
+            StreamMenu menu = new StreamMenu(activity, () -> options, item -> { });
+            menu.show();
+            ControlCenterTest.layOut(activity, menu);
+            assertNull("no bitrate to set", menu.row(RATE_CHANGE));
+            assertNull("no bitrate to set", menu.row(BITRATE));
+            com.google.android.material.button.MaterialButton picture = menu.row(StreamMenu.Item.PICTURE);
+            assertNotNull(picture);
+            assertTrue(picture.isShown());
+            assertTrue(menu.sheet().line().endTiles().contains(picture));
+            assertTrue(picture.performClick());
+            ControlCenterTest.layOut(activity, menu);
+            assertNull("no slider", menu.track());
+            assertNull("its module's page", menu.sheet().line());
+            assertEquals(ControlCenterModel.PICTURE, menu.module());
+            found.add(StreamMenu.Item.PICTURE);
+            menu.sheet().dismiss();
+        }
+        return found;
     }
 
     @Test
     public void rateChangesReplaceTheBitrateRowWhenTheHostOffersThem() {
         StreamMenu.Options options = options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
         options.rateChange = true;
-        assertEquals(Arrays.asList(RATE_CHANGE, AUTOMATIC_QUALITY, AUTOMATIC_BITRATE),
+        assertEquals(Arrays.asList(RATE_CHANGE, AUTOMATIC_QUALITY),
                 sections(StreamMenu.mainPage(options)).get(StreamMenu.Section.QUALITY));
 
         // A host without the bitrate endpoint still gets automatic bitrate when it runs on this device.
         StreamMenu.Options plain = options("sunshine-serverinfo.xml", NvApp.Role.STREAM);
         plain.rateChange = true;
-        assertFalse(items(StreamMenu.mainPage(plain)).contains(AUTOMATIC_BITRATE));
+        assertFalse(StreamMenuCatalog.canAuto(plain));
         plain.rateChangeBitrate = true;
         List<StreamMenu.Item> items = items(StreamMenu.mainPage(plain));
         assertTrue(items.contains(RATE_CHANGE));
-        assertTrue(items.contains(AUTOMATIC_BITRATE));
+        assertFalse(items.contains(AUTOMATIC_BITRATE));
+        assertTrue(StreamMenuCatalog.canAuto(plain));
         assertFalse(items.contains(BITRATE));
 
         // Only the stream that sends video changes its rates.
@@ -674,38 +738,20 @@ public class StreamMenuTest {
         assertFalse(items(StreamMenu.mainPage(monitor)).contains(HEADPHONE_SURROUND));
     }
 
-    /** T9-18: a switch among a module's rows keeps its feature icon visible when OFF and refreshes on toggle. */
+    /** The old id is still understood. It never creates an extra action beside Bitrate. */
     @Test
-    public void aSwitchAmongAModulesRowsKeepsItsFeatureIconVisibleAndRefreshesState() {
-        try (var controller = org.robolectric.Robolectric.buildActivity(StreamGlassTest.Stream.class).setup().visible()) {
-            android.app.Activity activity = controller.get();
-            activity.setTheme(com.limelight.R.style.StreamTheme);
-            StreamMenu.Options opts = options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
-            opts.rateChange = true;
-            opts.rateChangeBitrate = true;
-            opts.automaticBitrateOn = false;
-            StreamMenu menu = new StreamMenu(activity, () -> opts, item -> {
-                if (item == AUTOMATIC_BITRATE) opts.automaticBitrateOn = !opts.automaticBitrateOn;
-            });
-            menu.show();
-            com.google.android.material.button.MaterialButton autoBitrate = menu.reveal(AUTOMATIC_BITRATE);
-            assertNotNull("Automatic bitrate row shown on its module", autoBitrate);
-            assertEquals(ControlCenterModel.PICTURE, menu.module());
-            String on = activity.getString(com.limelight.R.string.native_on), off = activity.getString(com.limelight.R.string.native_off);
-            assertTrue("a switch, said as one", autoBitrate.isCheckable());
-            assertFalse("starts off", autoBitrate.isChecked());
-            assertTrue(autoBitrate.getText().toString().endsWith("\n" + off));
-            assertNotNull("its icon stays while it is off", autoBitrate.getIcon());
-            opts.automaticBitrateOn = true;
-            menu.refresh();
-            assertTrue("refresh() updates the switch to ON in place", autoBitrate.isChecked());
-            assertTrue(autoBitrate.getText().toString().endsWith("\n" + on));
-            opts.automaticBitrateOn = false;
-            menu.refresh();
-            assertFalse("refresh() updates the switch back to OFF in place", autoBitrate.isChecked());
-            assertTrue(autoBitrate.getText().toString().endsWith("\n" + off));
-            android.app.Dialog shown = org.robolectric.shadows.ShadowDialog.getLatestDialog();
-            if (shown != null) shown.dismiss();
+    public void automaticBitrateShortcutsResolveOnlyToAnOfferedEditor() {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup()) {
+            Activity activity = controller.get();
+            StreamMenu.Options state = options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
+            assertEquals(BITRATE, StreamMenu.offeredTile(activity, state, "automatic_bitrate"));
+            state.rateChange = true;
+            assertEquals(RATE_CHANGE, StreamMenu.offeredTile(activity, state, "automatic_bitrate"));
+            for (String host : Arrays.asList("vibepollo-serverinfo.xml", "sunshine-serverinfo.xml")) {
+                assertNull(StreamMenu.offeredTile(activity, options(host, NvApp.Role.STREAM), "automatic_bitrate"));
+            }
+            assertNull(StreamMenu.offeredTile(activity, options("rubylight-serverinfo.xml", NvApp.Role.INPUT_ONLY),
+                    "automatic_bitrate"));
         }
     }
 

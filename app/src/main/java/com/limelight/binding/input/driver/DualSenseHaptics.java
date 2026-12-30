@@ -29,6 +29,7 @@ final class DualSenseHaptics implements AutoCloseable {
     private final Thread worker;
     private volatile boolean stopped;
     private volatile boolean playbackActive;
+    private volatile int playbackGeneration;
     private volatile boolean testing;
     private volatile boolean testCancelRequested;
     private volatile Runnable testStateListener;
@@ -45,6 +46,10 @@ final class DualSenseHaptics implements AutoCloseable {
 
     boolean isReady() {
         return !stopped;
+    }
+
+    boolean hasMicrophone() {
+        return !stopped && audio.hasMicrophone();
     }
 
     boolean isPlaybackActive() {
@@ -128,21 +133,42 @@ final class DualSenseHaptics implements AutoCloseable {
                 buf[off + 2] = (byte) (r & 0xFF);
                 buf[off + 3] = (byte) ((r >>> 8) & 0xFF);
             }
-            queue.offerTest(buf, System.nanoTime());
+            synchronized (queue) {
+                if (testCancelRequested) break;
+                queue.offerTest(buf, System.nanoTime());
+            }
             Thread.sleep(5);
         }
         return sampleIndex;
+    }
+
+    void discardPlayback() {
+        testCancelRequested = true;
+        queue.clear();
+        speaker.clear();
+        headphones.clear();
+        playbackGeneration++;
+    }
+
+    /** Clears queued waveform actuator samples without disturbing speaker or headphone audio. */
+    void stopHaptics() {
+        queue.clear();
     }
 
     void offer(int sequence, byte[] pcm) {
         if (!stopped) queue.offer(sequence, pcm, System.nanoTime());
     }
 
+    void restartSpeaker() { speaker.clear(); }
     void microphone(Microphone microphone) { this.microphone = microphone; }
     void speaker(int sequence, byte[] samples) { if (!stopped) speaker.offer(sequence, samples, System.nanoTime()); }
     void speaker(int sequence, byte[] samples, int offset, int length) {
         if (!stopped) speaker.offer(sequence, samples, offset, length, System.nanoTime());
     }
+    void setHeadphoneBufferMs(int bufferMs) {
+        headphones.setFloorMs(bufferMs);
+    }
+
     synchronized void headphones(short[] pcm, int length, float volume) {
         for (int offset = 0; offset < length;) {
             int count = Math.min(480, length - offset) & ~1;
@@ -161,7 +187,7 @@ final class DualSenseHaptics implements AutoCloseable {
                 Microphone sink = microphone;
                 boolean failed = false;
                 if (sink != null) sink.ready(false);
-                if (sink != null && sink.enabled() && sink.start()) {
+                if (sink != null && audio.hasMicrophone() && sink.enabled() && sink.start()) {
                     try (DualSenseUsbMicrophone mic = audio.openMicrophone()) {
                         if (mic != null) {
                             sink.ready(true);
@@ -189,6 +215,7 @@ final class DualSenseHaptics implements AutoCloseable {
         byte[] game = new byte[DualSenseHapticsQueue.USB_BYTES];
         try {
             while (!stopped) {
+                int generation = playbackGeneration;
                 long now = System.nanoTime();
                 boolean nextActive = queue.render(samples, now);
                 if (active != nextActive) {
@@ -209,6 +236,7 @@ final class DualSenseHaptics implements AutoCloseable {
                 }
                 // The kernel schedules 1 ms packets. Keep at most 8 ms submitted, with a
                 // bounded wait for completion; never pace or send USB data on the network thread.
+                if (generation != playbackGeneration) java.util.Arrays.fill(samples, (byte) 0);
                 if (!audio.write(samples)) {
                     LimeLog.warning("DualSense waveform output failed; reconnect the controller to retry");
                     break;
@@ -221,14 +249,19 @@ final class DualSenseHaptics implements AutoCloseable {
             updateTesting(false);
             queue.clear(); speaker.clear(); headphones.clear();
             microphoneWorker.interrupt();
-            boolean interrupted = false;
-            while (microphoneWorker.isAlive()) {
-                try { microphoneWorker.join(); }
-                catch (InterruptedException e) { interrupted = true; }
+            // Return the motors to ordinary rumble before a slow USB release can
+            // outlast the effect that follows the last waveform packet.
+            try {
+                mode.accept(false);
+            } finally {
+                boolean interrupted = false;
+                while (microphoneWorker.isAlive()) {
+                    try { microphoneWorker.join(); }
+                    catch (InterruptedException e) { interrupted = true; }
+                }
+                if (interrupted) Thread.currentThread().interrupt();
+                audio.close();
             }
-            if (interrupted) Thread.currentThread().interrupt();
-            audio.close();
-            mode.accept(false);
         }
     }
 

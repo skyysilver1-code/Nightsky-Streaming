@@ -38,6 +38,24 @@ const uint32_t *warpLutSgsrFragSpv(size_t *sizeBytes) {
     return sgsr_warp_lut_frag_spv;
 }
 
+const uint32_t *genFragSpv(bool upscale, bool lut, bool warp, size_t *sizeBytes) {
+    static constexpr struct {
+        const uint32_t *code;
+        size_t size;
+    } kVariants[] = {  // upscale + 2 * lut + 4 * warp
+        {planar_csc_gen_frag_spv, sizeof(planar_csc_gen_frag_spv)},
+        {sgsr_gen_frag_spv, sizeof(sgsr_gen_frag_spv)},
+        {planar_csc_lut_gen_frag_spv, sizeof(planar_csc_lut_gen_frag_spv)},
+        {sgsr_lut_gen_frag_spv, sizeof(sgsr_lut_gen_frag_spv)},
+        {planar_csc_warp_gen_frag_spv, sizeof(planar_csc_warp_gen_frag_spv)},
+        {sgsr_warp_gen_frag_spv, sizeof(sgsr_warp_gen_frag_spv)},
+        {planar_csc_warp_lut_gen_frag_spv, sizeof(planar_csc_warp_lut_gen_frag_spv)},
+        {sgsr_warp_lut_gen_frag_spv, sizeof(sgsr_warp_lut_gen_frag_spv)}};
+    const auto &variant = kVariants[(upscale ? 1 : 0) + (lut ? 2 : 0) + (warp ? 4 : 0)];
+    *sizeBytes = variant.size;
+    return variant.code;
+}
+
 bool Renderer::createSwapchain(bool allowEmpty) {
     // An image taken ahead goes with the old swapchain; its fence must signal before the
     // new swapchain's first acquire uses it.
@@ -132,8 +150,15 @@ bool Renderer::createSwapchain(bool allowEmpty) {
     swapchainColorSpace = hdr && !dataspaceOverride ? static_cast<VkColorSpaceKHR>(pyroHdrColorSpace(hlg)) :
                           VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     const VkPresentModeKHR activePresentMode = presentMode.load(std::memory_order_relaxed);
-    const uint32_t imageCount = pyroSwapchainImageCount(
+    uint32_t imageCount = pyroSwapchainImageCount(
         caps.minImageCount, caps.maxImageCount, static_cast<int32_t>(activePresentMode));
+    if (frameGenApi != nullptr && !frontBuffer &&
+        (framePacingMode != 0 || activePresentMode != VK_PRESENT_MODE_FIFO_KHR)) {
+        // One for a predicted picture while the next real one has its own already, and one on its way.
+        // Not where pictures shown on arrival would queue up in them.
+        imageCount += 2;
+        if (caps.maxImageCount > 0) imageCount = std::min(imageCount, caps.maxImageCount);
+    }
 
     VkSwapchainCreateInfoKHR info = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     info.surface = surface;
@@ -185,6 +210,8 @@ bool Renderer::createSwapchain(bool allowEmpty) {
     }
     swapchain = newSwapchain;
     sharedPresented = false;
+    directScreen.retire();
+    swapchainPictures = 0;
     surfaceEmpty = false;
     swapchainExtent = info.imageExtent;
     displayExtent = logicalExtent;
@@ -192,6 +219,7 @@ bool Renderer::createSwapchain(bool allowEmpty) {
     surfaceTransform = caps.currentTransform;
     lastSizeCheckUs = nowUs();
     presentTiming.reset();
+    if (generation) generation->learning = FrameGeneration::kLearningPictures;
     // Rebuilding the swapchain held frames up for a reason that is gone with it: the
     // clock learns the stream's lateness again instead of keeping a delay sized for that.
     if (presentClock != nullptr) rp_present_clock_reset(presentClock);
@@ -335,13 +363,7 @@ bool Renderer::createPipeline() {
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &colorRef;
     // Order consecutive writes to the same image when drawing in place.
-    VkSubpassDependency dependency = {};
-    dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
-    dependency.dstSubpass = 0;
-    dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    if (frontBuffer) dependency.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    const VkSubpassDependency dependency = drawDependency(frontBuffer);
     VkRenderPassCreateInfo rpInfo = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     rpInfo.attachmentCount = 1;
     rpInfo.pAttachments = &attachment;
@@ -388,15 +410,16 @@ bool Renderer::createPipeline() {
         return false;
     }
 
-    VkDescriptorPoolSize poolSize = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * SLOT_COUNT};
+    const uint32_t slotCount = uint32_t(schedule.slots());
+    VkDescriptorPoolSize poolSize = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * slotCount};
     VkDescriptorPoolCreateInfo poolInfo = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets = SLOT_COUNT;
+    poolInfo.maxSets = slotCount;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
     if (!check(vk.CreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool), "vkCreateDescriptorPool")) {
         return false;
     }
-    for (auto &slot : slots) {
+    for (auto &slot : used(slots)) {
         VkDescriptorSetAllocateInfo setInfo = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         setInfo.descriptorPool = descriptorPool;
         setInfo.descriptorSetCount = 1;
@@ -426,7 +449,7 @@ bool Renderer::createPipeline() {
 // A fullscreen-triangle pipeline with dynamic viewport and scissor, writing `colorAttachments`
 // colour attachments.
 VkPipeline Renderer::buildPipeline(const uint32_t *fragCode, size_t fragSize, VkPipelineLayout layout, VkRenderPass pass,
-                         uint32_t colorAttachments) {
+                         uint32_t colorAttachments, const VkSpecializationInfo *constants) {
     VkShaderModule vert = createShader(fullscreen_vert_spv, sizeof(fullscreen_vert_spv));
     VkShaderModule frag = createShader(fragCode, fragSize);
     if (vert == VK_NULL_HANDLE || frag == VK_NULL_HANDLE) {
@@ -443,6 +466,7 @@ VkPipeline Renderer::buildPipeline(const uint32_t *fragCode, size_t fragSize, Vk
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = frag;
     stages[1].pName = "main";
+    stages[1].pSpecializationInfo = constants;
 
     VkPipelineVertexInputStateCreateInfo vertexInput = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo inputAssembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -537,15 +561,15 @@ bool Renderer::createFrameResources() {
         return false;
     }
     allocInfo.commandPool = drawCommandPool;
-    allocInfo.commandBufferCount = SLOT_COUNT;
-    VkCommandBuffer buffers[SLOT_COUNT];
+    allocInfo.commandBufferCount = uint32_t(schedule.slots());
+    VkCommandBuffer buffers[MAX_SLOTS];
     if (!check(vk.AllocateCommandBuffers(device, &allocInfo, buffers), "vkAllocateCommandBuffers")) {
         return false;
     }
-    for (int i = 0; i < SLOT_COUNT; ++i) slots[i].drawCommandBuffer = buffers[i];
+    for (int i = 0; i < schedule.slots(); ++i) slots[i].drawCommandBuffer = buffers[i];
     VkFenceCreateInfo fenceInfo = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    for (auto &slot : slots) {
+    for (auto &slot : used(slots)) {
         if (!check(vk.CreateFence(device, &fenceInfo, nullptr, &slot.drawFence), "vkCreateFence(draw)")) return false;
     }
     VkFenceCreateInfo acquireInfo = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -553,7 +577,7 @@ bool Renderer::createFrameResources() {
     VkSemaphoreCreateInfo semaphoreInfo = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     if (legacySync) {
         if (!check(vk.CreateSemaphore(device, &semaphoreInfo, nullptr, &decodeSemaphore), "vkCreateSemaphore(decode)")) return false;
-        for (auto &slot : slots) {
+        for (auto &slot : used(slots)) {
             if (!check(vk.CreateFence(device, &acquireInfo, nullptr, &slot.decodeFence), "vkCreateFence(decode)")) return false;
         }
     } else {
@@ -568,7 +592,7 @@ bool Renderer::createFrameResources() {
     VkCommandBufferBeginInfo beginInfo = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (!check(vk.BeginCommandBuffer(decodeCommandBuffer, &beginInfo), "begin plane initialization")) return false;
-    for (const auto &slot : slots) {
+    for (const auto &slot : used(slots)) {
         planeBarrier(decodeCommandBuffer, slot, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
                      decodeWriteStage(), decodeWriteAccess(), VK_IMAGE_LAYOUT_UNDEFINED);
     }

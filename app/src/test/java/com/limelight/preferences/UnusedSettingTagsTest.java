@@ -5,6 +5,8 @@ import android.content.SharedPreferences;
 import android.preference.Preference;
 import android.preference.PreferenceManager;
 
+import com.limelight.binding.audio.AudioPassthrough;
+
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -35,10 +37,51 @@ public class UnusedSettingTagsTest {
     }
 
     @Test @Config(sdk = 30)
-    public void frontBufferNamesTheSettingThatPreventsDirectDrawing() {
+    public void directToScreenNeedsAndroid12() {
+        prefs.edit().putString("video_format", "forcepyrowave").putString(PreferenceConfiguration.DIRECT_TO_SCREEN_PREF_STRING, "on").commit();
+        assertEquals("Needs Android 12 or later.", reason(PreferenceConfiguration.DIRECT_TO_SCREEN_PREF_STRING));
+    }
+
+    @Test @Config(sdk = 34)
+    public void directToScreenIsUsedOnlyWhereTheLayerIs() {
+        String key = PreferenceConfiguration.DIRECT_TO_SCREEN_PREF_STRING;
+        for (String[] pacing : new String[][] {{"ultra", null}, {"balanced", null}, {"latency", "Not used with Low latency"},
+                {"cap-fps", "Not used with Balanced with a frame rate limit"},
+                {"smoothness", "Not used with Smoothest video (more delay)"}}) {
+            prefs.edit().clear().putString("video_format", "forcepyrowave").putString("frame_pacing", pacing[0]).putString(key, "on").commit();
+            assertEquals(pacing[0], pacing[1], reason(key));
+        }
+        prefs.edit().putString("frame_pacing", "balanced")
+                .putString(PreferenceConfiguration.FRAME_GENERATION_PREF_STRING, "automatic").commit();
+        assertEquals("Not used with Frame generation on this device", reason(key));
+        // Ultra low latency has no predicted pictures
+        prefs.edit().putString("frame_pacing", "ultra").commit();
+        assertNull(reason(key));
+        // Unlocked above the screen's refresh Balanced goes by the PC's frame times, Ultra low latency still as they come
+        prefs.edit().putBoolean("checkbox_unlock_fps", true).putString("list_fps", "500").commit();
+        assertNull(reason(key));
+        prefs.edit().putString("frame_pacing", "balanced").remove(PreferenceConfiguration.FRAME_GENERATION_PREF_STRING).commit();
+        assertEquals("Not used with Show all frame rates", reason(key));
+        prefs.edit().putBoolean("checkbox_unlock_fps", false).putString("frame_pacing", "ultra").commit();
+        prefs.edit().putBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, true).commit();
+        assertEquals("Not used with Frame Warp", reason(key));
+    }
+
+    @Test @Config(sdk = 34)
+    public void directToScreenNamesTheSettingThatPreventsIt() {
         com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = true;
         try {
-            String key = PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING;
+            String key = PreferenceConfiguration.DIRECT_TO_SCREEN_PREF_STRING;
+            assertNull("Nightsky: off by default", reason(key));
+            prefs.edit().putString(key, "on").commit();
+            assertEquals("Not used without PyroWave", reason(key));
+            prefs.edit().putString("video_format", "forcepyrowave").putString("frame_pacing", "ultra").commit();
+            assertNull(reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
+            assertEquals("Not used with Variable refresh rate", reason(key));
+            prefs.edit().putString(key, "off").commit();
+            assertNull("off", reason(key));
+            prefs.edit().clear().putString("frame_pacing", "latency").putString(key, "fastest").commit();
             assertEquals("Not used without Render through Vulkan", reason(key));
             prefs.edit().putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, true).commit();
             assertNull(reason(key));
@@ -50,7 +93,10 @@ public class UnusedSettingTagsTest {
                     .putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false).commit();
             assertEquals("Not used with Variable refresh rate", reason(key));
             prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, false).commit();
-            assertEquals("Not used without Low latency", reason(key));
+            assertNull("Balanced PyroWave falls back to the direct layer", reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, true).commit();
+            assertEquals("Not used with Frame Warp", reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, false).commit();
             for (String latency : new String[] {"latency", "ultra"}) {
                 prefs.edit().putString("frame_pacing", latency).commit();
                 assertNull(latency, reason(key));
@@ -60,12 +106,37 @@ public class UnusedSettingTagsTest {
         }
     }
 
+    @Test @Config(sdk = 30)
+    public void frameGenerationNamesTheLowestDelayPacingItRestsWith() {
+        String key = PreferenceConfiguration.FRAME_GENERATION_PREF_STRING;
+        assertNull("off", reason(key));
+        prefs.edit().putString(key, "automatic").commit();
+        assertEquals("Not used with Low latency", reason(key));
+        prefs.edit().putString("frame_pacing", "ultra").commit();
+        assertEquals("Not used with Ultra low latency", reason(key));
+        SharedPreferences.Editor editor = prefs.edit();
+        FrameGenerationChoice.savePacing(editor);
+        editor.commit();
+        assertNull(reason(key));
+        com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = true;
+        try {
+            prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
+            assertEquals("Not used with Variable refresh rate", reason(key));
+            prefs.edit().putString("video_format", "forcepyrowave").commit();
+            assertNull("PyroWave paces the frames itself", reason(key));
+        } finally {
+            com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = null;
+        }
+    }
+
     @Test
     public void thermalProtectionNamesTheTwoItActsThrough() {
-        assertEquals("Not used without Adaptive bitrate or Adaptive quality",
+        assertEquals("Not used without Bitrate › Adjust sooner or Adaptive quality",
                 reason(PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING));
-        // Lower it sooner acts on heat (both over 0x553C rate changes and over the busy-network controller);
-        // Never: keep my bitrate leaves Thermal protection unused without Automatic quality.
+        String help = RuntimeEnvironment.getApplication().getString(com.limelight.R.string.dialog_thermal_protection);
+        assertFalse(help, help.contains("Aggressive"));
+        assertTrue(help, help.contains("frame rate"));
+        // Adjust sooner acts on heat. A fixed bitrate leaves only Adaptive quality to respond.
         prefs.edit().putString(AutoBitrateChoice.SETTINGS_KEY, AutoBitrateChoice.SOONER).commit();
         assertNull(reason(PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING));
         prefs.edit().putString(AutoBitrateChoice.SETTINGS_KEY, AutoBitrateChoice.KEEP).commit();
@@ -87,11 +158,35 @@ public class UnusedSettingTagsTest {
         prefs.edit().putBoolean("checkbox_only_show_L3R3", true).commit();
         assertTrue(reason("checkbox_onscreen_own_player").startsWith("Not used with "));
 
-        assertNull(reason("checkbox_audio_passthrough"));
+        assertNull(reason("list_audio_passthrough_format"));
         assertNull(reason("checkbox_mute_on_focus_loss"));
         prefs.edit().putBoolean("checkbox_mute_audio", true).commit();
-        assertTrue(reason("checkbox_audio_passthrough").startsWith("Not used with "));
+        assertNull("Off passthrough needs no mute tag", reason("list_audio_passthrough_format"));
         assertTrue(reason("checkbox_mute_on_focus_loss").startsWith("Not used with "));
+        prefs.edit().putString("list_audio_passthrough_format", "auto").commit();
+        assertTrue(reason("list_audio_passthrough_format").startsWith("Not used with "));
+    }
+
+    @Test
+    public void onlyMuteRulesOutTheSoundBufferBeforeTheStreamStarts() {
+        String key = PreferenceConfiguration.SOUND_BUFFER_PREF_STRING;
+        assertNull(reason(key));
+        prefs.edit().putBoolean(PreferenceConfiguration.MUTE_AUDIO_PREF_STRING, true).commit();
+        assertEquals("Not used with Mute audio", reason(key));
+        prefs.edit().putBoolean(PreferenceConfiguration.MUTE_AUDIO_PREF_STRING, false)
+                .putString(PreferenceConfiguration.AUDIO_PASSTHROUGH_FORMAT_PREF_STRING, "ac3").commit();
+        // Even a Dolby output cannot pass through an explicit AC3 request with 7.1 speakers.
+        prefs.edit().putString(PreferenceConfiguration.AUDIO_CONFIG_PREF_STRING, "71")
+                .putString(key, "120").commit();
+        int ac3 = AudioPassthrough.selectedCodec("ac3");
+        assertEquals(0, AudioPassthrough.requestedCodecs(ac3, ac3, 8));
+        assertNull(reason(key));
+        // Stereo can fall back to decoded sound too, depending on the output and the PC.
+        prefs.edit().putString(PreferenceConfiguration.AUDIO_CONFIG_PREF_STRING, "2").commit();
+        assertEquals(0, AudioPassthrough.requestedCodecs(0, ac3, 2));
+        assertNull(reason(key));
+        prefs.edit().putString(PreferenceConfiguration.AUDIO_PASSTHROUGH_FORMAT_PREF_STRING, "auto").commit();
+        assertNull(reason(key));
     }
 
     /**
@@ -136,7 +231,7 @@ public class UnusedSettingTagsTest {
         prefs.edit().putString("frame_pacing", "smoothness").commit();
         assertEquals("Not used with Smoothest video", reason(key));
         prefs.edit().putString("frame_pacing", "cap-fps").commit();
-        assertEquals("Not used with Balanced with FPS limit", reason(key));
+        assertEquals("Not used with Balanced with a frame rate limit", reason(key));
         prefs.edit().clear().putString("frame_pacing", "latency")
                 .putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
         if (SettingRules.vrrOn(RuntimeEnvironment.getApplication(), prefs)) {
@@ -232,15 +327,31 @@ public class UnusedSettingTagsTest {
     @Test
     @Config(sdk = 29)
     public void upscalingIsUnusedWithFrameWarpAsWellAsVulkan() {
-        assertTrue(SettingRules.upscalingApplies(prefs));
+        assertTrue(SettingRules.upscalingApplies(RuntimeEnvironment.getApplication(), prefs));
         prefs.edit().putBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, true).commit();
-        assertFalse(SettingRules.upscalingApplies(prefs));
+        assertFalse(SettingRules.upscalingApplies(RuntimeEnvironment.getApplication(), prefs));
     }
 
     @Test
-    public void fractionalVsyncRowStaysAndSaysWhy() {
+    @Config(sdk = 34)
+    public void anUpscalerSaysThatFrameGenerationTakesItsPlace() {
+        android.content.Context context = RuntimeEnvironment.getApplication();
+        prefs.edit().putString(PreferenceConfiguration.UPSCALING_PREF_STRING, "fsr1").putString("frame_pacing", "balanced")
+                .putString(PreferenceConfiguration.FRAME_GENERATION_PREF_STRING, "automatic").commit();
+        assertFalse(SettingRules.upscalingApplies(context, prefs));
+        assertTrue("the chosen one stays and says why", SettingRules.upscalingShown(context, prefs));
+        assertEquals("Not used with Frame generation on this device", reason(SettingRules.FRACTIONAL_VSYNC));
+        // Where nothing is generated the video keeps its own path.
+        prefs.edit().putString("frame_pacing", "latency").commit();
+        assertTrue(SettingRules.upscalingApplies(context, prefs));
+        prefs.edit().putString("frame_pacing", "balanced").putString("video_format", "forcepyrowave").commit();
+        assertTrue("PyroWave has a renderer of its own", SettingRules.upscalingApplies(context, prefs));
+    }
+
+    @Test
+    public void changedFractionalVsyncRowStaysAndSaysWhy() {
         prefs.edit().putInt(PreferenceConfiguration.PREFS_VERSION_PREF_STRING, PreferenceConfiguration.PROFILE_NATIVE_VERSION)
-                .putString("frame_pacing", "smoothness").commit();
+                .putString("frame_pacing", "smoothness").putBoolean(SettingRules.FRACTIONAL_VSYNC, false).commit();
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();
             Preference row = SettingsStructureTest.open(screen, "display").findPreference(SettingRules.FRACTIONAL_VSYNC);
@@ -284,6 +395,14 @@ public class UnusedSettingTagsTest {
             assertEquals("Needs matching stream and display rate", reason(key));
             assertNull(reason(SettingRules.FRACTIONAL_VSYNC));
             assertNull(reason(SettingRules.PHASE_LOCK));
+
+            // A 60 Hz screen switches to 120 Hz for this stream. Android decides the rate
+            // itself with Reduce refresh rate, so Settings cannot promise a mismatch then.
+            screenAt(60f, 120f);
+            assertEquals("Needs matching stream and display rate", reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.REDUCE_REFRESH_RATE_PREF_STRING, true).commit();
+            assertNull(reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.REDUCE_REFRESH_RATE_PREF_STRING, false).commit();
 
             // At 1:1 (60 fps on 60 Hz), Fast V-Sync is active and disables Phase Lock.
             screenAt(60f);

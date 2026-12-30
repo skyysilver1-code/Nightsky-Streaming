@@ -13,6 +13,7 @@ import android.view.KeyEvent;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import com.limelight.R;
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nativeapi.NativeApiException;
@@ -259,17 +260,16 @@ public class WorkSessionControllerTest {
     @Test
     @Config(qualifiers = "de")
     public void whyWorkShowsNoWindowIsSaidInTheLanguageOfTheApp() {
+        host.context = RuntimeEnvironment.getApplication();
         String[][] cases = {
                 {"Work didn't start, because its program opened no window that can be shown. Try again.",
-                        "Die Arbeitsstation ist nicht gestartet, weil ihr Programm kein Fenster geöffnet hat, "
-                                + "das sich zeigen lässt. Versuche es noch einmal."},
+                        host.context.getString(R.string.ws_refused_no_window_start)},
                 {"Work is still running on the PC, but none of its windows can be shown right now. "
-                        + "Try again in a moment.",
-                        "Die Arbeitsstation läuft auf dem PC weiter, aber gerade lässt sich keines ihrer Fenster "
-                                + "zeigen. Versuche es gleich noch einmal."},
+                        + "Try again in a moment.", host.context.getString(R.string.ws_refused_no_window)},
                 {"Something else.", "Something else."},
         };
-        host.context = RuntimeEnvironment.getApplication();
+        assertTrue("German string, not an English fallback", cases[0][1].contains("Fenster"));
+        assertTrue("German string, not an English fallback", cases[1][1].contains("Fenster"));
         WorkSessionController controller = controller();
         transport.reply("pc", "workstation.status", NativeApiFixtures.ok(STATUS_ACTIVE));
         controller.refresh(true);
@@ -671,6 +671,32 @@ public class WorkSessionControllerTest {
     }
 
     @Test
+    public void aPcThatMatchesTheScreenIsAskedForItsSizeOnceWithEachAttachment() {
+        host.context = RuntimeEnvironment.getApplication();
+        WorkSessionController controller = controller();
+        transport.reply("pc", "workstation.status", NativeApiFixtures.ok(STATUS_ACTIVE.replace(
+                "\"displays\":2", "\"capabilities\":{\"match_screen\":true},\"displays\":2")));
+        controller.refresh(true);
+        assertFalse(transport.calls.contains("pc|workstation.displays"));
+        transport.reply("pc", "workstation.session", NativeApiFixtures.ok(TICKET_JSON));
+        controller.start();
+        assertEquals(1, Collections.frequency(transport.calls, "pc|workstation.displays"));
+        // There is no usable answer. Nobody asked here, so the PC only keeps its size.
+        assertNull(controller.state().lastError());
+        controller.refresh(true);
+        assertEquals(1, Collections.frequency(transport.calls, "pc|workstation.displays"));
+
+        // Nor is a window too small for a desktop anybody's mistake.
+        host.context.getResources().getDisplayMetrics().widthPixels = 150;
+        controller.state().matchScreenOf(host.context, false);
+        assertEquals(2, Collections.frequency(transport.calls, "pc|workstation.displays"));
+        assertNull(controller.state().lastError());
+
+        controller.state().matchScreenOf(host.context, true);
+        assertNotNull(controller.state().lastError());
+    }
+
+    @Test
     public void aWindowThatKeepsFailingIsExplainedOnce() {
         Application app = RuntimeEnvironment.getApplication();
         host.context = app;
@@ -806,7 +832,7 @@ public class WorkSessionControllerTest {
                 0, bridge.detachCount);
         assertNull(controller.attachedTicketToken());
         assertTrue(controller.state().isDetached());
-        assertTrue(controller.state().lastMessage().contains("Connection lost"));
+        assertEquals("Resume to reconnect to Work.", controller.state().lastMessage());
         assertEquals(1, bridge.attachCount);
         controller.release();
         assertEquals(1, bridge.detachCount);

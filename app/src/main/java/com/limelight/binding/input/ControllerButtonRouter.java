@@ -62,21 +62,26 @@ final class ControllerButtonRouter {
         return mapped;
     }
 
+    boolean isHandheldSystemBack(KeyEvent event) {
+        InputDevice dev = event.getDevice();
+        boolean virtualDevice = dev == null || dev.isVirtual();
+        return ControllerHandler.isHandheldSystemBack(event.getKeyCode(), event.getFlags(), event.getSource(), virtualDevice,
+                !virtualDevice && ControllerDeviceClassifier.isExternal(dev),
+                !virtualDevice && dev.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC,
+                !virtualDevice && (ControllerDeviceClassifier.hasRealGamepadButtons(dev) || ControllerDeviceClassifier.hasJoystickAxes(dev)),
+                handler.classifier.backIsSpareButton());
+    }
+
     boolean handleHandheldBackAsGuide(KeyEvent event) {
         if (!ControllerHandler.isBackAsGuide(handler.prefConfig.backAsGuide, event.getKeyCode(), event.getFlags())) {
             return false;
         }
-        InputDevice dev = event.getDevice();
-        boolean virtualDevice = dev == null || dev.isVirtual();
-        if (!ControllerHandler.isHandheldSystemBack(event.getKeyCode(), event.getFlags(), event.getSource(), virtualDevice,
-                !virtualDevice && ControllerDeviceClassifier.isExternal(dev),
-                !virtualDevice && dev.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC,
-                !virtualDevice && (ControllerDeviceClassifier.hasRealGamepadButtons(dev) || ControllerDeviceClassifier.hasJoystickAxes(dev)),
-                handler.classifier.backIsSpareButton())) {
-            return false;
-        }
+        if (!isHandheldSystemBack(event)) return false;
         if (handler.stopped) {
             return true;
+        }
+        if (!handler.inputEnabled) {
+            return false;
         }
 
         // The built-in pad's own Guide: with the on-screen controls on controller 1, its number, not theirs
@@ -88,7 +93,7 @@ final class ControllerButtonRouter {
                 // No key event to replay: a chord sends the flag itself (sendHeldGuideOn)
                 context.guideHeldDown = null;
             }
-            if (holdGuide(context, repeat)) {
+            if (!radialWheelOwnsGuide() && holdGuide(context, repeat)) {
                 return true;
             }
             context.inputMap |= ControllerPacket.SPECIAL_BUTTON_FLAG;
@@ -114,6 +119,12 @@ final class ControllerButtonRouter {
     }
 
     boolean handleButtonUp(KeyEvent event) {
+        if (handler.stopped) {
+            return true;
+        }
+        if (!handler.inputEnabled) {
+            return event.getKeyCode() != KeyEvent.KEYCODE_BACK;
+        }
         ControllerHandler.InputDeviceContext context = handler.getContextForEvent(event);
         if (context == null) {
             return true;
@@ -139,7 +150,8 @@ final class ControllerButtonRouter {
             }
         }
 
-        if (keyCode == KeyEvent.KEYCODE_BUTTON_START && !context.startTapping) {
+        int wheelKey = radialWheelKeyCode();
+        if (keyCode == wheelKey && !context.startTapping) {
             ControllerHandler.RadialWheelHost wheel = handler.radialWheelHost;
             if (wheel != null) {
                 StartRadialWheelState.StartUpAction action = wheel.onStartUp(context);
@@ -153,14 +165,14 @@ final class ControllerButtonRouter {
                 }
             }
         }
-        if (keyCode != KeyEvent.KEYCODE_BUTTON_START && !context.startTapping) {
+        if (keyCode != wheelKey && !context.startTapping) {
             ControllerHandler.RadialWheelHost wheel = handler.radialWheelHost;
             if (wheel != null && wheel.isOverlayVisible()) {
                 return wheel.onButtonWhileOverlayVisible(keyCode, false);
             }
         }
 
-        if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE && !context.guideTapping) {
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE && !context.guideTapping && !radialWheelOwnsGuide()) {
             GuideHold.Release release = releaseGuide(context);
             if (release == GuideHold.Release.TAP) {
                 tapGuide(context, event);
@@ -264,6 +276,12 @@ final class ControllerButtonRouter {
     }
 
     boolean handleButtonDown(KeyEvent event) {
+        if (handler.stopped) {
+            return true;
+        }
+        if (!handler.inputEnabled) {
+            return event.getKeyCode() != KeyEvent.KEYCODE_BACK;
+        }
         ControllerHandler.InputDeviceContext context = handler.getContextForEvent(event);
         if (context == null) {
             return true;
@@ -289,15 +307,17 @@ final class ControllerButtonRouter {
             }
         }
 
-        if (keyCode == KeyEvent.KEYCODE_BUTTON_START && !context.startTapping) {
+        int wheelKey = radialWheelKeyCode();
+        if (keyCode == wheelKey && !context.startTapping) {
             ControllerHandler.RadialWheelHost wheel = handler.radialWheelHost;
             if (wheel != null) {
                 boolean repeat = event.getRepeatCount() > 0;
+                if (wheel.continuingDismissedStart(context, repeat)) return true;
                 if (!repeat) {
                     endStartTap(context);
                 }
                 boolean otherButtonHeld = !wheel.isOverlayVisible()
-                        && (ControllerHandler.heldButtons(context) & ~ControllerPacket.PLAY_FLAG) != 0;
+                        && (ControllerHandler.heldButtons(context) & ~radialWheelButtonFlag()) != 0;
                 if (!otherButtonHeld) {
                     StartRadialWheelState.StartDownAction action = wheel.onStartDown(context, repeat);
                     if (action == StartRadialWheelState.StartDownAction.HOLD_START) {
@@ -309,7 +329,7 @@ final class ControllerButtonRouter {
                     }
                 }
             }
-        } else if (keyCode != KeyEvent.KEYCODE_BUTTON_START && !context.startTapping) {
+        } else if (keyCode != wheelKey && !context.startTapping) {
             ControllerHandler.RadialWheelHost wheel = handler.radialWheelHost;
             if (wheel != null) {
                 if (wheel.isOverlayVisible()) {
@@ -319,8 +339,9 @@ final class ControllerButtonRouter {
             }
         }
 
-        // Hold Guide to open the stream menu, on Guide (or a button mapped to Guide, or Back as Guide)
-        if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE && !context.guideTapping) {
+        // Hold Guide to open the stream menu, on Guide (or a button mapped to Guide, or Back as Guide),
+        // suppressed when the radial wheel owns Guide hold.
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE && !context.guideTapping && !radialWheelOwnsGuide()) {
             boolean repeat = event.getRepeatCount() > 0;
             if (!repeat) endGuideTap(context);
             boolean wasActive = context.guideHold.active();
@@ -427,6 +448,22 @@ final class ControllerButtonRouter {
         return handler.padShortcuts.watches(context) && !context.guideTapping && !context.startTapping;
     }
 
+    private boolean radialWheelOwnsGuide() {
+        return handler.prefConfig.gamepadRadialWheel
+                && handler.prefConfig.radialWheelUsesGuide()
+                && handler.radialWheelHost != null;
+    }
+
+    private int radialWheelKeyCode() {
+        return handler.prefConfig.radialWheelUsesGuide()
+                ? KeyEvent.KEYCODE_BUTTON_MODE : KeyEvent.KEYCODE_BUTTON_START;
+    }
+
+    private int radialWheelButtonFlag() {
+        return handler.prefConfig.radialWheelUsesGuide()
+                ? ControllerPacket.SPECIAL_BUTTON_FLAG : ControllerPacket.PLAY_FLAG;
+    }
+
     private boolean holdGuide(ControllerHandler.GenericControllerContext context, boolean repeat) {
         boolean wasActive = context.guideHold.active();
         if (!context.guideHold.down(handler.prefConfig.guideMenuHoldMs, repeat)) {
@@ -525,7 +562,7 @@ final class ControllerButtonRouter {
         }
     }
 
-    private void endStartTap(ControllerHandler.GenericControllerContext context) {
+    void endStartTap(ControllerHandler.GenericControllerContext context) {
         Runnable end = context.startTapEnd;
         if (end != null) {
             handler.mainThreadHandler.removeCallbacks(end);

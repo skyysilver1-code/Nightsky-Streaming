@@ -339,6 +339,106 @@ fn stick_shift_integrates_what_was_held_after_the_tags_packet() {
 }
 
 #[test]
+fn each_scanline_follows_the_held_stick_in_panel_order() {
+    let mut p = Predictor::new(Some(0));
+    p.on_model(model(false, true));
+    p.warp(0, SETTLED - 200_000);
+    p.note_controller(0, (32767, 0), SETTLED);
+    p.on_tags(
+        &tags(&[Tag {
+            frame: 1,
+            controller_seq: 1,
+            controller_held_us: 0,
+            ..Tag::default()
+        }]),
+        SETTLED,
+    );
+    let centre = SETTLED + 30_000;
+    let mid = p.warp(1, centre);
+    for (rotation, first, last) in [
+        (0, [0.5, 0.0], [0.5, 1.0]),
+        (1, [0.0, 0.5], [1.0, 0.5]),
+        (2, [0.5, 1.0], [0.5, 0.0]),
+        (3, [1.0, 0.5], [0.0, 0.5]),
+    ] {
+        let scan = Scanout {
+            lead: Duration::from_millis(4),
+            rotation: Some(rotation),
+        };
+        let warp = p.shift(1, centre, false, scan);
+        assert_eq!(warp, p.shift(1, centre, true, scan));
+        assert_eq!(warp.pixels, mid.pixels);
+        for (point, ms) in [(first, 26.0), ([0.5, 0.5], 30.0), (last, 34.0)] {
+            let source = source_homography(point, warp.uv, warp.lens, [warp.v2[2], warp.v2[3]]);
+            assert!(
+                ((source[0] - point[0]) * 1000.0 - ms).abs() < 0.001,
+                "{rotation} {source:?}"
+            );
+            assert_eq!(source[1], point[1]);
+        }
+    }
+}
+
+#[test]
+fn scanline_prediction_respects_time_and_motion_limits() {
+    let mut p = Predictor::new(Some(0));
+    p.on_model(model(false, true));
+    p.warp(0, SETTLED - 200_000);
+    p.note_controller(0, (0, 32767), SETTLED);
+    p.on_tags(
+        &tags(&[Tag {
+            frame: 1,
+            controller_seq: 1,
+            controller_held_us: 0,
+            ..Tag::default()
+        }]),
+        SETTLED,
+    );
+    let scan = Scanout {
+        lead: Duration::from_millis(8),
+        rotation: Some(0),
+    };
+    let at = SETTLED + 30_000;
+    let warp = p.shift(1, at, false, scan);
+    // At 8 ms the 12 ms cap leaves 4 ms to either side. 500 px/s on 500 rows.
+    assert!(
+        ((warp.lens[3] - 1.0).abs() - 0.008).abs() < 1e-5,
+        "{warp:?}"
+    );
+    for invalid in [
+        Scanout {
+            rotation: None,
+            ..scan
+        },
+        Scanout {
+            lead: Duration::ZERO,
+            ..scan
+        },
+        Scanout {
+            lead: Duration::MAX,
+            ..scan
+        },
+    ] {
+        assert_eq!(p.shift(1, at, false, invalid), p.peek(1, at));
+    }
+    assert_eq!(p.shift(2, at, false, scan), p.peek(2, at), "missing tag");
+    let max = SETTLED + 210_000;
+    assert_eq!(
+        p.shift(1, max, false, scan),
+        p.peek(1, max),
+        "offset saturated"
+    );
+    for next in [-32767, 0] {
+        p.note_controller(0, (0, next), max);
+        assert_eq!(
+            p.shift(1, max + 15_000, false, scan),
+            p.peek(1, max + 15_000),
+            "reversed or released"
+        );
+    }
+}
+
+#[test]
 fn stick_counts_ahead_of_the_client_shift_nothing() {
     let mut p = Predictor::new(Some(0));
     p.on_model(model(false, true));
@@ -643,7 +743,7 @@ fn the_stick_integral_from_the_newest_end_matches_walking_every_packet() {
                 // Presents a little after the newest packet, or computed for just before it.
                 let at = (now + u64::from(next(50_000)))
                     .saturating_sub(u64::from(next(4) == 0) * 20_000);
-                let newest_end = p.stick_unreflected(&tag, &model, at);
+                let newest_end = p.stick_unreflected(&tag, &model, at).0;
                 assert_eq!(
                     newest_end,
                     walked(&sent, p.seq_offset, &tag, &model, at),
@@ -967,4 +1067,164 @@ fn a_host_keeps_only_what_it_offers() {
     assert!(!FrameWarp::asking(None, 0, false, true).keep_offered(&[0x5543]));
     let plain = FrameWarp::new(None, 0);
     assert!(plain.warps() && !plain.covers() && !plain.cover_watches());
+}
+
+fn gyro_locked_meta(frame: u32) -> FrameWarpV2Meta {
+    FrameWarpV2Meta {
+        flags: crate::frame_warp_v2::meta_flags::GYRO_LOCKED,
+        frame,
+        camera_confidence: u16::MAX,
+        ..FrameWarpV2Meta::default()
+    }
+}
+
+#[test]
+fn cover_on_with_warp_off_never_leads() {
+    let warp = FrameWarp::asking(None, 0, false, true);
+    warp.on_model(model(true, false));
+    let at = Instant::now() + Duration::from_secs(10);
+    let drawn = warp.warp_at(1, at);
+    assert!(warp.covers() && !warp.warps());
+    assert!(drawn.armed, "motion cover keeps present redraws armed");
+    assert!(
+        !warp.leads_at(at),
+        "smooth over lost frames alone never leads"
+    );
+}
+
+#[test]
+fn warp_learning_does_not_lead() {
+    let warp = FrameWarp::asking(None, 0, true, false);
+    let at = Instant::now();
+    assert!(!warp.leads_at(at), "no model yet");
+    warp.on_model(model(false, false));
+    assert!(
+        !warp.leads_at(at),
+        "a model that has not locked does not lead"
+    );
+}
+
+#[test]
+fn stick_or_mouse_lock_leads() {
+    for locked in [model(true, false), model(false, true)] {
+        let warp = FrameWarp::asking(None, 0, true, false);
+        warp.on_model(locked);
+        assert!(warp.leads_at(Instant::now()));
+    }
+}
+
+#[test]
+fn gyro_only_lock_leads_once_a_model_is_there() {
+    let warp = FrameWarp::asking(Some(0), 0, true, false);
+    warp.request(true);
+    let meta = gyro_locked_meta(1);
+    warp.on_meta(meta);
+    let at = Instant::now();
+    assert!(
+        !warp.leads_at(at),
+        "gyro lock without a model shifts nothing"
+    );
+    warp.on_model(model(false, false));
+    assert!(
+        warp.leads_at(at),
+        "the predictor shifts with the gyro alone"
+    );
+}
+
+#[test]
+fn lock_lost_in_mid_stream_fades_without_a_jump_or_early_rule_change() {
+    let warp = FrameWarp::asking(None, 0, true, false);
+    warp.on_model(model(true, false));
+    warp.note_mouse(100, 40);
+    warp.on_tags(&tags(&[Tag {
+        frame: 5,
+        mouse_x: 60,
+        mouse_y: 40,
+        ..Tag::default()
+    }]));
+    let t0 = Instant::now() + Duration::from_secs(10);
+    // Fade in fully before the stream loses the lock.
+    warp.warp_at(5, t0);
+    let full_at = t0 + FADE + Duration::from_millis(1);
+    let full = warp.warp_at(5, full_at);
+    assert!(full.active);
+    assert_eq!(full.pixels, [-20.0, 0.0]);
+    assert!(warp.leads_at(full_at));
+
+    warp.on_model(Model {
+        generation: 2,
+        ..model(false, false)
+    });
+    // A picture drawn a quarter fades by a quarter: no jump in either the shift or the rule.
+    let quarter_at = full_at + FADE / 4;
+    let quarter = warp.warp_at(5, quarter_at);
+    assert_eq!(quarter.pixels, [-15.0, 0.0]);
+    assert!(quarter.active);
+    assert!(
+        warp.leads_at(quarter_at),
+        "the fading shift still moves the camera"
+    );
+    let half_at = full_at + FADE / 2;
+    let half = warp.warp_at(5, half_at);
+    assert_eq!(half.pixels, [-10.0, 0.0]);
+    assert!(half.active);
+    assert!(warp.leads_at(half_at));
+    assert!(
+        warp.leads_at(half_at + FADE / 4),
+        "still fading, not yet zero"
+    );
+
+    let end_at = half_at + FADE / 2 + Duration::from_millis(1);
+    let end = warp.warp_at(5, end_at);
+    assert!(!end.active);
+    assert_eq!(end.pixels, [0.0, 0.0]);
+    assert!(
+        !warp.leads_at(end_at),
+        "the rule changes only with the shift at zero"
+    );
+}
+
+#[test]
+fn a_lock_lost_between_two_pictures_of_a_pair_keeps_the_rule_and_does_not_jump() {
+    let warp = FrameWarp::asking(None, 0, true, false);
+    warp.on_model(model(true, false));
+    warp.note_mouse(100, 40);
+    warp.on_tags(&tags(&[Tag {
+        frame: 5,
+        mouse_x: 60,
+        mouse_y: 40,
+        ..Tag::default()
+    }]));
+    let t0 = Instant::now() + Duration::from_secs(10);
+    warp.warp_at(5, t0);
+    let first_at = t0 + FADE + Duration::from_millis(1);
+    let first = warp.warp_at(5, first_at);
+    assert!(first.active);
+    assert_eq!(first.pixels, [-20.0, 0.0]);
+    assert!(warp.leads_at(first_at));
+
+    // The lock goes between the two pictures of a frame-generation pair.
+    warp.on_model(Model {
+        generation: 2,
+        ..model(false, false)
+    });
+    let second_at = first_at + Duration::from_micros(16_667);
+    let second = warp.warp_at(6, second_at);
+    assert!(
+        warp.leads_at(second_at),
+        "the same rule stays for the pair while the turn fades"
+    );
+    assert!(second.active);
+    let faded = -20.0 * (1.0 - 16_667.0 / FADE.as_micros() as f32);
+    assert!(
+        (second.pixels[0] - faded).abs() < 1e-3,
+        "the shift continues to fade without a jump: {}",
+        second.pixels[0]
+    );
+    // Once the fade ends both the shift and the rule are at rest together.
+    let end_at = second_at + FADE;
+    assert!(!warp.leads_at(end_at));
+    let end = warp.warp_at(6, end_at);
+    assert!(!end.active);
+    assert_eq!(end.pixels, [0.0, 0.0]);
 }

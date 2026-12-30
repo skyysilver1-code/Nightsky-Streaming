@@ -94,6 +94,14 @@ fn settings_screenshots() {
             f.l.settings_view.query = "teleport".into();
             shoot(&mut f, "settings-search-nothing");
             f.l.settings_view.query.clear();
+            // Customized only: the changed settings of every section, and with none changed.
+            f.l.settings_view.set_customized_only(true);
+            shoot(&mut f, "settings-customized");
+            let changed = std::mem::take(&mut f.l.settings);
+            f.l.settings_view.set_customized_only(true);
+            shoot(&mut f, "settings-customized-nothing");
+            f.l.settings = changed;
+            f.l.settings_view.set_customized_only(false);
             f.l.settings_view.section = "App";
             f.l.settings_view.confirm_reset = true;
             f.l.settings_view.to_top = true;
@@ -109,28 +117,29 @@ fn settings_screenshots() {
             f.l.settings_view.section = "Display & image";
             f.l.settings_view.to_top = true;
             shoot(&mut f, "settings-vrr");
-            // Presets at the defaults (Native marked), and the question a chip asks.
+            // Presets at the defaults (Native marked), with Desktop text, and the question a chip asks.
             let mut f = fresh();
             (f.l.settings.fps, f.l.settings.bitrate_kbps) = (0, 0);
             f.l.go(Screen::Settings);
+            f.l.settings_view.section = "Video";
             shoot(&mut f, "settings-presets-native");
-            f.l.ask(Dialog::ConfirmPreset(Preset::BatterySaver));
-            shoot(&mut f, "dialog-preset");
-            f.l.dialog = Dialog::None;
+            apply_preset(&mut f.l.settings, Preset::DesktopText, None);
+            shoot(&mut f, "settings-presets-desktop-text");
+            click_text(&mut f, "Battery saver");
+            shoot(&mut f, "settings-preset-comparison");
+            click_text(&mut f, "Cancel");
             // The microphone's rows.
             f.l.settings.microphone = true;
             f.l.settings_view.more = [true; crate::ui::settings::SECTION_COUNT];
             f.l.settings_view.section = "Audio";
             f.l.settings_view.to_top = true;
             shoot(&mut f, "settings-microphone");
-            // Frame pacing's list on a screen without VRR.
+            // Frame pacing's line on a screen without VRR.
             let mut f = fresh();
             f.l.go(Screen::Settings);
             f.l.settings_view.section = "Display & image";
             f.l.settings_view.to_top = true;
-            f.settle();
-            click_value(&mut f, "Frame pacing", "Low latency");
-            shoot(&mut f, "settings-frame-pacing-list");
+            shoot(&mut f, "settings-frame-pacing-line");
             // About: the version, the source link and the credits, top and end.
             let mut f = fresh();
             f.l.go(Screen::Settings);
@@ -160,7 +169,7 @@ fn settings_screenshots() {
                 f.l.settings_view.section = "Streaming";
                 f.l.settings_view.to_top = true;
                 shoot(&mut f, &format!("settings-connection-test-{count}"));
-                f.l.settings_view.section = "Advanced";
+                f.l.settings_view.section = "Expert";
                 f.l.settings_view.to_top = true;
                 shoot(&mut f, &format!("settings-frame-pace-{count}"));
             }
@@ -543,10 +552,10 @@ fn keyboard_follows_text_fields_is_a_controls_setting_on_by_default() {
     )));
 }
 
-/// A row that does nothing with another setting's value, or on this computer, says why under its
-/// label, as Android's tags do; it says nothing where it works.
+/// Mouse speed does nothing with Desktop pointer and says so; it stays, since the stream's shortcut
+/// changes the mode and a trackpad on iOS uses it in every mode.
 #[test]
-fn rows_that_do_nothing_here_say_why() {
+fn rows_follow_the_mouse_mode() {
     use crate::config::MouseMode;
     let mut f = settings_with(Settings {
         mouse_mode: MouseMode::Absolute,
@@ -555,7 +564,7 @@ fn rows_that_do_nothing_here_say_why() {
     open_folds(&mut f);
     in_section(&mut f, "Mouse & keyboard");
     assert!(
-        shows(&f, "Not used with Desktop pointer"),
+        shows(&f, "Mouse speed") && shows(&f, "Not used with Desktop pointer"),
         "Mouse speed: {:?}",
         f.drawn
     );
@@ -567,30 +576,15 @@ fn rows_that_do_nothing_here_say_why() {
     f.l.screen_keyboard = true;
     f.l.settings.mouse_mode = MouseMode::Capture;
     f.settle();
-    assert!(!shows(&f, "Not used with"), "{:?}", f.drawn);
-    // Automatic sends relative movement while a game holds the pointer: Mouse speed counts.
-    f.l.settings.mouse_mode = MouseMode::Automatic;
-    f.settle();
-    assert!(!shows(&f, "Not used with Automatic"), "{:?}", f.drawn);
-    f.l.settings.mouse_mode = MouseMode::Capture;
-    f.settle();
-    // Local cursor draws in the Desktop pointer and Automatic modes.
-    in_section(&mut f, "Debug");
     assert!(
-        shows(&f, "Not used with Captured"),
-        "Local cursor: {:?}",
-        f.drawn
-    );
-    f.l.settings.mouse_mode = MouseMode::Absolute;
-    f.settle();
-    assert!(!shows(&f, "Not used with Captured"), "{:?}", f.drawn);
-    f.l.settings.mouse_mode = MouseMode::Automatic;
-    f.settle();
-    assert!(
-        !shows(&f, "Not used with Automatic") && !shows(&f, "Not used with Captured"),
+        shows(&f, "Mouse speed") && !shows(&f, "Not used with Desktop pointer"),
         "{:?}",
         f.drawn
     );
+    // Automatic sends relative movement while a game holds the pointer: Mouse speed counts.
+    f.l.settings.mouse_mode = MouseMode::Automatic;
+    f.settle();
+    assert!(shows(&f, "Mouse speed"), "{:?}", f.drawn);
 }
 
 /// The rows that were two switches each are one choice, and a value saved by an earlier version
@@ -980,10 +974,11 @@ fn a_settings_dialog_gives_the_focus_back_to_its_row() {
     let mut f = settings_with_pcs(&[("Studio", true, Reach::Online)]);
     let host = f.hosts.list[0].id;
     in_section(&mut f, "Video");
-    f.l.ask(Dialog::ConfirmPreset(Preset::BatterySaver));
+    click_text(&mut f, "Battery saver");
     f.settle();
+    assert!(shows(&f, "Apply"));
     f.press(Key::Escape);
-    assert!(f.no_dialog());
+    assert!(f.no_dialog() && !shows(&f, "Apply"));
     assert_eq!(f.l.focused_key.as_deref(), Some("preset-battery-saver"));
 
     f.l.settings_view.query = "connection test".into();
@@ -1014,4 +1009,172 @@ fn a_settings_dialog_gives_the_focus_back_to_its_row() {
             Some(settings::CONNECTION_TEST_LINK)
         );
     }
+}
+
+/// Walk by link id: adjacent children can have identical parent names, and a narrow
+/// row can put its controls on the next line, out of alignment with its label.
+#[test]
+fn down_reaches_each_inactive_parent_link_in_order() {
+    use crate::input_source::InputSource;
+    let saved = Settings {
+        controller_mouse: false,
+        analog_scrolling: crate::config::AnalogScrolling::Off,
+        mouse_fixed_step: true,
+        mouse_emulation_sensitivity: 135,
+        gamepad_radial_wheel_button: nightjar_policy::radial_wheel::HoldButton::Guide,
+        radial_wheel_slots: "keyboard".into(),
+        usb_auto_forwarding: false,
+        vrr: true,
+        frame_pacing: FramePacing::Smoothness,
+        video_scaling: crate::config::VideoScaling::Fill,
+        align_video_top: true,
+        virtual_display_scale: 125,
+        hdr_format: nightjar_policy::video_codec::hdr::HdrFormatChoice::Hdr10,
+        mcp_require_session_approval: false,
+        mcp_human_takeover_cooldown_ms: 8500,
+        mcp_max_actions_per_sec: 7,
+        ..Settings::default()
+    };
+    for (tv, host) in [(false, false), (false, true), (true, false), (true, true)] {
+        for section in ["Controller", "Display & image", "Expert"] {
+            let mut f = Frames::new(record("PC", true, false), Reach::Online);
+            f.size = if tv {
+                vec2(960., 540.)
+            } else {
+                vec2(1280., 900.)
+            };
+            f.l.settings = saved.clone();
+            f.l.tearing_supported = true;
+            (f.l.tv, f.l.apple_tv) = (tv, tv);
+            f.l.input_source = match (tv, host) {
+                (true, _) => InputSource::Remote,
+                (false, true) => InputSource::Pad(crate::glyphs::Style::Xbox),
+                (false, false) => InputSource::Keyboard,
+            };
+            if host {
+                let pc = &f.hosts.list[0];
+                f.l.open_host_settings(pc.id, pc);
+            } else {
+                f.l.go(Screen::Settings);
+            }
+            f.settle();
+            open_folds(&mut f);
+            f.l.show_settings_section(section);
+            f.settle();
+            let layer = Id::unique((
+                "settings-layer",
+                f.l.screen,
+                f.l.editing_app.as_ref().map(|app| app.id),
+            ));
+            let expected: &[&str] = match section {
+                "Controller" => &[
+                    "analog_scrolling",
+                    "mouse_fixed_step",
+                    "mouse_emulation_sensitivity",
+                    "gamepad_radial_wheel_button",
+                    "radial_wheel_slots",
+                    "usb_auto_forwarding",
+                ],
+                "Display & image" => &["frame_pacing", "align_video_top", "virtual_display_scale"],
+                _ => &[
+                    "hdr_format",
+                    "mcp_require_session_approval",
+                    "mcp_human_takeover_cooldown_ms",
+                    "mcp_max_actions_per_sec",
+                ],
+            };
+            let expected: Vec<_> = expected
+                .iter()
+                .copied()
+                .filter(|key| match *key {
+                    "radial_wheel_slots" => !host,
+                    "usb_auto_forwarding" => !tv,
+                    _ if key.starts_with("mcp_") => !host && !tv,
+                    _ => true,
+                })
+                .collect();
+            let mut reached = Vec::new();
+            for _ in 0..f.l.settings_view.drawn.len() + 5 {
+                let focused = f.ctx.memory(|m| m.focused()).expect("live focus");
+                if let Some(&key) = expected
+                    .iter()
+                    .find(|&&key| layer.with(("parent", key)) == focused)
+                {
+                    reached.push(key);
+                    if reached.len() == expected.len() {
+                        break;
+                    }
+                }
+                f.press(Key::ArrowDown);
+                f.settle();
+            }
+            assert_eq!(reached, expected, "{section}, TV={tv}, PC={host}");
+        }
+    }
+}
+
+#[test]
+fn first_phone_tap_on_parent_link_reveals_the_control_above_the_tab_bar() {
+    for size in [vec2(375., 667.), vec2(390., 844.), vec2(430., 932.)] {
+        for (child, parent) in [
+            ("HDR format", "HDR"),
+            ("Mouse-mode scroll stick", "Controller mouse mode"),
+            ("Radial wheel button", "Hold Start radial wheel"),
+            ("PC render resolution", "PC display mode"),
+        ] {
+            let mut f = Frames::new(record("PC", true, false), Reach::Online);
+            f.size = size;
+            f.l.ios = true;
+            f.l.settings.controller_mouse = false;
+            f.l.go(Screen::Settings);
+            f.settle();
+            f.l.settings_view.query = child.into();
+            f.settle();
+            click_text(&mut f, parent);
+            // Give the scroll animation time to finish after measuring the new section.
+            for _ in 0..4 {
+                f.settle();
+            }
+            assert!(f.l.settings_view.query.is_empty(), "{size:?}: {child}");
+            let focused = f.ctx.memory(|m| m.focused()).expect("parent takes focus");
+            let control = f.ctx.read_response(focused).expect("parent laid out");
+            assert!(
+                f.placed.iter().any(|(t, label, clip)| {
+                    t == parent && clip.contains(label.center()) && clip.contains_rect(control.rect)
+                }),
+                "{size:?}: {child} → {parent}, control {:?}",
+                control.rect
+            );
+        }
+    }
+}
+
+#[test]
+fn enabling_a_switch_after_its_wider_parent_link_restores_its_normal_position() {
+    let switch_left = |start_enabled| {
+        let mut f = settings_with(Settings {
+            controller_mouse: start_enabled,
+            mouse_fixed_step: true,
+            ..Settings::default()
+        });
+        f.ctx.enable_accesskit();
+        f.size = vec2(430., 6000.);
+        f.l.settings_view.page_open = true;
+        in_section(&mut f, "Controller");
+        f.l.settings.controller_mouse = true;
+        f.settle();
+        let (_, switch) = f
+            .access
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == egui::Role::Switch
+                    && node.label() == Some("Step-based controller mouse")
+            })
+            .expect("active switch");
+        switch.bounds().unwrap().x0
+    };
+    assert_eq!(switch_left(false), switch_left(true));
 }

@@ -3,9 +3,10 @@
 //! controllers are `pads.rs`). Outside a stream the same events move the
 //! focus of Nightjar's own screens ([`Nav`]).
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use nightjar_core::input::packets::{modifier, mouse_button};
+use nightjar_core::input::packets::{KEYPAD_ENTER, modifier, mouse_button};
 use nightjar_desktop_ui::input_source::InputSource;
 
 use crate::sdl::{self, Key, pad};
@@ -84,6 +85,10 @@ pub fn is_back_key(key: &Key) -> bool {
 
 pub fn is_exit_key(key: &Key) -> bool {
     keycode_position(key) == SCANCODE_WEBOS_EXIT || key.scancode == SCANCODE_WEBOS_EXIT
+}
+
+fn is_red_key(key: &Key) -> bool {
+    keycode_position(key) == SCANCODE_WEBOS_RED || key.scancode == SCANCODE_WEBOS_RED
 }
 
 /// Nightjar's default keyboard chord to open the Control Center (`Ctrl+Alt+Shift+Tab`),
@@ -192,6 +197,70 @@ pub fn types_text(key: &Key) -> bool {
     )
 }
 
+/// What a key does during a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamKey {
+    /// This virtual key goes down or up on the PC.
+    Send(u16),
+    /// This mouse button goes down or up on the PC.
+    Mouse(u8),
+    CloseKeyboard,
+    OpenMenu,
+    Nothing,
+}
+
+/// What `key` does during a stream, with the TV's on-screen keyboard up or not; Back is the PC's
+/// Escape with `sends_back`. `held` are the keys down on the PC: a release goes there for each of
+/// them and no other. By then Ctrl may be up again or the keyboard open, which say what a press
+/// means and nothing about a release.
+pub fn stream_key(
+    key: &Key,
+    down: bool,
+    keyboard_up: bool,
+    sends_back: bool,
+    held: &mut BTreeSet<u16>,
+) -> StreamKey {
+    if is_red_key(key) {
+        // The Magic Remote's pointer only has a left button.
+        return if key.repeat {
+            StreamKey::Nothing
+        } else {
+            StreamKey::Mouse(mouse_button::RIGHT)
+        };
+    }
+    let back = is_back_key(key);
+    // SDL-webOS delivers a USB keyboard's Esc and the remote's Back alike, with no device id.
+    let vk = if back {
+        Some(VK_ESCAPE)
+    } else {
+        virtual_key_for(key)
+    };
+    if !down {
+        return vk
+            .filter(|vk| held.remove(vk))
+            .map_or(StreamKey::Nothing, StreamKey::Send);
+    }
+    // A held key repeats: only its first press closes or opens something.
+    let once = |does| if key.repeat { StreamKey::Nothing } else { does };
+    if keyboard_up && back {
+        // Back closes the keyboard, not the stream: the Control Center stays shut.
+        return once(StreamKey::CloseKeyboard);
+    }
+    if keyboard_up && types_text(key) {
+        // Its text arrives as TEXTINPUT; Backspace, Enter and shortcuts stay keys.
+        return StreamKey::Nothing;
+    }
+    // Long-press Back (Exit) or Ctrl+Alt+Shift+Tab always opens the Control Center.
+    if is_exit_key(key) || is_menu_chord(key) || (back && !sends_back) {
+        return once(StreamKey::OpenMenu);
+    }
+    let Some(vk) = vk else {
+        return StreamKey::Nothing;
+    };
+    held.insert(vk);
+    StreamKey::Send(vk)
+}
+
 pub fn nav_for_button(button: u8, swap_face_buttons: bool) -> Option<Nav> {
     let (ok, back) = if swap_face_buttons {
         (pad::B, pad::A)
@@ -286,7 +355,7 @@ fn virtual_key(scancode: i32) -> Option<u16> {
         85 => 0x6A,
         86 => 0x6D,
         87 => 0x6B,
-        88 => 0x0D,
+        88 => KEYPAD_ENTER,
         89..=97 => 0x61 + (scancode - 89) as u16,
         98 => 0x60,
         99 => 0x6E,
@@ -360,6 +429,32 @@ impl MouseSpeed {
             (hundredths / 100).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
         };
         (step(xrel, &mut self.rest.0), step(yrel, &mut self.rest.1))
+    }
+}
+
+pub type MouseButtons = std::collections::BTreeMap<u8, [bool; 3]>;
+
+#[derive(Clone, Copy)]
+pub enum ButtonSource {
+    Mouse,
+    Remote,
+    Controllers,
+}
+
+impl ButtonSource {
+    /// Send only the first press and the last release, even across devices.
+    pub fn changed(self, held: &mut MouseButtons, button: u8, down: bool) -> bool {
+        let was_down = held.contains_key(&button);
+        if !down && !was_down {
+            return false;
+        }
+        let sources = held.entry(button).or_default();
+        sources[self as usize] = down;
+        let is_down = sources.contains(&true);
+        if !is_down {
+            held.remove(&button);
+        }
+        was_down != is_down
     }
 }
 
@@ -492,6 +587,136 @@ mod tests {
         assert!(!types_text(&key(40, 0)));
         assert!(!types_text(&key(42, 0)));
         assert!(!types_text(&key(6, crate::sdl::KMOD_CTRL)));
+    }
+
+    #[test]
+    fn every_key_that_went_down_on_the_pc_comes_up_again() {
+        const CTRL: i32 = 224;
+        const ALT: i32 = 226;
+        const C: i32 = 6;
+        const TAB: i32 = 43;
+        let all = sdl::KMOD_CTRL | sdl::KMOD_ALT | sdl::KMOD_SHIFT;
+        // What the PC still holds after these presses and releases, and how many keys it got:
+        // the key, down or up, the modifiers held and whether the TV's keyboard is up.
+        let play = |steps: &[(i32, bool, u16, bool)]| {
+            let mut held = BTreeSet::new();
+            let mut pc = BTreeSet::new();
+            let mut sent = 0;
+            for &(scancode, down, modifiers, keyboard_up) in steps {
+                let does = stream_key(
+                    &key(scancode, modifiers),
+                    down,
+                    keyboard_up,
+                    true,
+                    &mut held,
+                );
+                if let StreamKey::Send(vk) = does {
+                    let changed = if down { pc.insert(vk) } else { pc.remove(&vk) };
+                    assert!(changed, "{steps:?}: {vk:#x} goes {down} twice");
+                    sent += 1;
+                }
+            }
+            assert_eq!(pc, held, "{steps:?}");
+            (pc.len(), sent)
+        };
+        for (modifier, flag) in [(CTRL, sdl::KMOD_CTRL), (ALT, sdl::KMOD_ALT)] {
+            let first = play(&[
+                (modifier, true, flag, true),
+                (C, true, flag, true),
+                (modifier, false, 0, true),
+                (C, false, 0, true),
+            ]);
+            assert_eq!(first, (0, 4), "the modifier goes up first");
+            let last = play(&[
+                (modifier, true, flag, true),
+                (C, true, flag, true),
+                (C, false, flag, true),
+                (modifier, false, 0, true),
+            ]);
+            assert_eq!(last, (0, 4), "the letter goes up first");
+        }
+        for (held, joins, keyboard_up) in [
+            (C, 0, true),
+            (SCANCODE_WEBOS_BACK, 0, true),
+            (TAB, all, false),
+        ] {
+            let steps = [(held, true, 0, false), (held, false, joins, keyboard_up)];
+            assert_eq!(
+                play(&steps),
+                (0, 2),
+                "{held} is down as the keyboard or chord comes"
+            );
+        }
+        // The keyboard's own text is no key on the PC, also when Ctrl joins before its release.
+        assert_eq!(
+            play(&[(C, true, 0, true), (C, false, sdl::KMOD_CTRL, true)]),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn back_exit_and_the_menu_chord_act_once_on_their_press() {
+        let mut held = BTreeSet::new();
+        let mut does = |key: Key, down, keyboard_up, sends_back| {
+            stream_key(&key, down, keyboard_up, sends_back, &mut held)
+        };
+        let all = sdl::KMOD_CTRL | sdl::KMOD_ALT | sdl::KMOD_SHIFT;
+        let (back, exit, chord) = (
+            key(SCANCODE_WEBOS_BACK, 0),
+            key(SCANCODE_WEBOS_EXIT, 0),
+            key(43, all),
+        );
+        for (key, keyboard_up, first) in [
+            (back, true, StreamKey::CloseKeyboard),
+            (back, false, StreamKey::OpenMenu),
+            (exit, true, StreamKey::OpenMenu),
+            (chord, false, StreamKey::OpenMenu),
+        ] {
+            assert_eq!(does(key, true, keyboard_up, false), first);
+            let again = Key {
+                repeat: true,
+                ..key
+            };
+            assert_eq!(does(again, true, keyboard_up, false), StreamKey::Nothing);
+            assert_eq!(does(key, false, keyboard_up, false), StreamKey::Nothing);
+        }
+        assert_eq!(does(back, true, true, true), StreamKey::CloseKeyboard);
+        assert_eq!(does(back, false, true, true), StreamKey::Nothing);
+        assert_eq!(does(back, true, false, true), StreamKey::Send(VK_ESCAPE));
+        assert_eq!(does(back, false, false, true), StreamKey::Send(VK_ESCAPE));
+    }
+
+    #[test]
+    fn releasing_the_remote_does_not_end_a_mouse_drag() {
+        use ButtonSource::{Mouse, Remote};
+        let mut held = MouseButtons::new();
+        let right = mouse_button::RIGHT;
+        assert!(Mouse.changed(&mut held, right, true));
+        assert!(!Remote.changed(&mut held, right, false));
+        assert!(!Remote.changed(&mut held, right, true));
+        assert!(!Mouse.changed(&mut held, right, false));
+        assert!(Remote.changed(&mut held, right, false));
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn the_red_key_is_the_right_mouse_button() {
+        let mut held = BTreeSet::new();
+        let red = key(SCANCODE_WEBOS_RED, 0);
+        let again = Key {
+            repeat: true,
+            ..red
+        };
+        let right = StreamKey::Mouse(mouse_button::RIGHT);
+        for keyboard_up in [false, true] {
+            assert_eq!(stream_key(&red, true, keyboard_up, true, &mut held), right);
+            assert_eq!(
+                stream_key(&again, true, keyboard_up, true, &mut held),
+                StreamKey::Nothing
+            );
+            assert_eq!(stream_key(&red, false, keyboard_up, true, &mut held), right);
+        }
+        assert!(held.is_empty());
     }
 
     #[test]

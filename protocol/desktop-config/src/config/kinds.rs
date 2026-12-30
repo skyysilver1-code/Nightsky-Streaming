@@ -7,23 +7,29 @@ use serde_json::Value;
 use super::HostRecord;
 use super::files::Kind;
 use super::merge::{IdChange, Rule};
-use super::migrate::{split_ultra, tidy_layer, tidy_settings};
+use super::migrate::{split_ultra, strip_client_commands, tidy_layer, tidy_settings};
 use super::store::{HOTKEYS_FILE, PAD_SHORTCUTS_FILE, each_profiles_settings};
 
 /// Settings that one choice writes together, which two windows' changes must not mix. The rows of
 /// the settings page with several keys are all here (a test in `settings.rs` holds them to it).
 pub const SETTINGS_TOGETHER: &[&[&str]] = &[
     &["width", "height", "native_scale"],
+    &["bitrate_kbps", "lower_bitrate"],
     &["vrr", "vrr_tear_free"],
     &["host_display", "virtual_display"],
     &["controllers", "multi_controller"],
-    &["disable_rumble", "rumble_feel"],
     &["back_opens_menu", "back_as_guide"],
+    &["native_touchpad", "exclusive_trackpad"],
     &["capture_system_keys", "system_keys_fullscreen_only"],
     &["overlay", "overlay_mode"],
     &["client_roaming", "roaming_metered"],
     &["second_screen_width", "second_screen_height"],
     &["open_on_start", "console_home"],
+    &[
+        "client_command_start",
+        "client_command_end",
+        "client_command_wait",
+    ],
 ];
 
 /// Settings, or a layer of them.
@@ -60,7 +66,12 @@ pub(super) static PROFILES: Kind = Kind {
     },
     tidy: Some(tidy_profiles),
     keep: None,
-    stored: Some(|profiles| each_profiles_settings(profiles, split_ultra)),
+    stored: Some(|profiles| {
+        each_profiles_settings(profiles, |settings| {
+            split_ultra(settings);
+            strip_client_commands(settings);
+        })
+    }),
     check: None,
 };
 
@@ -72,6 +83,8 @@ pub(super) static HOSTS: Kind = Kind {
             named: &[
                 ("settings", SETTINGS_RULE),
                 ("app_settings", Rule::Each(&SETTINGS_RULE)),
+                // As in controllers.json, a scope's remap of a controller is one choice.
+                ("controller_maps", Rule::Emptied(&Rule::Each(&SCOPE_MAPS))),
                 ("quit_on_leave", NAMES),
                 ("notices", NAMES),
                 ("server_certificate", Rule::Given),
@@ -254,6 +267,9 @@ pub(super) static OSC_PORTRAIT: Kind = Kind {
     stored: None,
     check: None,
 };
+
+/// A PC's or game's controller remaps, which are written only while there are any.
+const SCOPE_MAPS: Rule = Rule::Emptied(&FIELDS);
 
 /// Every field a choice of its own.
 const FIELDS: Rule = Rule::Fields {

@@ -119,12 +119,17 @@ pub fn extra_scripts_key() -> egui::Id {
     egui::Id::unique("nightjar-extra-scripts")
 }
 
+fn first_letters_key() -> egui::Id {
+    egui::Id::unique("nightjar-first-letters")
+}
+
 /// Figtree and egui's fonts, and the style. [`fonts_for`] adds the system faces a language needs.
 pub fn apply(ctx: &egui::Context) {
     ctx.set_fonts(definitions(SystemFonts::default()));
     ctx.data_mut(|d| {
         d.remove::<Lang>(fonts_key());
         d.remove::<ScriptSet>(extra_scripts_key());
+        d.remove::<Lang>(first_letters_key());
     });
     set_look(ctx, high_contrast(), false);
 }
@@ -139,6 +144,24 @@ pub fn fonts_for(ctx: &egui::Context, lang: Lang) {
 /// [`fonts_for`], plus system fallback faces for any non-Latin-1 scripts present in `scripts`
 /// (e.g. CJK or Cyrillic game titles shown in an English interface).
 pub fn fonts_for_scripts(ctx: &egui::Context, lang: Lang, scripts: ScriptSet) {
+    set_faces(ctx, lang, scripts, Call::InPass);
+}
+
+/// [`fonts_for_scripts`] ahead of a pass, maybe the context's first.
+pub fn fonts_before_pass(ctx: &egui::Context, lang: Lang, scripts: ScriptSet) {
+    set_faces(ctx, lang, scripts, Call::BeforePass);
+}
+
+/// When the faces are chosen.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Call {
+    InPass,
+    /// Ahead of one, maybe the first: egui has no fonts to ask about yet, and takes new ones as it
+    /// begins.
+    BeforePass,
+}
+
+fn set_faces(ctx: &egui::Context, lang: Lang, scripts: ScriptSet, call: Call) {
     let wanted = scripts.without_primary(lang);
     let applied_lang = ctx.data(|d| d.get_temp::<Lang>(fonts_key()));
     let applied_scripts = ctx.data(|d| d.get_temp::<ScriptSet>(extra_scripts_key()));
@@ -146,6 +169,12 @@ pub fn fonts_for_scripts(ctx: &egui::Context, lang: Lang, scripts: ScriptSet) {
         return;
     }
     let Some(system) = loaded(ctx, lang) else {
+        first_letters(
+            ctx,
+            lang,
+            crate::platform_hooks::hooks().first_letters,
+            call,
+        );
         // The loader requests a repaint too, but the launcher's loop sleeps until an SDL event.
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
         return;
@@ -183,6 +212,31 @@ pub fn fonts_for_scripts(ctx: &egui::Context, lang: Lang, scripts: ScriptSet) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|e| e.0 == lang || wanted.contains_lang(e.0));
+    }
+}
+
+/// Draws `lang` with `letters`' small faces, once, while the whole ones load: the interface then
+/// opens without empty boxes. [`fonts_key`] stays unset, as the language is not loaded yet.
+pub(super) fn first_letters(
+    ctx: &egui::Context,
+    lang: Lang,
+    letters: fn(Lang) -> Option<SystemFonts>,
+    call: Call,
+) {
+    let key = first_letters_key();
+    if ctx.data(|d| d.get_temp::<Lang>(key)) == Some(lang) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, lang));
+    if let Some(system) = letters(lang) {
+        ctx.set_fonts(definitions(system));
+        // Fonts hold at once unless this pass has laid out text: then draw the frame again rather
+        // than show its boxes. Not otherwise, as a second pass brings its first sound forward,
+        // and opening the audio device holds up the frame.
+        if call == Call::InPass && !ctx.fonts(|f| f.definitions().font_data.contains_key("system"))
+        {
+            ctx.request_discard("first letters");
+        }
     }
 }
 

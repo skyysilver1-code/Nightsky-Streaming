@@ -937,7 +937,8 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
             viewMenu.showAppMenu((AppObject) appGridAdapter.getItem(position), view);
             return true;
         });
-        listView.requestFocus();
+        // The PC can answer after the player has already started typing, or after search was restored.
+        if (!viewChrome.searchHasFocus()) listView.requestFocus();
     }
 
     /** A tap plays or resumes; another game running first needs the player's go-ahead. */
@@ -960,6 +961,7 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
         if (computer.hasRunningGame() && !running && ordinary) {
             startInsteadOfRunning(app);
         } else {
+            com.limelight.ui.Haptics.feedback(from, com.limelight.ui.Haptics.Event.LAUNCH_START);
             ServerHelper.doStart(this, app.app, computer, managerBinder, from, LaunchSource.LIBRARY_TAP);
         }
     }

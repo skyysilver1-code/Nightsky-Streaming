@@ -83,7 +83,10 @@ public final class BalancedPacingNotice {
         // A stray tap beside it is no answer.
         dialog.setCanceledOnTouchOutside(false);
         shown = new WeakReference<>(dialog);
-        UiHelper.showDialog(activity, dialog);
+        UiHelper.showDialog(activity, dialog, dismissed -> {
+            // Dismissal is posted to the main looper. A replacement may already be showing.
+            if (shown.get() == dismissed) shown.clear();
+        });
     }
 
     private static boolean latencyMayBeTheOldDefault(Context context, SharedPreferences prefs) {
@@ -91,7 +94,7 @@ public final class BalancedPacingNotice {
         if (!FramePacingChoice.LATENCY.equals(PreferenceResolution.storedFramePacing(context))) return false;
         // Both work with Low latency only: who set one wants it.
         if (PreferenceConfiguration.readLowLatencyReleaseMode(prefs) != PreferenceConfiguration.LOW_LATENCY_RELEASE_STANDARD
-                || prefs.getBoolean(PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING, false)) return false;
+                || PreferenceConfiguration.readDirectToScreen(prefs) == DirectToScreen.FASTEST) return false;
         return "auto".equals(prefs.getString(SimpleProfile.SMOOTHNESS, "auto"));
     }
 

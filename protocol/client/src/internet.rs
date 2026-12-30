@@ -16,6 +16,7 @@ use rubylight_traverse::{
         BOTH_SYMMETRIC, CONNECT_WAIT, ClientConfig, ClientTunnel, PC_SILENT, RECORD_NOT_FOUND,
         RECORD_NOT_STORED, Status, UDP_BLOCKED,
     },
+    overlay::Destination,
     path::{self, Path},
 };
 use std::{
@@ -43,8 +44,15 @@ struct Entry {
     tunnel: ClientTunnel,
     started: Instant,
     retired: bool,
+    selected: Option<Destination>,
     /// Started by [`start_beside`], and nobody waited for it since: [`end_beside`] ends it.
     beside: bool,
+}
+
+impl Entry {
+    fn cooling_down(&self, now: Instant) -> bool {
+        now.duration_since(self.tunnel.retry_since().unwrap_or(self.started)) < RETRY_AFTER
+    }
 }
 
 static TUNNELS: LazyLock<Mutex<HashMap<String, Entry>>> =
@@ -123,21 +131,24 @@ fn tunnel_with(
     info: &InternetPlay,
     configure: impl FnOnce(ClientConfig) -> ClientConfig,
 ) -> Result<ClientTunnel, String> {
-    reserve_tunnel(host_id, info, None, false, configure)
+    reserve_tunnel(host_id, info, None, false, None, configure)
 }
 
 /// Starts the path to `host_id` beside a round that asks the host's own addresses, and returns at
 /// once: nobody waits for it, and the addresses get [`PATH_HEAD_START_MS`] before it sends
 /// anything. Does nothing without this device's key, while a path is up or on its way, or for
 /// [`RETRY_AFTER`] after the last one failed or was started here: opening and closing the app over
-/// and over asks no server more often than waiting for the path does. One that ended within its head
+/// and over asks no server more often than waiting for the path does. A private destination that
+/// came online after discovery failed can still be tried once. One that ended within its head
 /// start asked nobody and does not count: Android names the network once more right after a start,
 /// which ends every path.
 pub fn start_beside(host_id: &str, info: &InternetPlay, poll: &PollCancel) {
     if info.enabled {
-        let _ = reserve_tunnel(host_id, info, Some(poll), true, |config| ClientConfig {
-            head_start: HEAD_START,
-            ..config
+        let _ = reserve_tunnel(host_id, info, Some(poll), true, None, |config| {
+            ClientConfig {
+                head_start: HEAD_START,
+                ..config
+            }
         });
     }
 }
@@ -145,16 +156,7 @@ pub fn start_beside(host_id: &str, info: &InternetPlay, poll: &PollCancel) {
 /// Ends a path that still runs beside the rounds: the host answered at one of its own addresses, or
 /// no more rounds follow. One that a round waits for or came through on stays.
 pub fn end_beside(host_id: &str) {
-    let ended = {
-        let mut tunnels = TUNNELS.lock().unwrap();
-        // One that failed stays for its cooldown.
-        tunnels
-            .get(host_id)
-            .is_some_and(|entry| entry.beside && entry.tunnel.is_active())
-            .then(|| tunnels.remove(host_id))
-            .flatten()
-    };
-    stop_taken(ended.map(|entry| entry.tunnel));
+    cancel_attempt(host_id, |entry| entry.beside);
 }
 
 /// How the punched path to `host_id` stands, for the words of a round that does not wait for it
@@ -176,6 +178,7 @@ fn reserve_tunnel(
     info: &InternetPlay,
     poll: Option<&PollCancel>,
     beside: bool,
+    selected: Option<&Destination>,
     configure: impl FnOnce(ClientConfig) -> ClientConfig,
 ) -> Result<ClientTunnel, String> {
     let secret = info.secret.ok_or_else(|| {
@@ -197,18 +200,21 @@ fn reserve_tunnel(
         if !enabled() {
             return Err(INTERNET_PLAY_OFF.into());
         }
+        let mut retry = None;
         if let Some(entry) = tunnels.get_mut(host_id).filter(|entry| !entry.retired) {
-            if entry.tunnel.is_active() {
+            // An explicit Tailscale launch cannot inherit an unrelated
+            // automatic path or a failed public lookup's retry delay.
+            let matches = selected.is_none_or(|target| {
+                entry.selected.as_ref() == Some(target)
+                    || matches!(entry.tunnel.status(), Status::Connected { peer, .. } if target.carries(peer))
+            });
+            if matches && entry.tunnel.is_active() {
                 // Whoever waits for it keeps it.
                 entry.beside &= beside;
                 return Ok(entry.tunnel.clone());
             }
-            let cooldown_since = entry.tunnel.ended_at().unwrap_or(entry.started);
-            if cooldown_since.elapsed() < RETRY_AFTER {
-                return Err(match entry.tunnel.status() {
-                    Status::Failed(reason) => reason,
-                    _ => "stopped".into(),
-                });
+            if selected.is_none() && entry.cooling_down(Instant::now()) {
+                retry = Some(&entry.tunnel);
             }
         }
         let mut started = STARTED_BESIDE.lock().unwrap();
@@ -216,11 +222,23 @@ fn reserve_tunnel(
             let sent = |ended: Instant| ended.duration_since(*at) >= HEAD_START;
             at.elapsed() < RETRY_AFTER && last.ended_at().is_none_or(sent)
         };
-        if beside && started.get(host_id).is_some_and(asked_lately) {
+        let public_beside = beside && retry.is_none();
+        if public_beside && started.get(host_id).is_some_and(asked_lately) {
             return Err(NOT_TRIED_YET.into());
         }
-        let (tunnel, launch) = ClientTunnel::prepare();
-        if beside {
+        let networks = if info.enabled {
+            info.networks.as_slice()
+        } else {
+            &[]
+        };
+        let (tunnel, launch) =
+            ClientTunnel::prepare_for_poll(networks, retry).ok_or_else(|| {
+                match retry.map(ClientTunnel::status) {
+                    Some(Status::Failed(reason)) => reason,
+                    _ => "stopped".into(),
+                }
+            })?;
+        if public_beside {
             started.insert(host_id.to_owned(), (Instant::now(), tunnel.clone()));
         }
         let expired = tunnels.insert(
@@ -229,6 +247,7 @@ fn reserve_tunnel(
                 tunnel: tunnel.clone(),
                 started: Instant::now(),
                 retired: false,
+                selected: selected.cloned(),
                 beside,
             },
         );
@@ -307,15 +326,26 @@ pub fn wait(tunnel: &ClientTunnel, wait: Duration) -> Result<IpAddr, String> {
 pub fn wait_while(
     tunnel: &ClientTunnel,
     wait: Duration,
-    mut cancelled: impl FnMut() -> bool,
+    cancelled: impl FnMut() -> bool,
 ) -> Result<IpAddr, String> {
+    wait_http(tunnel, wait, cancelled).map(|(http, _)| http.ip())
+}
+
+/// The live path may have replaced a saved session after the PC restarted on new ports.
+fn wait_http(
+    tunnel: &ClientTunnel,
+    wait: Duration,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<(SocketAddr, u16), String> {
     let deadline = Instant::now() + wait;
     loop {
         if cancelled() {
             return Err("cancelled".into());
         }
         match tunnel.status() {
-            Status::Connected { address, .. } => return Ok(address),
+            Status::Connected { address, ports, .. } => {
+                return Ok((SocketAddr::new(address, ports.http), ports.https));
+            }
             Status::Failed(reason) => return Err(reason),
             Status::Stopped => return Err("stopped".into()),
             Status::LookingUp | Status::Punching => {}
@@ -364,15 +394,29 @@ pub(crate) fn take(host_id: &str) -> Option<ClientTunnel> {
 
 /// A delayed cancellation can only detach the attempt it was waiting on.
 fn stop_attempt(host_id: &str, attempt: &ClientTunnel) {
+    cancel_attempt(host_id, |entry| entry.tunnel.same_attempt(attempt));
+}
+
+/// Cancelling the private continuation does not cancel the original failure.
+/// A renewal or an explicit stop still invalidates the entire entry.
+fn cancel_attempt(host_id: &str, matches: impl FnOnce(&Entry) -> bool) {
     let mut tunnels = TUNNELS.lock().unwrap();
-    if tunnels
-        .get(host_id)
-        .is_some_and(|e| e.tunnel.same_attempt(attempt))
+    let Some(entry) = tunnels.get_mut(host_id).filter(|entry| matches(entry)) else {
+        return;
+    };
+    let old = if !entry.retired
+        && let Some(failed) = entry.tunnel.take_retry_failure()
     {
-        let old = tunnels.remove(host_id);
-        drop(tunnels);
-        stop_taken(old.map(|e| e.tunnel));
-    }
+        entry.beside = false;
+        std::mem::replace(&mut entry.tunnel, failed)
+    } else if entry.tunnel.is_active() {
+        tunnels.remove(host_id).unwrap().tunnel
+    } else {
+        // The worker failed before cancellation. Keep its reason and cooldown.
+        return;
+    };
+    drop(tunnels);
+    old.stop();
 }
 
 /// Stops a tunnel previously detached via [`take`]. Call with no manager locks held.
@@ -397,8 +441,36 @@ pub fn stop_all() {
 
 /// Which path `address` is, for a host known at `lan` with internet play reply `info`.
 pub fn path_of(address: IpAddr, lan: &[IpAddr], info: Option<&InternetPlay>) -> Path {
+    path_for_host(None, address, lan, info)
+}
+
+/// Several hosts may share 127.0.0.1 on systems without per-host loopback aliases.
+pub fn path_for_host(
+    host_id: Option<&str>,
+    address: IpAddr,
+    lan: &[IpAddr],
+    info: Option<&InternetPlay>,
+) -> Path {
     if is_tunnel(address) {
-        return Path::Punched;
+        let tunnels = TUNNELS.lock().unwrap();
+        let mut matches = tunnels
+            .iter()
+            .filter(|(id, _)| host_id.is_none_or(|host| host == id.as_str()))
+            .filter_map(|(_, entry)| match entry.tunnel.status() {
+                Status::Connected {
+                    address: local,
+                    peer,
+                    ..
+                } if local == address => Some(peer),
+                _ => None,
+            });
+        let peer = matches.next();
+        if matches.next().is_some() {
+            return Path::Punched;
+        }
+        return peer
+            .and_then(rubylight_traverse::overlay::provider)
+            .unwrap_or(Path::Punched);
     }
     if lan.contains(&address) {
         return Path::Lan;
@@ -488,8 +560,7 @@ fn reach_with(
         (Path::Punched, _) => {
             let info = info.ok_or(Outcome::Unknown)?;
             let tunnel = tunnel_with(slot, info, &mut configure).map_err(Outcome::Failed)?;
-            let ip = wait(&tunnel, timeout).map_err(Outcome::Failed)?;
-            let at = SocketAddr::new(ip, info.ports.http);
+            let (at, _) = wait_http(&tunnel, timeout, || false).map_err(Outcome::Failed)?;
             if probe(at) {
                 Ok(at)
             } else {
@@ -562,6 +633,27 @@ pub fn path_failure(words: &str) -> PathFailure {
     }
 }
 
+/// A manually addressed peer has already answered over pinned HTTPS.
+/// Its selected membership is sufficient, without a public rendezvous.
+pub(crate) fn tailscale_stream(
+    host_id: &str,
+    mut reply: InternetPlay,
+    peer: &Destination,
+    cancelled: impl FnMut() -> bool,
+) -> Result<(SocketAddr, u16), String> {
+    reply.networks.retain(|d| d.same_peer(peer));
+    if !reply.enabled || reply.networks.is_empty() {
+        return Err(PC_SILENT.into());
+    }
+    reply.endpoints.clear();
+    let tunnel = reserve_tunnel(host_id, &reply, None, false, Some(peer), |mut config| {
+        config.stun_servers.clear();
+        config.bootstrap.clear();
+        config
+    })?;
+    wait_http(&tunnel, PUNCH_WAIT, cancelled)
+}
+
 /// The punched path to `host_id` as one blocking step: the tunnel, then its loopback address,
 /// or the words for every path when it does not come through.
 pub fn punch(host_id: &str, reply: &InternetPlay, tried: Tried) -> Result<SocketAddr, String> {
@@ -575,16 +667,17 @@ pub fn punch_cancellable(
     tried: Tried,
     cancelled: impl FnMut() -> bool,
 ) -> Result<SocketAddr, String> {
-    punch_with(host_id, reply, tried, None, cancelled)
+    punch_with(host_id, reply, tried, None, cancelled).map(|(http, _)| http)
 }
 
-/// A host poll must still own its credentials when it reserves a tunnel.
+/// Returns the live HTTP endpoint and HTTPS port. A host poll must still own its
+/// credentials when it reserves a tunnel.
 pub fn punch_for_poll(
     host_id: &str,
     reply: &InternetPlay,
     tried: Tried,
     poll: Option<&PollCancel>,
-) -> Result<SocketAddr, String> {
+) -> Result<(SocketAddr, u16), String> {
     punch_with(host_id, reply, tried, poll, || {
         poll.is_some_and(PollCancel::is_cancelled)
     })
@@ -596,23 +689,23 @@ fn punch_with(
     tried: Tried,
     poll: Option<&PollCancel>,
     mut cancelled: impl FnMut() -> bool,
-) -> Result<SocketAddr, String> {
+) -> Result<(SocketAddr, u16), String> {
     if cancelled() {
         return Err("cancelled".into());
     }
     if !enabled() || !reply.enabled || reply.secret.is_none() {
         return Err(unreachable(reply, tried, None));
     }
-    let tunnel =
-        reserve_tunnel(host_id, reply, poll, false, std::convert::identity).map_err(|reason| {
+    let tunnel = reserve_tunnel(host_id, reply, poll, false, None, std::convert::identity)
+        .map_err(|reason| {
             if reason == "cancelled" {
                 reason
             } else {
                 unreachable(reply, tried, Some(reason))
             }
         })?;
-    match wait_while(&tunnel, PUNCH_WAIT, &mut cancelled) {
-        Ok(ip) => Ok(SocketAddr::new(ip, reply.ports.http)),
+    match wait_http(&tunnel, PUNCH_WAIT, &mut cancelled) {
+        Ok(endpoint) => Ok(endpoint),
         Err(reason) if reason == "cancelled" || cancelled() => {
             stop_attempt(host_id, &tunnel);
             Err("cancelled".into())
@@ -698,7 +791,9 @@ pub mod json {
                     .unwrap_or_default();
                 let reply = reply(request).ok();
                 Ok(Value::String(
-                    path_of(address, &lan, reply.as_ref()).key().into(),
+                    path_for_host(text("host"), address, &lan, reply.as_ref())
+                        .key()
+                        .into(),
                 ))
             }
             "stop" => {
@@ -755,6 +850,18 @@ pub mod json {
         }
         .to_string()
     }
+}
+
+/// Managed networks for the local Nightjar application.
+pub mod networks {
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    pub use rubylight_traverse::overlay::awaiting_login;
+    #[cfg(target_os = "tvos")]
+    pub use rubylight_traverse::overlay::register_keychain;
+    pub use rubylight_traverse::overlay::{
+        available, check_libraries, configure, init, init_with_name, login_again, online_epoch,
+        remove, set_enabled, set_routes, status,
+    };
 }
 
 #[cfg(test)]
@@ -962,6 +1069,55 @@ mod tests {
         cfg
     }
 
+    #[test]
+    fn a_failed_poll_keeps_its_reason_without_a_new_route() {
+        let _restore = test_lock_enabled(true);
+        let id = "unavailable-membership";
+        let mut info = InternetPlay {
+            enabled: true,
+            secret: Some([8; 32]),
+            ..Default::default()
+        };
+        let first = tunnel_with(id, &info, offline).unwrap();
+        assert_eq!(
+            wait(&first, Duration::from_secs(5)).unwrap_err(),
+            UDP_BLOCKED
+        );
+        let poll = PollCancel::new();
+        let still_blocked = |info: &InternetPlay| {
+            start_beside(id, info, &poll);
+            assert_eq!(so_far(id).as_deref(), Some(UDP_BLOCKED));
+            let blocked = tunnel_with(id, info, |_| panic!("restarted public discovery"));
+            assert_eq!(blocked.err().as_deref(), Some(UDP_BLOCKED));
+            assert!(TUNNELS.lock().unwrap()[id].tunnel.same_attempt(&first));
+        };
+        still_blocked(&info);
+        // A waiter may notice cancellation after the worker published its
+        // terminal result. The next poll must still see that failure.
+        stop_attempt(id, &first);
+        still_blocked(&info);
+        info.networks = rubylight_traverse::overlay::Destination::parse(&serde_json::json!([{
+            "id": "11111111111111111111111111111111", "address": "192.0.2.1:47998"
+        }]));
+        still_blocked(&info);
+        info.enabled = false;
+        still_blocked(&info);
+        // A private continuation can have a much later start. The public
+        // failure still sets both sides of the retry boundary.
+        let failure = first.retry_since().unwrap();
+        let late = Entry {
+            selected: None,
+            tunnel: first,
+            started: failure + Duration::from_secs(55),
+            retired: false,
+            beside: true,
+        };
+        let retry = failure + RETRY_AFTER;
+        assert!(late.cooling_down(retry - Duration::from_millis(1)));
+        assert!(!late.cooling_down(retry));
+        stop(id);
+    }
+
     fn loopback_info(id: &str, peer: &std::net::UdpSocket) -> InternetPlay {
         let local = rubylight_traverse::tunnel::bindable_loopback(ClientConfig::loopback_for(id));
         let http = std::net::TcpListener::bind((local, 0)).unwrap();
@@ -1156,7 +1312,7 @@ mod tests {
         previous.cancel();
         assert!(retire_for_invite(id).is_none());
         let stale = || {
-            reserve_tunnel(id, &old_reply, Some(&worker), false, |_| {
+            reserve_tunnel(id, &old_reply, Some(&worker), false, None, |_| {
                 panic!("a stale poll started a tunnel")
             })
         };
@@ -1165,7 +1321,7 @@ mod tests {
         let mut reply = old_reply.clone();
         reply.secret = Some([5; 32]);
         let current = PollCancel::new();
-        let renewed = reserve_tunnel(id, &reply, Some(&current), false, offline).unwrap();
+        let renewed = reserve_tunnel(id, &reply, Some(&current), false, None, offline).unwrap();
         assert_bound(&renewed);
         assert_eq!(stale().err().as_deref(), Some("cancelled"));
         assert!(active(id));

@@ -99,6 +99,96 @@ public class SettingsPanesTest {
         assertEquals(screen.getString(R.string.settings), screen.getTitle().toString());
     }
 
+    private static void openScreenDetails(StreamSettings screen) {
+        screen.activateSection(SettingsEssentials.SECTION, true);
+        settle(screen);
+        ListView list = content(screen);
+        Preference row = (Preference) list.getItemAtPosition(row(list, "simple_screen"));
+        assertTrue(row.getOnPreferenceClickListener().onPreferenceClick(row));
+        settle(screen);
+        assertEquals("video", shownSection(screen));
+    }
+
+    private static void checkQuickReturn() {
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(false);
+        try (ActivityController<StreamSettings> controller = open()) {
+            StreamSettings screen = controller.get();
+            openScreenDetails(screen);
+            screen.getOnBackPressedDispatcher().onBackPressed();
+            settle(screen);
+            assertEquals(SettingsEssentials.SECTION, shownSection(screen));
+            assertTrue(content(screen).hasFocus());
+            assertEquals(row(content(screen), "simple_screen"), content(screen).getSelectedItemPosition());
+        } finally {
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(true);
+        }
+    }
+
+    @Test public void screenDetailsReturnToQuickRow() { checkQuickReturn(); }
+
+    @Test @Config(qualifiers = TV)
+    public void resettingAnInactiveOverrideKeepsTheNextCustomizedRowSelected() {
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(false);
+        android.content.SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(
+                org.robolectric.RuntimeEnvironment.getApplication());
+        prefs.edit().putBoolean("checkbox_host_audio", true).putBoolean("checkbox_mic_button", false)
+                .putBoolean("checkbox_mic_auto_gain", true).putInt("seekbar_mic_gain", 125)
+                .putString(SettingRules.OVERLAY_POSITION, "bottom_right").putString(SettingRules.OVERLAY_SIZE, "75")
+                .putInt(SettingRules.OVERLAY_OPACITY, 60).commit();
+        try (ActivityController<StreamSettings> controller = open()) {
+            StreamSettings screen = controller.get();
+            screen.activateSection(SettingsCustomized.SECTION, true);
+            settle(screen);
+            ListView list = content(screen);
+            int position = row(list, "search_result_" + SettingRules.OVERLAY_SIZE);
+            assertTrue(position >= 5);
+            list.requestFocus();
+            list.setSelection(position);
+            settle(screen);
+            assertEquals(position, list.getSelectedItemPosition());
+            key(screen, KeyEvent.KEYCODE_DPAD_CENTER);
+            settle(screen);
+            androidx.appcompat.app.AlertDialog dialog = (androidx.appcompat.app.AlertDialog)
+                    org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).performClick();
+            settle(screen);
+            assertFalse(prefs.contains(SettingRules.OVERLAY_SIZE));
+            assertTrue(list.hasFocus());
+            assertEquals(row(list, "search_result_" + SettingRules.OVERLAY_OPACITY), list.getSelectedItemPosition());
+        } finally {
+            prefs.edit().clear().commit();
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(true);
+        }
+    }
+
+    @Test @Config(qualifiers = TV)
+    public void tvScreenDetailsReturnToQuickRow() { checkQuickReturn(); }
+
+    @Test public void directVideoBackReturnsToList() {
+        try (ActivityController<StreamSettings> controller = open()) {
+            StreamSettings screen = controller.get();
+            screen.activateSection("video", true);
+            settle(screen);
+            screen.getOnBackPressedDispatcher().onBackPressed();
+            settle(screen);
+            assertShowsTheList(screen);
+        }
+    }
+
+    @Test @Config(qualifiers = TV)
+    public void pickingAnotherSectionCancelsQuickReturn() {
+        try (ActivityController<StreamSettings> controller = open()) {
+            StreamSettings screen = controller.get();
+            openScreenDetails(screen);
+            screen.activateSection("audio", true);
+            settle(screen);
+            screen.getOnBackPressedDispatcher().onBackPressed();
+            settle(screen);
+            assertEquals("audio", shownSection(screen));
+            assertTrue(sections(screen).hasFocus());
+        }
+    }
+
     @Test
     public void aPhoneKeepsOnePane() {
         ActivityController<StreamSettings> controller = open();
@@ -367,9 +457,8 @@ public class SettingsPanesTest {
             android.preference.PreferenceScreen results0 = ((StreamSettings.SettingsFragment) results).getPreferenceScreen();
             Preference result = firstLeaf(results0);
             assertNotNull(result);
-            // The slider has no row while the bitrate is automatic (SettingRules.bitrateShown): the switch leads to it.
-            assertEquals("the switch that is on", "search_result_" + StreamSettings.AUTOMATIC_BITRATE_KEY, result.getKey());
-            assertNull(results0.findPreference("search_result_seekbar_bitrate_kbps"));
+            assertEquals("search_result_seekbar_bitrate_kbps", result.getKey());
+            assertNull(results0.findPreference("search_result_automatic_bitrate"));
             result.getOnPreferenceClickListener().onPreferenceClick(result);
             settle(screen);
             assertEquals("video", shownSection(screen));

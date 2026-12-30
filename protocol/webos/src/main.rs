@@ -36,6 +36,8 @@ mod ndl;
 #[cfg(target_os = "linux")]
 mod net_test;
 #[cfg(target_os = "linux")]
+mod network;
+#[cfg(target_os = "linux")]
 mod opus;
 #[cfg(target_os = "linux")]
 mod pads;
@@ -63,6 +65,9 @@ mod ten_bit;
 mod text_follow;
 #[cfg(target_os = "linux")]
 mod trouble;
+// As above.
+#[cfg(any(target_os = "linux", test))]
+mod vdec_guard;
 
 /// The app id in `appinfo.json`; webOS also passes it to the process as `APPID`.
 #[cfg(target_os = "linux")]
@@ -70,6 +75,15 @@ pub const APP_ID: &str = "com.butterpollo.nightjar";
 
 #[cfg(target_os = "linux")]
 fn main() {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--check-private-networks"))
+    {
+        if let Err(provider) = nightjar_core::internet::networks::check_libraries() {
+            eprintln!("nightjar: could not load {provider}");
+            std::process::exit(1);
+        }
+        return;
+    }
     std::process::exit(run());
 }
 
@@ -95,7 +109,7 @@ fn local_day(secs: u64) -> i64 {
 
 #[cfg(target_os = "linux")]
 fn register_platform_hooks() {
-    nightjar_desktop_config::register_internet_hook(nightjar_core::internet::set_enabled);
+    nightjar_desktop_config::register_internet_hook(app::internet_play);
     nightjar_desktop_ui::platform_hooks::register(platform_hooks());
 }
 

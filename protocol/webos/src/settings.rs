@@ -1,7 +1,9 @@
 //! What a stream asks for, from Nightjar's shared settings: the same catalog the desktop app
 //! edits (`nightjar_desktop_config`), with each PC's and game's own settings applied first.
 
-use nightjar_desktop_config::config::{AudioChannels, CodecPreference, HostDisplay, Settings};
+use nightjar_desktop_config::config::{
+    AudioChannels, CodecPreference, ErrorCorrection, HostDisplay, Settings,
+};
 use nightjar_desktop_config::stream_types::{Display, stream_mode};
 use nightjar_policy::viewport_scale::{FormFactor, Viewport, scale};
 
@@ -16,9 +18,17 @@ const FALLBACK_DISPLAY: Display = Display {
 };
 
 /// The release file can be a single line like "Rockhopper release 4.4.3-22
-/// (goldilocks-gorongosa)" on the LG 65UK6500 or contain a VERSION assignment.
+/// (goldilocks-gorongosa)" on the LG 65UK6500 or contain a VERSION assignment. Falls back to
+/// NYX's `os_info.json` (`"webos_release": "9.2.1"`) when `/etc/starfish-release` is unavailable.
 pub fn webos_major() -> Option<u32> {
-    parse_webos_major(&std::fs::read_to_string("/etc/starfish-release").ok()?)
+    std::fs::read_to_string("/etc/starfish-release")
+        .ok()
+        .and_then(|release| parse_webos_major(&release))
+        .or_else(|| {
+            std::fs::read_to_string("/var/run/nyx/os_info.json")
+                .ok()
+                .and_then(|json| parse_nyx_os_info_major(&json))
+        })
 }
 
 fn parse_webos_major(release: &str) -> Option<u32> {
@@ -26,6 +36,18 @@ fn parse_webos_major(release: &str) -> Option<u32> {
         .lines()
         .find_map(|line| line.strip_prefix("VERSION="))
         .or_else(|| release.split_once(" release ").map(|(_, version)| version))?;
+    parse_major_number(version)
+}
+
+fn parse_nyx_os_info_major(json: &str) -> Option<u32> {
+    let (_, rest) = json.split_once("\"webos_release\"")?;
+    let (_, after_colon) = rest.split_once(':')?;
+    let (_, after_quote) = after_colon.split_once('"')?;
+    let (version, _) = after_quote.split_once('"')?;
+    parse_major_number(version)
+}
+
+fn parse_major_number(version: &str) -> Option<u32> {
     version
         .trim()
         .trim_matches('"')
@@ -38,6 +60,16 @@ fn parse_webos_major(release: &str) -> Option<u32> {
 
 pub fn legacy_panel_limits(webos_major: Option<u32>) -> bool {
     matches!(webos_major, Some(1..=4))
+}
+
+/// On webOS 9 (webOS 24) and newer, attaching SDL-webOS's 1x1 transparent Wayland cursor surface
+/// (`SDL_ShowCursor(SDL_FALSE)` or `SDL_SetRelativeMouseMode(SDL_TRUE)` without
+/// `SDL_MOUSE_RELATIVE_CURSOR_VISIBLE=1`) corrupts `surface-manager`'s pointer state and causes
+/// the Magic Remote cursor to lag and freeze across the TV until reboot. Avoiding SDL's hidden
+/// cursor surface keeps the Magic Remote responsive while `SDL_webOSCursorVisibility(0)` and
+/// relative mouse deltas continue to work.
+pub fn avoids_sdl_cursor_hide(webos_major: Option<u32>) -> bool {
+    webos_major.is_some_and(|major| major >= 9)
 }
 
 /// The panel a "native" stream follows, from what the TV reports (SDL-webOS asks its panel
@@ -109,6 +141,8 @@ pub struct StreamOptions {
     pub network_grace_ms: u32,
     /// Emulated controller, `auto` for the PC's own choice; empty with controllers off.
     pub emulated_controller: String,
+    /// Video error correction (FEC) choice (`rlFecPercentage` / `x-ml-video.fecPercentage`).
+    pub error_correction: ErrorCorrection,
 }
 
 impl StreamOptions {
@@ -158,7 +192,60 @@ impl StreamOptions {
             } else {
                 String::new()
             },
+            error_correction: settings.error_correction,
         }
+    }
+
+    /// A TV limit may have prevented a saved choice from running. This stream cannot judge it.
+    pub fn hides_picture_choice(&self, settings: &Settings) -> bool {
+        (settings.bitrate_kbps != 0 && settings.bitrate_kbps != self.bitrate_kbps)
+            || (settings.fps != 0 && settings.fps != self.fps)
+            || (settings.hdr && !self.hdr)
+            || match settings.codec {
+                CodecPreference::Auto => false,
+                CodecPreference::H264 => self.codec != Codec::H264,
+                CodecPreference::Hevc => self.codec != Codec::Hevc,
+                CodecPreference::Av1 => self.codec != Codec::Av1,
+                CodecPreference::PyroWave | CodecPreference::PyroWave444 => true,
+            }
+    }
+
+    /// Only a display-following dimension or refresh rate may change on a decoder retry.
+    /// Keep a lower measured start or an in-stream bitrate the player chose.
+    pub fn simplify_picture(&mut self, settings: &Settings) -> bool {
+        let native = settings.width == 0 || settings.height == 0;
+        let Some([w, h, rate]) = nightjar_policy::recovery::video_retry(
+            settings.auto_reconnect,
+            false,
+            !settings.dual_screen,
+            settings.codec.is_pyrowave(),
+            [
+                if native { self.width } else { 0 },
+                if native { self.height } else { 0 },
+                if settings.fps == 0 { self.fps } else { 0 },
+            ],
+        ) else {
+            return false;
+        };
+        if w == 0 && rate == 0 {
+            return false;
+        }
+        if w != 0 {
+            (self.width, self.height) = (w, h);
+        }
+        if rate != 0 {
+            self.fps = rate;
+        }
+        if self.bitrate_automatic && !settings.lower_bitrate.keeps() {
+            self.bitrate_kbps = self
+                .bitrate_kbps
+                .min(nightjar_policy::bitrate::default_kbps(
+                    self.width,
+                    self.height,
+                    self.fps,
+                ));
+        }
+        true
     }
 
     /// Remote Input shows no picture: the plainest stream, as on the desktop, which every TV and
@@ -318,6 +405,59 @@ mod tests {
     }
 
     #[test]
+    fn decoder_retry_only_simplifies_display_following_options() {
+        let d = tv_display(Some((3840, 2160)), Some(120), None);
+        let auto = Settings::default();
+        let mut options = StreamOptions::from_settings(&auto, d, false);
+        options.bitrate_kbps = 4_000;
+        assert!(options.simplify_picture(&auto));
+        assert_eq!(
+            (options.width, options.height, options.fps),
+            (1280, 720, 60)
+        );
+        assert_eq!(options.bitrate_kbps, 4_000);
+        assert!(!options.simplify_picture(&auto));
+
+        let manual = Settings {
+            width: 2560,
+            height: 1440,
+            fps: 90,
+            bitrate_kbps: 32_000,
+            codec: CodecPreference::Hevc,
+            ..Settings::default()
+        };
+        let mut options = StreamOptions::from_settings(&manual, d, false);
+        assert!(!options.simplify_picture(&manual));
+        let auto_rate = Settings { fps: 0, ..manual };
+        let mut options = StreamOptions::from_settings(&auto_rate, d, false);
+        assert!(options.simplify_picture(&auto_rate));
+        assert_eq!(
+            (options.width, options.height, options.fps),
+            (2560, 1440, 60)
+        );
+        assert_eq!(options.bitrate_kbps, 32_000);
+        assert_eq!(options.codec, Codec::Hevc);
+
+        for excluded in [
+            Settings {
+                auto_reconnect: false,
+                ..Settings::default()
+            },
+            Settings {
+                dual_screen: true,
+                ..Settings::default()
+            },
+            Settings {
+                codec: CodecPreference::PyroWave,
+                ..Settings::default()
+            },
+        ] {
+            let mut options = StreamOptions::from_settings(&excluded, d, false);
+            assert!(!options.simplify_picture(&excluded));
+        }
+    }
+
+    #[test]
     fn automatic_follows_the_whole_panel() {
         let settings = Settings::default();
         // A 120 Hz 4K panel streams at 4K120, an 8K one at 8K: the TV warns, it does not hold back.
@@ -350,6 +490,7 @@ mod tests {
             virtual_display_scale: 150,
             virtual_display_dpi: 200,
             network_grace_ms: 30_000,
+            error_correction: ErrorCorrection::Auto,
             ..Settings::default()
         };
         let options = StreamOptions::from_settings(&settings, tv_display(None, None, None), false);
@@ -357,6 +498,7 @@ mod tests {
         assert_eq!(options.virtual_display_scale, 150);
         assert_eq!(options.virtual_display_dpi, 200);
         assert_eq!(options.network_grace_ms, 30_000);
+        assert_eq!(options.error_correction, ErrorCorrection::Auto);
         assert_eq!(options.emulated_controller, "auto");
         let off = Settings {
             controllers: false,
@@ -417,6 +559,30 @@ mod tests {
             let options = StreamOptions::from_settings(&settings, display, false);
             assert_eq!((options.width, options.height, options.fps), expected);
         }
+    }
+
+    #[test]
+    fn legacy_limits_hide_a_trial_but_automatic_picture_choices_do_not() {
+        let display = tv_display(Some((3840, 2160)), Some(120), Some(4));
+        let mut settings = Settings {
+            width: 3840,
+            height: 2160,
+            fps: 0,
+            bitrate_kbps: 40_000,
+            ..Settings::default()
+        };
+        let mut options = StreamOptions::from_settings(&settings, display, false);
+        assert!(!options.hides_picture_choice(&settings));
+        options.limit_to_legacy(Limit::from_answer(None));
+        assert_eq!(options.bitrate_kbps, 20_000);
+        assert!(options.hides_picture_choice(&settings));
+        settings.bitrate_kbps = 0;
+        assert!(!options.hides_picture_choice(&settings));
+        settings.fps = 120;
+        assert!(options.hides_picture_choice(&settings));
+        settings.fps = 0;
+        settings.codec = CodecPreference::Hevc;
+        assert!(options.hides_picture_choice(&settings));
     }
 
     #[test]
@@ -725,5 +891,26 @@ mod tests {
         assert_eq!(parse_webos_major("prerelease 4.0"), None);
         assert_eq!(parse_webos_major(""), None);
         assert_eq!(parse_webos_major("VERSION=\n"), None);
+    }
+
+    #[test]
+    fn nyx_os_info_and_cursor_hide_workaround_detect_webos_9_and_newer() {
+        assert_eq!(
+            parse_nyx_os_info_major(r#"{"core_os_release":"9.2.1-2608","webos_release":"9.2.1"}"#),
+            Some(9)
+        );
+        assert_eq!(
+            parse_nyx_os_info_major(r#"{"webos_release": "8.3.0"}"#),
+            Some(8)
+        );
+        assert_eq!(parse_nyx_os_info_major(r#"{"webos_release":"0.0"}"#), None);
+        assert_eq!(parse_nyx_os_info_major("{}"), None);
+
+        assert!(!avoids_sdl_cursor_hide(None));
+        assert!(!avoids_sdl_cursor_hide(Some(4)));
+        assert!(!avoids_sdl_cursor_hide(Some(8)));
+        assert!(avoids_sdl_cursor_hide(Some(9)));
+        assert!(avoids_sdl_cursor_hide(Some(10)));
+        assert!(avoids_sdl_cursor_hide(Some(24)));
     }
 }

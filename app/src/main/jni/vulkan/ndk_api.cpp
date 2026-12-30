@@ -1,3 +1,4 @@
+// Modified 2026-12-30 for RamazanKara/Rubylight to load HDR dataspace queries at runtime.
 #include "ndk_api.h"
 
 #include <dlfcn.h>
@@ -43,6 +44,7 @@ namespace {
         ok &= loadSymbol("AHardwareBuffer_describe", api.AHardwareBuffer_describe);
         ok &= loadSymbol("ANativeWindow_toSurface", api.ANativeWindow_toSurface);
         loadSymbol("ANativeWindow_setBuffersDataSpace", api.ANativeWindow_setBuffersDataSpace, false);
+        loadSymbol("ANativeWindow_getBuffersDataSpace", api.ANativeWindow_getBuffersDataSpace, false);
         loadSymbol("AHardwareBuffer_allocate", api.AHardwareBuffer_allocate, false);
         loadSymbol("AHardwareBuffer_isSupported", api.AHardwareBuffer_isSupported, false);
         loadSymbol("AHardwareBuffer_lock", api.AHardwareBuffer_lock, false);
@@ -58,6 +60,15 @@ namespace {
         loadSymbol("ASurfaceTransaction_setGeometry", api.ASurfaceTransaction_setGeometry, false);
         loadSymbol("ASurfaceTransaction_setBufferTransparency", api.ASurfaceTransaction_setBufferTransparency, false);
         loadSymbol("ASurfaceTransaction_setBufferDataSpace", api.ASurfaceTransaction_setBufferDataSpace, false);
+        loadSymbol("ASurfaceTransaction_setDesiredPresentTime", api.ASurfaceTransaction_setDesiredPresentTime, false);
+        loadSymbol("ASurfaceTransaction_setOnComplete", api.ASurfaceTransaction_setOnComplete, false);
+        loadSymbol("ASurfaceTransaction_setHdrMetadata_smpte2086",
+                   api.ASurfaceTransaction_setHdrMetadata_smpte2086, false);
+        loadSymbol("ASurfaceTransaction_setHdrMetadata_cta861_3",
+                   api.ASurfaceTransaction_setHdrMetadata_cta861_3, false);
+        loadSymbol("ASurfaceTransactionStats_getPresentFenceFd", api.ASurfaceTransactionStats_getPresentFenceFd, false);
+        loadSymbol("ASurfaceTransactionStats_getPreviousReleaseFenceFd",
+                   api.ASurfaceTransactionStats_getPreviousReleaseFenceFd, false);
 
         ok &= loadSymbol("AImageReader_newWithUsage", api.AImageReader_newWithUsage);
         ok &= loadSymbol("AImageReader_delete", api.AImageReader_delete);
@@ -69,6 +80,7 @@ namespace {
         ok &= loadSymbol("AImage_getHardwareBuffer", api.AImage_getHardwareBuffer);
         ok &= loadSymbol("AImage_getTimestamp", api.AImage_getTimestamp);
         ok &= loadSymbol("AImage_getCropRect", api.AImage_getCropRect);
+        loadSymbol("AImage_getDataSpace", api.AImage_getDataSpace, false);
 
         ok &= loadSymbol("AChoreographer_getInstance", api.AChoreographer_getInstance);
         ok &= loadSymbol("AChoreographer_postFrameCallback64", api.AChoreographer_postFrameCallback64);

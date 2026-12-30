@@ -12,7 +12,6 @@ fn packet(seq: u16) -> Packet {
         buf: vec![0u8; 64].into_boxed_slice(),
         len: 32,
         seq,
-        timestamp: 0,
         receive_time_us: 0,
         presentation_time_us: 0,
         rtp_timestamp: 0,
@@ -60,6 +59,18 @@ fn a_duplicate_is_rejected_under_reordering() {
     assert_eq!(queue.pending.len(), 2);
 }
 
+#[test]
+fn duplicates_on_both_sides_of_a_gap_are_rejected_across_sequence_wrap() {
+    let mut queue = queue_at(0xfffe);
+    for seq in [0xfffe, 0xffff, 0, 2, 1] {
+        assert!(queue.queue_packet(packet(seq), false).is_ok());
+    }
+    for seq in [0xfffe, 0xffff, 0, 1, 2] {
+        assert!(queue.queue_packet(packet(seq), false).is_err());
+    }
+    assert_eq!(queue.pending.len(), 5);
+}
+
 /// The presentation time is the timestamp's, whether computed for the block's first packet
 /// or reused for the rest; a packet with another timestamp gets its own.
 #[test]
@@ -67,7 +78,7 @@ fn a_blocks_packets_share_one_presentation_time() {
     let mut queue = queue_at(10);
     for (seq, timestamp) in [(10u16, 9000u32), (11, 9000), (12, 18000)] {
         let mut p = packet(seq);
-        p.timestamp = timestamp;
+        p.rtp_timestamp = timestamp;
         assert!(queue.queue_packet(p, false).is_ok());
     }
     let times: Vec<u64> = queue
@@ -326,4 +337,92 @@ fn partial_corrupt_fec_recovery_leaves_pending_and_seen_clean_for_late_packets()
         1,
         "genuine late packets must complete the frame cleanly after aborted FEC recovery"
     );
+}
+
+#[test]
+fn reordered_data_keeps_payloads_across_wrap_and_incomplete_blocks() {
+    let lowest = 0xfffc_u16;
+    let mut queue = queue_at(lowest);
+    queue.buffer_data_packets = 8;
+    for offsets in [
+        &[0, 1, 3, 5, 6, 7, 2, 4][..],
+        &[7, 6, 5, 4, 3, 2, 1, 0],
+        &[0, 1, 7, 5, 3],
+    ] {
+        queue.pending.clear();
+        queue.next_contiguous_seq = lowest;
+        queue.use_fast_queue_path = true;
+        queue.seen.fill(0);
+        for &offset in offsets {
+            let mut p = packet(lowest.wrapping_add(offset));
+            p.buf[0] = offset as u8;
+            assert!(queue.queue_packet(p, false).is_ok());
+        }
+        queue.order_data_packets();
+        let mut expected = offsets.to_vec();
+        expected.sort_unstable();
+        assert_eq!(queue.pending.len(), expected.len());
+        for (p, offset) in queue.pending.iter().zip(expected) {
+            assert_eq!(p.seq, lowest.wrapping_add(offset));
+            assert_eq!(p.buf[0], offset as u8);
+        }
+    }
+}
+
+#[test]
+fn malformed_offsets_still_finish_in_sequence_order() {
+    for offsets in [[2, 1, 2], [4, 1, 0]] {
+        let mut queue = queue_at(0);
+        queue.buffer_data_packets = 3;
+        queue.pending = offsets.into_iter().map(packet).collect();
+        queue.order_data_packets();
+        assert!(queue.pending.iter().map(|p| p.seq).is_sorted());
+    }
+}
+
+#[test]
+#[ignore = "release microbenchmark for video block ordering"]
+fn benchmark_block_order() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    for count in [32_u16, 200] {
+        let mut queue = queue_at(0);
+        queue.buffer_data_packets = count.into();
+        queue.pending = (0..count).map(packet).collect();
+        for case in ["adjacent", "recovered", "interleaved"] {
+            let mut arrival: Vec<_> = (0..count).collect();
+            let gap = arrival.len() / 4;
+            match case {
+                "adjacent" => arrival.swap(gap, gap + 1),
+                "recovered" => arrival[gap..].rotate_left(1),
+                _ => {
+                    for pair in arrival[gap..].as_chunks_mut::<2>().0 {
+                        pair.swap(0, 1);
+                    }
+                }
+            }
+            queue.next_contiguous_seq = gap as u16;
+            for direct in [false, true] {
+                let start = Instant::now();
+                for _ in 0..50_000 {
+                    for (p, &seq) in queue.pending.iter_mut().zip(&arrival) {
+                        p.seq = seq;
+                    }
+                    let q = black_box(&mut queue);
+                    if direct {
+                        q.order_data_packets();
+                    } else {
+                        let lowest = q.buffer_lowest_seq;
+                        q.pending
+                            .sort_unstable_by_key(|p| p.seq.wrapping_sub(lowest));
+                    }
+                    black_box(&q.pending);
+                }
+                let ns = start.elapsed().as_nanos() / 50_000;
+                assert!(queue.pending.iter().map(|p| p.seq).eq(0..count));
+                eprintln!("{count} {case} direct={direct} {ns} ns/block including reset");
+            }
+        }
+    }
 }

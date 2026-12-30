@@ -92,7 +92,7 @@ const FIELD_LEAST: f32 = 260.0;
 
 impl Launcher {
     fn listed(&mut self, ctx: &egui::Context, view: &View<'_>) -> Listed {
-        let sources: Vec<Source> = view.hosts.list.iter().map(Source::of).collect();
+        let sources = self.library_sources(view.hosts);
         let library = self.library.get(&sources, &self.hidden_games);
         let facts = cached_facts_chips(ctx, &library, view.hosts);
         // A choice whose games went away is dropped. With only hidden ones left those show.
@@ -260,6 +260,7 @@ impl Launcher {
                     self.library_view_button(ui);
                 });
             });
+        crate::ui::coast::note_row(ui, &line);
         scroll_right_fade(ui, &line);
         // The rest is egui's own space.
         ui.add_space(space::L - ui.spacing().item_spacing.y);
@@ -298,7 +299,7 @@ impl Launcher {
         if listed.chips.chips.is_empty() {
             let words = tr("Loading the games…");
             let least = self.grid_cover(ui.ctx());
-            loading_covers(ui, words, LOADING_ROWS, !self.tv, least);
+            loading_covers(ui, words, LOADING_ROWS, least);
             return;
         }
         want_facts(ui.ctx(), &listed.library, view, commands);
@@ -319,7 +320,7 @@ impl Launcher {
 
         let grid = CoverGrid::on(ui, self.grid_cover(ui.ctx()));
         let width = grid.width;
-        ui.spacing_mut().item_spacing.y = grid.row_gap;
+        ui.spacing_mut().item_spacing.y = 0.0;
         let (pool, shown) = (listed.pool(), &listed.shown.indices);
         let mut pinned = Vec::with_capacity(3);
         if self.focus_screen && self.restore_key.is_none() {
@@ -333,31 +334,39 @@ impl Launcher {
             }
         }
         let line_of = |row: usize| &shown[grid.row(row, shown.len())];
-        // A TV says the focused game's name in the page's head, unless the search has its field there.
-        let bare = self.tv && !self.search_in_head();
+        // The page heading scrolls away, so every cover needs its own name.
         let caption = |row: usize| {
             let badges = line_of(row).iter().map(|&n| home::badge_of(&pool[n]));
-            Caption::for_row(bare, badges)
+            Caption::for_row(badges)
         };
-        draw_culled_rows(
-            ui,
-            grid.rows(shown.len()),
-            |row| cover_height(width) + caption(row).height(),
-            &pinned,
-            |ui, row| {
-                let caption = caption(row);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = grid.gap;
-                    for (column, &n) in line_of(row).iter().enumerate() {
-                        let entry = &pool[n];
-                        let first = row == 0 && column == 0;
-                        let item = home::CoverItem::of(entry, format!("game:{}", entry.key));
-                        self.game_cover(ui, view, &item, caption, width, first, commands);
-                    }
-                });
-            },
-        );
-        ui.add_space(space::L);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = grid.row_gap;
+            draw_culled_rows(
+                ui,
+                grid.rows(shown.len()),
+                |row| cover_height(width) + caption(row).height(),
+                &pinned,
+                |ui, row| {
+                    let caption = caption(row);
+                    let before = self.focused_key.clone();
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = grid.gap;
+                        for (column, &n) in line_of(row).iter().enumerate() {
+                            let entry = &pool[n];
+                            let first = row == 0 && column == 0;
+                            let item = home::CoverItem::of(entry, format!("game:{}", entry.key));
+                            self.game_cover(ui, view, &item, caption, width, first, commands);
+                        }
+                    });
+                    self.centre_page_line(ui, before.as_deref(), row == 0);
+                },
+            );
+        });
+        if self.tv {
+            frame::ends_in_names(ui.ctx(), true);
+        } else {
+            ui.add_space(grid.row_gap + space::L);
+        }
     }
 
     /// No game is left under the words and the filters: what takes either away.

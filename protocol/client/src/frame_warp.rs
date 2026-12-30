@@ -32,6 +32,9 @@ pub use rubylight_protocol::frame_warp::{
 use rubylight_protocol::frame_warp::{HELD_NONE, stick_curve};
 use rubylight_protocol::motion_cover::{MOTION_COVER_MESSAGE_TYPE, Move, Moves};
 
+mod scanout;
+pub use scanout::{MAX_MIDPOINT, Scanout};
+
 /// Input idle this long has reached the picture: the next tag rebases the sums.
 pub const REBASE_IDLE: Duration = Duration::from_millis(600);
 /// How long a shift takes to fade in when the model locks, and out when it unlocks.
@@ -358,6 +361,18 @@ impl FrameWarp {
         self.warps.load(Ordering::Acquire)
     }
 
+    /// Whether Frame Warp moves the camera now: it was asked for, and the predictor shifts with
+    /// a locked model (mouse, stick, or gyro) or the fade-out of one. Motion cover alone or an
+    /// armed present never sets it.
+    pub fn leads(&self) -> bool {
+        self.leads_at(Instant::now())
+    }
+
+    /// [`Self::leads`] at `at`.
+    pub fn leads_at(&self, at: Instant) -> bool {
+        self.warps() && self.predictor().leads(self.us(at))
+    }
+
     /// Whether the stream asks for motion cover.
     pub fn covers(&self) -> bool {
         self.covers.load(Ordering::Acquire)
@@ -410,6 +425,41 @@ impl FrameWarp {
         self.covers() && self.cover().watches(self.us(Instant::now()))
     }
 
+    /// Whether motion cover moved the last drawn picture on.
+    pub fn covering(&self) -> bool {
+        self.covers() && self.cover().covering()
+    }
+
+    /// Motion measurements and residual decisions for the end-of-stream log.
+    pub fn cover_summary(&self) -> Option<String> {
+        self.covers().then(|| self.cover().summary())
+    }
+
+    /// Motion to draw beside the last camera transform.
+    pub fn reprojection(&self) -> crate::reprojection::Plan {
+        if self.covers() {
+            self.cover().reprojection()
+        } else {
+            Default::default()
+        }
+    }
+
+    /// Weight for a repeat check against what the display actually accepted.
+    /// The last draw may have been refused or fallen back to camera motion alone.
+    pub fn residual_at(&self, at: Instant) -> f32 {
+        if self.covers() {
+            self.cover().residual_at(self.us(at))
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether a held picture with usable optical flow needs a new draw even
+    /// when the view is stationary. Like a peek, this never counts a present.
+    pub fn residual_changed(&self, at: Instant) -> bool {
+        self.covers() && self.cover().residual_changed(self.us(at))
+    }
+
     /// How long after a picture motion cover can move it on ([`Cover::longest_us`]).
     pub fn longest_cover_us(&self) -> u64 {
         self.cover().longest_us()
@@ -417,18 +467,14 @@ impl FrameWarp {
 
     /// The shift of `frame` at `now`: its own, or for a picture that is overdue the one of the
     /// picture it stands in for.
-    fn look(&self, frame: u32, now: u64, drawn: bool) -> Warp {
+    fn look(&self, frame: u32, now: u64, drawn: bool, scanout: Scanout) -> Warp {
         let covers = self.covers();
         let placed = covers
             .then(|| self.cover().place(frame, now, drawn))
             .flatten();
         let target = placed.map_or(frame, |placed| placed.target);
         let mut predictor = self.predictor();
-        let mut warp = if drawn {
-            predictor.warp(target, now)
-        } else {
-            predictor.peek(target, now)
-        };
+        let mut warp = predictor.shift(target, now, drawn, scanout);
         warp.armed |= covers;
         let Some(placed) = placed else { return warp };
         warp.mask_generation = predictor.mask_generation;
@@ -635,7 +681,13 @@ impl FrameWarp {
 
     /// The shift for picture `frame` drawn at `at`.
     pub fn warp_at(&self, frame: u32, at: Instant) -> Warp {
-        self.look(frame, self.us(at), true)
+        self.look(frame, self.us(at), true, Scanout::default())
+    }
+
+    /// Latch input at `now` and predict the turn through the display's scan.
+    pub fn warp_for_scanout(&self, frame: u32, now: Instant, scanout: Scanout) -> Warp {
+        let centre = now + scanout.lead.min(MAX_SCANOUT_LEAD);
+        self.look(frame, self.us(centre), true, scanout)
     }
 
     /// The shift picture `frame` would get if drawn now, without counting it in the
@@ -651,7 +703,13 @@ impl FrameWarp {
 
     /// [`FrameWarp::peek`] at `at`.
     pub fn peek_at(&self, frame: u32, at: Instant) -> Warp {
-        self.look(frame, self.us(at), false)
+        self.look(frame, self.us(at), false, Scanout::default())
+    }
+
+    /// [`Self::warp_for_scanout`] without counting a draw, for repeat decisions.
+    pub fn peek_for_scanout(&self, frame: u32, now: Instant, scanout: Scanout) -> Warp {
+        let centre = now + scanout.lead.min(MAX_SCANOUT_LEAD);
+        self.look(frame, self.us(centre), false, scanout)
     }
 
     /// The HUD mask when its generation is not `known` (`None` asks for whatever there is).
@@ -851,6 +909,19 @@ impl Predictor {
         (self.v2.gyro_locked() && self.model.is_some()) || self.model.is_some_and(|m| m.locked())
     }
 
+    /// Whether the predictor moves the camera at `now_us`: a locked model (mouse, stick, or
+    /// gyro), or a locked one still fading out with a shift above zero.
+    pub fn leads(&self, now_us: u64) -> bool {
+        if self.is_locked() {
+            return true;
+        }
+        if self.fading.is_none() || self.weight <= 0.0 {
+            return false;
+        }
+        let elapsed = self.weight_at_us.map_or(0, |at| now_us.saturating_sub(at));
+        self.weight - elapsed as f32 / FADE.as_micros() as f32 > 0.0
+    }
+
     pub fn on_model(&mut self, model: Model) {
         if model.locked() || self.v2.gyro_locked() {
             self.fading = Some(model);
@@ -1027,18 +1098,18 @@ impl Predictor {
     }
 
     /// Integral of the game's stick curve over the input the tag does not reflect, in seconds
-    /// of full deflection.
-    fn stick_unreflected(&self, tag: &Tag, model: &Model, now_us: u64) -> [f32; 2] {
+    /// of full deflection, and the deflection still held at scanout.
+    fn stick_unreflected(&self, tag: &Tag, model: &Model, now_us: u64) -> ([f32; 2], [f32; 2]) {
         let window = MAX_STICK_WINDOW.as_micros() as u64;
         let earliest = now_us.saturating_sub(window);
         let host_seq = tag.controller_seq.wrapping_add(self.seq_offset);
         let Some(newest) = self.stick.back() else {
-            return [0.0; 2];
+            return Default::default();
         };
         // The host counted a packet the client has not sent: the counts disagree until the
         // next rebase.
         if host_seq != newest.seq && after(host_seq, newest.seq) {
-            return [0.0; 2];
+            return Default::default();
         }
         let start = if tag.controller_held_us == HELD_NONE || tag.controller_seq == 0 {
             earliest
@@ -1057,6 +1128,7 @@ impl Predictor {
             .rposition(|s| s.at_us <= start)
             .unwrap_or(0);
         let mut sum = [0.0f32; 2];
+        let mut held_curve = [0.0; 2];
         for (i, sample) in self.stick.iter().enumerate().skip(first) {
             let end = self
                 .stick
@@ -1076,8 +1148,11 @@ impl Predictor {
             );
             sum[0] += curve[0] * held;
             sum[1] += curve[1] * held;
+            if sample.seq == newest.seq && sample.at_us >= earliest {
+                held_curve = curve;
+            }
         }
-        sum
+        (sum, held_curve)
     }
 
     /// The sample of the tracked pad's packet `seq`, if still kept. The history holds
@@ -1102,16 +1177,16 @@ impl Predictor {
 
     /// The shift for a picture being drawn: counted in the statistics.
     pub fn warp(&mut self, frame: u32, now_us: u64) -> Warp {
-        self.shift(frame, now_us, true)
+        self.shift(frame, now_us, true, Scanout::default())
     }
 
     /// The shift a picture would get now, for deciding whether to draw it again: still advances
     /// the fade weight to `now_us`, while excluded from the drawn statistics.
     pub fn peek(&mut self, frame: u32, now_us: u64) -> Warp {
-        self.shift(frame, now_us, false)
+        self.shift(frame, now_us, false, Scanout::default())
     }
 
-    fn shift(&mut self, frame: u32, now_us: u64, drawn: bool) -> Warp {
+    fn shift(&mut self, frame: u32, now_us: u64, drawn: bool, scanout: Scanout) -> Warp {
         // Keep confidence envelopes advancing even while unlocked or untagged so status stays
         // accurate and locking while gated never flashes a 100%-confidence warp frame.
         let confidence = self.v2.confidence(now_us);
@@ -1159,13 +1234,16 @@ impl Predictor {
                 shift[1] += model.mouse_gain[1] * y as f32;
             }
         }
+        // A mouse sends distances, not a held turn. Never extend a flick past the counts sent.
+        let mut rate = [0.0; 2];
         if model.stick_locked && self.controller.is_some() {
-            let seconds = self.stick_unreflected(&tag, &model, now_us);
+            let (seconds, held) = self.stick_unreflected(&tag, &model, now_us);
             shift[0] += model.stick_gain[0] * seconds[0];
             shift[1] += model.stick_gain[1] * seconds[1];
+            rate = [model.stick_gain[0] * held[0], model.stick_gain[1] * held[1]];
         }
         let frame_period_us = (f64::from(self.frame_period_s()) * 1e6).round() as u64;
-        let turn = self
+        let (turn, gyro_rate) = self
             .v2
             .gyro_shift_fading(frame, now_us, frame_period_us, !locked);
         shift = [shift[0] + turn[0], shift[1] + turn[1]];
@@ -1178,7 +1256,7 @@ impl Predictor {
         }
         // Under a lens the picture turns in 3D via exact 2-DOF rotational homography
         // `R_x(pitch) * R_y(-yaw)` (zero in-plane roll until host roll calibration exists).
-        let (shift, lens, cross) = match model.lens() {
+        let (pixels, mut lens, mut cross) = match model.lens() {
             Some(focal) => lens_homography(
                 shift,
                 0.0,
@@ -1187,9 +1265,15 @@ impl Predictor {
             ),
             None => (shift, FLAT, [0.0, 0.0]),
         };
+        let active =
+            pixels.iter().any(|s| s.abs() >= 0.01) || cross.iter().any(|c| c.abs() >= 1e-4);
+        if active && locked && !extrapolated {
+            rate[0] += gyro_rate[0];
+            rate[1] += gyro_rate[1];
+            scanout.apply(&model, rate, shift, scale, &mut lens, &mut cross);
+        }
         let row = self.v2.row_with_cross(frame, cross);
-        let active = shift.iter().any(|s| s.abs() >= 0.01) || cross.iter().any(|c| c.abs() >= 1e-4);
-        let pixels = if active { shift } else { [0.0; 2] };
+        let pixels = if active { pixels } else { [0.0; 2] };
         if drawn {
             self.warped += 1;
             self.record(pixels, now_us);

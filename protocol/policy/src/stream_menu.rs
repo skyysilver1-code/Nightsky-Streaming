@@ -11,6 +11,49 @@ use serde::{Deserialize, Serialize};
 
 use crate::shortcuts::{self, ShortcutError};
 
+/// Who steers the live slider. These are session actions, separate from the saved
+/// bitrate presets. Only a PC taking rate changes can be asked to hold a bitrate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveBitrate {
+    Auto,
+    Manual,
+    Keep,
+}
+
+/// One selected mode, even while the PC is answering a takeover. An active
+/// controller can always be turned off. A manual-only host needs no picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BitrateEditor {
+    pub selected: LiveBitrate,
+    pub auto: bool,
+    pub keep: bool,
+}
+
+impl BitrateEditor {
+    pub fn new(can_auto: bool, automatic: bool, kept: Option<bool>) -> Self {
+        Self {
+            selected: if automatic {
+                LiveBitrate::Auto
+            } else if kept == Some(true) {
+                LiveBitrate::Keep
+            } else {
+                LiveBitrate::Manual
+            },
+            auto: can_auto || automatic,
+            keep: kept.is_some(),
+        }
+    }
+
+    pub fn choices(self) -> impl Iterator<Item = LiveBitrate> {
+        self.auto
+            .then_some(LiveBitrate::Auto)
+            .into_iter()
+            .chain([LiveBitrate::Manual])
+            .chain(self.keep.then_some(LiveBitrate::Keep))
+    }
+}
+
 /// Where a tile sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -149,8 +192,10 @@ pub const TILES: &[Tile] = &[
         l("session_graphics", "Session and graphics"),
     ),
     // One of the two, as the host's Quick Suspend state offers it (crate::quick_suspend::tile).
-    grid("suspend_game", None, l("suspend_game", "Suspend game")),
+    grid("suspend_game", None, l("suspend_game", "Pause")),
     grid("resume_game", None, l("resume_game", "Resume game")),
+    // Apple TV's: the Siri Remote's clickpad as the PC's mouse, for this stream.
+    more("remote_pointer"),
     more("mouse_cursor"),
     more("keyboard_keys"),
     more("controls_layout"),
@@ -162,21 +207,17 @@ pub const TILES: &[Tile] = &[
     more("video_scaling"),
     more("picture_position"),
     more("flip_screen"),
-    more("zoom_reset"),
     more("picture_in_picture"),
     more("automatic_quality"),
     more("automatic_bitrate"),
     more("stream_size"),
     more("frame_generation"),
-    more("stream_health"),
     more("monitor_switch"),
     more("stream_volume"),
     more("night_mode"),
     more("headphone_surround"),
     more("audio_haptics"),
     more("mic_input_device"),
-    more("image_clipboard_send"),
-    more("image_clipboard_receive"),
     more("host_menu"),
     more("privacy_curtain"),
     more("usb_devices"),
@@ -189,11 +230,10 @@ pub const TILES: &[Tile] = &[
     more("files"),
     more("host_web_ui"),
     more("host_status"),
-    more("export_statistics"),
     more("help"),
     more("reconnect"),
     more("end_host_session"),
-    footer("disconnect", Some(l("disconnect", "Disconnect"))),
+    footer("disconnect", Some(l("disconnect", "Leave"))),
     footer("close_game", Some(l("close_game", "Quit game"))),
     footer("quit_game", Some(l("quit_game", "Quit game"))),
     footer("end_session", None),
@@ -279,10 +319,10 @@ pub const NO_TILE: &str = "none";
 /// cannot assign, as a settings file from another version may name.
 pub type Buttons = BTreeMap<Hotkey, String>;
 
-/// Whether a button can be given this tile: what shows on the first page, in the grid or under it.
+/// Whether a button can be given this tile, including those under More.
 /// Quality is one choice, as `bitrate`, and Quit game one, as `quit_game` (both read Quit game);
 /// [`resolve_buttons`] finds whichever a stream offers.
-/// A controller button never pauses or resumes the game: Suspend and Resume game are tapped.
+/// A controller button never pauses or resumes the game without choosing the card.
 pub fn assignable(tile: &Tile) -> bool {
     tile.label.is_some()
         && tile.place != Place::More
@@ -292,13 +332,17 @@ pub fn assignable(tile: &Tile) -> bool {
         )
 }
 
-/// A saved choice as this version reads it: a settings file from before Quit game was one choice
-/// may name close_game, which is Quit game now.
+/// A saved choice as this version reads it: earlier button/wheel configs may name retired or
+/// folded tiles (`close_game`, `image_clipboard_send`/`_receive`, `zoom_reset`,
+/// `stream_health`/`export_statistics`), which map onto their unified entries here.
 pub fn saved_choice(saved: &str) -> &str {
-    if saved == "close_game" {
-        "quit_game"
-    } else {
-        saved
+    match saved {
+        "close_game" => "quit_game",
+        "image_clipboard_send" => "clipboard_send",
+        "image_clipboard_receive" => "clipboard_receive",
+        "zoom_reset" => "zoom",
+        "stream_health" | "export_statistics" => "overlay_page",
+        _ => saved,
     }
 }
 
@@ -324,6 +368,18 @@ impl std::fmt::Display for UnknownTile {
     }
 }
 
+/// A saved button or wheel choice as offered by the current connection. The native
+/// and legacy versions of Quality and Quit game each have just one stored choice.
+pub fn offered_choice(offers: &[Offer], id: &str) -> Option<&'static str> {
+    let offered = |id: &str| offers.iter().any(|offer| offer.id == id);
+    let id = match saved_choice(id) {
+        "bitrate" if offered("rate_change") => "rate_change",
+        "quit_game" if offered("close_game") => "close_game",
+        id => id,
+    };
+    tile(id).filter(|_| offered(id)).map(|tile| tile.id)
+}
+
 /// Validates every offered tile ID against [`TILES`] and resolves each controller [`Hotkey`] to
 /// the tile it runs for this stream (only offered tiles are bound).
 pub(crate) fn resolve_buttons(
@@ -337,12 +393,7 @@ pub(crate) fn resolve_buttons(
     }
     let mut resolved = BTreeMap::new();
     for key in Hotkey::ALL {
-        let offered = |id: &str| offers.iter().any(|o| o.id == id);
-        let target = button_tile(key, buttons).and_then(|id| match id {
-            "bitrate" if !offered("bitrate") && offered("rate_change") => Some("rate_change"),
-            "quit_game" if !offered("quit_game") && offered("close_game") => Some("close_game"),
-            id => offered(id).then_some(id),
-        });
+        let target = button_tile(key, buttons).and_then(|id| offered_choice(offers, id));
         if let Some(id) = target {
             resolved.insert(key, id);
         }
@@ -357,23 +408,12 @@ const FORMAT_HEVC: u32 = 0x0F00;
 const FORMAT_AV1: u32 = 0xF000;
 const FORMAT_PYROWAVE: u32 = 0x0F_0000;
 
-/// The longest header line that still takes the codec or HDR after the mode.
-pub const MODE_LINE_MAX: usize = 28;
+/// Room for both dimensions, a three-digit frame rate and `HEVC HDR`.
+pub const MODE_LINE_MAX: usize = 32;
 
-/// The stream's size as players name it: `1440p` for 16:9 and narrower shapes (by the short
-/// side, so a portrait stream reads the same), `4K` and `8K`, and the full `3440×1440` for
-/// anything wider than 16:9.
+/// The negotiated picture, in display order even after turning the device or splitting the screen.
 pub fn resolution_label(width: u32, height: u32) -> String {
-    let (long, short) = (width.max(height), width.min(height));
-    // 1% slack, so 1366×768 still counts as 16:9.
-    if u64::from(long) * 900 > u64::from(short) * 1616 {
-        return format!("{width}×{height}");
-    }
-    match short {
-        2160 => "4K".into(),
-        4320 => "8K".into(),
-        _ => format!("{short}p"),
-    }
+    format!("{width} × {height}")
 }
 
 fn codec_label(format: u32) -> Option<&'static str> {
@@ -390,7 +430,7 @@ fn codec_label(format: u32) -> Option<&'static str> {
     }
 }
 
-/// The stream menu's header line, as both clients show it under the game's name: `1440p · 144 FPS`,
+/// The stream menu's header line under the game's name, such as `2560 × 1440 · 144 fps`,
 /// then the codec and HDR (`· HEVC HDR`) while the line stays within [`MODE_LINE_MAX`]
 /// characters; the codec goes first when it does not fit. `format` is the negotiated video format
 /// (0 while unknown). None while the stream's size or rate is not known yet.
@@ -398,7 +438,7 @@ pub fn mode_line(width: u32, height: u32, fps: u32, format: u32, hdr: bool) -> O
     if width == 0 || height == 0 || fps == 0 {
         return None;
     }
-    let mode = format!("{} · {fps} FPS", resolution_label(width, height));
+    let mode = format!("{} · {fps} fps", resolution_label(width, height));
     let hdr = hdr.then_some("HDR");
     let tails = [[codec_label(format), hdr], [None, hdr]];
     for tail in tails {
@@ -452,6 +492,12 @@ pub mod json {
         },
         /// Each tile ID's label key ([`label`]), for the Control Center cards, Add, Return and the ways out.
         Labels,
+        /// A live bitrate editor, only for a stream that offers a bitrate control.
+        BitrateEditor {
+            can_auto: bool,
+            automatic: bool,
+            kept: Option<bool>,
+        },
         /// Android's stream hotkeys with the user's `bindings` ([`shortcuts::bound`]).
         Hotkeys { bindings: shortcuts::HotkeyBindings },
         /// A hotkey's new chord: its saved keys, or why it is refused ([`shortcuts::check_hotkey`]).
@@ -505,6 +551,7 @@ pub mod json {
                 let saved: Vec<_> = saved
                     .into_iter()
                     .map(|keys| shortcuts::Shortcut {
+                        steps: vec![],
                         id: String::new(),
                         name: String::new(),
                         keys,
@@ -540,6 +587,14 @@ pub mod json {
                 format,
                 hdr,
             } => json!(mode_line(width, height, fps, format, hdr)),
+            Request::BitrateEditor {
+                can_auto,
+                automatic,
+                kept,
+            } => {
+                let editor = BitrateEditor::new(can_auto, automatic, kept);
+                json!({"selected": editor.selected, "choices": editor.choices().collect::<Vec<_>>()})
+            }
             Request::Labels => {
                 let ids = [CLOSE, ADD].into_iter().chain(TILES.iter().map(|t| t.id));
                 Value::Object(

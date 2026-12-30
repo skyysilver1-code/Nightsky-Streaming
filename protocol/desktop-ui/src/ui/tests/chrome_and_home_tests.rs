@@ -883,6 +883,7 @@ fn the_quit_on_leave_switch_sends_the_choice() {
         app: 1000,
     });
     f.settle();
+    click_text(&mut f, "Stream settings");
     let bounds = f
         .access
         .as_ref()
@@ -1385,4 +1386,79 @@ fn a_phones_help_leads_back() {
     f.l.open(Screen::Help);
     f.settle();
     assert!(f.ctx.read_response(Id::unique("back")).is_none());
+}
+
+#[test]
+fn tv_first_shelf_names_and_running_status_clear_the_button_hints() {
+    use crate::input_source::InputSource;
+    for (size, scale) in [
+        (vec2(1280.0, 720.0), 1.0),
+        (vec2(960.0, 540.0), 2.0),
+        (vec2(960.0, 540.0), 4.0),
+    ] {
+        let mut f = demo_frames(size);
+        f.native_ppp = scale;
+        f.l.tv = true;
+        let mut previous = None;
+        for input in [
+            InputSource::Remote,
+            InputSource::Pad(crate::glyphs::Style::Xbox),
+        ] {
+            f.l.input_source = input;
+            f.settle();
+            let limit = f
+                .ctx
+                .read_response(Id::unique("hint-plate"))
+                .expect("TV hints")
+                .rect
+                .top();
+            let heading = f
+                .placed
+                .iter()
+                .find(|(s, ..)| s == "Recently played")
+                .unwrap()
+                .1;
+            let mut row = Vec::new();
+            for name in [
+                "Racing Game",
+                "Open World",
+                "Ocean Explorer",
+                "Space Sim",
+                "Brightwater",
+                "Tidebreaker",
+                "Wild Meridian",
+                "Running",
+            ] {
+                let (_, rect, clip) = f
+                    .placed
+                    .iter()
+                    .find(|(text, rect, _)| text == name && rect.top() > heading.bottom())
+                    .unwrap_or_else(|| panic!("missing {name}: {:?}", f.drawn));
+                assert!(
+                    rect.bottom() <= limit && rect.bottom() <= clip.bottom(),
+                    "{size:?}@{scale} {input:?}: {name} {rect:?} reaches hints at {limit}"
+                );
+                row.push(*rect);
+            }
+            if let Some(remote) = previous.replace(row.clone()) {
+                assert_eq!(remote, row, "changing controllers must not move the shelf");
+            }
+        }
+    }
+}
+
+/// A collection named in another script loads that script's face, though every title is in English.
+#[test]
+fn a_collections_name_brings_the_face_for_its_script() {
+    let mut f = home_with_games(1);
+    f.settle();
+    assert_eq!(f.l.title_scripts.1, crate::theme::ScriptSet::default());
+    let library = Arc::make_mut(f.hosts.list[0].native.library.as_mut().unwrap());
+    library.games[0].collections = vec!["R\u{661f}".into()];
+    library.revision.push('2');
+    f.settle();
+    assert_eq!(
+        f.l.title_scripts.1,
+        crate::theme::scripts_for_text("\u{661f}")
+    );
 }

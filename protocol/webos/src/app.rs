@@ -15,9 +15,11 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use nightjar_core::internet::{self, networks};
 use nightjar_core::session::Interrupt;
 use nightjar_core::wol::Wakes;
 use nightjar_desktop_config::config::{MouseMode, Settings, Store};
@@ -28,9 +30,11 @@ use nightjar_desktop_ui::hosts_model::{
 use nightjar_desktop_ui::input_source::InputSource;
 use nightjar_desktop_ui::nav_repeat::NavRepeat;
 use nightjar_desktop_ui::pads_view::PadsView;
+use nightjar_desktop_ui::platform_hooks::{PRIVATE_NETWORKS, PrivateNetworks};
 use nightjar_desktop_ui::ui::{Command, ConnectingView, Launcher};
 use nightjar_policy::hosts::HostReachState;
 use nightjar_policy::http::{App as HostApp, Feature, ServerInfo};
+use nightjar_policy::internet_path::InternetPath;
 
 use crate::hosts::Hosts;
 use crate::keyboard::Keyboard;
@@ -52,6 +56,47 @@ mod tips;
 use input::StreamInputMode;
 pub(crate) use input::background_after;
 use overlay::Overlay;
+
+// Store calls its process-wide hook on reads and saves, including the save on leaving the app.
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+
+fn memberships_enabled(on: bool) -> bool {
+    on && !BACKGROUND.load(Ordering::Relaxed)
+}
+
+pub(crate) fn internet_play(on: bool) {
+    internet::set_enabled(on);
+    networks::set_enabled(memberships_enabled(on));
+}
+
+fn network_background(background: bool) {
+    if background {
+        nightjar_desktop_ui::platform_hooks::hide_network_login();
+    }
+    BACKGROUND.store(background, Ordering::Relaxed);
+    networks::set_enabled(memberships_enabled(internet::enabled()));
+}
+
+fn open_networks(store: &Store) {
+    // The shared loader gates SDK activation. Keep saved profiles removable on downgrade.
+    if store.is_read_only() {
+        return;
+    }
+    if let Err(error) = networks::init_with_name(store.dir(), Some("LG TV (Nightjar)")) {
+        logf!("could not open private networks: {error}");
+        return;
+    }
+    let _ = PRIVATE_NETWORKS.set(PrivateNetworks {
+        tailscale: networks::available("tailscale"),
+        zerotier: networks::available("zerotier"),
+        configure: networks::configure,
+        remove: networks::remove,
+        status: networks::status,
+        // The TV shows a QR code in the settings panel.
+        sign_in: |_| Err("Could not open the link".into()),
+        login_again: networks::login_again,
+    });
+}
 
 /// Maximum number of ready box-art GPU textures retained in VRAM on the TV before LRU eviction.
 const MAX_COVER_TEXTURES: usize = 56;
@@ -176,10 +221,12 @@ pub enum Event {
     ConfirmReplace {
         session_id: u64,
         played: Option<nightjar_policy::http::PlayingOn>,
+        pause: Option<Box<stream::PauseStart>>,
     },
     StreamFailed {
         session_id: u64,
         message: String,
+        failure: stream::StartFailure,
     },
     /// The game to resume is another device's now.
     StreamMoved {
@@ -224,6 +271,14 @@ pub enum Event {
     Bitrate {
         session_id: u64,
         result: Result<u32, String>,
+    },
+    HealthTrial {
+        session_id: u64,
+        outcome: nightjar_core::http::bitrate_trial::TrialOutcome,
+    },
+    LinkNotice {
+        session_id: u64,
+        notice: rubylight_protocol::control::LinkNotice,
     },
     /// The same over the control stream (0x553C), or the answer to the question at its start.
     RateChange {
@@ -310,6 +365,8 @@ impl Event {
             | Event::Motion { session_id, .. }
             | Event::ConnectionPoor { session_id, .. }
             | Event::Bitrate { session_id, .. }
+            | Event::HealthTrial { session_id, .. }
+            | Event::LinkNotice { session_id, .. }
             | Event::RateChange { session_id, .. }
             | Event::Curtain { session_id, .. }
             | Event::Guests { session_id, .. }
@@ -333,6 +390,25 @@ struct LaunchSpec {
 }
 
 impl LaunchSpec {
+    /// Only a solo game on the same PC can return from a local decoder failure.
+    /// Never reuse a previous Continue here or Quit game confirmation.
+    fn video_rejoin(
+        self,
+        pc: Option<&str>,
+        game: &HostApp,
+        failed: &stream::FailedPicture,
+    ) -> Option<Self> {
+        use nightjar_policy::http::{AppControl, AppRole};
+        (!self.intent.control_tile
+            && !self.intent.join_running
+            && pc == Some(failed.pc_uuid.as_str())
+            && game.id == self.app
+            && game.uuid == failed.game_uuid
+            && game.role(false) == AppRole::Stream
+            && game.control == AppControl::None)
+            .then(|| self.again())
+    }
+
     /// The way back to this stream: it resumes the game, beside another device's stream if it was
     /// so before, and never starts or replaces one. A control tile starts again beside the game.
     fn again(self) -> Self {
@@ -364,6 +440,8 @@ struct Connecting {
     launch: LaunchSpec,
     /// Brings back a stream that dropped, on its own.
     recovering: bool,
+    /// A one-time Pause and play choice cannot become a normal retry.
+    guarded: bool,
     /// The connecting screen says so while no controller is connected.
     wants_controller: bool,
     /// The size, rate and bitrate asked for, on the card of a start that fails.
@@ -417,6 +495,8 @@ pub struct App<'a> {
     /// Nothing was pressed since the start, so Home may still take the place of the PC list once a
     /// PC's library is there to show ([`events::opens_home`]).
     just_started: bool,
+    /// True on webOS 9 (webOS 24) and newer where SDL's hidden cursor surface freezes the TV cursor.
+    avoid_sdl_cursor_hide: bool,
     /// Currently applied SDL pointer/relative/Meta-key state so transitions stay idempotent.
     applied_input_mode: StreamInputMode,
     tx: Sender<Event>,
@@ -434,14 +514,13 @@ pub struct App<'a> {
     /// When the PC being woken was last asked whether it is there.
     wake_checked: Option<Instant>,
     /// A launch waiting on `Dialog::ConfirmReplace` before replacing another running game.
-    pending_replace: Option<LaunchSpec>,
+    pending_replace: Option<(LaunchSpec, Option<Box<stream::PauseStart>>)>,
     running: Option<Running>,
     /// The PC and game of the running stream, for Reconnect.
     running_launch: Option<LaunchSpec>,
     /// Windows virtual keys currently held down on the PC during a stream, released on menu/end.
     held_keys: BTreeSet<u16>,
     /// Mouse buttons currently held down on the PC during a stream, released on menu/end.
-    held_mouse_buttons: BTreeSet<u8>,
     overlay: Overlay,
     /// The size the pointer's positions are measured against, as the PC is told.
     window: (i32, i32),
@@ -488,6 +567,14 @@ impl<'a> App<'a> {
             crate::ndl::MediaPath::Legacy => Some(4),
             _ => crate::settings::webos_major(),
         };
+        let avoid_sdl_cursor_hide = crate::settings::avoids_sdl_cursor_hide(webos_major);
+        if avoid_sdl_cursor_hide {
+            sdl.hint("SDL_MOUSE_RELATIVE_CURSOR_VISIBLE", "1");
+            logf!(
+                "webOS {}: skipping SDL transparent cursor surface to avoid Magic Remote pointer freezes",
+                webos_major.unwrap_or_default()
+            );
+        }
         let probe = sdl.panel_probe();
         let panel_tx = tx.clone();
         let _ = std::thread::Builder::new().name("panel".into()).spawn(move || {
@@ -508,9 +595,18 @@ impl<'a> App<'a> {
         let _ = std::fs::remove_file(dir.join("webos_settings.json"));
         let first_start = !dir.join("settings.json").exists();
         let store = Store::at(dir).map_err(|e| e.to_string())?;
+        let mut settings: Settings = store.settings();
+        if !settings.stream_tips
+            && let Err(error) = store.disable_tips(std::iter::empty())
+        {
+            logf!("could not finish disabling stream tips: {error}");
+        }
         // Last of what can fail: it starts polling the PCs.
         let hosts = Hosts::open(tx.clone())?;
-        let mut settings: Settings = store.settings();
+        // The recovery dialog has its own event loop. Wait until startup has
+        // succeeded before allowing provider workers to follow the saved switch.
+        open_networks(&store);
+        networks::set_enabled(memberships_enabled(settings.internet_play));
         let mut first_save = Ok(());
         if first_start {
             settings.ui_zoom = crate::settings::tv_zoom_percent();
@@ -521,9 +617,11 @@ impl<'a> App<'a> {
         launcher.tv = true;
         // Interface scale's Auto, which Reset all settings goes back to, is the size of a first start.
         launcher.auto_zoom = Some(crate::settings::tv_zoom_percent());
-        // Favourite and hidden games, as the desktop keeps them (favourites.json, hidden_games.json).
+        // Favourite and hidden games and hidden PCs, as the desktop keeps them (favourites.json,
+        // hidden_games.json, hidden-devices.json).
         launcher.favourites = store.favourites();
         launcher.hidden_games = store.hidden_games();
+        launcher.hidden_devices = store.hidden_devices();
         // Every webOS TV that runs Nightjar shows HDR10: HDR's Auto turns it on, as on an HDR
         // monitor.
         launcher.hdr_display = true;
@@ -558,6 +656,7 @@ impl<'a> App<'a> {
             stream_auto_reconnect: true,
             stream_shows: overlay::StreamShows::default(),
             just_started: true,
+            avoid_sdl_cursor_hide,
             applied_input_mode: StreamInputMode::default(),
             tx,
             rx,
@@ -573,7 +672,6 @@ impl<'a> App<'a> {
             running: None,
             running_launch: None,
             held_keys: BTreeSet::new(),
-            held_mouse_buttons: BTreeSet::new(),
             overlay: Overlay::default(),
             window: (1920, 1080),
             points_per_pixel: 1.0,
@@ -701,21 +799,7 @@ impl<'a> App<'a> {
             };
             host.record.apply_shared_fields(&snapshot.entry.shared);
             host.record.set_slots(&snapshot.entry.slots());
-            let was_reach = host.reach;
-            host.reach = match snapshot.state {
-                HostReachState::Online => Reach::Online,
-                HostReachState::Offline => Reach::Offline,
-                HostReachState::Unknown => Reach::Unknown,
-            };
-            if was_reach != Reach::Online
-                && host.reach == Reach::Online
-                && !host.art_retry.is_empty()
-            {
-                let now = Instant::now();
-                for at in Arc::make_mut(&mut host.art_retry).values_mut() {
-                    *at = now;
-                }
-            }
+            sync_reach(host, snapshot.state, snapshot.internet_path.as_deref());
             if let Some(info) = &snapshot.server_info {
                 let mut info = info.clone();
                 // What the native API added stays on the serverinfo the poll replaced.
@@ -774,6 +858,18 @@ impl<'a> App<'a> {
         self.dirty = true;
     }
 
+    /// The online poll may already be fetching the first list by the time pairing finishes
+    /// or the player opens the library. Re-pairing still refreshes a previous pairing's list.
+    fn ensure_apps(&mut self, id: u64, paired_now: bool) {
+        if self
+            .model
+            .get(id)
+            .is_some_and(|host| needs_apps(&host.apps, paired_now))
+        {
+            self.load_apps(id);
+        }
+    }
+
     fn load_apps(&mut self, id: u64) {
         if let Some(uuid) = self.uuid_of(id) {
             if let Some(host) = self.model.get_mut(id)
@@ -786,9 +882,10 @@ impl<'a> App<'a> {
     }
 
     pub fn shutdown(&mut self) {
+        self.save_open_page();
         self.release_stream_inputs();
         if let Some(running) = self.running.take() {
-            self.pads.stop_motion(self.sdl);
+            self.pads.stream_ended(self.sdl);
             running.session.stop();
             running.media.unload();
         }
@@ -812,6 +909,31 @@ impl<'a> App<'a> {
             logf!("saving settings failed: {e}");
         }
         self.hosts.shutdown();
+        network_background(true);
+    }
+}
+
+fn needs_apps(apps: &Apps, paired_now: bool) -> bool {
+    match apps {
+        Apps::Loading => false,
+        Apps::Loaded(_) => paired_now,
+        Apps::NotLoaded | Apps::Failed(_) => true,
+    }
+}
+
+fn sync_reach(host: &mut UiHost, state: HostReachState, path: Option<&str>) {
+    host.path_override = path.and_then(InternetPath::from_key);
+    let was_reach = host.reach;
+    host.reach = match state {
+        HostReachState::Online => Reach::Online,
+        HostReachState::Offline => Reach::Offline,
+        HostReachState::Unknown => Reach::Unknown,
+    };
+    if was_reach != Reach::Online && host.reach == Reach::Online && !host.art_retry.is_empty() {
+        let now = Instant::now();
+        for at in Arc::make_mut(&mut host.art_retry).values_mut() {
+            *at = now;
+        }
     }
 }
 

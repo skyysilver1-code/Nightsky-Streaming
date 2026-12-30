@@ -1,5 +1,6 @@
 //! Unit tests for stream pipeline decoder lifecycle, notices, failure escalation and audio setup.
 
+use super::super::sound_memory::SoundMemory;
 use super::ffmpeg::*;
 use super::*;
 use nightjar_core::session::{AudioSetup, Listener};
@@ -59,6 +60,33 @@ fn a_reconnect_takes_the_decoder_the_stream_before_kept() {
         Some(Hardware::None)
     );
     assert!(second.setup.is_some());
+}
+
+/// The player may have changed the stream's rate since it began: V-Sync's holds and the decoder's
+/// time limits follow the shared one, which a decoder that is opened again must leave alone.
+#[test]
+fn a_decoder_opened_again_keeps_the_rate_the_stream_was_changed_to() {
+    let _serial = super::super::decoder_cache::serialize();
+    let setup = VideoSetup {
+        format: nightjar_core::sdp::VIDEO_FORMAT_H264,
+        width: 176,
+        height: 96,
+        fps: 60,
+        chroma_packing: 0,
+        logical_width: 176,
+        logical_height: 96,
+        color_space: 1,
+        color_range: 0,
+    };
+    let (mut decoder, shared) = decoder();
+    decoder.setup(&setup).unwrap();
+    assert_eq!(shared.fps_millihz.load(Ordering::Relaxed), 60_000);
+    shared.fps_millihz.store(120_000, Ordering::Relaxed);
+    decoder.rebuild(&setup);
+    assert!(decoder.decoder.is_some());
+    assert_eq!(shared.fps_millihz.load(Ordering::Relaxed), 120_000);
+    decoder.leave_native("a native decoder", "test");
+    assert_eq!(shared.fps_millihz.load(Ordering::Relaxed), 120_000);
 }
 
 /// A stream whose codec, format or size changed may not start on the decoder of the one before.
@@ -128,7 +156,7 @@ fn a_reconnect_takes_the_pyrowave_decoder_the_stream_before_kept() {
     );
     assert!(second.pyrowave.is_some());
     assert_eq!(
-        *lock(&second.shared.decoder_name),
+        lock(&second.shared.decoder).name,
         "PyroWave (Rust, GPU wavelets)"
     );
 }
@@ -313,6 +341,109 @@ fn a_decoder_that_failed_before_the_stream_ended_is_not_kept() {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn vaapi_ineligible_setup() -> VideoSetup {
+    VideoSetup {
+        format: nightjar_core::sdp::VIDEO_FORMAT_H264,
+        width: 128,
+        height: 128,
+        fps: 60,
+        chroma_packing: 0,
+        logical_width: 128,
+        logical_height: 128,
+        color_space: 1,
+        color_range: 0,
+    }
+}
+
+/// Automatic falls back to FFmpeg without the native-fallback toast when the GPU has no native
+/// VA-API driver for the stream.
+#[cfg(target_os = "linux")]
+#[test]
+fn automatic_vaapi_ineligible_uses_ffmpeg_without_a_notice() {
+    let shared = Shared::new(Arc::new(|| {}), 8);
+    let mut decoder = Decoder::new(
+        shared.clone(),
+        Hardware::Auto(std::ptr::null_mut(), Some(9999)),
+    )
+    .with_native_decoding(NativeDecoding::Automatic);
+    decoder.dmabuf = true;
+    decoder.setup(&vaapi_ineligible_setup()).unwrap();
+    assert!(decoder.decoder.is_some(), "FFmpeg decodes the stream");
+    assert!(decoder.vaapi_direct.is_none());
+    assert!(!shared.native_fallback.load(Ordering::Relaxed));
+    assert!(
+        !notices(&shared)
+            .iter()
+            .any(|notice| matches!(notice, Notice::NativeFallback(_))),
+        "Automatic must not show the native-fallback notice for an ineligible device"
+    );
+}
+
+/// Explicit On stays silent and uses FFmpeg when the device has no native VA-API driver.
+#[cfg(target_os = "linux")]
+#[test]
+fn on_vaapi_ineligible_uses_ffmpeg_without_a_notice() {
+    let shared = Shared::new(Arc::new(|| {}), 8);
+    let mut decoder = Decoder::new(
+        shared.clone(),
+        Hardware::Auto(std::ptr::null_mut(), Some(9998)),
+    )
+    .with_native_decoding(NativeDecoding::On);
+    decoder.dmabuf = true;
+    decoder.setup(&vaapi_ineligible_setup()).unwrap();
+    assert!(decoder.decoder.is_some(), "FFmpeg decodes the stream");
+    assert!(decoder.vaapi_direct.is_none());
+    assert!(!shared.native_fallback.load(Ordering::Relaxed));
+    assert!(
+        !notices(&shared)
+            .iter()
+            .any(|notice| matches!(notice, Notice::NativeFallback(_))),
+        "On must stay silent when VA-API is not eligible"
+    );
+}
+
+/// With On, an unavailable VA-API device shows no notice when native V4L2 takes the stream.
+#[cfg(target_os = "linux")]
+#[test]
+fn on_vaapi_ineligible_with_v4l2_takeover_shows_no_notice() {
+    let shared = Shared::new(Arc::new(|| {}), 8);
+    let mut decoder = Decoder::new(
+        shared.clone(),
+        Hardware::Auto(std::ptr::null_mut(), Some(9997)),
+    )
+    .with_native_decoding(NativeDecoding::On);
+    decoder.dmabuf = true;
+    decoder.v4l2_test_node = Some("test-v4l2".into());
+    decoder.setup(&vaapi_ineligible_setup()).unwrap();
+    assert!(decoder.v4l2_direct.is_some(), "V4L2 takes the stream");
+    assert!(decoder.decoder.is_none(), "FFmpeg is not opened");
+    assert!(!shared.native_fallback.load(Ordering::Relaxed));
+    assert!(
+        notices(&shared).is_empty(),
+        "no notice when V4L2 takes over"
+    );
+}
+
+/// A check that ran and failed still tells the player once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_native_check_still_shows_the_native_fallback_notice() {
+    let shared = Shared::new(Arc::new(|| {}), 8);
+    let key = native_check::Key::new(
+        "native VA-API",
+        "test-device-failed-check",
+        crate::native_decode::Codec::H264,
+    );
+    say_native_check_failed(&shared, "native VA-API", &key, "it decoded a wrong picture");
+    assert!(shared.native_fallback.load(Ordering::Relaxed));
+    assert!(
+        notices(&shared)
+            .iter()
+            .any(|notice| matches!(notice, Notice::NativeFallback(_)))
+    );
+}
+
 #[test]
 fn a_muted_stream_opens_no_audio_output() {
     use rubylight_protocol::audio_ext::{CODEC_AC3, CODEC_OPUS, CODEC_PCM};
@@ -320,12 +451,28 @@ fn a_muted_stream_opens_no_audio_output() {
     // This device's output refuses Dolby before it opens anything, so a muted renderer that
     // takes it is not that output.
     assert_eq!(
-        audio_renderer(shared.clone(), 0, false, String::new(), false)
-            .init(&audio_setup(CODEC_AC3)),
+        audio_renderer(
+            shared.clone(),
+            0,
+            false,
+            String::new(),
+            false,
+            0,
+            SoundMemory::default()
+        )
+        .init(&audio_setup(CODEC_AC3)),
         Err(-1)
     );
     for codec in [CODEC_OPUS, CODEC_PCM, CODEC_AC3] {
-        let mut muted = audio_renderer(shared.clone(), 0, true, String::new(), false);
+        let mut muted = audio_renderer(
+            shared.clone(),
+            0,
+            true,
+            String::new(),
+            false,
+            0,
+            SoundMemory::default(),
+        );
         assert_eq!(muted.init(&audio_setup(codec)), Ok(()), "codec {codec}");
         muted.start();
         muted.play(Some(&[0; 8]));
@@ -508,6 +655,7 @@ fn evicting_drops_the_oldest_waiting_picture_first_so_the_decoder_is_never_starv
         late: false,
         uploaded: false,
         phase_sampled: false,
+        host_timed: false,
     };
     assert!(
         !shared.evict_oldest(),
@@ -559,6 +707,7 @@ fn a_hold_spike_with_host_times_keeps_every_picture_and_the_pool_has_a_surface_f
                 late: false,
                 uploaded: false,
                 phase_sampled: false,
+                host_timed: false,
             }
         }));
         for i in 0..shared.queue_limit - 1 {
@@ -640,6 +789,7 @@ fn at_the_pool_limit_with_every_pacer_picture_due_the_oldest_pacer_picture_goes(
         late: false,
         uploaded: false,
         phase_sampled: false,
+        host_timed: false,
     }));
     lock(&shared.frames).push_back(decoded(10));
     shared.queue_pooled(decoded(11), 4);
@@ -665,6 +815,7 @@ fn pooled_insert_accounts_for_both_a_full_queue_and_a_due_surface() {
         late: false,
         uploaded: false,
         phase_sampled: false,
+        host_timed: false,
     });
     shared.queue(decoded(2));
     shared.queue(decoded(3));
@@ -1079,7 +1230,7 @@ fn gpu_mode_without_a_device_never_builds_a_cpu_decoder() {
         // A Mac decodes on the processor instead and says so (no bundled driver beside the tests).
         assert!(decoder.setup(&setup).is_ok());
         assert!(decoder.pyrowave.is_some());
-        assert_eq!(*lock(&shared.decoder_name), MAC_CPU_INSTEAD);
+        assert_eq!(lock(&shared.decoder).name, MAC_CPU_INSTEAD);
         assert!(matches!(
             notices(&shared).as_slice(),
             [Notice::DecoderFallback(_)]
@@ -1171,6 +1322,37 @@ fn d3d11_renderer_lost_drops_decoder_immediately_and_requests_renderer_recovery(
 }
 
 #[test]
+fn failed_vt_fallback_and_cleanup_clear_vt_status() {
+    use super::super::macos_vt::VtAcceleration;
+
+    let (mut decoder, shared) = decoder();
+    decoder.setup = Some(VideoSetup {
+        format: nightjar_core::sdp::VIDEO_FORMAT_H264,
+        width: 192,
+        height: 96,
+        fps: 60,
+        chroma_packing: 1,
+        logical_width: 192,
+        logical_height: 96,
+        color_space: 1,
+        color_range: 0,
+    });
+    shared.set_decoder(
+        "h264 videotoolbox (direct)".into(),
+        Some(VtAcceleration::Hardware),
+    );
+    decoder.fallback_from_vt_direct("test refusal");
+    assert!(decoder.decoder.is_none());
+    assert!(lock(&shared.decoder).name.is_empty());
+    assert_eq!(lock(&shared.decoder).vt_acceleration, None);
+
+    shared.set_decoder("hevc_videotoolbox".into(), Some(VtAcceleration::Unknown));
+    decoder.cleanup();
+    assert!(lock(&shared.decoder).name.is_empty());
+    assert_eq!(lock(&shared.decoder).vt_acceleration, None);
+}
+
+#[test]
 fn vt_direct_fallback_with_cached_ffmpeg_decoder_does_not_fire_after_frame_before_frame_one() {
     let _serial = super::super::decoder_cache::serialize();
     let setup = VideoSetup {
@@ -1193,6 +1375,10 @@ fn vt_direct_fallback_with_cached_ffmpeg_decoder_does_not_fire_after_frame_befor
     let (mut second, second_shared) = decoder();
     second.setup = Some(setup);
     second.vt_direct_test_fallback = Some("silent stall");
+    second_shared.set_decoder(
+        "h264 videotoolbox (direct)".into(),
+        Some(super::super::macos_vt::VtAcceleration::Hardware),
+    );
 
     // On the fallback submit, `decode_frame` swaps in the cached FFmpeg decoder (`reused = true`)
     // and requests an IDR. `submit` must NOT call `after_frame_checked` against the newly
@@ -1203,7 +1389,11 @@ fn vt_direct_fallback_with_cached_ffmpeg_decoder_does_not_fire_after_frame_befor
         taken_before + 1,
         "fallback took the cached FFmpeg decoder"
     );
-    assert!(second.decoder.is_some());
+    assert_eq!(
+        lock(&second_shared.decoder).name,
+        second.decoder.as_ref().unwrap().name
+    );
+    assert_eq!(lock(&second_shared.decoder).vt_acceleration, None);
     assert!(
         second.reused,
         "cached decoder keeps `reused = true` for its actual first frame instead of triggering an immediate reopen on fallback"

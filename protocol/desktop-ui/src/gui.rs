@@ -41,9 +41,13 @@ fn follow_focus_inset(ui: &mut egui::Ui, last: &mut Option<egui::Id>, top_inset:
 /// top edge.
 pub fn scroll_into_view(ui: &egui::Ui, rect: egui::Rect, top_inset: f32) {
     // Clear of the screen's bottom safe area too (a TV's overscan, a phone's home indicator),
-    // and a little more, so the focus ring is not cut at the edge.
-    let below = crate::ui::safe_area::safe_area(ui.ctx()).bottom;
-    let below = if below > 0.0 { below + 16.0 } else { 0.0 };
+    // or the bottom fade above controller/TV button hints, so the focus ring and labels stay clear.
+    let safe = crate::ui::safe_area::safe_area(ui.ctx()).bottom;
+    let below = if safe > 0.0 && crate::ui::frame::foot(ui.ctx()) == 0.0 {
+        safe + 16.0
+    } else {
+        crate::ui::frame::focus_foot(ui.ctx())
+    };
     ui.scroll_to_rect(
         rect.with_min_y(rect.top() - top_inset)
             .with_max_y(rect.bottom() + below),
@@ -72,8 +76,54 @@ pub fn follow_focus_under(
 ) {
     let key = egui::Id::unique(("follow-focus", area));
     let mut last = ui.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten();
-    follow_focus_inset(ui, &mut last, top_inset);
+    if focus_is_apart(ui) {
+        last = ui.memory(|m| m.focused());
+    } else {
+        follow_focus_inset(ui, &mut last, top_inset);
+    }
     ui.data_mut(|d| d.insert_temp(key, last));
+}
+
+/// The part of a page that scrolls by itself, and the frame it was last drawn in.
+#[derive(Clone, Copy)]
+struct Apart(egui::Rect, u64);
+
+/// [`follow_focus_under`] for a part of a page with a scroll of its own: the page around it leaves the
+/// focus in there alone.
+pub fn follow_focus_apart(
+    ui: &mut egui::Ui,
+    area: impl std::hash::Hash + std::fmt::Debug,
+    top_inset: f32,
+) {
+    // Its own width: a vertical scroll area clips only its top and bottom.
+    let own = ui.max_rect();
+    let apart = Apart(own, ui.ctx().cumulative_frame_nr());
+    ui.data_mut(|d| d.insert_temp(egui::Id::NULL, apart));
+    let key = egui::Id::unique(("follow-focus", area));
+    let mut last = ui.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten();
+    let focused = ui.memory(|m| m.focused());
+    let beside = focused
+        .and_then(|id| ui.ctx().read_response(id))
+        .is_some_and(|r| !own.x_range().contains(r.rect.center().x));
+    if beside {
+        last = focused;
+    } else {
+        follow_focus_inset(ui, &mut last, top_inset);
+    }
+    ui.data_mut(|d| d.insert_temp(key, last));
+}
+
+fn focus_is_apart(ui: &egui::Ui) -> bool {
+    let Some(Apart(area, frame)) = ui.data(|d| d.get_temp::<Apart>(egui::Id::NULL)) else {
+        return false;
+    };
+    frame + 1 >= ui.ctx().cumulative_frame_nr()
+        && ui
+            .memory(|m| m.focused())
+            .and_then(|id| ui.ctx().read_response(id))
+            .is_some_and(|r| {
+                r.layer_id == ui.layer_id() && area.x_range().contains(r.rect.center().x)
+            })
 }
 
 /// Whether Text and button size is Auto, kept in egui's memory by the launcher for the passes that
@@ -166,6 +216,12 @@ pub fn tv_focus(ctx: &egui::Context, before: Option<egui::Id>) {
                 } else {
                     w.layer_id.order <= egui::Order::Middle
                 }
+            })
+            // Nothing of the page is above the bar over it: what is there has scrolled out of sight.
+            .filter(|w| {
+                from.layer_id.order <= w.layer_id.order
+                    || direction != egui::Vec2::UP
+                    || w.rect.center().y > from.rect.center().y
             })
             .filter(|w| m.allows_interaction(w.layer_id))
             .map(|w| (w.id, w.rect))

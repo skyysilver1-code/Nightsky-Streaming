@@ -218,8 +218,11 @@ public class DemoModeTest {
         DemoMetrics.update(context, (video, network, decode, statistics, compact, micro) -> {
             assertTrue(video.contains("AV1"));
             assertTrue(video.contains("FSR 1"));
-            assertTrue(statistics.toString().contains("FPS: 119.9 shown"));
-            assertTrue(compact.toString().startsWith("● 119.9 FPS · 8 ms RTT · 0.1% loss"));
+            assertTrue(video.contains("1920 × 1080"));
+            assertTrue(video.contains("119.90 fps"));
+            assertTrue(statistics.toString().startsWith("1920 × 1080 · "));
+            assertTrue(statistics.toString().contains("Frame rate · 119.9 fps shown"));
+            assertTrue(compact.toString().startsWith("● 119.9 fps · 8 ms RTT · 0.1% loss"));
             samples[0] = decode;
         }, 0);
         DemoMetrics.update(context, (video, network, decode, statistics, compact, micro) -> samples[1] = decode, 2);
@@ -253,14 +256,14 @@ public class DemoModeTest {
             assertTrue(overlay.getText().toString().contains("p95"));
             // Debug, then the compact line, then the six statistics lines.
             overlay.performLongClick();
-            assertTrue(overlay.getText().toString().startsWith("● 119.9 FPS"));
+            assertTrue(overlay.getText().toString().startsWith("● 119.9 fps"));
             assertFalse(overlay.getText().toString().contains("\n"));
             overlay.performLongClick();
             assertEquals(Integer.MAX_VALUE, overlay.getMaxLines());
             // Six stream lines, then the PC's CPU and GPU, as a Rubylight PC's hardware readings show them.
             String[] lines = overlay.getText().toString().split("\n");
             assertEquals(8, lines.length);
-            assertTrue(overlay.getText().toString().contains("FPS: 119.9 shown"));
+            assertTrue(overlay.getText().toString().contains("Frame rate · 119.9 fps shown"));
             assertTrue(lines[6], lines[6].startsWith("PC CPU: "));
             assertTrue(lines[7], lines[7].startsWith("AMD Radeon RX 7900 XT: "));
             assertFalse(overlay.getText().toString().contains("p95"));
@@ -371,5 +374,36 @@ public class DemoModeTest {
         } finally {
             stream.destroy();
         }
+    }
+
+    @Test public void streamMenuUndoBringsTheDemosBitrateBack() {
+        Intent intent = new Intent(RuntimeEnvironment.getApplication(), DemoGameActivity.class).putExtra("state", "compact");
+        var stream = Robolectric.buildActivity(DemoGameActivity.class, intent).create();
+        try {
+            stream.get().onBackPressed();
+            StreamMenu menu = ReflectionHelpers.getField(stream.get(), "menu");
+            assertTrue(menu.row(StreamMenu.Item.BITRATE).performClick());
+            View undo = said(menu, stream.get().getString(R.string.stream_tip_undo));
+            assertFalse("nothing to bring back yet", undo.isEnabled());
+            said(menu, stream.get().getString(R.string.stream_bitrate) + ", " + stream.get().getString(R.string.seekbar_increase)).performClick();
+            ShadowLooper.idleMainLooper(600, TimeUnit.MILLISECONDS);
+            int changed = ReflectionHelpers.getField(stream.get(), "demoBitrate");
+            assertTrue(changed + " kbps", changed > 80_000);
+            assertTrue(undo.isEnabled());
+            assertTrue(undo.performClick());
+            assertEquals(80_000, (int) ReflectionHelpers.getField(stream.get(), "demoBitrate"));
+            assertFalse(undo.isEnabled());
+            assertTrue(menu.sheet().isShowing());
+        } finally {
+            stream.destroy();
+        }
+    }
+
+    // The one control of the menu a screen reader calls this.
+    private static View said(StreamMenu menu, String name) {
+        ArrayList<View> found = new ArrayList<>();
+        menu.sheet().getWindow().getDecorView().findViewsWithText(found, name, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+        assertEquals(name + ": " + found, 1, found.size());
+        return found.get(0);
     }
 }

@@ -28,7 +28,7 @@ The [quick start](quick-start.md) walks you through adding a PC, pairing and sta
 | Take my settings, PCs and profiles to another device | Save a backup: [Android](settings.md#app) · [Windows, Linux and Mac](settings.md#app-1) |
 | Use the Control Center during a stream, or leave a game | [The Control Center](controls.md#the-control-center) · [Leaving a game](controls.md#leaving-a-game) |
 | Wake or put the PC to sleep, or install a host update with one tap | [Wake a sleeping PC](pairing.md#wake-a-sleeping-pc) · [The PC's power and host updates](console.md#the-pcs-power-and-host-updates) |
-| Pause the game on the PC, or save a clip of the last moments | [Quick Suspend](console.md#quick-suspend) · [Instant Replay](console.md#instant-replay) |
+| Pause the game on the PC, or save a clip of the last moments | [Pause a game](console.md#quick-suspend) · [Instant Replay](console.md#instant-replay) |
 | Keep the PC's desktop hidden while a game starts | [The launch curtain](console.md#the-launch-curtain) |
 | Switch captured PC monitors live during a stream (`Ctrl+Alt+Shift+F1`–`F12`) | [Features](features.md#picture) · [Host feature support](PARITY-MATRIX.md) |
 | Start games from Beacon, ES-DE, Daijisho, Pegasus or the TV's home screen | [Launcher integrations](FRONTENDS.md) |
@@ -44,6 +44,7 @@ The [quick start](quick-start.md) walks you through adding a PC, pairing and sta
 | --- | --- |
 | Play away from home | [Play away from home](remote-setup.md) |
 | Reach a PC without a VPN | [Without a VPN](remote-setup.md#without-a-vpn) |
+| Join a Tailscale or ZeroTier network inside the app | [Private networks](remote-setup.md#private-networks) |
 | Wake a sleeping PC from away (Android or desktop, or act as a LAN wake relay) | [Wake the PC from away](remote-setup.md#wake-the-pc-from-away) · [Run a wake relay](../protocol/desktop/README.md#away-wake-relay) |
 | Keep my stream when the network changes | [Recovering a connection](recovery-and-quality.md#recovering-a-connection) |
 
@@ -66,6 +67,7 @@ The [quick start](quick-start.md) walks you through adding a PC, pairing and sta
 | Keep the picture clear of a camera cutout or curved edges | [Video scaling](video-and-latency.md#video-scaling) · [Picture position](video-and-latency.md#picture-position) |
 | Keep a VRR screen on the game's rhythm | [Real VRR](real-vrr.md) |
 | See camera turns on the next refresh with Frame Warp 2 (3D projection) | [Frame Warp](video-and-latency.md#frame-warp) |
+| Make 60 fps move more smoothly on a faster screen | [Frame generation](video-and-latency.md#frame-generation-on-this-device) |
 | Let Nightjar pick resolution, frame rate and bitrate | [Recovery and automatic quality](recovery-and-quality.md) |
 | Find out why the stream stuttered | [Stream health](stream-health.md) |
 

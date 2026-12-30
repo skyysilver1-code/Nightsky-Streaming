@@ -16,12 +16,20 @@ pub(in crate::ui) struct SettingsView {
     /// The "…" button whose menu is open (`row_menu`), and one whose menu Escape closed.
     pub(super) row_menu: Option<Id>,
     pub(super) row_menu_left: Option<Id>,
-    /// The edited profile and the main settings search that led to Profiles.
-    pub(super) profile_editor: Option<(u64, String)>,
+    /// The edited profile, and the main settings search and "Customized only" that led to Profiles.
+    pub(super) profile_editor: Option<(u64, String, bool)>,
     /// The section shown while not searching; empty for the first.
     pub(in crate::ui) section: &'static str,
+    /// The Quick settings control that opened a detail section, until Back or a rail selection.
+    pub(super) return_quick_row: Option<&'static str>,
     /// The search, as typed.
     pub(in crate::ui) query: String,
+    /// "Customized only" is on: the rows are the settings changed from their defaults (on a PC's,
+    /// game's or profile's page, those set there), from every section. It lasts as a search does.
+    pub(in crate::ui) customized_only: bool,
+    /// The rows that list has shown since it was turned on. One set back to its default stays until
+    /// then, so it does not go from under the pointer or the focus.
+    pub(super) customized_kept: Vec<&'static str>,
     /// The search the rows showed last frame: another one starts its results at the top.
     pub(super) shown_query: String,
     /// The rows the search found last frame, per section.
@@ -38,7 +46,7 @@ pub(in crate::ui) struct SettingsView {
     /// The section the main settings last showed ("" before their first visit), and whether a
     /// PC's, game's or profile's settings showed since.
     pub(super) main_section: &'static str,
-    pub(super) from_layered: bool,
+    pub(in crate::ui) from_layered: bool,
     /// Another section was opened: its rows start at the top.
     pub(in crate::ui) to_top: bool,
     /// Reset all (or Clear all on a PC's, game's or profile's settings) waits for its confirmation.
@@ -58,6 +66,8 @@ pub(in crate::ui) struct SettingsView {
     /// section's page is open in place of the list.
     pub(in crate::ui) stacked: bool,
     pub(in crate::ui) page_open: bool,
+    /// A game's page linked to the open section: Back returns there, not to the list.
+    pub(in crate::ui) page_linked: bool,
     /// The rows the last frame drew, by id (a setting's first key, an action's name), each with
     /// whether it sits behind its section's fold.
     pub(in crate::ui) drawn: Vec<(&'static str, bool)>,
@@ -68,10 +78,24 @@ pub(in crate::ui) struct SettingsView {
     /// The PC chosen for the main settings' Connection test and PyroWave frame pace, until
     /// Nightjar closes.
     pub(in crate::ui) test_pc: Option<u64>,
-    /// The display's HDR state was read for this visit to the Recommended section.
+    /// The display's HDR state was read for this visit to Quick settings.
     pub(in crate::ui) hdr_probed: bool,
     /// Previewable rows whose visual details diagram is currently expanded.
     pub(in crate::ui) open_previews: Vec<&'static str>,
+    /// The preset looked at and the way back from the one just applied.
+    pub(in crate::ui) presets: preset_cards::PresetCards,
+    /// The part chosen on the controller's picture, until Nightjar closes.
+    pub(in crate::ui) studio: controller_studio::Chosen,
+}
+
+/// Fold state is stored by its original section name. Renaming a page keeps old clients and
+/// synced settings in agreement without rewriting the saved section list.
+fn saved_section(name: &str) -> &str {
+    match name {
+        QUICK_SETTINGS => en("Recommended"),
+        "Expert" => en("Advanced"),
+        _ => name,
+    }
 }
 
 impl SettingsView {
@@ -79,7 +103,10 @@ impl SettingsView {
     pub(in crate::ui) fn remembered(rail_more: bool, more_sections: &[String]) -> Self {
         let mut more = [false; SECTION_COUNT];
         for name in more_sections {
-            if let Some(idx) = SETTINGS_SECTIONS.iter().position(|s| *s == name.as_str()) {
+            if let Some(idx) = SETTINGS_SECTIONS
+                .iter()
+                .position(|s| saved_section(s) == name.as_str())
+            {
                 more[idx] = true;
             }
         }
@@ -97,7 +124,7 @@ impl SettingsView {
             .iter()
             .enumerate()
             .filter(|&(idx, _)| self.more[idx])
-            .map(|(_, &name)| name.to_owned())
+            .map(|(_, &name)| saved_section(name).to_owned())
             .collect()
     }
 
@@ -105,17 +132,34 @@ impl SettingsView {
         !self.query.trim().is_empty()
     }
 
+    /// Whether the rows come from every section (a search or "Customized only"), not the open one.
+    pub(super) fn listing(&self) -> bool {
+        self.searching() || self.customized_only
+    }
+
+    pub(in crate::ui) fn set_customized_only(&mut self, on: bool) {
+        self.customized_only = on;
+        self.customized_kept.clear();
+        self.to_top = true;
+        self.confirm_reset = false;
+    }
+
     pub(super) fn open(&mut self, section: &'static str) {
-        if self.section != section || self.searching() {
+        if self.section != section || self.listing() {
             self.to_top = true;
             self.open_previews.clear();
         }
-        if section == en("Recommended") {
+        if section == QUICK_SETTINGS {
             self.hdr_probed = false;
         }
+        self.return_quick_row = None;
         self.section = section;
         self.page_open = true;
+        self.page_linked = false;
         self.query.clear();
+        if self.customized_only {
+            self.set_customized_only(false);
+        }
         self.confirm_reset = false;
     }
 
@@ -134,9 +178,9 @@ pub(super) fn search_id() -> Id {
 
 impl SettingsView {
     /// Whether the main settings' list shows what is behind "More settings": it was chosen, a
-    /// search looks everywhere, or the open section is one of them (a link or a result led there).
+    /// search or "Customized only" looks everywhere, or the open section is one of them (a link or a result led there).
     pub(in crate::ui) fn rail_open(&self) -> bool {
-        self.rail_more || self.searching() || rail_folded(self.section)
+        self.rail_more || self.listing() || rail_folded(self.section)
     }
 
     /// "More settings" was chosen. Closing it while a section behind it is open goes back to the
@@ -147,7 +191,7 @@ impl SettingsView {
             if rail_folded(self.section) {
                 // A narrow window that shows the list goes on showing it.
                 let page_open = self.page_open;
-                self.open(ESSENTIALS);
+                self.open(QUICK_SETTINGS);
                 self.page_open = page_open;
             }
         } else {
@@ -278,7 +322,7 @@ pub(crate) fn simple_current(
     }
 }
 
-/// Which row on the Recommended page the user changed, so a single row never wipes unrelated
+/// Which row on the Quick settings page the user changed, so a single row never wipes unrelated
 /// advanced choices (such as a manual bitrate, resolution, or frame rate; Rubylight #184).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SimpleRow {
@@ -295,7 +339,16 @@ pub(crate) fn simple_apply_row(
     choices: simple::Choices,
     row: SimpleRow,
 ) {
-    let values = simple::values(choices, caps);
+    apply_row_values(s, display, choices, simple::values(choices, caps), row);
+}
+
+fn apply_row_values(
+    s: &mut Settings,
+    display: &Display,
+    choices: simple::Choices,
+    values: simple::Values,
+    row: SimpleRow,
+) {
     match row {
         SimpleRow::Smoothness => {
             s.simple_smoothness = choices.smoothness;
@@ -329,6 +382,7 @@ pub(crate) fn simple_apply_row(
                     (u64::from(default_kbps) * u64::from(milli) / 1000) as u32
                 }
             };
+            // Leaving Save data takes back its own lowering, keeping other manual choices.
             if values.adaptive_bitrate {
                 s.lower_bitrate = LowerBitrate::WhenFramesLost;
             } else if s.lower_bitrate == LowerBitrate::WhenFramesLost {
@@ -341,6 +395,7 @@ pub(crate) fn simple_apply_row(
         }
         SimpleRow::Hdr => {
             s.simple_hdr = choices.hdr;
+            // Auto keeps the HDR switch as it was if this chain cannot use HDR.
             if values.hdr || choices.hdr == simple::Hdr::Off {
                 s.hdr = values.hdr;
             }
@@ -356,53 +411,11 @@ pub(crate) fn simple_apply(
     choices: simple::Choices,
 ) {
     let values = simple::values(choices, caps);
-    (s.simple_smoothness, s.simple_picture, s.simple_hdr) =
-        (choices.smoothness, choices.picture, choices.hdr);
-    // The simple layer streams at this screen's own size and refresh rate.
+    // A full reset also restores native mode before the picture row computes its bitrate.
     (s.width, s.height, s.native_scale) = (0, 0, 100);
     s.fps = values.fps.unwrap_or(0);
-    s.frame_pacing = match values.pacing {
-        simple::Pacing::Latency => FramePacing::Latency,
-        simple::Pacing::Balanced => FramePacing::Balanced,
-        simple::Pacing::Smoothest => FramePacing::Smoothness,
-    };
-    if values.vrr {
-        set_vrr_choice(s, VrrChoice::On);
-    } else {
-        s.vrr = false;
-    }
-    s.vsync = values.vsync;
-    s.fractional_vsync = values.fractional_vsync;
-    // Set the codec first: PyroWave's own bitrate is not the conventional codec's, and "Best" would
-    // otherwise store hundreds of Mbps before switching to Auto.
-    s.codec = match values.codec {
-        simple::Codec::Auto => CodecPreference::Auto,
-        simple::Codec::H264 => CodecPreference::H264,
-        simple::Codec::Hevc => CodecPreference::Hevc,
-        simple::Codec::Av1 => CodecPreference::Av1,
-    };
-    let default_kbps = stream_mode_default_bitrate(s, *display);
-    s.bitrate_kbps = match values.bitrate {
-        simple::Bitrate::Default => 0,
-        simple::Bitrate::Factor(milli) => {
-            (u64::from(default_kbps) * u64::from(milli) / 1000) as u32
-        }
-    };
-    // Save data turns Nightjar's own lowering on, over an earlier Never; leaving it takes back that
-    // lowering. Any other choice leaves Lower bitrate as it was; the page does not show that row.
-    if values.adaptive_bitrate {
-        s.lower_bitrate = LowerBitrate::WhenFramesLost;
-    } else if s.lower_bitrate == LowerBitrate::WhenFramesLost {
-        s.lower_bitrate = LowerBitrate::Off;
-    }
-    s.adaptive_quality = match values.adaptive_quality {
-        simple::AdaptiveQuality::Off => crate::config::QualityMode::Off,
-        simple::AdaptiveQuality::SavePower => crate::config::QualityMode::Battery,
-    };
-    // A pick in another row leaves an HDR switch the chain cannot turn into HDR as it is; Off and
-    // Auto where the chain supports it are the stream's own states (simple_effective_hdr above).
-    if values.hdr || choices.hdr == simple::Hdr::Off {
-        s.hdr = values.hdr;
+    for row in [SimpleRow::Smoothness, SimpleRow::Picture, SimpleRow::Hdr] {
+        apply_row_values(s, display, choices, values, row);
     }
 }
 

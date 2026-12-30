@@ -256,14 +256,17 @@ public class GameDetailWakeTest {
             assertEquals(page.screen.getString(R.string.console_wake_waiting, "Tower"), page.note.getText().toString());
             assertTrue("nothing starts while it sleeps", Detail.played.isEmpty());
 
+            page.rig.transport.calls.clear();
             page.host(true, "aa:bb:cc:dd:ee:ff");
-            page.pass(1_100);
-            await(() -> Detail.played.size() == 1);
-            assertEquals("Portal", Detail.played.get(0));
+            assertFalse("the feed's answer ends the wait before the next tick", page.screen.isWakeWaiting());
+            page.readsDone();
+            assertEquals(Collections.singletonList("Portal"), page.screen.plays);
             page.pass(60_000);
             page.readsDone();
             page.pass(1_000);
             assertEquals("exactly one start", 1, Detail.played.size());
+            assertEquals(1, Collections.frequency(page.rig.transport.calls, "tower|library"));
+            assertEquals(1, Collections.frequency(page.rig.transport.calls, "tower|session"));
         } finally {
             page.close();
         }
@@ -421,6 +424,7 @@ public class GameDetailWakeTest {
                 assertEquals(Integer.valueOf(12000),
                         AppStreamSettings.load(context, "tower", uuid, 11).refreshRateX100);
                 assertTrue(AppQuitOnLeave.isEnabled(context, "tower", uuid, 11));
+                assertTrue(page.screen.findViewById(R.id.detail_stream_controls).performClick());
                 assertTrue(page.screen.findViewById(R.id.detail_profile).performClick());
                 assertEquals(uuid, shadowOf(page.screen).getNextStartedActivity().getStringExtra("app_stable_id"));
             } finally {
@@ -522,7 +526,6 @@ public class GameDetailWakeTest {
                     "Portal", "steam:400", false))));
             page.host(true, "aa:bb:cc:dd:ee:ff");
             page.pass(1_100);
-            // The refreshed model can arrive before the waker's next tick handles the pending start.
             await(() -> {
                 android.app.Dialog dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog();
                 return dialog != null && dialog.isShowing();
@@ -677,6 +680,7 @@ public class GameDetailWakeTest {
             await(() -> page.play.getText().toString().equals(page.screen.getString(R.string.files_refresh)));
             assertTrue(Detail.woken.isEmpty());
             assertTrue(Detail.played.isEmpty());
+            assertTrue(page.screen.findViewById(R.id.detail_stream_controls).performClick());
             View settings = page.screen.findViewById(R.id.detail_profile);
             assertTrue(settings.isShown());
             page.feed.forget("tower");
@@ -705,6 +709,7 @@ public class GameDetailWakeTest {
             assertEquals(HomeStage.join(page.screen.getString(R.string.pc_checking), "Tower"), page.state.getText().toString());
             assertFalse(check.isEnabled());
             assertFalse(page.play.isEnabled());
+            assertTrue(page.screen.findViewById(R.id.detail_stream_controls).performClick());
             View settings = page.screen.findViewById(R.id.detail_profile);
             assertTrue(settings.isShown() && settings.performClick());
             Intent intent = shadowOf(page.screen).getNextStartedActivity();

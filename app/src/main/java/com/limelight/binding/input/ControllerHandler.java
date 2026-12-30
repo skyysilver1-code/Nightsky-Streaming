@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
 import android.app.Activity;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.hardware.SensorManager;
 import android.hardware.input.InputManager;
 import android.hardware.lights.LightsManager;
@@ -30,6 +31,7 @@ import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarInputJni;
+import com.limelight.preferences.ControllerMapLayers;
 import com.limelight.preferences.EmulatedControllerPolicy;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.GameGestures;
@@ -142,6 +144,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
 
     final NvConnection conn;
     final Activity activityContext;
+    volatile ControllerMapLayers.Scope mapScope;
     final double stickDeadzone;
     final float stickOuterDeadzone;
     final float triggerDeadzone;
@@ -172,6 +175,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     final ControllerHostOutputs hostOutputs = new ControllerHostOutputs(new ControllerHostOutputs.Sink() {
         @Override public void stopAllRumble() {
             rumble.clearSecondaryState();
+            rumble.clearAdaptiveTriggers();
             for (short slot = 0; slot < 16; slot++) {
                 handleRumble(slot, (short) 0, (short) 0);
                 handleRumbleTriggers(slot, (short) 0, (short) 0);
@@ -209,6 +213,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     final InputDeviceContext handheldContext;
     final boolean rumbleAllowed;
     final RumblePolicy.Feel rumbleFeel;
+    /** TCL's Android 14 firmware aborts in InputReader when InputDevice vibration comes too often. */
+    final boolean throttleInputRumble;
     short currentControllers, initialControllers;
 
     PresenceListener presenceListener;
@@ -232,7 +238,15 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     final ControllerPadShortcuts padShortcuts = new ControllerPadShortcuts(this);
     final JoyConControllerSupport joyCon = new JoyConControllerSupport(inputDeviceContexts::getInt);
 
+    /** With the main button mapping alone. */
     public ControllerHandler(Activity activityContext, NvConnection conn, GameGestures gestures, PreferenceConfiguration prefConfig) {
+        this(activityContext, conn, gestures, prefConfig, null);
+    }
+
+    /** {@code mapScope} is the PC and game whose own remaps go over the main mapping. */
+    public ControllerHandler(Activity activityContext, NvConnection conn, GameGestures gestures, PreferenceConfiguration prefConfig,
+                             ControllerMapLayers.Scope mapScope) {
+        this.mapScope = mapScope;
         this.activityContext = activityContext;
         this.conn = conn;
         this.gestures = gestures;
@@ -253,6 +267,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         this.deviceFallbackSlot = (short) (onscreenOwnPlayerSession ? 1 : 0);
         this.rumbleAllowed = RumblePolicy.allows(prefConfig.disableRumble);
         this.rumbleFeel = RumblePolicy.Feel.fromKey(prefConfig.rumbleFeel);
+        PackageManager packageManager = activityContext.getPackageManager();
+        this.throttleInputRumble = InputRumbleThrottle.throttlesTvRumble(
+                Build.VERSION.SDK_INT,
+                packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+                        || packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK),
+                Build.MANUFACTURER, Build.BRAND);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             this.deviceVibratorManager = (VibratorManager) activityContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
@@ -269,6 +289,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         this.backgroundHandlerThread.start();
         this.backgroundThreadHandler = new Handler(backgroundHandlerThread.getLooper());
         this.sceManager = new SceManager(activityContext);
+        this.sceManager.setDeviceListener(lifecycle.shieldBatteryListener);
         this.sceManager.start();
 
         lifecycle.initAttachedGamepadFlag();
@@ -316,6 +337,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
 
     /** Host bridge for the "Hold Start" 8-sector radial quick wheel during a stream. */
     public interface RadialWheelHost {
+        default boolean continuingDismissedStart(Object owner, boolean repeat) { return false; }
         StartRadialWheelState.StartDownAction onStartDown(Object owner, boolean repeat);
         boolean onChord(Object owner);
         StartRadialWheelState.StartUpAction onStartUp(Object owner);
@@ -325,6 +347,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         boolean isOverlayVisible();
         boolean isWheelOpen();
         void dismiss(boolean keepSwallowingIfHeld);
+        /** The context is destroyed: its controller left, or changed and has a new one. */
+        void onOwnerGone(Object owner);
     }
 
     /** The stream's side of the controller combos that send a saved keyboard shortcut ({@link PadShortcuts}). */
@@ -333,6 +357,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         boolean takesPadShortcuts();
         /** Presses the keys on the PC. On the main thread. */
         void sendPadShortcut(int[] keys);
+        default void sendPadShortcut(KeyboardShortcuts.Shortcut saved) { sendPadShortcut(saved.keys()); }
     }
 
     /** What a controller's battery reported, in BatteryState's terms. */
@@ -397,7 +422,10 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
 
     public void setPadCapture(PadCapture capture) {
         padCapture = capture;
-        if (capture != null) gamepad.releaseInput(false);
+        if (capture != null) {
+            gamepad.releaseInput(false);
+            gamepad.releaseUsbTriggers();
+        }
     }
 
     public void setRadialWheelHost(RadialWheelHost host) {
@@ -412,6 +440,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         if (enabled) padShortcuts.reload();
         inputEnabled = enabled;
         if (!enabled) {
+            RadialWheelHost wheel = radialWheelHost;
+            if (wheel != null) wheel.dismiss(true);
             releaseInput();
             if (sensorsEnabled && !stopped) {
                 motion.stopSensors(false);
@@ -425,12 +455,21 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     }
 
     @SuppressWarnings("unused") // Invoked via reflection by unit tests
-    private void pauseRumble(boolean paused) { rumble.pauseRumble(paused); }
+    private void pauseRumble(boolean paused) {
+        rumble.pauseRumble(paused);
+        usb.pauseRumble(paused);
+    }
 
     public void releaseInput() { gamepad.releaseInput(true); }
 
     /** Clears active and focus-cached rumble across all slots (e.g. when Quick Suspend pauses the game). */
     public void stopAllRumble() { hostOutputs.stopAllRumble(); }
+
+    /** A hidden stream keeps its pad connections and control messages but discards the game's sound and effects. */
+    public void holdGameOutput(boolean held) {
+        hostOutputs.hold(held);
+        usb.holdGameOutput(held);
+    }
 
     /** The PC's outputs for a controller, on the thread that receives them: {@link #hostOutputs} runs them. */
     public void hostRumble(short controllerNumber, short lowFreqMotor, short highFreqMotor) { hostOutputs.rumble(controllerNumber, lowFreqMotor, highFreqMotor); }
@@ -439,7 +478,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     public void hostAdaptiveTriggers(short controllerNumber, byte eventFlags, byte typeLeft, byte typeRight, byte[] left, byte[] right) {
         hostOutputs.adaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
     }
-    public void hostSteamHaptic(short controllerNumber, byte[] report) { hostOutputs.post(() -> handleSteamHaptic(controllerNumber, report)); }
+    public void hostSteamHaptic(short controllerNumber, byte[] report) { hostOutputs.haptic(() -> handleSteamHaptic(controllerNumber, report)); }
 
     public void submitAudioHapticsRumble(short low, short high) {
         rumble.submitAudioHapticsRumble(low, high, SystemClock.uptimeMillis());
@@ -461,12 +500,16 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         rumble.submitAuthoredFallbackRumble(controllerNumber, low, high, SystemClock.uptimeMillis());
     }
 
-    public void expireAuthoredFallbackRumble() {
-        rumble.expireAuthoredFallbackRumble(SystemClock.uptimeMillis());
-    }
-
     public void setHardwareWaveformActive(short controllerNumber, boolean active) {
         rumble.setHardwareWaveformActive(controllerNumber, active, SystemClock.uptimeMillis());
+    }
+
+    /** The stream leads to another PC or game: its remaps apply, also to the controllers that are here already. */
+    public synchronized void setMapScope(ControllerMapLayers.Scope scope) {
+        if (scope == null ? mapScope == null : scope.sameAs(mapScope)) return;
+        mapScope = scope;
+        for (InputDeviceContext context : inputDeviceContexts.values()) classifier.loadMaps(context);
+        for (UsbDeviceContext context : usbDeviceContexts.values()) classifier.loadMaps(context);
     }
 
     /** Whether rumble is enabled by the session's vibration preference. */
@@ -598,6 +641,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     public void enableSensors() { motion.enableSensors(); }
     public synchronized void setControllerAddedListener(Runnable listener) { controllerAddedListener = listener; }
     protected boolean[] findInternalGamepadAndSelect() { return classifier.findInternalGamepadAndSelect(); }
+    public boolean isHandheldSystemBack(KeyEvent event) { return buttons.isHandheldSystemBack(event); }
     public boolean handleHandheldBackAsGuide(KeyEvent event) { return buttons.handleHandheldBackAsGuide(event); }
     InputDeviceContext createInputDeviceContextForDevice(InputDevice dev) { return classifier.createInputDeviceContextForDevice(dev); }
     InputDeviceContext getContextForEvent(InputEvent event) { return gamepad.getContextForEvent(event); }
@@ -627,6 +671,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     public synchronized void handleSetAdaptiveTriggers(short controllerNumber, byte eventFlags, byte typeLeft,
                                                        byte typeRight, byte[] left, byte[] right) {
         usb.handleSetAdaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
+        rumble.handleAdaptiveTriggers(controllerNumber, eventFlags, typeLeft, typeRight, left, right);
     }
 
     public void handleSteamHaptic(short controllerNumber, byte[] report) {
@@ -996,6 +1041,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         public float leftStickDeadzoneRadius, rightStickDeadzoneRadius, stickOuterDeadzone, triggerDeadzone;
         public volatile boolean assignedControllerNumber;
         public volatile short controllerNumber;
+        long batteryOrder, batteryReadToken; // Guarded by ControllerContextLifecycle.batteryOwners
         public ControllerAxisMap axisMap = new ControllerAxisMap();
         public final ControllerAxisMap.Report mappedReport = new ControllerAxisMap.Report();
         public GamepadStickCalibration stickCalibration = GamepadStickCalibration.IDENTITY;
@@ -1072,6 +1118,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             }
             startTapping = false;
             startHeldDown = null;
+            RadialWheelHost wheel = radialWheelHost;
+            if (wheel != null) wheel.onOwnerGone(this);
             padShortcuts.destroy(this);
             if (usbStartTapEnd != null) {
                 mainThreadHandler.removeCallbacks(usbStartTapEnd);
@@ -1098,14 +1146,16 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         public Vibrator vibrator;
         public boolean quadVibrators, hasRgbLed, triggersIdleNegative, leftTriggerAxisUsed, rightTriggerAxisUsed, hatXAxisUsed, hatYAxisUsed;
         public short lowFreqMotor, highFreqMotor, leftTriggerMotor, rightTriggerMotor, gyroReportRateHz, accelReportRateHz;
+        final AdaptiveTriggerPlayback adaptiveTriggers = new AdaptiveTriggerPlayback();
+        final InputRumbleThrottle vibratorThrottle = new InputRumbleThrottle();
+        boolean vibratorFlushArmed;
         public SensorManager sensorManager;
         public SensorManager gyroSensorManager;
         SensorManager gyroListenerManager;
         public ControllerMotionBridge.MotionListener gyroListener, accelListener;
         public InputDevice inputDevice;
         public LightsManager.LightsSession lightsSession;
-        public int ledArgbValue, lastReportedBatteryStatus;
-        public float lastReportedBatteryCapacity;
+        public int ledArgbValue;
         public int leftStickXAxis = -1, leftStickYAxis = -1, rightStickXAxis = -1, rightStickYAxis = -1;
         public int leftTriggerAxis = -1, rightTriggerAxis = -1, hatXAxis = -1, hatYAxis = -1;
         InputDevice.MotionRange touchpadXRange, touchpadYRange, touchpadPressureRange;
@@ -1115,11 +1165,16 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         public boolean hasSelect, hasMode, hasPaddles, hasShare, needsClickpadEmulation, hasHardwareDpadKeys;
         public long lastLbUpTime = 0, lastRbUpTime = 0, startDownTime = 0;
         JoyConMapping.DeviceState joyCon;
-        boolean destroyed;
+        volatile boolean destroyed;
 
-        public final Runnable batteryStateUpdateRunnable = new Runnable() {
-            @Override public void run() { lifecycle.runBatteryStateUpdate(InputDeviceContext.this, this); }
-        };
+        volatile boolean hasPadBattery;
+        // Guarded by ControllerContextLifecycle.batteryOwners, including while an arrival is pending.
+        int batteryArrival;
+        ControllerContextLifecycle.BatterySample batterySample = ControllerContextLifecycle.BatterySample.IDLE;
+        BatteryReading padReading;
+        // Queued pad reads replace this callback. Direct notifications and phone timers use the current token.
+        volatile Runnable batteryStateUpdateRunnable = () -> lifecycle.runBatteryStateUpdate(this, false, 0);
+        final Runnable deviceBatteryUpdateRunnable = () -> lifecycle.runBatteryStateUpdate(this, true, 0);
 
         public final Runnable enableSensorRunnable = new Runnable() {
             @Override public void run() {
@@ -1162,9 +1217,10 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         SensorManager deviceSensors;
         ControllerMotionBridge.MotionListener gyroListener, accelListener;
         short gyroReportRateHz, accelReportRateHz;
-        boolean destroyed, reportedOwnBattery;
-        int lastReportedBatteryStatus;
-        float lastReportedBatteryCapacity;
+        short leftTriggerMotor, rightTriggerMotor;
+        final AdaptiveTriggerPlayback adaptiveTriggers = new AdaptiveTriggerPlayback();
+        volatile boolean destroyed, reportedOwnBattery;
+        byte batteryState, batteryPercentage;
         final Runnable batteryStateUpdateRunnable = new Runnable() {
             @Override public void run() { lifecycle.runUsbBatteryStateUpdate(UsbDeviceContext.this, this); }
         };

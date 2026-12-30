@@ -4,8 +4,13 @@
     <string name="controller_live_edit">Торкніться елемента, щоб перепризначити його</string>
     <string name="controller_live_start">Перевірити введення</string>
     <string name="controller_live_end">Завершити тест</string>
-    <string name="controller_live_capture">Навігацію призупинено. Утримуйте B одну секунду або натисніть «Назад», щоб завершити тест.</string>
     <string name="controller_live_tune">Налаштувати мертві зони</string>
     <string name="controller_live_tune_hint">Випробуйте зміни тут. Після збереження вони діятимуть для всіх контролерів.</string>
     <string name="controller_live_save">Зберегти</string>
+    <string name="controller_test_finish">Утримуйте %1$s одну секунду, щоб завершити</string>
+    <string name="controller_test_try">Перевірте кожну кнопку, не рухаючись по меню.</string>
+    <string name="controller_parts_hint">Натисніть на частину, щоб змінити її</string>
+    <string name="controller_part_sticks">Стіки</string>
+    <string name="controller_part_triggers">Тригери</string>
+    <string name="controller_radial_wheel">Кругове меню</string>
 </resources>

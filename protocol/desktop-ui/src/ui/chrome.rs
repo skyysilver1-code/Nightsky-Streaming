@@ -19,7 +19,9 @@ pub(crate) const BACK_SIZE: f32 = t::SIZE_TOUCH_MIN;
 /// How far a quiet icon button reaches past what it lines up with: its glyph stands in the middle.
 pub(super) const ICON_OVERHANG: f32 = 13.0;
 /// How far a page scrolls under the bar before the bar needs a ground of its own.
-const GROUND_FROM: f32 = 8.0;
+pub(super) const GROUND_FROM: f32 = 8.0;
+/// How far that ground fades out below the bar.
+const GROUND_FADE: f32 = 16.0;
 /// Between the bar's groups, and between a phone's Back and its page's title: a ring around one stays clear
 /// of the next.
 const GAP: f32 = 12.0;
@@ -61,7 +63,7 @@ impl Place {
         Id::unique(("nav", self.name()))
     }
 
-    fn focus_key(self) -> String {
+    pub(super) fn focus_key(self) -> String {
         format!("top-{}", self.name())
     }
 }
@@ -187,10 +189,16 @@ pub(super) fn measure(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
 
 /// Whether Home offers split screen: on a computer (`split_screen::OFFERED`, and not in the LG TV app,
 /// which has one stream), with a paired PC for each side.
-fn splits_screen(tv: bool, view: &View<'_>) -> bool {
+fn splits_screen(launcher: &Launcher, view: &View<'_>) -> bool {
     super::split_screen::OFFERED
-        && !tv
-        && view.hosts.list.iter().filter(|h| h.paired()).count() >= 2
+        && !launcher.tv
+        && view
+            .hosts
+            .list
+            .iter()
+            .filter(|h| h.paired() && launcher.in_library(h))
+            .nth(1)
+            .is_some()
 }
 
 /// The layer of the bar over every page.
@@ -207,16 +215,62 @@ fn sense(blocked: bool) -> Sense {
 }
 
 /// The neutral ground of the current destination, gliding from one to the next.
-fn paint_mark(ui: &Ui, key: Id, rect: Rect, r: f32) {
+/// `slid` is how far the bar itself is up, which the mark follows at once.
+fn paint_mark(ui: &Ui, key: Id, rect: Rect, slid: f32, r: f32) {
     let ctx = ui.ctx();
     let along = |salt: &str, at: f32| spring::glide(ctx, key.with(salt), at);
+    let rect = rect.translate(vec2(0.0, slid));
     let rect = Rect::from_min_max(
         pos2(along("left", rect.left()), along("top", rect.top())),
         pos2(along("right", rect.right()), along("bottom", rect.bottom())),
-    );
+    )
+    .translate(vec2(0.0, -slid));
     let mut out = Vec::new();
     Tone::Selected.paint(&mut out, ctx, rect, r);
     ui.painter().extend(out);
+}
+
+/// `ground` in the page's colour, so nothing beneath it shows, and a fade below it.
+pub(super) fn lay_ground(painter: &egui::Painter, ground: Rect) {
+    let canvas = frame::canvas(painter.ctx());
+    painter.rect_filled(ground, 0.0, canvas);
+    let mut fade = egui::epaint::Mesh::default();
+    for (y, color) in [
+        (ground.bottom(), canvas),
+        (ground.bottom() + GROUND_FADE, Color32::TRANSPARENT),
+    ] {
+        fade.colored_vertex(pos2(ground.left(), y), color);
+        fade.colored_vertex(pos2(ground.right(), y), color);
+    }
+    fade.add_triangle(0, 1, 2);
+    fade.add_triangle(1, 3, 2);
+    painter.add(fade);
+}
+
+/// Where the ground ends, from the window's top.
+fn ground_end(ctx: &egui::Context) -> f32 {
+    if Form::of(ctx) == Form::Phone {
+        safe_area::safe_area(ctx).top
+    } else {
+        frame::bar_end(ctx)
+    }
+}
+
+/// The highest a stage's words show on a page that has `scrolled` so far: under the bar's ground and its fade,
+/// or where the bar goes with the page, at the window's top. That is for a TV and a controller, whose focus
+/// decides where a page rests. With a mouse or a finger words pass beneath the bar like the rest of the page.
+pub(super) fn words_from(ctx: &egui::Context, scrolled: f32) -> f32 {
+    let top = ctx.content_rect().top();
+    if frame::bar_slides(ctx) {
+        return top;
+    }
+    let end = ground_end(ctx);
+    let by_focus = Form::of(ctx) == Form::Tv || frame::hints_at(ctx).is_some();
+    if by_focus && end > 0.0 && scrolled > GROUND_FROM {
+        top + end + GROUND_FADE
+    } else {
+        f32::NEG_INFINITY
+    }
 }
 
 impl Launcher {
@@ -252,32 +306,18 @@ impl Launcher {
     /// status bar. It fades out below, and is drawn on the page's own layer after the page: the bar is over
     /// it, the page and its focus ring under it.
     pub(super) fn paint_ground(&self, page: &Ui) {
-        const FADE: f32 = 16.0;
         let ctx = page.ctx();
-        let end = if Form::of(ctx) == Form::Phone {
-            safe_area::safe_area(ctx).top
-        } else {
-            frame::bar_end(ctx)
-        };
+        // Nothing passes beneath a bar that goes with the page.
+        if frame::bar_slides(ctx) {
+            return;
+        }
+        let end = ground_end(ctx);
         if self.page_scrolled <= GROUND_FROM || end <= 0.0 {
             return;
         }
         let screen = ctx.content_rect();
-        let canvas = frame::canvas(ctx);
         let ground = screen.with_max_y(screen.top() + end);
-        let painter = ctx.layer_painter(page.layer_id());
-        painter.rect_filled(ground, 0.0, canvas);
-        let mut fade = egui::epaint::Mesh::default();
-        for (y, color) in [
-            (ground.bottom(), canvas),
-            (ground.bottom() + FADE, Color32::TRANSPARENT),
-        ] {
-            fade.colored_vertex(pos2(ground.left(), y), color);
-            fade.colored_vertex(pos2(ground.right(), y), color);
-        }
-        fade.add_triangle(0, 1, 2);
-        fade.add_triangle(1, 3, 2);
-        painter.add(fade);
+        lay_ground(&ctx.layer_painter(page.layer_id()), ground);
     }
 
     /// The bar, in an area above the page: the page scrolls beneath it, and the pointer and the focus
@@ -312,7 +352,8 @@ impl Launcher {
                 (screen.right() - right).max(screen.left() + left + 120.0),
                 screen.top() + band.max,
             ),
-        );
+        )
+        .translate(vec2(0.0, -self.bar_slid(&ctx)));
         egui::Area::new(Id::unique("top-bar"))
             .accessibility_parent(page.unique_id())
             .order(egui::Order::Middle)
@@ -326,6 +367,16 @@ impl Launcher {
                 ui.set_min_size(bar.size());
                 self.wide_bar(ui, bar, form, view, logo, blocked, commands);
             });
+    }
+
+    /// How far the bar is up with the page. It keeps its place over the page's first row wherever that is, so
+    /// Up never finds it before a row in between.
+    fn bar_slid(&self, ctx: &egui::Context) -> f32 {
+        if frame::bar_slides(ctx) {
+            self.page_scrolled
+        } else {
+            0.0
+        }
     }
 
     /// The row on top of a phone's Games and Work, which scrolls with them: the PC picker at the start, Search
@@ -344,7 +395,7 @@ impl Launcher {
             rect
         });
         let search = square(end, bar);
-        let split = splits_screen(self.tv, view);
+        let split = splits_screen(self, view);
         let split_w = if split { GAP + bar.height() } else { 0.0 };
         let room = search.left() - GAP - bar.left() - split_w;
         let width = self.picker_width(ui, view).min(room);
@@ -433,7 +484,7 @@ impl Launcher {
             } else {
                 0.0
             },
-            split: if splits_screen(self.tv, view) {
+            split: if splits_screen(self, view) {
                 GAP + bar.height()
             } else {
                 0.0
@@ -481,7 +532,7 @@ impl Launcher {
             .collect();
         if let Some(slot) = current.map(|n| slots[n]) {
             let key = Id::unique(("bar-mark", fit.words, fit.icons, places.len()));
-            paint_mark(ui, key, slot, t::RADIUS_CONTROL);
+            paint_mark(ui, key, slot, self.bar_slid(ui.ctx()), t::RADIUS_CONTROL);
         }
         for (n, (place, slot)) in places.iter().zip(&slots).enumerate() {
             let on = current == Some(n);
@@ -552,7 +603,7 @@ impl Launcher {
         if quit.is_some() || help.is_some() {
             end -= GAP / 2.0;
         }
-        let split = splits_screen(self.tv, view).then(|| {
+        let split = splits_screen(self, view).then(|| {
             let rect = square(end, bar);
             end = rect.left() - GAP;
             rect
@@ -630,7 +681,7 @@ impl Launcher {
             if !work && self.screen != Screen::Home {
                 self.go_destination(Screen::Home, commands);
             } else {
-                self.page_to_top = true;
+                self.page_to_top = ToTop::Glide;
             }
         } else if here && let Some(host) = self.work_offer {
             self.select_side(ui, host, work, commands);
@@ -646,7 +697,7 @@ impl Launcher {
         // Focus moved by the arrow keys never reads as gained: a new key is what tells.
         if response.has_focus() && self.focused_key.as_deref() != Some(key) {
             self.focused_key = Some(key.to_owned());
-            self.page_to_top = true;
+            self.page_to_top = ToTop::Glide;
         }
         if self.restore_key.as_deref() == Some(key) {
             self.restore_key = None;

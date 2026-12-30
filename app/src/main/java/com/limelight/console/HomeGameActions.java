@@ -53,6 +53,7 @@ final class HomeGameActions {
     }
 
     private final Host host;
+    final PauseAndPlay pauseAndPlay = new PauseAndPlay();
     /** A "which PC?" question is pending; further taps on games wait for its answer. */
     private boolean choosing;
 
@@ -79,7 +80,9 @@ final class HomeGameActions {
     }
 
     /** Starts or resumes the game from the hero; a game that needs its page first opens that. */
-    void playHero(HomeModel.GameCard card) {
+    void playHero(HomeModel.GameCard card) { playHero(card, true); }
+
+    private void playHero(HomeModel.GameCard card, boolean offerPause) {
         Activity activity = host.activity();
         ComputerDetails pc = host.feed().host(card.hostUuid);
         if (HomeHero.opensPage(card, pc)) {
@@ -98,11 +101,15 @@ final class HomeGameActions {
         }
         NvApp app = CoverLoaders.appOf(card.title, page.appId, page.source);
         if (card.source != null && !GameAction.sameApp(CoverLoaders.appOf(card.source.title, page.appId, card.source), page.app())
-                || card.badge != HomeModel.Badge.NONE && !page.stillRunning(page.app(), pc)) {
+                || card.badge != HomeModel.Badge.NONE && !page.stillRunning(page.app(), pc)
+                        && HomeHero.playingOn(card, pc, host.shownSnapshot()) == null) {
             GameAction.allowed(activity, R.string.library_replace_changed);
             host.invalidateAndReload();
             return;
         }
+        if (offerPause && pauseAndPlay.ask(activity, host.feed(), host.worker(), pc, app, page.otherRunningTitle,
+                () -> HomeHero.modelOf(card, host.feed().host(card.hostUuid), host.shownSnapshot()).app(),
+                () -> playHero(card, false))) return;
         PlayPlan plan = HomeHero.planOf(page, app, pc);
         if (plan.kind == PlayPlan.Kind.START) {
             host.play(app, pc, card.badge == HomeModel.Badge.NONE ? LaunchSource.CONSOLE_PLAY : LaunchSource.CONSOLE_RESUME);
@@ -157,7 +164,7 @@ final class HomeGameActions {
                 : R.string.applist_quit_confirmation, () -> {
             ComputerDetails current = host.feed().host(card.hostUuid);
             int issue = shown.problem(current, host.feed().binder(), true);
-            if (issue == 0 && (!shown.sameSession(current)
+            if (issue == 0 && (!shown.sameQuit(current, app)
                     || !HomeHero.modelOf(card, current, host.shownSnapshot()).stillRunning(app, current))) {
                 issue = R.string.library_replace_changed;
             }
@@ -176,7 +183,7 @@ final class HomeGameActions {
         ComputerDetails current = host.feed().host(card.hostUuid);
         int issue = shown.problem(current, host.feed().binder(), true);
         if (issue == 0) {
-            issue = !shown.sameSession(current) ? R.string.library_replace_changed
+            issue = !shown.sameQuit(current, app) ? R.string.library_replace_changed
                     : HomeHero.modelOf(card, current, read).quitProblem(app, current);
         }
         endUnless(issue, app, current);
@@ -275,6 +282,11 @@ final class HomeGameActions {
             labels.add(activity.getString(R.string.play_link_copy));
             actions.add(() -> PlayLinks.copy(activity, linked, card.source, card.appId, card.title));
         }
+        if (GameShortcut.offered(activity, linked, CoverLoaders.appOf(card.title, card.appId, card.source), card.source)) {
+            labels.add(activity.getString(R.string.applist_menu_scut));
+            actions.add(() -> GameShortcut.create(activity, host.feed().host(card.hostUuid),
+                    CoverLoaders.appOf(card.title, card.appId, card.source), card.source));
+        }
         if (!copies.isEmpty()) {
             labels.add(hiding);
             actions.add(() -> setHidden(copies, hide));
@@ -336,6 +348,7 @@ final class HomeGameActions {
                 repo.setFavourite(card.hostUuid, card.hostName, key, card.appId, card.title, starred);
                 HomeModel next = HomeModel.of(repo.cached(hosts), online, HomeModel.launchDenied(hosts), hostFilter).sorted(view);
                 activity.runOnUiThread(() -> {
+                    FrontendSync.favouritesChanged(activity, host.feed().host(card.hostUuid));
                     if (activity.isFinishing() || activity.isDestroyed()) {
                         return;
                     }

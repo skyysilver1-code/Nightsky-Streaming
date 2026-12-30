@@ -3,7 +3,8 @@
 use serde::Deserialize;
 
 use super::{
-    DEADZONE, DISPLAY_SCALES, FramePacing, MIC_GAIN, MIC_GAIN_STEP, RENDER_SCALE, Settings,
+    DEADZONE, DISPLAY_SCALES, FramePacing, MIC_GAIN, MIC_GAIN_STEP, NativeDecoding, RENDER_SCALE,
+    Settings,
 };
 
 pub(super) fn render_scale<'de, D: serde::Deserializer<'de>>(
@@ -41,7 +42,7 @@ pub(super) fn mcp_max_actions_per_sec<'de, D: serde::Deserializer<'de>>(
 impl Settings {
     /// What every load does to settings saved by an earlier version. Idempotent.
     pub(crate) fn migrate(&mut self) {
-        self.settings_version = self.settings_version.max(6);
+        self.settings_version = self.settings_version.max(7);
         normalize_values(&mut SettingsValues(self));
     }
 }
@@ -52,9 +53,9 @@ impl Settings {
 /// 8.1.1 (`overlay_opacity` -> `overlay_panel_opacity`), runs one-time default
 /// transitions (`auto_reconnect`, `ui_zoom` 100% -> Auto, `mouse_mode` Capture -> Automatic, and
 /// `hide_connection_warnings` false -> true, `wifi_keepawake` true -> false, and on a Mac with Apple
-/// silicon `pyrowave_decoder` Cpu -> Gpu) using `settings_version`, notes a Low latency frame pacing
-/// that may only be the old default, and drops retired keys so old files load cleanly without
-/// `.bad` backups.
+/// silicon `pyrowave_decoder` Cpu -> Gpu, and on an Apple TV `games_outside` false -> true) using
+/// `settings_version`, notes a Low latency frame pacing that may only be the old default, and drops
+/// retired keys so old files load cleanly without `.bad` backups.
 pub(super) fn migrate_raw_settings(values: &mut serde_json::Map<String, serde_json::Value>) {
     let version = values
         .get("settings_version")
@@ -132,7 +133,35 @@ pub(super) fn migrate_raw_settings(values: &mut serde_json::Map<String, serde_js
         }
         values.insert("settings_version".to_owned(), 6.into());
     }
+    if version < 7 {
+        if cfg!(target_os = "tvos") {
+            games_on_the_top_shelf(values);
+        }
+        values.insert("settings_version".to_owned(), 7.into());
+    }
     fold_earlier_keys(values);
+    // A saved Off may be a deliberate opt-out. Only a missing choice gets the new default.
+    let new_default = !values.contains_key("native_decoding");
+    values
+        .entry("native_decoding")
+        .or_insert_with(|| serde_json::json!(NativeDecoding::Automatic));
+    let tell = new_default && cfg!(target_os = "linux");
+    values.entry("native_decoders_note").or_insert(tell.into());
+}
+
+/// Preserve the legacy switch in every layer. A saved three-way choice wins.
+fn fold_native_decoders(values: &mut serde_json::Map<String, serde_json::Value>) {
+    let saved = values.remove("native_decoders");
+    if let Some(on) = saved.and_then(|value| value.as_bool()) {
+        let choice = if on {
+            NativeDecoding::On
+        } else {
+            NativeDecoding::Off
+        };
+        values
+            .entry("native_decoding")
+            .or_insert_with(|| serde_json::json!(choice));
+    }
 }
 
 /// The CPU was a Mac's PyroWave decoder up to 8.1.2 and every save wrote it with all settings, so a
@@ -141,6 +170,14 @@ pub(super) fn migrate_raw_settings(values: &mut serde_json::Map<String, serde_js
 pub(super) fn pyrowave_on_the_gpu(values: &mut serde_json::Map<String, serde_json::Value>) {
     if let Some(decoder) = values.get_mut("pyrowave_decoder").filter(|d| *d == "Cpu") {
         *decoder = "Gpu".into();
+    }
+}
+
+/// An Apple TV had no row for `games_outside` before the Top Shelf, but every save wrote it with all
+/// settings, so a saved off was never chosen and becomes on once.
+pub(super) fn games_on_the_top_shelf(values: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(shown) = values.get_mut("games_outside") {
+        *shown = true.into();
     }
 }
 
@@ -177,7 +214,31 @@ pub(super) fn fold_earlier_keys(values: &mut serde_json::Map<String, serde_json:
     fold_lower_bitrate(values);
     fold_overlay_opacity(values);
     fold_ultra(values);
+    fold_native_decoders(values);
+    fold_disable_rumble(values);
     drop_retired_keys(values);
+}
+
+/// Folds retired `disable_rumble` into `rumble_feel` across every layer (matching Android's
+/// `FoldedChoice.VIBRATION`). `disable_rumble: true` sets `rumble_feel = "off"`;
+/// `disable_rumble: false` preserves any saved `rumble_feel` in the layer or defaults to
+/// `"standard"` so an override re-enabling vibration overrides a global `Off`.
+fn fold_disable_rumble(values: &mut serde_json::Map<String, serde_json::Value>) {
+    match values
+        .remove("disable_rumble")
+        .and_then(|value| value.as_bool())
+    {
+        Some(true) => {
+            values.insert("rumble_feel".to_owned(), serde_json::Value::from("off"));
+        }
+        Some(false) if !values.contains_key("rumble_feel") => {
+            values.insert(
+                "rumble_feel".to_owned(),
+                serde_json::Value::from("standard"),
+            );
+        }
+        _ => {}
+    }
 }
 
 /// Beside a frame pacing of "Latency" in the files: it is Ultra low latency.
@@ -271,6 +332,16 @@ fn fold_overlay_opacity(values: &mut serde_json::Map<String, serde_json::Value>)
 fn drop_retired_keys(values: &mut serde_json::Map<String, serde_json::Value>) {
     for entry in nightjar_policy::settings_catalog_gen::DESKTOP_RETIRED_KEYS {
         values.remove(entry.key);
+    }
+}
+
+/// Removes the desktop-only client command keys from a layer where they must never be kept
+/// (named profiles and shared files).
+pub(super) fn strip_client_commands(layer: &mut serde_json::Value) {
+    if let Some(values) = layer.as_object_mut() {
+        for key in nightjar_policy::client_commands::KEYS {
+            values.remove(key);
+        }
     }
 }
 

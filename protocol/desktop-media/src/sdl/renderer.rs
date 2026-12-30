@@ -180,6 +180,43 @@ pub fn sdr_layer(renderer: *mut SDL_Renderer) -> Option<std::ptr::NonNull<std::f
     (!renderer_linear(renderer)).then_some(layer)
 }
 
+/// The middle of a display in SDL's global points, by which CoreGraphics finds it too.
+#[cfg(target_os = "macos")]
+pub fn display_middle(display: SDL_DisplayID) -> Option<(f64, f64)> {
+    let mut bounds = SDL_Rect::default();
+    // SAFETY: a display query with a valid out-pointer.
+    unsafe { SDL_GetDisplayBounds(display, &mut bounds) }.then(|| {
+        (
+            f64::from(bounds.x) + f64::from(bounds.w) / 2.0,
+            f64::from(bounds.y) + f64::from(bounds.h) / 2.0,
+        )
+    })
+}
+
+/// Has an SDR picture's Metal layer name the color space of the display its window is on, where that
+/// is done (`mac_color_space::NAMED`), with a line in the log for every change. A display that tells
+/// none leaves the layer without a name: the last display's would change the colors.
+#[cfg(target_os = "macos")]
+pub fn follow_display_colors(renderer: *mut SDL_Renderer) {
+    use crate::mac_color_space::{ColorSpace, NAMED};
+    if !NAMED {
+        return;
+    }
+    let Some(layer) = sdr_layer(renderer) else {
+        return;
+    };
+    // SAFETY: a live renderer on the main thread, which draws into its layer.
+    unsafe {
+        let display = SDL_GetDisplayForWindow(SDL_GetRenderWindow(renderer));
+        let wanted = display_middle(display).and_then(|(x, y)| ColorSpace::of_display_at(x, y));
+        if ColorSpace::of_layer(layer) != wanted {
+            ColorSpace::set(wanted.as_ref(), layer);
+            let name = wanted.map_or_else(|| "none".to_owned(), |space| space.name());
+            eprintln!("nightjar: the picture has its display's color space: {name}");
+        }
+    }
+}
+
 /// Reclaims any deferred timed-out native Vulkan decode sessions attached to `renderer`'s shared
 /// GPU device. Returns `true` when the device has no unresolved deferred decode resources and is
 /// safe to destroy.
@@ -196,7 +233,8 @@ pub unsafe fn reclaim_renderer_device(renderer: *mut SDL_Renderer) -> bool {
             if let Ok(sdl) =
                 unsafe { crate::stream::pyrowave_sdk::zero_copy::SdlVulkan::of_device(gpu) }
             {
-                return crate::native_decode::reclaim_deferred_vulkan_device(sdl.device);
+                return !crate::stream::pyrowave_sdk::device_stalled(sdl.device)
+                    && crate::native_decode::reclaim_deferred_vulkan_device(sdl.device);
             }
         }
     }
@@ -474,7 +512,12 @@ pub fn create_renderer_with(window: *mut SDL_Window, shaders: bool, _: bool) -> 
             SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, c"metal".as_ptr());
             SDL_SetBooleanProperty(props, SDL_PROP_RENDERER_CREATE_GPU_SHADERS_MSL_BOOLEAN, true);
         }
-        if HDR_STREAM.load(std::sync::atomic::Ordering::Relaxed) {
+        let hdr = HDR_STREAM.load(std::sync::atomic::Ordering::Relaxed);
+        // Apple TV: HDR goes out of the Metal renderer alone, on a TV that can show it; anything
+        // else asks for SDR output.
+        #[cfg(target_os = "tvos")]
+        let hdr = super::tv_hdr::prepare(window, !shaders && hdr);
+        if hdr {
             SDL_SetNumberProperty(props, SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER, SDL_COLORSPACE_SRGB_LINEAR.0.into());
         }
         // iPhone Duo: an HDR stream keeps its white at full brightness and only its highlights bend
@@ -487,6 +530,8 @@ pub fn create_renderer_with(window: *mut SDL_Window, shaders: bool, _: bool) -> 
         SDL_SetBooleanProperty(SDL_GetWindowProperties(window), HIGHLIGHT_SHOULDER.as_ptr(), shoulder);
         let mut renderer = SDL_CreateRendererWithProperties(props);
         if renderer.is_null() && !shaders {
+            #[cfg(target_os = "tvos")]
+            let _ = super::tv_hdr::prepare(window, false);
             eprintln!("nightjar: Metal renderer unavailable ({}); trying SDL's default SDR renderer", super::error());
             SDL_ClearProperty(props, SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER);
             SDL_ClearProperty(props, SDL_PROP_RENDERER_CREATE_NAME_STRING);
@@ -504,6 +549,10 @@ pub fn create_renderer_with(window: *mut SDL_Window, shaders: bool, _: bool) -> 
             && crate::mac_layer::leave_hdr(layer)
         {
             eprintln!("nightjar: the window's picture is back from HDR");
+        }
+        #[cfg(target_os = "macos")]
+        if !renderer.is_null() {
+            follow_display_colors(renderer);
         }
         renderer
     }
@@ -540,11 +589,58 @@ pub fn create_renderer_with(window: *mut SDL_Window, gpu: bool, vulkan_video: bo
     create_renderer_for(window, gpu, pyrowave, vulkan_video)
 }
 
+/// Whether the next GPU renderers' device shall have NVIDIA's optical flow, for frame generation:
+/// only with the chip's own search chosen (`Method::tries`), so that without it the device is the one it
+/// always was.
+static OPTICAL_FLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn want_optical_flow(wanted: bool) {
+    OPTICAL_FLOW.store(wanted, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the last renderer was asked to have it, or would not have got it.
+// Unix (Linux, and macOS under tests): as the request in `create_renderer_for`.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+static FLOW_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the renderer that is made now is to have it.
+// Unix (Linux, and macOS under tests): as above.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn asks_for_flow(gpu: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let asks = gpu && OPTICAL_FLOW.load(Relaxed);
+    FLOW_ASKED.store(asks, Relaxed);
+    asks
+}
+
+/// Whether the GPU renderer has no optical flow only because it was made before that was wanted: made
+/// anew it gets it. Asks Vulkan for its cards, once a renderer.
+#[cfg(target_os = "linux")]
+pub fn optical_flow_missing() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let missing =
+        !FLOW_ASKED.load(Relaxed) && crate::stream::pyrowave_sdk::zero_copy::flow_devices();
+    if !missing {
+        FLOW_ASKED.store(true, Relaxed);
+    }
+    missing
+}
+
+/// The Vulkan requests a GPU renderer is tried with in turn, each with optical flow or without: none
+/// where neither a decoder (`shared`) nor frame generation (`flow`) needs anything of its device.
+#[cfg(any(target_os = "linux", test))]
+fn requests(shared: bool, flow: bool) -> impl Iterator<Item = bool> {
+    [flow.then_some(true), shared.then_some(false)]
+        .into_iter()
+        .flatten()
+}
+
 /// `create_renderer`, on Linux with `pyrowave` asking for the Vulkan features PyroWave's GPU decoder
 /// needs and, apart from them, with `vulkan_video` the video extensions and decode queues FFmpeg's
-/// Vulkan video needs, to decode on the renderer's own device (`zero_copy.rs`, `vulkan_video.rs`).
-/// When the devices lack what is asked for, or the renderer cannot be made with it, it is made as
-/// without either, and the reason is logged.
+/// Vulkan video needs, to decode on the renderer's own device (`zero_copy.rs`, `vulkan_video.rs`),
+/// and, with either or without, for optical flow (`want_optical_flow`). When the devices lack what
+/// is asked for, or the renderer cannot be made with it, it is made as without either, and the
+/// reason is logged.
 #[cfg(any(
     not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
     test
@@ -558,15 +654,15 @@ pub fn create_renderer_for(
     *GPU_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // Unix (Linux, and macOS under tests): Vulkan zero-copy request for PyroWave and Vulkan video.
     #[cfg(unix)]
-    if gpu && (pyrowave || vulkan_video) {
+    for flow in requests(gpu && (pyrowave || vulkan_video), asks_for_flow(gpu)) {
         use crate::stream::pyrowave_sdk::zero_copy;
-        match zero_copy::RendererRequest::new(pyrowave, vulkan_video) {
+        match zero_copy::RendererRequest::new(pyrowave, vulkan_video, flow) {
             Ok(mut request) => {
                 let video = request.video();
                 // The request outlives the call, which copies what it needs of it.
                 // PyroWave's compute queue only with the setting on (`queue::async_compute`).
                 let compute_queue = request.pyrowave() && crate::stream::pyrowave_sdk::queue::async_compute();
-                let renderer = make_renderer(window, gpu, request.options(), !video.usable().is_empty(), compute_queue);
+                let renderer = make_renderer(window, gpu, request.options(), !video.usable().is_empty(), compute_queue, request.flow());
                 // SAFETY: A live renderer made with the request.
                 if !renderer.is_null() && unsafe { request.mark(renderer) } {
                     return renderer;
@@ -574,14 +670,24 @@ pub fn create_renderer_for(
                 let why = if renderer.is_null() { super::error() } else { format!("it draws with {:?}", renderer_name(renderer)) };
                 // SAFETY: Made above, unused.
                 if !renderer.is_null() { let _ = unsafe { crate::sdl::destroy_renderer(renderer) }; }
+                if request.flow() {
+                    eprintln!("nightjar: frame generation: the GPU renderer cannot be made with NVIDIA optical flow ({why})");
+                    continue;
+                }
                 let extensions: Vec<_> = video.names().iter().map(|name| name.to_string_lossy()).collect();
                 zero_copy::note(&format!("the GPU renderer cannot be made with the Vulkan features {:?} and the video extensions {extensions:?} ({why}), so PyroWave GPU decoding will read its planes back and Vulkan video is not used", request.features().names()));
+                break;
             }
-            Err(why) => zero_copy::note(&format!("the GPU renderer is made without PyroWave's Vulkan features or Vulkan video, so PyroWave GPU decoding will read its planes back and Vulkan video is not used: {why}")),
+            Err(why) => {
+                if pyrowave || vulkan_video {
+                    zero_copy::note_without_halves(&why);
+                }
+                break;
+            }
         }
     }
     let _ = (pyrowave, vulkan_video);
-    make_renderer(window, gpu, std::ptr::null_mut(), false, false)
+    make_renderer(window, gpu, std::ptr::null_mut(), false, false, false)
 }
 
 /// Why the last GPU renderer asked for could not be made, when [`create_renderer_for`] made
@@ -596,7 +702,8 @@ pub fn gpu_renderer_failure() -> Option<String> {
 /// `window` must be live and `vulkan` null or valid for the call. With `vulkan`, a GPU renderer
 /// that cannot be made is not replaced by another kind; `decode_queues` asks the patched SDL for
 /// its extra video decode queues (`vulkan_video::DECODE_QUEUES_PROPERTY`), `compute_queue` for
-/// one more queue for PyroWave's decodes (`zero_copy::COMPUTE_QUEUE_PROPERTY`).
+/// one more queue for PyroWave's decodes (`zero_copy::COMPUTE_QUEUE_PROPERTY`), `optical_flow` for
+/// frame generation's (`zero_copy::OPTICAL_FLOW_PROPERTY`).
 #[cfg(any(
     not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
     test
@@ -607,6 +714,7 @@ fn make_renderer(
     vulkan: *mut SDL_GPUVulkanOptions,
     decode_queues: bool,
     compute_queue: bool,
+    optical_flow: bool,
 ) -> *mut SDL_Renderer {
     // SAFETY: The window is live, `vulkan` null or valid, and all property strings are static.
     unsafe {
@@ -626,9 +734,14 @@ fn make_renderer(
         if compute_queue {
             SDL_SetBooleanProperty(props, crate::stream::pyrowave_sdk::zero_copy::COMPUTE_QUEUE_PROPERTY.as_ptr(), true);
         }
+        // Unix (Linux, and macOS under tests): patched SDL property for the optical flow queue.
+        #[cfg(unix)]
+        if optical_flow {
+            SDL_SetBooleanProperty(props, crate::stream::pyrowave_sdk::zero_copy::OPTICAL_FLOW_PROPERTY.as_ptr(), true);
+        }
         // Windows (non-Unix): extra Vulkan decode/compute queue properties are Unix-only.
         #[cfg(not(unix))]
-        let _ = (decode_queues, compute_queue);
+        let _ = (decode_queues, compute_queue, optical_flow);
         SDL_SetPointerProperty(
             props,
             SDL_PROP_RENDERER_CREATE_WINDOW_POINTER,
@@ -718,6 +831,23 @@ fn make_renderer(
 
 #[cfg(test)]
 mod driver_tests {
+    #[test]
+    fn optical_flow_is_requested_with_the_decoders_needs_or_alone() {
+        let asked = |shared, flow| super::requests(shared, flow).collect::<Vec<_>>();
+        assert_eq!(
+            asked(false, true),
+            [true],
+            "software decoding, without PyroWave's library"
+        );
+        assert_eq!(
+            asked(true, true),
+            [true, false],
+            "without it where the renderer cannot be made so"
+        );
+        assert_eq!(asked(true, false), [false]);
+        assert!(asked(false, false).is_empty());
+    }
+
     /// The crash guard's file keeps one line: a driver's multi-line text matches itself next time.
     #[test]
     fn a_drivers_text_goes_on_one_line() {

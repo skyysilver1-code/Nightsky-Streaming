@@ -50,6 +50,8 @@ public final class NightjarConsoleJni {
 
     // Favourites, recents, hidden state & cleanup
     public static native boolean repoSetFavourite(long handle, String entryJson, boolean starred);
+    public static native int repoPrepareFavouritesExport(long handle, boolean confirmEmpty);
+    public static native String repoStarredIndices(long handle, String candidates);
     public static native boolean repoIsFavourite(
             long handle,
             String hostId,
@@ -76,7 +78,7 @@ public final class NightjarConsoleJni {
             String hostId,
             String shownJson,
             String hiddenJson);
-    public static native boolean repoHasAnyLibrary(String baseDir);
+    public static native boolean repoHasAnyLibrary(String baseDir, String excludedHostsJson);
     public static native boolean repoHasLibrary(String baseDir, String hostId);
     public static native String repoFindCachedLibraryCover(
             String baseDir,

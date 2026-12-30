@@ -12,6 +12,7 @@ import com.limelight.binding.input.pad.PadLayout;
 import com.limelight.binding.input.pad.PadLayoutKeys;
 import com.limelight.binding.input.pad.PadNamedPresets;
 import com.limelight.binding.input.pad.PadTouchZone;
+import com.limelight.binding.input.pad.PadPictures;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -59,6 +60,56 @@ public class TouchPresetTransferTest {
 
     private static String row(String id, String layout) {
         return new JSONArray().put(id).put("Name").put(42).put(layout).put(JSONObject.NULL).toString();
+    }
+
+    private static String picture() {
+        android.graphics.Bitmap image = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.ARGB_8888);
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, bytes);
+        return android.util.Base64.encodeToString(bytes.toByteArray(), android.util.Base64.NO_WRAP);
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void aSliderCannotExportThePictureFromItsPreviousButton() throws Exception {
+        String encoded = picture();
+        String id = PadPictures.id(encoded);
+        PadCustomButton button = new PadCustomButton("throttle");
+        button.setPicture(id);
+        button.setSlider(PadCustomButton.Axis.LT, true, false);
+        PadLayout layout = new PadLayout();
+        layout.addCustomButton(button);
+        PadNamedPresets.create(store, "Throttle", true, layout);
+        // Another layout on this device still uses the picture.
+        store.edit().putString(PadPictures.PREFIX + id, encoded).commit();
+        String file = TouchPresetTransfer.export(store, password);
+        store.edit().clear().commit();
+        TouchPresetTransfer.prepare(store, file, password).apply(store);
+        assertFalse(store.contains(PadPictures.PREFIX + id));
+        String preset = PadNamedPresets.findByName(store, "Throttle").id;
+        assertFalse(PadNamedPresets.readLayout(store, preset, true).serialize().contains(id));
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void onlyReferencedThumbnailsTravelWithAPreset() throws Exception {
+        String encoded = picture();
+        PadCustomButton button = new PadCustomButton("fire");
+        button.setPicture(PadPictures.id(encoded));
+        PadLayout layout = new PadLayout();
+        layout.addCustomButton(button);
+        PadNamedPresets.create(store, "Pictures", true, layout);
+        String key = PadPictures.PREFIX + button.pictureId();
+        store.edit().putString(key, encoded).putString(PadPictures.PREFIX + "other", "private").commit();
+        String file = TouchPresetTransfer.export(store, password);
+        store.edit().clear().commit();
+        TouchPresetTransfer.Preview preview = TouchPresetTransfer.prepare(store, file, password);
+        assertTrue(store.getAll().isEmpty());
+        preview.apply(store);
+        assertEquals(encoded, store.getString(key, null));
+        assertFalse(store.contains(PadPictures.PREFIX + "other"));
+        String id = PadNamedPresets.findByName(store, "Pictures").id;
+        assertEquals(layout.serialize(), PadNamedPresets.readLayout(store, id, true).serialize());
     }
 
     @Test

@@ -18,6 +18,7 @@ import android.preference.PreferenceManager;
 import com.limelight.PcView;
 import com.limelight.ShortcutTrampoline;
 import com.limelight.computers.ComputerDatabaseManager;
+import com.limelight.computers.ComputerManagerService;
 import com.limelight.console.AllGamesActivity;
 import com.limelight.nativeapi.ConsoleRepository;
 import com.limelight.nativeapi.ConsoleSnapshot;
@@ -27,6 +28,8 @@ import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.http.PlayLink;
+import com.limelight.nvstream.jni.Json;
+import com.limelight.nvstream.jni.NightjarHttpJni;
 import com.limelight.pin.PinGate;
 import com.limelight.pin.PinStore;
 import com.limelight.preferences.LinkGate;
@@ -87,6 +90,7 @@ public class GamesOutsideTest {
 
     @After
     public void forget() {
+        GamesOutside.forgetHost(PC);
         PinGate.resetForTests();
         PinStore.clearForTests(RuntimeEnvironment.getApplication());
         ConsoleRepository.resetForTests();
@@ -183,6 +187,61 @@ public class GamesOutsideTest {
         pc.pairState = PairingManager.PairState.PAIRED;
         pc.state = ComputerDetails.State.OFFLINE;
         return pc;
+    }
+
+    @Test
+    public void aPollCanWithholdCardsWithoutLosingTheOptInOrHistory() {
+        wanted(true);
+        ConsoleRepository.recordLaunch(app, PC, 7, "Hades", HADES, 1_700_000_000_000L);
+        GamesOutside.sync(app);
+        assertEquals(1, iconGames().size());
+
+        ComputerDetails answer = paired();
+        answer.state = ComputerDetails.State.ONLINE;
+        answer.permission = ComputerDetails.PERMISSION_VIEW;
+        GamesOutside.hostAnswered(answer);
+        GamesOutside.sync(app);
+        assertTrue(iconGames().isEmpty());
+        assertTrue(GamesOutside.allowed(app));
+        assertEquals(1, ConsoleRepository.loadRecents(app).size());
+
+        answer.permission = ComputerDetails.PERMISSION_LAUNCH;
+        GamesOutside.hostAnswered(answer);
+        GamesOutside.sync(app);
+        assertEquals("Hades", iconGames().get(0).getShortLabel().toString());
+    }
+
+    @Test
+    public void aFailedPollStillMarkedOnlineCannotClearTheLastDenial() {
+        wanted(true);
+        ConsoleRepository.recordLaunch(app, PC, 7, "Hades", HADES, 1_700_000_000_000L);
+        ComputerManagerService manager = Robolectric.buildService(ComputerManagerService.class).get();
+        String xml = "<root status_code=\"200\"><uniqueid>" + PC + "</uniqueid><PairStatus>1</PairStatus></root>";
+        Json.Obj reply = Json.parseObject(NightjarHttpJni.parseServerInfoXml(xml, 47989, false)).getObject("ok");
+        poll(manager, "ONLINE", reply.put("permission", ComputerDetails.PERMISSION_VIEW));
+        GamesOutside.sync(app);
+        assertTrue(iconGames().isEmpty());
+
+        // The retry first keeps ONLINE, then the PC goes offline. Neither is a new answer.
+        for (String state : new String[] {"ONLINE", "OFFLINE"}) {
+            ComputerDetails failed = poll(manager, state, null);
+            assertEquals(ComputerDetails.State.valueOf(state), failed.state);
+            assertEquals(-1, failed.permission);
+            GamesOutside.sync(app);
+            assertTrue(state, iconGames().isEmpty());
+        }
+
+        ComputerDetails legacy = poll(manager, "ONLINE", reply.put("permission", null));
+        assertEquals(-1, legacy.permission);
+        GamesOutside.sync(app);
+        assertEquals("Hades", iconGames().get(0).getShortLabel().toString());
+    }
+
+    private ComputerDetails poll(ComputerManagerService manager, String state, Json.Obj reply) {
+        Json.Obj snapshot = Json.obj().put("uuid", PC).put("state", state).put("paired", true)
+                .put("capabilities_json", NativeApiFixtures.NATIVE_CAPS.toJson()).put("server_info", reply);
+        return ReflectionHelpers.callInstanceMethod(manager, "acceptPollSnapshot",
+                ReflectionHelpers.ClassParameter.from(Json.Obj.class, snapshot));
     }
 
     @Test

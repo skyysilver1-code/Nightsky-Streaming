@@ -486,7 +486,7 @@ impl VideoTexture {
     /// Pools Metal `SDL_Texture` wrappers per VideoToolbox `IOSurfaceID` (up to 16 entries).
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn ensure_videotoolbox(
+    pub(super) unsafe fn ensure_videotoolbox(
         &mut self,
         renderer: *mut SDL_Renderer,
         format: SDL_PixelFormat,
@@ -783,6 +783,9 @@ impl VideoTexture {
         ))]
         let last_planes = {
             self.planes_invalidated = false;
+            // A new picture is drawn from its own planes, and the last one if this one fails.
+            #[cfg(target_os = "linux")]
+            self.show_own_planes();
             self.planes_pending.take()
         };
         let uploaded = upload(self);
@@ -830,7 +833,7 @@ impl VideoTexture {
             self.fail(reason.to_owned(), reason.to_owned());
             return false;
         }
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
         self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && info.color_trc == TRC_HLG;
         self.dolby_vision_frame = meta.dolby_vision.is_some();
@@ -984,6 +987,14 @@ impl VideoTexture {
         } {
             self.held = None;
             self.held_vt = Some((buffer, meta));
+            self.moved_buffer.look = Some(super::moved_buffer::Look {
+                format,
+                width: info.width,
+                height: info.height,
+                space,
+                white_level,
+                dynamic_peak,
+            });
             return true;
         }
         false
@@ -1062,37 +1073,57 @@ impl VideoTexture {
                 }
             }
         }
-        // SAFETY: `buffer` is a live retained native 4:4:4 `CVPixelBufferRef` on the
-        // presenting thread; its planes are read only while the guard locks them.
-        let Some(locked) =
-            (unsafe { super::super::macos_vt::native::lock_vt444_planes(buffer.as_ptr()) })
-        else {
-            let reason = "direct VideoToolbox 4:4:4 picture cannot be locked for the plane shader; falling back to FFmpeg";
-            self.fail(reason.to_owned(), reason.to_owned());
-            return false;
-        };
-        plane_info.data[0] = locked.plane0.cast();
-        plane_info.data[1] = locked.plane1.cast();
-        plane_info.linesize[0] = locked.row_bytes[0];
-        plane_info.linesize[1] = locked.row_bytes[1];
         let texture = self.planes_target();
-        // SAFETY: The pass was made on this renderer for pictures shaped like `layout`,
-        // and `plane_info` describes the locked planes covering it; `draw_frame` copies
-        // their rows into its transfer buffer synchronously, before the guard drops.
-        let drawn = unsafe {
-            self.planes
-                .as_mut()
-                .unwrap()
-                .draw_frame(renderer, texture, &plane_info, &parameters)
+        // Prefer zero-copy GPU-to-GPU blit via CVMetalTextureCache on SDL's shared Metal command
+        // queue (no CPU IOSurface lock, no staging buffer memcpy). Falls back to CPU plane lock
+        // only when SDL GPU does not expose its Metal queue/cycle hooks.
+        // SAFETY: `renderer`, `texture`, and `buffer` are live on the presenting thread.
+        let gpu_blitted = unsafe {
+            self.planes.as_mut().unwrap().draw_vt444_metal(
+                renderer,
+                texture,
+                buffer.as_ptr(),
+                &parameters,
+            )
         };
-        drop(locked);
+        let drawn = match gpu_blitted {
+            Ok(true) => Ok(()),
+            Err(error) => Err(error),
+            Ok(false) => {
+                // SAFETY: `buffer` is a live retained native 4:4:4 `CVPixelBufferRef` on the
+                // presenting thread; its planes are read only while the guard locks them.
+                let Some(locked) = (unsafe {
+                    super::super::macos_vt::native::lock_vt444_planes(buffer.as_ptr())
+                }) else {
+                    let reason = "direct VideoToolbox 4:4:4 picture cannot be locked for the plane shader; falling back to FFmpeg";
+                    self.fail(reason.to_owned(), reason.to_owned());
+                    return false;
+                };
+                plane_info.data[0] = locked.plane0.cast();
+                plane_info.data[1] = locked.plane1.cast();
+                plane_info.linesize[0] = locked.row_bytes[0];
+                plane_info.linesize[1] = locked.row_bytes[1];
+                // SAFETY: The pass was made on this renderer for pictures shaped like `layout`,
+                // and `plane_info` describes the locked planes covering it; `draw_frame` copies
+                // their rows into its transfer buffer synchronously, before the guard drops.
+                let res = unsafe {
+                    self.planes
+                        .as_mut()
+                        .unwrap()
+                        .draw_frame(renderer, texture, &plane_info, &parameters)
+                };
+                drop(locked);
+                res
+            }
+        };
         match drawn {
             Ok(()) => {
                 self.planes_drawn(texture, parameters);
                 self.held = None;
-                // `draw_frame` already copied the CVPixelBuffer planes synchronously into the
-                // GPU transfer buffer; do not retain `held_vt` or `can_reuse` tears down and
-                // recreates the RGBA64F texture and `PlanesPass` on every single frame.
+                // Either `draw_vt444_metal` retained `CVPixelBufferRef` on its GPU command buffer
+                // until the blit completes or `draw_frame` copied the planes synchronously; do not
+                // retain `held_vt` or `can_reuse` tears down and recreates the RGBA64F texture and
+                // `PlanesPass` on every single frame.
                 let _ = (buffer, meta);
                 self.held_vt = None;
                 true
@@ -1159,28 +1190,8 @@ impl VideoTexture {
         lease: &std::sync::Arc<crate::native_decode::vk_decode::OutputLease>,
         meta: media::VkMeta,
     ) -> bool {
-        let coded = u32::try_from(meta.coded_width)
-            .ok()
-            .filter(|width| *width > 0)
-            .zip(
-                u32::try_from(meta.coded_height)
-                    .ok()
-                    .filter(|height| *height > 0),
-            );
-        let Some((coded_width, coded_height)) = coded else {
-            let detail = format!(
-                "native Vulkan picture has no usable coded size ({}x{})",
-                meta.coded_width, meta.coded_height
-            );
-            self.fail(detail.clone(), detail);
-            return false;
-        };
         let route = native_picture_route(NativePictureKind::Vk, meta.color_trc);
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, meta.color_trc);
-        self.hdr_frame = hdr && !route.is_hlg();
-        self.hlg_frame = route.is_hlg() && hdr;
-        self.dolby_vision_frame = meta.dolby_vision.is_some();
-        self.centred_chroma = meta.centred_chroma;
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, meta.color_trc);
         // An HDR picture needs no HDR output (`planar_target`'s rule): SDL's
         // tone map brings it into SDR, an HLG one from the display below.
         // SAFETY: The live renderer belongs to the presenting thread.
@@ -1222,28 +1233,25 @@ impl VideoTexture {
             hlg_display.is_some(),
             meta.centred_chroma,
         );
-        let parameters = match hlg_display {
-            Some(display) => [
-                coded_width,
-                coded_height,
-                coded_width,
-                coded_height,
-                display.peak.to_bits(),
-                display.gamma.to_bits(),
-                flags,
-                (display.white / 80.0).to_bits(),
-            ],
-            None => [
-                coded_width,
-                coded_height,
-                coded_width,
-                coded_height,
-                0,
-                3,
-                flags,
-                white_level.to_bits(),
-            ],
+        let Some(parameters) = vk_linux_parameters(
+            (meta.width, meta.height),
+            (meta.coded_width, meta.coded_height),
+            flags,
+            white_level,
+            hlg_display,
+        ) else {
+            let detail = format!(
+                "invalid native Vulkan picture size {}x{} in a {}x{} image",
+                meta.width, meta.height, meta.coded_width, meta.coded_height
+            );
+            self.fail(detail.clone(), detail);
+            return false;
         };
+        let [_, _, coded_width, coded_height, ..] = parameters;
+        self.hdr_frame = hdr && !route.is_hlg();
+        self.hlg_frame = hlg_display.is_some();
+        self.dolby_vision_frame = meta.dolby_vision.is_some();
+        self.centred_chroma = meta.centred_chroma;
         if self
             .pyrowave_format
             .is_some_and(|previous| planar_format_changed(previous, parameters))
@@ -1253,8 +1261,8 @@ impl VideoTexture {
         if !self.ensure_with(
             renderer,
             SDL_PIXELFORMAT_RGBA64_FLOAT,
-            coded_width as i32,
-            coded_height as i32,
+            meta.coded_width,
+            meta.coded_height,
             SDL_COLORSPACE_SRGB_LINEAR,
             white_level,
             // An HLG picture's own peak over its white, which SDL tone maps
@@ -1425,7 +1433,7 @@ impl VideoTexture {
             color_trc: meta.color_trc,
             centred_chroma: meta.centred_chroma,
         };
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
         // SAFETY: The live renderer belongs to the presenting thread.
         let white_level = if hdr {
             unsafe { hdr_white_level(renderer) }
@@ -1656,7 +1664,7 @@ impl VideoTexture {
             color_trc: meta.color_trc,
             centred_chroma: meta.centred_chroma,
         };
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
         // HLG takes the imported route below with `hlg_frame` set — the route
         // an FFmpeg VA-API HLG picture takes on this (OpenGL) renderer. The
         // plane-shader HLG entry (`upload_hlg`, from memory-mapped planes) is
@@ -1792,7 +1800,7 @@ impl VideoTexture {
             color_trc: meta.color_trc,
             centred_chroma: meta.centred_chroma,
         };
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
         let route = native_picture_route(NativePictureKind::Vaapi, info.color_trc);
         // SAFETY: The live renderer belongs to the presenting thread.
         let white_level = if hdr {
@@ -1872,7 +1880,7 @@ impl VideoTexture {
             self.converted_current = false;
         }
         // SDL's HDR headroom and tone mapping are relative to the display's SDR white.
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        let hdr = picture_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
         let white_level = if hdr {
             // SAFETY: The live renderer belongs to the presenting thread.
             unsafe { hdr_white_level(renderer) }
@@ -2142,6 +2150,17 @@ impl VideoTexture {
         }
         self.centred_chroma = source.frame().centred_chroma();
         if let Some(layout) = media::PlanarLayout::of(&info) {
+            #[cfg(target_vendor = "apple")]
+            if info.kind == media::FRAME_YUV420P10 && crate::sdl::renderer_is(renderer, "metal") {
+                // After a hardware failure Metal has no SDL_GPU plane pass. Use its P010 upload.
+                let mut pixels = std::mem::take(&mut self.software_p010);
+                // SAFETY: the live software frame owns all three planes through the copy.
+                let uploaded = unsafe { software_p010(&info, &mut pixels) }.is_some_and(|packed| {
+                    self.upload_nv(renderer, &packed, colorspace_for(&info, hdr), white_level)
+                });
+                self.software_p010 = pixels;
+                return uploaded;
+            }
             return self.upload_planar(renderer, &info, layout, white_level);
         }
         #[cfg(target_os = "linux")]
@@ -2258,6 +2277,14 @@ impl VideoTexture {
                         {
                             self.held = Some(held);
                             self.last_setup = Some(setup);
+                            self.moved_buffer.look = Some(super::moved_buffer::Look {
+                                format,
+                                width: w,
+                                height: h,
+                                space,
+                                white_level,
+                                dynamic_peak: None,
+                            });
                             return true;
                         }
                     }
@@ -2363,6 +2390,7 @@ impl VideoTexture {
             );
             return false;
         };
+        source.frame().mapped_readback(media::Readback::Presenter, &mapped, "DMA-BUF texture import unavailable");
         self.upload_nv(renderer, &mapped.info(), space, white_level)
     }
 
@@ -2394,6 +2422,8 @@ impl VideoTexture {
                 );
                 return false;
             };
+            #[cfg(target_os = "linux")]
+            frame.mapped_readback(media::Readback::Hlg, &mapped, "HLG shader requires CPU planes");
             Some(mapped)
         } else {
             None
@@ -2454,7 +2484,7 @@ impl VideoTexture {
         picture_transfer(
             self.format,
             self.hdr_mode,
-            self.hdr_stream,
+            false, // hdr_frame already includes negotiation for an unspecified transfer.
             self.hdr_frame,
             self.hlg_frame,
         )
@@ -2520,17 +2550,14 @@ impl OpenedD3d12Lease {
         &self,
         lease: &crate::native_decode::d3d12_decode::OutputLease,
     ) -> Result<(), String> {
+        let value = lease.reserve_presenter_read().map_err(|e| e.to_string())?;
         // SAFETY: the live shared fence belongs to this presenter device.
-        if let Err(e) = unsafe {
-            self.context4
-                .Signal(&self.presenter_fence11, lease.presenter_fence_value())
-        } {
+        if let Err(e) = unsafe { self.context4.Signal(&self.presenter_fence11, value) } {
             lease.mark_presenter_signal_failed();
             return Err(format!(
                 "signalling the native D3D12VA presenter fence: {e}"
             ));
         }
-        lease.mark_presenter_copy_signalled();
         // SAFETY: this live immediate context must submit the signal even
         // when there is no subsequent Present to flush it.
         unsafe { self.context.Flush() };
@@ -2911,6 +2938,39 @@ pub(crate) fn vk_format_is_444(format: ash::vk::Format) -> bool {
     )
 }
 
+/// The plane shader clamps bilinear 4:2:0 chroma to the visible picture. Using the
+/// coded extent for that clamp blends padding into the last visible row or column.
+#[cfg(target_os = "linux")]
+fn vk_linux_parameters(
+    (width, height): (i32, i32),
+    (coded_width, coded_height): (i32, i32),
+    flags: u32,
+    white_level: f32,
+    hlg: Option<crate::stream::hlg::HlgDisplay>,
+) -> Option<[u32; 8]> {
+    if !(1..=coded_width).contains(&width) || !(1..=coded_height).contains(&height) {
+        return None;
+    }
+    let (level, operation, white) = match hlg {
+        Some(display) => (
+            display.peak.to_bits(),
+            display.gamma.to_bits(),
+            display.white / 80.0,
+        ),
+        None => (0, 3, white_level),
+    };
+    Some([
+        width as u32,
+        height as u32,
+        coded_width as u32,
+        coded_height as u32,
+        level,
+        operation,
+        flags,
+        white.to_bits(),
+    ])
+}
+
 /// Shader uniform flags word for Linux native Vulkan video plane conversion.
 #[cfg(target_os = "linux")]
 pub(crate) fn vk_linux_flags(
@@ -2930,6 +2990,97 @@ pub(crate) fn vk_linux_flags(
         | (u32::from(hlg) << 7)
         | 256
         | (u32::from(centred_chroma) << 14)
+}
+
+/// Repack low-bit planar Main10 into Metal's high-bit Y and interleaved CbCr.
+/// The three source planes must be readable for their coded size. The result borrows `pixels`.
+#[cfg(any(test, target_vendor = "apple"))]
+unsafe fn software_p010(info: &FrameInfo, pixels: &mut Vec<u16>) -> Option<FrameInfo> {
+    let w = usize::try_from(info.width).ok()?;
+    let h = usize::try_from(info.height).ok()?;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    if w == 0
+        || h == 0
+        || info.data.iter().any(|p| p.is_null())
+        || info
+            .linesize
+            .iter()
+            .zip([w, cw, cw])
+            .any(|(stride, width)| (stride.unsigned_abs() as usize) < width * 2)
+    {
+        return None;
+    }
+    let y = w.checked_mul(h)?;
+    let uv = (cw * 2).checked_mul(ch)?;
+    let mut packed = *info;
+    packed.kind = media::FRAME_P010;
+    packed.linesize = [i32::try_from(w * 2).ok()?, i32::try_from(cw * 4).ok()?, 0];
+    pixels.resize(y.checked_add(uv)?, 0);
+    let (luma, chroma) = pixels.split_at_mut(y);
+    let sample = |plane: usize, row: usize, col: usize| {
+        // SAFETY: All coordinates are inside the corresponding plane, with its own signed stride.
+        unsafe {
+            info.data[plane]
+                .offset(row as isize * info.linesize[plane] as isize)
+                .cast::<u16>()
+                .add(col)
+                .read_unaligned()
+                << 6
+        }
+    };
+    for (row, line) in luma.chunks_exact_mut(w).enumerate() {
+        for (x, v) in line.iter_mut().enumerate() {
+            *v = sample(0, row, x);
+        }
+    }
+    for (row, line) in chroma.chunks_exact_mut(cw * 2).enumerate() {
+        for (x, pair) in line.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            pair[0] = sample(1, row, x);
+            pair[1] = sample(2, row, x);
+        }
+    }
+    packed.data = [
+        luma.as_mut_ptr().cast(),
+        chroma.as_mut_ptr().cast(),
+        std::ptr::null_mut(),
+    ];
+    Some(packed)
+}
+
+#[test]
+fn software_main10_for_metal_keeps_padding_out_and_transfer_intact() {
+    let mut y = [0u16, 1, 1023, 99, 4, 5, 6, 99];
+    let mut u = [512u16, 7];
+    let mut v = [64u16, 8];
+    let mut pixels = Vec::new();
+    for trc in [1, 16] {
+        let info = FrameInfo {
+            width: 3,
+            height: 2,
+            kind: media::FRAME_YUV420P10,
+            ten_bit: 1,
+            pts: 0,
+            data: [
+                y.as_mut_ptr().cast(),
+                u.as_mut_ptr().cast(),
+                v.as_mut_ptr().cast(),
+            ],
+            linesize: [8, 4, 4],
+            color_space: 9,
+            color_range: 1,
+            color_trc: trc,
+            centred_chroma: false,
+        };
+        // SAFETY: The arrays above hold both rows and the one chroma row.
+        let packed = unsafe { software_p010(&info, &mut pixels) }.unwrap();
+        assert_eq!(packed.linesize, [6, 8, 0]);
+        assert_eq!(packed.color_trc, trc);
+        assert_eq!(
+            pixels,
+            [0u16, 1, 1023, 4, 5, 6, 512, 64, 7, 8].map(|v| v << 6)
+        );
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -3055,7 +3206,36 @@ mod d3d12_tests {
 mod vk_linux_tests {
     use ash::vk;
 
-    use super::{vk_format_is_444, vk_linux_flags};
+    use super::{vk_format_is_444, vk_linux_flags, vk_linux_parameters};
+
+    #[test]
+    fn vk_linux_chroma_clamps_to_the_picture_inside_the_coded_image() {
+        let flags = vk_linux_flags(false, false, 1, false, false, false, false);
+        let coded = (1920, 1088);
+        let sdr = vk_linux_parameters((1920, 1080), coded, flags, 1.0, None).unwrap();
+        assert_eq!(sdr, [1920, 1080, 1920, 1088, 0, 3, flags, 1.0f32.to_bits()]);
+
+        let pq = vk_linux_flags(false, true, 2, true, false, false, true);
+        let full = vk_linux_parameters(coded, coded, pq, 2.0, None).unwrap();
+        assert_eq!(full, [1920, 1088, 1920, 1088, 0, 3, pq, 2.0f32.to_bits()]);
+
+        let flags = vk_linux_flags(false, true, 2, true, false, true, true);
+        let display = crate::stream::hlg::hlg_display(1.0, 80.0);
+        let hlg = vk_linux_parameters((1918, 1080), coded, flags, 1.0, Some(display)).unwrap();
+        assert_eq!(&hlg[..4], &[1918, 1080, 1920, 1088]);
+        assert_eq!(hlg[4], display.peak.to_bits());
+        assert_eq!(hlg[5], display.gamma.to_bits());
+        assert_eq!(hlg[6], flags);
+        assert_eq!(hlg[7], (display.white / 80.0).to_bits());
+    }
+
+    #[test]
+    fn vk_linux_rejects_empty_or_out_of_bounds_picture_sizes() {
+        for visible in [(0, 1080), (1920, -1), (1921, 1080), (1920, 1089)] {
+            assert!(vk_linux_parameters(visible, (1920, 1088), 0, 1.0, None).is_none());
+        }
+        assert!(vk_linux_parameters((1, 1), (-1, 0), 0, 1.0, None).is_none());
+    }
 
     #[test]
     fn vk_format_is_444_matches_only_444_two_plane_formats() {

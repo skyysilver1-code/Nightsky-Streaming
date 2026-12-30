@@ -15,10 +15,9 @@ import com.limelight.binding.input.ControllerButtonMap;
 import com.limelight.binding.input.ControllerTestModel;
 import com.limelight.binding.input.GamepadStickCalibration;
 import com.limelight.nvstream.jni.NightjarInputJni;
+import com.limelight.preferences.ControllerMapLayers;
 
-import java.util.HashSet;
 import java.util.Objects;
-import java.util.Set;
 
 final class ControllerStudioInput {
     private final Context context;
@@ -35,6 +34,8 @@ final class ControllerStudioInput {
     private boolean hasAxes;
     private InputDevice activeDevice;
     private String key;
+    /** The PC or game whose own remaps go over the main mapping, or null. */
+    ControllerMapLayers.Scope mapScope;
     final ControllerAxisMap.Report output = new ControllerAxisMap.Report();
     float stickTravel;
     /** Raw pre-deadzone stick coordinates (`-1..1`, Y positive down matching Android/touch) and triggers (`0..1`). */
@@ -68,8 +69,14 @@ final class ControllerStudioInput {
     }
 
     void reload() {
-        buttons = key == null ? new ControllerButtonMap() : ControllerButtonMap.load(context, key);
-        axes = key == null ? new ControllerAxisMap() : ControllerAxisMap.load(context, key);
+        if (key == null) {
+            buttons = new ControllerButtonMap();
+            axes = new ControllerAxisMap();
+        } else {
+            ControllerMapLayers.Maps maps = ControllerMapLayers.forStream(context, mapScope, key);
+            buttons = maps.buttons;
+            axes = maps.axes;
+        }
         if (activeDevice != null) {
             calibration = GamepadStickCalibration.load(context, activeDevice.getVendorId(),
                     activeDevice.getProductId(), activeDevice.getName(), activeDevice.getDescriptor());
@@ -95,13 +102,9 @@ final class ControllerStudioInput {
         activeDevice = device;
         key = ControllerButtonMap.deviceKey(device.getVendorId(), device.getProductId(), device.getName());
         reload();
-        Set<Integer> ranges = new HashSet<>();
-        for (InputDevice.MotionRange range : device.getMotionRanges()) {
-            if ((range.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) != 0) ranges.add(range.getAxis());
-        }
         boolean sony = device.getVendorId() == 0x054c;
         boolean nonStandard = sony && device.hasKeys(KeyEvent.KEYCODE_BUTTON_C)[0];
-        layout = ControllerTestModel.layout(ranges, nonStandard);
+        layout = ControllerTestModel.layout(ControllerTestModel.axes(device), nonStandard);
         faceQuirks = 0;
         if (sony && layout.triggersIdleNegative) {
             faceQuirks = nonStandard ? NightjarInputJni.QUIRK_NON_STD_DS4 : NightjarInputJni.QUIRK_LINUX_STD_FACE;
@@ -110,6 +113,11 @@ final class ControllerStudioInput {
 
     void removed(int id) {
         if (selected(id)) reload(null);
+    }
+
+    /** What the game gets for a button of this controller, with the player's mapping. */
+    int mapped(int flag, boolean swap) {
+        return buttons.mapButtonFlags(flag, swap);
     }
 
     InputDevice activeDevice() {

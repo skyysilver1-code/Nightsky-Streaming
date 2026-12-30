@@ -1,3 +1,4 @@
+/** Checks Android key translation and text input. */
 package com.limelight.binding.input;
 
 import android.view.InputDevice;
@@ -19,7 +20,7 @@ public class KeyboardTranslatorTest {
 
     @Test
     public void numpadAndPrintScreenHaveWindowsVirtualKeys() {
-        assertEquals((short) 0x800D, KeyboardTranslator.translateKeyCode(KeyEvent.KEYCODE_NUMPAD_ENTER));
+        assertEquals((short) 0x810D, KeyboardTranslator.translateKeyCode(KeyEvent.KEYCODE_NUMPAD_ENTER));
         assertEquals((short) 0x806C, KeyboardTranslator.translateKeyCode(KeyEvent.KEYCODE_NUMPAD_COMMA));
         assertEquals((short) 0x802C, KeyboardTranslator.translateKeyCode(KeyEvent.KEYCODE_SYSRQ));
         assertEquals(KeyboardTranslator.translateKeyCode(KeyEvent.KEYCODE_SCREENSHOT),
@@ -144,13 +145,16 @@ public class KeyboardTranslatorTest {
     public void rightAltAsCommandDropsAltOnlyForRightAlt() {
         int right = KeyEvent.META_ALT_ON | KeyEvent.META_ALT_RIGHT_ON;
         int left = KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON;
-        assertTrue(KeyboardTranslator.altHeld(right, false));
-        assertFalse(KeyboardTranslator.altHeld(right, true));
-        assertTrue(KeyboardTranslator.altHeld(left, true));
-        assertTrue(KeyboardTranslator.altHeld(left | right, true));
-        // Some on-screen keyboards report Alt without a side.
-        assertTrue(KeyboardTranslator.altHeld(KeyEvent.META_ALT_ON, true));
-        assertFalse(KeyboardTranslator.altHeld(KeyEvent.META_SHIFT_ON, false));
+        int meta = KeyEvent.META_META_ON;
+        assertEquals(right, KeyboardTranslator.remapRightAltState(right, false, true));
+        assertEquals(meta, KeyboardTranslator.remapRightAltState(right, true, false));
+        assertEquals(meta, KeyboardTranslator.remapRightAltState(KeyEvent.META_ALT_RIGHT_ON, true, false));
+        assertEquals(left, KeyboardTranslator.remapRightAltState(left, true, false));
+        assertEquals(left | meta, KeyboardTranslator.remapRightAltState(left | right, true, true));
+        // A generic Alt flag belongs to a known held Right Alt, otherwise keep it.
+        assertEquals(meta, KeyboardTranslator.remapRightAltState(KeyEvent.META_ALT_ON, true, true));
+        assertEquals(KeyEvent.META_ALT_ON, KeyboardTranslator.remapRightAltState(KeyEvent.META_ALT_ON, true, false));
+        assertEquals(KeyEvent.META_SHIFT_ON, KeyboardTranslator.remapRightAltState(KeyEvent.META_SHIFT_ON, false, false));
     }
 
     @Test
@@ -168,6 +172,21 @@ public class KeyboardTranslatorTest {
         assertEquals((short) 0x80F0, KeyboardTranslator.translateKeyCode(KeyEvent.KEYCODE_EISU));
         assertEquals((short) 0x80F2, KeyboardTranslator.translateKeyCode(KeyEvent.KEYCODE_KATAKANA_HIRAGANA));
         assertEquals((short) 0x80F3, KeyboardTranslator.translateKeyCode(KeyEvent.KEYCODE_ZENKAKU_HANKAKU));
+    }
+
+    @Test
+    public void isoAndBackslashPositionsAreNormalizedEvenWithoutADeviceMap() {
+        KeyboardTranslator translator = new KeyboardTranslator();
+        for (int keyCode : new int[] {KeyEvent.KEYCODE_PLUS, KeyEvent.KEYCODE_BACKSLASH}) {
+            assertEquals((short) 0x80E2, translator.translate(keyCode, 86, -1));
+            assertTrue(translator.hasNormalizedMapping(keyCode, 86, -1));
+        }
+        assertEquals((short) 0x80DC, translator.translate(KeyEvent.KEYCODE_BACKSLASH, 43, -1));
+        assertTrue(translator.hasNormalizedMapping(KeyEvent.KEYCODE_BACKSLASH, 43, -1));
+        assertFalse(translator.hasNormalizedMapping(KeyEvent.KEYCODE_BACKSLASH, 0, -1));
+        assertFalse(translator.hasNormalizedMapping(KeyEvent.KEYCODE_PLUS, 0, -1));
+        assertEquals((short) 0x80BB, translator.translate(KeyEvent.KEYCODE_PLUS, 43, -1));
+        assertEquals((short) 0x8041, translator.translate(KeyEvent.KEYCODE_A, 86, -1));
     }
 
     // nightjar#223: physical keyboards on Android 17 / OEM devices can report keycodes above getMaxKeyCode() or < 0.

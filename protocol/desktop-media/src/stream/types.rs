@@ -17,7 +17,10 @@ use super::{
     MSG_LOCAL_NOT_PNG, MSG_SHORTCUT_NEEDS_SYSTEM_KEYS, MSG_SHORTCUT_NOT_TAKING_INPUT, color_probe,
     overlay, pipeline, present::PacingMode, rate_change, recovery,
 };
-use crate::config::{HostRecord, OverlayCorner, OverlayMode, QualityMode, Settings, VideoScaling};
+use crate::config::{
+    FrameGeneration, FramePacing, HostRecord, OverlayCorner, OverlayMode, QualityMode, Settings,
+    VideoScaling,
+};
 use crate::media::Hardware;
 use crate::strings::{notice_shown, tr, trf};
 
@@ -26,6 +29,8 @@ pub use nightjar_desktop_config::stream_types::Display;
 #[derive(Clone)]
 pub struct LaunchPlan {
     pub host_id: u64,
+    /// The profile used for this launch, including a split side's choice. Keep it across reconnects.
+    pub profile_id: Option<u64>,
     pub record: HostRecord,
     /// What this device calls the PC: the name chosen here, else the PC's own.
     pub host_name: String,
@@ -37,12 +42,17 @@ pub struct LaunchPlan {
     /// Whether `app` is an entry of the PC's list; a resume of a game it does not list is not.
     pub listed: bool,
     pub resume: bool,
+    /// The monitor of the PC the stream starts on (`nightjar_policy::launch_monitor::sent`), None
+    /// for the PC's own choice. A reconnect names it again.
+    pub launch_monitor: Option<String>,
     /// Starts the game or resumes it, as the PC says at the start: `resume` is only what was known
     /// before. A split screen side's start, which asks for the game and not for a running one.
     pub start_or_resume: bool,
     /// Also true for a manual monitor or input-only reconnect, which has neither
     /// an app to resume nor an automatic recovery budget.
     pub reconnecting: bool,
+    /// Reconnects clone this plan. A new launch starts with its own notice.
+    pub pyrowave_fallback_shown: bool,
     /// The whole video packet size the session being resumed asked the PC for, encryption header
     /// included (0 when none is known): a reconnect carries it into the resume, which probes
     /// nothing while the old session may run. It is the launch's request, never the ANNOUNCE's
@@ -57,9 +67,8 @@ pub struct LaunchPlan {
     pub joined: bool,
     /// Input-only on a PC without its own mode: an ordinary small stream, shown and played nowhere.
     pub small_stream_input_only: bool,
-    /// An input-only session that carries only this device's microphone (`Feature::MicOnly`):
-    /// nothing is shown or played, and no input goes to the PC.
-    pub mic_only: bool,
+    /// A one-way audio session carries neither a picture nor input.
+    pub audio_only: Option<AudioOnly>,
     pub settings: Settings,
     pub identity: Arc<ClientIdentity>,
     pub display: Display,
@@ -90,12 +99,12 @@ pub struct LaunchPlan {
     pub pacing: PacingMode,
     pub vrr: bool,
     pub gamepad_mask: u32,
-    /// The PlayStation controllers among the gamepads (`psmap`).
-    pub playstation_mask: u32,
-    pub prepared_controllers: String,
+    /// Controller hardware at launch, without any SDL or HID handles.
+    pub launch_controllers: crate::gamepad::LaunchControllers,
     /// The settings layer that made the "Controllers" choice, for the start's notice when it is Off.
     pub controllers_from: crate::app_types::ControllersFrom,
     pub microphone_muted: bool,
+    /// The most this stream may use, 0 for no limit (`config::Profiles::bitrate_limit`).
     pub bitrate_limit_kbps: u32,
     /// The internet connection. The route to the host decides the link speed and wireless hints
     /// and the pace calibration instead; this is the fallback when that lookup tells nothing.
@@ -108,6 +117,8 @@ pub struct LaunchPlan {
     pub video_shown: bool,
     /// The user confirmed closing the running app for this launch (`rlConfirmReplace`).
     pub confirm_replace: bool,
+    /// Present only on the replacement question or its explicit Pause and play answer.
+    pub pause_and_play: Option<nightjar_policy::quick_suspend::PauseOffer>,
     /// The display's luminance for hosts other than Rubylight (`sdl::launch_luminance`).
     pub display_luminance: Option<nightjar_core::http::DisplayLuminance>,
     /// Per-display HDR calibration volume (`rlHdrMinMillinits`, `rlHdrPeakNits`, `rlHdrMaxFallNits`),
@@ -133,6 +144,10 @@ pub struct LaunchPlan {
     /// An automatic reconnect's starting point for automatic quality: the step it had reached,
     /// below the stream's own mode it may climb back to.
     pub resume_quality: Option<Reconfigure>,
+    /// The desktop-only start and end commands for this stream, shared across reconnects and
+    /// automatic retries of the same start, and across split screen sides with the same layer
+    /// and text.
+    pub client_commands: Arc<crate::client_commands::ClientCommandSide>,
 }
 
 /// What the Control Center says under a bitrate the player set ([`Streaming::start_bitrate`]).
@@ -144,7 +159,111 @@ pub enum StartBitrate {
     Kept(u32),
 }
 
+/// The direction of a pictureless, audio-only session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioOnly {
+    Microphone,
+    Speakers,
+}
+
 impl LaunchPlan {
+    /// Turn off native decoding for the next start. Both kinds of reconnect clone this plan.
+    /// Keep the choice out of MenuSettings so it cannot override another game's decoder.
+    pub fn turn_off_native(
+        &mut self,
+        live: &mut Settings,
+        pc: Option<&mut HostRecord>,
+        profiles: &mut crate::config::Profiles,
+        main: &mut Settings,
+    ) -> Option<crate::config::DecoderOverrideFile> {
+        let profile = self
+            .profile_id
+            .and_then(|id| profiles.entries.iter_mut().find(|p| p.id == id));
+        live.native_decoding = crate::config::NativeDecoding::Off;
+        self.settings.native_decoding = live.native_decoding;
+        crate::config::turn_off_native((&self.app.uuid, self.app.id), pc, profile, main)
+    }
+
+    /// Turn an ordinary resume into the one simpler playback attempt for this stream.
+    /// Never change a saved choice, the requested codec, or a bitrate set in the menu.
+    pub fn recover_video(mut self, restore_trial: impl FnOnce(&mut Self) -> bool) -> Option<Self> {
+        let budget = self.recovery.as_ref()?;
+        if !self.resume || self.start_or_resume || !budget.allows_attempt(recovery::now_ms()) {
+            return None;
+        }
+        let settings = &self.settings;
+        let (width, height, fps, _) = super::stream_mode(settings, self.display);
+        let native = settings.width == 0 || settings.height == 0;
+        let [w, h, rate] = nightjar_policy::recovery::video_retry(
+            settings.auto_reconnect,
+            budget.video_tried(),
+            self.role() == AppRole::Stream && !self.join && !self.joined && !settings.dual_screen,
+            settings.codec.is_pyrowave(),
+            [
+                if native { width } else { 0 },
+                if native { height } else { 0 },
+                if settings.fps == 0 { fps } else { 0 },
+            ],
+        )?;
+        let restored = restore_trial(&mut self);
+        self.recovery.as_mut()?.note_video_retry(restored);
+        let settings = &mut self.settings;
+        if w != 0 && h != 0 {
+            (settings.width, settings.height) = (w, h);
+        }
+        if rate != 0 && settings.fps == 0 {
+            settings.fps = rate;
+        }
+        settings.hdr = false;
+        settings.sdr_10bit = false;
+        settings.prefer_yuv444 = false;
+        settings.native_decoding = crate::config::NativeDecoding::Off;
+        settings.vrr = false;
+        settings.frame_generation = FrameGeneration::Off;
+        settings.frame_warp = false;
+        settings.motion_cover = false;
+        settings.upscaling = crate::config::Upscaling::Bilinear;
+        self.vrr = false;
+        self.packed_modes = 0;
+        self.resume_quality = None;
+        Some(self)
+    }
+
+    pub(super) fn role(&self) -> AppRole {
+        if self.audio_only.is_some() {
+            AppRole::InputOnly
+        } else {
+            self.app.role(self.small_stream_input_only)
+        }
+    }
+
+    pub fn mic_only(&self) -> bool {
+        self.audio_only == Some(AudioOnly::Microphone)
+    }
+
+    pub fn speakers_only(&self) -> bool {
+        self.audio_only == Some(AudioOnly::Speakers)
+    }
+
+    /// A reconnect may be the first time this stream loses PyroWave.
+    pub fn pyrowave_notice<'a>(&mut self, fallback: Option<&'a str>) -> Option<&'a str> {
+        let text = fallback?;
+        if self.pyrowave_fallback_shown || !self.settings.codec.is_pyrowave() {
+            return None;
+        }
+        self.pyrowave_fallback_shown = true;
+        Some(text)
+    }
+
+    /// Resolve only the game now identified by the PC. A Resume may learn it on the connecting
+    /// thread, and a controller plugged in later still needs this game's remaps.
+    pub fn controller_layers(&self) -> crate::controller_layers::MappingLayers {
+        if !self.settings.controllers {
+            return Default::default();
+        }
+        self.record.stream_layers(&self.app, Some(&self.info))
+    }
+
     /// The HTTP port the PC names itself, which its stream's ports are counted from: a router may
     /// forward another one to it.
     pub fn http_port(&self) -> u16 {
@@ -162,9 +281,7 @@ impl LaunchPlan {
         let starts_with = self.bitrate_before_manual?;
         let set = self.settings.bitrate_kbps;
         let mobile = self.network.cellular || self.network.metered;
-        let limited =
-            mobile && (self.bitrate_limit_kbps > 0 || self.settings.mobile_bitrate_kbps > 0);
-        if limited
+        if (mobile && self.bitrate_limit_kbps > 0)
             || i32::try_from(set) != Ok(applied_kbps)
             || pyrowave != self.settings.codec.is_pyrowave()
         {
@@ -265,8 +382,7 @@ pub struct Facts {
     pub packed_hdr10_plus: super::packed444::tone::Hdr10Plus,
     /// What "Prefer YUV 4:4:4" and "10-bit color (SDR)" came to, told once the stream starts.
     pub color_notice: Option<String>,
-    /// PyroWave was chosen and the stream runs another codec: what to tell the player, once per
-    /// PC (`pyrowave_notice`).
+    /// PyroWave was chosen and the stream runs another codec: what to tell the player once per stream.
     pub pyrowave_fallback: Option<String>,
     /// PyroWave is about to start on a link this mode's rate cannot fit: what to tell the player
     /// before the first picture, without stopping the stream (`pyrowave_link_notice`).
@@ -312,6 +428,8 @@ pub enum Exit {
     Terminated(i32),
     /// The host ended it or the connection failed; Some carries the message.
     Ended(Option<String>),
+    /// A confirmed local playback failure, after the decoder's in-place retries.
+    DecoderFailed(String),
     /// A lost network came back where the connection cannot carry on: reconnect at once.
     NetworkReturned,
     /// The render device was lost mid-stream; Windows recovers it and reconnects.
@@ -332,28 +450,17 @@ impl Exit {
     }
 }
 
-/// The overlay's text, all three modes kept up to date so a mode change shows at once.
+/// The last statistics tick. Translated Debug rows are built only while visible.
 #[derive(Default, Clone)]
 pub struct Overlay {
     /// Debug: every line.
-    pub lines: Vec<(String, String)>,
+    pub lines: Vec<nightjar_desktop_config::performance::Reading>,
     pub statistics: Vec<(String, String)>,
     pub compact: overlay::Compact,
     /// Micro: the Compact line's numbers without their labels.
     pub micro: overlay::Compact,
     /// The host's lowered-bitrate notice, under the Compact line.
     pub notice: Option<String>,
-}
-
-impl Overlay {
-    /// The lines `mode` shows; Compact has its own line instead.
-    pub fn lines(&self, mode: OverlayMode) -> &[(String, String)] {
-        match mode {
-            OverlayMode::Debug => &self.lines,
-            OverlayMode::Statistics => &self.statistics,
-            OverlayMode::Compact | OverlayMode::Micro => &[],
-        }
-    }
 }
 
 /// How the shortcut sheet was opened, which is where Escape or B goes from it.
@@ -673,8 +780,8 @@ pub(super) fn overlay_change(
 }
 
 /// The settings the stream menu changes for good, besides the overlay's: the ones Android's menu
-/// saves too (`GameTouchInput`, `GameVideoOutput.setVideoScaling`, `GameHostActions`), and the groups
-/// of keys chosen in the PC keyboard's header.
+/// saves too (`GameTouchInput`, `GameVideoOutput.setVideoScaling`, `GameHostActions`), the groups
+/// of keys chosen in the PC keyboard's header, and frame generation with the pacing it needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MenuSettings {
     touch_mode: nightjar_policy::touch_modes::TouchMode,
@@ -685,6 +792,9 @@ pub struct MenuSettings {
     pc_keyboard_number_row: bool,
     pc_keyboard_navigation_keys: bool,
     external_display: bool,
+    frame_generation: FrameGeneration,
+    frame_pacing: FramePacing,
+    vsync: bool,
 }
 
 impl MenuSettings {
@@ -698,6 +808,9 @@ impl MenuSettings {
             pc_keyboard_number_row: settings.pc_keyboard_number_row,
             pc_keyboard_navigation_keys: settings.pc_keyboard_navigation_keys,
             external_display: settings.external_display,
+            frame_generation: settings.frame_generation,
+            frame_pacing: settings.frame_pacing,
+            vsync: settings.vsync,
         }
     }
 
@@ -710,6 +823,9 @@ impl MenuSettings {
         settings.pc_keyboard_number_row = self.pc_keyboard_number_row;
         settings.pc_keyboard_navigation_keys = self.pc_keyboard_navigation_keys;
         settings.external_display = self.external_display;
+        settings.frame_generation = self.frame_generation;
+        settings.frame_pacing = self.frame_pacing;
+        settings.vsync = self.vsync;
     }
 
     /// Writes what differs from `kept` into `settings`, and only that: the other values may be this
@@ -739,13 +855,22 @@ impl MenuSettings {
         if self.external_display != kept.external_display {
             settings.external_display = self.external_display;
         }
+        if self.frame_generation != kept.frame_generation {
+            settings.frame_generation = self.frame_generation;
+        }
+        if self.frame_pacing != kept.frame_pacing {
+            settings.frame_pacing = self.frame_pacing;
+        }
+        if self.vsync != kept.vsync {
+            settings.vsync = self.vsync;
+        }
     }
 }
 
 /// The notice `text` makes beside `showing` (its text and age): below it while it still shows,
 /// once only, else alone.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn joined_toast(showing: Option<(&str, Duration)>, text: &str) -> String {
+pub fn joined_toast(showing: Option<(&str, Duration)>, text: &str) -> String {
     match showing {
         Some((shown, age)) if age <= notice_shown(shown) && !shown.is_empty() => {
             if shown.lines().any(|line| line == text) {

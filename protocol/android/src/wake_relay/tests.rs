@@ -260,6 +260,28 @@ fn a_cancelled_request_asks_no_relay_and_its_id_ends_with_it() {
 }
 
 #[test]
+fn relay_host_status_json_reports_state_without_secrets() {
+    let status = WorkerStatus {
+        running: true,
+        paused_for_stream: true,
+        targets: 1,
+        devices: 2,
+        has_saved: true,
+        problem: Some(Problem::NoLan),
+        ..WorkerStatus::default()
+    };
+    let json: Value = serde_json::from_str(&status_json(&status)).unwrap();
+    assert_eq!(json["running"], true);
+    assert_eq!(json["paused_for_stream"], true);
+    assert_eq!(json["targets"], 1);
+    assert_eq!(json["devices"], 2);
+    assert_eq!(json["has_saved"], true);
+    assert_eq!(json["problem"], "no_lan");
+    let text = status_json(&status);
+    assert!(!text.contains("secret"));
+}
+
+#[test]
 fn cancel_before_request_removes_entry_immediately_and_cancels_in_flight_flag() {
     let early_id = create();
     assert!(cancels().contains_key(&early_id));
@@ -282,4 +304,27 @@ fn cancel_before_request_removes_entry_immediately_and_cancels_in_flight_flag() 
         &mut |_, _, _| unreachable!("cancelled in-flight flag must abort wake"),
     );
     assert_eq!(outcome["outcome"], "cancelled");
+}
+
+#[test]
+fn only_a_paired_pc_makes_the_relay_serve() {
+    use nightjar_core::hosts::{HostEntry, HostStore, SharedHostFields};
+    let dir = std::env::temp_dir().join(format!("nightjar-relay-paired-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(!has_paired_pc(&dir));
+    let entry = |certificate: Option<&str>| HostEntry {
+        shared: SharedHostFields {
+            unique_id: "a-pc".into(),
+            server_certificate: certificate.map(str::to_owned),
+            ..SharedHostFields::default()
+        },
+        ..HostEntry::default()
+    };
+    let store = HostStore::open(&dir);
+    store.upsert(entry(None)).unwrap();
+    assert!(!has_paired_pc(&dir), "found, but not paired");
+    store.upsert(entry(Some("certificate"))).unwrap();
+    assert!(has_paired_pc(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
 }

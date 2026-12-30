@@ -170,6 +170,32 @@ public class ConsoleRegressionTest {
     }
 
     @Test
+    public void hiddenDeviceCannotLockHomeToAnInvisiblePc() {
+        ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).setup();
+        try {
+            HostFeed feed = new HostFeed(controller.get(), () -> {});
+            ComputerDetails a = nativeHost("a", "Office", true);
+            ComputerDetails b = nativeHost("b", "Office", true);
+            feed.update(a);
+            feed.update(b);
+            HomeHostFilter.set(context, "a");
+            com.limelight.computers.HiddenDevices.set(context, "a", true);
+            assertNull(HomeHostFilter.chosen(context));
+            assertEquals(Collections.singletonList(b), feed.hosts());
+            assertEquals(a, feed.host("a"));
+            a.runningGameId = 42;
+            assertTrue(feed.hosts().contains(a));
+            a.runningGameId = 0;
+            assertFalse(feed.hosts().contains(a));
+            com.limelight.computers.HiddenDevices.set(context, "a", false);
+            assertEquals("a", HomeHostFilter.chosen(context));
+            assertEquals(2, feed.hosts().size());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
     public void consoleHomeSignatureIncludesSessionIdleTransition() {
         ComputerDetails running = nativeHost("pc", "PC", true);
         running.runningGameId = 42;
@@ -178,8 +204,8 @@ public class ConsoleRegressionTest {
         suspended.runningGameId = 42;
         suspended.sessionIdle = true;
         assertNotEquals("sessionIdle change must invalidate refreshedSignature",
-                ConsoleHomeActivity.signature(Collections.singletonList(running)),
-                ConsoleHomeActivity.signature(Collections.singletonList(suspended)));
+                LibraryActivity.signature(Collections.singletonList(running)),
+                LibraryActivity.signature(Collections.singletonList(suspended)));
     }
 
     @Test

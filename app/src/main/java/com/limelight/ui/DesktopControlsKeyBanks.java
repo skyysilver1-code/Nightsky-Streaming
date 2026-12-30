@@ -125,12 +125,16 @@ final class DesktopControlsKeyBanks {
         shortcut(panel, row, R.string.keyboard_task_manager, "CTRL+SHIFT+ESC");
         shortcut(panel, row, R.string.keyboard_switch_window, "ALT+TAB");
         shortcut(panel, row, R.string.keyboard_close_window, "ALT+F4");
+        if (panel.offersSecurityScreen()) {
+            row = panel.keyRow(keys);
+            shortcut(panel, row, R.string.keyboard_security_screen, "CTRL+ALT+DELETE");
+        }
         List<KeyboardShortcuts.Shortcut> saved = KeyboardShortcuts.load(context);
         int index = 0;
         for (KeyboardShortcuts.Shortcut shortcut : saved) {
             if (index++ % 2 == 0) row = panel.keyRow(keys);
-            MaterialButton button = panel.button(shortcut.name, () -> panel.sendChord(shortcut.keys()));
-            button.setContentDescription(shortcut.name + ": " + KeyboardShortcuts.format(shortcut.keys()));
+            MaterialButton button = panel.button(shortcut.name, () -> panel.sendSaved(shortcut));
+            button.setContentDescription(shortcut.name + ": " + shortcut.summary());
             panel.addKeyView(row, button, 1);
         }
         MaterialButton edit = panel.button(context.getString(R.string.desktop_controls_edit_shortcuts), panel::editShortcuts);
