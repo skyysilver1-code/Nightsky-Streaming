@@ -519,10 +519,11 @@ public class ControlCenterLineTest {
         try (Stream stream = new Stream()) {
             List<StreamMenu.Item> shown = itemsOf(stream);
             for (StreamMenu.Item item : ROW) {
-                if (shown.contains(item) || item == SCREENSHOT || item == STREAM_MUTE) continue;
+                if (shown.contains(item) || item == SCREENSHOT || item == STREAM_MUTE || item == RECONNECT) continue;
                 assertEquals(item + " has no place", View.GONE, stream.menu.row(item).getVisibility());
                 MaterialButton row = stream.menu.reveal(item);
                 assertEquals(item + " is on its module", View.VISIBLE, row.getVisibility());
+                assertTrue("Nightsky: Reconnect is under every module, beside Disconnect", stream.menu.row(RECONNECT).isShown());
                 assertNull(stream.dock().line());
                 stream.menu.back();
                 stream.layOut();
